@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -453,14 +454,14 @@ test('/scheduler supports pause, edit, wake, resume, stop and renders in TUI + W
   assert.equal(stopRes.data.scheduler, null);
 
   // Verify TUI slash command registration & banner rendering
-  const tuiSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../tui/teharness-tui.mjs'), 'utf8');
+  const tuiSrc = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../tui/teharness-tui.mjs'), 'utf8');
   assert.match(tuiSrc, /cmd:\s*'\/scheduler'/);
   assert.match(tuiSrc, /SCHEDULER /);
   const tuiMod = loadTui();
   assert.ok(tuiMod, 'TUI module loads cleanly in VM');
 
   // Verify Web UI slash command + pill rendering
-  const webSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../web/app.js'), 'utf8');
+  const webSrc = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../web/app.js'), 'utf8');
   assert.match(webSrc, /cmd:\s*'\/scheduler'/);
   assert.match(webSrc, /data-gl-kind="scheduler"/);
   assert.match(webSrc, /data-scheduler-action/);

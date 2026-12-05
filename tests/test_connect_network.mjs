@@ -54,7 +54,7 @@ case "$1" in
         --auth-key=file:*)
           kf="\${a#--auth-key=file:}"
           if [ -n "\${FAKE_TS_KEY_META:-}" ] && [ -f "$kf" ]; then
-            perms=$(/usr/bin/stat -c '%a' "$kf" 2>/dev/null || /bin/stat -c '%a' "$kf" 2>/dev/null || echo unknown)
+            perms=$(/usr/bin/stat -c '%a' "$kf" 2>/dev/null || /bin/stat -c '%a' "$kf" 2>/dev/null || /usr/bin/stat -f '%Lp' "$kf" 2>/dev/null || echo unknown)
             IFS= read -r key_val < "$kf"
             printf '%s|%s|%s\n' "$kf" "$perms" "$key_val" > "$FAKE_TS_KEY_META"
           fi ;;

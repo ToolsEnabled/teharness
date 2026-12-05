@@ -218,6 +218,7 @@ export function buildArchivedRecord(lead, {
     modelLabel: cleanSnippet(lead?.modelLabel || lead?.model || '', 80) || null,
     modelShort: cleanSnippet(lead?.modelShort || lead?.modelLabel || lead?.model || '', 48) || null,
     effort: typeof lead?.effort === 'string' && lead.effort.trim() ? lead.effort.trim() : null,
+    ...(lead?.te?.kind === 'orch' ? { te: { v: 1, kind: 'orch', effort: lead.te.effort || 'auto' } } : {}),
     speedTier: typeof lead?.speedTier === 'string' && lead.speedTier.trim() ? lead.speedTier.trim() : 'standard',
     accountId: typeof lead?.accountId === 'string' && lead.accountId.trim() ? lead.accountId.trim() : null,
     accountLabel: cleanSnippet(lead?.accountLabel || lead?.accountInfo?.label || '', 80) || null,

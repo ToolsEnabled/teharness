@@ -247,6 +247,8 @@ test('TUI Shift+Left walks panes even with queued messages, bare Left/Right neve
   tui.handleKey('', { name: 'right', shift: true });
   const side = tui.ui.server.leads[1];
   tui.ui.server.fleetMode = 'normal';
+  side.parallelism = 'normal';
+  side.fleetMode = 'normal';
   tui.ui.server.teciApiActive = true;
   tui.ui.server.teciApiEnabled = true;
   tui.ui.server.teciNodes = 8;
@@ -255,9 +257,12 @@ test('TUI Shift+Left walks panes even with queued messages, bare Left/Right neve
   const firstSettingCall = calls.length;
   tui.handleKey('', { name: 'right', meta: true });
   await settle();
-  tui.ui.server.fleetMode = 'extra';
+  side.parallelism = 'extra';
+  side.fleetMode = 'extra';
   tui.handleKey('', { name: 'left', meta: true });
   await settle();
+  side.parallelism = 'normal';
+  side.fleetMode = 'normal';
   tui.handleKey('s', { name: 's', meta: true });
   await settle();
   tui.ui.server.teciNodes = 256;
@@ -268,14 +273,16 @@ test('TUI Shift+Left walks panes even with queued messages, bare Left/Right neve
   await tui.handleSlashCommand('/fleet 12f');
   await tui.handleSlashCommand('/fleet 0f');
   await tui.handleSlashCommand('/fleet standard');
+  await tui.handleSlashCommand('/fleet default max');
   await tui.handleSlashCommand('/teci 32n');
   assert.deepEqual(calls.slice(firstSettingCall).filter(c => ['PATCH', 'POST'].includes(c.method)), [
-    { method: 'POST', pathname: '/api/settings', body: { fleetMode: 'extra', fleetCustomLimit: null } },
-    { method: 'POST', pathname: '/api/settings', body: { fleetMode: 'normal', fleetCustomLimit: null } },
+    { method: 'PATCH', pathname: `/api/leads/${side.id}`, body: { parallelism: 'extra', fleetCustomLimit: null } },
+    { method: 'PATCH', pathname: `/api/leads/${side.id}`, body: { parallelism: 'normal', fleetCustomLimit: null } },
     { method: 'POST', pathname: '/api/settings', body: { teciNodes: 16 } },
     { method: 'POST', pathname: '/api/settings', body: { teciNodes: 1 } },
-    { method: 'POST', pathname: '/api/settings', body: { fleetMode: 'normal', fleetCustomLimit: 12 } },
-    { method: 'POST', pathname: '/api/settings', body: { fleetMode: 'normal', fleetCustomLimit: null } },
+    { method: 'PATCH', pathname: `/api/leads/${side.id}`, body: { parallelism: 'normal', fleetCustomLimit: 12 } },
+    { method: 'PATCH', pathname: `/api/leads/${side.id}`, body: { parallelism: 'normal', fleetCustomLimit: null } },
+    { method: 'POST', pathname: '/api/settings', body: { fleetMode: 'max', fleetCustomLimit: null } },
     { method: 'POST', pathname: '/api/settings', body: { teciNodes: 32 } },
   ]);
   assert.equal(tui.ui.draft, '');

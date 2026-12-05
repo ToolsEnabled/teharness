@@ -7,7 +7,8 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 import {scopeRelativePath} from './guest-connected-computer.mjs';
 import {serveGuestMcp} from './guest-connected-computer.mjs';
 
@@ -15,18 +16,59 @@ const requireFromHere = createRequire(import.meta.url);
 const WORKER_MCP_METHODS = new Set(['submit', 'resume', 'amend', 'answer']);
 const IDEMPOTENT_WORK_METHODS = new Set(['options', 'inspect', 'events', 'determinacy', 'review', 'library']);
 
+const AGY_CONNECT_EFFORT_SUFFIX_RE = /^(.+)-(minimal|low|medium|high|xhigh|max|ultra)$/i;
+const AGY_CONNECT_EFFORT_FAMILIES = Object.freeze({
+  'gemini-4-neon': Object.freeze(['low', 'medium', 'high', 'xhigh']),
+  'gemini-4-carbon': Object.freeze(['low', 'medium', 'high']),
+  'gemini-4-hydrogen': Object.freeze(['low', 'medium', 'high', 'xhigh']),
+});
+
+/**
+ * Keep Antigravity/Gemini Connect contracts free of `--model *-xhigh --effort medium` conflicts.
+ * Returns the original object untouched when no adjustment is needed.
+ */
+export function normalizeConnectWorkContract(contract) {
+  if (!contract || typeof contract !== 'object' || Array.isArray(contract)) return contract;
+  const prov = String(contract.provider || '').trim().toLowerCase();
+  if (prov !== 'gemini' && prov !== 'antigravity') return contract;
+  const model = typeof contract.model === 'string' ? contract.model.trim() : '';
+  if (!model) return contract;
+  const suffix = AGY_CONNECT_EFFORT_SUFFIX_RE.exec(model);
+  if (suffix) {
+    const alignedEffort = suffix[2].toLowerCase();
+    if (contract.vendorEffort === alignedEffort && contract.model === model) return contract;
+    return { ...contract, model, vendorEffort: alignedEffort };
+  }
+  if (/^gemini-pro-orchestrator(?:$|-)/i.test(model)) {
+    if (contract.vendorEffort === undefined && contract.model === model) return contract;
+    const next = { ...contract, model };
+    delete next.vendorEffort;
+    return next;
+  }
+  const lowerModel = model.toLowerCase();
+  const familyEfforts = Object.hasOwn(AGY_CONNECT_EFFORT_FAMILIES, lowerModel) ? AGY_CONNECT_EFFORT_FAMILIES[lowerModel] : null;
+  if (familyEfforts) {
+    const req = typeof contract.vendorEffort === 'string' ? contract.vendorEffort.trim().toLowerCase() : '';
+    const eff = familyEfforts.includes(req) ? req : 'high';
+    const fullModel = `${model}-${eff}`;
+    if (contract.model === fullModel && contract.vendorEffort === eff) return contract;
+    return { ...contract, model: fullModel, vendorEffort: eff };
+  }
+  return contract;
+}
+
 function resolveLocalSibling(relFromTree) {
   const candidates = [];
   if (typeof process.env.TESI_PRODUCT_TREE === 'string' && process.env.TESI_PRODUCT_TREE.trim()) {
     candidates.push(path.resolve(process.env.TESI_PRODUCT_TREE.trim(), relFromTree));
   }
   candidates.push(
-    path.resolve(import.meta.dirname, '..', relFromTree),
-    path.resolve(import.meta.dirname, '..', '..', '..', '..', relFromTree),
-    path.resolve(import.meta.dirname, '..', 'tree', relFromTree),
+    path.resolve(MODULE_DIR, '..', relFromTree),
+    path.resolve(MODULE_DIR, '..', '..', '..', '..', relFromTree),
+    path.resolve(MODULE_DIR, '..', 'tree', relFromTree),
   );
   // Customer VM bootstrap fallback: /opt/tesi/bootstrap/guest-connected-work.mjs resolves the active product tree.
-  const productsRoot = path.resolve(import.meta.dirname, '..', 'products');
+  const productsRoot = path.resolve(MODULE_DIR, '..', 'products');
   if (fs.existsSync(productsRoot)) {
     const currentTree = path.join(productsRoot, 'current', 'tree', relFromTree);
     candidates.push(currentTree);
@@ -56,7 +98,7 @@ function resolveLocalSibling(relFromTree) {
 // from 2026-12-02 to 2026-12-05 and nothing said so. Helpers are now found in both layouts, every miss carries a
 // reason, a submit that cannot attach Knowledge is refused by default, and knowledgeAttachSelfCheck() is a release
 // gate that proves the path with a real Knowledge server.
-const TEHARNESS_LIB_DIR = path.resolve(import.meta.dirname, '..', '..', '..', 'lib');
+const TEHARNESS_LIB_DIR = path.resolve(MODULE_DIR, '..', '..', '..', 'lib');
 export const KNOWLEDGE_UNAVAILABLE_CODE = 'KNOWLEDGE_UNAVAILABLE';
 export const KNOWLEDGE_MISS_NOTICE_PREFIX = '[SYSTEM NOTICE: KNOWLEDGE NOT ATTACHED';
 
@@ -88,7 +130,7 @@ async function loadWorkerMcpSupport() {
   // TESI layout only: instance-root resolver. TEHarness resolves catalogs per workspace in the hub instead.
   let resolveWorkerInstanceMcps = null;
   const resolverPath = resolveLocalSibling(path.join('vendor', 'fleet', 'runtime', 'src', 'lib', 'worker-instance-mcps.js'));
-  if (resolverPath && !resolverPath.startsWith(path.resolve(import.meta.dirname, '..') + path.sep + 'runtime' + path.sep)) {
+  if (resolverPath && !resolverPath.startsWith(path.resolve(MODULE_DIR, '..') + path.sep + 'runtime' + path.sep)) {
     try {
       const resolver = requireFromHere(resolverPath);
       if (typeof resolver?.resolveWorkerInstanceMcps === 'function') resolveWorkerInstanceMcps = resolver.resolveWorkerInstanceMcps;
@@ -616,7 +658,7 @@ export function isCliEntrypoint(argv1, metaUrl) {
   }
 }
 
-export function resolveStableSelfScript(resolvedPath = path.resolve(import.meta.dirname, 'guest-connected-work.mjs')) {
+export function resolveStableSelfScript(resolvedPath = path.resolve(MODULE_DIR, 'guest-connected-work.mjs')) {
   const m = String(resolvedPath).match(/^(.*\/(?:releases|products))\/([0-9a-f]{64})\/(tree\/connected-computer\/guest-connected-work\.mjs)$/);
   if (m) {
     const viaCurrent = path.join(m[1], 'current', m[3]);
@@ -1602,6 +1644,10 @@ export function createGuestWorkTransport({
         reportKnowledgeMiss({ pairId, method, reason, policy });
         if (policy !== 'notice') fail(KNOWLEDGE_UNAVAILABLE_CODE, knowledgeUnavailableMessage(reason, knowledgeWhere || pairId));
         if (method === 'submit') args = withKnowledgeMissNotice(args, reason);
+      }
+      if (method === 'submit' && args && typeof args === 'object' && args.contract && typeof args.contract === 'object') {
+        const normalizedContract = normalizeConnectWorkContract(args.contract);
+        if (normalizedContract !== args.contract) args = { ...args, contract: normalizedContract };
       }
       const res = await request(
         'work',

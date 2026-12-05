@@ -165,7 +165,7 @@ async function fixture(t, { journal = false, connectRows, remoteKnowledgePolicy 
   };
   const addLead = async (extra = {}) => {
     const response = await request('/api/leads', {
-      name: 'Fixture lead', provider: 'claude', workspace: folder, parallelism: 'max', mode: 'ACT', ...extra,
+      name: 'Fixture lead', provider: 'claude', workspace: folder, mode: 'ACT', ...extra,
     });
     assert.equal(response.status, 201, JSON.stringify(response.data));
     return response.data.lead.id;

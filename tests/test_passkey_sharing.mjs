@@ -829,6 +829,8 @@ print(json.dumps({"infoHex": info.hex(), "assertStatus": assertion[0], "keepaliv
     try { srv.kill('SIGTERM'); } catch {}
     try { uhid.kill('SIGTERM'); } catch {}
     await new Promise((r) => setTimeout(r, 120));
+    try { if (srv.exitCode === null) srv.kill('SIGKILL'); } catch {}
+    try { if (uhid.exitCode === null) uhid.kill('SIGKILL'); } catch {}
     fs.rmSync(tmpRun, { recursive: true, force: true });
   }
 });

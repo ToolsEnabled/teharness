@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import signal
 import subprocess
 import sys
 import tempfile
@@ -54,7 +55,7 @@ def main():
     if sys.platform != "darwin":
         raise SystemExit("qualify-standalone-macos.py must run on native macOS")
 
-    with tempfile.TemporaryDirectory(prefix="teharness-standalone-macos-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="teharness-standalone-macos-", ignore_cleanup_errors=True) as tmp:
         base = Path(tmp)
         dist = base / "dist"
         dist.mkdir()
@@ -129,6 +130,7 @@ def main():
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            start_new_session=True,
         )
         try:
             url = None
@@ -157,11 +159,23 @@ def main():
             )
             assert run_out.strip(), "Empty output from standalone teharness run"
         finally:
-            serve_proc.terminate()
+            try:
+                os.killpg(serve_proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                serve_proc.terminate()
             try:
                 serve_proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
-                serve_proc.kill()
+                try:
+                    os.killpg(serve_proc.pid, signal.SIGKILL)
+                except OSError:
+                    serve_proc.kill()
+                try:
+                    serve_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
 
         report = {
             "ok": True,

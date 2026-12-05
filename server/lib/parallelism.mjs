@@ -255,6 +255,78 @@ export function fleetPolicy(state, { migrate = true } = {}) {
   return { mode, customLimit, maxAgents: customLimit ?? parallelismLevels(1, state.fleetLimits)[mode] };
 }
 
+const MODE_PERMISSIVENESS = Object.freeze({ off: 0, native: 1, normal: 2, twin: 2, extra: 3, max: 4 });
+
+/**
+ * Resolve the effective Fleet policy for a single lead.
+ * Each lead owns its own persisted Fleet mode (`lead.parallelism`) and optional per-lead cap
+ * (`lead.fleetCustomLimit`). A lead that has not been explicitly pinned per-lead (`!lead.fleetModePinned`)
+ * inherits the hub default (`state.fleetMode` / `state.fleetCustomLimit`).
+ */
+export function leadFleetPolicy(lead, state = {}, { migrate = true } = {}) {
+  const defaultPol = fleetPolicy(state || {}, { migrate });
+  const hasLeadValue = Boolean(
+    lead && (resolveParallelismAlias(lead.parallelism) || (typeof lead.speed === 'string' && lead.speed)),
+  );
+  const useLeadOwn = Boolean(
+    lead && (
+      lead.fleetModePinned === true
+      || (lead.fleetModePinned === undefined && !state?.fleetMode && hasLeadValue)
+    ),
+  );
+  const mode = useLeadOwn && hasLeadValue
+    ? normalizeParallelism(lead.parallelism, lead.speed)
+    : defaultPol.mode;
+  const rawCustom = useLeadOwn ? lead.fleetCustomLimit : defaultPol.customLimit;
+  const customLimit = isFleetMode(mode) && Number.isSafeInteger(rawCustom) && rawCustom > 0
+    ? rawCustom : null;
+  return {
+    mode,
+    customLimit,
+    maxAgents: customLimit ?? parallelismLevels(1, state?.fleetLimits)[mode],
+  };
+}
+
+/**
+ * Compute the hub-wide budget policy written to `fleet.budget/hub-budget-policy.json`.
+ * When all leads share the hub default, this equals `fleetPolicy(state)`.
+ * When leads hold different per-lead Fleet modes (for example Lead A = off and Lead B = max),
+ * the shared hub budget stays permissive enough for the most permissive active/configured lead
+ * while each lead enforces its own `leadFleetPolicy(lead, state)` strictly on its own turns and workers.
+ */
+export function effectiveHubFleetPolicy(state = {}, { migrate = true } = {}) {
+  const base = fleetPolicy(state || {}, { migrate });
+  const leads = Array.isArray(state?.leads) ? state.leads.filter((l) => l && !l.twinOf) : [];
+  const pinnedLeads = leads.filter((l) => l.fleetModePinned === true);
+  if (!pinnedLeads.length) return base;
+  const pinnedPolicies = pinnedLeads.map((l) => leadFleetPolicy(l, state, { migrate: false }));
+  const allPinned = pinnedLeads.length === leads.length;
+  const pool = allPinned ? pinnedPolicies : [base, ...pinnedPolicies];
+  let bestMode = pool[0].mode;
+  for (const p of pool) {
+    if ((MODE_PERMISSIVENESS[p.mode] ?? 0) > (MODE_PERMISSIVENESS[bestMode] ?? 0)) {
+      bestMode = p.mode;
+    }
+  }
+  const fleetEntries = pool.filter((p) => isFleetMode(p.mode));
+  let maxAgents;
+  let customLimit = null;
+  if (fleetEntries.length > 0) {
+    if (fleetEntries.some((p) => p.maxAgents === null)) {
+      maxAgents = null;
+    } else {
+      maxAgents = Math.max(...fleetEntries.map((p) => p.maxAgents));
+      const customNums = fleetEntries.map((p) => p.customLimit).filter((n) => Number.isSafeInteger(n) && n > 0);
+      if (customNums.length === fleetEntries.length) customLimit = Math.max(...customNums);
+    }
+  } else if (pool.some((p) => p.mode === 'native')) {
+    maxAgents = 1;
+  } else {
+    maxAgents = 0;
+  }
+  return { mode: bestMode, customLimit, maxAgents };
+}
+
 /**
  * Parse a user's `/fleet <arg>` selection.
  * Named modes/aliases reset any custom `<N>f` cap; `<N>f` preserves the current Fleet mode's f(x) tuning

@@ -475,10 +475,21 @@ function getParallelismCap(level) {
   return DEFAULT_PARALLELISM_CAPS[k];
 }
 
-// Display label for Fleet mode: Off / Native / Standard / Efficient-Fast / Max-Ship (or <N>f when custom cap active).
-function getParallelismLabel(level) {
+function getLeadFleetMode(lead) {
+  return resolveParallelismId(lead?.fleetMode || lead?.parallelism || state?.fleetMode || 'normal');
+}
+
+function getLeadFleetCustomLimit(lead) {
+  if (lead && Object.prototype.hasOwnProperty.call(lead, 'fleetCustomLimit')) {
+    return lead.fleetCustomLimit || null;
+  }
+  return lead ? null : (state?.fleetCustomLimit || null);
+}
+
+// Display label for Fleet mode: Off / Native / Standard / Efficient-Fast / Max-Ship / Twin (or <N>f when custom cap active).
+function getParallelismLabel(level, customLimit = null) {
   const k = resolveParallelismId(level);
-  if (k !== 'off' && k !== 'native' && state?.fleetCustomLimit) return `${state.fleetCustomLimit}f`;
+  if (k !== 'off' && k !== 'native' && customLimit) return `${customLimit}f`;
   const name = (PARALLELISM_LEVELS.find(([id]) => id === k)?.[1]) || 'Standard';
   if (k === 'off' || k === 'native') return name;
   const cap = getParallelismCap(k);
@@ -486,19 +497,19 @@ function getParallelismLabel(level) {
   return `${name} · ${cap}`;
 }
 
-function getFleetTooltip(level) {
+function getFleetTooltip(level, customLimit = null) {
   const k = resolveParallelismId(level);
   const name = (PARALLELISM_LEVELS.find(([id]) => id === k)?.[1]) || 'Standard';
   const cap = getParallelismCap(k);
-  const usage = '(/fleet off|native|standard|efficient-fast|max-ship|twin|12f)';
-  if (k !== 'off' && k !== 'native' && state?.fleetCustomLimit) return `Fleet: ${name} · ${state.fleetCustomLimit} agents max across the hub ${usage}`;
-  if (k === 'off') return `Fleet: Off — no subagents or workers ${usage}`;
-  if (k === 'native') return `Fleet: Native — provider's own subagents only ${usage}`;
-  const capDesc = cap === null || cap === undefined ? 'f(x)-managed from live headroom' : `up to ${cap} max hub-wide`;
-  if (k === 'normal') return `Fleet: Standard — everyday auto workflow + hooks (${capDesc}) ${usage}`;
-  if (k === 'extra') return `Fleet: Efficient-Fast — strong non-wasteful parallel fan-out across devices (${capDesc}) ${usage}`;
-  if (k === 'twin') return `Fleet: Twin — a twin lead works alongside each lead and checks its answers (${capDesc}) ${usage}`;
-  return `Fleet: Max-Ship — frenzy mode using full hardware headroom across all devices (${capDesc}; high usage) ${usage}`;
+  const usage = '(/fleet off|native|standard|efficient-fast|max-ship|twin|12f|default <mode>)';
+  if (k !== 'off' && k !== 'native' && customLimit) return `Lead Fleet: ${name} · ${customLimit} agents max for this lead ${usage}`;
+  if (k === 'off') return `Lead Fleet: Off — no subagents or workers for this lead ${usage}`;
+  if (k === 'native') return `Lead Fleet: Native — provider's own subagents only for this lead ${usage}`;
+  const capDesc = cap === null || cap === undefined ? 'f(x)-managed from live headroom' : `up to ${cap} max`;
+  if (k === 'normal') return `Lead Fleet: Standard — everyday auto workflow + hooks (${capDesc}) ${usage}`;
+  if (k === 'extra') return `Lead Fleet: Efficient-Fast — strong non-wasteful parallel fan-out across devices (${capDesc}) ${usage}`;
+  if (k === 'twin') return `Lead Fleet: Twin — a twin lead works alongside this lead and checks its answers (${capDesc}) ${usage}`;
+  return `Lead Fleet: Max-Ship — frenzy mode using full hardware headroom across all devices (${capDesc}; high usage) ${usage}`;
 }
 
 function getCustomProviders() {
@@ -522,11 +533,56 @@ function getProviderDisplayMeta(providerId, customProviderId = null) {
   const fromState = state?.providers?.[providerId];
   if (fromState) return fromState;
   const fallbackNames = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', grok: 'Grok', teci: 'TECI' };
+  if (providerId === 'te') return { id: 'te', name: state?.te?.label || 'TE', short: 'TE' };
   const fallbackShorts = { claude: 'CLD', codex: 'CDX', antigravity: 'AGY', grok: 'GRK', teci: 'TECI' };
   return { id: providerId || 'antigravity', name: fallbackNames[providerId] || providerId || 'Lead', short: fallbackShorts[providerId] || 'AGY' };
 }
 
+const TECI_EFFORTS = Object.freeze(['low', 'medium', 'high']);
+const TECI_EFFORT_CLAMP_WEB = Object.freeze({
+  low: 'low', minimal: 'low', min: 'low', quick: 'low', fast: 'low',
+  medium: 'medium', med: 'medium', balanced: 'medium', normal: 'medium', standard: 'medium', default: 'medium', auto: 'medium',
+  high: 'high', xhigh: 'high', 'extra-high': 'high', extra_high: 'high', extrahigh: 'high', max: 'high', maximum: 'high', ultra: 'high', unlimited: 'high', thorough: 'high',
+});
+
+function normalizeTeciEffortWeb(raw) {
+  const key = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return Object.hasOwn(TECI_EFFORT_CLAMP_WEB, key) ? TECI_EFFORT_CLAMP_WEB[key] : 'medium';
+}
+
+function isDirectTeciLeadWeb(lead) {
+  return Boolean(lead && lead.provider === 'teci' && lead.te?.kind !== 'orch');
+}
+
+function getTeChoices(isRemote = false) {
+  const raw = Array.isArray(state?.te?.choices) && state.te.choices.length
+    ? state.te.choices
+    : [{ id: 'teci', label: 'TECI 1', provider: 'teci', model: 'teci-preview', efforts: [...TECI_EFFORTS], defaultEffort: 'medium', localOnly: true, apiOn: Boolean(state?.teciApiEnabled) }];
+  return raw.filter((c) => !isRemote || !c.localOnly);
+}
+
 function getProviderModels(providerId, customProviderId = null) {
+  if (providerId === 'te') {
+    const compId = $('#spawn-computer')?.value || 'local';
+    const isRemote = Boolean(compId && compId !== 'local');
+    return getTeChoices(isRemote).map((c) => c.id === 'orch'
+      ? {
+          id: 'orch',
+          label: c.available === false ? `${c.label} (${c.unavailableReason || 'Sign in to a CLI first'})` : `${c.label} · manages the lead for you`,
+          short: c.label,
+          efforts: Array.isArray(c.efforts) ? c.efforts : ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+          defaultEffort: c.defaultEffort || 'auto',
+          speeds: [],
+        }
+      : {
+          id: c.model || 'teci-preview',
+          label: `${c.label} · hosted API · ${c.apiOn ? 'on' : 'off'}`,
+          short: c.label,
+          efforts: ['low', 'medium', 'high'],
+          defaultEffort: 'medium',
+          speeds: [],
+        });
+  }
   if (providerId === 'custom' || customProviderId) {
     const cp = findCustomProvider(customProviderId);
     if (!cp) return [{ id: 'default', label: 'Custom Model', short: 'Custom', efforts: ['low', 'medium', 'high'] }];
@@ -544,12 +600,14 @@ function getProviderModels(providerId, customProviderId = null) {
       const efforts = Array.isArray(m.efforts) ? m.efforts : (Array.isArray(matchedDef?.efforts) ? matchedDef.efforts : defEfforts);
       const defaultEffort = m.defaultEffort !== undefined ? m.defaultEffort : (matchedDef?.defaultEffort ?? (efforts[0] || null));
       const isTeciClosed = providerId === 'teci' && (m.id === 'teci-preview' || m.short === 'TECI' || m.label === 'TECI');
+      const finalEfforts = providerId === 'teci' ? [...TECI_EFFORTS] : efforts;
+      const finalDefaultEffort = providerId === 'teci' ? normalizeTeciEffortWeb(defaultEffort) : defaultEffort;
       return {
         ...m,
         label: isTeciClosed ? 'TECI 1' : m.label,
         short: isTeciClosed ? 'TECI 1' : m.short,
-        efforts,
-        defaultEffort,
+        efforts: finalEfforts,
+        defaultEffort: finalDefaultEffort,
         speeds,
       };
     });
@@ -558,6 +616,18 @@ function getProviderModels(providerId, customProviderId = null) {
 }
 
 function resolveLeadModel(lead) {
+  if (lead?.te?.kind === 'orch') {
+    const orch = state?.te?.choices?.find((c) => c.id === 'orch');
+    const engineShort = lead?.modelShort || lead?.modelLabel || lead?.model || lead?.provider || 'Auto';
+    return {
+      id: 'orch',
+      label: `TE Orch · ${lead?.modelLabel || engineShort}`,
+      short: `TE Orch · ${engineShort}`,
+      efforts: Array.isArray(orch?.efforts) && orch.efforts.length ? orch.efforts : ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      defaultEffort: 'auto',
+      speeds: [],
+    };
+  }
   if (lead?.provider === 'custom' || lead?.customProviderId) {
     const cp = findCustomProvider(lead?.customProviderId);
     const mid = lead?.model || cp?.model || cp?.command || 'custom';
@@ -607,6 +677,7 @@ function resolveLeadModel(lead) {
 
 function getLeadEfforts(lead) {
   if (!lead) return [];
+  if (isDirectTeciLeadWeb(lead)) return [...TECI_EFFORTS];
   const mInfo = resolveLeadModel(lead);
   if (Array.isArray(mInfo.efforts)) return mInfo.efforts;
   if (Array.isArray(lead.modelEfforts)) return lead.modelEfforts;
@@ -615,19 +686,30 @@ function getLeadEfforts(lead) {
 
 function getLeadModelSelectValue(lead) {
   if (!lead) return '';
+  if (lead.te?.kind === 'orch') return 'te::orch';
+  if (lead.provider === 'teci') return 'te::teci-preview';
   if (lead.provider === 'custom' && lead.customProviderId) return `custom::${lead.customProviderId}`;
   const mInfo = resolveLeadModel(lead);
   return `${lead.provider || 'antigravity'}::${mInfo.id}`;
 }
 
 function buildGroupedModelOptionsHtml(activeLeadObj = null) {
-  const provIds = getOrderedProviderIds();
+  const isRemote = Boolean(activeLeadObj?.computerId && activeLeadObj.computerId !== 'local');
+  const provIds = getOrderedProviderIds().filter((pid) => pid !== 'teci');
   let html = provIds.map((pid) => {
     const pMeta = getProviderDisplayMeta(pid);
     const models = getProviderModels(pid);
     if (!models.length) return '';
     return `<optgroup label="${esc(pMeta.name)}">${models.map((m) => `<option value="${esc(`${pid}::${m.id}`)}">${esc(m.short || m.label)}</option>`).join('')}</optgroup>`;
   }).join('');
+  const teChoices = getTeChoices(isRemote);
+  if (teChoices.length) {
+    html += `<optgroup label="${esc(state?.te?.label || 'TE')}">${teChoices.map((c) => {
+      const mid = c.id === 'orch' ? 'orch' : (c.model || 'teci-preview');
+      const lbl = c.id === 'orch' ? c.label : `${c.label} (${c.apiOn ? 'on' : 'off'})`;
+      return `<option value="${esc(`te::${mid}`)}">${esc(lbl)}</option>`;
+    }).join('')}</optgroup>`;
+  }
 
   const customList = getCustomProviders().filter((cp) => cp.enabled !== false);
   if (customList.length) {
@@ -677,11 +759,21 @@ function switchLeadModelOrProvider(leadId, rawVal) {
   const modelLabel = mObj?.label || modelShort;
 
   // Optimistic instant update so mind-hue dot & model badge flip on frame 1
-  lead.provider = nextProvider;
-  lead.customProviderId = nextCustomId;
-  lead.model = nextModel;
-  lead.modelShort = modelShort;
-  lead.modelLabel = modelLabel;
+  if (nextProvider === 'te' && nextModel === 'orch') {
+    lead.te = lead.te?.kind === 'orch' ? lead.te : { v: 1, kind: 'orch', effort: 'auto' };
+    lead.customProviderId = null;
+  } else {
+    delete lead.te;
+    lead.provider = nextProvider === 'te' ? 'teci' : nextProvider;
+    lead.customProviderId = nextCustomId;
+    lead.model = nextModel;
+    lead.modelShort = modelShort;
+    lead.modelLabel = modelLabel;
+    if (lead.provider === 'teci') {
+      lead.modelEfforts = [...TECI_EFFORTS];
+      lead.effort = normalizeTeciEffortWeb(lead.effort);
+    }
+  }
   renderCache.topbar = '';
   renderCache.leads = '';
   renderLeftRail();
@@ -1594,7 +1686,7 @@ function computeStateFingerprint(st) {
   const queueState = JSON.stringify((st.leads || []).map(l => [l.queue, l.parkedTurns?.[0]?.replyId]));
   const leadsStr = (st.leads || []).map((l) => {
     const msgs = l.messages || [];
-    return `${l.id}:${l.workspaceId}:${l.workspace}:${l.name}:${l.provider}:${l.customProviderId || ''}:${l.computerId || ''}:${l.model}:${l.branch}:${l.status}:${l.mode}:${l.effort}:${l.parallelism || 'auto'}:${l.speedTier || 'standard'}:${l.unread}:${l.offloadPct}:${l.tokensSavedK}:${l.tokensUsed || 0}:${l.cliTokens || 0}:${l.totalTurns || 0}:${JSON.stringify([l.goal || null, l.loop || null])}:${transcriptKey(msgs)}:${(l.workers || []).map(workerPlacementFingerprint).join(',')}:${(l.diffs || []).length}:${(l.asks || []).filter((a) => !a.resolved).length}`;
+    return `${l.id}:${l.workspaceId}:${l.workspace}:${l.name}:${l.provider}:${l.customProviderId || ''}:${l.computerId || ''}:${l.model}:${l.branch}:${l.status}:${l.mode}:${l.effort}:${l.parallelism || 'auto'}:${l.fleetCustomLimit || ''}:${l.fleetModePinned ? 1 : 0}:${l.speedTier || 'standard'}:${l.unread}:${l.offloadPct}:${l.tokensSavedK}:${l.tokensUsed || 0}:${l.cliTokens || 0}:${l.totalTurns || 0}:${JSON.stringify([l.goal || null, l.loop || null])}:${transcriptKey(msgs)}:${(l.workers || []).map(workerPlacementFingerprint).join(',')}:${(l.diffs || []).length}:${(l.asks || []).filter((a) => !a.resolved).length}`;
   }).join(';');
   const unitsStr = (tx.units || []).map((u) => `${u.id}:${u.state}:${u.t_wake}`).join(',');
   const cpStr = (st.customProviders || tl.customProviders || []).map((cp) => `${cp.id}:${cp.enabled ? 1 : 0}:${cp.label}:${cp.model || cp.command || ''}`).join(',');
@@ -2430,7 +2522,8 @@ function renderLeftRail() {
               const compLabel = (lead.computerId && lead.computerId !== 'local')
                 ? computerDisplayNameFor(lead.computerId, lead.computerName)
                 : '';
-              const rowTip = `${lead.name} · ${mInfo.label} · ${lead.branch || 'main'} · ${wCount}w${compLabel ? ` · @${compLabel}` : ''}${realTok > 0 ? ` · ${fmtTok(realTok)} tok` : ''}`;
+              const rowFleetLabel = getParallelismLabel(getLeadFleetMode(lead), getLeadFleetCustomLimit(lead));
+              const rowTip = `${lead.name} · ${mInfo.label} · Fleet ${rowFleetLabel} · ${lead.branch || 'main'} · ${wCount}w${compLabel ? ` · @${compLabel}` : ''}${realTok > 0 ? ` · ${fmtTok(realTok)} tok` : ''}`;
               return `
                 <div class="lead-item prov-${esc(lead.provider)} ${isMain ? 'active' : ''}" data-lead-id="${esc(lead.id)}" role="button" tabindex="0" title="${esc(rowTip)}">
                   <div class="lead-item-top">
@@ -2686,12 +2779,13 @@ function renderTopBar() {
   const cpKey = getCustomProviders().map((c) => `${c.id}:${c.enabled ? 1 : 0}:${c.label}`).join(',');
   const prioKey = Array.isArray(state.providerPriority) ? state.providerPriority.join(',') : '';
   const parCapsKey = [state.fleetMode, state.fleetCustomLimit, state.teciNodes, state.teciNodesSaved, state.teciApiActive, state.teciApiEnabled, pendingTeciNodesWeb?.size, ...Object.values(state.parallelismLevels || {})].join(',');
-  const leadParallel = resolveParallelismId(state.fleetMode || lead.parallelism || 'normal');
+  const leadParallel = getLeadFleetMode(lead);
+  const leadFleetCustom = getLeadFleetCustomLimit(lead);
   const supportedSpeeds = Array.isArray(mInfo.speeds) ? mInfo.speeds : [];
   const rawTier = lead.speedTier || 'standard';
   const effTier = (rawTier !== 'standard' && supportedSpeeds.includes(rawTier)) ? rawTier : 'standard';
 
-  const tbKey = `${lead.id}|${lead.name}|${lead.provider}|${lead.customProviderId || ''}|${mInfo.id}|${supportedSpeeds.join(',')}|${lead.branch}|${lead.mode}|${lead.effort}|${leadParallel}|${effTier}|${parCapsKey}|${lead.status}|${lead.offloadPct}|${lead.tokensSavedK}|${lead.totalTurns || 0}|${realTok}|${(lead.workers || []).length}|${(lead.diffs || []).length}|${state.execMode}|${state.autoManageLeads ? 1 : 0}|${docBadgeTxt}|${sCount}|${sideOpen ? 1 : 0}|${txPreset}|${awakeN}/${totalN}|${honest ? 1 : 0}|${cpKey}|${prioKey}`;
+  const tbKey = `${lead.id}|${lead.name}|${lead.provider}|${lead.customProviderId || ''}|${mInfo.id}|${supportedSpeeds.join(',')}|${lead.branch}|${lead.mode}|${lead.effort}|${leadParallel}|${leadFleetCustom || ''}|${effTier}|${parCapsKey}|${lead.status}|${lead.offloadPct}|${lead.tokensSavedK}|${lead.totalTurns || 0}|${realTok}|${(lead.workers || []).length}|${(lead.diffs || []).length}|${state.execMode}|${state.autoManageLeads ? 1 : 0}|${docBadgeTxt}|${sCount}|${sideOpen ? 1 : 0}|${txPreset}|${awakeN}/${totalN}|${honest ? 1 : 0}|${cpKey}|${prioKey}`;
   if (tbKey === renderCache.topbar) return;
   renderCache.topbar = tbKey;
 
@@ -2790,8 +2884,11 @@ function renderTopBar() {
         effSel.innerHTML = modelEfforts.map((k) => `<option value="${esc(k)}">${esc(labelMap[k] || k)}</option>`).join('');
         effSel.dataset.effKey = effKey;
       }
-      const effVal = modelEfforts.includes(lead.effort)
-        ? lead.effort
+      const rawEffort = lead.te?.kind === 'orch'
+        ? (lead.te.effort || 'auto')
+        : (isDirectTeciLeadWeb(lead) ? normalizeTeciEffortWeb(lead.effort) : lead.effort);
+      const effVal = modelEfforts.includes(rawEffort)
+        ? rawEffort
         : (mInfo.defaultEffort && modelEfforts.includes(mInfo.defaultEffort) ? mInfo.defaultEffort : modelEfforts[0]);
       if (effSel) effSel.value = effVal;
       if (effDisp) effDisp.textContent = (EFFORT_LEVELS.find(([k]) => k === effVal)?.[1]) || effVal;
@@ -2802,10 +2899,10 @@ function renderTopBar() {
   const parSel = $('#ctrl-parallel');
   if (parSel) parSel.value = leadParallel;
   const parDisp = $('#parallel-display');
-  if (parDisp) parDisp.textContent = getParallelismLabel(leadParallel);
+  if (parDisp) parDisp.textContent = getParallelismLabel(leadParallel, leadFleetCustom);
   const parCtrl = $('#parallel-ctrl');
   if (parCtrl) {
-    parCtrl.title = getFleetTooltip(leadParallel);
+    parCtrl.title = getFleetTooltip(leadParallel, leadFleetCustom);
   }
 
   const tierCtrl = $('#speed-tier-ctrl');
@@ -4104,7 +4201,7 @@ function renderWorkersView(force = false) {
   const tx = state.activationLayer || {};
   const hosted = hostedWorkerEnabled();
   const honest = isLiveOrHonestBackend();
-  const workersKey = `${computerChoicesKey(dispatchComputers(lead))}|${lead.id}|${lead.name}|${lead.provider}|${lead.customProviderId || ''}|${lead.model || ''}|${lead.branch}|${lead.effort}|${lead.parallelism || 'auto'}|${lead.speedTier || 'standard'}|${tx.preset}|${tx.riskContext}|${selectedWorkerKey}|${honest}|${hosted}|${state.autoManageLeads}|${workers.map((w) => `${workerPlacementFingerprint(w)}:${w.elapsedSec}:${(w.logs || []).length}`).join(',')}|${(state.leads || []).map((l) => `${l.id}:${l.provider}:${l.customProviderId || ''}:${l.name}:${l.model || ''}:${(l.workers || []).length}:${l.offloadPct}:${l.workers?.[0]?.provider || ''}`).join(',')}`;
+  const workersKey = `${computerChoicesKey(dispatchComputers(lead))}|${lead.id}|${lead.name}|${lead.provider}|${lead.customProviderId || ''}|${lead.model || ''}|${lead.branch}|${lead.effort}|${getLeadFleetMode(lead)}|${getLeadFleetCustomLimit(lead) || ''}|${lead.speedTier || 'standard'}|${tx.preset}|${tx.riskContext}|${selectedWorkerKey}|${honest}|${hosted}|${state.autoManageLeads}|${workers.map((w) => `${workerPlacementFingerprint(w)}:${w.elapsedSec}:${(w.logs || []).length}`).join(',')}|${(state.leads || []).map((l) => `${l.id}:${l.provider}:${l.customProviderId || ''}:${l.name}:${l.model || ''}:${(l.workers || []).length}:${l.offloadPct}:${l.workers?.[0]?.provider || ''}`).join(',')}`;
   const previousForm = $('#worker-dispatch-form');
   if (!force && workersKey === renderCache.workers && previousForm) {
     updateWorkerComputerChoices(previousForm.querySelector('#worker-computer'), lead);
@@ -4207,7 +4304,7 @@ function renderWorkersView(force = false) {
           <div class="dag-tier-root">
             <span class="prov-pill prov-${esc(lead.provider)}">${esc(prov.short)}</span>
             <strong>${esc(lead.name)}</strong>
-            <span class="msg-meta-quiet">${esc(lead.effort || 'high')} · Fleet ${esc(getParallelismLabel(lead.parallelism || 'normal'))}${lead.speedTier && lead.speedTier !== 'standard' ? ` · ${esc(SPEED_TIER_LABELS[lead.speedTier] || lead.speedTier)}` : ''}</span>
+            <span class="msg-meta-quiet">${esc(lead.effort || 'high')} · Fleet ${esc(getParallelismLabel(getLeadFleetMode(lead), getLeadFleetCustomLimit(lead)))}${lead.speedTier && lead.speedTier !== 'standard' ? ` · ${esc(SPEED_TIER_LABELS[lead.speedTier] || lead.speedTier)}` : ''}</span>
           </div>
           <svg class="dag-svg-wrap" viewBox="0 0 100 22" preserveAspectRatio="none" style="height:22px" aria-hidden="true">
             <line x1="50" y1="0" x2="50" y2="22" stroke="var(--border-strong)" stroke-width="1.6" vector-effect="non-scaling-stroke"/>
@@ -4869,7 +4966,7 @@ function renderDoctorView(force = false) {
     journalLen: journal.length,
     journalFilter: doctorJournalFilter,
     execMode: state.execMode,
-    fleetMode: state.fleetCustomLimit ? `${state.fleetCustomLimit}f` : getParallelismLabel(state.fleetMode || state.fleet?.mode || 'normal'),
+    fleetMode: state.fleetCustomLimit ? `${state.fleetCustomLimit}f` : getParallelismLabel(state.fleetMode || state.fleet?.mode || 'normal', state.fleetCustomLimit),
     providerSummaryKey,
     leadWorkloadKey,
     boardTop: boardEntries[0]?.id || '',
@@ -4930,7 +5027,7 @@ function renderDoctorView(force = false) {
   const clusterDiskGiB = clusterFreeDisk > 0 ? Math.round(clusterFreeDisk / GiB) : null;
   const apiInfo = resolveApiStatusInfo();
   const storeOk = doc.checks?.storeHealthy !== false;
-  const fleetMode = state.fleetCustomLimit ? `${state.fleetCustomLimit}f` : getParallelismLabel(state.fleetMode || state.fleet?.mode || 'normal');
+  const fleetMode = state.fleetCustomLimit ? `${state.fleetCustomLimit}f` : getParallelismLabel(state.fleetMode || state.fleet?.mode || 'normal', state.fleetCustomLimit);
 
   const providerQuotaCardsHtml = BUILTIN_PROVIDER_ORDER.map((pid) => {
     const p = state.providers?.[pid];
@@ -7411,7 +7508,7 @@ function populateSpawnAccountOptions(providerId, computerId = 'local') {
     sel.add(new Option('Selected subscription unavailable', previous));
   }
   sel.value = previous;
-  wrap?.classList.toggle('hidden', ['custom', 'teci'].includes(providerId));
+  wrap?.classList.toggle('hidden', ['custom', 'teci', 'te'].includes(providerId));
 }
 
 function populateSpawnModelOptions(providerId, customProviderId = null) {
@@ -7453,8 +7550,11 @@ function renderSpawnVendorGrid() {
   const effectiveBuiltin = builtin.length ? builtin : allBuiltin;
   const customEnabled = (isRemote && !(compId === 'auto' && hosts.some(c => c.id === 'local'))) ? [] : getCustomProviders().filter((cp) => cp.enabled !== false);
 
+  const teChoices = getTeChoices(isRemote);
+  const teItems = teChoices.length ? [{ key: 'builtin::te', provider: 'te', customId: null, short: 'TE', label: state?.te?.label || 'TE', provCls: 'teci' }] : [];
   const items = [
-    ...effectiveBuiltin.map((p) => ({ key: `builtin::${p.id}`, provider: p.id, customId: null, short: p.short, label: p.name.split(' ')[0], provCls: p.id })),
+    ...effectiveBuiltin.filter((p) => p.id !== 'teci').map((p) => ({ key: `builtin::${p.id}`, provider: p.id, customId: null, short: p.short, label: p.name.split(' ')[0], provCls: p.id })),
+    ...teItems,
     ...customEnabled.map((cp) => ({ key: `custom::${cp.id}`, provider: 'custom', customId: cp.id, short: cp.kind === 'custom-cli' ? 'CLI' : 'API', label: cp.label, provCls: 'custom' })),
   ];
 
@@ -7722,24 +7822,63 @@ function setTeciNodesSelectionWeb(rawValue) {
 function setFleetSelection(value) {
   const norm = String(value || '').trim().toLowerCase();
   const aliased = PARALLELISM_ALIASES[norm] || null;
+  const defMatch = /^default(?:\s+(.+))?$/i.exec(norm);
+  const lead = activeLead();
+  if (defMatch) {
+    const defArg = (defMatch[1] || '').trim().toLowerCase();
+    if (!defArg) {
+      if (!lead) {
+        showToast('Usage: /fleet default [off|native|standard|efficient-fast|max-ship|twin|12f]');
+        return;
+      }
+      api(`/api/leads/${lead.id}`, 'PATCH', { fleetModePinned: false })
+        .then(() => showToast(`${lead.name} · Fleet → Hub default`))
+        .catch(err => showToast(err.message));
+      return;
+    }
+    const defAliased = PARALLELISM_ALIASES[defArg] || null;
+    const defNum = /^\d+f$/.test(defArg) ? Number(defArg.slice(0, -1)) : null;
+    const defValidCount = Number.isSafeInteger(defNum) && defNum > 0;
+    if (!defAliased && !defValidCount) {
+      showToast('Usage: /fleet default [off|native|standard|efficient-fast|max-ship|twin|12f]');
+      return;
+    }
+    const curDef = resolveParallelismId(state?.fleetMode || 'normal');
+    const defMode = defValidCount ? (curDef === 'off' || curDef === 'native' ? 'normal' : curDef) : defAliased;
+    const defLabel = (PARALLELISM_LEVELS.find(([id]) => id === defMode)?.[1]) || defMode;
+    api('/api/settings', 'POST', { fleetMode: defMode, fleetCustomLimit: defValidCount ? defNum : null })
+      .then(() => showToast(defValidCount
+        ? `Default Fleet → ${defLabel} · ${defNum}f cap`
+        : `Default Fleet → ${defLabel} (new leads)`))
+      .catch(err => showToast(err.message));
+    return;
+  }
   const numbered = /^\d+f$/.test(norm) ? Number(norm.slice(0, -1)) : null;
   const validCount = Number.isSafeInteger(numbered) && numbered > 0;
   if (!aliased && !validCount) {
-    showToast('Usage: /fleet [off|native|standard|efficient-fast|max-ship|twin|12f]');
+    showToast('Usage: /fleet [off|native|standard|efficient-fast|max-ship|twin|12f|default <mode>]');
     return;
   }
-  const cur = resolveParallelismId(state?.fleetMode || activeLead()?.parallelism || 'normal');
+  const cur = getLeadFleetMode(lead);
   const mode = validCount ? (cur === 'off' || cur === 'native' ? 'normal' : cur) : aliased;
   const modeLabel = (PARALLELISM_LEVELS.find(([id]) => id === mode)?.[1]) || mode;
-  api('/api/settings', 'POST', { fleetMode: mode, fleetCustomLimit: validCount ? numbered : null })
+  if (!lead) {
+    api('/api/settings', 'POST', { fleetMode: mode, fleetCustomLimit: validCount ? numbered : null })
+      .then(() => showToast(validCount
+        ? `Default Fleet → ${modeLabel} · ${numbered}f cap`
+        : `Default Fleet → ${modeLabel}`))
+      .catch(err => showToast(err.message));
+    return;
+  }
+  api(`/api/leads/${lead.id}`, 'PATCH', { parallelism: mode, fleetCustomLimit: validCount ? numbered : null })
     .then(() => showToast(validCount
-      ? `Fleet → ${modeLabel} · ${numbered}f hub cap`
-      : `Fleet → ${modeLabel}${mode === 'max' ? ' · frenzy mode (high usage)' : ' · hub-wide'}`))
+      ? `${lead.name} · Fleet → ${modeLabel} · ${numbered}f cap`
+      : `${lead.name} · Fleet → ${modeLabel}${mode === 'max' ? ' · frenzy mode (high usage)' : ''}`))
     .catch(err => showToast(err.message));
 }
 
 function stepFleetSelection(delta = 1) {
-  const current = resolveParallelismId(state?.fleetMode || activeLead()?.parallelism || 'normal');
+  const current = getLeadFleetMode(activeLead());
   const index = PARALLELISM_IDS.indexOf(current);
   const next = (index + delta + PARALLELISM_IDS.length) % PARALLELISM_IDS.length;
   setFleetSelection(PARALLELISM_IDS[next]);
@@ -7954,7 +8093,7 @@ function getSlashCommands() {
     { cmd: '/model', desc: 'Switch active lead model (/model sonnet or /model <provider>:<model>)', badge: 'Alt+M', fn: () => { const s = $('#ctrl-model'); if (s) { s.focus(); showToast('Select a model in the composer dropdown'); } } },
     { cmd: '/fork', desc: 'Fork conversation into independent branch (/fork [name] or /fork --side [name])', badge: 'Alt+F', fn: () => forkLead(activeLead()) },
     { cmd: '/effort', desc: 'Set reasoning effort within the active model\'s offered levels', badge: 'Effort', fn: () => { const lead = activeLead(); if (!lead) return; const allowed = getLeadEfforts(lead); if (!allowed.length) { showToast(`${resolveLeadModel(lead).label} does not support adjustable effort`); return; } const idx = Math.max(0, allowed.indexOf(lead.effort)); setLeadEffort(lead, allowed[(idx + 1) % allowed.length]); } },
-    { cmd: '/fleet', desc: 'Set hub-wide Fleet mode or a shared cap, e.g. /fleet 12f', badge: 'Fleet', fn: () => stepFleetSelection() },
+    { cmd: '/fleet', desc: 'Set active lead Fleet mode, cap (/fleet 12f), or default (/fleet default max)', badge: 'Fleet', fn: () => stepFleetSelection() },
     { cmd: '/parallel', desc: 'Alias for /fleet', badge: 'Fleet', fn: () => tryHandleSlashSubmit('/fleet') },
     { cmd: '/size', desc: 'Alias for /fleet', fn: () => stepFleetSelection() },
     { cmd: '/fast', desc: 'Toggle Fast on supported models', badge: 'Tier', fn: () => tryHandleSpeedTierCommand(activeLead(), '/fast') },

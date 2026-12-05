@@ -65,8 +65,75 @@ function validateInvocation(command, args) {
  * The `process.execPath` branch is still reached when the native binary cannot
  * be found on this machine's layout; ELECTRON_RUN_AS_NODE stays with it for the
  * reason documented below. */
-function resolveInvocation(command, args, env) {
-  if (process.platform === 'win32' && command === 'codex') {
+const MACOS_DEFAULT_SYSTEM_BIN_DIRS = Object.freeze(['/opt/homebrew/bin', '/usr/local/bin']);
+
+function resolveMacosCodexFallback(env, options = {}) {
+  const safeEnv = env && typeof env === 'object' ? env : {};
+  const pathStr = typeof safeEnv.PATH === 'string' ? safeEnv.PATH : '';
+  for (const dir of pathStr.split(':')) {
+    const trimmed = dir.trim();
+    if (!trimmed || !path.isAbsolute(trimmed)) continue;
+    const onPath = path.join(trimmed, 'codex');
+    try {
+      if (fs.statSync(onPath).isFile()) {
+        fs.accessSync(onPath, fs.constants.X_OK);
+        return null; // PATH wins when present
+      }
+    } catch { /* not on PATH here */ }
+  }
+  const homeDir = typeof safeEnv.HOME === 'string' && path.isAbsolute(safeEnv.HOME.trim()) ? safeEnv.HOME.trim() : '';
+  const hasExplicitSysApps = options.systemApplicationsDir !== undefined || Array.isArray(options.applicationsDirs);
+  const hasExplicitSysBins = Array.isArray(options.systemBinDirs);
+  if (!homeDir && !hasExplicitSysApps && !hasExplicitSysBins) return null;
+
+  const candidates = [];
+  const rawAppDirs = Array.isArray(options.applicationsDirs)
+    ? options.applicationsDirs
+    : (options.systemApplicationsDir !== undefined
+        ? [options.systemApplicationsDir]
+        : (homeDir ? ['/Applications'] : []));
+  const allAppDirs = rawAppDirs
+    .filter(d => typeof d === 'string' && d.trim() && path.isAbsolute(d.trim()))
+    .map(d => d.trim());
+  if (homeDir) allAppDirs.push(path.join(homeDir, 'Applications'));
+
+  for (const appsDir of allAppDirs) {
+    const contentsDir = path.join(appsDir, 'Codex.app', 'Contents');
+    candidates.push({ candidate: path.join(contentsDir, 'Resources', 'codex'), contentsDir });
+  }
+  if (homeDir) {
+    candidates.push({ candidate: path.join(homeDir, '.local', 'bin', 'codex'), contentsDir: null });
+    candidates.push({ candidate: path.join(homeDir, '.npm-global', 'bin', 'codex'), contentsDir: null });
+    candidates.push({ candidate: path.join(homeDir, '.bun', 'bin', 'codex'), contentsDir: null });
+  }
+  const sysBinDirs = hasExplicitSysBins ? options.systemBinDirs : (homeDir ? MACOS_DEFAULT_SYSTEM_BIN_DIRS : []);
+  for (const dir of sysBinDirs) {
+    if (typeof dir !== 'string' || !dir.trim() || !path.isAbsolute(dir.trim())) continue;
+    candidates.push({ candidate: path.join(dir.trim(), 'codex'), contentsDir: null });
+  }
+
+  for (const { candidate, contentsDir } of candidates) {
+    try {
+      if (contentsDir) {
+        const lstat = fs.lstatSync(candidate);
+        if (lstat.isSymbolicLink()) {
+          const realTarget = fs.realpathSync(candidate);
+          const realRoot = fs.realpathSync(contentsDir);
+          const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+          if (!realTarget.startsWith(rootPrefix)) continue;
+        }
+      }
+      if (!fs.statSync(candidate).isFile()) continue;
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch { /* not installed here */ }
+  }
+  return null;
+}
+
+function resolveInvocation(command, args, env, options = {}) {
+  const platform = options.platform || process.platform;
+  if (platform === 'win32' && command === 'codex') {
     const appData = (env && env.APPDATA) || process.env.APPDATA;
     if (appData) {
       const entry = path.join(appData, 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
@@ -84,6 +151,10 @@ function resolveInvocation(command, args, env) {
        cmd.exe answers 9009, detectCodexVersion() reads that as missing, and the
        person gets CODEX_CLI_NOT_FOUND with its install hint. */
     return { command: 'codex.cmd', args };
+  }
+  if (platform === 'darwin' && command === 'codex') {
+    const bundled = resolveMacosCodexFallback(env || process.env, options);
+    if (bundled) return { command: bundled, args };
   }
   return { command, args };
 }
@@ -866,6 +937,7 @@ module.exports = {
   configuredStartupTimeout, inspectCodexAccountCatalog,
   RESUME_SOURCE_CONTRACT_VERSION: 2,
   ROOT_ADMISSION_CONTRACT_VERSION: 1,
+  resolveInvocation,
   createCodexProcessTransport,
   detectCodexVersion,
   startCodexSession,

@@ -654,3 +654,160 @@ test('bundled Fleet review accepts read-only folder scope and routing allows dir
   const routingSrc = fs.readFileSync(new URL('../server/vendor/fleet/runtime/src/lib/fleet-v5-contract-routing.js', import.meta.url), 'utf8');
   assert.match(routingSrc, /isDirectHostDispatch[\s\S]{0,160}th-lead-[\s\S]{0,60}th-worker-/);
 });
+
+test('CPU-blocked local host spills Connect workers even when Fleet is Off, while non-blocked Fleet Off stays strictly local', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'teharness-worker-spill-off-'));
+  const winPair = 'pair-' + 'a'.repeat(32);
+  const broker = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json');
+      const body = raw ? JSON.parse(raw) : {};
+      if (req.url === '/v1/device/call' && body.op === 'status') {
+        res.end(JSON.stringify({
+          ok: true,
+          value: {
+            computers: [
+              { pairId: winPair, name: 'Win-Workstation', state: 'connected', folder: 'C:\\Users\\user\\Work', platform: 'win32', allowWorkers: true, workAllowed: true },
+            ],
+          },
+        }));
+        return;
+      }
+      if (req.url === '/v1/device/call' && body.op === 'probe') {
+        res.end(JSON.stringify({
+          ok: true,
+          value: {
+            platform: 'win32',
+            arch: 'x64',
+            cliCapabilities: { claude: true, codex: true, grok: true, gemini: false },
+            resources: { cpuCount: 16, cpuBusyPercent: 0.6, totalMemBytes: 40 * GiB, availMemBytes: 31 * GiB, freeDiskBytes: 500 * GiB },
+          },
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ ok: false }));
+    });
+  });
+  await new Promise((resolve) => broker.listen(0, '127.0.0.1', resolve));
+  const tokenFile = join(dir, 'bridge.token');
+  await writeFile(tokenFile, 'worker-spill-off-token', { mode: 0o600 });
+
+  let localRes = { availableBytes: 24 * GiB, totalBytes: 48 * GiB, load1m: 4, cores: 16, cpuBusyPercent: 30 };
+  const srv = createHarnessServer({
+    port: 0,
+    stateDir: dir,
+    tesiProfile: null,
+    execMode: 'preview',
+    enableFleetHub: false,
+    readResources: () => localRes,
+    connectConfig: {
+      workspaceId: 'ws-biz',
+      workspaceIds: ['ws-biz'],
+      brokerUrl: `http://127.0.0.1:${broker.address().port}/`,
+      tokenFile,
+    },
+  });
+  const { url } = await srv.listen();
+  t.after(async () => {
+    try { await srv.close(); } finally {
+      broker.closeAllConnections?.();
+      await new Promise((resolve) => broker.close(resolve));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await fetch(`${url}/api/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ fleetMode: 'off', automaticComputeManagement: true, maxCpuPercent: 60 }),
+  });
+  await fetch(`${url}/api/workspaces`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      action: 'upsert',
+      id: 'ws-biz',
+      name: 'Business',
+      path: dir,
+      computerId: 'local',
+      folders: [
+        { computerId: 'local', path: dir },
+        { computerId: winPair, path: 'C:\\Users\\user\\Work' },
+      ],
+      computers: [
+        { computerId: 'local', allowWorkers: true },
+        { computerId: winPair, allowWorkers: true },
+      ],
+    }),
+  });
+
+  const leadRes = await (await fetch(`${url}/api/leads`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Local Lead', provider: 'claude', workspaceId: 'ws-biz', computerId: 'local', workspace: dir }),
+  })).json();
+  assert.equal(leadRes.ok, true, JSON.stringify(leadRes));
+
+  // 1. Local healthy (30% < 60%) + Fleet Off -> explicit Connect peer (even with spoofed reach: true) is refused 429, and auto stays local.
+  const spoofed = await fetch(`${url}/api/leads/${leadRes.lead.id}/dispatch-worker`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ computerId: winPair, provider: 'claude', reach: true, objective: 'Must not bypass Fleet Off when local is healthy' }),
+  });
+  assert.equal(spoofed.status, 429);
+  assert.equal((await spoofed.json()).error, 'parallelism_limit');
+
+  const healthyAuto = await fetch(`${url}/api/leads/${leadRes.lead.id}/dispatch-worker`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ computerId: 'auto', provider: 'claude', objective: 'Stay local when healthy and Fleet Off' }),
+  });
+  const healthyBody = await healthyAuto.json();
+  assert.notEqual(healthyBody?.worker?.computerId, winPair, 'healthy local + Fleet Off must stay local');
+
+  // 2. Local CPU-pegged (95% > 60%) + Fleet Off + automaticComputeManagement: true -> spills cleanly onto idle Win-Workstation!
+  localRes = { availableBytes: 24 * GiB, totalBytes: 48 * GiB, load1m: 18, cores: 16, cpuBusyPercent: 95 };
+  const spillAuto = await fetch(`${url}/api/leads/${leadRes.lead.id}/dispatch-worker`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ computerId: 'auto', provider: 'claude', folder: dir, objective: 'Spill auto worker to idle peer when local CPU pegged' }),
+  });
+  const spillAutoBody = await spillAuto.json();
+  assert.equal(spillAuto.status, 201, JSON.stringify(spillAutoBody));
+  assert.equal(spillAutoBody.worker.computerId, winPair);
+
+  const spillLocal = await fetch(`${url}/api/leads/${leadRes.lead.id}/dispatch-worker`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ computerId: 'local', provider: 'codex', folder: dir, objective: 'Spill local-targeted worker to idle peer when local CPU pegged' }),
+  });
+  const spillLocalBody = await spillLocal.json();
+  assert.equal(spillLocal.status, 201, JSON.stringify(spillLocalBody));
+  assert.equal(spillLocalBody.worker.computerId, winPair);
+
+  // 3. Explicit pinComputer: true still refuses to spill away from local.
+  const pinned = await fetch(`${url}/api/leads/${leadRes.lead.id}/dispatch-worker`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ computerId: 'local', pinComputer: true, provider: 'claude', objective: 'Stay pinned to local' }),
+  });
+  const pinnedBody = await pinned.json();
+  assert.notEqual(pinnedBody?.worker?.computerId, winPair, 'pinComputer: true must not spill');
+
+  // 4. automaticComputeManagement: false still refuses to spill when Fleet Off.
+  await fetch(`${url}/api/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ automaticComputeManagement: false }),
+  });
+  const noAuto = await fetch(`${url}/api/leads/${leadRes.lead.id}/dispatch-worker`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ computerId: 'local', provider: 'claude', objective: 'Do not spill when automaticComputeManagement is false' }),
+  });
+  const noAutoBody = await noAuto.json();
+  assert.notEqual(noAutoBody?.worker?.computerId, winPair, 'automaticComputeManagement: false must not spill');
+});

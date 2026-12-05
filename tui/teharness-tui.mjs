@@ -417,7 +417,7 @@ const FALLBACK_PROVIDER_MODELS = {
     { id: 'deepseek-r1',   label: 'DeepSeek R1 (BYO)',                short: 'DeepSeek R1', efforts: [], defaultEffort: null, speeds: [] },
   ],
   teci: [
-    { id: 'teci-preview', label: 'TECI 1', short: 'TECI 1', efforts: ['low', 'medium', 'high'], defaultEffort: 'high', speeds: [] },
+    { id: 'teci-preview', label: 'TECI 1', short: 'TECI 1', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', speeds: [] },
   ],
 };
 // TECI is hosted and free. There are no local engine options.
@@ -456,7 +456,7 @@ const SLASH_COMMANDS = [
   { cmd: '/settings',  args: '[k] [v]',  desc: 'Exec mode, ACT perm, time limit, continue, fleet caps (fleet standard|fast|max-ship <f(x)|1..512>)' },
   { cmd: '/theme',     args: '[dark|light]', desc: 'Switch Dark ⇄ Light color theme' },
   { cmd: '/effort',    args: '[level]',  desc: 'Set vendor effort level for active model' },
-  { cmd: '/fleet',     args: '[off|native|standard|fast|max-ship|twin|12f|sync]', desc: 'Open Computers & Fleet modal, set Fleet f(x) mode, cap (#f), or sync FRA' },
+  { cmd: '/fleet',     args: '[off|native|standard|fast|max-ship|twin|12f|default <m>|sync]', desc: "Open Computers & Fleet modal, set this lead's Fleet mode, cap (#f), default, or sync FRA" },
   { cmd: '/size',      args: '[off|native|standard|fast|max-ship|twin|12f]', desc: 'Alias for /fleet' },
   { cmd: '/parallel',  args: '[off|native|standard|fast|max-ship|twin|12f]', desc: 'Alias for /fleet' },
   { cmd: '/fast',      args: '[on|off]', desc: 'Toggle Fast on supported models' },
@@ -1763,13 +1763,47 @@ function getProviderModels(providerId) {
   return FALLBACK_PROVIDER_MODELS[providerId] || [{ id: providerId || 'default', label: providerId || 'Default', short: (providerId || 'Model').slice(0, 10), efforts: ['low', 'medium', 'high'] }];
 }
 
+const TECI_EFFORTS = Object.freeze(['low', 'medium', 'high']);
+const TECI_EFFORT_CLAMP_UI = Object.freeze({
+  low: 'low', minimal: 'low', min: 'low', quick: 'low', fast: 'low',
+  medium: 'medium', med: 'medium', balanced: 'medium', normal: 'medium', standard: 'medium', default: 'medium', auto: 'medium',
+  high: 'high', xhigh: 'high', 'extra-high': 'high', extra_high: 'high', extrahigh: 'high', max: 'high', maximum: 'high', ultra: 'high', unlimited: 'high', thorough: 'high',
+});
+
+function normalizeTeciEffortUi(raw) {
+  const key = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return Object.hasOwn(TECI_EFFORT_CLAMP_UI, key) ? TECI_EFFORT_CLAMP_UI[key] : 'medium';
+}
+
+function isDirectTeciLead(lead) {
+  return Boolean(lead && lead.provider === 'teci' && lead.te?.kind !== 'orch');
+}
+
 function getModelEfforts(modelObj) {
+  if (modelObj && (modelObj.provider === 'teci' || modelObj.id === 'teci-preview')) {
+    return [...TECI_EFFORTS];
+  }
   if (modelObj && Array.isArray(modelObj.efforts)) return modelObj.efforts;
   return ['low', 'medium', 'high', 'xhigh'];
 }
 
+function getTeChoicesForComputer(isRemoteComp = false) {
+  const te = ui.server?.te;
+  const raw = Array.isArray(te?.choices) && te.choices.length > 0
+    ? te.choices
+    : [{ id: 'teci', label: 'TECI 1', provider: 'teci', model: 'teci-preview', efforts: [...TECI_EFFORTS], defaultEffort: 'medium', localOnly: true, apiOn: Boolean(ui.server?.teciApiEnabled) }];
+  return raw.filter((c) => !isRemoteComp || !c.localOnly);
+}
+
 function getLeadEfforts(lead) {
   if (!lead) return [];
+  if (lead.te?.kind === 'orch') {
+    const orch = ui.server?.te?.choices?.find((c) => c.id === 'orch');
+    return Array.isArray(orch?.efforts) && orch.efforts.length ? orch.efforts : ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+  }
+  if (isDirectTeciLead(lead)) {
+    return [...TECI_EFFORTS];
+  }
   if (lead.provider === 'custom' || lead.customProviderId) {
     return Array.isArray(lead.modelEfforts) ? lead.modelEfforts : ['low', 'medium', 'high'];
   }
@@ -1786,7 +1820,8 @@ async function stepLeadEffort(lead, delta = 1) {
     setToast(`${resolveLeadModel(lead).short} uses fixed default effort`, 'sub', 2200);
     return;
   }
-  const curIdx = efforts.indexOf(lead.effort);
+  const curEffort = lead.te?.kind === 'orch' ? (lead.te.effort || 'auto') : lead.effort;
+  const curIdx = efforts.indexOf(curEffort);
   const next = curIdx >= 0
     ? efforts[(curIdx + delta + efforts.length) % efforts.length]
     : (delta >= 0 ? efforts[0] : efforts[efforts.length - 1]);
@@ -2248,14 +2283,21 @@ function getParallelismCaps() {
 }
 
 function getLeadParallelism(lead) {
-  const raw = ui.server?.fleetMode ?? lead?.parallelism;
+  const raw = lead?.fleetMode ?? lead?.parallelism ?? ui.server?.fleetMode;
   return resolveParallelismAlias(raw) || 'normal';
 }
 
-// Display label for Fleet mode: Off / Native / Standard / Efficient-Fast (Eff-Fast) / Max-Ship, or <N>f when custom cap active.
-function parallelismText(level, compact = false) {
+function getLeadFleetCustomLimit(lead) {
+  if (lead && Object.prototype.hasOwnProperty.call(lead, 'fleetCustomLimit')) {
+    return lead.fleetCustomLimit || null;
+  }
+  return lead ? null : (ui.server?.fleetCustomLimit || null);
+}
+
+// Display label for Fleet mode: Off / Native / Standard / Efficient-Fast (Eff-Fast) / Max-Ship / Twin, or <N>f when custom cap active.
+function parallelismText(level, compact = false, customLimit = null) {
   const norm = resolveParallelismAlias(level) || 'normal';
-  if (norm !== 'off' && norm !== 'native' && ui.server?.fleetCustomLimit) return `${ui.server.fleetCustomLimit}f`;
+  if (norm !== 'off' && norm !== 'native' && customLimit) return `${customLimit}f`;
   const label = (compact ? PARALLEL_COMPACT_LABELS[norm] : PARALLEL_LABELS[norm]) || norm;
   if (norm === 'off' || norm === 'native') return label;
   const cap = getParallelismCaps()[norm];
@@ -2317,14 +2359,45 @@ async function setLeadSpeedTier(lead, nextTier) {
 }
 
 async function setFleetSelection(value) {
-  const choice = parseFleetSelection(value, getLeadParallelism(targetLeadForComposer()));
-  if (!choice) {
-    setToast('Usage: /fleet [off|native|standard|efficient-fast|max-ship|twin|12f]', 'amber', 3200);
+  const raw = String(value ?? '').trim();
+  const defMatch = /^default(?:\s+(.+))?$/i.exec(raw);
+  const lead = targetLeadForComposer();
+  if (defMatch) {
+    const defArg = (defMatch[1] || '').trim();
+    if (!defArg) {
+      if (!lead) {
+        setToast('Usage: /fleet default [off|native|standard|efficient-fast|max-ship|twin|12f]', 'amber', 3200);
+        return;
+      }
+      await patchTargetLead({ fleetModePinned: false }, `${lead.name} · Fleet → Hub default (${PARALLEL_LABELS[resolveParallelismAlias(ui.server?.fleetMode) || 'normal'] || 'Standard'})`);
+      return;
+    }
+    const defChoice = parseFleetSelection(defArg, resolveParallelismAlias(ui.server?.fleetMode) || 'normal');
+    if (!defChoice) {
+      setToast('Usage: /fleet default [off|native|standard|efficient-fast|max-ship|twin|12f]', 'amber', 3200);
+      return;
+    }
+    await patchSettingsAction(defChoice, defChoice.fleetCustomLimit
+      ? `Default Fleet → ${PARALLEL_LABELS[defChoice.fleetMode] || defChoice.fleetMode} · ${defChoice.fleetCustomLimit}f cap`
+      : `Default Fleet → ${PARALLEL_LABELS[defChoice.fleetMode] || defChoice.fleetMode} (new leads)`);
     return;
   }
-  await patchSettingsAction(choice, choice.fleetCustomLimit
-    ? `Fleet → ${PARALLEL_LABELS[choice.fleetMode] || choice.fleetMode} · ${choice.fleetCustomLimit}f hub cap`
-    : () => parallelismToast(choice.fleetMode));
+  const choice = parseFleetSelection(raw, getLeadParallelism(lead));
+  if (!choice) {
+    setToast('Usage: /fleet [off|native|standard|efficient-fast|max-ship|twin|12f|default <mode>]', 'amber', 3200);
+    return;
+  }
+  if (!lead) {
+    await patchSettingsAction(choice, choice.fleetCustomLimit
+      ? `Default Fleet → ${PARALLEL_LABELS[choice.fleetMode] || choice.fleetMode} · ${choice.fleetCustomLimit}f cap`
+      : () => parallelismToast(choice.fleetMode));
+    return;
+  }
+  const label = PARALLEL_LABELS[choice.fleetMode] || choice.fleetMode;
+  const toastMsg = choice.fleetCustomLimit
+    ? `${lead.name} · Fleet → ${label} · ${choice.fleetCustomLimit}f cap`
+    : `${lead.name} · ${parallelismToast(choice.fleetMode)}`;
+  await patchTargetLead({ parallelism: choice.fleetMode, fleetCustomLimit: choice.fleetCustomLimit }, toastMsg);
 }
 
 async function cycleLeadParallelism(delta = 1) {
@@ -2454,10 +2527,10 @@ function getSpawnVendorsForComputer(comp) {
     : null;
   if (cliSet?.has('agy')) connectSupported.add('antigravity');
   const cliBinMap = { antigravity: 'agy', codex: 'codex', grok: 'grok', claude: 'claude' };
-  const orderedProvs = getOrderedProviders();
+  const orderedProvs = getOrderedProviders().filter((id) => id !== 'teci');
   const builtIns = [];
   for (const id of orderedProvs) {
-    if (isRemoteComp && (id === 'teci' || id === 'ollama')) continue;
+    if (isRemoteComp && id === 'ollama') continue;
     if (isConnectComp && !connectSupported.has(id)) continue;
     if (cliSet && id !== 'teci') {
       const bin = cliBinMap[id];
@@ -2502,14 +2575,42 @@ function getSpawnVendorsForComputer(comp) {
         customKind: cp.kind || 'api-key',
       };
     });
-  return [...baseList, ...customs];
+  const teChoices = getTeChoicesForComputer(isRemoteComp);
+  const teVendor = teChoices.length > 0 ? [{
+    key: 'te',
+    provider: 'te',
+    customProviderId: null,
+    label: ui.server?.te?.label || 'TE',
+    short: 'TE',
+    protocol: 'ToolsEnabled',
+    models: teChoices.map((c) => c.id === 'orch'
+      ? {
+          id: 'orch',
+          label: c.available === false ? `${c.label} (${c.unavailableReason || 'Sign in to a CLI first'})` : `${c.label} · manages the lead for you`,
+          short: c.label,
+          efforts: Array.isArray(c.efforts) ? c.efforts : ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+          defaultEffort: c.defaultEffort || 'auto',
+        }
+      : {
+          id: c.model || 'teci-preview',
+          label: `${c.label} · hosted API · ${c.apiOn ? 'on' : 'off'}`,
+          short: c.label,
+          efforts: ['low', 'medium', 'high'],
+          defaultEffort: 'medium',
+        }),
+    isCustom: false,
+    customKind: null,
+  }] : [];
+  return [...baseList, ...teVendor, ...customs];
 }
 
 function getAllModelPickerItems(lead = activeLead()) {
   const curProv = lead?.provider || 'antigravity';
   const curCustomId = lead?.customProviderId || null;
+  const curIsTeOrch = lead?.te?.kind === 'orch';
   const curModel = resolveLeadModel(lead);
-  const provSeq = getOrderedProviders();
+  const isRemoteLead = Boolean(lead?.computerId && lead.computerId !== 'local');
+  const provSeq = getOrderedProviders().filter((id) => id !== 'teci');
   const items = [];
   const groups = [];
 
@@ -2520,7 +2621,7 @@ function getAllModelPickerItems(lead = activeLead()) {
     const gIdx = groups.length;
     groups.push({ key: provId, provider: provId, short: p.short || meta.short, name: p.name || meta.name, startIdx });
     for (const m of getProviderModels(provId)) {
-      const isCurrent = !curCustomId && curProv === provId && (m.id === curModel.id || m.label === curModel.label);
+      const isCurrent = !curIsTeOrch && !curCustomId && curProv === provId && (m.id === curModel.id || m.label === curModel.label);
       items.push({
         key: `${provId}::${m.id}`,
         provider: provId,
@@ -2535,6 +2636,46 @@ function getAllModelPickerItems(lead = activeLead()) {
         groupIdx: gIdx,
         isCurrent,
       });
+    }
+  }
+
+  const teChoices = getTeChoicesForComputer(isRemoteLead);
+  if (teChoices.length > 0) {
+    const startIdx = items.length;
+    const gIdx = groups.length;
+    groups.push({ key: 'te', provider: 'te', short: 'TE', name: ui.server?.te?.label || 'TE', startIdx });
+    for (const c of teChoices) {
+      if (c.id === 'orch') {
+        items.push({
+          key: 'te::orch',
+          provider: 'te',
+          providerName: 'TE',
+          providerShort: 'TE',
+          customProviderId: null,
+          customKind: null,
+          modelId: 'orch',
+          label: c.available === false ? `${c.label} (${c.unavailableReason || 'Sign in to a CLI first'})` : `${c.label} · manages the lead for you`,
+          short: c.label,
+          efforts: Array.isArray(c.efforts) ? c.efforts : ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+          groupIdx: gIdx,
+          isCurrent: curIsTeOrch,
+        });
+      } else {
+        items.push({
+          key: `te::${c.model || 'teci-preview'}`,
+          provider: 'te',
+          providerName: 'TE',
+          providerShort: 'TE',
+          customProviderId: null,
+          customKind: null,
+          modelId: c.model || 'teci-preview',
+          label: `${c.label} · hosted API · ${c.apiOn ? 'on' : 'off'}`,
+          short: c.label,
+          efforts: ['low', 'medium', 'high'],
+          groupIdx: gIdx,
+          isCurrent: !curIsTeOrch && !curCustomId && curProv === 'teci',
+        });
+      }
     }
   }
 
@@ -2584,6 +2725,13 @@ function resolveLeadModel(lead) {
   const rawId = lead?.model || chosen?.id || provId;
   const rawLabel = lead?.modelLabel || chosen?.label || lead?.model || ui.server?.providers?.[provId]?.model || provId;
   const rawShort = lead?.modelShort || chosen?.short || chosen?.label || provId;
+  if (ui.view !== 'hero' && lead?.te?.kind === 'orch') {
+    return {
+      id: 'orch',
+      label: `TE Orch · ${rawLabel}`,
+      short: `TE Orch · ${rawShort}`,
+    };
+  }
   const isTeciPreview = ui.view !== 'hero' && provId === 'teci' && (rawId === 'teci-preview' || chosen?.id === 'teci-preview');
   return {
     id: rawId,
@@ -3988,8 +4136,11 @@ async function fetchInitialState() {
     if (ui.modal === 'accounts') await fetchTelogins();
     if (ui.modal === 'resume') await fetchArchivedChats();
     if (SNAPSHOT_SIZE && ui.view === 'system') await fetchSystemConnectedComputers(true);
-    if (SNAPSHOT_SIZE && SNAPSHOT_DRAFT.startsWith('/')) await fetchNativeCommands();
-    else void fetchNativeCommands();
+    if (SNAPSHOT_SIZE) {
+      if (SNAPSHOT_DRAFT.startsWith('/')) await fetchNativeCommands();
+    } else {
+      void fetchNativeCommands();
+    }
   } catch (err) {
     ui.connected = false;
     setToast(`Server offline (${BASE_URL}): ${err.message}`, 'rose', 5000);
@@ -7425,6 +7576,7 @@ function renderSideLeadsColumn(sideW, H, startRow) {
   pushRow(`${hdrL}${hdrBg}${' '.repeat(hdrGap)}${modeTag}${hdrBg} ${swapTag}`, hdrBg, paneSep);
 
   const sideModelShort = truncPlain(resolveLeadModel(lead).short, Math.max(8, Math.min(14, sideW - 22)));
+  const sideFleetShort = parallelismText(getLeadParallelism(lead), true, getLeadFleetCustomLimit(lead));
   const leadTok = getLeadTokensUsed(lead);
   const pctStr = honest
     ? (leadTok > 0 ? fmtTokenCount(leadTok, true) : (lead.offloadPct ? `${lead.offloadPct}%` : ''))
@@ -7439,13 +7591,16 @@ function renderSideLeadsColumn(sideW, H, startRow) {
   const queuedW = queued ? cellLen(queued) + 1 : 0;
   const pctTailW = pctStr ? 3 + cellLen(pctStr) : 0;
   const compTailW = compStr ? 3 + cellLen(compStr) : 0;
-  const baseUsedW = 2 + cellLen(sideModelShort) + compTailW + pctTailW + unreadW + queuedW;
+  const sideFleetTailW = 3 + cellLen(sideFleetShort);
+  const showSideFleet = (2 + cellLen(sideModelShort) + sideFleetTailW + compTailW + pctTailW + unreadW + queuedW) <= (sideW - 2);
+  const baseUsedW = 2 + cellLen(sideModelShort) + (showSideFleet ? sideFleetTailW : 0) + compTailW + pctTailW + unreadW + queuedW;
   const branchBudget = (sideW - 2) - baseUsedW - 3;
   const branchPart = branchBudget >= 6
     ? `${RD.muted} · ${RD.sub}${truncPlain(lead.branch || 'main', branchBudget)}`
     : '';
   const queueBadge = queued ? `${C.bgPill}${RD.sub}${queued}${RST}${C.bgSide} ` : '';
-  const metaSub = `  ${queueBadge}${RD.text}${sideModelShort}${compStr ? `${RD.muted} · ${RD.sub}${compStr}` : ''}${branchPart}${pctStr ? `${RD.muted} · ${C.white}${pctStr}` : ''}${unreadStr}`;
+  const sideFleetPart = showSideFleet ? `${RD.muted} · ${RD.sub}${sideFleetShort}` : '';
+  const metaSub = `  ${queueBadge}${RD.text}${sideModelShort}${sideFleetPart}${compStr ? `${RD.muted} · ${RD.sub}${compStr}` : ''}${branchPart}${pctStr ? `${RD.muted} · ${C.white}${pctStr}` : ''}${unreadStr}`;
   localHits.push({ row: topY + 1, lx1: 1, lx2: sideW - 1, action: focusSideLead, label: `FocusSideMeta:${lead.name}` });
   pushRow(metaSub, C.bgSide, paneSep);
   const queueSummary = queuedTurnSummary(lead);
@@ -7899,7 +8054,7 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
   const goalLoopKey = (lead.goal || lead.loop || lead.scheduler) ? JSON.stringify([lead.goal || null, lead.loop || null, lead.scheduler || null]) : '';
   const buildMemoKey = () => [
     W, H, startRow, colOffset, lead.id, lead.name, lead.provider, lead.customProviderId || '', lead.computerId || '', lead.model, lead.modelLabel,
-    lead.branch, lead.status, lead.offloadPct, lead.tokensSavedK, leadTok, lead.workspace, queued, goalLoopKey,
+    lead.branch, lead.status, getLeadParallelism(lead), getLeadFleetCustomLimit(lead) || '', lead.offloadPct, lead.tokensSavedK, leadTok, lead.workspace, queued, goalLoopKey,
     (lead.workers || []).length, (lead.workers || []).filter((w) => w.status === 'running').length,
     JSON.stringify(pendingAsk || null), away.banner || '', lead.workspaceId, providerPresentation, messagesKey, anySpin ? ui.spinFrame : 0,
     ui.expandToolTrace ? 1 : 0, queueSignature,
@@ -7961,15 +8116,18 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     : `${offPct}% (-${savedK}K)`;
   const verboseWrk = `${wDone}✓ ${wRunning} running`;
   const compactWrk = `${wDone}✓ ${wRunning} run`;
-  // Row 2 is detail: model, the full branch name, then offload/usage and workers while they fit.
+  const fleetTag = `Fleet ${parallelismText(getLeadParallelism(lead), true, getLeadFleetCustomLimit(lead))}`;
+  // Row 2 is detail: model, the full branch name, then per-lead Fleet mode, offload/usage and workers while they fit.
   // The branch is clipped only after everything optional has been dropped.
   const branchFull = String(lead.branch || 'main');
   const h2Head = 4 + cellLen(modelDisplay) + 3 + 2;
   const tails = [
-    { w: 3 + cellLen(verboseOff) + 3 + cellLen(verboseWrk), off: verboseOff, wrk: 'running' },
-    { w: 3 + cellLen(compactOff) + 3 + cellLen(compactWrk), off: compactOff, wrk: 'run' },
-    { w: 3 + cellLen(compactOff), off: compactOff, wrk: null },
-    { w: 0, off: null, wrk: null },
+    { w: 3 + cellLen(fleetTag) + 3 + cellLen(verboseOff) + 3 + cellLen(verboseWrk), flt: fleetTag, off: verboseOff, wrk: 'running' },
+    { w: 3 + cellLen(fleetTag) + 3 + cellLen(compactOff) + 3 + cellLen(compactWrk), flt: fleetTag, off: compactOff, wrk: 'run' },
+    { w: 3 + cellLen(fleetTag) + 3 + cellLen(compactOff), flt: fleetTag, off: compactOff, wrk: null },
+    { w: 3 + cellLen(fleetTag), flt: fleetTag, off: null, wrk: null },
+    { w: 3 + cellLen(compactOff), flt: null, off: compactOff, wrk: null },
+    { w: 0, flt: null, off: null, wrk: null },
   ];
   const tail = tails.find((t) => h2Head + cellLen(branchFull) + t.w + 2 <= W) || tails[tails.length - 1];
   const branchFitted = truncPlain(branchFull, Math.max(6, W - 2 - h2Head - tail.w));
@@ -7986,6 +8144,7 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     label: 'SwitchModel',
   });
   const h2 = `    ${C.white}${modelTxt}${RD.muted} ▾ · ${RD.sub}◇ ${branchFitted}`
+    + (tail.flt ? `${RD.muted} · ${RD.sub}${tail.flt}` : '')
     + (tail.off ? `${RD.muted} · ${RD.sub}${tail.off}` : '')
     + (wrkStyled ? `${RD.muted} · ${wrkStyled}` : '')
     + (wsFitted ? `${RD.muted} · ${RD.sub}${wsFitted}` : '');
@@ -10104,7 +10263,9 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
   const totalLeads = (st.leads || []).length;
   const workingLeads = (st.leads || []).filter((l) => l?.status === 'working').length;
   const fleetModeRaw = resolveParallelismAlias(st.fleetMode || st.fleet?.mode) || 'normal';
-  const fleetMode = st.fleetCustomLimit ? `${PARALLEL_LABELS[fleetModeRaw] || fleetModeRaw} · ${st.fleetCustomLimit}f` : (PARALLEL_LABELS[fleetModeRaw] || fleetModeRaw);
+  const leadModes = new Set((st.leads || []).filter((l) => l && !l.twinOf).map((l) => `${getLeadParallelism(l)}:${getLeadFleetCustomLimit(l) || ''}`));
+  const defaultFleetLabel = st.fleetCustomLimit ? `${PARALLEL_LABELS[fleetModeRaw] || fleetModeRaw} · ${st.fleetCustomLimit}f` : (PARALLEL_LABELS[fleetModeRaw] || fleetModeRaw);
+  const fleetMode = leadModes.size > 1 ? `Per-lead (${defaultFleetLabel} def)` : defaultFleetLabel;
   const execPill = execLive ? `${C.bgLit}${C.white}${BOLD} ● LIVE CLI ${RST}` : `${C.bgPill}${RD.sub} ◎ PREVIEW ${RST}`;
   const execRoom = Math.max(8, cardInnerW - 9 - cellLen(execPill) - 2);
   const execParts = (leadsTail) => [
@@ -10253,15 +10414,19 @@ function renderBottomChrome(W, dockStartRow) {
   } else {
     const leadEfforts = getLeadEfforts(lead);
     const showEffort = leadEfforts.length > 0;
+    const rawDisplayEffort = lead?.te?.kind === 'orch'
+      ? (lead.te.effort || 'auto')
+      : (isDirectTeciLead(lead) ? normalizeTeciEffortUi(lead?.effort) : lead?.effort);
     const effDisplayKey = showEffort
-      ? (leadEfforts.includes(lead?.effort) ? lead.effort : leadEfforts[0])
+      ? (leadEfforts.includes(rawDisplayEffort) ? rawDisplayEffort : leadEfforts[0])
       : '';
     const workingEffVal = showEffort
       ? centerIn(truncPlain(EFFORT_LABELS[effDisplayKey] || String(effDisplayKey), EFFORT_FIELD), EFFORT_FIELD)
       : '';
     const parLevel = getLeadParallelism(lead);
+    const parCustom = getLeadFleetCustomLimit(lead);
     const PAR_FIELD = W >= 96 ? 14 : (W >= 64 ? 10 : 8);
-    const parText = parallelismText(parLevel, W < 96);
+    const parText = parallelismText(parLevel, W < 96, parCustom);
     const parVal = centerIn(truncPlain(parText, PAR_FIELD), PAR_FIELD);
     const stepParallel = (d) => cycleLeadParallelism(d);
 
@@ -10538,7 +10703,7 @@ function getPaletteItems() {
     { label: 'Local TELogins, Drivers & API Key (/accounts · Alt+A)', action: () => { openAccountsModal(); } },
     { label: `Toggle Exec Mode: ${getExecMode() === 'live-cli' ? 'LIVE CLI → Preview' : 'Preview → LIVE CLI'} (/mode · Alt+E)`, action: () => { ui.modal = null; toggleExecMode(); } },
     { label: `Switch Theme (${getThemeMode() === 'light' ? 'Light → Dark' : 'Dark → Light'}) (/theme)`, action: () => { ui.modal = null; setThemeAction(); } },
-    { label: `Cycle Fleet Mode (${parallelismText(getLeadParallelism(targetLeadForComposer()))}) (/fleet · Alt+←/→)`, action: () => { ui.modal = null; cycleLeadParallelism(1); } },
+    { label: `Cycle Lead Fleet Mode (${parallelismText(getLeadParallelism(targetLeadForComposer()), false, getLeadFleetCustomLimit(targetLeadForComposer()))}) (/fleet · Alt+←/→)`, action: () => { ui.modal = null; cycleLeadParallelism(1); } },
     { label: 'Pin / Unpin Single Side Chat (/pin · Alt+P)', action: () => { ui.modal = null; togglePinActiveOrNext(); } },
     { label: `Cycle t(x) Activation Preset (${ui.server?.activationLayer?.preset || 'auto'}) (/tx · Alt+T)`, action: () => { ui.modal = null; cycleTxPreset(); } },
     { label: `Toggle t(x) Risk Context (${ui.server?.activationLayer?.riskContext || 'standard'}) (Alt+R)`, action: () => { ui.modal = null; toggleTxRisk(); } },

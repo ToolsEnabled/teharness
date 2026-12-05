@@ -15,7 +15,7 @@ import { requiresTeciApiKey, TECI_API_SIGNUP_URL } from './api-client.mjs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { resolveLocalCommand, resolveLocalCommandAsync } from './local-command.mjs';
+import { MACOS_FALLBACK_CLI_BINS, resolveLocalCommand, resolveLocalCommandAsync } from './local-command.mjs';
 import { UNKNOWN_RESET_PROBE_MS } from './subscription-continuation.mjs';
 
 export const DEFAULT_TECI_API_URL = 'https://toolsenabled.ai/api/v1/teci';
@@ -255,17 +255,26 @@ const CLI_PATH_CACHE_MAX_ENTRIES = 256;
 const DEFAULT_CLI_REFRESH_TIMEOUT_MS = 1500;
 const cliPathCache = new Map();
 
-function getEnvPathValue(env = process.env) {
+const MACOS_FALLBACK_CLI_SET = new Set(MACOS_FALLBACK_CLI_BINS);
+
+function getEnvPathValue(env = process.env, platform = process.platform) {
   if (!env || typeof env !== 'object') return '';
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     const key = Object.keys(env).find((k) => k.toLowerCase() === 'path');
     return key ? String(env[key] || '') : '';
   }
   return String(env.PATH || '');
 }
 
-function cliCacheKey(binName, pathEnv) {
-  return `${process.platform}\0${pathEnv}\0${binName}`;
+function cliCacheKey(binName, pathEnv, { platform = process.platform, homeEnv = '', systemApplicationsDir, applicationsDirs, systemBinDirs } = {}) {
+  if (platform === 'darwin' && MACOS_FALLBACK_CLI_SET.has(binName)) {
+    const appScope = Array.isArray(applicationsDirs)
+      ? applicationsDirs.join(',')
+      : (systemApplicationsDir !== undefined ? String(systemApplicationsDir ?? '') : '/Applications');
+    const binScope = Array.isArray(systemBinDirs) ? systemBinDirs.join(',') : 'default';
+    return `${platform}\0${pathEnv}\0${binName}\0${homeEnv || ''}\0${appScope}\0${binScope}`;
+  }
+  return `${platform}\0${pathEnv}\0${binName}`;
 }
 
 function setCliCacheEntry(key, value, ttlMs = CLI_PATH_CACHE_TTL_MS, nowMs = Date.now()) {
@@ -314,11 +323,12 @@ function withProbeTimeout(promise, ms) {
   });
 }
 
-function parsePathDirs(pathEnv) {
-  const windows = process.platform === 'win32';
+function parsePathDirs(pathEnv, platform = process.platform) {
+  const windows = platform === 'win32';
+  const delim = windows ? ';' : ':';
   const seen = new Set();
   const dirs = [];
-  for (const raw of String(pathEnv || '').split(path.delimiter)) {
+  for (const raw of String(pathEnv || '').split(delim)) {
     const dir = windows ? raw.replace(/^"(.*)"$/, '$1') : raw;
     if (!dir || (windows && !path.isAbsolute(dir)) || seen.has(dir)) continue;
     seen.add(dir);
@@ -332,11 +342,19 @@ export function detectCliOnPath(binName, options = {}) {
     return { bin: binName, installed: false, location: null };
   }
   const env = options?.env && typeof options.env === 'object' ? options.env : process.env;
+  const platform = options?.platform || process.platform;
+  const lookupOpts = {
+    platform,
+    systemApplicationsDir: options?.systemApplicationsDir,
+    applicationsDirs: options?.applicationsDirs,
+    systemBinDirs: options?.systemBinDirs,
+  };
   const ttlMs = typeof options?.ttlMs === 'number' ? options.ttlMs : CLI_PATH_CACHE_TTL_MS;
   const nowMs = typeof options?.nowMs === 'number' ? options.nowMs : Date.now();
   const bypassCache = Boolean(options?.bypassCache);
-  const pathEnv = getEnvPathValue(env);
-  const key = cliCacheKey(binName, pathEnv);
+  const pathEnv = getEnvPathValue(env, platform);
+  const homeEnv = typeof env?.HOME === 'string' ? env.HOME : '';
+  const key = cliCacheKey(binName, pathEnv, { ...lookupOpts, homeEnv });
 
   if (!bypassCache) {
     const cached = cliPathCache.get(key);
@@ -347,7 +365,7 @@ export function detectCliOnPath(binName, options = {}) {
   }
 
   if (options?.cacheOnly) return { bin: binName, installed: false, location: null };
-  const result = resolveLocalCommand(binName, env);
+  const result = resolveLocalCommand(binName, env, lookupOpts);
   const entry = {
     bin: binName,
     installed: Boolean(result),
@@ -385,15 +403,25 @@ export function detectExtraLocalClis(options) {
 
 export async function refreshCliPathCacheAsync({
   pathEnv,
+  env,
+  platform = process.platform,
+  systemApplicationsDir,
+  applicationsDirs,
+  systemBinDirs,
   bins,
   timeoutMs = DEFAULT_CLI_REFRESH_TIMEOUT_MS,
   ttlMs = CLI_PATH_CACHE_TTL_MS,
   statImpl = fsp.stat,
+  lstatImpl = fsp.lstat,
+  realpathImpl = fsp.realpath,
   accessImpl = fsp.access,
   readFileImpl = fsp.readFile,
 } = {}) {
   const started = Date.now();
-  const effectivePathEnv = pathEnv !== undefined ? String(pathEnv || '') : getEnvPathValue(process.env);
+  const hasExplicitEnv = Boolean(env && typeof env === 'object');
+  const baseEnv = hasExplicitEnv ? env : (pathEnv !== undefined ? { PATH: String(pathEnv || '') } : process.env);
+  const effectivePathEnv = pathEnv !== undefined ? String(pathEnv || '') : getEnvPathValue(baseEnv, platform);
+  const homeEnv = typeof baseEnv?.HOME === 'string' ? baseEnv.HOME : '';
   const targetBins = Array.isArray(bins) && bins.length > 0
     ? [...new Set(bins.filter((b) => typeof b === 'string' && b.trim()))]
     : [
@@ -401,7 +429,7 @@ export async function refreshCliPathCacheAsync({
         ...EXTRA_CLI_CATALOG.map((m) => m.bin),
       ];
 
-  const rawDirs = parsePathDirs(effectivePathEnv);
+  const rawDirs = parsePathDirs(effectivePathEnv, platform);
   const stalledDirs = new Set();
 
   // Probe each unique PATH directory once asynchronously with bounded timeout so a stalled
@@ -418,31 +446,39 @@ export async function refreshCliPathCacheAsync({
   const liveDirs = dirChecks.filter(Boolean);
 
   const launches = new Map();
-  const safeEnv = { PATH: liveDirs.join(path.delimiter) };
-  const operations = { stat: statImpl, access: accessImpl, readFile: readFileImpl };
+  const pathDelim = platform === 'win32' ? ';' : ':';
+  const safeEnv = { PATH: liveDirs.join(pathDelim), ...(homeEnv ? { HOME: homeEnv } : {}) };
+  const operations = { stat: statImpl, lstat: lstatImpl, realpath: realpathImpl, access: accessImpl, readFile: readFileImpl };
   async function read(operation, name, arg) {
     const dir = path.dirname(name);
     if (stalledDirs.has(dir)) throw Object.assign(new Error('Unavailable PATH directory'), { code: 'ENOENT' });
-    const probe = await withProbeTimeout(operations[operation](name, arg), timeoutMs);
+    const call = arg !== undefined ? operations[operation](name, arg) : operations[operation](name);
+    const probe = await withProbeTimeout(call, timeoutMs);
     if (probe.timedOut) {
       stalledDirs.add(dir);
       throw Object.assign(new Error('Path probe timed out'), { code: 'ENOENT' });
     }
     if (probe.error) {
-      if (operation === 'stat') return undefined;
+      if (operation === 'stat' || operation === 'lstat') return undefined;
       throw Object.assign(new Error('Unreadable command candidate'), { code: 'EACCES' });
     }
     return probe.value;
   }
 
+  const lookupOpts = { platform, systemApplicationsDir, applicationsDirs, systemBinDirs };
   async function probeSingleBin(binName) {
-    const launch = await resolveLocalCommandAsync(binName, safeEnv, read);
+    const launch = await resolveLocalCommandAsync(binName, safeEnv, read, lookupOpts);
     if (launch) launches.set(binName, launch);
     const entry = {
       bin: binName, installed: Boolean(launch),
       location: launch ? sanitizeDisplayPath(launch.prefix[0] || launch.executable) : null,
     };
-    setCliCacheEntry(cliCacheKey(binName, effectivePathEnv), entry, ttlMs, Date.now());
+    setCliCacheEntry(
+      cliCacheKey(binName, effectivePathEnv, { ...lookupOpts, homeEnv }),
+      entry,
+      ttlMs,
+      Date.now(),
+    );
     return entry;
   }
 
@@ -1338,9 +1374,10 @@ export function createLocalTeloginsStore({
     const env = { HOME: acc.profileDir };
     if (acc.provider === 'codex') env.CODEX_HOME = path.join(acc.profileDir, '.codex');
     if (acc.provider === 'claude') env.CLAUDE_CONFIG_DIR = path.join(acc.profileDir, '.claude');
-    const metadata = { command: selected[0], args: selected[1], cwd: acc.profileDir, env, profileDir: acc.profileDir };
+    const resolvedCmd = resolveLocalCommand(selected[0], process.env)?.executable || selected[0];
+    const metadata = { command: resolvedCmd, args: selected[1], cwd: acc.profileDir, env, profileDir: acc.profileDir };
     if (shouldSpawn) {
-      const child = spawn(selected[0], selected[1], { cwd: acc.profileDir, env: { ...process.env, ...env }, detached: true, stdio: 'ignore', windowsHide: true });
+      const child = spawn(resolvedCmd, selected[1], { cwd: acc.profileDir, env: { ...process.env, ...env }, detached: true, stdio: 'ignore', windowsHide: true });
       child.unref();
       return { ok: true, spawned: true, pid: child.pid, ...metadata };
     }

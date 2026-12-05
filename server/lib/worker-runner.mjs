@@ -39,9 +39,12 @@ import {
   VENDOR_TO_BIN,
 } from './computers.mjs';
 import {
+  TECI_DEFAULT_EFFORT,
   effectiveEffort,
   effectiveSpeedTier,
+  isTeciModel,
   launchModelId,
+  normalizeTeciEffort,
 } from './model-catalog.mjs';
 import { fleetPolicy } from './parallelism.mjs';
 import { stampLimitStoppedReceipt } from './subscription-limits.mjs';
@@ -77,6 +80,9 @@ export function validateEffortForModel(model, rawEffort) {
     return { ok: false, error: 'invalid_effort', message: 'Effort must be a string or null.' };
   }
   const trimmed = rawEffort.trim();
+  if (isTeciModel(model)) {
+    return { ok: true, effort: normalizeTeciEffort(trimmed, model.defaultEffort || TECI_DEFAULT_EFFORT) };
+  }
   if (!trimmed || trimmed.toLowerCase() === 'auto') {
     return { ok: true, effort: effectiveEffort(model, null) };
   }
@@ -637,14 +643,15 @@ export function createWorkerRunner({
     const prov = instanceProviders[provider] || instanceProviders.antigravity;
     const byoLocalUrl = teloginsStore.getByoLocalUrl();
 
-    const parallelism = getFleetPolicy().mode;
+    const leadFleet = getFleetPolicy(lead);
+    const parallelism = leadFleet.mode;
     // A cross-computer reach step is the lead's own single step, not delegation: it runs in Fleet Off too.
     if (parallelism === 'off' && body.reach !== true) {
       return {
         ok: false,
         status: 429,
         error: 'parallelism_limit',
-        message: `This hub has Fleet set to Off (0 subagents/workers). Switch Fleet to Standard, Efficient-Fast, or Max-Ship to delegate work.`,
+        message: `This lead has Fleet set to Off (0 subagents/workers). Switch Fleet to Standard, Efficient-Fast, or Max-Ship to delegate work.`,
       };
     }
     // No count limit per lead: Fleet Off refuses above, Native admits one worker through the hub budget below,
@@ -878,17 +885,35 @@ export function createWorkerRunner({
     const grant = !isPreview && !callTeciApi && DRIVER_SPECS[launchProvider]?.bin
       ? admit({ computerId, workspaceId, kind: 'worker' }) : null;
     const slotKey = `direct:${wid}`;
-    const reachOutsideFleet = body.reach === true && getFleetPolicy().mode === 'off';
+    const reachOutsideFleet = body.reach === true && leadFleet.mode === 'off';
     const budget = !callTeciApi && !reachOutsideFleet && (!grant || grant.ok)
       ? fleetBudget?.claim(slotKey, { nativeFallback: true }) : null;
-    const slotWait = teciSlotWait || (budget && !budget.admit
+    // Enforce this lead's own per-lead Fleet cap (e.g. Native = 1 or custom <N>f) even when another lead
+    // on the same hub runs a more permissive Fleet mode such as Max-Ship.
+    let leadLimitWait = null;
+    if (!callTeciApi && !reachOutsideFleet && (!grant || grant.ok) && (!budget || budget.admit) && leadFleet.maxAgents !== null) {
+      const skipWorker = previousWorker || retained || null;
+      const activeForLead = (lead.workers || []).filter((row) => row && row !== w && row.id !== wid && row !== skipWorker
+        && row.status === 'running'
+        && row.parentLeadId === lead.id
+        && row.placement !== 'frontier' && row.placement !== 'teci-api' && row.placement !== 'teci'
+        && row.reach !== true).length;
+      if (activeForLead >= leadFleet.maxAgents) {
+        if (budget?.admit) fleetBudget?.release(slotKey);
+        leadLimitWait = {
+          ok: false,
+          message: `Fleet has ${activeForLead}/${leadFleet.maxAgents} agents in use for this lead. Waiting for a Fleet slot.`,
+        };
+      }
+    }
+    const slotWait = teciSlotWait || leadLimitWait || (budget && !budget.admit
       ? { ok: false, message: `${budget.capacity.summary}. Waiting for a Fleet slot.` } : null);
     if (slotWait) grant?.release?.();
     const waitForCapacity = slotWait || (grant && !grant.ok ? grant : null);
     if (teciSlotWait && teciBudget?.limit === 0) {
       return { ok: false, status: 400, error: 'teci_api_disabled', message: 'TECI API is off (0n). Enable TECI API to run TECI workers.' };
     }
-    if (slotWait && !teciSlotWait && (isPreview || getFleetPolicy().mode === 'native' || getFleetPolicy().mode === 'off')) {
+    if (slotWait && !teciSlotWait && (isPreview || leadFleet.mode === 'native' || leadFleet.mode === 'off')) {
       return { ok: false, status: 429, error: 'parallelism_limit', message: slotWait.message };
     }
     if (waitForCapacity) {

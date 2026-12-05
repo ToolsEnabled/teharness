@@ -23,6 +23,53 @@ import { parseLocalJson } from './local-json.mjs';
 import path from 'node:path';
 
 export const KNOWN_EFFORTS = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+export const TECI_EFFORTS = Object.freeze(['low', 'medium', 'high']);
+export const TECI_DEFAULT_EFFORT = 'medium';
+
+const TECI_EFFORT_CLAMP = Object.freeze({
+  low: 'low',
+  minimal: 'low',
+  min: 'low',
+  quick: 'low',
+  fast: 'low',
+  medium: 'medium',
+  med: 'medium',
+  balanced: 'medium',
+  normal: 'medium',
+  standard: 'medium',
+  default: 'medium',
+  auto: 'medium',
+  high: 'high',
+  xhigh: 'high',
+  'extra-high': 'high',
+  extra_high: 'high',
+  extrahigh: 'high',
+  max: 'high',
+  maximum: 'high',
+  ultra: 'high',
+  unlimited: 'high',
+  thorough: 'high',
+});
+
+/** True when a model entry represents the direct hosted/local TECI model (distinct from TE Orch). */
+export function isTeciModel(model) {
+  if (!model || typeof model !== 'object') return false;
+  if (model.provider === 'teci') return true;
+  const id = typeof model.id === 'string' ? model.id.trim().toLowerCase() : '';
+  return id === 'teci-preview' || id === 'teci-local' || /^teci(?:-|$)/.test(id);
+}
+
+/**
+ * Clamp/normalize any effort value strictly into TECI's supported set: low | medium | high.
+ * Legacy/unsupported values clamp cleanly (xhigh/max/ultra -> high, minimal -> low, unknown -> fallback).
+ */
+export function normalizeTeciEffort(requested, fallback = TECI_DEFAULT_EFFORT) {
+  const safeFallback = TECI_EFFORTS.includes(fallback) ? fallback : TECI_DEFAULT_EFFORT;
+  if (typeof requested !== 'string') return safeFallback;
+  const key = requested.trim().toLowerCase();
+  if (!key) return safeFallback;
+  return Object.hasOwn(TECI_EFFORT_CLAMP, key) ? TECI_EFFORT_CLAMP[key] : safeFallback;
+}
 export const CATALOG_VENDORS = Object.freeze(['claude', 'codex', 'antigravity', 'grok', 'ollama']);
 export const SPEED_TIERS = Object.freeze(['standard', 'fast', 'ultrafast']);
 
@@ -159,6 +206,9 @@ export function findModel(catalog, vendor, modelId) {
  * model's default. `null` means the CLI is given no effort (the model has no effort setting).
  */
 export function effectiveEffort(model, requested) {
+  if (isTeciModel(model)) {
+    return normalizeTeciEffort(requested, model.defaultEffort || TECI_DEFAULT_EFFORT);
+  }
   if (!model || !Array.isArray(model.efforts) || model.efforts.length === 0) return null;
   if (requested && model.efforts.includes(requested)) return requested;
   return model.defaultEffort || model.efforts[0];
@@ -175,4 +225,53 @@ export function launchModelId(model, effort) {
   if (!model) return null;
   if (model.effortInModelId && effort) return `${model.id}-${effort}`;
   return model.id;
+}
+
+export const AGY_MODEL_EFFORT_SUFFIX_RE = /^(.+)-(minimal|low|medium|high|xhigh|max|ultra)$/i;
+
+/** Parse an effort suffix from an Antigravity model id ("gemini-4-neon-xhigh" -> { base, effort }). */
+export function parseAgyModelEffortSuffix(modelId) {
+  const text = typeof modelId === 'string' ? modelId.trim() : '';
+  if (!text) return null;
+  const m = AGY_MODEL_EFFORT_SUFFIX_RE.exec(text);
+  if (!m) return null;
+  return { base: m[1], effort: m[2].toLowerCase() };
+}
+
+/**
+ * Normalize (model, effort) for outbound Connect contract payloads.
+ *
+ * Antigravity (`agy`) advertises effort-suffixed seat ids ("gemini-4-neon-xhigh"). Sending the exact
+ * suffixed seat id preserves compatibility with Connect 2.1.25+ devices (which check exact model id
+ * membership), while ALSO sending the matching effort as `vendorEffort` prevents older Connect runtimes
+ * from defaulting missing `vendorEffort` to "medium" (which makes `agy` reject
+ * `--model gemini-4-neon-xhigh --effort medium` with a conflict error).
+ * Models without effort variants (e.g. `gemini-pro-orchestrator-neon`) emit `effort: null`.
+ */
+export function normalizeConnectLaunchModel(catalog, provider, requestedModel, requestedEffort, { resolveEntry } = {}) {
+  const prov = String(provider || '').trim().toLowerCase();
+  const text = typeof requestedModel === 'string' ? requestedModel.trim() : '';
+  const normEffort = typeof requestedEffort === 'string' && KNOWN_EFFORTS.includes(requestedEffort.trim().toLowerCase())
+    ? requestedEffort.trim().toLowerCase()
+    : null;
+  if (prov !== 'antigravity' && prov !== 'gemini') {
+    return { model: text || null, effort: normEffort };
+  }
+  const suffix = parseAgyModelEffortSuffix(text);
+  if (suffix) {
+    return { model: text, effort: suffix.effort };
+  }
+  const entry = typeof resolveEntry === 'function'
+    ? resolveEntry('antigravity', text || null)
+    : (findModel(catalog, 'antigravity', text || null) || (Array.isArray(catalog?.antigravity) ? catalog.antigravity[0] : null));
+  if (!entry) {
+    return { model: text || null, effort: normEffort };
+  }
+  const resolvedEffort = effectiveEffort(entry, normEffort);
+  const launchedModel = launchModelId(entry, resolvedEffort) || text || null;
+  const launchedSuffix = parseAgyModelEffortSuffix(launchedModel);
+  const finalEffort = launchedSuffix
+    ? launchedSuffix.effort
+    : (Array.isArray(entry.efforts) && entry.efforts.length > 0 ? resolvedEffort : null);
+  return { model: launchedModel, effort: finalEffort };
 }

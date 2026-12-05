@@ -5,6 +5,20 @@ All notable changes to **TEHarness** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-05
+
+### Added
+- **TE Orchestrator Thin Metadata-Only Client (`TE > TE Orch`):** Adds an opt-in thin HTTP client (`server/lib/te-orch/client.mjs`, `server/lib/te-orch/index.mjs`) that sends strictly non-sensitive turn metadata (available providers/models/efforts, mode, prompt length, session counters — zero prompt text, code, file paths, or account/seat IDs) to `https://toolsenabled.ai/api/v1/te-orch/decide` using the same unified ToolsEnabled account API key (`https://toolsenabled.ai/account/#teci-api`). Enforces a 1.5s bounded timeout and fail-open local fallback when offline, unconfigured, or on `401`/`5xx`, while keeping direct vendor leads 100% local with zero phone-home.
+- **Per-Lead Fleet Mode Isolation:** Makes Fleet parallelism modes (`Off`, `Native`, `Twin`, `Standard`, `Efficient-Fast`, `Max-Ship`, and custom `<N>f` caps) lead-specific (`lead.parallelism` / `lead.fleetModePinned`) across server runtime routing, TUI (`/fleet`, `Alt+Left/Right`, `/fleet default`), Web UI, fork, and restart persistence — changing one lead's Fleet mode never alters other leads, and `TE > TE Orch` forwards each lead's resolved Fleet mode.
+- **CLI Self-Update (`teharness --update` / `teharness update`):** Auto-detects install method (Homebrew, npm global, standalone `install.sh` / `install.ps1` with fail-closed `SHA256SUMS.txt` verification, or git checkout) with `--check`, `--force`, and `--json`, strictly pinned to `https://toolsenabled.ai` with zero shell interpolation.
+- **macOS App-Bundle & Non-Login-Shell CLI Auto-Discovery:** Automatically discovers and executes `codex` (`/Applications/Codex.app`, `~/Applications/Codex.app`), `agy` (`/Applications/Antigravity.app`, `~/Applications/Antigravity.app`, `~/.antigravity`), `claude` (`~/.claude/local`), `grok`, and `gemini` in standard macOS Homebrew/user-local bin directories after `PATH`, with `.app/Contents/` symlink containment.
+
+### Fixed
+- **CPU-Blocked Worker Spillover:** When automatic compute management is enabled and the local host is at capacity, waiting, delegated, and dispatched workers can spill cleanly to healthy idle Connect peers even when Fleet mode is `Off` (while keeping healthy local `Fleet Off` leads strictly local and blocking untrusted `reach` overrides).
+- **Direct TECI Effort Levels (`low`, `medium`, `high`):** Direct TECI leads strictly expose supported `low`, `medium` (default), and `high` effort levels across catalog, API, TUI, and Web UI and safely clamp legacy effort values (while keeping `TE > TE Orch` effort choices separate).
+- **Antigravity Connect Model/Effort Normalization:** Aligns `antigravity` / `gemini` effort-suffixed models and `vendorEffort` across local CLI launch, Connect direct lead/worker dispatch, and `guest-connected-work.mjs`, preventing `--model <model>-xhigh conflicts with --effort=medium` failures and unnecessary failover on connected workstations.
+- **Node 20.0+ ESM Compatibility & macOS Test Portability:** Replaces Node 20.11-only `import.meta.dirname` with `path.dirname(fileURLToPath(import.meta.url))` in `guest-connected-work.mjs` (honoring `engines >= 20.0.0`), guards prototype lookups in Connect normalization, and adds macOS BSD `stat -f '%Lp'` fallback to `tests/test_connect_network.mjs`.
+
 ## [0.2.4] - 2026-12-05
 
 ### Added

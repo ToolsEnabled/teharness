@@ -422,10 +422,11 @@ test('hub: 5 Fleet modes enforce Off=0, Native=1, f(x) dynamic defaults, custom 
     assert.deepEqual(okSettings.state.fleetLimits, { normal: 2, extra: 12, max: null });
     assert.deepEqual(okSettings.state.parallelismLevels, { off: 0, native: 1, normal: 2, extra: 12, max: null, twin: 2 });
 
-    // Both leads draw from the same two slots while requesting different settings.
-    const other = await j('/api/leads', 'POST', { name: 'Second Fleet fixture', provider: 'claude', workspace: stateDir, parallelism: 'off' });
-    assert.equal(other.lead.parallelism, 'native');
+    // Explicit per-lead Fleet mode on POST /api/leads is respected without altering other leads; unpinned leads inherit hub default.
+    const other = await j('/api/leads', 'POST', { name: 'Second Fleet fixture', provider: 'claude', workspace: stateDir });
+    assert.equal(other.lead.parallelism, 'normal', 'new lead without explicit parallelism inherits hub default');
     const otherId = other.lead.id;
+    await j(`/api/leads/${leadId}`, 'PATCH', { parallelism: 'normal' });
     await j('/api/settings', 'POST', { fleetMode: 'normal' });
     const normSecond = await j(`/api/leads/${otherId}/dispatch-worker`, 'POST', { objective: 'Check repo normal 2', provider: 'claude', folder: stateDir, mode: 'READ' });
     assert.equal(normSecond.ok, true, JSON.stringify(normSecond).slice(0, 300));
@@ -437,22 +438,26 @@ test('hub: 5 Fleet modes enforce Off=0, Native=1, f(x) dynamic defaults, custom 
     assert.equal(normThirdBody.worker.status, 'waiting-for-resources');
     assert.match(normThirdBody.worker.statusLine, /Fleet has 2\/2 agents in use across this hub/);
 
-    // Fleet Max-Ship (and legacy 'unlimited' alias) runs unbounded past the custom Standard cap
+    // Fleet Max-Ship (and legacy 'unlimited' alias) runs unbounded past the custom Standard cap on THAT lead only
     await j(`/api/leads/${leadId}`, 'PATCH', { parallelism: 'unlimited' });
     const maxThird = await j(`/api/leads/${leadId}/dispatch-worker`, 'POST', { objective: 'Check repo max-ship 3', provider: 'claude', folder: stateDir, mode: 'READ' });
     assert.equal(maxThird.ok, true, JSON.stringify(maxThird).slice(0, 300));
+    assert.equal((await j('/api/state')).leads.find((l) => l.id === otherId).parallelism, 'normal');
 
-    // Leads inherit the hub's normalized Max-Ship ('max') mode
-    const maxLead = await j('/api/leads', 'POST', { name: 'Max-Ship lead', provider: 'codex', parallelism: 'off' });
-    assert.equal((maxLead.lead || maxLead.state?.leads?.find((l) => l.name === 'Max-Ship lead')).parallelism, 'max');
+    // A lead created with explicit parallelism:'off' keeps 'off' even when hub default is changed to 'max'
+    await j('/api/settings', 'POST', { fleetMode: 'max' });
+    const offLead = await j('/api/leads', 'POST', { name: 'Explicit Off lead', provider: 'codex', parallelism: 'off' });
+    assert.equal((offLead.lead || offLead.state?.leads?.find((l) => l.name === 'Explicit Off lead')).parallelism, 'off');
+    const inheritedMaxLead = await j('/api/leads', 'POST', { name: 'Inherited Max lead', provider: 'codex' });
+    assert.equal((inheritedMaxLead.lead || inheritedMaxLead.state?.leads?.find((l) => l.name === 'Inherited Max lead')).parallelism, 'max');
 
-    // /fleet <N>f preserves active Fleet mode ('max') and sets hub-wide custom cap; invalid counts fail cleanly.
+    // /fleet <N>f via settings preserves hub default Fleet mode ('max') and sets default custom cap; invalid counts fail cleanly.
     const badCount = await j('/api/settings', 'POST', { fleetCustomLimit: -1 });
     assert.equal(badCount.ok, false);
     const numbered = await j('/api/settings', 'POST', { fleetCustomLimit: 777 });
     assert.equal(numbered.state.fleetMode, 'max');
     assert.equal(numbered.state.fleetCustomLimit, 777);
-    assert.ok(numbered.state.leads.every(row => row.parallelism === 'max'));
+    assert.equal(numbered.state.leads.find((row) => row.id === offLead.lead.id).parallelism, 'off', 'pinned lead is unaffected by hub default change');
 
     // Fleet limits and selected mode survive hub restart.
     await harness.close();

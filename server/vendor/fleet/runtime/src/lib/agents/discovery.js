@@ -36,12 +36,94 @@ function readEndpoints(file = ENDPOINTS_FILE) {
   return parsed;
 }
 
-/** The first executable named `command` on the environment's PATH, or null. */
-function findOnPath(command, env = process.env) {
-  const dirs = String(env.PATH || '').split(path.delimiter).filter(dir => dir && path.isAbsolute(dir));
+const MACOS_FALLBACK_CLI_SET = new Set(['codex', 'agy', 'claude', 'grok', 'gemini']);
+const MACOS_DEFAULT_SYSTEM_BIN_DIRS = Object.freeze(['/opt/homebrew/bin', '/usr/local/bin']);
+
+/** macOS app-bundle & standard non-login-shell CLI fallback candidates (consulted only on darwin after PATH misses). */
+function macosCliFallbackCandidates(command, env = {}, options = {}) {
+  const platform = options.platform || process.platform;
+  if (platform !== 'darwin' || !MACOS_FALLBACK_CLI_SET.has(command)) return [];
+  const homeDir = typeof env?.HOME === 'string' && path.isAbsolute(env.HOME.trim()) ? env.HOME.trim() : '';
+  const hasExplicitSysApps = options.systemApplicationsDir !== undefined || Array.isArray(options.applicationsDirs);
+  const hasExplicitSysBins = Array.isArray(options.systemBinDirs);
+  if (!homeDir && !hasExplicitSysApps && !hasExplicitSysBins) return [];
+
+  const candidates = [];
+  const seen = new Set();
+  const push = (candidate, contentsDir = null) => {
+    if (typeof candidate !== 'string' || !candidate || !path.isAbsolute(candidate) || seen.has(candidate)) return;
+    seen.add(candidate);
+    candidates.push({ candidate, contentsDir });
+  };
+
+  const rawAppDirs = Array.isArray(options.applicationsDirs)
+    ? options.applicationsDirs
+    : (options.systemApplicationsDir !== undefined
+        ? [options.systemApplicationsDir]
+        : (homeDir ? ['/Applications'] : []));
+  const allAppDirs = rawAppDirs
+    .filter(d => typeof d === 'string' && d.trim() && path.isAbsolute(d.trim()))
+    .map(d => d.trim());
+  if (homeDir) allAppDirs.push(path.join(homeDir, 'Applications'));
+
+  if (command === 'codex') {
+    for (const appsDir of allAppDirs) {
+      const contentsDir = path.join(appsDir, 'Codex.app', 'Contents');
+      push(path.join(contentsDir, 'Resources', 'codex'), contentsDir);
+    }
+  } else if (command === 'agy') {
+    for (const appsDir of allAppDirs) {
+      const contentsDir = path.join(appsDir, 'Antigravity.app', 'Contents');
+      push(path.join(contentsDir, 'Resources', 'app', 'bin', 'agy'), contentsDir);
+      push(path.join(contentsDir, 'Resources', 'app', 'bin', 'antigravity'), contentsDir);
+      push(path.join(contentsDir, 'Resources', 'agy'), contentsDir);
+    }
+    if (homeDir) {
+      push(path.join(homeDir, '.antigravity', 'antigravity', 'bin', 'agy'));
+      push(path.join(homeDir, '.antigravity', 'bin', 'agy'));
+    }
+  } else if (command === 'claude') {
+    if (homeDir) push(path.join(homeDir, '.claude', 'local', 'claude'));
+  }
+
+  if (homeDir) {
+    push(path.join(homeDir, '.local', 'bin', command));
+    push(path.join(homeDir, '.npm-global', 'bin', command));
+    push(path.join(homeDir, '.bun', 'bin', command));
+  }
+  const sysBinDirs = hasExplicitSysBins ? options.systemBinDirs : (homeDir ? MACOS_DEFAULT_SYSTEM_BIN_DIRS : []);
+  for (const dir of sysBinDirs) {
+    if (typeof dir !== 'string' || !dir.trim() || !path.isAbsolute(dir.trim())) continue;
+    push(path.join(dir.trim(), command));
+  }
+  return candidates;
+}
+
+/** The first executable named `command` on the environment's PATH (or macOS app/user/brew fallback), or null. */
+function findOnPath(command, env = process.env, options = {}) {
+  const platform = options.platform || process.platform;
+  const delim = platform === 'win32' ? ';' : ':';
+  const dirs = String(env?.PATH || '').split(delim).filter(dir => dir && path.isAbsolute(dir));
   for (const dir of dirs) {
     const candidate = path.join(dir, command);
     try {
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile()) continue;
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch { /* not here */ }
+  }
+  for (const { candidate, contentsDir } of macosCliFallbackCandidates(command, env, options)) {
+    try {
+      if (contentsDir) {
+        const lstat = fs.lstatSync(candidate);
+        if (lstat.isSymbolicLink()) {
+          const realTarget = fs.realpathSync(candidate);
+          const realRoot = fs.realpathSync(contentsDir);
+          const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+          if (!realTarget.startsWith(rootPrefix)) continue;
+        }
+      }
       const stat = fs.statSync(candidate);
       if (!stat.isFile()) continue;
       fs.accessSync(candidate, fs.constants.X_OK);

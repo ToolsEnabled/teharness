@@ -36,14 +36,102 @@ function* windowsShim(shim, size) {
   return (yield ['stat', executable])?.isFile() ? { executable, prefix: [] } : null;
 }
 
+export const MACOS_FALLBACK_CLI_BINS = Object.freeze(['codex', 'agy', 'claude', 'grok', 'gemini']);
+const MACOS_FALLBACK_CLI_SET = new Set(MACOS_FALLBACK_CLI_BINS);
+const MACOS_DEFAULT_SYSTEM_BIN_DIRS = Object.freeze(['/opt/homebrew/bin', '/usr/local/bin']);
+
+/**
+ * Static macOS desktop app-bundle and standard non-login-shell CLI fallback candidates.
+ * Strictly consulted on darwin AFTER PATH lookup misses, and ONLY for known agent CLIs.
+ * Reads explicit `env.HOME` (never falling back to os.homedir()), and skips default system
+ * directories when `env.HOME` is absent and no explicit test directories were injected so
+ * bare-PATH isolation tests stay 100% deterministic even on macOS hosts with CLIs installed.
+ */
+export function macosCliFallbackCandidates(command, env = {}, options = {}) {
+  const platform = options?.platform || process.platform;
+  if (platform !== 'darwin' || !MACOS_FALLBACK_CLI_SET.has(command)) return [];
+  const homeDir = typeof env?.HOME === 'string' && path.isAbsolute(env.HOME.trim()) ? env.HOME.trim() : '';
+  const hasExplicitSysApps = options?.systemApplicationsDir !== undefined || Array.isArray(options?.applicationsDirs);
+  const hasExplicitSysBins = Array.isArray(options?.systemBinDirs);
+  if (!homeDir && !hasExplicitSysApps && !hasExplicitSysBins) return [];
+
+  const out = [];
+  const seen = new Set();
+  const push = (executable, contentsDir = null) => {
+    if (typeof executable !== 'string' || !executable || !path.isAbsolute(executable)) return;
+    if (seen.has(executable)) return;
+    seen.add(executable);
+    out.push({ executable, contentsDir });
+  };
+
+  const rawAppDirs = Array.isArray(options?.applicationsDirs)
+    ? options.applicationsDirs
+    : (options?.systemApplicationsDir !== undefined
+        ? [options.systemApplicationsDir]
+        : (homeDir ? ['/Applications'] : []));
+  const sysAppDirs = rawAppDirs
+    .filter((d) => typeof d === 'string' && d.trim() && path.isAbsolute(d.trim()))
+    .map((d) => d.trim());
+  const allAppDirs = [...sysAppDirs];
+  if (homeDir) allAppDirs.push(path.join(homeDir, 'Applications'));
+
+  if (command === 'codex') {
+    for (const appsDir of allAppDirs) {
+      push(
+        path.join(appsDir, 'Codex.app', 'Contents', 'Resources', 'codex'),
+        path.join(appsDir, 'Codex.app', 'Contents'),
+      );
+    }
+  } else if (command === 'agy') {
+    for (const appsDir of allAppDirs) {
+      const contentsDir = path.join(appsDir, 'Antigravity.app', 'Contents');
+      push(path.join(contentsDir, 'Resources', 'app', 'bin', 'agy'), contentsDir);
+      push(path.join(contentsDir, 'Resources', 'app', 'bin', 'antigravity'), contentsDir);
+      push(path.join(contentsDir, 'Resources', 'agy'), contentsDir);
+    }
+    if (homeDir) {
+      push(path.join(homeDir, '.antigravity', 'antigravity', 'bin', 'agy'));
+      push(path.join(homeDir, '.antigravity', 'bin', 'agy'));
+    }
+  } else if (command === 'claude') {
+    if (homeDir) {
+      push(path.join(homeDir, '.claude', 'local', 'claude'));
+    }
+  }
+
+  // Standard macOS user & Homebrew/npm/bun non-login-shell directories (for all 5 CLIs)
+  if (homeDir) {
+    push(path.join(homeDir, '.local', 'bin', command));
+    push(path.join(homeDir, '.npm-global', 'bin', command));
+    push(path.join(homeDir, '.bun', 'bin', command));
+  }
+  const sysBinDirs = hasExplicitSysBins
+    ? options.systemBinDirs
+    : (homeDir ? MACOS_DEFAULT_SYSTEM_BIN_DIRS : []);
+  for (const dir of sysBinDirs) {
+    if (typeof dir !== 'string' || !dir.trim() || !path.isAbsolute(dir.trim())) continue;
+    push(path.join(dir.trim(), command));
+  }
+
+  return out;
+}
+
+export function isMacosCliFallbackCommand(executable, command, env = {}, options = {}) {
+  if (typeof executable !== 'string' || !executable) return false;
+  return macosCliFallbackCandidates(command, env, options).some((c) => c.executable === executable);
+}
+
 // Use the same resolution for discovery, version checks and real turns.
 // User input is always passed as an argv array directly to the selected program.
-function* lookup(command, env) {
+function* lookup(command, env, options = {}) {
   if (typeof command !== 'string' || !command) return null;
-  const windows = process.platform === 'win32';
-  const pathKey = windows ? Object.keys(env).find(k => k.toLowerCase() === 'path') : 'PATH';
+  const safeEnv = env && typeof env === 'object' ? env : {};
+  const platform = options?.platform || process.platform;
+  const windows = platform === 'win32';
+  const pathKey = windows ? Object.keys(safeEnv).find(k => k.toLowerCase() === 'path') : 'PATH';
+  const pathDelim = windows ? ';' : ':';
   const absolute = path.isAbsolute(command);
-  const bases = absolute ? [command] : (env[pathKey] || '').split(path.delimiter)
+  const bases = absolute ? [command] : String(safeEnv[pathKey] || '').split(pathDelim)
     .map(dir => windows ? dir.replace(/^"(.*)"$/, '$1') : dir)
     .filter(dir => dir && (!windows || path.isAbsolute(dir)))
     .map(dir => path.join(dir, command));
@@ -67,17 +155,42 @@ function* lookup(command, env) {
       }
     }
   }
+  if (!absolute && platform === 'darwin') {
+    for (const { executable: name, contentsDir } of macosCliFallbackCandidates(command, safeEnv, options)) {
+      try {
+        if (contentsDir) {
+          const lstat = yield ['lstat', name];
+          if (!lstat) continue;
+          if (lstat.isSymbolicLink()) {
+            const realTarget = yield ['realpath', name];
+            const realRoot = yield ['realpath', contentsDir];
+            const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+            if (!realTarget || !realTarget.startsWith(rootPrefix)) continue;
+          }
+        }
+        const stat = yield ['stat', name];
+        if (!stat?.isFile()) continue;
+        yield ['access', name, fs.constants.X_OK];
+        return { executable: name, prefix: [] };
+      } catch (err) {
+        if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(err.code)) throw err;
+      }
+    }
+  }
   return null;
 }
 
-export function resolveLocalCommand(command, env = process.env) {
-  const search = lookup(command, env);
+export function resolveLocalCommand(command, env = process.env, options = {}) {
+  const search = lookup(command, env, options);
   let step = search.next();
   while (!step.done) {
     const [op, name, arg] = step.value;
     let value;
     try {
-      value = op === 'stat' ? fs.statSync(name, { throwIfNoEntry: false }) : fs[op + 'Sync'](name, arg);
+      if (op === 'stat') value = fs.statSync(name, { throwIfNoEntry: false });
+      else if (op === 'lstat') value = fs.lstatSync(name, { throwIfNoEntry: false });
+      else if (op === 'realpath') value = fs.realpathSync(name);
+      else value = fs[op + 'Sync'](name, arg);
     } catch (err) { step = search.throw(err); continue; }
     step = search.next(value);
   }
@@ -86,8 +199,8 @@ export function resolveLocalCommand(command, env = process.env) {
 
 // The probe supplies bounded asynchronous filesystem reads. Keep discovery and
 // execution on the same ordered lookup, including validation of complete shims.
-export async function resolveLocalCommandAsync(command, env, read) {
-  const search = lookup(command, env);
+export async function resolveLocalCommandAsync(command, env, read, options = {}) {
+  const search = lookup(command, env, options);
   let step = search.next();
   while (!step.done) {
     let value;
@@ -98,9 +211,26 @@ export async function resolveLocalCommandAsync(command, env, read) {
   return step.value;
 }
 
-export function spawnLocalCommand(command, args, options) {
-  if (process.platform !== 'win32') return spawn(command, args, options);
-  const launch = resolveLocalCommand(command, options.env);
+export function spawnLocalCommand(command, args, options = {}, spawnFn = spawn) {
+  const platform = options?.platform || process.platform;
+  const effectiveSpawn = typeof spawnFn === 'function' ? spawnFn : spawn;
+  const env = options?.env || process.env;
+  if (platform !== 'win32') {
+    const lookupOpts = {
+      platform,
+      systemApplicationsDir: options?.systemApplicationsDir,
+      applicationsDirs: options?.applicationsDirs,
+      systemBinDirs: options?.systemBinDirs,
+    };
+    const launch = !path.isAbsolute(command) && platform === 'darwin'
+      ? resolveLocalCommand(command, env, lookupOpts)
+      : null;
+    if (launch && isMacosCliFallbackCommand(launch.executable, command, env, lookupOpts)) {
+      return effectiveSpawn(launch.executable, [...launch.prefix, ...args], options);
+    }
+    return effectiveSpawn(command, args, options);
+  }
+  const launch = resolveLocalCommand(command, env, { platform });
   if (!launch) throw Object.assign(new Error('No native executable or supported npm launcher for ' + command), { code: 'ENOENT' });
-  return spawn(launch.executable, [...launch.prefix, ...args], { ...options, shell: false, windowsHide: true });
+  return effectiveSpawn(launch.executable, [...launch.prefix, ...args], { ...options, shell: false, windowsHide: true });
 }

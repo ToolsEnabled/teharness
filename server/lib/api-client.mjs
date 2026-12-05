@@ -1,4 +1,5 @@
 import { checkHostedAnswer } from './fx-contract.mjs';
+import { TECI_DEFAULT_EFFORT, normalizeTeciEffort } from './model-catalog.mjs';
 /**
  * api-client.mjs — Clean Open-Core API Client for Hosted TECI Offload & t(x) Calibration Hooks.
  *
@@ -1105,7 +1106,7 @@ export function createTeciApiClient({
     messages,
     prompt,
     maxTokens = 4096,
-    effort = 'low',
+    effort = TECI_DEFAULT_EFFORT,
     mode = 'READ',
     timeoutMs = 90000,
   } = {}) {
@@ -1183,9 +1184,7 @@ export function createTeciApiClient({
     const clampedMaxTokens = Math.min(65536, Math.max(1, Math.round(Number(maxTokens) || 4096)));
     const body = {
       max_tokens: clampedMaxTokens,
-      effort: ['low', 'medium', 'high'].includes(String(effort || '').toLowerCase())
-        ? String(effort).toLowerCase()
-        : 'low',
+      effort: normalizeTeciEffort(effort, TECI_DEFAULT_EFFORT),
       mode: String(mode || '').toUpperCase() === 'ACT' ? 'ACT' : 'READ',
     };
     if (Array.isArray(messages) && messages.length > 0) {

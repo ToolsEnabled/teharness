@@ -28,6 +28,7 @@ import { runProcess, RUN_OUTCOME, scrubSecrets } from '../server/lib/safety-guar
 import { normalizeAppUrl, openAppWindow } from '../server/lib/app-launcher.mjs';
 import { migrateStateDirectory } from '../server/lib/state-migration.mjs';
 import { buildSavingsSnapshot, formatCliSavingsStatus } from '../server/lib/real-savings-meter.mjs';
+import { formatSelfUpdateOutput, runSelfUpdate } from '../server/lib/self-update.mjs';
 import {
   createConnectHubProxy, fetchRemoteOperatorToken, openSshHubTunnel, readRemoteHubConfig, validatePortNumber, writeRemoteHubConfig,
 } from '../server/lib/remote-tui.mjs';
@@ -108,6 +109,12 @@ function parseArgs(argv) {
       flags.escalate = true;
     } else if (token === '--clear-cooldowns') {
       flags.clearCooldowns = true;
+    } else if (token === '--update') {
+      flags.update = true;
+    } else if (token === '--check') {
+      flags.check = true;
+    } else if (token === '--force') {
+      flags.force = true;
     } else if (valueFlags.has(token) && i + 1 < argv.length) {
       const val = argv[i + 1];
       i += 1;
@@ -145,6 +152,8 @@ Usage:
   teharness run "<prompt>"     Send one prompt to a lead, wait for the reply, print it, and exit
   teharness doctor [options]   Check Node version, local CLIs, TELogins store & API health
   teharness savings [--json]   Show real measured TECI offload & context-digest savings (isolated from Preview)
+  teharness update [--check] [--force] [--json]
+                               Check for or install the latest TEHarness release (alias: --update)
   teharness app [options]      Open the companion desktop GUI window (beta)
   teharness connectors [dir]   Print native MCP configuration for both bundled connectors
   teharness connector <name>   Start toolsengine [workspace], tevault, telogins, teci, knowledge, or microvm over stdio
@@ -196,6 +205,9 @@ Options:
   --clear-cooldowns            Clear Lead Doctor remediation cooldowns (\`teharness doctor\`)
   --reason <text>              Optional reason message for \`teharness doctor --wake|--diagnose|--escalate\`
   --json                       Output machine-readable JSON (for \`teharness doctor\` and \`teharness run\`)
+  --update                     Check for and install the latest TEHarness release (same as \`teharness update\`)
+  --check                      With \`update\` / \`--update\`, check for updates without installing
+  --force                      With \`update\` / \`--update\`, reinstall even if already on the latest version
   --version, -v                Print version
   --help, -h                   Show this help message
 
@@ -367,6 +379,27 @@ async function launchTuiProcess(url, extraArgs = [], { operatorToken = null, cre
   let code;
   do { code = await launch(); } while (hotReload && code === 75 && !exiting);
   return code;
+}
+
+async function runUpdate(flags, meta) {
+  try {
+    const result = await runSelfUpdate({
+      currentVersion: meta.version,
+      packageRoot: ROOT_DIR,
+      check: Boolean(flags.check),
+      force: Boolean(flags.force),
+      quiet: Boolean(flags.json),
+    });
+    console.log(formatSelfUpdateOutput(result, { json: Boolean(flags.json) }));
+    if (!result.ok) process.exitCode = 1;
+  } catch (err) {
+    if (flags.json) {
+      console.log(JSON.stringify({ ok: false, error: err?.code || 'update_failed', message: err?.message || String(err) }, null, 2));
+    } else {
+      console.error(`[teharness update] ${err?.message || err}`);
+    }
+    process.exitCode = 1;
+  }
 }
 
 async function runSavings(flags) {
@@ -1521,6 +1554,14 @@ async function main() {
   if (flags.version || command === 'version') {
     console.log(meta.version);
     process.exit(0);
+  }
+  if (flags.update || command === 'update') {
+    if (passthrough.length > 0) {
+      console.error(`[teharness update] Unknown argument(s): ${passthrough.join(' ')}\nUsage: teharness update [--check] [--force] [--json]`);
+      process.exit(1);
+    }
+    await runUpdate(flags, meta);
+    return;
   }
 
   if (command === 'migrate-state') {

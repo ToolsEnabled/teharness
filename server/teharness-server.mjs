@@ -58,6 +58,16 @@ import {
 import { serveWorkspaceFiles } from './workspace-files.mjs';
 import { localTesiProfile, readBrowserTesiCatalog } from './lib/tesi-workspace-catalog.mjs';
 import { collectUnreadBoardPosts, markBoardPostsSeen } from './lib/shared-board-context.mjs';
+import {
+  TE_ORCH_LABEL,
+  TE_ORCH_CHOICE_ID,
+  TE_ORCH_VENDOR_SET,
+  createLeadOrchestrator,
+  createLeadTeState,
+  resetLeadTeSession,
+  cloneLeadTeForFork,
+  validateTeOrchEffort,
+} from './lib/te-orch/index.mjs';
 import { attachLocalFolder, scopedWorkspace, workspaceFolderAllowed, folderName, membership, migrateWorkspaces, newWorkspaceId } from './lib/workspaces.mjs';
 import { allowsDeviceInventory, getConnectedComputers, measureLocalCpuBusyPercent, probeConnectedComputerResources } from './lib/connected-computers.mjs';
 import { createConnectHub } from './lib/connect-hub.mjs';
@@ -212,9 +222,14 @@ import {
 import {
   builtinCatalog,
   loadModelCatalog,
+  TECI_DEFAULT_EFFORT,
+  TECI_EFFORTS,
   findModel,
   effectiveEffort,
+  normalizeTeciEffort,
   launchModelId,
+  parseAgyModelEffortSuffix,
+  normalizeConnectLaunchModel,
   effectiveSpeedTier,
   SPEED_NOTES,
   SPEED_TIERS,
@@ -235,8 +250,10 @@ import {
   parallelismLevels,
   normalizeFleetLimits,
   validateFleetLimitsPatch,
+  effectiveHubFleetPolicy,
   fleetPolicy,
   isFleetMode,
+  leadFleetPolicy,
   parseTeciNodesValue,
   normalizeTeciNodes,
   teciNodesPolicy,
@@ -347,7 +364,7 @@ const PROVIDERS = {
     protocol: 'teci.place_worker.v1',
     model: 'TECI',
     models: [
-      { id: 'teci-preview', label: 'TECI', short: 'TECI', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', effortInModelId: false },
+      { id: 'teci-preview', label: 'TECI', short: 'TECI', efforts: [...TECI_EFFORTS], defaultEffort: TECI_DEFAULT_EFFORT, effortInModelId: false },
     ],
     color: '#2dd4bf',
     connected: true,
@@ -434,12 +451,20 @@ export function resolveProviderModel(providerId, requestedModel, providersMap = 
     const match = list.find((m) => m.id === aliased)
       || list.find((m) => m.id.toLowerCase() === al || m.label.toLowerCase() === al || m.short.toLowerCase() === al)
       || list.find((m) => m.id.toLowerCase() === ql || m.label.toLowerCase() === ql || m.short.toLowerCase() === ql);
-    if (match) return { ...match, efforts: [...(match.efforts || [])] };
+    if (match) {
+      if (prov.id === 'teci') {
+        return { ...match, efforts: [...TECI_EFFORTS], defaultEffort: normalizeTeciEffort(match.defaultEffort, TECI_DEFAULT_EFFORT) };
+      }
+      return { ...match, efforts: [...(match.efforts || [])] };
+    }
     if (providerId === 'ollama') {
       return { id: q, label: q, short: q.slice(0, 12), efforts: [], defaultEffort: null, effortInModelId: false };
     }
   }
   const first = list[0];
+  if (prov.id === 'teci') {
+    return { ...first, efforts: [...TECI_EFFORTS], defaultEffort: normalizeTeciEffort(first.defaultEffort, TECI_DEFAULT_EFFORT) };
+  }
   return { ...first, efforts: [...(first.efforts || [])] };
 }
 
@@ -1782,7 +1807,11 @@ function createOwnedServer(options, stateDir, owner) {
   const rawInitialFleet = fleetBudget.policy();
   const initialLimits = normalizeFleetLimits(rawInitialFleet?.limits ?? state.fleetLimits);
   const initialFleet = rawInitialFleet
-    ? fleetPolicy({ fleetMode: rawInitialFleet.mode, fleetCustomLimit: rawInitialFleet.customLimit, fleetLimits: initialLimits }, { migrate: false })
+    ? fleetPolicy({
+        fleetMode: rawInitialFleet.defaultMode ?? rawInitialFleet.mode,
+        fleetCustomLimit: Object.hasOwn(rawInitialFleet, 'defaultCustomLimit') ? rawInitialFleet.defaultCustomLimit : rawInitialFleet.customLimit,
+        fleetLimits: initialLimits,
+      }, { migrate: false })
     : fleetPolicy({ ...state, fleetLimits: initialLimits }, { migrate: hadState });
   state.fleetLimits = initialLimits;
   state.fleetMode = initialFleet.mode;
@@ -1822,12 +1851,20 @@ function createOwnedServer(options, stateDir, owner) {
     }
     return n;
   }
+  function getLeadFleetPolicy(lead) {
+    return leadFleetPolicy(lead, state, { migrate: false });
+  }
+  function getLeadFleetMode(lead) {
+    return getLeadFleetPolicy(lead).mode;
+  }
   function persistFleetPolicy() {
     const tp = currentTeciNodesPolicy(state);
     state.teciNodesSaved = tp.savedNodes;
     state.teciNodes = tp.effectiveNodes;
     fleetBudget.configure({
-      ...fleetPolicy(state),
+      ...effectiveHubFleetPolicy(state, { migrate: false }),
+      defaultMode: state.fleetMode,
+      defaultCustomLimit: state.fleetCustomLimit ?? null,
       limits: state.fleetLimits,
       teciNodesSaved: tp.savedNodes,
       teciNodes: tp.effectiveNodes,
@@ -1957,7 +1994,13 @@ function createOwnedServer(options, stateDir, owner) {
     lead.computerId = cid;
     lead.computerName = displayComputerName(cid);
     lead.accountId = typeof lead.accountId === 'string' && lead.accountId.trim() ? lead.accountId.trim() : null;
-    lead.parallelism = normalizeParallelism(lead.parallelism, lead.speed);
+    lead.fleetModePinned = lead.fleetModePinned === true;
+    lead.parallelism = lead.fleetModePinned
+      ? normalizeParallelism(lead.parallelism, lead.speed)
+      : normalizeParallelism(state?.fleetMode ?? lead.parallelism, lead.speed);
+    lead.fleetCustomLimit = lead.fleetModePinned && isFleetMode(lead.parallelism)
+      && Number.isSafeInteger(lead.fleetCustomLimit) && lead.fleetCustomLimit > 0
+      ? lead.fleetCustomLimit : null;
     delete lead.speed;
     lead.speedTier = SPEED_TIERS.includes(lead.speedTier) ? lead.speedTier : 'standard';
     const accInfo = teloginsStore.describeLeadAccount(lead.provider, lead.accountId, lead.computerId, lead.computerName, { affinityId: leadAffinityAccountId(lead, cid) });
@@ -2482,7 +2525,7 @@ function createOwnedServer(options, stateDir, owner) {
   function reachTextFor(lead, { placement, here, mode, mcp = false } = {}) {
     try {
       return reachInstructions({ roster: workstationRoster(lead), here: here || lead.computerId || LOCAL_COMPUTER_ID,
-        placement, mcp, fleetOff: state.fleetMode === 'off', readOnly: mode === 'READ', via: REACH_VIA_LONG });
+        placement, mcp, fleetOff: getLeadFleetMode(lead) === 'off', readOnly: mode === 'READ', via: REACH_VIA_LONG });
     } catch {
       return '';
     }
@@ -2901,14 +2944,13 @@ function createOwnedServer(options, stateDir, owner) {
     }
   }
 
-  // Antigravity model ids carry their effort ("gemini-4-neon-high") and a Connect device accepts only those
-  // exact seat ids, so send the id the local agy driver would launch, with no separate effort.
+  // Antigravity (`agy`) lists effort-suffixed seat ids ("gemini-4-neon-xhigh"). Send the exact seat id
+  // AND the matching effort as vendorEffort so Connect devices never default missing vendorEffort to
+  // "medium" (which causes `agy` to reject `--model *-xhigh --effort medium` with a conflict error).
   function connectLaunchModel(provider, requested, effort) {
-    const text = typeof requested === 'string' ? requested.trim() : '';
-    if (provider !== 'antigravity') return { model: text || null, effort: effort || null };
-    if (/-(?:minimal|low|medium|high|xhigh|max|ultra)$/.test(text)) return { model: text, effort: null };
-    const entry = resolveModel('antigravity', text || null);
-    return { model: launchModelId(entry, effectiveEffort(entry, effort)), effort: null };
+    return normalizeConnectLaunchModel(modelCatalogLoaded?.catalog, provider, requested, effort, {
+      resolveEntry: (prov, modelId) => resolveModel(prov, modelId),
+    });
   }
 
   async function resolveAutoWorkerTarget({ lead, body = {}, delegation = false, ignoreFleetOff = false } = {}) {
@@ -2938,8 +2980,8 @@ function createOwnedServer(options, stateDir, owner) {
       lead,
       objective,
       effort,
-      fleetMode: state.fleetMode,
-      isFleetModeActive: (isFleetMode(state.fleetMode) || state.fleetMode === 'native') && effortCompatible && lengthCompatible,
+      fleetMode: getLeadFleetMode(lead),
+      isFleetModeActive: (isFleetMode(getLeadFleetMode(lead)) || getLeadFleetMode(lead) === 'native') && effortCompatible && lengthCompatible,
       requestedFolder,
       requestedProvider,
       requestedKind,
@@ -2978,12 +3020,15 @@ function createOwnedServer(options, stateDir, owner) {
     const targetDeviceId = typeof computerId === 'string' && computerId.trim() && !computerId.startsWith('pair-')
       ? computerId.trim()
       : undefined;
+    const wireProvider = provider === 'antigravity' ? 'gemini' : provider;
+    const suffixEffort = wireProvider === 'gemini' ? parseAgyModelEffortSuffix(model)?.effort || null : null;
+    const wireEffort = suffixEffort || (wireProvider === 'gemini' && /^gemini-pro-orchestrator(?:$|-)/i.test(String(model || '').trim()) ? null : (effort || null));
     return {
       objective: cleanObj,
       ...(targetDeviceId ? { computerId: targetDeviceId } : {}),
-      provider: provider === 'antigravity' ? 'gemini' : provider,
+      provider: wireProvider,
       ...(model ? { model } : {}),
-      ...(effort ? { vendorEffort: effort } : {}),
+      ...(wireEffort ? { vendorEffort: wireEffort } : {}),
       scope: {
         mode: 'folder',
         access: readOnly ? 'read-only' : 'read-write',
@@ -3016,12 +3061,18 @@ function createOwnedServer(options, stateDir, owner) {
     const doneText = readOnly
       ? 'Completed the read-only task inside the workspace folder and produced a concise factual summary without modifying files.'
       : 'Completed the requested task inside the workspace folder and verified the result cleanly.';
+    const wireProvider = provider === 'antigravity' ? 'gemini' : provider;
+    // buildConnectWorkerContract feeds the local Fleet V5 Hub (where gemini.json sets models.effort: false
+    // and models.effortRefusal rejects vendorEffort). Omit vendorEffort for gemini here so Fleet V5 admits
+    // the suffixed seat model; guest-connected-work.mjs normalizeConnectWorkContract re-attaches the matching
+    // vendorEffort right before sending over the Connect wire.
+    const wireEffort = wireProvider === 'gemini' ? null : (effort || null);
     return {
       objective: cleanObj,
       computerId,
-      provider: provider === 'antigravity' ? 'gemini' : provider,
+      provider: wireProvider,
       ...(model ? { model } : {}),
-      ...(effort ? { vendorEffort: effort } : {}),
+      ...(wireEffort ? { vendorEffort: wireEffort } : {}),
       scope: {
         mode: 'folder',
         access: readOnly ? 'read-only' : 'read-write',
@@ -3123,9 +3174,10 @@ function createOwnedServer(options, stateDir, owner) {
   async function dispatchConnectWorker(lead, connectComp, body = {}, delegation = null) {
     const bindingError = connectAccountError(body.accountId);
     if (bindingError) return bindingError;
-    if (state.fleetMode === 'off' && body.reach !== true) {
+    const leadFleet = getLeadFleetPolicy(lead);
+    if (leadFleet.mode === 'off' && body.reach !== true) {
       return { ok: false, status: 429, error: 'parallelism_limit',
-        message: 'Fleet is off on this hub. Choose Native or a Fleet mode to run a Connect worker.' };
+        message: 'Fleet is off on this lead. Choose Native or a Fleet mode to run a Connect worker.' };
     }
     if (connectComp.status === 'offline' || connectComp.status === 'paused') {
       return {
@@ -3299,10 +3351,21 @@ function createOwnedServer(options, stateDir, owner) {
 
     const connectSlotKey = `connect:${wid}`;
     let connectBudgetClaimed = false;
-    const reachOutsideFleet = body.reach === true && state.fleetMode === 'off';
+    const reachOutsideFleet = body.reach === true && leadFleet.mode === 'off';
     const budget = reachOutsideFleet ? { admit: true } : fleetBudget.claim(connectSlotKey, { nativeFallback: true });
     if (!budget.admit) {
       return { ok: false, status: 429, error: 'parallelism_limit', message: `${budget.capacity.summary}.` };
+    }
+    if (!reachOutsideFleet && leadFleet.maxAgents !== null) {
+      const activeForLead = (lead.workers || []).filter((row) => row && row !== w && row.id !== wid && row.status === 'running'
+        && row.parentLeadId === lead.id
+        && row.placement !== 'frontier' && row.placement !== 'teci-api' && row.placement !== 'teci'
+        && row.reach !== true).length;
+      if (activeForLead >= leadFleet.maxAgents) {
+        if (budget?.admit) fleetBudget.release(connectSlotKey);
+        return { ok: false, status: 429, error: 'parallelism_limit',
+          message: `Fleet has ${activeForLead}/${leadFleet.maxAgents} agents in use for this lead.` };
+      }
     }
     connectBudgetClaimed = !reachOutsideFleet;
     let connectGrant = null;
@@ -3354,7 +3417,7 @@ function createOwnedServer(options, stateDir, owner) {
       if (state.actPermission === 'ask') return undoDispatch(approvalRefusal);
       const current = findConnectLeadComputerSync(displayComputerId);
       const placement = connectWorkerComputerAllowed(lead, current, requestedFolder, true);
-      if ((state.fleetMode === 'off' && body.reach !== true) || !isConnectWorkComputerEligible(current)
+      if ((getLeadFleetMode(lead) === 'off' && body.reach !== true) || !isConnectWorkComputerEligible(current)
         || current.computerId !== connectComp.computerId || !placement.allowed || placement.folder !== folder
         || !workerPlacementAllowed(lead, displayComputerId, folder)) {
         return undoDispatch({ ok: false, status: 400, error: 'worker_computer_not_allowed', message: 'Connect worker placement changed before dispatch.' });
@@ -3429,6 +3492,7 @@ function createOwnedServer(options, stateDir, owner) {
             const knowledgeOpts = remoteTurnKnowledgeOptions(lead, computerName);
             let effectiveWorkerProvider = provider;
             let effectiveWorkerModel = model;
+            let effectiveWorkerEffort = effort;
             const reverseMcpCapabilities = connectReverseMcpCapabilities(connectComp);
             const capable = knowledgeCapableOnConnect(effectiveWorkerProvider, connectComp.platform, { reverseMcpCapabilities });
             if (!capable.ok) {
@@ -3451,7 +3515,14 @@ function createOwnedServer(options, stateDir, owner) {
                   && peerHasCand(cand));
               if (knowledgeOpts.knowledgePolicy !== 'notice' && altCandidates.length > 0) {
                 effectiveWorkerProvider = altCandidates[0];
-                effectiveWorkerModel = undefined;
+                if (effectiveWorkerProvider === 'antigravity') {
+                  const altLaunch = connectLaunchModel('antigravity', defaultModels.antigravity, requestedEffort);
+                  effectiveWorkerModel = altLaunch.model || undefined;
+                  effectiveWorkerEffort = altLaunch.effort || undefined;
+                } else {
+                  effectiveWorkerModel = undefined;
+                  effectiveWorkerEffort = requestedEffort;
+                }
                 w.logs.push(`[connect] ${provider} on ${computerName} cannot attach Knowledge (${capable.reason}); running worker on ${effectiveWorkerProvider} with Knowledge.`);
               } else {
                 // The remote runtime cannot carry MCP for this provider: strict refuses visibly; notice runs without it.
@@ -3465,7 +3536,7 @@ function createOwnedServer(options, stateDir, owner) {
               computerId: connectComp.computerId,
               provider: effectiveWorkerProvider,
               model: effectiveWorkerModel,
-              effort,
+              effort: effectiveWorkerEffort,
               mode,
               folder,
             });
@@ -3778,7 +3849,7 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   function twinModeApplies(lead) {
-    return state.fleetMode === 'twin' && Boolean(lead) && !lead.twinOf && lead.provider !== 'teci';
+    return Boolean(lead) && !lead.twinOf && lead.provider !== 'teci' && getLeadFleetMode(lead) === 'twin';
   }
 
   function ensureTwinLead(lead) {
@@ -3829,7 +3900,9 @@ function createOwnedServer(options, stateDir, owner) {
       pendingHandoffContext: null,
       status: 'ready',
       mode: 'READ',
-      parallelism: lead.parallelism,
+      parallelism: 'normal',
+      fleetCustomLimit: null,
+      fleetModePinned: true,
       unread: 0,
       offloadPct: 0,
       tokensSavedK: 0,
@@ -6168,6 +6241,239 @@ function createOwnedServer(options, stateDir, owner) {
     for (const key of ['inputTokens', 'outputTokens', 'cachedTokens']) total[key] += usage[key] || 0;
   }
 
+  const teOrch = createLeadOrchestrator({
+    teloginsStore,
+    resolveModel,
+    installedVendors: (cid) => availableSubscriptionVendors(cid),
+    teOrchApiUrl: options.teOrchApiUrl || '',
+    timeoutMs: options.teOrchTimeoutMs,
+    fetchImpl: options.teOrchFetchImpl || options.fetchImpl || globalThis.fetch,
+  });
+  const teRoutingLeads = new Set();
+
+  function switchLeadRoute(lead, next = {}, { by = 'operator', reason = null, customProvider = null, preserveTe = false } = {}) {
+    const prevProvider = lead.provider;
+    const prevCustomProviderId = lead.customProviderId || null;
+    const prevProviderMeta = getLeadProviderMeta(lead);
+    const prevModel = lead.model;
+    const prevEffort = lead.effort;
+
+    if (next.provider === 'custom' && customProvider) {
+      lead.provider = 'custom';
+      lead.customProviderId = customProvider.id;
+      lead.customProviderLabel = customProvider.label;
+      const nextModel = next.model || customProvider.model;
+      lead.model = nextModel;
+      lead.modelLabel = nextModel;
+      lead.modelShort = shortenModelLabel(nextModel, customProvider.label);
+      lead.modelEfforts = [];
+      if (next.effort) lead.effort = next.effort;
+    } else if (next.provider) {
+      lead.provider = next.provider;
+      lead.customProviderId = null;
+      lead.customProviderLabel = null;
+      const resolved = resolveModel(next.provider, next.model || null);
+      lead.model = resolved.id;
+      lead.modelLabel = resolved.label;
+      lead.modelShort = resolved.short;
+      lead.modelEfforts = [...(resolved.efforts || [])];
+      lead.effort = effectiveEffort(resolved, next.effort ?? lead.effort);
+    }
+    if (!preserveTe) {
+      delete lead.te;
+    } else if (lead.te?.kind === TE_ORCH_CHOICE_ID) {
+      lead.accountId = null;
+      resetLeadTeSession(lead.te);
+      lead.te.rotations = (Number(lead.te.rotations) || 0) + 1;
+      lead.te.last = {
+        at: nowIso(),
+        action: 'move',
+        reason: reason || 'provider-move',
+        from: { provider: prevProvider, model: prevModel, effort: prevEffort },
+        to: { provider: lead.provider, model: lead.model, effort: lead.effort },
+      };
+    }
+    delete lead.cliSession;
+    lead.cliSessionId = null;
+    lead.providerSessionId = null;
+    lead.threadId = null;
+    const handoffFrom = typeof lead.pendingHandoffFrom === 'string' ? lead.pendingHandoffFrom : prevProviderMeta.name;
+    if (Array.isArray(lead.messages) && lead.messages.length > 0) {
+      lead.pendingHandoffContext = buildHandoffContext(lead, handoffFrom, STATE_HANDOFF_OPTS);
+      if (lead.pendingHandoffContext || leadIsBusy(lead)) lead.pendingHandoffFrom = handoffFrom;
+      else delete lead.pendingHandoffFrom;
+    } else {
+      delete lead.pendingHandoffFrom;
+    }
+    const nextProviderMeta = getLeadProviderMeta(lead);
+    const ts = nowIso();
+    const fromTag = prevProvider === 'custom' && prevCustomProviderId ? `custom:${prevCustomProviderId}` : prevProvider;
+    const toTag = lead.provider === 'custom' && lead.customProviderId ? `custom:${lead.customProviderId}` : lead.provider;
+    const switchNote = leadIsBusy(lead)
+      ? 'context will hand off once current turn finishes'
+      : 'context handed off';
+    const text = by === 'te-orch'
+      ? `${TE_ORCH_LABEL} moved this conversation to ${nextProviderMeta.name} · ${lead.modelLabel || lead.model} (${reason || 'route update'}; ${switchNote})`
+      : `Switched lead → ${nextProviderMeta.name} · ${lead.modelLabel || lead.model} (${switchNote})`;
+    if (!Array.isArray(lead.messages)) lead.messages = [];
+    lead.messages.push({
+      id: `m_${crypto.randomBytes(4).toString('hex')}`,
+      role: 'system',
+      kind: 'handoff',
+      ts,
+      at: ts,
+      text,
+      fromProvider: fromTag,
+      toProvider: toTag,
+      model: lead.model,
+    });
+    ensureLeadFields(lead);
+    store.appendEvent({
+      type: by === 'te-orch' ? 'lead_te_decision' : 'lead_vendor_switched',
+      leadId: lead.id,
+      ...(by === 'te-orch' ? { action: 'move', reason: reason || 'provider-move' } : {}),
+      fromProvider: fromTag,
+      toProvider: toTag,
+      model: lead.model,
+      hasHandoffContext: Boolean(lead.pendingHandoffContext),
+    });
+  }
+
+  async function teBeforeTurn(lead, { text = '', opts = {}, isQueued = false } = {}) {
+    if (!lead?.te || lead.te.kind !== TE_ORCH_CHOICE_ID) return null;
+    if (state.execMode !== 'live-cli' || !teOrch?.enabled) return null;
+    if (opts.signInWorkflowPrompt || opts.browserSignIn || opts.localWebsiteTask) return null;
+    const isNativeSlash = Boolean(!opts.goalTurn && (opts.nativeSlash || (typeof text === 'string' && text.startsWith('/') && parseNativeSlashInvocation(text))));
+    if (isNativeSlash) return null;
+
+    const nativeGoal = Boolean(lead.goal && lead.goal.status === 'running' && lead.goal.mode !== 'harness');
+    const hasLoopOrSched = Boolean(
+      (lead.loop && lead.loop.status === 'running')
+      || (lead.scheduler && lead.scheduler.status === 'running')
+    );
+    const pendingApprovals = approvalBroker.list().some((a) => a && a.leadId === lead.id && a.status === 'pending');
+    const openAsks = Array.isArray(lead.asks) && lead.asks.some((a) => a && a.status === 'open');
+    const queuedBehind = Math.max(0, (lead.queue?.length || 0) - (isQueued ? 1 : 0));
+    const pendingWorkers = (lead.workers || []).some((w) => w && ['queued', 'running', 'waiting-for-resources'].includes(w.status));
+    const decision = await teOrch.beforeTurn(lead, {
+      text,
+      mode: opts.mode || lead.mode || 'ACT',
+      effort: opts.teEffort ?? lead.te.effort,
+      fleetMode: getLeadFleetMode(lead),
+      blockers: {
+        queued: queuedBehind,
+        hasOtherOpen: Boolean(pendingApprovals || openAsks || lead.signInWorkflow),
+        hasActiveWork: Boolean(nativeGoal || hasLoopOrSched || pendingWorkers),
+        nativeGoal,
+      },
+    });
+    if (!decision || decision.action === 'stay') {
+      if (decision?.authNotice && lead.te) {
+        lead.te.last = { ...(lead.te.last || {}), at: nowIso(), action: 'stay', source: decision.source, reason: decision.reason, authNotice: decision.authNotice };
+      }
+      return { ...decision, changed: false };
+    }
+
+    const from = { provider: lead.provider, model: lead.model, effort: lead.effort };
+    if (decision.action === 'retune' && decision.route) {
+      const resolved = resolveModel(lead.provider, decision.route.model);
+      lead.model = resolved.id;
+      lead.modelLabel = resolved.label;
+      lead.modelShort = resolved.short;
+      lead.modelEfforts = [...(resolved.efforts || [])];
+      lead.effort = effectiveEffort(resolved, decision.route.effort);
+      lead.te.last = {
+        at: nowIso(),
+        action: 'retune',
+        source: decision.source,
+        reason: decision.reason,
+        from,
+        to: { provider: lead.provider, model: lead.model, effort: lead.effort },
+        ...(decision.authNotice ? { authNotice: decision.authNotice } : {}),
+      };
+      store.appendEvent({
+        type: 'lead_te_decision',
+        leadId: lead.id,
+        action: 'retune',
+        reason: decision.reason,
+        from,
+        to: lead.te.last.to,
+      });
+      return { ...decision, changed: true };
+    }
+
+    if (decision.action === 'move' && decision.route) {
+      switchLeadRoute(lead, decision.route, { by: 'te-orch', reason: decision.reason, preserveTe: true });
+      if (decision.authNotice && lead.te?.last) lead.te.last.authNotice = decision.authNotice;
+      if (decision.source && lead.te?.last) lead.te.last.source = decision.source;
+      return { ...decision, changed: true, moved: true };
+    }
+
+    if (decision.action === 'rollover') {
+      const provMeta = getLeadProviderMeta(lead);
+      if (decision.route?.model || decision.route?.effort) {
+        const resolved = resolveModel(lead.provider, decision.route.model || lead.model);
+        lead.model = resolved.id;
+        lead.modelLabel = resolved.label;
+        lead.modelShort = resolved.short;
+        lead.modelEfforts = [...(resolved.efforts || [])];
+        lead.effort = effectiveEffort(resolved, decision.route.effort ?? lead.effort);
+      }
+      delete lead.cliSession;
+      lead.cliSessionId = null;
+      lead.providerSessionId = null;
+      lead.threadId = null;
+      if (Array.isArray(lead.messages) && lead.messages.length > 0) {
+        lead.pendingHandoffContext = buildHandoffContext(lead, provMeta.name, STATE_HANDOFF_OPTS);
+        lead.pendingHandoffFrom = provMeta.name;
+      }
+      resetLeadTeSession(lead.te);
+      lead.te.rotations = (Number(lead.te.rotations) || 0) + 1;
+      lead.te.last = {
+        at: nowIso(),
+        action: 'rollover',
+        source: decision.source,
+        reason: decision.reason,
+        from,
+        to: { provider: lead.provider, model: lead.model, effort: lead.effort },
+        ...(decision.authNotice ? { authNotice: decision.authNotice } : {}),
+      };
+      const ts = nowIso();
+      if (!Array.isArray(lead.messages)) lead.messages = [];
+      lead.messages.push({
+        id: `m_${crypto.randomBytes(4).toString('hex')}`,
+        role: 'system',
+        kind: 'handoff',
+        ts,
+        at: ts,
+        text: `${TE_ORCH_LABEL} started a fresh session on ${provMeta.name} · ${lead.modelLabel || lead.model} (${decision.reason}; context handed off)`,
+        fromProvider: lead.provider,
+        toProvider: lead.provider,
+        model: lead.model,
+      });
+      store.appendEvent({
+        type: 'lead_te_decision',
+        leadId: lead.id,
+        action: 'rollover',
+        reason: decision.reason,
+        from,
+        to: lead.te.last.to,
+      });
+      return { ...decision, changed: true, rolledOver: true };
+    }
+
+    if (decision.action === 'wait') {
+      store.appendEvent({
+        type: 'lead_te_decision',
+        leadId: lead.id,
+        action: 'wait',
+        reason: decision.reason,
+      });
+      return { ...decision, changed: false };
+    }
+    return { ...decision, changed: false };
+  }
+
   function recordObservedMetrics(lead, confirmed) {
     if (!lead) return;
     lead.totalTurns = (Number(lead.totalTurns) || 0) + 1;
@@ -6735,7 +7041,11 @@ function createOwnedServer(options, stateDir, owner) {
     const existingFleet = fleetBudget.policy();
     const migratedLimits = normalizeFleetLimits(existingFleet?.limits ?? state.fleetLimits);
     const migratedFleet = existingFleet
-      ? fleetPolicy({ fleetMode: existingFleet.mode, fleetCustomLimit: existingFleet.customLimit, fleetLimits: migratedLimits }, { migrate: false })
+      ? fleetPolicy({
+          fleetMode: existingFleet.defaultMode ?? existingFleet.mode,
+          fleetCustomLimit: Object.hasOwn(existingFleet, 'defaultCustomLimit') ? existingFleet.defaultCustomLimit : existingFleet.customLimit,
+          fleetLimits: migratedLimits,
+        }, { migrate: false })
       : fleetPolicy({ ...state, fleetLimits: migratedLimits });
     const migratedTeci = teciNodesPolicy(
       {
@@ -7780,10 +8090,12 @@ function createOwnedServer(options, stateDir, owner) {
       const spillDraft = { ...draft };
       if (typeof spillDraft.folder === 'string' && spillDraft.folder.trim() === leadWsNorm) delete spillDraft.folder;
       if (typeof spillDraft.workspace === 'string' && spillDraft.workspace.trim() === leadWsNorm) delete spillDraft.workspace;
+      const spillIgnoreFleetOff = state.automaticComputeManagement !== false;
       const alt = await resolveAutoWorkerTarget({
         lead,
         body: spillDraft,
         delegation: worker.dispatchSource === 'lead',
+        ignoreFleetOff: spillIgnoreFleetOff,
       }).catch(() => null);
       const altAllowUnmeasured = Boolean(alt?.connectComp)
         && resolveLaunchLimits(state, { computerId: alt.computerId, workspaceId: lead.workspaceId }).maxCpuPercent === DEFAULT_MAX_CPU_PERCENT;
@@ -7798,6 +8110,7 @@ function createOwnedServer(options, stateDir, owner) {
             ...spillDraft,
             ...(alt.folder ? { folder: alt.folder, workspace: undefined } : {}),
             placementDecision: alt.decision,
+            ...(spillIgnoreFleetOff ? { reach: true } : {}),
           }, spillDelegation);
           if (spilled.ok) {
             record.pending = false;
@@ -8192,7 +8505,39 @@ function createOwnedServer(options, stateDir, owner) {
 
   function drainLeadQueue(lead, { startupPreview = false } = {}) {
     const item = lead.queue?.[0];
-    if (!item || (!runtimeReady && !startupPreview) || !leadIsAvailable(lead) || leadIsBusy(lead)) return;
+    if (!item || (!runtimeReady && !startupPreview) || !leadIsAvailable(lead) || leadIsBusy(lead) || teRoutingLeads.has(lead.id)) return;
+    if (lead.te?.kind === TE_ORCH_CHOICE_ID && teOrch?.enabled && state.execMode === 'live-cli') {
+      teRoutingLeads.add(lead.id);
+      return (async () => {
+        try {
+          let teDecision = null;
+          if (!item.wait && !item.attempt) {
+            teDecision = await teBeforeTurn(lead, { text: item.text, opts: item.opts || {}, isQueued: true });
+          }
+          if (closing || lead.queue?.[0] !== item || !leadIsAvailable(lead) || leadIsBusy(lead)) return;
+          let prePickedBinding = null;
+          if (item.wait) {
+            const curRoute = leadTurnRoute(lead);
+            const sw = Boolean(item.route) && routeModelChanged(curRoute, item.route);
+            const probePick = pickParkedSubscription(sw ? { ...item.wait, provider: lead.provider } : item.wait);
+            if (!probePick) return;
+            prePickedBinding = await teOrch.onLimit(lead, probePick, {
+              mode: item.opts?.mode || lead.mode || 'ACT',
+              effort: item.opts?.teEffort ?? lead.te.effort,
+              fleetMode: getLeadFleetMode(lead),
+            });
+          }
+          if (closing || lead.queue?.[0] !== item || !leadIsAvailable(lead) || leadIsBusy(lead)) return;
+          return finishDrainLeadQueue(lead, item, { startupPreview, teDecision, prePickedBinding });
+        } finally {
+          teRoutingLeads.delete(lead.id);
+        }
+      })().catch(() => {});
+    }
+    return finishDrainLeadQueue(lead, item, { startupPreview, teDecision: null, prePickedBinding: null });
+  }
+
+  function finishDrainLeadQueue(lead, item, { startupPreview = false, teDecision = null, prePickedBinding = null } = {}) {
     const placement = workerComputerAllowed(lead, lead.computerId || LOCAL_COMPUTER_ID);
     if (!placement.allowed && !placement.awaiting) {
       if (deferQueuedTurnForConnectCatalog(lead)) return;
@@ -8224,6 +8569,7 @@ function createOwnedServer(options, stateDir, owner) {
     // A parked turn prefers the newly selected vendor; TELogins still picks the account.
     const picked = item.wait ? pickParkedSubscription(switched ? { ...item.wait, provider: lead.provider } : item.wait) : null;
     if (item.wait && !picked) return;
+    if (item.wait && picked && prePickedBinding) picked.binding = prePickedBinding;
     if (item.wait && (!lead.messages.some(({ id }) => id === item.wait.replyId)
       || !lead.messages.some(({ id }) => id === item.wait.userId)
       || !lead.workers.some(({ id }) => id === item.wait.workerId))) {
@@ -8239,7 +8585,8 @@ function createOwnedServer(options, stateDir, owner) {
       holdQueuedTurn(lead, item, grant.message);
       return;
     }
-    const turnItem = switched ? rebindQueuedTurn(lead, item, route) : item;
+    const teRebind = Boolean(lead.te?.kind === TE_ORCH_CHOICE_ID && !item.wait && !item.attempt && (teDecision?.changed || item.opts?.model !== lead.model || item.opts?.effort !== lead.effort));
+    const turnItem = (switched || teRebind) ? rebindQueuedTurn(lead, item, route) : item;
     const attempt = stageLeadTurn(lead, item.text, turnItem.opts, turnItem, picked, grant.release, grant.spillTarget || null);
     if (!store.saveSync(state)) {
       attempt.rollback();
@@ -8994,7 +9341,10 @@ function createOwnedServer(options, stateDir, owner) {
           ...(item.statusLine ? { statusLine: item.statusLine } : {}) };
       }
       const result = { leadId: lead.id };
-      const attempt = stageLeadTurn(lead, text, { ...opts, skipInitialBroadcast: broadcastBatch }, null, null, grant.release, grant.spillTarget || null);
+      const stageOpts = lead.te?.kind === TE_ORCH_CHOICE_ID
+        ? { ...opts, model: lead.model, effort: lead.effort, skipInitialBroadcast: broadcastBatch }
+        : { ...opts, skipInitialBroadcast: broadcastBatch };
+      const attempt = stageLeadTurn(lead, text, stageOpts, null, null, grant.release, grant.spillTarget || null);
       rollbacks.push(attempt.rollback);
       starts.push(() => Object.assign(result, attempt.start()));
       if (request.id && !broadcastBatch) Object.assign(result, attempt.receipt);
@@ -9647,7 +9997,8 @@ function createOwnedServer(options, stateDir, owner) {
     // Every busy turn supports steering: either natively in-place ('native') or by interrupting and launching immediately ('interrupt').
     const run = lead.status === 'working' ? activeRuns.get(lead.id) : null;
     const teciPol = currentTeciNodesPolicy(state);
-    return { ...view, parallelism: state.fleetMode, speed: legacySpeedFor(state.fleetMode), agents: teciPol.effectiveNodes, workers: (lead.workers || []).map(clientWorkerView), queue: summarizeLeadQueue(lead), pendingWorkerResults: workerResults,
+    const leadFleet = getLeadFleetPolicy(lead);
+    return { ...view, parallelism: leadFleet.mode, fleetMode: leadFleet.mode, fleetCustomLimit: leadFleet.customLimit, fleetModePinned: Boolean(lead.fleetModePinned), speed: legacySpeedFor(leadFleet.mode), agents: teciPol.effectiveNodes, workers: (lead.workers || []).map(clientWorkerView), queue: summarizeLeadQueue(lead), pendingWorkerResults: workerResults,
       ...(waits.length ? { parkedTurns: waits } : {}),
       ...(run ? { steerable: true, steerMode: run.driver?.steerableTurnId ? 'native' : 'interrupt' } : {}) };
   }
@@ -9757,6 +10108,7 @@ function createOwnedServer(options, stateDir, owner) {
       apiStatus,
       apiClient: apiClientDetail,
       teciApiEnabled: teloginsStore.isTeciApiEnabled(),
+      te: teOrch.buildStateTe({ computerId: LOCAL_COMPUTER_ID, apiOn: teloginsStore.isTeciApiEnabled(), installedOverride: localClisMap(telogins) }),
       byoLocal: telogins.byoLocal,
       connect: telogins.connect,
       passkeySharing: passkeySharingManager.getPublicState(),
@@ -9925,14 +10277,14 @@ function createOwnedServer(options, stateDir, owner) {
       return { env: { TEHARNESS_MCP_CONFIG: catalog }, isolatedKnowledge: true, disableSubagents: true, promptSuffix: '' };
     }
     const mcpEnv = {};
-    const fleet = fleetPolicy(state);
+    const fleet = getLeadFleetPolicy(lead);
     const leadParallelism = fleet.mode;
     const fleetSummary = fleetHubBridge.getQuickSummary();
     const computerCount = Math.max(1, Number(fleetSummary?.computersCount || 1));
     const teciPol = currentTeciNodesPolicy(state);
     const activationPreset = state.activationLayer?.preset || 'auto';
     const fxSignal = fxSignalForFleet(leadParallelism, {
-      effort: lead.effort,
+      effort: lead.te?.kind === TE_ORCH_CHOICE_ID ? (lead.te.effort || 'auto') : lead.effort,
       fleetLimits: state.fleetLimits,
       customLimit: fleet.customLimit,
       computerCount,
@@ -10411,7 +10763,7 @@ function createOwnedServer(options, stateDir, owner) {
     buildHandoffContext,
     workerPlacementAllowed,
     onWorkerTerminal: (lead, worker) => deliverWorkerResultToLead(state.leads.find((row) => row.id === lead.id), worker),
-    getFleetPolicy: () => fleetPolicy(state),
+    getFleetPolicy: (targetLead) => targetLead ? getLeadFleetPolicy(targetLead) : fleetPolicy(state),
     getTeciNodesPolicy: () => currentTeciNodesPolicy(state),
     onTeciSlotReleased: () => { void runResourceSweep().catch(() => {}); },
     fleetBudget,
@@ -10947,6 +11299,18 @@ function createOwnedServer(options, stateDir, owner) {
       finalizeAssistantToolEvents(assistantMsg, toolOk);
       if (failover) assistantMsg.failover = failover;
       if (routeBadge) assistantMsg.routeBadge = routeBadge;
+      if (lead.te?.kind === TE_ORCH_CHOICE_ID && !parked && !stoppedOnLimit && !refused && !offloaded) {
+        if (ok) {
+          const usedEff = workerObj.effort || lead.effort || '';
+          assistantMsg.routeBadge = `${TE_ORCH_LABEL} · ${assistantMsg.providerLabel || assistantMsg.provider}${assistantMsg.modelLabel ? ` · ${assistantMsg.modelLabel}` : ''}${usedEff ? ` · ${usedEff}` : ''}`;
+        }
+        teOrch?.afterTurn(lead, {
+          promptChars: String(promptText || '').length,
+          replyChars: String(replyText || '').length,
+          inputTokens: Number(usage?.inputTokens || 0),
+          ok: Boolean(ok),
+        });
+      }
       if (reason === 'time_limit') assistantMsg.turnStatus = 'stopped: turn time limit';
       if (providerWaitTimeout) {
         assistantMsg.turnStatus = 'stopped: provider did not answer';
@@ -11351,9 +11715,7 @@ function createOwnedServer(options, stateDir, owner) {
           turn.externalApi = true;
           await saveBeforeDispatch();
           if (teciRun.cancelled || closing) return;
-          const teciEffort = ['low', 'medium', 'high'].includes(effort)
-            ? effort
-            : (resolvedModel?.defaultEffort || 'medium');
+          const teciEffort = normalizeTeciEffort(effort, resolvedModel?.defaultEffort || TECI_DEFAULT_EFFORT);
           const res = await apiClient.complete({
             messages: [{ role: 'user', content: effectivePrompt }],
             maxTokens: 4096,
@@ -12101,6 +12463,18 @@ function createOwnedServer(options, stateDir, owner) {
       providers: availableSubscriptionVendors(computerId),
       excludeIds: [...triedAccountIds],
     });
+    const pickContinuationForLead = async () => {
+      const next = pickContinuation();
+      if (next?.account && lead.te?.kind === TE_ORCH_CHOICE_ID && teOrch?.enabled) {
+        const binding = await teOrch.onLimit(lead, next, {
+          mode,
+          effort: turn.opts?.teEffort ?? lead.te.effort,
+          fleetMode: getLeadFleetMode(lead),
+        });
+        if (binding) next.binding = binding;
+      }
+      return next;
+    };
 
     const runRecord = {
       leadId: lead.id,
@@ -12249,9 +12623,11 @@ function createOwnedServer(options, stateDir, owner) {
       driverSpec = DRIVER_SPECS[provider];
       const sameAsInitialProvider = provider === initialLeadProvider;
       const sameProvider = provider === lead.provider;
-      const resolvedModel = modelOverride || (recoveredSession ? resolveModel(provider, recoveredSession.modelId)
-        : (sameAsInitialProvider ? requestedModel : resolveModel(provider, sameProvider ? lead.model : null)));
-      const eff = effectiveEffort(resolvedModel, recoveredSession?.effort ?? (sameAsInitialProvider ? effort : lead.effort));
+      const pickedBinding = picked?.binding || null;
+      const resolvedModel = modelOverride || (pickedBinding?.model ? resolveModel(provider, pickedBinding.model)
+        : (recoveredSession ? resolveModel(provider, recoveredSession.modelId)
+        : (sameAsInitialProvider ? requestedModel : resolveModel(provider, sameProvider ? lead.model : null))));
+      const eff = effectiveEffort(resolvedModel, pickedBinding?.effort ?? recoveredSession?.effort ?? (sameAsInitialProvider ? effort : lead.effort));
       const cliModelId = provider === 'ollama'
         ? (teloginsStore.getByoLocalModel() || resolvedModel.id)
         : launchModelId(resolvedModel, eff);
@@ -12266,6 +12642,7 @@ function createOwnedServer(options, stateDir, owner) {
       // persist the switched route on the lead itself so both TUI and Web sidebars update immediately.
       const prevLeadProvider = lead.provider;
       const prevLeadModel = lead.model;
+      const prevLeadEffort = lead.effort;
       const prevLeadAccountId = lead.accountId || null;
       const switchedProvider = Boolean(from && provider && provider !== lead.provider);
       const switchedModel = Boolean((from || modelOverride) && resolvedModel?.id && resolvedModel.id !== lead.model);
@@ -12286,6 +12663,34 @@ function createOwnedServer(options, stateDir, owner) {
         lead.modelEfforts = [...(resolvedModel.efforts || [])];
         lead.effort = eff;
         lead.speedTier = cliSpeedTier;
+        if (switchedProvider && lead.te?.kind === TE_ORCH_CHOICE_ID) {
+          resetLeadTeSession(lead.te);
+          lead.te.rotations = (Number(lead.te.rotations) || 0) + 1;
+          lead.te.last = {
+            at: nowIso(),
+            action: 'move',
+            reason: from?.reason || 'limit_reached',
+            from: { provider: prevLeadProvider, model: prevLeadModel, effort: prevLeadEffort },
+            to: { provider: lead.provider, model: lead.model, effort: lead.effort },
+          };
+          const fromName = instanceProviders[prevLeadProvider]?.name || prevLeadProvider;
+          const resetBit = from?.resetsAtText ? ` until ${from.resetsAtText}` : '';
+          const ts = nowIso();
+          const moveRow = {
+            id: `m_${crypto.randomBytes(4).toString('hex')}`,
+            role: 'system',
+            kind: 'handoff',
+            ts,
+            at: ts,
+            text: `${TE_ORCH_LABEL} moved this conversation to ${attemptProv.name} · ${resolvedModel.label} (${fromName} usage limit${resetBit}; context handed off)`,
+            fromProvider: prevLeadProvider,
+            toProvider: lead.provider,
+            model: lead.model,
+          };
+          const insertAt = currentMsg ? lead.messages.indexOf(currentMsg) : lead.messages.indexOf(assistantMsg);
+          if (insertAt >= 0) lead.messages.splice(insertAt, 0, moveRow);
+          else lead.messages.push(moveRow);
+        }
         ensureLeadFields(lead);
         syncProvidersFromTelogins();
         store.appendEvent({
@@ -12317,7 +12722,9 @@ function createOwnedServer(options, stateDir, owner) {
           ? (context ? `${context}\n\n${promptHeading}:\n${activePromptText}` : effectivePrompt)
           : continuationPrompt(activePromptText, context);
         assistantMsg.handoffInjected = Boolean(context) || from.attempted;
-        assistantMsg.routeBadge = `Subscription continuation · ${attemptProv.name}`;
+        assistantMsg.routeBadge = lead.te?.kind === TE_ORCH_CHOICE_ID
+          ? `${TE_ORCH_LABEL} · ${attemptProv.name}`
+          : `Subscription continuation · ${attemptProv.name}`;
         routeHandoffPrepared = true;
         previousText = assistantMsg.timeLimit || turn.stallRecoveryUsed ? assistantMsg.text : '';
         assistantMsg.text = previousText;
@@ -12482,7 +12889,7 @@ function createOwnedServer(options, stateDir, owner) {
         model: cliModelId || lead.model || null,
         mode,
         effort: cliEffort || eff || null,
-        parallelism: normalizeParallelism(lead.parallelism, lead.speed),
+        parallelism: getLeadFleetMode(lead),
         isolatedKnowledge: Boolean(delegation.isolatedKnowledge),
         isFirstTurn: !priorThread,
         isRecovery: Boolean(recovery || from || modelOverride),
@@ -12971,7 +13378,50 @@ function createOwnedServer(options, stateDir, owner) {
         }
         if (attemptFinished || runRecord.recovering || completed || closing) return { interrupted: false };
         store.appendEvent({ type: 'lead_stall_stopped', leadId: lead.id, turnId: assistantMsg.id, provider });
-        if (!resume || recoveryAttempted || !acceptedThread || !canResume) {
+        if (!resume || !canResume) {
+          return interruptLead(lead, reason, { cause: 'stall' });
+        }
+        if (recoveryAttempted) {
+          if (lead.te?.kind === TE_ORCH_CHOICE_ID && !turn.teFreshAttemptUsed && mode === 'READ' && teOrch?.enabled) {
+            const verdict = await teOrch.onStall(lead, {
+              mode,
+              nativeVerified: true,
+              mutationReconciled: true,
+              stallFreshUsed: false,
+            });
+            if (verdict === 'fresh-attempt') {
+              turn.teFreshAttemptUsed = true;
+              runRecord.recovering = true;
+              attemptFinished = true;
+              const freshNote = `${reason}. Starting one fresh ${TE_ORCH_LABEL} attempt.`;
+              assistantMsg.text = [assistantMsg.text, freshNote].filter(Boolean).join('\n\n');
+              const ready = await prepareRetry().catch(() => false);
+              runRecord.recovering = false;
+              if (!ready || closing || completed || runRecord.cancelled || activeRuns.get(lead.id) !== runRecord) {
+                await finishRefusedContinuation('stall', 'Could not confirm CLI shutdown');
+                return { resumed: false };
+              }
+              delete lead.cliSession;
+              lead.cliSessionId = null;
+              lead.providerSessionId = null;
+              lead.threadId = null;
+              store.appendEvent({ type: 'lead_te_decision', leadId: lead.id, action: 'fresh-attempt', reason: 'rotated_stall_recovery' });
+              const bound = teloginsStore.pickCliAccount(provider, cliAccount?.id ?? null, computerId, {
+                affinityId: cliAccount?.id, reserve: true,
+              });
+              const nextPicked = bound?.account ? { ...bound, provider } : { provider, account: cliAccount || null };
+              launchAttempt(nextPicked, {
+                fromProvider: provider,
+                reason: 'stall_fresh_attempt',
+                attempted: true,
+                handoff: assistantMsg.text ? scrubSecrets(assistantMsg.text).slice(-6000) : null,
+              });
+              return { resumed: true, freshAttempt: true };
+            }
+          }
+          return interruptLead(lead, reason, { cause: 'stall' });
+        }
+        if (!acceptedThread) {
           return interruptLead(lead, reason, { cause: 'stall' });
         }
         recoveryAttempted = turn.stallRecoveryUsed = true;
@@ -13063,9 +13513,9 @@ function createOwnedServer(options, stateDir, owner) {
         syncProvidersFromTelogins();
         if (!authFailure) auditLimit(provider, info);
         if (cliAccount) triedAccountIds.add(cliAccount.id);
-        subscriptionRetry = prepareRetry().then((ready) => {
+        subscriptionRetry = prepareRetry().then(async (ready) => {
           if (!ready) return;
-          const next = pickContinuation();
+          const next = await pickContinuationForLead();
           if (next.account) launchAttempt(next, { ...makeSubscriptionWait({ provider, limitInfo: info, resetsAt: info.resetsAt, attempted: true }), resetsAtText: info.resetsAtText });
           else return parkTurn(provider, info, next, true);
         }).catch((err) => finishOnce({ ok: false, text: scrubSecrets(err.message) }));
@@ -13857,7 +14307,7 @@ function createOwnedServer(options, stateDir, owner) {
       const unavailable = bound.limitedAccount || bound.allLimited || bound.needsSignIn;
       const info = unavailable ? describeUnavailableAccount(bound)
         : { reasonKind: 'subscription-unavailable', reason: 'Saved subscription unavailable' };
-      const next = pickContinuation();
+      const next = await pickContinuationForLead();
       if (next.account) {
         // Subscription failover owns the route and records its own continuation.
         turn.watchdog.pending = false;
@@ -13928,10 +14378,32 @@ function createOwnedServer(options, stateDir, owner) {
     if (picked.limitedAccount || picked.allLimited || picked.needsSignIn) {
       const limitInfo = describeUnavailableAccount(picked);
       if (!picked.needsSignIn) auditLimit(lead.provider, limitInfo);
-      const next = pickContinuation();
-      if (next.account) launchAttempt(next, makeSubscriptionWait({ provider: lead.provider, limitInfo, resetsAt: limitInfo.resetsAt }));
-      else parkTurn(lead.provider, limitInfo, next, false);
+      const launchOrPark = (next) => {
+        if (next.account) launchAttempt(next, makeSubscriptionWait({ provider: lead.provider, limitInfo, resetsAt: limitInfo.resetsAt }));
+        else parkTurn(lead.provider, limitInfo, next, false);
+      };
+      if (lead.te?.kind === TE_ORCH_CHOICE_ID && teOrch?.enabled) {
+        pickContinuationForLead().then(launchOrPark).catch((err) => finishOnce({ ok: false, text: scrubSecrets(err?.message || 'Continuation failed') }));
+      } else {
+        launchOrPark(pickContinuation());
+      }
     } else if (picked.pinnedUnavailable || (picked.known && !picked.account)) {
+      const launchOrFail = (next) => {
+        if (next.account) {
+          const from = makeSubscriptionWait({ provider: lead.provider,
+            limitInfo: { reasonKind: 'subscription-unavailable', reason: 'Configured subscription unavailable' } });
+          launchAttempt(next, from);
+          return;
+        }
+        finishOnce({
+          ok: false,
+          text: `**${prov.name}:** no selected subscription is enabled and available on **${computerName}**. Check TELogins or select another subscription.`,
+        });
+      };
+      if (lead.te?.kind === TE_ORCH_CHOICE_ID && teOrch?.enabled) {
+        pickContinuationForLead().then(launchOrFail).catch((err) => finishOnce({ ok: false, text: scrubSecrets(err?.message || 'Continuation failed') }));
+        return;
+      }
       const next = pickContinuation();
       if (next.account) {
         const from = makeSubscriptionWait({ provider: lead.provider,
@@ -14991,12 +15463,24 @@ function createOwnedServer(options, stateDir, owner) {
     const localBlockedForDelegation = !reach && !autoRequested && computerId === LOCAL_COMPUTER_ID
       && state.automaticComputeManagement !== false && body.pinComputer !== true
       && !resources.check({ computerId: LOCAL_COMPUTER_ID, workspaceId: lead.workspaceId }).ok;
+    const delegationSpillIgnoreFleetOff = Boolean(
+      state.automaticComputeManagement !== false
+      && body.pinComputer !== true
+      && (localBlockedForDelegation
+        || (autoRequested && !resources.check({ computerId: LOCAL_COMPUTER_ID, workspaceId: lead.workspaceId }).ok))
+    );
     if ((autoRequested || localBlockedForDelegation) && !requestedKind) {
       const leadWsNorm = typeof lead?.workspace === 'string' ? lead.workspace.trim() : '';
-      const spillBody = localBlockedForDelegation && typeof body.folder === 'string' && body.folder.trim() === leadWsNorm
+      const spillBody = (localBlockedForDelegation || delegationSpillIgnoreFleetOff)
+        && typeof body.folder === 'string' && body.folder.trim() === leadWsNorm
         ? { ...body, folder: '' }
         : body;
-      const resolved = await resolveAutoWorkerTarget({ lead, body: spillBody, delegation: true });
+      const resolved = await resolveAutoWorkerTarget({
+        lead,
+        body: spillBody,
+        delegation: true,
+        ignoreFleetOff: delegationSpillIgnoreFleetOff,
+      });
       if (autoRequested || resolved?.connectComp) {
         autoPlacement = resolved;
         computerId = autoPlacement.computerId || LOCAL_COMPUTER_ID;
@@ -15040,10 +15524,12 @@ function createOwnedServer(options, stateDir, owner) {
       if (!connectComp) {
         return refuse({ status: 404, error: 'computer_not_found', message: 'No Connect computer with that ID is available.' });
       }
+      const spilloverBypassFleetOff = delegationSpillIgnoreFleetOff && Boolean(autoPlacement?.connectComp);
       const out = await dispatchConnectWorker(lead, connectComp, {
         objective: body.task.trim(), mode: run.workerScope?.readOnly ? 'READ' : 'ACT', provider: requestedProvider, accountId: body.accountId,
-        ...(reach ? { reach: true } : {}),
-        model: body.model?.trim(), effort: body.effort, folder: requestedFolder,
+        ...(reach || spilloverBypassFleetOff ? { reach: true } : {}),
+        model: body.model?.trim(), effort: body.effort,
+        folder: (spilloverBypassFleetOff && autoPlacement?.folder) ? autoPlacement.folder : requestedFolder,
         ...(autoPlacement?.decision ? { placementDecision: autoPlacement.decision } : {}),
       }, delegation);
       if (!out.ok) return refuse(out);
@@ -15962,13 +16448,22 @@ function createOwnedServer(options, stateDir, owner) {
         const stubFolder = (Array.isArray(ws?.folders)
           ? ws.folders.find((f) => f?.computerId === stubComputerId && typeof f?.path === 'string' && f.path.trim())?.path?.trim()
           : '') || ws?.path || '';
+        const previewLeadId = (url.searchParams.get('leadId') || '').trim();
+        const previewLead = previewLeadId
+          ? state.leads.find((l) => l.id === previewLeadId)
+          : state.leads.find((l) => l.id === state.activeLeadId);
         const leadStub = {
-          id: 'placement-preview',
+          id: previewLead?.id || 'placement-preview',
           workspaceId: ws?.id || wsId,
           computerId: stubComputerId,
           workspace: stubFolder,
           provider: url.searchParams.get('provider') || 'auto',
           mode: 'ACT',
+          ...(previewLead ? {
+            parallelism: previewLead.parallelism,
+            fleetCustomLimit: previewLead.fleetCustomLimit ?? null,
+            fleetModePinned: Boolean(previewLead.fleetModePinned),
+          } : {}),
         };
         const previewBody = {
           objective: url.searchParams.get('objective') || 'Run independent verification task',
@@ -15981,7 +16476,7 @@ function createOwnedServer(options, stateDir, owner) {
         return sendJson(res, 200, {
           ok: true,
           workspaceId: leadStub.workspaceId,
-          fleetMode: state.fleetMode,
+          fleetMode: getLeadFleetMode(leadStub),
           ignoreFleetOff,
           chosenComputerId: result.computerId,
           chosenLabel: result.connectComp?.label || result.sshComp?.name || displayComputerName(result.computerId),
@@ -16845,6 +17340,12 @@ function createOwnedServer(options, stateDir, owner) {
             ?? (nextCustom !== null ? (isFleetMode(state.fleetMode) ? state.fleetMode : 'normal') : state.fleetMode);
           state.fleetMode = nextMode;
           state.fleetCustomLimit = isFleetMode(nextMode) ? nextCustom : null;
+          for (const row of state.leads || []) {
+            if (row && !row.twinOf && row.fleetModePinned !== true) {
+              row.parallelism = nextMode;
+              row.fleetCustomLimit = state.fleetCustomLimit;
+            }
+          }
         }
         if (validatedFleetLimits) {
           state.fleetLimits = normalizeFleetLimits({ ...state.fleetLimits, ...validatedFleetLimits });
@@ -17127,19 +17628,72 @@ function createOwnedServer(options, stateDir, owner) {
 
         let provider;
         let customProvider = null;
+        const hasExplicitFleetCustom = Object.hasOwn(body, 'fleetCustomLimit');
+        const rawCreateMode = Object.hasOwn(body, 'fleetMode') ? body.fleetMode : body.parallelism;
+        const resolvedCreateMode = rawCreateMode !== undefined && rawCreateMode !== null && String(rawCreateMode).trim() !== ''
+          ? resolveParallelismAlias(rawCreateMode)
+          : (['normal', 'fast', 'ultrafast'].includes(body.speed) ? normalizeParallelism(null, body.speed) : null);
+        if ((rawCreateMode !== undefined && rawCreateMode !== null && String(rawCreateMode).trim() !== '' && !resolvedCreateMode)
+          || (hasExplicitFleetCustom && body.fleetCustomLimit !== null
+            && (!Number.isSafeInteger(body.fleetCustomLimit) || body.fleetCustomLimit <= 0
+              || (resolvedCreateMode && !isFleetMode(resolvedCreateMode))))) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_fleet_mode',
+            message: 'Choose a Fleet mode (off, native, standard, efficient-fast, max-ship, twin) or a positive whole number of agents.' });
+        }
+        const fleetModePinned = Boolean(resolvedCreateMode || hasExplicitFleetCustom);
+        const parallelism = resolvedCreateMode
+          ?? (hasExplicitFleetCustom && body.fleetCustomLimit !== null
+            ? (isFleetMode(state.fleetMode) ? state.fleetMode : 'normal')
+            : state.fleetMode);
+        const leadFleetCustomLimit = fleetModePinned
+          ? (isFleetMode(parallelism) && Number.isSafeInteger(body.fleetCustomLimit) && body.fleetCustomLimit > 0 ? body.fleetCustomLimit : null)
+          : (isFleetMode(parallelism) ? (state.fleetCustomLimit ?? null) : null);
+        let initialTeState = null;
         if (isCustom) {
           customProvider = customProvidersList.find((c) => c.id === requestedCustomId) || null;
           if (!customProvider) {
             return sendJson(res, 400, { ok: false, error: 'custom_provider_not_found', message: 'Selected custom provider was not found.' });
           }
           provider = 'custom';
+        } else if (String(body.provider || '').trim() === 'te') {
+          const teChoice = String(body.model || TE_ORCH_CHOICE_ID).trim().toLowerCase();
+          if (teChoice === 'teci-preview' || teChoice === 'teci') {
+            provider = 'teci';
+            body.model = 'teci-preview';
+          } else if (teChoice === TE_ORCH_CHOICE_ID || teChoice === 'te-orch') {
+            if (body.accountId) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: 'te_account_pin_not_allowed',
+                message: `${TE_ORCH_LABEL} selects accounts automatically via TELogins and cannot be pinned to one account.`,
+              });
+            }
+            const started = await teOrch.start(computerId, {
+              mode: body.mode === 'READ' ? 'READ' : 'ACT',
+              effort: body.effort ?? 'auto',
+              fleetMode: parallelism,
+            });
+            if (!started.ok) {
+              return sendJson(res, 400, { ok: false, error: started.error || 'te_orch_start_failed', message: started.message });
+            }
+            provider = started.route.provider;
+            initialTeState = started.te;
+            body.model = started.route.model;
+            body.effort = started.route.effort;
+          } else {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'unknown_te_choice',
+              message: `Unknown TE choice "${body.model}". Choose orch or teci-preview.`,
+            });
+          }
         } else if (body.provider !== undefined && body.provider !== null && String(body.provider).trim() !== '') {
           const reqProv = String(body.provider).trim();
           if (!instanceProviders[reqProv]) {
             return sendJson(res, 400, {
               ok: false,
               error: 'unknown_provider',
-              message: `Unknown vendor "${reqProv}". Choose claude, codex, antigravity, grok, or ollama.`,
+              message: `Unknown vendor "${reqProv}". Choose claude, codex, antigravity, grok, te, or ollama.`,
             });
           }
           provider = reqProv;
@@ -17210,7 +17764,6 @@ function createOwnedServer(options, stateDir, owner) {
           && requestedWsPath
           && requestedWsPath === wsPrimaryPath;
         const workspace = (ignorePrimaryPathOnSpill ? '' : requestedWsPath) || (computerId === linkedWorkspace.computerId && linkedWorkspace.path) || linkedWorkspace.folders?.find(f => f.computerId === computerId)?.path || defaultFolder;
-        const parallelism = normalizeParallelism(body.parallelism, body.speed);
         const speedTier = SPEED_TIERS.includes(body.speedTier) ? body.speedTier : 'standard';
         const agents = typeof body.agents === 'number' && Number.isFinite(body.agents) && body.agents >= 1 && body.agents <= 256
           ? Math.round(body.agents)
@@ -17258,6 +17811,7 @@ function createOwnedServer(options, stateDir, owner) {
           accountLabel: accInfo.label,
           accountInfo: accInfo,
           provider,
+          ...(initialTeState ? { te: initialTeState } : {}),
           customProviderId: customProvider ? customProvider.id : null,
           customProviderLabel: customProvider ? customProvider.label : null,
           workspaceId,
@@ -17275,6 +17829,8 @@ function createOwnedServer(options, stateDir, owner) {
           mode: body.mode === 'READ' ? 'READ' : 'ACT',
           effort,
           parallelism,
+          fleetCustomLimit: leadFleetCustomLimit,
+          fleetModePinned,
           speedTier,
           agents,
           unread: 0,
@@ -17315,6 +17871,9 @@ function createOwnedServer(options, stateDir, owner) {
         }
         if (!leadPlacementAllowed(newLead)) return refuseLeadPlacement(res);
         state.leads.push(newLead);
+        if (newLead.fleetModePinned) {
+          try { persistFleetPolicy(); } catch {}
+        }
         if (body.pinToSide && state.activeLeadId) {
           state.sideLeadIds = [id];
           state.sideChatsExplicit = true;
@@ -17429,6 +17988,82 @@ function createOwnedServer(options, stateDir, owner) {
           const prevProviderMeta = getLeadProviderMeta(lead);
           const customProvidersList = teloginsStore.getPublicCustomProviders();
 
+          const hasPatchFleetCustom = Object.hasOwn(body, 'fleetCustomLimit');
+          const rawPatchFleet = Object.hasOwn(body, 'fleetMode') ? body.fleetMode : body.parallelism;
+          const requestedUnpin = body.fleetModePinned === false || (typeof rawPatchFleet === 'string' && rawPatchFleet.trim().toLowerCase() === 'default');
+          const requestedFleetMode = requestedUnpin
+            ? null
+            : ((rawPatchFleet !== undefined && rawPatchFleet !== null && String(rawPatchFleet).trim() !== ''
+                ? resolveParallelismAlias(rawPatchFleet)
+                : null)
+              || (['normal', 'fast', 'ultrafast'].includes(body.speed) ? normalizeParallelism(null, body.speed) : null));
+          if (!requestedUnpin && (
+            (rawPatchFleet !== undefined && rawPatchFleet !== null && String(rawPatchFleet).trim() !== '' && !requestedFleetMode)
+            || (hasPatchFleetCustom && body.fleetCustomLimit !== null
+              && (!Number.isSafeInteger(body.fleetCustomLimit) || body.fleetCustomLimit <= 0
+                || (requestedFleetMode && !isFleetMode(requestedFleetMode))))
+          )) {
+            return sendJson(res, 400, { ok: false, error: 'invalid_fleet_mode',
+              message: 'Choose a Fleet mode (off, native, standard, efficient-fast, max-ship, twin) or a positive whole number of agents.' });
+          }
+          const resolvedPatchFleetMode = requestedUnpin
+            ? state.fleetMode
+            : (requestedFleetMode
+                ?? (hasPatchFleetCustom && body.fleetCustomLimit !== null
+                  ? (isFleetMode(getLeadFleetMode(lead)) ? getLeadFleetMode(lead) : 'normal')
+                  : getLeadFleetMode(lead)));
+
+          const wantsTeGroup = body.provider === 'te';
+          const wantsTeTeci = wantsTeGroup && ['teci-preview', 'teci'].includes(String(body.model || '').trim().toLowerCase());
+          const wantsTeOrch = (wantsTeGroup && !wantsTeTeci) || body.te?.kind === TE_ORCH_CHOICE_ID;
+          let tePatchEffort = null;
+          let tePatchInitial = null;
+          if (wantsTeTeci) {
+            body.provider = 'teci';
+            body.model = 'teci-preview';
+          } else if (wantsTeOrch) {
+            if (body.accountId) {
+              return sendJson(res, 400, { ok: false, error: 'te_account_pin_not_allowed', message: `${TE_ORCH_LABEL} selects accounts automatically via TELogins.` });
+            }
+            const effCheck = validateTeOrchEffort(body.effort ?? lead.te?.effort ?? 'auto');
+            if (!effCheck.ok) {
+              return sendJson(res, 400, { ok: false, error: effCheck.error, message: effCheck.message });
+            }
+            tePatchEffort = effCheck.effort;
+            const availNow = teOrch.available(leadComputerId);
+            if (!availNow.length) {
+              return sendJson(res, 400, { ok: false, error: 'te_no_subscription', message: `Sign in to a CLI first before starting ${TE_ORCH_LABEL}.` });
+            }
+            if (!TE_ORCH_VENDOR_SET.has(lead.provider) || !availNow.some((e) => e.provider === lead.provider)) {
+              const started = await teOrch.start(leadComputerId, { mode: body.mode || lead.mode || 'ACT', effort: tePatchEffort, fleetMode: resolvedPatchFleetMode });
+              if (!started.ok) return sendJson(res, 400, { ok: false, error: started.error || 'te_orch_start_failed', message: started.message });
+              body.provider = started.route.provider;
+              body.model = started.route.model;
+              body.effort = started.route.effort;
+              tePatchInitial = started.te;
+            } else {
+              delete body.provider;
+              delete body.model;
+              delete body.effort;
+            }
+            body.accountId = null;
+          }
+          const wantsLeaveTeOrch = !wantsTeOrch && lead.te?.kind === TE_ORCH_CHOICE_ID && (
+            body.te === null
+            || (typeof body.provider === 'string' && body.provider !== 'te')
+            || (typeof body.customProviderId === 'string' && body.customProviderId.trim().length > 0)
+            || (typeof body.model === 'string' && body.model.trim().length > 0)
+          );
+          const wantsTeEffortOnly = !wantsTeOrch && !wantsLeaveTeOrch && lead.te?.kind === TE_ORCH_CHOICE_ID && Object.prototype.hasOwnProperty.call(body, 'effort');
+          if (wantsTeEffortOnly) {
+            const effCheck = validateTeOrchEffort(body.effort);
+            if (!effCheck.ok) {
+              return sendJson(res, 400, { ok: false, error: effCheck.error, message: effCheck.message });
+            }
+            tePatchEffort = effCheck.effort;
+            delete body.effort;
+          }
+
           const wantsCustom = body.provider === 'custom'
             || (typeof body.customProviderId === 'string' && body.customProviderId.trim().length > 0)
             || (typeof body.provider === 'string' && customProvidersList.some((c) => c.id === body.provider.trim()));
@@ -17485,11 +18120,6 @@ function createOwnedServer(options, stateDir, owner) {
           }
 
           if (['READ', 'ACT'].includes(body.mode)) lead.mode = body.mode;
-          const normPar = typeof body.parallelism === 'string' ? body.parallelism.trim().toLowerCase() : '';
-          // Compatibility for older clients with an explicit Fleet toolbar action.
-          // Lead creation, forks and turns never choose the hub's Fleet mode.
-          const requestedFleetMode = resolveParallelismAlias(normPar)
-            || (['normal', 'fast', 'ultrafast'].includes(body.speed) ? normalizeParallelism(null, body.speed) : null);
           if (SPEED_TIERS.includes(body.speedTier)) lead.speedTier = body.speedTier;
           // Compatibility for older clients sending `{ agents: N }` on a lead patch: update hub-wide global TECI n.
           const requestedTeciNodes = parseTeciNodesValue(body.agents);
@@ -17556,6 +18186,19 @@ function createOwnedServer(options, stateDir, owner) {
                 lead.effort = effectiveEffort(currentModel, lead.effort);
               }
             }
+          }
+
+          if (wantsTeOrch) {
+            lead.accountId = null;
+            if (lead.te?.kind === TE_ORCH_CHOICE_ID) {
+              lead.te.effort = tePatchEffort || lead.te.effort || 'auto';
+            } else {
+              lead.te = tePatchInitial || createLeadTeState(tePatchEffort || 'auto');
+            }
+          } else if (wantsLeaveTeOrch) {
+            delete lead.te;
+          } else if (wantsTeEffortOnly && tePatchEffort) {
+            lead.te.effort = tePatchEffort;
           }
 
           const vendorSwitched = (lead.provider !== prevProvider)
@@ -17640,14 +18283,26 @@ function createOwnedServer(options, stateDir, owner) {
             }
           }
           ensureLeadFields(lead);
-          if ((requestedFleetMode && (requestedFleetMode !== state.fleetMode || state.fleetCustomLimit !== null))
+          const leadFleetChanging = requestedUnpin || Boolean(requestedFleetMode) || hasPatchFleetCustom;
+          if (leadFleetChanging
             || (requestedTeciNodes !== undefined && requestedTeciNodes !== state.teciNodesSaved)) {
-            const previousFleet = fleetPolicy(state);
+            const prevLeadPar = lead.parallelism;
+            const prevLeadCustom = lead.fleetCustomLimit ?? null;
+            const prevLeadPinned = Boolean(lead.fleetModePinned);
             const previousTeciSaved = state.teciNodesSaved;
             const previousTeciEffective = state.teciNodes;
-            if (requestedFleetMode) {
-              state.fleetMode = requestedFleetMode;
-              state.fleetCustomLimit = null;
+            if (requestedUnpin) {
+              lead.fleetModePinned = false;
+              lead.parallelism = state.fleetMode;
+              lead.fleetCustomLimit = state.fleetCustomLimit ?? null;
+            } else if (requestedFleetMode || hasPatchFleetCustom) {
+              const curLeadFleet = getLeadFleetPolicy(lead);
+              const nextCustom = hasPatchFleetCustom ? (body.fleetCustomLimit ?? null) : null;
+              const nextMode = requestedFleetMode
+                ?? (nextCustom !== null ? (isFleetMode(curLeadFleet.mode) ? curLeadFleet.mode : 'normal') : curLeadFleet.mode);
+              lead.parallelism = nextMode;
+              lead.fleetCustomLimit = isFleetMode(nextMode) ? nextCustom : null;
+              lead.fleetModePinned = true;
             }
             if (requestedTeciNodes !== undefined) {
               state.teciNodesSaved = requestedTeciNodes;
@@ -17655,8 +18310,9 @@ function createOwnedServer(options, stateDir, owner) {
             }
             try { persistFleetPolicy(); }
             catch {
-              state.fleetMode = previousFleet.mode;
-              state.fleetCustomLimit = previousFleet.customLimit;
+              lead.parallelism = prevLeadPar;
+              lead.fleetCustomLimit = prevLeadCustom;
+              lead.fleetModePinned = prevLeadPinned;
               state.teciNodesSaved = previousTeciSaved;
               state.teciNodes = previousTeciEffective;
               return sendJson(res, 503, { ok: false, error: 'fleet_policy_unavailable',
@@ -17713,6 +18369,7 @@ function createOwnedServer(options, stateDir, owner) {
             closedAt: nowIso(),
           });
           state.leads = state.leads.filter((l) => l.id !== lead.id && l.twinOf !== lead.id);
+          try { persistFleetPolicy(); } catch {}
           state.sideLeadIds = (state.sideLeadIds || []).filter((id) => id !== lead.id);
           if (state.activeLeadId === lead.id) {
             const nextActive = state.leads.find((l) => !l.twinOf) || null;
@@ -17869,7 +18526,16 @@ function createOwnedServer(options, stateDir, owner) {
           }
 
           const sameModel = sameProvider && resolvedModel.id === lead.model;
-          const targetParallelism = normalizeParallelism(body.parallelism ?? lead.parallelism, body.speed);
+          const parentFleet = getLeadFleetPolicy(lead);
+          const hasForkFleet = Object.hasOwn(body, 'fleetMode') || Object.hasOwn(body, 'parallelism')
+            || Object.hasOwn(body, 'fleetCustomLimit') || ['normal', 'fast', 'ultrafast'].includes(body.speed);
+          const targetParallelism = normalizeParallelism(body.fleetMode ?? body.parallelism ?? parentFleet.mode, body.speed);
+          const targetFleetCustomLimit = isFleetMode(targetParallelism)
+            ? (Object.hasOwn(body, 'fleetCustomLimit')
+                ? (Number.isSafeInteger(body.fleetCustomLimit) && body.fleetCustomLimit > 0 ? body.fleetCustomLimit : null)
+                : (Object.hasOwn(body, 'fleetMode') || Object.hasOwn(body, 'parallelism') ? null : parentFleet.customLimit))
+            : null;
+          const targetFleetPinned = Boolean(lead.fleetModePinned || hasForkFleet);
           const targetSpeedTier = SPEED_TIERS.includes(body.speedTier)
             ? body.speedTier
             : (sameProvider && sameModel && SPEED_TIERS.includes(lead.speedTier) ? lead.speedTier : 'standard');
@@ -17943,6 +18609,7 @@ function createOwnedServer(options, stateDir, owner) {
             accountLabel: accInfo.label,
             accountInfo: accInfo,
             provider: targetProvider,
+            ...(lead.te?.kind === TE_ORCH_CHOICE_ID && !body.provider && !body.customProviderId ? { te: cloneLeadTeForFork(lead.te) } : {}),
             customProviderId: targetCustomProvider ? targetCustomProvider.id : null,
             customProviderLabel: targetCustomProvider ? targetCustomProvider.label : null,
             workspaceId: lead.workspaceId || null,
@@ -17966,6 +18633,8 @@ function createOwnedServer(options, stateDir, owner) {
             mode: lead.mode === 'READ' ? 'READ' : 'ACT',
             effort: targetEffort,
             parallelism: targetParallelism,
+            fleetCustomLimit: targetFleetCustomLimit,
+            fleetModePinned: targetFleetPinned,
             speedTier: targetSpeedTier,
             offloadMode: lead.offloadMode ?? null,
             txPreset: lead.txPreset ?? null,
@@ -17988,6 +18657,9 @@ function createOwnedServer(options, stateDir, owner) {
           ensureLeadFields(forkLead);
           if (!leadPlacementAllowed(forkLead)) return refuseLeadPlacement(res);
           state.leads.push(forkLead);
+          if (forkLead.fleetModePinned) {
+            try { persistFleetPolicy(); } catch {}
+          }
 
           if (body.pinToSide === true) {
             state.sideLeadIds = [forkId];
@@ -18267,7 +18939,15 @@ function createOwnedServer(options, stateDir, owner) {
             ? `Manage My Leads routed from "${lead.name}" to "${targetLead.name}" (${targetProvider.name}, highest-priority healthy lead)`
             : `Manage My Leads kept turn on "${targetLead.name}" (${targetProvider.name}, highest-priority healthy lead)`;
 
-          if (targetLead.provider !== 'custom' && Object.prototype.hasOwnProperty.call(body, 'effort')) {
+          let teEffortOpt;
+          if (targetLead.te?.kind === TE_ORCH_CHOICE_ID && Object.prototype.hasOwnProperty.call(body, 'effort')) {
+            const teEffCheck = validateTeOrchEffort(body.effort);
+            if (!teEffCheck.ok) {
+              return sendJson(res, 400, { ok: false, error: teEffCheck.error, message: teEffCheck.message });
+            }
+            teEffortOpt = teEffCheck.effort;
+            delete body.effort;
+          } else if (targetLead.provider !== 'custom' && Object.prototype.hasOwnProperty.call(body, 'effort')) {
             const targetModel = resolveModel(targetLead.provider, body.model || targetLead.model);
             const effCheck = validateEffortForModel(targetModel, body.effort);
             if (!effCheck.ok) {
@@ -18281,7 +18961,7 @@ function createOwnedServer(options, stateDir, owner) {
             ? `tw_${crypto.randomBytes(4).toString('hex')}` : null;
           const options = {
             mode: signInWorkflowPrompt ? (body.mode || 'ACT') : body.mode,
-            model: body.model, effort: body.effort, touchedFiles: body.touchedFiles,
+            model: body.model, effort: body.effort, ...(teEffortOpt !== undefined ? { teEffort: teEffortOpt } : {}), touchedFiles: body.touchedFiles,
             nativeSlash: signInWorkflowPrompt ? false : (body.nativeSlash === true),
             autoRoutedFrom, autoRouteReason,
             ...(twinCycleId ? { twinRun: { cycleId: twinCycleId, leadId: targetLead.id, kind: 'request', round: 0 } } : {}),
@@ -18296,6 +18976,9 @@ function createOwnedServer(options, stateDir, owner) {
           const routeReceipt = { autoRouted, autoRoutedFrom, autoRouteReason };
           const previousSignInWorkflow = signInWorkflowPrompt ? lead.signInWorkflow : undefined;
           if (signInWorkflowPrompt && lead.signInWorkflow) lead.signInWorkflow = null;
+          if (targetLead.te?.kind === TE_ORCH_CHOICE_ID && !leadIsBusy(targetLead) && !(targetLead.queue?.length)) {
+            await teBeforeTurn(targetLead, { text, opts: options, isQueued: false });
+          }
           const undoTwinCycle = twinCycleId ? prepareTwinCycle(targetLead, text, twinCycleId) : null;
           const steered = targetLead === lead && body.busyAction === 'steer'
             ? steerLeadMessage(lead, text, body, request, routeReceipt, options) : null;
@@ -18488,6 +19171,12 @@ function createOwnedServer(options, stateDir, owner) {
             && body.pinComputer !== true
             && rawHostAllowedToRun
             && rawHostResourceLimited;
+          const localHostResourceLimited = !resources.check({ computerId: LOCAL_COMPUTER_ID, workspaceId: lead.workspaceId }).ok;
+          const workerSpillIgnoreFleetOff = Boolean(
+            state.automaticComputeManagement !== false
+            && body.pinComputer !== true
+            && (blockedHostSpill || ((explicitAuto || implicitAuto) && localHostResourceLimited))
+          );
           const isTeciKind = body.kind === 'teci' || body.kind === 'teci-api' || body.provider === 'teci';
           let targetComputerId = (rawComputerId && !explicitAuto)
             ? rawComputerId
@@ -18495,14 +19184,19 @@ function createOwnedServer(options, stateDir, owner) {
           let autoPlacement = null;
           if ((explicitAuto || implicitAuto || blockedHostSpill) && !isTeciKind) {
             const leadWsNorm = typeof lead?.workspace === 'string' ? lead.workspace.trim() : '';
-            const spillBody = blockedHostSpill
+            const spillBody = (blockedHostSpill || workerSpillIgnoreFleetOff)
               ? {
                   ...body,
                   ...(typeof body.folder === 'string' && body.folder.trim() === leadWsNorm ? { folder: '' } : {}),
                   ...(typeof body.workspace === 'string' && body.workspace.trim() === leadWsNorm ? { workspace: '' } : {}),
                 }
               : body;
-            const resolved = await resolveAutoWorkerTarget({ lead, body: spillBody, delegation: false });
+            const resolved = await resolveAutoWorkerTarget({
+              lead,
+              body: spillBody,
+              delegation: false,
+              ignoreFleetOff: workerSpillIgnoreFleetOff,
+            });
             const chosenConnectAdmitted = Boolean(resolved?.connectComp)
               && !(resolved?.candidates || []).some((c) => c.computerId === resolved.computerId && c.admissionOk === false);
             if (chosenConnectAdmitted || ((explicitAuto || implicitAuto) && !resolved?.connectComp)) {
@@ -18513,8 +19207,10 @@ function createOwnedServer(options, stateDir, owner) {
           if (!computersStore.exists(targetComputerId)) {
             const connectComp = autoPlacement?.connectComp || await resolveConnectWorkerComputer(targetComputerId);
             if (connectComp) {
+              const spilloverBypassFleetOff = workerSpillIgnoreFleetOff && Boolean(autoPlacement?.connectComp);
               const out = await dispatchConnectWorker(lead, connectComp, {
                 ...body,
+                reach: spilloverBypassFleetOff,
                 ...(autoPlacement?.connectComp && autoPlacement?.folder ? { folder: autoPlacement.folder } : {}),
                 ...(autoPlacement?.decision ? { placementDecision: autoPlacement.decision } : {}),
               });
@@ -19047,6 +19743,7 @@ function createOwnedServer(options, stateDir, owner) {
             accountLabel: accInfo.label,
             accountInfo: accInfo,
             provider: targetProvider,
+            ...(record.te?.kind === TE_ORCH_CHOICE_ID ? { te: cloneLeadTeForFork(record.te) } : {}),
             customProviderId: targetCustomProvider ? targetCustomProvider.id : null,
             customProviderLabel: targetCustomProvider ? targetCustomProvider.label : null,
             workspaceId: targetWorkspaceId,
@@ -19190,6 +19887,11 @@ function createOwnedServer(options, stateDir, owner) {
           tag: 'BROADCAST',
           text: `Broadcast to ${leadIds.length} leads (${targetLeads.map((l) => l.name).join(', ')}): ${preview}`,
         };
+        for (const tLead of targetLeads) {
+          if (tLead.te?.kind === TE_ORCH_CHOICE_ID && !leadIsBusy(tLead) && !(tLead.queue?.length)) {
+            await teBeforeTurn(tLead, { text, opts: { mode: body.mode, effort: body.effort }, isQueued: false });
+          }
+        }
         const outcomes = submitLeadMessages(targetLeads, text, {
           mode: body.mode, effort: body.effort,
         }, { request, boardEntry });
@@ -19449,6 +20151,7 @@ function createOwnedServer(options, stateDir, owner) {
     microVmRuntime,
     fleetHubBridge,
     workerRestartVerifier,
+    get teOrch() { return teOrch; },
     recordRealOffloadOutcome,
     ensureRealMetrics,
     teciWorkflowHooks,

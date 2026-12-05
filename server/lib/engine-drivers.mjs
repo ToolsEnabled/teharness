@@ -19,7 +19,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { operatorMcp, disabledDotArgs, codexMcpArgs, acpMcpServers, provisionAgyMcp } from './operator-mcp.mjs';
-import { spawnLocalCommand } from './local-command.mjs';
+import { isMacosCliFallbackCommand, resolveLocalCommand, spawnLocalCommand } from './local-command.mjs';
 
 import {
   scrubEnvForSubscriptionCli,
@@ -44,7 +44,7 @@ import {
 import { buildBwrapCliLaunchSpec } from './portal-fence.mjs';
 import { randomBytes } from 'node:crypto';
 import { parseRemoteLease, REMOTE_HEARTBEAT, REMOTE_HEARTBEAT_MS, REMOTE_LEASE_MS, REMOTE_LIVE_LEASE_MS } from './remote-lease.mjs';
-import { KNOWN_EFFORTS } from './model-catalog.mjs';
+import { KNOWN_EFFORTS, TECI_DEFAULT_EFFORT, normalizeTeciEffort } from './model-catalog.mjs';
 import {
   createTurnLimitTracker,
   detectAgyLimit,
@@ -179,6 +179,23 @@ function accountProfileEnv(provider, opts) {
   }
 }
 
+function resolveDriverCommand(defaultBin, opts, env) {
+  if (opts.command) return opts.command;
+  if (defaultBin === 'agy' && !opts.remote && env.TEHARNESS_AGY_BIN) return env.TEHARNESS_AGY_BIN;
+  if (opts.remote) return defaultBin;
+  const lookupOpts = {
+    platform: opts.platform,
+    systemApplicationsDir: opts.systemApplicationsDir,
+    applicationsDirs: opts.applicationsDirs,
+    systemBinDirs: opts.systemBinDirs,
+  };
+  const resolved = resolveLocalCommand(defaultBin, env, lookupOpts);
+  if (resolved && isMacosCliFallbackCommand(resolved.executable, defaultBin, env, lookupOpts)) {
+    return resolved.executable;
+  }
+  return defaultBin;
+}
+
 function buildLocalLaunchSpec(provider, opts = {}) {
   const cwd = opts.cwd || process.cwd();
   const mode = opts.mode === 'READ' ? 'READ' : 'ACT';
@@ -198,7 +215,7 @@ function buildLocalLaunchSpec(provider, opts = {}) {
     return {
       provider: 'codex',
       protocol: 'json-rpc',
-      command: opts.command || 'codex',
+      command: resolveDriverCommand('codex', opts, env),
       args: [...dotDisabledArgs, ...(connectors ? codexMcpArgs(connectors) : []), ...subagentArgs, ...(Array.isArray(opts.args) ? opts.args : ['app-server'])],
       effort: opts.effort && KNOWN_EFFORTS.includes(opts.effort) ? String(opts.effort) : null,
       serviceTier: CODEX_SERVICE_TIER[opts.speedTier] || null,
@@ -256,7 +273,7 @@ function buildLocalLaunchSpec(provider, opts = {}) {
     return {
       provider: 'claude',
       protocol: 'ndjson',
-      command: opts.command || 'claude',
+      command: resolveDriverCommand('claude', opts, env),
       args,
       cwd,
       env,
@@ -280,9 +297,12 @@ function buildLocalLaunchSpec(provider, opts = {}) {
       '--print-timeout', `${timeoutSec}s`,
     ];
     if (opts.model) args.push('--model', String(opts.model));
-    // Most agy model ids already end in their effort ("…-xhigh"); agy rejects --effort next to those.
-    const modelNamesEffort = /-(?:minimal|low|medium|high|xhigh|max|ultra)$/.test(String(opts.model || ''));
-    if (opts.effort && !modelNamesEffort && KNOWN_EFFORTS.includes(opts.effort)) {
+    // Most agy model ids already end in their effort ("…-xhigh"); agy rejects conflicting --effort next
+    // to those, and orchestrator models reject --effort entirely.
+    const agyModelStr = String(opts.model || '').trim();
+    const modelNamesEffort = /-(?:minimal|low|medium|high|xhigh|max|ultra)$/i.test(agyModelStr);
+    const modelDisallowsEffort = /^gemini-pro-orchestrator(?:$|-)/i.test(agyModelStr);
+    if (opts.effort && !modelNamesEffort && !modelDisallowsEffort && KNOWN_EFFORTS.includes(opts.effort)) {
       args.push('--effort', String(opts.effort));
     }
     if (opts.threadId) args.push('--conversation', String(opts.threadId));
@@ -299,7 +319,7 @@ function buildLocalLaunchSpec(provider, opts = {}) {
     return {
       provider: 'antigravity',
       protocol: 'ndjson',
-      command: opts.command || (!opts.remote && baseEnv.TEHARNESS_AGY_BIN) || 'agy',
+      command: resolveDriverCommand('agy', opts, env),
       args,
       ...(connectors ? { agyMcp: connectors } : {}),
       cwd,
@@ -328,7 +348,7 @@ function buildLocalLaunchSpec(provider, opts = {}) {
       provider: 'grok',
       protocol: 'acp-json-rpc',
       mcpServers: acpMcpServers(connectors),
-      command: opts.command || 'grok',
+      command: resolveDriverCommand('grok', opts, env),
       args: [...grokPreArgs, ...acpArgs],
       cwd,
       env,
@@ -344,6 +364,7 @@ function buildLocalLaunchSpec(provider, opts = {}) {
       url: baseUrl ? `${baseUrl}/v1/chat/completions` : '',
       healthUrl: baseUrl ? `${baseUrl}/health` : '',
       model: opts.model || 'teci-local',
+      effort: normalizeTeciEffort(opts.effort, TECI_DEFAULT_EFFORT),
       shell: false,
     };
   }
