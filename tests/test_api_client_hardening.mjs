@@ -6,12 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 
-import {
-  createTeciApiClient,
-  DEFAULT_LOCAL_LLM_URL,
-  DEFAULT_TECI_API_URL,
-  normalizeTeciBaseUrl,
-} from '../server/lib/api-client.mjs';
+import { createTeciApiClient, DEFAULT_LOCAL_LLM_URL, DEFAULT_TECI_API_URL, normalizeTeciBaseUrl, TECI_API_SIGNUP_URL, isHostedTeciUrl, requiresTeciApiKey } from '../server/lib/api-client.mjs';
 
 function startMockTeciServer(t, handler) {
   const calls = [];
@@ -524,4 +519,113 @@ test('healthSignal-bound auto-recovery self-heals stale teciApiReachable=false w
   assert.equal(client.getStatusDetail().teciApiReachable, true);
   assert.equal(client.getApiStatus(), 'free-tier');
   assert.equal(notifications.at(-1)?.reachable, true);
+});
+test('hosted toolsenabled.ai requires a ToolsEnabled account API key: keyless makes 0 network calls, 401/403 fails closed cleanly, Bearer key succeeds, loopback stays keyless', async (t) => {
+  assert.equal(isHostedTeciUrl(DEFAULT_TECI_API_URL), true);
+  assert.equal(requiresTeciApiKey(DEFAULT_TECI_API_URL), true);
+  assert.equal(isHostedTeciUrl('http://127.0.0.1:4591/api/v1/teci'), false);
+  assert.equal(requiresTeciApiKey('http://127.0.0.1:4591/api/v1/teci'), false);
+
+  let currentKey = null;
+  let fetchCalls = 0;
+  let lastAuthHeader = null;
+  let mockMode = 'ok';
+
+  t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+    fetchCalls += 1;
+    lastAuthHeader = init?.headers?.authorization || init?.headers?.Authorization || null;
+    if (mockMode === '401-revoked') {
+      return new Response(JSON.stringify({
+        ok: false,
+        error: { code: 'invalid_api_key', message: 'Key revoked or invalid.', signup_url: TECI_API_SIGNUP_URL },
+      }), { status: 401, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).endsWith('/complete')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        model: 'teci-1',
+        output: '42',
+        usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({
+      ok: true,
+      offload: true,
+      model: 'teci-1',
+      decision: 'offload_teci_api',
+      preview_output: '42',
+      usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 },
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+
+  const savedNoProbes = process.env.TEHARNESS_DISABLE_REMOTE_PROBES;
+  delete process.env.TEHARNESS_DISABLE_REMOTE_PROBES;
+  t.after(() => {
+    if (savedNoProbes !== undefined) process.env.TEHARNESS_DISABLE_REMOTE_PROBES = savedNoProbes;
+  });
+
+  const client = createTeciApiClient({
+    getApiUrl: () => DEFAULT_TECI_API_URL,
+    getApiKey: () => currentKey,
+    localLlmUrl: '',
+    isTeciApiEnabled: () => true,
+  });
+
+  // 1. Hosted keyless -> 0 network calls + apiStatus='key-required'
+  assert.equal(client.getApiStatus(), 'key-required');
+  const detailNoKey = client.getStatusDetail();
+  assert.equal(detailNoKey.keylessPreview, false);
+  assert.equal(detailNoKey.apiKeyRequired, true);
+  assert.equal(detailNoKey.signupUrl, TECI_API_SIGNUP_URL);
+
+  const pwNoKey = await client.placeWorker({ contract: { objective: 'What is 21 + 21?' }, includePreview: true });
+  assert.equal(pwNoKey.ok, false);
+  assert.equal(pwNoKey.remoteCalled, false);
+  assert.equal(pwNoKey.fallback, true);
+  assert.equal(pwNoKey.httpStatus, 401);
+  assert.equal(pwNoKey.apiStatus, 'key-required');
+  assert.equal(pwNoKey.reason, 'api_key_required');
+  assert.equal(pwNoKey.signupUrl, TECI_API_SIGNUP_URL);
+
+  const cmpNoKey = await client.complete({ prompt: 'What is 21 + 21?' });
+  assert.equal(cmpNoKey.ok, false);
+  assert.equal(cmpNoKey.remoteCalled, false);
+  assert.equal(cmpNoKey.fallback, true);
+  assert.equal(cmpNoKey.httpStatus, 401);
+  assert.equal(cmpNoKey.apiStatus, 'key-required');
+  assert.equal(cmpNoKey.reason, 'api_key_required');
+  assert.equal(fetchCalls, 0, 'hosted keyless calls must make ZERO network requests');
+
+  // 2. Hosted with synthetic revoked key -> HTTP 401 maps cleanly to invalid-key fail-closed fallback
+  const badKey = ['teci', 'revoked', '000011112222'].join('_');
+  currentKey = badKey;
+  mockMode = '401-revoked';
+  const pw401 = await client.placeWorker({ contract: { objective: 'What is 21 + 21?' }, includePreview: true });
+  assert.equal(fetchCalls, 1);
+  assert.equal(lastAuthHeader, `Bearer ${badKey}`);
+  assert.equal(pw401.ok, false);
+  assert.equal(pw401.remoteCalled, true);
+  assert.equal(pw401.fallback, true);
+  assert.equal(pw401.httpStatus, 401);
+  assert.equal(pw401.apiStatus, 'invalid-key');
+  assert.equal(pw401.reason, 'invalid_api_key');
+  assert.equal(pw401.signupUrl, TECI_API_SIGNUP_URL);
+  assert.equal(client.getApiStatus(), 'invalid-key');
+
+  // 3. Updating to a valid key clears invalid-key automatically and sends Bearer header on /place-worker & /complete
+  const goodKey = ['teci', 'acct', 'valid99998888'].join('_');
+  currentKey = goodKey;
+  mockMode = 'ok';
+  assert.notEqual(client.getApiStatus(), 'invalid-key', 'replacing rejected key clears cached invalid-key error');
+
+  const pwOk = await client.placeWorker({ contract: { objective: 'What is 21 + 21?' }, includePreview: true });
+  assert.equal(pwOk.ok, true);
+  assert.equal(pwOk.offload, true);
+  assert.equal(lastAuthHeader, `Bearer ${goodKey}`);
+  assert.equal(client.getApiStatus(), 'free-tier');
+
+  const cmpOk = await client.complete({ prompt: 'What is 21 + 21?' });
+  assert.equal(cmpOk.ok, true);
+  assert.equal(cmpOk.output, '42');
+  assert.equal(lastAuthHeader, `Bearer ${goodKey}`);
 });

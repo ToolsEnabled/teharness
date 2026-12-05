@@ -186,20 +186,35 @@ export function defaultHostKnowledgeConfig(env = process.env) {
   const explicit = typeof env?.TEHARNESS_HOST_KNOWLEDGE_CONFIG === 'string'
     ? env.TEHARNESS_HOST_KNOWLEDGE_CONFIG.trim()
     : '';
-  if (!explicit) return null;
+  if (explicit) {
+    try {
+      const st = fs.statSync(explicit);
+      if (st.isFile()) return path.resolve(explicit);
+    } catch { /* absent */ }
+  }
+  const home = typeof env?.HOME === 'string' && env.HOME.trim() ? env.HOME.trim() : os.homedir();
+  const kbBase = path.join(home, '.local', 'share', 'knowledge-mcp');
   try {
-    const st = fs.statSync(explicit);
-    if (st.isFile()) return path.resolve(explicit);
+    const entries = fs.readdirSync(kbBase, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => path.join(kbBase, e.name, 'server.json'))
+      .filter((f) => { try { return fs.statSync(f).isFile(); } catch { return false; } })
+      .sort((a, b) => b.localeCompare(a));
+    if (entries.length) return path.resolve(entries[0]);
   } catch { /* absent */ }
   return null;
 }
 
+// Precedence (2026-12-05): a fenced folder (family/customer) is always isolated; then an explicit operator choice
+// (knowledgeMode) wins; only an unset choice falls back to the isolation tier's default. Before this, a protected
+// tier (microvm-luks2 / encrypted-folder) forced an EMPTY isolated store even when the operator chose host Knowledge,
+// so the owner's own Personal/Business leads silently lost their Knowledge.
 export function workspaceKnowledgeMode(workspace) {
   if (!workspace || typeof workspace !== 'object') return 'host';
   if (workspace.fencedFolder) return 'isolated';
-  if (workspace.isolationMode === 'microvm-luks2' || workspace.isolationMode === 'encrypted-folder') return 'isolated';
-  if (workspace.knowledgeMode === 'isolated' || workspace.isolatedKnowledge === true) return 'isolated';
   if (workspace.knowledgeMode === 'host') return 'host';
+  if (workspace.knowledgeMode === 'isolated' || workspace.isolatedKnowledge === true) return 'isolated';
+  if (workspace.isolationMode === 'microvm-luks2' || workspace.isolationMode === 'encrypted-folder') return 'isolated';
   return 'host';
 }
 

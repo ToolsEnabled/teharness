@@ -275,7 +275,7 @@ async function measureTui(url, dir) {
   let stdout;
   try {
     ({ stdout } = await exec(process.env.TEHARNESS_FEATURE_LOCK_PYTHON || 'python3', [
-      '-I', path.join(ROOT, 'tests', 'feature-lock-pty.py'), process.execPath,
+      '-I', '-B', path.join(ROOT, 'tests', 'feature-lock-pty.py'), process.execPath,
       path.join(ROOT, 'tui', 'teharness-tui.mjs'), url,
     ], { cwd: dir, env: { ...previewEnv(dir), PATH: process.env.PATH }, timeout: 14000 }));
   } catch (error) {

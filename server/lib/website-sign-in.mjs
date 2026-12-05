@@ -96,7 +96,7 @@ async function prepare(flow, scope, { assisted = false } = {}) {
   if (assisted) env.TEHARNESS_COMPUTER_SIGN_IN = '1';
   if (scope.vaultDir) env.XDG_CONFIG_HOME = path.join(scope.vaultDir, 'config');
   const cli = fileURLToPath(new URL('../../bin/teharness.mjs', import.meta.url));
-  const { stdout } = await run(process.execPath, [cli, 'computer', 'prepare', flow.url], { env, timeout: 8000, maxBuffer: 4096 });
+  const { stdout } = await run(process.execPath, [cli, 'computer', 'prepare', flow.url], { env, timeout: 25_000, maxBuffer: 4096 });
   const id = /^\[TEHarness computer: ([a-f0-9]{32})\]$/.exec(stdout.trim())?.[1];
   if (!id) throw new Error('Could not prepare Firefox');
   return id;

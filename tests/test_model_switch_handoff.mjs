@@ -261,14 +261,23 @@ test('a subscription account switch also carries the queued request to the new a
 test('automatic TECI replies alternate with the selected provider in Ask and skip Work', async t => {
   let placements = 0;
   const api = http.createServer((req, res) => {
-    req.resume();
-    res.setHeader('content-type', 'application/json');
-    if (req.url === '/health') return res.end(JSON.stringify({ ok: true, status: 'ok', backend_mode: 'live_private_teci' }));
-    assert.equal(req.url, '/place-worker');
-    placements++;
-    res.end(JSON.stringify({ ok: true, offload: true, fallback: false, fail_closed: false,
-      decision: 'offload_teci_api', task_class: 'verify-draft', model: 'teci-1',
-      preview_output: '2.1.0 < 2.1.10', usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }));
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/health') return res.end(JSON.stringify({ ok: true, status: 'ok', backend_mode: 'live_private_teci' }));
+      assert.equal(req.url, '/place-worker');
+      let parsed = {};
+      try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {}
+      const objStr = String(parsed?.contract?.objective || '');
+      if (/teci\.(?:route_effort|localize_context|verify_output|inspect_code|lint_config)\.v1/.test(objStr)) {
+        return res.end(JSON.stringify({ ok: true, offload: false, fallback: false, fail_closed: false }));
+      }
+      placements++;
+      res.end(JSON.stringify({ ok: true, offload: true, fallback: false, fail_closed: false,
+        decision: 'offload_teci_api', task_class: 'verify-draft', model: 'teci-1',
+        preview_output: '2.1.0 < 2.1.10', usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }));
+    });
   });
   await new Promise(resolve => api.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => api.close(resolve)));

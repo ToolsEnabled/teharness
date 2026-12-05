@@ -324,6 +324,7 @@ function isLiveOrHonestBackend(st = state) {
 }
 
 function hostedWorkerEnabled(st = state) {
+  if (st?.teciApiKeyMissing === true || st?.apiStatus === 'key-required' || st?.apiStatus === 'invalid-key') return false;
   const optedIn = st?.teciApiEnabled ?? st?.telogins?.teciApi?.enabled ?? st?.apiClient?.teciApiEnabled;
   return st?.execMode === 'live-cli' && Boolean(optedIn)
     && !['frontier-only', 'local-only', 'teci-local'].includes(st.offloadPolicy?.mode);
@@ -1937,6 +1938,22 @@ function resolveApiStatusInfo() {
     } else if (norm === 'free-tier' || norm === 'hosted-preview') {
       norm = state.telemetry?.teciApiReachable === true ? 'teci-api-live' : 'teci-api-opt-in';
     }
+  }
+  if (norm === 'key-required' || state?.teciApiKeyMissing === true) {
+    return {
+      code: 'key-required',
+      label: 'TECI Key Required (0n)',
+      short: 'Key Required',
+      cls: 'status-warn',
+    };
+  }
+  if (norm === 'invalid-key') {
+    return {
+      code: 'invalid-key',
+      label: 'TECI Invalid Key (0n)',
+      short: 'Invalid Key',
+      cls: 'status-offline',
+    };
   }
   if (norm === 'teci-api-live' || norm === 'hosted-preview') {
     const lat = state?.telemetry?.teciApiLastLatencyMs;
@@ -6211,9 +6228,12 @@ function renderTeloginsModal() {
         ? `Opt-in OFF · key stored (${data.keyMasked || 'teci_••••'}) · zero ToolsEnabled phone-home`
         : 'Opt-in OFF · zero ToolsEnabled phone-home (Direct CLIs)';
     } else {
+      const isHostedUrl = /toolsenabled\.ai/i.test(String(data.endpoint || data.suggestedUrl || ''));
       keyStatus.textContent = data.keyConfigured
         ? `Opt-in ON · API key saved (${data.keyMasked || 'teci_••••'}) · ${data.storageMode}`
-        : 'Opt-in ON · $0 Free Research Preview (no key required)';
+        : (isHostedUrl
+            ? 'Opt-in ON (0n — key required) · generate a free key at toolsenabled.ai/account/#teci-api'
+            : 'Opt-in ON · custom/local TECI endpoint');
     }
   }
   if (clearBtn) {
@@ -7302,7 +7322,7 @@ async function openSettingsModal() {
     } else if (h.hasMicroVmPrerequisites && !h.guestImageReady) {
       parts.push('KVM present — build guest image with "teharness microvm build-image"');
     } else {
-      parts.push('no /dev/kvm on this host (Encrypted Folders + fence recommended)');
+      parts.push('no /dev/kvm on this host (Fenced Folders recommended; files are not encrypted on disk without MicroVM)');
     }
     if (h.readyForBwrapPortalFence) parts.push('bwrap OS fence ready');
     const running = Array.isArray(info.runningVms) ? info.runningVms.length : 0;
@@ -9801,7 +9821,15 @@ function wireEvents() {
       const res = await api('/api/telogins', 'POST', { action: 'set_teci_api', enabled, url, apiUrl: url });
       teloginsData = normalizeTeloginsPayload(res);
       renderTeloginsModal();
-      showToast(enabled ? 'Opt-In TECI API ($0 Free Preview) enabled' : 'Opt-In TECI API disabled — Direct CLIs (Hosted TECI Off)');
+      const needsKey = enabled && !teloginsData?.keyConfigured && /toolsenabled\.ai/i.test(String(url || ''));
+      if (needsKey) {
+        $('#telogins-api-key')?.focus();
+      }
+      showToast(
+        needsKey
+          ? 'TECI API enabled (0n until key set) — generate your free key at toolsenabled.ai/account/#teci-api'
+          : (enabled ? 'Opt-In TECI API enabled' : 'Opt-In TECI API disabled — Direct CLIs (Hosted TECI Off)'),
+      );
     } catch (err) {
       if (teloginsData) { teloginsData.teciApiEnabled = enabled; teloginsData.endpoint = url; }
       renderTeloginsModal();
@@ -9838,7 +9866,7 @@ function wireEvents() {
     const inp = $('#telogins-api-key');
     const rawKey = inp.value.trim();
     if (!rawKey) {
-      showToast('Enter an optional TECI API key to save');
+      showToast('Paste your free TECI API key from toolsenabled.ai/account/#teci-api');
       return;
     }
     inp.value = '';

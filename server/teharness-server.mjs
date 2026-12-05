@@ -56,16 +56,36 @@ import {
 } from './lib/conversation-handoff.mjs';
 import { serveWorkspaceFiles } from './workspace-files.mjs';
 import { localTesiProfile, readBrowserTesiCatalog } from './lib/tesi-workspace-catalog.mjs';
+import { collectUnreadBoardPosts, markBoardPostsSeen } from './lib/shared-board-context.mjs';
 import { attachLocalFolder, scopedWorkspace, workspaceFolderAllowed, folderName, membership, migrateWorkspaces, newWorkspaceId } from './lib/workspaces.mjs';
 import { allowsDeviceInventory, getConnectedComputers, measureLocalCpuBusyPercent, probeConnectedComputerResources } from './lib/connected-computers.mjs';
 import { createConnectHub } from './lib/connect-hub.mjs';
 import { createPasskeySharingManager, normalizeWorkspacePasskeyPolicy } from './lib/passkey-sharing.mjs';
 import { createFleetHubBridge } from './lib/fleet-hub-bridge.mjs';
-import { createGuestWorkTransport } from './vendor/fleet/connected-computer/guest-connected-work.mjs';
+import { createWorkerRestartVerifier } from './lib/worker-restart-verifier.mjs';
+import { createGuestWorkTransport, remoteKnowledgePolicy, KNOWLEDGE_UNAVAILABLE_CODE, knowledgeMissNotice, knowledgeUnavailableMessage } from './vendor/fleet/connected-computer/guest-connected-work.mjs';
+import { buildRemoteTurnMcpCatalog, knowledgeCapableOnConnect } from './lib/remote-turn-knowledge.mjs';
 import { isAutoComputerSelection, selectAutoLeadComputer, selectAutoWorkerComputer } from './lib/auto-worker-placement.mjs';
 import { createLocalTeloginsStore, detectCliOnPath, refreshCliPathCacheAsync, isSafeCliCommand, DEFAULT_TECI_API_URL } from './lib/telogins-local.mjs';
-import { buildPreTurnLocalizationEnvelope, formatLocalizationHint, buildPreTurnDigestRequest, formatPreDigestHint, buildPreTurnInspectRequest, formatPreInspectHint, buildDirectSaverWorkspaceOffload, buildPreTurnRouteEffortEnvelope, parseRouteEffortHint, buildPostTurnVerifyEnvelope, parseVerifyOutputResult } from './lib/teci-workspace-assist.mjs';
-import { createTeciApiClient, DEFAULT_LOCAL_LLM_URL, normalizeTeciBaseUrl } from './lib/api-client.mjs';
+import { buildPreTurnLocalizationEnvelope, formatLocalizationHint, buildPreTurnDigestRequest, formatPreDigestHint, buildPreTurnInspectRequest, buildPreTurnInspectRequests, formatPreInspectHint, buildDirectSaverWorkspaceOffload, buildPreTurnRouteEffortEnvelope, parseRouteEffortHint, buildPostTurnVerifyEnvelope, parseVerifyOutputResult, stripHubVaultGuidancePrefix } from './lib/teci-workspace-assist.mjs';
+import {
+  FRONTIER_MODEL_RATES,
+  buildSavingsSnapshot,
+  createZeroOffloadMetrics,
+  estimateFrontierUsd,
+  extractUsageTokens,
+  hasLegacyDemoMetrics,
+  migrateOffloadMetrics,
+  recomputeQuotaMultiplier as recomputeQuotaMultiplierMeter,
+  resolveFrontierModelRates,
+  rollDailyCounters,
+} from './lib/real-savings-meter.mjs';
+import {
+  createTesiTeciHooks,
+  digestContextWithTeci,
+  planTesiTeciWorkflow,
+} from './lib/tesi-teci-workflow.mjs';
+import { createTeciApiClient, DEFAULT_LOCAL_LLM_URL, normalizeTeciBaseUrl, requiresTeciApiKey, TECI_API_SIGNUP_URL } from './lib/api-client.mjs';
 import {
   preflightContract,
   classifyTaskPlacement,
@@ -96,8 +116,8 @@ import {
   isRetryableConnectionLoss,
 } from './lib/subscription-continuation.mjs';
 import {
-  RESOURCE_ID, RUN_TOKEN_HEADER, RUN_TOKEN_PATTERN, WORKER_COMMAND_PATH, WORKER_LIMITS, WORKER_SUMMARY_LIMIT,
-  isLoopbackAddress, isTerminalWorkerStatus, isWorkerLimit, normalizeWorkerHubUrl,
+  RESOURCE_ID, RUN_TOKEN_HEADER, RUN_TOKEN_PATTERN, WORKER_COMMAND_PATH, WORKER_SUMMARY_LIMIT,
+  isLoopbackAddress, isTerminalWorkerStatus, normalizeWorkerHubUrl,
 } from './lib/worker-delegation.mjs';
 import { createSerializedStore } from './lib/store.mjs';
 import { createChatArchive, filterArchivedChats } from './lib/chat-archive.mjs';
@@ -197,7 +217,7 @@ import { createResourceGuard, readLocalResources, resourceReading, validCpuPerce
   DEFAULT_REMOTE_FALLBACK_SEC, REMOTE_PROBE_INTERVAL_MS, RESOURCE_CHECK_INTERVAL_MS } from './lib/resource-admission.mjs';
 import { launchFields, launchScopeEquals, launchDefaults, launchOverridesFor, resolveLaunchLimits } from './lib/launch-policy.mjs';
 import { stopRemoteLease } from './lib/remote-shell.mjs';
-import { REMOTE_LEASE_MS } from './lib/remote-lease.mjs';
+import { REMOTE_LEASE_MS, REMOTE_LIVE_LEASE_MS } from './lib/remote-lease.mjs';
 import {
   DEFAULT_FLEET_LIMITS,
   DEFAULT_TECI_NODES,
@@ -245,6 +265,7 @@ import { createAwayDigest, parseAwaySince } from './lib/away-digest.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
+const PACKAGE_VERSION = (() => { try { return String(JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8')).version || '0.2.0'); } catch { return '0.2.0'; } })();
 const WEB_DIR = path.join(ROOT_DIR, 'web');
 const BOARD_CAPACITY = 300;
 export function resolveHarnessStateDir() {
@@ -314,7 +335,7 @@ const PROVIDERS = {
   },
   teci: {
     id: 'teci',
-    name: 'TECI + Harness',
+    name: 'TECI',
     short: 'TECI',
     protocol: 'teci.place_worker.v1',
     model: 'TECI',
@@ -844,69 +865,7 @@ function utcDayKey(ts = Date.now()) {
   return new Date(ts).toISOString().slice(0, 10);
 }
 
-function createZeroOffloadMetrics(dayKey = utcDayKey()) {
-  return {
-    measured: true,
-    dayKey,
-    totalContracts: 0,
-    offloadedContracts: 0,
-    frontierContracts: 0,
-    offloadPct: 0,
-    frontierTokensSavedK: 0,
-    frontierTokensSavedM: 0,
-    teciTokensIn: 0,
-    teciTokensOut: 0,
-    frontierTokensTotal: 0,
-    dollarsSavedToday: 0,
-    quotaMultiplierX: 1,
-    liveTeciCalls: 0,
-    liveTeciHits: 0,
-    fallbackCalls: 0,
-    kvSpeedupX: null,
-    avgTreeSavingsX: null,
-    lastMeasuredAt: null,
-  };
-}
-
-function hasLegacyDemoMetrics(metrics) {
-  if (!metrics || metrics.measured === true) return false;
-  // The C3 demo writer only changes the counts, ratio and savings during Preview.
-  // These calibration values came from the seed, not the observed-metrics writer.
-  if (metrics.kvSpeedupX !== 28.6 || metrics.avgTreeSavingsX !== 1.82 || metrics.quotaMultiplierX !== 1.72) return false;
-  const observedFields = ['totalTurns', 'localContracts', 'failClosedContracts',
-    'apiTokensIn', 'apiTokensOut', 'cliTokensIn', 'cliTokensOut', 'cliTokensCached',
-    'teciTokensIn', 'teciTokensOut', 'lastMeasuredAt'];
-  if (observedFields.some(key => Object.hasOwn(metrics, key))) return false;
-
-  // Preview adds one contract to exactly one route. Accept a seed that has
-  // advanced by any number of such turns, including simulated offloads.
-  const frontierDelta = metrics.frontierContracts - 737;
-  const offloadedDelta = metrics.offloadedContracts - 532;
-  return Number.isSafeInteger(frontierDelta) && frontierDelta >= 0
-    && Number.isSafeInteger(offloadedDelta) && offloadedDelta >= 0
-    && metrics.totalContracts === 1269 + frontierDelta + offloadedDelta;
-}
-
-function migrateOffloadMetrics(metrics, dayKey = utcDayKey()) {
-  if (!metrics || hasLegacyDemoMetrics(metrics)) return createZeroOffloadMetrics(dayKey);
-  // Keep legacy fields for rollback. Map the old counters only where no canonical
-  // value has been recorded, including when that recorded value is zero.
-  const legacyCount = (value) => Math.max(0, Number(value) || 0);
-  const savedK = metrics.frontierTokensSavedK
-    ?? metrics.savedTokensK
-    ?? legacyCount(metrics.frontierTokensSavedM) * 1000;
-  return {
-    ...createZeroOffloadMetrics(dayKey),
-    ...metrics,
-    measured: true,
-    teciTokensIn: metrics.teciTokensIn ?? legacyCount(metrics.apiTokensIn),
-    teciTokensOut: metrics.teciTokensOut ?? legacyCount(metrics.apiTokensOut),
-    frontierTokensTotal: metrics.frontierTokensTotal
-      ?? (legacyCount(metrics.cliTokensIn) + legacyCount(metrics.cliTokensOut)),
-    frontierTokensSavedK: savedK,
-    frontierTokensSavedM: metrics.frontierTokensSavedM ?? savedK / 1000,
-  };
-}
+// Offload metrics creation & migration live in ./lib/real-savings-meter.mjs
 
 function formatPlainCliError(rawErr, providerName = 'CLI', binName = '') {
   const raw = scrubSecrets(String(rawErr?.message ?? rawErr ?? '')).trim();
@@ -935,59 +894,7 @@ function formatPlainCliError(rawErr, providerName = 'CLI', binName = '') {
   return cleaned.length > 260 ? `${cleaned.slice(0, 257)}…` : cleaned;
 }
 
-function extractUsageTokens(usage) {
-  if (!usage || typeof usage !== 'object') return { inTok: 0, outTok: 0, cachedTok: 0, totalTok: 0 };
-  const inTok = Math.max(0, Math.round(Number(usage.prompt_tokens ?? usage.inputTokens ?? 0) || 0));
-  const outTok = Math.max(0, Math.round(Number(usage.completion_tokens ?? usage.outputTokens ?? 0) || 0));
-  const cachedTok = Math.max(0, Math.round(Number(usage.cachedTokens ?? usage.cache_read_input_tokens ?? usage.cache_read_tokens ?? 0) || 0));
-  const explicitTotal = Math.max(0, Math.round(Number(usage.total_tokens ?? usage.totalTokens ?? 0) || 0));
-  const totalTok = Math.max(explicitTotal, inTok + outTok);
-  return { inTok, outTok, cachedTok, totalTok };
-}
-
-// Reference frontier API list prices (USD per 1M tokens: input, output, cached read).
-// TECI is free ($0/1M), so dollars saved strictly measure avoided frontier API cost on the
-// lead's actual model (never calculated from TECI LLM hosting cost).
-const FRONTIER_MODEL_RATES = Object.freeze({
-  opus: Object.freeze({ inPerM: 15.0, outPerM: 75.0, cachedPerM: 1.5 }),
-  astra: Object.freeze({ inPerM: 10.0, outPerM: 40.0, cachedPerM: 2.5 }),
-  sol: Object.freeze({ inPerM: 5.0, outPerM: 20.0, cachedPerM: 1.25 }),
-  neon: Object.freeze({ inPerM: 2.5, outPerM: 15.0, cachedPerM: 0.625 }),
-  sonnet: Object.freeze({ inPerM: 3.0, outPerM: 15.0, cachedPerM: 0.3 }),
-  grok: Object.freeze({ inPerM: 3.0, outPerM: 15.0, cachedPerM: 0.3 }),
-  fast: Object.freeze({ inPerM: 0.8, outPerM: 4.0, cachedPerM: 0.08 }),
-  default: Object.freeze({ inPerM: 8.0, outPerM: 35.0, cachedPerM: 1.0 }),
-});
-
-function resolveFrontierModelRates(lead = null, providerHint = null) {
-  const model = String(lead?.model || "").toLowerCase();
-  const provider = String(providerHint || lead?.provider || "").toLowerCase();
-  if (/(?:^|[-_.\s])(?:opus|ultra|o1-pro|gpt-[0-9.]+-pro)(?:$|[-_.\s])/.test(model)) return FRONTIER_MODEL_RATES.opus;
-  if (/(?:^|[-_.\s])(?:astra|o3)(?:$|[-_.\s])/.test(model)) return FRONTIER_MODEL_RATES.astra;
-  if (/(?:^|[-_.\s])(?:haiku|luna|mini|flash|nano)(?:$|[-_.\s])/.test(model)) return FRONTIER_MODEL_RATES.fast;
-  if (/(?:^|[-_.\s])(?:sol|codex|gpt-6|gpt-5)/.test(model) || provider === "codex") return FRONTIER_MODEL_RATES.sol;
-  if (/(?:^|[-_.\s])(?:neon|gemini)/.test(model) || provider === "antigravity") return FRONTIER_MODEL_RATES.neon;
-  if (/(?:^|[-_.\s])sonnet(?:$|[-_.\s])/.test(model) || provider === "claude") return FRONTIER_MODEL_RATES.sonnet;
-  if (/(?:^|[-_.\s])grok/.test(model) || provider === "grok") return FRONTIER_MODEL_RATES.grok;
-  return FRONTIER_MODEL_RATES.default;
-}
-
-function estimateFrontierUsd({ lead = null, provider = null, inputTokens = 0, outputTokens = 0, cachedTokens = 0, totalTokens = 0, teciPricePerM = 0 } = {}) {
-  const rates = resolveFrontierModelRates(lead, provider);
-  const inTok = Math.max(0, Number(inputTokens) || 0);
-  const outTok = Math.max(0, Number(outputTokens) || 0);
-  const cachedTok = Math.max(0, Number(cachedTokens) || 0);
-  const totTok = Math.max(0, Number(totalTokens) || (inTok + outTok));
-  let grossUsd = 0;
-  if (inTok > 0 || outTok > 0 || cachedTok > 0) {
-    grossUsd = (inTok / 1e6) * rates.inPerM + (outTok / 1e6) * rates.outPerM + (cachedTok / 1e6) * rates.cachedPerM;
-  } else if (totTok > 0) {
-    // Fallback split if only totalTokens was provided (75% input / 25% output)
-    grossUsd = ((totTok * 0.75) / 1e6) * rates.inPerM + ((totTok * 0.25) / 1e6) * rates.outPerM;
-  }
-  const teciCostUsd = Math.max(0, Number(teciPricePerM) || 0) > 0 ? (totTok / 1e6) * Number(teciPricePerM) : 0;
-  return Math.max(0, grossUsd - teciCostUsd);
-}
+// Token extraction and frontier USD valuation live in ./lib/real-savings-meter.mjs
 
 function createInitialState({
   apiEndpoint = DEFAULT_TECI_API_URL,
@@ -999,7 +906,7 @@ function createInitialState({
   const normalizedExecMode = normalizeExecMode(execMode);
   const isLiveStart = normalizedExecMode === 'live-cli';
   return {
-    version: '0.1.0',
+    version: PACKAGE_VERSION,
     brand: 'TEHarness',
     execMode: normalizedExecMode,
     resumeOnRestart: true,
@@ -1011,8 +918,7 @@ function createInitialState({
     uiTheme: 'dark',
     turnTimeoutSec: normalizeTurnTimeoutSec(turnTimeoutSec, DEFAULT_TURN_TIMEOUT_SEC),
     actPermission, // 'ask' | 'accept-edits' | 'full'
-    microVmMode: false, // Default off (lightweight encrypted folders + OS fence); opt-in KVM + LUKS2 MicroVM mode
-    ...WORKER_LIMITS,
+    microVmMode: false, // Default off (lightweight fenced folders + OS fence, not encrypted on disk); opt-in KVM + LUKS2 MicroVM mode
     fleetLimits: { ...DEFAULT_FLEET_LIMITS },
     automaticComputeManagement: true,
     autoManageLeads: false, // Default: Direct user-spawned leads; opt-in: Manage My Leads
@@ -1503,7 +1409,7 @@ function createInitialState({
         model: 'teci-preview',
         modelLabel: 'TECI',
         modelShort: 'TECI',
-        workspace: '~/workspace/teci-harness',
+        workspace: '~/workspace/teharness',
         branch: 'main',
         status: 'ready',
         mode: 'ACT',
@@ -1523,7 +1429,7 @@ function createInitialState({
             at: nowIso(-300),
             elapsedSec: 0.62,
             provider: 'teci',
-            providerLabel: 'TECI + Harness',
+            providerLabel: 'TECI',
             model: 'TECI',
             modelId: 'teci-preview',
             modelLabel: 'TECI',
@@ -1535,7 +1441,7 @@ function createInitialState({
               { label: 'Shared-KV Pool Warmup', status: 'done', detail: '0.16s · 28.6x prefill' },
               { label: 'Emit f(x) Receipt', status: 'done', detail: 'pool-ready · verified ✓' },
             ],
-            text: `TECI Offload Engine is an optional free hosted research preview (off by default) for checkable verification and micro-tasks so frontier subscriptions stretch further.\n\n- **Optional hosted TECI preview:** Enable hosted TECI in Local TELogins or with \`--teci-api\` (free research preview; optional \`TECI_API_KEY\`).\n- **Fail-closed safety:** High-stakes and multi-file contracts always remain on your connected frontier CLI subscriptions.\n- **Checked receipts:** Every offloaded task emits a structured \`teaa.fx.receipt.v1\` verification receipt.`,
+            text: `TECI is an optional hosted model API (off by default) for checkable verification and micro-tasks so frontier subscriptions stretch further.\n\n- **Optional hosted TECI API:** Enable hosted TECI in Local TELogins or with \`--teci-api\` using your free ToolsEnabled account API key (\`TECI_API_KEY\`).\n- **Fail-closed safety:** High-stakes and multi-file contracts always remain on your connected frontier CLI subscriptions.\n- **Checked receipts:** Every offloaded task emits a structured \`teaa.fx.receipt.v1\` verification receipt.`,
           },
         ],
         asks: [],
@@ -1811,7 +1717,7 @@ function createOwnedServer(options, stateDir, owner) {
     state.activationLayer = makeFreshState().activationLayer;
   }
   // Keep public open-core metadata up to date on persisted demo state.
-  state.version = '0.1.0';
+  state.version = PACKAGE_VERSION;
   state.execMode = explicitExecMode || (state.execMode === 'live-cli' ? 'live-cli' : defaultExecMode);
   state.resumeOnRestart = state.resumeOnRestart !== false;
   state.automaticComputeManagement = state.automaticComputeManagement !== false;
@@ -1834,9 +1740,10 @@ function createOwnedServer(options, stateDir, owner) {
   if (typeof state.microVmMode !== 'boolean') {
     state.microVmMode = false;
   }
-  for (const [key, fallback] of Object.entries(WORKER_LIMITS)) {
-    if (!isWorkerLimit(key, state[key])) state[key] = fallback;
-  }
+  // Hubs saved before 2026-12-05 carry per-lead and per-turn worker counts. Those limits no longer exist,
+  // so the saved values are dropped rather than read.
+  delete state.maxWorkersPerLead;
+  delete state.maxWorkersPerTurn;
   state.fleetLimits = normalizeFleetLimits(state.fleetLimits);
   const fleetBudget = hubBudgetModule.createHubBudget(path.join(stateDir, 'fleet.budget'));
   const rawInitialFleet = fleetBudget.policy();
@@ -1847,11 +1754,16 @@ function createOwnedServer(options, stateDir, owner) {
   state.fleetLimits = initialLimits;
   state.fleetMode = initialFleet.mode;
   state.fleetCustomLimit = initialFleet.customLimit;
+  function isTeciApiKeyMissing() {
+    const apiUrl = teloginsStore.getApiUrl();
+    const key = String(teloginsStore.getEffectiveApiKey?.() || '').trim();
+    return Boolean(teloginsStore.isTeciApiEnabled() && requiresTeciApiKey(apiUrl) && !key);
+  }
   function isTeciApiActive(targetState = state) {
     const polMode = targetState?.offloadPolicy?.mode || 'auto';
     return Boolean(
-      teloginsStore.isTeciApiEnabled()
-      && !['local-only', 'frontier-only', 'teci-local'].includes(polMode)
+      teloginsStore.isTeciApiEnabled() && !['local-only', 'frontier-only', 'teci-local'].includes(polMode)
+      && !isTeciApiKeyMissing()
     );
   }
   const initialTeci = teciNodesPolicy(
@@ -2200,6 +2112,15 @@ function createOwnedServer(options, stateDir, owner) {
     return null;
   }
 
+  // How recent the Connect computer's "still running" answer must be to count as a heartbeat.
+  const CONNECT_REMOTE_ALIVE_WINDOW_MS = 60_000;
+  function connectContractStillRunning(contract) {
+    if (!contract || typeof contract !== 'object') return false;
+    if (String(contract.status || '').toLowerCase() !== 'in_progress') return false;
+    const exec = String(contract.execution?.status || '').toLowerCase();
+    return !['failed', 'completed', 'paused', 'cancelled', 'stopped'].includes(exec);
+  }
+
   function isConnectWorkComputerEligible(comp) {
     return Boolean(
       comp
@@ -2225,37 +2146,58 @@ function createOwnedServer(options, stateDir, owner) {
     return knownComputerNames.get(cid) || computersStore.displayName(cid);
   }
 
+  // A Connect computer this hub cannot judge yet: a pair-/device- id it has not reconciled since
+  // startup, or one that is currently offline/unavailable (while not flipped Viewer-only).
+  function connectComputerAwaited(id, cc) {
+    if (!cc) return /^(pair|device)-/.test(id);
+    return ['offline', 'paused', 'unavailable'].includes(String(cc.status || '').toLowerCase())
+      && cc.policyAllowWorkers !== false;
+  }
+
   function workerComputerAllowed(lead, computerId, folder) {
     const workspace = state.workspaces.find(ws => ws.id === lead.workspaceId);
+    const listed = (ids) => Boolean(workspace?.computers.some(member => ids.includes(member.computerId) && member.allowWorkers === true));
+    const awaited = new Set();
     const granted = (id) => {
       if (typeof id !== 'string' || !id) return false;
       if (computersStore.exists(id)) {
         const hostAllows = id === LOCAL_COMPUTER_ID
           ? fleetHubBridge.getLocalAllowWorkers()
           : (computersStore.get(id)?.allowWorkers !== false);
-        return hostAllows && Boolean(workspace?.computers.some(member => member.computerId === id && member.allowWorkers === true));
+        return hostAllows && listed([id]);
       }
       const cc = findConnectLeadComputerSync(id);
-      if (!isConnectWorkComputerEligible(cc)) return false;
-      const peerIds = [id, cc.connectedPairId, cc.computerId].filter(Boolean);
-      return Boolean(workspace?.computers.some(member => peerIds.includes(member.computerId) && member.allowWorkers === true));
+      const peerIds = [id, cc?.connectedPairId, cc?.computerId].filter(Boolean);
+      if (isConnectWorkComputerEligible(cc)) return listed(peerIds);
+      if (connectComputerAwaited(id, cc) && listed(peerIds)) awaited.add(id);
+      return false;
     };
     const folderOk = (id, f) => {
       if (f === undefined) return true;
       const cc = computersStore.exists(id) ? null : findConnectLeadComputerSync(id);
+      if (awaited.has(id) && !cc?.folder && !(workspace?.folders || []).some((row) => row?.computerId === id)) return true;
       return workspaceFolderAllowed(workspace, id, f, cc?.folder || null);
     };
     const leadCompId = lead.computerId || LOCAL_COMPUTER_ID;
-    return {
-      workspace,
-      allowed: Boolean(
-        granted(computerId) && granted(leadCompId)
+    const allowed = Boolean(
+      granted(computerId) && granted(leadCompId)
+      && (!scopedWorkspace(workspace) || (workspace.managedBy !== 'tesi'
+        && folderOk(leadCompId, lead.workspace)
+        && folderOk(computerId, folder)))
+      && (lead.provider !== 'custom' || granted(LOCAL_COMPUTER_ID))
+    );
+    let awaiting = null;
+    if (!allowed && awaited.size) {
+      const pass = (id) => awaited.has(id) || granted(id);
+      if (pass(computerId) && pass(leadCompId)
         && (!scopedWorkspace(workspace) || (workspace.managedBy !== 'tesi'
           && folderOk(leadCompId, lead.workspace)
           && folderOk(computerId, folder)))
-        && (lead.provider !== 'custom' || granted(LOCAL_COMPUTER_ID))
-      ),
-    };
+        && (lead.provider !== 'custom' || pass(LOCAL_COMPUTER_ID))) {
+        awaiting = [leadCompId, computerId].find((id) => awaited.has(id)) || null;
+      }
+    }
+    return { workspace, allowed, awaiting };
   }
 
   function leadPlacementAllowed(lead) {
@@ -2355,6 +2297,15 @@ function createOwnedServer(options, stateDir, owner) {
 
   // A saved Connect row can predate the device's newest seat (such as Antigravity/Gemini enabled after
   // the hub last probed it), so probe the device once before refusing a vendor it may now offer.
+  // Latest "why this provider is not offered" report per Connect pair (from its probe).
+  const connectProviderHealthByPair = new Map();
+  function connectProviderHold(connectComp, provider) {
+    const pairId = connectComp?.connectedPairId;
+    const hold = pairId ? connectProviderHealthByPair.get(pairId)?.[provider] : null;
+    if (!hold || !(Date.parse(hold.until) > Date.now())) return null;
+    return hold;
+  }
+
   async function connectComputerProviders(connectComp, provider) {
     const cached = connectWorkerProviders(connectComp);
     if (!provider || cached.has(provider) || !connectComp?.connectedPairId) return cached;
@@ -2366,6 +2317,7 @@ function createOwnedServer(options, stateDir, owner) {
       const fresh = (inventory?.devices || []).find((device) => device.id === connectComp.connectedPairId
         && device.workAllowed && (!connectComp.folder || device.folder === connectComp.folder));
       if (!fresh) return cached;
+      connectProviderHealthByPair.set(connectComp.connectedPairId, fresh.providerHealth || {});
       fleetHubBridge.recordPeerCapabilities([fresh]);
       return connectWorkerProviders(fresh);
     } catch {
@@ -2565,6 +2517,7 @@ function createOwnedServer(options, stateDir, owner) {
     if (w) {
       w.status = 'stopped';
       w.error = reason;
+      delete w.restartDispatch;
       w.elapsedSec = Number(Math.max(0.05, (Date.now() - (entry?.startedAt || Date.now())) / 1000).toFixed(2));
       w.logs = [...(w.logs || []), `[stop] ${reason}`].slice(-30);
       if (w.dispatchSource === 'lead') deliverWorkerResultToLead(lead, w);
@@ -2721,7 +2674,39 @@ function createOwnedServer(options, stateDir, owner) {
           : `[connect] Submitting Fleet V6 contract to ${computerName} (${connectComp.platform || 'remote'} · ${folder}) via ${provider}:${model || 'device default'}${effort ? ` (${effort})` : ''}…`,
       ],
       receipt: null,
+      ...(body.resumedFromWorkerId ? { resumedFromWorkerId: body.resumedFromWorkerId, continuedFromWorkerId: body.resumedFromWorkerId } : {}),
     };
+
+    const idempotencyKey = `th-worker-${lead.id}-${wid}-${Date.now()}`;
+    const directPairIdEarly = connectComp.connectedPairId || (String(displayComputerId || '').startsWith('pair-') ? displayComputerId : null);
+    if (!isPreview) {
+      w.restartDispatch = {
+        workspaceId: lead.workspaceId,
+        body: {
+          title,
+          objective,
+          provider,
+          model,
+          effort,
+          mode,
+          computerId: displayComputerId,
+          folder,
+          touchedFiles: Array.isArray(body.touchedFiles) ? body.touchedFiles : [],
+          checks: Array.isArray(body.checks) ? body.checks : undefined,
+        },
+        execMode: state.execMode,
+        externalApi: false,
+        placement: 'connect',
+        pairId: directPairIdEarly || null,
+        fleetComputerId: connectComp.computerId || null,
+        contractId: null,
+        idempotencyKey,
+        usedDirect: false,
+        attempt: Number(body._restartAttempt || 0) || 0,
+        startedAt: nowIso(),
+        pending: false,
+      };
+    }
 
     const connectSlotKey = `connect:${wid}`;
     let connectBudgetClaimed = false;
@@ -2816,13 +2801,12 @@ function createOwnedServer(options, stateDir, owner) {
     const finish = () => {
       activeConnectWorkers.delete(wid);
       releaseConnectSlot();
+      delete w.restartDispatch;
       if (delegation) deliverWorkerResultToLead(lead, w);
       saveState();
       broadcast('state', fullSnapshot());
     };
-
-    const idempotencyKey = `th-worker-${lead.id}-${wid}-${Date.now()}`;
-    const contract = buildConnectWorkerContract({
+    let contract = buildConnectWorkerContract({
       objective,
       computerId: connectComp.computerId,
       provider,
@@ -2848,23 +2832,55 @@ function createOwnedServer(options, stateDir, owner) {
         let cObj = {};
         if (canUseDirectTransport) {
           try {
+            const knowledgeOpts = remoteTurnKnowledgeOptions(lead, computerName);
+            let effectiveWorkerProvider = provider;
+            let effectiveWorkerModel = model;
+            const capable = knowledgeCapableOnConnect(effectiveWorkerProvider, connectComp.platform);
+            if (!capable.ok) {
+              // Mirror direct lead turns: when strict Knowledge cannot attach to this provider on this Connect OS
+              // (e.g. Windows Gemini/Antigravity), substitute an available Knowledge-capable provider on the peer
+              // instead of failing or running blind.
+              const peerClis = new Set(Array.isArray(connectComp.clis) ? connectComp.clis.map((c) => String(c || '').toLowerCase()) : []);
+              const peerCaps = connectComp.cliCapabilities && typeof connectComp.cliCapabilities === 'object' ? connectComp.cliCapabilities : {};
+              const altCandidates = (typeof teloginsStore?.providerPriority === 'function' ? teloginsStore.providerPriority() : ['claude', 'codex', 'grok'])
+                .filter((cand) => cand && cand !== effectiveWorkerProvider && ['claude', 'codex', 'grok'].includes(cand)
+                  && knowledgeCapableOnConnect(cand, connectComp.platform).ok
+                  && (peerCaps[cand] === true || peerClis.has(cand)));
+              if (knowledgeOpts.knowledgePolicy !== 'notice' && altCandidates.length > 0) {
+                effectiveWorkerProvider = altCandidates[0];
+                effectiveWorkerModel = undefined;
+                w.logs.push(`[connect] ${provider} on ${computerName} cannot attach Knowledge (${capable.reason}); running worker on ${effectiveWorkerProvider} with Knowledge.`);
+              } else {
+                // The remote runtime cannot carry MCP for this provider: strict refuses visibly; notice runs without it.
+                knowledgeOpts.knowledgeUnavailableReason = capable.reason;
+                delete knowledgeOpts.workerMcpCatalog;
+                delete knowledgeOpts.workerMcpScope;
+              }
+            }
             const directContract = buildConnectDirectLeadContract({
               objective,
               computerId: connectComp.computerId,
-              provider,
-              model,
+              provider: effectiveWorkerProvider,
+              model: effectiveWorkerModel,
               effort,
               mode,
               folder,
             });
-            const suppressMcp = provider === 'antigravity' && connectComp.platform === 'win32';
+            const submitMcpRunId = knowledgeOpts.workerMcpCatalog
+              ? `wrun_${crypto.randomBytes(10).toString('hex')}`
+              : null;
+            if (submitMcpRunId) {
+              w.mcpRunId = submitMcpRunId;
+              if (w.restartDispatch) w.restartDispatch.mcpRunId = submitMcpRunId;
+            }
             const submitDirect = (key, contractPayload) => directTransport.call(directPairId, 'submit', {
               idempotencyKey: key,
               contract: contractPayload,
-              ...(suppressMcp ? { mcpRunId: null } : {}),
             }, {
               detachedWorkerMux: true,
               timeoutMs: 180_000,
+              ...(submitMcpRunId ? { mcpRunId: submitMcpRunId } : {}),
+              ...knowledgeOpts,
             });
             let candidate = {};
             try {
@@ -2892,10 +2908,12 @@ function createOwnedServer(options, stateDir, owner) {
               cObj = candidate;
             }
           } catch (directErr) {
-            if (!fleetHubBridge.enabled) throw directErr;
+            // Never route around a Knowledge refusal through another path that would run the worker blind.
+            if (directErr?.code === KNOWLEDGE_UNAVAILABLE_CODE || !fleetHubBridge.enabled) throw directErr;
           }
         }
         if (!usedDirect) {
+          contract = gateFleetHubConnectContract(contract, computerName);
           let sub = await fleetHubBridge.submitContract({ idempotencyKey: activeIdempotencyKey, contract, timeoutSec: 180, allowOpenPoints: true });
           if (entry.cancelled || closing) return;
           cObj = unwrapContract(sub.data);
@@ -2927,11 +2945,29 @@ function createOwnedServer(options, stateDir, owner) {
           };
         }
         w.contractId = contractId;
+        if (w.restartDispatch) {
+          w.restartDispatch.contractId = contractId;
+          w.restartDispatch.idempotencyKey = activeIdempotencyKey;
+          w.restartDispatch.usedDirect = usedDirect;
+          if (directPairId) w.restartDispatch.pairId = directPairId;
+        }
         w.logs.push(`[connect] Contract ${contractId || activeIdempotencyKey} accepted (${cObj.status || 'in_progress'}) on ${computerName}.`);
         saveState();
         broadcast('state', fullSnapshot());
 
-        const deadlineMs = Date.now() + Math.max(60_000, Math.min(Number(state.turnTimeoutSec || 600) * 1000, 1_800_000));
+        // Honour the owner's turn time limit (0 = Unlimited) exactly as local workers do. The old
+        // `state.turnTimeoutSec || 600` read Unlimited as ten minutes and failed every longer Connect worker.
+        const workerTurnMs = turnTimeoutMs(normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec));
+        const deadlineMs = Number.isFinite(workerTurnMs) ? Date.now() + Math.max(60_000, workerTurnMs) : Infinity;
+        // Without a deadline, a computer that stops answering must still end the worker.
+        const lostContactMs = Math.max(REMOTE_LEASE_MS + 5000,
+          resolveLaunchLimits(state, { workspaceId: lead.workspaceId, computerId: displayComputerId }).remoteFallbackSec * 1000);
+        let lastAnswerAt = Date.now();
+        const endRemoteContract = async (reason) => {
+          if (!contractId) return;
+          if (typeof entry.cancelDirect === 'function') await entry.cancelDirect(reason).catch(() => null);
+          else if (fleetHubBridge.enabled) await fleetHubBridge.cancelContract({ contractId, reason }).catch(() => null);
+        };
         let lastRevision = Number.isSafeInteger(cObj.revision) ? cObj.revision : 0;
         const pollOnce = async () => {
           if (entry.cancelled || closing) return;
@@ -2954,6 +2990,7 @@ function createOwnedServer(options, stateDir, owner) {
           }
           if (entry.cancelled || closing) return;
           const st = String(d?.status || '').toLowerCase();
+          if (st) lastAnswerAt = Date.now();
           if (['completed', 'failed', 'cancelled', 'paused'].includes(st)) {
             const ok = st === 'completed';
             w.status = ok ? (delegation ? 'done' : 'completed') : (st === 'cancelled' ? 'stopped' : 'failed');
@@ -2970,8 +3007,19 @@ function createOwnedServer(options, stateDir, owner) {
             return;
           }
           if (Date.now() >= deadlineMs) {
+            await endRemoteContract('Turn time limit reached');
+            if (entry.cancelled || closing) return;
             w.status = 'failed';
-            w.error = `Timed out waiting for Connect worker on ${computerName}.`;
+            w.error = `Stopped at the turn time limit on ${computerName}.`;
+            w.logs.push(`[connect] ${w.error}`);
+            finish();
+            return;
+          }
+          if (Date.now() - lastAnswerAt >= lostContactMs) {
+            await endRemoteContract('Hub lost contact with the worker');
+            if (entry.cancelled || closing) return;
+            w.status = 'failed';
+            w.error = `${computerName} did not answer for ${Math.round((Date.now() - lastAnswerAt) / 1000)}s; stopped.`;
             w.logs.push(`[connect] ${w.error}`);
             finish();
             return;
@@ -4509,6 +4557,7 @@ function createOwnedServer(options, stateDir, owner) {
         if (Number.isSafeInteger(pid) && pid > 0) killedPid = pid;
         const stopRes = await closeLeadDriver(run);
         remoteStop = stopRes?.remoteStop || null;
+        retainLeadRemoteStop(lead, run.turn, stopRes);
         if (activeRuns.get(lead.id) !== run) return { interrupted: false, killedPid: null, remoteStop: null };
       }
       if (restart) markLeadTurnInterrupted(run.assistantMsg, run.workerObj, reason, run.turnMessages);
@@ -4813,24 +4862,7 @@ function createOwnedServer(options, stateDir, owner) {
     }
     const m = state.offloadPolicy.metrics;
     const today = utcDayKey(nowMs);
-    const rolledOver = m.dayKey !== today;
-    if (rolledOver) {
-      m.dayKey = today;
-      m.dollarsSavedToday = 0;
-      m.todayFrontierUsdSpent = 0;
-      m.todayCliStreamUsd = 0;
-      m.todayTotalContracts = 0;
-      m.todayOffloadedContracts = 0;
-      m.todayFrontierContracts = 0;
-      m.todayTeciTokens = 0;
-      m.todayTeciTokensIn = 0;
-      m.todayTeciTokensOut = 0;
-      m.todayFrontierTokens = 0;
-      m.todayCliStreamTokens = 0;
-      m.todayAssistCalls = 0;
-      m.todayQuotaMultiplierX = 1;
-      m.todayQuotaSavedPct = 0;
-    }
+    const rolledOver = rollDailyCounters(m, today);
     m.totalContracts = Math.max(0, Number(m.totalContracts) || 0);
     m.offloadedContracts = Math.max(0, Number(m.offloadedContracts) || 0);
     m.frontierContracts = Math.max(0, Number(m.frontierContracts) || 0);
@@ -4844,6 +4876,16 @@ function createOwnedServer(options, stateDir, owner) {
     m.liveTeciHits = Math.max(0, Number(m.liveTeciHits) || 0);
     m.fallbackCalls = Math.max(0, Number(m.fallbackCalls) || 0);
     m.assistCalls = Math.max(0, Number(m.assistCalls) || 0);
+    m.contextDigestCalls = Math.max(0, Number(m.contextDigestCalls) || 0);
+    m.todayContextDigestCalls = Math.max(0, Number(m.todayContextDigestCalls) || 0);
+    m.contextDigestTokensSaved = Math.max(0, Number(m.contextDigestTokensSaved) || 0);
+    m.todayContextDigestTokensSaved = Math.max(0, Number(m.todayContextDigestTokensSaved) || 0);
+    m.workflowSubtasksOffloaded = Math.max(0, Number(m.workflowSubtasksOffloaded) || 0);
+    m.todayWorkflowSubtasksOffloaded = Math.max(0, Number(m.todayWorkflowSubtasksOffloaded) || 0);
+    m.workflowSubtasksFallback = Math.max(0, Number(m.workflowSubtasksFallback) || 0);
+    m.todayWorkflowSubtasksFallback = Math.max(0, Number(m.todayWorkflowSubtasksFallback) || 0);
+    m.effortDowngrades = Math.max(0, Number(m.effortDowngrades) || 0);
+    m.todayEffortDowngrades = Math.max(0, Number(m.todayEffortDowngrades) || 0);
     const savCliTok = Math.max(
       0,
       Number(state.savings?.totalCliTokens) || ((Number(state.savings?.cliTokensIn) || 0) + (Number(state.savings?.cliTokensOut) || 0)),
@@ -4997,49 +5039,7 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   function recomputeQuotaMultiplier(m) {
-    const totalOffloadedTokens = (Number(m.teciTokensIn) || 0) + (Number(m.teciTokensOut) || 0);
-    const frontierTok = Math.max(Number(m.frontierTokensTotal) || 0, Number(m.todayCliStreamTokens) || 0);
-    const allSavedUsd = Math.max(Number(m.dollarsSavedTotal) || 0, Number(m.dollarsSavedToday) || 0);
-    const allSpentUsd = Math.max(Number(m.frontierUsdSpentTotal) || 0, Number(m.todayFrontierUsdSpent) || 0, Number(m.todayCliStreamUsd) || 0);
-
-    if (allSpentUsd > 0 && allSavedUsd > 0) {
-      m.quotaMultiplierX = Number(((allSpentUsd + allSavedUsd) / allSpentUsd).toFixed(2));
-    } else if (frontierTok > 0 && totalOffloadedTokens > 0) {
-      m.quotaMultiplierX = Number(((frontierTok + totalOffloadedTokens) / frontierTok).toFixed(2));
-    } else if (totalOffloadedTokens > 0) {
-      m.quotaMultiplierX = Number((1 + m.offloadedContracts / Math.max(1, m.frontierContracts)).toFixed(2));
-    } else {
-      m.quotaMultiplierX = 1;
-    }
-
-    const todaySavedUsd = Math.max(0, Number(m.dollarsSavedToday) || 0);
-    const todaySpentUsd = Math.max(Number(m.todayFrontierUsdSpent) || 0, Number(m.todayCliStreamUsd) || 0);
-    const todayFrontierTok = Math.max(Number(m.todayFrontierTokens) || 0, Number(m.todayCliStreamTokens) || 0);
-    const todayTeciTok = Number(m.todayTeciTokens) || 0;
-
-    if (todaySpentUsd > 0 && todaySavedUsd > 0) {
-      m.todayQuotaMultiplierX = Number(((todaySpentUsd + todaySavedUsd) / todaySpentUsd).toFixed(2));
-    } else if (todayFrontierTok > 0 && todayTeciTok > 0) {
-      m.todayQuotaMultiplierX = Number(((todayFrontierTok + todayTeciTok) / todayFrontierTok).toFixed(2));
-    } else if (todayTeciTok > 0) {
-      m.todayQuotaMultiplierX = Number((1 + (Number(m.todayOffloadedContracts) || 0) / Math.max(1, Number(m.todayFrontierContracts) || 0)).toFixed(2));
-    } else {
-      m.todayQuotaMultiplierX = 1;
-    }
-
-    // Cost-weighted quota saved % (matches real frontier subscription metering where output & Opus/Astra/Sol weigh more than cached reads)
-    if (allSpentUsd + allSavedUsd > 0) {
-      m.quotaSavedPct = Number(((allSavedUsd / (allSpentUsd + allSavedUsd)) * 100).toFixed(1));
-    } else {
-      const allDenom = frontierTok + totalOffloadedTokens;
-      m.quotaSavedPct = allDenom > 0 ? Number(((totalOffloadedTokens / allDenom) * 100).toFixed(1)) : 0;
-    }
-    if (todaySpentUsd + todaySavedUsd > 0) {
-      m.todayQuotaSavedPct = Number(((todaySavedUsd / (todaySpentUsd + todaySavedUsd)) * 100).toFixed(1));
-    } else {
-      const todayDenom = todayFrontierTok + todayTeciTok;
-      m.todayQuotaSavedPct = todayDenom > 0 ? Number(((todayTeciTok / todayDenom) * 100).toFixed(1)) : 0;
-    }
+    return recomputeQuotaMultiplierMeter(m);
   }
 
   /**
@@ -5050,6 +5050,10 @@ function createOwnedServer(options, stateDir, owner) {
     offloaded = false,
     fallback = false,
     isAssist = false,
+    isContextDigest = false,
+    isWorkflowSubtask = false,
+    effortDowngraded = false,
+    contextTokensSaved = 0,
     teciUsage = null,
     cliUsage = null,
     taskClass = null,
@@ -5062,6 +5066,10 @@ function createOwnedServer(options, stateDir, owner) {
     if (fallback) {
       m.liveTeciCalls += 1;
       m.fallbackCalls += 1;
+      if (isWorkflowSubtask) {
+        m.workflowSubtasksFallback = (Number(m.workflowSubtasksFallback) || 0) + 1;
+        m.todayWorkflowSubtasksFallback = (Number(m.todayWorkflowSubtasksFallback) || 0) + 1;
+      }
       m.lastMeasuredAt = measuredAt;
       ensureSavingsObject();
       saveState();
@@ -5070,6 +5078,7 @@ function createOwnedServer(options, stateDir, owner) {
 
     if (offloaded) {
       const { inTok, outTok, totalTok } = extractUsageTokens(teciUsage);
+      const digestSaved = isContextDigest ? Math.max(0, Math.round(Number(contextTokensSaved) || 0)) : 0;
       m.totalContracts += 1;
       m.offloadedContracts += 1;
       m.todayTotalContracts += 1;
@@ -5078,26 +5087,49 @@ function createOwnedServer(options, stateDir, owner) {
         m.assistCalls += 1;
         m.todayAssistCalls += 1;
       }
+      if (isContextDigest && digestSaved > 0) {
+        m.contextDigestCalls = (Number(m.contextDigestCalls) || 0) + 1;
+        m.todayContextDigestCalls = (Number(m.todayContextDigestCalls) || 0) + 1;
+        m.contextDigestTokensSaved = (Number(m.contextDigestTokensSaved) || 0) + digestSaved;
+        m.todayContextDigestTokensSaved = (Number(m.todayContextDigestTokensSaved) || 0) + digestSaved;
+      }
+      if (isWorkflowSubtask) {
+        m.workflowSubtasksOffloaded = (Number(m.workflowSubtasksOffloaded) || 0) + 1;
+        m.todayWorkflowSubtasksOffloaded = (Number(m.todayWorkflowSubtasksOffloaded) || 0) + 1;
+      }
+      if (effortDowngraded) {
+        m.effortDowngrades = (Number(m.effortDowngrades) || 0) + 1;
+        m.todayEffortDowngrades = (Number(m.todayEffortDowngrades) || 0) + 1;
+      }
       m.liveTeciCalls += 1;
       m.liveTeciHits += 1;
       m.teciTokensIn += inTok;
       m.teciTokensOut += outTok;
       m.todayTeciTokensIn = (Number(m.todayTeciTokensIn) || 0) + inTok;
       m.todayTeciTokensOut = (Number(m.todayTeciTokensOut) || 0) + outTok;
-      m.todayTeciTokens += totalTok;
 
-      const savedTokens = totalTok;
+      // For context-digest calls, frontier strictly avoids `digestSaved` INPUT tokens (no double-counting).
+      const savedTokens = (isContextDigest && digestSaved > 0) ? digestSaved : totalTok;
+      m.todayTeciTokens += savedTokens;
       m.frontierTokensSavedK = Number((m.frontierTokensSavedK + savedTokens / 1000).toFixed(3));
       m.frontierTokensSavedM = Number((m.frontierTokensSavedK / 1000).toFixed(4));
 
       const teciRate = Number(state.offloadPolicy?.apiPricePerMillionUsd ?? 0);
-      const deltaUsd = estimateFrontierUsd({
-        lead,
-        inputTokens: inTok,
-        outputTokens: outTok,
-        totalTokens: savedTokens,
-        teciPricePerM: teciRate,
-      });
+      const deltaUsd = (isContextDigest && digestSaved > 0)
+        ? estimateFrontierUsd({
+            lead,
+            inputTokens: digestSaved,
+            outputTokens: 0,
+            totalTokens: digestSaved,
+            teciPricePerM: teciRate,
+          })
+        : estimateFrontierUsd({
+            lead,
+            inputTokens: inTok,
+            outputTokens: outTok,
+            totalTokens: savedTokens,
+            teciPricePerM: teciRate,
+          });
       m.dollarsSavedToday = Number((m.dollarsSavedToday + deltaUsd).toFixed(4));
       m.dollarsSavedTotal = Number(((Number(m.dollarsSavedTotal) || 0) + deltaUsd).toFixed(4));
       m.offloadPct = m.totalContracts > 0 ? Number(((m.offloadedContracts / m.totalContracts) * 100).toFixed(1)) : 0;
@@ -5423,6 +5455,8 @@ function createOwnedServer(options, stateDir, owner) {
     workspaceDir: ROOT_DIR,
     connectConfig,
     enabled: fleetHubEnabled,
+    ...(options.fleetHubLifecycle ? { hubLifecycle: options.fleetHubLifecycle } : {}),
+    ...(options.fleetHubEnv ? { env: options.fleetHubEnv } : {}),
     fetchImpl: options.fetchImpl || fetch,
     getTeciStatus: () => ({
       ...currentTeciNodesPolicy(state),
@@ -5920,7 +5954,30 @@ function createOwnedServer(options, stateDir, owner) {
     }
     doctorEngine.start();
     void refreshRemoteComputers().catch(console.error);
-    void runResourceSweep().catch(console.error);
+    const startupRestartWorkerIds = [];
+    for (const lead of state.leads || []) {
+      for (const worker of lead.workers || []) {
+        if (!worker?.id) continue;
+        if (worker.restartDispatch?.pending
+          || (worker.placement === 'connect' && worker.contractId && (worker.status === 'running' || worker.status === 'interrupted'))) {
+          startupRestartWorkerIds.push(worker.id);
+        }
+      }
+    }
+    const shouldVerifyStartupRecovery = Boolean(
+      startupRestartWorkerIds.length > 0
+      || (fleetHubBridge.enabled && fleetHubBridge.getQuickSummary().wasStarted)
+    );
+    void runResourceSweep()
+      .catch(console.error)
+      .finally(() => {
+        if (!closing && shouldVerifyStartupRecovery) {
+          void workerRestartVerifier.verifyAfterRestart({
+            trigger: 'hub-restart',
+            workerIds: startupRestartWorkerIds.length > 0 ? startupRestartWorkerIds : null,
+          }).catch(console.error);
+        }
+      });
   }
 
   const resourceNow = options.resourceNow || Date.now;
@@ -6243,12 +6300,346 @@ function createOwnedServer(options, stateDir, owner) {
     return probe;
   }
 
+  // A remote lead run whose stop was not confirmed (hub restart, lost SSH) holds that lead's turns on the same
+  // computer: a second CLI must not start in the same remote folder and conversation while the first may run.
+  const LEAD_REMOTE_STOP_RETRY_MS = Number(options.remoteStopRetryMs) > 0 ? Number(options.remoteStopRetryMs) : 30_000;
+  const leadRemoteStopChecks = new Set();
+  const LEAD_REMOTE_STOP_HOLD = 'Waiting to confirm the previous run on this computer stopped before starting this request.';
+
+  function leadRemoteStopPending(lead, computerId) {
+    return Boolean(lead.pendingRemoteStops?.some((stop) => !stop.stoppedAt && stop.computerId === computerId));
+  }
+
+  function retainLeadRemoteStop(lead, turn, closed) {
+    const lease = turn?.remoteLease;
+    if (!lease || lease.stoppedAt) return;
+    lease.stoppedAt = nowIso(); // settled here: confirmed, or moved to the lead's pending stops below
+    // Without an identity the wrapper never reported, so it had not started the CLI before the local SSH closed.
+    if (!lease.identity || ['clean', 'not-started', 'not-ours'].includes(closed?.remoteStop?.result)) return;
+    const { computerId, sshTarget, identity, leaseMs, at } = lease;
+    lead.pendingRemoteStops = [...(lead.pendingRemoteStops || []), {
+      computerId, sshTarget, identity, leaseMs, at, lostAt: nowIso(), turnId: turn.id,
+      lastStop: closed?.remoteStop?.result || 'could-not-check',
+    }];
+    if (!closing) saveState();
+  }
+
+  function holdForLeadRemoteStop(lead, item) {
+    if (item.statusLine !== LEAD_REMOTE_STOP_HOLD) {
+      const previous = item.statusLine;
+      item.statusLine = LEAD_REMOTE_STOP_HOLD;
+      if (store.saveSync(state)) broadcast('state');
+      else if (previous === undefined) delete item.statusLine;
+      else item.statusLine = previous;
+    }
+    if (closing || leadRemoteStopChecks.has(lead.id)) return;
+    leadRemoteStopChecks.add(lead.id);
+    void reconcileLeadRemoteStops(lead).catch(console.error).finally(() => leadRemoteStopChecks.delete(lead.id));
+  }
+
+  async function reconcileLeadRemoteStops(lead) {
+    let changed = false;
+    for (const stop of lead.pendingRemoteStops || []) {
+      if (closing || !state.leads.includes(lead)) return;
+      if (stop.stoppedAt) continue;
+      const now = Date.now();
+      if (!stop.identity) {
+        // The wrapper's identity line was not read before the hub stopped. With the old local SSH client gone no
+        // heartbeat reaches the wrapper, and its own lease watchdog ends the CLI's process group (remote-lease.mjs).
+        if (now - Date.parse(stop.lostAt) >= (Number(stop.leaseMs) || REMOTE_LIVE_LEASE_MS) + 5000) {
+          Object.assign(stop, { stoppedAt: nowIso(), lastStop: 'lease-expired' });
+          changed = true;
+        }
+        continue;
+      }
+      if (now - (Date.parse(stop.lastAttemptAt) || 0) < LEAD_REMOTE_STOP_RETRY_MS) continue;
+      stop.lastAttemptAt = nowIso();
+      const receipt = await stopRemoteLease({ sshTarget: stop.sshTarget, identity: stop.identity,
+        sshCommand: options.sshCommand, runImpl: options.runImpl });
+      if (closing || !state.leads.includes(lead)) return;
+      stop.lastStop = receipt.result;
+      // Same proof the in-process reconnect path accepts for a lead (clean, or the leader PID now another process).
+      if (['clean', 'not-ours'].includes(receipt.result)) stop.stoppedAt = receipt.at;
+      changed = true;
+    }
+    if (closing || !state.leads.includes(lead)) return;
+    if (lead.pendingRemoteStops?.some((stop) => !stop.stoppedAt)) {
+      // Check again later even when no resource sweep or new message calls the queue.
+      setTimeout(() => scheduleLeadQueue(lead), LEAD_REMOTE_STOP_RETRY_MS).unref?.();
+    }
+    if (!changed) return;
+    const resolved = (lead.pendingRemoteStops || []).filter((stop) => stop.stoppedAt);
+    for (const stop of resolved) {
+      store.appendEvent({ type: 'lead_remote_stop_confirmed', leadId: lead.id, turnId: stop.turnId,
+        computerId: stop.computerId, result: stop.lastStop });
+    }
+    lead.pendingRemoteStops = (lead.pendingRemoteStops || []).filter((stop) => !stop.stoppedAt);
+    if (!lead.pendingRemoteStops.length) delete lead.pendingRemoteStops;
+    const head = lead.queue?.[0];
+    if (head?.statusLine === LEAD_REMOTE_STOP_HOLD && !leadRemoteStopPending(lead, lead.computerId || LOCAL_COMPUTER_ID)) {
+      delete head.statusLine;
+    }
+    await saveState();
+    broadcast('state');
+    scheduleLeadQueue(lead);
+  }
+
+  function unwrapConnectContract(data) {
+    if (!data || typeof data !== 'object') return {};
+    if (data.contract && typeof data.contract === 'object' && typeof data.contract.contractId === 'string' && typeof data.contract.status === 'string') {
+      return data.contract;
+    }
+    if (typeof data.contractId === 'string' || typeof data.status === 'string') return data;
+    return data;
+  }
+
+  function applyConnectWorkerOutcome(lead, w, d, computerName, startedAtMs) {
+    const st = String(d?.status || '').toLowerCase();
+    const ok = st === 'completed';
+    w.status = ok ? (w.dispatchSource === 'lead' ? 'done' : 'completed') : (st === 'cancelled' ? 'stopped' : 'failed');
+    w.elapsedSec = Number(Math.max(0.05, (Date.now() - (startedAtMs || Date.now())) / 1000).toFixed(2));
+    const reportedText = Array.isArray(d?.reportedOutcome?.items)
+      ? d.reportedOutcome.items.map((it) => String(it?.text || '').trim()).filter(Boolean).join('\n\n')
+      : '';
+    const summary = reportedText || d?.checkedOutcome?.summary || d?.outcome?.summary || d?.summary || d?.result?.summary || '';
+    const outcomeStatus = d?.checkedOutcome?.status || st;
+    w.output = summary ? scrubSecrets(String(summary)).slice(0, 4000) : `Connect worker ${st} on ${computerName} (${outcomeStatus}).`;
+    w.error = ok ? null : scrubSecrets(d?.failure?.message || d?.error?.message || d?.checkedOutcome?.reason || `Contract ${st} on ${computerName}.`);
+    delete w.interruptionReason;
+    delete w.recoveryTerminal;
+    delete w.restartDispatch;
+    w.checks = Array.isArray(w.checks) ? w.checks : [];
+    if (ok && !w.checks.includes('verified')) w.checks.push(outcomeStatus === 'verified' ? 'verified' : 'completed');
+    w.logs = [...(w.logs || []), `[connect] ${ok ? 'Completed' : 'Ended'} (${outcomeStatus}) in ${w.elapsedSec}s on ${computerName} (recovered after restart).`].slice(-40);
+    if (w.dispatchSource === 'lead') deliverWorkerResultToLead(lead, w);
+    saveState();
+    broadcast('state', fullSnapshot());
+  }
+
+  async function reattachConnectWorker(lead, w, { contractId, idempotencyKey, directPairId, usedDirect, computerName, mcpRunId = null }) {
+    const directTransport = getDirectConnectWorkTransport();
+    const canUseDirect = Boolean(usedDirect && directTransport && directPairId);
+    if (!canUseDirect && !fleetHubBridge.enabled) {
+      return { ok: false, reason: 'connect_transport_unavailable' };
+    }
+    let d = null;
+    for (let attempt = 0; attempt < 2 && !d; attempt += 1) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 400));
+      try {
+        if (canUseDirect) {
+          const rawInsp = await directTransport.call(directPairId, 'inspect', {
+            ...(contractId ? { contractId } : { idempotencyKey }),
+            waitMs: 500,
+          }, { timeoutMs: 20_000 });
+          d = unwrapConnectContract(rawInsp);
+        } else {
+          const insp = await fleetHubBridge.inspectContract({
+            contractId: contractId || '',
+            idempotencyKey: idempotencyKey || '',
+            timeoutSec: 20,
+          });
+          d = insp.ok ? unwrapConnectContract(insp.data) : null;
+        }
+      } catch {
+        d = null;
+      }
+      if (!d?.status) d = null;
+    }
+    const st = String(d?.status || '').toLowerCase();
+    if (!st) return { ok: false, reason: 'remote_contract_not_found' };
+
+    const startedAtMs = Date.parse(w.restartDispatch?.startedAt || '') || Date.now();
+    const resolvedContractId = d.contractId || contractId || null;
+    if (resolvedContractId) w.contractId = resolvedContractId;
+
+    if (['completed', 'failed', 'cancelled', 'paused'].includes(st)) {
+      applyConnectWorkerOutcome(lead, w, d, computerName, startedAtMs);
+      return { ok: true, mode: 'harvested', status: st, contractId: resolvedContractId };
+    }
+
+    // Restore reverse-MCP Knowledge mux for the still-running contract so a hub restart never leaves
+    // the remote Connect worker running blind under strict policy.
+    const savedRunId = mcpRunId || w.mcpRunId || w.restartDispatch?.mcpRunId || null;
+    if (canUseDirect && savedRunId && typeof directTransport.ensureWorkerMcpMux === 'function') {
+      const knowledgeOpts = remoteTurnKnowledgeOptions(lead, computerName);
+      if (knowledgeOpts.workerMcpCatalog) {
+        const restored = await directTransport.ensureWorkerMcpMux(directPairId, {
+          runId: savedRunId,
+          detachedWorkerMux: true,
+          ...knowledgeOpts,
+        }).catch((err) => ({ ok: false, reason: String(err?.message || 'mux_restore_error') }));
+        if (restored?.ok) {
+          w.mcpRunId = savedRunId;
+          w.logs = [...(w.logs || []), `[connect] Restored reverse-MCP Knowledge mux (${savedRunId}) for reattached contract ${resolvedContractId || idempotencyKey}.`].slice(-40);
+        } else if (knowledgeOpts.knowledgePolicy !== 'notice') {
+          if (resolvedContractId) {
+            await directTransport.call(directPairId, 'cancel', {
+              contractId: resolvedContractId,
+              reason: 'Reverse-MCP Knowledge mux could not be restored after hub restart',
+            }, { timeoutMs: 20_000 }).catch(() => null);
+          }
+          w.logs = [...(w.logs || []), `[connect] Knowledge mux restore failed (${restored?.reason || 'unavailable'}) under strict policy; cancelling blind contract to re-dispatch with Knowledge.`].slice(-40);
+          return { ok: false, reason: 'knowledge_mux_restore_failed' };
+        }
+      }
+    }
+
+    if (activeConnectWorkers.has(w.id)) {
+      return { ok: true, mode: 'already-attached', status: st, contractId: resolvedContractId };
+    }
+    const connectSlotKey = `connect:${w.id}`;
+    let slotClaimed = false;
+    const budget = fleetBudget.claim(connectSlotKey, { nativeFallback: true });
+    if (budget?.admit) slotClaimed = true;
+    const releaseSlot = () => {
+      if (!slotClaimed) return;
+      slotClaimed = false;
+      fleetBudget.release(connectSlotKey);
+    };
+
+    const entry = {
+      workerId: w.id,
+      leadId: lead.id,
+      contractId: resolvedContractId,
+      startedAt: startedAtMs,
+      cancelled: false,
+      pollTimer: null,
+      releaseCli: releaseSlot,
+      cancelDirect: canUseDirect
+        ? async (cancelReason) => {
+            if (!entry.contractId) return;
+            await directTransport.call(directPairId, 'cancel', { contractId: entry.contractId, reason: cancelReason }, { timeoutMs: 20_000 }).catch(() => null);
+          }
+        : null,
+    };
+    activeConnectWorkers.set(w.id, entry);
+    w.status = 'running';
+    w.error = null;
+    w.statusLine = '';
+    delete w.interruptionReason;
+    delete w.recoveryTerminal;
+    if (w.restartDispatch) {
+      w.restartDispatch.pending = false;
+      w.restartDispatch.contractId = resolvedContractId;
+    }
+    w.logs = [...(w.logs || []), `[connect] Reattached to running contract ${resolvedContractId || idempotencyKey} (${st}) on ${computerName} after hub restart.`].slice(-40);
+    saveState();
+    broadcast('state', fullSnapshot());
+
+    const workerTurnMs = turnTimeoutMs(normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec));
+    const deadlineMs = Number.isFinite(workerTurnMs) ? Date.now() + Math.max(60_000, workerTurnMs) : Infinity;
+    const lostContactMs = Math.max(REMOTE_LEASE_MS + 5000,
+      resolveLaunchLimits(state, { workspaceId: lead.workspaceId, computerId: w.computerId }).remoteFallbackSec * 1000);
+    let lastAnswerAt = Date.now();
+    let lastRevision = Number.isSafeInteger(d?.revision) ? d.revision : 0;
+
+    const finishReattached = (outcomeDoc) => {
+      activeConnectWorkers.delete(w.id);
+      releaseSlot();
+      applyConnectWorkerOutcome(lead, w, outcomeDoc, computerName, startedAtMs);
+    };
+
+    const pollOnce = async () => {
+      if (entry.cancelled || closing) return;
+      w.elapsedSec = Number(Math.max(0.05, (Date.now() - startedAtMs) / 1000).toFixed(2));
+      let cur = null;
+      if (canUseDirect) {
+        try {
+          const rawInsp = await directTransport.call(directPairId, 'inspect', {
+            ...(resolvedContractId ? { contractId: resolvedContractId } : { idempotencyKey }),
+            ...(lastRevision > 0 ? { sinceRevision: lastRevision, waitMs: 4000 } : { waitMs: 1500 }),
+          }, { timeoutMs: 25_000 });
+          cur = unwrapConnectContract(rawInsp);
+          if (Number.isSafeInteger(cur?.revision)) lastRevision = Math.max(lastRevision, cur.revision);
+        } catch {
+          cur = null;
+        }
+      } else {
+        const insp = await fleetHubBridge.inspectContract({ contractId: resolvedContractId || '', idempotencyKey: idempotencyKey || '', timeoutSec: 20 }).catch(() => ({ ok: false }));
+        cur = insp.ok ? unwrapConnectContract(insp.data) : null;
+      }
+      if (entry.cancelled || closing) return;
+      const curSt = String(cur?.status || '').toLowerCase();
+      if (curSt) lastAnswerAt = Date.now();
+      if (['completed', 'failed', 'cancelled', 'paused'].includes(curSt)) {
+        finishReattached(cur);
+        return;
+      }
+      if (Date.now() >= deadlineMs) {
+        if (typeof entry.cancelDirect === 'function') await entry.cancelDirect('Turn time limit reached').catch(() => null);
+        else if (resolvedContractId && fleetHubBridge.enabled) await fleetHubBridge.cancelContract({ contractId: resolvedContractId, reason: 'Turn time limit reached' }).catch(() => null);
+        if (entry.cancelled || closing) return;
+        finishReattached({ status: 'failed', failure: { message: `Stopped at the turn time limit on ${computerName}.` } });
+        return;
+      }
+      if (Date.now() - lastAnswerAt >= lostContactMs) {
+        if (typeof entry.cancelDirect === 'function') await entry.cancelDirect('Hub lost contact with the worker').catch(() => null);
+        else if (resolvedContractId && fleetHubBridge.enabled) await fleetHubBridge.cancelContract({ contractId: resolvedContractId, reason: 'Hub lost contact with the worker' }).catch(() => null);
+        if (entry.cancelled || closing) return;
+        finishReattached({ status: 'failed', failure: { message: `${computerName} did not answer for ${Math.round((Date.now() - lastAnswerAt) / 1000)}s; stopped.` } });
+        return;
+      }
+      entry.pollTimer = setTimeout(() => { void pollOnce(); }, canUseDirect ? 250 : 2500);
+      entry.pollTimer.unref?.();
+    };
+    entry.pollTimer = setTimeout(() => { void pollOnce(); }, canUseDirect ? 250 : 1200);
+    entry.pollTimer.unref?.();
+    return { ok: true, mode: 'reattached', status: st, contractId: resolvedContractId };
+  }
+
   async function resumeWorker(lead, worker) {
     for (const stop of worker.pendingRemoteStops || []) {
       if (!closing && !stop.stoppedAt) await reconcileRemoteStop(lead, worker, stop);
     }
     if (!leadIsAvailable(lead)) return;
     const record = worker.restartDispatch;
+    if (worker.placement === 'connect' || record?.placement === 'connect' || record?.pairId) {
+      if (!record?.pending || worker.restartDispatch !== record) return;
+      if (record.execMode && record.execMode !== state.execMode) return;
+      const targetId = record.pairId || record.body?.computerId || worker.computerId;
+      const connectComp = await resolveConnectWorkerComputer(targetId).catch(() => null);
+      const computerName = connectComp?.label || worker.computerName || targetId || 'Connect computer';
+      const savedContractId = worker.contractId || record.contractId || null;
+      const savedIdemKey = record.idempotencyKey || null;
+      if (savedContractId || savedIdemKey) {
+        const reattached = await reattachConnectWorker(lead, worker, {
+          contractId: savedContractId,
+          idempotencyKey: savedIdemKey,
+          directPairId: connectComp?.connectedPairId || record.pairId || (String(targetId || '').startsWith('pair-') ? targetId : null),
+          usedDirect: Boolean(record.usedDirect),
+          computerName,
+          mcpRunId: worker.mcpRunId || record.mcpRunId || null,
+        });
+        if (reattached.ok) {
+          workerNotice(lead, worker, 'worker_redispatched',
+            reattached.mode === 'harvested'
+              ? `${worker.name} finished on ${computerName} during hub restart (${reattached.status}); result recovered.`
+              : `${worker.name} reattached to live Connect contract ${reattached.contractId || savedIdemKey} on ${computerName}.`);
+          return;
+        }
+      }
+      if (!connectComp || !isConnectWorkComputerEligible(connectComp)) {
+        return;
+      }
+      if (!state.resumeOnRestart) return;
+      const resumeDelegation = worker.dispatchSource === 'lead'
+        ? { parentReplyId: worker.parentReplyId || null, isCurrent: () => true, onAdmitted: () => () => {} }
+        : null;
+      const redispatched = await dispatchConnectWorker(lead, connectComp, {
+        ...(record.body || {}),
+        resumedFromWorkerId: worker.id,
+        _restartAttempt: Number(record.nextAttempt ?? ((record.attempt || 0) + 1)) || 1,
+      }, resumeDelegation);
+      if (redispatched.ok) {
+        record.pending = false;
+        delete worker.restartDispatch;
+        workerNotice(lead, worker, 'worker_redispatched',
+          `${worker.name} continued as ${redispatched.worker.name} on ${redispatched.worker.computerName}.`);
+        saveState();
+        broadcast('state');
+      }
+      return;
+    }
     const recovery = worker.remoteRecovery;
     const computerId = record?.body?.computerId;
     const draft = { ...record?.body };
@@ -6334,9 +6725,11 @@ function createOwnedServer(options, stateDir, owner) {
         }
       }
     }
-    const canResume = (initialWait || worker.status !== 'interrupted' || state.resumeOnRestart)
-      && record.execMode === state.execMode && !unresolvedCliRuns.has(worker.id)
-      && workerComputerAllowed(lead, computerId).allowed;
+    const resumable = (initialWait || worker.status !== 'interrupted' || state.resumeOnRestart)
+      && record.execMode === state.execMode && !unresolvedCliRuns.has(worker.id);
+    const placement = workerComputerAllowed(lead, computerId);
+    if (resumable && !placement.allowed && placement.awaiting) return;
+    const canResume = resumable && placement.allowed;
     const result = canResume
       ? await workerRunner.dispatchWorker(lead, { ...draft, computerId }, { previousWorker: worker })
       : { ok: false, error: 'recovery_settings_changed' };
@@ -6346,7 +6739,7 @@ function createOwnedServer(options, stateDir, owner) {
         `${worker.name} continued as ${result.worker.name} on ${result.worker.computerName}.`);
       return;
     }
-    if (['resource_wait', 'parallelism_limit', 'worker_lead_limit', 'computer_unreachable', 'computer_changed', 'computer_probe_superseded', 'dispatch_not_saved'].includes(result.error)) return;
+    if (['resource_wait', 'parallelism_limit', 'computer_unreachable', 'computer_changed', 'computer_probe_superseded', 'dispatch_not_saved'].includes(result.error)) return;
     if (worker.restartDispatch !== record || !record.pending) return;
     record.pending = false;
     worker.statusLine = `Could not continue the saved dispatch (${result.error}).`;
@@ -6646,11 +7039,70 @@ function createOwnedServer(options, stateDir, owner) {
     return null;
   }
 
+  // A lead on a ToolsEnabled Connect computer is only known once the Connect (FRA) catalog has loaded.
+  // After a hub restart that catalog loads in the background, so the first queue drain can run before
+  // the computer is known. That is not a permission change: look the computer up once and drain again.
+  const connectCatalogLookups = new Map();
+  const CONNECT_CATALOG_RECHECK_MS = 60_000;
+  function deferQueuedTurnForConnectCatalog(lead) {
+    const cid = typeof lead.computerId === 'string' ? lead.computerId.trim() : '';
+    if (!cid || cid === LOCAL_COMPUTER_ID || computersStore.exists(cid)) return false;
+    if (!cid.startsWith('pair-') && !cid.startsWith('device-')) return false;
+    if (findConnectLeadComputerSync(cid)) return false;
+    const prior = connectCatalogLookups.get(cid);
+    if (prior?.pending) return true;
+    if (prior && Date.now() - prior.at < CONNECT_CATALOG_RECHECK_MS) return false;
+    const entry = { pending: true, at: Date.now() };
+    connectCatalogLookups.set(cid, entry);
+    resolveConnectWorkerComputer(cid).catch(() => null).finally(() => {
+      entry.pending = false;
+      entry.at = Date.now();
+      if (closing) return;
+      for (const other of state.leads) {
+        if ((other.computerId || '') === cid) scheduleLeadQueue(other);
+      }
+    });
+    return true;
+  }
+
+  function queuedTurnPlacementSkipText(lead) {
+    const cid = typeof lead.computerId === 'string' ? lead.computerId.trim() : '';
+    if (cid && cid !== LOCAL_COMPUTER_ID && !computersStore.exists(cid) && (cid.startsWith('pair-') || cid.startsWith('device-'))) {
+      const comp = findConnectLeadComputerSync(cid);
+      if (!comp) return 'The saved request was preserved. Its computer is not connected to this hub.';
+      if (!isConnectWorkComputerEligible(comp)) {
+        const name = comp.label || comp.name || displayComputerName(cid);
+        const status = String(comp.status || '').toLowerCase();
+        return ['offline', 'paused', 'unavailable'].includes(status)
+          ? `The saved request was preserved. ${name} is ${status}.`
+          : `The saved request was preserved. ${name} is not accepting work (Viewer only).`;
+      }
+    }
+    return 'The saved request was preserved. Workspace permission for this computer was removed.';
+  }
+
+  function holdQueuedTurn(lead, item, statusLine) {
+    const resultUnread = item.opts?.workerResult && !lead.messages.some((message) => message.id === item.userId);
+    if (item.statusLine === statusLine && !resultUnread) return;
+    const previous = item.statusLine;
+    const messages = lead.messages;
+    item.statusLine = statusLine;
+    if (resultUnread) lead.messages = [...messages, workerResultMessage(item)];
+    if (store.saveSync(state)) broadcast('state');
+    else {
+      lead.messages = messages;
+      if (previous === undefined) delete item.statusLine;
+      else item.statusLine = previous;
+    }
+  }
+
   function drainLeadQueue(lead, { startupPreview = false } = {}) {
     const item = lead.queue?.[0];
     if (!item || (!runtimeReady && !startupPreview) || !leadIsAvailable(lead) || leadIsBusy(lead)) return;
-    if (!leadPlacementAllowed(lead)) {
-      skipQueuedTurn(lead, item, 'The saved request was preserved. Workspace permission for this computer was removed.');
+    const placement = workerComputerAllowed(lead, lead.computerId || LOCAL_COMPUTER_ID);
+    if (!placement.allowed && !placement.awaiting) {
+      if (deferQueuedTurnForConnectCatalog(lead)) return;
+      skipQueuedTurn(lead, item, queuedTurnPlacementSkipText(lead));
       return;
     }
     const route = leadTurnRoute(lead);
@@ -6661,8 +7113,17 @@ function createOwnedServer(options, stateDir, owner) {
       skipQueuedTurn(lead, item, 'The saved request was preserved. The old process could not be confirmed stopped.');
       return;
     }
+    if (leadRemoteStopPending(lead, route.computerId || LOCAL_COMPUTER_ID)) {
+      holdForLeadRemoteStop(lead, item);
+      return;
+    }
     if ((item.execMode && item.execMode !== state.execMode) || routeChanged || (item.attempt && !state.resumeOnRestart)) {
       skipQueuedTurn(lead, item, 'The saved request was preserved. Automatic execution was skipped because its execution settings changed.');
+      return;
+    }
+    if (!placement.allowed) {
+      deferQueuedTurnForConnectCatalog(lead);
+      holdQueuedTurn(lead, item, `Waiting for ${displayComputerName(placement.awaiting)} to reconnect.`);
       return;
     }
     const switched = Boolean(item.route) && routeModelChanged(route, item.route);
@@ -6681,19 +7142,7 @@ function createOwnedServer(options, stateDir, owner) {
       if (spilled?.ok) grant = spilled;
     }
     if (!grant.ok) {
-      const resultUnread = item.opts?.workerResult && !lead.messages.some((message) => message.id === item.userId);
-      if (item.statusLine !== grant.message || resultUnread) {
-        const previous = item.statusLine;
-        const messages = lead.messages;
-        item.statusLine = grant.message;
-        if (resultUnread) lead.messages = [...messages, workerResultMessage(item)];
-        if (store.saveSync(state)) broadcast('state');
-        else {
-          lead.messages = messages;
-          if (previous === undefined) delete item.statusLine;
-          else item.statusLine = previous;
-        }
-      }
+      holdQueuedTurn(lead, item, grant.message);
       return;
     }
     const turnItem = switched ? rebindQueuedTurn(lead, item, route) : item;
@@ -6944,6 +7393,15 @@ function createOwnedServer(options, stateDir, owner) {
     if (lead.signInWorkflow !== flow || flow.phase !== 'browser' || !flow.messageId) return null;
     const msg = lead.messages.find(m => m.id === flow.messageId);
     if (!msg) return null;
+    const pendingObs = browserObservations.get(flow);
+    if (pendingObs) {
+      await pendingObs.catch(() => {});
+      if (lead.signInWorkflow !== flow || flow.phase !== 'browser') return null;
+    }
+    for (let wait = 0; wait < 10 && signInBusy.has(lead.id) && lead.signInWorkflow === flow && flow.phase === 'browser'; wait += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (lead.signInWorkflow !== flow || flow.phase !== 'browser') return null;
     let receipt;
     try { receipt = await inspectSignIn(lead, flow); }
     catch {
@@ -6963,8 +7421,14 @@ function createOwnedServer(options, stateDir, owner) {
     return receipt;
   }
 
+  const pendingLocalSignIns = new WeakSet();
   function startLocalSignIn(lead, flow) {
-    setImmediate(() => { runLocalSignIn(lead, flow).catch(() => {}); });
+    pendingLocalSignIns.add(flow);
+    setImmediate(() => {
+      runLocalSignIn(lead, flow)
+        .catch(() => {})
+        .finally(() => { pendingLocalSignIns.delete(flow); });
+    });
   }
 
   // A person can finish a passkey, MFA or sign-in screen in the card. Observe
@@ -6999,7 +7463,7 @@ function createOwnedServer(options, stateDir, owner) {
     try {
       for (const lead of state.leads) {
         const flow = lead.signInWorkflow;
-        if (!flow?.assisted || !flow.messageId || signInBusy.has(lead.id) ||
+        if (!flow?.assisted || !flow.messageId || signInBusy.has(lead.id) || pendingLocalSignIns.has(flow) ||
             lead.inflight?.opts?.browserSignIn === flow.id || lead.queue?.some(item => item.opts?.browserSignIn === flow.id)) continue;
         const msg = lead.messages.find(m => m.id === flow.messageId);
         if (!msg) continue;
@@ -7079,6 +7543,10 @@ function createOwnedServer(options, stateDir, owner) {
   async function handleWebsiteAccess(lead, text, request, { originalTask = '', displayText = '', workflowPrompt = false, formCompletion = false, auto = false } = {}) {
     const reset = isWebsitePasswordReset(text);
     const workflow = reset ? 'resetPasswordWorkflow' : 'signInWorkflow';
+    if (!reset) {
+      const observing = browserObservations.get(lead.signInWorkflow);
+      if (observing) await observing.catch(() => {});
+    }
     if (signInBusy.has(lead.id)) return { status: 409, body: { ok: false, message: 'Sign-in is updating. Retry shortly.' } };
     signInBusy.add(lead.id);
     try {
@@ -7243,7 +7711,8 @@ function createOwnedServer(options, stateDir, owner) {
       if (broadcastBatch && state.execMode === 'preview' && !queue.length) {
         activeRuns.get(lead.id)?.finishPreview?.();
       }
-      let grant = leadIsBusy(lead) || queue.length ? null : admitLeadTurn(lead);
+      const remoteHold = leadRemoteStopPending(lead, lead.computerId || LOCAL_COMPUTER_ID);
+      let grant = leadIsBusy(lead) || queue.length || remoteHold ? null : admitLeadTurn(lead);
       if (grant && !grant.ok) {
         const spilled = tryAdmitSpilloverLeadTurn(lead, grant, opts);
         if (spilled?.ok) grant = spilled;
@@ -7254,10 +7723,11 @@ function createOwnedServer(options, stateDir, owner) {
           opts: { mode: lead.mode, model: lead.model, effort: lead.effort, savedSpeedTier: lead.speedTier,
             ...Object.fromEntries(Object.entries(opts).filter(([, value]) => value !== undefined)) },
           route: leadTurnRoute(lead), execMode: state.execMode,
-          ...(grant ? { statusLine: grant.message } : {}),
+          ...(grant ? { statusLine: grant.message } : remoteHold ? { statusLine: LEAD_REMOTE_STOP_HOLD } : {}),
         };
         lead.queue = [...queue, item];
         rollbacks.push(() => { lead.queue = queue; });
+        if (remoteHold) scheduleLeadQueue(lead);
         return { leadId: lead.id, queued: true, queueId: item.id, position: queue.length + 1,
           ...(item.statusLine ? { statusLine: item.statusLine } : {}) };
       }
@@ -7669,9 +8139,11 @@ function createOwnedServer(options, stateDir, owner) {
       ? body.fencedFolder : (existing?.fencedFolder || null);
     const nextIsolationMode = isolationBinding.mode;
     const isProtectedTier = nextIsolationMode === 'encrypted-folder' || nextIsolationMode === 'microvm-luks2';
-    const nextKnowledgeMode = (nextFencedFolder || isProtectedTier)
+    // A fenced folder always keeps its own store. Otherwise an explicit operator choice wins; a protected tier only
+    // supplies the default (it used to force an EMPTY isolated store over an explicit host choice).
+    const nextKnowledgeMode = nextFencedFolder
       ? 'isolated'
-      : (rawKnowledgeMode || existing?.knowledgeMode || (existing ? workspaceKnowledgeMode(existing) : 'isolated'));
+      : (rawKnowledgeMode || existing?.knowledgeMode || (isProtectedTier ? 'isolated' : (existing ? workspaceKnowledgeMode(existing) : 'isolated')));
     if (isProtectedTier) {
       registerProtectedWorkspace(stateDir, id, { mode: nextIsolationMode, label: name.trim().slice(0, 80) });
     }
@@ -7905,7 +8377,8 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   function publicLead(lead) {
-    const { inflight, pendingTurns, parkedTurns, pendingWorkerResults, pendingGoalClear, pendingHandoffFrom, ...view } = lead;
+    const { inflight, pendingTurns, parkedTurns, pendingWorkerResults, pendingGoalClear, pendingHandoffFrom, pendingRemoteStops, ...view } = lead;
+    if (pendingRemoteStops?.some((stop) => !stop.stoppedAt)) view.remoteStopPending = true;
     const waits = (lead.queue || []).flatMap((item) => item.wait ? [item.wait] : []);
     const workerResults = (lead.queue || []).flatMap((item) => item.opts?.workerResult
       && !lead.messages.some((message) => message.id === item.userId) ? [item.opts.workerResult] : []);
@@ -8010,6 +8483,9 @@ function createOwnedServer(options, stateDir, owner) {
       teciNodesSaved: teciPol.savedNodes,
       teciNodesActive: activeTeciNodeCount(),
       teciApiActive: teciPol.apiActive,
+      teciApiKeyRequired: requiresTeciApiKey(teloginsStore.getApiUrl()),
+      teciApiKeyMissing: isTeciApiKeyMissing(),
+      teciApiSignupUrl: TECI_API_SIGNUP_URL,
       speedNotes: SPEED_NOTES,
       providerPriority: teloginsStore.providerPriority(),
       uiBuildId: computeUiBuildId(),
@@ -8072,6 +8548,43 @@ function createOwnedServer(options, stateDir, owner) {
     } catch {
       return { workspaceId: lead?.workspaceId || null, mode: 'host', isolated: false, knowledgeScope: 'host', configFile: null, dir: null };
     }
+  }
+
+  // Knowledge for a turn that runs on a Connect computer: the lead's OWN workspace store, served on this hub through
+  // the reverse-MCP mux. Returns transport call options; a resolution failure becomes a visible strict refusal.
+  function remoteTurnKnowledgeOptions(lead, remoteName) {
+    const policy = remoteKnowledgePolicy(options.remoteKnowledgePolicy);
+    let built;
+    try {
+      built = buildRemoteTurnMcpCatalog({ knowledgeScope: resolveLeadKnowledgeScope(lead), workspaceId: lead?.workspaceId || null });
+    } catch (err) {
+      built = { ok: false, reason: `workspace_knowledge_failed:${String(err?.code || err?.message || err).slice(0, 80)}` };
+    }
+    return {
+      knowledgePolicy: policy,
+      knowledgeWhere: remoteName,
+      ...(built.ok
+        ? { workerMcpCatalog: built.catalog, workerMcpScope: built.scope }
+        : { knowledgeUnavailableReason: built.reason }),
+    };
+  }
+
+  // The Fleet-hub route to a Connect computer carries no reverse-MCP: inside TEHarness the bundled Fleet runs standalone
+  // (standalone Fleet runtime), so its worker-instance-mcps resolver returns no servers. Never let that route run a remote
+  // turn blind: strict refuses with a visible reason; the explicit notice opt-out tells the agent Knowledge is missing.
+  function gateFleetHubConnectContract(contract, remoteName) {
+    const reason = 'fleet_hub_route_carries_no_knowledge';
+    const policy = remoteKnowledgePolicy(options.remoteKnowledgePolicy);
+    try {
+      process.stderr.write(`${JSON.stringify({ event: 'knowledge_attach_failed', route: 'fleet-hub', where: remoteName, reason, policy })}\n`);
+    } catch {}
+    if (policy !== 'notice') {
+      const err = new Error(knowledgeUnavailableMessage(reason, remoteName));
+      err.code = KNOWLEDGE_UNAVAILABLE_CODE;
+      throw err;
+    }
+    const objective = String(contract?.objective || '');
+    return objective.startsWith('[SYSTEM NOTICE: KNOWLEDGE NOT ATTACHED') ? contract : { ...contract, objective: knowledgeMissNotice(reason) + objective };
   }
 
   function buildWorkerCapabilities({ lead, workerId, provider, cwd, mode, localCli }) {
@@ -8207,7 +8720,7 @@ function createOwnedServer(options, stateDir, owner) {
       });
       if (attachLeadConnectors) {
         try {
-          const teciMcpActive = Boolean(teloginsStore.isTeciApiEnabled() && !['local-only', 'frontier-only', 'teci-local'].includes(state.offloadPolicy?.mode || 'auto'));
+          const teciMcpActive = Boolean(teciPol.apiActive && teciPol.effectiveNodes > 0);
           const cat = fleetHubBridge.ensureLeadMcpCatalog({
             leadId: lead.id,
             provider: lead.provider,
@@ -8234,10 +8747,16 @@ function createOwnedServer(options, stateDir, owner) {
       extraStripEnv: isolatedKnowledge ? KNOWLEDGE_OWNER_STRIP_ENV : undefined,
       portalFence: leadPortalFence,
     };
+    const singleAgentTeciMcpPrompt = (localCli && attachLeadConnectors && !privateWebsite && teciPol.apiActive && teciPol.effectiveNodes > 0
+      ? '\n\nTECI Quota-Saver MCP Tools (Active, $0 read-only tools — NOT subagents/workers): native `teci` MCP tools (`teci_localize_context`, `teci_digest_diff`, `teci_digest_test_log`, `teci_inspect_code`, `teci_lint_config`, `teci_verify_output`, `teci_repair_output`, `teci_eval_exact`) are mounted.'
+        + (activationPreset === 'saver'
+          ? ' QUOTA SAVER ACTIVE: Call `teci_localize_context` before broad greps/reads, `teci_digest_diff` before raw git diff, `teci_inspect_code` before full file reads, `teci_digest_test_log` on test failures, `teci_lint_config` on config files, and `teci_verify_output` on final patches/answers to save frontier quota. Fail-closed: never send secrets or auth/billing/deploy mutations.'
+          : ' Prefer them for fast $0 localization, diff/log digestion, syntax/config lint, and output verification; keep secrets/auth/billing/deploy mutations local.')
+      : '');
     if (mode !== 'ACT') {
       return Object.keys(mcpEnv).length
-        ? { env: mcpEnv, promptSuffix: '', fxSignal, disableSubagents, hooks: null, ...isolationFields }
-        : { promptSuffix: '', fxSignal, disableSubagents, hooks: null, ...isolationFields };
+        ? { env: mcpEnv, promptSuffix: singleAgentTeciMcpPrompt, fxSignal, disableSubagents, hooks: null, ...isolationFields }
+        : { promptSuffix: singleAgentTeciMcpPrompt, fxSignal, disableSubagents, hooks: null, ...isolationFields };
     }
     if (leadParallelism === 'off') {
       return {
@@ -8246,7 +8765,7 @@ function createOwnedServer(options, stateDir, owner) {
           TEHARNESS_FLEET_LEVEL: 'off',
           TEHARNESS_FLEET_MAX_AGENTS: '0',
         },
-        promptSuffix: `\n\n${offParallelGuidance()}`,
+        promptSuffix: `\n\n${offParallelGuidance()}${singleAgentTeciMcpPrompt}`,
         fxSignal,
         disableSubagents: true,
         hooks: null,
@@ -8580,7 +9099,6 @@ function createOwnedServer(options, stateDir, owner) {
     buildHandoffContext,
     workerPlacementAllowed,
     onWorkerTerminal: (lead, worker) => deliverWorkerResultToLead(state.leads.find((row) => row.id === lead.id), worker),
-    getDelegatedWorkerLimit: () => state.maxWorkersPerLead,
     getFleetPolicy: () => fleetPolicy(state),
     getTeciNodesPolicy: () => currentTeciNodesPolicy(state),
     onTeciSlotReleased: () => { void runResourceSweep().catch(() => {}); },
@@ -8671,6 +9189,64 @@ function createOwnedServer(options, stateDir, owner) {
   const subscriptionTimer = setInterval(resumeSubscriptionWork, options.subscriptionResumeIntervalMs ?? 60_000);
   subscriptionTimer.unref();
   state.doctorPolicy = normalizeDoctorPolicyForServer(state.doctorPolicy);
+  const workerRestartVerifier = createWorkerRestartVerifier({
+    getState: () => state,
+    inspectLocalWorker: (id) => workerRunner.getActiveWorkerStatus(id),
+    inspectConnectWorker: (id) => activeConnectWorkers.get(id) || null,
+    retryWorker: async (lead, worker) => {
+      if (closing || !leadIsAvailable(lead) || recoveriesRunning.has(worker.id) || workerRunner.isStoppingWorker(worker.id)) return;
+      recoveriesRunning.add(worker.id);
+      try {
+        await resumeWorker(lead, worker);
+      } finally {
+        recoveriesRunning.delete(worker.id);
+      }
+    },
+    fleetHubBridge,
+    onReport: async (report) => {
+      await store.appendEvent({
+        type: 'worker_restart_verification',
+        trigger: report.trigger,
+        status: report.status,
+        attempts: report.attempts,
+        trackedCount: report.trackedCount,
+        verifiedCount: report.verifiedWorkers?.length || 0,
+        retriedCount: report.retriedWorkers?.length || 0,
+        unrecoveredCount: report.unrecoveredWorkers?.length || 0,
+        fleetOk: report.fleet ? Boolean(report.fleet.ok) : null,
+        fleetHubPid: report.fleet?.hubPid ?? null,
+      });
+      if (!closing && (report.trackedCount > 0 || report.unrecoveredWorkers?.length > 0 || report.fleet?.hubRestarted || (report.fleet && !report.fleet.ok))) {
+        broadcast('state');
+      }
+    },
+    onAlert: async (report) => {
+      const workerNames = (report.unrecoveredWorkers || []).map((w) => `${w.workerId} (${w.reason})`).slice(0, 4);
+      const contractNames = (report.fleet?.unrecoveredContracts || []).map((c) => `${c.contractId} (${c.reason})`).slice(0, 4);
+      const summary = [
+        workerNames.length ? `Unrecovered workers: ${workerNames.join(', ')}` : '',
+        contractNames.length ? `Unrecovered Fleet contracts: ${contractNames.join(', ')}` : '',
+        report.fleet && !report.fleet.ok && !contractNames.length ? `Fleet hub recovery error: ${report.fleet.error || 'unavailable'}` : '',
+      ].filter(Boolean).join(' · ') || 'Post-restart worker verification degraded.';
+      await store.appendEvent({
+        type: 'worker_restart_unrecovered',
+        trigger: report.trigger,
+        summary: scrubSecrets(summary).slice(0, 260),
+        unrecoveredWorkers: report.unrecoveredWorkers || [],
+        unrecoveredContracts: report.fleet?.unrecoveredContracts || [],
+      });
+      addBoardActivity({
+        id: `b_${crypto.randomBytes(3).toString('hex')}`,
+        at: nowIso(),
+        author: 'teharness-doctor',
+        tag: 'ALERT',
+        text: `Post-restart worker verification failed (${report.trigger}): ${scrubSecrets(summary).slice(0, 260)}`,
+      }, 'doctor');
+    },
+    verifyIntervalMs: Math.max(50, Number(options.workerVerifyIntervalMs) || 600),
+    maxVerifyAttempts: Math.max(1, Number(options.workerVerifyMaxAttempts) || 5),
+  });
+
   const doctorEngine = createDoctorEngine({
     getState: () => state,
     teloginsStore,
@@ -8678,6 +9254,10 @@ function createOwnedServer(options, stateDir, owner) {
     apiClient,
     getActiveRuns: () => activeRuns,
     probeDrivers,
+    getWorkerRecoveryReport: () => workerRestartVerifier.getLastReport(),
+    verifyWorkerRecovery: (opts) => workerRestartVerifier.verifyAfterRestart(opts),
+    checkFleetHealthAndRecover: (opts) => fleetHubBridge.checkHealthAndRecover(opts),
+    getFleetSummary: () => fleetHubBridge.getQuickSummary(),
     runDoctorAgent: async ({ route, prompt, timeoutMs = 60000, signal }) => {
       if (state.execMode !== 'live-cli') {
         return {
@@ -8770,6 +9350,7 @@ function createOwnedServer(options, stateDir, owner) {
     originalModelId = assistantMsg.modelId,
     userId = turn.userId,
     touchedFiles = turn.opts.touchedFiles || [],
+    unreadBoard = null,
     releaseCli,
     spillTarget = null,
   }) {
@@ -8779,13 +9360,13 @@ function createOwnedServer(options, stateDir, owner) {
     // Strictly read-only, secret-scrubbed pre-turn workspace assist & post-turn verification:
     // keeps direct TECI chat answers strictly governed by allowTeciChat (D249: Ask-only, never 2 in a row),
     // while allowing non-intrusive quota-saver assist on Work (ACT) turns and eligible Ask turns.
+    const cleanPromptForAssistRisk = stripHubVaultGuidancePrefix(promptText);
     const allowTeciAssist = Boolean(
       !turn.opts.browserSignIn
       && !turn.opts.localWebsiteTask
       && !turn.opts.signInWorkflowPrompt
-      && !turn.opts.schedulerRun
-      && (mode === 'ACT' || allowTeciChat)
-      && !detectStrictSecretOrAuthRisk({ text: promptText }).failClosed
+      && (mode === 'ACT' || allowTeciChat || Boolean(turn.opts.schedulerRun))
+      && !detectStrictSecretOrAuthRisk({ text: cleanPromptForAssistRisk }).failClosed
     );
     const startedAt = Date.now();
     const promptHeading = turn.opts.workerResult ? 'Current worker result' : 'Current operator message';
@@ -8939,15 +9520,16 @@ function createOwnedServer(options, stateDir, owner) {
           });
           // Saver-Mode Post-Turn C99/V3.4 Verification (`teci.verify_output.v1`, <120ms, $0, strictly non-blocking)
           const postVerifyProfile = getFxOffloadProfile(state.activationLayer?.preset);
+          const postVerifyTeciPol = currentTeciNodesPolicy(state);
           const runPostVerify = Boolean(
-            allowTeciAssist && postVerifyProfile.enablePostVerify && teloginsStore.isTeciApiEnabled()
-            && !['local-only', 'frontier-only', 'teci-local'].includes(state.offloadPolicy?.mode || 'auto')
+            allowTeciAssist && postVerifyProfile.enablePostVerify
+            && postVerifyTeciPol.apiActive && postVerifyTeciPol.effectiveNodes > 0
             && lead.provider !== 'teci'
             && lead.provider !== 'ollama'
             && !closing
           );
           if (runPostVerify) {
-            const verifyEnv = buildPostTurnVerifyEnvelope(promptText, text);
+            const verifyEnv = buildPostTurnVerifyEnvelope(promptText, text, { preset: postVerifyProfile.preset });
             if (verifyEnv) {
               apiClient.placeWorker({
                 contract: {
@@ -9417,12 +9999,7 @@ function createOwnedServer(options, stateDir, owner) {
       return;
     }
     const policyMode = state.offloadPolicy?.mode || 'auto';
-    const hostedTeciAllowed = Boolean(
-      teloginsStore.isTeciApiEnabled()
-      && policyMode !== 'frontier-only'
-      && policyMode !== 'local-only'
-      && policyMode !== 'teci-local'
-    );
+    const hostedTeciAllowed = isTeciApiActive(state);
 
     // Real hosted TECI API path for provider === 'teci' leads (uses the exact public endpoint).
     if (lead.provider === 'teci' && hostedTeciAllowed) {
@@ -9450,10 +10027,13 @@ function createOwnedServer(options, stateDir, owner) {
           turn.externalApi = true;
           await saveBeforeDispatch();
           if (teciRun.cancelled || closing) return;
+          const teciEffort = ['low', 'medium', 'high'].includes(effort)
+            ? effort
+            : (resolvedModel?.defaultEffort || 'medium');
           const res = await apiClient.complete({
             messages: [{ role: 'user', content: effectivePrompt }],
             maxTokens: 4096,
-            effort: 'low',
+            effort: teciEffort,
             mode,
             timeoutMs: Math.min(90000, turnMs),
           });
@@ -9481,16 +10061,31 @@ function createOwnedServer(options, stateDir, owner) {
             taskClass: res.escalateFrontier ? 'high-stakes' : routing.taskClass,
             latencyMs: res.latencyMs,
           });
+          const isKeyAuthErr = res.reason === 'api_key_required'
+            || res.reason === 'invalid_api_key'
+            || res.httpStatus === 401
+            || res.httpStatus === 403;
+          const signupUrl = res.signupUrl || 'https://toolsenabled.ai/account/#teci-api';
+          const keyHint = `Create a free ToolsEnabled account and generate your TECI API key at ${signupUrl}, then add it in TELogins (Alt+A → k).`;
+          const keyDetail = res.errorMessage && res.errorMessage.includes('toolsenabled.ai')
+            ? res.errorMessage
+            : (res.errorMessage ? `${res.errorMessage} ${keyHint}` : keyHint);
           finalizeLive({
             ok: false,
             alreadyAccounted: true,
             fallbackNote: res.errorMessage || `Hosted TECI API unavailable (${res.reason || res.httpStatus || 'fallback'})`,
             text: res.escalateFrontier
               ? `**TECI API Fail-Closed Guard:** ${res.errorMessage || 'High-stakes request refused by preview guard; switch this lead to a local frontier CLI.'}`
-              : `**Hosted TECI API unavailable (${res.reason || res.httpStatus || 'fallback'}):** ${res.errorMessage || 'Backend temporarily busy or offline. Zero savings counted; retry shortly or use a local frontier CLI.'}`,
-            routeBadge: res.escalateFrontier ? 'Fail-Closed · Escalate Frontier' : 'TECI API · Fallback',
+              : isKeyAuthErr
+                ? `**TECI API Key Required:** ${keyDetail} Zero savings counted.`
+                : `**Hosted TECI API unavailable (${res.reason || res.httpStatus || 'fallback'}):** ${res.errorMessage || 'Backend temporarily busy or offline. Zero savings counted; retry shortly or use a local frontier CLI.'}`,
+            routeBadge: res.escalateFrontier
+              ? 'Fail-Closed · Escalate Frontier'
+              : (isKeyAuthErr ? 'Hosted TECI API · Key Required' : 'TECI API · Fallback'),
             placementLabel: `Hosted TECI API (${res.reason || 'fallback'})`,
-            stepDetail: `fallback (${res.reason || res.httpStatus || 'unavailable'}) · $0.00`,
+            stepDetail: isKeyAuthErr
+              ? 'key required · $0.00'
+              : `fallback (${res.reason || res.httpStatus || 'unavailable'}) · $0.00`,
           });
         } catch (err) {
           if (teciRun.cancelled) return;
@@ -9510,8 +10105,16 @@ function createOwnedServer(options, stateDir, owner) {
     // TECI is served only through the hosted TECI API (the same endpoint customers use). With that API turned off,
     // say so plainly; never fall back to a TECI engine on this computer's GPU port.
     if (lead.provider === 'teci') {
-      const detail = 'TECI runs only through the hosted TECI API, which is turned off in Settings. Turn the TECI API on or select another provider.';
-      finalizeLive({ ok: false, fallbackNote: detail, text: detail, routeBadge: 'Hosted TECI API · Off' });
+      const keyMissing = isTeciApiKeyMissing();
+      const detail = keyMissing
+        ? `Hosted TECI API requires a free ToolsEnabled account API key (currently 0n). Generate your free key at ${TECI_API_SIGNUP_URL} and paste it in TELogins (Alt+A → k).`
+        : 'TECI runs only through the hosted TECI API, which is turned off in Settings. Turn the TECI API on or select another provider.';
+      finalizeLive({
+        ok: false,
+        fallbackNote: detail,
+        text: detail,
+        routeBadge: keyMissing ? 'Hosted TECI API · Key Required' : 'Hosted TECI API · Off',
+      });
       return;
     }
 
@@ -9543,12 +10146,26 @@ function createOwnedServer(options, stateDir, owner) {
         cancelled: false,
         startedAt,
         lastActivityAt: startedAt,
+        // Last time the Connect computer answered that this turn's contract is still running.
+        remoteAliveAt: 0,
         releaseCli,
         cancel: async (reason) => {
           if (connectRun.cancelled || closing) return { interrupted: false };
           store.appendEvent({ type: 'lead_stall_stopped', leadId: lead.id, turnId: assistantMsg.id, provider: lead.provider });
           return interruptLead(lead, reason, { cause: 'stall' });
         },
+      };
+      // The provider CLI runs on the Connect computer, so this hub cannot sample its process the way
+      // attachLeadHeartbeat samples a local CLI. The remote runtime keeps the contract in progress only
+      // while its worker for it is running and ends the contract when that worker exits, so a recent
+      // answer saying "still running" is this run's heartbeat. Contract revisions do not change while a
+      // CLI works, so revision changes alone made every turn longer than the stall threshold look silent.
+      connectRun.refreshHeartbeat = async () => {
+        if (connectRun.cancelled) return false;
+        if (connectRun.remoteAliveAt && Date.now() - connectRun.remoteAliveAt <= CONNECT_REMOTE_ALIVE_WINDOW_MS) {
+          connectRun.lastActivityAt = Math.max(Number(connectRun.lastActivityAt) || 0, connectRun.remoteAliveAt);
+        }
+        return true;
       };
       registerLeadRun(lead.id, connectRun);
       (async () => {
@@ -9596,15 +10213,22 @@ function createOwnedServer(options, stateDir, owner) {
         }
         const supportedConnectProviders = await connectComputerProviders(connectComp, lead.provider);
         if (connectRun.cancelled || closing) return;
-        if (!supportedConnectProviders.has(lead.provider)) {
+        // A seat the computer reports as held (for example at its usage limit until a reset) is the same
+        // situation as a submit refused with PROVIDER_QUOTA_EXHAUSTED: fail over to a provider the
+        // computer still offers, as that path does, instead of refusing the work.
+        const leadProviderHold = supportedConnectProviders.has(lead.provider) ? null : connectProviderHold(connectComp, lead.provider);
+        if (!supportedConnectProviders.has(lead.provider) && !(leadProviderHold && supportedConnectProviders.size > 0)) {
           clearLeadRun(lead.id, connectRun);
           const clis = [...supportedConnectProviders].join(', ');
+          const holdNote = leadProviderHold
+            ? ` ${prov.name} on ${remoteName} is held until ${leadProviderHold.resetsAt || leadProviderHold.until}${leadProviderHold.detail ? ` (${leadProviderHold.detail})` : ''}.`
+            : '';
           finalizeLive({
             ok: false,
             alreadyAccounted: true,
             errorCode: 'cli_not_found',
             fallbackNote: `"${lead.provider}" is not available over Connect on ${remoteName}.`,
-            text: `**${prov.name} on ${remoteName}:** ${remoteName} offers \`${clis}\` over Connect. Switch this lead's model (\`Alt+M\`) to one of those providers, or enable its seat on ${remoteName}.`,
+            text: `**${prov.name} on ${remoteName}:**${holdNote} ${remoteName} offers \`${clis || 'no provider'}\` over Connect. Switch this lead's model (\`Alt+M\`) to one of those providers, or enable its seat on ${remoteName}.`,
           });
           return;
         }
@@ -9641,6 +10265,13 @@ function createOwnedServer(options, stateDir, owner) {
         };
         connectRun.driver = {
           close: async () => {
+            // The contract runs on the Connect computer, not in this hub. A hub restart must not
+            // throw that work away: leave it running so the recovered turn reattaches to it.
+            if (closing && contractId) {
+              workerObj.connectDetachedAt = nowIso();
+              workerObj.logs.push(`[connect] Hub shutting down; ${contractId} keeps running on ${remoteName} and is picked up after restart.`);
+              return { ok: true, remoteStop: { result: 'detached' } };
+            }
             await cancelActiveConnectTurn('Stopped by operator');
             return { ok: true, remoteStop: { result: 'clean' } };
           },
@@ -9695,13 +10326,79 @@ function createOwnedServer(options, stateDir, owner) {
             : ['antigravity', 'codex', 'grok', 'claude'];
           const fallbackPool = [...new Set([...defaultPriority, 'codex', 'claude', 'grok', 'antigravity'])]
             .filter((p) => p && p !== lead.provider && supportedConnectProviders.has(p));
-          const connectProviderQueue = [lead.provider, ...fallbackPool];
-          const deadlineMs = Date.now() + Math.max(60_000, Math.min(turnMs, 1_800_000));
+          let connectProviderQueue = leadProviderHold ? [...fallbackPool] : [lead.provider, ...fallbackPool];
+          if (leadProviderHold) {
+            workerObj.logs.push(`[connect] ${lead.provider} on ${remoteName} is held (${leadProviderHold.reason || 'unavailable'}) until ${leadProviderHold.resetsAt || leadProviderHold.until}; failing over to ${connectProviderQueue[0]}.`);
+          }
+          // Honour the owner's turn time limit exactly as local turns do; Unlimited means no deadline.
+          const deadlineMs = Number.isFinite(turnMs) ? Date.now() + Math.max(60_000, turnMs) : Infinity;
 
+          // A turn recovered after a hub restart reattaches to the contract it had already started on
+          // this Connect computer when that contract is still running (or finished while the hub was
+          // down), instead of starting the same work a second time in the same folder.
+          let reattach = null;
+          const restartedFrom = assistantMsg.resumedFromMessageId
+            ? lead.messages.find((row) => row.id === assistantMsg.resumedFromMessageId) : null;
+          const priorWorker = restartedFrom?.turnStatus === RESTART_STATUS && restartedFrom.workerId
+            ? (lead.workers || []).find((row) => row.id === restartedFrom.workerId && row !== workerObj) : null;
+          if (priorWorker && priorWorker.placement === 'connect' && typeof priorWorker.contractId === 'string'
+            && priorWorker.contractId && priorWorker.computerId === computerId) {
+            let saved = null;
+            for (let inspTry = 0; inspTry < 2 && !saved; inspTry += 1) {
+              if (inspTry > 0) await new Promise((r) => setTimeout(r, 500));
+              try {
+                if (useDirectTransport) {
+                  saved = unwrapContract(await directTransport.call(directPairId, 'inspect', { contractId: priorWorker.contractId, waitMs: 0 }, { timeoutMs: 25_000 }));
+                } else {
+                  const insp = await fleetHubBridge.inspectContract({ contractId: priorWorker.contractId, idempotencyKey: '', timeoutSec: 25 });
+                  saved = insp.ok ? unwrapContract(insp.data) : null;
+                }
+              } catch {
+                saved = null;
+              }
+              if (saved?.contractId !== priorWorker.contractId) saved = null;
+            }
+            if (connectRun.cancelled || closing) return;
+            const savedStatus = String(saved?.status || '').toLowerCase();
+            if (saved?.contractId === priorWorker.contractId && (savedStatus === 'completed' || connectContractStillRunning(saved))) {
+              let canReattach = true;
+              const priorRunId = typeof priorWorker.mcpRunId === 'string' && priorWorker.mcpRunId ? priorWorker.mcpRunId : null;
+              if (savedStatus !== 'completed' && useDirectTransport && priorRunId && typeof directTransport.ensureWorkerMcpMux === 'function') {
+                const knowledgeOpts = remoteTurnKnowledgeOptions(lead, remoteName);
+                if (knowledgeOpts.workerMcpCatalog) {
+                  const restored = await directTransport.ensureWorkerMcpMux(directPairId, {
+                    runId: priorRunId,
+                    detachedWorkerMux: true,
+                    ...knowledgeOpts,
+                  }).catch((err) => ({ ok: false, reason: String(err?.message || 'mux_restore_error') }));
+                  if (restored?.ok) {
+                    workerObj.mcpRunId = priorRunId;
+                    workerObj.logs.push(`[connect] Restored reverse-MCP Knowledge mux (${priorRunId}) for reattached contract ${priorWorker.contractId}.`);
+                  } else if (knowledgeOpts.knowledgePolicy !== 'notice') {
+                    canReattach = false;
+                    await directTransport.call(directPairId, 'cancel', {
+                      contractId: priorWorker.contractId,
+                      reason: 'Reverse-MCP Knowledge mux could not be restored after hub restart',
+                    }, { timeoutMs: 20_000 }).catch(() => null);
+                    workerObj.logs.push(`[connect] Knowledge mux restore failed (${restored?.reason || 'unavailable'}) under strict policy; cancelled ${priorWorker.contractId} to start a fresh turn with Knowledge.`);
+                  }
+                }
+              }
+              if (canReattach) {
+                reattach = { contract: saved, provider: priorWorker.provider };
+                connectProviderQueue = [priorWorker.provider, ...connectProviderQueue.filter((p) => p !== priorWorker.provider)];
+                priorWorker.reattachedBy = workerObj.id;
+              }
+            } else {
+              workerObj.logs.push(`[connect] Saved contract ${priorWorker.contractId} on ${remoteName} is ${savedStatus || 'not available'}; starting the recovered turn again.`);
+            }
+          }
+
+          const knowledgeSkipNotes = [];
           for (let attemptIdx = 0; attemptIdx < connectProviderQueue.length; attemptIdx += 1) {
             if (connectRun.cancelled || closing) return;
             const activeProvider = connectProviderQueue[attemptIdx];
-            const isFallback = attemptIdx > 0;
+            const isFallback = activeProvider !== lead.provider;
             const activeModel = isFallback ? resolveModel(activeProvider, null) : resolvedModel;
             const activeLaunch = isFallback ? connectLaunchModel(activeProvider, activeModel.id, contractEffort) : launch;
             const activeProvMeta = instanceProviders[activeProvider] || prov;
@@ -9717,7 +10414,12 @@ function createOwnedServer(options, stateDir, owner) {
             }
             let subOk = false;
             let cObj = {};
-            if (useDirectTransport) {
+            if (attemptIdx === 0 && reattach) {
+              cObj = reattach.contract;
+              subOk = true;
+              reattach = null;
+              workerObj.logs.push(`[connect] Reattached to ${cObj.contractId} on ${remoteName} after the hub restart (${cObj.status || 'in_progress'}).`);
+            } else if (useDirectTransport) {
               const directContract = buildConnectDirectLeadContract({
                 objective: turnObjective,
                 computerId: connectComp.computerId,
@@ -9727,15 +10429,32 @@ function createOwnedServer(options, stateDir, owner) {
                 mode,
                 folder,
               });
-              // Windows Connect runtimes execute Antigravity/Gemini CLIs without reverse-MCP overlays.
-              const suppressMcp = activeProvider === 'antigravity' && connectComp.platform === 'win32';
+              // Knowledge: the lead's own workspace store over reverse-MCP. A Connect runtime that cannot carry MCP
+              // for this provider (Windows Gemini/Antigravity) is skipped visibly under strict policy, never run blind.
+              const knowledgeOpts = remoteTurnKnowledgeOptions(lead, remoteName);
+              const capable = knowledgeCapableOnConnect(activeProvider, connectComp.platform);
+              if (!capable.ok) {
+                if (knowledgeOpts.knowledgePolicy !== 'notice' && attemptIdx + 1 < connectProviderQueue.length) {
+                  workerObj.logs.push(`[connect] ${activeProvMeta.name} on ${remoteName} cannot attach Knowledge (${capable.reason}); trying ${connectProviderQueue[attemptIdx + 1]} instead.`);
+                  knowledgeSkipNotes.push(`_${activeProvMeta.name} on ${remoteName} cannot attach Knowledge (${capable.reason}: that Connect runtime does not carry MCP for it), so this turn ran on another provider with Knowledge._`);
+                  continue;
+                }
+                knowledgeOpts.knowledgeUnavailableReason = capable.reason;
+                delete knowledgeOpts.workerMcpCatalog;
+                delete knowledgeOpts.workerMcpScope;
+              }
+              const submitMcpRunId = knowledgeOpts.workerMcpCatalog
+                ? `wrun_${crypto.randomBytes(10).toString('hex')}`
+                : null;
+              if (submitMcpRunId) workerObj.mcpRunId = submitMcpRunId;
               const submitDirect = (key, contractPayload) => directTransport.call(directPairId, 'submit', {
                 idempotencyKey: key,
                 contract: contractPayload,
-                ...(suppressMcp ? { mcpRunId: null } : {}),
               }, {
                 detachedWorkerMux: true,
                 timeoutMs: 180_000,
+                ...(submitMcpRunId ? { mcpRunId: submitMcpRunId } : {}),
+                ...knowledgeOpts,
               });
               try {
                 const submitted = await submitDirect(activeIdempotencyKey, directContract);
@@ -9762,7 +10481,7 @@ function createOwnedServer(options, stateDir, owner) {
                 }
               }
             } else {
-              const contract = buildConnectWorkerContract({
+              const contract = gateFleetHubConnectContract(buildConnectWorkerContract({
                 objective: turnObjective,
                 computerId: connectComp.computerId,
                 provider: activeProvider,
@@ -9770,7 +10489,7 @@ function createOwnedServer(options, stateDir, owner) {
                 effort: activeLaunch.effort,
                 mode,
                 folder,
-              });
+              }), remoteName);
               let sub = await fleetHubBridge.submitContract({ idempotencyKey: activeIdempotencyKey, contract, timeoutSec: 180, allowOpenPoints: true });
               subOk = Boolean(sub.ok);
               cObj = unwrapContract(sub.data);
@@ -9812,6 +10531,7 @@ function createOwnedServer(options, stateDir, owner) {
             let lastProgressSig = `${String(cObj.status || '').toLowerCase()}|${lastRevision}|${String(cObj.summary || '')}`;
             let consecutiveInspectErrors = 0;
             let retryNextProvider = false;
+            let lastAnswerAt = Date.now();
             while (!connectRun.cancelled && !closing) {
               const elapsed = Number(Math.max(0.05, (Date.now() - startedAt) / 1000).toFixed(1));
               workerObj.elapsedSec = elapsed;
@@ -9847,6 +10567,8 @@ function createOwnedServer(options, stateDir, owner) {
                   lastProgressSig = progSig;
                   connectRun.lastActivityAt = Date.now();
                 }
+                if (connectContractStillRunning(d)) connectRun.remoteAliveAt = Date.now();
+                if (d.status) lastAnswerAt = Date.now();
               }
               const st = String(d?.status || '').toLowerCase();
               if (['completed', 'failed', 'cancelled', 'paused'].includes(st)) {
@@ -9879,11 +10601,12 @@ function createOwnedServer(options, stateDir, owner) {
                   };
                 }
                 const failoverTag = isFallback ? ` · ${activeProvMeta.name}` : '';
+                const knowledgeNote = knowledgeSkipNotes.length ? `${knowledgeSkipNotes.join('\n')}\n\n` : '';
                 finalizeLive({
                   ok,
-                  text: ok
+                  text: knowledgeNote + (ok
                     ? (summary || `Completed on **${remoteName}** (\`${folder}\`).`)
-                    : (summary ? `${summary}\n\n**${remoteName} (${st}):** ${errDetail}` : `**${remoteName} (${st}):** ${errDetail}`),
+                    : (summary ? `${summary}\n\n**${remoteName} (${st}):** ${errDetail}` : `**${remoteName} (${st}):** ${errDetail}`)),
                   fallbackNote: errDetail,
                   routeBadge: `${remoteName} · ToolsEnabled Connect${failoverTag}${spillTarget ? ' (CPU spillover)' : ''}`,
                   placementLabel: `${remoteName} (${folder})`,
@@ -9899,6 +10622,23 @@ function createOwnedServer(options, stateDir, owner) {
                   reason: 'time_limit',
                   fallbackNote: `Timed out waiting for ${remoteName}.`,
                   text: `**${remoteName}:** turn reached the time limit before completing.`,
+                });
+                return;
+              }
+              // With an Unlimited turn limit, a computer that stops answering must still end the turn
+              // (Lead Doctor normally stops it first; this holds when Doctor is off).
+              const silentMs = Date.now() - lastAnswerAt;
+              if (silentMs >= Math.max(REMOTE_LEASE_MS + 5000,
+                resolveLaunchLimits(state, { workspaceId: lead.workspaceId, computerId }).remoteFallbackSec * 1000)) {
+                await cancelActiveConnectTurn('Hub lost contact with the turn');
+                if (connectRun.cancelled || closing) return;
+                clearLeadRun(lead.id, connectRun);
+                const lostText = `${remoteName} did not answer for ${formatProviderWaitDuration(Math.round(silentMs / 1000))}; stopped.`;
+                finalizeLive({
+                  ok: false,
+                  reason: 'connection_lost',
+                  fallbackNote: lostText,
+                  text: `**${remoteName}:** ${lostText}`,
                 });
                 return;
               }
@@ -9986,6 +10726,7 @@ function createOwnedServer(options, stateDir, owner) {
 
     const runRecord = {
       leadId: lead.id,
+      turn,
       browserSignIn: turn.opts.browserSignIn,
       driver: null,
       timers: new Set(),
@@ -10059,6 +10800,7 @@ function createOwnedServer(options, stateDir, owner) {
       // Persist the outcome while the active run still owns its slot.
       finalizeLive(payload);
       const closed = await closeLeadDriver(runRecord);
+      retainLeadRemoteStop(lead, turn, closed);
       clearLeadRun(lead.id, runRecord);
       scheduleLeadQueue(lead);
       scheduleAllLeadQueues();
@@ -10234,8 +10976,9 @@ function createOwnedServer(options, stateDir, owner) {
         const messages = (cutoffIdx >= 0 ? lead.messages.slice(0, cutoffIdx) : []).filter((m) => m !== currentMsg);
         const context = buildHandoffContext({ ...lead, messages }, instanceProviders[saved.provider]?.name || saved.provider, handoffDeliveryOpts);
         if (context) {
+          const boardPrefix = unreadBoard?.text ? `${unreadBoard.text}\n\n` : '';
           attemptPrompt = turn.attempt ? continuationPrompt(activePromptText, context)
-            : `${context}\n\n${promptHeading}:\n${activePromptText}`;
+            : `${context}\n\n${boardPrefix}${promptHeading}:\n${activePromptText}`;
           assistantMsg.handoffInjected = true;
           routeHandoffPrepared = true;
           if (turn.attempt) delete turn.session;
@@ -10399,6 +11142,14 @@ function createOwnedServer(options, stateDir, owner) {
       const driver = createCliDriver(provider, {
         onSpawn: (proc) => {
           trackTurnCli(proc);
+          if (isRemote) {
+            // A remote lead keeps its lease in the saved turn, so a restarted hub can confirm the old remote CLI
+            // stopped before it starts another one in the same folder and conversation (restart-recovery.mjs).
+            turn.remoteLease = {
+              computerId, sshTarget: remoteComputer.sshTarget, identity: null, at: nowIso(),
+              leaseMs: Number(options.remoteLeaseMs) > 0 ? Number(options.remoteLeaseMs) : REMOTE_LIVE_LEASE_MS,
+            };
+          }
           if (!isRemote && fleetHubBridge.enabled && delegation.fxSignal?.fleetEnabled && proc?.pid) {
             fleetHubBridge.writeLeadRequestFacts({
               pid: proc.pid,
@@ -10436,6 +11187,11 @@ function createOwnedServer(options, stateDir, owner) {
         actPermission,
         appendSystemPrompt: claudeAppendSystemPrompt,
         remote: isRemote ? { sshTarget: remoteComputer.sshTarget, sshCommand: options.sshCommand || 'ssh' } : undefined,
+        onRemoteIdentity: isRemote ? (identity) => {
+          if (!turn.remoteLease) return;
+          turn.remoteLease.identity = identity;
+          if (!closing) saveState();
+        } : undefined,
         ...(options.remoteHeartbeatMs ? { remoteHeartbeatMs: options.remoteHeartbeatMs } : {}),
         ...(options.remoteLeaseMs ? { remoteLeaseMs: options.remoteLeaseMs } : {}),
         spawnImpl: options.spawnImpl,
@@ -11934,10 +12690,12 @@ function createOwnedServer(options, stateDir, owner) {
       && lead.provider !== 'teci'
       && lead.provider !== 'ollama'
     );
+    const preAssistTeciPol = currentTeciNodesPolicy(state);
     const promptPreAssistEligible = Boolean(
       !liveNativeSlash
       && !turn.attempt
       && allowTeciAssist && hostedTeciAllowed
+      && preAssistTeciPol.apiActive && preAssistTeciPol.effectiveNodes > 0
       && (fxProfile.enablePreLocalize || fxProfile.enablePreDigest || fxProfile.enablePreInspect)
       && preAssistAllowedByTx
       && lead.provider !== 'teci'
@@ -11997,6 +12755,7 @@ function createOwnedServer(options, stateDir, owner) {
     //   - remote leads: Embedded Diff/Traceback/Test-Log/Diag Pre-Digest + Effort Cascade Router (zero SSH overhead!)
     // Strictly read-only, secret-scrubbed, parallel, and fail-open (<=8.5s).
     if (promptPreAssistEligible) {
+      const preAssistConcurrency = Math.max(1, preAssistTeciPol.effectiveNodes || 1);
       const targetCwd = isLocalLeadComputer ? (expandLocalPath(lead.workspace) || workspaceDir) : null;
       const locPkg = (targetCwd && fxProfile.enablePreLocalize)
         ? buildPreTurnLocalizationEnvelope(promptText, targetCwd, { preset: fxProfile.preset })
@@ -12004,19 +12763,31 @@ function createOwnedServer(options, stateDir, owner) {
       const digestReq = fxProfile.enablePreDigest
         ? buildPreTurnDigestRequest(promptText, targetCwd, { includeDirtyGitDiff: Boolean(targetCwd && isSaverPreset), preset: fxProfile.preset })
         : null;
-      const inspectReq = (targetCwd && fxProfile.enablePreInspect)
-        ? buildPreTurnInspectRequest(promptText, targetCwd)
-        : null;
-      const routeEffortEnv = (fxProfile.enableRouteEffort && (locPkg || digestReq || inspectReq))
+      const inspectReqs = (targetCwd && fxProfile.enablePreInspect)
+        ? buildPreTurnInspectRequests(promptText, targetCwd, {
+            maxFiles: Math.min(isSaverPreset ? 3 : 1, preAssistConcurrency),
+            knownFiles: locPkg?.files || null,
+            preset: fxProfile.preset,
+          })
+        : [];
+      const routeEffortEnv = fxProfile.enableRouteEffort
         ? buildPreTurnRouteEffortEnvelope(promptText)
         : null;
-      if (locPkg || digestReq || inspectReq || routeEffortEnv) {
+      const workerResultDigestEligible = Boolean(
+        turn.opts?.workerResult
+        && (isSaverPreset || lead.provider === 'te')
+        && effectivePrompt.length >= 2400
+      );
+      if (locPkg || digestReq || inspectReqs.length > 0 || routeEffortEnv || workerResultDigestEligible) {
         const preAssistTimeout = fxProfile.preAssistTimeoutMs || 8000;
+        const rawBasePrompt = effectivePrompt;
         (async () => {
           let updatedMetrics = false;
-          const jobs = [];
+          let digestedBasePrompt = null;
+          const promptAddons = [];
+          const jobFns = [];
           if (locPkg) {
-            jobs.push((async () => {
+            jobFns.push(async () => {
               try {
                 const locRes = await apiClient.placeWorker({
                   contract: {
@@ -12038,7 +12809,7 @@ function createOwnedServer(options, stateDir, owner) {
                     latencyMs: locRes.latencyMs,
                   });
                   if (hint) {
-                    effectivePrompt = `${effectivePrompt}${hint}`;
+                    promptAddons.push(hint);
                     recordRealOffloadOutcome({
                       lead,
                       offloaded: true,
@@ -12058,10 +12829,10 @@ function createOwnedServer(options, stateDir, owner) {
               } catch (err) {
                 workerObj.logs.push(`[teci-assist] Pre-localization fail-open (${scrubSecrets(err?.message || 'timeout')}) — continuing on frontier CLI.`);
               }
-            })());
+            });
           }
           if (digestReq) {
-            jobs.push((async () => {
+            jobFns.push(async () => {
               try {
                 const digRes = await apiClient.placeWorker({
                   contract: {
@@ -12083,7 +12854,7 @@ function createOwnedServer(options, stateDir, owner) {
                     latencyMs: digRes.latencyMs,
                   });
                   if (dHint) {
-                    effectivePrompt = `${effectivePrompt}${dHint}`;
+                    promptAddons.push(dHint);
                     recordRealOffloadOutcome({
                       lead,
                       offloaded: true,
@@ -12100,10 +12871,10 @@ function createOwnedServer(options, stateDir, owner) {
                   noteTeciEscalation(digRes.reason || 'escalate_frontier', workerObj);
                 }
               } catch { /* fail-open cleanly */ }
-            })());
+            });
           }
-          if (inspectReq) {
-            jobs.push((async () => {
+          for (const inspectReq of inspectReqs) {
+            jobFns.push(async () => {
               try {
                 const inspRes = await apiClient.placeWorker({
                   contract: {
@@ -12126,7 +12897,7 @@ function createOwnedServer(options, stateDir, owner) {
                     latencyMs: inspRes.latencyMs,
                   });
                   if (iHint) {
-                    effectivePrompt = `${effectivePrompt}${iHint}`;
+                    promptAddons.push(iHint);
                     recordRealOffloadOutcome({
                       lead,
                       offloaded: true,
@@ -12143,10 +12914,10 @@ function createOwnedServer(options, stateDir, owner) {
                   noteTeciEscalation(inspRes.reason || 'escalate_frontier', workerObj);
                 }
               } catch { /* fail-open cleanly */ }
-            })());
+            });
           }
           if (routeEffortEnv) {
-            jobs.push((async () => {
+            jobFns.push(async () => {
               try {
                 const effRes = await apiClient.placeWorker({
                   contract: {
@@ -12165,26 +12936,80 @@ function createOwnedServer(options, stateDir, owner) {
                 if (effRes.ok && effRes.offload && !effRes.fallback && !effRes.escalateFrontier && effRes.output) {
                   const parsedEff = parseRouteEffortHint(effRes.output);
                   if (parsedEff) {
-                    effectivePrompt = `${effectivePrompt}${parsedEff.hint}`;
+                    promptAddons.push(parsedEff.hint);
+                    const canTrimEffort = Boolean(
+                      parsedEff.suggestedCliEffort
+                      && (isSaverPreset || lead.provider === 'te' || String(effort || '').toLowerCase() === 'auto')
+                      && !['max', 'ultra', 'unlimited'].includes(String(effort || '').toLowerCase())
+                      && String(effort || '').toLowerCase() !== parsedEff.suggestedCliEffort
+                    );
+                    if (canTrimEffort) {
+                      effort = parsedEff.suggestedCliEffort;
+                    }
                     recordRealOffloadOutcome({
                       lead,
                       offloaded: true,
                       fallback: false,
                       isAssist: true,
+                      effortDowngraded: canTrimEffort,
                       teciUsage: effRes.usage,
                       taskClass: 'triage',
                       latencyMs: effRes.latencyMs,
                     });
-                    workerObj.logs.push(`[teci-saver] Effort router (${parsedEff.domain} -> ${parsedEff.tier}) in ${Math.round(effRes.latencyMs || 0)}ms (${effRes.usage?.total_tokens || 0} tok) ✓`);
+                    workerObj.logs.push(`[teci-saver] Effort router (${parsedEff.domain} -> ${parsedEff.tier}${canTrimEffort ? `, effort=${effort}` : ''}) in ${Math.round(effRes.latencyMs || 0)}ms (${effRes.usage?.total_tokens || 0} tok) ✓`);
                     updatedMetrics = true;
                   }
                 } else if (effRes.escalateFrontier) {
                   noteTeciEscalation(effRes.reason || 'escalate_frontier', workerObj);
                 }
               } catch { /* fail-open cleanly */ }
-            })());
+            });
           }
-          await Promise.allSettled(jobs);
+          if (workerResultDigestEligible) {
+            jobFns.push(async () => {
+              try {
+                const teciPolNow = currentTeciNodesPolicy(state);
+                const wr = turn.opts.workerResult;
+                const dOut = await digestContextWithTeci({
+                  content: rawBasePrompt,
+                  kind: 'auto',
+                  query: `Summarize worker ${wr?.name || 'worker'} output, key findings, errors, and next action`,
+                  label: wr?.name || wr?.workerId || 'worker-result',
+                  pointer: wr?.resultCommand || '',
+                  minChars: 2400,
+                  teciApiEnabled: teciPolNow.apiActive,
+                  teciNodes: teciPolNow.effectiveNodes,
+                  activationPreset: state.activationLayer?.preset || 'auto',
+                  policyMode: state.offloadPolicy?.mode || 'auto',
+                  riskContext: state.activationLayer?.riskContext || 'standard',
+                  isTesiWorkflow: lead.provider === 'te',
+                  apiClient,
+                  fleetBudget,
+                  recordRealOffloadOutcome,
+                  lead,
+                  timeoutMs: preAssistTimeout,
+                });
+                if (!closing && dOut.digested && dOut.content) {
+                  digestedBasePrompt = dOut.content;
+                  workerObj.logs.push(`[teci-digest] Compressed worker result (${dOut.originalTokens} -> ${dOut.compressedTokens} tok, saved ${dOut.tokensSaved} frontier input tok, ${dOut.compressionRatio}x) ✓`);
+                  updatedMetrics = true;
+                }
+              } catch { /* fail-open cleanly to raw worker result */ }
+            });
+          }
+          // Enforce D275 global TECI node concurrency cap across all parallel pre-turn assist calls.
+          let nextJobIdx = 0;
+          const workerCount = Math.min(preAssistConcurrency, jobFns.length);
+          await Promise.allSettled(Array.from({ length: workerCount }, async () => {
+            while (nextJobIdx < jobFns.length && !closing) {
+              const fn = jobFns[nextJobIdx];
+              nextJobIdx += 1;
+              await fn();
+            }
+          }));
+          if (digestedBasePrompt !== null || promptAddons.length > 0) {
+            effectivePrompt = `${digestedBasePrompt ?? rawBasePrompt}${promptAddons.join('')}`;
+          }
           if (updatedMetrics && !closing) {
             saveState();
             broadcast('state');
@@ -12200,6 +13025,9 @@ function createOwnedServer(options, stateDir, owner) {
 
   function teciChatAllowed(lead, mode) {
     if (mode !== 'READ') return false;
+    // Explicit TECI lead: answer every Ask turn. Keep D249 never-two-in-a-row
+    // alternation strictly for automatic TECI chat offload on frontier leads.
+    if (lead?.provider === 'teci') return true;
     const previous = lead.messages.findLast(message =>
       message.role === 'assistant' && !message.streaming && message.text?.trim()
       && message.contract && !message.turnStatus && message.answerSource !== 'none');
@@ -12289,14 +13117,21 @@ function createOwnedServer(options, stateDir, owner) {
     const handoffContext = ((retainedTurn?.attempt && !restartPreSessionSwitch) || isStagedNativeSlash || opts.goalTurn?.nativeSlash)
       ? null
       : pendingHandoffFor(lead);
+    const unreadBoard = (!retainedTurn?.attempt && !isStagedNativeSlash && !opts.goalTurn?.nativeSlash && !opts.signInWorkflowPrompt && !opts.browserSignIn)
+      ? collectUnreadBoardPosts(lead, state.board)
+      : { entries: [], text: null, newestId: null, newestAt: null, count: 0 };
     const promptHeading = opts.workerResult ? 'Current worker result' : 'Current operator message';
     const promptBase = typeof opts.promptOverride === 'string' && opts.promptOverride.trim()
       ? opts.promptOverride
       : promptText;
+    const contextPrefix = [handoffContext, unreadBoard.text].filter(Boolean).join('\n\n');
     const originalPrompt = (!restartPreSessionSwitch && retainedTurn?.effectivePrompt) || (isStagedNativeSlash
       ? stagedNative.passThroughText
-      : (handoffContext ? `${handoffContext}\n\n${promptHeading}:\n${promptBase}` : promptBase));
+      : (contextPrefix ? `${contextPrefix}\n\n${promptHeading}:\n${promptBase}` : promptBase));
     const effectivePrompt = retainedTurn?.attempt ? recoveryPrompt(originalPrompt) : originalPrompt;
+    if (unreadBoard.count > 0) {
+      markBoardPostsSeen(lead, unreadBoard);
+    }
 
     const savedUser = retainedTurn && lead.messages.find((message) => message.id === retainedTurn.userId);
     const userMsg = savedUser ? { ...savedUser, text: promptText } : {
@@ -12381,6 +13216,9 @@ function createOwnedServer(options, stateDir, owner) {
     }
     if (handoffContext) {
       initialLogs.push(`[handoff] Injected prior conversation context (${handoffContext.length} chars) into ${prov.name}`);
+    }
+    if (unreadBoard.count > 0) {
+      initialLogs.push(`[board] Injected ${unreadBoard.count} unread Shared Board update${unreadBoard.count === 1 ? '' : 's'} into ${lead.name}`);
     }
     if (spillTarget) {
       initialLogs.push(`[spillover] ${displayComputerName(spillTarget.fromComputerId)} held on ${spillTarget.fromCode}; running turn on ${spillTarget.computerName} (${spillTarget.folder}).`);
@@ -12546,6 +13384,7 @@ function createOwnedServer(options, stateDir, owner) {
             speedTier,
             turn,
             resume: wait ? { wait, picked } : null,
+            unreadBoard,
             releaseCli,
             spillTarget,
           });
@@ -12774,14 +13613,7 @@ function createOwnedServer(options, stateDir, owner) {
     const local = computerId === LOCAL_COMPUTER_ID;
     const admissionError = () => {
       if (!valid()) return { status: 403, error: 'worker_capability_refused', message: 'The parent lead turn has ended.' };
-      if ((run.assistantMsg.delegatedWorkersStarted || 0) >= state.maxWorkersPerTurn) {
-        return { status: 429, error: 'worker_turn_limit', message: `This turn already admitted its limit of ${state.maxWorkersPerTurn} workers.` };
-      }
-      const running = (lead.workers || []).filter((row) => row.status === 'running'
-        && ['local', 'remote', 'teci-api', 'connect'].includes(row.placement)).length;
-      if (state.fleetMode !== 'off' && running >= state.maxWorkersPerLead) {
-        return { status: 429, error: 'worker_lead_limit', message: `This lead has reached its limit of ${state.maxWorkersPerLead} concurrent workers.` };
-      }
+      // No count limit per lead or per turn: the chosen Fleet mode and measured capacity decide admission.
       return null;
     };
     const refuse = ({ status, error, message }) => sendJson(res, status, { ok: false, error, message });
@@ -12881,12 +13713,15 @@ function createOwnedServer(options, stateDir, owner) {
         if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers.origin !== undefined) {
           return sendJson(res, 403, { ok: false, error: 'loopback_only' });
         }
-        const polMode = state.offloadPolicy?.mode || 'auto';
-        const allowed = Boolean(
-          teloginsStore.isTeciApiEnabled()
-          && !['local-only', 'frontier-only', 'teci-local'].includes(polMode)
-        );
-        if (!allowed) {
+        if (isTeciApiKeyMissing()) {
+          return sendJson(res, 401, {
+            ok: false,
+            error: 'api_key_required',
+            signupUrl: TECI_API_SIGNUP_URL,
+            message: `Free ToolsEnabled account API key required. Generate a free key at ${TECI_API_SIGNUP_URL} and save it in TELogins.`,
+          });
+        }
+        if (!isTeciApiActive(state)) {
           return sendJson(res, 403, { ok: false, error: 'teci_api_not_enabled' });
         }
         const body = await readJsonBody(req);
@@ -12960,11 +13795,88 @@ function createOwnedServer(options, stateDir, owner) {
           latencyMs: placeRes.latencyMs,
         });
         broadcast('state');
-        return sendJson(res, placeRes.escalateFrontier ? 422 : 503, {
+        const errStatus = (placeRes.httpStatus === 401 || placeRes.httpStatus === 403)
+          ? placeRes.httpStatus
+          : (placeRes.escalateFrontier ? 422 : 503);
+        return sendJson(res, errStatus, {
           ok: false,
           escalateFrontier: Boolean(placeRes.escalateFrontier),
           reason: placeRes.reason || 'teci_api_fallback',
+          ...(placeRes.signupUrl ? { signupUrl: placeRes.signupUrl } : {}),
+          ...(placeRes.errorMessage ? { message: placeRes.errorMessage } : {}),
         });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/savings') {
+        const teciPol = currentTeciNodesPolicy(state);
+        const snapshot = buildSavingsSnapshot({
+          state: { ...state, teciApiKeyMissing: isTeciApiKeyMissing(), teciApiSignupUrl: TECI_API_SIGNUP_URL },
+          teciPolicy: teciPol,
+          activeTeciNodes: activeTeciNodeCount(),
+        });
+        return sendJson(res, 200, { ok: true, ...snapshot });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/teci/context-digest') {
+        if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers.origin !== undefined) {
+          return sendJson(res, 403, { ok: false, error: 'loopback_only' });
+        }
+        const body = await readJsonBody(req);
+        const content = typeof body?.content === 'string' ? body.content : '';
+        const files = body?.files && typeof body.files === 'object' && !Array.isArray(body.files) ? body.files : null;
+        if (!content && !files) {
+          return sendJson(res, 400, { ok: false, error: 'missing_content_or_files' });
+        }
+        const teciPol = currentTeciNodesPolicy(state);
+        const lead = body?.leadId ? state.leads.find((row) => row.id === body.leadId) : null;
+        const result = await digestContextWithTeci({
+          content,
+          files,
+          kind: body?.kind || 'auto',
+          query: typeof body?.query === 'string' ? body.query : '',
+          label: typeof body?.label === 'string' ? body.label : 'context',
+          pointer: typeof body?.pointer === 'string' ? body.pointer : '',
+          minChars: Number.isFinite(Number(body?.minChars)) ? Math.max(64, Math.floor(Number(body.minChars))) : 2400,
+          maxTokens: Number.isFinite(Number(body?.maxTokens)) ? Math.max(128, Math.floor(Number(body.maxTokens))) : 1600,
+          teciApiEnabled: teciPol.apiActive,
+          teciNodes: teciPol.effectiveNodes,
+          activationPreset: body?.preset || state.activationLayer?.preset || 'auto',
+          policyMode: state.offloadPolicy?.mode || 'auto',
+          riskContext: state.activationLayer?.riskContext || 'standard',
+          isTesiWorkflow: body?.tesiWorkflow !== false,
+          apiClient,
+          fleetBudget,
+          recordRealOffloadOutcome,
+          onTeciEscalation: (reason) => noteTeciEscalation(reason),
+          lead,
+        });
+        if (result.digested || result.fallback) broadcast('state');
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/teci/workflow-plan') {
+        if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers.origin !== undefined) {
+          return sendJson(res, 403, { ok: false, error: 'loopback_only' });
+        }
+        const body = await readJsonBody(req);
+        const target = body?.contract || body?.workflow || body;
+        if (!target || typeof target !== 'object') {
+          return sendJson(res, 400, { ok: false, error: 'missing_workflow_input' });
+        }
+        const teciPol = currentTeciNodesPolicy(state);
+        const folder = typeof body?.folder === 'string' && body.folder.trim()
+          ? expandLocalPath(body.folder.trim())
+          : (expandLocalPath(state.leads.find((l) => l.id === state.activeLeadId)?.workspace) || ROOT_DIR);
+        const plan = planTesiTeciWorkflow(target, {
+          teciApiEnabled: teciPol.apiActive,
+          teciNodes: teciPol.effectiveNodes,
+          activationPreset: body?.preset || state.activationLayer?.preset || 'auto',
+          policyMode: state.offloadPolicy?.mode || 'auto',
+          riskContext: state.activationLayer?.riskContext || 'standard',
+          isTesiWorkflow: body?.tesiWorkflow !== false,
+          workspaceDir: folder,
+        });
+        return sendJson(res, 200, { ok: true, plan });
       }
 
       if (req.method === 'GET' && pathname === '/health') {
@@ -13967,7 +14879,9 @@ function createOwnedServer(options, stateDir, owner) {
         let registry = { version: 1, workspaces: {} };
         try { registry = readIsolationRegistry(stateDir); } catch {}
         const runningVms = microVmRuntime.listRunningWorkspaceVms();
-        return sendJson(res, 200, { ok: true, microVmMode: Boolean(state.microVmMode), host, registry, runningVms });
+        // What each tier actually encrypts at rest today (docs/WORKSPACE-ISOLATION.md).
+        const atRestEncryption = { standard: 'host-disk', 'encrypted-folder': 'host-disk', 'microvm-luks2': 'luks2' };
+        return sendJson(res, 200, { ok: true, microVmMode: Boolean(state.microVmMode), host, registry, runningVms, atRestEncryption });
       }
 
       const wsRuntimeMatch = pathname.match(/^\/api\/workspaces\/([a-zA-Z0-9_-]+)\/runtime(?:\/(start|stop|exec))?$/);
@@ -14002,6 +14916,8 @@ function createOwnedServer(options, stateDir, owner) {
               microvm: vm,
               ...(liveProbe ? { liveProbe } : {}),
               keyring: inspectWorkspaceKeyring(stateDir, wsId),
+              // Only the LUKS2 MicroVM tier encrypts workspace files on disk; Tier 2 keeps a keyring and a fence.
+              filesEncryptedAtRest: (wsObj.isolationMode || 'standard') === 'microvm-luks2',
             });
           } catch (err) {
             return sendJson(res, err.status || 500, { ok: false, error: err.code || 'runtime_status_failed', message: err.message });
@@ -14269,8 +15185,6 @@ function createOwnedServer(options, stateDir, owner) {
           offloadPolicy: state.offloadPolicy?.mode || 'auto',
           offloadMode: state.offloadPolicy?.mode || 'auto',
           sideChatsExplicit: Boolean(state.sideChatsExplicit),
-          maxWorkersPerLead: state.maxWorkersPerLead,
-          maxWorkersPerTurn: state.maxWorkersPerTurn,
           fleetLimits: normalizeFleetLimits(state.fleetLimits),
           fleetMode: state.fleetMode,
           fleetCustomLimit: state.fleetCustomLimit,
@@ -14317,11 +15231,7 @@ function createOwnedServer(options, stateDir, owner) {
             return sendJson(res, 400, { ok: false, error: 'invalid_resource_setting', message: `${field} must be a positive integer.` });
           }
         }
-        for (const key of Object.keys(WORKER_LIMITS)) {
-          if (Object.hasOwn(body, key) && !isWorkerLimit(key, body[key])) {
-            return sendJson(res, 400, { ok: false, error: 'invalid_worker_limit', field: key });
-          }
-        }
+        // maxWorkersPerLead / maxWorkersPerTurn from older clients are ignored: those limits no longer exist.
         const hasFleetMode = Object.hasOwn(body, 'fleetMode');
         const hasFleetCustomLimit = Object.hasOwn(body, 'fleetCustomLimit');
         const resolvedFleetMode = hasFleetMode ? resolveParallelismAlias(body.fleetMode) : null;
@@ -14359,7 +15269,7 @@ function createOwnedServer(options, stateDir, owner) {
           : (typeof body.offloadPolicy?.mode === 'string'
               ? body.offloadPolicy.mode.trim()
               : (typeof body.offloadMode === 'string' ? body.offloadMode.trim() : ''));
-        const disableHosted = rawOffloadPolicy === 'frontier-only' || rawOffloadPolicy === 'local-only';
+        const disableHosted = rawOffloadPolicy === 'frontier-only' || rawOffloadPolicy === 'local-only' || body.teciApiEnabled === false || body.optInTeciApi === false;
         // TECI API ON (TUI Alt+O, GUI policy buttons): turning a hosted route on must also enable the hosted API,
         // otherwise the chosen mode is saved but every worker still runs on the CLIs.
         const enableHosted = !disableHosted
@@ -14393,9 +15303,6 @@ function createOwnedServer(options, stateDir, owner) {
           state.fleetLimits = previous.fleetLimits;
           state.teciNodesSaved = previous.teciNodesSaved;
           state.teciNodes = previous.teciNodes;
-        }
-        for (const key of Object.keys(WORKER_LIMITS)) {
-          if (Object.hasOwn(body, key)) state[key] = body[key];
         }
         if (hasFleetMode || hasFleetCustomLimit) {
           const nextCustom = hasFleetCustomLimit ? (body.fleetCustomLimit ?? null) : null;
@@ -14453,7 +15360,7 @@ function createOwnedServer(options, stateDir, owner) {
             tag: 'MODE',
             text: body.microVmMode
               ? 'Enabled MicroVM Mode (opt-in KVM + LUKS2 hardware isolation available for protected workspaces).'
-              : 'Disabled MicroVM Mode (protected workspaces use lightweight Workspace-Key Encrypted Folders + OS fence).',
+              : 'Disabled MicroVM Mode (protected workspaces use lightweight Fenced Folders with a workspace key + OS fence; their files are not encrypted on disk).',
           });
         }
         if (typeof body.automaticComputeManagement === 'boolean') {
@@ -16064,7 +16971,9 @@ function createOwnedServer(options, stateDir, owner) {
                 }
               : body;
             const resolved = await resolveAutoWorkerTarget({ lead, body: spillBody, delegation: false });
-            if (explicitAuto || implicitAuto || resolved?.connectComp) {
+            const chosenConnectAdmitted = Boolean(resolved?.connectComp)
+              && !(resolved?.candidates || []).some((c) => c.computerId === resolved.computerId && c.admissionOk === false);
+            if (chosenConnectAdmitted || ((explicitAuto || implicitAuto) && !resolved?.connectComp)) {
               autoPlacement = resolved;
               targetComputerId = autoPlacement.computerId || LOCAL_COMPUTER_ID;
             }
@@ -16877,6 +17786,27 @@ function createOwnedServer(options, stateDir, owner) {
         return sendJson(res, 200, { ok: true, doctor: snap, state: fullSnapshot() });
       }
 
+      if (req.method === 'POST' && pathname === '/api/doctor/verify-workers') {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const report = await workerRestartVerifier.verifyAfterRestart({
+          trigger: typeof body?.trigger === 'string' && body.trigger.trim() ? body.trigger.trim().slice(0, 64) : 'doctor-api',
+          includeFleet: body?.includeFleet !== false && Boolean(fleetHubBridge.enabled),
+        });
+        return sendJson(res, 200, { ok: report.status === 'verified', report, doctor: doctorEngine.getSnapshot(), state: fullSnapshot() });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/doctor/restart-fleet') {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const reason = typeof body?.reason === 'string' && body.reason.trim() ? body.reason.trim().slice(0, 120) : 'doctor-api-restart-fleet';
+        const fleetRecovery = await fleetHubBridge.restartHubAndVerify({ reason, resumeInterrupted: body?.resumeInterrupted !== false });
+        const workerRecovery = await workerRestartVerifier.verifyAfterRestart({
+          trigger: 'doctor-fleet-restart',
+          includeFleet: false,
+        });
+        const ok = Boolean(fleetRecovery?.ok) && workerRecovery.status === 'verified';
+        return sendJson(res, ok ? 200 : 503, { ok, fleetRecovery, workerRecovery, doctor: doctorEngine.getSnapshot(), state: fullSnapshot() });
+      }
+
       const actMatch = pathname.match(/^\/api\/activations\/([a-zA-Z0-9_-]+)$/);
       if (actMatch && req.method === 'PATCH') {
         const body = await readJsonBody(req);
@@ -16956,6 +17886,23 @@ function createOwnedServer(options, stateDir, owner) {
   server.keepAliveTimeout = 15_000;
   server.headersTimeout = 20_000;
 
+  const teciWorkflowHooks = createTesiTeciHooks({
+    apiClient,
+    fleetBudget,
+    recordRealOffloadOutcome,
+    getState: () => state,
+    getTeciPolicy: () => currentTeciNodesPolicy(state),
+    getActiveTeciNodes: activeTeciNodeCount,
+  });
+  // Optional auto-registration with tesi-orchestrator.mjs when present (zero hard coupling).
+  import('./lib/tesi-orchestrator.mjs')
+    .then((mod) => {
+      if (typeof mod?.registerTesiTeciHooks === 'function') {
+        mod.registerTesiTeciHooks(teciWorkflowHooks);
+      }
+    })
+    .catch(() => {});
+
   let bindPromise, closingPromise;
   const instance = {
     server,
@@ -16967,8 +17914,11 @@ function createOwnedServer(options, stateDir, owner) {
     apiClient,
     store,
     microVmRuntime,
+    fleetHubBridge,
+    workerRestartVerifier,
     recordRealOffloadOutcome,
     ensureRealMetrics,
+    teciWorkflowHooks,
     getActiveChildPids,
     close() {
       closing = true;
@@ -17065,6 +18015,7 @@ function createOwnedServer(options, stateDir, owner) {
     clearInterval(resourceTimer);
     clearInterval(remoteProbeTimer);
     healthLifetime.abort();
+    workerRestartVerifier.stop();
     doctorEngine.stop();
     await awaitBounded(Promise.all([
       passkeySharingManager.stop().catch(() => {}),

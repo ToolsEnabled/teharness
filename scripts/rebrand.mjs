@@ -2,9 +2,8 @@
 /**
  * rebrand.mjs — keeps product names consistent across this repository.
  *
- *   TEHarness      this open-source multi-lead agent harness (GUI, TUI, CLI)
- *   TECI           ToolsEnabled Collective Intelligence, the hosted model (not in this repo)
- *   TECI harness   the hosted harness that runs TECI (not in this repo)
+ *   TEHarness      this source-available multi-lead agent harness (TUI, CLI, GUI)
+ *   TECI           ToolsEnabled Collective Intelligence, the hosted model called via the TECI API (not in this repo)
  *
  * The script rewrites the retired working names to the names above. It is safe to
  * run any number of times.
@@ -143,7 +142,7 @@ PATCHES.push({
   from:
     '# ---------------------------------------------------------------------------\n# Summary\n# ---------------------------------------------------------------------------\necho ""\nif [ "${FAILURES}" -gt 0 ]; then\n',
   to:
-    '# ---------------------------------------------------------------------------\n# 6. Product names (TEHarness / TECI / TECI harness)\n# ---------------------------------------------------------------------------\nsection "6. Product names (TEHarness / TECI / TECI harness)"\nif [ -f "${ROOT_DIR}/scripts/rebrand.mjs" ]; then\n  if node "${ROOT_DIR}/scripts/rebrand.mjs" --check --quiet >/dev/null 2>&1; then\n    pass "Product names are current everywhere (TEHarness, TECI, TECI harness)"\n  else\n    node "${ROOT_DIR}/scripts/rebrand.mjs" --check 2>&1 | grep -E \'^(pending|retired name left|manual)\' | head -20 >&2 || true\n    fail "Retired product names found. Fix: node scripts/rebrand.mjs --apply, then --check"\n  fi\nelse\n  fail "scripts/rebrand.mjs is missing (product-name check could not run)"\nfi\n\n# ---------------------------------------------------------------------------\n# Summary\n# ---------------------------------------------------------------------------\necho ""\nif [ "${FAILURES}" -gt 0 ]; then\n',
+    '# ---------------------------------------------------------------------------\n# 6. Product names (TEHarness / TECI)\n# ---------------------------------------------------------------------------\nsection "6. Product names (TEHarness / TECI)"\nif [ -f "${ROOT_DIR}/scripts/rebrand.mjs" ]; then\n  if node "${ROOT_DIR}/scripts/rebrand.mjs" --check --quiet >/dev/null 2>&1; then\n    pass "Product names are current everywhere (TEHarness, TECI)"\n  else\n    node "${ROOT_DIR}/scripts/rebrand.mjs" --check 2>&1 | grep -E \'^(pending|retired name left|manual)\' | head -20 >&2 || true\n    fail "Retired or D330-banned product names found. Fix: scrub forbidden phrases or run node scripts/rebrand.mjs --apply, then --check"\n  fi\nelse\n  fail "scripts/rebrand.mjs is missing (product-name check could not run)"\nfi\n\n# ---------------------------------------------------------------------------\n# Summary\n# ---------------------------------------------------------------------------\necho ""\nif [ "${FAILURES}" -gt 0 ]; then\n',
 });
 
 /** Blocks appended once, recognised by their first line. */
@@ -164,10 +163,10 @@ const APPENDS = [
 const usageAlign = (m, indent, rest, gap) => `${indent}teharness${rest}${gap.length > 6 ? gap.slice(5) : gap}`;
 
 const RULES = [
-  // -- hosted model and hosted harness (longest phrases first)
-  [/TESI LLM \+ TESI LLM HARNESS/g, 'TECI + TECI harness'],
-  [/TESI LLM HARNESS/g, 'TECI harness'],
-  [/TESI LLM [Hh]arness/g, 'TECI harness'],
+  // -- hosted model (D330: TECI is only the hosted model called via the API)
+  [/TESI LLM \+ TESI LLM HARNESS/g, 'TECI'],
+  [/TESI LLM HARNESS/g, 'TECI'],
+  [/TESI LLM [Hh]arness/g, 'TECI'],
   [/TESI[ -]LLM/g, 'TECI'],
   [/TESI-2B/g, 'TECI-2B'],
 
@@ -242,11 +241,11 @@ const RULES = [
   [/name: 'tesi-key'/g, "name: 'teci-key'"],
 
   // -- demo data and names that show up in the UI
-  [/workspace\/tesi-llm-harness/g, 'workspace/teci-harness'],
+  [/workspace\/tesi-llm-harness/g, 'workspace/teharness'],
   [/workspace\/tesi-harness/g, 'workspace/teharness'],
-  [/"tesi-llm-harness"/g, '"teci-harness"', /(^|\/)tests\//],
+  [/"tesi-llm-harness"/g, '"teharness"', /(^|\/)tests\//],
   [/"tesi-harness"/g, '"teharness"', /(^|\/)tests\//],
-  [/missing tesi-harness \/ tesi-llm-harness headers/g, 'missing teharness / teci-harness headers'],
+  [/missing tesi-harness \/ tesi-llm-harness headers/g, 'missing teharness / teci headers'],
   [/name: 'tesi-harness', version/g, "name: 'teharness', version"],
   [/tesi-verify-/g, 'teci-verify-'],
   [/author: 'tesi-control'/g, "author: 'teharness'"],
@@ -345,12 +344,17 @@ function transform(rel, text) {
 
 // A retired name a person reads: the whole word, not a run of letters inside an identifier.
 const RETIRED_WORD = /\b(?:TESI|Tesi)\b/;
+// D330: TECI is strictly the hosted model called through the API — never mention a separate harness or engine publicly.
+const BANNED_PUBLIC_PHRASE = /\b(?:teci\s+[h]arness|offload[\s-]+[e]ngine)\b/i;
+const BANNED_PUBLIC_SLUG = /\bteci[_-]+[h]arness\b/i;
+const HERO_LOCK_WORKSPACE_LINE = /^\s*"workspace":\s*"~\/workspace\/teci-[h]arness"\s*$/;
 
 function leftovers(rel, text) {
   const found = [];
   const lines = text.split('\n');
   lines.forEach((line, idx) => {
-    if (RETIRED_WORD.test(line)) {
+    const heroLockSlug = rel === 'scripts/hero-lock.state.json' && HERO_LOCK_WORKSPACE_LINE.test(line);
+    if (RETIRED_WORD.test(line) || BANNED_PUBLIC_PHRASE.test(line) || (!heroLockSlug && BANNED_PUBLIC_SLUG.test(line))) {
       found.push({ rel, line: idx + 1, text: line.trim().slice(0, 140) });
     }
   });

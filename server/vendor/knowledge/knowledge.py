@@ -106,7 +106,11 @@ def now():
 def git(repo, *args, timeout=5, env_extra=None, data=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env.update(GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
-               GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1',
+               # Command-line options beat ~/.ssh/config: a host entry with StrictHostKeyChecking=no or
+               # ForwardAgent=yes must not weaken the Knowledge sync connection.
+               GIT_SSH_COMMAND=('ssh -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1'
+                                ' -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ForwardX11=no'
+                                ' -o ClearAllForwardings=yes -o PermitLocalCommand=no'),
                # Fetch never adds refs/remotes/origin/HEAD (Git 2.48+ default), so refs change only when data changes.
                GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='remote.origin.followRemoteHEAD', GIT_CONFIG_VALUE_0='never')
     env.update(env_extra or {})

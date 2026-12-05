@@ -113,7 +113,7 @@ test('portability defaults never hardcode owner knowledge revisions, microvm pat
   assert.ok(!String(vmImg.dir || '').includes(['teharness', 'live'].join('-')));
 
   // #3: defaultHostKnowledgeConfig is strictly opt-in via TEHARNESS_HOST_KNOWLEDGE_CONFIG
-  assert.equal(defaultHostKnowledgeConfig({}), null);
+  assert.equal(defaultHostKnowledgeConfig({ HOME: emptyHome }), null);
   const customKnowledgeCfg = path.join(emptyHome, 'knowledge-server.json');
   fs.writeFileSync(customKnowledgeCfg, '{}');
   assert.equal(defaultHostKnowledgeConfig({ TEHARNESS_HOST_KNOWLEDGE_CONFIG: customKnowledgeCfg }), path.resolve(customKnowledgeCfg));

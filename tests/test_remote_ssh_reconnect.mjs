@@ -297,7 +297,7 @@ test('remote Antigravity SSH lease loss + setsid error auto-reconnects, resumes 
     { mode: 'succeed', response: 'Hillclimb round finished cleanly.' },
   ]);
 
-  await send('continue to hillclimb TECI harness');
+  await send('continue to hillclimb TEHarness');
   const reply = await settled(1);
 
   assert.equal(launches.length, 2, 'expected automatic reconnect retry');
@@ -395,7 +395,7 @@ test('active /goal on a remote SSH lead stays active (not paused) when an SSH dr
     { mode: 'succeed', response: 'Cycle 30 completed cleanly.' },
   ]);
 
-  await send('/goal keep hillclimbing TECI harness');
+  await send('/goal keep hillclimbing TEHarness');
   const reply = await settled(1);
 
   assert.equal(launches.length, 2, 'expected reconnect retry inside active /goal turn');

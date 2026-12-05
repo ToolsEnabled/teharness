@@ -73,13 +73,13 @@ export const TECI_MCP_TOOLS = Object.freeze([
   },
   {
     name: 'teci_lint_config',
-    description: 'Zero-GPU deterministic DevOps/config linter & validator for Dockerfile, docker-compose, GitHub Actions, systemd unit, SQL migration, YAML, TOML, JSON, NDJSON/JSONL, Nginx, OpenAPI, Terraform, GraphQL, RFC 9457, robots, or cgroup v2 ($0, ~15ms, fail-closed on secrets/RCE).',
+    description: 'Zero-GPU deterministic DevOps/config linter & validator for Dockerfile, docker-compose, GitHub Actions, systemd unit, SQL migration, Kubernetes (K8s), YAML, TOML, JSON, NDJSON/JSONL, Nginx, OpenAPI, Terraform, GraphQL, RFC 9457, robots, or cgroup v2 ($0, ~15ms, fail-closed on secrets/RCE).',
     inputSchema: {
       type: 'object',
       properties: {
         kind: {
           type: 'string',
-          enum: ['dockerfile', 'docker_compose', 'github_actions', 'systemd', 'sql_migration', 'yaml', 'toml', 'json', 'ndjson', 'nginx', 'openapi', 'terraform', 'graphql', 'rfc9457', 'robots', 'cgroup'],
+          enum: ['dockerfile', 'docker_compose', 'github_actions', 'systemd', 'sql_migration', 'k8s', 'yaml', 'toml', 'json', 'ndjson', 'nginx', 'openapi', 'terraform', 'graphql', 'rfc9457', 'robots', 'cgroup'],
           description: 'Config/manifest kind to lint or validate (auto-inferred from file_path when omitted).',
         },
         file_path: { type: 'string', description: 'Optional path to non-secret config file inside workspace.' },
@@ -165,7 +165,7 @@ export const TECI_MCP_TOOLS = Object.freeze([
   },
 ]);
 
-function inferConfigLintKind(filePath) {
+function inferConfigLintKind(filePath, content = '') {
   const low = String(filePath || '').replace(/\\/g, '/').toLowerCase();
   const base = path.basename(low);
   if (base === 'dockerfile' || base === 'containerfile' || low.endsWith('.dockerfile')) return 'dockerfile';
@@ -174,7 +174,13 @@ function inferConfigLintKind(filePath) {
   if (low.endsWith('.service') || low.endsWith('.timer') || low.endsWith('.socket')) return 'systemd';
   if (low.endsWith('.sql')) return 'sql_migration';
   if (low.endsWith('.toml')) return 'toml';
-  if (low.endsWith('.yaml') || low.endsWith('.yml')) return 'yaml';
+  if (low.endsWith('.yaml') || low.endsWith('.yml')) {
+    const body = String(content || '');
+    if (/^\s*apiVersion:\s*\S+/m.test(body) && /^\s*kind:\s*(?:Deployment|Pod|Service|Ingress|StatefulSet|DaemonSet|Job|CronJob|ConfigMap)\b/m.test(body)) {
+      return 'k8s';
+    }
+    return 'yaml';
+  }
   if (low.endsWith('.json')) return 'json';
   if (low.endsWith('.ndjson') || low.endsWith('.jsonl')) return 'ndjson';
   if (low.endsWith('.graphql') || low.endsWith('.gql')) return 'graphql';
@@ -190,6 +196,7 @@ function buildConfigLintPrompt(kind, content) {
     case 'github_actions': return { taskClass: 'verify-draft', objective: `Lint this GitHub Actions workflow:\n${content}` };
     case 'systemd': return { taskClass: 'verify-draft', objective: `Lint this systemd unit:\n${content}` };
     case 'sql_migration': return { taskClass: 'verify-draft', objective: `Lint this SQL migration:\n${content}` };
+    case 'k8s': return { taskClass: 'verify-draft', objective: `Lint this Kubernetes manifest:\n${content}` };
     case 'yaml': return { taskClass: 'receipt-draft', objective: `Validate this YAML:\n${content}` };
     case 'toml': return { taskClass: 'receipt-draft', objective: `Validate this TOML:\n${content}` };
     case 'json': return { taskClass: 'receipt-draft', objective: `Validate this JSON:\n${content}` };
@@ -210,7 +217,13 @@ function buildObjectiveForTool(name, args, defaultCwd) {
   if (name === 'teci_localize_context') {
     let files = args.files && typeof args.files === 'object' ? args.files : null;
     if (!files || !Object.keys(files).length) {
-      files = collectSafeWorkspaceFiles(cwd, { query: String(args.query || '') }).files;
+      const isSaverEnv = String(process.env.TEHARNESS_ACTIVATION_PRESET || '').toLowerCase() === 'saver';
+      files = collectSafeWorkspaceFiles(cwd, {
+        query: String(args.query || ''),
+        maxFiles: isSaverEnv ? 96 : 56,
+        maxFileBytes: isSaverEnv ? 28_000 : 24_000,
+        maxTotalBytes: isSaverEnv ? 320_000 : 180_000,
+      }).files;
     }
     if (!Object.keys(files).length) return { error: 'No eligible non-secret source files found in workspace.' };
     return {
@@ -219,12 +232,12 @@ function buildObjectiveForTool(name, args, defaultCwd) {
         schema: 'teci.localize_context.v1',
         query: scrubSecrets(String(args.query || '')).slice(0, 8000),
         files,
-        max_tokens: Number.isInteger(args.max_tokens) ? args.max_tokens : 2048,
+        max_tokens: Number.isInteger(args.max_tokens) ? args.max_tokens : 3200,
       }),
     };
   }
   if (name === 'teci_digest_diff') {
-    const diff = args.diff_text ? scrubSecrets(String(args.diff_text)) : readSafeLocalGitDiff(cwd);
+    const diff = args.diff_text ? scrubSecrets(String(args.diff_text)) : readSafeLocalGitDiff(cwd, { includeStagedFallback: true, query: String(args.folder || '') });
     if (!diff) return { error: 'No git diff or inline diff_text available.' };
     return { taskClass: 'summarize', objective: `Summarize this diff:\n${diff}` };
   }
@@ -277,7 +290,7 @@ function buildObjectiveForTool(name, args, defaultCwd) {
       const f = readSafeSingleCodeFile(args.file_path, cwd);
       if (!f) return { error: 'Config file unreadable, secret-excluded, or outside workspace.' };
       content = f.content;
-      if (!kind) kind = inferConfigLintKind(f.rel);
+      if (!kind) kind = inferConfigLintKind(f.rel, content);
     }
     if (!content.trim()) return { error: 'Provide file_path or content.' };
     if (detectStrictSecretOrAuthRisk({ text: content }).failClosed) {

@@ -79,12 +79,12 @@ export async function runConnector(name, workspace) {
       throw new Error('Bundled Knowledge MCP server script (knowledge.py) was not found.');
     }
     const pythonBin = process.env.TEHARNESS_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
-    const childEnv = { ...process.env, TEHARNESS_KNOWLEDGE_ISOLATED: '1', TEHARNESS_KNOWLEDGE_CONFIG: path.resolve(configFile) };
+    const childEnv = { ...process.env, PYTHONDONTWRITEBYTECODE: '1', TEHARNESS_KNOWLEDGE_ISOLATED: '1', TEHARNESS_KNOWLEDGE_CONFIG: path.resolve(configFile) };
     delete childEnv.KNOWLEDGE_OWNER_CONFIG;
     delete childEnv.KNOWLEDGE_OWNER_PID;
     delete childEnv.KNOWLEDGE_OWNER_START;
     return new Promise((resolve, reject) => {
-      const child = spawn(pythonBin, ['-I', script, '--config', path.resolve(configFile), '--owner-launch'], {
+      const child = spawn(pythonBin, ['-I', '-B', script, '--config', path.resolve(configFile), '--owner-launch'], {
         env: childEnv,
         stdio: 'inherit',
         shell: false,

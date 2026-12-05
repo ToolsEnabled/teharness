@@ -6,14 +6,14 @@ For the complete multi-computer, dynamic `models.json` catalog, per-computer sub
 
 ## 1. Source-Available Boundary
 
-TEHarness is intentionally structured around a clean boundary between the **source-available (`FSL-1.1-MIT`) local developer harness** and the **optional hosted offload engine (`https://toolsenabled.ai/api/v1/teci`)**:
+TEHarness is intentionally structured around a clean boundary between the **source-available (`FSL-1.1-MIT`) local developer harness** and the **optional hosted TECI model API (`https://toolsenabled.ai/api/v1/teci`)**:
 
 | Layer | License / Location | Components | Responsibilities |
 | --- | --- | --- | --- |
 | **TEHarness (Local)** | `FSL-1.1-MIT` (converts to MIT after 2 years; bundled ToolsEngine remains MIT) | `bin/teharness.mjs`, `desktop/teharness-window.js`, `server/teharness-server.mjs`, `server/lib/*`, `server/vendor/fleet/*`, `server/vendor/connectors/*`, `web/` (incl. `web/collective-field.js`, `web/state-stream.js`), `tui/teharness-tui.mjs` | Native desktop launcher (`teharness app` with dynamic light/dark GTK title bar), **TEHarness GUI** & **TEHarness TUI** (Collective Intelligence theme, rich Markdown tables/links), ONE full-height Side Chat, deduplicated live CLI tool-call & thinking traces, real conversation forking, real measured savings accounting (`$0.00 / 0% / 1.00×` baseline), Team Size (`Off \| Auto \| Extra \| Max \| Native`), bundled Fleet V6 Hub + FRA bridge, TEVault & ToolsEngine connectors, crash-safe atomic store, 3-Role Autonomous Doctor supervisor, local-only TELogins (priority drag-reorder, load balancing, Custom CLI & BYOK API keys, `Direct CLIs` zero-phone-home default), unified multi-computer SSH workspaces, guarded git worktrees & live diffs, `TEAA`/`f(x)` checked contract client, and pluggable offload API hooks. |
-| **Optional Hosted Model & Engine** | Proprietary Service (`https://toolsenabled.ai/api/v1/teci`) | `TECI 1` (ToolsEnabled Collective Intelligence) + `TECI harness` + calibrated `t(x)` / placement engine | Opt-in worker offload (`/complete`, `/place-worker`, `/health`) and calibrated wake/sleep activation decisions served behind a keyless `$0` Free Research Preview (or optional API key) so developers can measure real frontier quota savings without exposing weights or solver internals. |
+| **Optional Hosted Model API** | Proprietary Service (`https://toolsenabled.ai/api/v1/teci`) | `TECI` (ToolsEnabled Collective Intelligence) hosted model API | Opt-in model API (`/complete`, `/place-worker`, `/health`) accessed with a free ToolsEnabled account API key (`https://toolsenabled.ai/account/#teci-api`) so developers can measure real frontier quota savings without exposing model weights or server-side internals. |
 
-> Proprietary model weights, training recipes, and internal placement/activation solver implementations remain behind the `https://toolsenabled.ai/api/v1/teci` service boundary. The local harness defaults to **`Direct CLIs (Hosted TECI Off)`** (zero ToolsEnabled phone-home) and communicates with the hosted engine strictly when opted in via documented REST hooks.
+> Proprietary model weights, training recipes, and internal placement/activation solver implementations remain behind the `https://toolsenabled.ai/api/v1/teci` service boundary. The local harness defaults to **`Direct CLIs (Hosted TECI Off)`** (zero ToolsEnabled phone-home) and communicates with the hosted TECI API strictly when opted in via documented REST hooks.
 
 ## 2. System Topology
 
@@ -44,7 +44,7 @@ flowchart LR
     end
 
     subgraph Hosted["Optional Hosted Service Boundary"]
-        TECIAPI["TECI 1 + TECI harness + t(x) Engine (https://toolsenabled.ai/api/v1/teci)"]
+        TECIAPI["TECI Model API (https://toolsenabled.ai/api/v1/teci)"]
     end
 
     CLI --> API

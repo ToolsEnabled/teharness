@@ -158,7 +158,7 @@ test('computer viewer renders full-bleed fullscreen in Firefox without modal bor
   assert.match(hostPy, /datareporting\.policy\.firstRunURL/);
   assert.match(hostPy, /'-url',url/);
 
-  const pyCheck = spawnSync('python3', ['-m', 'py_compile', path.join(computerDir, 'host.py')], { encoding: 'utf8' });
+  const pyCheck = spawnSync('python3', ['-B', '-c', 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")', path.join(computerDir, 'host.py')], { encoding: 'utf8' });
   assert.equal(pyCheck.status, 0, pyCheck.stderr);
 });
 

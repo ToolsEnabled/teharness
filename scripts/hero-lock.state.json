@@ -905,7 +905,7 @@
      "at": "2026-12-02T02:38:05.277Z",
      "elapsedSec": 0.62,
      "id": "m-401",
-     "model": "TECI Offload Engine",
+     "model": "TECI",
      "role": "assistant",
      "routeBadge": "TECI Offload · Ready",
      "steps": [
@@ -930,7 +930,7 @@
        "status": "done"
       }
      ],
-     "text": "TECI Offload Engine is connected as your low-cost verification and micro-task tier so frontier subscriptions stretch ~1.7x further.\n\n- **Free-tier hosted API:** Configure `TECI_API_KEY` in Local TELogins (`$0.05/M` overflow) or run against an optional local GPU endpoint.\n- **Fail-closed safety:** High-stakes and multi-file contracts always remain on your connected frontier CLI subscriptions.\n- **Checked receipts:** Every offloaded task emits a structured `teaa.fx.receipt.v1` verification receipt."
+     "text": "TECI is connected as your low-cost verification and micro-task tier so frontier subscriptions stretch ~1.7x further.\n\n- **Free-tier hosted API:** Configure `TECI_API_KEY` in Local TELogins (`$0.05/M` overflow) or run against an optional local GPU endpoint.\n- **Fail-closed safety:** High-stakes and multi-file contracts always remain on your connected frontier CLI subscriptions.\n- **Checked receipts:** Every offloaded task emits a structured `teaa.fx.receipt.v1` verification receipt."
     }
    ],
    "mode": "ACT",

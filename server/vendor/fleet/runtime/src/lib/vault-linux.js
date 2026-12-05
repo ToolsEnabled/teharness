@@ -70,7 +70,7 @@ function run(action, fields = {}) {
     const code = hosted.protocol ? 'SECRET_HELPER_PROTOCOL_INVALID' : 'SECRET_BACKEND_UNAVAILABLE';
     throw failure(code);
   }
-  const result = spawnSync('/usr/bin/python3', ['-I', HELPER], {
+  const result = spawnSync('/usr/bin/python3', ['-I', '-B', HELPER], {
     input: JSON.stringify(request),
     env: environment,
     encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true,
@@ -94,7 +94,7 @@ async function runAsync(action, fields, file, environment) {
   if (!hosted.unavailable) return responseValue(hosted.stdout, hosted.status);
   if (hosted.dispatched || hosted.cleanupUnproven) throw failure(hosted.protocol ? 'SECRET_HELPER_PROTOCOL_INVALID' : 'SECRET_BACKEND_UNAVAILABLE');
   return new Promise((resolve, reject) => {
-    const child = spawn('/usr/bin/python3', ['-I', HELPER], {
+    const child = spawn('/usr/bin/python3', ['-I', '-B', HELPER], {
       env,
       stdio: ['pipe', 'pipe', 'ignore'], shell: false, windowsHide: true
     });
@@ -161,7 +161,7 @@ function auditPair(action, fields, file, environment) {
   assertVaultPlatform();
   if (process.platform !== 'linux') throw failure('SECRET_BACKEND_UNAVAILABLE');
   if (!['audit-pair-inspect', 'audit-pair-replace'].includes(action)) throw failure('SECRET_INPUT_INVALID');
-  const result = spawnSync('/usr/bin/python3', ['-I', HELPER], {
+  const result = spawnSync('/usr/bin/python3', ['-I', '-B', HELPER], {
     input: JSON.stringify({ ...fields, action, file }),
     env: require('./supervision/launch-environment').safeLaunchEnvironment(childEnvironment(environment), { context: 'Linux audit identity maintenance' }),
     encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], shell: false, windowsHide: true, timeout: 35000, maxBuffer: 16384

@@ -77,23 +77,41 @@ def safari(url, env, workspace, artifacts):
     driver = "/usr/bin/safaridriver"
     if not Path(driver).is_file():
         raise RuntimeError("Native Safari WebDriver is unavailable at /usr/bin/safaridriver")
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    endpoint = f"http://127.0.0.1:{port}"
     # Remote Automation is authorized for the logged-in macOS account. Safari uses an isolated automation window.
     driver_env = {**env, "HOME": str(Path.home())}
-    with service([driver, "--port", str(port)], driver_env, workspace, artifacts / "safaridriver.log") as process:
-        def ready():
-            # Safari serves W3C /status on current macOS releases.
-            return request(endpoint + "/status", timeout=2)
-        wait_for(ready, "Safari WebDriver startup", process=process)
+    last_error = None
+    for attempt in range(1, 4):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        endpoint = f"http://127.0.0.1:{port}"
+        log_path = artifacts / (f"safaridriver-try{attempt}.log" if attempt > 1 else "safaridriver.log")
         try:
-            info = request(endpoint + "/session", "POST", {"capabilities": {"alwaysMatch": {"browserName": "safari"}}},
-                           timeout=75)["value"]
-        except Exception as error:
-            raise RuntimeError(f"Safari could not create an automation session. Check Remote Automation and the "
-                               f"runner's graphical login session. {error}") from error
+            with service([driver, "--port", str(port)], driver_env, workspace, log_path) as process:
+                def ready():
+                    # Safari serves W3C /status on current macOS releases.
+                    return request(endpoint + "/status", timeout=2)
+                wait_for(ready, "Safari WebDriver startup", process=process)
+                try:
+                    info = request(endpoint + "/session", "POST", {"capabilities": {"alwaysMatch": {"browserName": "safari"}}},
+                                   timeout=75)["value"]
+                except Exception as error:
+                    last_error = error
+                    if attempt < 3:
+                        time.sleep(2.0)
+                        continue
+                    raise RuntimeError(f"Safari could not create an automation session after {attempt} attempts. Check Remote Automation and the "
+                                       f"runner's graphical login session. {error}") from error
+                return _run_safari_session(url, workspace, artifacts, endpoint, info)
+        except RuntimeError:
+            if attempt >= 3:
+                raise
+            time.sleep(2.0)
+    raise RuntimeError(f"Safari could not create an automation session. {last_error}")
+
+
+def _run_safari_session(url, workspace, artifacts, endpoint, info):
+    if True:
         session = endpoint + "/session/" + info["sessionId"]
         try:
             caps = info["capabilities"]

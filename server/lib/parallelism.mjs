@@ -476,7 +476,17 @@ export function fleetWorkflowGuidance({
     modeSummary = `Fleet is ${label} (standard auto workflow · ${capPhrase}, f(x) signal: widthMode=${widthMode}): size the team with f(x) to match the task, live capacity and available model usage. Do small or sequential tasks directly and use checked Fleet contracts for independent work that benefits from parallel execution ${devicePhrase}.`;
   }
 
-  const sizingNote = 'You are not required to use up to the max — keep sequential work together and split only independently deliverable parts; the mode tunes f(x) width, placement, and Fleet V6 admission.';
+  // Max-Ship is the "fill Fleet with contracts" workflow standalone Fleet hubs ran for days: Fleet
+  // holds a submit refused only for width as waiting_capacity and admits the queue oldest first as
+  // capacity frees (vendor/fleet/runtime/src/lib/fleet-v5-contracts.js admitWaiting).
+  const sizingNote = norm === 'max' && !fleetMcpEnabled
+    ? 'Max-Ship: delegate every independently deliverable part now, as many as the work has. Do not hold work back, ration it, or ask before delegating; keep only genuinely sequential steps together and give each delegated task its facts, scope and completion checks.'
+    : norm === 'max'
+    ? 'Max-Ship queues work: submit every independently deliverable contract or graph part now, as many as the work has; Fleet admits them as live capacity frees across eligible computers and holds width-limited contracts as waiting_capacity (check the submit disposition: queued contracts are accepted, while budget or determinacy checks can still refuse). Do not hold contracts back, ration them, or ask before delegating. Keep only genuinely sequential steps together, and write each contract self-contained with its facts, scope and completion checks so its worker need not ask.'
+    : 'You are not required to use up to the max — keep sequential work together and split only independently deliverable parts; the mode tunes f(x) width, placement, and Fleet V6 admission.';
+  const restartNote = norm === 'max' && fleetMcpEnabled
+    ? 'Prefer Fleet contracts and graphs for delegated work: they queue and keep running across TEHarness restarts, while a TEHarness restart interrupts `teharness worker` runs.'
+    : '';
   const workflowNote = fleetMcpEnabled
     ? 'Single-lead-to-Fleet workflow: use `fleet_contract_options` (detail:false) when needed, author checked contracts with explicit `scope: {"mode":"folder","access":"read-write","folder":"...","prompt":"..."}` and built-in `compose` packs/checks (`pack-base-safety`, `scope-only` or `non-git-scope-only`, `no-secrets`, `tests-pass`), pass `fleet_contract_review` with openPoints=0 before `fleet_contract_submit` or `fleet_graph_submit`, then verify every check and artifact via `fleet_contract_inspect` before reporting done.'
     : 'Single-lead-to-Fleet workflow: decompose independent work cleanly with explicit completion checks and verify every worker result before reporting done.';
@@ -491,5 +501,5 @@ export function fleetWorkflowGuidance({
     ? 'Deterministic Fleet hooks are active (`PreToolUse` contract-preflight checks submits/amends/graphs before execution; compaction hook preserves this Fleet workflow context).'
     : '';
 
-  return [modeSummary, sizingNote, workflowNote, quotaSaverNote, hooksNote].filter(Boolean).join(' ');
+  return [modeSummary, sizingNote, restartNote, workflowNote, quotaSaverNote, hooksNote].filter(Boolean).join(' ');
 }

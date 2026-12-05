@@ -88,6 +88,7 @@ const DETAIL = {
   VAULT_KEY_MISSING: 'The vault\'s key is not available, so what it holds is unknown.',
   VAULT_KEY_MISMATCH: 'The vault could not be opened with this key, so what it holds is unknown.',
   VAULT_KEY_INVALID: 'The key file is not 32 random bytes in base64.',
+  VAULT_KEY_NOT_PRIVATE: 'The key file is a link or belongs to another user, so it is not used.',
   VAULT_BUSY: 'The vault is busy; try again.',
   VAULT_MIGRATION_NEEDED: 'This vault store is still in the TEVault 0.1.x format (one account per site), so nothing was changed. An admin runs "tevault migrate" once; reading keeps working meanwhile.',
   VAULT_FORMAT_UNKNOWN: 'The vault store is in a format this version does not know, so what it holds is unknown.',

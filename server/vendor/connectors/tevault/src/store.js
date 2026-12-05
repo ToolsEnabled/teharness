@@ -59,6 +59,25 @@ export function defaultHome(env = process.env) {
 }
 
 // Atomic 0600 write: temporary file, fsync, rename, fsync of the folder.
+// Read the key file only as a private regular file of this user: no symlink is followed, a file owned by
+// someone else is refused, and a group/world-accessible key is narrowed to 0600 before use.
+export function readPrivateKeyFile(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw Object.assign(new Error('The vault key is not a regular file.'), { code: 'VAULT_KEY_NOT_PRIVATE' });
+    if (process.platform !== 'win32') {
+      if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+        throw Object.assign(new Error('The vault key belongs to another user.'), { code: 'VAULT_KEY_NOT_PRIVATE' });
+      }
+      if (st.mode & 0o077) fs.fchmodSync(fd, 0o600);
+    }
+    return fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function writePrivate(file, data) {
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
@@ -83,8 +102,12 @@ export function envelopeVersion(text) {
 export function unseal(text, key) {
   const box = JSON.parse(text);
   if (!aadFor(box?.v)) throw Object.assign(new Error('Unknown vault format.'), { code: 'VAULT_FORMAT_UNKNOWN' });
-  const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(box.nonce, 'base64')); d.setAAD(aadFor(box.v));
-  d.setAuthTag(Buffer.from(box.tag, 'base64'));
+  // GCM accepts shorter tags unless told otherwise; seal() always writes 16 bytes, so accept only that.
+  const tag = Buffer.from(String(box.tag || ''), 'base64');
+  if (tag.length !== 16) throw Object.assign(new Error('The vault could not be opened with this key.'), { code: 'VAULT_KEY_MISMATCH' });
+  const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(box.nonce, 'base64'), { authTagLength: 16 });
+  d.setAAD(aadFor(box.v));
+  d.setAuthTag(tag);
   let doc;
   try { doc = JSON.parse(Buffer.concat([d.update(Buffer.from(box.ct, 'base64')), d.final()]).toString('utf8')); }
   catch { throw Object.assign(new Error('The vault could not be opened with this key.'), { code: 'VAULT_KEY_MISMATCH' }); }
@@ -144,7 +167,8 @@ export class Store {
       writePrivate(keyFile, crypto.randomBytes(32).toString('base64') + '\n');
     }
     let key;
-    try { key = Buffer.from(fs.readFileSync(keyFile, 'utf8').trim(), 'base64'); } catch { return { ok: false, code: 'VAULT_KEY_MISSING' }; }
+    try { key = Buffer.from(readPrivateKeyFile(keyFile).trim(), 'base64'); }
+    catch (e) { return { ok: false, code: e.code === 'VAULT_KEY_NOT_PRIVATE' ? e.code : 'VAULT_KEY_MISSING' }; }
     if (key.length !== 32) return { ok: false, code: 'VAULT_KEY_INVALID' };
     return { ok: true, key, kdf: { kdf: 'keyfile' } };
   }

@@ -5,16 +5,20 @@ import { checkHostedAnswer } from './fx-contract.mjs';
  * Open-core boundary:
  *   - Talks to the hosted TECI API (`TECI_API_URL`, default `https://toolsenabled.ai/api/v1/teci`)
  *     via `GET /health`, `POST /place-worker`, and `POST /complete`, or an explicitly configured local engine (`TECI_LOCAL_URL`).
- *   - Supports keyless `$0` research preview as well as optional `Authorization: Bearer <key>`.
- *   - Enforces bounded HTTP 429 cooldowns (`Retry-After` / `retry_after_sec`) and structured
- *     non-throwing fallbacks across 400/413/429/503, malformed JSON, and timeout/abort errors.
- *   - Reports `apiStatus`: `'free-tier'` | `'hosted-preview'` | `'local-gpu'` | `'offline-fallback'`.
+ *   - Hosted `toolsenabled.ai/api/v1/teci` requires a free ToolsEnabled account API key
+ *     (`Authorization: Bearer <key>`, generated at `https://toolsenabled.ai/account/#teci-api`).
+ *     Loopback/custom endpoints remain keyless-capable for local development and mock tests.
+ *   - Enforces structured non-throwing fallbacks across 400/401/403/413/429/503, malformed JSON,
+ *     and timeout/abort errors.
+ *   - Reports `apiStatus`: `'free-tier'` | `'hosted-preview'` | `'key-required'` | `'invalid-key'` | `'local-gpu'` | `'offline-fallback'`.
  *   - Keeps proprietary TECI weights, training, shared-KV engine internals, and unpublished
  *     solver math strictly behind the API boundary.
  */
+import crypto from 'node:crypto';
 import os from 'node:os';
 
 export const DEFAULT_TECI_API_URL = 'https://toolsenabled.ai/api/v1/teci';
+export const TECI_API_SIGNUP_URL = 'https://toolsenabled.ai/account/#teci-api';
 export const DEFAULT_LOCAL_LLM_URL = '';
 
 const DEFAULT_RATE_LIMIT_RETRY_SEC = 15;
@@ -43,6 +47,27 @@ function isLoopbackUrl(rawUrl) {
   } catch {
     return false;
   }
+}
+
+export function isHostedTeciUrl(rawUrl = DEFAULT_TECI_API_URL) {
+  const normalized = normalizeTeciBaseUrl(rawUrl);
+  if (isLoopbackUrl(normalized)) return false;
+  try {
+    const h = new URL(normalized).hostname.toLowerCase();
+    return h === 'toolsenabled.ai' || h.endsWith('.toolsenabled.ai');
+  } catch {
+    return false;
+  }
+}
+
+export function requiresTeciApiKey(rawUrl = DEFAULT_TECI_API_URL) {
+  return isHostedTeciUrl(rawUrl);
+}
+
+function hashApiKeyForState(key) {
+  const trimmed = String(key || '').trim();
+  if (!trimmed) return '';
+  return crypto.createHash('sha256').update(trimmed).digest('hex').slice(0, 16);
 }
 
 function isRemoteProbingDisabledFor(rawUrl) {
@@ -91,6 +116,8 @@ function parseRetryAfterSec(res, data, nowMs = Date.now()) {
 function classifyHttpErrorReason(status, data) {
   if (typeof data?.error?.code === 'string' && data.error.code.trim()) return data.error.code.trim();
   if (typeof data?.fallback_reason === 'string' && data.fallback_reason.trim()) return data.fallback_reason.trim();
+  if (status === 401) return 'api_key_required';
+  if (status === 403) return 'invalid_api_key';
   if (status === 429) return 'rate_limited';
   if (status === 413) return 'payload_too_large';
   if (status === 400) return 'bad_request';
@@ -176,7 +203,7 @@ export function createTeciApiClient({
     localLlmVramCapMiB: 0,
     localLlmTempC: 0,
     localLlmDutyPct: 0,
-    localLlmModel: 'TECI Offload Engine',
+    localLlmModel: 'TECI',
   };
 
   const remoteState = {
@@ -190,7 +217,47 @@ export function createTeciApiClient({
     lastAttemptMs: 0,
     consecutiveFailures: 0,
     consecutiveRequestTimeouts: 0,
+    authError: null,
+    lastRejectedKeyHash: null,
+    authSignupUrl: TECI_API_SIGNUP_URL,
   };
+
+  function getActiveAuthError(currentKey) {
+    if (!remoteState.authError) return null;
+    const currentHash = hashApiKeyForState(currentKey);
+    if (remoteState.lastRejectedKeyHash !== currentHash) {
+      remoteState.authError = null;
+      remoteState.lastRejectedKeyHash = null;
+      return null;
+    }
+    return remoteState.authError;
+  }
+
+  function recordAuthFailure(status, data, currentKey) {
+    const code = classifyHttpErrorReason(status, data);
+    const hasKey = Boolean(String(currentKey || '').trim());
+    const authState = (!hasKey || code === 'api_key_required') ? 'key-required' : 'invalid-key';
+    remoteState.authError = authState;
+    remoteState.lastRejectedKeyHash = hashApiKeyForState(currentKey);
+    remoteState.authSignupUrl = (typeof data?.error?.signup_url === 'string' && data.error.signup_url.trim())
+      ? data.error.signup_url.trim()
+      : TECI_API_SIGNUP_URL;
+    return {
+      authState,
+      reason: authState === 'key-required' ? 'api_key_required' : (code || 'invalid_api_key'),
+      signupUrl: remoteState.authSignupUrl,
+      errorMessage: (typeof data?.error?.message === 'string' && data.error.message.trim())
+        ? data.error.message.trim()
+        : (authState === 'key-required'
+            ? `Free ToolsEnabled account API key required. Generate a free key at ${remoteState.authSignupUrl} and save it in TELogins.`
+            : `TECI API key was rejected or revoked. Generate a fresh free key at ${remoteState.authSignupUrl}.`),
+    };
+  }
+
+  function clearAuthFailure() {
+    remoteState.authError = null;
+    remoteState.lastRejectedKeyHash = null;
+  }
 
   function getRateLimitRemainingSec() {
     const until = Number(remoteState.rateLimitedUntilMs) || 0;
@@ -518,7 +585,11 @@ export function createTeciApiClient({
 
   function getApiStatus() {
     const enabled = Boolean(isTeciApiEnabled && isTeciApiEnabled());
-    const hasKey = Boolean(getApiKey && getApiKey());
+    const rawKey = getApiKey ? String(getApiKey() || '').trim() : '';
+    const hasKey = Boolean(rawKey);
+    const baseUrl = normalizeTeciBaseUrl(getApiUrl ? getApiUrl() : DEFAULT_TECI_API_URL);
+    const keyRequired = requiresTeciApiKey(baseUrl);
+    const authErr = getActiveAuthError(rawKey);
     const mode = getOffloadMode ? getOffloadMode() : 'auto';
     const remoteReachable = currentRemoteReachable();
 
@@ -528,16 +599,20 @@ export function createTeciApiClient({
     }
     if (mode === 'teci-local') {
       if (telemetry.localLlmReachable) return 'local-gpu';
+      if (enabled && keyRequired && !hasKey) return 'key-required';
+      if (enabled && authErr) return authErr;
       if (enabled && remoteReachable === true) return 'free-tier';
       return hasKey ? 'free-tier' : 'offline-fallback';
     }
     if (enabled) {
+      if (keyRequired && !hasKey) return 'key-required';
+      if (authErr) return authErr;
       if (remoteReachable === true) return 'free-tier';
       if (remoteReachable === null) return hasKey ? 'free-tier' : 'hosted-preview';
       if (telemetry.localLlmReachable) return 'local-gpu';
       return 'offline-fallback';
     }
-    if (hasKey) return 'free-tier';
+    if (hasKey) return authErr || 'free-tier';
     if (telemetry.localLlmReachable) return 'local-gpu';
     return 'offline-fallback';
   }
@@ -545,20 +620,30 @@ export function createTeciApiClient({
   function getStatusDetail() {
     const status = getApiStatus();
     const enabled = Boolean(isTeciApiEnabled && isTeciApiEnabled());
+    const rawKey = getApiKey ? String(getApiKey() || '').trim() : '';
+    const hasKey = Boolean(rawKey);
+    const baseUrl = normalizeTeciBaseUrl(getApiUrl ? getApiUrl() : DEFAULT_TECI_API_URL);
+    const keyRequired = requiresTeciApiKey(baseUrl);
+    const authErr = getActiveAuthError(rawKey);
     const remoteReachable = currentRemoteReachable();
     const rateLimitedUntil = getRateLimitedUntilIso();
     return {
       status,
-      apiUrl: normalizeTeciBaseUrl(getApiUrl()),
+      apiUrl: baseUrl,
       localUrl: resolvedLocalLlmUrl,
       localReachable: telemetry.localLlmReachable,
       teciApiEnabled: enabled,
       teciApiReachable: enabled ? remoteReachable : null,
       teciApiBackendMode: remoteState.backendMode,
       rateLimitedUntil,
-      hasApiKey: Boolean(getApiKey && getApiKey()),
-      keylessPreview: true,
-      freeTierNote: 'Opt-in keyless $0 TECI API (toolsenabled.ai/api/v1/teci · uncapped free preview)',
+      hasApiKey: hasKey,
+      apiKeyRequired: keyRequired,
+      keylessPreview: !keyRequired,
+      authError: (enabled && keyRequired && !hasKey) ? 'key-required' : authErr,
+      signupUrl: remoteState.authSignupUrl || TECI_API_SIGNUP_URL,
+      freeTierNote: keyRequired
+        ? `Free ToolsEnabled account API key required (${TECI_API_SIGNUP_URL} · free to generate, unlimited during preview)`
+        : 'Custom/local TECI endpoint',
       probedAt: telemetry.probedAt,
     };
   }
@@ -802,10 +887,26 @@ export function createTeciApiClient({
       };
     }
 
-    const key = getApiKey ? getApiKey() : null;
+    const key = getApiKey ? String(getApiKey() || '').trim() : '';
+    if (requiresTeciApiKey(baseUrl) && !key) {
+      return {
+        ok: false,
+        remoteCalled: false,
+        fallback: true,
+        escalateFrontier: false,
+        offload: false,
+        status: 401,
+        httpStatus: 401,
+        apiStatus: 'key-required',
+        usage: normalizeUsage(null),
+        reason: 'api_key_required',
+        signupUrl: TECI_API_SIGNUP_URL,
+        errorMessage: `Free ToolsEnabled account API key required. Generate a free key at ${TECI_API_SIGNUP_URL} and save it in TELogins.`,
+      };
+    }
     const headers = { 'content-type': 'application/json' };
-    if (key && String(key).trim()) {
-      headers.authorization = `Bearer ${String(key).trim()}`;
+    if (key) {
+      headers.authorization = `Bearer ${key}`;
     }
 
     const reqMode = ['auto', 'teci-api', 'frontier-only', 'READ', 'ACT'].includes(mode) ? mode : 'auto';
@@ -858,6 +959,27 @@ export function createTeciApiClient({
         };
       }
 
+      if (res.status === 401 || res.status === 403) {
+        const auth = recordAuthFailure(res.status, data, key);
+        setRemoteHealth({ reachable: true, latencyMs, backendStatus: res.status });
+        return {
+          ok: false,
+          remoteCalled: true,
+          fallback: true,
+          escalateFrontier: false,
+          offload: false,
+          status: res.status,
+          httpStatus: res.status,
+          latencyMs,
+          apiStatus: auth.authState,
+          usage: normalizeUsage(null),
+          placement: data,
+          reason: auth.reason,
+          signupUrl: auth.signupUrl,
+          errorMessage: auth.errorMessage,
+        };
+      }
+
       if (!res.ok) {
         if (res.status >= 500) {
           setRemoteHealth({ reachable: false, latencyMs, backendStatus: res.status });
@@ -896,6 +1018,7 @@ export function createTeciApiClient({
       }
 
       clearRateLimit();
+      clearAuthFailure();
       setRemoteHealth({
         reachable: true,
         latencyMs,
@@ -1026,10 +1149,26 @@ export function createTeciApiClient({
       };
     }
 
-    const key = getApiKey ? getApiKey() : null;
+    const key = getApiKey ? String(getApiKey() || '').trim() : '';
+    if (requiresTeciApiKey(baseUrl) && !key) {
+      return {
+        ok: false,
+        remoteCalled: false,
+        fallback: true,
+        escalateFrontier: false,
+        status: 401,
+        httpStatus: 401,
+        apiStatus: 'key-required',
+        output: '',
+        usage: normalizeUsage(null),
+        signupUrl: TECI_API_SIGNUP_URL,
+        errorMessage: `Free ToolsEnabled account API key required. Generate a free key at ${TECI_API_SIGNUP_URL} and save it in TELogins.`,
+        reason: 'api_key_required',
+      };
+    }
     const headers = { 'content-type': 'application/json' };
-    if (key && String(key).trim()) {
-      headers.authorization = `Bearer ${String(key).trim()}`;
+    if (key) {
+      headers.authorization = `Bearer ${key}`;
     }
 
     const clampedMaxTokens = Math.min(65536, Math.max(1, Math.round(Number(maxTokens) || 4096)));
@@ -1100,6 +1239,27 @@ export function createTeciApiClient({
           usage: normalizeUsage(null),
           errorMessage: data?.error?.message || 'High-stakes request escalated to local frontier CLI.',
           reason: data?.error?.code || 'escalate_frontier',
+          raw: data,
+        };
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        const auth = recordAuthFailure(res.status, data, key);
+        setRemoteHealth({ reachable: true, latencyMs, backendStatus: res.status });
+        return {
+          ok: false,
+          remoteCalled: true,
+          fallback: true,
+          escalateFrontier: false,
+          status: res.status,
+          httpStatus: res.status,
+          latencyMs,
+          apiStatus: auth.authState,
+          output: '',
+          usage: normalizeUsage(null),
+          signupUrl: auth.signupUrl,
+          errorMessage: auth.errorMessage,
+          reason: auth.reason,
           raw: data,
         };
       }

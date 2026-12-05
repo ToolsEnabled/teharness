@@ -1121,6 +1121,7 @@ export function createPasskeySharingManager({
       sshTarget: v.target,
       child: null,
       keyPresent: false,
+      optIn: null, // the view computer's own passkey-share.json, reported by the helper ('P' frame)
       pending: new Map(),
       seq: 0,
       timer: null,
@@ -1148,6 +1149,18 @@ export function createPasskeySharingManager({
       child.stdin?.on('error', () => {});
       const onFrame = createWireFrameReader((frame) => {
         const tag = frame[0];
+        if (tag === 0x50) { // 'P' the view computer's own opt-in (passkey-share.json)
+          let policy = null;
+          try { policy = JSON.parse(frame.subarray(1).toString('utf8')); } catch { /* malformed: stays refused */ }
+          entry.optIn = {
+            enabled: policy?.enabled === true,
+            allowedTargets: Array.isArray(policy?.allowedTargets)
+              ? policy.allowedTargets.filter((t) => typeof t === 'string').map((t) => cleanId(t)).filter(Boolean)
+              : [],
+          };
+          maybeNotifyChange();
+          return;
+        }
         if (tag === 0x48 && frame.length === 2) { // 'H'
           const nextPresent = frame[1] === 1;
           if (entry.keyPresent !== nextPresent) {
@@ -1181,6 +1194,7 @@ export function createPasskeySharingManager({
       child.on('close', () => {
         if (entry.child === child) entry.child = null;
         entry.keyPresent = false;
+        entry.optIn = null;
         for (const p of entry.pending.values()) p.resolve({ ok: false, kind: 'unavailable', code: 0x7f });
         entry.pending.clear();
         syncTargetHeartbeats();
@@ -1232,9 +1246,11 @@ export function createPasskeySharingManager({
           kind: 'ssh-source',
           id: device.id,
           name: device.name,
-          keyPresent: Boolean(src?.keyPresent),
+          // Usable only after the view computer reported its own opt-in; its allowlist applies like a Connect peer's.
+          keyPresent: Boolean(src?.keyPresent && src?.optIn?.enabled),
           deviceName: null,
-          allowedTargets: [],
+          allowedTargets: src?.optIn?.allowedTargets || [],
+          optedIn: Boolean(src?.optIn?.enabled),
           ssh: src,
         };
       }
@@ -1289,6 +1305,7 @@ export function createPasskeySharingManager({
     if (!isPasskeyTargetAllowedBySource(canonicalAllowedTargets, canonicalTargetId, targetName)) {
       return { ok: false, code: 0x27 };
     }
+    if (source.kind === 'ssh-source' && !source.optedIn) return { ok: false, code: 0x27 };
     if (source.kind === 'view-bridge' && source.client) {
       const requestId = `pk_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
       return await new Promise((resolve) => {
@@ -1399,15 +1416,32 @@ export function createPasskeySharingManager({
 
   function writeLocalDisabledMarker(disabled) {
     if (!hasSavedConfig) return;
-    const flag = disabled ? '--write-disabled' : '--clear-disabled';
+    const statusPath = passkeyRelayStatusPath(env);
     try {
-      const child = spawnImpl(pythonBin, ['-I', '-B', PASSKEY_CTAPHID_SCRIPT_PATH, flag, '--status-path', passkeyRelayStatusPath(env)], {
-        env,
-        shell: false,
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-      child.on('error', () => {});
+      const ext = !disabled && isExternalRelayAllowed() ? detectExternalLocalFidoRelay(env) : null;
+      const payload = disabled
+        ? {
+            enabled: false,
+            disabledByUser: true,
+            connected: false,
+            mode: 'disabled',
+            device: null,
+            updated: process.uptime(),
+            updatedEpochMs: Date.now(),
+          }
+        : {
+            enabled: true,
+            disabledByUser: false,
+            connected: Boolean(ext),
+            mode: ext ? 'external' : 'idle',
+            device: ext ? ext.name : 'teharness-passkey-relay',
+            updated: process.uptime(),
+            updatedEpochMs: Date.now(),
+          };
+      fs.mkdirSync(path.dirname(statusPath), { recursive: true, mode: 0o700 });
+      const tmpPath = `${statusPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload) + '\n', { mode: 0o600 });
+      fs.renameSync(tmpPath, statusPath);
     } catch {
       // best effort
     }

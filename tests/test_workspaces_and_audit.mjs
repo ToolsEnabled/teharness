@@ -73,7 +73,7 @@ async function workspaceRequest(url, route, body, status = 200, method = 'POST')
 
 test('Named workspaces share folders without sharing computer grants and persist across restart', async t => {
   const stateDir = makeTempDir('teharness-named-ws-');
-  const options = {port: 0, stateDir, execMode: 'preview', connectConfig: {}};
+  const options = {port: 0, stateDir, execMode: 'preview', connectConfig: {}, apiUrl: 'https://toolsenabled.ai/api/v1/teci'};
   let instance;
   t.after(async () => {
     await instance?.close();
@@ -127,6 +127,9 @@ test('Named workspaces share folders without sharing computer grants and persist
   assert.equal(setCap.state.teciNodesSaved, 256);
   assert.equal(setCap.state.teciNodes, 0);
   await call('/api/telogins', {action: 'set_teci_api', enabled: true});
+  const withoutKeyCap = await call('/api/leads/' + lead.id);
+  assert.equal(withoutKeyCap.lead.agents, 0);
+  await call('/api/telogins', {action: 'set_api_key', teciApiKey: ['teci', 'acct', 'ws256captest01'].join('_')});
   const afterCap = await call('/api/leads/' + lead.id);
   assert.equal(afterCap.lead.agents, 256);
   assert.equal((await call('/api/leads', {

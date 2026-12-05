@@ -74,7 +74,15 @@ export const DOCTOR_ROLES = Object.freeze([
       'Never downgrade Doctor or Lead execution to legacy or worker-only models',
       'Never rewrite user git history or delete user files',
     ]),
-    alertPrefixes: Object.freeze(['STALLED_LEAD', 'UNRESOLVED_ASK_STALE', 'LEADS_CHECK_ERROR', 'ESCALATION_FAILED']),
+    alertPrefixes: Object.freeze([
+      'STALLED_LEAD',
+      'UNRESOLVED_ASK_STALE',
+      'LEADS_CHECK_ERROR',
+      'ESCALATION_FAILED',
+      'WORKER_RESTART_UNRECOVERED',
+      'FLEET_CONTRACT_UNRECOVERED',
+      'FLEET_HUB_DOWN',
+    ]),
   }),
   Object.freeze({
     id: 'route-doctor',
@@ -282,6 +290,7 @@ const LOCAL_APP_DOWN_RE = /LOCAL_APP_DOWN|LOCAL_APP_STALL|STORE_CORRUPT|STORE_ER
 const RELEASE_PIPELINE_FAILED_RE = /RELEASE_PIPELINE_FAILED/i;
 const POOL_BLOAT_RE = /POOL_BLOAT|HIGH_MEMORY_PRESSURE/i;
 const WATCHDOG_STALE_RE = /WATCHDOG_(?:STALE|UNREADABLE)/i;
+const WORKER_RECOVERY_ALERT_RE = /WORKER_RESTART_UNRECOVERED|FLEET_CONTRACT_UNRECOVERED|FLEET_HUB_DOWN/i;
 
 export function alertKey(alert) {
   return String(alert || '').split(':', 1)[0].trim();
@@ -292,6 +301,7 @@ export function classifyAlertKind(alert) {
   if (DISK_ALERT_RE.test(key)) return 'disk';
   if (IO_PSI_ALERT_RE.test(key)) return 'ioPsi';
   if (SOLE_PROVIDER_EXHAUSTED_RE.test(key)) return 'soleProviderExhausted';
+  if (WORKER_RECOVERY_ALERT_RE.test(key)) return 'workerRecovery';
   if (ENGINE_STALL_RE.test(key)) return 'engineStall';
   if (ENGINE_DEGRADED_RE.test(key)) return 'engineDegraded';
   if (FLEET_STALL_RE.test(key)) return 'fleetStall';
@@ -403,6 +413,10 @@ export function createDoctorEngine({
   getActiveRuns = () => new Map(),
   probeDrivers = null,
   runDoctorAgent = null,
+  getWorkerRecoveryReport = null,
+  verifyWorkerRecovery = null,
+  checkFleetHealthAndRecover = null,
+  getFleetSummary = null,
   nowMsFn = () => Date.now(),
   onStateChange = () => {},
   onJournalEntry = () => {},
@@ -882,6 +896,25 @@ export function createDoctorEngine({
       rawAlerts.push(`LEADS_CHECK_ERROR:${scrubSecrets(err?.message || 'scan_failed').slice(0, 80)}`);
     }
 
+    const recoveryReport = typeof getWorkerRecoveryReport === 'function' ? getWorkerRecoveryReport() : null;
+    const fleetSummary = typeof getFleetSummary === 'function' ? getFleetSummary() : null;
+    if (fleetSummary?.enabled && fleetSummary.wasStarted && (!fleetSummary.running || fleetSummary.hubPidChanged)) {
+      rawAlerts.push(`FLEET_HUB_DOWN:${fleetSummary.running ? 'hub_pid_changed_needs_reconcile' : 'fleet_hub_not_running'}`);
+    }
+    if (recoveryReport?.unrecoveredWorkers?.length) {
+      for (const item of recoveryReport.unrecoveredWorkers.slice(0, 6)) {
+        rawAlerts.push(`WORKER_RESTART_UNRECOVERED:${item.workerId}@${scrubSecrets(item.reason || item.status || 'failed').slice(0, 60)}`);
+      }
+    }
+    if (recoveryReport?.fleet && recoveryReport.fleet.ok === false) {
+      if (!recoveryReport.fleet.hubPid && !rawAlerts.some((a) => a.startsWith('FLEET_HUB_DOWN:'))) {
+        rawAlerts.push(`FLEET_HUB_DOWN:${scrubSecrets(recoveryReport.fleet.error || 'fleet_hub_unavailable').slice(0, 80)}`);
+      }
+      for (const c of (recoveryReport.fleet.unrecoveredContracts || []).slice(0, 6)) {
+        rawAlerts.push(`FLEET_CONTRACT_UNRECOVERED:${c.contractId}@${scrubSecrets(c.reason || c.status || 'unrecovered').slice(0, 60)}`);
+      }
+    }
+
     const { actionable, suppressed } = partitionDoctorAlerts(rawAlerts, {
       storageOffloadEnabled: Boolean(policy.storageOffloadEnabled),
       leadRouteAvailable: leadOk,
@@ -901,6 +934,10 @@ export function createDoctorEngine({
       activeToolWaits,
       staleAsks,
       failedWorkersCount: failedWorkers.length,
+      workerRecoveryStatus: recoveryReport?.status || 'idle',
+      unrecoveredWorkersCount: recoveryReport?.unrecoveredWorkers?.length || 0,
+      fleetHubRunning: fleetSummary?.enabled ? Boolean(fleetSummary.running) : null,
+      fleetHubPid: fleetSummary?.hubPid ?? recoveryReport?.fleet?.hubPid ?? null,
     };
 
     return {
@@ -987,6 +1024,38 @@ export function createDoctorEngine({
         }
       } catch {
         actions.push('[route-doctor] Driver re-probe failed; retained prior health');
+      }
+    }
+    if (getPolicy().autoHeal && typeof checkFleetHealthAndRecover === 'function') {
+      try {
+        const fleetRes = await checkFleetHealthAndRecover({ trigger: 'doctor-watchdog' });
+        if (fleetRes?.recovered) {
+          actions.push(
+            fleetRes.ok
+              ? `[lead-doctor] Recovered Fleet hub (pid=${fleetRes.hubPid || 'unknown'}; verified=${fleetRes.verifiedContracts?.length || 0}, resumed=${fleetRes.resumedContracts?.length || 0})`
+              : `[lead-doctor] Fleet hub recovery degraded: ${scrubSecrets(fleetRes.error || 'unrecovered_contracts').slice(0, 120)}`
+          );
+          if (typeof verifyWorkerRecovery === 'function') {
+            await verifyWorkerRecovery({ trigger: 'doctor-fleet-recovery', includeFleet: false }).catch(() => null);
+          }
+        }
+      } catch (err) {
+        actions.push(`[lead-doctor] Fleet hub health recovery check failed: ${scrubSecrets(err?.message || 'error').slice(0, 100)}`);
+      }
+    }
+    if (getPolicy().autoHeal && typeof verifyWorkerRecovery === 'function'
+        && scan.actionable.some((a) => a.startsWith('WORKER_RESTART_UNRECOVERED:') || a.startsWith('FLEET_CONTRACT_UNRECOVERED:'))) {
+      try {
+        const verified = await verifyWorkerRecovery({ trigger: 'doctor-remediation' });
+        if (verified) {
+          actions.push(
+            verified.status === 'verified'
+              ? `[lead-doctor] Verified worker restart recovery (${verified.verifiedWorkers?.length || 0} worker(s) healthy)`
+              : `[lead-doctor] Worker restart verification still degraded (${verified.unrecoveredWorkers?.length || 0} unrecovered)`
+          );
+        }
+      } catch {
+        actions.push('[lead-doctor] Worker restart verification retry failed');
       }
     }
     return actions;
@@ -1369,6 +1438,7 @@ export function createDoctorEngine({
       leadRouteAvailable: Boolean(leadRouteAvailable),
       activeAlerts: [...activeAlerts],
       suppressedAlerts: [...suppressedAlerts],
+      workerRecovery: typeof getWorkerRecoveryReport === 'function' ? getWorkerRecoveryReport() : null,
       suppressedAlertsCount: suppressedAlerts.length,
       checks: { ...lastChecks },
       stats: { ...ds.stats },

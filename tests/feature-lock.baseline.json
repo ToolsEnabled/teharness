@@ -1366,8 +1366,6 @@
       "maxConcurrentClis:number",
       "maxCpuPercent:number",
       "maxLoadPerCore:number",
-      "maxWorkersPerLead:number",
-      "maxWorkersPerTurn:number",
       "microVmMode:boolean",
       "modelCatalog:object",
       "offloadPolicy:object",
@@ -3123,6 +3121,15 @@
         "state: teciNodesActive:number",
         "state: teciNodesSaved:number"
       ]
+    },
+    {
+      "at": "2026-12-05T04:58:36.014Z",
+      "reason": "Remove artificial maxWorkersPerLead/maxWorkersPerTurn delegated-worker caps per owner directive (uncap) and add truthful isolation atRestEncryption fields",
+      "removed": [
+        "state: maxWorkersPerLead:number",
+        "state: maxWorkersPerTurn:number"
+      ],
+      "added": []
     }
   ]
 }

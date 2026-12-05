@@ -4,24 +4,24 @@
 class Teharness < Formula
   desc "Source-available multi-lead terminal agent harness with Fleet V6, TEVault, and Connect"
   homepage "https://toolsenabled.ai"
-  version "0.1.0"
+  version "0.2.0"
   license "FSL-1.1-MIT"
 
   on_macos do
     on_arm do
-      url "https://toolsenabled.ai/download/teharness/0.1.0/TEHarness-0.1.0-macos-arm64.tar.gz"
-      sha256 "e3f9f97b37fc101949d32a8c5803bd4b8e9d0b8e5eff512a7dd52285bd9823eb"
+      url "https://toolsenabled.ai/download/teharness/0.2.0/TEHarness-0.2.0-macos-arm64.tar.gz"
+      sha256 "495d37660ed72106aed3e8eebc311a2a9bcb172c76c3e59a5252d412b412ecc1"
     end
     on_intel do
-      url "https://toolsenabled.ai/download/teharness/0.1.0/TEHarness-0.1.0-macos-x64.tar.gz"
-      sha256 "f52f7327a0876f254d098efaf345a10db017e40fea597efcc102672fd624b64b"
+      url "https://toolsenabled.ai/download/teharness/0.2.0/TEHarness-0.2.0-macos-x64.tar.gz"
+      sha256 "d524a78d860f27490545d392eddb25a2108edc813da2dfeef85d8f0a7fdca5cd"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://toolsenabled.ai/download/teharness/0.1.0/TEHarness-0.1.0-linux-x64.tar.gz"
-      sha256 "f219dc296d87400a4ade534db812ed3084137ee428d68977ad0ba03bb34df2a5"
+      url "https://toolsenabled.ai/download/teharness/0.2.0/TEHarness-0.2.0-linux-x64.tar.gz"
+      sha256 "b06c89f732091c9f47b902ab828a02b089e5610da6259ca6d9462854688fbcfb"
     end
   end
 

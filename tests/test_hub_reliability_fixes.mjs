@@ -141,6 +141,7 @@ async function startFakeConnectBroker({
 
   const calls = [];
   const contracts = new Map();
+  const openStreams = new Set();
   let seq = 0;
 
   const server = http.createServer((req, res) => {
@@ -159,6 +160,15 @@ async function startFakeConnectBroker({
       };
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
       const { op, pairId, params = {} } = body;
+      if (req.url === '/v1/device/events') {
+        res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        res.write('\n');
+        openStreams.add(res);
+        return;
+      }
+      if (req.url === '/v1/device/call' && (op === 'mcp.frame' || op === 'mcp.close')) {
+        return respond(200, { ok: true, value: {} });
+      }
       if (req.url === '/v1/device/call') {
         if (op === 'status') {
           return respond(200, { ok: true, value: { computers: Object.values(devices || {}) } });
@@ -214,6 +224,7 @@ async function startFakeConnectBroker({
     calls,
     contracts,
     async close() {
+      for (const s of openStreams) { try { s.end(); } catch {} }
       try { server.closeAllConnections?.(); } catch {}
       await new Promise((resolve) => server.close(resolve));
       fs.rmSync(tokenDir, { recursive: true, force: true });

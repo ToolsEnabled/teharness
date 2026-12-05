@@ -3,6 +3,9 @@
  *
  * Responsibilities:
  *   - Manages a dedicated per-instance Fleet V6 Hub (`fleetV6.js hub run`) under `<stateDir>/fleet`.
+ *     By default the hub runs on its own lifecycle (fleet-hub-supervisor.mjs): a TEHarness restart
+ *     or release switch leaves the hub, its running workers and its contract queue alive, and the
+ *     next TEHarness start attaches to it. A hub from an earlier release is replaced only when idle.
  *   - Dynamically reconciles `<stateDir>/computers.json` (mode 0600) with FRA / ToolsEnabled Connect
  *     (`TEHARNESS_CONNECT_BROKER_URL` + `TEHARNESS_CONNECT_TOKEN_FILE`) so connected workstations
  *     (including Windows `win32` and Linux peers with `allowWorkers !== false`) execute Fleet workers
@@ -23,6 +26,19 @@ import { promisify } from 'node:util';
 import { replacePrivateFile, parseLocalJson } from './local-json.mjs';
 import { setConnectedComputerAllowWorkers } from './connected-computers.mjs';
 import { derivedPairComputerId } from '../vendor/fleet/connected-computer/guest-connected-work.mjs';
+import { createRateLimitedHubLogger } from './fleet-hub-log.mjs';
+import {
+  SUPERVISOR_SPEC_SCHEMA,
+  buildSupervisorLaunch,
+  checkSameProcessAlive,
+  hubSpecHash,
+  readPrivateJson,
+  resolveHubLifecycle,
+  sameProcessAlive,
+  scopeUnitName,
+  systemdScopePlan,
+  writePrivateJson,
+} from './fleet-hub-supervisor.mjs';
 import { defaultHome as defaultTevaultHome } from '../vendor/connectors/tevault/src/store.js';
 
 export { derivedPairComputerId };
@@ -35,12 +51,17 @@ export const BUNDLED_GUEST_CONNECTED_WORK = path.resolve(LIB_DIR, '../vendor/fle
 export const BUNDLED_TEHARNESS_CLI = path.resolve(LIB_DIR, '../../bin/teharness.mjs');
 export const DEFAULT_TREE_KEY = 'teaa';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost']);
+// The broker workspace the configured Connect inventory is read from (TEHARNESS_CONNECT_WORKSPACE_ID).
+const BROKER_SPACE_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const TERMINAL_CONTRACT_STATUSES = new Set(['completed', 'verified', 'failed', 'cancelled']);
 const CONTRACT_INSPECT_TTL_MS = 5_000;
 const OPTIONS_CACHE_TTL_MS = 10_000;
 const RECONCILE_FRESH_MS = 2_000;
 const CONTRACT_INSPECT_CONCURRENCY = 4;
-const TRANSIENT_LOG_WINDOW_MS = 60_000;
+// Independent hub lifecycle (see fleet-hub-supervisor.mjs).
+const UPGRADE_CHECK_INTERVAL_MS = 60_000;
+const HUB_READY_TIMEOUT_MS = 60_000;
+const HUB_STARTING_GRACE_MS = 5 * 60_000;
 
 async function mapWithConcurrency(items, concurrency, worker) {
   const list = Array.isArray(items) ? items : [];
@@ -57,105 +78,46 @@ async function mapWithConcurrency(items, concurrency, worker) {
   return results;
 }
 
-export function createRateLimitedHubLogger(logFile, { windowMs = TRANSIENT_LOG_WINDOW_MS, now = () => Date.now() } = {}) {
-  const seen = new Map();
-  let logFd = null;
-  let closed = false;
-  let partialOut = '';
-  let partialErr = '';
+const ACTIVE_WORKER_STATES = new Set(['running', 'starting', 'resuming', 'pending', 'launching', 'stopping', 'busy']);
+const ACTIVE_TURN_STATES = new Set(['running', 'starting', 'pending', 'in_progress', 'resuming', 'launching']);
+const ACTIVE_CONTRACT_STATES = new Set(['running', 'in_progress', 'launching', 'preparing', 'verifying', 'waiting_capacity', 'queued', 'pending', 'resuming']);
 
-  function ensureFd() {
-    if (closed) return null;
-    if (logFd === null) {
-      try {
-        logFd = fs.openSync(logFile, 'a', 0o600);
-      } catch {
-        return null;
-      }
-    }
-    return logFd;
+/**
+ * Pure idle predicate for an independent Fleet hub (mirrors vendored openshell-agent-host.js).
+ * A hub is idle ONLY when every worker is at rest (no pid, no background processes, state not
+ * starting/resuming/running/pending/launching/stopping, turn not running), no non-one-shot
+ * orchestrator is attached, and no contract/queue item is active or waiting_capacity.
+ */
+export function isHubStatusIdle(status, workSummary = null) {
+  if (!status || status.ok === false) return false;
+  const workers = Array.isArray(status.workers) ? status.workers : [];
+  for (const w of workers) {
+    if (!w) continue;
+    if (w.pid || (Number(w.backgroundProcesses) || 0) > 0) return false;
+    if (ACTIVE_WORKER_STATES.has(String(w.state || '').trim().toLowerCase())) return false;
+    const turnVal = typeof w.turn === 'object' && w.turn !== null ? (w.turn.status || w.turn.state || '') : w.turn;
+    if (ACTIVE_TURN_STATES.has(String(turnVal || '').trim().toLowerCase())) return false;
   }
-
-  function writeRaw(line) {
-    const fd = ensureFd();
-    if (fd === null) return;
-    try { fs.writeSync(fd, `${line}\n`); } catch {}
+  const counts = status.orchestratorCounts || {};
+  if ((Number(counts.attached) || 0) - (Number(counts.oneShotAttached) || 0) > 0) return false;
+  const qs = workSummary?.queueSummary || status.queueSummary || null;
+  if (qs && typeof qs === 'object') {
+    if ((Number(qs.waitingContractsCount) || 0) > 0) return false;
+    if ((Number(qs.queuedItemsCount) || 0) > 0) return false;
+    if ((Number(qs.slots?.active) || 0) > 0) return false;
+    if ((Number(qs.placement?.routedActiveContractsCount) || 0) > 0) return false;
+    if (Array.isArray(qs.waitingContracts) && qs.waitingContracts.length > 0) return false;
   }
-
-  function transientKey(line) {
-    if (!line) return null;
-    if (/FLEET_V5_COMPUTER_UNREACHABLE/.test(line)) {
-      const comp = line.match(/"computerId"\s*:\s*"([^"]+)"/)?.[1] || 'peer';
-      const op = line.match(/"op"\s*:\s*"([^"]+)"/)?.[1] || 'relay';
-      return `unreachable:${op}:${comp}`;
-    }
-    if (/\[Fleet\]\s+routed-events.*"op"\s*:\s*"relay-(?:scan-)?failed"/.test(line)) {
-      const code = line.match(/"code"\s*:\s*"([^"]+)"/)?.[1] || 'ERR';
-      const comp = line.match(/"computerId"\s*:\s*"([^"]+)"/)?.[1] || 'scan';
-      return `relay-failed:${code}:${comp}`;
-    }
-    return null;
+  const contracts = Array.isArray(workSummary?.contracts)
+    ? workSummary.contracts
+    : (Array.isArray(status.contracts) ? status.contracts : []);
+  if (contracts.some((c) => c && ACTIVE_CONTRACT_STATES.has(String(c.status || c.state || '').trim().toLowerCase()))) {
+    return false;
   }
-
-  function writeLine(line) {
-    const key = transientKey(line);
-    if (!key) {
-      writeRaw(line);
-      return;
-    }
-    const ts = now();
-    const prev = seen.get(key);
-    if (!prev || (ts - prev.lastLoggedAt) >= windowMs) {
-      if (prev && prev.suppressed > 0) {
-        writeRaw(`[teharness] suppressed ${prev.suppressed} repeated ${key} log line(s) over ${Math.round((ts - prev.lastLoggedAt) / 1000)}s`);
-      }
-      seen.set(key, { lastLoggedAt: ts, suppressed: 0 });
-      writeRaw(line);
-      return;
-    }
-    prev.suppressed += 1;
-  }
-
-  function pushChunk(which, chunk) {
-    const text = (which === 'err' ? partialErr : partialOut) + String(chunk || '');
-    const parts = text.split(/\r?\n/);
-    const rem = parts.pop() ?? '';
-    if (which === 'err') partialErr = rem;
-    else partialOut = rem;
-    for (const line of parts) {
-      if (line.length) writeLine(line);
-    }
-  }
-
-  function close() {
-    if (closed) return;
-    if (partialOut) { writeLine(partialOut); partialOut = ''; }
-    if (partialErr) { writeLine(partialErr); partialErr = ''; }
-    for (const [key, entry] of seen.entries()) {
-      if (entry.suppressed > 0) {
-        writeRaw(`[teharness] suppressed ${entry.suppressed} repeated ${key} log line(s) before shutdown`);
-      }
-    }
-    seen.clear();
-    closed = true;
-    const fd = logFd;
-    logFd = null;
-    if (fd !== null) {
-      try { fs.closeSync(fd); } catch {}
-    }
-  }
-
-  return {
-    writeLine,
-    attach(proc) {
-      if (!proc) return;
-      proc.stdout?.on('data', (d) => pushChunk('out', d));
-      proc.stderr?.on('data', (d) => pushChunk('err', d));
-      proc.once('exit', () => close());
-    },
-    close,
-  };
+  return true;
 }
+
+export { createRateLimitedHubLogger } from './fleet-hub-log.mjs';
 
 function legacyPairComputerId(pairId) {
   return 'device-' + crypto.createHash('sha256').update(`tesi-connect-computer:v1:${pairId}`).digest('hex').slice(0, 24);
@@ -209,7 +171,45 @@ export function buildComputersRegistryObject({
   localAllowWorkers = true,
   workerOverrides = null,
   strictDescriptors = false,
+  brokerSpaceId = null,
+  allowedBrokerSpaces = null,
+  stateDir = null,
 }) {
+  // Every Connect descriptor written here names the broker scope the inventory came from
+  // (queryFraBrokerRaw): the configured TEHARNESS_CONNECT_WORKSPACE_ID, else the owner's own account
+  // scope. A lead's TEHarness workspace (ws-personal, ws-business) reaches Fleet as the
+  // TESI_WORKSPACE_SCOPE_JSON spaceId for Knowledge isolation; it is not a broker space, and when the
+  // descriptor left the broker space to that ambient value every routed call from such a lead was
+  // refused device_workspace_not_attached (FLEET_COMPUTER_CALL_REFUSED), so placement fell back to this
+  // computer.
+  const allowedSpaces = Array.isArray(allowedBrokerSpaces)
+    ? [...new Set(allowedBrokerSpaces.map((s) => String(s || '').trim()).filter((s) => BROKER_SPACE_ID.test(s)))]
+    : [];
+  const scopeArgs = [
+    ...(typeof brokerSpaceId === 'string' && BROKER_SPACE_ID.test(brokerSpaceId)
+      ? ['--space-id', brokerSpaceId] : ['--no-space']),
+    ...(allowedSpaces.length ? ['--allowed-spaces', allowedSpaces.join(',')] : []),
+  ];
+  const stateDirArgs = typeof stateDir === 'string' && stateDir.trim() ? ['--state-dir', stateDir.trim()] : [];
+  const connectDescriptor = (pairId, mode) => ({
+    kind: 'json-stdio',
+    command: nodePath,
+    args: [
+      guestWorkScript, '--pair', pairId, '--broker', brokerUrl, '--token-file', tokenFile,
+      ...scopeArgs,
+      ...(mode === 'dispatch' ? stateDirArgs : []),
+      mode === 'dispatch' ? '--dispatch' : '--probe',
+    ],
+    ...(mode === 'dispatch' ? { timeoutMs: 620000 } : {}),
+  });
+  // A descriptor this bridge wrote earlier (possibly from an older release path or without a broker
+  // scope) is rewritten in the current form; a descriptor an operator wrote by hand is left alone.
+  const guestScriptNames = new Set([path.basename(guestWorkScript), 'guest-connected-work.mjs']);
+  const bridgeOwned = (descriptor, pairId) => {
+    if (!descriptor || descriptor.kind !== 'json-stdio' || !Array.isArray(descriptor.args)) return false;
+    const at = descriptor.args.indexOf('--pair');
+    return at >= 0 && descriptor.args[at + 1] === pairId && guestScriptNames.has(path.basename(String(descriptor.args[0] || '')));
+  };
   const localAliasSet = new Set(
     [
       localComputerId,
@@ -241,16 +241,19 @@ export function buildComputersRegistryObject({
         if (prevOverride) {
           delete nextPrev.allowWorkers;
           if (!nextPrev.dispatch && nextPrev.connectedPairId && brokerUrl && tokenFile) {
-            nextPrev.dispatch = {
-              kind: 'json-stdio',
-              command: nodePath,
-              args: [guestWorkScript, '--pair', nextPrev.connectedPairId, '--broker', brokerUrl, '--token-file', tokenFile, '--dispatch'],
-              timeoutMs: 620000,
-            };
+            nextPrev.dispatch = connectDescriptor(nextPrev.connectedPairId, 'dispatch');
           }
         } else {
           nextPrev.allowWorkers = false;
           delete nextPrev.dispatch;
+        }
+      }
+      if (nextPrev.connectedPairId && brokerUrl && tokenFile) {
+        for (const mode of ['probe', 'dispatch']) {
+          if (bridgeOwned(nextPrev[mode], nextPrev.connectedPairId)) {
+            const timeoutMs = nextPrev[mode].timeoutMs;
+            nextPrev[mode] = { ...connectDescriptor(nextPrev.connectedPairId, mode), ...(Number.isSafeInteger(timeoutMs) ? { timeoutMs } : {}) };
+          }
         }
       }
       byId.set(nextPrev.computerId, nextPrev);
@@ -294,18 +297,9 @@ export function buildComputersRegistryObject({
       entry.allowWorkers = false;
     }
     if (brokerUrl && tokenFile) {
-      entry.probe = {
-        kind: 'json-stdio',
-        command: nodePath,
-        args: [guestWorkScript, '--pair', row.pairId, '--broker', brokerUrl, '--token-file', tokenFile, '--probe'],
-      };
+      entry.probe = connectDescriptor(row.pairId, 'probe');
       if (allowWorkers) {
-        entry.dispatch = {
-          kind: 'json-stdio',
-          command: nodePath,
-          args: [guestWorkScript, '--pair', row.pairId, '--broker', brokerUrl, '--token-file', tokenFile, '--dispatch'],
-          timeoutMs: 620000,
-        };
+        entry.dispatch = connectDescriptor(row.pairId, 'dispatch');
       }
     }
     byId.set(computerId, entry);
@@ -320,19 +314,10 @@ export function buildComputersRegistryObject({
     const allowWorkers = entry.allowWorkers !== false;
     if (enrolled && allowWorkers) {
       if (!entry.probe && entry.connectedPairId && brokerUrl && tokenFile) {
-        entry.probe = {
-          kind: 'json-stdio',
-          command: nodePath,
-          args: [guestWorkScript, '--pair', entry.connectedPairId, '--broker', brokerUrl, '--token-file', tokenFile, '--probe'],
-        };
+        entry.probe = connectDescriptor(entry.connectedPairId, 'probe');
       }
       if (!entry.dispatch && entry.connectedPairId && brokerUrl && tokenFile) {
-        entry.dispatch = {
-          kind: 'json-stdio',
-          command: nodePath,
-          args: [guestWorkScript, '--pair', entry.connectedPairId, '--broker', brokerUrl, '--token-file', tokenFile, '--dispatch'],
-          timeoutMs: 620000,
-        };
+        entry.dispatch = connectDescriptor(entry.connectedPairId, 'dispatch');
       }
       if (!entry.probe || !entry.dispatch) {
         if (!entry.connectedPairId) {
@@ -368,7 +353,14 @@ export function createFleetHubBridge({
   fetchImpl = fetch,
   operatorMcpConfigFile = process.env.TEHARNESS_OPERATOR_MCP_CONFIG || process.env.TEHARNESS_MCP_CONFIG || '',
   getTeciStatus = null,
+  // 'independent' (default outside tests): the hub runs on its own lifecycle and survives
+  // TEHarness restarts; 'child': legacy, the hub is a child of TEHarness and stops with it.
+  hubLifecycle = undefined,
+  hubUpgradeCheckMs = UPGRADE_CHECK_INTERVAL_MS,
+  env: launchEnv = process.env,
+  platform = process.platform,
 } = {}) {
+  const lifecycle = resolveHubLifecycle(hubLifecycle, launchEnv);
   const fleetStateRoot = path.join(stateDir, 'fleet');
   const fleetWorkspaceDir = path.join(stateDir, 'fleet-workspace');
   const ownerContextFile = path.join(stateDir, 'fleet-owner.json');
@@ -378,9 +370,21 @@ export function createFleetHubBridge({
   const contractsIndexFile = path.join(stateDir, 'fleet-contracts-index.json');
   const mcpLeadsDir = path.join(stateDir, 'mcp-leads');
   const hubLogFile = path.join(stateDir, 'fleet-hub.log');
+  // Fleet's own record of the live hub (fleet-hub.js treeFolderOf/hubFile). Only identity fields
+  // (pid, startTime, entry, treeKey, routingComputerId) are read from it; the token never is.
+  const hubRecordFile = path.join(fleetStateRoot, 'workers', 'openshell-tree', treeKey, 'hub.json');
+  const supervisorSpecFile = path.join(stateDir, 'fleet-hub-supervisor-spec.json');
+  const supervisorRecordFile = path.join(stateDir, 'fleet-hub-supervisor.json');
 
   let hubProc = null;
+  let attachedHub = null;
+  let hubIsolation = null;
+  let pendingUpgrade = null;
+  let lastUpgradeCheckMs = 0;
+  let upgradeTimer = null;
   let hubPid = null;
+  let lastKnownHubPid = null;
+  let lastRecoveryReport = null;
   let startingPromise = null;
   let stopping = false;
   let lastFraDevices = [];
@@ -499,7 +503,7 @@ export function createFleetHubBridge({
     const token = (await fsp.readFile(tokenFile, 'utf8')).trim();
     if (!token || /\s/.test(token)) throw new Error('Invalid FRA Connect broker token');
     const body = { op: 'status' };
-    if (workspaceId && /^[A-Za-z0-9_-]{1,80}$/.test(workspaceId)) body.spaceId = workspaceId;
+    if (workspaceId && BROKER_SPACE_ID.test(workspaceId)) body.spaceId = workspaceId;
     const response = await fetchImpl(new URL('/v1/device/call', origin), {
       method: 'POST',
       redirect: 'error',
@@ -554,6 +558,10 @@ export function createFleetHubBridge({
       localAllowWorkers: workerPrefs.localAllowWorkers !== false,
       workerOverrides: workerPrefs.overrides,
       strictDescriptors: true,
+      // The same broker scope queryFraBrokerRaw listed these computers in.
+      brokerSpaceId: connectConfig?.workspaceId || null,
+      allowedBrokerSpaces: connectConfig?.workspaceIds || null,
+      stateDir,
     });
 
     const serialized = JSON.stringify(reg, null, 2) + '\n';
@@ -687,16 +695,41 @@ export function createFleetHubBridge({
   }
 
   function hubChildEnv() {
+    const baseEnv = launchEnv || process.env;
     const env = {
-      ...process.env,
-      FLEET_AUTOMATIC_MODEL_SELECTION: process.env.FLEET_AUTOMATIC_MODEL_SELECTION || '1',
-      FLEET_ROUTED_EVENT_RELAY: process.env.FLEET_ROUTED_EVENT_RELAY || '1',
+      ...baseEnv,
+      FLEET_AUTOMATIC_MODEL_SELECTION: baseEnv.FLEET_AUTOMATIC_MODEL_SELECTION || '1',
+      FLEET_ROUTED_EVENT_RELAY: baseEnv.FLEET_ROUTED_EVENT_RELAY || '1',
       TOOLSENABLED_COMPUTERS_CONFIG: computersFile,
     };
     return env;
   }
 
-  async function runFleetAdminCmd(args, { input = null, timeoutMs = 45000, cli = fleetCli, node = nodePath } = {}) {
+  // The live hub verifies every caller against its own runtime entry (fleet-hub.js
+  // orchestratorLead), so calls and lead connections use the runtime that serves the hub. With an
+  // independent hub that can be an earlier release's runtime until the hub is idle and upgraded.
+  function readServingHub() {
+    const rec = readPrivateJson(hubRecordFile);
+    if (!rec || rec.treeKey !== treeKey || !Number.isSafeInteger(rec.pid)) return null;
+    const probe = checkSameProcessAlive(rec.pid, rec.startTime, { platform });
+    if (!probe.alive) return null;
+    return {
+      pid: rec.pid,
+      startTime: rec.startTime ?? null,
+      identityVerified: probe.verified,
+      entry: typeof rec.entry === 'string' ? rec.entry : null,
+      since: typeof rec.since === 'string' ? rec.since : null,
+      routingComputerId: typeof rec.routingComputerId === 'string' ? rec.routingComputerId : null,
+    };
+  }
+
+  function activeFleetCli() {
+    if (lifecycle !== 'independent') return fleetCli;
+    const hub = readServingHub();
+    return hub?.entry && fs.existsSync(hub.entry) ? hub.entry : fleetCli;
+  }
+
+  async function runFleetAdminCmd(args, { input = null, timeoutMs = 45000, cli = activeFleetCli(), node = nodePath } = {}) {
     return new Promise((resolve, reject) => {
       const child = spawn(node, [cli, ...args], {
         env: hubChildEnv(),
@@ -766,7 +799,7 @@ export function createFleetHubBridge({
       throw new Error(`Fleet state is served by a hub from another runtime (${record.installRoot}); `
         + 'stop that hub through Fleet before this release starts it.');
     }
-    const res = await runFleetAdminCmd(['rebind', '--state-root', fleetStateRoot], { timeoutMs: 30000 });
+    const res = await runFleetAdminCmd(['rebind', '--state-root', fleetStateRoot], { timeoutMs: 30000, cli: fleetCli });
     if (res.code !== 0) {
       throw new Error(`Fleet rebind to ${bundledRoot} failed (${res.code}): ${fleetOutput(res)}`);
     }
@@ -781,9 +814,249 @@ export function createFleetHubBridge({
     }
   }
 
+  function hubLog(line) {
+    try { fs.appendFileSync(hubLogFile, `${line}\n`, { mode: 0o600 }); } catch {}
+  }
+
+  function hubRunArgs() {
+    return ['hub', 'run', '--state-root', fleetStateRoot, '--actor', 'codex', '--tree-key', treeKey];
+  }
+
+  function currentHubSpecHash() {
+    return hubSpecHash({ nodePath, fleetCli, args: hubRunArgs(), cwd: process.cwd(), env: hubChildEnv() });
+  }
+
+  function cliFor(hub) {
+    return hub?.entry && fs.existsSync(hub.entry) ? hub.entry : fleetCli;
+  }
+
+  // A running hub is replaced only when it is idle: when it runs an earlier release's runtime, was
+  // launched differently (node, arguments, cwd, hub environment) or under another routing identity.
+  function upgradeReason(hub) {
+    const reasons = [];
+    if (hub.entry && !sameFile(hub.entry, fleetCli)) reasons.push('runtime');
+    const sup = readPrivateJson(supervisorRecordFile);
+    if (sup && sup.hubPid === hub.pid && typeof sup.specHash === 'string' && sup.specHash !== currentHubSpecHash()) reasons.push('launch');
+    const registry = readPrivateJson(computersFile);
+    const localId = typeof registry?.localComputerId === 'string' ? registry.localComputerId : null;
+    if (hub.routingComputerId && localId && hub.routingComputerId !== localId) reasons.push('routing');
+    return reasons.length ? reasons.join('+') : null;
+  }
+
+  function noteAttached(hub) {
+    attachedHub = hub;
+    hubPid = hub.pid;
+    if (Number.isSafeInteger(hub?.pid) && hub.pid > 0) lastKnownHubPid = hub.pid;
+    const sup = readPrivateJson(supervisorRecordFile);
+    hubIsolation = sup && sup.hubPid === hub.pid ? (sup.isolation || 'session') : 'external';
+    pendingUpgrade = upgradeReason(hub);
+    if (pendingUpgrade && !upgradeTimer && !stopping) {
+      upgradeTimer = setInterval(() => { if (!stopping) ensureStarted().catch(() => {}); }, Math.max(1000, hubUpgradeCheckMs));
+      upgradeTimer.unref?.();
+    } else if (!pendingUpgrade && upgradeTimer) {
+      clearInterval(upgradeTimer);
+      upgradeTimer = null;
+    }
+  }
+
+  async function readHubStatus(cli = activeFleetCli()) {
+    const res = await runFleetAdminCmd(['hub', 'status', '--state-root', fleetStateRoot, '--actor', 'codex', '--tree-key', treeKey],
+      { timeoutMs: 15_000, cli });
+    if (res.code !== 0) return null;
+    const line = res.stdout.split(/\r?\n/).filter(Boolean).pop();
+    try { return JSON.parse(line); } catch { return null; }
+  }
+
+  async function readHubWorkSummary(cli = activeFleetCli()) {
+    if (!fs.existsSync(ownerContextFile)) return null;
+    const coordName = `th-idle-${crypto.randomBytes(3).toString('hex')}`;
+    const res = await runFleetAdminCmd([
+      'call', '--admin',
+      '--state-root', fleetStateRoot,
+      '--owner-context', ownerContextFile,
+      '--actor', 'codex',
+      '--name', coordName,
+      '--tree-key', treeKey,
+      '--timeout', '10',
+      'fleet.work', '-',
+    ], { input: JSON.stringify({ action: 'read' }), timeoutMs: 15_000, cli });
+    if (res.code !== 0) return { _unavailable: true };
+    const line = res.stdout.split(/\r?\n/).filter(Boolean).pop();
+    try { return JSON.parse(line); } catch { return { _unavailable: true }; }
+  }
+
+  // Idle: no worker is running/starting/resuming/pending (even without a pid yet), no lead holds
+  // an attachment, and no contract/queue item is active or waiting_capacity.
+  function hubIsIdle(status, workSummary = null) {
+    if (workSummary && workSummary._unavailable) return false;
+    return isHubStatusIdle(status, workSummary);
+  }
+
+  async function stopServingHub(hub, reason) {
+    const res = await runFleetAdminCmd(['hub', 'stop', '--state-root', fleetStateRoot, '--actor', 'codex', '--tree-key', treeKey],
+      { timeoutMs: 90_000, cli: cliFor(hub) });
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline && readServingHub()?.pid === hub.pid) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (readServingHub()?.pid === hub.pid) {
+      throw new Error(`Fleet hub ${hub.pid} did not stop (${reason}): ${fleetOutput(res)}`);
+    }
+    if (attachedHub?.pid === hub.pid) { attachedHub = null; hubPid = null; }
+    hubLog(`[teharness] Fleet hub ${hub.pid} stopped (${reason})`);
+    return true;
+  }
+
+  async function maybeUpgradeIdleHub(hub) {
+    if (!pendingUpgrade) return false;
+    lastUpgradeCheckMs = Date.now();
+    const hubCli = cliFor(hub);
+    const first = await readHubStatus(hubCli);
+    const firstWork = isHubStatusIdle(first) ? await readHubWorkSummary(hubCli) : null;
+    if (!hubIsIdle(first, firstWork) || first.hub?.pid !== hub.pid) return false;
+    // Look again immediately before stopping, so a worker, queued contract, or lead turn that just started is kept.
+    const second = await readHubStatus(hubCli);
+    const secondWork = isHubStatusIdle(second) ? await readHubWorkSummary(hubCli) : null;
+    if (!hubIsIdle(second, secondWork) || second.hub?.pid !== hub.pid) return false;
+    const reason = pendingUpgrade;
+    await stopServingHub(hub, `idle; replacing for ${reason}`);
+    pendingUpgrade = null;
+    if (upgradeTimer) { clearInterval(upgradeTimer); upgradeTimer = null; }
+    return true;
+  }
+
+  async function answersStatus(hub, attempts = 5) {
+    for (let i = 0; i < attempts; i++) {
+      if (await hubServing({ cli: cliFor(hub) })) return true;
+      if (readServingHub()?.pid !== hub.pid) return false;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    return false;
+  }
+
+  async function waitForIndependentReady(launch) {
+    const deadline = Date.now() + HUB_READY_TIMEOUT_MS;
+    let lastStatusAt = 0;
+    for (;;) {
+      const hub = readServingHub();
+      if (hub && (launch.exit || Date.now() - lastStatusAt >= 500)) {
+        lastStatusAt = Date.now();
+        if (await hubServing({ cli: cliFor(hub) })) return { ready: true, hub };
+      }
+      if (launch.exit) {
+        const { code, signal, error } = launch.exit;
+        const why = error ? `error: ${error.message}` : (code ?? signal);
+        return { ready: false, error: new Error(`Fleet hub exited (${why}) before it was ready: ${hubLogTail()}`) };
+      }
+      if (Date.now() >= deadline) return { ready: false, timedOut: true };
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+
+  let currentLaunch = null;
+
+  // Start the hub through the supervisor in its own session, and on Linux with a systemd user
+  // manager in its own transient scope, so no TEHarness stop or restart can signal it.
+  async function launchIndependentHub({ ignoreUnverifiedHub = false } = {}) {
+    const args = hubRunArgs();
+    const env = hubChildEnv();
+    const scope = systemdScopePlan({ env: launchEnv, platform });
+    let scopeFailure = null;
+    for (const plan of scope ? [scope, null] : [null]) {
+      const unit = plan ? scopeUnitName(fleetStateRoot, treeKey) : null;
+      const launchCmd = buildSupervisorLaunch({ nodePath, specFile: supervisorSpecFile, scope: plan, unit });
+      writePrivateJson(supervisorSpecFile, {
+        schema: SUPERVISOR_SPEC_SCHEMA,
+        nodePath,
+        fleetCli,
+        args,
+        cwd: process.cwd(),
+        logFile: hubLogFile,
+        recordFile: supervisorRecordFile,
+        hubRecordFile,
+        specHash: currentHubSpecHash(),
+        isolation: launchCmd.isolation,
+        unit,
+        ignoreUnverifiedHub,
+        restoreEnv: plan ? plan.restoreEnv : {},
+      });
+      let logFd = null;
+      try { logFd = fs.openSync(hubLogFile, 'a', 0o600); } catch {}
+      let child;
+      try {
+        child = spawn(launchCmd.command, launchCmd.args, {
+          cwd: process.cwd(),
+          env: { ...env, ...launchCmd.envOverrides },
+          detached: true,
+          stdio: ['ignore', logFd ?? 'ignore', logFd ?? 'ignore'],
+          shell: false,
+          windowsHide: true,
+        });
+      } finally {
+        if (logFd !== null) { try { fs.closeSync(logFd); } catch {} }
+      }
+      const launch = { child, exit: null, isolation: launchCmd.isolation, unit, startedAt: Date.now() };
+      child.once('exit', (code, signal) => { launch.exit = { code, signal }; });
+      child.once('error', (error) => { launch.exit = { code: null, signal: null, error }; });
+      child.unref();
+      hubProc = child;
+      currentLaunch = launch;
+      const outcome = await waitForIndependentReady(launch);
+      if (outcome.ready) {
+        noteAttached(outcome.hub);
+        return;
+      }
+      if (outcome.timedOut) return; // still starting under load; the next call attaches once it serves
+      const sup = readPrivateJson(supervisorRecordFile);
+      const supervisorRan = sup && sup.pid === child.pid;
+      if (plan && !supervisorRan) {
+        // systemd-run could not create the scope (no user bus, policy): fall back to a session.
+        scopeFailure = outcome.error;
+        hubLog(`[teharness] systemd scope unavailable for the Fleet hub; starting it in its own session instead (${String(outcome.error?.message || '').slice(0, 200)})`);
+        continue;
+      }
+      throw outcome.error;
+    }
+    throw scopeFailure || new Error('Fleet hub could not be started.');
+  }
+
+  async function ensureIndependentHub() {
+    let serving = readServingHub();
+    if (!serving && currentLaunch && !currentLaunch.exit && Date.now() - currentLaunch.startedAt < HUB_STARTING_GRACE_MS) {
+      // Our own launch is still booting (slow host); wait for it rather than starting a second hub.
+      const outcome = await waitForIndependentReady(currentLaunch);
+      if (outcome.ready) { noteAttached(outcome.hub); return; }
+      if (outcome.timedOut) return;
+      serving = readServingHub();
+    }
+    let ignoreUnverifiedHub = false;
+    if (serving) {
+      if (await answersStatus(serving)) {
+        noteAttached(serving);
+        if (!(await maybeUpgradeIdleHub(serving))) return;
+      } else if (readServingHub()?.pid === serving.pid) {
+        if (!serving.identityVerified) {
+          // On platforms or legacy records without verifiable start identity, a pid that fails hub status
+          // (e.g. reused pid after crash/reboot) is stale — let Fleet's own hub run reclaim it.
+          hubLog(`[teharness] Fleet hub record pid=${serving.pid} has unverified start identity and did not answer status; treating as stale.`);
+          ignoreUnverifiedHub = true;
+        } else {
+          throw new Error(`Fleet hub ${serving.pid} is running but does not answer status; it was left running (log ${hubLogFile}).`);
+        }
+      }
+    }
+    await rebindIfRuntimeMoved();
+    await launchIndependentHub({ ignoreUnverifiedHub });
+  }
+
   async function ensureStarted() {
     if (!enabled || stopping) return false;
-    if (hubProc && hubProc.exitCode === null && fs.existsSync(ownerContextFile)) return true;
+    if (lifecycle === 'child' && hubProc && hubProc.exitCode === null && fs.existsSync(ownerContextFile)) return true;
+    if (lifecycle === 'independent' && attachedHub && fs.existsSync(ownerContextFile)) {
+      const live = readServingHub();
+      const sameHub = live && live.pid === attachedHub.pid && String(live.startTime) === String(attachedHub.startTime);
+      if (sameHub && !(pendingUpgrade && Date.now() - lastUpgradeCheckMs >= hubUpgradeCheckMs)) return true;
+    }
     if (startingPromise) return startingPromise;
 
     startingPromise = (async () => {
@@ -795,18 +1068,22 @@ export function createFleetHubBridge({
         await reconcileFraComputers();
 
         if (!fs.existsSync(path.join(fleetStateRoot, 'host-mode.json'))) {
+          let canonicalFleetWs = fleetWorkspaceDir;
+          try { canonicalFleetWs = fs.realpathSync.native(fleetWorkspaceDir); } catch { /* fallback */ }
           const setupRes = await runFleetAdminCmd([
             'setup',
-            '--workspace', fleetWorkspaceDir,
+            '--workspace', canonicalFleetWs,
             '--state-root', fleetStateRoot,
             '--actor', 'codex',
-          ], { timeoutMs: 30000 });
+          ], { timeoutMs: 30000, cli: fleetCli });
           if (setupRes.code !== 0) {
             throw new Error(`Fleet setup failed (${setupRes.code}): ${setupRes.stderr || setupRes.stdout}`);
           }
         }
 
-        if (!hubProc || hubProc.exitCode !== null) {
+        if (lifecycle === 'independent') {
+          await ensureIndependentHub();
+        } else if (!hubProc || hubProc.exitCode !== null) {
           await rebindIfRuntimeMoved();
           if (hubLogger) { hubLogger.close(); hubLogger = null; }
           hubLogger = createRateLimitedHubLogger(hubLogFile);
@@ -1074,6 +1351,19 @@ export function createFleetHubBridge({
               : {}),
           },
         };
+      } else if (!servers.knowledge && knowledgeScope?.configFile && fs.existsSync(knowledgeScope.configFile)) {
+        // Host-mode workspace with no operator-supplied Knowledge server: serve the host store through the bundled
+        // connector. Leads run with --strict-mcp-config, so without this entry they had no Knowledge at all.
+        servers.knowledge = {
+          command: nodePath,
+          args: [teharnessCli, 'connector', 'knowledge', '--config', knowledgeScope.configFile],
+          env: {
+            TEHARNESS_KNOWLEDGE_CONFIG: knowledgeScope.configFile,
+            ...(workspaceId || knowledgeScope.workspaceId
+              ? { TEHARNESS_WORKSPACE_ID: String(workspaceId || knowledgeScope.workspaceId) }
+              : {}),
+          },
+        };
       }
       if (teciApiEnabled === true && teciHubUrl) {
         servers.teci = {
@@ -1104,7 +1394,9 @@ export function createFleetHubBridge({
       }
     }
 
-    if (enabled && mode === 'ACT' && fleetEnabled !== false && fs.existsSync(fleetCli) && fs.existsSync(ownerContextFile)) {
+    // The runtime that serves the hub: the hub admits a lead only through its own entry file.
+    const leadFleetCli = activeFleetCli();
+    if (enabled && mode === 'ACT' && fleetEnabled !== false && fs.existsSync(leadFleetCli) && fs.existsSync(ownerContextFile)) {
       const actor = mapLeadProviderToFleetActor(provider);
       const fleetEnv = {
         TOOLSENABLED_COMPUTERS_CONFIG: computersFile,
@@ -1126,7 +1418,7 @@ export function createFleetHubBridge({
       servers.fleet = {
         command: nodePath,
         args: [
-          fleetCli, 'serve', '--attach',
+          leadFleetCli, 'serve', '--attach',
           '--state-root', fleetStateRoot,
           '--owner-context', ownerContextFile,
           '--actor', actor,
@@ -1156,15 +1448,55 @@ export function createFleetHubBridge({
     return file;
   }
 
+  function readSupervisorStatus() {
+    if (lifecycle !== 'independent') return null;
+    const sup = readPrivateJson(supervisorRecordFile);
+    return sup && typeof sup === 'object' ? sup : null;
+  }
+
+  function wasHubStarted() {
+    if (lastKnownHubPid !== null || hubPid !== null) return true;
+    if (lifecycle === 'independent') {
+      if (fs.existsSync(hubRecordFile) || fs.existsSync(supervisorRecordFile)) return true;
+    }
+    return readTrackedContracts().some((c) => !['completed', 'failed', 'cancelled'].includes(String(c?.status || '').toLowerCase()));
+  }
+
   function getQuickSummary() {
-    const running = Boolean(hubProc && hubProc.exitCode === null);
+    const liveHub = lifecycle === 'independent' ? readServingHub() : null;
+    const running = lifecycle === 'independent' ? Boolean(liveHub) : Boolean(hubProc && hubProc.exitCode === null);
+    const currentPid = lifecycle === 'independent' ? (liveHub?.pid ?? null) : hubPid;
+    const sup = readSupervisorStatus();
+    const hubPidChanged = Boolean(lastKnownHubPid && currentPid && currentPid !== lastKnownHubPid);
+    const wasStarted = wasHubStarted();
     const fraPeers = lastFraDevices.filter((d) => d.computerId !== localComputerId);
     const winPeers = fraPeers.filter((d) => d.platform === 'win32' && d.allowWorkers);
     const teciInfo = typeof getTeciStatus === 'function' ? getTeciStatus() : null;
     return {
       enabled: Boolean(enabled),
       running,
-      hubPid,
+      hubPid: currentPid,
+      hubLifecycle: lifecycle,
+      wasStarted,
+      hubPidChanged,
+      supervisorRestartCount: Number(sup?.restartCount || 0) || 0,
+      lastRecoveryReport: lastRecoveryReport ? {
+        ok: Boolean(lastRecoveryReport.ok),
+        trigger: lastRecoveryReport.trigger,
+        at: lastRecoveryReport.at,
+        hubPid: lastRecoveryReport.hubPid,
+        hubRestarted: Boolean(lastRecoveryReport.hubRestarted),
+        verifiedCount: lastRecoveryReport.verifiedContracts?.length || 0,
+        resumedCount: lastRecoveryReport.resumedContracts?.length || 0,
+        waitingCount: lastRecoveryReport.waitingContracts?.length || 0,
+        unrecoveredCount: lastRecoveryReport.unrecoveredContracts?.length || 0,
+        error: lastRecoveryReport.error || null,
+      } : null,
+      ...(lifecycle === 'independent' ? {
+        hubIsolation: liveHub ? (hubIsolation || 'external') : null,
+        hubSince: liveHub?.since || null,
+        pendingHubUpgrade: liveHub ? pendingUpgrade : null,
+      } : {}),
       treeKey,
       localComputerId,
       fraConfigured: Boolean(connectConfig?.brokerUrl && connectConfig?.tokenFile),
@@ -1287,8 +1619,20 @@ export function createFleetHubBridge({
     return run;
   }
 
-  async function stop() {
+  // TEHarness shutdown. An independent hub keeps running with its workers and contracts and the
+  // next TEHarness start attaches to it; only an explicit stopHub request stops it.
+  async function stop({ stopHub = false } = {}) {
     stopping = true;
+    if (upgradeTimer) { clearInterval(upgradeTimer); upgradeTimer = null; }
+    if (lifecycle === 'independent') {
+      hubProc = null;
+      currentLaunch = null;
+      const live = readServingHub();
+      if (stopHub && live) await stopServingHub(live, 'explicit stop');
+      attachedHub = null;
+      hubPid = null;
+      return;
+    }
     const proc = hubProc;
     hubProc = null;
     hubPid = null;
@@ -1382,6 +1726,254 @@ export function createFleetHubBridge({
     }
   }
 
+  function extractWorkContractIds(workSummary) {
+    const ids = new Set();
+    if (!workSummary || typeof workSummary !== 'object') return ids;
+    const scanList = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const item of list) {
+        const cid = item?.contractId || item?.contract?.contractId || item?.id;
+        if (typeof cid === 'string' && cid.trim()) ids.add(cid.trim());
+      }
+    };
+    scanList(workSummary.contracts);
+    scanList(workSummary.active);
+    scanList(workSummary.waiting);
+    scanList(workSummary.queued);
+    scanList(workSummary.items);
+    scanList(workSummary.recoveryRequired);
+    scanList(workSummary.work);
+    if (workSummary.contracts && typeof workSummary.contracts === 'object' && !Array.isArray(workSummary.contracts)) {
+      for (const [k, v] of Object.entries(workSummary.contracts)) {
+        const cid = v?.contractId || k;
+        if (typeof cid === 'string' && cid.trim()) ids.add(cid.trim());
+      }
+    }
+    return ids;
+  }
+
+  async function reconcileAfterRestart({ trigger = 'hub-restart', resumeInterrupted = true, previousHubPid = null } = {}) {
+    const at = new Date().toISOString();
+    if (!enabled) {
+      lastRecoveryReport = {
+        ok: true,
+        skipped: true,
+        trigger,
+        at,
+        hubPid: null,
+        previousHubPid: null,
+        hubRestarted: false,
+        supervisorRestartCount: 0,
+        verifiedContracts: [],
+        resumedContracts: [],
+        waitingContracts: [],
+        unrecoveredContracts: [],
+        error: null,
+      };
+      return lastRecoveryReport;
+    }
+
+    const prevPid = Number.isSafeInteger(previousHubPid) ? previousHubPid : lastKnownHubPid;
+    let startErr = null;
+    try {
+      await ensureStarted();
+    } catch (err) {
+      startErr = String(err?.message || err).slice(0, 240);
+    }
+
+    const liveHub = lifecycle === 'independent' ? readServingHub() : null;
+    const currentPid = lifecycle === 'independent' ? (liveHub?.pid ?? null) : (hubProc && hubProc.exitCode === null ? hubPid : null);
+    const serving = currentPid ? await hubServing().catch(() => false) : false;
+    if (serving && currentPid) lastKnownHubPid = currentPid;
+    const sup = readSupervisorStatus();
+    const hubRestarted = Boolean(prevPid && currentPid && prevPid !== currentPid);
+
+    if (!serving || !currentPid) {
+      lastRecoveryReport = {
+        ok: false,
+        trigger,
+        at,
+        hubPid: currentPid,
+        previousHubPid: prevPid,
+        hubRestarted,
+        supervisorRestartCount: Number(sup?.restartCount || 0) || 0,
+        verifiedContracts: [],
+        resumedContracts: [],
+        waitingContracts: [],
+        unrecoveredContracts: [],
+        error: startErr || 'Fleet hub is not serving after restart.',
+      };
+      return lastRecoveryReport;
+    }
+
+    const tracked = readTrackedContracts();
+    const workSummary = await readHubWorkSummary().catch(() => null);
+    const candidateMap = new Map();
+    const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+    for (const item of tracked) {
+      const cid = typeof item?.contractId === 'string' ? item.contractId.trim() : '';
+      if (!cid) continue;
+      const st = String(item.status || '').toLowerCase();
+      if (!TERMINAL_STATUSES.has(st)) {
+        candidateMap.set(cid, { contractId: cid, idempotencyKey: item.idempotencyKey || '', priorStatus: st || 'unknown' });
+      }
+    }
+    for (const cid of extractWorkContractIds(workSummary)) {
+      if (!candidateMap.has(cid)) {
+        candidateMap.set(cid, { contractId: cid, idempotencyKey: '', priorStatus: 'active' });
+      }
+    }
+
+    const verifiedContracts = [];
+    const resumedContracts = [];
+    const waitingContracts = [];
+    const unrecoveredContracts = [];
+    const LIVE_STATUSES = new Set(['in_progress', 'running', 'active', 'queued', 'pending', 'dispatched', 'starting', 'resuming', 'submitted']);
+    const WAITING_STATUSES = new Set(['waiting_capacity', 'waiting_resources', 'waiting', 'held', 'awaiting_answer']);
+    const RESUMABLE_STATUSES = new Set(['recovery_required', 'interrupted', 'stalled', 'paused', 'quiescent']);
+
+    for (const candidate of candidateMap.values()) {
+      const insp = await inspectContract({ contractId: candidate.contractId, idempotencyKey: candidate.idempotencyKey, timeoutSec: 20 }).catch(() => ({ ok: false }));
+      let d = insp.ok ? unwrapContractRecord(insp.data) : null;
+      let st = String(d?.status || '').toLowerCase();
+
+      if (!insp.ok || !st) {
+        unrecoveredContracts.push({
+          contractId: candidate.contractId,
+          status: 'unreachable',
+          reason: String(insp.data?.message || insp.data?.error || 'contract_inspect_failed').slice(0, 180),
+        });
+        continue;
+      }
+
+      if (RESUMABLE_STATUSES.has(st) && resumeInterrupted) {
+        const resumeArgs = {
+          contractId: candidate.contractId,
+          ...(Number.isSafeInteger(d?.revision) ? { expectedRevision: d.revision } : {}),
+          ...(Number.isSafeInteger(d?.taskRevision) ? { expectedTaskRevision: d.taskRevision } : {}),
+          ...(Number.isSafeInteger(d?.controlRevision) ? { expectedControlRevision: d.controlRevision } : {}),
+        };
+        const res = await callTool('fleet.contract.resume', resumeArgs, { timeoutSec: 30 }).catch(() => ({ ok: false }));
+        const reinsp = await inspectContract({ contractId: candidate.contractId, timeoutSec: 20 }).catch(() => ({ ok: false }));
+        const rd = reinsp.ok ? unwrapContractRecord(reinsp.data) : d;
+        const rst = String(rd?.status || st).toLowerCase();
+        if (res.ok || LIVE_STATUSES.has(rst) || WAITING_STATUSES.has(rst) || rst === 'completed') {
+          resumedContracts.push({ contractId: candidate.contractId, previousStatus: st, status: rst, hubPid: currentPid });
+          if (WAITING_STATUSES.has(rst)) {
+            waitingContracts.push({ contractId: candidate.contractId, status: rst, hubPid: currentPid });
+          } else {
+            verifiedContracts.push({ contractId: candidate.contractId, status: rst, hubPid: currentPid });
+          }
+          continue;
+        }
+        unrecoveredContracts.push({
+          contractId: candidate.contractId,
+          status: rst,
+          reason: String(res.data?.message || res.data?.error || `resume_failed_from_${st}`).slice(0, 180),
+        });
+        continue;
+      }
+
+      if (st === 'completed' || LIVE_STATUSES.has(st)) {
+        verifiedContracts.push({ contractId: candidate.contractId, status: st, hubPid: currentPid });
+      } else if (WAITING_STATUSES.has(st)) {
+        waitingContracts.push({ contractId: candidate.contractId, status: st, hubPid: currentPid });
+        verifiedContracts.push({ contractId: candidate.contractId, status: st, hubPid: currentPid });
+      } else if (st === 'failed') {
+        unrecoveredContracts.push({
+          contractId: candidate.contractId,
+          status: st,
+          reason: String(d?.failure?.message || d?.error?.message || d?.checkedOutcome?.reason || 'contract_failed_across_restart').slice(0, 180),
+        });
+      } else if (st === 'cancelled') {
+        verifiedContracts.push({ contractId: candidate.contractId, status: st, hubPid: currentPid });
+      } else {
+        unrecoveredContracts.push({
+          contractId: candidate.contractId,
+          status: st,
+          reason: `unrecognized_contract_status_${st}`,
+        });
+      }
+    }
+
+    lastRecoveryReport = {
+      ok: unrecoveredContracts.length === 0,
+      trigger,
+      at,
+      hubPid: currentPid,
+      previousHubPid: prevPid,
+      hubRestarted,
+      supervisorRestartCount: Number(sup?.restartCount || 0) || 0,
+      verifiedContracts,
+      resumedContracts,
+      waitingContracts,
+      unrecoveredContracts,
+      error: unrecoveredContracts.length ? `${unrecoveredContracts.length} Fleet contract(s) did not recover` : null,
+    };
+    return lastRecoveryReport;
+  }
+
+  async function checkHealthAndRecover({ trigger = 'doctor-watchdog' } = {}) {
+    if (!enabled || stopping || !wasHubStarted()) return { ok: true, skipped: true, recovered: false, hubRestarted: false };
+    const prevPid = lastKnownHubPid;
+    const liveHub = lifecycle === 'independent' ? readServingHub() : null;
+    const currentPid = lifecycle === 'independent' ? (liveHub?.pid ?? null) : (hubProc && hubProc.exitCode === null ? hubPid : null);
+    const serving = currentPid ? await hubServing().catch(() => false) : false;
+    const pidChanged = Boolean(prevPid && currentPid && prevPid !== currentPid);
+    const sup = readSupervisorStatus();
+    if (serving && currentPid && !pidChanged) {
+      if (!lastKnownHubPid) lastKnownHubPid = currentPid;
+      return {
+        ok: true,
+        recovered: false,
+        hubRestarted: false,
+        hubPid: currentPid,
+        supervisorRestartCount: Number(sup?.restartCount || 0) || 0,
+      };
+    }
+    const report = await reconcileAfterRestart({
+      trigger: !serving ? `${trigger}:fleet-crash-recovery` : `${trigger}:fleet-supervisor-restart`,
+      resumeInterrupted: true,
+      previousHubPid: prevPid,
+    });
+    return {
+      ...report,
+      recovered: true,
+      hubRestarted: Boolean(report.hubRestarted || !serving || pidChanged),
+    };
+  }
+
+  async function restartHubAndVerify({ reason = 'doctor-fleet-restart', resumeInterrupted = true } = {}) {
+    if (!enabled) {
+      return { ok: false, error: 'fleet_disabled', message: 'Fleet hub is disabled on this TEHarness instance.' };
+    }
+    const liveBefore = lifecycle === 'independent' ? readServingHub() : null;
+    const previousHubPid = lifecycle === 'independent' ? (liveBefore?.pid ?? lastKnownHubPid) : (hubPid ?? lastKnownHubPid);
+    if (lifecycle === 'independent') {
+      if (liveBefore) {
+        await stopServingHub(liveBefore, reason);
+      }
+      attachedHub = null;
+      hubPid = null;
+    } else if (hubProc && hubProc.exitCode === null) {
+      await stopServingHub({ pid: hubProc.pid, entry: fleetCli }, reason).catch(() => {
+        try { hubProc.kill('SIGTERM'); } catch {}
+      });
+      hubProc = null;
+      hubPid = null;
+    }
+    const report = await reconcileAfterRestart({
+      trigger: reason,
+      resumeInterrupted,
+      previousHubPid,
+    });
+    return {
+      ...report,
+      previousHubPid,
+      restarted: Boolean(report.hubPid && report.hubPid !== previousHubPid),
+    };
+  }
+
   return {
     enabled: Boolean(enabled),
     localComputerId,
@@ -1407,6 +1999,15 @@ export function createFleetHubBridge({
     sweepDeadRequestFacts,
     getQuickSummary,
     getDetailedStatus,
+    reconcileAfterRestart,
+    checkHealthAndRecover,
+    restartHubAndVerify,
+    getLastRecoveryReport: () => (lastRecoveryReport ? structuredClone(lastRecoveryReport) : null),
     stop,
+    hubLifecycle: lifecycle,
+    async stopHub() {
+      const live = readServingHub();
+      return live ? stopServingHub(live, 'explicit stop') : false;
+    },
   };
 }

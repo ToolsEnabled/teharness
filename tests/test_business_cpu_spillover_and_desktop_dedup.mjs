@@ -17,14 +17,26 @@ const GiB = 1024 ** 3;
 async function startConnectFixture({ winPair, deskPair, getWinCpu, getDeskCpu, shouldFailGemini = () => false }) {
   const submitted = [];
   const contracts = new Map();
+  const openStreams = new Set();
   let seq = 0;
+  let failedOnce = false;
 
   const broker = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (c) => { raw += c; });
     req.on('end', () => {
+      if (req.url === '/v1/device/events') {
+        res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        res.write('\n');
+        openStreams.add(res);
+        return;
+      }
       res.setHeader('content-type', 'application/json');
       const body = raw ? JSON.parse(raw) : {};
+      if (req.url === '/v1/device/call' && (body.op === 'mcp.frame' || body.op === 'mcp.close')) {
+        res.end(JSON.stringify({ ok: true, value: {} }));
+        return;
+      }
       if (req.url === '/v1/device/call' && body.op === 'status') {
         res.end(JSON.stringify({
           ok: true,
@@ -82,8 +94,9 @@ async function startConnectFixture({ winPair, deskPair, getWinCpu, getDeskCpu, s
         if (params.method === 'submit') {
           seq += 1;
           const contractId = `fc_spill_${seq}`;
-          submitted.push({ pairId: body.pairId, args: params.args, contractId });
-          const failGem = params.args?.contract?.provider === 'gemini' && shouldFailGemini();
+          submitted.push({ pairId: body.pairId, args: params.args, mcpServers: params.mcpServers, mcpRunId: params.mcpRunId, contractId });
+          const failGem = shouldFailGemini() && !failedOnce;
+          if (failGem) failedOnce = true;
           const rec = {
             contractId,
             status: 'in_progress',
@@ -126,6 +139,7 @@ async function startConnectFixture({ winPair, deskPair, getWinCpu, getDeskCpu, s
     brokerUrl: `http://127.0.0.1:${broker.address().port}/`,
     submitted,
     async close() {
+      for (const s of openStreams) { try { s.end(); } catch {} }
       broker.closeAllConnections?.();
       await new Promise((resolve) => broker.close(resolve));
     },
@@ -336,8 +350,10 @@ test('System Launch Capacity and Fleet placement show Desktop ONCE (merging SSH 
   assert.ok(completedLead, `Expected spilled lead turn to complete on Workstation-Win; submitted=${JSON.stringify(fx.submitted)}`);
   assert.match(completedLead.msg.routeBadge || '', /CPU spillover/);
   assert.equal(fx.submitted[0].pairId, winPair);
-  assert.equal(fx.submitted[0].args.mcpRunId, null, 'Windows Antigravity spillover must pass mcpRunId: null');
-  assert.equal(fx.submitted[0].args.contract.provider, 'gemini');
+  // Under #128 strict remote Knowledge, Windows skips blind Gemini and runs on a Knowledge-capable provider.
+  assert.notEqual(fx.submitted[0].args.contract.provider, 'gemini');
+  assert.deepEqual(fx.submitted[0].mcpServers, ['knowledge']);
+  assert.match(fx.submitted[0].mcpRunId || '', /^wrun_/);
   assert.equal(fx.submitted[0].args.contract.scope.folder, 'C:\\Users\\user\\Work');
 
   // 3. Dispatching a worker with explicit computerId='local' + default local folder while local is CPU-blocked
@@ -371,7 +387,9 @@ test('System Launch Capacity and Fleet placement show Desktop ONCE (merging SSH 
   }
   assert.ok(finishedWorker, `Expected spilled Connect worker to complete; submitted=${JSON.stringify(fx.submitted.slice(beforeWorkerSubs))}`);
   assert.equal(fx.submitted[beforeWorkerSubs].pairId, winPair);
-  assert.equal(fx.submitted[beforeWorkerSubs].args.mcpRunId, null);
+  assert.notEqual(fx.submitted[beforeWorkerSubs].args.contract.provider, 'gemini');
+  assert.deepEqual(fx.submitted[beforeWorkerSubs].mcpServers, ['knowledge']);
+  assert.match(fx.submitted[beforeWorkerSubs].mcpRunId || '', /^wrun_/);
 
   // 4. Spawning a new Business lead with computerId='local' (no explicit local folder) while local is CPU-blocked
   //    MUST automatically place on idle Workstation-Win with its Windows folder!
@@ -408,8 +426,8 @@ test('System Launch Capacity and Fleet placement show Desktop ONCE (merging SSH 
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ computerId: 'local', provider: 'claude', folder: dir, objective: 'Run queued worker once workstation frees up' }),
   })).json();
-  assert.equal(queuedWorker.ok, true);
-  assert.equal(queuedWorker.worker.status, 'waiting-for-resources');
+  assert.equal(queuedWorker.ok, true, JSON.stringify(queuedWorker));
+  assert.equal(queuedWorker.worker.status, 'waiting-for-resources', JSON.stringify(queuedWorker));
 
   const subsBeforeDrain = fx.submitted.length;
   winCpu = 0;
@@ -459,7 +477,6 @@ test('System Launch Capacity and Fleet placement show Desktop ONCE (merging SSH 
   }
   assert.ok(failoverMsg, `Expected Connect failover to succeed; subs=${JSON.stringify(fx.submitted.slice(subsBeforeFailover))}`);
   const foProviders = fx.submitted.slice(subsBeforeFailover).map((s) => s.args?.contract?.provider);
-  assert.equal(foProviders[0], 'gemini');
-  assert.ok(foProviders.length >= 2 && foProviders[1] !== 'gemini', `Expected fallback provider after gemini failure, got ${JSON.stringify(foProviders)}`);
+  assert.ok(foProviders.length >= 2 && foProviders[1] !== foProviders[0], `Expected fallback provider after primary failure, got ${JSON.stringify(foProviders)}`);
   assert.match(failoverMsg.routeBadge || '', /CPU spillover/);
 });

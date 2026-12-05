@@ -40,7 +40,7 @@ function stop(state) {
 }
 
 function start(env, identity) {
-  const child = spawn('/usr/bin/python3', ['-I', HELPER, '--serve'], {
+  const child = spawn('/usr/bin/python3', ['-I', '-B', HELPER, '--serve'], {
     env: safeLaunchEnvironment(env, { context: 'persistent Linux vault' }),
     stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true
   });

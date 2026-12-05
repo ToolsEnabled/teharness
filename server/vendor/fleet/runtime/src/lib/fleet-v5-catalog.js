@@ -229,7 +229,7 @@ import { execFileSync } from "node:child_process";
 const rt = "{{runtime}}";
 const target = "{{path}}";
 if (rt === "node") execFileSync(process.execPath, ["--check", target], { stdio: "inherit" });
-else if (rt === "python") execFileSync("python3", ["-m", "py_compile", target], { stdio: "inherit" });
+else if (rt === "python") execFileSync("python3", ["-B", "-c", "import ast,pathlib,sys; ast.parse(pathlib.Path(sys.argv[1]).read_bytes(), filename=sys.argv[1])", target], { stdio: "inherit" });
 else if (rt === "bash") execFileSync("bash", ["-n", target], { stdio: "inherit" });
 else { console.error("syntax-clean: unsupported runtime " + rt); process.exit(1); }
 `);

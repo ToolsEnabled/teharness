@@ -175,7 +175,7 @@ test('live-cli hub syncs real TELogins quotas into /api/state providers and rend
       grok: { id: 'grok', name: 'xAI Grok', short: 'GRK', connected: true, quotaRemainingPct: null },
       claude: { id: 'claude', name: 'Claude Code', short: 'CLD', connected: true, quotaRemainingPct: null },
       ollama: { id: 'ollama', name: 'BYO Local / Ollama', short: 'OLL', connected: false, quotaRemainingPct: null },
-      teci: { id: 'teci', name: 'TECI + Harness', short: 'TECI', connected: true, quotaRemainingPct: 99 },
+      teci: { id: 'teci', name: 'TECI', short: 'TECI', connected: true, quotaRemainingPct: 99 },
     },
     leads: [],
   }));
@@ -227,7 +227,7 @@ test('live-cli hub syncs real TELogins quotas into /api/state providers and rend
     assert.match(heroPlain, /CDX\s+OpenAI Codex\s+.*0%/);
     assert.match(heroPlain, /GRK\s+xAI Grok\s+.*0%/);
     assert.match(heroPlain, /CLD\s+Claude Code\s+.*█.*18%/);
-    assert.match(heroPlain, /TECI\s+TECI \+ Harness\s+.*█.*99%/);
+    assert.match(heroPlain, /TECI\s+TECI\s+.*█.*99%/);
   } finally {
     await hub.close?.();
   }

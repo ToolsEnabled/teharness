@@ -21,6 +21,9 @@ const TECI_SUBTASK_KINDS = Object.freeze([
   'repair-output',
   'rerank-candidates',
   'eval-exact',
+  'draft-tests',
+  'draft-docs',
+  'format-boilerplate',
   'read-verify',
 ]);
 
@@ -71,7 +74,7 @@ const TECI_KIND_MATCHERS = Object.freeze([
     kind: 'lint-config',
     taskClass: 'verify-draft',
     requiresLocalPackaging: true,
-    pattern: /\b(lint\s+(?:config|json|yaml|toml|dockerfile|shell|bash|ini)|validate\s+(?:config|yaml|toml|json|schema|cron)|check\s+(?:config|json|yaml|toml|lint))\b/i,
+    pattern: /\b(lint\s+(?:config|json|yaml|toml|dockerfile|shell|bash|ini|terraform|hcl|nginx|k8s|kubernetes)|validate\s+(?:config|yaml|toml|json|schema|cron|manifest|terraform|nginx)|check\s+(?:config|json|yaml|toml|lint|terraform|nginx|k8s|kubernetes))\b/i,
   },
   {
     kind: 'repair-output',
@@ -96,6 +99,24 @@ const TECI_KIND_MATCHERS = Object.freeze([
     taskClass: 'math-micro',
     requiresLocalPackaging: false,
     pattern: /\b(compare\s+semver|cidr|subnet|cron\s+expression|test\s+regex|base64|sha256|crc32|csv\s+to\s+json|deduplicate\s+lines?|sort\s+keys|exact\s+math|calculate|compute\s+\d)\b/i,
+  },
+  {
+    kind: 'draft-tests',
+    taskClass: 'verify-draft',
+    requiresLocalPackaging: true,
+    pattern: /\b(draft\s+(?:unit\s+)?tests?(?:\s+cases?|\s+plan|\s+matrix|\s+skeleton)?|generate\s+(?:unit\s+)?test\s+(?:cases?|plan|outline|scaffold|boilerplate)|outline\s+(?:unit\s+)?tests?|test\s+(?:scaffold|case\s+draft|matrix\s+draft))\b/i,
+  },
+  {
+    kind: 'draft-docs',
+    taskClass: 'summarize',
+    requiresLocalPackaging: true,
+    pattern: /\b(draft\s+(?:jsdoc|docstrings?|readme|changelog|release\s+notes|api\s+docs?|documentation|comments?)|generate\s+(?:jsdoc|docstrings?|readme\s+draft|changelog\s+draft|markdown\s+table)|summarize\s+(?:module|codebase|file|api)\s+(?:docs?|behavior|interface))\b/i,
+  },
+  {
+    kind: 'format-boilerplate',
+    taskClass: 'receipt-draft',
+    requiresLocalPackaging: false,
+    pattern: /\b(format\s+(?:json|yaml|toml|sql|markdown|table|boilerplate|config)|normalize\s+(?:json|yaml|toml|schema|config)|pretty[- ]?print\s+(?:json|yaml|toml)|boilerplate\s+(?:draft|template|schema))\b/i,
   },
   {
     kind: 'read-verify',
@@ -145,9 +166,11 @@ function detectHighStakes(text, tags, isReadOnly = false) {
  * high-stakes markers are present, or the sub-task requires frontier write/architecture synthesis.
  */
 function classifyFleetNodeForTeci(nodeOrTask = {}, opts = {}) {
-  const preset = normalizePreset(opts.preset ?? opts.activationPreset ?? 'auto');
+  const rawPreset = normalizePreset(opts.preset ?? opts.activationPreset ?? 'auto');
   const teciApiEnabled = Boolean(opts.teciApiEnabled === true);
   const effectiveTeciNodes = normalizeTeciNodesCount(opts.teciNodes ?? opts.effectiveTeciNodes, teciApiEnabled);
+  const tesiWorkflow = Boolean(opts.tesiWorkflow === true);
+  const preset = (tesiWorkflow && rawPreset === 'auto' && teciApiEnabled && effectiveTeciNodes > 0) ? 'saver' : rawPreset;
   const title = String(nodeOrTask.title || nodeOrTask.name || nodeOrTask.id || '').trim();
   const objective = String(nodeOrTask.objective || nodeOrTask.text || nodeOrTask.prompt || title).trim();
   const combined = `${title} ${objective}`.trim();
@@ -339,17 +362,27 @@ function hasInlinePayload(text) {
     || /^\s*[\{\[]/.test(s);
 }
 
+const CONFIG_FILE_RE = /(?:^|\/)(?:Dockerfile|Containerfile|(?:docker-)?compose\.ya?ml)$|\.(?:ya?ml|toml|json|ndjson|jsonl|sql|graphql|gql|service|timer|socket|tf|hcl|conf)$/i;
+const CODE_FILE_RE = /\.(?:mjs|js|cjs|ts|tsx|jsx|py)$/i;
+
+function isSafeNonSecretFilePath(raw) {
+  const clean = String(raw || '').replace(/^\.\//, '').trim();
+  if (!clean || clean.startsWith('..') || clean.includes('..') || clean.includes('node_modules')) return false;
+  if (/\.(?:env|pem|key|p12|pfx|crt|sqlite|db|lock)$/i.test(clean)) return false;
+  if (/(?:^|[._/-])(?:env|secret|secrets|credential|credentials|password|passwd|token|tokens|apikey|api_key|oauth|vault)(?:[._/-]|$)/i.test(clean)) return false;
+  return true;
+}
+
 function extractMentionedFiles(text) {
-  const matches = String(text || '').match(/\b[\w./-]+\.(?:mjs|js|cjs|ts|tsx|jsx|py|json|ya?ml|toml|sh)\b/g) || [];
+  const matches = String(text || '').match(/(?:\b[\w./-]+\.(?:mjs|js|cjs|ts|tsx|jsx|py|json|ndjson|jsonl|ya?ml|toml|sh|sql|graphql|gql|service|timer|socket|tf|hcl|conf)\b|(?:\b[\w./-]+\/)?(?:Dockerfile|Containerfile|(?:docker-)?compose\.ya?ml)\b)/g) || [];
   const seen = new Set();
   const out = [];
   for (const raw of matches) {
     const clean = raw.replace(/^\.\//, '');
-    if (seen.has(clean) || clean.startsWith('..') || clean.includes('node_modules')) continue;
-    if (/\.(?:env|pem|key|p12|pfx)$/i.test(clean) || /(?:secret|credential|password|token)/i.test(clean)) continue;
+    if (seen.has(clean) || !isSafeNonSecretFilePath(clean)) continue;
     seen.add(clean);
     out.push(clean);
-    if (out.length >= 12) break;
+    if (out.length >= 16) break;
   }
   return out;
 }
@@ -429,16 +462,19 @@ function buildWaves(nodes, effectiveTeciNodes) {
  * frontier NEVER bounded by `n`), and `summary`.
  */
 function planQuotaSaverContractSplit(input = {}, opts = {}) {
-  const preset = normalizePreset(opts.preset ?? opts.activationPreset ?? 'auto');
+  const rawPreset = normalizePreset(opts.preset ?? opts.activationPreset ?? 'auto');
   const teciApiEnabled = Boolean(opts.teciApiEnabled === true);
   const effectiveTeciNodes = normalizeTeciNodesCount(opts.teciNodes ?? opts.effectiveTeciNodes, teciApiEnabled);
-  const quotaSaverActive = Boolean(preset === 'saver' && teciApiEnabled && effectiveTeciNodes > 0);
+  const tesiWorkflow = Boolean(opts.tesiWorkflow === true);
+  const preset = (tesiWorkflow && rawPreset === 'auto' && teciApiEnabled && effectiveTeciNodes > 0) ? 'saver' : rawPreset;
+  const quotaSaverActive = Boolean((preset === 'saver' || (tesiWorkflow && rawPreset !== 'frontier')) && teciApiEnabled && effectiveTeciNodes > 0);
   const classifyFn = typeof opts.classifySubtask === 'function'
     ? opts.classifySubtask
     : (item, cOpts) => classifyFleetNodeForTeci(item, cOpts);
 
   const classifyOpts = {
     preset,
+    tesiWorkflow,
     teciApiEnabled,
     teciNodes: effectiveTeciNodes,
     policyMode: opts.policyMode || (teciApiEnabled ? 'auto' : 'frontier-only'),
@@ -553,7 +589,10 @@ function planQuotaSaverContractSplit(input = {}, opts = {}) {
       // Automatically carve read-only pre-work (localize + per-file AST inspection + diff/log digest)
       // and post-work verification around the core frontier step so TECI handles the heavy read/verify share!
       const directCls = classifyFn({ title: input?.title || 'task', objective, mode: input?.mode || 'ACT', scope, touchedFiles, checks, tags }, classifyOpts);
-      if (directCls?.eligible) {
+      const previewMentioned = [...new Set([...extractMentionedFiles(objective), ...touchedFiles.filter((f) => typeof f === 'string' && isSafeNonSecretFilePath(f))])];
+      const hasCompoundWork = previewMentioned.length >= 2
+        || (previewMentioned.length >= 1 && /\b(diff|patch|traceback|failing\s+tests?|unit\s+tests?|docs?|documentation)\b/i.test(objective));
+      if (directCls?.eligible && !hasCompoundWork) {
         rawNodes.push({
           id: 'task-1',
           title: String(input?.title || objective.slice(0, 72)),
@@ -588,9 +627,13 @@ function planQuotaSaverContractSplit(input = {}, opts = {}) {
           preIds.push('teci-localize');
         }
 
+        const mentionedCode = mentioned.filter((f) => CODE_FILE_RE.test(f));
+        const mentionedConfigs = mentioned.filter((f) => !CODE_FILE_RE.test(f) && CONFIG_FILE_RE.test(f));
+        const shardCap = Math.max(1, Math.min(effectiveTeciNodes, 16));
+
         // Fan out per-file AST/syntax inspection in parallel (bounded by global n in wave scheduler!)
-        for (let i = 0; i < Math.min(mentioned.length, Math.max(1, Math.min(effectiveTeciNodes, 16))); i += 1) {
-          const filePath = mentioned[i];
+        for (let i = 0; i < Math.min(mentionedCode.length, shardCap); i += 1) {
+          const filePath = mentionedCode[i];
           const id = `teci-inspect-${i + 1}`;
           rawNodes.push({
             id,
@@ -605,6 +648,27 @@ function planQuotaSaverContractSplit(input = {}, opts = {}) {
             dependsOn: [],
             routeHint: 'teci',
             teciKindHint: 'inspect-code',
+          });
+          preIds.push(id);
+        }
+
+        // Fan out parallel config/manifest linting for mentioned non-secret config files
+        for (let i = 0; i < Math.min(mentionedConfigs.length, shardCap); i += 1) {
+          const cfgPath = mentionedConfigs[i];
+          const id = `teci-lint-config-${i + 1}`;
+          rawNodes.push({
+            id,
+            title: `Lint config & schema: ${cfgPath}`,
+            objective: `Lint config and validate schema for ${cfgPath}`,
+            mode: 'READ',
+            scope: { ...(scope || {}), access: 'read-only' },
+            touchedFiles: [],
+            targetFile: cfgPath,
+            checks: [],
+            tags: ['read-only', 'lint-config'],
+            dependsOn: [],
+            routeHint: 'teci',
+            teciKindHint: 'lint-config',
           });
           preIds.push(id);
         }
@@ -624,7 +688,8 @@ function planQuotaSaverContractSplit(input = {}, opts = {}) {
             teciKindHint: 'digest-test-log',
           });
           preIds.push('teci-digest-log');
-        } else if (hasFolder && /\b(diff|patch|review|regression|changed)\b/i.test(objective)) {
+        }
+        if (hasFolder && /\b(diff|patch|review|regression|changed)\b/i.test(objective)) {
           rawNodes.push({
             id: 'teci-digest-diff',
             title: 'Digest current git diff',
@@ -639,6 +704,39 @@ function planQuotaSaverContractSplit(input = {}, opts = {}) {
             teciKindHint: 'digest-diff',
           });
           preIds.push('teci-digest-diff');
+        }
+
+        if (tesiWorkflow && /\b(unit\s+tests?|test\s+cases?|test\s+coverage|add\s+tests?|write\s+tests?)\b/i.test(objective)) {
+          rawNodes.push({
+            id: 'teci-draft-tests',
+            title: 'Draft bounded unit test cases & assertions',
+            objective: `Draft unit test cases and edge-case checklist for: ${objective.slice(0, 320)}`,
+            mode: 'READ',
+            scope: { ...(scope || {}), access: 'read-only' },
+            touchedFiles: [],
+            checks: [],
+            tags: ['read-only', 'draft-tests'],
+            dependsOn: [],
+            routeHint: 'teci',
+            teciKindHint: 'draft-tests',
+          });
+          preIds.push('teci-draft-tests');
+        }
+        if (tesiWorkflow && /\b(docs?|documentation|readme|jsdoc|changelog|docstrings?)\b/i.test(objective)) {
+          rawNodes.push({
+            id: 'teci-draft-docs',
+            title: 'Draft bounded documentation & JSDoc updates',
+            objective: `Draft documentation and JSDoc summary for: ${objective.slice(0, 320)}`,
+            mode: 'READ',
+            scope: { ...(scope || {}), access: 'read-only' },
+            touchedFiles: [],
+            checks: [],
+            tags: ['read-only', 'draft-docs'],
+            dependsOn: [],
+            routeHint: 'teci',
+            teciKindHint: 'draft-docs',
+          });
+          preIds.push('teci-draft-docs');
         }
 
         rawNodes.push({
@@ -729,6 +827,7 @@ function planQuotaSaverContractSplit(input = {}, opts = {}) {
     schema: 'teharness.fleet.quota_saver_split.v1',
     mode,
     preset,
+    tesiWorkflow,
     teciApiEnabled,
     effectiveTeciNodes,
     quotaSaverActive,

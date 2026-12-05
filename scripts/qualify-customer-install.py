@@ -25,7 +25,8 @@ subprocess.run([npm, "install", "--global", "--prefix", str(prefix), "--offline"
                 "--no-audit", "--no-fund", str(archive)], env=env, check=True)
 cli = str(prefix / ("teharness.cmd" if windows else "bin/teharness"))
 version = subprocess.check_output([cli, "--version"], text=True, env=env).strip()
-assert "0.1.0" in version, version
+expected_version = json.loads((Path(__file__).resolve().parents[1] / "package.json").read_text(encoding="utf-8"))["version"]
+assert expected_version in version, (expected_version, version)
 log_path = work / "installed-server.log"
 with log_path.open("w") as log:
     server = subprocess.Popen([cli, "serve", "--live", "--host", "127.0.0.1", "--port", "0"],

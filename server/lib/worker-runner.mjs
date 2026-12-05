@@ -135,7 +135,6 @@ export function createWorkerRunner({
   buildHandoffContext,
   workerPlacementAllowed,
   onWorkerTerminal,
-  getDelegatedWorkerLimit,
   getFleetPolicy = () => fleetPolicy({}),
   getTeciNodesPolicy = () => ({ savedNodes: 8, effectiveNodes: 0, apiActive: false }),
   onTeciSlotReleased = null,
@@ -156,6 +155,18 @@ export function createWorkerRunner({
       if (Number.isSafeInteger(pid) && pid > 0) pids.push(pid);
     }
     return pids;
+  }
+
+  function getActiveWorkerStatus(id) {
+    const entry = activeWorkers.get(id);
+    if (!entry) return { active: false, pid: null, cancelled: false, resourceBound: false };
+    const pid = typeof entry.driver?.getPid === 'function' ? entry.driver.getPid() : null;
+    return {
+      active: !entry.releasingSlot && !entry.cancelled,
+      pid: Number.isSafeInteger(pid) && pid > 0 ? pid : null,
+      cancelled: Boolean(entry.cancelled),
+      resourceBound: Boolean(entry.resourceBound),
+    };
   }
 
   function releaseWorkerSlot(workerId, entry) {
@@ -418,7 +429,6 @@ export function createWorkerRunner({
     const recovered = previousWorker?.dispatchSource === 'lead' ? previousWorker : null;
     const queuedWorker = previousWorker?.status === 'waiting-for-resources' ? previousWorker : null;
     const continuing = retained || recovered || queuedWorker || fallbackWorker;
-    const delegated = Boolean(delegation) || continuing?.dispatchSource === 'lead';
     const wait = retained?.subscriptionWait;
     if (wait && activeWorkers.has(retained.id)) return null;
     const parentRoute = previousWorker ? previousWorker.parentRoute : (retained?.parentRoute ?? getLeadRoute(lead));
@@ -627,7 +637,6 @@ export function createWorkerRunner({
     const byoLocalUrl = teloginsStore.getByoLocalUrl();
 
     const parallelism = getFleetPolicy().mode;
-    const runningForLead = [...activeWorkers.values()].filter((e) => e.leadId === lead.id).length;
     if (parallelism === 'off') {
       return {
         ok: false,
@@ -636,14 +645,8 @@ export function createWorkerRunner({
         message: `This hub has Fleet set to Off (0 subagents/workers). Switch Fleet to Standard, Efficient-Fast, or Max-Ship to delegate work.`,
       };
     }
-    if (delegated && runningForLead >= getDelegatedWorkerLimit()) {
-      return {
-        ok: false,
-        status: 429,
-        error: 'worker_lead_limit',
-        message: `This lead has reached its limit of ${getDelegatedWorkerLimit()} concurrent workers.`,
-      };
-    }
+    // No count limit per lead: Fleet Off refuses above, Native admits one worker through the hub budget below,
+    // and every Fleet mode admits as many as the hub budget and measured capacity allow.
     // FAIL-CLOSED PREFLIGHT BEFORE STARTING A LIVE CLI WORKER.
     let resolvedLocalDir = null;
     let initialPick = { known: false, account: null, provider };
@@ -833,7 +836,7 @@ export function createWorkerRunner({
               : `[dispatch] Starting ${prov.name} (${resolvedModel.short}${effort ? ` · ${effort}` : ''}) on ${computerName} (${folder})…`),
       ],
       receipt: null,
-      ...(previousWorker && !queuedWorker ? { resumedFromWorkerId: previousWorker.id } : {}),
+      ...(previousWorker && !queuedWorker ? { resumedFromWorkerId: previousWorker.id, continuedFromWorkerId: previousWorker.id } : {}),
     };
     const restartDispatch = {
       workspaceId,
@@ -1743,6 +1746,7 @@ export function createWorkerRunner({
     stopAllForLead,
     stopAll,
     getActiveWorkerPids,
+    getActiveWorkerStatus,
     isStoppingWorker: (id) => activeWorkers.get(id)?.cancelled === true,
     shedNewestWorker,
   };

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import childProcess, { execFile, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,6 +17,7 @@ import { buildDriverLaunchSpec } from '../server/lib/engine-drivers.mjs';
 import { BUNDLED_FLEET_CLI } from '../server/lib/fleet-hub-bridge.mjs';
 import { DELEGATION_ENV, RUN_TOKEN_HEADER, RUN_TOKEN_PATTERN } from '../server/lib/worker-delegation.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
+import { knowledgeMissNotice } from '../server/vendor/fleet/connected-computer/guest-connected-work.mjs';
 import { installFakeProc, processes } from './fake-proc.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -31,7 +33,7 @@ async function until(check) {
   assert.fail('Expected fixture event before timeout');
 }
 
-async function fixture(t, { journal = false, connectRows } = {}) {
+async function fixture(t, { journal = false, connectRows, remoteKnowledgePolicy } = {}) {
   const nativeJournal = journal && process.platform === 'linux';
   const restoreProc = nativeJournal ? installFakeProc() : null;
   const folder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-delegation-')));
@@ -40,6 +42,34 @@ async function fixture(t, { journal = false, connectRows } = {}) {
   fs.mkdirSync(accountHome);
   const tokenFile = path.join(folder, 'connect.token');
   if (connectRows) fs.writeFileSync(tokenFile, 'fixture-connect-token', { mode: 0o600 });
+  // The hub's detached Knowledge mux is a separate process: it needs a real broker for its reverse-MCP event stream
+  // and frame acknowledgements. Work calls from the hub itself still go through fetchImpl below.
+  const directSubmits = [];
+  let brokerUrl = 'http://127.0.0.1:1';
+  if (connectRows) {
+    const streams = new Set();
+    const broker = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        if (req.headers.authorization !== 'Bearer fixture-connect-token') { res.writeHead(401); res.end('{}'); return; }
+        if (req.url === '/v1/device/events') {
+          res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+          res.write('\n');
+          streams.add(res);
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, value: {} }));
+      });
+    });
+    await new Promise((resolve) => broker.listen(0, '127.0.0.1', resolve));
+    brokerUrl = `http://127.0.0.1:${broker.address().port}`;
+    t.after(() => new Promise((resolve) => {
+      for (const res of streams) { try { res.end(); } catch {} }
+      broker.closeAllConnections?.();
+      broker.close(() => resolve());
+    }));
+  }
   const attempts = [];
   const identity = (pid, parent) => ({ parent, startTime: String(pid), group: pid, session: pid, command: process.execPath });
   if (nativeJournal) processes.set(process.pid, identity(process.pid, process.ppid));
@@ -109,10 +139,12 @@ async function fixture(t, { journal = false, connectRows } = {}) {
       ...(connectRows ? {
         enableFleetHub: true,
         attachConnectors: false,
-        connectConfig: { brokerUrl: 'http://127.0.0.1:1', tokenFile, localName: 'fixture-hub' },
+        connectConfig: { brokerUrl, tokenFile, localName: 'fixture-hub' },
+        ...(remoteKnowledgePolicy ? { remoteKnowledgePolicy } : {}),
         fetchImpl: async (url, options) => {
           if (new URL(url).pathname !== '/v1/device/call') return Response.json({}, { status: 404 });
-          const { op } = JSON.parse(options.body);
+          const { op, params } = JSON.parse(options.body);
+          if (op === 'work' && params?.method === 'submit') directSubmits.push(params);
           return Response.json({ ok: true, value: op === 'status' ? { computers: connectRows } : healthyResources() });
         },
       } : {}),
@@ -152,7 +184,7 @@ async function fixture(t, { journal = false, connectRows } = {}) {
     action: 'update', id: 'acc-claude-local', enabled: true, profileDir: accountHome,
   });
   assert.equal(account.status, 200, JSON.stringify(account.data));
-  return { start, close, request, addLead, chat, getLead, command, attemptFor, attempts, stateDir, folder, accountHome };
+  return { start, close, request, addLead, chat, getLead, command, attemptFor, attempts, stateDir, folder, accountHome, directSubmits };
 }
 
 function runCli(attempt, ...args) {
@@ -214,7 +246,9 @@ test('the worker CLI dispatches authorized Connect targets and reads both termin
   syncBuiltinESMExports();
   t.after(() => { fleetSpawn.mock.restore(); syncBuiltinESMExports(); });
 
-  const f = await fixture(t, { connectRows: [target, viewer, ungranted, offline] });
+  // Explicit notice opt-out: the fixture peer answers the direct submit without a contract, so the hub falls back to
+  // the Fleet-hub route, which carries no Knowledge. Strict (the default) refuses that; see the next test.
+  const f = await fixture(t, { connectRows: [target, viewer, ungranted, offline], remoteKnowledgePolicy: 'notice' });
   const fleet = await f.request('/api/fleet');
   assert.equal(fleet.status, 200, JSON.stringify(fleet.data));
   assert.equal(fleet.data.fleet.running, true);
@@ -224,6 +258,7 @@ test('the worker CLI dispatches authorized Connect targets and reads both termin
     computers: ['local', target.pairId, viewer.pairId, offline.pairId].map((computerId) => ({ computerId, allowWorkers: true })),
   });
   assert.equal(workspace.status, 200, JSON.stringify(workspace.data));
+  // Older clients still send the removed per-lead and per-turn limits: the request succeeds and they limit nothing.
   assert.equal((await f.request('/api/settings', {
     fleetMode: 'normal', actPermission: 'ask', maxWorkersPerLead: 1, maxWorkersPerTurn: 2,
   })).status, 200);
@@ -269,7 +304,12 @@ test('the worker CLI dispatches authorized Connect targets and reads both termin
   assert.equal(first.payload.contract.computerId, target.computerId);
   assert.equal(first.payload.contract.scope.folder, home);
   assert.match(first.payload.contract.scope.prompt, /Keep changes scoped/);
-  assert.equal(first.payload.contract.objective, 'Inspect the Connect fixture');
+  // The direct submit carried the workspace's Knowledge over reverse-MCP; the Fleet-hub fallback could not and says so.
+  assert.equal(f.directSubmits.length >= 1, true);
+  assert.deepEqual(f.directSubmits[0].mcpServers, ['knowledge']);
+  assert.match(f.directSubmits[0].mcpRunId, /^wrun_/);
+  assert.equal(f.directSubmits[0].args.contract.objective.includes('KNOWLEDGE NOT ATTACHED'), false);
+  assert.equal(first.payload.contract.objective, knowledgeMissNotice('fleet_hub_route_carries_no_knowledge') + 'Inspect the Connect fixture');
   assert.equal(first.payload.contract.provider, 'codex');
   assert.equal(first.payload.contract.model, 'gpt-6.2-sol');
   assert.equal(first.payload.contract.vendorEffort, 'high');
@@ -282,9 +322,16 @@ test('the worker CLI dispatches authorized Connect targets and reads both termin
   assert.equal((await jsonCommand('status', running.id)).worker.status, 'running');
   assert.equal((await f.command(id, `/${running.id}/result`, undefined, token)).status, 409);
   assert.equal((await f.command(other, `/${running.id}/result`, undefined, token)).status, 403);
-  assert.equal((await dispatch(target.pairId)).data.error, 'worker_lead_limit');
-  assert.equal((await dispatch('local')).data.error, 'worker_lead_limit');
-  assert.equal(contracts.size, 1);
+  // No per-lead limit: a second Connect worker starts while the first is still running
+  // (the removed maxWorkersPerLead=1 sent above used to refuse it with worker_lead_limit).
+  const concurrent = await dispatch(target.pairId, { task: 'Inspect the Connect fixture concurrently' });
+  assert.equal(concurrent.status, 201, JSON.stringify(concurrent.data));
+  const second = await until(() => contracts.get('fc_fixture_2'));
+  assert.equal(second.payload.contract.objective, knowledgeMissNotice('fleet_hub_route_carries_no_knowledge') + 'Inspect the Connect fixture concurrently');
+  assert.equal(contracts.size, 2);
+  assert.equal((await jsonCommand('status', running.id)).worker.status, 'running');
+  Object.assign(second.outcome, { status: 'completed', checkedOutcome: { status: 'verified', summary: 'Concurrent remote result' } });
+  await until(async () => (await jsonCommand('status', concurrent.data.worker.id)).worker.status === 'done');
   Object.assign(first.outcome, { status: 'completed', checkedOutcome: { status: 'verified', summary: 'Checked remote result' } });
   const [receipt, result] = (await waited).stdout.trim().split('\n').map(JSON.parse);
   assert.equal(receipt.worker.id, running.id);
@@ -307,19 +354,64 @@ test('the worker CLI dispatches authorized Connect targets and reads both termin
     assert.equal(terminal.worker.error, 'Fixture remote failure');
     return true;
   });
-  const second = await until(() => contracts.get('fc_fixture_2'));
-  assert.equal(second.payload.contract.scope.folder, home);
-  assert.equal(second.payload.contract.provider, 'claude');
-  Object.assign(second.outcome, { status: 'failed', failure: { message: 'Fixture remote failure' } });
+  const third = await until(() => contracts.get('fc_fixture_3'));
+  assert.equal(third.payload.contract.scope.folder, home);
+  assert.equal(third.payload.contract.provider, 'claude');
+  Object.assign(third.outcome, { status: 'failed', failure: { message: 'Fixture remote failure' } });
   await failure;
-  assert.equal((await dispatch(target.pairId)).data.error, 'worker_turn_limit');
+  // No per-turn limit: this turn admitted three workers although the removed maxWorkersPerTurn=2 was sent.
+  const parentReply = (await f.getLead(id)).messages.find((message) => message.id === replyId);
+  assert.equal(parentReply.delegatedWorkersStarted, 3);
   assert.equal(f.attempts.length, 1);
-  assert.equal((await f.getLead(id)).pendingWorkerResults.length, 2);
+  assert.equal((await f.getLead(id)).pendingWorkerResults.length, 3);
   parent.finish();
+  // Each result is its own follow-up turn, oldest first: the concurrent worker finished before the first one.
+  (await f.attemptFor(`(${concurrent.data.worker.id}) finished`)).finish();
   const followup = await f.attemptFor(`(${running.id}) finished`);
   assert.equal((await f.command(id, `/${running.id}/result`, undefined, token)).status, 403);
   await assert.rejects(runCli(parent, 'status', running.id), /requires the current local Work lead token/);
   followup.finish();
+});
+
+test('strict default: a Connect worker never falls back to the Knowledge-less Fleet-hub route', async (t) => {
+  const home = 'C:\\Users\\user\\Work Folder';
+  const target = {
+    name: 'Workstation', pairId: `pair-${'a'.repeat(32)}`, computerId: 'device-a',
+    folder: home, platform: 'win32', state: 'connected', allowWorkers: true, workAllowed: true,
+  };
+  const fleetSubmits = [];
+  const originalSpawn = childProcess.spawn;
+  const fleetSpawn = t.mock.method(childProcess, 'spawn', (program, args, options) => {
+    if (args[0] === BUNDLED_FLEET_CLI && args[1] === 'call' && args.at(-2) === 'fleet.contract.submit') fleetSubmits.push(args);
+    return originalSpawn(program, args, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { fleetSpawn.mock.restore(); syncBuiltinESMExports(); });
+
+  const f = await fixture(t, { connectRows: [target] });
+  const workspaceId = 'ws-connect-strict';
+  assert.equal((await f.request('/api/workspaces', {
+    action: 'upsert', id: workspaceId, name: 'Connect strict', path: f.folder, computerId: 'local',
+    computers: ['local', target.pairId].map((computerId) => ({ computerId, allowWorkers: true })),
+  })).status, 200);
+  assert.equal((await f.request('/api/settings', {
+    fleetMode: 'normal', actPermission: 'accept-edits', maxWorkersPerLead: 1, maxWorkersPerTurn: 2,
+  })).status, 200);
+  const id = await f.addLead({ workspaceId, mode: 'READ' });
+  await f.chat(id, 'Keep the strict Connect parent open', { mode: 'ACT' });
+  const parent = await f.attemptFor('Keep the strict Connect parent open');
+  const token = parent.env.TEHARNESS_RUN_TOKEN;
+  const started = await f.command(id, '', { task: 'Inspect strictly', computerId: target.pairId, folder: home, provider: 'codex' }, token);
+  assert.equal(started.status < 300, true, JSON.stringify(started.data));
+  const failed = await until(async () => {
+    const { data } = await f.command(id, '', undefined, token);
+    return data.workers?.find((worker) => worker.status === 'failed') || false;
+  });
+  const terminal = await f.command(id, `/${failed.id}/result`, undefined, token);
+  assert.match(terminal.data.worker.error, /KNOWLEDGE_UNAVAILABLE: .*fleet_hub_route_carries_no_knowledge/);
+  // Knowledge was attached on the direct route; the refusal is only for the blind fallback.
+  assert.deepEqual(f.directSubmits[0]?.mcpServers, ['knowledge']);
+  assert.equal(fleetSubmits.length, 0);
 });
 
 test('a fake Work CLI starts a worker through the actual CLI, reads its full result, and receives one follow-up', async (t) => {
@@ -339,7 +431,7 @@ test('a fake Work CLI starts a worker through the actual CLI, reads its full res
   assert.equal((await f.command(id)).status, 403);
   assert.equal((await f.command(id, '', undefined, token, { origin: parent.env.TEHARNESS_HUB_URL })).status, 403);
   assert.equal((await f.request('/api/state', undefined, { [RUN_TOKEN_HEADER]: token })).status, 403);
-  assert.equal((await f.request('/api/settings', { maxWorkersPerLead: 16 }, { authorization: `Bearer ${token}` })).status, 403);
+  assert.equal((await f.request('/api/settings', { fleetMode: 'off' }, { authorization: `Bearer ${token}` })).status, 403);
   assert.equal((await f.request(`/api/leads/${id}/dispatch-worker`, { objective: 'Denied' }, { [RUN_TOKEN_HEADER]: token })).status, 403);
   assert.equal((await f.command(id, '', { task: 'Denied', computerId: 'somewhere' }, token)).status, 404);
   assert.equal((await f.command(id, '', { task: token }, token)).status, 400);
@@ -427,47 +519,102 @@ test('a fake Work CLI starts a worker through the actual CLI, reads its full res
   }
 });
 
-test('default concurrency and turn limits hold under parallel starts, and settings validate atomically', async (t) => {
+// Owner, 2026-12-05: delegated workers have no count limit per lead or per turn in any Fleet mode.
+// The old defaults were 3 concurrent workers per lead and 6 workers per turn; each case below starts
+// ten workers at once in one turn, which both old limits refused.
+const UNCAPPED_WORKERS = 10;
+const REMOVED_LIMIT_KEYS = ['maxWorkersPerLead', 'maxWorkersPerTurn'];
+
+for (const fleetMode of ['normal', 'max']) {
+  test(`a ${fleetMode === 'max' ? 'Max-Ship' : 'Standard'} lead turn runs ${UNCAPPED_WORKERS} workers at once, and saved or sent per-lead/per-turn limits are dropped`, async (t) => {
+    const f = await fixture(t);
+    const fresh = (await f.request('/api/settings')).data.settings;
+    for (const key of REMOVED_LIMIT_KEYS) assert.equal(Object.hasOwn(fresh, key), false, key);
+
+    // Older clients still send the removed keys, even with values the old validation refused:
+    // the request succeeds, the rest of it applies, and no limit is stored.
+    const legacy = await f.request('/api/settings', {
+      fleetMode, maxConcurrentClis: 64, maxWorkersPerLead: 1, maxWorkersPerTurn: -1,
+    });
+    assert.equal(legacy.status, 200, JSON.stringify(legacy.data));
+    // Validation of the settings that still exist stays atomic.
+    assert.equal((await f.request('/api/settings', { fleetMode: 'off', maxConcurrentClis: 0 })).status, 400);
+    const applied = (await f.request('/api/settings')).data.settings;
+    assert.equal(applied.fleetMode, fleetMode);
+    assert.equal(applied.maxConcurrentClis, 64);
+    for (const key of REMOVED_LIMIT_KEYS) assert.equal(Object.hasOwn(applied, key), false, key);
+
+    // A hub saved before the removal still carries the keys: it loads and drops them.
+    await f.close();
+    const stateFile = path.join(f.stateDir, 'harness-state.json');
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    fs.writeFileSync(stateFile, JSON.stringify({ ...saved, maxWorkersPerLead: 1, maxWorkersPerTurn: 1 }));
+    await f.start();
+    const reloaded = (await f.request('/api/settings')).data.settings;
+    assert.equal(reloaded.fleetMode, fleetMode);
+    const snapshot = (await f.request('/api/state')).data;
+    for (const key of REMOVED_LIMIT_KEYS) {
+      assert.equal(Object.hasOwn(reloaded, key), false, key);
+      assert.equal(Object.hasOwn(snapshot, key), false, key);
+    }
+
+    const id = await f.addLead();
+    const replyId = await f.chat(id, `Keep the ${fleetMode} parent lead busy`);
+    const parent = await f.attemptFor(`Keep the ${fleetMode} parent lead busy`);
+    const label = `Uncapped ${fleetMode} fixture`;
+    const startWorker = (number) => f.command(id, '', { task: `${label} ${number}` }, parent.env.TEHARNESS_RUN_TOKEN);
+    const admitted = await Promise.all(Array.from({ length: UNCAPPED_WORKERS }, (_, index) => startWorker(index + 1)));
+    assert.deepEqual(admitted.map((r) => r.status), Array(UNCAPPED_WORKERS).fill(201),
+      JSON.stringify(admitted.find((r) => r.status !== 201)?.data));
+    for (const row of admitted) {
+      assert.equal(row.data.worker.folder, f.folder);
+      assert.equal(row.data.worker.provider, 'claude');
+    }
+    await until(() => f.attempts.filter((a) => a.prompt?.includes(label)).length === UNCAPPED_WORKERS);
+    const busy = await f.getLead(id);
+    // Delegated rows only (the lead's own frontier row is listed beside them).
+    const delegatedRunning = busy.workers.filter((w) => w.dispatchSource === 'lead' && w.status === 'running');
+    assert.equal(delegatedRunning.length, UNCAPPED_WORKERS,
+      JSON.stringify(busy.workers.map((w) => [w.id, w.status, w.dispatchSource, w.placement])));
+    assert.equal(busy.messages.find((m) => m.id === replyId).delegatedWorkersStarted, UNCAPPED_WORKERS);
+
+    for (const attempt of f.attempts.filter((a) => a.prompt?.includes(label))) attempt.finish();
+    await until(async () => (await f.getLead(id)).pendingWorkerResults?.length === UNCAPPED_WORKERS);
+    // The same turn keeps admitting work after that.
+    const late = await startWorker(UNCAPPED_WORKERS + 1);
+    assert.equal(late.status, 201, JSON.stringify(late.data));
+    (await f.attemptFor(`${label} ${UNCAPPED_WORKERS + 1}`)).finish();
+    await until(async () => (await f.getLead(id)).pendingWorkerResults?.length === UNCAPPED_WORKERS + 1);
+    const lead = await f.getLead(id);
+    assert.equal(lead.messages.find((m) => m.id === replyId).delegatedWorkersStarted, UNCAPPED_WORKERS + 1);
+    assert.equal(results(lead).length, 0);
+
+    await f.close();
+    const rewritten = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    for (const key of REMOVED_LIMIT_KEYS) assert.equal(Object.hasOwn(rewritten, key), false, key);
+  });
+}
+
+test('Fleet Off still admits no delegated worker and Native still admits one', async (t) => {
   const f = await fixture(t);
-  const limits = (await f.request('/api/settings')).data.settings;
-  assert.equal(limits.maxWorkersPerLead, 3);
-  assert.equal(limits.maxWorkersPerTurn, 6);
-  assert.equal((await f.request('/api/settings', { maxWorkersPerLead: 1, maxWorkersPerTurn: -1 })).status, 400);
-  assert.equal((await f.request('/api/settings')).data.settings.maxWorkersPerLead, 3);
-
+  assert.equal((await f.request('/api/settings', { fleetMode: 'native', maxConcurrentClis: 64 })).status, 200);
   const id = await f.addLead();
-  const replyId = await f.chat(id, 'Keep the parent lead busy');
-  const parent = await f.attemptFor('Keep the parent lead busy');
-  const startWorker = (number) => f.command(id, '', { task: `Limit fixture ${number}` }, parent.env.TEHARNESS_RUN_TOKEN);
-  const admitted = await Promise.all([1, 2, 3, 4].map(startWorker));
-  assert.deepEqual(admitted.map((r) => r.status).sort(), [201, 201, 201, 429]);
-  assert.equal(admitted.find((r) => r.status === 429).data.error, 'worker_lead_limit');
-  for (const row of admitted.filter((r) => r.status === 201)) {
-    assert.equal(row.data.worker.folder, f.folder);
-    assert.equal(row.data.worker.provider, 'claude');
-  }
-  await until(() => f.attempts.filter((a) => a.prompt?.includes('Limit fixture')).length === 3);
-  for (const attempt of f.attempts.slice(1)) attempt.finish();
-  await until(async () => (await f.getLead(id)).pendingWorkerResults?.length === 3);
-  assert.equal((await f.request('/api/settings', { maxWorkersPerLead: 1 })).status, 200);
+  await f.chat(id, 'Keep the Native parent lead busy');
+  const parent = await f.attemptFor('Keep the Native parent lead busy');
+  const startWorker = (task) => f.command(id, '', { task }, parent.env.TEHARNESS_RUN_TOKEN);
+  const first = await startWorker('Native fixture one');
+  assert.equal(first.status, 201, JSON.stringify(first.data));
+  const firstAttempt = await f.attemptFor('Native fixture one');
+  const second = await startWorker('Native fixture two');
+  assert.deepEqual([second.status, second.data.error], [429, 'parallelism_limit']);
+  firstAttempt.finish();
+  await until(async () => (await f.getLead(id)).pendingWorkerResults?.length === 1);
 
-  for (const number of [5, 6, 7]) {
-    assert.equal((await startWorker(number)).status, 201);
-    const attempt = await f.attemptFor(`Limit fixture ${number}`);
-    assert.deepEqual(await startWorker(8).then(({ status, data }) => [status, data.error]),
-      [429, number === 7 ? 'worker_turn_limit' : 'worker_lead_limit']);
-    attempt.finish();
-    await until(async () => (await f.getLead(id)).pendingWorkerResults?.length === number - 1);
-  }
-  const lead = await f.getLead(id);
-  assert.equal(lead.messages.find((m) => m.id === replyId).delegatedWorkersStarted, 6);
-  assert.equal(results(lead).length, 0);
-  assert.equal((await f.request('/api/settings', { maxWorkersPerTurn: 0 })).status, 200);
-  await f.close();
-  await f.start();
-  const persisted = (await f.request('/api/settings')).data.settings;
-  assert.equal(persisted.maxWorkersPerLead, 1);
-  assert.equal(persisted.maxWorkersPerTurn, 0);
+  assert.equal((await f.request('/api/settings', { fleetMode: 'off' })).status, 200);
+  const refused = await startWorker('Fleet Off fixture');
+  assert.deepEqual([refused.status, refused.data.error], [429, 'parallelism_limit']);
+  assert.equal(f.attempts.some((a) => a.prompt?.includes('Fleet Off fixture')), false);
+  assert.equal(f.attempts.some((a) => a.prompt?.includes('Native fixture two')), false);
 });
 
 test('failed, stopped and successful results survive restart, including an archive saved before state', async (t) => {
@@ -518,8 +665,9 @@ test('failed, stopped and successful results survive restart, including an archi
   assert.equal(f.attempts.length, before);
 });
 
-test('subscription waits count toward the turn limit and resume within the lead limit', async (t) => {
+test('subscription waits have no per-turn limit and every parked worker resumes together', async (t) => {
   const f = await fixture(t);
+  // The removed limits are ignored: they used to refuse the third start and hold the second until the first ended.
   assert.equal((await f.request('/api/settings', { maxWorkersPerLead: 1, maxWorkersPerTurn: 2 })).status, 200);
   const id = await f.addLead();
   const replyId = await f.chat(id, 'Hold the lead through quota recovery');
@@ -528,12 +676,13 @@ test('subscription waits count toward the turn limit and resume within the lead 
     action: 'update', id: 'acc-claude-local', catalog: { status: 'limited', resetAt: new Date(Date.now() + 3600_000).toISOString() },
   })).status, 200);
   const start = (task) => f.command(id, '', { task }, parent.env.TEHARNESS_RUN_TOKEN);
-  const first = await start('Parked fixture first');
-  const second = await start('Parked fixture second');
-  assert.equal(first.status, 202);
-  assert.equal(second.status, 202);
-  assert.equal(first.data.worker.status, 'waiting-for-reset');
-  assert.equal((await start('Third')).data.error, 'worker_turn_limit');
+  const names = ['Parked fixture first', 'Parked fixture second', 'Parked fixture third'];
+  const parked = [];
+  for (const name of names) parked.push(await start(name));
+  for (const response of parked) {
+    assert.equal(response.status, 202, JSON.stringify(response.data));
+    assert.equal(response.data.worker.status, 'waiting-for-reset');
+  }
   assert.equal(f.attempts.length, 1);
   assert.equal(results(await f.getLead(id)).length, 0);
   const secondHome = path.join(f.folder, 'second-fixture-account');
@@ -541,17 +690,20 @@ test('subscription waits count toward the turn limit and resume within the lead 
   assert.equal((await f.request('/api/telogins', {
     action: 'add', id: 'fixture-second', label: 'Fixture second', provider: 'claude', profileDir: secondHome,
   })).status, 200);
-  const firstAttempt = await f.attemptFor('Parked fixture first');
-  assert.equal(firstAttempt.env.CLAUDE_CONFIG_DIR, secondHome);
-  assert.equal((await f.command(id, `/${second.data.worker.id}`, undefined, parent.env.TEHARNESS_RUN_TOKEN)).data.worker.status, 'waiting-for-reset');
-  firstAttempt.finish('First recovered worker');
-  const secondAttempt = await f.attemptFor('Parked fixture second');
-  secondAttempt.finish('Second recovered worker');
+  // All three resume while none has finished.
+  const resumed = [];
+  for (const name of names) resumed.push(await f.attemptFor(name));
+  for (const attempt of resumed) assert.equal(attempt.env.CLAUDE_CONFIG_DIR, secondHome);
+  for (const response of parked) {
+    const row = await f.command(id, `/${response.data.worker.id}`, undefined, parent.env.TEHARNESS_RUN_TOKEN);
+    assert.equal(row.data.worker.status, 'running');
+  }
+  resumed.forEach((attempt, index) => attempt.finish(`Recovered worker ${index + 1}`));
   const lead = await until(async () => {
     const current = await f.getLead(id);
-    return current.pendingWorkerResults?.length === 2 && current;
+    return current.pendingWorkerResults?.length === names.length && current;
   });
-  assert.equal(lead.messages.find((message) => message.id === replyId).delegatedWorkersStarted, 2);
+  assert.equal(lead.messages.find((message) => message.id === replyId).delegatedWorkersStarted, names.length);
 });
 
 test('Read leads get no delegation capability and local vendor launch specs do not inherit a parent token', async (t) => {

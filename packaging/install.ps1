@@ -1,16 +1,26 @@
 # TEHarness standalone installer for Windows (x64).
 # Downloads the pinned standalone bundle (includes Node 24.22.1 + TEHarness.exe),
-# verifies SHA-256 against SHA256SUMS.txt, and installs into %LOCALAPPDATA%\TEHarness
+# verifies SHA-256 against SHA256SUMS.txt, and installs into %LOCALAPPDATA%\Programs\TEHarness
 # without Administrator privileges or pre-installed Node.js.
+#
+# TEHarness keeps your workspace in %LOCALAPPDATA%\teharness. This installer never moves or
+# deletes that folder. It replaces an existing folder only when that folder holds a previous
+# TEHarness program install, and refuses anything else. Earlier versions of this installer put
+# the program inside the workspace folder; this one removes those program files (only the files
+# their release-manifest.json lists, with matching SHA-256) and keeps everything else.
 #
 # Usage:
 #   irm https://toolsenabled.ai/install.ps1 | iex
-#   .\install.ps1 [-Version 0.1.0] [-Prefix "$env:LOCALAPPDATA\TEHarness"]
+#   .\install.ps1 [-Version 0.2.0] [-Prefix "$env:LOCALAPPDATA\Programs\TEHarness"] [-NoModifyPath]
+#
+# Environment: TEHARNESS_VERSION, TEHARNESS_PREFIX, TEHARNESS_DOWNLOAD_BASE, and
+#   TEHARNESS_NO_MODIFY_PATH=1 to leave your PATH unchanged (same as -NoModifyPath).
 
 param(
-  [string]$Version = $(if ($env:TEHARNESS_VERSION) { $env:TEHARNESS_VERSION } else { "0.1.0" }),
+  [string]$Version = $(if ($env:TEHARNESS_VERSION) { $env:TEHARNESS_VERSION } else { "0.2.0" }),
   [string]$Prefix = $(if ($env:TEHARNESS_PREFIX) { $env:TEHARNESS_PREFIX } else { "" }),
-  [string]$DownloadBase = $(if ($env:TEHARNESS_DOWNLOAD_BASE) { $env:TEHARNESS_DOWNLOAD_BASE } else { "" })
+  [string]$DownloadBase = $(if ($env:TEHARNESS_DOWNLOAD_BASE) { $env:TEHARNESS_DOWNLOAD_BASE } else { "" }),
+  [switch]$NoModifyPath
 )
 
 Set-StrictMode -Version Latest
@@ -24,12 +34,221 @@ if (-not [Environment]::Is64BitOperatingSystem) {
   throw "Unsupported Windows architecture (32-bit). Install via npm (Node 22.19+): npm install -g @toolsenabled/teharness"
 }
 
-if (-not $Prefix) {
-  $localAppData = [Environment]::GetFolderPath("LocalApplicationData")
-  if (-not $localAppData) { $localAppData = $env:LOCALAPPDATA }
-  if (-not $localAppData) { throw "Could not resolve LOCALAPPDATA. Pass -Prefix <dir>." }
-  $Prefix = Join-Path $localAppData "TEHarness"
+$modifyPath = -not $NoModifyPath
+if ($env:TEHARNESS_NO_MODIFY_PATH -and (@("1", "true", "yes") -contains $env:TEHARNESS_NO_MODIFY_PATH.Trim().ToLowerInvariant())) {
+  $modifyPath = $false
 }
+
+function Test-TEHarnessIsLink($Item) {
+  return ([int]($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+function Get-TEHarnessComparablePath([string]$Path) {
+  $text = [Environment]::ExpandEnvironmentVariables($Path.Trim().Trim('"'))
+  try { $text = [IO.Path]::GetFullPath($text) } catch { }
+  return $text.TrimEnd("\").ToLowerInvariant()
+}
+
+# Returns PATH text with $NewDir in it and every $OldDirs entry removed. The first old entry is
+# replaced in place, so the new folder keeps its position. With -Prepend (the current session),
+# the new folder goes first; an unchanged PATH is returned as is.
+function Get-TEHarnessPathUpdate {
+  param([AllowNull()][string]$Current, [string]$NewDir, [string[]]$OldDirs = @(), [switch]$Prepend)
+  $newKey = Get-TEHarnessComparablePath $NewDir
+  $oldKeys = @($OldDirs | Where-Object { $_ } | ForEach-Object { Get-TEHarnessComparablePath $_ })
+  $entries = @()
+  if ($Current) { $entries = @($Current -split ";" | Where-Object { $_ -and $_.Trim() -ne "" }) }
+  $result = New-Object System.Collections.Generic.List[string]
+  $placed = $false
+  $foundNew = $false
+  $foundOld = $false
+  foreach ($entry in $entries) {
+    $key = Get-TEHarnessComparablePath $entry
+    if ($key -eq $newKey) {
+      $foundNew = $true
+      if (-not $placed -and -not $Prepend) { $result.Add($entry); $placed = $true }
+      continue
+    }
+    if ($oldKeys -contains $key) {
+      $foundOld = $true
+      if (-not $placed -and -not $Prepend) { $result.Add($NewDir); $placed = $true }
+      continue
+    }
+    $result.Add($entry)
+  }
+  if ($Prepend) {
+    if ($foundNew -and -not $foundOld) { return $Current }
+    $result.Insert(0, $NewDir)
+  } elseif (-not $placed) {
+    $result.Add($NewDir)
+  }
+  return ($result -join ";")
+}
+
+# Reads a TEHarness release-manifest.json. Returns a case-insensitive table of relative file
+# path -> SHA-256, or $null when the folder has no valid manifest naming TEHarness.exe.
+function Get-TEHarnessManifestFiles([string]$Dir) {
+  $manifestPath = Join-Path $Dir "release-manifest.json"
+  if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { return $null }
+  try {
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not $manifest) { return $null }
+    $props = $manifest.PSObject.Properties
+    if (-not $props["product"] -or [string]$manifest.product -ne "TEHarness" -or -not $props["files"] -or -not $manifest.files) { return $null }
+    $files = @{}
+    foreach ($entry in $manifest.files.PSObject.Properties) {
+      $rel = [string]$entry.Name
+      $parts = @($rel -split "[\\/]")
+      if (-not $rel -or $rel.Contains(":") -or [IO.Path]::IsPathRooted($rel) -or @($parts | Where-Object { $_ -eq "" -or $_ -eq "." -or $_ -eq ".." }).Count -gt 0) { return $null }
+      $files[$rel.Replace("/", "\")] = ([string]$entry.Value).ToLowerInvariant()
+    }
+  } catch {
+    return $null
+  }
+  if (-not $files.ContainsKey("TEHarness.exe")) { return $null }
+  return $files
+}
+
+# Lists every file under $Dir (relative paths) without following links. Throws on a link or junction.
+function Get-TEHarnessFolderFiles([string]$Dir) {
+  $root = New-Object IO.DirectoryInfo $Dir
+  if (Test-TEHarnessIsLink $root) { throw "Refusing to install: $Dir is a link or junction. Choose a regular folder with -Prefix." }
+  $rootLength = $root.FullName.TrimEnd("\").Length + 1
+  $files = New-Object System.Collections.Generic.List[string]
+  $pending = New-Object "System.Collections.Generic.Stack[System.IO.DirectoryInfo]"
+  $pending.Push($root)
+  while ($pending.Count -gt 0) {
+    $current = $pending.Pop()
+    foreach ($item in $current.EnumerateFileSystemInfos()) {
+      if (Test-TEHarnessIsLink $item) { throw "Refusing to install: $($item.FullName) is a link or junction. Nothing was changed. Choose another folder with -Prefix." }
+      if ($item -is [IO.DirectoryInfo]) { $pending.Push($item) } else { $files.Add($item.FullName.Substring($rootLength)) }
+    }
+  }
+  return , $files
+}
+
+# Python writes __pycache__\<module>.<tag>.pyc next to a program .py file the first time it is
+# imported (the bundled Knowledge connector runs python -I knowledge.py, which imports memory_layer).
+# Such a cache belongs to the program and is rebuilt on demand; it does not make the folder foreign.
+function Test-TEHarnessProgramCache([string]$Rel, $Listed) {
+  if ($Rel -notmatch '^(?:(.+)\\)?__pycache__\\([^\\.]+)\.[^\\]+\.pyc$') { return $false }
+  $source = if ($Matches[1]) { $Matches[1] + "\" + $Matches[2] + ".py" } else { $Matches[2] + ".py" }
+  return $Listed.ContainsKey($source)
+}
+
+# What is at the install folder: "absent", "empty" (no files) or "program" (only the files of a
+# previous TEHarness install, plus Python caches of its own .py files). Anything else is refused
+# before anything changes.
+function Get-TEHarnessTargetKind([string]$Dir) {
+  if (-not (Test-Path -LiteralPath $Dir)) { return "absent" }
+  if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
+    throw "Refusing to install: $Dir exists and is not a folder. Nothing was changed. Choose another location with -Prefix."
+  }
+  $files = Get-TEHarnessFolderFiles $Dir
+  if ($files.Count -eq 0) { return "empty" }
+  $listed = Get-TEHarnessManifestFiles $Dir
+  if ($null -eq $listed -or -not (Test-Path -LiteralPath (Join-Path $Dir "TEHarness.exe") -PathType Leaf)) {
+    throw "Refusing to install into $($Dir): the folder is not empty and does not hold a previous TEHarness install (TEHarness.exe with a release-manifest.json naming it). Nothing was changed. Choose an empty or new folder with -Prefix."
+  }
+  $unlisted = @($files | Where-Object { $_ -ne "release-manifest.json" -and -not $listed.ContainsKey($_) -and -not (Test-TEHarnessProgramCache $_ $listed) })
+  if ($unlisted.Count -gt 0) {
+    throw "Refusing to replace $($Dir): it holds $($unlisted.Count) file(s) that are not part of the previous TEHarness install, for example $($unlisted[0]). Nothing was changed. Move those files elsewhere, or choose another folder with -Prefix."
+  }
+  return "program"
+}
+
+# Removes, from the workspace folder, the program files an earlier installer put there: only the
+# files its manifest lists, only when their SHA-256 still matches, never through a link, then the
+# folders those files used if they are now empty. Every other file stays.
+function Remove-TEHarnessLegacyProgram([string]$WorkspaceDir) {
+  $listed = Get-TEHarnessManifestFiles $WorkspaceDir
+  if ($null -eq $listed) { return }
+  if (Test-TEHarnessIsLink (Get-Item -LiteralPath $WorkspaceDir -Force)) {
+    Write-Warning "$WorkspaceDir is a link or junction; the earlier program files in it were left in place."
+    return
+  }
+  Write-Host "Removing the earlier installer's program files from $WorkspaceDir (your workspace files there are kept)..."
+  $linkCache = @{}
+  $removed = 0
+  $changed = New-Object System.Collections.Generic.List[string]
+  $inUse = New-Object System.Collections.Generic.List[string]
+  foreach ($rel in @($listed.Keys)) {
+    $path = Join-Path $WorkspaceDir $rel
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+    $throughLink = $false
+    $dir = Split-Path -Parent $rel
+    while ($dir) {
+      if (-not $linkCache.ContainsKey($dir)) { $linkCache[$dir] = Test-TEHarnessIsLink (Get-Item -LiteralPath (Join-Path $WorkspaceDir $dir) -Force) }
+      if ($linkCache[$dir]) { $throughLink = $true; break }
+      $dir = Split-Path -Parent $dir
+    }
+    $item = Get-Item -LiteralPath $path -Force
+    if ($throughLink -or (Test-TEHarnessIsLink $item)) { $changed.Add($rel); continue }
+    try { $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path -ErrorAction Stop).Hash.ToLowerInvariant() } catch { $inUse.Add($rel); continue }
+    if ($hash -ne $listed[$rel]) { $changed.Add($rel); continue }
+    try {
+      Remove-Item -LiteralPath $path -Force
+      $removed++
+    } catch {
+      $inUse.Add($rel)
+    }
+  }
+  $dirs = @{}
+  foreach ($rel in $listed.Keys) {
+    $dir = Split-Path -Parent $rel
+    while ($dir) { $dirs[$dir] = $true; $dir = Split-Path -Parent $dir }
+  }
+  foreach ($dir in @($dirs.Keys | Sort-Object { $_.Length } -Descending)) {
+    $full = Join-Path $WorkspaceDir $dir
+    if (-not (Test-Path -LiteralPath $full -PathType Container)) { continue }
+    $info = Get-Item -LiteralPath $full -Force
+    if ((Test-TEHarnessIsLink $info) -or ($info.EnumerateFileSystemInfos() | Select-Object -First 1)) { continue }
+    Remove-Item -LiteralPath $full -Force
+  }
+  if ($inUse.Count -eq 0) {
+    Remove-Item -LiteralPath (Join-Path $WorkspaceDir "release-manifest.json") -Force
+  } else {
+    Write-Warning "$($inUse.Count) earlier program file(s) in $WorkspaceDir are in use, for example $($inUse[0]). Close TEHarness and run the installer again to remove them."
+  }
+  if ($changed.Count -gt 0) {
+    Write-Warning "Kept $($changed.Count) file(s) in $WorkspaceDir that differ from the earlier program, for example $($changed[0])."
+  }
+  Write-Host "Removed $removed earlier program file(s) from $WorkspaceDir."
+}
+
+# TEHarness finds its workspace from %LOCALAPPDATA% (server/lib/state-migration.mjs), so this
+# installer resolves the folder the same way.
+$localAppData = $env:LOCALAPPDATA
+if (-not $localAppData -or -not [IO.Path]::IsPathRooted($localAppData)) {
+  $localAppData = [Environment]::GetFolderPath("LocalApplicationData")
+}
+if (-not $localAppData) { throw "Could not resolve LOCALAPPDATA. Pass -Prefix <dir>." }
+$stateDir = [IO.Path]::GetFullPath((Join-Path $localAppData "teharness")).TrimEnd("\")
+$defaultPrefix = Join-Path $localAppData "Programs\TEHarness"
+if (-not $Prefix) { $Prefix = $defaultPrefix }
+$Prefix = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix)).TrimEnd("\")
+if ($Prefix -eq ([IO.Path]::GetPathRoot($Prefix)).TrimEnd("\")) {
+  throw "Refusing to install into a drive or share root: $Prefix. Choose a folder with -Prefix."
+}
+$prefixKey = $Prefix.ToLowerInvariant()
+$stateKey = $stateDir.ToLowerInvariant()
+if ($prefixKey -eq $stateKey -or $prefixKey.StartsWith($stateKey + "\") -or $stateKey.StartsWith($prefixKey + "\")) {
+  throw "Refusing to install into $($Prefix): TEHarness keeps your workspace in $stateDir, so the program must live in a separate folder. Nothing was changed. The default is $defaultPrefix."
+}
+if (-not (Test-Path -LiteralPath $Prefix)) {
+  $orphans = @(Get-ChildItem -LiteralPath (Split-Path -Parent $Prefix) -Directory -Force -Filter ((Split-Path -Leaf $Prefix) + ".prev.*") -ErrorAction SilentlyContinue)
+  if ($orphans.Count -eq 1) {
+    $orphanKind = $null
+    try { $orphanKind = Get-TEHarnessTargetKind $orphans[0].FullName } catch { }
+    if ($orphanKind -eq "program") {
+      [IO.Directory]::Move($orphans[0].FullName, $Prefix)
+      Write-Host "Restored the previous TEHarness install that an interrupted run left at $($orphans[0].FullName)."
+    }
+  } elseif ($orphans.Count -gt 1) {
+    Write-Warning "Found $($orphans.Count) folders left by interrupted installs next to $Prefix, for example $($orphans[0].FullName). They were left in place."
+  }
+}
+$targetKind = Get-TEHarnessTargetKind $Prefix
 
 $baseUrl = if ($DownloadBase) { $DownloadBase.TrimEnd("/") } else { "https://toolsenabled.ai/download/teharness/$Version" }
 if ($baseUrl -notmatch "^https?://") {
@@ -96,73 +315,96 @@ try {
     New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
   }
 
-  $backupDir = "$Prefix.prev.$PID"
-  if (Test-Path -LiteralPath $backupDir) {
-    Remove-Item -LiteralPath $backupDir -Recurse -Force
-  }
-
-  $movedBackup = $false
-  if (Test-Path -LiteralPath $Prefix) {
-    try {
-      Move-Item -LiteralPath $Prefix -Destination $backupDir
-      $movedBackup = $true
-    } catch {
-      throw "Could not replace existing install at $Prefix (close any running TEHarness processes and retry): $($_.Exception.Message)"
-    }
-  }
-
+  # The new program is first moved next to the install folder (same volume, unique name), so each later
+  # step is a single-folder rename with [IO.Directory]::Move, which happens whole or not at all. Move-Item
+  # on a folder whose rename is blocked (a file held open) can move some entries and then stop.
+  $newDir = "$Prefix.new." + [Guid]::NewGuid().ToString("N")
+  $backupDir = $null
+  $committed = $false
   try {
-    Move-Item -LiteralPath $extractedDir -Destination $Prefix
-  } catch {
-    if ($movedBackup -and (Test-Path -LiteralPath $backupDir) -and -not (Test-Path -LiteralPath $Prefix)) {
-      Move-Item -LiteralPath $backupDir -Destination $Prefix
+    Move-Item -LiteralPath $extractedDir -Destination $newDir
+    # Check again just before changing anything: the folder may have changed during the download.
+    $targetKind = Get-TEHarnessTargetKind $Prefix
+    if ($targetKind -eq "empty") {
+      # Holds no files and no links.
+      Remove-Item -LiteralPath $Prefix -Recurse -Force
+    } elseif ($targetKind -eq "program") {
+      Write-Host "Replacing the previous TEHarness install at $Prefix..."
+      $newBackup = "$Prefix.prev." + [Guid]::NewGuid().ToString("N")
+      try {
+        [IO.Directory]::Move($Prefix, $newBackup)
+      } catch {
+        throw "Could not replace existing install at $Prefix (close any running TEHarness processes and retry). Nothing was changed. $($_.Exception.Message)"
+      }
+      $backupDir = $newBackup
     }
-    throw
+    [IO.Directory]::Move($newDir, $Prefix)
+    $installedExe = Join-Path $Prefix "TEHarness.exe"
+    # Read all output before taking the first line: in Windows PowerShell, Select-Object -First
+    # stops the native process early and $LASTEXITCODE becomes -1.
+    $versionOutput = @(& $installedExe --version)
+    $versionExit = $LASTEXITCODE
+    if ($versionExit -ne 0) {
+      throw "Installed binary failed --version check (exit $versionExit)."
+    }
+    $installedVer = "$($versionOutput | Select-Object -First 1)".Trim()
+    $committed = $true
+  } finally {
+    # Runs on errors and on Ctrl+C. A killed run is handled by the restore at the start of the next run.
+    if (-not $committed) {
+      if ($backupDir -and (Test-Path -LiteralPath $backupDir)) {
+        try {
+          if (Test-Path -LiteralPath $Prefix) {
+            $failedDir = "$Prefix.failed." + [Guid]::NewGuid().ToString("N")
+            [IO.Directory]::Move($Prefix, $failedDir)
+            # Holds only files from the verified archive.
+            Remove-Item -LiteralPath $failedDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          [IO.Directory]::Move($backupDir, $Prefix)
+          Write-Warning "The previous TEHarness install at $Prefix was kept."
+        } catch {
+          Write-Warning "Could not put the previous TEHarness install back at $Prefix; it is in $backupDir. $($_.Exception.Message)"
+        }
+      }
+      if (Test-Path -LiteralPath $newDir) {
+        # Created by this run; holds only files from the verified archive.
+        Remove-Item -LiteralPath $newDir -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    }
   }
 
-  if ($movedBackup -and (Test-Path -LiteralPath $backupDir)) {
+  if ($backupDir -and (Test-Path -LiteralPath $backupDir)) {
+    # Holds only the previous program's files (checked above).
     Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-  }
-
-  $normPrefix = $Prefix.TrimEnd("\")
-  $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-  $entries = @()
-  if ($userPath) {
-    $entries = $userPath -split ";" | Where-Object { $_ -and $_.Trim() -ne "" }
-  }
-  $alreadyInUserPath = $false
-  foreach ($entry in $entries) {
-    if ($entry.Trim().TrimEnd("\").Equals($normPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-      $alreadyInUserPath = $true
-      break
+    if (Test-Path -LiteralPath $backupDir) {
+      Write-Warning "Could not remove all of the previous install at $backupDir (a file may be in use). It holds only program files; delete it after closing TEHarness."
     }
-  }
-  if (-not $alreadyInUserPath) {
-    $newUserPath = if ($entries.Count -gt 0) { ($entries + $normPrefix) -join ";" } else { $normPrefix }
-    [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
-    Write-Host "Added $normPrefix to your user PATH."
-  }
-
-  $sessionEntries = @()
-  if ($env:Path) { $sessionEntries = ($env:Path -split ";") | Where-Object { $_ -and $_.Trim() -ne "" } }
-  $alreadyInSession = $false
-  foreach ($entry in $sessionEntries) {
-    if ($entry.Trim().TrimEnd("\").Equals($normPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-      $alreadyInSession = $true
-      break
-    }
-  }
-  if (-not $alreadyInSession) {
-    $env:Path = if ($env:Path) { "$normPrefix;$env:Path" } else { $normPrefix }
-  }
-
-  $installedExe = Join-Path $Prefix "TEHarness.exe"
-  $installedVer = ([string](& $installedExe --version | Select-Object -First 1)).Trim()
-  if ($LASTEXITCODE -ne 0) {
-    throw "Installed binary failed --version check (exit $LASTEXITCODE)."
   }
   Write-Host "Installed $installedVer to $installedExe"
-  Write-Host "Run: teharness"
+
+  try {
+    Remove-TEHarnessLegacyProgram $stateDir
+  } catch {
+    Write-Warning "Could not finish removing the earlier program files from $($stateDir): $($_.Exception.Message) Your workspace files were not touched. Run the installer again later."
+  }
+
+  if ($modifyPath) {
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $newUserPath = Get-TEHarnessPathUpdate -Current $userPath -NewDir $Prefix -OldDirs @($stateDir)
+    if ($newUserPath -ne $userPath) {
+      [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+      Write-Host "Updated your user PATH to include $Prefix."
+    }
+    $env:Path = Get-TEHarnessPathUpdate -Current $env:Path -NewDir $Prefix -OldDirs @($stateDir) -Prepend
+    Write-Host "Run: teharness"
+  } else {
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if ($userPath -and (Get-TEHarnessPathUpdate -Current $userPath -NewDir $Prefix -OldDirs @($stateDir)) -ne (Get-TEHarnessPathUpdate -Current $userPath -NewDir $Prefix)) {
+      Write-Warning "Your user PATH still lists $stateDir, which no longer holds TEHarness. Replace that entry with $Prefix."
+    }
+    Write-Host "Left your PATH unchanged (-NoModifyPath or TEHARNESS_NO_MODIFY_PATH)."
+    Write-Host "Run: & `"$installedExe`""
+  }
 } finally {
   $ProgressPreference = $prevProgress
   if (Test-Path -LiteralPath $tmpRoot) {

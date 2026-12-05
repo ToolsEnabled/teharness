@@ -650,10 +650,25 @@ try:
     child.send('\\r')
     wait_plain('PASSKEY ON')
 
+    def close_modal():
+        global buf
+        child.send('\\x1b')
+        time.sleep(0.35)
+        drain_until = time.monotonic() + 0.15
+        while time.monotonic() < drain_until:
+            r, _, _ = select.select([master_fd], [], [], 0.05)
+            if not r:
+                break
+            try:
+                chunk = os.read(master_fd, 16384)
+                if not chunk:
+                    break
+            except OSError:
+                break
+        buf = ''
+
     # 2. Close /passkey, open /computers ONCE, verify KEY ON (WS) badge AND live Work <-> Viewer Only toggle in-place!
-    child.send('\\x1b')
-    time.sleep(0.1)
-    buf = ''
+    close_modal()
     child.send('/computers\\r')
     wait_plain('COMPUTERS & FLEET ROLE')
     wait_plain('KEY ON (WS)')
@@ -667,9 +682,7 @@ try:
     wait_plain('WORK COMPUTER')
 
     # 3. Open /settings ONCE and verify in-place toggle of Exec Mode (preview -> live-cli) without reopening!
-    child.send('\\x1b')
-    time.sleep(0.1)
-    buf = ''
+    close_modal()
     child.send('/settings\\r')
     wait_plain('TEHARNESS SETTINGS')
     wait_plain('Per Workspace')
@@ -678,9 +691,7 @@ try:
     wait_plain('LIVE CLI')
 
     # 4. Open /accounts ONCE and verify in-place toggle of account ON -> OFF without reopening!
-    child.send('\\x1b')
-    time.sleep(0.1)
-    buf = ''
+    close_modal()
     child.send('/accounts\\r')
     wait_plain('LOCAL TELOGINS')
     buf = ''
@@ -721,8 +732,10 @@ test('Real Linux kernel /dev/uhid <-> /dev/hidraw* FIDO2 virtual security key ro
   }
   const tmpRun = fs.mkdtempSync(path.join(os.tmpdir(), 'th-pk-uhid-'));
   const statusFile = path.join(tmpRun, 'teharness-passkey-relay.json');
+  writeViewPasskeyConfig(tmpRun, { enabled: true }); // the view computer's own opt-in for its SSH source
   const env = {
     ...process.env,
+    TEHARNESS_STATE_DIR: tmpRun,
     XDG_RUNTIME_DIR: tmpRun,
     TEHARNESS_IGNORE_EXTERNAL_RELAY: '1',
     TEHARNESS_NO_TOUCH_OVERLAY: '1',

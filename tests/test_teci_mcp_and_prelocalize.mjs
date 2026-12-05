@@ -31,7 +31,7 @@ test('collectSafeWorkspaceFiles skips secrets/env/keys and scrubs secret pattern
 });
 
 test('Live E2E: native teci MCP server, /api/teci/mcp-call, and automatic Quota-Saver pre-turn workspace localization work against real toolsenabled.ai', async (t) => {
-  if (process.env.TEHARNESS_DISABLE_REMOTE_PROBES === '1') {
+  if (process.env.TEHARNESS_DISABLE_REMOTE_PROBES === '1' || !process.env.TECI_API_KEY) {
     t.skip('Live toolsenabled.ai TECI probe skipped when TEHARNESS_DISABLE_REMOTE_PROBES=1');
     return;
   }

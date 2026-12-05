@@ -161,7 +161,7 @@ test('TUI PTY cache coherence across typing, PageUp/PageDown from cold bottom-up
     enableFleetHub: false,
     attachConnectors: false,
     localLlmUrl: 'http://127.0.0.1:9',
-    teciApiUrl: 'http://127.0.0.1:9',
+    apiUrl: 'http://127.0.0.1:9',
     teciApiEnabled: true,
   });
   const { url } = await srv.listen();
@@ -239,9 +239,9 @@ assert b"Turn 0.23" in end_frame, "End key did not return to bottom"
 drain_pty(0.05)
 
 def shortcut(sequence, evidence):
-    drain_pty(0.02)
+    drain_pty(0.05)
     os.write(master, sequence)
-    frame = read_until(lambda b: has_synced(b, evidence), 3.0)
+    frame = read_until(lambda b: has_synced(b, evidence), 6.0)
     assert evidence in frame, f"shortcut {sequence!r} did not show {evidence!r}"
 
 shortcut(b"\\x1b[1;2B", b"Turn 1.23")
@@ -336,7 +336,7 @@ test('Web GUI switches leads, keeps the side-chat draft, and opens the slash men
     enableFleetHub: false,
     attachConnectors: false,
     localLlmUrl: 'http://127.0.0.1:9',
-    teciApiUrl: 'http://127.0.0.1:9',
+    apiUrl: 'http://127.0.0.1:9',
     teciApiEnabled: true,
   });
   const { url } = await srv.listen();

@@ -128,3 +128,16 @@ test('release-preflight.sh catches planted closed-core formula names and tokens 
     assert.equal(closedCoreTokenRe.test(tok), true, `closedCoreTokenRe must catch: ${tok}`);
   }
 });
+
+test('release-preflight.sh flags D330 banned public phrases across docs, code, and site-preview without false positives', () => {
+  const found = runAudit({
+    'README.md': 'TEHarness connects to the optional hosted TECI model API.\n',
+    'docs/bad.md': ['Do not mention TECI', ' harness or an offload', ' engine here.\n'].join(''),
+    'site-preview/index.html': ['<h3>TECI + ', 'TECI', ' Harness</h3>\n'].join(''),
+    'server/bad.mjs': ['const label = "TECI ', 'Offload ', 'Engine";\n'].join(''),
+  });
+  assert.ok(found.some(v => v.includes('docs/bad.md:1:') && v.includes('D330 banned public phrase')), found.join('\n'));
+  assert.ok(found.some(v => v.includes('site-preview/index.html:1:') && v.includes('D330 banned public phrase')), found.join('\n'));
+  assert.ok(found.some(v => v.includes('server/bad.mjs:1:') && v.includes('D330 banned public phrase')), found.join('\n'));
+  assert.ok(found.every(v => !v.includes('README.md')), found.join('\n'));
+});

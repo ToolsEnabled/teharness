@@ -143,37 +143,43 @@ test('worker result is retained without running in a changed workspace', async (
   assert.equal(archived.data.worker.folder, from);
 });
 
-test('a stopped worker occupies capacity until its driver exits', async (t) => {
+test('a stopped worker holds its hub CLI slot until its driver exits, and its lead keeps starting workers meanwhile', async (t) => {
   const f = await fixture(t);
+  // The removed per-lead limit is ignored: it used to refuse every start below with worker_lead_limit.
   assert.equal((await f.request('/api/settings', { maxWorkersPerLead: 1 })).status, 200);
   const id = await f.addLead();
-  await f.chat(id, 'Fixture parent stays active for the limit check');
-  const parent = await f.attemptFor('Fixture parent stays active for the limit check');
+  await f.chat(id, 'Fixture parent stays active for the capacity check');
+  const parent = await f.attemptFor('Fixture parent stays active for the capacity check');
   const start = (task) => f.command(id, '', { task }, parent.env.TEHARNESS_RUN_TOKEN);
+  const slotsInUse = async () => (await f.request('/api/state')).data.launchStatus.used;
 
   const first = await start('Initial capacity fixture');
   assert.equal(first.status, 201);
   const exiting = await f.attemptFor('Initial capacity fixture');
   exiting.deferExit = true;
-  const whileRunning = await start('Unadmitted capacity control');
-  assert.equal(whileRunning.status, 429);
-  assert.equal(whileRunning.data.error, 'worker_lead_limit');
+  const beside = await start('Concurrent worker beside the first');
+  assert.equal(beside.status, 201, JSON.stringify(beside.data));
+  const besideAttempt = await f.attemptFor('Concurrent worker beside the first');
+  const withBoth = await slotsInUse();
   const stop = f.request(`/api/leads/${id}/workers/${first.data.worker.id}/stop`, {});
   let whileExiting;
+  let slotsWhileExiting;
   try {
     await until(() => exiting.stopRequested);
     assert.equal(exiting.proc.exitCode, null);
-    whileExiting = await start('Replacement before exit must be refused');
+    slotsWhileExiting = await slotsInUse();
+    whileExiting = await start('Replacement before exit');
   } finally {
     exiting.deferExit = false;
     exiting.proc.kill();
     assert.equal((await stop).status, 200);
   }
-  assert.equal(whileExiting.status, 429);
-  assert.equal(whileExiting.data.error, 'worker_lead_limit');
-  const second = await start('Replacement after exit is allowed');
-  assert.equal(second.status, 201);
-  const next = await f.attemptFor('Replacement after exit is allowed');
-  assert.notEqual(next.proc, exiting.proc);
-  next.finish();
+  assert.equal(slotsWhileExiting, withBoth, 'The stopped worker released its CLI slot before its driver exited.');
+  assert.equal(whileExiting.status, 201, JSON.stringify(whileExiting.data));
+  const replacement = await f.attemptFor('Replacement before exit');
+  assert.notEqual(replacement.proc, exiting.proc);
+  // After the exit only the stopped worker's slot is returned; the replacement holds its own.
+  await until(async () => (await slotsInUse()) === withBoth);
+  besideAttempt.finish();
+  replacement.finish();
 });

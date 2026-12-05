@@ -263,6 +263,10 @@ const internalDeployLeakRe = /(?:teharness-[l]ive|tesi-[l]ive|surface-[t]erminal
 // Closed-core / private runtime tokens & closed formula names (D148 / D168 — strictly prohibited).
 const closedCoreTokenRe = /(?:tephone[u]se|owner-phone-[m]cp|dot-[a]ccess|dot_[a]ccess|switch[b]oard|owner-[r]untime|agy-worker-[m]cp|telogins-[b]ridge|lead-[c]omms|fra[h]ub)/i;
 const closedFormulaRe = /(?<![A-Za-z0-9_])(?:gamm[a]|[gmr])\s*\(\s*[x]\s*\)/i;
+// D330 public naming boundary: TECI is only the hosted model called via the API.
+const d330BannedPhraseRe = /\b(?:teci\s+[h]arness|offload[\s-]+[e]ngine)\b/i;
+const d330BannedSlugRe = /\bteci[_-]+[h]arness\b/i;
+const d330HeroLockWorkspaceRe = /^\s*"workspace":\s*"~\/workspace\/teci-[h]arness"\s*$/;
 // Shipped-code scope where hardcoded internal/local-GPU ports and Linux-only getuid paths are banned.
 const SHIPPED_CODE_PREFIXES = ['bin/', 'server/', 'tui/', 'web/', 'packaging/', 'docs/'];
 const hardcodedOwnerPortRe = /(?::45[2]81\b|:45[1]80\b|DEFAULT_LOCAL_LLM_URL\s*=\s*['"]https?:\/\/[^'"]*180[8]8)/;
@@ -392,6 +396,12 @@ function walk(dir) {
       if (closedFormulaRe.test(line)) {
         violations.push(`${rel}:${lineNo}: closed-core formula name leaked ("${line.match(closedFormulaRe)[0]}")`);
       }
+      if (d330BannedPhraseRe.test(line)) {
+        violations.push(`${rel}:${lineNo}: D330 banned public phrase leaked ("${line.match(d330BannedPhraseRe)[0]}")`);
+      }
+      if (d330BannedSlugRe.test(line) && !(relPosix === 'scripts/hero-lock.state.json' && d330HeroLockWorkspaceRe.test(line))) {
+        violations.push(`${rel}:${lineNo}: D330 banned public slug leaked ("${line.match(d330BannedSlugRe)[0]}")`);
+      }
       if (SHIPPED_CODE_PREFIXES.some((p) => relPosix.startsWith(p)) && hardcodedOwnerPortRe.test(line)) {
         violations.push(`${rel}:${lineNo}: hardcoded internal/local-GPU port leaked ("${line.match(hardcodedOwnerPortRe)[0]}")`);
       }
@@ -495,6 +505,13 @@ else
   if [ "${JS_ERRS}" -eq 0 ]; then
     pass "All ${#JS_FILES[@]} JS/MJS files passed node --check"
   fi
+fi
+
+section "4b. Knowledge reaches remote turns (knowledgeAttachSelfCheck)"
+if node "${ROOT_DIR}/scripts/knowledge-attach-gate.mjs"; then
+  pass "knowledgeAttachSelfCheck(): bundled Knowledge attaches through the reverse-MCP mux"
+else
+  fail "knowledgeAttachSelfCheck() failed: this build cannot carry Knowledge to turns on Connect computers"
 fi
 
 # ---------------------------------------------------------------------------
@@ -651,6 +668,7 @@ assert.equal(/180[8]8|45[2]81|45[1]80|teharness-[l]ive|surface-key-[r]elay/i.tes
 
 // 5c-c. Ephemeral `teharness serve --live --port 0` clean-customer state verification.
 const srv = spawn(process.execPath, [cli, 'serve', '--live', '--host', '127.0.0.1', '--port', '0'], {
+  env: { ...process.env, TEHARNESS_FLEET_HUB_LIFECYCLE: 'child' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 let out = '';
@@ -697,15 +715,15 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 6. Product names (TEHarness / TECI / TECI harness)
+# 6. Product names (TEHarness / TECI)
 # ---------------------------------------------------------------------------
-section "6. Product names (TEHarness / TECI / TECI harness)"
+section "6. Product names (TEHarness / TECI)"
 if [ -f "${ROOT_DIR}/scripts/rebrand.mjs" ]; then
   if node "${ROOT_DIR}/scripts/rebrand.mjs" --check --quiet >/dev/null 2>&1; then
-    pass "Product names are current everywhere (TEHarness, TECI, TECI harness)"
+    pass "Product names are current everywhere (TEHarness, TECI)"
   else
     node "${ROOT_DIR}/scripts/rebrand.mjs" --check 2>&1 | grep -E '^(pending|retired name left|manual)' | head -20 >&2 || true
-    fail "Retired product names found. Fix: node scripts/rebrand.mjs --apply, then --check"
+    fail "Retired or D330-banned product names found. Fix: scrub forbidden phrases or run node scripts/rebrand.mjs --apply, then --check"
   fi
 else
   fail "scripts/rebrand.mjs is missing (product-name check could not run)"

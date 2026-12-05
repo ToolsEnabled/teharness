@@ -449,7 +449,8 @@ test('Server persists Settings microVmMode, 3-tier upgrades, downgrade refusal, 
     assert.equal(typeof hostInfo.host.kvmAccessible, 'boolean');
     assert.ok(Array.isArray(hostInfo.runningVms));
 
-    // Tier-2 encrypted-folder enrollment forces isolated Knowledge and allows keyring init/grant/revoke via API.
+    // Tier-2 encrypted-folder enrollment defaults to isolated Knowledge and allows keyring init/grant/revoke via API.
+    // (2026-12-05) An explicit operator choice of host Knowledge is kept; only a fenced folder forces isolation.
     const encWs = await fetch(`${url}/api/workspaces`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -457,13 +458,26 @@ test('Server persists Settings microVmMode, 3-tier upgrades, downgrade refusal, 
         id: 'ws-enc',
         name: 'Encrypted Business',
         isolationMode: 'encrypted-folder',
-        knowledgeMode: 'host', // Must be forced to 'isolated'
         computers: [{ computerId: 'local', allowWorkers: true }],
       }),
     }).then((r) => r.json());
     assert.equal(encWs.ok, true);
     assert.equal(encWs.workspace.isolationMode, 'encrypted-folder');
     assert.equal(encWs.workspace.knowledgeMode, 'isolated');
+    const encHost = await fetch(`${url}/api/workspaces/ws-enc`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ knowledgeMode: 'host' }),
+    }).then((r) => r.json());
+    assert.equal(encHost.ok, true);
+    assert.equal(encHost.workspace.knowledgeMode, 'host', 'explicit host choice is honored on a protected tier');
+    assert.equal(encHost.workspace.isolationMode, 'encrypted-folder', 'isolation tier unchanged');
+    const encBack = await fetch(`${url}/api/workspaces/ws-enc`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ knowledgeMode: 'isolated' }),
+    }).then((r) => r.json());
+    assert.equal(encBack.workspace.knowledgeMode, 'isolated');
 
     // API keyring lifecycle (never returns raw key bytes or wrapped ciphertext).
     const initRing = await fetch(`${url}/api/workspaces/ws-enc/encryption`, {

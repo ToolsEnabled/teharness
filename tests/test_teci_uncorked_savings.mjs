@@ -63,7 +63,7 @@ test('Uncorked workspace localization handles >45KB multi-file repos, includes c
   }), { scannedFiles: 13, latencyMs: 180 });
   assert.ok(hint && hint.includes('src/api-client.mjs') && hint.includes('export async function placeWorker'));
 
-  if (process.env.TEHARNESS_DISABLE_REMOTE_PROBES === '1') {
+  if (process.env.TEHARNESS_DISABLE_REMOTE_PROBES === '1' || !process.env.TECI_API_KEY) {
     fs.rmSync(dir, { recursive: true, force: true });
     t.skip('Live toolsenabled.ai TECI probe skipped when TEHARNESS_DISABLE_REMOTE_PROBES=1');
     return;
@@ -154,7 +154,7 @@ test('Uncorked workspace localization handles >45KB multi-file repos, includes c
 });
 
 test('Saver answers eligible Ask turns and leaves intervening Ask and Work turns with the selected provider', async (t) => {
-  if (process.env.TEHARNESS_DISABLE_REMOTE_PROBES === '1') {
+  if (process.env.TEHARNESS_DISABLE_REMOTE_PROBES === '1' || !process.env.TECI_API_KEY) {
     t.skip('Live toolsenabled.ai TECI probe skipped when TEHARNESS_DISABLE_REMOTE_PROBES=1');
     return;
   }

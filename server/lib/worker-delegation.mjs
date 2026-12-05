@@ -2,8 +2,8 @@
 export const RUN_TOKEN_HEADER = 'x-teharness-run-token';
 export const RUN_TOKEN_PATTERN = /^thrun_[A-Za-z0-9_-]{43}$/;
 export const DELEGATION_ENV = ['TEHARNESS_HUB_URL', 'TEHARNESS_LEAD_ID', 'TEHARNESS_RUN_TOKEN'];
-export const WORKER_LIMITS = Object.freeze({ maxWorkersPerLead: 3, maxWorkersPerTurn: 6 });
-export const WORKER_LIMIT_MAX = Object.freeze({ maxWorkersPerLead: 16, maxWorkersPerTurn: 64 });
+// Delegated workers have no count limit per lead or per turn (owner, 2026-12-05). How many run at once is
+// decided by the Fleet mode the person chose (Off admits none, Native one) and by measured capacity.
 export const WORKER_SUMMARY_LIMIT = 1600;
 
 export const RESOURCE_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -22,10 +22,6 @@ export function normalizeWorkerHubUrl(value) {
   } catch {
     return null;
   }
-}
-
-export function isWorkerLimit(key, value) {
-  return Number.isSafeInteger(value) && value >= 0 && value <= WORKER_LIMIT_MAX[key];
 }
 
 export function isTerminalWorkerStatus(status) {

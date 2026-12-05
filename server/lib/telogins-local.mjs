@@ -9,8 +9,9 @@
  */
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
-import { parseLocalJson, replacePrivateFile } from './local-json.mjs';
+import { parseLocalJson, readPrivateFile, replacePrivateFile } from './local-json.mjs';
 import os from 'node:os';
+import { requiresTeciApiKey, TECI_API_SIGNUP_URL } from './api-client.mjs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -795,7 +796,12 @@ export function createLocalTeloginsStore({
   let store;
   let unreadableSettings = false;
   function loadSettings() {
-    const parsed = parseLocalJson(fs.readFileSync(accessPath(filePath)));
+    // The file can hold provider API keys: read it only as a private file of this user (local-json.mjs).
+    const parsed = parseLocalJson(readPrivateFile(filePath, accessPath, {
+      repair: !readOnly,
+      onLoose: (mode) => console.warn(`[teharness] ${filePath} was readable by other users (mode ${mode.toString(8)})`
+        + `${readOnly ? '' : '; narrowed to 600'}. Rotate any API keys it holds if other people use this computer.`),
+    }));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid settings file');
     return normalizeLoadedStore(parsed, initialApiUrl, detectedClis);
   }
@@ -1044,11 +1050,14 @@ export function createLocalTeloginsStore({
         acc.cliDetected = false;
         acc.cliLocation = null;
         acc.lastCheckedAt = checkedAt;
+        const keyRequiredForUrl = requiresTeciApiKey(getApiUrl());
         if (!acc.enabled) {
           acc.health = 'disabled';
         } else if (limited) {
           acc.health = 'rate-limited';
-        } else if (isTeciApiEnabled() || hasTeciKey || localLlmReachable) {
+        } else if (isTeciApiEnabled() && keyRequiredForUrl && !hasTeciKey) {
+          acc.health = 'key-required';
+        } else if ((isTeciApiEnabled() && (!keyRequiredForUrl || hasTeciKey)) || hasTeciKey || localLlmReachable) {
           acc.health = 'healthy';
         } else {
           acc.health = 'fallback';
@@ -1197,12 +1206,15 @@ export function createLocalTeloginsStore({
         enabled: isTeciApiEnabled(),
         url: getApiUrl(),
         suggestedUrl: DEFAULT_TECI_API_URL,
+        signupUrl: TECI_API_SIGNUP_URL,
+        apiKeyRequired: requiresTeciApiKey(getApiUrl()),
+        keyMissing: Boolean(isTeciApiEnabled() && requiresTeciApiKey(getApiUrl()) && !effectiveKey),
         reachable: isTeciApiEnabled() ? teciApiReachable : null,
         keyConfigured: Boolean(effectiveKey),
         keyMasked: maskSecret(effectiveKey),
         keySource: getApiKeySource(),
         updatedAt: store.teciApiUpdatedAt || store.teciApiKeyUpdatedAt,
-        tierLabel: '$0 Free Research Preview (Opt-In, Closed-Source Hosted TECI)',
+        tierLabel: 'Free ToolsEnabled Account API Key (Opt-In, Hosted TECI)',
       },
       teciApiKey: {
         configured: Boolean(effectiveKey),

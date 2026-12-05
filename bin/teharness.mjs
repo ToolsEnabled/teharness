@@ -27,6 +27,7 @@ import { resolveAllDoctorModelTiers, DOCTOR_ROLES } from '../server/lib/doctor-e
 import { runProcess, RUN_OUTCOME, scrubSecrets } from '../server/lib/safety-guard.mjs';
 import { normalizeAppUrl, openAppWindow } from '../server/lib/app-launcher.mjs';
 import { migrateStateDirectory } from '../server/lib/state-migration.mjs';
+import { buildSavingsSnapshot, formatCliSavingsStatus } from '../server/lib/real-savings-meter.mjs';
 import {
   createConnectHubProxy, openSshHubTunnel, readRemoteHubConfig, validatePortNumber, writeRemoteHubConfig,
 } from '../server/lib/remote-tui.mjs';
@@ -40,7 +41,7 @@ function readPackageMeta() {
   try {
     return JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
   } catch {
-    return { name: '@toolsenabled/teharness', version: '0.1.0' };
+    return { name: '@toolsenabled/teharness', version: '0.2.0' };
   }
 }
 
@@ -140,6 +141,7 @@ Usage:
   teharness serve [options]    Start the shared REST + SSE hub in the foreground
   teharness run "<prompt>"     Send one prompt to a lead, wait for the reply, print it, and exit
   teharness doctor [options]   Check Node version, local CLIs, TELogins store & API health
+  teharness savings [--json]   Show real measured TECI offload & context-digest savings (isolated from Preview)
   teharness app [options]      Open the companion desktop GUI window (beta)
   teharness connectors [dir]   Print native MCP configuration for both bundled connectors
   teharness connector <name>   Start toolsengine [workspace], tevault, telogins, teci, knowledge, or microvm over stdio
@@ -304,6 +306,40 @@ async function launchTuiProcess(url, extraArgs = []) {
   let code;
   do { code = await launch(); } while (hotReload && code === 75 && !exiting);
   return code;
+}
+
+async function runSavings(flags) {
+  const host = flags.host || process.env.TEHARNESS_HOST || '127.0.0.1';
+  const port = Number.isFinite(flags.port) ? flags.port : (Number(process.env.TEHARNESS_PORT) || 45280);
+  const baseUrl = String(flags.url || `http://${host}:${port}`).replace(/\/+$/, '');
+  let snapshot = null;
+  try {
+    const res = await fetch(`${baseUrl}/api/savings`, { signal: AbortSignal.timeout(2500) });
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.schema === 'teharness.savings.snapshot.v1') snapshot = data;
+    }
+  } catch { /* fall back to persisted state file */ }
+
+  if (!snapshot) {
+    const stateDir = resolveHarnessStateDir();
+    const statePath = path.join(stateDir, 'harness-state.json');
+    let persisted = {};
+    try {
+      if (fs.existsSync(statePath)) persisted = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    } catch { /* default zero snapshot */ }
+    const telogins = createLocalTeloginsStore({ stateDir });
+    const apiEnabled = telogins.isTeciApiEnabled();
+    const polMode = String(persisted?.offloadPolicy?.mode || 'auto');
+    const apiActive = Boolean(apiEnabled && !['frontier-only', 'local-only', 'teci-local'].includes(polMode));
+    const savedNodes = Math.max(1, Math.min(256, Number(persisted?.teciNodesSaved ?? persisted?.teciNodes ?? 1) || 1));
+    snapshot = buildSavingsSnapshot({
+      state: persisted,
+      teciPolicy: { apiActive, savedNodes, effectiveNodes: apiActive ? savedNodes : 0 },
+      activeTeciNodes: 0,
+    });
+  }
+  console.log(formatCliSavingsStatus(snapshot, { json: Boolean(flags.json) }));
 }
 
 async function runDoctor(flags, meta) {
@@ -1303,6 +1339,8 @@ async function main() {
     else console.log(`${result.action}: ${result.source} → ${result.destination}`);
   } else if (command === 'doctor') {
     await runDoctor(flags, meta);
+  } else if (command === 'savings') {
+    await runSavings(flags);
   } else if (command === 'run') {
     await runOneShot(flags, passthrough);
   } else if (command === 'tui') {

@@ -27,4 +27,15 @@ for (const file of files.sort()) {
   console.error(`FAIL ${path.relative(ROOT, file)}\n${String(r.stderr).split('\n').slice(0, 5).join('\n')}`);
 }
 console.log(`syntax check: ${files.length - failed} of ${files.length} files pass`);
-process.exit(failed ? 1 : 0);
+// Every qualification that runs this check also proves the build can attach Knowledge to remote turns
+// (scripts/knowledge-attach-gate.mjs -> knowledgeAttachSelfCheck()). TEHARNESS_SKIP_KNOWLEDGE_GATE=1 skips it only
+// for syntax-only runs and is reported.
+let knowledgeGate = 0;
+if (process.env.TEHARNESS_SKIP_KNOWLEDGE_GATE === '1') {
+  console.log('knowledge attach gate: SKIPPED (TEHARNESS_SKIP_KNOWLEDGE_GATE=1)');
+} else {
+  const gate = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'knowledge-attach-gate.mjs')], { encoding: 'utf8', timeout: 120000 });
+  process.stdout.write(gate.stdout || '');
+  if (gate.status !== 0) { knowledgeGate = 1; process.stderr.write(String(gate.stderr || '').slice(-2000)); }
+}
+process.exit(failed || knowledgeGate ? 1 : 0);

@@ -57,3 +57,22 @@ test('a user-visible retired name fails the check and --apply renames only that 
     line.replace(`'${OLD} could`, `'TECI could`));
   assert.equal(rebrand(dir, '--check').status, 0);
 });
+
+test('D330 banned public phrases fail rebrand --check while TEHarness and TECI pass', t => {
+  const th = ['TECI', ' harness'].join('');
+  const tH = ['TECI', ' Harness'].join('');
+  const tDash = ['teci', '-harness'].join('');
+  const oe = ['offload', ' engine'].join('');
+  const dir = fixture({
+    'docs/bad.md': `Use ${th} or ${tH} (${tDash}) with the ${oe}.\n`,
+    'docs/good.md': 'Use TEHarness with the optional hosted TECI model API.\n',
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bad = rebrand(dir, '--check');
+  assert.equal(bad.status, 1, 'D330 banned phrases must fail --check');
+  assert.match(bad.stdout, /retired name left {2}docs\/bad\.md:1/);
+
+  fs.unlinkSync(path.join(dir, 'docs/bad.md'));
+  const good = rebrand(dir, '--check');
+  assert.equal(good.status, 0, good.stdout + good.stderr);
+});

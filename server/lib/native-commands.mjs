@@ -389,7 +389,7 @@ async function probeCodexCommands({ cwd, profileDir, timeoutMs = 8000, spawnImpl
     proc.stdin?.on('error', () => finish(base));
     proc.on('close', () => finish(base));
     try {
-      proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'teharness', version: '0.1.0' } } })}\n`);
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'teharness', version: '0.2.0' } } })}\n`);
     } catch {
       finish(base);
     }

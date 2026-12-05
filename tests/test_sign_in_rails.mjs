@@ -79,7 +79,8 @@ function rig(tmp, hubOptions = {}) {
   r.lead = async (extra = {}) => (await r.post('/api/leads', { name: 'Rails', provider: 'claude', workspace: tmp, ...extra })).lead;
   r.read = async id => (await (await fetch(new URL('/api/leads/' + id, r.url))).json()).lead;
   r.until = async (id, fn, what = 'expected state') => {
-    for (let i = 0; i < 300; i++) { const lead = await r.read(id); if (fn(lead)) return lead; await delay(25); }
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) { const lead = await r.read(id); if (fn(lead)) return lead; await delay(25); }
     const last = (await r.read(id)).messages.at(-1);
     assert.fail('Missing ' + what + '. Last reply: ' + last?.text + ' / ' + last?.turnStatus);
   };

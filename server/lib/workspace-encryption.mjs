@@ -1,6 +1,10 @@
 // Per-workspace authenticated encryption (AES-256-GCM + scrypt per-member key envelopes)
 // for TEHarness Tier-2 ("encrypted-folder") workspaces when MicroVM Mode is off.
 //
+// STATUS: only the keyring (init/grant/revoke/inspect) is used by the hub. sealWorkspaceFolder,
+// unlockWorkspaceFolder and runWithUnlockedFencedWorkspace are not called by any run, so a Tier-2
+// workspace's files stay plaintext on disk. Every label says so ("Fenced Folder ... not encrypted on disk").
+//
 // Security properties:
 //   - Every protected workspace gets a unique 256-bit Workspace Data Key (WDK).
 //   - Plaintext WDK is NEVER persisted; each authorized member receives an AES-256-GCM wrapped

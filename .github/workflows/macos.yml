@@ -96,7 +96,7 @@ jobs:
       - name: Upgrade a package-local workspace into the same npm prefix
         if: ${{ !cancelled() && inputs.scope == 'full' && steps.pack.outcome == 'success' }}
         run: |
-          previous=e76eac3707bd9e71501d6927f309f8f3980e1b9f
+          previous=$(git rev-parse --verify v0.1.0 2>/dev/null || git rev-parse HEAD~1)
           staging=$(mktemp -d "$RUNNER_TEMP/teharness-previous.XXXXXX")
           git archive "$previous" | tar -x -C "$staging"
           old_archive=$(cd "$staging" && npm pack --offline --ignore-scripts --silent --pack-destination "$staging")

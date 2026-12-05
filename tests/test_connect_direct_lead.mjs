@@ -47,6 +47,7 @@ async function startFakeConnectBroker() {
   };
 
   let holdNextSubmit = false;
+  const openStreams = new Set();
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
@@ -59,6 +60,18 @@ async function startFakeConnectBroker() {
       }
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
       const { op, pairId, params = {} } = body;
+      if (req.url === '/v1/device/events') {
+        // Reverse-MCP event stream for the hub's Knowledge mux (kept open; closed with the server).
+        res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        res.write('\n');
+        openStreams.add(res);
+        return;
+      }
+      if (req.url === '/v1/device/call' && (op === 'mcp.frame' || op === 'mcp.close')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, value: {} }));
+        return;
+      }
       if (req.url === '/v1/device/call') {
         if (op === 'status') {
           res.writeHead(200, { 'content-type': 'application/json' });
@@ -141,6 +154,8 @@ async function startFakeConnectBroker() {
     calls,
     setHoldNextSubmit(v) { holdNextSubmit = v; },
     async close() {
+      for (const r of openStreams) { try { r.end(); } catch {} }
+      server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
       fs.rmSync(tokenDir, { recursive: true, force: true });
     },
@@ -247,16 +262,18 @@ test('Connect workstation workspace & direct lead turns work with Antigravity, c
     });
     assert.equal(msg1Res.status, 200);
     const turn1 = await waitForLeadReady(baseUrl, leadId, 2);
+    // (2026-12-05) The Windows Connect runtime cannot carry MCP for Gemini/Antigravity, so a strict-Knowledge turn
+    // never runs it blind: it is skipped with a visible note and the turn runs on a provider that gets Knowledge.
     assert.match(turn1.lastAssistant.text, /DIRECT_OK/);
-    assert.match(turn1.lastAssistant.text, /prov=gemini/);
-    assert.match(turn1.lastAssistant.text, /model=gemini-4-neon-(?:high|xhigh)/);
+    assert.doesNotMatch(turn1.lastAssistant.text, /prov=gemini/);
+    assert.match(turn1.lastAssistant.text, /Antigravity on WORKSTATION-WIN cannot attach Knowledge \(win32_gemini_mcp_unsupported/);
 
     const submit1 = broker.calls.find((c) => c.method === 'submit');
     assert.ok(submit1, 'Expected direct Connect submit call');
-    assert.equal(submit1.args.contract.provider, 'gemini');
-    assert.equal(submit1.args.contract.vendorEffort, undefined);
-    assert.equal(submit1.args.mcpRunId, null, 'Windows Gemini submit must suppress reverse-MCP');
-    assert.equal(submit1.mcpServers, undefined);
+    assert.notEqual(submit1.args.contract.provider, 'gemini');
+    assert.ok(!broker.calls.some((c) => c.method === 'submit' && c.args?.contract?.provider === 'gemini'), 'Gemini never submitted on Windows');
+    assert.deepEqual(submit1.mcpServers, ['knowledge'], 'remote lead turn carries Knowledge');
+    assert.match(submit1.mcpRunId, /^wrun_/);
 
     // Switch lead to Claude and send a LONG (>4,000 char) follow-up prompt -> must NOT chop at 2,000 chars and must include prior turn!
     const switchRes = await fetch(`${baseUrl}/api/leads/${leadId}`, {
@@ -280,6 +297,7 @@ test('Connect workstation workspace & direct lead turns work with Antigravity, c
 
     const submits = broker.calls.filter((c) => c.method === 'submit');
     assert.equal(submits.length, 2);
+    assert.ok(submits.every((c) => Array.isArray(c.mcpServers) && c.mcpServers.includes('knowledge')), 'every remote turn carries Knowledge');
     const secondObjective = submits[1].args.contract.objective;
     assert.ok(secondObjective.length > 5000, `Expected unchopped objective > 5000 chars, got ${secondObjective.length}`);
     assert.ok(secondObjective.includes('MATH161A'), 'Expected prior turn handoff context in second turn');
@@ -293,7 +311,10 @@ test('Connect workstation workspace & direct lead turns work with Antigravity, c
       body: JSON.stringify({ text: 'hold this run until cancelled' }),
     });
     assert.equal(msg3Res.status, 200);
-    await new Promise((r) => setTimeout(r, 250));
+    const waitDeadline = Date.now() + 5000;
+    while (Date.now() < waitDeadline && broker.calls.filter((c) => c.method === 'submit').length < 3) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
     const stopRes = await fetch(`${baseUrl}/api/leads/${leadId}/interrupt`, {
       method: 'POST',
       headers: originHeaders,

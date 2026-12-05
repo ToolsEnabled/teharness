@@ -965,7 +965,7 @@ export function createCliDriver(provider, opts = {}) {
 
   async function openCodexThread(method, threadOpts) {
     if (!codexInit) {
-      codexInit = codexRequest('initialize', { clientInfo: { name: 'teharness', version: '0.1.0' } })
+      codexInit = codexRequest('initialize', { clientInfo: { name: 'teharness', version: '0.2.0' } })
         .then(() => writeJsonLine({ jsonrpc: '2.0', method: 'initialized', params: {} }));
     }
     await codexInit;

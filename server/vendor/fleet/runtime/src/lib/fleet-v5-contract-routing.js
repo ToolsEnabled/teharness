@@ -354,6 +354,10 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
     if (binding && row.binding !== binding) fail('FLEET_V5_COMPUTER_IDENTITY_CHANGED', 'The contract destination identity changed.');
     return row;
   }
+  // A destination refusal keeps the destination's own code (fleet-computer-transport.js refusalError,
+  // shape-checked there): FLEET_COMPUTER_CALL_REFUSED alone never said why a computer refused.
+  const peerError = error => ({ code: error?.code,
+    ...(typeof error?.destinationCode === 'string' && /^[A-Z][A-Z0-9_]{1,127}$/.test(error.destinationCode) ? { destinationCode: error.destinationCode } : {}) });
   const reachability = (row, state = row.reachable ? 'reachable' : 'unreachable', code) => ({ state,
     lastSeenAt: row.lastSeenAt || null, observedAt: now(), ...(code ? { code } : {}) });
   function unavailable(route, peer, outcome = 'unchanged', code = 'FLEET_V5_COMPUTER_UNREACHABLE') {
@@ -914,7 +918,7 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
       let data = {};
       if (peer.reachable && peer.enrolled !== false) {
         try { data = await transport.call(peer, 'options', forPeerOptions({ request: { ...args.request, computerId: peer.computerId } })); }
-        catch (error) { data = { error: { code: error.code } }; if (connectionError(error)) peer.reachable = false; }
+        catch (error) { data = { error: peerError(error) }; if (connectionError(error)) peer.reachable = false; }
       }
       computers.push({ ...data, computerId: peer.computerId, reachability: reachability(peer) });
     }
@@ -940,7 +944,7 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
           ? annotate(await transport.call(peer, 'library', { ...query, computerId: peer.computerId }), peer)
           : { computerId: peer.computerId, reachability: reachability(peer), complete: false };
       } catch (error) {
-        return { computerId: peer.computerId, complete: false, error: { code: error.code } };
+        return { computerId: peer.computerId, complete: false, error: peerError(error) };
       }
     }));
     const computers = [{ computerId: curLocalId, ...result }, ...peerRows];

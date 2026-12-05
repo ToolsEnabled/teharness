@@ -265,7 +265,7 @@ function resolveWorkerInstanceMcps({
       if (fs.existsSync(configFile)) {
         knowledge = {
           command: pythonBin,
-          args: ['-I', knowledgePy, '--config', configFile, '--owner-launch', '--actor-env'],
+          args: ['-I', '-B', knowledgePy, '--config', configFile, '--owner-launch', '--actor-env'],
           env: { TESI_LEAD_NAME: workerPrincipal },
         };
         mcpServers.knowledge = knowledge;
@@ -306,7 +306,7 @@ function resolveWorkerInstanceMcps({
         const workspaceTarget = scope?.fencedFolder || env?.TESI_WORKSPACE_FENCED_FOLDER || env?.TESI_WORKSPACE || instanceRoot;
         toolkits = {
           command: pythonBin,
-          args: ['-I', toolBin, 'mcp-hub'],
+          args: ['-I', '-B', toolBin, 'mcp-hub'],
           env: {
             TESI_WORKSPACE: workspaceTarget,
             ...vaultEnv,

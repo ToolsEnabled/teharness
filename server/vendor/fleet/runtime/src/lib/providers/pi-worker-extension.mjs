@@ -40,7 +40,7 @@ export function toolkitsMcpConfig(workspace, env = process.env) {
   }
   return {
     command: 'python3',
-    args: ['-I', bin, 'mcp-hub'],
+    args: ['-I', '-B', bin, 'mcp-hub'],
     env: {
       TESI_WORKSPACE: workspace,
       ...inherited,

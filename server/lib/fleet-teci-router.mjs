@@ -44,9 +44,11 @@ function resolveEffectiveTeciNodes(opts = {}) {
  * `fleet-v6-teci-split.js`'s Fleet-level write/architecture/high-stakes guards.
  */
 export function classifySubtaskWithFx(subtask = {}, opts = {}) {
-  const preset = normalizePreset(opts.preset ?? opts.activationPreset ?? 'auto');
+  const rawPreset = normalizePreset(opts.preset ?? opts.activationPreset ?? 'auto');
   const teciApiEnabled = Boolean(opts.teciApiEnabled === true);
   const effectiveTeciNodes = resolveEffectiveTeciNodes({ ...opts, teciApiEnabled });
+  const tesiWorkflow = Boolean(opts.tesiWorkflow === true);
+  const preset = (tesiWorkflow && rawPreset === 'auto' && teciApiEnabled && effectiveTeciNodes > 0) ? 'saver' : rawPreset;
 
   if (!teciApiEnabled || effectiveTeciNodes <= 0) {
     return {
@@ -66,6 +68,7 @@ export function classifySubtaskWithFx(subtask = {}, opts = {}) {
   // First check Fleet-level task classification (catches architecture, multi-file writes, high-stakes)
   const fleetCls = fleetSplit.classifyFleetNodeForTeci(subtask, {
     preset,
+    tesiWorkflow,
     teciApiEnabled,
     teciNodes: effectiveTeciNodes,
     policyMode: opts.policyMode,
@@ -189,13 +192,15 @@ export function buildQuotaSaverSplitPlan(contractOrGraph, opts = {}) {
   const preset = normalizePreset(opts.preset ?? opts.activationPreset ?? 'auto');
   const teciApiEnabled = Boolean(opts.teciApiEnabled === true);
   const effectiveTeciNodes = resolveEffectiveTeciNodes({ ...opts, teciApiEnabled });
+  const tesiWorkflow = Boolean(opts.tesiWorkflow === true);
 
   return fleetSplit.planQuotaSaverContractSplit(contractOrGraph, {
     ...opts,
     preset,
+    tesiWorkflow,
     teciApiEnabled,
     teciNodes: effectiveTeciNodes,
-    classifySubtask: (item, cOpts) => classifySubtaskWithFx(item, { ...cOpts, policyMode: opts.policyMode }),
+    classifySubtask: (item, cOpts) => classifySubtaskWithFx(item, { ...cOpts, tesiWorkflow, policyMode: opts.policyMode }),
   });
 }
 
@@ -258,7 +263,7 @@ export function packageSubtaskForTeci(node, { cwd = process.cwd(), dependencyOut
   }
 
   if (kind === 'digest-diff' && typeof workspaceAssist.readSafeLocalGitDiff === 'function') {
-    const diff = workspaceAssist.readSafeLocalGitDiff(cwd);
+    const diff = workspaceAssist.readSafeLocalGitDiff(cwd, { includeStagedFallback: true, query: objective });
     if (diff) {
       return guardPackagedPayload({
         ok: true,
@@ -284,6 +289,64 @@ export function packageSubtaskForTeci(node, { cwd = process.cwd(), dependencyOut
             : `List exports in this JavaScript code:\n\`\`\`js\n${f.content}\n\`\`\``,
           taskClass: 'code-micro',
           kind: 'inspect-code',
+        });
+      }
+    }
+  }
+
+  if (kind === 'lint-config' && typeof workspaceAssist.readSafeSingleCodeFile === 'function' && typeof workspaceAssist.buildConfigLintObjectiveForFile === 'function') {
+    const targetFile = node.targetFile
+      || (objective.match(/(?:\b[\w./-]+\.(?:ya?ml|toml|json|ndjson|jsonl|sql|graphql|gql|service|timer|socket|tf|hcl|conf)\b|(?:\b[\w./-]+\/)?(?:Dockerfile|Containerfile|(?:docker-)?compose\.ya?ml)\b)/i) || [])[0]
+      || null;
+    if (targetFile) {
+      const f = workspaceAssist.readSafeSingleCodeFile(targetFile, cwd);
+      if (f && f.content) {
+        const cfg = workspaceAssist.buildConfigLintObjectiveForFile(f.rel, f.content);
+        if (cfg && cfg.objective) {
+          return guardPackagedPayload({
+            ok: true,
+            objective: cfg.objective,
+            taskClass: cfg.taskClass || 'verify-draft',
+            kind: cfg.kind || 'lint-config',
+          });
+        }
+      }
+    }
+  }
+
+  if (kind === 'digest-test-log') {
+    const combinedLog = scrubSecrets(`${objective}${depBlock}`).slice(0, 96_000);
+    const hasTb = combinedLog.includes('Traceback (most recent call last):');
+    const prefix = /^(?:Summarize this test output|Triage this traceback):/i.test(combinedLog)
+      ? ''
+      : (hasTb ? 'Triage this traceback:\n' : 'Summarize this test output:\n');
+    return guardPackagedPayload({
+      ok: true,
+      objective: `${prefix}${combinedLog}`,
+      taskClass: 'triage',
+      kind: 'digest-test-log',
+    });
+  }
+
+  if ((kind === 'draft-tests' || kind === 'draft-docs' || kind === 'format-boilerplate') && typeof workspaceAssist.collectSafeWorkspaceFiles === 'function') {
+    const hasInlineCode = objective.includes('```') || objective.includes('{');
+    if (!hasInlineCode && cwd) {
+      const collected = workspaceAssist.collectSafeWorkspaceFiles(cwd, {
+        query: objective,
+        maxFiles: 8,
+        maxFileBytes: 8_000,
+        maxTotalBytes: 32_000,
+      });
+      const fileEntries = Object.entries(collected?.files || {});
+      if (fileEntries.length > 0) {
+        const ctxBlock = fileEntries
+          .map(([rel, body]) => `--- ${rel} ---\n${String(body).slice(0, 4000)}`)
+          .join('\n\n');
+        return guardPackagedPayload({
+          ok: true,
+          objective: scrubSecrets(`${objective}${depBlock}\n\nRead-only workspace excerpts (draft only, no edits):\n${ctxBlock}`).slice(0, 48_000),
+          taskClass: node.taskClass || (kind === 'draft-tests' ? 'verify-draft' : 'summarize'),
+          kind,
         });
       }
     }
@@ -334,6 +397,8 @@ export async function executeQuotaSaverSplitPlan({
   lead = null,
   signal = null,
   pollWaitMs = 20,
+  compressDependencyOutputs = undefined,
+  contextDigestThresholdChars = 2400,
 } = {}) {
   if (!plan || !Array.isArray(plan.nodes)) {
     throw new Error('executeQuotaSaverSplitPlan requires a valid split plan with nodes.');
@@ -350,6 +415,15 @@ export async function executeQuotaSaverSplitPlan({
   let peakTeciConcurrent = 0;
   let peakFrontierConcurrent = 0;
   let activeFrontierLocal = 0;
+  let teciTokensTotal = 0;
+  let frontierTokensTotal = 0;
+  let contextOriginalTokens = 0;
+  let contextCompressedTokens = 0;
+  let contextTokensSaved = 0;
+  let contextDigestCalls = 0;
+  const shouldCompressDeps = compressDependencyOutputs !== undefined
+    ? Boolean(compressDependencyOutputs)
+    : Boolean(plan?.tesiWorkflow || plan?.preset === 'saver');
 
   const acquireTeciSlot = async (nodeId) => {
     const slotKey = `teci-split:${runId}:${nodeId}`;
@@ -391,18 +465,129 @@ export async function executeQuotaSaverSplitPlan({
     return { admitted: false, reason: 'aborted', slotKey: null };
   };
 
+  const digestDependencyForFrontier = async (dep, targetNode) => {
+    const rawOut = String(dep?.output || '');
+    if (!shouldCompressDeps || !apiClient || rawOut.length < contextDigestThresholdChars) return dep;
+    if (rawOut.includes('<teci-context-digest ')) return dep;
+    const limit = Number(getEffectiveTeciNodes());
+    if (!Number.isSafeInteger(limit) || limit <= 0) return dep;
+    if (typeof workspaceAssist.buildContextDigestRequest !== 'function' || typeof workspaceAssist.formatContextDigestBlock !== 'function') return dep;
+
+    const req = workspaceAssist.buildContextDigestRequest(rawOut, {
+      kind: 'auto',
+      query: targetNode?.objective || targetNode?.title || '',
+      label: dep.id || 'upstream-output',
+      minChars: contextDigestThresholdChars,
+    });
+    if (!req) return dep;
+
+    const slot = await acquireTeciSlot(`digest-${targetNode?.id || 'node'}-${dep.id || 'dep'}`);
+    if (!slot.admitted) return dep;
+    let dRes = null;
+    try {
+      if (typeof apiClient.placeWorker === 'function') {
+        dRes = await apiClient.placeWorker({
+          contract: {
+            title: req.title,
+            objective: req.objective,
+            mode: 'READ',
+            touchedFiles: [],
+            checks: ['preflight-0-open', 'read-only-guard'],
+          },
+          mode: 'teci-api',
+          includePreview: true,
+          maxTokens: 2048,
+          timeoutMs: 12_000,
+          signal,
+        });
+      }
+    } catch {
+      dRes = { ok: false, fallback: true, reason: 'digest_call_error' };
+    } finally {
+      slot.release();
+    }
+
+    const rawDigest = String(dRes?.output ?? dRes?.text ?? '').trim();
+    const okApi = Boolean(dRes && dRes.ok === true && dRes.offload !== false && !dRes.fallback && !dRes.escalateFrontier && rawDigest);
+    if (!okApi) {
+      if (typeof recordRealOffloadOutcome === 'function') {
+        recordRealOffloadOutcome({ lead, offloaded: false, fallback: true, taskClass: 'summarize', latencyMs: dRes?.latencyMs });
+      }
+      return dep;
+    }
+    if (typeof fxContract.checkHostedAnswer === 'function') {
+      const checked = fxContract.checkHostedAnswer(req.objective, rawDigest);
+      if (checked?.reason) {
+        if (typeof recordRealOffloadOutcome === 'function') {
+          recordRealOffloadOutcome({ lead, offloaded: false, fallback: true, taskClass: 'summarize', latencyMs: dRes?.latencyMs });
+        }
+        return dep;
+      }
+    }
+    const formatted = workspaceAssist.formatContextDigestBlock(rawDigest, {
+      kind: req.kind,
+      schema: req.schema,
+      label: dep.id || req.label,
+      originalTokens: req.originalTokens,
+      latencyMs: dRes?.latencyMs || 0,
+    });
+    if (!formatted.ok || formatted.tokensSaved <= 0) {
+      if (typeof recordRealOffloadOutcome === 'function') {
+        recordRealOffloadOutcome({ lead, offloaded: false, fallback: true, taskClass: 'summarize', latencyMs: dRes?.latencyMs });
+      }
+      return dep;
+    }
+    contextDigestCalls += 1;
+    contextOriginalTokens += formatted.originalTokens;
+    contextCompressedTokens += formatted.compressedTokens;
+    contextTokensSaved += formatted.tokensSaved;
+    if (typeof recordRealOffloadOutcome === 'function') {
+      recordRealOffloadOutcome({
+        lead,
+        offloaded: true,
+        fallback: false,
+        isAssist: true,
+        isContextDigest: true,
+        originalTokens: formatted.originalTokens,
+        compressedTokens: formatted.compressedTokens,
+        contextTokensSaved: formatted.tokensSaved,
+        teciUsage: dRes.usage,
+        taskClass: req.taskClass || 'summarize',
+        latencyMs: dRes.latencyMs,
+      });
+    }
+    return {
+      ...dep,
+      digested: true,
+      originalTokens: formatted.originalTokens,
+      compressedTokens: formatted.compressedTokens,
+      tokensSaved: formatted.tokensSaved,
+      output: formatted.text,
+    };
+  };
+
   const runFrontier = async (node, depOutputs, { fallbackFrom = null, fallbackReason = null } = {}) => {
+    const effectiveDeps = (Array.isArray(depOutputs) && depOutputs.length > 0 && shouldCompressDeps)
+      ? await Promise.all(depOutputs.map((dep) => digestDependencyForFrontier(dep, node)))
+      : depOutputs;
     activeFrontierLocal += 1;
     if (activeFrontierLocal > peakFrontierConcurrent) peakFrontierConcurrent = activeFrontierLocal;
     try {
       const fRes = await executeFrontierNode({
         node,
         cwd: node.scope?.folder || cwd,
-        dependencyOutputs: depOutputs,
+        dependencyOutputs: effectiveDeps,
         fallbackFrom,
         fallbackReason,
         signal,
       });
+      const fTok = Math.max(
+        0,
+        Number(fRes?.usage?.total_tokens ?? fRes?.usage?.totalTokens ?? 0)
+        || ((Number(fRes?.usage?.prompt_tokens ?? fRes?.usage?.inputTokens ?? 0) || 0)
+          + (Number(fRes?.usage?.completion_tokens ?? fRes?.usage?.outputTokens ?? 0) || 0)),
+      );
+      frontierTokensTotal += fTok;
       return {
         id: node.id,
         title: node.title,
@@ -533,12 +718,17 @@ export async function executeQuotaSaverSplitPlan({
     }
 
     if (!rejectReason) {
+      const uIn = Math.max(0, Number(teciRes?.usage?.prompt_tokens ?? teciRes?.usage?.inputTokens ?? 0) || 0);
+      const uOut = Math.max(0, Number(teciRes?.usage?.completion_tokens ?? teciRes?.usage?.outputTokens ?? 0) || 0);
+      const uTot = Math.max(uIn + uOut, Number(teciRes?.usage?.total_tokens ?? teciRes?.usage?.totalTokens ?? 0) || 0);
+      teciTokensTotal += uTot;
       if (typeof onTeciSuccess === 'function') onTeciSuccess();
       if (typeof recordRealOffloadOutcome === 'function') {
         recordRealOffloadOutcome({
           lead,
           offloaded: true,
           fallback: false,
+          isWorkflowSubtask: true,
           teciUsage: teciRes.usage,
           taskClass: packaged.taskClass || node.taskClass || 'verify-draft',
           latencyMs: teciRes.latencyMs,
@@ -573,6 +763,7 @@ export async function executeQuotaSaverSplitPlan({
         lead,
         offloaded: false,
         fallback: true,
+        isWorkflowSubtask: true,
         taskClass: teciRes?.escalateFrontier ? 'high-stakes' : (packaged.taskClass || node.taskClass || 'verify-draft'),
         latencyMs: teciRes?.latencyMs,
       });
@@ -657,6 +848,16 @@ export async function executeQuotaSaverSplitPlan({
       peakTeciConcurrent,
       peakFrontierConcurrent,
       effectiveTeciNodesLimit: Number(getEffectiveTeciNodes()) || 0,
+      teciTokensTotal,
+      frontierTokensTotal,
+      contextDigestCalls,
+      contextOriginalTokens,
+      contextCompressedTokens,
+      contextTokensSaved,
+      frontierTokensSaved: teciTokensTotal + contextTokensSaved,
+      estimatedQuotaPreservedPct: (frontierTokensTotal + teciTokensTotal + contextTokensSaved) > 0
+        ? Number((((teciTokensTotal + contextTokensSaved) / (frontierTokensTotal + teciTokensTotal + contextTokensSaved)) * 100).toFixed(1))
+        : (orderedResults.length > 0 ? Math.round((teciCompleted / orderedResults.length) * 100) : 0),
     },
   };
 }

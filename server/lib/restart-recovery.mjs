@@ -194,6 +194,16 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
       const orphanUnconfirmed = unresolvedRuns.has(turn?.id)
         || (turn?.watchdog?.pending === true && turn.watchdog.remoteStopped === false);
       const watchdogDispatched = turn?.watchdog?.pending === false;
+      // A remote lead's saved lease: the old remote CLI may still be running after the local SSH client died.
+      // The recovered turn stays queued, and the hub holds it until that run is confirmed stopped (drainLeadQueue).
+      const lease = lead.inflight?.remoteLease;
+      if (lease?.computerId && !lease.stoppedAt) {
+        const { computerId, sshTarget, identity = null, leaseMs, at } = lease;
+        lead.pendingRemoteStops = [...(lead.pendingRemoteStops || []), {
+          computerId, sshTarget, identity, leaseMs, at, lostAt: new Date().toISOString(), turnId: turn?.id || null,
+          lastStop: 'hub-restarted',
+        }];
+      }
       const replayable = !watchdogDispatched && typeof turn?.prompt === 'string' && Boolean(turn.prompt.trim())
         && turn.execMode === state.execMode && !turn.externalApi && !orphanUnconfirmed && !approvalExpired;
       const note = watchdogDispatched
@@ -232,7 +242,7 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
         if (isPrimary && collapsedCount > 1) message.restartCollapseCount = collapsedCount;
       }
       if (retry) {
-        const { prompt, ...receipt } = turn;
+        const { prompt, remoteLease, ...receipt } = turn;
         lead.queue ??= [];
         const recoveredItem = {
           ...receipt, id: receipt.id || `q_${randomUUID()}`, text: prompt, at: receipt.at || new Date().toISOString(),

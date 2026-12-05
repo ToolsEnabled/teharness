@@ -2,7 +2,7 @@
 /**
  * teharness-tui.mjs — Flagship TEHarness open multi-lead harness Terminal UI
  *
- * Evolved from TECI harness Terminal UI V4.2 (Deep Midnight Obsidian + Aurora TE
+ * Evolved from TEHarness Terminal UI V4.2 (Deep Midnight Obsidian + Aurora TE
  * emblem + Bento glass + 2-axis Effort × Speed dock + SGR mouse + floating modals) into
  * full TEHarness:
  *   - Direct user-spawned Individual Leads (Antigravity agy-acp, Codex, Grok, Claude, TECI)
@@ -635,10 +635,12 @@ function sliceCells(plain, startCell, endCell) {
   return out;
 }
 
-// True while a frame for any view except the Hero is being built: every cell then carries its own background on
-// the dark theme as well, so the terminal's own colour never shows through as strips beside cards and messages.
-// The Hero screen is locked byte-for-byte and keeps its original output.
-let paintEveryCell = false;
+// True while a frame for any view except the Hero is being built. The Hero screen is locked byte-for-byte, so the
+// finishing rules below apply only outside it:
+//  - every cell carries its own background on the dark theme as well (the light theme always did), so the
+//    terminal's own colour never shows through as strips beside cards and messages;
+//  - a card row that is too long ends with … instead of stopping mid-word.
+let outsideHero = false;
 
 function padCell(ansiStr, width, bgFill = C.bgMain) {
   const origLen = cellLen(ansiStr);
@@ -652,7 +654,7 @@ function padCell(ansiStr, width, bgFill = C.bgMain) {
     clipped = ansiStr;
     clippedLen = origLen;
   }
-  if ((activePaletteMode === 'light' || paintEveryCell) && bgFill) {
+  if ((activePaletteMode === 'light' || outsideHero) && bgFill) {
     // Guarantee every cell carries an explicit background (zero terminal bleed-through after RST!)
     clipped = clipped.replace(/\x1b\[0m(?!\x1b\[48;2;)/g, `\x1b[0m${bgFill}`);
     if (!clipped.startsWith('\x1b[48;2;')) clipped = `${bgFill}${clipped}`;
@@ -3263,12 +3265,37 @@ function syncPasskeyModalFromState(next) {
       attachedComputerNames: prevW.attachedComputerNames || [],
     };
   });
+  const devById = new Map(nextDevices.map((d) => [d.id, d]));
+  const wsById = new Map(nextWorkspaces.map((w) => [w.id, w]));
+  const prevRows = Array.isArray(ui.passkeyModalData.rows) ? ui.passkeyModalData.rows : null;
+  const nextRows = prevRows
+    ? prevRows.map((row) => {
+        const d = devById.get(row.computerId || row.id);
+        const w = wsById.get(row.workspaceId);
+        return {
+          ...row,
+          ...(w ? {
+            policy: w.policy,
+            workspaceTargetEnabled: Boolean(w.targetEnabled),
+            workspaceEffectiveAllowed: Boolean(w.effectiveAllowed),
+          } : {}),
+          ...(d ? {
+            isSource: Boolean(d.isSource),
+            targetEnabled: Boolean(d.targetEnabled),
+            effectiveTargetEnabled: Boolean(d.effectiveTargetEnabled),
+            enabledViaWorkspace: Boolean(d.enabledViaWorkspace),
+            relayConnected: Boolean(d.relayConnected),
+          } : {}),
+        };
+      })
+    : undefined;
   ui.passkeyModalData = {
     ...ui.passkeyModalData,
     ...pub,
     scopeMode,
     devices: nextDevices,
     workspaces: nextWorkspaces,
+    ...(nextRows ? { rows: nextRows } : {}),
   };
 }
 
@@ -3277,14 +3304,27 @@ function applyHubState(next) {
   const prevLeadCount = Array.isArray(ui.server?.leads) ? ui.server.leads.length : 0;
   const prevTouchReq = Boolean(ui.server?.passkeySharing?.touchRequired);
   // An optimistic unread edit must not modify the stream's base for its next patch.
-  ui.server = { ...next, leads: next.leads.map(lead => ({ ...lead })) };
+  const pendingOptimisticPk = ui.passkeyModalBusy && ui.server?.passkeySharing
+    ? {
+        ...ui.server.passkeySharing,
+        ...(next.passkeySharing ? {
+          touchRequired: next.passkeySharing.touchRequired,
+          touchLine: next.passkeySharing.touchLine,
+        } : {}),
+      }
+    : null;
+  ui.server = {
+    ...next,
+    leads: next.leads.map(lead => ({ ...lead })),
+    ...(pendingOptimisticPk ? { passkeySharing: pendingOptimisticPk } : {}),
+  };
   if (next.passkeySharing?.touchRequired && !prevTouchReq) {
     setToast(`◆ ${next.passkeySharing.touchLine || 'Touch your security key to continue'}`, 'amber', 8000);
   }
   if (next.telogins) {
     ui.teloginsData = { ...next.telogins, apiStatus: next.apiStatus, apiClient: next.apiClient };
   }
-  syncPasskeyModalFromState(ui.server);
+  if (!pendingOptimisticPk) syncPasskeyModalFromState(ui.server);
   if (ui.modal === 'computers' && !ui.computersModalBusyId) {
     ui.computersModalData = buildComputersModalRows(next.fleet || null, ui.lastConnectedDevices || ui.systemConnectDevices || null);
     if (ui.computersModalData.length) {
@@ -4136,8 +4176,15 @@ async function setOffloadMode(id) {
   const on = id === 'on';
   try {
     await apiCall('/api/settings', 'POST', { offloadMode: on ? 'auto' : 'frontier-only', teciApiEnabled: on });
-    setToast(on ? 'TECI API ON · free · t(x) picks which tasks (Alt+T · Alt+R)' : 'TECI API OFF · every worker runs on your CLI subscriptions',
-      on ? 'mint' : 'amber', 2600);
+    const tl = getTeloginsModel();
+    const needsKey = on && !tl.keyConfigured && /toolsenabled\.ai/i.test(String(tl.engine?.teciApiUrl || 'https://toolsenabled.ai/api/v1/teci'));
+    setToast(
+      needsKey
+        ? 'TECI API ON (0n until key set) · press Alt+A -> k · free key: toolsenabled.ai/account/#teci-api'
+        : (on ? 'TECI API ON · free · t(x) picks which tasks (Alt+T · Alt+R)' : 'TECI API OFF · every worker runs on your CLI subscriptions'),
+      needsKey ? 'amber' : (on ? 'mint' : 'amber'),
+      needsKey ? 4200 : 2600,
+    );
     scheduleRender();
   } catch (e) {
     setToast(e.message, 'rose');
@@ -4474,18 +4521,26 @@ async function openPasskeyModal() {
   await refreshPasskeyModal();
 }
 
+let passkeyMutationGen = 0;
 async function refreshPasskeyModal({ silent = false } = {}) {
   if (!silent) ui.passkeyModalLoading = true;
   ui.passkeyModalError = null;
+  const startGen = passkeyMutationGen;
   scheduleRender();
   try {
     const res = await apiCall('/api/passkey-sharing', 'GET');
     if (res?.passkeySharing) {
-      ui.passkeyModalData = res.passkeySharing;
-      const list = res.passkeySharing.scopeMode === 'workspaces'
-        ? (Array.isArray(res.passkeySharing.workspaces) ? res.passkeySharing.workspaces : [])
-        : (Array.isArray(res.passkeySharing.devices) ? res.passkeySharing.devices : []);
-      if (list.length) ui.modalIdx = Math.max(0, Math.min(list.length - 1, ui.modalIdx));
+      if (!ui.passkeyModalBusy && passkeyMutationGen === startGen) {
+        ui.passkeyModalData = res.passkeySharing;
+        if (ui.server) ui.server.passkeySharing = res.passkeySharing;
+        const list = res.passkeySharing.scopeMode === 'workspaces'
+          ? (Array.isArray(res.passkeySharing.workspaces) ? res.passkeySharing.workspaces : [])
+          : (Array.isArray(res.passkeySharing.devices) ? res.passkeySharing.devices : []);
+        if (list.length) ui.modalIdx = Math.max(0, Math.min(list.length - 1, ui.modalIdx));
+      } else if (!ui.passkeyModalData) {
+        ui.passkeyModalData = res.passkeySharing;
+        syncPasskeyModalFromState(ui.server);
+      }
     }
   } catch (err) {
     ui.passkeyModalError = err.message || 'Could not load passkey sharing status';
@@ -4563,21 +4618,24 @@ let passkeyMutationChain = Promise.resolve();
 async function mutatePasskeySharing(body, toastLabel = null) {
   const backupServerPk = ui.server?.passkeySharing ? structuredClone(ui.server.passkeySharing) : null;
   const backupModalPk = ui.passkeyModalData ? structuredClone(ui.passkeyModalData) : null;
+  passkeyMutationGen += 1;
   applyOptimisticPasskeyMutation(body);
   ui.passkeyModalBusy = true;
   scheduleRender();
   const run = passkeyMutationChain.catch(() => {}).then(async () => {
     const res = await apiCall('/api/passkey-sharing', 'POST', body);
-    if (res?.passkeySharing) {
+    const isLatest = passkeyMutationChain === run;
+    if (res?.passkeySharing && isLatest) {
       ui.passkeyModalData = res.passkeySharing;
+      if (ui.server) ui.server.passkeySharing = res.passkeySharing;
       const list = res.passkeySharing.scopeMode === 'workspaces'
         ? (Array.isArray(res.passkeySharing.workspaces) ? res.passkeySharing.workspaces : [])
         : (Array.isArray(res.passkeySharing.devices) ? res.passkeySharing.devices : []);
       if (list.length) ui.modalIdx = Math.max(0, Math.min(list.length - 1, ui.modalIdx));
     }
-    if (ui.modal === 'computers') await refreshComputersModal({ silent: true });
+    if (isLatest && ui.modal === 'computers') await refreshComputersModal({ silent: true });
     if (toastLabel) setToast(toastLabel, 'mint', 2800);
-    else if (res?.passkeySharing) {
+    else if (res?.passkeySharing && isLatest) {
       const rpk = res.passkeySharing;
       const scopeDesc = rpk.scopeMode === 'workspaces'
         ? `${(rpk.targetWorkspaceIds || []).length} workspace(s)`
@@ -4589,8 +4647,10 @@ async function mutatePasskeySharing(body, toastLabel = null) {
   try {
     await run;
   } catch (err) {
-    if (ui.server && backupServerPk) ui.server = { ...ui.server, passkeySharing: backupServerPk };
-    if (backupModalPk) ui.passkeyModalData = backupModalPk;
+    if (passkeyMutationChain === run) {
+      if (ui.server && backupServerPk) ui.server = { ...ui.server, passkeySharing: backupServerPk };
+      if (backupModalPk) ui.passkeyModalData = backupModalPk;
+    }
     setToast(`Passkey update failed: ${err.message}`, 'rose', 3200);
   } finally {
     if (passkeyMutationChain === run) ui.passkeyModalBusy = false;
@@ -5021,6 +5081,7 @@ function getLeadTokensUsed(lead) {
 }
 
 function hostedWorkerEnabled(st = ui.server) {
+  if (st?.teciApiKeyMissing === true || st?.apiStatus === 'key-required' || st?.apiStatus === 'invalid-key') return false;
   const optedIn = st?.teciApiEnabled ?? st?.apiClient?.teciApiEnabled ?? st?.offloadPolicy?.teciApiEnabled
     ?? st?.doctrine?.optIns?.teciApi ?? ui.teloginsData?.teciApi?.enabled;
   return st?.execMode === 'live-cli' && Boolean(optedIn)
@@ -5063,6 +5124,14 @@ function getHonestEngineSummary(st = ui.server, tl = null) {
     modeLabel = byoLocalReachable ? 'BYO Local Live' : 'BYO Local Opt-In';
     shortLabel = 'BYO Local';
     tone = byoLocalReachable ? 'white' : 'amber';
+  } else if (s.teciApiKeyMissing === true || s.apiStatus === 'key-required') {
+    modeLabel = 'TECI Key Required (0n · toolsenabled.ai/account/#teci-api)';
+    shortLabel = 'TECI Key Req';
+    tone = 'amber';
+  } else if (s.apiStatus === 'invalid-key') {
+    modeLabel = 'TECI Invalid Key (0n · Alt+A -> k)';
+    shortLabel = 'TECI Bad Key';
+    tone = 'amber';
   } else if (hostedWorkerEnabled(s)) {
     if (teciApiReachable === false) {
       modeLabel = 'TECI API Offline';
@@ -5379,8 +5448,14 @@ async function toggleTeciApiOptIn() {
   const nextEnabled = !eng.teciApiEnabled;
   try {
     await apiCall('/api/telogins', 'POST', { action: 'set_teci_api', enabled: nextEnabled, apiUrl: eng.teciApiUrl });
-    setToast(nextEnabled ? `Opt-In TECI API ENABLED (${eng.teciApiUrl})` : 'Opt-In TECI API DISABLED · Direct CLIs only (TECI Off)',
-      nextEnabled ? 'mint' : 'amber', 2600);
+    const needsKey = nextEnabled && !tl.keyConfigured && /toolsenabled\.ai/i.test(String(eng.teciApiUrl || ''));
+    setToast(
+      needsKey
+        ? 'TECI API ON (0n until key set) · press k to paste free key from toolsenabled.ai/account/#teci-api'
+        : (nextEnabled ? `Opt-In TECI API ENABLED (${eng.teciApiUrl})` : 'Opt-In TECI API DISABLED · Direct CLIs only (TECI Off)'),
+      needsKey ? 'amber' : (nextEnabled ? 'mint' : 'amber'),
+      needsKey ? 4200 : 2600,
+    );
     scheduleRender();
   } catch (err) {
     setToast(err.message, 'rose');
@@ -5413,7 +5488,7 @@ async function saveTeciApiKey(rawKey) {
 async function clearTeciApiKey() {
   try {
     await apiCall('/api/telogins', 'POST', { action: 'clear_api_key' });
-    setToast('TECI_API_KEY cleared · TECI stays free', 'amber', 2600);
+    setToast('TECI_API_KEY cleared (0n on hosted TECI) · free key: toolsenabled.ai/account/#teci-api', 'amber', 3200);
     scheduleRender();
   } catch (e) {
     setToast(`Clear API key failed: ${e.message}`, 'rose');
@@ -6536,18 +6611,51 @@ function renderTopChrome(W) {
   let activeStart = 14;
   let activeLen = 7;
 
+  // Tab names always show whole. A terminal too narrow for the usual row loses the gaps between tabs first, then
+  // the wordmark shrinks to "TE", then it is left out. Narrower still, the row shows the tabs around the open one
+  // and marks the tabs off either edge with ‹ ›.
+  const tabCells = VIEWS.map((t) => ({ t, text: ` ${t.label} `, w: t.label.length + 2 }));
+  const tabsW = (gapW) => tabCells.reduce((acc, c) => acc + c.w + gapW, 0);
+  let tabGap = 1;
+  let shownTabs = tabCells;
+  let moreLeft = false;
+  let moreRight = false;
+  if (13 + tabsW(1) > W) {
+    tabGap = 0;
+    if (13 + tabsW(0) > W) {
+      const shortBrand = 6 + tabsW(0) <= W;
+      left = shortBrand ? `${C.bgBar}  ${C.mintBr}${BOLD}TE${RST}${C.bgBar}  ` : `${C.bgBar}`;
+      col = shortBrand ? 7 : 1;
+      if (!shortBrand && tabsW(0) > W) {
+        const openIdx = Math.max(0, tabCells.findIndex((c) => c.t.id === ui.view));
+        let lo = openIdx;
+        let hi = openIdx;
+        let used = tabCells[openIdx].w;
+        const fits = (extra, l, h) => used + extra + (l > 0 ? 1 : 0) + (h < tabCells.length - 1 ? 1 : 0) <= W;
+        for (;;) {
+          if (hi + 1 < tabCells.length && fits(tabCells[hi + 1].w, lo, hi + 1)) { hi += 1; used += tabCells[hi].w; continue; }
+          if (lo > 0 && fits(tabCells[lo - 1].w, lo - 1, hi)) { lo -= 1; used += tabCells[lo].w; continue; }
+          break;
+        }
+        shownTabs = tabCells.slice(lo, hi + 1);
+        moreLeft = lo > 0;
+        moreRight = hi < tabCells.length - 1;
+      }
+    }
+  }
+
   const inactiveTabCol = isHero ? C.muted : RD.muted;
-  for (const t of VIEWS) {
+  if (moreLeft) { left += `${C.bgBar}${inactiveTabCol}‹`; col += 1; }
+  for (const { t, text: textPlain, w } of shownTabs) {
     const active = ui.view === t.id;
-    const textPlain = ` ${t.label} `;
-    const w = textPlain.length;
     if (active) { activeStart = col; activeLen = w; }
     registerHit(1, col, col + w - 1, () => { ui.view = t.id; ui.scrollOffset = 0; scheduleRender(); }, t.label);
     left += active
-      ? `${C.bgCardHi}${C.white}${BOLD}${textPlain}${RST}${C.bgBar} `
-      : `${C.bgBar}${inactiveTabCol}${textPlain}${RST}${C.bgBar} `;
-    col += w + 1;
+      ? `${C.bgCardHi}${C.white}${BOLD}${textPlain}${RST}${C.bgBar}${' '.repeat(tabGap)}`
+      : `${C.bgBar}${inactiveTabCol}${textPlain}${RST}${C.bgBar}${' '.repeat(tabGap)}`;
+    col += w + tabGap;
   }
+  if (moreRight) left += `${C.bgBar}${inactiveTabCol}›`;
 
   // Serene Top Bar: Collective white offload pill (or honest live-engine pill in live-cli) + primary white + New CTA + Live status
   const m = st?.offloadPolicy?.metrics || {};
@@ -6618,6 +6726,8 @@ function renderTopChrome(W) {
     }
     pieces.splice(dropIdx, 1);
   }
+  // The last pill left is shown whole or not at all (a "Needs you" count then gets its own row below).
+  if (pieces.length === 1 && leftW + 1 + cellLen(pieces[0].plain) + 1 > W) pieces = [];
 
   const rightW = pieces.reduce((acc, p) => acc + cellLen(p.plain) + 1, 0);
   const gap = Math.max(1, W - leftW - rightW);
@@ -7341,9 +7451,15 @@ function renderSideLeadsColumn(sideW, H, startRow) {
   const inputRow = startRow + lines.length;
   localHits.push({ row: inputRow, lx1: 1, lx2: sideW - 1, action: focusSideLead, label: `InputSide:${lead.name}` });
   const barBudget = Math.max(10, sideW - 5);
+  // The bar names the side lead whole: its wording gets shorter before the name does.
+  const barText = (isTargeted
+    ? [`▸ TARGETED · type below → ${lead.name}`, `▸ TARGETED → ${lead.name}`]
+    : [`▸ Click / Tab · chat w/ ${lead.name}`, `▸ Tab · chat w/ ${lead.name}`, `▸ Tab → ${lead.name}`]
+  ).find((txt) => cellLen(txt) <= barBudget);
+  const barFallback = isTargeted ? `▸ TARGETED → ${lead.name}` : `▸ Tab → ${lead.name}`;
   const promptHint = isTargeted
-    ? `${C.bgLit}  ${C.white}${BOLD}${truncPlain(`▸ TARGETED · type below → ${lead.name}`, barBudget)}${RST}`
-    : `${C.bgCard}  ${RD.muted}${truncPlain(`▸ Click / Tab · chat w/ ${lead.name}`, barBudget)}${RST}`;
+    ? `${C.bgLit}  ${C.white}${BOLD}${barText || truncPlain(barFallback, barBudget)}${RST}`
+    : `${C.bgCard}  ${RD.muted}${barText || truncPlain(barFallback, barBudget)}${RST}`;
   pushRow(promptHint, isTargeted ? C.bgLit : C.bgCard, paneSep);
 
   while (lines.length < H) pushRow('', C.bgSide);
@@ -7353,6 +7469,39 @@ function renderSideLeadsColumn(sideW, H, startRow) {
 // ---------------------------------------------------------------------------
 // Rendering — Center Stage Views (Leads Chat, Workers DAG, Diffs, Offload, System)
 // ---------------------------------------------------------------------------
+// A row that does not fit ends with … so a cut is never read as the whole text. Rows that only run over with
+// trailing blanks are clipped as before.
+function fitRowEllipsis(ansiStr, width) {
+  if (cellLen(ansiStr) <= width) return ansiStr;
+  if (cellLen(stripAnsi(ansiStr).trimEnd()) <= width) return truncAnsi(ansiStr, width);
+  return `${truncAnsi(ansiStr, Math.max(0, width - 1))}…`;
+}
+
+// Joins as many whole parts as fit the width, so a list of facts never stops mid-fact. A trailing … marks parts
+// that were left out when there is room for it.
+function joinFitting(parts, sep, width) {
+  const sepW = cellLen(sep);
+  let out = '';
+  let used = 0;
+  let shown = 0;
+  for (const part of parts) {
+    const need = (shown ? sepW : 0) + cellLen(part);
+    if (used + need > width) break;
+    out += (shown ? sep : '') + part;
+    used += need;
+    shown += 1;
+  }
+  if (!shown) return parts.length ? fitRowEllipsis(parts[0], width) : '';
+  if (shown < parts.length && used + 2 <= width) out += ' …';
+  return out;
+}
+
+// Cell-aware padEnd for plain text (String.padEnd counts UTF-16 units, which misaligns wide characters).
+function padPlain(str, width) {
+  const s = String(str ?? '');
+  return s + ' '.repeat(Math.max(0, width - cellLen(s)));
+}
+
 function renderCard(W, titleAnsi, rightAnsi, bodyRows, margin = 2, borderCol = C.border) {
   const cardW = Math.max(28, W - margin * 2);
   const innerW = cardW - 4;
@@ -7361,14 +7510,15 @@ function renderCard(W, titleAnsi, rightAnsi, bodyRows, margin = 2, borderCol = C
   const rW = cellLen(rightAnsi || '');
   const hdr = (rightAnsi && tW + 1 + rW <= innerW)
     ? `${titleAnsi}${C.bgCardTop}${' '.repeat(innerW - tW - rW)}${rightAnsi}`
-    : truncAnsi(titleAnsi, innerW);
+    : (outsideHero ? fitRowEllipsis(titleAnsi, innerW) : truncAnsi(titleAnsi, innerW));
   const out = [
     padCell(`${padM}${borderCol}╭${'─'.repeat(cardW - 2)}╮`, W, C.bgMain),
     padCell(`${padM}${borderCol}│${C.bgCardTop} ${padCell(hdr, innerW, C.bgCardTop)}${C.bgCardTop} ${C.bgMain}${borderCol}│`, W, C.bgMain),
     padCell(`${padM}${borderCol}├${C.borderLo}${'─'.repeat(cardW - 2)}${borderCol}┤`, W, C.bgMain),
   ];
   for (const r of bodyRows) {
-    out.push(padCell(`${padM}${borderCol}│${C.bgCard} ${padCell(r, innerW, C.bgCard)}${C.bgCard} ${C.bgMain}${borderCol}│`, W, C.bgMain));
+    const row = outsideHero ? fitRowEllipsis(r, innerW) : r;
+    out.push(padCell(`${padM}${borderCol}│${C.bgCard} ${padCell(row, innerW, C.bgCard)}${C.bgCard} ${C.bgMain}${borderCol}│`, W, C.bgMain));
   }
   out.push(padCell(`${padM}${borderCol}╰${'─'.repeat(cardW - 2)}╯`, W, C.bgMain));
   return out;
@@ -7668,9 +7818,12 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     const askRowY = startRow + fixedTop.length;
     const approvePlain = ' ✓ Approve ';
     const approveBtn = `${C.bgPrimary}${C.inkDark}${BOLD}${approvePlain}${RST}`;
-    const askPrefix = `  ▲ ASK ${pendingAsk.worker}: `;
-    const sumBudget = Math.max(12, W - cellLen(askPrefix) - cellLen(approvePlain) - 4);
-    const askTxt = `  ${C.amber}${BOLD}▲ ASK${RST}${C.bgAmber} ${C.white}${pendingAsk.worker}:${RD.text} ${truncPlain(pendingAsk.summary, sumBudget)}`;
+    // Worker name and summary share the room left of the button; on a narrow terminal the name is shortened too.
+    const askRoom = W - 8 - 2 - cellLen(approvePlain) - 4;
+    const askWorker = String(pendingAsk.worker ?? '');
+    const askWorkerW = Math.min(cellLen(askWorker), Math.max(6, askRoom - 12));
+    const sumBudget = Math.max(0, askRoom - askWorkerW);
+    const askTxt = `  ${C.amber}${BOLD}▲ ASK${RST}${C.bgAmber} ${C.white}${truncPlain(askWorker, askWorkerW)}:${RD.text} ${truncPlain(pendingAsk.summary, sumBudget)}`;
     const agap = Math.max(1, W - cellLen(askTxt) - cellLen(approvePlain) - 2);
     localHits.push({
       row: askRowY,
@@ -8216,15 +8369,23 @@ function renderWorkersView(W, H, startRow, colOffset) {
     const wideDag = cardInnerW >= 82;
     const hosted = hostedWorkerEnabled();
     const btnTeciPlain = hosted ? (wideDag ? ' Hosted TECI (Alt+D) ' : ' TECI (Alt+D) ') : '';
-    const btnDispPlain = ' Dispatch Local Worker (d) ';
+    // The lead's name comes before the button's wording: the dispatch button takes its short label when the long
+    // one would cut the name, and is left out (d still dispatches) when even that leaves under 8 cells of name.
+    const dagTitleLead = wideDag ? 'FLEET V6 WORKER DAG — ' : 'WORKER DAG — ';
+    const dagNameUpper = String(lead.name ?? '').toUpperCase();
+    const dagNameNeed = cellLen(dagNameUpper);
+    const dagNameRoom = (dispPlain) => cardInnerW - 2 - cellLen(dagTitleLead) - 1 - (hosted ? cellLen(btnTeciPlain) + 1 : 0) - cellLen(dispPlain);
+    const btnDispLong = ' Dispatch Local Worker (d) ';
+    const btnDispShort = ' Dispatch (d) ';
+    const btnDispPlain = dagNameRoom(btnDispLong) >= Math.min(dagNameNeed, 24) ? btnDispLong : btnDispShort;
+    const showDagBtns = Boolean(targetComp) && dagNameRoom(btnDispPlain) >= Math.min(dagNameNeed, 8);
     const teciButton = hosted ? `${C.bgPill}${C.white}${BOLD}${btnTeciPlain}${RST}${C.bgCardTop} ` : '';
-    const btnGroup = targetComp ? `${teciButton}${C.bgPrimary}${C.inkDark}${BOLD}${btnDispPlain}${RST}` : '';
-    const dagCardTitle = wideDag
-      ? `${C.white}◈ ${BOLD}FLEET V6 WORKER DAG — ${truncPlain(lead.name.toUpperCase(), Math.max(12, cardInnerW - cellLen(btnGroup) - 27))}`
-      : `${C.white}◈ ${BOLD}WORKER DAG — ${truncPlain(lead.name.toUpperCase(), Math.max(8, cardInnerW - cellLen(btnGroup) - 18))}`;
+    const btnGroup = showDagBtns ? `${teciButton}${C.bgPrimary}${C.inkDark}${BOLD}${btnDispPlain}${RST}` : '';
+    const dagNameW = Math.max(4, showDagBtns ? dagNameRoom(btnDispPlain) : cardInnerW - 2 - cellLen(dagTitleLead));
+    const dagCardTitle = `${C.white}◈ ${BOLD}${dagTitleLead}${truncPlain(dagNameUpper, dagNameW)}`;
     const dagCardTopOffset = rows.length;
     const hdrRowY = startRow + dagCardTopOffset + 1;
-    if (targetComp && cellLen(dagCardTitle) + 1 + cellLen(btnGroup) <= cardInnerW) {
+    if (btnGroup && cellLen(dagCardTitle) + 1 + cellLen(btnGroup) <= cardInnerW) {
       const rightEnd = colOffset + W - 4;
       const dispStart = rightEnd - cellLen(btnDispPlain) + 1;
       const teciStart = dispStart - 1 - cellLen(btnTeciPlain);
@@ -8233,21 +8394,84 @@ function renderWorkersView(W, H, startRow, colOffset) {
     }
 
     const compShort = truncPlain(targetComp?.name || targetComp?.id || '', innerCardW >= 86 ? 20 : 12);
-    const targetCompHint = !targetComp ? 'No worker computers available' : innerCardW >= 88
-      ? `Target: ${C.white}@${compShort}${RD.muted} (c comp · d run · s stop)`
-      : `Target: ${C.white}@${compShort}${RD.muted} (c/d/s)`;
-    const dagHeadPrefix = `${C.borderHi}╭─ ${pCol}${BOLD}● ${prov.short}${RST}${C.bgCard} ${BOLD}${C.white}${truncPlain(lead.name, innerCardW >= 88 ? 24 : 16)}${RST}${C.bgCard}  `;
-    const dagBranchBudget = Math.max(6, innerCardW - cellLen(dagHeadPrefix) - cellLen(targetCompHint) - 9);
-    const dagTxTail = innerCardW >= 86 ? ` ${RD.sub}+ Checked Contract Preflight` : '';
+    // Head row: lead, branch and where a new worker would run. Names show whole when the card has room. When it
+    // does not, the key list goes first, then the branch is shortened (never under 10 cells), then left out. The
+    // lead's name is shortened only when it does not fit beside the shortest hint.
+    const headLead = `${C.borderHi}╭─ ${pCol}${BOLD}● ${prov.short}${RST}${C.bgCard} `;
+    const headName = String(lead.name ?? '');
+    const headBranch = String(lead.branch || 'main');
+    const headNameNeed = cellLen(headName);
+    const headBranchNeed = cellLen(headBranch);
+    const targetHints = !targetComp ? ['No worker computers available', 'No worker computers'] : [
+      ...(innerCardW >= 88 ? [`Target: ${C.white}@${compShort}${RD.muted} (c comp · d run · s stop)`] : []),
+      `Target: ${C.white}@${compShort}${RD.muted} (c/d/s)`,
+      `Target: ${C.white}@${compShort}`,
+    ];
+    const targetBareHint = targetComp ? `${C.white}@${compShort}` : targetHints[targetHints.length - 1];
+    const headWithBranch = (hint, nameW, branchW) => cellLen(headLead) + nameW + 2 + 2 + branchW + 5 + cellLen(hint) <= cardInnerW;
+    const headNoBranch = (hint, nameW) => cellLen(headLead) + nameW + 2 + 3 + cellLen(hint) <= cardInnerW;
+    let targetCompHint = targetHints.find((h) => headWithBranch(h, headNameNeed, headBranchNeed))
+      || targetHints.find((h) => headWithBranch(h, headNameNeed, Math.min(headBranchNeed, 10)));
+    let dagHeadRow;
+    if (targetCompHint) {
+      const room = cardInnerW - cellLen(headLead) - 2 - 2 - 5 - cellLen(targetCompHint);
+      // The lead's name takes its room first; the branch keeps at least 10 cells.
+      const nameW = Math.min(headNameNeed, room - Math.min(headBranchNeed, 10));
+      const branchW = Math.min(headBranchNeed, room - nameW);
+      dagHeadRow = `${headLead}${BOLD}${C.white}${truncPlain(headName, nameW)}${RST}${C.bgCard}  ${RD.sub}◇ ${truncPlain(headBranch, branchW)}  ${RD.muted}·  ${targetCompHint}`;
+    } else {
+      targetCompHint = targetHints.find((h) => headNoBranch(h, headNameNeed))
+        || [...targetHints].reverse().find((h) => headNoBranch(h, Math.min(headNameNeed, 12))) || targetBareHint;
+      const nameW = Math.max(4, Math.min(headNameNeed, cardInnerW - cellLen(headLead) - 2 - 3 - cellLen(targetCompHint)));
+      dagHeadRow = `${headLead}${BOLD}${C.white}${truncPlain(headName, nameW)}${RST}${C.bgCard}  ${RD.muted}·  ${targetCompHint}`;
+    }
+    const txRisk = tx.riskContext === 'high-stakes' ? `${C.amber}high-stakes` : `${C.white}standard`;
+    const txGate = `${C.borderHi}├─${C.white}${BOLD}✦ t(x) Activation Gate${RST}${C.bgCard} ${RD.muted}`;
+    const txGateRow = [
+      ...(innerCardW >= 86 ? [`${txGate}(preset: ${C.white}${tx.preset || 'auto'}${RD.muted} · risk: ${txRisk}${RD.muted}) ${RD.sub}+ Checked Contract Preflight`] : []),
+      `${txGate}(preset: ${C.white}${tx.preset || 'auto'}${RD.muted} · risk: ${txRisk}${RD.muted})`,
+      `${txGate}(${C.white}${tx.preset || 'auto'}${RD.muted} · ${txRisk}${RD.muted})`,
+    ].find((row) => cellLen(row) <= cardInnerW) || `${C.borderHi}├─${C.white}${BOLD}✦ t(x) Gate${RST}${C.bgCard} ${RD.muted}(${C.white}${tx.preset || 'auto'}${RD.muted})`;
     const dagRows = [
-      `${dagHeadPrefix}${RD.sub}◇ ${truncPlain(lead.branch || 'main', dagBranchBudget)}  ${RD.muted}·  ${targetCompHint}`,
+      dagHeadRow,
       `${C.borderHi}│`,
-      `${C.borderHi}├─${C.white}${BOLD}✦ t(x) Activation Gate${RST}${C.bgCard} ${RD.muted}(preset: ${C.white}${tx.preset || 'auto'}${RD.muted} · risk: ${tx.riskContext === 'high-stakes' ? `${C.amber}high-stakes` : `${C.white}standard`}${RD.muted})${dagTxTail}`,
+      txGateRow,
     ];
 
     if (workers.length) {
-      const wNameW = innerCardW >= 96 ? 24 : (innerCardW >= 72 ? 20 : 18);
-      const whereW = innerCardW >= 96 ? 24 : (innerCardW >= 72 ? 13 : 8);
+      // Columns are measured over all rows first, so the route tags, targets and times line up and no column is
+      // wider than its longest entry. The checks list takes what is left.
+      const routeTagOf = (w, rowBg) => {
+        const wProvId = w.provider || lead.provider;
+        const wProv = resolveLeadProviderInfo({ provider: wProvId, customProviderId: wProvId === lead.provider ? lead.customProviderId : null });
+        const rawPlaceLbl = String(w.placement || 'local').toLowerCase() === 'frontier' ? 'CLI' : String(w.placement || 'LOCAL').toUpperCase().slice(0, 6);
+        if (w.preview || w.placement === 'preview') return `${C.bgPill}${RD.sub} PREVIEW  ${RST}${rowBg}`;
+        if (w.placement === 'teci') return `${C.bgLit}${C.white}${BOLD} TECI ${String(w.nodes || 1).padStart(2)}n ${RST}${rowBg}`;
+        return `${C.bgPill}${PROV_COLOR[wProvId] || pCol}${BOLD} ${wProv.short.padEnd(3)} ${rawPlaceLbl.padEnd(4)} ${String(w.nodes || 1).padStart(2)}n ${RST}${rowBg}`;
+      };
+      const whereOf = (w) => {
+        if (!(w.computerId || w.folder)) return { full: String(w.kvSavings || 'local'), comp: '' };
+        const comp = `@${w.computerName || w.computerId || 'local'}`;
+        const folderBase = w.folder ? workspaceBasename(w.folder) : '';
+        return { full: `${comp}${folderBase ? ` · ${folderBase}` : ''}`, comp };
+      };
+      const elapsedOf = (w) => String(w.elapsedSec ?? 0);
+      const routeW = Math.max(...workers.map((w) => cellLen(routeTagOf(w, ''))));
+      const elapsedW = Math.max(3, ...workers.map((w) => cellLen(elapsedOf(w))));
+      const whereNeed = Math.max(...workers.map((w) => cellLen(whereOf(w).full)));
+      const whereCompNeed = Math.max(...workers.map((w) => cellLen(whereOf(w).comp || whereOf(w).full)));
+      const whereCap = innerCardW >= 96 ? 24 : (innerCardW >= 72 ? 14 : 8);
+      let wNameW = Math.max(8, Math.min(innerCardW >= 96 ? 24 : (innerCardW >= 72 ? 20 : 18), Math.max(...workers.map((w) => cellLen(String(w.name ?? ''))))));
+      // "▸ ├── ✓ " + name + " " + route tag, then "  " + time + "s"; the target column sits between the two.
+      // A card too narrow for name, route tag and time leaves the time out (the inspector below shows it).
+      const showElapsed = 8 + 6 + 1 + routeW + 2 + elapsedW + 1 <= cardInnerW;
+      const rowOver = 8 + wNameW + 1 + routeW + (showElapsed ? 2 + elapsedW + 1 : 0) - cardInnerW;
+      if (rowOver > 0) wNameW = Math.max(showElapsed ? 6 : 4, wNameW - rowOver);
+      const whereMax = showElapsed ? cardInnerW - (8 + wNameW + 1 + routeW) - 2 - 1 - elapsedW - 1 : 0;
+      // The target shows whole when the checks still get a useful width. Otherwise the computer name alone shows
+      // whole (the folder is in the inspector below), and only a name too long for the row is shortened.
+      let whereW = whereMax - whereNeed >= 12 ? whereNeed : (whereCompNeed <= whereMax ? whereCompNeed : Math.min(whereNeed, whereCap, whereMax));
+      if (whereW < 6) whereW = 0;
       workers.forEach((w, idx) => {
         const isSel = idx === selWIdx;
         const isLast = idx === workers.length - 1;
@@ -8263,22 +8487,12 @@ function renderWorkersView(W, H, startRow, colOffset) {
             : w.status === 'done'
               ? `${C.white}✓`
               : (w.status === 'stopped' ? `${C.amber}■` : (w.status === 'failed' || w.status === 'interrupted' ? `${C.rose}✗` : `${C.amber}${SPINNER[ui.spinFrame % SPINNER.length]}`));
-        const rawPlaceLbl = String(w.placement || 'local').toLowerCase() === 'frontier' ? 'CLI' : String(w.placement || 'LOCAL').toUpperCase().slice(0, 6);
-        const wProvId = w.provider || lead.provider;
-        const wProv = resolveLeadProviderInfo({ provider: wProvId, customProviderId: wProvId === lead.provider ? lead.customProviderId : null });
-        const wCol = PROV_COLOR[wProvId] || pCol;
-        const routeTag = isPreviewW
-          ? `${C.bgPill}${RD.sub} PREVIEW  ${RST}${rowBg}`
-          : w.placement === 'teci'
-            ? `${C.bgLit}${C.white}${BOLD} TECI ${String(w.nodes || 1).padStart(2)}n ${RST}${rowBg}`
-            : `${C.bgPill}${wCol}${BOLD} ${wProv.short.padEnd(3)} ${rawPlaceLbl.padEnd(4)} ${String(w.nodes || 1).padStart(2)}n ${RST}${rowBg}`;
-        const compLabel = w.computerName || w.computerId || 'local';
-        const folderBase = w.folder ? workspaceBasename(w.folder) : '';
-        const whereTxt = (w.computerId || w.folder)
-          ? `@${compLabel}${folderBase ? ` · ${folderBase}` : ''}`
-          : (w.kvSavings || 'local');
-        const checks = (w.checks || []).map((c) => `${isPreviewW ? RD.muted : C.white}${isPreviewW ? '○' : '✓'}${RD.sub}${c}`).join(' ');
-        const checksPlain = (w.checks || []).map((c) => `${isPreviewW ? '○' : '✓'}${c}`).join(' ');
+        const routeTag = routeTagOf(w, rowBg);
+        const routeCol = `${routeTag}${' '.repeat(routeW - cellLen(routeTag))}`;
+        const where = whereOf(w);
+        // A target that does not fit drops its folder before the computer name is shortened.
+        const whereTxt = cellLen(where.full) <= whereW ? where.full : (where.comp && cellLen(where.comp) <= whereW ? where.comp : truncPlain(where.full, whereW));
+        const checkItems = (w.checks || []).map((c) => `${isPreviewW ? RD.muted : C.white}${isPreviewW ? '○' : '✓'}${RD.sub}${c}`);
         const wRowY = startRow + dagCardTopOffset + 6 + idx;
         localHits.push({ row: wRowY, x1: colOffset + 3, x2: colOffset + W - 3, action: () => { ui.selectedWorkerIdx = idx; scheduleRender(); }, label: `SelectWorker:${w.name}` });
         const fullName = String(w.name ?? '');
@@ -8290,11 +8504,14 @@ function renderWorkersView(W, H, startRow, colOffset) {
           name = composerHead(fullName, wNameW - cellLen(tail)) + tail;
         }
         const nameCol = name + ' '.repeat(wNameW - cellLen(name));
-        const rowPrefix = `${rowBg}${ptr}${branchSym} ${stIcon} ${BOLD}${isSel ? C.white : RD.text}${nameCol}${RST}${rowBg} ${routeTag}  ${RD.sub}${truncPlain(whereTxt, whereW).padEnd(whereW)} ${RD.muted}${String(w.elapsedSec ?? 0).padStart(3)}s`;
-        const checksBudget = innerCardW - cellLen(rowPrefix) - 2;
-        const checksPart = (checks && checksBudget >= 10)
-          ? `  ${cellLen(checks) <= checksBudget ? checks : `${RD.sub}${truncPlain(checksPlain, checksBudget)}`}`
-          : '';
+        const rowPrefix = `${rowBg}${ptr}${branchSym} ${stIcon} ${BOLD}${isSel ? C.white : RD.text}${nameCol}${RST}${rowBg} ${routeCol}${showElapsed ? `  ${whereW ? `${RD.sub}${padPlain(whereTxt, whereW)} ` : ''}${RD.muted}${elapsedOf(w).padStart(elapsedW)}s` : ''}`;
+        const checksBudget = cardInnerW - cellLen(rowPrefix) - 2;
+        // Whole checks as far as they fit. When not even the first fits, the row says how many there are (the
+        // inspector lists them).
+        const checksCount = `${isPreviewW ? RD.muted : C.white}${isPreviewW ? '○' : '✓'}${RD.sub}${checkItems.length} check${checkItems.length === 1 ? '' : 's'}`;
+        const checksPart = !checkItems.length ? ''
+          : (cellLen(checkItems[0]) <= checksBudget ? `  ${joinFitting(checkItems, ' ', checksBudget)}`
+            : (cellLen(checksCount) <= checksBudget ? `  ${checksCount}` : ''));
         const line = `${rowPrefix}${checksPart}`;
         dagRows.push(isSel ? padCell(line, innerCardW, C.bgCardHi) : line);
       });
@@ -8350,10 +8567,27 @@ function renderWorkersView(W, H, startRow, colOffset) {
             `[status] ${swPreview ? 'Preview dry run — switch Exec Mode to Live CLI to run real worker' : (sw.status === 'done' ? 'verified & merged into lead worktree receipt' : 'streaming live verification telemetry…')}`,
           ];
       const maxLogs = H <= 28 ? 2 : 3;
+      // Status row: state, route tag and time always show whole. The target and the model take the room between
+      // them: both whole, then the model without its failover note, then the computer without the folder, then the
+      // target alone. Only a name too long for the row on its own is shortened.
+      const swStatusOf = (modelTxt, whereTxt) => `${swState}${C.bgCard}  ${swRoute}${C.bgCard}${modelTxt ? `  ${swCol}${modelTxt}${C.bgCard}` : ''}${whereTxt ? `  ${C.white}${whereTxt}${C.bgCard}` : ''}  ${RD.muted}· ${sw.elapsedSec ?? 0}s`;
+      const swModelFull = swModelText ? `${swModelText}${swFailoverText}` : '';
+      const swWhereComp = `@${swComp}`;
+      const swWhereRoom = cardInnerW - cellLen(swStatusOf('', '')) - 2;
+      const swStatusRow = [
+        [swModelFull, swWhere],
+        [swModelText, swWhere],
+        [swModelFull, swWhereComp],
+        [swModelText, swWhereComp],
+        ['', swWhere],
+        ['', swWhereComp],
+        ['', swWhereRoom >= 6 ? truncPlain(swWhereComp, swWhereRoom) : ''],
+      ].map(([modelTxt, whereTxt]) => swStatusOf(modelTxt, whereTxt)).find((row) => cellLen(row) <= cardInnerW)
+        || `${swState}${C.bgCard} ${swRoute}${C.bgCard} ${RD.muted}${sw.elapsedSec ?? 0}s`;
       const allInspRows = [
-        `${swState}${C.bgCard}  ${swRoute}${C.bgCard}${swModelText ? `  ${swCol}${truncPlain(`${swModelText}${swFailoverText}`, Math.max(12, Math.floor(innerCardW * 0.28)))}${C.bgCard}` : ''}  ${C.white}${truncPlain(swWhere, Math.max(14, Math.floor(innerCardW * 0.34)))}${C.bgCard}  ${RD.muted}· ${sw.elapsedSec ?? 0}s`,
-        `${RD.sub}${truncPlain(sw.objective ? `Objective: ${sw.objective}` : `Checks: ${stripAnsi(swChecks)}`, innerCardW)}`,
-        ...rawLogs.slice(0, Math.max(1, maxLogs - 1)).map((lg) => `${RD.codeBg} ${C.white}›${RD.sub} ${truncPlain(String(lg), innerCardW - 4)} `),
+        swStatusRow,
+        `${RD.sub}${truncPlain(sw.objective ? `Objective: ${sw.objective}` : `Checks: ${stripAnsi(swChecks)}`, cardInnerW)}`,
+        ...rawLogs.slice(0, Math.max(1, maxLogs - 1)).map((lg) => `${RD.codeBg} ${C.white}›${RD.sub} ${truncPlain(String(lg), cardInnerW - 4)} `),
       ];
       const inspRows = allInspRows.slice(0, Math.max(1, remForInsp - 4));
       const stopBtnPlain = swRunning ? ' ■ Stop (s) ' : '';
@@ -8380,21 +8614,34 @@ function renderWorkersView(W, H, startRow, colOffset) {
   const remForSum = H - rows.length;
   if (remForSum >= 5) {
     const compactSum = innerCardW < 84;
-    const sumNameW = innerCardW >= 98 ? 22 : (compactSum ? 16 : 18);
-    const sumBrW = innerCardW >= 98 ? 20 : (compactSum ? 14 : 16);
     const maxSumRows = Math.max(1, remForSum - 4);
-    const sumRows = leads.slice(0, maxSumRows).map((l) => {
+    const sumLeads = leads.slice(0, maxSumRows);
+    // Name and branch columns are as wide as their longest entry, within the room the fixed columns leave; the
+    // name is cut last. A lead with nothing saved reads "0 tok" (the minus marks tokens saved).
+    const sumTokOf = (l) => (getLeadTokensUsed(l) > 0 ? fmtTokenCount(getLeadTokensUsed(l)) : (Number(l.tokensSavedK) > 0 ? `-${l.tokensSavedK}K tok` : '0 tok'));
+    const sumAskOf = (l) => {
+      const asksN = (l.asks || []).filter((a) => !a.resolved).length;
+      return asksN ? (compactSum ? ` ${C.amber}▲${asksN}` : `  ${C.amber}▲ ${asksN} ask`) : '';
+    };
+    const sumProvW = Math.max(4, ...sumLeads.map((l) => cellLen(resolveLeadProviderInfo(l).short)));
+    const sumTokW = compactSum ? 0 : Math.max(0, ...sumLeads.map((l) => cellLen(sumTokOf(l))));
+    const sumAskW = Math.max(0, ...sumLeads.map((l) => cellLen(sumAskOf(l))));
+    const sumRoom = Math.max(16, cardInnerW - (2 + sumProvW + 2 + 2 + 2 + (compactSum ? 3 + 2 + 4 : 10 + 2 + 12 + 2 + sumTokW) + sumAskW));
+    const sumNameNeed = Math.max(8, ...sumLeads.map((l) => cellLen(String(l.name ?? ''))));
+    const sumBrNeed = Math.max(4, ...sumLeads.map((l) => cellLen(String(l.branch ?? ''))));
+    const sumNameW = Math.min(sumNameNeed, sumRoom - 8);
+    const sumBrW = Math.min(sumBrNeed, sumRoom - sumNameW);
+    const sumRows = sumLeads.map((l) => {
       const p = resolveLeadProviderInfo(l);
       const isFocusedLead = l.id === lead?.id;
       const wN = (l.workers || []).length;
-      const asksN = (l.asks || []).filter((a) => !a.resolved).length;
       const ptr = isFocusedLead ? `${C.white}${BOLD}▸ ` : '  ';
+      const head = `${ptr}${PROV_COLOR[l.provider] || C.white}${BOLD}${padPlain(p.short, sumProvW)}${RST}${C.bgCard}  ${isFocusedLead ? C.white : RD.text}${padPlain(truncPlain(l.name, sumNameW), sumNameW)}  ${RD.sub}${padPlain(truncPlain(l.branch, sumBrW), sumBrW)}  `;
       if (compactSum) {
-        return `${ptr}${PROV_COLOR[l.provider] || C.white}${BOLD}${p.short.padEnd(4)}${RST}${C.bgCard}  ${isFocusedLead ? C.white : RD.text}${truncPlain(l.name, Math.max(8, sumNameW - 2)).padEnd(Math.max(8, sumNameW - 2))}  ${RD.sub}${truncPlain(l.branch, sumBrW).padEnd(sumBrW)}  ${RD.sub}${String(wN).padStart(2)}w  ${RD.sub}${String(l.offloadPct ?? 0).padStart(3)}%${asksN ? ` ${C.amber}▲${asksN}` : ''}`;
+        return `${head}${RD.sub}${String(wN).padStart(2)}w  ${RD.sub}${String(l.offloadPct ?? 0).padStart(3)}%${sumAskOf(l)}`;
       }
       const wLbl = wN === 1 ? 'worker ' : 'workers';
-      const tokStr = getLeadTokensUsed(l) > 0 ? fmtTokenCount(getLeadTokensUsed(l)) : `-${l.tokensSavedK || 0}K tok`;
-      return `${ptr}${PROV_COLOR[l.provider] || C.white}${BOLD}${p.short.padEnd(4)}${RST}${C.bgCard}  ${isFocusedLead ? C.white : RD.text}${truncPlain(l.name, Math.max(8, sumNameW - 2)).padEnd(Math.max(8, sumNameW - 2))}  ${RD.sub}${truncPlain(l.branch, sumBrW).padEnd(sumBrW)}  ${RD.sub}${String(wN).padStart(2)} ${wLbl}  ${RD.sub}${String(l.offloadPct ?? 0).padStart(3)}% offload  ${C.white}${tokStr}${asksN ? `  ${C.amber}▲ ${asksN} ask` : ''}`;
+      return `${head}${RD.sub}${String(wN).padStart(2)} ${wLbl}  ${RD.sub}${String(l.offloadPct ?? 0).padStart(3)}% offload  ${C.white}${sumTokOf(l).padStart(sumTokW)}${sumAskOf(l)}`;
     });
     const sumTitle = innerCardW >= 80
       ? `${C.white}● ${BOLD}ALL INDIVIDUAL LEADS — CROSS-LANE FLEET SUMMARY`
@@ -8433,25 +8680,41 @@ function renderDiffsView(W, H, startRow, colOffset) {
       `${RD.muted}Keys: ${C.white}w${RD.muted} Worktree · ${C.white}p${RD.muted} Stage PR · ${C.white}Alt+[/]${RD.muted} Switch lead`,
     ]));
   } else {
-    // Horizontal clickable file selector strip
+    // Horizontal clickable file selector strip. Pills show whole; when they do not all fit, the strip shows the
+    // pills around the open file and marks files off either edge with ‹ ›.
     const tabRowY = startRow + rows.length + 3;
-    let tabStr = '';
-    let txCol = colOffset + 5;
     const cardMaxX = colOffset + W - 4;
-    diffs.forEach((d, idx) => {
+    const filePills = diffs.map((d, idx) => {
       const sel = idx === ui.selectedDiffIdx;
       const base = d.file.split('/').pop();
       const plain = ` [${idx + 1}] ${base} +${d.added} -${d.removed} `;
-      const pw = cellLen(plain);
       const pill = sel
         ? `${C.bgCyan}${C.white}${BOLD} [${idx + 1}] ${base} ${C.mintBr}+${d.added} ${C.rose}-${d.removed} ${RST}`
         : `${C.bgPillLo}${RD.sub} [${idx + 1}] ${base} ${C.mint}+${d.added} ${C.rose}-${d.removed} ${RST}`;
-      if (txCol + pw - 1 <= cardMaxX) {
-        localHits.push({ row: tabRowY, x1: txCol, x2: txCol + pw - 1, action: () => { ui.selectedDiffIdx = idx; ui.scrollOffset = 0; scheduleRender(); }, label: `DiffFile:${idx}` });
-      }
-      tabStr += `${pill}${C.bgCard} `;
-      txCol += pw + 1;
+      return { idx, pw: cellLen(plain), pill };
     });
+    const stripW = (l, h) => filePills.slice(l, h + 1).reduce((acc, f) => acc + f.pw + 1, 0) - 1
+      + (l > 0 ? 2 : 0) + (h < filePills.length - 1 ? 2 : 0);
+    let stripLo = 0;
+    let stripHi = filePills.length - 1;
+    if (stripW(stripLo, stripHi) > diffCardInnerW) {
+      stripLo = stripHi = Math.max(0, Math.min(filePills.length - 1, ui.selectedDiffIdx));
+      for (;;) {
+        if (stripHi + 1 < filePills.length && stripW(stripLo, stripHi + 1) <= diffCardInnerW) { stripHi += 1; continue; }
+        if (stripLo > 0 && stripW(stripLo - 1, stripHi) <= diffCardInnerW) { stripLo -= 1; continue; }
+        break;
+      }
+    }
+    let tabStr = stripLo > 0 ? `${RD.muted}‹ ` : '';
+    let txCol = colOffset + 5 + (stripLo > 0 ? 2 : 0);
+    for (const f of filePills.slice(stripLo, stripHi + 1)) {
+      if (txCol + f.pw - 1 <= cardMaxX) {
+        localHits.push({ row: tabRowY, x1: txCol, x2: txCol + f.pw - 1, action: () => { ui.selectedDiffIdx = f.idx; ui.scrollOffset = 0; scheduleRender(); }, label: `DiffFile:${f.idx}` });
+      }
+      tabStr += `${f.pill}${C.bgCard} `;
+      txCol += f.pw + 1;
+    }
+    if (stripHi < filePills.length - 1) tabStr += `${RD.muted}›`;
 
     const compactDiffHdr = W < 92;
     const prPlain = lead.prStatus
@@ -8472,7 +8735,10 @@ function renderDiffsView(W, H, startRow, colOffset) {
     const wsBudget = Math.max(10, W - 70);
     const diffHints = W >= 96
       ? `${C.white}↑/↓${RD.muted} File · ${C.white}y${RD.muted} Copy diff · ${C.white}w${RD.muted} Worktree · ${C.white}p${RD.muted} Stage PR · ${RD.sub}${truncPlain(lead.workspace || '', wsBudget)}`
-      : `${C.white}↑/↓${RD.muted} File · ${C.white}y${RD.muted} Copy diff · ${C.white}w${RD.muted} Worktree · ${C.white}p${RD.muted} PR`;
+      : [`${C.white}↑/↓${RD.muted} File · ${C.white}y${RD.muted} Copy diff · ${C.white}w${RD.muted} Worktree · ${C.white}p${RD.muted} PR`]
+        .map((hints) => (cellLen(hints) <= Math.max(28, W - 4) - 4 ? hints : joinFitting(
+          [`${C.white}↑/↓${RD.muted} File`, `${C.white}y${RD.muted} Copy diff`, `${C.white}w${RD.muted} Worktree`, `${C.white}p${RD.muted} PR`],
+          `${RD.muted} · `, Math.max(28, W - 4) - 4)))[0];
     rows.push(...renderCard(W, diffTitle, prBadge, [
       tabStr,
       diffHints,
@@ -8482,6 +8748,8 @@ function renderDiffsView(W, H, startRow, colOffset) {
     const activeDiff = diffs[Math.min(ui.selectedDiffIdx, diffs.length - 1)];
     const diffLang = langFromPath(activeDiff.file);
     const diffInnerW = Math.max(24, W - 8);
+    // A code line wider than the card ends with … so it is clear the line goes on.
+    const diffRow = (ansi, bg) => padCell(fitRowEllipsis(ansi, diffInnerW), diffInnerW, bg);
     let oldLn = 1;
     let newLn = 1;
     const allHunkRows = String(activeDiff.hunk || '').split('\n').map((hl) => {
@@ -8489,22 +8757,22 @@ function renderDiffsView(W, H, startRow, colOffset) {
       if (hm) {
         oldLn = Number(hm[1]);
         newLn = Number(hm[2]);
-        return padCell(`${C.bgCardTop}${RD.muted}   … │   … │ ${C.cyan}${BOLD}${hl}`, diffInnerW, C.bgCardTop);
+        return diffRow(`${C.bgCardTop}${RD.muted}   … │   … │ ${C.cyan}${BOLD}${hl}`, C.bgCardTop);
       }
       if (hl.startsWith('+')) {
         const hi = tokenizeCodeLine(hl.slice(1).replace(/\t/g, '  '), diffLang, C.bgDiffAdd);
-        const line = padCell(`${C.bgDiffAdd}${RD.muted}     │${C.mint}${String(newLn).padStart(4)} │ ${C.mintBr}${BOLD}+${RST}${hi}`, diffInnerW, C.bgDiffAdd);
+        const line = diffRow(`${C.bgDiffAdd}${RD.muted}     │${C.mint}${String(newLn).padStart(4)} │ ${C.mintBr}${BOLD}+${RST}${hi}`, C.bgDiffAdd);
         newLn += 1;
         return line;
       }
       if (hl.startsWith('-')) {
         const hi = tokenizeCodeLine(hl.slice(1).replace(/\t/g, '  '), diffLang, C.bgDiffDel);
-        const line = padCell(`${C.bgDiffDel}${C.rose}${String(oldLn).padStart(4)} │${RD.muted}     │ ${C.rose}${BOLD}-${RST}${hi}`, diffInnerW, C.bgDiffDel);
+        const line = diffRow(`${C.bgDiffDel}${C.rose}${String(oldLn).padStart(4)} │${RD.muted}     │ ${C.rose}${BOLD}-${RST}${hi}`, C.bgDiffDel);
         oldLn += 1;
         return line;
       }
       const hi = tokenizeCodeLine(hl.replace(/\t/g, '  '), diffLang, C.bgCard);
-      const line = padCell(`${C.bgCard}${RD.muted}${String(oldLn).padStart(4)} │${String(newLn).padStart(4)} │ ${hi}`, diffInnerW, C.bgCard);
+      const line = diffRow(`${C.bgCard}${RD.muted}${String(oldLn).padStart(4)} │${String(newLn).padStart(4)} │ ${hi}`, C.bgCard);
       oldLn += 1;
       newLn += 1;
       return line;
@@ -8541,20 +8809,31 @@ function renderOffloadView(W, H, startRow, colOffset) {
   // Omit leading blank row when H <= 34 so all 3 cards + all 8 LCB rows + borders fit cleanly in bodyH=33
   const rows = H > 34 ? [padCell('', W, C.bgMain)] : [];
   const localHits = [];
-  const cardInnerW = Math.max(40, W - 8);
+  const cardInnerW = Math.max(28, W - 4) - 4;
 
   // Card 1: First-Class TECI Function t(x) Activation Layer (Collective White Lit + Readable RD.*)
   const txCtrlRowY = startRow + rows.length + 3;
   const cardMaxX = colOffset + W - 4;
   const compactPreset = cardInnerW < 76;
-  let ctrlStr = `${RD.sub}Preset: `;
-  let cx = colOffset + 5 + 8;
+  const isHighRisk = tx.riskContext === 'high-stakes';
+  const riskPlain = isHighRisk
+    ? (cardInnerW >= 96 ? ' ▲ Risk: High-Stakes (Fail-Closed) ' : ' ▲ High-Stakes ')
+    : (compactPreset ? ' ◎ Standard ' : ' ◎ Risk: Standard ');
+  const presetLbl = (pr) => (compactPreset
+    ? (pr.id === 'saver' ? 'Saver' : (pr.id === 'auto' ? 'Auto' : 'Frontier'))
+    : pr.label);
+  const presetPlain = (pr) => ((tx.preset || 'auto') === pr.id ? ` ● ${presetLbl(pr)} ` : ` ${presetLbl(pr)} `);
+  const presetPillsW = TX_PRESETS.reduce((acc, pr) => acc + cellLen(presetPlain(pr)) + 1, 0);
+  // The row sheds its label and divider before a pill is cut. On the narrowest card it shows the preset in use and
+  // the risk setting, with the keys that change them.
+  const presetTier = 8 + presetPillsW + 2 + cellLen(riskPlain) <= cardInnerW ? 'full'
+    : (presetPillsW + cellLen(riskPlain) <= cardInnerW ? 'pills' : 'active');
+  let ctrlStr = presetTier === 'full' ? `${RD.sub}Preset: ` : '';
+  let cx = colOffset + 5 + (presetTier === 'full' ? 8 : 0);
   for (const pr of TX_PRESETS) {
     const act = (tx.preset || 'auto') === pr.id;
-    const pLbl = compactPreset
-      ? (pr.id === 'saver' ? 'Saver' : (pr.id === 'auto' ? 'Auto' : 'Frontier'))
-      : pr.label;
-    const plain = act ? ` ● ${pLbl} ` : ` ${pLbl} `;
+    if (presetTier === 'active' && !act) continue;
+    const plain = presetPlain(pr);
     const pw = cellLen(plain);
     const styled = act ? `${C.bgLit}${C.white}${BOLD}${plain}${RST}` : `${C.bgPillLo}${RD.muted}${plain}${RST}`;
     if (cx + pw - 1 <= cardMaxX) {
@@ -8563,24 +8842,32 @@ function renderOffloadView(W, H, startRow, colOffset) {
     ctrlStr += `${styled}${C.bgCard} `;
     cx += pw + 1;
   }
-  const isHighRisk = tx.riskContext === 'high-stakes';
-  const riskPlain = isHighRisk
-    ? (cardInnerW >= 96 ? ' ▲ Risk: High-Stakes (Fail-Closed) ' : ' ▲ High-Stakes ')
-    : (compactPreset ? ' ◎ Standard ' : ' ◎ Risk: Standard ');
   const riskStyled = isHighRisk ? `${C.bgAmber}${C.amber}${BOLD}${riskPlain}${RST}` : `${C.bgLit}${C.white}${BOLD}${riskPlain}${RST}`;
-  ctrlStr += `${RD.dim}│ `;
-  cx += 2;
+  if (presetTier === 'full') {
+    ctrlStr += `${RD.dim}│ `;
+    cx += 2;
+  }
   if (cx + cellLen(riskPlain) - 1 <= cardMaxX) {
     localHits.push({ row: txCtrlRowY, x1: cx, x2: cx + cellLen(riskPlain) - 1, action: () => toggleTxRisk(), label: 'ToggleTxRisk' });
   }
   ctrlStr += riskStyled;
+  if (presetTier === 'active' && cellLen(ctrlStr) + 9 <= cardInnerW) ctrlStr += `${C.bgCard}  ${RD.dim}Alt+T/R`;
 
-  const barW = cardInnerW >= 96 ? 18 : (cardInnerW >= 72 ? 14 : 10);
   const showBand = cardInnerW >= 82;
-  const bandW = cardInnerW >= 104 ? 22 : (cardInnerW >= 82 ? 17 : 0);
+  const bandTierW = cardInnerW >= 104 ? 22 : (cardInnerW >= 82 ? 17 : 0);
+  const bandW = showBand ? Math.min(bandTierW, Math.max(12, ...actUnits.map((u) => cellLen(fmtTxBandCompact(u, bandTierW < 20))))) : 0;
   const savedW = 7;
-  const fixedUnitW = 7 + 1 + 1 + barW + 1 + 15 + (showBand ? 2 + bandW : 0) + 1 + savedW;
-  const nameW = Math.max(12, Math.min(30, cardInnerW - fixedUnitW));
+  // Unit names come before bar width: the bar gives up cells (down to 8, or 6 on a narrow card) until the longest
+  // name shows whole, and the row always fits the card so the saved figure is never cut.
+  const unitNameNeed = Math.min(30, Math.max(12, ...actUnits.map((u) => cellLen(String(u.name ?? '')))));
+  // On a narrow card the a/t figures are left out before a name drops under 12 cells or a saved figure is cut; the
+  // bar still shows both.
+  const showCmp = cardInnerW - (7 + 1 + 1 + 1 + 15 + 1 + savedW) - 6 >= 12;
+  const fixedUnitBase = 7 + 1 + 1 + (showCmp ? 1 + 15 : 0) + (showBand ? 2 + bandW : 0) + 1 + savedW;
+  const barW = Math.max(cardInnerW >= 72 ? 8 : 6, Math.min(cardInnerW >= 96 ? 18 : (cardInnerW >= 72 ? 14 : 10), cardInnerW - fixedUnitBase - unitNameNeed));
+  const nameW = Math.max(8, Math.min(30, cardInnerW - fixedUnitBase - barW));
+  // Cells left over on a wide card go before the saved figure, so it sits flush with the card's right edge.
+  const savedPadW = savedW + Math.max(0, cardInnerW - fixedUnitBase - barW - nameW);
   const fmtSavedK = (raw) => {
     const v = Number(raw);
     if (!Number.isFinite(v) || v <= 0) return '0K';
@@ -8589,9 +8876,14 @@ function renderOffloadView(W, H, startRow, colOffset) {
     return `-${Number(v.toFixed(1))}K`;
   };
   const includeTxLegend = !(actUnits.length > 6 && H <= 34) && H >= 20;
-  const txLegendText = cardInnerW >= 84
-    ? `${RD.muted}${honest ? 'Local t(x) wake/sleep hysteresis' : 'API-driven wake/sleep activation gate'} · ${C.amber}┃${RD.muted} = wake threshold · ${RD.sub}░${RD.muted} = hysteresis band [t_sleep, t_u]`
-    : `${RD.muted}Wake/sleep gate · ${C.amber}┃${RD.muted} wake · ${RD.sub}░${RD.muted} hysteresis [t_sleep, t_u]`;
+  // The legend uses its long wording only when all of it fits; otherwise the short wording, cut at a whole part.
+  const txLegendLong = `${RD.muted}${honest ? 'Local t(x) wake/sleep hysteresis' : 'API-driven wake/sleep activation gate'} · ${C.amber}┃${RD.muted} = wake threshold · ${RD.sub}░${RD.muted} = hysteresis band [t_sleep, t_u]`;
+  const txLegendText = cellLen(txLegendLong) <= cardInnerW
+    ? txLegendLong
+    : [
+        `${RD.muted}Wake/sleep gate · ${C.amber}┃${RD.muted} wake · ${RD.sub}░${RD.muted} hysteresis [t_sleep, t_u]`,
+        `${RD.muted}Wake/sleep gate · ${C.amber}┃${RD.muted} wake · ${RD.sub}░${RD.muted} hysteresis`,
+      ].find((legend) => cellLen(legend) <= cardInnerW) || `${RD.muted}${joinFitting([`${C.amber}┃${RD.muted} wake`, `${RD.sub}░${RD.muted} hysteresis`], ' · ', cardInnerW)}`;
   const actUnitRows = actUnits.length > 0
     ? actUnits.map((u) => {
         const awake = u.state === 'AWAKE';
@@ -8600,9 +8892,9 @@ function renderOffloadView(W, H, startRow, colOffset) {
         const cmp = awake
           ? `${C.white}a=${u.a_u.toFixed(2)} ${RD.sub}> t=${u.t_wake.toFixed(2)}`
           : `${RD.muted}a=${u.a_u.toFixed(2)} ${RD.dim}≤ t=${u.t_wake.toFixed(2)}`;
-        const bandCol = showBand ? `  ${RD.muted}${truncPlain(fmtTxBandCompact(u, bandW < 20), bandW).padEnd(bandW)}` : '';
-        const savedTxt = fmtSavedK(u.sleepSavedK).padStart(savedW);
-        return `${stPill}${C.bgCard} ${RD.text}${truncPlain(u.name, nameW).padEnd(nameW)} ${bar}${C.bgCard} ${cmp}${bandCol} ${C.white}${savedTxt}`;
+        const bandCol = showBand ? `  ${RD.muted}${truncPlain(fmtTxBandCompact(u, bandTierW < 20), bandW).padEnd(bandW)}` : '';
+        const savedTxt = fmtSavedK(u.sleepSavedK).padStart(savedPadW);
+        return `${stPill}${C.bgCard} ${RD.text}${padPlain(truncPlain(u.name, nameW), nameW)} ${bar}${C.bgCard}${showCmp ? ` ${cmp}` : ''}${bandCol} ${C.white}${savedTxt}`;
       })
     : [`${RD.muted}${truncPlain('No t(x) activation units loaded yet · Alt+T cycles preset.', cardInnerW)}`];
   const actRows = [
@@ -8617,7 +8909,7 @@ function renderOffloadView(W, H, startRow, colOffset) {
     ? `${C.white}✦ ${BOLD}t(x) — AUTOMATIC WAKE / SLEEP THRESHOLDS`
     : `${C.white}✦ ${BOLD}t(x) — WAKE / SLEEP`;
   const txCardRight = cardInnerW >= 74
-    ? `${C.white}${awakeCnt} AWAKE ${RD.dim}· ${RD.sub}${sleepCnt} SLEEP ${RD.dim}· ${C.white}-${totalSleepK}K saved ${RD.dim}· Alt+T/R`
+    ? `${C.white}${awakeCnt} AWAKE ${RD.dim}· ${RD.sub}${sleepCnt} SLEEP ${RD.dim}· ${C.white}${fmtSavedK(totalSleepK)} saved ${RD.dim}· Alt+T/R`
     : `${C.white}${awakeCnt} AWAKE ${RD.dim}· ${RD.sub}${sleepCnt} SLEEP ${RD.dim}· Alt+T/R`;
   rows.push(...renderCard(W, txCardTitle, txCardRight, actRows, 2, C.borderHi));
   if (!(actUnits.length > 6 && H <= 33) && H >= 20) rows.push(padCell('', W, C.bgMain));
@@ -8656,8 +8948,12 @@ function renderOffloadView(W, H, startRow, colOffset) {
     );
     const urlShort = truncPlain(eng.teciApiUrl.replace(/^https?:\/\//, ''), 32);
     const assistPart = (Number(m.assistCalls) || 0) > 0 ? ` · ${m.assistCalls} assist` : '';
+    const wfSubN = Number(m.todayWorkflowSubtasksOffloaded ?? m.workflowSubtasksOffloaded) || 0;
+    const wfPart = wfSubN > 0 ? ` · ${wfSubN} wf` : '';
+    const digSavedTok = Number(m.todayContextDigestTokensSaved ?? m.contextDigestTokensSaved) || 0;
+    const digPart = digSavedTok > 0 ? ` · digest -${fmtTokenCount(digSavedTok)}` : '';
     const hitsPart = (m.liveTeciHits || m.fallbackCalls)
-      ? ` ${RD.dim}· ${RD.sub}${m.liveTeciHits ?? 0} hits${assistPart}${(m.fallbackCalls ?? 0) > 0 ? ` / ${C.amber}${m.fallbackCalls} fallback` : ''}`
+      ? ` ${RD.dim}· ${RD.sub}${m.liveTeciHits ?? 0} hits${assistPart}${wfPart}${digPart}${(m.fallbackCalls ?? 0) > 0 ? ` / ${C.amber}${m.fallbackCalls} fallback` : ''}`
       : '';
     const effTeciN = displayedTeciSize(targetLeadForComposer());
     const savedTeciN = savedTeciNodesPref(st);
@@ -8665,7 +8961,16 @@ function renderOffloadView(W, H, startRow, colOffset) {
     const teciNPart = teciApiOn(st)
       ? ` · ${C.cyan}${BOLD}${effTeciN}n max${RST}${C.bgCard}${activeTeciN > 0 ? ` (${activeTeciN} busy)` : ''}`
       : ` · ${RD.muted}0n (API off · saved ${savedTeciN}n)${RST}${C.bgCard}`;
-    engLine = `${RD.sub}Route:   ${C.white}${BOLD}${preview ? 'Local Preview (simulation)' : (hostedWorkerEnabled(st) ? `Hosted TECI API (${urlShort})` : 'Direct CLIs')}${RST}${C.bgCard}${teciNPart}${hitsPart}`;
+    const routeNameLong = preview ? 'Local Preview (simulation)' : (hostedWorkerEnabled(st) ? `Hosted TECI API (${urlShort})` : 'Direct CLIs');
+    const routeNameShort = preview ? 'Local Preview' : (hostedWorkerEnabled(st) ? 'Hosted TECI API' : 'Direct CLIs');
+    const routeName = cellLen(routeNameLong) <= cardInnerW - 9 ? routeNameLong : routeNameShort;
+    const teciNShort = teciApiOn(st)
+      ? ` · ${C.cyan}${BOLD}${effTeciN}n max${RST}${C.bgCard}`
+      : ` · ${RD.muted}0n (API off)${RST}${C.bgCard}`;
+    // The longest form that fits: every fact, then without the hit counts, then the short node figure.
+    const routeRoom = cardInnerW - 9 - cellLen(routeName);
+    const routeTail = [`${teciNPart}${hitsPart}`, teciNPart, teciNShort].find((tail) => cellLen(tail) <= routeRoom) ?? '';
+    engLine = `${RD.sub}Route:   ${C.white}${BOLD}${routeName}${RST}${C.bgCard}${routeTail}`;
     const realSaved = Number(m.dollarsSavedToday ?? m.savedUsd ?? 0);
     const showToday = typeof m.todayQuotaSavedPct === 'number';
     const shownPct = showToday ? m.todayQuotaSavedPct : (Number(m.quotaSavedPct ?? m.offloadPct) || 0);
@@ -8679,6 +8984,15 @@ function renderOffloadView(W, H, startRow, colOffset) {
       ? `· ${C.white}${fmtSavedUsd(realSaved)} today (${tokSavedStr})${RD.sub} · ${multStr} · ${shownOff}/${shownTot} calls`
       : (cliTotal > 0 ? `· ${C.white}${fmtTokenCount(cliTotal)} CLI${RD.sub} · $0.00 today` : `· ${RD.sub}$0.00 today · ${tokSavedStr}`);
     savingsLine = `${RD.sub}Saved:   ${meterBar(shownPct / 100, cardInnerW >= 96 ? 18 : 10, C.white)}${C.bgCard}  ${C.white}${BOLD}${shownPct}%${cardInnerW >= 78 ? ' quota saved' : ''}${RST}${C.bgCard} ${usageSuffix}`;
+    if (cellLen(savingsLine) > cardInnerW) {
+      // Narrow card: the meter gives up cells first (down to 4), then the facts stop at a whole one.
+      const savedFacts = realSaved > 0
+        ? [`${C.white}${fmtSavedUsd(realSaved)} today (${tokSavedStr})`, `${RD.sub}${multStr}`, `${RD.sub}${shownOff}/${shownTot} calls`]
+        : (cliTotal > 0 ? [`${C.white}${fmtTokenCount(cliTotal)} CLI`, `${RD.sub}$0.00 today`] : [`${RD.sub}$0.00 today`, `${RD.sub}${tokSavedStr}`]);
+      const savedLead = 9 + 2 + cellLen(`${shownPct}%`) + 3;
+      const savedMeterW = Math.max(4, Math.min(10, cardInnerW - savedLead - cellLen(savedFacts.join(' · '))));
+      savingsLine = `${RD.sub}Saved:   ${meterBar(shownPct / 100, savedMeterW, C.white)}${C.bgCard}  ${C.white}${BOLD}${shownPct}%${RST}${C.bgCard} ${RD.sub}· ${joinFitting(savedFacts, `${RD.sub} · `, cardInnerW - savedLead - savedMeterW)}`;
+    }
   } else {
     const hasKv = m.kvSpeedupX != null && Number(m.kvSpeedupX) > 0;
     const urlShort = truncPlain(eng.teciApiUrl.replace(/^https?:\/\//, ''), 32);
@@ -8699,7 +9013,7 @@ function renderOffloadView(W, H, startRow, colOffset) {
     ? `${C.white}◈ ${BOLD}ENGINE — ROUTING & OFFLOAD`
     : `${C.white}◈ ${BOLD}ENGINE & OFFLOAD`;
   const engHdrRight = tightPol ? apiTag : `${RD.sub}Alt+O TECI on/off · Alt+A API`;
-  const polRow = preview ? `${RD.sub}Execution:  ${apiTag}` : tightPol ? `${RD.sub}Policy:  ${modePills}` : `${RD.sub}Policy:  ${modePills}  ${apiTag}`;
+  const polRow = preview ? `${RD.sub}Exec:    ${apiTag}` : tightPol ? `${RD.sub}Policy:  ${modePills}` : `${RD.sub}Policy:  ${modePills}  ${apiTag}`;
   if (remForEng >= 5) {
     const engBody = [polRow, engLine, savingsLine].slice(0, Math.max(1, remForEng - 4));
     rows.push(...renderCard(W, engTitle, engHdrRight, engBody));
@@ -8710,17 +9024,28 @@ function renderOffloadView(W, H, startRow, colOffset) {
   const remForLcb = H - rows.length;
   if (remForLcb >= 5) {
     const maxTcRows = Math.max(1, remForLcb - 4);
-    const lblW = Math.max(14, Math.min(36, cardInnerW - 48));
-    const tcRows = (pol.taskClasses || []).slice(0, maxTcRows).map((tc) => {
+    // The LCB and latency columns are as wide as their entries. On a narrow card the columns are left out from the
+    // right (latency, sample count, then the bound) before the task label gets too short, so a row never ends
+    // mid-figure.
+    const tcShown = (pol.taskClasses || []).slice(0, maxTcRows);
+    const tcLcbOf = (tc) => (tc.lcb95 != null ? `LCB95 ${tc.lcb95.toFixed(2)}` : (tc.status === 'local-default' ? 'Local CLI' : 'Frontier only'));
+    const tcLatOf = (tc) => (tc.avgLatencyMs != null ? `${String(tc.avgLatencyMs).padStart(3)}ms` : 'user sub');
+    const tcLcbW = Math.max(9, ...tcShown.map((tc) => tcLcbOf(tc).length));
+    const tcLatW = Math.max(5, ...tcShown.map((tc) => tcLatOf(tc).length));
+    const tcShowLcb = cardInnerW - (14 + 2 + 2 + tcLcbW) >= 8;
+    const tcShowN = tcShowLcb && cardInnerW - (14 + 2 + 2 + tcLcbW) - 2 - 5 >= 14;
+    const tcFixedW = 14 + 2 + (tcShowLcb ? 2 + tcLcbW : 0) + (tcShowN ? 2 + 5 : 0);
+    const tcShowLat = tcShowN && cardInnerW - tcFixedW - 2 - tcLatW >= 14;
+    const lblW = Math.max(8, Math.min(36, cardInnerW - tcFixedW - (tcShowLat ? 2 + tcLatW : 0)));
+    const tcRows = tcShown.map((tc) => {
       const ok = tc.status === 'qualified';
       const localDef = tc.status === 'local-default';
       const badge = ok
         ? `${C.bgLit}${C.white} ${tc.route.padEnd(12)} ${RST}`
         : (localDef ? `${C.bgPill}${RD.sub} LOCAL-FIRST  ${RST}` : `${C.bgAmber}${C.amber} FAIL-CLOSED  ${RST}`);
-      const lcbPlain = (tc.lcb95 != null ? `LCB95 ${tc.lcb95.toFixed(2)}` : (localDef ? 'Local CLI' : 'Frontier only')).padEnd(14);
+      const lcbPlain = tcLcbOf(tc).padEnd(tcLcbW);
       const lcb = tc.lcb95 != null ? `${C.white}${lcbPlain}` : (localDef ? `${RD.sub}${lcbPlain}` : `${C.amber}${lcbPlain}`);
-      const lat = tc.avgLatencyMs != null ? `${RD.muted}${String(tc.avgLatencyMs).padStart(3)}ms` : `${RD.muted}user sub`;
-      return `${badge}${C.bgCard}  ${RD.text}${truncPlain(tc.label, lblW).padEnd(lblW)}  ${lcb}  ${RD.sub}n=${String(tc.n).padStart(3)}  ${lat}`;
+      return `${badge}${C.bgCard}  ${RD.text}${padPlain(truncPlain(tc.label, lblW), lblW)}${tcShowLcb ? `  ${lcb}` : ''}${tcShowN ? `  ${RD.sub}n=${String(tc.n).padStart(3)}` : ''}${tcShowLat ? `  ${RD.muted}${tcLatOf(tc)}` : ''}`;
     });
     if (tcRows.length === 0) {
       tcRows.push(`${RD.muted}${truncPlain('No placement task classes calibrated yet · fail-closed local CLIs active.', cardInnerW)}`);
@@ -8997,9 +9322,12 @@ function fmtWorkspaceRolesAnsi(comp, maxWidth) {
     shown += 1;
   }
   if (Array.isArray(comp?.clis) && comp.clis.length > 0 && used + 12 < maxWidth) {
-    const cliPlain = `CLIs: ${comp.clis.slice(0, 4).join(',')}${comp.clis.length > 4 ? `+${comp.clis.length - 4}` : ''}`;
+    // Whole CLI names (four at most); the ones that do not fit are counted.
+    const cliText = (n) => `CLIs: ${comp.clis.slice(0, n).join(',')}${comp.clis.length > n ? `+${comp.clis.length - n}` : ''}`;
     const avail = maxWidth - used - 3;
-    if (avail >= 8) out += `${RD.dim} · ${RD.muted}${truncPlain(cliPlain, avail)}`;
+    let cliShown = Math.min(4, comp.clis.length);
+    while (cliShown > 1 && cellLen(cliText(cliShown)) > avail) cliShown -= 1;
+    if (cellLen(cliText(cliShown)) <= avail) out += `${RD.dim} · ${RD.muted}${cliText(cliShown)}`;
   }
   return out;
 }
@@ -9007,19 +9335,21 @@ function fmtWorkspaceRolesAnsi(comp, maxWidth) {
 function classifyDoctorJournalTag(entry, docAlerts = 0) {
   if (!entry) return { tag: 'WATCHING', tone: 'sub' };
   const rawKind = String(entry.kind || entry.type || 'EVENT').toLowerCase();
+  // The tag is the whole kind (REMEDIATION, ESCALATION); only a longer one is shortened, with an ellipsis.
+  const kindTag = truncPlain(rawKind.toUpperCase(), 12);
   const text = String(entry.summary || entry.detail || entry.reason || '');
   const looksGreen = docAlerts === 0 && /(?:all\s+\d+\s+doctor\s+roles\s+healthy|0\s+active\s+alert|diagnostic\s+check\s+green)/i.test(text);
   if (looksGreen) return { tag: 'OK', tone: 'mint' };
   if (/(?:fail|err|crit|stall|escalat)/.test(rawKind) || /(?:fail|error|stalled|critical)/i.test(text)) {
-    return { tag: rawKind.toUpperCase().slice(0, 10), tone: 'rose' };
+    return { tag: kindTag, tone: 'rose' };
   }
   if (/(?:alert|warn|limit|cooldown)/.test(rawKind)) {
-    return { tag: rawKind.toUpperCase().slice(0, 10), tone: 'amber' };
+    return { tag: kindTag, tone: 'amber' };
   }
   if (/(?:heal|recover|wake|remediat|clear)/.test(rawKind)) {
-    return { tag: rawKind.toUpperCase().slice(0, 10), tone: 'mint' };
+    return { tag: kindTag, tone: 'mint' };
   }
-  return { tag: rawKind.toUpperCase().slice(0, 10), tone: 'sub' };
+  return { tag: kindTag, tone: 'sub' };
 }
 
 function summarizeClusterCapacity(comps = []) {
@@ -9225,7 +9555,15 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
           const nBar = Math.min(12, iw - 2 - 4 - 1 - cpuC.width - 30);
           const barPart = nBar >= 4 ? `${bar(t.cpuPercent, t.cpuLimit, nBar, cpuC.over, bgr)} ` : '';
           const capText = t.slotCap ? ` · cap ${t.slotCap.used}/${t.slotCap.limit}` : '';
-          rows.push(padCell(`${bgr}  ${RD.sub}CPU ${RST}${bgr}${barPart}${cpuC.ansi}${RD.muted} · load ${RST}${bgr}${loadC.ansi}${RD.muted} · ${RST}${bgr}${C.white}${t.used}${RD.muted} running${capText}`, iw, bgr));
+          const figuresLine = `${bgr}  ${RD.sub}CPU ${RST}${bgr}${barPart}${cpuC.ansi}${RD.muted} · load ${RST}${bgr}${loadC.ansi}${RD.muted} · ${RST}${bgr}${C.white}${t.used}${RD.muted} running${capText}`;
+          // Whole facts only when the row is too narrow for all of them.
+          const figureFacts = [
+            `${RD.sub}CPU ${RST}${bgr}${barPart}${cpuC.ansi}`,
+            `${RD.muted}load ${RST}${bgr}${loadC.ansi}`,
+            `${C.white}${t.used}${RD.muted} running`,
+            ...(t.slotCap ? [`${RD.muted}cap ${t.slotCap.used}/${t.slotCap.limit}`] : []),
+          ];
+          rows.push(padCell(cellLen(figuresLine) <= iw ? figuresLine : `${bgr}  ${joinFitting(figureFacts, `${RD.muted} · ${RST}${bgr}`, iw - 2)}`, iw, bgr));
         }
         if (t.reason && t.state === 'waiting' && !selected) wrapInto(t.reason, 4, C.amber);
       }
@@ -9342,12 +9680,32 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
 
   const healthyClis = Array.isArray(dChecks.healthyLeadProviders) ? dChecks.healthyLeadProviders.length : (dChecks.installedClis ?? 4);
   const storeOk = dChecks.storeHealthy !== false;
-  const tierLine = [
+  const dRouteVer = dRoute.cliVersion && cardInnerW >= 78 ? ` (v${fmtShortVer(dRoute.cliVersion)})` : '';
+  const dRouteRoom = Math.max(12, cardInnerW - 10 - 2 - 2 - cellLen(`● ${healthyClis}/4 CLIs`) - cellLen(dRouteVer));
+  const dRouteModel = dRoute.model || 'claude-opus-5-5';
+  const dRouteText = [
+    `${dRoute.provider || 'claude'} · ${dRouteModel} (${dRoute.effort || 'xhigh'})`,
+    `${dRoute.provider || 'claude'} · ${dRouteModel}`,
+    dRouteModel,
+  ].find((txt) => cellLen(txt) <= dRouteRoom) || truncPlain(dRouteModel, dRouteRoom);
+  const dPolicyPill = doc.autoHeal !== false
+    ? `${C.bgLit}${C.white} ✓ ${cardInnerW >= 74 ? 'Safe Auto-Heal ON' : 'Auto-Heal ON'} ${RST}`
+    : `${C.bgAmber}${C.amber} ○ Auto-Heal OFF ${RST}`;
+  const dPolicyRoom = Math.max(8, cardInnerW - 9 - cellLen(dPolicyPill) - 1);
+  const dPolicyParts = (storeTxt) => [
+    `${RD.sub}chk ${C.white}${dStats.totalChecks ?? 0}`,
+    `${RD.sub}wakes ${C.white}${dStats.totalWakes ?? 0}`,
+    storeOk ? `${C.mint}✓ ${storeTxt}` : `${C.rose}✗ ${storeTxt === 'Store' ? 'Store' : 'Store ERR'}`,
+  ];
+  const dPolicyFacts = [dPolicyParts('Store OK'), dPolicyParts('Store')]
+    .map((parts) => parts.join(`${RD.muted} · `)).find((txt) => cellLen(txt) <= dPolicyRoom)
+    || joinFitting(dPolicyParts('Store'), `${RD.muted} · `, dPolicyRoom);
+  const tierParts = [
     ['claude', 'claude'],
     ['codex', 'codex'],
     ['antigravity', 'gemini'],
     ['grok', 'grok'],
-  ].map(([k, lbl]) => `${lbl}:${dTiers[k]?.model || 'n/a'}`).join(' · ');
+  ].map(([k, lbl]) => `${lbl}:${dTiers[k]?.model || 'n/a'}`);
 
   const latestJ = Array.isArray(doc.recentJournal) && doc.recentJournal.length > 0 ? doc.recentJournal[0] : null;
   const journalBadge = classifyDoctorJournalTag(latestJ, docAlerts);
@@ -9364,12 +9722,15 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
     : `All ${roleList.length} roles healthy · ${dStats.totalChecks ?? 0} checks · ${dStats.totalWakes ?? 0} wakes · /doctor wake | diagnose`;
 
   const dRouteCol = PROV_COLOR[dRoute.provider || 'claude'] || C.white;
+  // Values start in one column: a row that opens with a pill hangs the pill's padding one cell to the left, so the
+  // text inside it lines up with the plain values above and below.
+  const journalHead = `${RD.sub}Journal   ${RD.muted}${journalAt ? `${journalAt} ` : ''}${journalTagStyled}${C.bgCard} `;
   const docCardRows = [
-    `${RD.sub}Roles     ${rolePills}`,
-    `${RD.sub}Tier      ${dRouteCol}● ${C.white}${BOLD}${truncPlain(`${dRoute.provider || 'claude'} · ${dRoute.model || 'claude-opus-5-5'} (${dRoute.effort || 'xhigh'})`, Math.max(20, cardInnerW - 34))}${RST}${C.bgCard}  ${C.white}● ${healthyClis}/4 CLIs${RD.muted}${dRoute.cliVersion && cardInnerW >= 78 ? ` (v${fmtShortVer(dRoute.cliVersion)})` : ''}`,
-    `${RD.sub}Policy    ${doc.autoHeal !== false ? `${C.bgLit}${C.white} ✓ ${cardInnerW >= 74 ? 'Safe Auto-Heal ON' : 'Auto-Heal ON'} ${RST}` : `${C.bgAmber}${C.amber} ○ Auto-Heal OFF ${RST}`}${C.bgCard} ${RD.sub}chk ${C.white}${dStats.totalChecks ?? 0}${RD.muted} · ${RD.sub}wakes ${C.white}${dStats.totalWakes ?? 0}${RD.muted} · ${storeOk ? `${C.mint}✓ Store OK` : `${C.rose}✗ Store ERR`}`,
-    `${RD.sub}Tiers     ${RD.sub}${truncPlain(tierLine, Math.max(20, cardInnerW - 11))}`,
-    `${RD.sub}Journal   ${RD.muted}${journalAt ? `${journalAt} ` : ''}${journalTagStyled}${C.bgCard} ${RD.text}${truncPlain(journalText, Math.max(16, cardInnerW - 26))}`,
+    `${RD.sub}Roles    ${rolePills}`,
+    `${RD.sub}Tier      ${dRouteCol}● ${C.white}${BOLD}${dRouteText}${RST}${C.bgCard}  ${C.white}● ${healthyClis}/4 CLIs${RD.muted}${dRouteVer}`,
+    `${RD.sub}Policy   ${dPolicyPill}${C.bgCard} ${dPolicyFacts}`,
+    `${RD.sub}Tiers     ${RD.sub}${joinFitting(tierParts, ' · ', Math.max(20, cardInnerW - 10))}`,
+    `${journalHead}${RD.text}${truncPlain(journalText, Math.max(16, cardInnerW - cellLen(journalHead)))}`,
   ];
   if (docAlerts > 0) {
     const firstAlert = docAlertsArr[0];
@@ -9400,8 +9761,26 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
     const refX1 = refX2 - cellLen(compRefPlain) + 1;
     rawHits.push({ rowIdx: compHdrRowIdx, x1: refX1, x2: refX2, action: () => { void fetchSystemConnectedComputers(true, true); }, label: 'RefreshConnectedComputers' });
   }
-  const nameColW = Math.min(23, Math.max(11, ...allComps.map((c) => cellLen(c.name || c.id))));
   const hasAnyPlat = allComps.some((c) => Boolean(c.platformLabel));
+  // Columns are as wide as their longest entry and two cells apart. The name shows whole when the live figures
+  // still fit beside it; otherwise it keeps its usual width and the figures are cut at a whole fact.
+  const compStWord = (c) => (c.online ? 'Online' : c.status === 'paused' ? 'Paused' : c.status === 'offline' ? 'Offline' : 'Check');
+  const compTransOf = (c) => String(c.transportLabel || '').replace('Connect + SSH', 'Connect+SSH');
+  const compNameNeed = Math.max(11, ...allComps.map((c) => cellLen(c.name || c.id)));
+  const compStW = Math.max(5, ...allComps.map((c) => compStWord(c).length));
+  const compPlatW = hasAnyPlat ? Math.max(1, ...allComps.map((c) => cellLen(c.platformLabel || '—'))) : 0;
+  const compTransW = Math.min(cardInnerW >= 66 ? 11 : 9, Math.max(5, ...allComps.map((c) => cellLen(compTransOf(c)))));
+  const compResNeed = Math.max(0, ...allComps.map((c) => cellLen(fmtComputerTelemetryBrief(c))));
+  // On a narrow card the platform column, then the transport column, is left out before the name drops under its
+  // usual width, so the state word always shows whole.
+  const compColsW = (plat, trans) => 2 + 2 + compStW + (plat ? 2 + compPlatW : 0) + (trans ? 2 + compTransW : 0);
+  const compNameFloor = Math.min(23, compNameNeed);
+  const compShowPlat = compPlatW > 0 && cardInnerW - compColsW(true, true) >= compNameFloor;
+  const compShowTrans = cardInnerW - compColsW(compShowPlat, true) >= compNameFloor;
+  const compFixedW = compColsW(compShowPlat, compShowTrans);
+  const nameColBase = Math.max(Math.min(23, compNameNeed), Math.min(compNameNeed, cardInnerW - compFixedW - (compResNeed ? 2 + compResNeed : 0)));
+  // Fewer than 8 cells beside the name cannot hold a live figure, so the name takes them.
+  const nameColW = cardInnerW - compFixedW - nameColBase - 2 < 8 ? Math.max(nameColBase, Math.min(compNameNeed, cardInnerW - compFixedW)) : nameColBase;
   const compRows = [];
   for (const c of allComps) {
     const dot = c.online
@@ -9411,20 +9790,18 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
         : c.status === 'offline'
           ? `${C.rose}○${RST}${C.bgCard}`
           : `${RD.muted}◎${RST}${C.bgCard}`;
-    const stWord = c.online ? 'Online' : c.status === 'paused' ? 'Paused' : c.status === 'offline' ? 'Offline' : 'Check';
+    const stWord = compStWord(c);
     const stCol = c.online ? C.white : c.status === 'paused' ? C.amber : c.status === 'offline' ? C.rose : RD.muted;
-    const nameStr = truncPlain(c.name || c.id, nameColW).padEnd(nameColW);
-    const platStr = hasAnyPlat ? `${(c.platformLabel || '—').padEnd(7)} ` : '';
-    const transShort = c.transportLabel.replace('Connect + SSH', 'Connect+SSH');
-    const transColW = cardInnerW >= 66 ? 11 : 9;
-    const transStr = truncPlain(transShort, transColW).padEnd(transColW);
+    const nameStr = padPlain(truncPlain(c.name || c.id, nameColW), nameColW);
+    const platStr = compShowPlat ? `${padPlain(c.platformLabel || '—', compPlatW)}  ` : '';
+    const transStr = padPlain(truncPlain(compTransOf(c), compTransW), compTransW);
     const resBrief = fmtComputerTelemetryBrief(c);
     const tone = computerPressureTone(c);
     const resCol = tone === 'rose' ? C.rose : tone === 'amber' ? C.amber : RD.text;
-    const headPart = `${dot} ${C.white}${BOLD}${nameStr}${RST}${C.bgCard} ${stCol}${stWord.padEnd(7)}${RST}${C.bgCard} ${RD.sub}${platStr}${transStr}`;
-    const availRight = cardInnerW - cellLen(headPart) - 1;
+    const headPart = `${dot} ${C.white}${BOLD}${nameStr}${RST}${C.bgCard}  ${stCol}${stWord.padEnd(compStW)}${RST}${C.bgCard}${compShowTrans ? `  ${RD.sub}${platStr}${transStr}` : ''}`;
+    const availRight = cardInnerW - cellLen(headPart) - 2;
     const line1 = resBrief && availRight >= 8
-      ? `${headPart} ${resCol}${truncPlain(resBrief, availRight)}`
+      ? `${headPart}  ${resCol}${joinFitting(resBrief.split(' · '), ' · ', availRight)}`
       : headPart;
     compRows.push(line1);
     const compLeadStats = leadsByComp.get(c.local ? 'local' : c.id) || null;
@@ -9475,9 +9852,14 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
     ? `${eng.byoLocalReachable ? C.white : C.amber}BYO Local ${eng.byoLocalReachable ? 'Live' : 'Set'}`
     : `${RD.muted}BYO Local OFF`;
   const engineRow1 = `${RD.sub}Engine    ${apiPart}${RD.muted}  ·  ${byoPart}`;
-  const ramLine = cardInnerW >= 78
-    ? `${RD.sub}Host RAM  ${meterBar(ramRatio, barW, ramBarCol)}${C.bgCard}  ${C.white}${ramUsedGiB}/${ramTotalGiB} GiB${RD.sub} · ${hostCores}c${hostCpuStr} · ld ${hostLoad}${hostRamFree != null ? ` · ${hostRamFree}% free` : ''}${hostDiskStr}`
-    : `${RD.sub}Host RAM  ${meterBar(ramRatio, barW, ramBarCol)}${C.bgCard}  ${C.white}${ramUsedGiB}/${ramTotalGiB} GiB${RD.sub} · ${hostCores}c${hostCpuStr} · ld ${hostLoad}${hostDiskStr}`;
+  const ramFacts = [
+    `${C.white}${ramUsedGiB}/${ramTotalGiB} GiB${RD.sub}`,
+    `${hostCores}c${hostCpuStr}`,
+    `ld ${hostLoad}`,
+    ...(cardInnerW >= 78 && hostRamFree != null ? [`${hostRamFree}% free`] : []),
+    ...(hostDiskStr ? [hostDiskStr.replace(/^ · /, '')] : []),
+  ];
+  const ramLine = `${RD.sub}Host RAM  ${meterBar(ramRatio, barW, ramBarCol)}${C.bgCard}  ${joinFitting(ramFacts, ' · ', Math.max(12, cardInnerW - 10 - barW - 2))}`;
 
   // Accurate per-provider usable quota summary (matching Hero & TELogins)
   const tlAccounts = Array.isArray(st.telogins?.accounts) ? st.telogins.accounts.filter((a) => !a.catalog?.placeholder) : [];
@@ -9493,13 +9875,23 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
     const qCol = q === null ? RD.muted : q === 0 ? C.rose : q < 20 ? C.amber : (PROV_COLOR[pid] || C.white);
     return `${PROV_COLOR[pid] || C.white}${BOLD}${p.short}${RST}${C.bgCard} ${qCol}${q === null ? '—' : `${q}%`}${countTag}`;
   }).filter(Boolean);
-  const quotaLine = `${RD.sub}Quotas    ${quotaChunks.join(`${RD.dim} · ${RST}${C.bgCard}`)}`;
+  const quotaLine = `${RD.sub}Quotas    ${joinFitting(quotaChunks, `${RD.dim} · ${RST}${C.bgCard}`, Math.max(12, cardInnerW - 10))}`;
 
   const totalLeads = (st.leads || []).length;
   const workingLeads = (st.leads || []).filter((l) => l?.status === 'working').length;
   const fleetModeRaw = resolveParallelismAlias(st.fleetMode || st.fleet?.mode) || 'normal';
   const fleetMode = st.fleetCustomLimit ? `${PARALLEL_LABELS[fleetModeRaw] || fleetModeRaw} · ${st.fleetCustomLimit}f` : (PARALLEL_LABELS[fleetModeRaw] || fleetModeRaw);
-  const execLine = `${RD.sub}Runtime   ${execLive ? `${C.bgLit}${C.white}${BOLD} ● LIVE CLI ${RST}` : `${C.bgPill}${RD.sub} ◎ PREVIEW ${RST}`}${C.bgCard}  ${RD.sub}Leads ${C.white}${workingLeads}/${totalLeads} active${RD.muted} · ${RD.sub}Fleet ${C.white}${fleetMode}${RD.muted} · ${storeOk ? `${C.mint}✓ Store` : `${C.rose}✗ Store`}`;
+  const execPill = execLive ? `${C.bgLit}${C.white}${BOLD} ● LIVE CLI ${RST}` : `${C.bgPill}${RD.sub} ◎ PREVIEW ${RST}`;
+  const execRoom = Math.max(8, cardInnerW - 9 - cellLen(execPill) - 2);
+  const execParts = (leadsTail) => [
+    `${RD.sub}Leads ${C.white}${workingLeads}/${totalLeads}${leadsTail}`,
+    `${RD.sub}Fleet ${C.white}${fleetMode}`,
+    storeOk ? `${C.mint}✓ Store` : `${C.rose}✗ Store`,
+  ];
+  const execFacts = [execParts(' active'), execParts('')]
+    .map((parts) => parts.join(`${RD.muted} · `)).find((txt) => cellLen(txt) <= execRoom)
+    || joinFitting(execParts(''), `${RD.muted} · `, execRoom);
+  const execLine = `${RD.sub}Runtime  ${execPill}${C.bgCard}  ${execFacts}`;
 
   const hwCardStartIdx = allRows.length;
   rawHits.push({ rowIdx: hwCardStartIdx + 4, x1: colOffset + 3, x2: colOffset + W - 3, action: () => openAccountsModal(), label: 'SystemOpenAccounts' });
@@ -9509,9 +9901,12 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
   // Card 4: Shared Cross-Lead Board (always present — scrollable on compact viewports)
   allRows.push(padCell('', W, C.bgMain));
   const boardEntries = Array.isArray(st.board) ? st.board : [];
-  const bRows = boardEntries.slice(0, 6).map((b) =>
-    `${RD.muted}${fmtClock(b.at)} ${C.bgPill}${C.white} ${String(b.tag || b.kind || 'NOTE').toUpperCase().padEnd(9).slice(0, 9)} ${RST}${C.bgCard} ${RD.text}${truncPlain(b.text, Math.max(16, cardInnerW - 20))}`
-  );
+  const boardTagOf = (b) => String(b.tag || b.kind || 'NOTE').toUpperCase();
+  const boardTagW = Math.min(12, Math.max(4, ...boardEntries.slice(0, 6).map((b) => cellLen(boardTagOf(b)))));
+  const bRows = boardEntries.slice(0, 6).map((b) => {
+    const head = `${RD.muted}${fmtClock(b.at)} ${C.bgPill}${C.white} ${padPlain(truncPlain(boardTagOf(b), boardTagW), boardTagW)} ${RST}${C.bgCard} `;
+    return `${head}${RD.text}${truncPlain(b.text, Math.max(16, cardInnerW - cellLen(head)))}`;
+  });
   if (bRows.length === 0) bRows.push(`${RD.muted}No cross-lead board events yet · /board <message> to post.`);
   const boardHdrIdx = allRows.length + 1;
   rawHits.push({ rowIdx: boardHdrIdx, x1: colOffset + 3, x2: colOffset + W - 3, action: () => openBoardModal(), label: 'OpenBoardModal' });
@@ -9543,9 +9938,11 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
     const dnArrow = scrollTop < maxScroll ? '▼' : ' ';
     const pct = maxScroll > 0 ? Math.round((scrollTop / maxScroll) * 100) : 100;
     const footerLeft = `${C.white}${upArrow}${dnArrow} ${RD.sub}${scrollTop + 1}-${Math.min(allRows.length, scrollTop + visibleH)}/${allRows.length} (${pct}%)`;
-    const footerKeys = W >= 96
-      ? `${C.white}j/k/PgDn${RD.muted} Scroll · ${C.white}w${RD.muted} Wake · ${C.white}d${RD.muted} Diag · ${C.white}c${RD.muted} Clear · ${C.white}a${RD.muted} Heal · ${C.white}p${RD.muted} ${pauseLbl} · ${C.white}r${RD.muted} Refresh · ${C.white}b${RD.muted} Board`
-      : `${C.white}j/k${RD.muted} Scroll · ${C.white}w/d/c/a/p/r/b${RD.muted} Actions`;
+    const footerKeys = [
+      ...(W >= 96 ? [`${C.white}j/k/PgDn${RD.muted} Scroll · ${C.white}w${RD.muted} Wake · ${C.white}d${RD.muted} Diag · ${C.white}c${RD.muted} Clear · ${C.white}a${RD.muted} Heal · ${C.white}p${RD.muted} ${pauseLbl} · ${C.white}r${RD.muted} Refresh · ${C.white}b${RD.muted} Board`] : []),
+      `${C.white}j/k${RD.muted} Scroll · ${C.white}w/d/c/a/p/r/b${RD.muted} Actions`,
+      `${C.white}j/k${RD.muted} Scroll`,
+    ].find((keys) => cellLen(footerLeft) + cellLen(keys) + 4 <= W) || '';
     const gapW = Math.max(2, W - cellLen(footerLeft) - cellLen(footerKeys) - 4);
     visibleRows.push(padCell(`  ${footerLeft}${' '.repeat(gapW)}${footerKeys}`, W, C.bgMain));
   }
@@ -9735,7 +10132,8 @@ function renderBottomChrome(W, dockStartRow) {
   const targetMeta = targetIsSide && !lead ? 'Tab to switch chats' : hiddenQueue || (provShort + modelTag + tierBillingHint);
   const rawRight = ` ${toastActive ? ui.toast.msg : targetMeta} `;
   const fittedRight = truncPlain(rawRight, Math.max(10, Math.floor(W * 0.48)));
-  const fittedTarget = truncPlain(rawTarget, Math.max(10, W - cellLen(fittedRight) - cellLen(unreadSuffixPlain) - 10));
+  // Outside the locked Hero screen the rule between the two labels may shrink to one cell before the name is cut.
+  const fittedTarget = truncPlain(rawTarget, Math.max(10, W - cellLen(fittedRight) - cellLen(unreadSuffixPlain) - (isHero ? 10 : 7)));
   const unreadSuffixStyled = unreadSuffixPlain ? `${C.amber}${unreadSuffixPlain}${RST}${C.bgMain}` : '';
   const toastCol = toastActive
     ? (ui.toast.tone === 'rose' ? C.rose : (ui.toast.tone === 'amber' ? C.amber : C.white))
@@ -9804,7 +10202,18 @@ function renderBottomChrome(W, dockStartRow) {
             ? ' Enter · ↑/↓ Hist · Shift+↑/↓ Leads · Shift+←/→ Tabs · Tab Side · / Menu '
             : ' Enter · Shift+←/→ Tabs · Tab Side · ^B Rail · / Menu '));
   const quitTag = ' /quit ';
-  const fittedLegend = truncPlain(rawLegend, Math.max(12, W - cellLen(quitTag) - 6));
+  // Whole hints only: the first (what Enter does now) always stays, then the last (the menu or the way out); the
+  // ones between are left out from the right until the row fits. The locked Hero screen keeps its footer as it is.
+  const fitLegend = (legend, width) => {
+    if (isHero || cellLen(legend) <= width) return truncPlain(legend, width);
+    const hints = legend.trim().split(' · ');
+    const joined = (list) => ` ${list.join(' · ')} `;
+    while (hints.length > 2 && cellLen(joined(hints)) > width) hints.splice(hints.length - 2, 1);
+    if (cellLen(joined(hints)) <= width) return joined(hints);
+    if (hints.length > 1 && cellLen(joined(hints.slice(0, 1))) <= width) return joined(hints.slice(0, 1));
+    return truncPlain(legend, width);
+  };
+  const fittedLegend = fitLegend(rawLegend, Math.max(12, W - cellLen(quitTag) - 6));
   const lDash = Math.max(1, W - cellLen(fittedLegend) - cellLen(quitTag) - 4);
   rows.push(padCell(`${C.borderHi}╰─${bDim}${fittedLegend}${C.borderHi}${'─'.repeat(lDash)}${bDim}${quitTag}${C.borderHi}─╯`, W, C.bgMain));
 
@@ -10199,7 +10608,7 @@ function overlayModal(frameRows, W, H) {
       const attached = d.attached.has(h.id);
       const permission = attached ? (d.attached.get(h.id) ? 'workers allowed' : 'viewer only') : '';
       return `[${attached ? 'x' : ' '}] ${h.name || h.id} ${permission}${h.id === d.computerId ? ' · primary' : ''}`;
-    }), `Knowledge: ${d.knowledgeMode === 'isolated' ? 'Isolated per workspace' : 'Shared host'} ${(d.ws?.fencedFolder || d.isolationMode === 'encrypted-folder' || d.isolationMode === 'microvm-luks2') ? '(locked)' : '(←/→)'}`, `Isolation: ${({ standard: 'Standard', 'encrypted-folder': 'Encrypted Folder + Fence', 'microvm-luks2': 'MicroVM + LUKS2' })[d.isolationMode] || d.isolationMode} (←/→)`, `Passkey: ${({ inherit: 'Follow hub scope', on: 'Allowed in this workspace', off: 'Blocked in this workspace' })[d.passkeySharing || 'inherit'] || 'Follow hub scope'} (←/→)`];
+    }), `Knowledge: ${d.knowledgeMode === 'isolated' ? 'Isolated per workspace' : 'Shared host'} ${(d.ws?.fencedFolder || d.isolationMode === 'encrypted-folder' || d.isolationMode === 'microvm-luks2') ? '(locked)' : '(←/→)'}`, `Isolation: ${({ standard: 'Standard', 'encrypted-folder': 'Fenced Folder + key (not encrypted on disk)', 'microvm-luks2': 'MicroVM + LUKS2' })[d.isolationMode] || d.isolationMode} (←/→)`, `Passkey: ${({ inherit: 'Follow hub scope', on: 'Allowed in this workspace', off: 'Blocked in this workspace' })[d.passkeySharing || 'inherit'] || 'Follow hub scope'} (←/→)`];
     items.push(...workspaceFolders(d.ws).map(f => `Folder: ${f.name || f.path} · ${d.ws?.computers?.find(c => c.computerId === f.computerId)?.name || f.computerId}`),
       ...workspacePeople(d.ws).map(person => 'Workspace access: ' + person));
     if (managed && tesiWorkspaceUrl(d.ws)) items.push(tesiWorkspaceUrl(d.ws));
@@ -10576,7 +10985,10 @@ function overlayModal(frameRows, W, H) {
     const statW = wide ? 14 : 12;
     const barW = wide ? 10 : (showStat ? 8 : 6);
     const midColW = showBar ? barW + 5 : 4;
-    const nameW = wide ? 21 : (showStat ? 15 : Math.max(4, Math.min(15, innerW - 23 - midColW)));
+    const baseNameW = wide ? 21 : (showStat ? 15 : Math.max(4, Math.min(15, innerW - 23 - midColW)));
+    const acctNameNeed = Math.max(0, ...accts.map((a) => cellLen(`${a.name}${(a.computerId && a.computerId !== 'local') ? ` @${a.computerId}` : ''}`)));
+    const acctRowSpare = Math.max(0, innerW - (baseNameW + midColW + 23 + (showStat ? statW + 1 : 0)));
+    const nameW = Math.min(Math.max(baseNameW, acctNameNeed), baseNameW + acctRowSpare);
     const midColHdr = !showBar ? winTag : (anyLimited ? `${winTag} / RESET` : (hasProfiles && tl.honest ? 'PROFILE' : `QUOTA ${winTag}`));
     lines.push(`${RD.muted}   ${'CLI'.padEnd(6)} ${'PROVIDER'.padEnd(nameW)} ${showStat ? `${'DRIVER / VER'.padEnd(statW + 2)} ` : '  '}${truncPlain(midColHdr, midColW).padEnd(midColW)} ${showBar ? 'PRIORITY' : 'PRIO'}`);
 
@@ -10657,7 +11069,7 @@ function overlayModal(frameRows, W, H) {
     const byoBadge = eng.byoLocalEnabled
       ? (eng.byoLocalReachable ? `${C.white}● Live (${truncPlain(eng.byoLocalModel || eng.byoLocalUrl, 22)})` : `${C.amber}○ Enabled (${truncPlain(eng.byoLocalUrl || 'url', 20)})`)
       : `${RD.muted}OFF (optional Ollama/OpenAI URL)`;
-    if (blockRows >= 3) lines.push(`${RD.sub}  BYO Local: ${byoBadge}${RD.muted} · ${eng.teciApiEnabled ? urlShort : 'TECI Off'}`);
+    if (blockRows >= 3) lines.push(`${RD.sub}  BYO Local: ${joinFitting([byoBadge, `${RD.muted}${eng.teciApiEnabled ? urlShort : 'TECI Off'}`], `${RD.muted} · `, Math.max(12, innerW - 13))}`);
     if (ui.apiKeyEditing) {
       const fieldW = Math.max(20, innerW - 26);
       const maskedDraft = maskApiKeyDraft(ui.apiKeyDraft);
@@ -10667,8 +11079,11 @@ function overlayModal(frameRows, W, H) {
       lines.push(`${C.white}${BOLD}▸ API Key:${RST}${C.bgModal} ${C.bgInput} ${padCell(inputShown, fieldW, C.bgInput)} ${RST}${C.bgModal} ${C.white}Enter${RD.muted}/${C.amber}Esc`);
     } else {
       const keyInfo = tl.keyConfigured
-        ? `${C.white}✓ Configured${tl.keyMasked ? ` (${tl.keyMasked})` : ''}${RD.muted} · ${C.white}k${RD.muted} update · ${C.amber}x${RD.muted} clear`
-        : `${RD.sub}Free tier ready${RD.muted} · press ${C.white}${BOLD}k${RST}${C.bgModal}${RD.muted} to set TECI_API_KEY (${C.amber}x${RD.muted} clear)`;
+        ? joinFitting([`${C.white}✓ Configured${tl.keyMasked ? ` (${tl.keyMasked})` : ''}`, `${C.white}k${RD.muted} update`, `${C.amber}x${RD.muted} clear`], `${RD.muted} · `, Math.max(12, innerW - 13))
+        : ([
+          `${C.amber}Key required${RD.muted} · ${C.white}${BOLD}k${RST}${C.bgModal}${RD.muted} set key · free: ${C.cyan}toolsenabled.ai/account/#teci-api`,
+          `${C.amber}Key required${RD.muted} · ${C.white}${BOLD}k${RST}${C.bgModal}${RD.muted} set key`,
+        ].find((txt) => cellLen(txt) <= innerW - 13) || `${C.amber}Key required`);
       lines.push(`${RD.sub}  API Key:   ${keyInfo}`);
     }
     const extraBins = (tl.detectedExtraClis || []).filter((c) => c && c.installed).map((c) => c.bin || c.id).slice(0, 4);
@@ -10756,7 +11171,7 @@ function overlayModal(frameRows, W, H) {
           : (effectiveAllow
             ? `${C.bgLit}${C.white}${BOLD}${pillPlain}${RST}${rBg}`
             : `${C.bgPillLo}${C.amber}${pillPlain}${RST}${rBg}`));
-      const pkState = ui.server?.passkeySharing || {};
+      const pkState = ui.server?.passkeySharing || ui.passkeyModalData || {};
       const pkTargets = Array.isArray(pkState.effectiveTargetComputerIds)
         ? pkState.effectiveTargetComputerIds
         : (Array.isArray(pkState.targetComputerIds) ? pkState.targetComputerIds : []);
@@ -11170,7 +11585,7 @@ function overlayModal(frameRows, W, H) {
   const modalBox = [
     `${C.borderHi}${C.bgModal}╭${'─'.repeat(boxW - 2)}╮${RST}`,
     ...(compactPad ? [] : [`${C.borderHi}${C.bgModal}│${' '.repeat(boxW - 2)}│${RST}`]),
-    ...clampedLines.map((l) => `${C.borderHi}${C.bgModal}│ ${padCell(l, innerW, C.bgModal)}${C.bgModal} ${C.borderHi}│${RST}`),
+    ...clampedLines.map((l) => `${C.borderHi}${C.bgModal}│ ${padCell(fitRowEllipsis(l, innerW), innerW, C.bgModal)}${C.bgModal} ${C.borderHi}│${RST}`),
     ...(compactPad ? [] : [`${C.borderHi}${C.bgModal}│${' '.repeat(boxW - 2)}│${RST}`]),
     `${C.borderHi}${C.bgModal}╰${'─'.repeat(boxW - 2)}╯${RST}`,
   ];
@@ -11207,7 +11622,7 @@ function buildFrame(rawW, rawH) {
   const W = Math.max(40, rawW || 120);
   const H = Math.max(16, rawH || 36);
   syncActivePalette(getThemeMode());
-  paintEveryCell = ui.view !== 'hero';
+  outsideHero = ui.view !== 'hero';
   ui.hitBoxes = [];
   ui.modalHitBoxes = [];
   ui.modalBounds = null;
@@ -11262,8 +11677,12 @@ function buildFrame(rawW, rawH) {
   const bottomRows = renderBottomChrome(W, dockStartRow);
 
   let full = [...topRows, ...bodyRows, ...bottomRows].slice(0, H);
+  // Menus and the command list get the same finish over every view. The locked Hero screen itself has neither.
+  const viewOutsideHero = outsideHero;
+  outsideHero = true;
   full = overlaySlashPopover(full, W, H, bottomH);
   full = overlayModal(full, W, H);
+  outsideHero = viewOutsideHero;
   return full;
 }
 
@@ -12244,7 +12663,7 @@ function handleKey(str, key = {}) {
           const next = !Boolean(ui.server?.microVmMode);
           patchSettingsAction({ microVmMode: next }, next
             ? 'MicroVM Mode → ON (KVM + LUKS2 opt-in enabled)'
-            : 'MicroVM Mode → OFF (Encrypted Folders + OS fence)');
+            : 'MicroVM Mode → OFF (Fenced Folders + OS fence; files not encrypted on disk)');
         } else if (selIdx === 6) {
           void openComputersModal();
         } else if (selIdx === 7) {

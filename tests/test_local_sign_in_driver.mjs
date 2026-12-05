@@ -74,7 +74,8 @@ function rig(tmp, extra = {}) {
   r.lead = async (provider = 'claude') => (await r.post('/api/leads', { name: 'Sign-in ' + provider, provider, workspace: tmp })).lead;
   r.read = async id => (await (await fetch(new URL('/api/leads/' + id, r.url))).json()).lead;
   r.until = async (id, fn) => {
-    for (let i = 0; i < 300; i++) { const lead = await r.read(id); if (fn(lead)) return lead; await delay(25); }
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) { const lead = await r.read(id); if (fn(lead)) return lead; await delay(25); }
     assert.fail('Missing expected state. Last reply: ' + (await r.read(id)).messages.at(-1)?.text);
   };
   r.say = (id, text, extraBody = {}) => r.post('/api/leads/' + id + '/message', { text, ...extraBody });

@@ -18,6 +18,36 @@ export function allowsDeviceInventory(req) {
   }
 }
 
+// The Connect work runtime reports why an installed, signed-in provider is not offered right now
+// (for example a seat at its usage limit, with `until`). Keep only those plain fields, under the
+// hub's provider names, so a turn can fail over instead of refusing work the computer can still do.
+const HOLD_PROVIDER_NAMES = { claude: 'claude', codex: 'codex', grok: 'grok', gemini: 'antigravity', agy: 'antigravity', antigravity: 'antigravity' };
+export function sanitizeProviderHealth(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  const iso = (value) => {
+    if (typeof value !== 'string' || value.length > 40) return null;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  };
+  const text = (value, max) => (typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max) : '');
+  for (const [key, entry] of Object.entries(raw)) {
+    const provider = HOLD_PROVIDER_NAMES[String(key).toLowerCase()];
+    if (!provider || !entry || typeof entry !== 'object') continue;
+    const until = iso(entry.until);
+    if (!until) continue;
+    const resetsAt = iso(entry.resetsAt);
+    out[provider] = {
+      reason: text(entry.reason, 80),
+      class: text(entry.class, 40),
+      detail: text(entry.detail, 300),
+      until,
+      ...(resetsAt ? { resetsAt } : {}),
+    };
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 function displayDevice(row, workerOverrides = null) {
   if (!row || typeof row.pairId !== 'string' || !/^pair-[a-zA-Z0-9_-]+$/.test(row.pairId) ||
       typeof row.name !== 'string' || !row.name.trim() ||
@@ -400,11 +430,13 @@ export async function probeConnectedComputerResources(config = {}, {
           ? Object.entries(val.cliCapabilities).filter(([, ok]) => ok === true).map(([k]) => (k === 'gemini' ? 'agy' : k))
           : [];
         const ids = [base.id, typeof val?.computerId === 'string' ? val.computerId : null].filter(Boolean);
+        const providerHealth = sanitizeProviderHealth(val?.providerHealth);
         const enrichedRes = {
           ...(resources || {}),
           ...(platform ? { platform } : {}),
           ...(arch ? { arch } : {}),
           ...(clis.length ? { clis } : {}),
+          ...(providerHealth ? { providerHealth } : {}),
           ...(!resources ? { resourceNote: 'Probe unavailable' } : {}),
         };
         return {
@@ -413,6 +445,7 @@ export async function probeConnectedComputerResources(config = {}, {
             ...(platform ? { platform } : {}),
             ...(arch ? { arch } : {}),
             ...(clis.length ? { clis } : {}),
+            ...(providerHealth ? { providerHealth } : {}),
             ...(resources ? { resources } : { resourceNote: 'Probe unavailable' }),
           },
           ids,

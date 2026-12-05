@@ -956,6 +956,66 @@ def cmd_exec_ctap():
 # Mode 3: Streaming Binary Wire Server (--stdio-server) for SSH Source
 # ---------------------------------------------------------------------------
 
+VIEW_SHARE_FILENAME = 'passkey-share.json'
+
+
+def _view_share_candidates():
+    """Per-user TEHarness state folders that may hold this computer's passkey opt-in."""
+    paths = []
+    env_dir = os.environ.get('TEHARNESS_STATE_DIR')
+    if env_dir and os.path.isabs(env_dir):
+        paths.append(Path(env_dir) / VIEW_SHARE_FILENAME)
+    if os.name == 'nt':
+        base = os.environ.get('LOCALAPPDATA') or str(Path.home() / 'AppData' / 'Local')
+    else:
+        xdg = os.environ.get('XDG_STATE_HOME')
+        base = xdg if xdg and os.path.isabs(xdg) else str(Path.home() / '.local' / 'state')
+    paths.extend(Path(p) for p in sorted(glob.glob(os.path.join(glob.escape(base), 'teharness*', VIEW_SHARE_FILENAME))))
+    return paths
+
+
+def read_view_share_policy():
+    """The view computer's own opt-in (`teharness passkey share on|off`). Refuses when absent or not enabled.
+
+    The newest record (by its updatedAt) across this user's TEHarness state folders wins, so a later
+    `share off` in any of them turns sharing off. Only private regular files owned by this user count.
+    """
+    best = None
+    seen = set()
+    for path in _view_share_candidates():
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        key = (st.st_dev, st.st_ino)
+        if key in seen or not stat_is_regular(st.st_mode):
+            continue
+        seen.add(key)
+        if os.name != 'nt' and (st.st_uid != os.getuid() or st.st_mode & 0o022):
+            continue
+        try:
+            with open(path, 'rb') as handle:
+                data = json.loads(handle.read(65536).decode('utf-8'))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        updated = data.get('updatedAt') if isinstance(data.get('updatedAt'), str) else ''
+        targets = data.get('allowedTargets') if isinstance(data.get('allowedTargets'), list) else []
+        record = {
+            'enabled': data.get('enabled') is True,
+            'allowedTargets': [str(t)[:120] for t in targets if isinstance(t, str) and t.strip()][:64],
+        }
+        if best is None or updated > best[0]:
+            best = (updated, record)
+    return best[1] if best else {'enabled': False, 'allowedTargets': []}
+
+
+def stat_is_regular(mode):
+    import stat as _stat
+    return _stat.S_ISREG(mode)
+
+
 class StdioPasskeyServer:
     def __init__(self, source, sink):
         self.source = source
@@ -970,6 +1030,15 @@ class StdioPasskeyServer:
         self.touch_active = None
         self.channel = None
         self.channel_path = None
+        self.policy = None
+
+    def refresh_policy(self):
+        """Re-read the opt-in; tell the hub (frame 'P') whenever it changes."""
+        policy = read_view_share_policy()
+        if policy != self.policy:
+            self.policy = policy
+            self.emit(b'P' + json.dumps(policy, separators=(',', ':')).encode('utf-8'))
+        return policy
 
     def stop(self):
         self.stopped.set()
@@ -1006,7 +1075,8 @@ class StdioPasskeyServer:
     def heartbeat_loop(self):
         while not self.stopped.is_set():
             try:
-                present = self.poll_present()
+                policy = self.refresh_policy()
+                present = bool(policy['enabled']) and self.poll_present()
                 self.emit(b'H' + bytes([1 if present else 0]))
                 if not present:
                     with self.state_lock:
@@ -1114,6 +1184,10 @@ class StdioPasskeyServer:
                             self.current[1].set()
                 elif msg[:1] == b'Q' and 6 <= len(msg) <= (5 + MAX_MESSAGE) and msg[5] in ALLOWED_CTAP_COMMANDS:
                     ident, payload = msg[1:5], msg[5:]
+                    if not (self.policy or self.refresh_policy())['enabled']:
+                        # Not opted in on this computer: CTAP2_ERR_OPERATION_DENIED.
+                        self.emit(b'E' + ident + b'\x27')
+                        continue
                     with self.state_lock:
                         if self.current:
                             self.emit(b'E' + ident + b'\x06')
@@ -1363,6 +1437,8 @@ class UhidStdioTarget:
             self.write_status(enabled=True)
 
     def handle_frame(self, msg):
+        if msg[:1] == b'P':
+            return  # the source's opt-in report is for the hub, not for a target
         if msg[:1] == b'H' and len(msg) == 2 and msg[1] in (0, 1):
             with self.lock:
                 self.heartbeat = time.monotonic()

@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {scopeRelativePath} from './guest-connected-computer.mjs';
@@ -49,18 +50,104 @@ function resolveLocalSibling(relFromTree) {
   return null;
 }
 
+// ---- Knowledge attach (TEHarness, 2026-12-05) ----
+// TEHarness ships this transport at server/vendor/fleet/connected-computer/ with its helpers in server/lib/. The TESI
+// product-tree paths below never exist in a TEHarness build, which is why every remote turn ran without Knowledge
+// from 2026-12-02 to 2026-12-05 and nothing said so. Helpers are now found in both layouts, every miss carries a
+// reason, a submit that cannot attach Knowledge is refused by default, and knowledgeAttachSelfCheck() is a release
+// gate that proves the path with a real Knowledge server.
+const TEHARNESS_LIB_DIR = path.resolve(import.meta.dirname, '..', '..', '..', 'lib');
+export const KNOWLEDGE_UNAVAILABLE_CODE = 'KNOWLEDGE_UNAVAILABLE';
+export const KNOWLEDGE_MISS_NOTICE_PREFIX = '[SYSTEM NOTICE: KNOWLEDGE NOT ATTACHED';
+
+function resolveBundledHelper(teharnessName, tesiRel) {
+  const bundled = path.join(TEHARNESS_LIB_DIR, teharnessName);
+  if (fs.existsSync(bundled)) return bundled;
+  return tesiRel ? resolveLocalSibling(tesiRel) : null;
+}
+
+let workerMcpLoadError = null;
 async function loadWorkerMcpSupport() {
-  const resolverPath = resolveLocalSibling(path.join('vendor', 'fleet', 'runtime', 'src', 'lib', 'worker-instance-mcps.js'));
-  const muxPath = resolveLocalSibling(path.join('src', 'mcp-reverse-mux.mjs'));
-  if (!resolverPath || !muxPath) return null;
-  try {
-    const resolver = requireFromHere(resolverPath);
-    const muxMod = await import(pathToFileURL(muxPath).href);
-    if (typeof resolver?.resolveWorkerInstanceMcps !== 'function' || typeof muxMod?.createReverseMcpMux !== 'function') return null;
-    return { resolveWorkerInstanceMcps: resolver.resolveWorkerInstanceMcps, createReverseMcpMux: muxMod.createReverseMcpMux };
-  } catch {
+  workerMcpLoadError = null;
+  const muxPath = resolveBundledHelper('mcp-reverse-mux.mjs', path.join('src', 'mcp-reverse-mux.mjs'));
+  if (!muxPath) {
+    workerMcpLoadError = 'reverse_mcp_mux_missing_in_build';
     return null;
   }
+  let createReverseMcpMux;
+  try {
+    createReverseMcpMux = (await import(pathToFileURL(muxPath).href))?.createReverseMcpMux;
+  } catch (err) {
+    workerMcpLoadError = `reverse_mcp_mux_unloadable:${String(err?.code || err?.message || 'error').slice(0, 80)}`;
+    return null;
+  }
+  if (typeof createReverseMcpMux !== 'function') {
+    workerMcpLoadError = 'reverse_mcp_mux_unloadable';
+    return null;
+  }
+  // TESI layout only: instance-root resolver. TEHarness resolves catalogs per workspace in the hub instead.
+  let resolveWorkerInstanceMcps = null;
+  const resolverPath = resolveLocalSibling(path.join('vendor', 'fleet', 'runtime', 'src', 'lib', 'worker-instance-mcps.js'));
+  if (resolverPath && !resolverPath.startsWith(path.resolve(import.meta.dirname, '..') + path.sep + 'runtime' + path.sep)) {
+    try {
+      const resolver = requireFromHere(resolverPath);
+      if (typeof resolver?.resolveWorkerInstanceMcps === 'function') resolveWorkerInstanceMcps = resolver.resolveWorkerInstanceMcps;
+    } catch { /* recorded as a miss at dispatch if no catalog is injected */ }
+  }
+  let remoteTurnKnowledge = null;
+  const knowledgePath = resolveBundledHelper('remote-turn-knowledge.mjs', null);
+  if (knowledgePath) {
+    try { remoteTurnKnowledge = await import(pathToFileURL(knowledgePath).href); }
+    catch (err) { workerMcpLoadError = `remote_turn_knowledge_unloadable:${String(err?.code || err?.message || 'error').slice(0, 80)}`; }
+  }
+  let workspaceKnowledge = null;
+  const wsKnowledgePath = resolveBundledHelper('workspace-knowledge.mjs', null);
+  if (wsKnowledgePath) {
+    try { workspaceKnowledge = await import(pathToFileURL(wsKnowledgePath).href); }
+    catch { /* optional unless --state-dir resolves workspace catalog */ }
+  }
+  return { createReverseMcpMux, resolveWorkerInstanceMcps, remoteTurnKnowledge, workspaceKnowledge, muxPath, knowledgePath };
+}
+
+// 'strict' (default) refuses a remote submit that cannot attach Knowledge. 'notice' is an explicit operator opt-out.
+export function remoteKnowledgePolicy(value, env = process.env) {
+  const raw = String(value ?? env?.TEHARNESS_REMOTE_KNOWLEDGE ?? '').trim().toLowerCase();
+  return raw === 'notice' ? 'notice' : 'strict';
+}
+
+export function knowledgeMissNotice(reason) {
+  return `${KNOWLEDGE_MISS_NOTICE_PREFIX} to this turn (reason: ${reason}). This is a delivery fault in the product, `
+    + 'not your fault. In your first sentence to the user, say that Knowledge was unavailable for this turn, and do not '
+    + 'claim to have read, checked or updated Knowledge.]\n\n';
+}
+
+export function withKnowledgeMissNotice(args, reason) {
+  const objective = args?.contract?.objective;
+  if (typeof objective !== 'string' || objective.startsWith(KNOWLEDGE_MISS_NOTICE_PREFIX)) return args;
+  return { ...args, contract: { ...args.contract, objective: knowledgeMissNotice(reason) + objective } };
+}
+
+export function knowledgeUnavailableMessage(reason, where = 'the connected computer') {
+  return `${KNOWLEDGE_UNAVAILABLE_CODE}: Knowledge could not be attached to this turn on ${where} (${reason}), so the turn `
+    + 'was not started. Remote turns never run without Knowledge unless TEHARNESS_REMOTE_KNOWLEDGE=notice is set.';
+}
+
+function reportKnowledgeMiss({ pairId, method, reason, policy }) {
+  try {
+    process.stderr.write(JSON.stringify({ event: 'knowledge_attach_failed', at: new Date().toISOString(), pairId, method, reason, policy }) + '\n');
+  } catch { /* logging never blocks dispatch */ }
+}
+
+// Release gate: ok only if this build can carry a real Knowledge server to a remote turn end to end.
+export async function knowledgeAttachSelfCheck({ timeoutMs = 45_000 } = {}) {
+  const support = await loadWorkerMcpSupport();
+  if (!support) return { ok: false, reason: workerMcpLoadError || 'reverse_mcp_mux_missing_in_build' };
+  const probe = support.remoteTurnKnowledge?.probeKnowledgeAttach;
+  if (typeof probe !== 'function') {
+    return { ok: false, reason: workerMcpLoadError || 'remote_turn_knowledge_missing_in_build', muxPath: support.muxPath };
+  }
+  const result = await probe({ createReverseMcpMux: support.createReverseMcpMux, timeoutMs });
+  return { ...result, policyDefault: remoteKnowledgePolicy(undefined, {}), muxPath: support.muxPath, knowledgePath: support.knowledgePath };
 }
 
 function parseWorkerScopeFromEnv(env, { spaceId = null, fencedFolder = null } = {}) {
@@ -94,12 +181,12 @@ export async function runWorkerMcpMux({
   accountIdOverride,
   idleMs = 15_000,
   noOpenTimeoutMs = 180_000,
-  maxLifetimeMs = 1_800_000,
+  maxLifetimeMs = 0,
   onReady = null,
   baseEnv = process.env,
 }) {
   const support = await loadWorkerMcpSupport();
-  if (!support) return { close() {}, done: Promise.resolve() };
+  if (!support) fail(workerMcpLoadError || 'reverse_mcp_mux_missing_in_build');
   const controller = new AbortController();
   let sawOpen = false;
   let closed = false;
@@ -154,6 +241,11 @@ export async function runWorkerMcpMux({
         clearTimeout(noOpenTimer);
         clearTimeout(idleTimer);
       }
+      if (Number.isFinite(maxLifetimeMs) && maxLifetimeMs > 0) {
+        clearTimeout(maxTimer);
+        maxTimer = setTimeout(() => stop('worker_max_lifetime'), maxLifetimeMs);
+        maxTimer.unref?.();
+      }
       mux.onPush(frame);
       if (kind === 'mcp.close' && sawOpen && mux.activeCount() === 0) {
         clearTimeout(idleTimer);
@@ -168,8 +260,10 @@ export async function runWorkerMcpMux({
   }, noOpenTimeoutMs);
   noOpenTimer.unref?.();
 
-  maxTimer = setTimeout(() => stop('worker_max_lifetime'), maxLifetimeMs);
-  maxTimer.unref?.();
+  if (Number.isFinite(maxLifetimeMs) && maxLifetimeMs > 0) {
+    maxTimer = setTimeout(() => stop('worker_max_lifetime'), maxLifetimeMs);
+    maxTimer.unref?.();
+  }
 
   try { onReady?.(); } catch {}
 
@@ -527,6 +621,8 @@ export function createGuestWorkTransport({
   command = process.execPath,
   script = resolveStableSelfScript(),
   spawnImpl = spawn,
+  knowledgePolicy = undefined,
+  stateDir = null,
 } = {}) {
   const base = new URL(brokerUrl);
   if (base.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)
@@ -718,7 +814,20 @@ export function createGuestWorkTransport({
     return null;
   }
 
-  async function spawnDetachedWorkerMux({ pairId, runId, spaceIdOverride, accountIdOverride, fence, instanceRootOverride = null }) {
+  async function spawnDetachedWorkerMux({ pairId, runId, spaceIdOverride, accountIdOverride, fence, instanceRootOverride = null, catalog = null, scope = null }) {
+    let catalogFile = null;
+    if (catalog && typeof catalog === 'object') {
+      // Hand the hub-resolved per-workspace catalog to the detached mux through a private one-shot file
+      // (0700 dir, 0600 file); the child reads and removes it before it subscribes.
+      try {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-mux-'));
+        if (process.platform !== 'win32') fs.chmodSync(dir, 0o700);
+        catalogFile = path.join(dir, 'catalog.json');
+        fs.writeFileSync(catalogFile, JSON.stringify({ mcpServers: catalog, scope: scope || null }), { mode: 0o600, flag: 'wx' });
+      } catch {
+        return false;
+      }
+    }
     const muxArgs = [
       script,
       '--worker-mcp-mux',
@@ -726,9 +835,12 @@ export function createGuestWorkTransport({
       '--run', runId,
       '--broker', base.href,
       '--token-file', tokenFile,
-      ...(spaceIdOverride || spaceId ? ['--space-id', spaceIdOverride || spaceId] : []),
+      // An account-scoped transport (spaceId '') keeps its mux child account-scoped too; the child
+      // inherits TESI_WORKSPACE_ID and would otherwise send it as the broker space.
+      ...(spaceIdOverride || spaceId ? ['--space-id', spaceIdOverride || spaceId] : spaceId === '' ? ['--no-space'] : []),
       ...(accountIdOverride || cleanAccountId ? ['--account-id', accountIdOverride || cleanAccountId] : []),
       ...(fence ? ['--fenced-folder', fence] : []),
+      ...(catalogFile ? ['--catalog-file', catalogFile] : []),
     ];
     const childEnv = {
       ...process.env,
@@ -803,9 +915,120 @@ export function createGuestWorkTransport({
     });
   }
 
+  const contractScopeFile = stateDir ? path.join(stateDir, 'fleet-contract-knowledge-scope.json') : null;
+
+  function readContractKnowledgeScopes() {
+    if (!contractScopeFile) return {};
+    try {
+      const raw = JSON.parse(fs.readFileSync(contractScopeFile, 'utf8'));
+      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function recordContractKnowledgeScope(contractId, idempotencyKey, binding) {
+    if (!contractScopeFile || !binding || typeof binding !== 'object') return;
+    const keys = [
+      typeof contractId === 'string' && contractId.trim() ? `cid:${contractId.trim()}` : null,
+      typeof idempotencyKey === 'string' && idempotencyKey.trim() ? `idem:${idempotencyKey.trim()}` : null,
+    ].filter(Boolean);
+    if (!keys.length) return;
+    try {
+      const cur = readContractKnowledgeScopes();
+      const entry = {
+        workspaceId: binding.workspaceId || null,
+        spaceId: binding.spaceId || null,
+        ownerKnowledgeAllowed: binding.ownerKnowledgeAllowed !== false,
+        fencedFolder: binding.fencedFolder || null,
+        pairId: binding.pairId || null,
+        recordedAt: new Date().toISOString(),
+      };
+      for (const k of keys) cur[k] = entry;
+      const entries = Object.entries(cur);
+      const bounded = entries.length > 500 ? Object.fromEntries(entries.slice(-500)) : cur;
+      fs.mkdirSync(path.dirname(contractScopeFile), { recursive: true, mode: 0o700 });
+      const tmp = `${contractScopeFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(bounded, null, 2) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, contractScopeFile);
+    } catch { /* best-effort persistence */ }
+  }
+
+  function lookupContractKnowledgeScope(args) {
+    if (!contractScopeFile || !args || typeof args !== 'object') return null;
+    const map = readContractKnowledgeScopes();
+    if (typeof args.contractId === 'string' && args.contractId.trim()) {
+      const byCid = map[`cid:${args.contractId.trim()}`];
+      if (byCid) return byCid;
+    }
+    if (typeof args.idempotencyKey === 'string' && args.idempotencyKey.trim()) {
+      const byIdem = map[`idem:${args.idempotencyKey.trim()}`];
+      if (byIdem) return byIdem;
+    }
+    return null;
+  }
+
+  async function ensureWorkerMcpMux(pairId, {
+    runId,
+    workerMcpCatalog = null,
+    workerMcpScope = null,
+    spaceIdOverride,
+    accountIdOverride,
+    fencedFolderOverride,
+    detachedWorkerMux = true,
+  } = {}) {
+    if (!PAIR_RE.test(pairId || '') || typeof runId !== 'string' || !runId.trim()) {
+      return { ok: false, reason: 'invalid_mux_args' };
+    }
+    if (pairAllow && !pairAllow.has(pairId)) {
+      return { ok: false, reason: 'device_workspace_not_attached' };
+    }
+    const support = await loadWorkerMcpSupport();
+    if (!support) return { ok: false, reason: workerMcpLoadError || 'reverse_mcp_mux_missing_in_build' };
+    const catalog = workerMcpCatalog && typeof workerMcpCatalog === 'object' && Object.keys(workerMcpCatalog).length
+      ? workerMcpCatalog
+      : null;
+    if (!catalog) return { ok: false, reason: 'workspace_knowledge_catalog_missing' };
+    const names = Object.keys(catalog);
+    const fence = fencedFolderOverride !== undefined ? fencedFolderOverride : fencedFolder;
+    const scope = workerMcpScope && typeof workerMcpScope === 'object' ? workerMcpScope : null;
+    try {
+      if (detachedWorkerMux) {
+        const muxReady = await spawnDetachedWorkerMux({
+          pairId,
+          runId: runId.trim(),
+          spaceIdOverride,
+          accountIdOverride,
+          fence,
+          instanceRootOverride: null,
+          catalog,
+          scope,
+        });
+        return muxReady
+          ? { ok: true, runId: runId.trim(), mcpServers: names }
+          : { ok: false, reason: 'mcp_mux_not_ready' };
+      }
+      await runWorkerMcpMux({
+        transport: transportApi,
+        pairId,
+        runId: runId.trim(),
+        serverCatalog: catalog,
+        instanceRoot: null,
+        workspaceTargets: scope,
+        ownerKnowledgeAllowed: scope?.ownerKnowledgeAllowed !== false,
+        spaceIdOverride,
+        accountIdOverride,
+      });
+      return { ok: true, runId: runId.trim(), mcpServers: names };
+    } catch (err) {
+      return { ok: false, reason: `mcp_mux_failed:${String(err?.code || err?.message || 'error').slice(0, 80)}` };
+    }
+  }
+
   const transportApi = {
     list,
     request,
+    ensureWorkerMcpMux,
     readFile(pairId, filePath, maxBytes = 131072, { spaceIdOverride, accountIdOverride } = {}) {
       return request('read', { path: filePath, maxBytes }, pairId, { spaceIdOverride, accountIdOverride });
     },
@@ -852,7 +1075,19 @@ export function createGuestWorkTransport({
       if (!res || typeof res.base64 !== 'string') fail('device_unavailable');
       return {path: scopedPath, base64: res.base64};
     },
-    async call(pairId, method, args, {fencedFolderOverride, spaceIdOverride, accountIdOverride, timeoutMs, detachedWorkerMux = false} = {}) {
+    async call(pairId, method, args, {
+      fencedFolderOverride,
+      spaceIdOverride,
+      accountIdOverride,
+      timeoutMs,
+      detachedWorkerMux = false,
+      workerMcpCatalog = null,
+      workerMcpScope = null,
+      mcpRunId: requestedMcpRunId = null,
+      knowledgeUnavailableReason = null,
+      knowledgePolicy: callPolicy = undefined,
+      knowledgeWhere = null,
+    } = {}) {
       if (!PAIR_RE.test(pairId || '') || !WORK_METHODS.includes(method)) fail('work_request_invalid');
       if (pairAllow && !pairAllow.has(pairId)) fail('device_workspace_not_attached');
       if (method === 'library') {
@@ -863,8 +1098,11 @@ export function createGuestWorkTransport({
       const fence = fencedFolderOverride !== undefined ? fencedFolderOverride : fencedFolder;
       let mcpServers;
       let mcpRunId;
+      let knowledgeMiss = null;
+      const callerChoseRun = typeof args?.mcpRunId === 'string';
+      const callerSuppressed = Boolean(args) && args.mcpRunId === null;
       const isWin32GeminiSubmit = method === 'submit'
-        && args?.contract?.provider === 'gemini'
+        && (args?.contract?.provider === 'gemini' || args?.contract?.provider === 'antigravity')
         && registryFile
         && (() => {
           try {
@@ -875,53 +1113,160 @@ export function createGuestWorkTransport({
             return false;
           }
         })();
-      if (WORKER_MCP_METHODS.has(method) && (!args || args.mcpRunId === undefined) && !isWin32GeminiSubmit) {
-        const support = await loadWorkerMcpSupport();
-        if (support) {
-          const scope = parseWorkerScopeFromEnv(process.env, { spaceId: spaceIdOverride ?? spaceId, fencedFolder: fence });
-          const fallbackInstRoot = inferLocalInstanceRoot();
-          const muxResolveEnv = fallbackInstRoot && !process.env.TESI_INSTANCE_ROOT && !process.env.TEAA_INSTANCE_ROOT
-            ? { ...process.env, TESI_INSTANCE_ROOT: fallbackInstRoot }
-            : process.env;
-          const resolved = support.resolveWorkerInstanceMcps({
-            env: muxResolveEnv,
-            workspaceScope: scope,
-            nodeId: `remote-${pairId.slice(0, 12)}`,
-            includeToolkits: true,
-          });
-          const names = Object.keys(resolved.mcpServers || {});
-          if (names.length > 0 && resolved.instanceRoot) {
-            mcpServers = names;
-            mcpRunId = `wrun_${crypto.randomBytes(10).toString('hex')}`;
-            try {
-              if (detachedWorkerMux) {
-                const muxReady = await spawnDetachedWorkerMux({ pairId, runId: mcpRunId, spaceIdOverride, accountIdOverride, fence, instanceRootOverride: resolved.instanceRoot });
-                if (!muxReady) {
-                  mcpServers = undefined;
-                  mcpRunId = undefined;
-                }
-              } else {
-                await runWorkerMcpMux({
-                  transport: transportApi,
-                  pairId,
-                  runId: mcpRunId,
-                  serverCatalog: resolved.mcpServers,
-                  instanceRoot: resolved.instanceRoot,
-                  workspaceTargets: scope,
-                  ownerKnowledgeAllowed: scope?.ownerKnowledgeAllowed !== false,
-                  spaceIdOverride,
-                  accountIdOverride,
+      if (WORKER_MCP_METHODS.has(method) && !callerChoseRun) {
+        if (callerSuppressed) knowledgeMiss = 'caller_suppressed_mcp';
+        else if (knowledgeUnavailableReason) knowledgeMiss = String(knowledgeUnavailableReason);
+        else if (isWin32GeminiSubmit) knowledgeMiss = 'win32_gemini_mcp_unsupported';
+        else {
+          const support = await loadWorkerMcpSupport();
+          if (!support) knowledgeMiss = workerMcpLoadError || 'reverse_mcp_mux_missing_in_build';
+          else {
+            let catalog = null;
+            let scope = null;
+            let instanceRoot = null;
+            if (workerMcpCatalog && typeof workerMcpCatalog === 'object' && Object.keys(workerMcpCatalog).length) {
+              catalog = workerMcpCatalog;
+              scope = workerMcpScope && typeof workerMcpScope === 'object' ? workerMcpScope : null;
+            } else if (support.resolveWorkerInstanceMcps) {
+              scope = parseWorkerScopeFromEnv(process.env, { spaceId: spaceIdOverride ?? spaceId, fencedFolder: fence });
+              const fallbackInstRoot = inferLocalInstanceRoot();
+              const muxResolveEnv = fallbackInstRoot && !process.env.TESI_INSTANCE_ROOT && !process.env.TEAA_INSTANCE_ROOT
+                ? { ...process.env, TESI_INSTANCE_ROOT: fallbackInstRoot }
+                : process.env;
+              try {
+                const resolved = support.resolveWorkerInstanceMcps({
+                  env: muxResolveEnv,
+                  workspaceScope: scope,
+                  nodeId: `remote-${pairId.slice(0, 12)}`,
+                  includeToolkits: true,
                 });
+                instanceRoot = resolved.instanceRoot || null;
+                if (!instanceRoot) knowledgeMiss = 'instance_root_not_found';
+                else catalog = resolved.mcpServers || null;
+              } catch (err) {
+                knowledgeMiss = `worker_mcp_resolve_failed:${String(err?.code || err?.message || 'error').slice(0, 80)}`;
               }
-            } catch {
-              // If event subscription is unavailable (e.g. test stub without /v1/device/events), omit worker reverse-MCP cleanly.
-              mcpServers = undefined;
-              mcpRunId = undefined;
+            } else if (stateDir && support.remoteTurnKnowledge && support.workspaceKnowledge) {
+              // Fleet json-stdio CLI dispatch (--state-dir): resolve the contract's own workspace Knowledge
+              // store. On resume/amend/answer, strictly bind to the originating contract's saved workspace
+              // scope — never leak the caller's workspace Knowledge into another workspace's contract!
+              try {
+                const isContinuation = method === 'resume' || method === 'amend' || method === 'answer';
+                const contractBinding = isContinuation ? lookupContractKnowledgeScope(args) : null;
+                if (isContinuation && !contractBinding) {
+                  knowledgeMiss = 'contract_knowledge_scope_unknown';
+                } else {
+                  const envScope = parseWorkerScopeFromEnv(process.env, { spaceId: spaceIdOverride ?? null, fencedFolder: fence });
+                  const wsId = contractBinding
+                    ? (contractBinding.workspaceId || contractBinding.spaceId || null)
+                    : (envScope?.workspaceId || envScope?.spaceId
+                        || process.env.TEHARNESS_WORKSPACE_ID || process.env.TESI_WORKSPACE_ID || null);
+                  const effectiveOwnerAllowed = contractBinding
+                    ? contractBinding.ownerKnowledgeAllowed !== false
+                    : envScope?.ownerKnowledgeAllowed !== false;
+                  const effectiveFence = contractBinding ? (contractBinding.fencedFolder || null) : fence;
+                  let workspaces = [];
+                  try {
+                    const stPath = path.join(stateDir, 'harness-state.json');
+                    if (fs.existsSync(stPath)) {
+                      const saved = JSON.parse(fs.readFileSync(stPath, 'utf8'));
+                      if (Array.isArray(saved?.workspaces)) workspaces = saved.workspaces;
+                    }
+                  } catch { /* fall back to synthetic workspace row from scope */ }
+                  if (wsId && !workspaces.some((w) => w?.id === wsId)) {
+                    workspaces = [...workspaces, {
+                      id: wsId,
+                      name: wsId,
+                      knowledgeMode: effectiveOwnerAllowed === false ? 'isolated' : 'host',
+                      ...(effectiveFence ? { fencedFolder: effectiveFence } : {}),
+                    }];
+                  }
+                  const effectiveWsId = wsId || (workspaces.length ? null : 'ws-default');
+                  if (effectiveWsId && !workspaces.some((w) => w?.id === effectiveWsId)) {
+                    workspaces = [...workspaces, {
+                      id: effectiveWsId,
+                      name: 'Default Workspace',
+                      knowledgeMode: effectiveOwnerAllowed === false ? 'isolated' : 'host',
+                    }];
+                  }
+                  const knowledgeScope = support.workspaceKnowledge.resolveWorkspaceKnowledge({
+                    stateDir,
+                    workspaces,
+                    workspaceId: effectiveWsId,
+                    ensure: true,
+                  });
+                  const built = support.remoteTurnKnowledge.buildRemoteTurnMcpCatalog({
+                    knowledgeScope,
+                    workspaceId: effectiveWsId,
+                  });
+                  if (built.ok) {
+                    catalog = built.catalog;
+                    scope = {
+                      ...(built.scope || {}),
+                      workspaceId: effectiveWsId,
+                      ownerKnowledgeAllowed: effectiveOwnerAllowed && (built.scope?.ownerKnowledgeAllowed !== false),
+                    };
+                  } else {
+                    knowledgeMiss = built.reason || 'workspace_knowledge_catalog_missing';
+                  }
+                }
+              } catch (err) {
+                knowledgeMiss = `workspace_knowledge_resolve_failed:${String(err?.code || err?.message || 'error').slice(0, 80)}`;
+              }
+            } else {
+              knowledgeMiss = 'workspace_knowledge_catalog_missing';
+            }
+            const names = catalog ? Object.keys(catalog) : [];
+            if (!knowledgeMiss && !names.includes('knowledge')) knowledgeMiss = 'knowledge_config_not_resolved';
+            if (names.length > 0) {
+              mcpServers = names;
+              mcpRunId = (typeof requestedMcpRunId === 'string' && requestedMcpRunId.trim())
+                ? requestedMcpRunId.trim()
+                : `wrun_${crypto.randomBytes(10).toString('hex')}`;
+              try {
+                if (detachedWorkerMux) {
+                  const muxReady = await spawnDetachedWorkerMux({
+                    pairId, runId: mcpRunId, spaceIdOverride, accountIdOverride, fence,
+                    instanceRootOverride: instanceRoot,
+                    catalog: instanceRoot ? null : catalog,
+                    scope: instanceRoot ? null : scope,
+                  });
+                  if (!muxReady) {
+                    knowledgeMiss = 'mcp_mux_not_ready';
+                    mcpServers = undefined;
+                    mcpRunId = undefined;
+                  }
+                } else {
+                  await runWorkerMcpMux({
+                    transport: transportApi,
+                    pairId,
+                    runId: mcpRunId,
+                    serverCatalog: catalog,
+                    instanceRoot,
+                    workspaceTargets: scope,
+                    ownerKnowledgeAllowed: scope?.ownerKnowledgeAllowed !== false,
+                    spaceIdOverride,
+                    accountIdOverride,
+                  });
+                }
+              } catch (err) {
+                // Event subscription unavailable: this turn has no reverse-MCP. Recorded, never silent.
+                knowledgeMiss = `mcp_mux_failed:${String(err?.code || err?.message || 'error').slice(0, 80)}`;
+                mcpServers = undefined;
+                mcpRunId = undefined;
+              }
             }
           }
         }
       }
-      return request(
+      if (WORKER_MCP_METHODS.has(method) && !callerChoseRun && !(mcpServers || []).includes('knowledge')) {
+        const reason = knowledgeMiss || 'knowledge_not_attached';
+        const policy = remoteKnowledgePolicy(callPolicy ?? knowledgePolicy);
+        reportKnowledgeMiss({ pairId, method, reason, policy });
+        if (policy !== 'notice') fail(KNOWLEDGE_UNAVAILABLE_CODE, knowledgeUnavailableMessage(reason, knowledgeWhere || pairId));
+        if (method === 'submit') args = withKnowledgeMissNotice(args, reason);
+      }
+      const res = await request(
         'work',
         {
           method,
@@ -936,6 +1281,22 @@ export function createGuestWorkTransport({
           accountIdOverride,
         },
       );
+      if (method === 'submit' && stateDir) {
+        const recContractId = res?.contract?.contractId || res?.contractId || null;
+        const recIdemKey = args?.idempotencyKey || null;
+        const envScope = parseWorkerScopeFromEnv(process.env, { spaceId: spaceIdOverride ?? null, fencedFolder: fence });
+        const effectiveScope = (workerMcpScope && typeof workerMcpScope === 'object' ? workerMcpScope : null) || envScope || {};
+        const wsId = effectiveScope.workspaceId || effectiveScope.spaceId
+          || process.env.TEHARNESS_WORKSPACE_ID || process.env.TESI_WORKSPACE_ID || null;
+        recordContractKnowledgeScope(recContractId, recIdemKey, {
+          workspaceId: wsId,
+          spaceId: spaceIdOverride ?? spaceId ?? null,
+          ownerKnowledgeAllowed: effectiveScope.ownerKnowledgeAllowed !== false,
+          fencedFolder: fence || null,
+          pairId,
+        });
+      }
+      return res;
     },
   };
   return transportApi;
@@ -1017,21 +1378,60 @@ if (isCliEntrypoint(process.argv[1], import.meta.url)) {
     ? process.env.TESI_ALLOWED_PAIR_IDS
     : process.env.TESI_WORKSPACE_PAIR_IDS;
   const allowed = rawAllowed !== undefined ? rawAllowed.split(',').map(s => s.trim()).filter(Boolean) : null;
+  // --no-space: this descriptor reaches the broker in its own account scope. The caller's workspace
+  // (TESI_WORKSPACE_ID, or a per-call --space-id such as the one Fleet adds for declared outputs) is
+  // then never sent as a broker space. An installation whose workspaces are not broker spaces (TEHarness
+  // ws-personal, ws-business) was otherwise refused device_workspace_not_attached on every call. The
+  // workspace scope still selects the remote worker's reverse-MCP servers (TESI_WORKSPACE_SCOPE_JSON).
+  const noSpace = argv.includes('--no-space');
+  const rawAllowedSpaces = argv.includes('--allowed-spaces') ? String(get('--allowed-spaces') || '') : '';
+  const allowedSpaces = new Set(rawAllowedSpaces.split(',').map((s) => s.trim()).filter((s) => /^[A-Za-z0-9_-]{1,80}$/.test(s)));
+  const firstSpaceIdx = argv.indexOf('--space-id');
+  const lastSpaceIdx = argv.lastIndexOf('--space-id');
+  const configuredSpace = !noSpace && firstSpaceIdx >= 0 ? argv[firstSpaceIdx + 1] : undefined;
+  const trailingSpace = lastSpaceIdx >= 0 && (noSpace || lastSpaceIdx !== firstSpaceIdx) ? argv[lastSpaceIdx + 1] : null;
+  const requestedSpace = trailingSpace || process.env.TESI_WORKSPACE_ID || process.env.TESI_WORKSPACE_SPACE_ID || null;
+  const mappedSpace = requestedSpace && allowedSpaces.has(requestedSpace) ? requestedSpace : null;
+  const resolvedCliSpace = mappedSpace !== null ? mappedSpace : (noSpace ? '' : configuredSpace);
   const transport = createGuestWorkTransport({
     brokerUrl: argv.includes('--broker') ? get('--broker') : undefined,
     tokenFile: argv.includes('--token-file') ? get('--token-file') : undefined,
     accountId: argv.includes('--account-id') ? get('--account-id') : undefined,
-    spaceId: argv.includes('--space-id') ? get('--space-id') : undefined,
+    spaceId: resolvedCliSpace,
     fencedFolder: argv.includes('--fenced-folder') ? get('--fenced-folder') : undefined,
     allowedPairIds: allowed,
+    stateDir: argv.includes('--state-dir') ? get('--state-dir') : undefined,
   });
   try {
     if (argv.includes('--worker-mcp-mux')) {
       const pairId = get('--pair');
       const runId = get('--run');
       const support = await loadWorkerMcpSupport();
-      if (!support || !pairId || !runId) {
+      const catalogFile = argv.includes('--catalog-file') ? get('--catalog-file') : null;
+      let injected = null;
+      if (catalogFile) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(catalogFile, 'utf8'));
+          if (parsed?.mcpServers && typeof parsed.mcpServers === 'object' && !Array.isArray(parsed.mcpServers)) injected = parsed;
+        } catch { injected = null; }
+        try { fs.rmSync(path.dirname(catalogFile), { recursive: true, force: true }); } catch {}
+      }
+      if (!support || !pairId || !runId || (catalogFile && !injected)) {
         process.stdout.write('{"ready":false}\n');
+      } else if (injected) {
+        const scope = injected.scope && typeof injected.scope === 'object' ? injected.scope : null;
+        const handle = await runWorkerMcpMux({
+          transport,
+          pairId,
+          runId,
+          serverCatalog: injected.mcpServers,
+          instanceRoot: null,
+          workspaceTargets: scope,
+          ownerKnowledgeAllowed: scope?.ownerKnowledgeAllowed !== false,
+          maxLifetimeMs: Number(process.env.TEHARNESS_REMOTE_MCP_MAX_MS) > 0 ? Number(process.env.TEHARNESS_REMOTE_MCP_MAX_MS) : 0,
+          onReady: () => { process.stdout.write('{"ready":true}\n'); },
+        });
+        await handle.done;
       } else {
         const scope = parseWorkerScopeFromEnv(process.env, {
           spaceId: argv.includes('--space-id') ? get('--space-id') : null,

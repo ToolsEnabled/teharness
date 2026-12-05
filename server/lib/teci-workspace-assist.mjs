@@ -47,6 +47,12 @@ function isConfigSensitiveRelPath(relPath) {
 
 const SECRET_NAME_RE = /(?:^|[._/-])(?:env|secret|secrets|token|tokens|apikey|api_key|key|keys|cred|creds|credential|credentials|password|passwd|oauth|vault|telogins)(?:[._/-]|$)|\.(?:pem|p12|pfx|crt|cer|der|jks|sqlite|db|lock)$/i;
 
+const HUB_VAULT_GUIDANCE_PREFIX_RE = /^If website sign-in blocks this request, end with \[TEHarness sign-in: actual\.hostname\]\. Use a private tevault-card for sensitive answers\.\s*/i;
+
+export function stripHubVaultGuidancePrefix(text) {
+  return String(text || '').replace(HUB_VAULT_GUIDANCE_PREFIX_RE, '');
+}
+
 const QUERY_STOPWORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'your', 'have',
   'check', 'fix', 'help', 'what', 'when', 'where', 'which', 'about', 'please', 'make',
@@ -134,7 +140,7 @@ export function collectSafeWorkspaceFiles(
   const candidates = [];
   const seenFull = new Set();
   const MAX_DISK_FILE_BYTES = 512_000;
-  const MAX_CANDIDATES = Math.max(maxFiles * 6, 160);
+  const MAX_CANDIDATES = Math.max(maxFiles * 6, 400);
 
   const addFileCandidate = (full) => {
     if (seenFull.has(full)) return;
@@ -146,12 +152,15 @@ export function collectSafeWorkspaceFiles(
     try { st = fs.statSync(full); } catch { return; }
     if (!st.isFile() || st.size <= 0 || st.size > MAX_DISK_FILE_BYTES) return;
     seenFull.add(full);
+    const rawTermScore = scoreNameAgainstTerms(rel, terms);
+    const ageHrs = Math.max(0, (Date.now() - Number(st.mtimeMs || 0)) / 3600000);
+    const recencyBoost = rawTermScore > 0 ? (ageHrs <= 24 ? 1.5 : (ageHrs <= 72 ? 0.5 : 0)) : 0;
     candidates.push({
       rel,
       full,
       mtimeMs: st.mtimeMs,
       size: st.size,
-      termScore: scoreNameAgainstTerms(rel, terms),
+      termScore: rawTermScore + recencyBoost,
     });
   };
 
@@ -188,7 +197,7 @@ export function collectSafeWorkspaceFiles(
     }
     // Prioritize query-matching directories first, then most recently active directories!
     subdirs.sort((a, b) => (b.termScore - a.termScore) || (b.mtimeMs - a.mtimeMs));
-    const dirCap = depth === 0 ? 12 : 8;
+    const dirCap = depth === 0 ? 40 : 14;
     for (const sd of subdirs.slice(0, dirCap)) {
       if (candidates.length >= MAX_CANDIDATES) break;
       walk(sd.fullDir, depth + 1);
@@ -221,19 +230,20 @@ export function collectSafeWorkspaceFiles(
 }
 
 export function buildPreTurnLocalizationEnvelope(query, cwd, { maxTokens = null, preset = 'auto' } = {}) {
-  const q = String(query || '').trim();
+  const q = stripHubVaultGuidancePrefix(query).trim();
   if (!q || q.length < 10) return null;
   if (/<worker-result\b|<\/worker-result>|^\s*\[Hub notice\b/i.test(q)) return null;
   if (detectStrictSecretOrAuthRisk({ text: q }).failClosed) return null;
   const isSaver = preset === 'saver' || preset === 'quota-saver';
   const collected = collectSafeWorkspaceFiles(cwd, {
     query: q,
-    maxFiles: isSaver ? 48 : 32,
-    maxTotalBytes: isSaver ? 135_000 : 100_000,
+    maxFiles: isSaver ? 96 : 56,
+    maxFileBytes: isSaver ? 28_000 : 24_000,
+    maxTotalBytes: isSaver ? 320_000 : 180_000,
   });
   if (collected.scannedFiles < 2) return null;
   const cleanQuery = scrubSecrets(q).slice(0, 4000);
-  const resolvedMaxTokens = Number(maxTokens) || (isSaver ? 3200 : 2400);
+  const resolvedMaxTokens = Number(maxTokens) || (isSaver ? 4096 : 2800);
   const envelope = JSON.stringify({
     schema: 'teci.localize_context.v1',
     query: cleanQuery,
@@ -244,10 +254,11 @@ export function buildPreTurnLocalizationEnvelope(query, cwd, { maxTokens = null,
     envelope,
     scannedFiles: collected.scannedFiles,
     totalBytes: collected.totalBytes,
+    files: collected.files,
   };
 }
 
-export function formatLocalizationHint(apiOutput, { scannedFiles = 0, latencyMs = 0, maxContextChars = 6500 } = {}) {
+export function formatLocalizationHint(apiOutput, { scannedFiles = 0, latencyMs = 0, maxContextChars = 9000 } = {}) {
   try {
     const parsed = JSON.parse(String(apiOutput || ''));
     if (!parsed || parsed.ok !== true || parsed.schema !== 'teci.localize_context.v1') return null;
@@ -279,12 +290,12 @@ export function formatLocalizationHint(apiOutput, { scannedFiles = 0, latencyMs 
   }
 }
 
-export function buildPreTurnDigestRequest(promptText, cwd, { maxChars = 90_000, includeDirtyGitDiff = false, preset = 'auto' } = {}) {
-  const raw = String(promptText || '').trim();
+export function buildPreTurnDigestRequest(promptText, cwd, { maxChars = 140_000, includeDirtyGitDiff = false, preset = 'auto' } = {}) {
+  const raw = stripHubVaultGuidancePrefix(promptText).trim();
   if (!raw || raw.length < 24) return null;
   if (/<worker-result\b|<\/worker-result>|^\s*\[Hub notice\b/i.test(raw)) return null;
   if (detectStrictSecretOrAuthRisk({ text: raw }).failClosed) return null;
-  const minInlineChars = (preset === 'saver' || preset === 'quota-saver') ? 120 : 240;
+  const minInlineChars = (preset === 'saver' || preset === 'quota-saver') ? 100 : 200;
 
   // 1. Embedded unified diff inside a broader prompt
   const hasDiff = raw.length >= minInlineChars && raw.includes('@@') && ((raw.includes('--- a/') && raw.includes('+++ b/')) || /^--- \S+\n\+\+\+ \S+/m.test(raw));
@@ -321,7 +332,7 @@ export function buildPreTurnDigestRequest(promptText, cwd, { maxChars = 90_000, 
   // 3. Prompt asks about git diff / uncommitted / staged changes / code review (or Saver mode in a dirty local git repo)
   const asksDiff = /\b(?:git\s+diff|uncommitted|staged\s+changes|what\s+changed|review\s+(?:my|our|the|these)\s+changes|diff\s+summary|check\s+the\s+diff)\b/i.test(raw);
   if (asksDiff || includeDirtyGitDiff) {
-    const diff = readSafeLocalGitDiff(cwd, { maxChars, includeStagedFallback: asksDiff });
+    const diff = readSafeLocalGitDiff(cwd, { maxChars, includeStagedFallback: asksDiff, query: raw });
     if (diff && diff.length >= 80) {
       return {
         kind: asksDiff ? 'git-diff' : 'workspace-git-diff',
@@ -341,7 +352,7 @@ export function formatPreDigestHint(apiOutput, { kind = 'digest', latencyMs = 0 
   return `\n\n<teci-pre-digest kind="${kind}" latency_ms="${Math.round(latencyMs || 0)}">\n${body}\n</teci-pre-digest>`;
 }
 
-function buildConfigLintObjectiveForFile(rel, content) {
+export function buildConfigLintObjectiveForFile(rel, content) {
   if (detectStrictSecretOrAuthRisk({ text: content }).failClosed) return null;
   const low = rel.toLowerCase();
   const base = path.basename(low);
@@ -363,7 +374,16 @@ function buildConfigLintObjectiveForFile(rel, content) {
   if (low.endsWith('.toml')) {
     return { kind: 'toml-validate', taskClass: 'receipt-draft', objective: `Validate this TOML:\n${content}` };
   }
+  if (low.endsWith('.tf') || low.endsWith('.hcl')) {
+    return { kind: 'terraform-lint', taskClass: 'verify-draft', objective: `Lint this Terraform config:\n${content}` };
+  }
+  if (base.includes('nginx') || (low.endsWith('.conf') && /\b(?:server|upstream|location)\s*\{/.test(content))) {
+    return { kind: 'nginx-lint', taskClass: 'verify-draft', objective: `Lint this nginx config:\n${content}` };
+  }
   if (low.endsWith('.yaml') || low.endsWith('.yml')) {
+    if (/^\s*apiVersion:\s*\S+/m.test(content) && /^\s*kind:\s*(?:Deployment|Pod|Service|Ingress|StatefulSet|DaemonSet|Job|CronJob|ConfigMap)\b/m.test(content)) {
+      return { kind: 'k8s-manifest-lint', taskClass: 'verify-draft', objective: `Lint this Kubernetes manifest:\n${content}` };
+    }
     return { kind: 'yaml-validate', taskClass: 'receipt-draft', objective: `Validate this YAML:\n${content}` };
   }
   if (low.endsWith('.json')) {
@@ -385,28 +405,7 @@ function buildConfigLintObjectiveForFile(rel, content) {
  * runs `<15ms` zero-GPU TECI static syntax/lint/symbol inspection before the frontier CLI starts
  * so the frontier lead begins with verified AST symbols, syntax status, and lint findings at $0.
  */
-export function buildPreTurnInspectRequest(promptText, cwd, { maxChars = 64_000 } = {}) {
-  const raw = String(promptText || '').trim();
-  if (!raw || raw.length < 12 || !cwd) return null;
-  if (/<worker-result\b|<\/worker-result>|^\s*\[Hub notice\b/i.test(raw)) return null;
-  if (detectStrictSecretOrAuthRisk({ text: raw }).failClosed) return null;
-
-  const candidates = [];
-  const pathMatches = raw.match(/(?:[`'"])?((?:[\w.-]+\/)*(?:[\w.-]+\.(?:py|m?js|cjs|tsx?|ya?ml|toml|json|ndjson|jsonl|graphql|gql|sql|service|timer|socket)|Dockerfile|Containerfile|docker-compose\.ya?ml|compose\.ya?ml))(?:[`'"])?/gi) || [];
-  const seen = new Set();
-  for (const m of pathMatches) {
-    const cleanPath = m.replace(/^[`'"]+|[`'"]+$/g, '');
-    if (!cleanPath || seen.has(cleanPath)) continue;
-    seen.add(cleanPath);
-    const f = readSafeSingleCodeFile(cleanPath, cwd, { maxChars });
-    if (f) {
-      candidates.push(f);
-      break;
-    }
-  }
-  if (!candidates.length) return null;
-
-  const f = candidates[0];
+function buildInspectJobForFile(f) {
   const low = f.rel.toLowerCase();
   if (low.endsWith('.py')) {
     return {
@@ -431,6 +430,81 @@ export function buildPreTurnInspectRequest(promptText, cwd, { maxChars = 64_000 
   return null;
 }
 
+function resolveMentionedFile(cleanPath, cwd, { maxChars = 64_000, knownFiles = null } = {}) {
+  const direct = readSafeSingleCodeFile(cleanPath, cwd, { maxChars });
+  if (direct) return direct;
+  if (!knownFiles || typeof knownFiles !== 'object') return null;
+  const norm = String(cleanPath || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+  if (!norm) return null;
+  const base = path.basename(norm);
+  let bestRel = null;
+  for (const rel of Object.keys(knownFiles)) {
+    const rLow = rel.toLowerCase();
+    if (rLow === norm || rLow.endsWith(`/${norm}`)) {
+      bestRel = rel;
+      break;
+    }
+    if (!bestRel && path.basename(rLow) === base) {
+      bestRel = rel;
+    }
+  }
+  if (!bestRel) return null;
+  return readSafeSingleCodeFile(bestRel, cwd, { maxChars });
+}
+
+export function buildPreTurnInspectRequests(promptText, cwd, { maxChars = 64_000, maxFiles = 3, knownFiles = null, preset = 'auto' } = {}) {
+  const raw = stripHubVaultGuidancePrefix(promptText).trim();
+  if (!raw || raw.length < 12 || !cwd) return [];
+  if (/<worker-result\b|<\/worker-result>|^\s*\[Hub notice\b/i.test(raw)) return [];
+  if (detectStrictSecretOrAuthRisk({ text: raw }).failClosed) return [];
+
+  const limit = Math.max(1, Math.min(4, Number(maxFiles) || 1));
+  const jobs = [];
+  const pathMatches = raw.match(/(?:[`'"])?((?:[\w.-]+\/)*(?:[\w.-]+\.(?:py|m?js|cjs|tsx?|ya?ml|toml|json|ndjson|jsonl|graphql|gql|sql|service|timer|socket|tf|hcl|conf)|Dockerfile|Containerfile|docker-compose\.ya?ml|compose\.ya?ml))(?:[`'"])?/gi) || [];
+  const seen = new Set();
+  const seenRel = new Set();
+  for (const m of pathMatches) {
+    const cleanPath = m.replace(/^[`'"]+|[`'"]+$/g, '');
+    if (!cleanPath || seen.has(cleanPath)) continue;
+    seen.add(cleanPath);
+    const f = resolveMentionedFile(cleanPath, cwd, { maxChars, knownFiles });
+    if (!f || seenRel.has(f.rel)) continue;
+    const job = buildInspectJobForFile(f);
+    if (job) {
+      seenRel.add(f.rel);
+      jobs.push(job);
+      if (jobs.length >= limit) break;
+    }
+  }
+  // In Quota Saver mode, if the prompt did not name an explicit file path, auto-inspect up to 2
+  // top-ranked non-sensitive code files already selected by pre-turn localization so the frontier
+  // lead starts with verified AST symbol/syntax findings in parallel ($0, zero latency hit).
+  const isSaver = preset === 'saver' || preset === 'quota-saver';
+  if (jobs.length === 0 && isSaver && knownFiles && typeof knownFiles === 'object') {
+    const autoCap = Math.min(limit, 2);
+    const seenBase = new Set();
+    for (const rel of Object.keys(knownFiles)) {
+      if (jobs.length >= autoCap) break;
+      const base = path.basename(rel).toLowerCase();
+      if (seenRel.has(rel) || seenBase.has(base) || isConfigSensitiveRelPath(rel)) continue;
+      const f = resolveMentionedFile(rel, cwd, { maxChars, knownFiles });
+      if (!f || seenRel.has(f.rel)) continue;
+      const job = buildInspectJobForFile(f);
+      if (job) {
+        seenRel.add(f.rel);
+        seenBase.add(base);
+        jobs.push(job);
+      }
+    }
+  }
+  return jobs;
+}
+
+export function buildPreTurnInspectRequest(promptText, cwd, { maxChars = 64_000, knownFiles = null } = {}) {
+  const list = buildPreTurnInspectRequests(promptText, cwd, { maxChars, maxFiles: 1, knownFiles });
+  return list[0] || null;
+}
+
 export function formatPreInspectHint(apiOutput, { file = '', kind = 'inspect', latencyMs = 0 } = {}) {
   const clean = scrubSecrets(String(apiOutput || '')).trim();
   if (!clean) return null;
@@ -438,14 +512,77 @@ export function formatPreInspectHint(apiOutput, { file = '', kind = 'inspect', l
   return `\n\n<teci-pre-inspect file="${scrubSecrets(String(file || ''))}" kind="${kind}" latency_ms="${Math.round(latencyMs || 0)}">\n${body}\n</teci-pre-inspect>`;
 }
 
-export function readSafeLocalGitDiff(cwd, { maxChars = 100_000, includeStagedFallback = false } = {}) {
+function findSafeGitRepoCandidates(root, query = '') {
+  const repos = [];
+  const seen = new Set();
+  const pushRepo = (dir) => {
+    const resolved = path.resolve(dir);
+    if (seen.has(resolved)) return;
+    if (!isPathInsideWorkspace(resolved, root)) return;
+    try {
+      if (!fs.existsSync(path.join(resolved, '.git'))) return;
+      seen.add(resolved);
+      repos.push(resolved);
+    } catch { /* ignore */ }
+  };
+
+  if (fs.existsSync(path.join(root, '.git'))) {
+    seen.add(root);
+    repos.push(root);
+  }
+
+  const qStr = String(query || '');
+  for (const m of qStr.match(/(?:\/[\w./-]+|[\w.-]+\/[\w./-]+)/g) || []) {
+    let cur = path.isAbsolute(m) ? path.resolve(m) : path.resolve(root, m);
+    if (!isPathInsideWorkspace(cur, root)) continue;
+    try {
+      if (fs.existsSync(cur) && fs.statSync(cur).isFile()) cur = path.dirname(cur);
+    } catch { continue; }
+    for (let hop = 0; hop < 4 && cur && isPathInsideWorkspace(cur, root); hop += 1) {
+      pushRepo(cur);
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    if (repos.length >= 4) break;
+  }
+
+  if (!seen.has(root)) {
+    const terms = extractQueryTerms(qStr);
+    const childRepos = [];
+    let entries = [];
+    try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { entries = []; }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
+      if (ent.name.startsWith('.') || SKIP_DIRS.has(ent.name)) continue;
+      const full = path.join(root, ent.name);
+      if (seen.has(full)) continue;
+      try {
+        if (!fs.existsSync(path.join(full, '.git'))) continue;
+        const st = fs.statSync(full);
+        childRepos.push({ full, mtimeMs: st.mtimeMs, score: scoreNameAgainstTerms(ent.name, terms) });
+      } catch { /* ignore */ }
+    }
+    childRepos.sort((a, b) => (b.score - a.score) || (b.mtimeMs - a.mtimeMs));
+    for (const item of childRepos.slice(0, 6)) {
+      pushRepo(item.full);
+    }
+  }
+  return repos.slice(0, 6);
+}
+
+export function readSafeLocalGitDiff(cwd, { maxChars = 140_000, includeStagedFallback = false, query = '', deadlineMs = 1500 } = {}) {
   const root = path.resolve(String(cwd || ''));
   if (!root || !fs.existsSync(root)) return null;
-  const runDiff = (extraArgs) => {
+  const totalBudgetMs = Math.max(200, Math.min(5000, Number(deadlineMs) || 1500));
+  const deadlineAt = Date.now() + totalBudgetMs;
+  const runDiffIn = (repoDir, extraArgs) => {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 40) return '';
     try {
-      const out = execFileSync('git', ['-C', root, 'diff', '--no-color', ...extraArgs], {
+      const out = execFileSync('git', ['-C', repoDir, 'diff', '--no-color', ...extraArgs], {
         encoding: 'utf8',
-        timeout: 3000,
+        timeout: Math.min(1200, remainingMs),
         maxBuffer: 1024 * 1024,
         stdio: ['ignore', 'pipe', 'ignore'],
       });
@@ -454,12 +591,24 @@ export function readSafeLocalGitDiff(cwd, { maxChars = 100_000, includeStagedFal
       return '';
     }
   };
-  let clean = runDiff([]);
-  if (!clean && includeStagedFallback) {
-    clean = runDiff(['--cached']);
+  const candidates = findSafeGitRepoCandidates(root, query);
+  if (!candidates.length) {
+    let clean = runDiffIn(root, []);
+    if (!clean && includeStagedFallback) clean = runDiffIn(root, ['--cached']);
+    if (!clean) return null;
+    return clean.length > maxChars ? clean.slice(0, maxChars) : clean;
   }
-  if (!clean) return null;
-  return clean.length > maxChars ? clean.slice(0, maxChars) : clean;
+  for (const repoDir of candidates) {
+    if (Date.now() >= deadlineAt) break;
+    let clean = runDiffIn(repoDir, []);
+    if (!clean && includeStagedFallback && Date.now() < deadlineAt) {
+      clean = runDiffIn(repoDir, ['--cached']);
+    }
+    if (clean) {
+      return clean.length > maxChars ? clean.slice(0, maxChars) : clean;
+    }
+  }
+  return null;
 }
 
 export function readSafeSingleCodeFile(filePath, cwd, { maxChars = 100_000 } = {}) {
@@ -652,22 +801,29 @@ export function parseRouteEffortHint(apiOutput) {
   }
 }
 
-export function buildPostTurnVerifyEnvelope(promptText, replyText) {
+export function buildPostTurnVerifyEnvelope(promptText, replyText, { preset = 'auto' } = {}) {
   const resp = String(replyText || '').trim();
   if (!resp || resp.length < 60) return null;
-  if (detectStrictSecretOrAuthRisk({ text: `${promptText || ''}\n${resp}` }).failClosed) return null;
-  const hasVerifiableArtifact = resp.includes('```')
+  const cleanPrompt = stripHubVaultGuidancePrefix(promptText).trim();
+  if (detectStrictSecretOrAuthRisk({ text: `${cleanPrompt}\n${resp}` }).failClosed) return null;
+  const isSaver = preset === 'saver' || preset === 'quota-saver';
+  const hasStructuredArtifact = resp.includes('```')
     || /^\s*[\{\[]/.test(resp)
     || /\b(?:SELECT|INSERT|UPDATE|CREATE TABLE)\b/i.test(resp)
     || (resp.includes('@@') && resp.includes('--- '));
-  if (!hasVerifiableArtifact) return null;
+  const hasSubstantiveEngineeringContent = isSaver && resp.length >= 120 && (
+    /`[^`\n]{2,120}`/.test(resp)
+    || /\b(?:PASS|FAIL|error|fixed|verified|changed|updated|deployed|tests?|function|class|module|line|file|endpoint|status|latency|ms|tokens?)\b/i.test(resp)
+    || /[\w./-]+\.(?:mjs|js|cjs|ts|tsx|py|rs|go|java|sql|ya?ml|json|toml|sh|md)\b/.test(resp)
+  );
+  if (!hasStructuredArtifact && !hasSubstantiveEngineeringContent) return null;
   const dom = resp.includes('@@') && resp.includes('--- ')
     ? 'traceback_diff'
     : (/^\s*[\{\[]/.test(resp) ? 'json_schema' : 'auto');
   return JSON.stringify({
     schema: 'teci.verify_output.v1',
-    prompt: scrubSecrets(String(promptText || '')).slice(0, 4000),
-    response: scrubSecrets(resp).slice(0, 16000),
+    prompt: scrubSecrets(cleanPrompt).slice(0, 4000),
+    response: scrubSecrets(resp).slice(0, isSaver ? 24000 : 16000),
     domain: dom,
   });
 }
@@ -683,4 +839,213 @@ export function parseVerifyOutputResult(apiOutput) {
   } catch {
     return null;
   }
+}
+/**
+ * Build a safe, secret-scrubbed TECI API context-digest request for large file reads,
+ * git diffs, test/build logs, tracebacks, tool outputs, or worker results BEFORE feeding
+ * them into a frontier lead context.
+ *
+ * Returns null if content is below `minChars` or fails the strict secret/auth/billing guard.
+ */
+export function buildContextDigestRequest(content, {
+  kind = 'auto',
+  query = '',
+  label = 'artifact',
+  files = null,
+  minChars = 2400,
+  maxChars = 120_000,
+  maxTokens = 1600,
+} = {}) {
+  if (files && typeof files === 'object' && !Array.isArray(files)) {
+    const cleanFiles = {};
+    let totalChars = 0;
+    for (const [k, v] of Object.entries(files)) {
+      const rel = String(k || '').replace(/\\/g, '/').trim();
+      const body = String(v || '');
+      if (!rel || !body || body.includes('\0')) continue;
+      if (!isSafeWorkspaceRelPath(rel)) continue;
+      if (isConfigSensitiveRelPath(rel) && detectStrictSecretOrAuthRisk({ text: body }).failClosed) continue;
+      if (detectStrictSecretOrAuthRisk({ text: body }).failClosed) return null;
+      const scrubbed = scrubSecrets(body).slice(0, 32_000);
+      cleanFiles[rel] = scrubbed;
+      totalChars += scrubbed.length;
+      if (totalChars >= maxChars) break;
+    }
+    if (Object.keys(cleanFiles).length === 0 || totalChars < minChars) return null;
+    const cleanQuery = scrubSecrets(String(query || `Summarize key definitions, behavior, and issues for ${label}`)).slice(0, 4000);
+    if (detectStrictSecretOrAuthRisk({ text: cleanQuery }).failClosed) return null;
+    const originalTokens = Math.max(1, Math.ceil(totalChars / 4));
+    const targetMax = Math.min(8192, Math.max(256, Math.min(Number(maxTokens) || 1600, Math.floor(originalTokens * 0.6))));
+    return {
+      kind: 'files',
+      schema: 'teci.localize_context.v1',
+      taskClass: 'summarize',
+      title: `TECI Context Digest (${Object.keys(cleanFiles).length} files)`,
+      objective: JSON.stringify({
+        schema: 'teci.localize_context.v1',
+        query: cleanQuery,
+        files: cleanFiles,
+        max_tokens: targetMax,
+      }),
+      sourceChars: totalChars,
+      originalTokens,
+      label: String(label || 'files'),
+    };
+  }
+
+  const raw = String(content || '').trim();
+  if (!raw || raw.length < minChars) return null;
+  if (detectStrictSecretOrAuthRisk({ text: raw }).failClosed) return null;
+  if (query && detectStrictSecretOrAuthRisk({ text: String(query) }).failClosed) return null;
+
+  const clean = scrubSecrets(raw).slice(0, maxChars);
+  const originalTokens = Math.max(1, Math.ceil(Buffer.byteLength(clean, 'utf8') / 4));
+  const normKind = String(kind || 'auto').trim().toLowerCase();
+
+  const looksLikeDiff = normKind === 'diff'
+    || (clean.includes('@@') && ((clean.includes('--- a/') && clean.includes('+++ b/')) || /^--- \S+\n\+\+\+ \S+/m.test(clean)));
+  if (looksLikeDiff) {
+    return {
+      kind: 'diff',
+      schema: 'text',
+      taskClass: 'summarize',
+      title: `TECI Diff Digest (${String(label || 'diff').slice(0, 48)})`,
+      objective: `Summarize this diff:\n${clean}`,
+      sourceChars: clean.length,
+      originalTokens,
+      label: String(label || 'diff'),
+    };
+  }
+
+  const hasTraceback = clean.includes('Traceback (most recent call last):')
+    || /thread\s+'[^']+'\s+panicked\s+at\s+/i.test(clean)
+    || /^panic:\s+\S/m.test(clean)
+    || /^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):/m.test(clean);
+  const hasTestLog = normKind === 'log'
+    || /^(?:not ok \d+|FAILED |ERROR |FAIL |✖ |● |# fail [1-9]\d*|test result:\s+FAILED\b|Tests:\s+\d+)/m.test(clean);
+  const hasDiag = /\(\d+,\d+\):\s*(?:error|warning)\s+TS\d{4}:/m.test(clean)
+    || /^[^\s:]+\.pyi?:\d+:\d+:\s*(?:[EFW]\d{3,4}\b|error:|warning:)/m.test(clean)
+    || /^error\[E\d{4}\]:/m.test(clean);
+
+  if (hasTraceback || hasTestLog || hasDiag) {
+    const detected = hasTraceback ? 'traceback' : (hasDiag && !hasTestLog ? 'diagnostics' : 'test-log');
+    const prefix = detected === 'traceback'
+      ? 'Triage this traceback'
+      : (detected === 'diagnostics' ? 'Summarize these diagnostics' : 'Summarize this test output');
+    return {
+      kind: detected,
+      schema: 'text',
+      taskClass: 'triage',
+      title: `TECI Log Digest (${String(label || detected).slice(0, 48)})`,
+      objective: `${prefix}:\n${clean}`,
+      sourceChars: clean.length,
+      originalTokens,
+      label: String(label || detected),
+    };
+  }
+
+  // Generic large file read / tool output / worker result -> zero-GPU ContextChunkRetrieverV32 envelope
+  const safeFileKey = String(label || 'artifact.txt')
+    .replace(/[^A-Za-z0-9._/-]+/g, '_')
+    .replace(/^\/+|\.\./g, '')
+    || 'artifact.txt';
+  const cleanQuery = scrubSecrets(String(query || `Extract the key findings, errors, decisions, and actionable lines from ${safeFileKey}`)).slice(0, 4000);
+  const targetMax = Math.min(4096, Math.max(256, Math.min(Number(maxTokens) || 1200, Math.floor(originalTokens * 0.55))));
+  return {
+    kind: normKind === 'auto' ? 'tool-output' : normKind,
+    schema: 'teci.localize_context.v1',
+    taskClass: 'summarize',
+    title: `TECI Context Digest (${safeFileKey.slice(0, 48)})`,
+    objective: JSON.stringify({
+      schema: 'teci.localize_context.v1',
+      query: cleanQuery,
+      files: { [safeFileKey]: clean },
+      max_tokens: targetMax,
+    }),
+    sourceChars: clean.length,
+    originalTokens,
+    label: safeFileKey,
+  };
+}
+
+/**
+ * Parse and validate a TECI context-digest response.
+ * Enforces real compression gain (compressedTokens < originalTokens) and non-trivial output
+ * so empty/low-signal digests fail closed cleanly back to the original content.
+ */
+export function formatContextDigestBlock(apiOutput, {
+  kind = 'digest',
+  schema = 'text',
+  label = 'artifact',
+  originalTokens = 0,
+  latencyMs = 0,
+  pointer = '',
+  minOutputChars = 24,
+} = {}) {
+  const raw = String(apiOutput || '').trim();
+  if (!raw) return { ok: false, reason: 'empty_digest_output' };
+
+  let digestBody = '';
+  let apiOrigTokens = 0;
+  let apiCompTokens = 0;
+
+  if (schema === 'teci.localize_context.v1' || (raw.startsWith('{') && raw.includes('"teci.localize_context.v1"'))) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || parsed.ok !== true || parsed.schema !== 'teci.localize_context.v1') {
+        return { ok: false, reason: 'invalid_localize_digest_json' };
+      }
+      const files = (Array.isArray(parsed.ranked_files) ? parsed.ranked_files : (Array.isArray(parsed.selected_files) ? parsed.selected_files : []))
+        .map((r) => (typeof r === 'string' ? r : (r?.file_path || r?.file || r?.path || '')))
+        .filter(Boolean)
+        .slice(0, 10);
+      const compressed = typeof parsed.compressed_context === 'string' ? scrubSecrets(parsed.compressed_context).trim() : '';
+      const summaryLines = [];
+      if (files.length > 0) summaryLines.push(`Relevant files: ${files.join(', ')}`);
+      if (compressed) summaryLines.push(compressed);
+      digestBody = summaryLines.join('\n\n').trim();
+      apiOrigTokens = Math.max(0, Math.round(Number(parsed.original_tokens) || 0));
+      apiCompTokens = Math.max(0, Math.round(Number(parsed.compressed_tokens) || 0));
+    } catch {
+      return { ok: false, reason: 'malformed_localize_digest_json' };
+    }
+  } else {
+    digestBody = scrubSecrets(raw).trim();
+  }
+
+  if (digestBody.length < minOutputChars) {
+    return { ok: false, reason: 'digest_too_short' };
+  }
+
+  const estOrig = Math.max(1, Math.round(Number(originalTokens) || 0), apiOrigTokens);
+  const estComp = apiCompTokens > 0
+    ? apiCompTokens
+    : Math.max(1, Math.ceil(Buffer.byteLength(digestBody, 'utf8') / 4));
+
+  // Fail closed if TECI did not actually compress the payload (zero real token savings).
+  if (estComp >= estOrig) {
+    return {
+      ok: false,
+      reason: 'no_compression_gain',
+      originalTokens: estOrig,
+      compressedTokens: estComp,
+      tokensSaved: 0,
+    };
+  }
+
+  const tokensSaved = Math.max(0, estOrig - estComp);
+  const compressionRatio = Number((estOrig / Math.max(1, estComp)).toFixed(2));
+  const safeLabel = scrubSecrets(String(label || 'artifact')).replace(/"/g, "'");
+  const ptrLine = pointer ? `\nFull raw reference: ${scrubSecrets(String(pointer))}` : '';
+  const text = `<teci-context-digest kind="${kind}" label="${safeLabel}" original_tokens="${estOrig}" compressed_tokens="${estComp}" saved_tokens="${tokensSaved}" ratio="${compressionRatio}x" latency_ms="${Math.round(latencyMs || 0)}">\n${digestBody}${ptrLine}\n</teci-context-digest>`;
+
+  return {
+    ok: true,
+    text,
+    digestBody,
+    originalTokens: estOrig,
+    compressedTokens: estComp,
+    tokensSaved,
+    compressionRatio,
+  };
 }

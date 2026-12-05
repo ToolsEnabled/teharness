@@ -137,9 +137,9 @@ export function createCliProcessJournal(stateDir) {
       }
     }
     await Promise.all(signalled.map(async ({ file, record }) => {
-      const deadline = Date.now() + 500;
+      const deadline = performance.now() + 500;
       let current = readProcessIdentity(record.pid);
-      while (current?.startTime === record.startTime && Date.now() < deadline) {
+      while (current?.startTime === record.startTime && performance.now() < deadline) {
         await sleep(20);
         current = readProcessIdentity(record.pid);
       }

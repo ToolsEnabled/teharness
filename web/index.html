@@ -537,8 +537,8 @@
         <section class="teci-key-card" aria-label="Opt-In Free TECI API">
           <div class="teci-key-head">
             <div>
-              <div class="teci-key-title">Opt-In Closed-Source TECI API ($0 Free Research Preview)</div>
-              <div class="teci-key-desc">OFF by default. When explicitly enabled, non-high-stakes turns can call our hosted closed-source <strong>TECI</strong> (<em>ToolsEnabled Collective Intelligence</em>) API endpoint. High-stakes tasks always fail closed locally.</div>
+              <div class="teci-key-title">Opt-In Hosted TECI API (Free ToolsEnabled Account API Key)</div>
+              <div class="teci-key-desc">OFF by default. Requires a free <strong>ToolsEnabled account API key</strong> (<a href="https://toolsenabled.ai/account/#teci-api" target="_blank" rel="noopener noreferrer">generate free key at toolsenabled.ai/account/#teci-api</a>) so usage is monitored per account. Unlimited during preview; high-stakes tasks always fail closed locally.</div>
             </div>
             <div class="optin-head-right">
               <span id="telogins-api-badge" class="api-status-badge status-offline">Off (Direct CLIs)</span>
@@ -554,7 +554,7 @@
             <button id="btn-test-teci-api" class="btn-ghost" type="button">Test Health</button>
           </form>
           <form id="telogins-key-form" class="teci-key-form">
-            <input id="telogins-api-key" class="field-input mono-code teci-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="Optional TECI_API_KEY (teci_… · preview works at $0 without a key)">
+            <input id="telogins-api-key" class="field-input mono-code teci-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="Required for hosted TECI: paste your free TECI_API_KEY (teci_… from toolsenabled.ai/account/#teci-api)">
             <button id="btn-save-teci-key" class="btn-primary" type="submit">Save Key</button>
             <button id="btn-clear-teci-key" class="btn-ghost hidden" type="button">Clear</button>
           </form>
@@ -727,7 +727,7 @@
           <span>Isolation Tier</span>
           <select id="ws-isolation-mode" class="field-input" aria-label="Workspace Isolation Tier">
             <option value="standard">Standard (local folder · isolated Knowledge)</option>
-            <option value="encrypted-folder">Encrypted Folder + OS Fence (workspace key · lightweight)</option>
+            <option value="encrypted-folder">Fenced Folder + workspace key (files not yet encrypted on disk · lightweight)</option>
             <option value="microvm-luks2">MicroVM + LUKS2 (KVM hardware VM · opt-in)</option>
           </select>
         </label>
@@ -934,10 +934,10 @@
           <label class="field-label">
             <span>Workspace Isolation Mode</span>
             <select id="set-microvm-mode" class="field-input" aria-label="MicroVM Mode">
-              <option value="off">Encrypted Folders + OS Fence (default · lightweight)</option>
+              <option value="off">Fenced Folders + OS Fence (default · lightweight · files not yet encrypted on disk)</option>
               <option value="on">MicroVM Mode (opt-in KVM + LUKS2 hardware isolation)</option>
             </select>
-            <span id="set-microvm-hint" class="field-hint">When off, protected workspaces encrypt folders with per-workspace keys &amp; OS fencing.</span>
+            <span id="set-microvm-hint" class="field-hint">When off, protected workspaces get a per-workspace key and OS fencing. Their files are not yet encrypted on disk; use MicroVM + LUKS2 for encryption at rest.</span>
           </label>
           <div class="modal-foot" style="padding-top:4px">
             <button id="btn-save-settings" class="btn-primary" type="submit">Save Settings</button>

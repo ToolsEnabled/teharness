@@ -5,6 +5,21 @@ All notable changes to **TEHarness** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-05
+
+### Added
+- **Hosted TECI API Account Key Auth:** Opt-in hosted TECI API (`toolsenabled.ai/api/v1/teci`) now uses free ToolsEnabled account API keys (`https://toolsenabled.ai/account/#teci-api`) with zero anonymous calls, clear `Key Required (0n)` UX, and clean fail-closed fallback on `401`/`403`.
+- **TECI Workflow Offload & Real Savings Meter:** Multi-shard subtask offloading, fail-closed context-digest compression, strict `0n` off-mode invariant, `GET /api/savings`, and `teharness savings [--json]`.
+- **Shared Board (`/board`) Auto-Context:** Lightweight unread inter-lead board context injection (0 tokens when quiet).
+- **Independent Fleet Hub Lifecycle & Doctor Worker-Restart Recovery:** Fleet hub survives TEHarness hub restarts with zero worker/contract drops; Doctor actively verifies restarted local, SSH, Connect, and Fleet workers and auto-recovers crashed Fleet hubs.
+- **TUI Look & Layout Polish:** Responsive width-aware terminal rendering across 385 menu frames while keeping the TEHarness Terminal Hero locked.
+
+### Fixed
+- **Uncapped Fleet Delegation:** Removed artificial 3/lead and 6/turn worker caps while preserving Fleet Off (`0`), Native (`1`), and explicit user caps.
+- **ToolsEnabled Connect Reliability & Knowledge Isolation:** Preserved long-running Connect turns during Doctor checks, removed hidden 30-min/10-min overrides, restored reverse-MCP workspace Knowledge on restart reattach, bound routed contract resumes to the contract's own workspace Knowledge, removed the 4h silent Knowledge drop, and held paired-computer queued continuations across hub restarts.
+- **Security Hardening:** Enforced TEVault 16-byte GCM tags + private key file permissions, truthful Tier-2 fenced-folder labels, `telogins-local.json` private-file checks, remote SSH lead lease persistence, passkey SSH opt-in allowlists, and Knowledge git SSH host-key pinning.
+- **Explicit TECI Lead & Cross-OS Polish:** Fixed explicit TECI Ask leads refusing consecutive turns or forcing low effort; fixed admission-blocked Connect spillover queueing and macOS 15 reliability.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

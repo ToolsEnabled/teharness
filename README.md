@@ -61,7 +61,7 @@ Direct standalone downloads (with `SHA256SUMS.txt`) are also available for **mac
 - **Unified Multi-Computer Workspaces & Guarded Git Worktrees:** Add remote Linux/macOS boxes over SSH (`docs/COMPUTERS.md`) with zero credential copying, inspect live `.env`-fenced git diffs (`Alt+3`), spawn isolated `.teharness-wt-*` sibling worktrees, and stage PRs locally without auto-pushing.
 - **3-Role Autonomous Doctor (`Alt+5` / `/doctor`) & Direct Multi-Lead Control:** Keep direct control over every lead, backed by an always-on 3-role local Doctor (`Lead Doctor`, `TELogins Route Watchdog`, `Runtime & Store Guard`) enforcing strong current-gen tiers with zero silent downgrades and progress-aware stall protection.
 - **Unattended Reliability & In-Turn Worker Delegation:** Built for long-running unattended workspaces — durable FIFO per-lead message queues with idempotent send receipts (`HTTP 202` queued while busy), crash-safe restart recovery & orphan-reaping CLI process journal (`restart-recovery.mjs`, `cli-process-journal.mjs`), progress-aware watchdog & Away Digest (`lead-watchdog.mjs`, `away-digest.mjs`), scoped in-turn `teharness worker` delegation (`bin/worker-command.mjs`, `worker-delegation.mjs`), automatic subscription-limit continuation (`subscription-continuation.mjs`), CPU resource admission & remote SSH leases (`resource-admission.mjs`, `remote-lease.mjs`), and fail-closed approval timeouts (`approvals.mjs`).
-- **Optional Hosted TECI Free Research Preview & Real Measured Savings Meter:** Opt in anytime via TELogins (`Alt+O`) or `--teci-api` to offload checkable micro-contracts through **`https://toolsenabled.ai/api/v1/teci`** (keyless `$0` Free Research Preview, optional API key) while checked `f(x)` contract guards fail closed to your frontier leads on high-stakes ops (deploy, auth, billing, secrets, wide refactors). The savings meter starts honestly at **`$0.00 / 0% / 1.00×`** and increments strictly from measured live `/api/v1/teci` responses and real frontier CLI token usage (zero fake seed numbers; preview turns and fallbacks add `$0.00`).
+- **Optional Hosted TECI Free Research Preview & Real Measured Savings Meter:** Opt in anytime via TELogins (`Alt+O`) or `--teci-api` to offload checkable micro-contracts through **`https://toolsenabled.ai/api/v1/teci`** (free ToolsEnabled account API key at `https://toolsenabled.ai/account/#teci-api`) while checked `f(x)` contract guards fail closed to your frontier leads on high-stakes ops (deploy, auth, billing, secrets, wide refactors). The savings meter starts honestly at **`$0.00 / 0% / 1.00×`** and increments strictly from measured live `/api/v1/teci` responses and real frontier CLI token usage (zero fake seed numbers; preview turns and fallbacks add `$0.00`).
 
 ---
 
@@ -105,7 +105,7 @@ teharness worker --help
 
 ## Architecture Boundary
 
-TEHarness maintains a strict boundary between the source-available (`FSL-1.1-MIT`) local harness running on your machine and the optional hosted **TECI** engine behind `https://toolsenabled.ai/api/v1/teci`:
+TEHarness maintains a strict boundary between the source-available (`FSL-1.1-MIT`) local harness running on your machine and the optional hosted **TECI** model API behind `https://toolsenabled.ai/api/v1/teci`:
 
 ```mermaid
 flowchart LR
@@ -125,8 +125,8 @@ flowchart LR
         TL --> CLIS
     end
 
-    subgraph Hosted["Optional Hosted Engine (https://toolsenabled.ai/api/v1/teci)"]
-        ENGINE["TECI 1 + TECI harness + Calibrated t(x) Placement Engine"]
+    subgraph Hosted["Optional Hosted Model API (https://toolsenabled.ai/api/v1/teci)"]
+        ENGINE["TECI Model API"]
     end
 
     FX -->|"Opt-In Offload Hook (/complete · /place-worker · /health)"| ENGINE
@@ -137,9 +137,9 @@ flowchart LR
    - Workspace-grouped leads, ONE full-height Side Chat, live tool-call & thinking traces, queued-message editing, real conversation forking, Parallelism (`Off | Auto | Extra | Max | Native`), and conditional provider Fast/Ultrafast tiers
    - Local-only TELogins (priority reorder, load balancing, Custom CLI & OpenAI/Anthropic BYOK) with `Direct CLIs (Hosted TECI Off)` default
    - Unified Multi-Computer SSH workspaces ([docs/COMPUTERS.md](docs/COMPUTERS.md)), guarded git worktrees, crash-safe atomic store (`server/lib/store.mjs`), unattended reliability engine (FIFO queue + receipts, restart recovery + CLI process journal, progress watchdog + Away Digest, scoped `teharness worker` delegation, subscription-limit continuation, CPU resource admission + remote leases, approval timeouts), 3-Role Autonomous Doctor (`server/lib/doctor-engine.mjs`), and checked `f(x)` contract client
-2. **Optional Hosted Model & Engine (`https://toolsenabled.ai/api/v1/teci`):**
-   - `TECI 1` (ToolsEnabled Collective Intelligence) + `TECI harness` + calibrated `t(x)` placement engine (`/complete`, `/place-worker`, `/health`)
-   - Keyless `$0` Free Research Preview (optional API key) with real measured token/savings accounting while keeping model weights, training recipes, and placement solver internals strictly server-side
+2. **Optional Hosted Model API (`https://toolsenabled.ai/api/v1/teci`):**
+   - `TECI` (ToolsEnabled Collective Intelligence) hosted model API (`/complete`, `/place-worker`, `/health`)
+   - Free-tier ToolsEnabled account API key (`https://toolsenabled.ai/account/#teci-api`) with real measured token/savings accounting while keeping model weights and training strictly server-side
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/COMPUTERS.md](docs/COMPUTERS.md), [docs/WINDOWS.md](docs/WINDOWS.md), and [docs/ROLLOUT-CHECKLIST.md](docs/ROLLOUT-CHECKLIST.md).
 

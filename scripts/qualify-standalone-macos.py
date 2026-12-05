@@ -116,7 +116,8 @@ def main():
 
         # 4. Run teharness --version, doctor, serve, and one-shot run with ZERO system node on PATH
         ver_out = subprocess.check_output([str(teharness_bin), "--version"], env=clean_env, text=True).strip()
-        assert "0.1.0" in ver_out, f"Unexpected version output: {ver_out}"
+        expected_version = json.loads((Path(__file__).resolve().parents[1] / "package.json").read_text(encoding="utf-8"))["version"]
+        assert expected_version in ver_out, f"Unexpected version output: {ver_out} (expected {expected_version})"
 
         doc_out = subprocess.check_output([str(teharness_bin), "doctor", "--json"], env=clean_env, text=True)
         doc_json = json.loads(doc_out)
