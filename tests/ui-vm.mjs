@@ -55,5 +55,5 @@ export function loadTui({ fetch, createAwayView = () => ({ banner: null, dismiss
   };
   return vm.runInNewContext(source.slice(0, end).replace(/^import .*;\n/gm, '')
     .replace('fileURLToPath(import.meta.url)', '"/fixture/teharness-tui.mjs"')
-    + '\n({ ui, away, buildFrame, cellLen, stripAnsi, handleKey, handleSlashCommand, applyHubState, installTerminalRestoration, cleanupAndExit, get memoKey() { return mainViewMemo.key; } })', context);
+    + '\n({ ui, away, buildFrame, cellLen, stripAnsi, handleKey, handleSlashCommand, applyHubState, installTerminalRestoration, cleanupAndExit, copyableRenderedLine, get memoKey() { return mainViewMemo.key; } })', context);
 }

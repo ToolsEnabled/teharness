@@ -122,7 +122,7 @@ async function fakeBroker() {
       for (const r of streams) { try { r.end(); } catch {} }
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
-      fs.rmSync(tokenDir, { recursive: true, force: true });
+      fs.rmSync(tokenDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     },
   };
 }
@@ -180,7 +180,7 @@ async function interruptedPairLead(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-restart-pair-state-'));
   defer(async () => {
     await broker.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   const first = createHarnessServer(hubOptions(dir, broker));
   let leadId;
@@ -403,7 +403,7 @@ test('a worker result queued at startup for a lead on a paired computer waits fo
 test('a pending worker dispatch of a lead on a paired computer stays pending until the computer is known', { timeout: 120_000 }, async (t) => {
   const { broker, dir, leadId, defer } = await interruptedPairLead(t);
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'th-restart-pair-folder-'));
-  defer(() => fs.rmSync(folder, { recursive: true, force: true }));
+  defer(() => fs.rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const objective = 'Summarize the fixture folder';
   rewriteSaved(dir, (saved) => {
     const ws = saved.workspaces.find((w) => w.id === 'ws-pair');
@@ -459,7 +459,7 @@ test('a pending worker dispatch of a lead on a paired computer stays pending unt
 async function storeLead(t, { allowWorkers }) {
   const defer = cleanups(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-restart-store-state-'));
-  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const spawns = [];
   const options = {
     port: 0, host: '127.0.0.1', stateDir: dir, localLlmUrl: 'http://127.0.0.1:1', execMode: 'live-cli',

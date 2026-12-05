@@ -33,7 +33,7 @@ async function json(url, endpoint, body) {
 
 test('a saved lead on a Connect computer does not stop the hub from starting', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-connect-boot-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
   // First run: create an ordinary local lead so the saved state has the hub's own shape.
   const first = createHarnessServer(hubOptions(dir));

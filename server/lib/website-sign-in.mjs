@@ -5,9 +5,21 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { canSaveSignInLogin, exactSiteAccounts, signInIdentity, takeVaultPrompt, validHost } from './vault-ui.mjs';
+import { canSaveSignInLogin, exactSiteAccounts, signInIdentity, signInSiteAccounts, takeVaultPrompt, validHost } from './vault-ui.mjs';
 
 const run = promisify(execFile);
+// A terminal composer draws its caret as a real block glyph (U+258F); copying the
+// rendered row and pasting it back sends that glyph (2026-12-05 incident). Remove
+// trailing caret/zero-width/control glyphs, and any right after a leading slash
+// command, before a command is recognised. Inner text is left as typed.
+const CARET_GLYPHS = '\\u2580-\\u259F\\u200B-\\u200D\\u2060\\uFEFF';
+const trailingCaret = new RegExp('[' + CARET_GLYPHS + '\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F-\\u009F]+(?=\\s*$)', 'u');
+const commandCaret = new RegExp('^(\\s*\\/\\/?[A-Za-z][\\w:.-]*)[' + CARET_GLYPHS + ']+', 'u');
+export function stripCursorGlyphs(text) {
+  let out = typeof text === 'string' ? text : String(text ?? '');
+  for (let i = 0; i < 8 && trailingCaret.test(out); i++) out = out.replace(trailingCaret, '');
+  return out.replace(commandCaret, '$1');
+}
 export const isWebsiteSignIn = text => /^\/sign-in(?:\s|$)/i.test(text);
 export const isWebsitePasswordReset = text => /^\/reset-password(?:\s|$)/i.test(text);
 export const isFormCompletion = text => /^\/form-completion(?:\s|$)/i.test(text);
@@ -179,12 +191,14 @@ export function verificationInstruction(flow) {
 
 function nextSignInStep(flow) {
   if (flow.phase === 'target') {
-    if (flow.url) return 'Enter /sign-in target ' + flow.url + ' as <account> to open Firefox, or /reset-password to start password recovery.';
-    return 'Enter /sign-in target <website> as <account> to continue.';
+    // The sign-in card below carries the next action (owner 2026-12-05: never
+    // answer /sign-in with an instruction to enter /sign-in).
+    if (flow.url) return 'Choose the account on the sign-in card below to open ' + flow.site + '.';
+    return 'Choose the website on the sign-in card below.';
   }
-  if (flow.phase === 'preflight') return 'Use /sign-in retry ' + flow.id + ' to retry the lookup.';
+  if (flow.phase === 'preflight') return 'TEVault could not be read for ' + flow.site + '. Retry from the sign-in card below.';
   if (flow.phase === 'confirm' || flow.phase === 'recovery') {
-    return 'Password recovery moved to /reset-password. Use /reset-password to recover your account, or /sign-in cancel ' + flow.id + '.';
+    return 'Password recovery moved to /reset-password. Use /reset-password to recover your account.';
   }
   const card = flow.cardId ? '\n[TEHarness computer: ' + flow.cardId + ']' : '';
   if (flow.phase === 'save') return 'Complete recovery for ' + flow.account + ' at ' + flow.site +
@@ -197,7 +211,6 @@ export async function advanceWebsitePasswordReset({ text, prior, scope, pendingS
   const input = text.replace(/^\/reset-password\s*/i, '').trim();
   const [verb, id, site, account, ...extra] = input.split(/\s+/);
   const command = '/reset-password';
-  const usage = 'Use ' + command + ' <official HTTPS recovery URL> [as <account>].';
   const owner = isOwnerWorkspace(scope);
   const result = (flow, message) => ({ flow, message });
   const instructions = flow => {
@@ -232,7 +245,7 @@ export async function advanceWebsitePasswordReset({ text, prior, scope, pendingS
     }
     if (verb === 'verified' && prior.phase === 'verify' && !extra.length &&
         account === prior.account && authenticatedDestination(prior, site) && opened(prior)) {
-      return result(null, 'Password reset verified and saved in TEVault for ' + prior.account + ' at ' + prior.site + '. Use /sign-in to continue.');
+      return result(null, 'Password reset verified and saved in TEVault for ' + prior.account + ' at ' + prior.site + '.');
     }
     const authorized = owner ? verb === 'ready' && !site
       : verb === 'confirm' && site === prior.site && account === prior.account && !extra.length;
@@ -265,15 +278,21 @@ export async function advanceWebsitePasswordReset({ text, prior, scope, pendingS
     return result(prior, instructions(prior));
   }
 
+  // Owner 2026-12-05: never answer with an instruction to type the command again.
+  // Without a usable recovery address the hub shows the site card instead.
+  const chooseSite = () => ({ flow: null, need: 'site', hints: signInSiteHints(input),
+    message: /[?#@]|\bhttp:\/\//i.test(input)
+      ? 'That recovery address has a query or login details, so it was not opened. Choose the website for password recovery.'
+      : 'Choose the website for password recovery.' });
   const parsedSpec = input
     ? /^(?:target\s+)?(\S+)(?:\s+(?:as|for)\s+(\S+))?$/i.exec(input)
     : null;
-  if (input && !parsedSpec) return result(null, usage);
+  if (input && !parsedSpec) return chooseSite();
   const rawTarget = parsedSpec?.[1] || pendingSignIn?.url || pendingSignIn?.site || '';
   const url = destination(rawTarget);
-  if (!url) return result(null, usage);
+  if (!url) return chooseSite();
   let targetAccount = parsedSpec?.[2] || null;
-  if (targetAccount && !accountName(targetAccount)) return result(null, usage);
+  if (targetAccount && !accountName(targetAccount)) return chooseSite();
   if (!await canSaveSignInLogin(scope)) throw new Error('TEVault cannot verify a replacement login yet. Keep the current password.');
 
   if (!targetAccount && pendingSignIn?.account && pendingSignIn.site === url.hostname && accountName(pendingSignIn.account)) {
@@ -528,9 +547,10 @@ export async function prepareAssistedSignIn({ text, prior, scope, blockedTask, c
   }
   const input = text.replace(/^\/sign-in\s*/i, '').trim();
   // Reject sensitive pasted URLs rather than falling back to a different site
-  // mentioned earlier in the chat.
-  if (/[?#]|:\/\/[^\s/]*@|\bhttp:\/\//i.test(input))
-    return { flow: prior || null, message: 'Which website should I open? Use its name or HTTPS address without a query.' };
+  // mentioned earlier in the chat. The site card offers only the bare hostname.
+  if (sensitiveAddress(input))
+    return { flow: prior || null, need: 'site', hints: signInSiteHints(input),
+      message: 'That address has a query or login details, so it was not opened. Choose the website to sign in to.' };
   const as = /\s+as\s+([\w.+@-]+)[.!]?$/i.exec(input);
   const description = as ? input.slice(0, as.index) : input;
   const candidates = siteTokens(description);
@@ -540,7 +560,10 @@ export async function prepareAssistedSignIn({ text, prior, scope, blockedTask, c
   const blocked = blockedTask?.site && destination(blockedTask.site);
   let url = candidates.length === 1 ? candidates[0] : null;
   const accountReply = prior?.phase === 'account' && prior.choices?.includes(input);
-  if (!url && !candidates.length && (resumesSignIn(description) || accountReply)) {
+  // Owner 2026-12-05: the hub owns /sign-in. Any /sign-in that names no site of
+  // its own (bare, a courtesy word or free text) resumes the pending sign-in or
+  // the conversation's sign-in blocker; nothing waits for a model to decide.
+  if (!url && !candidates.length) {
     url = previous || blocked || (fromContext.length === 1 ? fromContext[0] : null);
   }
   const same = prior && previous?.href === url?.href;
@@ -548,13 +571,19 @@ export async function prepareAssistedSignIn({ text, prior, scope, blockedTask, c
     id: crypto.randomUUID(), assisted: true, workspaceId: scope.workspaceId, vaultScope: scope.vaultScope,
     phase: 'target', originalTask: '', account: null,
   };
-  if (!url) return { flow, message: 'What would you like me to do? Use /sign-in <your request> (or name a site).' };
+  // A website picked on the site card keeps the request that opened the card.
+  if (!same && prior?.assisted && prior.phase === 'target' && !prior.url && prior.originalTask) {
+    flow.originalTask = prior.originalTask;
+    if (prior.workflowPrompt) flow.workflowPrompt = true;
+    if (prior.formCompletion) flow.formCompletion = true;
+  }
+  if (!url) return { flow, need: 'site', hints: candidates.map(item => item.hostname), message: 'Choose the website to sign in to.' };
   flow.site = url.hostname;
   flow.url = url.href;
   if (blocked?.origin === url.origin) flow.originalTask ||= blockedTask.text;
   if (same && prior.originalTask) flow.originalTask ||= prior.originalTask;
-  const account = accountReply ? input : as?.[1];
-  if (account && !accountName(account)) return { flow, message: 'Which account should I use?' };
+  let account = accountReply ? input : as?.[1];
+  if (account && !accountName(account)) account = null;
   if (account && flow.account && account !== flow.account) {
     // A changed identity gets its own card and submission history.
     flow.id = crypto.randomUUID();
@@ -566,13 +595,26 @@ export async function prepareAssistedSignIn({ text, prior, scope, blockedTask, c
   {
     let rows = [];
     try {
-      rows = await exactSiteAccounts(flow.site, scope);
+      // A login saved under the www/apex spelling of the same site counts
+      // (sameSiteOrigin); the card then opens that saved spelling.
+      const found = await signInSiteAccounts(flow.site, scope);
+      if (found.site !== flow.site && sameSiteOrigin('https://' + found.site, 'https://' + flow.site)) {
+        const moved = new URL(flow.url);
+        moved.hostname = found.site;
+        flow.site = found.site;
+        flow.url = moved.href;
+      }
+      rows = found.rows;
       flow.fillAllowed = true;
     } catch {
       // The browser may already be signed in even if TEVault is offline.
       flow.fillAllowed = false;
     }
     const labels = [...new Set(rows.map(row => row.label).filter(accountName))];
+    // Labels and kinds only (never values): the TEVault card shows what is saved.
+    flow.vaultAccounts = labels.map(label => ({ label,
+      login: rows.some(row => row.label === label && row.hasLogin),
+      session: rows.some(row => row.label === label && row.hasSession) }));
     if (!flow.account) {
       const relevant = blocked?.origin === url.origin || siteTokens(contextText).some(site => site.origin === url.origin);
       const named = new Set(((relevant ? userContext : '') + '\n' + (blocked?.origin === url.origin ? blockedTask.text : '') + '\n' + description)
@@ -580,10 +622,12 @@ export async function prepareAssistedSignIn({ text, prior, scope, blockedTask, c
       const matches = labels.filter(label => named.has(label));
       if (matches.length === 1) flow.account = matches[0];
     }
+    // Business vs personal is never guessed: more than one saved account is a
+    // TEVault account card, answered by choosing on the card.
     if (!flow.account && labels.length > 1) {
       flow.phase = 'account';
       flow.choices = labels;
-      return { flow, message: 'Which account should I use for ' + flow.site + '? ' + labels.join(', ') };
+      return { flow, need: 'account', message: 'Choose the TEVault account for ' + flow.site + ' on the card below: ' + labels.join(', ') + '.' };
     }
     if (!flow.account && labels.length === 1) flow.account = labels[0];
     flow.hasLogin = rows.some(row => row.label === flow.account && row.hasLogin);
@@ -591,9 +635,58 @@ export async function prepareAssistedSignIn({ text, prior, scope, blockedTask, c
   delete flow.choices;
   if (flow.hasLogin && same && prior.fillAllowed === false) delete flow.browserAttempted;
   if (flow.browserReceipt?.reason === 'unavailable') delete flow.browserAttempted;
-  if (!flow.cardId) flow.cardId = await prepare(flow, scope, { assisted: true });
+  if (!flow.cardId) {
+    try { flow.cardId = await prepare(flow, scope, { assisted: true }); }
+    catch {
+      // Still a card, never a bare error: it names the site and offers a retry.
+      flow.phase = 'target';
+      return { flow, need: 'browser', message: 'The sign-in browser could not open on this computer for ' + flow.site + '.' };
+    }
+  }
   flow.phase = 'browser';
   return { flow, dispatch: true };
+}
+
+// The operator's /sign-in as typed, for the chat; a legacy verb or a pasted address
+// with a query or login part stays masked as '/sign-in'.
+export function signInDisplayText(text) {
+  const shown = String(text || '').trim();
+  return isWebsiteSignIn(shown) && !legacySignIn.test(shown) && !sensitiveAddress(shown) ? shown : '/sign-in';
+}
+
+// A pasted web address with a query, fragment or login part, or plain HTTP. A
+// question mark in ordinary words is not an address.
+export function sensitiveAddress(text) {
+  return String(text || '').split(/\s+/).some(token => {
+    const address = /:\/\//.test(token) || /^[("'[]*(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+[/?#]/i.test(token);
+    return address && (/[?#]/.test(token) || /:\/\/[^/\s]*@/.test(token) || /(?:^|[("'[])http:\/\//i.test(token));
+  });
+}
+
+// Hostnames named in text: plain sites, aliases and the bare host of any web
+// address (a query, fragment or login part is never kept).
+export function signInSiteHints(text) {
+  if (typeof text !== 'string') return [];
+  const hosts = [];
+  for (const raw of text.split(/\s+/)) {
+    const address = /^[("'[]*(?:https?:\/\/)([a-z0-9.-]+)(?::\d+)?(?:[/?#][^\s]*)?$/i.exec(raw);
+    const host = address?.[1]?.toLowerCase().replace(/\.$/, '');
+    if (host && validHost(host) && !hosts.includes(host) && !/@/.test(raw.split(/[/?#]/)[2] || '')) hosts.push(host);
+  }
+  for (const url of siteTokens(text)) if (!hosts.includes(url.hostname)) hosts.push(url.hostname);
+  return hosts;
+}
+
+// The operator's own request inside /sign-in, to run once signed in. Bare,
+// courtesy, single-site and account answers carry no task; an address with a
+// query or login part is never kept as task text.
+export function signInTaskText(text, prior = null) {
+  if (!isWebsiteSignIn(text) || legacySignIn.test(text)) return '';
+  let input = text.replace(/^\/sign-in(?:\s+|$)/i, '').trim();
+  if (!input || resumesSignIn(input) || pureSiteSignInTarget(input) || sensitiveAddress(input)) return '';
+  if (prior?.phase === 'account' && prior.choices?.includes(input)) return '';
+  input = input.replace(/\s+as\s+[\w.+@-]+[.!]?$/i, '').trim();
+  return input;
 }
 
 export function assistedSignInReply(text, prior) {
@@ -731,7 +824,7 @@ export async function advanceWebsiteSignIn({ text, prior, scope, blockedTask }) 
     }
     if (parsed.url) {
       if (prior?.site && prior.url && prior.url !== parsed.url.href) {
-        return result('Continue the current request with /sign-in target ' + prior.url + ' as <account>.');
+        return result('A sign-in to ' + prior.site + ' is already open; it continues on its card below.');
       }
       if (!blockedTask?.site || parsed.url.hostname === flow.site) {
         flow.site = parsed.url.hostname;
@@ -762,16 +855,15 @@ export async function advanceWebsiteSignIn({ text, prior, scope, blockedTask }) 
   }
 
   const validRows = rows.filter(row => accountName(row.label));
+  flow.vaultAccounts = validRows.map(row => ({ label: row.label, login: Boolean(row.hasLogin), session: Boolean(row.hasSession) }));
   if (!flow.account && validRows.length === 1) flow.account = validRows[0].label;
   if (!flow.account) {
     flow.phase = 'target';
     if (validRows.length > 1) {
-      const labels = validRows.map(row => row.label).join(', ');
-      return result('Saved TEVault accounts for ' + flow.site + ': ' + labels +
-        '. Enter /sign-in target ' + flow.url + ' as <account>.');
+      flow.choices = validRows.map(row => row.label);
+      return { flow, need: 'account', message: 'Choose the TEVault account for ' + flow.site + ' on the card below: ' + flow.choices.join(', ') + '.' };
     }
-    return result('No saved TEVault login found for ' + flow.site + '. Enter /sign-in target ' +
-      flow.url + ' as <account> to open Firefox, or /reset-password to start password recovery.');
+    return result('No saved TEVault login found for ' + flow.site + '. The sign-in card below opens it in the Computer card.');
   }
 
   flow.hasLogin = metadataChecked && rows.some(row => row.label === flow.account && row.hasLogin);

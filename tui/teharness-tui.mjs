@@ -361,7 +361,7 @@ const SLASH_COMMANDS = [
   { cmd: '/add-api',   args: '<l> <u>',  desc: 'Add any OpenAI/Anthropic API key' },
   { cmd: '/add-cli',   args: '<l> <c>',  desc: 'Register any local custom CLI agent' },
   { cmd: '/stop',      args: '',         desc: 'Interrupt running turn on target lead' },
-  { cmd: '/sign-in',   args: '[prompt]', desc: 'Run prompt with TEVault + /passkey workflow' },
+  { cmd: '/sign-in',   args: '[site]', desc: 'Opens a TEVault or Computer card · a request may follow' },
   { cmd: '/form-completion', args: '[prompt]', desc: 'Prepare form with auto login in a Computer card for review/submit' },
   { cmd: '/reset-password', args: '[recovery URL] [as <account>]', desc: 'Start standalone password recovery' },
   { cmd: '/goal',      args: '[#t] <obj>', desc: 'Autonomous goal (provider style or standard; status|pause|resume|clear)' },
@@ -1910,6 +1910,23 @@ function openMessageChoices() {
   scheduleRender();
 }
 
+// Carets are drawn as a real U+258F glyph (composer, fields, list markers). A copy of the rendered
+// rows must never carry one into the clipboard: pasted back, it hid /sign-in (2026-12-05 incident).
+function copyableRenderedLine(line) {
+  const esc = value => String(value).replace(/[[\]\\^$.*+?()|{}]/g, '\\$&');
+  const caret = new RegExp('((?:' + esc(C.white) + '|' + esc(C.mint) + ')(?:' + esc(BOLD) + ')?)\u258F', 'g');
+  return stripAnsi(String(line).replace(caret, '$1'));
+}
+
+// A copied caret glyph or a zero-width/control glyph at the end of a message, or right after its
+// slash command, must never hide the command (2026-12-05). Inner text stays as typed.
+function stripCaretGlyphs(text) {
+  let out = String(text ?? '');
+  const trailing = /[\u2580-\u259F\u200B-\u200D\u2060\uFEFF\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]+(?=\s*$)/u;
+  for (let i = 0; i < 8 && trailing.test(out); i++) out = out.replace(trailing, '');
+  return out.replace(/^(\s*\/\/?[A-Za-z][\w:.-]*)[\u2580-\u259F\u200B-\u200D\u2060\uFEFF]+/u, '$1');
+}
+
 function selectAtPointer(phase, col, row) {
   if (phase === 'down') {
     selection = null;
@@ -1930,7 +1947,7 @@ function selectAtPointer(phase, col, row) {
     }
     if (col < left || col > right || row < top || row > bottom) return false;
     selection = { col, row, endCol: col, endRow: row, left, right, top, bottom, width, height,
-      lines: lastRenderedLines.map(stripAnsi), modal: ui.modal, lead: targetLeadForComposer()?.id, dragging: true };
+      lines: lastRenderedLines.map(copyableRenderedLine), modal: ui.modal, lead: targetLeadForComposer()?.id, dragging: true };
     return true;
   }
   const s = selection;
@@ -3460,6 +3477,11 @@ const openComputerViewers = new Set();
 function openComputerCard(message) {
   const id = computerCardId(message);
   if (!id) return setToast('No computer card in this conversation', 'amber');
+  return openComputerViewer(id);
+}
+
+function openComputerViewer(id) {
+  if (!/^[a-f0-9]{32}$/.test(String(id || ''))) return setToast('No computer card in this conversation', 'amber');
   if (openComputerViewers.has(id)) return setToast('This computer viewer is already open', 'mint');
   const child = spawn(process.execPath, [path.join(__dirname, 'computer', 'viewer.mjs'), id],
     { detached: true, stdio: 'ignore' });
@@ -3484,6 +3506,96 @@ function computerCardLines(width, message = null) {
     row(`${C.white}${subtitle}`, C.bgCard),
     `${C.borderHi}╰${'─'.repeat(cardWidth - 2)}╯${RST}`,
   ];
+}
+
+// Owner 2026-12-05: every /sign-in answer carries a TEVault, Computer or site card. It holds
+// hostnames, account labels and card ids only. A row's action sends the same local /sign-in
+// command the composer would, opens the card's browser, or puts an editable /sign-in in the composer.
+function signInCardRows(lead, message, width) {
+  const card = message?.signInCard;
+  if (!card || typeof card !== 'object' || message.role !== 'assistant' || message.streaming) return null;
+  if ((lead?.workspaceId || null) !== (card.workspaceId ?? null)) return null;
+  const command = card.command === '/reset-password' ? '/reset-password' : '/sign-in';
+  const host = value => String(value || '').replace(/[^a-z0-9.-]/gi, '');
+  const site = host(card.site);
+  const target = typeof card.url === 'string' && /^https:\/\/[a-z0-9.-]+(?::\d+)?\/[^\s?#]*$/i.test(card.url)
+    ? card.url : (site ? 'https://' + site + '/' : '');
+  const markerCard = computerCardId(message);
+  const accounts = (Array.isArray(card.accounts) ? card.accounts : [])
+    .filter(a => a && typeof a.label === 'string' && /^[\w.+@-]{1,120}$/.test(a.label));
+  const kinds = a => (a.login ? ' · login' : '') + (a.session ? ' · session' : '');
+  const vault = card.kind === 'tevault';
+  if (card.kind !== 'site' && !vault && card.cardId && card.cardId === markerCard && !card.note) return null;
+  let badge, title;
+  const items = [];
+  if (card.kind === 'site') {
+    badge = command === '/reset-password' ? '◆ TEVAULT · PASSWORD RECOVERY' : '◆ TEVAULT · SIGN IN';
+    title = command === '/reset-password' ? 'Choose the website for password recovery' : 'Choose the website to sign in to';
+    for (const candidate of (Array.isArray(card.candidates) ? card.candidates : []).slice(0, 8)) {
+      const name = host(candidate?.site);
+      if (name) items.push({ text: '▸ ' + name + (candidate.saved ? ' · saved in TEVault' : ''), action: 'send:' + command + ' ' + name });
+    }
+    items.push({ text: '✎ Another website…', action: 'edit:' + command + ' ' });
+  } else {
+    badge = vault ? '◆ TEVAULT · SAVED LOGIN' : '◆ COMPUTER · SIGN-IN PAGE';
+    title = (vault && card.choose ? 'Choose the account for ' : (command === '/reset-password' ? 'Password recovery for ' : 'Sign in to ')) + site;
+    if (vault && card.choose) {
+      for (const a of accounts) items.push({ text: '▸ ' + a.label + kinds(a), action: 'send:' + command + ' ' + target + ' as ' + a.label });
+    } else {
+      for (const a of accounts.filter(a => !card.account || a.label === card.account)) items.push({ text: '  ' + a.label + kinds(a), action: null });
+      if (card.cardId && card.cardId !== markerCard) items.push({ text: '▸ Open browser', action: 'open:' + card.cardId });
+      else if (!card.cardId && target) {
+        items.push({ text: '▸ ' + (card.unavailable ? 'Retry' : (vault ? 'Sign in with TEVault' : 'Open sign-in page')),
+          action: 'send:' + command + ' ' + target + (card.account && /^[\w.+@-]{1,120}$/.test(card.account) ? ' as ' + card.account : '') });
+      }
+    }
+  }
+  const cardWidth = Math.max(16, Math.min(66, width));
+  const interior = cardWidth - 4;
+  const row = (content, background) =>
+    `${C.borderHi}│${background} ${padCell(truncAnsi(content, interior), interior, background)}${background} ${C.borderHi}│${RST}`;
+  const out = [
+    { line: `${C.borderHi}╭${'─'.repeat(cardWidth - 2)}╮${RST}`, action: null },
+    { line: row(`${C.mint}${BOLD}${badge}`, C.bgCardTop), action: null },
+  ];
+  // Title, note and footer wrap at word boundaries so a narrow side chat still shows all of them.
+  const wrapped = (text, color) => {
+    let current = '';
+    for (const word of cleanTraceLine(String(text || '')).split(/\s+/).filter(Boolean)) {
+      if (current && cellLen(current + ' ' + word) > interior) { out.push({ line: row(color + current, C.bgCard), action: null }); current = word; }
+      else current = current ? current + ' ' + word : word;
+    }
+    if (current) out.push({ line: row(color + current, C.bgCard), action: null });
+  };
+  wrapped(title, C.white);
+  wrapped(card.note, RD.muted);
+  for (const item of items) out.push({ line: row(`${item.action ? C.white : RD.sub}${cleanTraceLine(item.text)}`, C.bgCard), action: item.action });
+  wrapped('Click a row · credentials stay in TEVault', RD.muted);
+  out.push({ line: `${C.borderHi}╰${'─'.repeat(cardWidth - 2)}╯${RST}`, action: null });
+  return out;
+}
+
+async function runSignInCardAction(lead, action) {
+  if (!lead || typeof action !== 'string') return;
+  if (action.startsWith('open:')) return openComputerViewer(action.slice(5));
+  if (action.startsWith('edit:')) {
+    if (targetLeadForComposer()?.id !== lead.id) return setToast('Select this lead, then type the website', 'amber');
+    syncComposerDraft();
+    ui.draft = action.slice(5);
+    ui.cursor = ui.draft.length;
+    ui.slashIdx = 0;
+    scheduleRender();
+    return;
+  }
+  if (!action.startsWith('send:')) return;
+  try {
+    await apiCall(`/api/leads/${lead.id}/message`, 'POST', {
+      requestId: randomUUID(), text: action.slice(5), mode: lead.mode, effort: lead.effort, allowAutoRoute: false,
+    });
+  } catch (error) {
+    setToast(`Sign-in failed: ${error.message}`, 'rose');
+  }
+  scheduleRender();
 }
 
 function messageVaultRequestKind(lead, message) {
@@ -5555,7 +5667,7 @@ async function restoreReloadSession() {
 }
 
 async function sendPrompt(rawText, busyAction = 'steer', opts = {}) {
-  const text = String(rawText || '').trim();
+  const text = stripCaretGlyphs(String(rawText || '')).trim();
   if (!text) return;
   const board = /^\/board\s+/.test(text);
   const signIn = !opts.nativeSlash && /^\/(?:sign-in|reset-password|form-completion)(?:\s|$)/i.test(text);
@@ -5580,7 +5692,7 @@ async function sendPrompt(rawText, busyAction = 'steer', opts = {}) {
     ? retained : { rawText, endpoint, body: board ? {
     requestId: randomUUID(), author: 'User', kind: 'note', tag: 'NOTE', text: text.slice('/board'.length).trim(),
   } : {
-    requestId: randomUUID(), text: signIn ? rawText : text, mode: lead.mode, effort: lead.effort, speed: lead.speed, busyAction,
+    requestId: randomUUID(), text: signIn ? stripCaretGlyphs(String(rawText || '')) : text, mode: lead.mode, effort: lead.effort, speed: lead.speed, busyAction,
     expectedReplyId: lead.messages?.findLast(message => message.streaming)?.id,
     parallelism: getLeadParallelism(lead), speedTier: getLeadSpeedTier(lead),
     allowAutoRoute: !opts.nativeSlash && !signIn && Boolean(ui.server?.autoManageLeads),
@@ -7342,6 +7454,11 @@ function renderSideLeadsColumn(sideW, H, startRow) {
             chatRows.push(cl);
           }
         }
+        const sideSignIn = signInCardRows(lead, msg, Math.max(16, Math.min(innerW, sideW - 5)));
+        for (const { line, action } of sideSignIn || []) {
+          sideVaultRows.push({ line: chatRows.length, kind: action ? 'signin:' + action : 'signin', message: msg });
+          chatRows.push('  ' + line);
+        }
         if (msg.streaming && msg.text && msg.statusLine) {
           const elapsedTag = msg.elapsedSec ? ` (${msg.elapsedSec}s)` : '';
           chatRows.push(`  ${RD.muted}${ITAL}◦ ${truncPlain(`${msg.statusLine}${elapsedTag}`, Math.max(8, innerW - 2))}${RST}`);
@@ -7441,8 +7558,9 @@ function renderSideLeadsColumn(sideW, H, startRow) {
         row: startRow + sideChatStartIdx + (line - sideVisStart),
         lx1: 2,
         lx2: sideW - 2,
-        action: () => kind === 'computer' ? openComputerCard(message) : (kind === 'card' ? openVaultCard({ lead, request: message }) : openVaultLogin({ lead, request: message })),
-        label: kind === 'computer' ? 'OpenSideComputer' : kind === 'card' ? 'OpenSideVaultCard' : 'OpenSideVaultLogin',
+        action: () => kind.startsWith('signin') ? runSignInCardAction(lead, kind.slice(7))
+          : (kind === 'computer' ? openComputerCard(message) : (kind === 'card' ? openVaultCard({ lead, request: message }) : openVaultLogin({ lead, request: message }))),
+        label: kind.startsWith('signin') ? 'SideSignInCard' : kind === 'computer' ? 'OpenSideComputer' : kind === 'card' ? 'OpenSideVaultCard' : 'OpenSideVaultLogin',
       });
     }
   }
@@ -8090,6 +8208,14 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
             rows.push(rowLine);
           }
         }
+        const signInRows = signInCardRows(lead, msg, innerW);
+        if (signInRows) {
+          rows.push(padCell(`  ${msgCol}┃${C.bgReply} ${' '.repeat(innerW)}  `, W, C.bgMain));
+          for (const { line, action } of signInRows) {
+            vOffsets.push({ offset: rows.length, kind: action ? 'signin:' + action : 'signin' });
+            rows.push(padCell(`  ${msgCol}┃${C.bgReply} ${padCell(line, innerW, C.bgReply)}${C.bgReply}  `, W, C.bgMain));
+          }
+        }
         if (msg.streaming && msg.text && msg.statusLine) {
           const elapsedTag = msg.elapsedSec ? ` (${msg.elapsedSec}s)` : '';
           const stLine = `${RD.muted}${ITAL}◦ ${truncPlain(`${msg.statusLine}${elapsedTag}`, Math.max(8, innerW - 2))}${RST}`;
@@ -8317,8 +8443,9 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
       localHits.push({
         row: startRow + fixedTop.length + row - firstVisibleLine,
         x1: colOffset + 4, x2: colOffset + W - 2,
-        action: () => kind === 'computer' ? openComputerCard(message) : (kind === 'card' ? openVaultCard({ lead, request: message }) : openVaultLogin({ lead, request: message })),
-        label: kind === 'computer' ? 'OpenComputer' : kind === 'card' ? 'OpenVaultCard' : 'OpenVaultLogin',
+        action: () => kind.startsWith('signin') ? runSignInCardAction(lead, kind.slice(7))
+          : (kind === 'computer' ? openComputerCard(message) : (kind === 'card' ? openVaultCard({ lead, request: message }) : openVaultLogin({ lead, request: message }))),
+        label: kind.startsWith('signin') ? 'SignInCard' : kind === 'computer' ? 'OpenComputer' : kind === 'card' ? 'OpenVaultCard' : 'OpenVaultLogin',
       });
     }
   }
@@ -11797,7 +11924,7 @@ function insertPaste(text, leadId) {
   if (ui.modal === 'workspace-files') { folderPicker?.paste(text); return; }
   if (!text) return;
   if (leadId || !ui.modal) {
-    const normalized = text.replace(/\r\n?/g, '\n');
+    const normalized = text.replace(/\r\n?/g, '\n').replace(/\u258F+(?=\s*$)/u, '');
     if (leadId && leadId !== draftLeadId) {
       const saved = savedDrafts.get(leadId) || { text: '', cursor: 0 };
       savedDrafts.set(leadId, {

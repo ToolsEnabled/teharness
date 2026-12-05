@@ -157,7 +157,7 @@ async function startFakeConnectBroker() {
       for (const r of openStreams) { try { r.end(); } catch {} }
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
-      fs.rmSync(tokenDir, { recursive: true, force: true });
+      fs.rmSync(tokenDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     },
   };
 }
@@ -326,6 +326,6 @@ test('Connect workstation workspace & direct lead turns work with Antigravity, c
   } finally {
     await srv.close();
     await broker.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

@@ -235,20 +235,44 @@ export async function savedSiteNames(scope) {
     Array.isArray(row.accounts) && row.accounts.length).map(row => row.site.toLowerCase()))].sort();
 }
 
-// vault_list may also return related domains. Only project the exact site's labels and kinds.
-export async function exactSiteAccounts(site, scope) {
-  if (!validHost(site)) throw new Error('Invalid site');
-  const meta = await vaultCommand('vault_list', { site }, scope);
-  if (!meta.ok || meta.code !== 'VAULT_NAMES_READ' || meta.readable !== true ||
-      meta.requested_site !== site || !Array.isArray(meta.sites)) throw new Error('Metadata unavailable');
+function siteRowAccounts(meta, site) {
   const rows = meta.sites.filter(row => row.site === site);
   if (!rows.length) return [];
   const [row] = rows;
   if (rows.length !== 1 || row.in_scope !== true || !Array.isArray(row.accounts)) throw new Error('Metadata unavailable');
   return row.accounts.map(({ label, has, pending_login }) => {
     if (typeof label !== 'string' || !Array.isArray(has)) throw new Error('Invalid account metadata');
-    return { label, hasLogin: has.includes('login') && !pending_login };
+    return { label, hasLogin: has.includes('login') && !pending_login, hasSession: has.includes('session') };
   });
+}
+
+async function siteMetadata(site, scope) {
+  if (!validHost(site)) throw new Error('Invalid site');
+  const meta = await vaultCommand('vault_list', { site }, scope);
+  if (!meta.ok || meta.code !== 'VAULT_NAMES_READ' || meta.readable !== true ||
+      meta.requested_site !== site || !Array.isArray(meta.sites)) throw new Error('Metadata unavailable');
+  return meta;
+}
+
+// vault_list may also return related domains. Only project the exact site's labels and kinds.
+export async function exactSiteAccounts(site, scope) {
+  return siteRowAccounts(await siteMetadata(site, scope), site);
+}
+
+// The exact site's saved accounts or, when it has none, those saved under its
+// www/apex spelling (the same site for sign-in). Labels and kinds only.
+export async function signInSiteAccounts(site, scope) {
+  const meta = await siteMetadata(site, scope);
+  const rows = siteRowAccounts(meta, site);
+  if (rows.length) return { site, rows };
+  const variant = site.startsWith('www.') ? site.slice(4) : 'www.' + site;
+  if (!validHost(variant)) return { site, rows };
+  let other = [];
+  try {
+    const variantMeta = meta.sites.some(row => row.site === variant) ? meta : await siteMetadata(variant, scope);
+    other = siteRowAccounts(variantMeta, variant);
+  } catch { /* The exact site's (empty) answer stands. */ }
+  return other.length ? { site: variant, rows: other } : { site, rows };
 }
 
 // Require support before requesting replacement. Older connectors may match on username or label.

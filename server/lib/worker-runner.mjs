@@ -110,6 +110,7 @@ export function createWorkerRunner({
   recordRealOffloadOutcome = null,
   getActivationPreset = () => 'auto',
   getOffloadPolicyMode = () => 'auto',
+  workerPromptSuffix = () => '',
   getAutoTeciThrottleTier = () => 'full',
   onTeciEscalation = null,
   onTeciSuccess = null,
@@ -637,7 +638,8 @@ export function createWorkerRunner({
     const byoLocalUrl = teloginsStore.getByoLocalUrl();
 
     const parallelism = getFleetPolicy().mode;
-    if (parallelism === 'off') {
+    // A cross-computer reach step is the lead's own single step, not delegation: it runs in Fleet Off too.
+    if (parallelism === 'off' && body.reach !== true) {
       return {
         ok: false,
         status: 429,
@@ -792,6 +794,7 @@ export function createWorkerRunner({
       parentRoute,
       parentReplyId: delegation?.parentReplyId || null,
       dispatchSource: delegation ? 'lead' : 'operator',
+      ...(body.reachRouted === true ? { reachRouted: true, reachRound: Number(body.reachRound) || 0 } : {}),
       name: callTeciApi
         ? `teci-api-${wid.slice(-3)}`
         : (isPreview ? `preview-worker-${wid.slice(-3)}` : `worker-${computerId}-${wid.slice(-3)}`),
@@ -875,7 +878,8 @@ export function createWorkerRunner({
     const grant = !isPreview && !callTeciApi && DRIVER_SPECS[launchProvider]?.bin
       ? admit({ computerId, workspaceId, kind: 'worker' }) : null;
     const slotKey = `direct:${wid}`;
-    const budget = !callTeciApi && (!grant || grant.ok)
+    const reachOutsideFleet = body.reach === true && getFleetPolicy().mode === 'off';
+    const budget = !callTeciApi && !reachOutsideFleet && (!grant || grant.ok)
       ? fleetBudget?.claim(slotKey, { nativeFallback: true }) : null;
     const slotWait = teciSlotWait || (budget && !budget.admit
       ? { ok: false, message: `${budget.capacity.summary}. Waiting for a Fleet slot.` } : null);
@@ -1381,6 +1385,7 @@ export function createWorkerRunner({
       const workerCap = typeof buildWorkerCapabilities === 'function'
         ? (buildWorkerCapabilities({ lead, workerId: wid, provider, cwd, mode, localCli: !isRemote }) || {})
         : {};
+      const reachWords = workerPromptSuffix(lead, w) || '';
       const driver = createCliDriver(provider, {
         onSpawn(proc) {
           trackWorkerProcess(wid, entry, proc);
@@ -1405,6 +1410,7 @@ export function createWorkerRunner({
         configDir: provider === 'antigravity' ? undefined : profileDir,
         accountHome: provider === 'antigravity' ? profileDir : undefined,
         actPermission,
+        ...(provider === 'claude' && reachWords.trim() ? { appendSystemPrompt: reachWords.trim() } : {}),
         printTimeoutSec: turnTimeoutSec === 0 ? 0 : Math.max(60, turnTimeoutSec),
         remote: isRemote ? { sshTarget: remoteTarget, sshCommand: getSshCommand() } : undefined,
         spawnImpl,
@@ -1672,7 +1678,7 @@ export function createWorkerRunner({
             w.logs.push(`[handoff] Continuing on ${instanceProviders[provider].name} · ${failoverNotice.toAccountLabel}.`);
             store.appendEvent({ type: 'worker_subscription_failover', leadId: lead.id, workerId: wid, ...failoverNotice });
           }
-          await driver.sendTurn(attemptPrompt, { model: cliModelId });
+          await driver.sendTurn(provider === 'claude' || !reachWords.trim() ? attemptPrompt : `${reachWords.trim()}\n\n${attemptPrompt}`, { model: cliModelId });
         } catch (err) {
           if (attemptDone || finished || entry.cancelled) return;
           attemptDone = true;

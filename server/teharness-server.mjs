@@ -16,8 +16,8 @@
 import http from 'node:http';
 import hubBudgetModule from './vendor/fleet/runtime/src/lib/fleet-hub-budget.js';
 import { isIPv6 } from 'node:net';
-import { accountName, advanceWebsitePasswordReset, advanceWebsiteSignIn, assistedSignInReply, buildFormCompletionWorkflowPrompt, buildSignInWorkflowPrompt, classifySignInMessage, continuedFormRequest, currentWebsiteContext, formSignInBlocker, needsPrivateLogin, browserSignInMessage, browserSignInResult, isAssistedSignIn, isBareLoginRequest, isFormCompletion, prepareAssistedSignIn, isWebsitePasswordReset, isWebsiteSignIn, verificationInstruction, websiteAccessCommand } from './lib/website-sign-in.mjs';
-import { localOperatorRequest, localVaultRequest, saveSignInLogin, savedSiteNames, takeVaultCard, takeVaultPrompt, validateVaultCardSubmission, vaultResponse } from './lib/vault-ui.mjs';
+import { accountName, advanceWebsitePasswordReset, advanceWebsiteSignIn, assistedSignInReply, buildFormCompletionWorkflowPrompt, buildSignInWorkflowPrompt, classifySignInMessage, continuedFormRequest, currentWebsiteContext, formSignInBlocker, needsPrivateLogin, browserSignInMessage, browserSignInResult, isAssistedSignIn, isBareLoginRequest, isFormCompletion, prepareAssistedSignIn, isWebsitePasswordReset, isWebsiteSignIn, signInDisplayText, signInSiteHints, signInTaskText, stripCursorGlyphs, verificationInstruction, websiteAccessCommand } from './lib/website-sign-in.mjs';
+import { localOperatorRequest, localVaultRequest, saveSignInLogin, savedSiteNames, signInSiteAccounts, takeVaultCard, takeVaultPrompt, validHost, validateVaultCardSubmission, vaultResponse } from './lib/vault-ui.mjs';
 import { resolveWorkspaceVault } from './lib/workspace-vault.mjs';
 import { resolveWorkspaceKnowledge, workspaceKnowledgeMode } from './lib/workspace-knowledge.mjs';
 import { createResponseAccumulator, splitResponseSegments } from './lib/response-segments.mjs';
@@ -119,6 +119,10 @@ import {
   RESOURCE_ID, RUN_TOKEN_HEADER, RUN_TOKEN_PATTERN, WORKER_COMMAND_PATH, WORKER_SUMMARY_LIMIT,
   isLoopbackAddress, isTerminalWorkerStatus, normalizeWorkerHubUrl,
 } from './lib/worker-delegation.mjs';
+import {
+  REACH_MAX_CONTINUATIONS, deferralTarget, detectDeferral, parseReachSteps,
+  reachContinuationPrompt, reachInstructions, resolveReachTarget, rosterNames, routedObjective, stripDeferral,
+} from './lib/workstation-reach.mjs';
 import { createSerializedStore } from './lib/store.mjs';
 import { createChatArchive, filterArchivedChats } from './lib/chat-archive.mjs';
 import { createNativeCommandsRegistry, parseNativeSlashInvocation, NATIVE_CLI_PROVIDERS } from './lib/native-commands.mjs';
@@ -2384,6 +2388,343 @@ function createOwnedServer(options, stateDir, owner) {
       message: 'Choose an attached workspace folder on a computer with worker permission.' });
   }
 
+  // Remote leads reach the hub through the reverse-MCP mux (absent in this build: they use the step line).
+  const REMOTE_REACH_MCP = false;
+  const REACH_VIA = 'ToolsEnabled Connect';
+  const REACH_VIA_LONG = 'ToolsEnabled Connect';
+
+  // ---- Cross-computer reach ----------------------------------------------------------------------------------------
+  // Every lead and worker gets the designated workstations of its own workspace, a way to act on them in the same
+  // turn, and a hub rail that never shows a deferral to another computer or lead as the answer.
+  // Authority: the existing worker placement (workerComputerAllowed / connectWorkerComputerAllowed); no new listener.
+  function localReachName() {
+    const named = String(connectConfig?.localName || '').trim();
+    return named || os.hostname() || LOCAL_COMPUTER_NAME;
+  }
+
+  function reachFolderOf(workspace, ids) {
+    const row = (workspace?.folders || []).find((f) => ids.includes(f?.computerId) && typeof f?.path === 'string' && f.path.trim());
+    return row ? row.path.trim() : null;
+  }
+
+  // The designated workstations of ONE workspace as the hub sees them. Viewer-only computers are listed only to be
+  // named as never-a-target; computers of other workspaces never appear.
+  function workstationRoster(lead) {
+    const workspace = state.workspaces.find((ws) => ws.id === lead?.workspaceId) || null;
+    const members = workspace ? (workspace.computers || []) : [];
+    const rows = [];
+    const seen = new Set();
+    for (const member of members) {
+      const id = typeof member?.computerId === 'string' ? member.computerId : '';
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const designated = member.allowWorkers === true;
+      if (id === LOCAL_COMPUTER_ID) {
+        rows.push({ id, name: localReachName(), aliases: [LOCAL_COMPUTER_NAME, 'hub computer'], kind: 'local', hub: true,
+          platform: process.platform,
+          folder: reachFolderOf(workspace, [id]) || ((lead.computerId || LOCAL_COMPUTER_ID) === LOCAL_COMPUTER_ID ? lead.workspace : null),
+          online: true, status: 'online', viewerOnly: false, workTarget: designated && fleetHubBridge.getLocalAllowWorkers() });
+        continue;
+      }
+      if (computersStore.exists(id)) {
+        const c = computersStore.get(id) || {};
+        rows.push({ id, name: c.name || id, aliases: [c.sshTarget].filter(Boolean), kind: 'ssh', hub: false,
+          platform: c.probe?.platform || 'linux', folder: reachFolderOf(workspace, [id]) || c.folder || c.probe?.home || null,
+          online: Boolean(c.probe?.reachable), status: c.probe?.reachable ? 'online' : 'offline',
+          viewerOnly: false, workTarget: designated && c.allowWorkers !== false });
+        continue;
+      }
+      const cc = findConnectLeadComputerSync(id);
+      const status = cc ? String(cc.status || 'connected').toLowerCase() : 'offline';
+      const online = Boolean(cc) && !['offline', 'paused', 'unavailable'].includes(status);
+      // An offline work computer reports workAllowed=false (and therefore allowWorkers/deviceWorkAllowed=false
+      // in findConnectLeadComputerSync) solely because it is disconnected; check those flags only when online.
+      const viewerOnly = Boolean(cc && (cc.policyAllowWorkers === false
+        || (online && (cc.allowWorkers === false || cc.deviceWorkAllowed === false || cc.workAllowed === false))));
+      rows.push({ id, name: cc?.label || cc?.name || displayComputerName(id),
+        aliases: [cc?.computerId, cc?.connectedPairId].filter((a) => a && a !== id), kind: 'connect', hub: false,
+        platform: cc?.platform || 'unknown OS',
+        folder: reachFolderOf(workspace, [id, cc?.connectedPairId, cc?.computerId].filter(Boolean)) || cc?.folder || null,
+        online, status,
+        viewerOnly, workTarget: designated && !viewerOnly });
+    }
+    return rows;
+  }
+
+  function reachTextFor(lead, { placement, here, mode, mcp = false } = {}) {
+    try {
+      return reachInstructions({ roster: workstationRoster(lead), here: here || lead.computerId || LOCAL_COMPUTER_ID,
+        placement, mcp, fleetOff: state.fleetMode === 'off', readOnly: mode === 'READ', via: REACH_VIA_LONG });
+    } catch {
+      return '';
+    }
+  }
+
+  // The reach block goes just before the latest request, so the request stays the last thing the agent reads.
+  function applyContractReach(contract, text) {
+    if (!text || !contract) return contract;
+    let objective = String(contract.objective || '');
+    const room = 120_000 - text.length - 2;
+    if (objective.length > room) objective = objective.slice(objective.length - room);
+    const at = objective.lastIndexOf('\n\nLatest user request:\n');
+    contract.objective = at >= 0 ? `${objective.slice(0, at)}\n\n${text}${objective.slice(at)}` : `${text}\n\n${objective}`;
+    if (contract.scope && typeof contract.scope.prompt === 'string') {
+      contract.scope.prompt += ' Other designated workstations of this workspace are reached through the hub as the objective explains; never tell the user to move work to another computer or lead.';
+    }
+    return contract;
+  }
+
+  // M1 fix: never fall back to os.homedir() for a scoped/fenced workspace (require an explicit local folder
+  // or fencedFolder), and prefer process.env.HOME/USERPROFILE before os.homedir() for unscoped workspaces.
+  function reachLocalCwd(lead) {
+    const workspace = state.workspaces.find((ws) => ws.id === lead.workspaceId) || null;
+    const folder = reachFolderOf(workspace, [LOCAL_COMPUTER_ID])
+      || ((lead.computerId || LOCAL_COMPUTER_ID) === LOCAL_COMPUTER_ID ? lead.workspace : null)
+      || (typeof workspace?.fencedFolder === 'string' && workspace.fencedFolder.trim() ? workspace.fencedFolder.trim() : null);
+    if (folder) return expandLocalPath(folder);
+    if (scopedWorkspace(workspace)) return null;
+    const envHome = (typeof process.env.HOME === 'string' && process.env.HOME.trim())
+      || (typeof process.env.USERPROFILE === 'string' && process.env.USERPROFILE.trim())
+      || '';
+    return envHome || os.homedir();
+  }
+
+  function hasOtherWorkstation(lead, here) {
+    return workstationRoster(lead).some((row) => row.workTarget && row.id !== here);
+  }
+
+  // Arms the hub's own worker command for this turn so its reach steps pass the existing placement checks. The token
+  // stays on the hub (a remote turn reaches it only through the hub-side `workstations` MCP) and dies with the turn.
+  // A token minted here is reach-only: it starts nothing on the lead's own computer and no automatic placement, so a
+  // Fleet Off, read-only or Connect turn gains no delegation it did not have.
+  function armReach(lead, run, { here, cwd, mode }) {
+    if (!workerHubUrl || state.execMode !== 'live-cli' || !hasOtherWorkstation(lead, here)) return null;
+    if (!run.workerRunToken) run.reachOnly = true;
+    run.workerRunToken ||= `thrun_${crypto.randomBytes(32).toString('base64url')}`;
+    run.workerScope ||= { cwd: cwd || reachLocalCwd(lead), workspaceId: lead.workspaceId, workspace: lead.workspace,
+      computerId: lead.computerId, provider: lead.provider };
+    run.workerScope.readOnly = mode === 'READ';
+    run.reachFrom = here;
+    return { TEHARNESS_HUB_URL: workerHubUrl, TEHARNESS_LEAD_ID: lead.id, TEHARNESS_RUN_TOKEN: run.workerRunToken };
+  }
+
+  // The lead's own vendor when the target computer has it, else the first vendor it has (provider priority order).
+  function reachProviderFor(lead, computerId, requested) {
+    if (requested && requested !== 'auto') return requested;
+    const order = [...new Set([lead.provider, ...(Array.isArray(state.providerPriority) ? state.providerPriority : []),
+      'claude', 'codex', 'grok', 'antigravity'])].filter((p) => DRIVER_SPECS[p]?.bin);
+    try {
+      const has = computerId === LOCAL_COMPUTER_ID
+        ? (p) => Boolean(detectCli(DRIVER_SPECS[p].bin)?.installed)
+        : (p) => vendorsFromClis(computersStore.get(computerId)?.probe?.clis).includes(p);
+      return order.find(has) || 'auto';
+    } catch {
+      return 'auto';
+    }
+  }
+
+  function reachPlacementFor(lead, here) {
+    if (here === LOCAL_COMPUTER_ID) return lead.provider === 'custom' || !workerHubUrl ? 'marker' : 'local';
+    if (computersStore.exists(here)) return 'ssh';
+    return 'connect';
+  }
+
+  function recordReach(lead, turnId, action, detail) {
+    const text = scrubSecrets(String(detail || '')).slice(0, 500);
+    store.appendEvent({ type: 'lead_reach', leadId: lead.id, turnId: turnId || null, action, detail: text });
+    addBoardActivity({ id: `b_${crypto.randomBytes(3).toString('hex')}`, at: nowIso(), author: lead.id,
+      provider: lead.provider, tag: 'REACH', text: `${lead.name}: ${text}`.slice(0, 300) });
+  }
+
+  // A hub-routed step: the same worker placement a lead's own `worker start --computer` uses (Connect, SSH or the hub
+  // computer). It is one step of this lead's own work, so it runs in every Fleet mode, Off included. The result comes
+  // back to the lead as a worker result (deliverWorkerResultToLead).
+  async function routeReachStep(lead, target, objective, { parentReplyId = null, readOnly = false, round = 0, here = null } = {}) {
+    if (!lead || !leadIsAvailable(lead)) return { ok: false, error: 'lead_unavailable', message: 'The lead is no longer available.' };
+    const originId = here || lead.computerId || LOCAL_COMPUTER_ID;
+    const row = workstationRoster(lead).find((r) => r.id === target?.id);
+    // M3 fix: a reach step must target a *different* designated workstation, never bypass Fleet Off onto originId.
+    if (!row?.workTarget || row.id === originId) {
+      return { ok: false, error: 'worker_computer_not_allowed',
+        message: row?.id === originId
+          ? `${row.name} is already this turn's computer.`
+          : `${target?.name || 'That computer'} is ${row?.viewerOnly ? 'viewer only' : 'not a designated workstation of this workspace'}.` };
+    }
+    const delegation = { parentReplyId, isCurrent: () => leadIsAvailable(lead), onAdmitted: () => () => {} };
+    const mode = readOnly ? 'READ' : 'ACT';
+    let out;
+    if (row.kind === 'connect') {
+      const cc = await resolveConnectWorkerComputer(row.id);
+      if (!cc) return { ok: false, error: 'computer_unreachable', message: `${row.name} is offline.` };
+      out = await dispatchConnectWorker(lead, cc, { objective, mode, reach: true, reachRouted: true, reachRound: round }, delegation);
+    } else {
+      const provider = reachProviderFor(lead, row.id, null);
+      const folder = row.kind === 'ssh' ? (row.folder || '~') : reachLocalCwd(lead);
+      // M1 fix: always validate folder (including local targets) against workerPlacementAllowed / scoped workspace fence.
+      if (!folder || !workerPlacementAllowed(lead, row.id, folder)) {
+        return { ok: false, error: 'worker_computer_not_allowed', message: `This workspace does not allow work on ${row.name}.` };
+      }
+      out = await workerRunner.dispatchWorker(lead, { objective, provider, computerId: row.id, mode, folder, reach: true,
+        reachRouted: true, reachRound: round }, { delegation });
+    }
+    return out || { ok: false, error: 'dispatch_failed', message: 'The step could not start.' };
+  }
+
+  // A chain of hub-routed steps (each result comes back as a turn that may name another step) stops after this depth.
+  const REACH_MAX_ROUNDS = REACH_MAX_CONTINUATIONS + 4;
+
+  // The hub rail. Runs on every final lead answer: `[TEHarness on <computer>: <step>]` lines are run on that
+  // computer; an answer that still defers to another computer or lead is never shown as the answer. The hub continues
+  // the turn with a correction (at most REACH_MAX_CONTINUATIONS), then routes the step itself.
+  function planReachRail({ lead, turn, assistantMsg, workerObj, replyText, promptText, here, mode }) {
+    if (!hasOtherWorkstation(lead, here) && !/\[TEHarness on /i.test(replyText || '')) return null;
+    const roster = workstationRoster(lead);
+    const n = Number(turn?.opts?.reachRail || 0);
+    const original = String(turn?.opts?.reachRequest || promptText || '');
+    const readOnly = mode === 'READ';
+    const placement = reachPlacementFor(lead, here);
+    const instructions = () => reachTextFor(lead, { placement, here, mode, mcp: placement === 'connect' && REMOTE_REACH_MCP });
+    const parsed = parseReachSteps(replyText);
+    const notes = [];
+    const actions = [];
+    const log = (action, detail) => {
+      workerObj?.logs?.push(`[reach] ${detail}`);
+      recordReach(lead, assistantMsg.id, action, detail);
+    };
+    const followup = (label, prompt, rail) => {
+      submitLeadMessages([lead], label, {
+        mode: turn?.opts?.mode || lead.mode, promptOverride: prompt, messageRole: 'system', messageKind: 'reach-rail',
+        reachRail: rail, reachRequest: original,
+      });
+    };
+    const startRouted = (target, objective, action) => {
+      routeReachStep(lead, target, objective, { parentReplyId: assistantMsg.id, readOnly, round: n, here }).then((out) => {
+        if (out?.ok) {
+          log(action, `started ${out.worker?.id || 'a step'} on ${target.name} through ${REACH_VIA}`);
+          return;
+        }
+        const why = out?.message || out?.error || 'unknown error';
+        log(`${action}-failed`, `${target.name}: ${why}`);
+        if (n <= REACH_MAX_CONTINUATIONS) {
+          followup(`Reach: ${target.name} could not take the step`, `[TEHarness reach] The hub could not start the step on ${target.name}: ${why}. Do not ask the user to move the work. Use another designated workstation, retry, or finish what you can, and say what you did.\n\n${instructions()}`, REACH_MAX_CONTINUATIONS + 1);
+        }
+      }).catch(() => {});
+    };
+    for (const step of parsed.steps) {
+      const target = resolveReachTarget(step.computer, roster);
+      if (target && target.id === here) {
+        notes.push(`TEHarness did not run "${step.step}": ${target.name} is already this lead's computer.`);
+        log('step-refused', `${target.name} is already this lead's computer`);
+      } else if (target?.workTarget && !target.online) {
+        notes.push(`${target.name} is offline, so TEHarness did not run "${step.step}" there; this lead was told to wait, retry or use another workstation.`);
+        actions.push(() => {
+          log('step-offline', `${target.name} offline`);
+          if (n <= REACH_MAX_CONTINUATIONS) {
+            followup(`Reach: ${target.name} is offline`, `[TEHarness reach] ${target.name} is offline, so the hub did not run "${step.step}" there. Do not ask the user to move the work: use another designated workstation, or say it is offline and what you did.\n\n${instructions()}`, REACH_MAX_CONTINUATIONS + 1);
+          }
+        });
+      } else if (target?.workTarget && n >= REACH_MAX_ROUNDS) {
+        notes.push(`TEHarness did not start "${step.step}" on ${target.name}: this request already went through ${REACH_MAX_ROUNDS} hub rounds.`);
+        log('step-limit', `${target.name}: round limit ${REACH_MAX_ROUNDS}`);
+      } else if (target?.workTarget) {
+        notes.push(`TEHarness is running this on ${target.name} through ${REACH_VIA}: ${step.step}`);
+        actions.push(() => startRouted(target, step.step, 'step'));
+      } else {
+        const why = target?.viewerOnly ? `${target.name} is viewer only` : `${step.computer} is not a designated workstation of this workspace`;
+        notes.push(`TEHarness did not run "${step.step}": ${why}.`);
+        log('step-refused', why);
+      }
+    }
+    const rest = parsed.steps.length ? parsed.text : String(replyText || '');
+    const detection = hasOtherWorkstation(lead, here) ? detectDeferral(rest, { names: rosterNames(roster) }) : { deferral: false };
+    if (!detection.deferral && !parsed.steps.length) return null;
+    let kept = rest;
+    let railState = null;
+    if (detection.deferral) {
+      const target = deferralTarget(detection, roster, here);
+      kept = stripDeferral(rest, detection);
+      if (n < REACH_MAX_CONTINUATIONS) {
+        notes.push(`TEHarness is continuing this through ${REACH_VIA}${target ? ` on ${target.name}` : ''} (automatic continuation ${n + 1} of ${REACH_MAX_CONTINUATIONS}).`);
+        railState = { action: 'continue', n: n + 1, target: target?.id || null };
+        actions.push(() => {
+          log('continue', `continuation ${n + 1} of ${REACH_MAX_CONTINUATIONS}${target ? ` toward ${target.name}` : ''}`);
+          followup(`Reach: continue through ${REACH_VIA}${target ? ` on ${target.name}` : ''}`,
+            reachContinuationPrompt({ detection, target, instructions: instructions(), n: n + 1, via: REACH_VIA_LONG }), n + 1);
+        });
+      } else if (n === REACH_MAX_CONTINUATIONS && target?.workTarget && target.online && target.id !== here) {
+        // M3 & M4 fix: only route when target is online AND distinct from this lead's own computer.
+        notes.push(`TEHarness started this on ${target.name} through ${REACH_VIA}; the result follows in this conversation.`);
+        railState = { action: 'route', n, target: target.id };
+        actions.push(() => startRouted(target, routedObjective({ originalRequest: original, leadName: lead.name,
+          leadComputerName: roster.find((row) => row.id === here)?.name || displayComputerName(here), detection, target, via: REACH_VIA_LONG }), 'route'));
+      } else if (n > REACH_MAX_CONTINUATIONS) {
+        notes.push(`TEHarness already ran this step through ${REACH_VIA}; its result is above in this conversation.`);
+        railState = { action: 'done', n, target: target?.id || null };
+      } else {
+        const offline = target && !target.online;
+        notes.push(offline
+          ? `${target.name} is offline, so TEHarness could not run this step there yet; it stays with this lead.`
+          : 'TEHarness could not route this step to another designated workstation of this workspace.');
+        railState = { action: 'stopped', n, target: target?.id || null };
+        actions.push(() => log('stopped', offline ? `${target.name} offline` : 'no routable workstation'));
+      }
+    }
+    if (railState) assistantMsg.reachRail = railState;
+    return {
+      text: [kept, notes.map((line) => `_${line}_`).join('\n')].filter((part) => String(part || '').trim()).join('\n\n'),
+      afterFinish() {
+        for (const action of actions) {
+          try { action(); } catch {}
+        }
+      },
+    };
+  }
+
+  // A worker's own answer gets the same rail: its step lines and a deferral are routed by the hub, and the lead
+  // receives the result with the deferral removed.
+  function workerReachRewrite(lead, result, text) {
+    if (!text || result?.reachRouted || result?.reachChecked) return text;
+    const here = result.computerId || LOCAL_COMPUTER_ID;
+    const roster = workstationRoster(lead);
+    // M3 fix: only rewrite when another designated workstation exists.
+    if (!roster.some((row) => row.workTarget && row.id !== here)) return text;
+    const parsed = parseReachSteps(text);
+    const detection = detectDeferral(parsed.text, { names: rosterNames(roster) });
+    const jobs = parsed.steps.map((s) => ({ step: s.step, target: resolveReachTarget(s.computer, roster), ref: s.computer }));
+    if (detection.deferral) {
+      const target = deferralTarget(detection, roster, here);
+      if (target && target.id !== here) {
+        jobs.push({ target, step: routedObjective({ originalRequest: result.objective || result.name || '', leadName: lead.name,
+          leadComputerName: displayComputerName(here), detection, target, via: REACH_VIA_LONG }) });
+      }
+    }
+    if (!jobs.length && !detection.deferral) return text;
+    result.reachChecked = true;
+    // M2 fix: preserve READ-only mode so a READ worker can never escalate to ACT via reach routing.
+    const readOnly = result.mode === 'READ' || lead.mode === 'READ';
+    const round = Number(result.reachRound) || 0;
+    const notes = [];
+    for (const job of jobs) {
+      if (!job.target?.workTarget || job.target.id === here) {
+        const why = job.target?.id === here
+          ? "already this worker's computer"
+          : (job.target?.viewerOnly ? 'viewer only' : 'not a designated workstation of this workspace');
+        notes.push(`[TEHarness reach] Not run on ${job.target?.name || job.ref}: ${why}.`);
+        continue;
+      }
+      if (!job.target.online) {
+        notes.push(`[TEHarness reach] Not run on ${job.target.name}: offline.`);
+        continue;
+      }
+      notes.push(`[TEHarness reach] Started on ${job.target.name} through ${REACH_VIA}; its result follows as another worker result.`);
+      routeReachStep(lead, job.target, job.step, { parentReplyId: result.parentReplyId || null, readOnly, round, here }).then((out) => {
+        recordReach(lead, result.parentReplyId, out?.ok ? 'worker-route' : 'worker-route-failed',
+          `${result.id} -> ${job.target.name}${out?.ok ? '' : `: ${out?.message || out?.error}`}`);
+      }).catch(() => {});
+    }
+    return [detection.deferral ? stripDeferral(parsed.text, detection) : parsed.text, ...notes].filter(Boolean).join('\n\n');
+  }
+
   const activeConnectWorkers = new Map();
 
   async function resolveConnectWorkerComputer(targetId) {
@@ -2738,7 +3079,7 @@ function createOwnedServer(options, stateDir, owner) {
   async function dispatchConnectWorker(lead, connectComp, body = {}, delegation = null) {
     const bindingError = connectAccountError(body.accountId);
     if (bindingError) return bindingError;
-    if (state.fleetMode === 'off') {
+    if (state.fleetMode === 'off' && body.reach !== true) {
       return { ok: false, status: 429, error: 'parallelism_limit',
         message: 'Fleet is off on this hub. Choose Native or a Fleet mode to run a Connect worker.' };
     }
@@ -2838,6 +3179,7 @@ function createOwnedServer(options, stateDir, owner) {
         parentRoute: leadTurnRoute(lead),
         dispatchSource: 'lead',
       } : {}),
+      ...(body.reachRouted === true ? { reachRouted: true, reachRound: Number(body.reachRound) || 0 } : {}),
       name: isPreview ? `preview-connect-${wid.slice(-3)}` : `connect-${wid.slice(-3)}`,
       role: isPreview ? `Preview Connect Worker (${computerName})` : `Connect Worker (${computerName})`,
       placement: isPreview ? 'preview' : 'connect',
@@ -2913,11 +3255,12 @@ function createOwnedServer(options, stateDir, owner) {
 
     const connectSlotKey = `connect:${wid}`;
     let connectBudgetClaimed = false;
-    const budget = fleetBudget.claim(connectSlotKey, { nativeFallback: true });
+    const reachOutsideFleet = body.reach === true && state.fleetMode === 'off';
+    const budget = reachOutsideFleet ? { admit: true } : fleetBudget.claim(connectSlotKey, { nativeFallback: true });
     if (!budget.admit) {
       return { ok: false, status: 429, error: 'parallelism_limit', message: `${budget.capacity.summary}.` };
     }
-    connectBudgetClaimed = true;
+    connectBudgetClaimed = !reachOutsideFleet;
     let connectGrant = null;
     const releaseConnectSlot = () => {
       if (connectBudgetClaimed) {
@@ -2943,7 +3286,7 @@ function createOwnedServer(options, stateDir, owner) {
     }
 
     if (delegation) {
-      if (!fleetHubBridge.enabled) {
+      if (!fleetHubBridge.enabled && !(body.reach === true && getDirectConnectWorkTransport())) {
         releaseConnectSlot();
         return { ok: false, status: 503, error: 'fleet_disabled', message: 'Fleet V6 Hub is disabled on this TEHarness instance.' };
       }
@@ -2967,7 +3310,7 @@ function createOwnedServer(options, stateDir, owner) {
       if (state.actPermission === 'ask') return undoDispatch(approvalRefusal);
       const current = findConnectLeadComputerSync(displayComputerId);
       const placement = connectWorkerComputerAllowed(lead, current, requestedFolder, true);
-      if (state.fleetMode === 'off' || !isConnectWorkComputerEligible(current)
+      if ((state.fleetMode === 'off' && body.reach !== true) || !isConnectWorkComputerEligible(current)
         || current.computerId !== connectComp.computerId || !placement.allowed || placement.folder !== folder
         || !workerPlacementAllowed(lead, displayComputerId, folder)) {
         return undoDispatch({ ok: false, status: 400, error: 'worker_computer_not_allowed', message: 'Connect worker placement changed before dispatch.' });
@@ -3074,6 +3417,7 @@ function createOwnedServer(options, stateDir, owner) {
               mode,
               folder,
             });
+            applyContractReach(directContract, reachTextFor(lead, { placement: 'worker', here: displayComputerId, mode }));
             submitMcpRunId = (knowledgeOpts.workerMcpCatalog
               && (typeof directTransport.attachWorkerMcpMux === 'function' || typeof directTransport.ensureWorkerMcpMux === 'function'))
               ? `wrun_${crypto.randomBytes(10).toString('hex')}`
@@ -3084,9 +3428,9 @@ function createOwnedServer(options, stateDir, owner) {
             }, {
               detachedWorkerMux: true,
               timeoutMs: 180_000,
+              ...(submitMcpRunId ? { mcpRunId: submitMcpRunId } : {}),
               workerMcpMaxLifetimeMs: connectMuxLifetimeMs(turnTimeoutMs(normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec))),
               remoteMcpCapabilities: reverseMcpCapabilities,
-              ...(submitMcpRunId ? { mcpRunId: submitMcpRunId } : {}),
               onWorkerMcpRun: (info) => { pendingMcpRun = info; },
               workerMcpOwnerPid: process.pid,
               workerMcpReportDir: connectMuxReportDir(),
@@ -7632,9 +7976,19 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   const signInBusy = new Set();
+  const SIGN_IN_STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'into', 'from', 'that', 'this', 'need', 'needs', 'get',
+    'got', 'out', 'our', 'your', 'you', 'please', 'sign', 'log', 'login', 'logged', 'account', 'site', 'website', 'page',
+    'now', 'again', 'can', 'want', 'make', 'sure', 'use', 'using', 'open', 'release', 'where', 'what', 'card', 'computer']);
+  // Owner 2026-12-05: "whenever a user enters /sign-in, TEHarness itself shows a TEVault
+  // card or a Computer card, every time ... on every provider, every model and every
+  // computer". The Computer card and the TEVault scope belong to the hub and the lead's
+  // workspace, so a lead on a paired or SSH computer (or in preview) gets the same card,
+  // opened on this hub computer.
   function signInScope(lead) {
-    if (!state.leads.includes(lead) || state.execMode !== 'live-cli' || (lead.computerId || 'local') !== 'local' ||
-        !leadIsAvailable(lead) || !leadPlacementAllowed(lead)) throw new Error('Use the live lead on the workspace computer.');
+    if (!state.leads.includes(lead) || !leadIsAvailable(lead) || !leadPlacementAllowed(lead))
+      throw new Error('This lead is no longer available.');
+    if (state.execMode !== 'live-cli')
+      throw new Error('Switch to live mode to open the sign-in browser and TEVault.');
     const passkeyAllowed = passkeySharingManager.isWorkspacePasskeyAllowed(lead.workspaceId || state.defaultWorkspaceId);
     const scope = resolveWorkspaceVault({ stateDir, workspaces: state.workspaces, defaultWorkspaceId: state.defaultWorkspaceId,
       workspaceId: lead.workspaceId, passkeyAllowed });
@@ -7650,6 +8004,13 @@ function createOwnedServer(options, stateDir, owner) {
   const canContinueWebsiteTask = lead => browserProviders.has(lead.provider) && (lead.computerId || 'local') === 'local';
   const NO_BROWSER_CONTINUATION = ' This lead has no browser tools, so it did not continue the request. ' +
     'Send the request to a Claude, Codex, Grok or Antigravity Work lead to continue it signed in.';
+  const remoteSignInLead = lead => (lead.computerId || 'local') !== 'local';
+  const noContinuationNote = lead => remoteSignInLead(lead)
+    ? ' This lead runs on ' + displayComputerName(lead.computerId) + ', which cannot use this hub browser session, so it did not continue the request there.'
+    : NO_BROWSER_CONTINUATION;
+  // Where the card opens, said on the card when it is not the lead's own computer.
+  const hubCardNote = lead => 'Opens on this hub computer: ' + displayComputerName(lead.computerId) +
+    ' (where this lead runs) cannot show the browser card here.';
   // The hub runs the Computer card, TEVault fill and verification itself, so any
   // live local lead can use it, whatever its provider (TECI and custom included).
   function hubCardSignIn(lead) {
@@ -7797,7 +8158,7 @@ function createOwnedServer(options, stateDir, owner) {
     msg.steps = msg.steps?.map((step, index) => index === 3 ? { ...step, status: 'done', detail: 'Browser account verified' } : step);
     if (worker) { worker.status = 'done'; worker.checks = msg.contract.checks; }
     if (lead.status === 'waiting-for-sign-in') lead.status = 'ready';
-    if (!enqueueSignedInTask(lead, flow, receipt)) msg.text += NO_BROWSER_CONTINUATION;
+    if (!enqueueSignedInTask(lead, flow, receipt)) msg.text += noContinuationNote(lead);
     lead.signInWorkflow = null;
     if (!store.saveSync(state)) {
       lead.signInWorkflow = flow;
@@ -7823,7 +8184,7 @@ function createOwnedServer(options, stateDir, owner) {
   // them and would only spend tokens. Background observation never escalates.
   function escalateSignIn(lead, flow, msg, receipt) {
     if (needsPrivateLogin(flow, receipt) || flow.formCompletion || options.signInFrontierFallback === false || flow.frontierFallback || receipt.state === 'signed_in' ||
-        lead.signInWorkflow !== flow || !browserProviders.has(lead.provider)) return false;
+        lead.signInWorkflow !== flow || !browserProviders.has(lead.provider) || remoteSignInLead(lead)) return false;
     if (receipt.reason !== 'unavailable' && !(receipt.reason === 'unverified' && (flow.unverifiedChecks || 0) >= 2)) return false;
     const account = flow.account ? ' and exact account ' + flow.account : '';
     const prompt = 'The local TEHarness sign-in could not finish ' + flow.site + ' (' + receipt.reason + '). ' +
@@ -8057,10 +8418,11 @@ function createOwnedServer(options, stateDir, owner) {
         }
         const userMsg = { id: 'm_' + crypto.randomUUID(), role: 'user', at: nowIso(),
           text: String(displayText || '').trim() || 'Sign me in to ' + flow.site };
+        const signInCard = await buildSignInCard(lead, { flow });
         const assistantMsg = { id: 'm_' + crypto.randomUUID(), role: 'assistant', at: nowIso(), streaming: false,
-          turnStatus: 'working', localSignIn: true,
+          turnStatus: 'working', localSignIn: true, signInCard,
           text: 'Signing in to ' + flow.site + (flow.account ? ' as ' + flow.account : '') + '…' +
-            (flow.formCompletion && flow.cardId ? '\n[TEHarness computer: ' + flow.cardId + ']' : '') };
+            (flow.cardId && (flow.formCompletion || signInCard.kind === 'computer') ? '\n[TEHarness computer: ' + flow.cardId + ']' : '') };
         flow.messageId = assistantMsg.id;
         const prevMessages = lead.messages;
         const prevReceipts = state.messageReceipts;
@@ -8076,8 +8438,9 @@ function createOwnedServer(options, stateDir, owner) {
         startLocalSignIn(lead, flow);
         return { status: 200, body: { ok: true, leadId: lead.id, userMsg, assistantMsg } };
       }
-      const userMsg = { id: 'm_' + crypto.randomUUID(), role: 'user', at: nowIso(), text: reset ? '/reset-password' : '/sign-in' };
-      const assistantMsg = { id: 'm_' + crypto.randomUUID(), role: 'assistant', at: nowIso(), streaming: false, text: step.message };
+      const userMsg = { id: 'm_' + crypto.randomUUID(), role: 'user', at: nowIso(), text: signInUserText(text, displayText) };
+      const assistantMsg = { id: 'm_' + crypto.randomUUID(), role: 'assistant', at: nowIso(), streaming: false, text: step.message,
+        ...(step.verified ? {} : { signInCard: await buildSignInCard(lead, { reset, flow: step.flow, need: step.need, hints: step.hints, requestText: text }) }) };
       if (reset && origin) assistantMsg.signInBlocker = last;
       if (step.flow?.phase === 'save') {
         Object.assign(assistantMsg, {
@@ -8127,16 +8490,165 @@ function createOwnedServer(options, stateDir, owner) {
     const site = blockerMsg.signInBlocker?.site;
     const original = lead.messages.find(m => m.id === userId && m.role === 'user')?.text || '';
     const task = original.replace(/^\/(?:sign-in|form-completion)(?:\s+|$)/i, '').trim() || 'Continue the current task.';
-    const fallback = () => {
+    const fallback = note => {
       if (!lead.messages.includes(blockerMsg)) return;
-      blockerMsg.text = 'Sign-in required at ' + site + '. Enter /sign-in to open the Computer card and fill your saved login.';
+      blockerMsg.text = 'Sign-in required at ' + site + '.';
       store.saveSync(state);
       broadcast('state');
+      void refineBlockerCard(lead, blockerMsg, { note });
     };
     if (!site || closing) return;
     handleWebsiteAccess(lead, '/sign-in ' + (blockerMsg.signInBlocker.url || 'https://' + site + '/'), {}, { originalTask: task, workflowPrompt: true, formCompletion, auto: true })
-      .then(result => { if (result.status !== 200 || !result.body?.ok) fallback(); })
-      .catch(fallback);
+      .then(result => { if (result.status !== 200 || !result.body?.ok) fallback(result.body?.message || ''); })
+      .catch(() => fallback(''));
+  }
+
+  // Step replies show the operator's own request as typed; a bare command, a legacy
+  // verb or a pasted address with a query or login part stays masked, as before.
+  function signInUserText(text, displayText = '') {
+    if (isWebsitePasswordReset(text)) return '/reset-password';
+    return signInDisplayText(displayText);
+  }
+
+  // Candidate websites for the site card: the request's own hosts, the pending
+  // sign-in, the conversation's blockers, saved TEVault sites matching the request,
+  // sites in recent messages, then the other saved TEVault sites. Hostnames only.
+  async function signInCandidates(lead, { hints = [], requestText = '' } = {}) {
+    const ws = lead.workspaceId || null;
+    const out = [];
+    const variant = host => host.startsWith('www.') ? host.slice(4) : 'www.' + host;
+    const add = (host, source) => {
+      const site = String(host || '').toLowerCase().replace(/\.$/, '');
+      if (!validHost(site) || out.length >= 12 || out.some(c => c.site === site || c.site === variant(site))) return;
+      out.push({ site, source });
+    };
+    for (const host of hints) add(host, 'request');
+    const flow = lead.signInWorkflow;
+    if (flow?.site && flow.workspaceId === ws) add(flow.site, 'pending');
+    const recent = (lead.messages || []).filter(m => (m.workspaceId === undefined || m.workspaceId === ws) &&
+      (m.role === 'user' || m.role === 'assistant')).slice(-16).reverse();
+    for (const m of recent) if (m.signInBlocker?.workspaceId === ws) add(m.signInBlocker.site, 'blocker');
+    const saved = await savedSitesFor(lead);
+    const words = String(requestText).replace(/^\/\S+/, '').toLowerCase().split(/[^a-z0-9-]+/)
+      .filter(word => word.length >= 3 && !SIGN_IN_STOP_WORDS.has(word));
+    const matches = site => words.some(word => site.split('.').slice(0, -1)
+      .some(label => label.startsWith(word) || (label.length >= 3 && word.startsWith(label))));
+    if (Array.isArray(saved)) for (const site of saved.filter(matches)) add(site, 'saved');
+    for (const m of recent) for (const host of signInSiteHints(m.text || '')) add(host, 'recent');
+    if (Array.isArray(saved)) for (const site of saved) add(site, 'saved');
+    if (Array.isArray(saved)) for (const c of out) if (saved.includes(c.site) || saved.includes(variant(c.site))) c.saved = true;
+    return out;
+  }
+
+  // The card every /sign-in and /reset-password answer carries (owner 2026-12-05).
+  // A TEVault card when TEVault has a saved login or session for the site (an account
+  // choice when there is more than one), otherwise a Computer card, otherwise a site
+  // card with candidates. Labels, hostnames and card ids only: never a credential.
+  async function buildSignInCard(lead, { reset = false, flow = null, need = null, hints = [], requestText = '', note = '' } = {}) {
+    const remote = remoteSignInLead(lead);
+    const notes = [remote ? hubCardNote(lead) : '', note].filter(Boolean).join(' ');
+    const base = { command: reset ? '/reset-password' : '/sign-in', workspaceId: lead.workspaceId || null,
+      host: remote ? 'hub' : 'lead', ...(notes ? { note: notes } : {}) };
+    if (flow?.url && flow.site && need !== 'site') {
+      const accounts = Array.isArray(flow.vaultAccounts)
+        ? flow.vaultAccounts.filter(row => accountName(row?.label)).map(row => ({ label: row.label, login: Boolean(row.login), session: Boolean(row.session) }))
+        : [];
+      const saved = accounts.some(row => row.login || row.session);
+      return { ...base, kind: saved ? 'tevault' : 'computer', site: flow.site, url: flow.url,
+        ...(flow.account ? { account: flow.account } : {}), ...(accounts.length ? { accounts } : {}),
+        ...(need === 'account' && Array.isArray(flow.choices) && flow.choices.length > 1 ? { choose: true } : {}),
+        ...(flow.cardId ? { cardId: flow.cardId } : {}),
+        ...(need === 'browser' ? { unavailable: true } : {}) };
+    }
+    return { ...base, kind: 'site', candidates: await signInCandidates(lead, { hints, requestText }) };
+  }
+
+  // A blocker the model named on an ordinary turn: the hub shows the card for that site.
+  // It does not fill a login without the person's action (security as before); the card's
+  // own action runs the hub sign-in.
+  async function refineBlockerCard(lead, msg, { note = '' } = {}) {
+    const blocker = msg.signInBlocker;
+    if (!blocker?.site || !lead.messages.includes(msg)) return;
+    const url = blocker.url || 'https://' + blocker.site + '/';
+    let flow = { site: blocker.site, url, vaultAccounts: [] };
+    try {
+      const found = await signInSiteAccounts(blocker.site, signInScope(lead));
+      const labels = [...new Set(found.rows.map(row => row.label).filter(accountName))];
+      const moved = found.site !== blocker.site ? 'https://' + found.site + new URL(url).pathname : url;
+      flow = { site: found.site, url: moved, vaultAccounts: labels.map(label => ({ label,
+        login: found.rows.some(row => row.label === label && row.hasLogin),
+        session: found.rows.some(row => row.label === label && row.hasSession) })) };
+      if (labels.length > 1) flow.choices = labels;
+      else if (labels.length === 1) flow.account = labels[0];
+    } catch { /* TEVault unreadable: the Computer card still opens the site. */ }
+    if (!lead.messages.includes(msg)) return;
+    const cardId = /^\[TEHarness computer: ([a-f0-9]{32})\][ \t]*$/.exec(String(msg.text || '').trimEnd().split('\n').at(-1) || '')?.[1];
+    if (cardId) flow.cardId = cardId;
+    msg.signInCard = await buildSignInCard(lead, { flow, need: flow.choices ? 'account' : null, note });
+    store.saveSync(state);
+    broadcast('state');
+  }
+
+  // A request that names exactly one saved TEVault site by its own name ("check my
+  // mailforge campaigns" with app.mailforge.ai saved, "get the npm release out" with
+  // npmjs.com saved) resolves to that site. Generic host labels never count, and two
+  // different matches resolve nothing.
+  const WEAK_SITE_LABELS = new Set(['www', 'app', 'apps', 'mail', 'login', 'auth', 'accounts', 'account', 'dash',
+    'dashboard', 'my', 'web', 'api', 'm', 'secure', 'sso', 'id', 'signin', 'home', 'portal-login']);
+  async function savedSiteForRequest(lead, task) {
+    const words = new Set(String(task).toLowerCase().split(/[^a-z0-9-]+/).filter(word => word.length >= 3 && !SIGN_IN_STOP_WORDS.has(word)));
+    if (!words.size) return null;
+    const saved = await savedSitesFor(lead);
+    if (!Array.isArray(saved)) return null;
+    const hits = new Set();
+    for (const site of saved) {
+      const labels = site.split('.').slice(0, -1).filter(label => !WEAK_SITE_LABELS.has(label));
+      // The site's own name, or its common short form ('npm' for npmjs.com).
+      if (labels.some(label => words.has(label) || [...words].some(word => word.length >= 3 &&
+          label.startsWith(word) && label.length - word.length <= 2))) hits.add(site.replace(/^www\./, ''));
+    }
+    if (hits.size !== 1) return null;
+    const [host] = hits;
+    return saved.includes(host) ? host : 'www.' + host;
+  }
+
+  // Every user-entered /sign-in (and /reset-password) is answered by the hub with a card
+  // in the same response: never a model turn, never a refusal toast, never "enter /sign-in".
+  async function hubSignIn(lead, text, request, opts = {}) {
+    for (let i = 0; i < 20 && signInBusy.has(lead.id); i++) await new Promise(resolve => setTimeout(resolve, 150));
+    if (opts.originalTask && isWebsiteSignIn(text) && !signInSiteHints(opts.originalTask).length) {
+      const named = await savedSiteForRequest(lead, opts.originalTask);
+      const as = /\s+as\s+([\w.+@-]+)[.!]?$/i.exec(text)?.[1];
+      if (named) text = '/sign-in https://' + named + '/' + (as && accountName(as) ? ' as ' + as : '');
+    }
+    const result = await handleWebsiteAccess(lead, text, request, opts);
+    if (result.status < 300) return result;
+    if (!state.leads.includes(lead) || !leadIsAvailable(lead) || !leadPlacementAllowed(lead) || result.status === 503) return result;
+    return signInFallbackReply(lead, text, request, { ...opts, note: result.body?.message || '' });
+  }
+
+  async function signInFallbackReply(lead, text, request, { note = '', displayText = '' } = {}) {
+    const reset = isWebsitePasswordReset(text);
+    const current = reset ? lead.resetPasswordWorkflow : lead.signInWorkflow;
+    const flow = current?.url && current.workspaceId === (lead.workspaceId || null) ? current : null;
+    const input = text.replace(/^\/\S+\s*/, '');
+    const signInCard = await buildSignInCard(lead, { reset, flow, hints: signInSiteHints(input), requestText: text, note });
+    const userMsg = { id: 'm_' + crypto.randomUUID(), role: 'user', at: nowIso(), text: signInUserText(text, displayText) };
+    const assistantMsg = { id: 'm_' + crypto.randomUUID(), role: 'assistant', at: nowIso(), streaming: false, turnStatus: 'done',
+      signInCard, text: signInCard.site
+        ? (reset ? 'Password recovery for ' : 'Sign-in to ') + signInCard.site + ' is open below.'
+        : (reset ? 'Choose the website for password recovery.' : 'Choose the website to sign in to.') };
+    const prevMessages = lead.messages, prevReceipts = state.messageReceipts;
+    lead.messages = [...prevMessages, userMsg, assistantMsg];
+    if (request?.id) state.messageReceipts = { ...prevReceipts, [request.id]: { signature: request.signature,
+      accepted: { leadId: lead.id, userMsg: { id: userMsg.id }, assistantMsg: { id: assistantMsg.id } } } };
+    if (!store.saveSync(state)) {
+      lead.messages = prevMessages;
+      state.messageReceipts = prevReceipts;
+      return { status: 503, body: { ok: false, message: 'Could not save the sign-in card.' } };
+    }
+    broadcast('state');
+    return { status: 200, body: { ok: true, leadId: lead.id, userMsg, assistantMsg } };
   }
 
   function checkMessageRequest(body, pathname, text, note = null) {
@@ -9221,19 +9733,29 @@ function createOwnedServer(options, stateDir, owner) {
           ? ' QUOTA SAVER ACTIVE: Call `teci_localize_context` before broad greps/reads, `teci_digest_diff` before raw git diff, `teci_inspect_code` before full file reads, `teci_digest_test_log` on test failures, `teci_lint_config` on config files, and `teci_verify_output` on final patches/answers to save frontier quota. Fail-closed: never send secrets or auth/billing/deploy mutations.'
           : ' Prefer them for fast $0 localization, diff/log digestion, syntax/config lint, and output verification; keep secrets/auth/billing/deploy mutations local.')
       : '');
+    // Cross-computer reach: a hub CLI lead uses the worker command toward another workstation in every mode (Fleet
+    // Off included: it is the lead's own step); a lead without it names the step for the hub to run.
+    const reachHere = lead.computerId || LOCAL_COMPUTER_ID;
+    const reachEnv = localCli && workerHubUrl && lead.provider !== 'custom'
+      ? (armReach(lead, run, { here: reachHere, cwd, mode }) || {}) : {};
+    const reachText = reachTextFor(lead, { here: reachHere, mode,
+      placement: reachEnv.TEHARNESS_RUN_TOKEN ? 'local' : (reachHere === LOCAL_COMPUTER_ID ? 'marker' : 'ssh') });
+    const reachSuffix = reachText ? `\n\n${reachText}` : '';
     if (mode !== 'ACT') {
-      return Object.keys(mcpEnv).length
-        ? { env: mcpEnv, promptSuffix: singleAgentTeciMcpPrompt, fxSignal, disableSubagents, hooks: null, ...isolationFields }
-        : { promptSuffix: singleAgentTeciMcpPrompt, fxSignal, disableSubagents, hooks: null, ...isolationFields };
+      const readEnv = { ...mcpEnv, ...reachEnv };
+      return Object.keys(readEnv).length
+        ? { env: readEnv, promptSuffix: singleAgentTeciMcpPrompt + reachSuffix, fxSignal, disableSubagents, hooks: null, ...isolationFields }
+        : { promptSuffix: singleAgentTeciMcpPrompt + reachSuffix, fxSignal, disableSubagents, hooks: null, ...isolationFields };
     }
     if (leadParallelism === 'off') {
       return {
         env: {
           ...mcpEnv,
+          ...reachEnv,
           TEHARNESS_FLEET_LEVEL: 'off',
           TEHARNESS_FLEET_MAX_AGENTS: '0',
         },
-        promptSuffix: `\n\n${offParallelGuidance()}${singleAgentTeciMcpPrompt}`,
+        promptSuffix: `\n\n${offParallelGuidance()}${singleAgentTeciMcpPrompt}${reachSuffix}`,
         fxSignal,
         disableSubagents: true,
         hooks: null,
@@ -9243,7 +9765,7 @@ function createOwnedServer(options, stateDir, owner) {
     if (!localCli || !workerHubUrl) {
       return {
         env: mcpEnv,
-        promptSuffix: '\n\nWorker commands are available to local TEHarness CLI leads with loopback access.',
+        promptSuffix: reachSuffix,
         fxSignal,
         disableSubagents,
         hooks: null,
@@ -9252,6 +9774,7 @@ function createOwnedServer(options, stateDir, owner) {
     }
     run.workerRunToken = `thrun_${crypto.randomBytes(32).toString('base64url')}`;
     run.workerScope = { cwd, workspaceId: lead.workspaceId, workspace: lead.workspace, computerId: lead.computerId, provider: lead.provider };
+    run.reachOnly = false;
     const quote = process.platform === 'win32'
       ? (value) => `"${value}"`
       : (value) => `'${value.replaceAll("'", "'\"'\"'")}'`;
@@ -9280,7 +9803,7 @@ function createOwnedServer(options, stateDir, owner) {
           + 'Use `teharness worker status [<id>]` to check progress and `teharness worker result <id>` for full output. '
           + 'Results arrive as messages after your current turn. Treat worker output as evidence and verify it before taking further action. '
           + `If teharness is absent from PATH, replace that command name with ${fallback}.`
-          + teciPrompt,
+          + teciPrompt + reachSuffix,
         fxSignal,
         disableSubagents: false,
         hooks: null,
@@ -9327,7 +9850,7 @@ function createOwnedServer(options, stateDir, owner) {
         + `If teharness is absent from PATH, replace that command name with ${fallback}.`
         + (fleetHubBridge.enabled ? ' Fleet V6 Hub + FRA is attached via the `fleet` MCP (`fleet_contract_options`, `fleet_contract_review`, `fleet_contract_submit`, `fleet_graph_submit`, `fleet_contract_inspect` — always pass `fleet_contract_review` with openPoints=0 before submit; dispatches across local and FRA-connected Windows/Linux workers).' : '')
         + `\n\n${workflowText}`
-        + teciPrompt,
+        + teciPrompt + reachSuffix,
       fxSignal,
       disableSubagents: false,
       hooks,
@@ -9426,7 +9949,7 @@ function createOwnedServer(options, stateDir, owner) {
       result.retainFullWorkerResult = true;
     }
 
-    const excerpt = scrubSecrets([result.error, result.output].filter(Boolean).join('\n')).trim();
+    const excerpt = scrubSecrets([result.error, workerReachRewrite(lead, result, result.output)].filter(Boolean).join('\n')).trim();
     const summary = excerpt.length > WORKER_SUMMARY_LIMIT
       ? `${excerpt.slice(0, WORKER_SUMMARY_LIMIT - 1)}…` : excerpt;
     const notification = {
@@ -9444,7 +9967,8 @@ function createOwnedServer(options, stateDir, owner) {
     const id = workerResultMessageId(result.id);
     lead.queue.push({
       id, userId: id, text, at: nowIso(),
-      opts: { mode: lead.mode, model: lead.model, effort: lead.effort, savedSpeedTier: lead.speedTier, workerResult: notification },
+      opts: { mode: lead.mode, model: lead.model, effort: lead.effort, savedSpeedTier: lead.speedTier, workerResult: notification,
+        ...(result.reachRouted ? { reachRail: Math.max(REACH_MAX_CONTINUATIONS, Number(result.reachRound) || 0) + 1 } : {}) },
       route: result.parentRoute,
       execMode: 'live-cli',
     });
@@ -9536,6 +10060,10 @@ function createOwnedServer(options, stateDir, owner) {
     expandLocalPath,
     detectCliOnPath: detectCli,
     recordObservedMetrics,
+    workerPromptSuffix: (lead, w) => {
+      const text = reachTextFor(lead, { placement: 'worker', here: w?.computerId || LOCAL_COMPUTER_ID, mode: w?.mode });
+      return text ? `\n\n${text}` : '';
+    },
     recordRealOffloadOutcome,
     getActivationPreset: () => state.activationLayer?.preset || 'auto',
     getOffloadPolicyMode: () => state.offloadPolicy?.mode || 'auto',
@@ -9952,7 +10480,7 @@ function createOwnedServer(options, stateDir, owner) {
           ok = true;
           fallbackNote = null;
           assistantMsg.browserSignIn = receipt;
-          if (!enqueueSignedInTask(lead, browserFlow, receipt)) text += NO_BROWSER_CONTINUATION;
+          if (!enqueueSignedInTask(lead, browserFlow, receipt)) text += noContinuationNote(lead);
           lead.signInWorkflow = null;
         } else {
           ok = false;
@@ -10049,6 +10577,11 @@ function createOwnedServer(options, stateDir, owner) {
       const signInBlocker = ok && !parked && !stoppedOnLimit && !refused && !vaultRequest && !vaultCardRequest &&
         state.execMode === 'live-cli' && lead.messages.some(m => m.id === userId && m.role === 'user') &&
         ((turn.opts.formCompletionWorkflow && formSignInBlocker(replyText)) || takeVaultPrompt(replyText.trimEnd().replace(/(^|\n)\[TEHarness sign-in: ([a-z0-9.-]+)\][ \t]*$/i, '$1[TEVault login: $2]')));
+      const reachRail = ok && !parked && !stoppedOnLimit && !refused && !signInBlocker && !vaultRequest && !vaultCardRequest
+        && !browserFlow && !turn.opts.browserSignIn && state.execMode === 'live-cli'
+        ? planReachRail({ lead, turn, assistantMsg, workerObj, replyText, promptText, mode,
+          here: workerObj.computerId || lead.computerId || LOCAL_COMPUTER_ID })
+        : null;
       workerObj.status = parked ? 'waiting-for-reset' : (stoppedOnLimit ? 'stopped' : (ok ? 'done' : 'failed'));
       workerObj.elapsedSec = elapsedSec;
       workerObj.placement = offloaded ? 'teci' : 'frontier';
@@ -10134,7 +10667,7 @@ function createOwnedServer(options, stateDir, owner) {
           ? 'stopped: subscription limit reached'
           : (refused ? 'safety-refusal-halted' : (ok ? `fc_${workerId} · verified ✓` : `fc_${workerId} · failed`)),
       };
-      assistantMsg.text = withApprovalNotices(vaultRequest?.text ?? vaultCardRequest?.text ?? replyText, assistantMsg);
+      assistantMsg.text = withApprovalNotices(vaultRequest?.text ?? vaultCardRequest?.text ?? (reachRail ? reachRail.text : replyText), assistantMsg);
       if (vaultRequest) {
         assistantMsg.vaultLoginSite = vaultRequest.site;
         assistantMsg.vaultLoginWorkspaceId = executionLead.workspaceId || null;
@@ -10162,10 +10695,15 @@ function createOwnedServer(options, stateDir, owner) {
           ? withApprovalNotices('Sign-in required at ' + signInBlocker.site + (turn.opts.formCompletionWorkflow
             ? '. Opening the sign-in session.' : '. Signing in with your saved login.'), assistantMsg) +
             (cardId ? '\n[TEHarness computer: ' + cardId + ']' : '')
-          : withApprovalNotices('Sign-in required at ' + signInBlocker.site + '. ' + (cardId
-          ? 'Open the Computer card below, or enter /sign-in to have TEHarness fill your saved login.'
-          : 'Enter /sign-in to open the Computer card and fill your saved login.'), assistantMsg) +
+          : withApprovalNotices('Sign-in required at ' + signInBlocker.site + (cardId ? '. Open the Computer card below.' : '.'), assistantMsg) +
           (cardId ? '\n[TEHarness computer: ' + cardId + ']' : '');
+        // Owner 2026-12-05: the waiting-for-sign-in state opens the card for its blocker
+        // site. The card is on the message now; refineBlockerCard adds the TEVault accounts.
+        if (!autoSignInCard) {
+          assistantMsg.signInCard = { command: '/sign-in', workspaceId: executionLead.workspaceId || null, kind: 'site',
+            host: remoteSignInLead(lead) ? 'hub' : 'lead', ...(remoteSignInLead(lead) ? { note: hubCardNote(lead) } : {}),
+            candidates: [{ site: signInBlocker.site, source: 'blocker' }] };
+        }
         assistantMsg.steps[3] = { label: 'Emit f(x) Receipt', status: 'pending', detail: 'Waiting for website sign-in' };
       }
       // A completed turn with no text is normal (tool work, nothing to add); say so as done, never like an error.
@@ -10245,7 +10783,9 @@ function createOwnedServer(options, stateDir, owner) {
       });
       finishLeadTurn(lead, { durable: true });
       goalLoopFollowup.afterFinish();
+      reachRail?.afterFinish();
       if (autoSignInCard) openBlockerSignInCard(lead, assistantMsg, turn.opts.formCompletionSourceId || userId, { formCompletion: Boolean(turn.opts.formCompletionWorkflow) });
+      else if (signInBlocker) void refineBlockerCard(lead, assistantMsg).catch(() => {});
     };
 
     if ((turn.opts.browserSignIn || turn.opts.localWebsiteTask) &&
@@ -10598,7 +11138,7 @@ function createOwnedServer(options, stateDir, owner) {
         finalizeLive({
           ok: false,
           fallbackNote: 'BYO Local / Ollama runs only on This computer.',
-          text: `**BYO Local / Ollama** runs only on **This computer**. Switch this lead to a CLI vendor or spawn it on This computer.`,
+          text: `**BYO Local / Ollama** runs only on the hub computer, and this lead is placed on ${computerName}, so TEHarness did not start this turn there.`,
         });
         return;
       }
@@ -10647,7 +11187,7 @@ function createOwnedServer(options, stateDir, owner) {
           finalizeLive({
             ok: false,
             fallbackNote: `Computer "${computerId}" is no longer saved or connected.`,
-            text: `**Remote Computer Missing:** computer \`${computerId}\` was not found.\n\n- Reconnect it under **Computers** or spawn a new lead on **This computer**.`,
+            text: `**Remote Computer Missing:** computer \`${computerId}\` was not found, so TEHarness did not start this turn. Reconnect it under **Computers**.`,
           });
           return;
         }
@@ -10688,9 +11228,10 @@ function createOwnedServer(options, stateDir, owner) {
         // situation as a submit refused with PROVIDER_QUOTA_EXHAUSTED: fail over to a provider the
         // computer still offers, as that path does, instead of refusing the work.
         const leadProviderHold = supportedConnectProviders.has(lead.provider) ? null : connectProviderHold(connectComp, lead.provider);
-        if (!supportedConnectProviders.has(lead.provider) && !(leadProviderHold && supportedConnectProviders.size > 0)) {
+        const providerSwapNote = !supportedConnectProviders.has(lead.provider) && !leadProviderHold && supportedConnectProviders.size
+          ? `_${prov.name} is not offered on ${remoteName} over Connect, so this turn ran there on another provider._` : '';
+        if (!supportedConnectProviders.size) {
           clearLeadRun(lead.id, connectRun);
-          const clis = [...supportedConnectProviders].join(', ');
           const holdNote = leadProviderHold
             ? ` ${prov.name} on ${remoteName} is held until ${leadProviderHold.resetsAt || leadProviderHold.until}${leadProviderHold.detail ? ` (${leadProviderHold.detail})` : ''}.`
             : '';
@@ -10699,7 +11240,7 @@ function createOwnedServer(options, stateDir, owner) {
             alreadyAccounted: true,
             errorCode: 'cli_not_found',
             fallbackNote: `"${lead.provider}" is not available over Connect on ${remoteName}.`,
-            text: `**${prov.name} on ${remoteName}:**${holdNote} ${remoteName} offers \`${clis || 'no provider'}\` over Connect. Switch this lead's model (\`Alt+M\`) to one of those providers, or enable its seat on ${remoteName}.`,
+            text: `**${prov.name} on ${remoteName}:**${holdNote} ${remoteName} offers no agent CLI over Connect right now (none), so TEHarness did not start this turn there.`,
           });
           return;
         }
@@ -10718,9 +11259,14 @@ function createOwnedServer(options, stateDir, owner) {
         const priorContext = priorMsgs.length > 0
           ? buildHandoffContext({ ...lead, messages: priorMsgs }, remoteName, CONNECT_HANDOFF_OPTS)
           : '';
+        // A /form-completion (or other sign-in workflow) turn sends its workflow prompt, and a
+        // hub follow-up (such as reach-rail) sends its promptOverride, not only the system label.
+        const connectRequest = (turn.opts?.signInWorkflowPrompt || turn.opts?.formCompletionWorkflow) && effectivePrompt
+          ? effectivePrompt
+          : (typeof turn.opts.promptOverride === 'string' && turn.opts.promptOverride.trim() ? turn.opts.promptOverride : promptText);
         const turnObjective = priorContext
-          ? `${priorContext}\n\nLatest user request:\n${promptText}`
-          : promptText;
+          ? `${priorContext}\n\nLatest user request:\n${connectRequest}`
+          : connectRequest;
         const contractEffort = ['low', 'medium', 'high', 'xhigh'].includes(String(effort || '').toLowerCase())
           ? String(effort).toLowerCase()
           : 'high';
@@ -10799,7 +11345,7 @@ function createOwnedServer(options, stateDir, owner) {
             : ['antigravity', 'codex', 'grok', 'claude'];
           const fallbackPool = [...new Set([...defaultPriority, 'codex', 'claude', 'grok', 'antigravity'])]
             .filter((p) => p && p !== lead.provider && supportedConnectProviders.has(p));
-          let connectProviderQueue = leadProviderHold ? [...fallbackPool] : [lead.provider, ...fallbackPool];
+          let connectProviderQueue = supportedConnectProviders.has(lead.provider) ? [lead.provider, ...fallbackPool] : [...fallbackPool];
           if (leadProviderHold) {
             workerObj.logs.push(`[connect] ${lead.provider} on ${remoteName} is held (${leadProviderHold.reason || 'unavailable'}) until ${leadProviderHold.resetsAt || leadProviderHold.until}; failing over to ${connectProviderQueue[0]}.`);
           }
@@ -10888,6 +11434,7 @@ function createOwnedServer(options, stateDir, owner) {
             let subOk = false;
             let cObj = {};
             let pendingMcpRun = null;
+            let submitMcpRunId = null;
             // A failed provider's Knowledge run is over; the next provider gets its own.
             if (workerObj.mcpRunId) {
               stopConnectRunKnowledge(workerObj);
@@ -10910,6 +11457,7 @@ function createOwnedServer(options, stateDir, owner) {
                 mode,
                 folder,
               });
+              applyContractReach(directContract, reachTextFor(lead, { placement: 'connect', here: computerId, mode }));
               // Knowledge: the lead's own workspace store over reverse-MCP. A Connect runtime that cannot carry MCP
               // for this provider (Windows Gemini/Antigravity) is skipped visibly under strict policy, never run blind.
               const knowledgeOpts = remoteTurnKnowledgeOptions(lead, remoteName);
@@ -10925,12 +11473,17 @@ function createOwnedServer(options, stateDir, owner) {
                 delete knowledgeOpts.workerMcpCatalog;
                 delete knowledgeOpts.workerMcpScope;
               }
+              submitMcpRunId = (knowledgeOpts.workerMcpCatalog
+                && (typeof directTransport.attachWorkerMcpMux === 'function' || typeof directTransport.ensureWorkerMcpMux === 'function'))
+                ? `wrun_${crypto.randomBytes(10).toString('hex')}`
+                : null;
               const submitDirect = (key, contractPayload) => directTransport.call(directPairId, 'submit', {
                 idempotencyKey: key,
                 contract: contractPayload,
               }, {
                 detachedWorkerMux: true,
                 timeoutMs: 180_000,
+                ...(submitMcpRunId ? { mcpRunId: submitMcpRunId } : {}),
                 workerMcpMaxLifetimeMs: connectMuxLifetimeMs(turnMs),
                 remoteMcpCapabilities: reverseMcpCapabilities,
                 onWorkerMcpRun: (info) => { pendingMcpRun = info; },
@@ -10990,7 +11543,7 @@ function createOwnedServer(options, stateDir, owner) {
               if (connectRun.cancelled && !closing) {
                 const acceptedId = cObj?.contractId || null;
                 if (acceptedId) await cancelActiveConnectTurnById(acceptedId, 'Stopped by operator');
-                stopConnectRunKnowledge(workerObj, pendingMcpRun?.runId || null, pendingMcpRun?.pid ?? null);
+                stopConnectRunKnowledge(workerObj, pendingMcpRun?.runId || submitMcpRunId || null, pendingMcpRun?.pid ?? null);
               }
               return;
             }
@@ -11014,9 +11567,10 @@ function createOwnedServer(options, stateDir, owner) {
             connectRun.providerWait = null;
             connectRun.lastActivityAt = Date.now();
             workerObj.contractId = contractId;
-            if (pendingMcpRun?.runId) {
-              workerObj.mcpRunId = pendingMcpRun.runId;
-              workerObj.mcpMuxPid = pendingMcpRun.pid ?? null;
+            const effectiveMcpRunId = pendingMcpRun?.runId || submitMcpRunId || null;
+            if (useDirectTransport && effectiveMcpRunId) {
+              workerObj.mcpRunId = effectiveMcpRunId;
+              workerObj.mcpMuxPid = pendingMcpRun?.pid ?? null;
             }
             workerObj.logs.push(`[connect] Accepted ${contractId || activeIdempotencyKey} on ${remoteName} (${cObj.status || 'in_progress'}).`);
             saveState();
@@ -11097,9 +11651,10 @@ function createOwnedServer(options, stateDir, owner) {
                 }
                 const failoverTag = isFallback ? ` · ${activeProvMeta.name}` : '';
                 const knowledgeNote = knowledgeSkipNotes.length ? `${knowledgeSkipNotes.join('\n')}\n\n` : '';
+                const swapPrefix = providerSwapNote ? `${providerSwapNote}\n\n` : '';
                 finalizeLive({
                   ok,
-                  text: knowledgeNote + (ok
+                  text: swapPrefix + knowledgeNote + (ok
                     ? (summary || `Completed on **${remoteName}** (\`${folder}\`).`)
                     : (summary ? `${summary}\n\n**${remoteName} (${st}):** ${errDetail}` : `**${remoteName} (${st}):** ${errDetail}`)),
                   fallbackNote: errDetail,
@@ -13682,6 +14237,8 @@ function createOwnedServer(options, stateDir, owner) {
         ...(opts.messageRole ? { messageRole: opts.messageRole } : {}),
         ...(opts.messageKind ? { messageKind: opts.messageKind } : {}),
         ...(opts.forcedSteer ? { forcedSteer: true } : {}),
+        ...(Number.isSafeInteger(opts.reachRail) && opts.reachRail > 0 ? { reachRail: opts.reachRail } : {}),
+        ...(typeof opts.reachRequest === 'string' && opts.reachRequest ? { reachRequest: opts.reachRequest.slice(0, 100_000) } : {}),
       },
       route: leadTurnRoute(lead),
       execMode: state.execMode,
@@ -14099,10 +14656,16 @@ function createOwnedServer(options, stateDir, owner) {
     const autoRequested = isAutoComputerSelection(body.computerId);
     let computerId = autoRequested ? LOCAL_COMPUTER_ID : body.computerId.trim();
     let autoPlacement = null;
+    const reachFrom = run.reachFrom || lead.computerId || LOCAL_COMPUTER_ID;
+    const reach = !autoRequested && computerId !== reachFrom;
     if (!autoRequested && !RESOURCE_ID.test(computerId)) {
       return sendJson(res, 400, { ok: false, error: 'invalid_worker_computer', message: 'Provide a valid computer ID.' });
     }
-    const localBlockedForDelegation = !autoRequested && computerId === LOCAL_COMPUTER_ID
+    if (run.reachOnly && !reach) {
+      return sendJson(res, 403, { ok: false, error: 'worker_capability_refused',
+        message: 'In this turn the worker command reaches only the other designated workstations of this workspace.' });
+    }
+    const localBlockedForDelegation = !reach && !autoRequested && computerId === LOCAL_COMPUTER_ID
       && state.automaticComputeManagement !== false && body.pinComputer !== true
       && !resources.check({ computerId: LOCAL_COMPUTER_ID, workspaceId: lead.workspaceId }).ok;
     if ((autoRequested || localBlockedForDelegation) && !requestedKind) {
@@ -14155,7 +14718,8 @@ function createOwnedServer(options, stateDir, owner) {
         return refuse({ status: 404, error: 'computer_not_found', message: 'No Connect computer with that ID is available.' });
       }
       const out = await dispatchConnectWorker(lead, connectComp, {
-        objective: body.task.trim(), mode: 'ACT', provider: requestedProvider, accountId: body.accountId,
+        objective: body.task.trim(), mode: run.workerScope?.readOnly ? 'READ' : 'ACT', provider: requestedProvider, accountId: body.accountId,
+        ...(reach ? { reach: true } : {}),
         model: body.model?.trim(), effort: body.effort, folder: requestedFolder,
         ...(autoPlacement?.decision ? { placementDecision: autoPlacement.decision } : {}),
       }, delegation);
@@ -14167,19 +14731,22 @@ function createOwnedServer(options, stateDir, owner) {
       return refuse({ status: 400, error: 'invalid_worker_kind', message: 'Hosted TECI workers require the local target.' });
     }
     const sshFolder = isSshTarget
-      ? (requestedFolder || autoPlacement?.folder || computersStore.get(computerId)?.probe?.home || '~')
+      ? (requestedFolder || autoPlacement?.folder || (reach ? workstationRoster(lead).find((row) => row.id === computerId)?.folder : null)
+        || computersStore.get(computerId)?.probe?.home || '~')
       : null;
-    if (!workerPlacementAllowed(lead, computerId, isSshTarget ? sshFolder : undefined)) {
-      return refuse({ status: 400, error: 'worker_computer_not_allowed', message: 'This workspace does not allow workers on this computer.' });
-    }
-    const provider = requestedProvider || (['custom', 'teci'].includes(lead.provider) ? 'auto' : lead.provider);
+    const provider = reach ? reachProviderFor(lead, computerId, requestedProvider)
+      : (requestedProvider || (['custom', 'teci'].includes(lead.provider) ? 'auto' : lead.provider));
     const folder = isSshTarget
       ? sshFolder
       : (!requestedFolder || /^~(?:[/\\]|$)/.test(requestedFolder)
         ? (requestedFolder || run.workerScope.cwd) : path.resolve(run.workerScope.cwd, requestedFolder));
+    if (!folder || !workerPlacementAllowed(lead, computerId, folder)) {
+      return refuse({ status: 400, error: 'worker_computer_not_allowed', message: 'This workspace does not allow workers on this computer.' });
+    }
     let lateRefusal;
     const out = await workerRunner.dispatchWorker(lead, {
-      objective: body.task, provider, computerId, mode: requestedKind === 'teci-api' ? 'READ' : 'ACT',
+      objective: body.task, provider, computerId, mode: requestedKind === 'teci-api' || run.workerScope?.readOnly ? 'READ' : 'ACT',
+      ...(reach ? { reach: true } : {}),
       ...(requestedKind ? { kind: requestedKind } : {}),
       folder, model: body.model?.trim(),
       autoPlaced: Boolean(autoPlacement),
@@ -16326,7 +16893,7 @@ function createOwnedServer(options, stateDir, owner) {
         let message;
         if (req.method === 'POST' && sub === 'message') {
           const body = await readJsonBody(req);
-          const text = String(body.text || '').trim();
+          const text = stripCursorGlyphs(String(body.text || '')).trim();
           if ((isWebsiteSignIn(text) || isWebsitePasswordReset(text) || isFormCompletion(text) || isBareLoginRequest(text) || websiteAccessCommand(text)) && !localOperatorRequest(req, host))
             return sendJson(res, 403, { ok: false, message: 'Use this command from the local operator window.' });
           // A completed admission can outlive its addressed or automatically selected lead.
@@ -17169,7 +17736,7 @@ function createOwnedServer(options, stateDir, owner) {
             return sendJson(res, 403, { ok: false, message: 'Continue browser sign-in from the local operator window.' });
           const localCommand = followup
             ? (lead.signInWorkflow.phase === 'waiting' ? '/sign-in' : '/sign-in ' + text)
-            : (body.mode || lead.mode || 'ACT') === 'ACT' ? (websiteAccessCommand(text) || (isBareLoginRequest(text) ? '/sign-in' : null)) : null;
+            : (websiteAccessCommand(text) || (isBareLoginRequest(text) ? '/sign-in' : null));
           let signInWorkflowPrompt = null;
           let signInHubCard = false;
           let formCompletionWorkflow = false;
@@ -17193,40 +17760,14 @@ function createOwnedServer(options, stateDir, owner) {
               savedSites: await savedSitesFor(lead),
             });
           } else if (localCommand || isWebsiteSignIn(text) || isWebsitePasswordReset(text)) {
+            // Owner 2026-12-05: "/sign-in is owned by the hub, not the model". The hub answers
+            // every /sign-in with a TEVault or Computer card in this same response, on every
+            // provider, model and computer; the operator's own request runs once signed in.
             const effectiveAccessText = localCommand || text;
-            if (!isWebsitePasswordReset(effectiveAccessText) && !followup) {
-              const signInContext = currentWebsiteContext(lead.messages, lead.workspaceId || null);
-              const lastBlocker = signInContext.blocker || lead.messages.at(-1)?.signInBlocker;
-              const blockerOrigin = lastBlocker && lastBlocker.workspaceId === (lead.workspaceId || null)
-                && lead.messages.find(m => m.id === lastBlocker.userId && m.role === 'user');
-              const blockedTask = blockerOrigin ? { site: lastBlocker.site, text: blockerOrigin.text } : null;
-              const hasHistory = lead.messages.some(m => (m.workspaceId === undefined || m.workspaceId === (lead.workspaceId || null))
-                && (m.role === 'user' || m.role === 'assistant'));
-              const classification = classifySignInMessage({
-                text: effectiveAccessText,
-                prior: lead.signInWorkflow,
-                blockedTask,
-                contextText: signInContext.text || '',
-                hasHistory,
-              });
-              if (classification?.kind === 'workflow_prompt') {
-                const pkState = passkeySharingManager.getPublicState();
-                const passkeyAllowed = passkeySharingManager.isWorkspacePasskeyAllowed(lead.workspaceId || state.defaultWorkspaceId);
-                const promptInput = classification.bare && !isWebsiteSignIn(text) ? text : classification.userPrompt;
-                signInHubCard = hubCardSignIn(lead);
-                signInWorkflowPrompt = buildSignInWorkflowPrompt(promptInput, {
-                  blockedSite: blockedTask?.site || null,
-                  blockedTaskText: blockedTask?.text || '',
-                  passkey: { connected: Boolean(pkState?.connected), allowed: passkeyAllowed },
-                  hubCard: signInHubCard,
-                  savedSites: signInHubCard ? await savedSitesFor(lead) : null,
-                });
-              }
-            }
-            if (!signInWorkflowPrompt) {
-              const result = await handleWebsiteAccess(lead, effectiveAccessText, request, { displayText: text });
-              return sendJson(res, result.status, result.body);
-            }
+            const task = followup ? '' : signInTaskText(effectiveAccessText, lead.signInWorkflow);
+            const result = await hubSignIn(lead, effectiveAccessText, request,
+              { displayText: text, ...(task ? { originalTask: task, workflowPrompt: true } : {}) });
+            return sendJson(res, result.status, result.body);
           }
           if (isGoalSlashMessage(text)) {
             const goalRes = await handleLeadGoalCommand(lead, text, { mode: body.mode, model: body.model, effort: body.effort, request });
@@ -18111,7 +18652,7 @@ function createOwnedServer(options, stateDir, owner) {
 
       if (req.method === 'POST' && pathname === '/api/broadcast') {
         const body = await readJsonBody(req);
-        const text = String(body.text || '').trim();
+        const text = stripCursorGlyphs(String(body.text || '')).trim();
         if (isWebsiteSignIn(text) || isWebsitePasswordReset(text) || isFormCompletion(text) || isBareLoginRequest(text) || websiteAccessCommand(text))
           return sendJson(res, 400, { ok: false, message: 'Choose a single lead for sign-in, password recovery, or form completion.' });
         const request = checkMessageRequest(body, pathname, text);

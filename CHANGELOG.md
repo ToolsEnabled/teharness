@@ -5,6 +5,15 @@ All notable changes to **TEHarness** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-05
+
+### Added
+- **Cross-Workstation Execution Rail (`D324`):** Leads automatically dispatch work directly onto authorized remote Connect/SSH workstations instead of deferring to the user, with bounded continuation rounds, viewer-only and cross-workspace isolation, `READ`-mode preservation, scoped/fenced folder enforcement, and accurate offline-computer status handling.
+- **Hub-Owned `/sign-in` & `/reset-password` Cards (`TUI` + `Web`):** Unified local-operator sign-in and password-reset cards across TUI and browser clients with strict `cardId`/account validation, double-submit protection, preview-mode side-effect guard, and pasted cursor-glyph (`U+258F`) stripping.
+
+### Fixed
+- **macOS APFS Teardown Stability:** Added bounded retry backoff (`maxRetries: 10, retryDelay: 50`) to Connect and hub-reliability temp-directory cleanup hooks to prevent transient APFS `ENOTEMPTY` teardown races.
+
 ## [0.2.1] - 2026-12-05
 
 ### Fixed

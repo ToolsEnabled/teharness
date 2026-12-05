@@ -24,7 +24,7 @@ function makeBag(t) {
     add(fn) { cleanups.push(fn); },
     tempDir(prefix) {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-      cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+      cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
       return dir;
     },
   };
@@ -369,7 +369,7 @@ test('routed resume/amend/answer strictly attaches the originating contract work
     if (idx >= 0 && args[idx + 1] && fs.existsSync(args[idx + 1])) {
       const cat = JSON.parse(fs.readFileSync(args[idx + 1], 'utf8'));
       spawnedScopes.push(cat);
-      fs.rmSync(path.dirname(args[idx + 1]), { recursive: true, force: true });
+      fs.rmSync(path.dirname(args[idx + 1]), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
     const fakeChild = {
       exitCode: null,

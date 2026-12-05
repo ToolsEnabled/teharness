@@ -4,7 +4,7 @@
 # SHA256SUMS.txt, and installs into ~/.local without sudo or pre-installed Node.js.
 set -eu
 
-VERSION="${TEHARNESS_VERSION:-0.2.1}"
+VERSION="${TEHARNESS_VERSION:-0.2.2}"
 BASE_URL="${TEHARNESS_DOWNLOAD_BASE:-https://toolsenabled.ai/download/teharness/${VERSION}}"
 PREFIX="${TEHARNESS_PREFIX:-$HOME/.local}"
 

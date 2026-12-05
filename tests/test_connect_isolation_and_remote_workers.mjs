@@ -101,7 +101,7 @@ test('2. createHarnessServer under node --test ignores ambient TEHARNESS_CONNECT
     else process.env.TEHARNESS_CONNECT_TOKEN_FILE = prevTok;
     if (hub) await hub.close().catch(() => {});
     broker.close();
-    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpState, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -183,7 +183,7 @@ test('3. fleet-hub-budget and contract routing never poison claims with MAX_SAFE
     assert.equal(admitted.admit, true, `nativeFallback Connect worker must be admitted; got ${JSON.stringify(admitted)}`);
     budget.release('connect:w_test');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -410,7 +410,7 @@ test('4. /api/fleet/placement works for remote-only workspaces and remote CPU-bl
       broker.close();
     }
   } finally {
-    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpState, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

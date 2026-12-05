@@ -34,7 +34,7 @@ const TEHARNESS_SCOPE = { workspaceId: 'ws-personal', spaceId: 'ws-personal', ow
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-broker-scope-'));
   fs.chmodSync(dir, 0o700);
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   return dir;
 }
 

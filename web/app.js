@@ -3869,7 +3869,7 @@ function renderChatView(force = false) {
   const chatKey = `${lead.id}|${lead.provider}|${lead.customProviderId || ''}|${honest ? 1 : 0}|${totalMsgCount}|${remainingOmitted}|${messagesKey}|${expKey}`;
   if (!force && chatKey === renderCache.chat) return;
 
-  if (!force && (hasActiveSelectionInside(stream) || stream?.querySelector?.('.chat-vault-form'))) {
+  if (!force && (hasActiveSelectionInside(stream) || stream?.querySelector?.('.chat-vault-form, .chat-signin-form :focus'))) {
     deferredChatRender = true;
     return;
   }
@@ -5755,7 +5755,7 @@ function renderSideDock(force = false) {
   if (force || sideKey !== renderCache.side) {
     const stack = $('#side-chats-stack');
     const restoreLink = rememberMarkdownFocus(stack);
-    if (!force && (hasActiveSelectionInside(stack) || stack?.querySelector?.('.chat-vault-form'))) {
+    if (!force && (hasActiveSelectionInside(stack) || stack?.querySelector?.('.chat-vault-form, .chat-signin-form :focus'))) {
       deferredSideRender = true;
     } else {
       deferredSideRender = false;
@@ -7816,15 +7816,23 @@ function submitNativeSlashCommand(passThroughText) {
   }, [lead.id]);
 }
 
-function showSignInUsage(input, command = '/sign-in') {
+// Owner 2026-12-05: /sign-in (and /reset-password) from the picker sends at once; the hub
+// answers with a TEVault, Computer or site card instead of a usage hint.
+function sendSignInCommand(command) {
+  const input = $('#main-input');
+  if (!input) return;
+  input.value = command;
+  recordDraft(input);
+  return submitSignIn(input, activeLead());
+}
+
+// /sign-in and /reset-password are sent at once (the hub answers with a card); only
+// /form-completion needs the request typed after it.
+function showSignInUsage(input, command = '/form-completion') {
   input.value = command + ' ';
   recordDraft(input);
   input.focus();
-  showToast(command === '/reset-password'
-    ? 'Use /reset-password [official HTTPS recovery URL] [as <account>]'
-    : command === '/form-completion'
-    ? 'Use /form-completion <your request> — prepares the form (via /sign-in if needed) in a Computer card ready for review & submit.'
-    : 'Use /sign-in <your request> — runs your prompt with the TEVault + /passkey sign-in workflow.');
+  showToast('Use /form-completion <your request> — prepares the form (via /sign-in if needed) in a Computer card ready for review & submit.');
 }
 
 function sendLeadMessage(input, lead, fields = {}) {
@@ -7900,9 +7908,9 @@ function quitAppWindow() {
 function getSlashCommands() {
   const base = [
     { cmd: '/help', desc: 'Show slash commands & keyboard shortcuts reference', badge: '?', fn: () => { openShortcutsModal(); showToast('Slash: /help /quit /resume /sign-in /form-completion /reset-password /native /copy /board /use /model /fork /effort /size /fast /ultrafast /tx /side /mode /spawn /stop /doctor /settings /theme /workspaces /feedback'); } },
-    { cmd: '/sign-in', desc: 'Run any prompt with the TEVault + /passkey sign-in workflow', badge: 'Chat', fn: () => showSignInUsage($('#main-input'), '/sign-in') },
+    { cmd: '/sign-in', desc: 'Sign in: TEHarness opens a TEVault or Computer card (add a site or request)', badge: 'Chat', fn: () => sendSignInCommand('/sign-in') },
     { cmd: '/form-completion', desc: 'Prepare form with auto login in a Computer card ready for review & submit', badge: 'Form', fn: () => showSignInUsage($('#main-input'), '/form-completion') },
-    { cmd: '/reset-password', desc: 'Start standalone password recovery: /reset-password [recovery URL] [as <account>]', badge: 'Chat', fn: () => showSignInUsage($('#main-input'), '/reset-password') },
+    { cmd: '/reset-password', desc: 'Start standalone password recovery: /reset-password [recovery URL] [as <account>]', badge: 'Chat', fn: () => sendSignInCommand('/reset-password') },
     { cmd: '/resume', desc: 'Resume a closed chat (/resume [query] or /resume --side [query])', badge: 'Chat', fn: () => { void openResumeModal(); } },
     { cmd: '/goal', desc: 'Autonomous goal: /goal [#t] <objective> | status | pause | resume | clear', badge: 'Goal', fillText: '/goal ', fn: () => { const inp = $('#main-input'); if (inp) { inp.value = '/goal '; recordDraft(inp); inp.focus(); } } },
     { cmd: '/loop', desc: 'Recurring cron loop: /loop [#m] [#t] <prompt> | status | pause | resume | stop', badge: 'Loop', fillText: '/loop ', fn: () => { const inp = $('#main-input'); if (inp) { inp.value = '/loop '; recordDraft(inp); inp.focus(); } } },
@@ -8095,6 +8103,10 @@ function openLeadRename() {
 }
 
 function tryHandleSlashSubmit(text) {
+  // A copied terminal caret (U+258F) or zero-width glyph at the end, or right after the
+  // command, must never hide the command (2026-12-05); the hub strips it again.
+  text = String(text).replace(/[\u2580-\u259F\u200B-\u200D\u2060\uFEFF]+(?=\s*$)/u, '')
+    .replace(/^(\/\/?[A-Za-z][\w:.-]*)[\u2580-\u259F\u200B-\u200D\u2060\uFEFF]+/u, '$1');
   if (!text.startsWith('/')) return false;
   const parts = text.split(/\s+/);
   const cmdName = parts[0].toLowerCase();
@@ -8827,7 +8839,7 @@ function submitSideComposer(e) {
     return;
   }
   const sideLead = state?.leads?.find((l) => l.id === id);
-  if (/^\/(?:sign-in|reset-password|form-completion)(?:\s|$)/i.test(inp.value.trimStart())) return submitSignIn(inp, sideLead);
+  if (/^\/(?:sign-in|reset-password|form-completion)(?:[\s\u2580-\u259F\u200B-\u200D\u2060\uFEFF]|$)/i.test(inp.value.trimStart())) return submitSignIn(inp, sideLead);
   if (tryHandleSpeedTierCommand(sideLead, inp.value.trim())) {
     inp.value = '';
     recordDraft(inp);

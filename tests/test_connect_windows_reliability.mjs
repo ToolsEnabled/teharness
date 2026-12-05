@@ -302,7 +302,7 @@ test('Lead Doctor keeps a long Connect turn whose computer still reports it runn
   } finally {
     if (api) await api.hub.close().catch(() => {});
     broker.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -357,7 +357,7 @@ test('delegated Connect workers stop at the turn limit with a remote cancel and 
   } finally {
     if (api) await api.hub.close().catch(() => {});
     broker.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -388,7 +388,7 @@ test('with Lead Doctor off and an Unlimited turn limit, a Connect turn still end
   } finally {
     if (api) await api.hub.close().catch(() => {});
     broker.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -422,7 +422,7 @@ test('a Claude lead whose seat on the Connect computer is held at its usage limi
   } finally {
     if (api) await api.hub.close().catch(() => {});
     broker.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -466,7 +466,7 @@ async function restartScenario({ whileDown, provider = 'codex', hubOptions = {},
     if (first) await first.hub.close().catch(() => {});
     if (second) await second.hub.close().catch(() => {});
     broker.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 }
 
@@ -578,7 +578,7 @@ async function delegatedRestartScenario({ whileDown, settle }) {
     if (first) await first.hub.close().catch(() => {});
     if (second) await second.hub.close().catch(() => {});
     broker.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 }
 
@@ -677,7 +677,7 @@ test('a Connect lead turn that is not resumed after a hub restart has its contra
     if (first) await first.hub.close().catch(() => {});
     if (second) await second.hub.close().catch(() => {});
     broker.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -712,7 +712,7 @@ test('a delegated worker stopped by the operator while its turn-limit cancel is 
   } finally {
     if (api) await api.hub.close().catch(() => {});
     broker.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -776,7 +776,7 @@ test('a mux started for a run whose hub restarted adopts the channel the remote 
   } finally {
     for (const mux of muxes) { try { mux.closeAll('test_done'); } catch {} }
     await sleep(300);
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -844,7 +844,7 @@ test('a second hub restart before the recovered turn looks at its saved contract
   } finally {
     if (api) await api.hub.close().catch(() => {});
     broker.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -881,7 +881,7 @@ test('a Windows Antigravity lead carries Knowledge when the probe says the runti
   } finally {
     if (api) await api.hub.close().catch(() => {});
     broker.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -898,13 +898,13 @@ test('M1 regression: detached mux exit report never recreates a deleted stateDir
     assert.ok(fs.existsSync(reportDir), 'hub creates connect-mux directory on start');
     await api.hub.close();
     api = null;
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     assert.equal(fs.existsSync(stateDir), false, 'stateDir cleanly removed');
     await sleep(300);
     assert.equal(fs.existsSync(stateDir), false, 'deleted stateDir is never recreated after hub close');
   } finally {
     if (api) await api.hub.close().catch(() => {});
     broker.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

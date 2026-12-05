@@ -14,7 +14,96 @@ function fieldChipText(field) {
   return field.secret ? `${field.label} ••••` : field.label;
 }
 
+// Owner 2026-12-05: every /sign-in answer carries a TEVault or Computer card (or a
+// site card when the website is not yet known). It holds hostnames, account labels
+// and card ids only; its buttons send the same local /sign-in command the composer does.
 export function vaultRequestSlot(lead, message) {
+  return vaultPrimarySlot(lead, message) + signInCardSlot(lead, message);
+}
+
+const signInSiteText = site => String(site || '').replace(/[^a-z0-9.-]/gi, '');
+
+export function signInCardSlot(lead, message) {
+  const card = message?.signInCard;
+  if (!card || message.role !== 'assistant' || message.streaming || typeof card !== 'object') return '';
+  if ((lead.workspaceId || null) !== (card.workspaceId ?? null)) return '';
+  const command = card.command === '/reset-password' ? '/reset-password' : '/sign-in';
+  const lines = String(message.text || '').trimEnd().split('\n');
+  const markerCard = /^\[TEHarness computer: ([a-f0-9]{32})\][ \t]*$/.exec(lines.at(-1) || '')?.[1] || null;
+  const cardId = /^[a-f0-9]{32}$/.test(String(card.cardId || '')) ? String(card.cardId) : null;
+  const safeAccount = value => (typeof value === 'string' && /^[\w.+@-]{1,120}$/.test(value) ? value : '');
+  const site = signInSiteText(card.site);
+  const target = card.url && /^https:\/\/[a-z0-9.-]+(?::\d+)?\/[^\s?#]*$/i.test(card.url) ? card.url : (site ? 'https://' + site + '/' : '');
+  const send = (text, label, cls = 'btn-accounts') =>
+    `<button type="button" class="${cls}" data-sign-in-send="${escape(text)}">${escape(label)}</button>`;
+  const open = id => `<button type="button" class="btn-accounts" data-open-computer="${escape(id)}">Open browser</button>`;
+  const note = card.note ? `<p class="chat-vault-note chat-signin-note">${escape(card.note)}</p>` : '';
+  let badge, title, actions = '', body = '';
+  if (card.kind === 'site') {
+    badge = command === '/reset-password' ? '◆ TEVault · Password recovery' : '◆ TEVault · Sign in';
+    title = command === '/reset-password' ? 'Choose the website for password recovery' : 'Choose the website to sign in to';
+    const candidates = (Array.isArray(card.candidates) ? card.candidates : []).map(c => signInSiteText(c?.site)).filter(Boolean);
+    body = `<div class="chat-vault-chips chat-signin-sites">${candidates.map(c => send(command + ' ' + c, c, 'chat-vault-chip chat-signin-site')).join('')}</div>
+      <form class="chat-signin-form" data-sign-in-site-form data-sign-in-command="${escape(command)}" autocomplete="off">
+        <input name="site" type="text" inputmode="url" spellcheck="false" aria-label="Website" placeholder="website.com" value="${escape(candidates[0] || '')}">
+        <button type="submit" class="btn-accounts">${command === '/reset-password' ? 'Recover password' : 'Sign in'}</button>
+      </form>`;
+  } else {
+    const accounts = (Array.isArray(card.accounts) ? card.accounts : []).filter(a => a && safeAccount(a.label));
+    const chosenAccount = safeAccount(card.account);
+    const vault = card.kind === 'tevault';
+    badge = vault ? '◆ TEVault · Saved login' : '◆ COMPUTER · Sign-in page';
+    title = (vault && card.choose ? 'Choose the account for ' : (command === '/reset-password' ? 'Password recovery for ' : 'Sign in to ')) + site;
+    if (vault && card.choose) {
+      body = `<div class="chat-vault-chips chat-signin-accounts">${accounts.map(a => send(command + ' ' + target + ' as ' + a.label,
+        a.label + (a.login ? ' · login' : '') + (a.session ? ' · session' : ''), 'chat-vault-chip chat-signin-account')).join('')}</div>`;
+    } else {
+      if (accounts.length) body = `<div class="chat-vault-chips">${accounts.filter(a => !chosenAccount || a.label === chosenAccount)
+        .map(a => `<span class="chat-vault-chip">${escape(a.label)}${a.login ? ' · login' : ''}${a.session ? ' · session' : ''}</span>`).join('')}</div>`;
+      if (cardId && cardId !== markerCard) actions = open(cardId);
+      else if (!cardId && target) actions = send(command + ' ' + target + (chosenAccount ? ' as ' + chosenAccount : ''),
+        card.unavailable ? 'Retry' : (vault ? 'Sign in with TEVault' : 'Open sign-in page'));
+      if (!vault && cardId && cardId === markerCard && !note) return '';
+    }
+  }
+  return `<section class="chat-vault-request chat-signin-card" data-signin-kind="${escape(card.kind)}" data-sign-in-lead="${escape(lead.id)}">
+      <div class="chat-vault-head">
+        <div class="chat-vault-title-wrap">
+          <span class="chat-vault-badge">${escape(badge)}</span>
+          <strong class="chat-vault-title">${escape(title)}</strong>
+        </div>
+        ${actions}
+      </div>
+      ${note}${body}
+      <div class="chat-vault-foot">
+        <span class="chat-vault-privacy">TEVault fills saved logins opaquely · chat &amp; model never see credentials.</span>
+        <span class="chat-vault-status" role="status"></span>
+      </div>
+    </section>`;
+}
+
+async function sendSignInCardCommand(slot, text, trigger = null) {
+  if (trigger?.disabled) return;
+  if (trigger) trigger.disabled = true;
+  const status = slot.querySelector('[role=status]');
+  if (status) status.textContent = 'Sending…';
+  try {
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+    const response = await fetch('/api/leads/' + encodeURIComponent(slot.dataset.signInLead) + '/message', {
+      method: 'POST', cache: 'no-store', redirect: 'error', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, requestId, allowAutoRoute: false }),
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result.ok) throw new Error(result.message || 'Could not start the sign-in.');
+    if (status) status.textContent = '';
+  } catch (error) {
+    if (status) status.textContent = error.message;
+  } finally {
+    if (trigger) trigger.disabled = false;
+  }
+}
+
+function vaultPrimarySlot(lead, message) {
   if (message.role !== 'assistant' || message.streaming) return '';
   const leadWs = lead.workspaceId || null;
 
@@ -167,6 +256,27 @@ function scrubAndClose(form, button) {
 }
 
 export function mountVaultRequests() {
+  document.addEventListener('click', event => {
+    const signInButton = event.target.closest('[data-sign-in-send]');
+    const signInSlot = signInButton?.closest('.chat-signin-card');
+    if (signInSlot && !signInButton.disabled) {
+      event.stopPropagation();
+      void sendSignInCardCommand(signInSlot, signInButton.dataset.signInSend, signInButton);
+    }
+  }, true);
+  document.addEventListener('submit', event => {
+    const form = event.target.closest?.('[data-sign-in-site-form]');
+    if (!form) return;
+    event.preventDefault();
+    const site = String(form.elements.site?.value || '').trim();
+    const slot = form.closest('.chat-signin-card');
+    if (!site || !slot) return;
+    const submitBtn = form.querySelector?.('button[type="submit"]') || null;
+    void sendSignInCardCommand(slot, (form.dataset.signInCommand === '/reset-password' ? '/reset-password ' : '/sign-in ') + site, submitBtn);
+  });
+  document.addEventListener('focusout', event => {
+    if (event.target.closest?.('.chat-signin-form')) document.dispatchEvent(new CustomEvent('teharness:vault-form-closed'));
+  });
   document.addEventListener('click', event => {
     const button = event.target.closest('[data-vault-open]');
     if (!button || button.hidden || button.disabled) return;

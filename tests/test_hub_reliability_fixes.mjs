@@ -245,7 +245,7 @@ async function startFakeConnectBroker({
 test('1. finishClose exits quickly with open keep-alive HTTP socket and live SSE client', async (t) => {
   const defer = createCleanup(t);
   const dir = mkTempDir('teharness-close-fast-');
-  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const harness = createHarnessServer({
     stateDir: dir,
     host: '127.0.0.1',
@@ -291,7 +291,7 @@ test('1. finishClose exits quickly with open keep-alive HTTP socket and live SSE
 test('2. Codex CODEX_THREAD_RESUME_REJECTED recovers onto a fresh thread even during watchdog recovery', async (t) => {
   const defer = createCleanup(t);
   const dir = mkTempDir('teharness-codex-resume-rec-');
-  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
   let fakeNow = Date.now();
   const dateMock = t.mock.method(Date, 'now', () => fakeNow);
@@ -361,7 +361,7 @@ test('2. Codex CODEX_THREAD_RESUME_REJECTED recovers onto a fresh thread even du
 test('3. Failed worker without fallbackNote emits failed receipt (never completed ✓)', async (t) => {
   const defer = createCleanup(t);
   const dir = mkTempDir('teharness-failed-receipt-');
-  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
   const fake = makeFakeCodexSpawner(() => ({}));
   const harness = createHarnessServer({
@@ -409,7 +409,7 @@ test('3. Failed worker without fallbackNote emits failed receipt (never complete
 test('4. Connect READ turn falls back cleanly when legacy remote peer rejects access="read-only" with FLEET_V5_SCOPE_INVALID', async (t) => {
   const defer = createCleanup(t);
   const dir = mkTempDir('teharness-connect-ro-');
-  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
   const winPair = 'pair-11111111111111111111111111111111';
   const submitContracts = [];
@@ -514,7 +514,7 @@ test('4. Connect READ turn falls back cleanly when legacy remote peer rejects ac
 test('5a. Dual SSH + Connect routes to one physical host unify with conservative CPU admission', async (t) => {
   const defer = createCleanup(t);
   const dir = mkTempDir('teharness-host-dedup-');
-  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
   const connPair = 'pair-33333333333333333333333333333333';
   const offlinePair = 'pair-44444444444444444444444444444444';
@@ -646,7 +646,7 @@ test('5a. Dual SSH + Connect routes to one physical host unify with conservative
 test('5b. lead.status stays synchronized with waiting-for-sign-in across turn finish, restart, and interrupt', async (t) => {
   const defer = createCleanup(t);
   const dir = mkTempDir('teharness-signin-status-');
-  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
   const fake = makeFakeCodexSpawner(() => ({
     autoFinish: 'Please log in first.\n[TEHarness sign-in: example.test]',
@@ -724,7 +724,7 @@ test('5b. lead.status stays synchronized with waiting-for-sign-in across turn fi
 test('6. Pre-turn_accepted CLI hang hits providerWaitTimeout instead of hanging forever', async (t) => {
   const defer = createCleanup(t);
   const dir = mkTempDir('teharness-pre-accept-wait-');
-  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
   let fakeNow = Date.now();
   const dateMock = t.mock.method(Date, 'now', () => fakeNow);
@@ -785,7 +785,7 @@ test('6. Pre-turn_accepted CLI hang hits providerWaitTimeout instead of hanging 
 test('7. Repeated stderr noise cannot indefinitely reset lastActivityAt and stall watchdog still fires', async (t) => {
   const defer = createCleanup(t);
   const dir = mkTempDir('teharness-stderr-stall-');
-  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
   let fakeNow = Date.now();
   const dateMock = t.mock.method(Date, 'now', () => fakeNow);
@@ -850,7 +850,7 @@ test('7. Repeated stderr noise cannot indefinitely reset lastActivityAt and stal
 test('8. connectRun exposes cancel to Doctor and stops silently stalled remote Connect turns', async (t) => {
   const defer = createCleanup(t);
   const dir = mkTempDir('teharness-connect-doctor-');
-  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
   let fakeNow = Date.now();
   const dateMock = t.mock.method(Date, 'now', () => fakeNow);
@@ -955,7 +955,7 @@ test('8. connectRun exposes cancel to Doctor and stops silently stalled remote C
 test('9. Rejected user steer during route/placement change queues cleanly instead of dropping as refused', async (t) => {
   const defer = createCleanup(t);
   const dir = mkTempDir('teharness-steer-never-drop-');
-  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
   let resolveSteerReject = null;
   const fake = makeFakeCodexSpawner((index) => {

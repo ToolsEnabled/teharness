@@ -39,7 +39,7 @@ function web() {
   };
   const handlers = loadFunctions('web/app.js', [
     'submitMainComposer', 'submitSideComposer', 'tryHandleSlashSubmit', 'submitSignIn',
-    'sendLeadMessage', 'sendDraft', 'api', 'showSignInUsage', 'getSlashCommands',
+    'sendLeadMessage', 'sendDraft', 'api', 'showSignInUsage', 'sendSignInCommand', 'getSlashCommands',
     'updateSlashPopover', 'executeSlashSelection',
   ], globals);
   const sideForm = { dataset: { sideForm: f.state.sideLeadIds[0] }, querySelector: () => inputs[1] };
@@ -70,33 +70,36 @@ function checkSend(calls, leadId, mode, request) {
   assert.ok(body.requestId);
 }
 
-test('web picker discovers /sign-in and /reset-password and prepares editable drafts', () => {
-  const { inputs, handlers, globals, messages, calls } = web();
+// Owner 2026-12-05: picking /sign-in sends it at once; the hub answers with a TEVault, Computer or
+// site card. The picker never leaves a "Use /sign-in <your request>" instruction behind.
+test('web picker sends /sign-in and /reset-password at once to the selected lead', async () => {
+  const { inputs, handlers, globals, messages, calls, state } = web();
   inputs[0].value = '/sign-i';
   handlers.updateSlashPopover();
   assert.equal(globals.slashMatches.length, 1);
   assert.equal(globals.slashMatches[0].cmd, '/sign-in');
-  assert.match(globals.slashMatches[0].desc, /TEVault \+ \/passkey sign-in workflow/);
-  handlers.executeSlashSelection(0);
-  assert.equal(inputs[0].value, '/sign-in ');
-  assert.match(messages.at(-1), /Use \/sign-in <your request>/);
-  assert.match(messages.at(-1), /TEVault \+ \/passkey sign-in workflow/);
-  assert.equal(calls.length, 0);
+  assert.match(globals.slashMatches[0].desc, /TEVault or Computer card/);
+  await handlers.executeSlashSelection(0);
+  await new Promise(resolve => setImmediate(resolve));
+  checkSend(calls, state.activeLeadId, 'steer', '/sign-in');
+  assert.equal(inputs[0].value, '');
+  assert.equal(messages.some(message => /Use \/sign-in/.test(message)), false);
+  calls.length = 0;
 
   inputs[0].value = '/reset-passw';
   handlers.updateSlashPopover();
   assert.equal(globals.slashMatches.length, 1);
   assert.equal(globals.slashMatches[0].cmd, '/reset-password');
-  handlers.executeSlashSelection(0);
-  assert.equal(inputs[0].value, '/reset-password ');
-  assert.match(messages.at(-1), /\/reset-password \[official HTTPS recovery URL\]/);
-  assert.equal(calls.length, 0);
+  await handlers.executeSlashSelection(0);
+  await new Promise(resolve => setImmediate(resolve));
+  checkSend(calls, state.activeLeadId, 'steer', '/reset-password');
+  assert.equal(inputs[0].value, '');
 });
 
 test('TUI Tab discovers /sign-in and /reset-password and bare Enter sends them to the selected lead', async () => {
   const { ui, press, calls, state, screen } = terminal();
   ui.draft = '/sign-i';
-  assert.match(screen(), /\[prompt\] Run prompt with TEVault \+ \/passkey workflow/);
+  assert.match(screen(), /\[site\] +Opens a TEVault or Computer card/);
   press('tab');
   assert.equal(ui.draft, '/sign-in ');
   press('return');
