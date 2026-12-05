@@ -33,6 +33,14 @@ const DEFAULT_HANDSHAKE_TIMEOUT_MS = 60_000;
 const DEFAULT_TOOL_TIMEOUT_MS = 900_000;
 const DEFAULT_REAP_GRACE_MS = 250;
 
+// initialize parameters for a backend started for a channel opened under a run's previous mux
+// (adoptOrphanChannels): the remote CLI negotiated its session with the old backend.
+const ADOPTED_CHANNEL_INIT_PARAMS = Object.freeze({
+  protocolVersion: '2025-06-18',
+  capabilities: {},
+  clientInfo: { name: 'teharness-reattached-run', version: '1' },
+});
+
 const FATAL_TRANSPORT_CODES = new Set([
   'EPIPE',
   'ECONNRESET',
@@ -338,6 +346,10 @@ export function createReverseMcpMux({
   signal = null,
   transport = null,
   closeOnTransportError = true,
+  // Serve channels this mux never saw opened. Only a mux started for a run whose previous mux died
+  // (the hub that held it restarted) sets this: the remote CLI's MCP sessions outlived the old mux,
+  // so their next frames arrive here with no mcp.open. See adoptOrphanChannel().
+  adoptOrphanChannels = false,
 }) {
   if (!runId || typeof sendFrame !== 'function' || typeof sendClose !== 'function') {
     throw new TypeError('createReverseMcpMux requires runId, sendFrame, and sendClose');
@@ -1309,6 +1321,29 @@ export function createReverseMcpMux({
     writeToBackendStdin(backend, ch.channelId, `${outText}\n`);
   }
 
+  // A channel the remote CLI opened under this run's previous mux. Its MCP session is already
+  // initialized on the CLI side, so the backend started for it here is initialized first (the same
+  // warm bootstrap a crashed backend gets) and the CLI's next request then reaches it unchanged.
+  // The channel's server is known only when the run's catalog has exactly one server (the Knowledge
+  // catalog of a TEHarness remote turn). Otherwise the request fails at once, instead of the CLI
+  // waiting for an answer that would never come.
+  let adoptedCount = 0;
+  let framesHandled = 0;
+  function adoptOrphanChannel(channelId, payload) {
+    if (!adoptOrphanChannels || closedAll) return null;
+    const [onlyServer] = allowedServers.size === 1 ? [...allowedServers] : [];
+    const adopted = onlyServer ? tryAutoRespawnChannel(channelId, onlyServer, ADOPTED_CHANNEL_INIT_PARAMS) : null;
+    if (adopted) {
+      adoptedCount += 1;
+      return adopted;
+    }
+    recordTombstone(channelId, onlyServer || 'unknown', 'MCP_CHANNEL_NOT_RESTORED');
+    const tombstone = rejectedChannels.get(channelId);
+    if (tombstone) replyTombstoneError(channelId, tombstone, payload);
+    void notifyClose(channelId, 'MCP_CHANNEL_NOT_RESTORED');
+    return null;
+  }
+
   function replyTombstoneError(channelId, tombstone, payload) {
     const lines = String(payload || '').split('\n');
     const rpcErr = classifyCloseReason(tombstone.reason, tombstone.serverName);
@@ -1362,10 +1397,12 @@ export function createReverseMcpMux({
           return;
         }
       } else {
-        return;
+        ch = adoptOrphanChannel(channelId, payload);
+        if (!ch) return;
       }
     }
 
+    framesHandled += 1;
     ch.lineBuf += payload;
     if (ch.lineBuf.length > 4_194_304 && !ch.lineBuf.includes('\n')) {
       // Pathological oversized frame without newline: forward directly and reset buffer.
@@ -1498,6 +1535,8 @@ export function createReverseMcpMux({
       reusedCount,
       crashedCount,
       recoveredCount,
+      adoptedCount,
+      framesHandled,
       memoizedHandshakes,
       coalescedHandshakes,
       activeChannels: channels.size,

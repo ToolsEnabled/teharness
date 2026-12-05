@@ -958,6 +958,9 @@ export function createFleetHubBridge({
   // Start the hub through the supervisor in its own session, and on Linux with a systemd user
   // manager in its own transient scope, so no TEHarness stop or restart can signal it.
   async function launchIndependentHub({ ignoreUnverifiedHub = false } = {}) {
+    if (stopping || !fs.existsSync(path.dirname(supervisorSpecFile))) {
+      return { ready: false, closed: true };
+    }
     const args = hubRunArgs();
     const env = hubChildEnv();
     const scope = systemdScopePlan({ env: launchEnv, platform });

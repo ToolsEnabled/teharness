@@ -181,7 +181,13 @@ export async function runWorkerMcpMux({
   accountIdOverride,
   idleMs = 15_000,
   noOpenTimeoutMs = 180_000,
+  // 0 (or not finite) = no fixed lifetime: the mux then ends when its run's channels close, when its
+  // event stream ends, or when its owner stops it (stopWorkerMcpMux at the end of the turn).
   maxLifetimeMs = 0,
+  // Started for a run whose previous mux died (a hub restart): serve the channels that run's CLI
+  // already has open. They send no mcp.open, so the no-open stop does not apply, and a close only
+  // counts toward the idle stop for a channel this mux has served (others may still be open).
+  adoptOrphanChannels = false,
   onReady = null,
   baseEnv = process.env,
 }) {
@@ -190,6 +196,7 @@ export async function runWorkerMcpMux({
   const controller = new AbortController();
   let sawOpen = false;
   let closed = false;
+  let stopReason = null;
   let idleTimer = null;
   let noOpenTimer = null;
   let maxTimer = null;
@@ -197,6 +204,7 @@ export async function runWorkerMcpMux({
   const stop = (reason = 'worker_mux_done') => {
     if (closed) return;
     closed = true;
+    stopReason = reason;
     clearTimeout(idleTimer);
     clearTimeout(noOpenTimer);
     clearTimeout(maxTimer);
@@ -212,6 +220,7 @@ export async function runWorkerMcpMux({
     workspaceTargets,
     ownerKnowledgeAllowed,
     baseEnv,
+    adoptOrphanChannels,
     sendFrame: ({ runId: rId, channelId, data, line }) => transport.request('mcp.frame', {
       runId: rId,
       channelId,
@@ -246,8 +255,13 @@ export async function runWorkerMcpMux({
         maxTimer = setTimeout(() => stop('worker_max_lifetime'), maxLifetimeMs);
         maxTimer.unref?.();
       }
+      const servedBefore = mux.activeCount();
       mux.onPush(frame);
-      if (kind === 'mcp.close' && sawOpen && mux.activeCount() === 0) {
+      if (kind === 'mcp.frame' && adoptOrphanChannels && mux.activeCount() > 0) clearTimeout(idleTimer);
+      const idleNow = adoptOrphanChannels
+        ? kind === 'mcp.close' && mux.activeCount() < servedBefore && mux.activeCount() === 0
+        : kind === 'mcp.close' && sawOpen && mux.activeCount() === 0;
+      if (idleNow) {
         clearTimeout(idleTimer);
         idleTimer = setTimeout(() => stop('worker_idle'), idleMs);
         idleTimer.unref?.();
@@ -255,10 +269,12 @@ export async function runWorkerMcpMux({
     },
   });
 
-  noOpenTimer = setTimeout(() => {
-    if (!sawOpen) stop('worker_no_mcp_open');
-  }, noOpenTimeoutMs);
-  noOpenTimer.unref?.();
+  if (!adoptOrphanChannels) {
+    noOpenTimer = setTimeout(() => {
+      if (!sawOpen) stop('worker_no_mcp_open');
+    }, noOpenTimeoutMs);
+    noOpenTimer.unref?.();
+  }
 
   if (Number.isFinite(maxLifetimeMs) && maxLifetimeMs > 0) {
     maxTimer = setTimeout(() => stop('worker_max_lifetime'), maxLifetimeMs);
@@ -271,7 +287,11 @@ export async function runWorkerMcpMux({
     .catch(() => {})
     .finally(() => stop('worker_stream_ended'));
 
-  return { close: () => stop('manual_close'), done };
+  return {
+    close: () => stop('manual_close'),
+    done,
+    report: () => ({ runId, adoptOrphanChannels, stopReason, ...(typeof mux.stats === 'function' ? mux.stats() : {}) }),
+  };
 }
 
 const fail = (code, message = code) => {
@@ -279,6 +299,36 @@ const fail = (code, message = code) => {
   err.code = code;
   throw err;
 };
+
+// Is `pid` the detached reverse-MCP mux of `runId`? true / false; null when the process is alive but
+// its command line cannot be read on this platform (so a reused pid cannot be ruled out).
+export function detachedMuxProcessMatches(pid, runId) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || typeof runId !== 'string' || !runId) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    if (err?.code !== 'EPERM') return false;
+  }
+  if (process.platform !== 'linux') return null;
+  if (processIsZombie(pid)) return false;
+  try {
+    const argv = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+    return argv.includes('--worker-mcp-mux') && argv.includes(runId);
+  } catch {
+    return false;
+  }
+}
+
+// Linux: a process that exited but was not yet reaped by its parent still answers kill(pid, 0).
+function processIsZombie(pid) {
+  if (process.platform !== 'linux') return false;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
+  } catch {
+    return false;
+  }
+}
 const PAIR_RE = /^pair-[a-f0-9]{32}$/;
 const MAX_RESPONSE_BYTES = 1048576;
 const MAX_REQUEST_BYTES = 1048576;
@@ -814,7 +864,11 @@ export function createGuestWorkTransport({
     return null;
   }
 
-  async function spawnDetachedWorkerMux({ pairId, runId, spaceIdOverride, accountIdOverride, fence, instanceRootOverride = null, catalog = null, scope = null }) {
+  // Detached reverse-MCP mux children started by this transport, by run, so their owner can stop them.
+  const detachedMuxChildren = new Map();
+
+  // Resolves false, or { ready: true, pid } once the child reports it is subscribed.
+  async function spawnDetachedWorkerMux({ pairId, runId, spaceIdOverride, accountIdOverride, fence, instanceRootOverride = null, catalog = null, scope = null, adopt = false, maxLifetimeMs = null, ownerPid = null, reportDir = null }) {
     let catalogFile = null;
     if (catalog && typeof catalog === 'object') {
       // Hand the hub-resolved per-workspace catalog to the detached mux through a private one-shot file
@@ -841,6 +895,10 @@ export function createGuestWorkTransport({
       ...(accountIdOverride || cleanAccountId ? ['--account-id', accountIdOverride || cleanAccountId] : []),
       ...(fence ? ['--fenced-folder', fence] : []),
       ...(catalogFile ? ['--catalog-file', catalogFile] : []),
+      ...(adopt ? ['--adopt-channels'] : []),
+      ...(Number.isSafeInteger(maxLifetimeMs) && maxLifetimeMs >= 0 ? ['--max-lifetime-ms', String(maxLifetimeMs)] : []),
+      ...(Number.isSafeInteger(ownerPid) && ownerPid > 0 ? ['--owner-pid', String(ownerPid)] : []),
+      ...(typeof reportDir === 'string' && path.isAbsolute(reportDir) ? ['--report-dir', reportDir] : []),
     ];
     const childEnv = {
       ...process.env,
@@ -876,10 +934,12 @@ export function createGuestWorkTransport({
         try { child.stdout?.destroy(); } catch {}
         if (ready) {
           try { child.unref(); } catch {}
+          detachedMuxChildren.set(runId, child);
+          child.once('exit', () => { if (detachedMuxChildren.get(runId) === child) detachedMuxChildren.delete(runId); });
         } else {
           try { child.kill(); } catch {}
         }
-        resolve(Boolean(ready));
+        resolve(ready ? { ready: true, pid: Number.isSafeInteger(child.pid) ? child.pid : null } : false);
       };
       const onExit = () => finish(false);
       const onData = (chunk) => {
@@ -1003,9 +1063,10 @@ export function createGuestWorkTransport({
           instanceRootOverride: null,
           catalog,
           scope,
+          adopt: true,
         });
         return muxReady
-          ? { ok: true, runId: runId.trim(), mcpServers: names }
+          ? { ok: true, runId: runId.trim(), pid: muxReady.pid ?? null, mcpServers: names }
           : { ok: false, reason: 'mcp_mux_not_ready' };
       }
       await runWorkerMcpMux({
@@ -1025,10 +1086,64 @@ export function createGuestWorkTransport({
     }
   }
 
+  const RUN_ID_RE = /^wrun_[a-f0-9]{20}$/;
+
   const transportApi = {
     list,
     request,
     ensureWorkerMcpMux,
+    // Serve Knowledge again for a run whose mux died while its CLI kept working on the computer (the
+    // hub that started it restarted: under systemd the mux is in the hub's cgroup and is stopped with
+    // it). Same run id, so the computer's MCP frames for that run reach the new mux, which adopts the
+    // channels the CLI already has open (runWorkerMcpMux adoptOrphanChannels).
+    async attachWorkerMcpMux(pairId, {
+      runId,
+      workerMcpCatalog,
+      workerMcpScope = null,
+      spaceIdOverride,
+      accountIdOverride,
+      fencedFolderOverride,
+      maxLifetimeMs = null,
+      ownerPid = null,
+      reportDir = null,
+    } = {}) {
+      if (!PAIR_RE.test(pairId || '') || !RUN_ID_RE.test(String(runId || ''))) fail('work_request_invalid');
+      if (pairAllow && !pairAllow.has(pairId)) fail('device_workspace_not_attached');
+      if (!workerMcpCatalog || typeof workerMcpCatalog !== 'object' || !Object.keys(workerMcpCatalog).length) {
+        return { ok: false, reason: 'workspace_knowledge_catalog_missing' };
+      }
+      if (!await loadWorkerMcpSupport()) return { ok: false, reason: workerMcpLoadError || 'reverse_mcp_mux_missing_in_build' };
+      const fence = fencedFolderOverride !== undefined ? fencedFolderOverride : fencedFolder;
+      const ready = await spawnDetachedWorkerMux({
+        pairId, runId, spaceIdOverride, accountIdOverride, fence,
+        catalog: workerMcpCatalog,
+        scope: workerMcpScope && typeof workerMcpScope === 'object' ? workerMcpScope : null,
+        adopt: true,
+        maxLifetimeMs,
+        ownerPid,
+        reportDir,
+      });
+      return ready ? { ok: true, runId, pid: ready.pid ?? null } : { ok: false, reason: 'mcp_mux_not_ready' };
+    },
+    // true: that run's mux process is alive; false: it is not; null: alive but not verifiable here.
+    workerMcpMuxAlive({ runId, pid } = {}) {
+      const child = detachedMuxChildren.get(runId);
+      if (child && child.exitCode === null && child.signalCode === null && (!pid || child.pid === pid)) return true;
+      return detachedMuxProcessMatches(pid, runId);
+    },
+    // Stop a run's mux. At the end of its turn (SIGTERM) the mux closes the run's channels. A handover
+    // (SIGUSR2, where the platform has it) ends a previous mux that a new one replaces: it exits without
+    // closing the channels, which the new mux adopts. A mux this transport did not start is signalled only
+    // when its process is verified to be that run's mux.
+    stopWorkerMcpMux({ runId, pid, handover = false } = {}) {
+      const signal = handover && process.platform !== 'win32' ? 'SIGUSR2' : 'SIGTERM';
+      const child = detachedMuxChildren.get(runId);
+      if (child && child.exitCode === null && child.signalCode === null) {
+        try { child.kill(signal); return true; } catch { return false; }
+      }
+      if (detachedMuxProcessMatches(pid, runId) !== true) return false;
+      try { process.kill(pid, signal); return true; } catch { return false; }
+    },
     readFile(pairId, filePath, maxBytes = 131072, { spaceIdOverride, accountIdOverride } = {}) {
       return request('read', { path: filePath, maxBytes }, pairId, { spaceIdOverride, accountIdOverride });
     },
@@ -1087,6 +1202,22 @@ export function createGuestWorkTransport({
       knowledgeUnavailableReason = null,
       knowledgePolicy: callPolicy = undefined,
       knowledgeWhere = null,
+      // Told { runId, servers, pid } once a reverse-MCP mux serves this call's run, so the caller can
+      // keep the run id (a reattach after a hub restart re-serves the same run) and stop the mux.
+      onWorkerMcpRun = null,
+      // Lifetime of a detached mux; 0 = none (see runWorkerMcpMux). Omitted: the mux default.
+      workerMcpMaxLifetimeMs = null,
+      // A long-running owner (the TEHarness hub) binds the detached mux to its own process: the mux ends
+      // when the owner is gone, so a run outliving its hub never leaves an unowned mux behind. One-shot
+      // callers (the --dispatch CLI) leave it unset so the mux outlives them.
+      workerMcpOwnerPid = null,
+      // Absolute directory where a detached mux writes `<runId>.json` (or `<runId>-adopted.json`) when it
+      // exits: why it stopped and how many channels/calls it served. Only written if the directory already
+      // exists (never recreated after shutdown/uninstall). Nothing is written when unset.
+      workerMcpReportDir = null,
+      // The computer's freshly probed reverseMcpCapabilities (for example { gemini: true } from a
+      // Windows runtime that carries MCP for Antigravity). Never inferred for an older runtime.
+      remoteMcpCapabilities = null,
     } = {}) {
       if (!PAIR_RE.test(pairId || '') || !WORK_METHODS.includes(method)) fail('work_request_invalid');
       if (pairAllow && !pairAllow.has(pairId)) fail('device_workspace_not_attached');
@@ -1103,6 +1234,7 @@ export function createGuestWorkTransport({
       const callerSuppressed = Boolean(args) && args.mcpRunId === null;
       const isWin32GeminiSubmit = method === 'submit'
         && (args?.contract?.provider === 'gemini' || args?.contract?.provider === 'antigravity')
+        && remoteMcpCapabilities?.gemini !== true
         && registryFile
         && (() => {
           try {
@@ -1230,11 +1362,16 @@ export function createGuestWorkTransport({
                     instanceRootOverride: instanceRoot,
                     catalog: instanceRoot ? null : catalog,
                     scope: instanceRoot ? null : scope,
+                    maxLifetimeMs: workerMcpMaxLifetimeMs,
+                    ownerPid: workerMcpOwnerPid,
+                    reportDir: workerMcpReportDir,
                   });
                   if (!muxReady) {
                     knowledgeMiss = 'mcp_mux_not_ready';
                     mcpServers = undefined;
                     mcpRunId = undefined;
+                  } else if (typeof onWorkerMcpRun === 'function') {
+                    try { onWorkerMcpRun({ runId: mcpRunId, servers: [...names], pid: muxReady.pid ?? null }); } catch {}
                   }
                 } else {
                   await runWorkerMcpMux({
@@ -1420,6 +1557,9 @@ if (isCliEntrypoint(process.argv[1], import.meta.url)) {
         process.stdout.write('{"ready":false}\n');
       } else if (injected) {
         const scope = injected.scope && typeof injected.scope === 'object' ? injected.scope : null;
+        // --max-lifetime-ms: the turn's own limit, from the hub (0 = an Unlimited turn: no fixed lifetime;
+        // the hub stops this mux when the turn ends).
+        const lifetimeArg = argv.includes('--max-lifetime-ms') ? Number(get('--max-lifetime-ms')) : NaN;
         const handle = await runWorkerMcpMux({
           transport,
           pairId,
@@ -1428,10 +1568,56 @@ if (isCliEntrypoint(process.argv[1], import.meta.url)) {
           instanceRoot: null,
           workspaceTargets: scope,
           ownerKnowledgeAllowed: scope?.ownerKnowledgeAllowed !== false,
-          maxLifetimeMs: Number(process.env.TEHARNESS_REMOTE_MCP_MAX_MS) > 0 ? Number(process.env.TEHARNESS_REMOTE_MCP_MAX_MS) : 0,
+          maxLifetimeMs: Number.isSafeInteger(lifetimeArg) && lifetimeArg >= 0
+            ? lifetimeArg
+            : (Number(process.env.TEHARNESS_REMOTE_MCP_MAX_MS) > 0 ? Number(process.env.TEHARNESS_REMOTE_MCP_MAX_MS) : 0),
+          adoptOrphanChannels: argv.includes('--adopt-channels'),
           onReady: () => { process.stdout.write('{"ready":true}\n'); },
         });
+        const reportDir = argv.includes('--report-dir') ? get('--report-dir') : null;
+        // M1 fix: write only if the hub-created report directory already exists; never recreate a deleted
+        // stateDir after hub shutdown, uninstall, or test cleanup (skip silently on ENOENT).
+        const writeReport = (reason) => {
+          if (!reportDir || !path.isAbsolute(reportDir)) return;
+          try {
+            if (!fs.existsSync(reportDir)) return;
+            const name = `${runId}${argv.includes('--adopt-channels') ? '-adopted' : ''}.json`;
+            fs.writeFileSync(path.join(reportDir, name), `${JSON.stringify({ at: new Date().toISOString(), exit: reason, ...handle.report() })}\n`, { mode: 0o600 });
+          } catch {}
+        };
+        // Stopped by its owner at the end of the turn: close the channels and the backends it started.
+        const stopMux = () => {
+          handle.close();
+          writeReport('stopped');
+          setTimeout(() => process.exit(0), 2000).unref();
+        };
+        // Owner gone, or replaced by a new mux for the same run (handover): leave the run's channels open
+        // on the computer so the next mux can adopt them; closing them would end the CLI's Knowledge
+        // session. Backends see their stdin close and exit with this process.
+        const leaveChannelsOpen = (reason) => {
+          writeReport(reason);
+          process.exit(0);
+        };
+        process.once('SIGTERM', stopMux);
+        if (process.platform !== 'win32') process.once('SIGUSR2', () => leaveChannelsOpen('handover'));
+        const ownerPid = argv.includes('--owner-pid') ? Number(get('--owner-pid')) : NaN;
+        if (Number.isSafeInteger(ownerPid) && ownerPid > 0) {
+          const ownerWatch = setInterval(() => {
+            let gone = false;
+            try {
+              process.kill(ownerPid, 0);
+              gone = processIsZombie(ownerPid);
+            } catch (err) {
+              gone = err?.code !== 'EPERM';
+            }
+            if (!gone) return;
+            clearInterval(ownerWatch);
+            leaveChannelsOpen('owner_gone');
+          }, 2000);
+          ownerWatch.unref();
+        }
         await handle.done;
+        writeReport('ended');
       } else {
         const scope = parseWorkerScopeFromEnv(process.env, {
           spaceId: argv.includes('--space-id') ? get('--space-id') : null,

@@ -4,7 +4,7 @@
 # SHA256SUMS.txt, and installs into ~/.local without sudo or pre-installed Node.js.
 set -eu
 
-VERSION="${TEHARNESS_VERSION:-0.2.0}"
+VERSION="${TEHARNESS_VERSION:-0.2.1}"
 BASE_URL="${TEHARNESS_DOWNLOAD_BASE:-https://toolsenabled.ai/download/teharness/${VERSION}}"
 PREFIX="${TEHARNESS_PREFIX:-$HOME/.local}"
 
@@ -67,6 +67,21 @@ ARCHIVE="TEHarness-${VERSION}-${TARGET}.tar.gz"
 STEM="TEHarness-${VERSION}-${TARGET}"
 BASE_URL="${BASE_URL%/}"
 
+# HTTPS only. Plain HTTP is accepted solely for a loopback test server (the native qualification serves the bundle
+# on 127.0.0.1); redirects may only go to HTTPS, so a download can never be downgraded on the way.
+case "$BASE_URL" in
+  *@*) CURL_PROTO="" ;;
+  https://*) CURL_PROTO="=https" ;;
+  http://127.0.0.1|http://127.0.0.1:[0-9]*|http://127.0.0.1/*) CURL_PROTO="=http" ;;
+  http://localhost|http://localhost:[0-9]*|http://localhost/*) CURL_PROTO="=http" ;;
+  http://\[::1\]|http://\[::1\]:[0-9]*|http://\[::1\]/*) CURL_PROTO="=http" ;;
+  *) CURL_PROTO="" ;;
+esac
+if [ -z "$CURL_PROTO" ]; then
+  echo "Refusing to download from ${BASE_URL}: an https:// URL is required (plain http only for a loopback test server)." >&2
+  exit 1
+fi
+
 if ! command -v curl >/dev/null 2>&1; then
   echo "curl is required to download TEHarness." >&2
   exit 1
@@ -88,14 +103,14 @@ cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT HUP INT TERM
 
 echo "Downloading TEHarness ${VERSION} (${TARGET})..."
-curl -fsSL --proto '=https,http' -o "$TMP/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
+curl -fsSL --proto "$CURL_PROTO" --proto-redir '=https' -o "$TMP/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
 EXPECTED=$(awk -v f="$ARCHIVE" '$2 == f || $2 == "*" f { print $1; exit }' "$TMP/SHA256SUMS.txt")
 if [ -z "$EXPECTED" ]; then
   echo "Refusing to install: ${ARCHIVE} not listed in SHA256SUMS.txt" >&2
   exit 1
 fi
 
-curl -fsSL --proto '=https,http' -o "$TMP/$ARCHIVE" "${BASE_URL}/${ARCHIVE}"
+curl -fsSL --proto "$CURL_PROTO" --proto-redir '=https' -o "$TMP/$ARCHIVE" "${BASE_URL}/${ARCHIVE}"
 ACTUAL=$(sha256_of "$TMP/$ARCHIVE")
 if [ "$ACTUAL" != "$EXPECTED" ]; then
   echo "Refusing to install: SHA-256 mismatch for ${ARCHIVE}" >&2

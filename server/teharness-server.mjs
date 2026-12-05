@@ -63,7 +63,7 @@ import { createConnectHub } from './lib/connect-hub.mjs';
 import { createPasskeySharingManager, normalizeWorkspacePasskeyPolicy } from './lib/passkey-sharing.mjs';
 import { createFleetHubBridge } from './lib/fleet-hub-bridge.mjs';
 import { createWorkerRestartVerifier } from './lib/worker-restart-verifier.mjs';
-import { createGuestWorkTransport, remoteKnowledgePolicy, KNOWLEDGE_UNAVAILABLE_CODE, knowledgeMissNotice, knowledgeUnavailableMessage } from './vendor/fleet/connected-computer/guest-connected-work.mjs';
+import { createGuestWorkTransport, remoteKnowledgePolicy, KNOWLEDGE_UNAVAILABLE_CODE, knowledgeMissNotice, knowledgeUnavailableMessage, isTransportFailureCode } from './vendor/fleet/connected-computer/guest-connected-work.mjs';
 import { buildRemoteTurnMcpCatalog, knowledgeCapableOnConnect } from './lib/remote-turn-knowledge.mjs';
 import { isAutoComputerSelection, selectAutoLeadComputer, selectAutoWorkerComputer } from './lib/auto-worker-placement.mjs';
 import { createLocalTeloginsStore, detectCliOnPath, refreshCliPathCacheAsync, isSafeCliCommand, DEFAULT_TECI_API_URL } from './lib/telogins-local.mjs';
@@ -138,6 +138,7 @@ import {
 } from './lib/approvals.mjs';
 import {
   interruptMessage,
+  interruptWorker,
   finalizeAssistantToolEvents,
   noteRestart,
   reconcileRestart,
@@ -2114,11 +2115,185 @@ function createOwnedServer(options, stateDir, owner) {
 
   // How recent the Connect computer's "still running" answer must be to count as a heartbeat.
   const CONNECT_REMOTE_ALIVE_WINDOW_MS = 60_000;
+  // Connect runtime 2.1.28+ re-runs a turn that its own restart cut off when the hub's next poll arrives
+  // within 2 minutes, so a computer that stops answering is not treated as lost before that window passes.
+  const CONNECT_RUNTIME_RECOVERY_MS = 135_000;
   function connectContractStillRunning(contract) {
     if (!contract || typeof contract !== 'object') return false;
     if (String(contract.status || '').toLowerCase() !== 'in_progress') return false;
     const exec = String(contract.execution?.status || '').toLowerCase();
     return !['failed', 'completed', 'paused', 'cancelled', 'stopped'].includes(exec);
+  }
+
+  // Where a Connect run's mux writes its exit report (why it stopped, channels adopted, frames served).
+  // Created once by the hub on start (never recreated by detached muxes after hub close/uninstall).
+  function connectMuxReportDir() {
+    return path.join(stateDir, 'connect-mux');
+  }
+
+  function ensureConnectMuxReportDir() {
+    try {
+      fs.mkdirSync(connectMuxReportDir(), { recursive: true, mode: 0o700 });
+    } catch {}
+  }
+
+  // Keep the newest 200 mux reports.
+  function pruneConnectMuxReports() {
+    try {
+      const dir = connectMuxReportDir();
+      const files = fs.readdirSync(dir).filter((name) => /^wrun_[a-f0-9]{20}(-adopted)?\.json$/.test(name))
+        .map((name) => ({ name, at: fs.statSync(path.join(dir, name)).mtimeMs }))
+        .sort((a, b) => b.at - a.at);
+      for (const file of files.slice(200)) fs.rmSync(path.join(dir, file.name), { force: true });
+    } catch {}
+  }
+
+  // Lifetime of the reverse-MCP mux that serves a Connect turn's Knowledge: the turn's own limit plus a
+  // margin, and none for an Unlimited turn (that mux is stopped when the turn ends; see stopConnectRunKnowledge).
+  function connectMuxLifetimeMs(turnLimitMs) {
+    return Number.isFinite(turnLimitMs) && turnLimitMs > 0 ? Math.round(turnLimitMs + 15 * 60_000) : 0;
+  }
+
+  // Look up a contract this hub started on a Connect computer before it restarted. A transport failure
+  // (computer or broker not answering) is retried and reported as `unreachable`; the computer refusing
+  // the lookup twice (the runtime answers an unknown contract id with a refusal) is `missing`.
+  async function inspectSavedConnectContract({ useDirect, transport, pairId, contractId, idempotencyKey = '', shouldStop = () => false }) {
+    const unwrap = (data) => (data?.contract && typeof data.contract === 'object' && typeof data.contract.contractId === 'string' ? data.contract : data);
+    let refusals = 0;
+    for (const waitMs of [0, 2000, 5000, 10_000, 15_000]) {
+      if (waitMs) {
+        await new Promise((resolve) => { const t = setTimeout(resolve, waitMs); t.unref?.(); });
+      }
+      if (closing || shouldStop()) return { stopped: true };
+      try {
+        if (useDirect) {
+          const saved = unwrap(await transport.call(pairId, 'inspect', {
+            ...(contractId ? { contractId } : { idempotencyKey }),
+            waitMs: 0,
+          }, { timeoutMs: 25_000 }));
+          if (saved && ((contractId && saved.contractId === contractId) || (!contractId && saved.status))) {
+            return { contract: saved };
+          }
+          refusals += 1;
+        } else {
+          const insp = await fleetHubBridge.inspectContract({ contractId: contractId || '', idempotencyKey: idempotencyKey || '', timeoutSec: 25 });
+          const saved = insp.ok ? unwrap(insp.data) : null;
+          if (saved && ((contractId && saved.contractId === contractId) || (!contractId && saved.status))) {
+            return { contract: saved };
+          }
+          if (insp.ok) refusals += 1;
+        }
+      } catch (err) {
+        if (!isTransportFailureCode(err?.code)) refusals += 1;
+      }
+      if (refusals >= 2) return { missing: true };
+    }
+    return { unreachable: true };
+  }
+
+  // Knowledge for a Connect run that this hub re-adopts after a restart. A previous mux still alive is
+  // waited out and handed over (SIGUSR2: exits without closing channels) so two muxes never serve one run.
+  async function restoreConnectRunKnowledge({ lead, worker, runIdOverride = null, transport, pairId, remoteName, maxLifetimeMs }) {
+    const runId = runIdOverride || worker?.mcpRunId || worker?.restartDispatch?.mcpRunId || null;
+    if (!runId) return { ok: true, how: 'none' };
+    if (!transport || (typeof transport.attachWorkerMcpMux !== 'function' && typeof transport.ensureWorkerMcpMux !== 'function')) {
+      return { ok: false, reason: 'reattach_not_supported_by_transport' };
+    }
+    const aliveNow = () => (typeof transport.workerMcpMuxAlive === 'function' ? transport.workerMcpMuxAlive({ runId, pid: worker?.mcpMuxPid }) : false);
+    const pause = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); t.unref?.(); });
+    for (let waited = 0; aliveNow() !== false && waited < 6000; waited += 500) await pause(500);
+    if (aliveNow() === true) {
+      transport.stopWorkerMcpMux?.({ runId, pid: worker?.mcpMuxPid, handover: true });
+      for (let waited = 0; aliveNow() === true && waited < 4000; waited += 250) await pause(250);
+      if (aliveNow() === true) return { ok: false, reason: 'previous_mcp_mux_still_running' };
+    }
+    const knowledgeOpts = remoteTurnKnowledgeOptions(lead, remoteName);
+    if (!knowledgeOpts.workerMcpCatalog) return { ok: false, reason: knowledgeOpts.knowledgeUnavailableReason || 'workspace_knowledge_unresolved' };
+    try {
+      const attached = typeof transport.attachWorkerMcpMux === 'function'
+        ? await transport.attachWorkerMcpMux(pairId, {
+            runId,
+            workerMcpCatalog: knowledgeOpts.workerMcpCatalog,
+            workerMcpScope: knowledgeOpts.workerMcpScope,
+            maxLifetimeMs,
+            ownerPid: process.pid,
+            reportDir: connectMuxReportDir(),
+          })
+        : await transport.ensureWorkerMcpMux(pairId, {
+            runId,
+            detachedWorkerMux: true,
+            ...knowledgeOpts,
+          });
+      return attached?.ok ? { ok: true, how: 'reattached', pid: attached.pid ?? null } : { ok: false, reason: attached?.reason || 'mcp_mux_not_ready' };
+    } catch (err) {
+      return { ok: false, reason: `mcp_mux_failed:${String(err?.code || err?.message || 'error').slice(0, 80)}` };
+    }
+  }
+
+  function stopConnectRunKnowledge(worker, runIdOverride = null, pidOverride = null) {
+    const runId = runIdOverride || worker?.mcpRunId;
+    if (!runId) return;
+    try {
+      getDirectConnectWorkTransport()?.stopWorkerMcpMux?.({ runId, pid: pidOverride ?? worker?.mcpMuxPid });
+    } catch {}
+  }
+
+  // A Connect lead turn interrupted by a hub restart that will not be continued still has its contract
+  // running on the computer, where nothing would collect its answer: stop it there.
+  async function cancelOrphanedConnectTurn(lead, worker, reason, { force = false } = {}) {
+    if (!worker || worker.placement !== 'connect' || worker.connectRoute?.kind !== 'lead'
+      || (!force && (worker.reattachedBy || worker.connectRecoveredBy))
+      || typeof worker.contractId !== 'string' || !worker.contractId || worker.connectOrphanStoppedAt) return;
+    worker.connectOrphanStoppedAt = nowIso();
+    const transport = getDirectConnectWorkTransport();
+    let pairId = worker.connectRoute?.pairId || (String(worker.computerId || '').startsWith('pair-') ? worker.computerId : null);
+    if (!pairId) {
+      const comp = await resolveConnectWorkerComputer(worker.computerId).catch(() => null);
+      pairId = comp?.connectedPairId || null;
+    }
+    let stopped = false;
+    for (let attempt = 0; attempt < 3 && !stopped && !closing; attempt += 1) {
+      if (attempt) await new Promise((resolve) => { const t = setTimeout(resolve, 20_000); t.unref?.(); });
+      try {
+        if (worker.connectRoute?.direct && transport && pairId) {
+          await transport.call(pairId, 'cancel', { contractId: worker.contractId, reason }, { timeoutMs: 20_000 });
+          stopped = true;
+        } else if (fleetHubBridge.enabled) {
+          stopped = Boolean((await fleetHubBridge.cancelContract({ contractId: worker.contractId, reason }))?.ok);
+        } else {
+          break;
+        }
+      } catch {}
+    }
+    worker.logs ??= [];
+    worker.logs.push(stopped
+      ? `[connect] ${reason}: stopped ${worker.contractId} on ${worker.computerName || worker.computerId}.`
+      : `[connect] ${reason}: could not stop ${worker.contractId} on ${worker.computerName || worker.computerId}; it may still be running there.`);
+    stopConnectRunKnowledge(worker);
+    if (!closing) {
+      saveState();
+      broadcast('state');
+    }
+  }
+
+  // Follow connectRecoveryOf so a second hub restart before the recovered attempt looked at its saved
+  // contract still finds the original contract and prevents duplicate dispatch or false orphan cancellation.
+  function savedConnectWorkerForMessage(lead, messageId, { requireRestart = false, exclude = null } = {}) {
+    const message = messageId ? lead.messages?.find((row) => row.id === messageId) : null;
+    if (!message?.workerId || (requireRestart && message.turnStatus !== RESTART_STATUS)) return null;
+    const byId = (id) => (lead.workers || []).find((row) => row.id === id && row !== exclude) || null;
+    let worker = byId(message.workerId);
+    for (let hops = 0; worker && hops < 8; hops += 1) {
+      if (worker.placement !== 'connect') return null;
+      if (typeof worker.contractId === 'string' && worker.contractId) return worker;
+      worker = worker.connectRecoveryOf ? byId(worker.connectRecoveryOf) : null;
+    }
+    return null;
+  }
+
+  function cancelOrphanedConnectTurnForMessage(lead, messageId, reason) {
+    const worker = savedConnectWorkerForMessage(lead, messageId);
+    if (worker) void cancelOrphanedConnectTurn(lead, worker, reason).catch(console.error);
   }
 
   function isConnectWorkComputerEligible(comp) {
@@ -2306,6 +2481,21 @@ function createOwnedServer(options, stateDir, owner) {
     return hold;
   }
 
+  // What the Connect computer's runtime last said it carries over reverse-MCP ({ gemini: true } on a Windows
+  // runtime 2.1.27+), from a probe no older than ten minutes. Missing or stale means "not carried".
+  const CONNECT_CAPABILITY_MAX_AGE_MS = 10 * 60_000;
+  const connectReverseMcpByPair = new Map();
+  function connectReverseMcpCapabilities(connectComp) {
+    const pairId = connectComp?.connectedPairId;
+    const probed = pairId ? connectReverseMcpByPair.get(pairId) : null;
+    if (probed && Date.now() - probed.at <= CONNECT_CAPABILITY_MAX_AGE_MS) return probed.caps;
+    const cache = computerResourcesCache;
+    if (!cache || Date.now() - cache.atMs > CONNECT_CAPABILITY_MAX_AGE_MS) return null;
+    const byId = cache.body?.resourcesById || {};
+    const res = [pairId, connectComp?.computerId].filter(Boolean).map((id) => byId[id]).find((row) => row && typeof row === 'object');
+    return res?.reverseMcpCapabilities || null;
+  }
+
   async function connectComputerProviders(connectComp, provider) {
     const cached = connectWorkerProviders(connectComp);
     if (!provider || cached.has(provider) || !connectComp?.connectedPairId) return cached;
@@ -2318,6 +2508,7 @@ function createOwnedServer(options, stateDir, owner) {
         && device.workAllowed && (!connectComp.folder || device.folder === connectComp.folder));
       if (!fresh) return cached;
       connectProviderHealthByPair.set(connectComp.connectedPairId, fresh.providerHealth || {});
+      connectReverseMcpByPair.set(connectComp.connectedPairId, { at: Date.now(), caps: fresh.reverseMcpCapabilities || null });
       fleetHubBridge.recordPeerCapabilities([fresh]);
       return connectWorkerProviders(fresh);
     } catch {
@@ -2508,12 +2699,23 @@ function createOwnedServer(options, stateDir, owner) {
       activeConnectWorkers.delete(workerId);
       entry.releaseCli?.();
     }
+    // A worker still being reattached after a hub restart has no poll entry yet.
+    if (w?.connectReattach) {
+      w.connectReattach.pending = false;
+      delete w.connectReattach;
+      w.statusLine = '';
+    }
     const cid = entry?.contractId || w?.contractId || null;
+    const directTransport = !entry && w?.connectRoute?.direct && w.connectRoute.pairId && !isTerminalWorkerStatus(w.status)
+      ? getDirectConnectWorkTransport() : null;
     if (cid && typeof entry?.cancelDirect === 'function') {
       await entry.cancelDirect(reason).catch(() => null);
+    } else if (cid && directTransport) {
+      await directTransport.call(w.connectRoute.pairId, 'cancel', { contractId: cid, reason }, { timeoutMs: 20_000 }).catch(() => null);
     } else if (cid && fleetHubBridge.enabled) {
       await fleetHubBridge.cancelContract({ contractId: cid, reason }).catch(() => null);
     }
+    if (w) stopConnectRunKnowledge(w);
     if (w) {
       w.status = 'stopped';
       w.error = reason;
@@ -2581,6 +2783,7 @@ function createOwnedServer(options, stateDir, owner) {
       if (matched) {
         providerComputer = matched;
         fleetHubBridge.recordPeerCapabilities([matched]);
+        connectReverseMcpByPair.set(connectComp.connectedPairId, { at: Date.now(), caps: matched.reverseMcpCapabilities || null });
       } else {
         providerComputer = matched;
       }
@@ -2796,16 +2999,18 @@ function createOwnedServer(options, stateDir, owner) {
       return { ok: false, status: 503, error: 'fleet_disabled', message: w.error };
     }
 
-    const entry = { workerId: wid, leadId: lead.id, contractId: null, startedAt, cancelled: false, pollTimer: null, releaseCli: releaseConnectSlot, cancelDirect: null };
+    const entry = { workerId: wid, leadId: lead.id, worker: w, contractId: null, startedAt, cancelled: false, pollTimer: null, releaseCli: releaseConnectSlot, cancelDirect: null };
     activeConnectWorkers.set(wid, entry);
     const finish = () => {
       activeConnectWorkers.delete(wid);
       releaseConnectSlot();
+      stopConnectRunKnowledge(w);
       delete w.restartDispatch;
       if (delegation) deliverWorkerResultToLead(lead, w);
       saveState();
       broadcast('state', fullSnapshot());
     };
+    w.connectStartedAt = new Date(startedAt).toISOString();
     let contract = buildConnectWorkerContract({
       objective,
       computerId: connectComp.computerId,
@@ -2830,12 +3035,15 @@ function createOwnedServer(options, stateDir, owner) {
         let usedDirect = false;
         let subOk = false;
         let cObj = {};
+        let pendingMcpRun = null;
+        let submitMcpRunId = null;
         if (canUseDirectTransport) {
           try {
             const knowledgeOpts = remoteTurnKnowledgeOptions(lead, computerName);
             let effectiveWorkerProvider = provider;
             let effectiveWorkerModel = model;
-            const capable = knowledgeCapableOnConnect(effectiveWorkerProvider, connectComp.platform);
+            const reverseMcpCapabilities = connectReverseMcpCapabilities(connectComp);
+            const capable = knowledgeCapableOnConnect(effectiveWorkerProvider, connectComp.platform, { reverseMcpCapabilities });
             if (!capable.ok) {
               // Mirror direct lead turns: when strict Knowledge cannot attach to this provider on this Connect OS
               // (e.g. Windows Gemini/Antigravity), substitute an available Knowledge-capable provider on the peer
@@ -2866,20 +3074,22 @@ function createOwnedServer(options, stateDir, owner) {
               mode,
               folder,
             });
-            const submitMcpRunId = knowledgeOpts.workerMcpCatalog
+            submitMcpRunId = (knowledgeOpts.workerMcpCatalog
+              && (typeof directTransport.attachWorkerMcpMux === 'function' || typeof directTransport.ensureWorkerMcpMux === 'function'))
               ? `wrun_${crypto.randomBytes(10).toString('hex')}`
               : null;
-            if (submitMcpRunId) {
-              w.mcpRunId = submitMcpRunId;
-              if (w.restartDispatch) w.restartDispatch.mcpRunId = submitMcpRunId;
-            }
             const submitDirect = (key, contractPayload) => directTransport.call(directPairId, 'submit', {
               idempotencyKey: key,
               contract: contractPayload,
             }, {
               detachedWorkerMux: true,
               timeoutMs: 180_000,
+              workerMcpMaxLifetimeMs: connectMuxLifetimeMs(turnTimeoutMs(normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec))),
+              remoteMcpCapabilities: reverseMcpCapabilities,
               ...(submitMcpRunId ? { mcpRunId: submitMcpRunId } : {}),
+              onWorkerMcpRun: (info) => { pendingMcpRun = info; },
+              workerMcpOwnerPid: process.pid,
+              workerMcpReportDir: connectMuxReportDir(),
               ...knowledgeOpts,
             });
             let candidate = {};
@@ -2927,7 +3137,22 @@ function createOwnedServer(options, stateDir, owner) {
           }
           subOk = Boolean(sub.ok);
         }
-        if (entry.cancelled || closing) return;
+        if (entry.cancelled || closing) {
+          // Minor #1 fix: if an operator Stop landed while submit was in flight, cancel the newly
+          // accepted contract remotely and stop its mux so nothing runs orphaned on the computer.
+          if (entry.cancelled && !closing) {
+            const acceptedId = cObj?.contractId || null;
+            if (acceptedId) {
+              if (usedDirect && directTransport && directPairId) {
+                await directTransport.call(directPairId, 'cancel', { contractId: acceptedId, reason: 'Stopped by operator' }, { timeoutMs: 20_000 }).catch(() => null);
+              } else if (fleetHubBridge.enabled) {
+                await fleetHubBridge.cancelContract({ contractId: acceptedId, reason: 'Stopped by operator' }).catch(() => null);
+              }
+            }
+            stopConnectRunKnowledge(w, pendingMcpRun?.runId || submitMcpRunId || null, pendingMcpRun?.pid ?? null);
+          }
+          return;
+        }
         const contractId = cObj.contractId || null;
         if (!subOk && !contractId) {
           w.status = 'failed';
@@ -2951,6 +3176,14 @@ function createOwnedServer(options, stateDir, owner) {
           w.restartDispatch.usedDirect = usedDirect;
           if (directPairId) w.restartDispatch.pairId = directPairId;
         }
+        w.connectRoute = { kind: 'worker', direct: usedDirect, pairId: usedDirect ? directPairId : null, idempotencyKey: activeIdempotencyKey };
+        w.connectAcceptedAt = nowIso();
+        const effectiveMcpRunId = pendingMcpRun?.runId || submitMcpRunId || null;
+        if (usedDirect && effectiveMcpRunId) {
+          w.mcpRunId = effectiveMcpRunId;
+          w.mcpMuxPid = pendingMcpRun?.pid ?? null;
+          if (w.restartDispatch) w.restartDispatch.mcpRunId = effectiveMcpRunId;
+        }
         w.logs.push(`[connect] Contract ${contractId || activeIdempotencyKey} accepted (${cObj.status || 'in_progress'}) on ${computerName}.`);
         saveState();
         broadcast('state', fullSnapshot());
@@ -2960,7 +3193,7 @@ function createOwnedServer(options, stateDir, owner) {
         const workerTurnMs = turnTimeoutMs(normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec));
         const deadlineMs = Number.isFinite(workerTurnMs) ? Date.now() + Math.max(60_000, workerTurnMs) : Infinity;
         // Without a deadline, a computer that stops answering must still end the worker.
-        const lostContactMs = Math.max(REMOTE_LEASE_MS + 5000,
+        const lostContactMs = Math.max(REMOTE_LEASE_MS + 5000, CONNECT_RUNTIME_RECOVERY_MS,
           resolveLaunchLimits(state, { workspaceId: lead.workspaceId, computerId: displayComputerId }).remoteFallbackSec * 1000);
         let lastAnswerAt = Date.now();
         const endRemoteContract = async (reason) => {
@@ -5848,10 +6081,22 @@ function createOwnedServer(options, stateDir, owner) {
       lead.demoAutoRouteBusy && worker.id === demoWorkers[lead.id]
         && worker.status === 'running' && !worker.restartDispatch && lead.inflight?.workerId !== worker.id));
     for (const worker of samples) worker.status = 'preview';
+    // A Connect worker's contract runs on the Connect computer, not in this hub, and a hub restart neither
+    // stops nor repeats it. Keep those workers running and follow their contracts again after startup
+    // (reattachPendingConnectWorker) instead of reporting them failed while the work goes on unobserved.
+    const detached = state.leads.flatMap((lead) => (lead.workers || []).filter((worker) =>
+      worker.placement === 'connect' && worker.status === 'running' && worker.connectRoute?.kind === 'worker'
+        && typeof worker.contractId === 'string' && worker.contractId && lead.inflight?.workerId !== worker.id));
+    for (const worker of detached) worker.status = 'connect-detached';
     try {
       reconcileRestart(state, savedMode, unresolvedRuns);
     } finally {
       for (const worker of samples) worker.status = 'running';
+      for (const worker of detached) {
+        worker.status = 'running';
+        worker.connectReattach = { pending: true, at: nowIso() };
+        worker.statusLine = `Reconnecting to ${worker.computerName || worker.computerId} after the hub restart…`;
+      }
     }
   }
 
@@ -5933,6 +6178,24 @@ function createOwnedServer(options, stateDir, owner) {
     await publishRestartEvents();
     if (closing) return;
     runtimeReady = true;
+    ensureConnectMuxReportDir();
+    pruneConnectMuxReports();
+    for (const lead of state.leads) {
+      for (const worker of lead.workers || []) {
+        if (worker.connectReattach?.pending) void reattachPendingConnectWorker(lead, worker).catch(console.error);
+      }
+      // A Connect lead turn interrupted by this restart that will not be continued still has its contract
+      // running on the computer. Stop it there.
+      const resumed = new Set((lead.queue || []).map((item) => item.resumeFromMessageId).filter(Boolean));
+      const followed = new Set([...resumed].map((id) => savedConnectWorkerForMessage(lead, id)?.id).filter(Boolean));
+      for (const message of lead.messages || []) {
+        if (message.turnStatus !== RESTART_STATUS || !message.workerId || resumed.has(message.id)) continue;
+        const worker = (lead.workers || []).find((row) => row.id === message.workerId);
+        if (worker?.connectRoute?.kind === 'lead' && worker.interruptionReason === RESTART_STATUS && !followed.has(worker.id)) {
+          void cancelOrphanedConnectTurn(lead, worker, 'Interrupted turn was not resumed after the hub restart').catch(console.error);
+        }
+      }
+    }
     resumeSubscriptionWork();
     if (state.execMode === 'preview') state.leads.forEach(scheduleLeadQueue);
     for (const lead of state.leads) {
@@ -6422,33 +6685,20 @@ function createOwnedServer(options, stateDir, owner) {
     if (!canUseDirect && !fleetHubBridge.enabled) {
       return { ok: false, reason: 'connect_transport_unavailable' };
     }
-    let d = null;
-    for (let attempt = 0; attempt < 2 && !d; attempt += 1) {
-      if (attempt > 0) await new Promise((r) => setTimeout(r, 400));
-      try {
-        if (canUseDirect) {
-          const rawInsp = await directTransport.call(directPairId, 'inspect', {
-            ...(contractId ? { contractId } : { idempotencyKey }),
-            waitMs: 500,
-          }, { timeoutMs: 20_000 });
-          d = unwrapConnectContract(rawInsp);
-        } else {
-          const insp = await fleetHubBridge.inspectContract({
-            contractId: contractId || '',
-            idempotencyKey: idempotencyKey || '',
-            timeoutSec: 20,
-          });
-          d = insp.ok ? unwrapConnectContract(insp.data) : null;
-        }
-      } catch {
-        d = null;
-      }
-      if (!d?.status) d = null;
-    }
+    const saved = await inspectSavedConnectContract({
+      useDirect: canUseDirect,
+      transport: directTransport,
+      pairId: directPairId,
+      contractId,
+      idempotencyKey,
+    });
+    if (saved.stopped) return { ok: false, reason: 'hub_closing' };
+    if (saved.missing) return { ok: false, reason: 'remote_contract_not_found' };
+    const d = saved.contract || (saved.unreachable && contractId ? { contractId, status: 'in_progress' } : null);
     const st = String(d?.status || '').toLowerCase();
     if (!st) return { ok: false, reason: 'remote_contract_not_found' };
 
-    const startedAtMs = Date.parse(w.restartDispatch?.startedAt || '') || Date.now();
+    const startedAtMs = Date.parse(w.connectStartedAt || w.restartDispatch?.startedAt || '') || Date.now();
     const resolvedContractId = d.contractId || contractId || null;
     if (resolvedContractId) w.contractId = resolvedContractId;
 
@@ -6457,30 +6707,32 @@ function createOwnedServer(options, stateDir, owner) {
       return { ok: true, mode: 'harvested', status: st, contractId: resolvedContractId };
     }
 
-    // Restore reverse-MCP Knowledge mux for the still-running contract so a hub restart never leaves
-    // the remote Connect worker running blind under strict policy.
+    // Restore reverse-MCP Knowledge mux for the still-running contract (adopting open CLI channels +
+    // clean SIGUSR2 handover from any previous mux) so a hub restart never leaves it blind under strict policy.
     const savedRunId = mcpRunId || w.mcpRunId || w.restartDispatch?.mcpRunId || null;
-    if (canUseDirect && savedRunId && typeof directTransport.ensureWorkerMcpMux === 'function') {
-      const knowledgeOpts = remoteTurnKnowledgeOptions(lead, computerName);
-      if (knowledgeOpts.workerMcpCatalog) {
-        const restored = await directTransport.ensureWorkerMcpMux(directPairId, {
-          runId: savedRunId,
-          detachedWorkerMux: true,
-          ...knowledgeOpts,
-        }).catch((err) => ({ ok: false, reason: String(err?.message || 'mux_restore_error') }));
-        if (restored?.ok) {
-          w.mcpRunId = savedRunId;
-          w.logs = [...(w.logs || []), `[connect] Restored reverse-MCP Knowledge mux (${savedRunId}) for reattached contract ${resolvedContractId || idempotencyKey}.`].slice(-40);
-        } else if (knowledgeOpts.knowledgePolicy !== 'notice') {
-          if (resolvedContractId) {
-            await directTransport.call(directPairId, 'cancel', {
-              contractId: resolvedContractId,
-              reason: 'Reverse-MCP Knowledge mux could not be restored after hub restart',
-            }, { timeoutMs: 20_000 }).catch(() => null);
-          }
-          w.logs = [...(w.logs || []), `[connect] Knowledge mux restore failed (${restored?.reason || 'unavailable'}) under strict policy; cancelling blind contract to re-dispatch with Knowledge.`].slice(-40);
-          return { ok: false, reason: 'knowledge_mux_restore_failed' };
+    if (canUseDirect && savedRunId) {
+      const restored = await restoreConnectRunKnowledge({
+        lead,
+        worker: w,
+        runIdOverride: savedRunId,
+        transport: directTransport,
+        pairId: directPairId,
+        remoteName: computerName,
+        maxLifetimeMs: connectMuxLifetimeMs(turnTimeoutMs(normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec))),
+      });
+      if (restored?.ok) {
+        w.mcpRunId = savedRunId;
+        if (restored.how === 'reattached') w.mcpMuxPid = restored.pid ?? null;
+        w.logs = [...(w.logs || []), `[connect] Restored reverse-MCP Knowledge mux (${savedRunId}) for reattached contract ${resolvedContractId || idempotencyKey}.`].slice(-40);
+      } else if (remoteKnowledgePolicy(options.remoteKnowledgePolicy) !== 'notice') {
+        if (resolvedContractId) {
+          await directTransport.call(directPairId, 'cancel', {
+            contractId: resolvedContractId,
+            reason: 'Reverse-MCP Knowledge mux could not be restored after hub restart',
+          }, { timeoutMs: 20_000 }).catch(() => null);
         }
+        w.logs = [...(w.logs || []), `[connect] Knowledge mux restore failed (${restored?.reason || 'unavailable'}) under strict policy; cancelling blind contract to re-dispatch with Knowledge.`].slice(-40);
+        return { ok: false, reason: 'knowledge_mux_restore_failed' };
       }
     }
 
@@ -6528,7 +6780,7 @@ function createOwnedServer(options, stateDir, owner) {
 
     const workerTurnMs = turnTimeoutMs(normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec));
     const deadlineMs = Number.isFinite(workerTurnMs) ? Date.now() + Math.max(60_000, workerTurnMs) : Infinity;
-    const lostContactMs = Math.max(REMOTE_LEASE_MS + 5000,
+    const lostContactMs = Math.max(REMOTE_LEASE_MS + 5000, CONNECT_RUNTIME_RECOVERY_MS,
       resolveLaunchLimits(state, { workspaceId: lead.workspaceId, computerId: w.computerId }).remoteFallbackSec * 1000);
     let lastAnswerAt = Date.now();
     let lastRevision = Number.isSafeInteger(d?.revision) ? d.revision : 0;
@@ -6536,6 +6788,7 @@ function createOwnedServer(options, stateDir, owner) {
     const finishReattached = (outcomeDoc) => {
       activeConnectWorkers.delete(w.id);
       releaseSlot();
+      stopConnectRunKnowledge(w);
       applyConnectWorkerOutcome(lead, w, outcomeDoc, computerName, startedAtMs);
     };
 
@@ -6587,6 +6840,219 @@ function createOwnedServer(options, stateDir, owner) {
     return { ok: true, mode: 'reattached', status: st, contractId: resolvedContractId };
   }
 
+  // Reattach a Connect worker kept running across hub restart (worker.connectReattach.pending).
+  async function reattachPendingConnectWorker(lead, w) {
+    const record = w.connectReattach;
+    if (!record?.pending) return;
+    const stillWanted = () => !closing && state.leads.includes(lead) && (lead.workers || []).includes(w)
+      && w.connectReattach === record && record.pending;
+    const computerName = w.computerName || displayComputerName(w.computerId);
+    const giveUp = (reason) => {
+      if (!stillWanted()) return;
+      record.pending = false;
+      delete w.connectReattach;
+      delete w.restartDispatch;
+      interruptWorker(w);
+      w.statusLine = '';
+      w.error = `${RESTART_NOTE} ${reason}`;
+      w.logs = [...(w.logs || []), `[connect] ${reason}`].slice(-40);
+      noteRestart(state, lead, 'worker_lost_on_restart', `${lead.name} · ${w.name || w.id}: ${RESTART_NOTE} ${reason}`,
+        { workerId: w.id, willResume: false });
+      publishRestartEvents().catch(console.error);
+      if (w.dispatchSource === 'lead') deliverWorkerResultToLead(lead, w);
+      saveState();
+      broadcast('state');
+    };
+    const lostContactMs = Math.max(REMOTE_LEASE_MS + 5000, CONNECT_RUNTIME_RECOVERY_MS,
+      resolveLaunchLimits(state, { workspaceId: lead.workspaceId, computerId: w.computerId }).remoteFallbackSec * 1000);
+    // Wait for the Connect catalog to load in the background after restart.
+    let connectComp = null;
+    const lookupUntil = Date.now() + lostContactMs;
+    while (stillWanted()) {
+      connectComp = await resolveConnectWorkerComputer(w.computerId).catch(() => null);
+      if (connectComp || Date.now() >= lookupUntil) break;
+      await new Promise((resolve) => { const t = setTimeout(resolve, 1000); t.unref?.(); });
+    }
+    if (!stillWanted()) return;
+    if (!connectComp) {
+      giveUp(`${computerName} is not connected to this hub, so ${w.contractId} could not be followed after the restart.`);
+      return;
+    }
+    const directTransport = getDirectConnectWorkTransport();
+    const directPairId = w.connectRoute?.pairId || connectComp.connectedPairId
+      || (String(w.computerId || '').startsWith('pair-') ? w.computerId : null);
+    const usedDirect = Boolean(w.connectRoute?.direct && directTransport && directPairId);
+    if (!usedDirect && !fleetHubBridge.enabled) {
+      giveUp(`The route that started ${w.contractId} on ${computerName} is not available on this hub.`);
+      return;
+    }
+    const saved = await inspectSavedConnectContract({
+      useDirect: usedDirect,
+      transport: directTransport,
+      pairId: directPairId,
+      contractId: w.contractId,
+      idempotencyKey: w.connectRoute?.idempotencyKey || '',
+      shouldStop: () => !stillWanted(),
+    });
+    if (!stillWanted() || saved.stopped) return;
+    if (saved.missing) {
+      // Best-effort cancel so an unreportable contract cannot keep running unobserved.
+      if (usedDirect) {
+        await directTransport.call(directPairId, 'cancel', { contractId: w.contractId, reason: 'Hub could not follow this worker after a restart' }, { timeoutMs: 20_000 }).catch(() => null);
+      } else if (fleetHubBridge.enabled) {
+        await fleetHubBridge.cancelContract({ contractId: w.contractId, reason: 'Hub could not follow this worker after a restart' }).catch(() => null);
+      }
+      giveUp(`${w.contractId} is no longer known on ${computerName}.`);
+      return;
+    }
+    const d = saved.contract || { contractId: w.contractId, status: 'in_progress' };
+    const st = String(d.status || '').toLowerCase();
+    const startedAtMs = Date.parse(w.connectStartedAt || w.restartDispatch?.startedAt || '') || Date.now();
+    if (['completed', 'failed', 'cancelled', 'paused'].includes(st)) {
+      record.pending = false;
+      delete w.connectReattach;
+      w.statusLine = '';
+      applyConnectWorkerOutcome(lead, w, d, computerName, startedAtMs);
+      return;
+    }
+    let knowledgeNote = '';
+    if (usedDirect && w.mcpRunId) {
+      const restored = await restoreConnectRunKnowledge({
+        lead,
+        worker: w,
+        transport: directTransport,
+        pairId: directPairId,
+        remoteName: computerName,
+        maxLifetimeMs: connectMuxLifetimeMs(turnTimeoutMs(normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec))),
+      });
+      if (!stillWanted()) return;
+      if (restored.ok) {
+        if (restored.how === 'reattached') w.mcpMuxPid = restored.pid ?? null;
+        knowledgeNote = restored.how === 'reattached' ? ' Knowledge is served again for the same run.' : '';
+      } else if (remoteKnowledgePolicy(options.remoteKnowledgePolicy) !== 'notice') {
+        // Strict Knowledge: never let the old run continue blind. Cancel it and launch a fresh replacement with Knowledge.
+        await directTransport.call(directPairId, 'cancel', { contractId: w.contractId, reason: 'Knowledge could not be served again after the hub restart' }, { timeoutMs: 20_000 }).catch(() => null);
+        if (!stillWanted()) return;
+        const freshBody = w.restartDispatch?.body
+          ? { ...w.restartDispatch.body }
+          : {
+              objective: w.objective,
+              provider: w.provider,
+              model: w.model,
+              effort: w.effort,
+              mode: w.mode || 'ACT',
+              folder: w.folder,
+              accountId: w.accountId,
+            };
+        const freshDelegation = w.dispatchSource === 'lead'
+          ? { parentReplyId: w.parentReplyId || null, isCurrent: () => leadIsAvailable(lead), onAdmitted: () => () => {} }
+          : null;
+        const freshRes = state.resumeOnRestart !== false && isConnectWorkComputerEligible(connectComp)
+          ? await dispatchConnectWorker(lead, connectComp, freshBody, freshDelegation).catch(() => null)
+          : null;
+        if (freshRes?.ok) {
+          record.pending = false;
+          delete w.connectReattach;
+          delete w.restartDispatch;
+          interruptWorker(w);
+          w.statusLine = '';
+          w.supersededBy = freshRes.worker?.id || null;
+          w.logs = [...(w.logs || []), `[connect] Knowledge could not be served again after the restart (${restored.reason}); cancelled ${w.contractId} and started fresh replacement ${freshRes.worker?.id || ''} with Knowledge.`].slice(-40);
+          saveState();
+          broadcast('state');
+          return;
+        }
+        giveUp(`Knowledge could not be served again after the restart (${restored.reason}), so ${w.contractId} on ${computerName} was stopped instead of continuing without it.`);
+        return;
+      } else {
+        knowledgeNote = ` Knowledge could not be served again (${restored.reason}); the worker continues without it.`;
+      }
+    }
+    if (activeConnectWorkers.has(w.id)) {
+      record.pending = false;
+      delete w.connectReattach;
+      w.statusLine = '';
+      return;
+    }
+    const connectSlotKey = `connect:${w.id}`;
+    let slotClaimed = fleetBudget.claim(connectSlotKey, { nativeFallback: true }).admit;
+    const releaseSlot = () => {
+      if (!slotClaimed) return;
+      slotClaimed = false;
+      fleetBudget.release(connectSlotKey);
+    };
+    const cancelDirect = usedDirect
+      ? async (cancelReason) => {
+          await directTransport.call(directPairId, 'cancel', { contractId: w.contractId, reason: cancelReason }, { timeoutMs: 20_000 }).catch(() => null);
+        }
+      : null;
+    const entry = { workerId: w.id, leadId: lead.id, worker: w, contractId: w.contractId, startedAt: startedAtMs, cancelled: false, pollTimer: null, releaseCli: releaseSlot, cancelDirect };
+    activeConnectWorkers.set(w.id, entry);
+    record.pending = false;
+    delete w.connectReattach;
+    delete w.restartDispatch;
+    w.statusLine = '';
+    w.logs = [...(w.logs || []), `[connect] Reattached to ${w.contractId} on ${computerName} after the hub restart (${saved.unreachable ? 'not answering yet' : st || 'in_progress'}).${knowledgeNote}`].slice(-40);
+    saveState();
+    broadcast('state', fullSnapshot());
+    const workerTurnMs = turnTimeoutMs(normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec));
+    const deadlineBaseMs = Date.parse(w.connectAcceptedAt || '') || startedAtMs;
+    const deadlineMs = Number.isFinite(workerTurnMs) ? deadlineBaseMs + Math.max(60_000, workerTurnMs) : Infinity;
+    let lastAnswerAt = Date.now();
+    let lastRevision = Number.isSafeInteger(d?.revision) ? d.revision : 0;
+    const finishReattached = (outcomeDoc) => {
+      activeConnectWorkers.delete(w.id);
+      releaseSlot();
+      stopConnectRunKnowledge(w);
+      applyConnectWorkerOutcome(lead, w, outcomeDoc, computerName, startedAtMs);
+    };
+    const pollOnce = async () => {
+      if (entry.cancelled || closing) return;
+      w.elapsedSec = Number(Math.max(0.05, (Date.now() - startedAtMs) / 1000).toFixed(2));
+      let cur = null;
+      if (usedDirect) {
+        try {
+          const rawInsp = await directTransport.call(directPairId, 'inspect', {
+            contractId: w.contractId,
+            ...(lastRevision > 0 ? { sinceRevision: lastRevision, waitMs: 4000 } : { waitMs: 1500 }),
+          }, { timeoutMs: 25_000 });
+          cur = unwrapConnectContract(rawInsp);
+          if (Number.isSafeInteger(cur?.revision)) lastRevision = Math.max(lastRevision, cur.revision);
+        } catch {
+          cur = null;
+        }
+      } else {
+        const insp = await fleetHubBridge.inspectContract({ contractId: w.contractId, idempotencyKey: w.connectRoute?.idempotencyKey || '', timeoutSec: 20 }).catch(() => ({ ok: false }));
+        cur = insp.ok ? unwrapConnectContract(insp.data) : null;
+      }
+      if (entry.cancelled || closing) return;
+      const curSt = String(cur?.status || '').toLowerCase();
+      if (curSt) lastAnswerAt = Date.now();
+      if (['completed', 'failed', 'cancelled', 'paused'].includes(curSt)) {
+        finishReattached(cur);
+        return;
+      }
+      if (Date.now() >= deadlineMs) {
+        if (typeof entry.cancelDirect === 'function') await entry.cancelDirect('Turn time limit reached').catch(() => null);
+        else if (fleetHubBridge.enabled) await fleetHubBridge.cancelContract({ contractId: w.contractId, reason: 'Turn time limit reached' }).catch(() => null);
+        if (entry.cancelled || closing) return;
+        finishReattached({ status: 'failed', failure: { message: `Stopped at the turn time limit on ${computerName}.` } });
+        return;
+      }
+      if (Date.now() - lastAnswerAt >= lostContactMs) {
+        if (typeof entry.cancelDirect === 'function') await entry.cancelDirect('Hub lost contact with the worker').catch(() => null);
+        else if (fleetHubBridge.enabled) await fleetHubBridge.cancelContract({ contractId: w.contractId, reason: 'Hub lost contact with the worker' }).catch(() => null);
+        if (entry.cancelled || closing) return;
+        finishReattached({ status: 'failed', failure: { message: `${computerName} did not answer for ${Math.round((Date.now() - lastAnswerAt) / 1000)}s; stopped.` } });
+        return;
+      }
+      entry.pollTimer = setTimeout(() => { void pollOnce(); }, usedDirect ? 250 : 2500);
+      entry.pollTimer.unref?.();
+    };
+    entry.pollTimer = setTimeout(() => { void pollOnce(); }, usedDirect ? 250 : 1200);
+    entry.pollTimer.unref?.();
+  }
+
   async function resumeWorker(lead, worker) {
     for (const stop of worker.pendingRemoteStops || []) {
       if (!closing && !stop.stoppedAt) await reconcileRemoteStop(lead, worker, stop);
@@ -6594,6 +7060,7 @@ function createOwnedServer(options, stateDir, owner) {
     if (!leadIsAvailable(lead)) return;
     const record = worker.restartDispatch;
     if (worker.placement === 'connect' || record?.placement === 'connect' || record?.pairId) {
+      if (worker.connectReattach?.pending) return;
       if (!record?.pending || worker.restartDispatch !== record) return;
       if (record.execMode && record.execMode !== state.execMode) return;
       const targetId = record.pairId || record.body?.computerId || worker.computerId;
@@ -6943,6 +7410,7 @@ function createOwnedServer(options, stateDir, owner) {
       return;
     }
     noteRestart(state, lead, 'turn_recovery_skipped', text, { messageId: messages[index].id, attempt: item.attempt || 0 });
+    if (item.resumeFromMessageId) cancelOrphanedConnectTurnForMessage(lead, item.resumeFromMessageId, 'Recovered turn was not continued');
     publishRestartEvents().catch(console.error);
     broadcast('state');
     scheduleLeadQueue(lead);
@@ -10167,6 +10635,9 @@ function createOwnedServer(options, stateDir, owner) {
         }
         return true;
       };
+      // Record connectRecoveryOf before any async lookup so a second hub restart still finds the original contract.
+      const recoveredConnectWorker = savedConnectWorkerForMessage(lead, assistantMsg.resumedFromMessageId, { requireRestart: true, exclude: workerObj });
+      if (recoveredConnectWorker) workerObj.connectRecoveryOf = recoveredConnectWorker.id;
       registerLeadRun(lead.id, connectRun);
       (async () => {
         const connectComp = await resolveConnectWorkerComputer(computerId);
@@ -10255,14 +10726,15 @@ function createOwnedServer(options, stateDir, owner) {
           : 'high';
         const launch = connectLaunchModel(lead.provider, resolvedModel.id, contractEffort);
         let contractId = null;
-        const cancelActiveConnectTurn = async (reason) => {
-          if (!contractId) return;
+        const cancelActiveConnectTurnById = async (id, reason) => {
+          if (!id) return;
           if (useDirectTransport) {
-            await directTransport.call(directPairId, 'cancel', { contractId, reason }, { timeoutMs: 20_000 }).catch(() => null);
+            await directTransport.call(directPairId, 'cancel', { contractId: id, reason }, { timeoutMs: 20_000 }).catch(() => null);
           } else {
-            await fleetHubBridge.cancelContract({ contractId, reason }).catch(() => null);
+            await fleetHubBridge.cancelContract({ contractId: id, reason }).catch(() => null);
           }
         };
+        const cancelActiveConnectTurn = (reason) => cancelActiveConnectTurnById(contractId, reason);
         connectRun.driver = {
           close: async () => {
             // The contract runs on the Connect computer, not in this hub. A hub restart must not
@@ -10284,6 +10756,7 @@ function createOwnedServer(options, stateDir, owner) {
         workerObj.computerId = computerId;
         workerObj.computerName = remoteName;
         workerObj.folder = folder;
+        workerObj.connectRoute = { kind: 'lead', direct: useDirectTransport, pairId: useDirectTransport ? directPairId : null };
         workerObj.logs.push(`[connect] Running direct lead turn on ${remoteName} (${connectComp.platform || 'remote'} · ${folder}) via ${lead.provider}:${launch.model || resolvedModel.id}${launch.effort ? ` (${launch.effort})` : ''}…`);
         saveState();
         broadcast('state');
@@ -10337,60 +10810,60 @@ function createOwnedServer(options, stateDir, owner) {
           // this Connect computer when that contract is still running (or finished while the hub was
           // down), instead of starting the same work a second time in the same folder.
           let reattach = null;
-          const restartedFrom = assistantMsg.resumedFromMessageId
-            ? lead.messages.find((row) => row.id === assistantMsg.resumedFromMessageId) : null;
-          const priorWorker = restartedFrom?.turnStatus === RESTART_STATUS && restartedFrom.workerId
-            ? (lead.workers || []).find((row) => row.id === restartedFrom.workerId && row !== workerObj) : null;
-          if (priorWorker && priorWorker.placement === 'connect' && typeof priorWorker.contractId === 'string'
-            && priorWorker.contractId && priorWorker.computerId === computerId) {
-            let saved = null;
-            for (let inspTry = 0; inspTry < 2 && !saved; inspTry += 1) {
-              if (inspTry > 0) await new Promise((r) => setTimeout(r, 500));
-              try {
-                if (useDirectTransport) {
-                  saved = unwrapContract(await directTransport.call(directPairId, 'inspect', { contractId: priorWorker.contractId, waitMs: 0 }, { timeoutMs: 25_000 }));
-                } else {
-                  const insp = await fleetHubBridge.inspectContract({ contractId: priorWorker.contractId, idempotencyKey: '', timeoutSec: 25 });
-                  saved = insp.ok ? unwrapContract(insp.data) : null;
-                }
-              } catch {
-                saved = null;
+          const priorWorker = recoveredConnectWorker;
+          const priorContract = priorWorker ? priorWorker.contractId : null;
+          if (priorContract && priorWorker.computerId !== computerId) {
+            // The recovered turn runs elsewhere: the old contract must not keep working unobserved.
+            void cancelOrphanedConnectTurn(lead, priorWorker, 'Recovered turn moved to another computer').catch(console.error);
+            priorWorker.connectRecoveredBy = workerObj.id;
+          } else if (priorContract) {
+            priorWorker.connectRecoveredBy = workerObj.id;
+            const saved = await inspectSavedConnectContract({
+              useDirect: useDirectTransport,
+              transport: directTransport,
+              pairId: directPairId,
+              contractId: priorContract,
+              shouldStop: () => connectRun.cancelled,
+            });
+            if (connectRun.cancelled || closing || saved.stopped) return;
+            const savedStatus = String(saved.contract?.status || '').toLowerCase();
+            const stillRunning = saved.unreachable || (saved.contract && connectContractStillRunning(saved.contract));
+            if (stillRunning || savedStatus === 'completed') {
+              let restored = { ok: true, how: 'none' };
+              if (stillRunning && useDirectTransport && priorWorker.mcpRunId) {
+                restored = await restoreConnectRunKnowledge({
+                  lead, worker: priorWorker, transport: directTransport, pairId: directPairId, remoteName,
+                  maxLifetimeMs: connectMuxLifetimeMs(turnMs),
+                });
+                if (connectRun.cancelled || closing) return;
               }
-              if (saved?.contractId !== priorWorker.contractId) saved = null;
-            }
-            if (connectRun.cancelled || closing) return;
-            const savedStatus = String(saved?.status || '').toLowerCase();
-            if (saved?.contractId === priorWorker.contractId && (savedStatus === 'completed' || connectContractStillRunning(saved))) {
-              let canReattach = true;
-              const priorRunId = typeof priorWorker.mcpRunId === 'string' && priorWorker.mcpRunId ? priorWorker.mcpRunId : null;
-              if (savedStatus !== 'completed' && useDirectTransport && priorRunId && typeof directTransport.ensureWorkerMcpMux === 'function') {
-                const knowledgeOpts = remoteTurnKnowledgeOptions(lead, remoteName);
-                if (knowledgeOpts.workerMcpCatalog) {
-                  const restored = await directTransport.ensureWorkerMcpMux(directPairId, {
-                    runId: priorRunId,
-                    detachedWorkerMux: true,
-                    ...knowledgeOpts,
-                  }).catch((err) => ({ ok: false, reason: String(err?.message || 'mux_restore_error') }));
-                  if (restored?.ok) {
-                    workerObj.mcpRunId = priorRunId;
-                    workerObj.logs.push(`[connect] Restored reverse-MCP Knowledge mux (${priorRunId}) for reattached contract ${priorWorker.contractId}.`);
-                  } else if (knowledgeOpts.knowledgePolicy !== 'notice') {
-                    canReattach = false;
-                    await directTransport.call(directPairId, 'cancel', {
-                      contractId: priorWorker.contractId,
-                      reason: 'Reverse-MCP Knowledge mux could not be restored after hub restart',
-                    }, { timeoutMs: 20_000 }).catch(() => null);
-                    workerObj.logs.push(`[connect] Knowledge mux restore failed (${restored?.reason || 'unavailable'}) under strict policy; cancelled ${priorWorker.contractId} to start a fresh turn with Knowledge.`);
-                  }
-                }
-              }
-              if (canReattach) {
-                reattach = { contract: saved, provider: priorWorker.provider };
+              if (restored.ok || remoteKnowledgePolicy(options.remoteKnowledgePolicy) === 'notice') {
+                reattach = {
+                  contract: saved.contract || { contractId: priorContract, status: 'in_progress' },
+                  provider: priorWorker.provider,
+                  unreachable: Boolean(saved.unreachable),
+                  mcpRunId: priorWorker.mcpRunId || null,
+                  mcpMuxPid: restored.ok && restored.how === 'reattached' ? (restored.pid ?? null) : (priorWorker.mcpMuxPid ?? null),
+                  knowledgeNote: !restored.ok
+                    ? ` Knowledge could not be served again (${restored.reason}); the turn continues without it.`
+                    : (restored.how === 'reattached' ? ' Knowledge is served again for the same run.' : ''),
+                };
                 connectProviderQueue = [priorWorker.provider, ...connectProviderQueue.filter((p) => p !== priorWorker.provider)];
                 priorWorker.reattachedBy = workerObj.id;
+              } else {
+                // Strict Knowledge: never let the old run continue without it. Stop it and start fresh.
+                priorWorker.reattachedBy = workerObj.id;
+                await cancelActiveConnectTurnById(priorContract, 'Knowledge could not be served again after the hub restart');
+                priorWorker.connectOrphanStoppedAt = nowIso();
+                workerObj.logs.push(`[connect] Knowledge could not be served again for ${priorContract} on ${remoteName} (${restored.reason}); stopped it and starting the recovered turn again.`);
               }
             } else {
-              workerObj.logs.push(`[connect] Saved contract ${priorWorker.contractId} on ${remoteName} is ${savedStatus || 'not available'}; starting the recovered turn again.`);
+              priorWorker.connectOrphanStoppedAt = nowIso();
+              if (saved.missing || savedStatus === 'paused') {
+                await cancelActiveConnectTurnById(priorContract, 'Recovered turn started again after the hub restart');
+                if (connectRun.cancelled || closing) return;
+              }
+              workerObj.logs.push(`[connect] Saved contract ${priorContract} on ${remoteName} is ${saved.missing ? 'no longer known' : savedStatus || 'not available'}; starting the recovered turn again.`);
             }
           }
 
@@ -10414,11 +10887,19 @@ function createOwnedServer(options, stateDir, owner) {
             }
             let subOk = false;
             let cObj = {};
+            let pendingMcpRun = null;
+            // A failed provider's Knowledge run is over; the next provider gets its own.
+            if (workerObj.mcpRunId) {
+              stopConnectRunKnowledge(workerObj);
+              delete workerObj.mcpRunId;
+              delete workerObj.mcpMuxPid;
+            }
             if (attemptIdx === 0 && reattach) {
               cObj = reattach.contract;
               subOk = true;
+              if (reattach.mcpRunId) pendingMcpRun = { runId: reattach.mcpRunId, pid: reattach.mcpMuxPid };
+              workerObj.logs.push(`[connect] Reattached to ${cObj.contractId} on ${remoteName} after the hub restart (${reattach.unreachable ? 'not answering yet' : cObj.status || 'in_progress'}).${reattach.knowledgeNote || ''}`);
               reattach = null;
-              workerObj.logs.push(`[connect] Reattached to ${cObj.contractId} on ${remoteName} after the hub restart (${cObj.status || 'in_progress'}).`);
             } else if (useDirectTransport) {
               const directContract = buildConnectDirectLeadContract({
                 objective: turnObjective,
@@ -10432,7 +10913,8 @@ function createOwnedServer(options, stateDir, owner) {
               // Knowledge: the lead's own workspace store over reverse-MCP. A Connect runtime that cannot carry MCP
               // for this provider (Windows Gemini/Antigravity) is skipped visibly under strict policy, never run blind.
               const knowledgeOpts = remoteTurnKnowledgeOptions(lead, remoteName);
-              const capable = knowledgeCapableOnConnect(activeProvider, connectComp.platform);
+              const reverseMcpCapabilities = connectReverseMcpCapabilities(connectComp);
+              const capable = knowledgeCapableOnConnect(activeProvider, connectComp.platform, { reverseMcpCapabilities });
               if (!capable.ok) {
                 if (knowledgeOpts.knowledgePolicy !== 'notice' && attemptIdx + 1 < connectProviderQueue.length) {
                   workerObj.logs.push(`[connect] ${activeProvMeta.name} on ${remoteName} cannot attach Knowledge (${capable.reason}); trying ${connectProviderQueue[attemptIdx + 1]} instead.`);
@@ -10443,17 +10925,17 @@ function createOwnedServer(options, stateDir, owner) {
                 delete knowledgeOpts.workerMcpCatalog;
                 delete knowledgeOpts.workerMcpScope;
               }
-              const submitMcpRunId = knowledgeOpts.workerMcpCatalog
-                ? `wrun_${crypto.randomBytes(10).toString('hex')}`
-                : null;
-              if (submitMcpRunId) workerObj.mcpRunId = submitMcpRunId;
               const submitDirect = (key, contractPayload) => directTransport.call(directPairId, 'submit', {
                 idempotencyKey: key,
                 contract: contractPayload,
               }, {
                 detachedWorkerMux: true,
                 timeoutMs: 180_000,
-                ...(submitMcpRunId ? { mcpRunId: submitMcpRunId } : {}),
+                workerMcpMaxLifetimeMs: connectMuxLifetimeMs(turnMs),
+                remoteMcpCapabilities: reverseMcpCapabilities,
+                onWorkerMcpRun: (info) => { pendingMcpRun = info; },
+                workerMcpOwnerPid: process.pid,
+                workerMcpReportDir: connectMuxReportDir(),
                 ...knowledgeOpts,
               });
               try {
@@ -10502,7 +10984,16 @@ function createOwnedServer(options, stateDir, owner) {
                 cObj = unwrapContract(sub.data);
               }
             }
-            if (connectRun.cancelled || closing) return;
+            if (connectRun.cancelled || closing) {
+              // Minor #1 fix: if an operator Stop landed while submit was in flight, cancel the accepted
+              // contract remotely and stop its mux so nothing runs orphaned on the computer.
+              if (connectRun.cancelled && !closing) {
+                const acceptedId = cObj?.contractId || null;
+                if (acceptedId) await cancelActiveConnectTurnById(acceptedId, 'Stopped by operator');
+                stopConnectRunKnowledge(workerObj, pendingMcpRun?.runId || null, pendingMcpRun?.pid ?? null);
+              }
+              return;
+            }
             contractId = cObj.contractId || null;
             if (!subOk && !contractId) {
               const errMsg = scrubSecrets(cObj.message || cObj.error || cObj.code || `Failed to start turn on ${remoteName}.`);
@@ -10523,6 +11014,10 @@ function createOwnedServer(options, stateDir, owner) {
             connectRun.providerWait = null;
             connectRun.lastActivityAt = Date.now();
             workerObj.contractId = contractId;
+            if (pendingMcpRun?.runId) {
+              workerObj.mcpRunId = pendingMcpRun.runId;
+              workerObj.mcpMuxPid = pendingMcpRun.pid ?? null;
+            }
             workerObj.logs.push(`[connect] Accepted ${contractId || activeIdempotencyKey} on ${remoteName} (${cObj.status || 'in_progress'}).`);
             saveState();
             broadcast('state');
@@ -10628,7 +11123,7 @@ function createOwnedServer(options, stateDir, owner) {
               // With an Unlimited turn limit, a computer that stops answering must still end the turn
               // (Lead Doctor normally stops it first; this holds when Doctor is off).
               const silentMs = Date.now() - lastAnswerAt;
-              if (silentMs >= Math.max(REMOTE_LEASE_MS + 5000,
+              if (silentMs >= Math.max(REMOTE_LEASE_MS + 5000, CONNECT_RUNTIME_RECOVERY_MS,
                 resolveLaunchLimits(state, { workspaceId: lead.workspaceId, computerId }).remoteFallbackSec * 1000)) {
                 await cancelActiveConnectTurn('Hub lost contact with the turn');
                 if (connectRun.cancelled || closing) return;
@@ -10662,8 +11157,19 @@ function createOwnedServer(options, stateDir, owner) {
             fallbackNote: cleanErr,
             text: `**${remoteName} (${prov.name}) failed:** ${cleanErr}`,
           });
+        } finally {
+          // Turn ended or was stopped: stop its mux cleanly. Hub shutdown leaves the mux alone for reattach.
+          if (!closing) stopConnectRunKnowledge(workerObj);
         }
-      })();
+      })().finally(() => {
+        // A recovered turn that ended before taking over its saved contract (computer missing/offline/viewer
+        // or stopped during lookup) must not leave that contract running unobserved on the computer.
+        if (closing || !recoveredConnectWorker) return;
+        const tookOver = Boolean(workerObj.contractId) && workerObj.contractId === recoveredConnectWorker.contractId;
+        const lookedAt = recoveredConnectWorker.connectRecoveredBy === workerObj.id || recoveredConnectWorker.reattachedBy === workerObj.id;
+        if (tookOver || (lookedAt && !connectRun.cancelled)) return;
+        void cancelOrphanedConnectTurn(lead, recoveredConnectWorker, 'Recovered turn ended before it could follow its saved contract', { force: lookedAt }).catch(console.error);
+      });
       return;
     }
 
@@ -18029,6 +18535,11 @@ function createOwnedServer(options, stateDir, owner) {
         entry.cancelled = true;
         if (entry.pollTimer) clearTimeout(entry.pollTimer);
         entry.releaseCli?.();
+        const w = entry.worker;
+        if (entry.contractId && w?.status === 'running') {
+          w.connectDetachedAt = nowIso();
+          w.logs?.push(`[connect] Hub shutting down; ${entry.contractId} keeps running on ${w.computerName || w.computerId} and is followed again after restart.`);
+        }
       }
       activeConnectWorkers.clear();
       await awaitBounded(Promise.all([

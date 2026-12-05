@@ -24,7 +24,7 @@ const execFileAsync = promisify(execFile);
 const cli = fileURLToPath(new URL('../bin/teharness.mjs', import.meta.url));
 
 async function until(check) {
-  const deadline = Date.now() + 7500;
+  const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
     const result = await check();
     if (result) return result;

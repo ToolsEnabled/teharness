@@ -11,13 +11,13 @@
 #
 # Usage:
 #   irm https://toolsenabled.ai/install.ps1 | iex
-#   .\install.ps1 [-Version 0.2.0] [-Prefix "$env:LOCALAPPDATA\Programs\TEHarness"] [-NoModifyPath]
+#   .\install.ps1 [-Version 0.2.1] [-Prefix "$env:LOCALAPPDATA\Programs\TEHarness"] [-NoModifyPath]
 #
 # Environment: TEHARNESS_VERSION, TEHARNESS_PREFIX, TEHARNESS_DOWNLOAD_BASE, and
 #   TEHARNESS_NO_MODIFY_PATH=1 to leave your PATH unchanged (same as -NoModifyPath).
 
 param(
-  [string]$Version = $(if ($env:TEHARNESS_VERSION) { $env:TEHARNESS_VERSION } else { "0.2.0" }),
+  [string]$Version = $(if ($env:TEHARNESS_VERSION) { $env:TEHARNESS_VERSION } else { "0.2.1" }),
   [string]$Prefix = $(if ($env:TEHARNESS_PREFIX) { $env:TEHARNESS_PREFIX } else { "" }),
   [string]$DownloadBase = $(if ($env:TEHARNESS_DOWNLOAD_BASE) { $env:TEHARNESS_DOWNLOAD_BASE } else { "" }),
   [switch]$NoModifyPath
@@ -99,7 +99,7 @@ function Get-TEHarnessManifestFiles([string]$Dir) {
     foreach ($entry in $manifest.files.PSObject.Properties) {
       $rel = [string]$entry.Name
       $parts = @($rel -split "[\\/]")
-      if (-not $rel -or $rel.Contains(":") -or [IO.Path]::IsPathRooted($rel) -or @($parts | Where-Object { $_ -eq "" -or $_ -eq "." -or $_ -eq ".." }).Count -gt 0) { return $null }
+      if (-not $rel -or $rel.Contains(":") -or [IO.Path]::IsPathRooted($rel) -or @($parts | Where-Object { $t = $_.Trim(); $t -eq "" -or $t -eq "." -or $t -eq ".." -or $_ -match "[\s.]$" }).Count -gt 0) { return $null }
       $files[$rel.Replace("/", "\")] = ([string]$entry.Value).ToLowerInvariant()
     }
   } catch {
@@ -199,6 +199,17 @@ function Remove-TEHarnessLegacyProgram([string]$WorkspaceDir) {
     while ($dir) { $dirs[$dir] = $true; $dir = Split-Path -Parent $dir }
   }
   foreach ($dir in @($dirs.Keys | Sort-Object { $_.Length } -Descending)) {
+    $ancestorLink = $false
+    $check = $dir
+    while ($check) {
+      if (-not $linkCache.ContainsKey($check)) {
+        $checkPath = Join-Path $WorkspaceDir $check
+        $linkCache[$check] = (Test-Path -LiteralPath $checkPath) -and (Test-TEHarnessIsLink (Get-Item -LiteralPath $checkPath -Force))
+      }
+      if ($linkCache[$check]) { $ancestorLink = $true; break }
+      $check = Split-Path -Parent $check
+    }
+    if ($ancestorLink) { continue }
     $full = Join-Path $WorkspaceDir $dir
     if (-not (Test-Path -LiteralPath $full -PathType Container)) { continue }
     $info = Get-Item -LiteralPath $full -Force
@@ -226,7 +237,15 @@ if (-not $localAppData) { throw "Could not resolve LOCALAPPDATA. Pass -Prefix <d
 $stateDir = [IO.Path]::GetFullPath((Join-Path $localAppData "teharness")).TrimEnd("\")
 $defaultPrefix = Join-Path $localAppData "Programs\TEHarness"
 if (-not $Prefix) { $Prefix = $defaultPrefix }
-$Prefix = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix)).TrimEnd("\")
+if ([IO.Path]::IsPathRooted($Prefix)) {
+  $Prefix = [IO.Path]::GetFullPath($Prefix).TrimEnd("\")
+} else {
+  $curLoc = $ExecutionContext.SessionState.Path.CurrentLocation
+  if (-not $curLoc -or $curLoc.Provider.Name -ne "FileSystem") {
+    throw "Refusing relative -Prefix '$Prefix' from non-filesystem location '$curLoc'. Pass an absolute path with -Prefix."
+  }
+  $Prefix = [IO.Path]::GetFullPath((Join-Path $curLoc.ProviderPath $Prefix)).TrimEnd("\")
+}
 if ($Prefix -eq ([IO.Path]::GetPathRoot($Prefix)).TrimEnd("\")) {
   throw "Refusing to install into a drive or share root: $Prefix. Choose a folder with -Prefix."
 }
@@ -251,8 +270,10 @@ if (-not (Test-Path -LiteralPath $Prefix)) {
 $targetKind = Get-TEHarnessTargetKind $Prefix
 
 $baseUrl = if ($DownloadBase) { $DownloadBase.TrimEnd("/") } else { "https://toolsenabled.ai/download/teharness/$Version" }
-if ($baseUrl -notmatch "^https?://") {
-  throw "Refusing to download from non-HTTP(S) URL: $baseUrl"
+$isHttps = $baseUrl -match "^https://[^@]+$"
+$isLoopbackHttp = $baseUrl -match "^http://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?(?:/.*)?$" -and (-not $baseUrl.Contains("@"))
+if (-not ($isHttps -or $isLoopbackHttp)) {
+  throw "Refusing to download from $($baseUrl): an https:// URL is required (plain http only for a loopback test server)."
 }
 
 try {
@@ -380,6 +401,22 @@ try {
       Write-Warning "Could not remove all of the previous install at $backupDir (a file may be in use). It holds only program files; delete it after closing TEHarness."
     }
   }
+  # F1: clean up any genuine program-only .prev.* or .new.* folders left behind by earlier interrupted/in-use runs.
+  $prefixParent = Split-Path -Parent $Prefix
+  $prefixLeaf = Split-Path -Leaf $Prefix
+  if ($prefixParent -and (Test-Path -LiteralPath $prefixParent -PathType Container)) {
+    foreach ($pattern in @("$prefixLeaf.prev.*", "$prefixLeaf.new.*")) {
+      foreach ($sib in @(Get-ChildItem -LiteralPath $prefixParent -Directory -Force -Filter $pattern -ErrorAction SilentlyContinue)) {
+        if ($backupDir -and $sib.FullName.Equals($backupDir, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (Test-TEHarnessIsLink $sib) { continue }
+        $sibKind = $null
+        try { $sibKind = Get-TEHarnessTargetKind $sib.FullName } catch { }
+        if ($sibKind -eq "program") {
+          Remove-Item -LiteralPath $sib.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+      }
+    }
+  }
   Write-Host "Installed $installedVer to $installedExe"
 
   try {
@@ -388,17 +425,67 @@ try {
     Write-Warning "Could not finish removing the earlier program files from $($stateDir): $($_.Exception.Message) Your workspace files were not touched. Run the installer again later."
   }
 
+  function Get-TEHarnessRawUserPath {
+    $raw = $null
+    $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+    try {
+      $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $false)
+      if ($envKey) {
+        try {
+          $raw = $envKey.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          if ($null -ne $raw) {
+            try { $kind = $envKey.GetValueKind("Path") } catch { }
+          }
+        } finally { $envKey.Dispose() }
+      }
+    } catch {
+      $raw = [Environment]::GetEnvironmentVariable("Path", "User")
+    }
+    return [PSCustomObject]@{ Value = [string]$raw; Kind = $kind }
+  }
+
+  function Set-TEHarnessRawUserPath([string]$Value, [Microsoft.Win32.RegistryValueKind]$Kind) {
+    $writeKind = if ($Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString -or $Value.Contains("%")) {
+      [Microsoft.Win32.RegistryValueKind]::ExpandString
+    } else {
+      $Kind
+    }
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    if (-not $envKey) { $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment") }
+    try {
+      $envKey.SetValue("Path", $Value, $writeKind)
+    } finally {
+      $envKey.Dispose()
+    }
+    # Broadcast WM_SETTINGCHANGE so Explorer and newly launched shells pick up the updated user PATH.
+    try {
+      if (-not ("TEHarnessNativeNotify" -as [type])) {
+        Add-Type -Namespace "" -Name "TEHarnessNativeNotify" -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeoutW(
+  System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam,
+  uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);
+"@ -ErrorAction SilentlyContinue | Out-Null
+      }
+      if ("TEHarnessNativeNotify" -as [type]) {
+        $broadcastResult = [UIntPtr]::Zero
+        [void][TEHarnessNativeNotify]::SendMessageTimeoutW([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 0x0002, 5000, [ref]$broadcastResult)
+      }
+    } catch { }
+  }
+
   if ($modifyPath) {
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $userPathInfo = Get-TEHarnessRawUserPath
+    $userPath = $userPathInfo.Value
     $newUserPath = Get-TEHarnessPathUpdate -Current $userPath -NewDir $Prefix -OldDirs @($stateDir)
     if ($newUserPath -ne $userPath) {
-      [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+      Set-TEHarnessRawUserPath -Value $newUserPath -Kind $userPathInfo.Kind
       Write-Host "Updated your user PATH to include $Prefix."
     }
     $env:Path = Get-TEHarnessPathUpdate -Current $env:Path -NewDir $Prefix -OldDirs @($stateDir) -Prepend
     Write-Host "Run: teharness"
   } else {
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $userPath = (Get-TEHarnessRawUserPath).Value
     if ($userPath -and (Get-TEHarnessPathUpdate -Current $userPath -NewDir $Prefix -OldDirs @($stateDir)) -ne (Get-TEHarnessPathUpdate -Current $userPath -NewDir $Prefix)) {
       Write-Warning "Your user PATH still lists $stateDir, which no longer holds TEHarness. Replace that entry with $Prefix."
     }

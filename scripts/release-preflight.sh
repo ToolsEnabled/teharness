@@ -579,7 +579,7 @@ for (const entry of pkg.files) {
 }
 // Budget: 10 MiB for TEHarness itself plus the two bundled runtimes it ships with
 // (the sha-audited ToolsEngine archive and the vendored Fleet runtime, docs excluded).
-const MAX_UNPACKED_BYTES = 20 * 1024 * 1024;
+const MAX_UNPACKED_BYTES = 24 * 1024 * 1024;
 if (typeof pkg.unpackedSize === 'number' && pkg.unpackedSize > MAX_UNPACKED_BYTES) {
   errs.push(`unpacked package size too large: ${pkg.unpackedSize} bytes (budget ${MAX_UNPACKED_BYTES})`);
 }

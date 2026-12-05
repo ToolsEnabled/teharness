@@ -34,7 +34,7 @@ export async function temporaryState(operation, root = os.tmpdir()) {
   try {
     return await operation(dir);
   } finally {
-    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 }
 

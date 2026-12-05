@@ -22,12 +22,18 @@ export const BUNDLED_KNOWLEDGE_PY = path.resolve(HERE, '..', 'vendor', 'knowledg
 // Strict/notice policy, the miss notice and the refusal message live in the transport
 // (vendor/fleet/connected-computer/guest-connected-work.mjs) so every caller shares one wording.
 
-// Connect runtimes that cannot carry reverse-MCP for a provider. Source of truth: the Windows work runtime refuses
-// Gemini/Antigravity submits that carry mcpServers ("antigravity_mcp_unavailable", device-work.mjs).
-export function knowledgeCapableOnConnect(provider, platform) {
+// Connect runtimes that cannot carry reverse-MCP for a provider. Source of truth: a Windows work runtime before
+// 2.1.27 refuses Gemini/Antigravity submits that carry mcpServers ("antigravity_mcp_unavailable", device-work.mjs).
+// 2.1.27 and later carry it through Antigravity's per-run --gemini_dir and say so in their probe as
+// reverseMcpCapabilities: { gemini: true }. Only that freshly probed flag enables it; it is never inferred for an
+// older runtime.
+export function knowledgeCapableOnConnect(provider, platform, { reverseMcpCapabilities = null } = {}) {
   const p = String(provider || '').toLowerCase();
   const os_ = String(platform || '').toLowerCase();
   if ((p === 'antigravity' || p === 'gemini') && (os_ === 'win32' || os_.startsWith('win'))) {
+    if (reverseMcpCapabilities && typeof reverseMcpCapabilities === 'object' && reverseMcpCapabilities.gemini === true) {
+      return { ok: true, reason: null };
+    }
     return { ok: false, reason: 'win32_gemini_mcp_unsupported' };
   }
   return { ok: true, reason: null };

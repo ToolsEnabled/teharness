@@ -182,27 +182,47 @@ export function ensureIsolatedWorkspaceKnowledge(dir, { workspaceName = 'TEHarne
   return configFile;
 }
 
-export function defaultHostKnowledgeConfig(env = process.env) {
+function isExistingFile(candidate) {
+  try { return fs.statSync(candidate).isFile(); } catch { return false; }
+}
+
+// Local Knowledge MCP install, found by the Knowledge MCP's own layout and never by a machine-specific path:
+// <data root>/knowledge-mcp/<install>/server.json, where <data root> is $XDG_DATA_HOME (when absolute) and then
+// ~/.local/share, and <install> carries the LOCAL marker (the Knowledge owner launcher serves server.json for exactly
+// those installs; the others are remote transports). Several local installs side by side: the newest by name
+// (numeric-aware) wins, so an upgrade installed next to the previous one is the one used.
+export function discoverLocalKnowledgeInstall({ env = process.env, homeDir } = {}) {
+  const roots = [];
+  const xdg = typeof env?.XDG_DATA_HOME === 'string' ? env.XDG_DATA_HOME.trim() : '';
+  if (xdg && path.isAbsolute(xdg)) roots.push(path.join(xdg, 'knowledge-mcp'));
+  const resolvedHome = homeDir !== undefined
+    ? homeDir
+    : (typeof env?.HOME === 'string' && env.HOME.trim()
+      ? env.HOME.trim()
+      : (typeof env?.USERPROFILE === 'string' && env.USERPROFILE.trim()
+        ? env.USERPROFILE.trim()
+        : (env === process.env ? os.homedir() : '')));
+  if (resolvedHome) roots.push(path.join(resolvedHome, '.local', 'share', 'knowledge-mcp'));
+  for (const root of [...new Set(roots.map((item) => path.resolve(item)))]) {
+    let names;
+    try { names = fs.readdirSync(root); } catch { continue; }
+    const installs = names
+      .filter((name) => isExistingFile(path.join(root, name, 'LOCAL')) && isExistingFile(path.join(root, name, 'server.json')))
+      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+    if (installs.length) return path.join(root, installs[0], 'server.json');
+  }
+  return null;
+}
+
+// Host Knowledge for host-mode workspaces: an explicit TEHARNESS_HOST_KNOWLEDGE_CONFIG that names an existing file
+// wins; otherwise the local Knowledge MCP install above. null (no host store) makes resolveWorkspaceKnowledge use the
+// workspace's own isolated store.
+export function defaultHostKnowledgeConfig(env = process.env, { homeDir } = {}) {
   const explicit = typeof env?.TEHARNESS_HOST_KNOWLEDGE_CONFIG === 'string'
     ? env.TEHARNESS_HOST_KNOWLEDGE_CONFIG.trim()
     : '';
-  if (explicit) {
-    try {
-      const st = fs.statSync(explicit);
-      if (st.isFile()) return path.resolve(explicit);
-    } catch { /* absent */ }
-  }
-  const home = typeof env?.HOME === 'string' && env.HOME.trim() ? env.HOME.trim() : os.homedir();
-  const kbBase = path.join(home, '.local', 'share', 'knowledge-mcp');
-  try {
-    const entries = fs.readdirSync(kbBase, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
-      .map((e) => path.join(kbBase, e.name, 'server.json'))
-      .filter((f) => { try { return fs.statSync(f).isFile(); } catch { return false; } })
-      .sort((a, b) => b.localeCompare(a));
-    if (entries.length) return path.resolve(entries[0]);
-  } catch { /* absent */ }
-  return null;
+  if (explicit && isExistingFile(explicit)) return path.resolve(explicit);
+  return discoverLocalKnowledgeInstall({ env, homeDir });
 }
 
 // Precedence (2026-12-05): a fenced folder (family/customer) is always isolated; then an explicit operator choice

@@ -24,6 +24,16 @@ function mkTempDir(prefix = 'teharness-hub-rel-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+function createCleanup(t) {
+  const stack = [];
+  t.after(async () => {
+    for (let i = stack.length - 1; i >= 0; i -= 1) {
+      await stack[i]();
+    }
+  });
+  return (fn) => { stack.push(fn); };
+}
+
 async function poll(fn, { timeoutMs = 8000, intervalMs = 25, label = 'condition' } = {}) {
   const deadline = realNow() + timeoutMs;
   while (realNow() < deadline) {
@@ -233,8 +243,9 @@ async function startFakeConnectBroker({
 }
 
 test('1. finishClose exits quickly with open keep-alive HTTP socket and live SSE client', async (t) => {
+  const defer = createCleanup(t);
   const dir = mkTempDir('teharness-close-fast-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
   const harness = createHarnessServer({
     stateDir: dir,
     host: '127.0.0.1',
@@ -250,7 +261,7 @@ test('1. finishClose exits quickly with open keep-alive HTTP socket and live SSE
   const parsed = new URL(url);
 
   const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
-  t.after(() => keepAliveAgent.destroy());
+  defer(() => keepAliveAgent.destroy());
   await new Promise((resolve, reject) => {
     const req = http.request({ hostname: parsed.hostname, port: parsed.port, path: '/api/health', agent: keepAliveAgent }, (res) => {
       res.resume();
@@ -266,7 +277,7 @@ test('1. finishClose exits quickly with open keep-alive HTTP socket and live SSE
     res.on('data', () => {});
   });
   sseReq.on('error', () => {});
-  t.after(() => { try { sseReq.destroy(); } catch {} });
+  defer(() => { try { sseReq.destroy(); } catch {} });
   await poll(() => sseConnected, { label: 'SSE stream open' });
 
   const startedAt = realNow();
@@ -278,11 +289,12 @@ test('1. finishClose exits quickly with open keep-alive HTTP socket and live SSE
 });
 
 test('2. Codex CODEX_THREAD_RESUME_REJECTED recovers onto a fresh thread even during watchdog recovery', async (t) => {
+  const defer = createCleanup(t);
   const dir = mkTempDir('teharness-codex-resume-rec-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   let fakeNow = Date.now();
-  t.mock.method(Date, 'now', () => fakeNow);
+  const dateMock = t.mock.method(Date, 'now', () => fakeNow);
 
   const fake = makeFakeCodexSpawner((index) => {
     if (index === 0) return { threadId: 'thread-stale-1' };
@@ -304,7 +316,8 @@ test('2. Codex CODEX_THREAD_RESUME_REJECTED recovers onto a fresh thread even du
     spawnImpl: fake.spawnImpl,
     detectCliOnPath: (bin) => ({ installed: bin === 'codex' }),
   });
-  t.after(() => harness.close());
+  defer(() => harness.close());
+  defer(() => dateMock.mock.restore());
   const { url } = await harness.listen();
   const originHeaders = { 'content-type': 'application/json', origin: url };
 
@@ -346,8 +359,9 @@ test('2. Codex CODEX_THREAD_RESUME_REJECTED recovers onto a fresh thread even du
 });
 
 test('3. Failed worker without fallbackNote emits failed receipt (never completed ✓)', async (t) => {
+  const defer = createCleanup(t);
   const dir = mkTempDir('teharness-failed-receipt-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const fake = makeFakeCodexSpawner(() => ({}));
   const harness = createHarnessServer({
@@ -362,7 +376,7 @@ test('3. Failed worker without fallbackNote emits failed receipt (never complete
     spawnImpl: fake.spawnImpl,
     detectCliOnPath: (bin) => ({ installed: bin === 'codex' }),
   });
-  t.after(() => harness.close());
+  defer(() => harness.close());
   const { url } = await harness.listen();
   const originHeaders = { 'content-type': 'application/json', origin: url };
 
@@ -393,8 +407,9 @@ test('3. Failed worker without fallbackNote emits failed receipt (never complete
 });
 
 test('4. Connect READ turn falls back cleanly when legacy remote peer rejects access="read-only" with FLEET_V5_SCOPE_INVALID', async (t) => {
+  const defer = createCleanup(t);
   const dir = mkTempDir('teharness-connect-ro-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const winPair = 'pair-11111111111111111111111111111111';
   const submitContracts = [];
@@ -436,7 +451,7 @@ test('4. Connect READ turn falls back cleanly when legacy remote peer rejects ac
       return true;
     },
   });
-  t.after(() => broker.close());
+  defer(() => broker.close());
 
   const harness = createHarnessServer({
     stateDir: dir,
@@ -449,7 +464,7 @@ test('4. Connect READ turn falls back cleanly when legacy remote peer rejects ac
     readResources: HEALTHY_LOCAL_RESOURCES,
     connectConfig: { brokerUrl: broker.brokerUrl, tokenFile: broker.tokenFile, localName: 'LOCAL-LAPTOP' },
   });
-  t.after(() => harness.close());
+  defer(() => harness.close());
   const { url } = await harness.listen();
   const originHeaders = { 'content-type': 'application/json', origin: url };
 
@@ -497,8 +512,9 @@ test('4. Connect READ turn falls back cleanly when legacy remote peer rejects ac
 });
 
 test('5a. Dual SSH + Connect routes to one physical host unify with conservative CPU admission', async (t) => {
+  const defer = createCleanup(t);
   const dir = mkTempDir('teharness-host-dedup-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const connPair = 'pair-33333333333333333333333333333333';
   const offlinePair = 'pair-44444444444444444444444444444444';
@@ -528,7 +544,7 @@ test('5a. Dual SSH + Connect routes to one physical host unify with conservative
       },
     },
   });
-  t.after(() => broker.close());
+  defer(() => broker.close());
 
   const harness = createHarnessServer({
     stateDir: dir,
@@ -541,7 +557,7 @@ test('5a. Dual SSH + Connect routes to one physical host unify with conservative
     readResources: HEALTHY_LOCAL_RESOURCES,
     connectConfig: { brokerUrl: broker.brokerUrl, tokenFile: broker.tokenFile, localName: 'LOCAL-LAPTOP' },
   });
-  t.after(() => harness.close());
+  defer(() => harness.close());
   const { url } = await harness.listen();
   const originHeaders = { 'content-type': 'application/json', origin: url };
 
@@ -628,8 +644,9 @@ test('5a. Dual SSH + Connect routes to one physical host unify with conservative
 });
 
 test('5b. lead.status stays synchronized with waiting-for-sign-in across turn finish, restart, and interrupt', async (t) => {
+  const defer = createCleanup(t);
   const dir = mkTempDir('teharness-signin-status-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const fake = makeFakeCodexSpawner(() => ({
     autoFinish: 'Please log in first.\n[TEHarness sign-in: example.test]',
@@ -648,7 +665,7 @@ test('5b. lead.status stays synchronized with waiting-for-sign-in across turn fi
     spawnImpl: fake.spawnImpl,
     detectCliOnPath: (bin) => ({ installed: bin === 'codex' }),
   });
-  t.after(() => harness.close());
+  defer(() => harness.close());
   const { url } = await harness.listen();
   const originHeaders = { 'content-type': 'application/json', origin: url };
 
@@ -692,7 +709,7 @@ test('5b. lead.status stays synchronized with waiting-for-sign-in across turn fi
     spawnImpl: fake.spawnImpl,
     detectCliOnPath: (bin) => ({ installed: bin === 'codex' }),
   });
-  t.after(() => reopened.close());
+  defer(() => reopened.close());
   const { url: url2 } = await reopened.listen();
   const st2 = await fetch(`${url2}/api/state`).then((r) => r.json());
   assert.equal(st2.leads.find((x) => x.id === leadId).status, 'waiting-for-sign-in', 'Startup must reconcile waiting-for-sign-in lead status');
@@ -705,11 +722,12 @@ test('5b. lead.status stays synchronized with waiting-for-sign-in across turn fi
 });
 
 test('6. Pre-turn_accepted CLI hang hits providerWaitTimeout instead of hanging forever', async (t) => {
+  const defer = createCleanup(t);
   const dir = mkTempDir('teharness-pre-accept-wait-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   let fakeNow = Date.now();
-  t.mock.method(Date, 'now', () => fakeNow);
+  const dateMock = t.mock.method(Date, 'now', () => fakeNow);
 
   const fake = makeFakeCodexSpawner(() => ({ hangInitialize: true }));
 
@@ -725,7 +743,8 @@ test('6. Pre-turn_accepted CLI hang hits providerWaitTimeout instead of hanging 
     spawnImpl: fake.spawnImpl,
     detectCliOnPath: (bin) => ({ installed: bin === 'codex' }),
   });
-  t.after(() => harness.close());
+  defer(() => harness.close());
+  defer(() => dateMock.mock.restore());
   const { url } = await harness.listen();
   const originHeaders = { 'content-type': 'application/json', origin: url };
 
@@ -764,11 +783,12 @@ test('6. Pre-turn_accepted CLI hang hits providerWaitTimeout instead of hanging 
 });
 
 test('7. Repeated stderr noise cannot indefinitely reset lastActivityAt and stall watchdog still fires', async (t) => {
+  const defer = createCleanup(t);
   const dir = mkTempDir('teharness-stderr-stall-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   let fakeNow = Date.now();
-  t.mock.method(Date, 'now', () => fakeNow);
+  const dateMock = t.mock.method(Date, 'now', () => fakeNow);
 
   const fake = makeFakeCodexSpawner(() => ({}));
   const harness = createHarnessServer({
@@ -784,7 +804,8 @@ test('7. Repeated stderr noise cannot indefinitely reset lastActivityAt and stal
     spawnImpl: fake.spawnImpl,
     detectCliOnPath: (bin) => ({ installed: bin === 'codex' }),
   });
-  t.after(() => harness.close());
+  defer(() => harness.close());
+  defer(() => dateMock.mock.restore());
   const { url } = await harness.listen();
   const originHeaders = { 'content-type': 'application/json', origin: url };
 
@@ -827,11 +848,12 @@ test('7. Repeated stderr noise cannot indefinitely reset lastActivityAt and stal
 });
 
 test('8. connectRun exposes cancel to Doctor and stops silently stalled remote Connect turns', async (t) => {
+  const defer = createCleanup(t);
   const dir = mkTempDir('teharness-connect-doctor-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   let fakeNow = Date.now();
-  t.mock.method(Date, 'now', () => fakeNow);
+  const dateMock = t.mock.method(Date, 'now', () => fakeNow);
 
   const winPair = 'pair-55555555555555555555555555555555';
   const cancelledIds = [];
@@ -864,7 +886,7 @@ test('8. connectRun exposes cancel to Doctor and stops silently stalled remote C
       cancelledIds.push(params.args?.contractId);
     },
   });
-  t.after(() => broker.close());
+  defer(() => broker.close());
 
   const harness = createHarnessServer({
     stateDir: dir,
@@ -877,7 +899,8 @@ test('8. connectRun exposes cancel to Doctor and stops silently stalled remote C
     readResources: HEALTHY_LOCAL_RESOURCES,
     connectConfig: { brokerUrl: broker.brokerUrl, tokenFile: broker.tokenFile, localName: 'LOCAL-LAPTOP' },
   });
-  t.after(() => harness.close());
+  defer(() => harness.close());
+  defer(() => dateMock.mock.restore());
   const { url } = await harness.listen();
   const originHeaders = { 'content-type': 'application/json', origin: url };
 
@@ -930,8 +953,9 @@ test('8. connectRun exposes cancel to Doctor and stops silently stalled remote C
 });
 
 test('9. Rejected user steer during route/placement change queues cleanly instead of dropping as refused', async (t) => {
+  const defer = createCleanup(t);
   const dir = mkTempDir('teharness-steer-never-drop-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   let resolveSteerReject = null;
   const fake = makeFakeCodexSpawner((index) => {
@@ -961,12 +985,12 @@ test('9. Rejected user steer during route/placement change queues cleanly instea
     spawnImpl: fake.spawnImpl,
     detectCliOnPath: (bin) => ({ installed: bin === 'codex' }),
   });
-  t.after(() => harness.close());
+  defer(() => harness.close());
   const { url } = await harness.listen();
   const originHeaders = { 'content-type': 'application/json', origin: url };
 
   const wsBDir = mkTempDir('teharness-ws-b-');
-  t.after(() => fs.rmSync(wsBDir, { recursive: true, force: true }));
+  defer(() => fs.rmSync(wsBDir, { recursive: true, force: true }));
   await fetch(`${url}/api/workspaces`, {
     method: 'POST', headers: originHeaders,
     body: JSON.stringify({

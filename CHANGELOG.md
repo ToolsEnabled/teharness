@@ -5,6 +5,14 @@ All notable changes to **TEHarness** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-05
+
+### Fixed
+- **Windows & ToolsEnabled Connect Restart Reattach:** Added clean pending Connect worker reattach (`reattachPendingConnectWorker`), reverse-MCP mux open-channel adoption (`adoptOrphanChannels` with fail-closed tombstones), `SIGUSR2` handover / `SIGTERM` clean stop, operator Stop cancellation during in-flight submit, Windows Antigravity `reverseMcpCapabilities.gemini`, double-restart recovery lineage, and zero leaked temp state directories on shutdown.
+- **Machine-Agnostic Host Knowledge Discovery & Isolation:** Discovers local Knowledge MCP installs cleanly via `$XDG_DATA_HOME` and `~/.local/share/knowledge-mcp/<install>/server.json` without hardcoded paths, while strictly honoring custom `env.HOME` / `env.USERPROFILE` without leaking host `/etc/passwd` entries.
+- **Cross-OS Installer Hardening:** Hardened `packaging/install.sh` to enforce HTTPS-only (with exact loopback allowance and `--proto-redir '=https'`) and hardened `packaging/install.ps1` with program-only orphan `.prev`/`.new` cleanup, ancestor junction/reparse-point traversal guards, non-FileSystem PSProvider refusal, strict NTFS manifest validation, and `REG_EXPAND_SZ` user `PATH` preservation with `WM_SETTINGCHANGE`.
+- **Shutdown & Cross-OS Test Stability:** Guarded Fleet independent hub respawn during shutdown, added retry backoff on APFS temp-dir teardown in feature-lock preview checks, and raised bare-`PATH` delegation poll headroom.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

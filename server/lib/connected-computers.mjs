@@ -48,6 +48,18 @@ export function sanitizeProviderHealth(raw) {
   return Object.keys(out).length ? out : null;
 }
 
+// What the computer's runtime says it can carry over reverse-MCP, per provider (Connect work runtime 2.1.27+
+// reports { gemini: true } on Windows). Only literal true values are kept; anything else means "not carried".
+export function sanitizeReverseMcpCapabilities(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const name = String(key).toLowerCase();
+    if (value === true && /^[a-z][a-z0-9_-]{0,31}$/.test(name)) out[name] = true;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 function displayDevice(row, workerOverrides = null) {
   if (!row || typeof row.pairId !== 'string' || !/^pair-[a-zA-Z0-9_-]+$/.test(row.pairId) ||
       typeof row.name !== 'string' || !row.name.trim() ||
@@ -431,12 +443,14 @@ export async function probeConnectedComputerResources(config = {}, {
           : [];
         const ids = [base.id, typeof val?.computerId === 'string' ? val.computerId : null].filter(Boolean);
         const providerHealth = sanitizeProviderHealth(val?.providerHealth);
+        const reverseMcpCapabilities = sanitizeReverseMcpCapabilities(val?.reverseMcpCapabilities);
         const enrichedRes = {
           ...(resources || {}),
           ...(platform ? { platform } : {}),
           ...(arch ? { arch } : {}),
           ...(clis.length ? { clis } : {}),
           ...(providerHealth ? { providerHealth } : {}),
+          ...(reverseMcpCapabilities ? { reverseMcpCapabilities } : {}),
           ...(!resources ? { resourceNote: 'Probe unavailable' } : {}),
         };
         return {
@@ -446,6 +460,7 @@ export async function probeConnectedComputerResources(config = {}, {
             ...(arch ? { arch } : {}),
             ...(clis.length ? { clis } : {}),
             ...(providerHealth ? { providerHealth } : {}),
+            ...(reverseMcpCapabilities ? { reverseMcpCapabilities } : {}),
             ...(resources ? { resources } : { resourceNote: 'Probe unavailable' }),
           },
           ids,
