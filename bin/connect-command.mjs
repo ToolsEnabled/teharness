@@ -1,0 +1,245 @@
+/**
+ * `teharness connect` — connect this computer to your ToolsEnabled account in one command.
+ *
+ *   npx @toolsenabled/teharness connect     (or: teharness connect)
+ *
+ * 1. Shows a short code and opens <origin>/connect/?code=<code>; you approve it while signed in.
+ * 2. Saves this computer's credential (same files as the ToolsEnabled Connect helper; never printed).
+ * 3. Stays connected through the ToolsEnabled relay so your TEHarness hub can see and use this computer.
+ *
+ * Nothing runs on this computer for the hub unless you pass --allow-work with a folder.
+ */
+import { spawn } from 'node:child_process';
+import {
+  DEFAULT_CONNECT_ORIGIN, connectStateDir, startClaim, waitForApproval, readGrant, deviceStatus, forgetLocalGrant,
+  normalizeOrigin,
+} from '../server/lib/connect-pairing.mjs';
+import { relaySocketUrl } from '../server/lib/connect-hub.mjs';
+import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
+import {
+  clearRemoteHubConfig, createConnectHubProxy, openSshHubTunnel, parseSshTarget,
+  readRemoteHubConfig, validatePortNumber, writeRemoteHubConfig,
+} from '../server/lib/remote-tui.mjs';
+import {
+  readViewPasskeyConfig,
+  writeViewPasskeyConfig,
+} from '../server/lib/passkey-sharing.mjs';
+
+const HELP = `teharness connect — connect this computer to your ToolsEnabled account or remote hub
+
+Usage:
+  teharness connect                       Pair (if needed) and stay connected for your hub
+  teharness connect --tui                 Pair (if needed) and open the local TUI against your remote hub
+  teharness connect --ssh <host>          Save a remote hub over an automatic SSH port-forward (local TUI, zero lag)
+  teharness connect --pair-only           Pair and exit
+  teharness connect --status              Show whether this computer is connected (never prints the credential)
+  teharness connect --disconnect          Forget this computer's Connect credential and saved remote hub
+
+Options:
+  --name <name>          Name shown for this computer (default: its hostname)
+  --allow-work           Let your hub run commands on this computer (needs --folder)
+  --folder <dir>         The only folder hub commands may run in
+  --share-passkey        Share this view computer's hardware FIDO2 passkey with your hub
+  --no-share-passkey     Turn off hardware passkey sharing from this computer
+  --passkey-targets <l>  Comma-separated target computer IDs/names allowed to use the passkey (default: all)
+  --tui                  Open the Terminal UI locally against the connected remote hub
+  --peer <name>          Select which connected remote hub to open with --tui
+  --ssh <host>           Save an SSH host whose hub local TUI/app will tunnel to automatically (never remote PTY)
+  --remote-port <port>   Remote hub port for --ssh (default: 45280)
+  --local-port <port>    Optional preferred local loopback port for --ssh tunnel reuse
+  --no-open              Do not open the browser; just print the link and code
+  --origin <https-url>   Account service (default: ${DEFAULT_CONNECT_ORIGIN}, or TEHARNESS_CONNECT_ORIGIN)
+  --relay <wss-url>      Relay (default: <origin>/v1/rendezvous) — for a self-hosted relay
+  --json                 Machine-readable output for --status
+`;
+
+function parse(argv) {
+  const out = { open: true };
+  const value = flag => {
+    const i = argv.indexOf(flag);
+    if (i === -1) return undefined;
+    const v = argv[i + 1];
+    if (!v || v.startsWith('--')) throw new Error(`${flag} needs a value.`);
+    argv.splice(i, 2);
+    return v;
+  };
+  out.name = value('--name');
+  out.folder = value('--folder');
+  out.origin = value('--origin');
+  out.relay = value('--relay');
+  out.peer = value('--peer');
+  out.ssh = value('--ssh');
+  out.remotePort = value('--remote-port');
+  out.localPort = value('--local-port');
+  out.passkeyTargets = value('--passkey-targets');
+  for (const token of argv) {
+    if (token === '--help' || token === '-h') out.help = true;
+    else if (token === '--pair-only') out.pairOnly = true;
+    else if (token === '--status') out.status = true;
+    else if (token === '--disconnect') out.disconnect = true;
+    else if (token === '--allow-work') out.allowWork = true;
+    else if (token === '--share-passkey') out.sharePasskey = true;
+    else if (token === '--no-share-passkey') out.sharePasskey = false;
+    else if (token === '--tui') out.tui = true;
+    else if (token === '--no-open') out.open = false;
+    else if (token === '--json') out.json = true;
+    else throw new Error(`Unknown option ${token}. Run \`teharness connect --help\`.`);
+  }
+  return out;
+}
+
+function openBrowser(url) {
+  const [cmd, args] = process.platform === 'darwin' ? ['open', [url]]
+    : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : ['xdg-open', [url]];
+  try { spawn(cmd, args, { stdio: 'ignore', detached: true }).on('error', () => {}).unref(); } catch { /* the link is printed */ }
+}
+
+export async function runConnectCommand(argv, { stdout = process.stdout, stderr = process.stderr, launchTui = null } = {}) {
+  const opts = parse([...argv]);
+  if (opts.help) { stdout.write(HELP); return 0; }
+  const stateDir = connectStateDir();
+  const harnessStateDir = resolveHarnessStateDir();
+  const origin = normalizeOrigin(opts.origin || process.env.TEHARNESS_CONNECT_ORIGIN || DEFAULT_CONNECT_ORIGIN);
+
+  const parsedTargets = opts.passkeyTargets !== undefined
+    ? (opts.passkeyTargets.trim() === 'all' || opts.passkeyTargets.trim() === '*'
+      ? []
+      : opts.passkeyTargets.split(',').map((s) => s.trim()).filter(Boolean))
+    : undefined;
+  if (typeof opts.sharePasskey === 'boolean' || parsedTargets !== undefined) {
+    const enabled = typeof opts.sharePasskey === 'boolean' ? opts.sharePasskey : true;
+    writeViewPasskeyConfig(stateDir, { enabled, ...(parsedTargets !== undefined ? { allowedTargets: parsedTargets } : {}) });
+    writeViewPasskeyConfig(harnessStateDir, { enabled, ...(parsedTargets !== undefined ? { allowedTargets: parsedTargets } : {}) });
+  }
+
+  if (opts.ssh) {
+    const target = parseSshTarget(opts.ssh);
+    const remotePort = validatePortNumber(opts.remotePort, 45280);
+    const localPort = opts.localPort ? validatePortNumber(opts.localPort) : 0;
+    const saved = writeRemoteHubConfig(harnessStateDir, {
+      transport: 'ssh',
+      sshHost: target.display,
+      remotePort,
+      localPort,
+    });
+    stdout.write(`Saved remote hub ${target.display}:${remotePort} (${saved.file}).\n`);
+    stdout.write('Future `teharness` and `teharness tui` runs will keep the Terminal UI 100% local over an automatic SSH port-forward.\n');
+    if (opts.tui) {
+      if (typeof launchTui !== 'function') throw new Error('TUI launcher unavailable.');
+      const tunnel = await openSshHubTunnel({ sshHost: target.display, remotePort, localPort });
+      try {
+        const tuiArgs = opts.sharePasskey === true ? ['--share-passkey'] : (opts.sharePasskey === false ? ['--no-share-passkey'] : []);
+        return await launchTui(tunnel.url, tuiArgs);
+      } finally {
+        await tunnel.stop();
+      }
+    }
+    return 0;
+  }
+
+  if (opts.status) {
+    const status = await deviceStatus({ stateDir });
+    const remoteHub = readRemoteHubConfig(harnessStateDir);
+    const passkeyShare = readViewPasskeyConfig(stateDir);
+    if (opts.json) stdout.write(JSON.stringify({ ...status, remoteHub, passkeyShare }) + '\n');
+    else if (status.status === 'unpaired' && !remoteHub) stdout.write('This computer is not connected. Run `teharness connect`.\n');
+    else {
+      if (status.status !== 'unpaired') {
+        stdout.write(`${status.name || 'This computer'}: ${status.status}${status.account ? ` (${status.account})` : ''} via ${status.origin}\n`);
+      }
+      if (remoteHub) {
+        const desc = remoteHub.transport === 'ssh'
+          ? `SSH tunnel ${remoteHub.sshHost}:${remoteHub.remotePort}`
+          : (remoteHub.transport === 'url' ? remoteHub.url : `ToolsEnabled Connect${remoteHub.peer ? ` (${remoteHub.peer})` : ''}`);
+        stdout.write(`Default local TUI remote hub: ${desc}\n`);
+      }
+      if (passkeyShare.enabled) {
+        stdout.write(`Passkey sharing from this computer: ON${passkeyShare.allowedTargets.length ? ` (targets: ${passkeyShare.allowedTargets.join(', ')})` : ''}\n`);
+      }
+    }
+    return (status.status === 'unpaired' && !remoteHub) || status.status === 'revoked' ? 1 : 0;
+  }
+  if (opts.disconnect) {
+    const result = forgetLocalGrant({ stateDir });
+    const clearedRemote = clearRemoteHubConfig(harnessStateDir);
+    stdout.write(result.forgotten
+      ? `Forgot this computer's credential (kept at ${result.kept}). Remove it from your account at ${origin}/connect/#connected-computers.\n`
+      : (clearedRemote ? 'Cleared saved remote hub configuration.\n' : 'This computer was not connected.\n'));
+    return 0;
+  }
+  if (opts.allowWork && !opts.folder) throw new Error('--allow-work needs --folder <dir>: the only folder your hub may run commands in.');
+
+  let grant = readGrant({ stateDir });
+  if (grant && grant.origin !== origin) {
+    stderr.write(`This computer is connected to ${grant.origin}, not ${origin}. Run \`teharness connect --disconnect\` first to switch.\n`);
+    return 1;
+  }
+  if (!grant) {
+    const claim = await startClaim({ origin, stateDir, name: opts.name });
+    const pretty = claim.code.replace(/^(.{4})(.{4})$/, '$1-$2');
+    stdout.write(`\n  Connect "${claim.deviceName}" to your ToolsEnabled account\n\n`
+      + `  1. Open   ${claim.approveUrl}\n`
+      + `  2. Sign in (or sign up) and check the code shows   ${pretty}\n`
+      + `  3. Approve.  This code expires in ${Math.round((claim.expiresAtMs - Date.now()) / 60000)} minutes.\n\n`);
+    if (opts.open) openBrowser(claim.approveUrl);
+    stdout.write('  Waiting for approval…\n');
+    const outcome = await waitForApproval(claim, { stateDir });
+    if (outcome.state !== 'granted') {
+      stderr.write(outcome.state === 'declined' ? 'The connection was declined.\n' : 'The code expired. Run `teharness connect` again.\n');
+      return 1;
+    }
+    grant = outcome.grant;
+    stdout.write(`  Connected "${grant.name}"${grant.account ? ` to ${grant.account}` : ''}.\n`);
+  } else {
+    stdout.write(`"${grant.name}" is already connected${grant.account ? ` to ${grant.account}` : ''}.\n`);
+  }
+  // Automatically configure local-TUI-over-Connect on client computers (without overwriting an explicit SSH/URL hub).
+  const existingRemote = readRemoteHubConfig(harnessStateDir);
+  if ((!existingRemote || existingRemote.transport === 'connect') && (!opts.allowWork || opts.tui)) {
+    try {
+      writeRemoteHubConfig(harnessStateDir, {
+        transport: 'connect',
+        peer: opts.peer || existingRemote?.peer || null,
+        origin,
+        relayUrl: opts.relay ? relaySocketUrl(opts.relay) : (existingRemote?.relayUrl || null),
+      });
+      stdout.write('  Local TUI auto-configured: run `teharness tui` (or `teharness tui --connect`) for zero-lag local typing against your hub.\n');
+    } catch { /* best-effort */ }
+  }
+  if (opts.pairOnly) return 0;
+
+  // Stay connected. Imported lazily so pairing works on any supported Node; the relay transport needs Node 22+.
+  const { createConnectHost, createMachineBridge } = await import('../server/lib/connect-relay.mjs');
+  const bridge = createMachineBridge({
+    allowWork: Boolean(opts.allowWork),
+    folder: opts.folder,
+    name: grant.name,
+    passkeyShare: () => readViewPasskeyConfig(stateDir),
+  });
+  const host = createConnectHost({ stateDir, accountOrigin: origin, relayUrl: opts.relay ? relaySocketUrl(opts.relay) : undefined,
+    bridge, log: line => stderr.write(`[connect] ${line}\n`) });
+  await host.start();
+  if (opts.tui) {
+    if (typeof launchTui !== 'function') {
+      await host.stop();
+      throw new Error('TUI launcher unavailable.');
+    }
+    let proxy = null;
+    try {
+      proxy = await createConnectHubProxy({ host, peerSelector: opts.peer || null });
+      const tuiArgs = opts.sharePasskey === true ? ['--share-passkey'] : (opts.sharePasskey === false ? ['--no-share-passkey'] : []);
+      return await launchTui(proxy.url, tuiArgs);
+    } finally {
+      if (proxy) await proxy.close().catch(() => {});
+      await host.stop().catch(() => {});
+    }
+  }
+  const pkCfg = readViewPasskeyConfig(stateDir);
+  stdout.write(`  Staying connected through ${host.self.relayUrl}${opts.allowWork ? ` · work allowed in ${opts.folder}` : ' · work not allowed (probe only)'}${pkCfg.enabled ? ' · sharing hardware passkey' : ''}. Ctrl+C to stop.\n`);
+  await new Promise(resolve => {
+    const stop = () => resolve();
+    process.once('SIGINT', stop); process.once('SIGTERM', stop);
+  });
+  await host.stop();
+  return 0;
+}

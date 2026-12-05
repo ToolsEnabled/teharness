@@ -1,0 +1,50 @@
+# Security Policy
+
+## Local-Only Credentials Guarantee
+
+TEHarness is designed so that your provider subscriptions and credentials remain strictly under your local control:
+
+1. **`Direct CLIs (Hosted TECI Off)` by Default:** Out of the box, TEHarness makes **zero** ToolsEnabled phone-home requests. Your installed CLIs and BYOK keys connect directly to their own providers from your machine; hosted offload (`https://toolsenabled.ai/api/v1/teci`) is strictly opt-in via TELogins or `--teci-api`.
+2. **No Server-Side Pooling of Consumer Logins:** TEHarness never uploads, pools, proxies, or shares user consumer subscription logins (`agy`, `codex`, `claude`, `grok`, or custom CLIs) on any remote server. All provider CLIs run directly on your own machine (or on your own remote SSH machines via `ssh -T -o BatchMode=yes -o ForwardAgent=no` with zero credential copying — see [docs/COMPUTERS.md](docs/COMPUTERS.md)).
+3. **Zero Extraction of Vendor OAuth Caches & Non-Blocking `PATH` Probing:** The local TELogins router (`server/lib/telogins-local.mjs`) detects installed CLIs via bounded, `PATH`-keyed cached `PATH` lookups (15s TTL, timeout-guarded async refresh so slow FUSE/NFS mounts never freeze the hub) and read-only `--version` only. It does not read, copy, or export private vendor OAuth token files or browser cookies.
+4. **Crash-Safe Local Storage & Permissions:** Optional user-configured API keys (such as `TECI_API_KEY` for the hosted offload API or BYOK provider keys) and failover preferences are persisted solely in local `state/telogins-local.json` with owner-only `0600` permissions on POSIX or the state directory’s inherited ACL on Windows (`%LOCALAPPDATA%\teharness`). Runtime state (`state/harness-state.json`) is written atomically via `server/lib/store.mjs` alongside a single previous-good backup (`.bak`, `0600`); unreadable or corrupt primary files are durably quarantined to `.corrupt-<timestamp>-<id>` before recovering from `.bak`. Active CLI PIDs are journaled locally (`server/lib/cli-process-journal.mjs`) so orphan processes from crashed hubs are reaped cleanly on restart, secret-scrubbed audit logs (`state/events.jsonl`) use the same platform permissions, `state/` is excluded by `.gitignore` and `npm pack`, and `scripts/release-preflight.sh` verifies world-readable modes on every packed release file.
+5. **Strict Read Masking & Safe Execution:** All HTTP read surfaces (`GET /api/state`, `GET /api/telogins`, `GET /api/doctor`, and SSE `GET /api/events` snapshots) return masked key indicators only and never emit raw API keys. Local CLI drivers (`server/lib/engine-drivers.mjs`, `server/lib/safety-guard.mjs`) launch with `shell: false`, scrubbed environment variables, and workspace boundary checks; `server/lib/git-worktree.mjs` fences `.env` and secret files out of live diffs and `.teharness-wt-*` worktrees.
+6. **Single-User Loopback API Boundary:** The local HTTP/SSE hub API is designed for single-user local operation on `127.0.0.1:45280` and does **not** implement multi-user/multi-tenant API authentication. Cross-origin browser reads and DNS-rebinding `Host` headers are blocked (`server/lib/local-request-guard.mjs`), and binding to any non-loopback address is refused unless `TEHARNESS_ALLOW_NETWORK_BIND=1` is explicitly set. Never expose the raw hub port to an untrusted network or shared multi-user host; if remote access is required, tunnel over SSH or place it behind authenticated TLS termination. Local state files and keyfiles (`state/telogins-local.json`, TEVault `vault.key`) rely on OS user isolation (`0600` / user ACLs) and host disk encryption.
+7. **Fail-Closed High-Stakes Routing & Hardened Opt-In TECI API Client:** The `TEAA`/`f(x)` checked contract client enforces fail-closed guards for high-stakes operations (deployments, authentication, billing, secrets, credential changes, and wide multi-file refactors), keeping sensitive work on your direct frontier lead rather than offloading to external lightweight workers. When hosted TECI offload (`https://toolsenabled.ai/api/v1/teci`) is opted in, `server/lib/api-client.mjs` enforces strict `Retry-After` cooldowns on HTTP `429`, bounded header+body timeouts, structured fail-closed fallback on `413`/`400`/`503`/invalid JSON, and zero-tool `api_public` confinement on the hosted research preview endpoint.
+8. **Desktop Window Origin Containment (`desktop/teharness-window.js`):** The native WebKitGTK desktop wrapper restricts top-frame navigation strictly to the local hub origin (blocking cross-origin redirects, `file://`, and `data:` navigations), delegates only explicit user clicks on `http(s)`/`mailto` links to the system browser, isolates web data/cache directories under mode `0700`, bounds renderer crash restarts, and exits cleanly on `SIGHUP`/`SIGINT`/`SIGTERM`.
+9. **Scoped In-Turn Delegation, Resource Admission & Approval Timeouts:** When a local Work lead delegates subtasks via `teharness worker` (`bin/worker-command.mjs`, `server/lib/worker-delegation.mjs`), the server issues an ephemeral per-turn `TEHARNESS_RUN_TOKEN` bound strictly to that active lead, workspace, and loopback hub URL and revokes it as soon as the turn finishes. Local CPU admission (`server/lib/resource-admission.mjs`) and remote SSH worker leases (`server/lib/remote-lease.mjs`) respect per-workspace computer allowlists and concurrency caps, while pending approval requests (`server/lib/approvals.mjs`) enforce bounded fail-closed timeouts so unattended runs never hang or auto-approve destructive actions.
+10. **3-Tier Workspace Isolation (`standard`, `encrypted-folder` + `bwrap`, `microvm-luks2`):** Protected workspaces enforce upward-only isolation bindings (`409 ISOLATION_DOWNGRADE_REFUSED`), per-workspace isolated Knowledge & TEVault stores, Tier-2 Linux `bwrap` mount/PID/IPC/UTS namespace fencing plus per-workspace Knowledge/TEVault scoping (`server/lib/portal-fence.mjs`; `server/lib/workspace-encryption.mjs` AES-256-GCM key-envelope primitives are experimental and do not automatically encrypt live workspace files on disk), and opt-in Tier-3 KVM + guest-side LUKS2 (`AES-256-XTS` 512-bit, Argon2id) MicroVMs (`server/lib/workspace-microvm.mjs`, `server/lib/workspace-microvm-runtime.mjs`, `server/lib/microvm-mcp.mjs`). MicroVMs prohibit plaintext memory snapshots (`403 PLAINTEXT_SNAPSHOT_PROHIBITED`, `-monitor none -no-reboot`), run with zero guest network (`-nic none`), unlink their one-shot LUKS2 unlock channel immediately after guest unlock, and run clean `sync -> umount -> cryptsetup close -> poweroff` on stop or hub shutdown. Hardware telemetry honestly distinguishes KVM VT-x/AMD-V EPT isolation from datacenter confidential RAM silicon (`confidentialRamSupported` for AMD SEV-SNP / Intel TDX). See [docs/WORKSPACE-ISOLATION.md](docs/WORKSPACE-ISOLATION.md).
+
+## Supported Versions
+
+| Version | Supported |
+| --- | --- |
+| `0.1.x` | Yes |
+
+## Reporting a Vulnerability
+
+If you discover a security vulnerability in TEHarness, please report it privately rather than opening a public issue:
+
+- **Contact:** `security@toolsenabled.ai`
+- **Include:** Affected component or file path, reproduction steps or proof of concept, potential impact, and any suggested remediation.
+
+### Response Expectations
+
+- We aim to acknowledge vulnerability reports within **48 hours**.
+- Confirmed vulnerabilities will be prioritized for a fix and coordinated disclosure.
+- Please allow reasonable time to investigate and release a patch before publishing exploit details.
+
+## Scope
+
+**In scope:**
+- Local HTTP/SSE server (`server/teharness-server.mjs`, `server/lib/*`)
+- CLI & desktop launcher (`bin/teharness.mjs`, `bin/worker-command.mjs`, `desktop/teharness-window.js`, `server/lib/app-launcher.mjs`)
+- Local TELogins credential storage, permission enforcement, and secret masking (`server/lib/telogins-local.mjs`, `server/lib/store.mjs`)
+- CLI driver safety guard, remote SSH quoting, git worktree fencing, and Autonomous Doctor boundaries (`server/lib/safety-guard.mjs`, `server/lib/remote-shell.mjs`, `server/lib/git-worktree.mjs`, `server/lib/doctor-engine.mjs`)
+- `TEAA`/`f(x)` contract guard bypasses (`server/lib/fx-contract.mjs`)
+- TEHarness GUI (`web/`, incl. `web/collective-field.js`) XSS, injection, or origin handling
+- TEHarness TUI (`tui/teharness-tui.mjs`) escape-sequence injection or terminal safety bugs
+
+**Out of scope:**
+- Vulnerabilities inside third-party provider CLIs (`agy`, `codex`, `claude`, `grok`), which should be reported to their respective vendors.
+- Hosted API infrastructure rate limits or non-security account support requests.

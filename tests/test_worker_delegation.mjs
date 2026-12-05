@@ -1,0 +1,738 @@
+import { healthyResources } from './fixture-resources.mjs';
+import assert from 'node:assert/strict';
+import childProcess, { execFile, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+import { buildDriverLaunchSpec } from '../server/lib/engine-drivers.mjs';
+import { BUNDLED_FLEET_CLI } from '../server/lib/fleet-hub-bridge.mjs';
+import { DELEGATION_ENV, RUN_TOKEN_HEADER, RUN_TOKEN_PATTERN } from '../server/lib/worker-delegation.mjs';
+import { createHarnessServer } from '../server/teharness-server.mjs';
+import { installFakeProc, processes } from './fake-proc.mjs';
+
+const execFileAsync = promisify(execFile);
+const cli = fileURLToPath(new URL('../bin/teharness.mjs', import.meta.url));
+
+async function until(check) {
+  const deadline = Date.now() + 7500;
+  while (Date.now() < deadline) {
+    const result = await check();
+    if (result) return result;
+    await delay(20);
+  }
+  assert.fail('Expected fixture event before timeout');
+}
+
+async function fixture(t, { journal = false, connectRows } = {}) {
+  const nativeJournal = journal && process.platform === 'linux';
+  const restoreProc = nativeJournal ? installFakeProc() : null;
+  const folder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-delegation-')));
+  const stateDir = path.join(folder, 'state');
+  const accountHome = path.join(folder, 'fixture-account');
+  fs.mkdirSync(accountHome);
+  const tokenFile = path.join(folder, 'connect.token');
+  if (connectRows) fs.writeFileSync(tokenFile, 'fixture-connect-token', { mode: 0o600 });
+  const attempts = [];
+  const identity = (pid, parent) => ({ parent, startTime: String(pid), group: pid, session: pid, command: process.execPath });
+  if (nativeJournal) processes.set(process.pid, identity(process.pid, process.ppid));
+  let hub;
+  let url;
+  t.after(async () => {
+    await hub?.close();
+    if (nativeJournal) processes.delete(process.pid);
+    restoreProc?.();
+    await fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const spawnImpl = (program, args, { env, cwd }) => {
+    if (program === process.execPath) return execFile(program, args, { env, cwd });
+    assert.equal(path.basename(program).replace(/\.exe$/i, ''), 'claude');
+    const proc = nativeJournal
+      ? spawn(process.execPath, ['-e', `
+          process.stdin.setEncoding('utf8');
+          process.stdin.on('data', (data) => process.send(data));
+          process.on('message', (event) => process.stdout.write(JSON.stringify(event) + '\\n'));
+        `], { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] })
+      : new EventEmitter();
+    if (!nativeJournal) {
+      proc.stdin = new PassThrough();
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.exitCode = null;
+      proc.kill = () => {
+        if (proc.exitCode !== null) return;
+        proc.exitCode = 0;
+        queueMicrotask(() => proc.emit('exit', 0, null));
+      };
+    }
+    const id = `fixture-thread-${attempts.length + 1}`;
+    const emit = (payload) => nativeJournal
+      ? proc.send(payload) : proc.stdout.write(JSON.stringify(payload) + '\n');
+    const attempt = {
+      env, args, cwd,
+      delta(text) {
+        emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } });
+      },
+      finish(output = 'Fixture acknowledgment', failed = false) {
+        emit({ type: 'result', is_error: failed, result: output, usage: { input_tokens: 2, output_tokens: 3 } });
+      },
+    };
+    attempts.push(attempt);
+    const consume = (data) => {
+      attempt.prompt = JSON.parse(String(data)).message.content[0].text;
+      emit({ type: 'system', subtype: 'init', session_id: id });
+    };
+    if (nativeJournal) {
+      processes.set(proc.pid, identity(proc.pid, process.pid));
+      proc.on('exit', () => processes.delete(proc.pid));
+      proc.on('message', consume);
+    } else proc.stdin.on('data', consume);
+    return proc;
+  };
+
+  const start = async () => {
+    hub = createHarnessServer({
+      host: '127.0.0.1', port: 0, stateDir, execMode: 'live-cli',
+      readResources: healthyResources,
+      localLlmUrl: 'http://127.0.0.1:1',
+      subscriptionResumeIntervalMs: 40,
+      detectCliOnPath: (bin) => ({ bin, installed: bin === 'claude' }),
+      spawnImpl,
+      ...(connectRows ? {
+        enableFleetHub: true,
+        attachConnectors: false,
+        connectConfig: { brokerUrl: 'http://127.0.0.1:1', tokenFile, localName: 'fixture-hub' },
+        fetchImpl: async (url, options) => {
+          if (new URL(url).pathname !== '/v1/device/call') return Response.json({}, { status: 404 });
+          const { op } = JSON.parse(options.body);
+          return Response.json({ ok: true, value: op === 'status' ? { computers: connectRows } : healthyResources() });
+        },
+      } : {}),
+    });
+    ({ url } = await hub.listen());
+  };
+  const close = async () => {
+    await hub.close();
+    hub = null;
+  };
+  const request = async (pathname, body, headers = {}) => {
+    const response = await fetch(url + pathname, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, data: await response.json() };
+  };
+  const addLead = async (extra = {}) => {
+    const response = await request('/api/leads', {
+      name: 'Fixture lead', provider: 'claude', workspace: folder, parallelism: 'max', mode: 'ACT', ...extra,
+    });
+    assert.equal(response.status, 201, JSON.stringify(response.data));
+    return response.data.lead.id;
+  };
+  const chat = async (id, prompt, extra = {}) => {
+    const sent = await request(`/api/leads/${id}/message`, { text: prompt, ...extra });
+    assert.equal(sent.status, 200, JSON.stringify(sent.data));
+    return sent.data.assistantMsg.id;
+  };
+  const command = (id, suffix = '', body, token, headers = {}) =>
+    request(`/api/leads/${id}/worker-command${suffix}`, body, { ...(token ? { [RUN_TOKEN_HEADER]: token } : {}), ...headers });
+  const getLead = async (id) => (await request('/api/state')).data.leads.find((lead) => lead.id === id);
+  const attemptFor = (text) => until(() => attempts.find((attempt) => attempt.prompt?.includes(text)));
+  await start();
+  const account = await request('/api/telogins', {
+    action: 'update', id: 'acc-claude-local', enabled: true, profileDir: accountHome,
+  });
+  assert.equal(account.status, 200, JSON.stringify(account.data));
+  return { start, close, request, addLead, chat, getLead, command, attemptFor, attempts, stateDir, folder, accountHome };
+}
+
+function runCli(attempt, ...args) {
+  return execFileAsync(process.execPath, [cli, 'worker', ...args], {
+    cwd: attempt.cwd,
+    env: attempt.env,
+    timeout: attempt.cliTimeout ?? 7500,
+  });
+}
+
+function results(lead) {
+  return lead.messages.filter((message) => message.kind === 'worker-result');
+}
+
+test('the worker CLI dispatches authorized Connect targets and reads both terminal outcomes by worker ID', async (t) => {
+  const home = 'C:\\Users\\user\\Work Folder';
+  const peer = (name, letter, extra) => ({
+    name, pairId: `pair-${letter.repeat(32)}`, computerId: `device-${letter}`,
+    folder: home, platform: 'win32', state: 'connected', allowWorkers: true, workAllowed: true, ...extra,
+  });
+  const target = peer('Workstation', 'a');
+  const viewer = peer('Viewer', 'b', { allowWorkers: false, workAllowed: false });
+  const ungranted = peer('Other workspace', 'c');
+  const offline = peer('Offline', 'd', { state: 'offline' });
+  const contracts = new Map();
+  const originalSpawn = childProcess.spawn;
+
+  // Substitute job receipts at the Fleet subprocess boundary. The actual Fleet
+  // review still runs before the bridge reaches submission.
+  const fleetSpawn = t.mock.method(childProcess, 'spawn', (program, args, options) => {
+    const tool = args.at(-2);
+    if (args[0] !== BUNDLED_FLEET_CLI || args[1] !== 'call'
+      || !['fleet.contract.submit', 'fleet.contract.inspect'].includes(tool)) {
+      return originalSpawn(program, args, options);
+    }
+    const proc = new EventEmitter();
+    proc.stdin = new PassThrough();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.exitCode = null;
+    let input = '';
+    proc.stdin.on('data', (chunk) => { input += chunk; });
+    proc.stdin.on('end', () => {
+      const payload = JSON.parse(input);
+      let outcome;
+      if (tool === 'fleet.contract.submit') {
+        const contractId = `fc_fixture_${contracts.size + 1}`;
+        outcome = { contractId, status: 'in_progress' };
+        contracts.set(contractId, { payload, outcome });
+      } else {
+        outcome = { contract: contracts.get(payload.contractId).outcome };
+      }
+      proc.stdout.end(JSON.stringify(outcome) + '\n');
+      proc.exitCode = 0;
+      proc.emit('close', 0);
+    });
+    return proc;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { fleetSpawn.mock.restore(); syncBuiltinESMExports(); });
+
+  const f = await fixture(t, { connectRows: [target, viewer, ungranted, offline] });
+  const fleet = await f.request('/api/fleet');
+  assert.equal(fleet.status, 200, JSON.stringify(fleet.data));
+  assert.equal(fleet.data.fleet.running, true);
+  const workspaceId = 'ws-connect-workers';
+  const workspace = await f.request('/api/workspaces', {
+    action: 'upsert', id: workspaceId, name: 'Connect fixture', path: f.folder, computerId: 'local',
+    computers: ['local', target.pairId, viewer.pairId, offline.pairId].map((computerId) => ({ computerId, allowWorkers: true })),
+  });
+  assert.equal(workspace.status, 200, JSON.stringify(workspace.data));
+  assert.equal((await f.request('/api/settings', {
+    fleetMode: 'normal', actPermission: 'ask', maxWorkersPerLead: 1, maxWorkersPerTurn: 2,
+  })).status, 200);
+  const id = await f.addLead({ workspaceId, mode: 'READ' });
+  const other = await f.addLead();
+  const replyId = await f.chat(id, 'Keep the Connect worker parent open', { mode: 'ACT' });
+  const parent = await f.attemptFor('Keep the Connect worker parent open');
+  parent.cliTimeout = 20_000;
+  const token = parent.env.TEHARNESS_RUN_TOKEN;
+  const jsonCommand = async (...args) => JSON.parse((await runCli(parent, ...args)).stdout);
+  const dispatch = (computerId, extra = {}) => f.command(id, '', { task: 'Inspect fixture files', computerId, ...extra }, token);
+
+  assert.equal((await dispatch(target.pairId)).data.error, 'worker_approval_unavailable');
+  assert.equal((await f.request('/api/settings', { actPermission: 'accept-edits' })).status, 200);
+  assert.match((await runCli(parent, '--help')).stdout, /--computer <id>/);
+  await assert.rejects(runCli(parent, 'start', '--task', 'Fixture', '--computer'), /Invalid or repeated/);
+  await assert.rejects(runCli(parent, 'start', '--task', 'Fixture', '--computer', target.pairId, '--computer', 'local'), /Invalid or repeated/);
+  assert.equal((await f.command(other, '', { task: 'Refuse', computerId: target.pairId }, token)).status, 403);
+  assert.equal((await dispatch('invalid/target')).data.error, 'invalid_worker_computer');
+  assert.equal((await dispatch('unknown')).data.error, 'computer_not_found');
+  assert.equal((await dispatch(viewer.pairId)).data.error, 'worker_computer_not_allowed');
+  assert.equal((await dispatch(ungranted.pairId)).data.error, 'worker_computer_not_allowed');
+  assert.equal((await dispatch(offline.pairId)).data.error, 'computer_unreachable');
+  assert.equal((await dispatch(target.pairId, { folder: 'C:\\Outside' })).data.error, 'worker_computer_not_allowed');
+  assert.equal((await dispatch(target.pairId, { kind: 'teci-api' })).data.error, 'invalid_worker_kind');
+  assert.equal((await dispatch(target.pairId, { provider: 'ollama' })).data.error, 'unsupported_worker_provider');
+  assert.equal(contracts.size, 0);
+
+  const waited = runCli(parent, 'start', '--task', 'Inspect the Connect fixture', '--computer', target.pairId,
+    '--provider', 'codex', '--model', 'gpt-6.2-sol', '--effort', 'high', '--folder', home, '--wait');
+  void waited.catch(() => {});
+  const first = await until(async () => {
+    const started = contracts.values().next().value;
+    if (started) return started;
+    const { data } = await f.command(id, '', undefined, token);
+    const failure = data.workers?.find((worker) => worker.status === 'failed');
+    if (failure) {
+      const terminal = await f.command(id, `/${failure.id}/result`, undefined, token);
+      assert.fail(terminal.data.worker.error);
+    }
+    return false;
+  });
+  assert.equal(first.payload.contract.computerId, target.computerId);
+  assert.equal(first.payload.contract.scope.folder, home);
+  assert.match(first.payload.contract.scope.prompt, /Keep changes scoped/);
+  assert.equal(first.payload.contract.objective, 'Inspect the Connect fixture');
+  assert.equal(first.payload.contract.provider, 'codex');
+  assert.equal(first.payload.contract.model, 'gpt-6.2-sol');
+  assert.equal(first.payload.contract.vendorEffort, 'high');
+  assert.equal(JSON.stringify(first.payload).includes(token), false);
+  const { workers: [running] } = await jsonCommand('status');
+  assert.equal(running.status, 'running');
+  assert.equal(running.computerId, target.pairId);
+  assert.equal(running.parentReplyId, replyId);
+  assert.equal(running.dispatchSource, 'lead');
+  assert.equal((await jsonCommand('status', running.id)).worker.status, 'running');
+  assert.equal((await f.command(id, `/${running.id}/result`, undefined, token)).status, 409);
+  assert.equal((await f.command(other, `/${running.id}/result`, undefined, token)).status, 403);
+  assert.equal((await dispatch(target.pairId)).data.error, 'worker_lead_limit');
+  assert.equal((await dispatch('local')).data.error, 'worker_lead_limit');
+  assert.equal(contracts.size, 1);
+  Object.assign(first.outcome, { status: 'completed', checkedOutcome: { status: 'verified', summary: 'Checked remote result' } });
+  const [receipt, result] = (await waited).stdout.trim().split('\n').map(JSON.parse);
+  assert.equal(receipt.worker.id, running.id);
+  assert.equal(result.worker.status, 'done');
+  assert.equal(result.worker.output, 'Checked remote result');
+  assert.deepEqual(await jsonCommand('result', running.id), result);
+  const archive = JSON.parse(fs.readFileSync(path.join(f.stateDir, 'worker-results', id, `${running.id}.json`), 'utf8'));
+  assert.equal(archive.output, result.worker.output);
+  assert.equal(archive.computerId, target.pairId);
+  const stopFinished = await f.request(`/api/leads/${id}/workers/${running.id}/stop`, {});
+  assert.equal(stopFinished.data.stopped, false);
+  assert.deepEqual(await jsonCommand('result', running.id), result);
+
+  const failed = runCli(parent, 'start', '--task', 'Inspect the second fixture', '--computer', target.computerId, '--wait');
+  const failure = assert.rejects(failed, (err) => {
+    assert.equal(err.code, 1);
+    const [accepted, terminal] = err.stdout.trim().split('\n').map(JSON.parse);
+    assert.equal(terminal.worker.id, accepted.worker.id);
+    assert.equal(terminal.worker.status, 'failed');
+    assert.equal(terminal.worker.error, 'Fixture remote failure');
+    return true;
+  });
+  const second = await until(() => contracts.get('fc_fixture_2'));
+  assert.equal(second.payload.contract.scope.folder, home);
+  assert.equal(second.payload.contract.provider, 'claude');
+  Object.assign(second.outcome, { status: 'failed', failure: { message: 'Fixture remote failure' } });
+  await failure;
+  assert.equal((await dispatch(target.pairId)).data.error, 'worker_turn_limit');
+  assert.equal(f.attempts.length, 1);
+  assert.equal((await f.getLead(id)).pendingWorkerResults.length, 2);
+  parent.finish();
+  const followup = await f.attemptFor(`(${running.id}) finished`);
+  assert.equal((await f.command(id, `/${running.id}/result`, undefined, token)).status, 403);
+  await assert.rejects(runCli(parent, 'status', running.id), /requires the current local Work lead token/);
+  followup.finish();
+});
+
+test('a fake Work CLI starts a worker through the actual CLI, reads its full result, and receives one follow-up', async (t) => {
+  const f = await fixture(t, { journal: true });
+  const id = await f.addLead({ accountId: 'acc-claude-local' });
+  const other = await f.addLead();
+  const replyId = await f.chat(id, 'Fixture owner asks the lead');
+  const parent = await f.attemptFor('Fixture owner asks the lead');
+  const token = parent.env.TEHARNESS_RUN_TOKEN;
+  assert.equal(RUN_TOKEN_PATTERN.test(token), true);
+  assert.equal(parent.env.TEHARNESS_LEAD_ID, id);
+  assert.match(parent.prompt, /teharness worker start --task/);
+  assert.match(parent.prompt, /teharness worker result <id>/);
+  assert.equal(parent.prompt.includes(token), false);
+
+  assert.equal((await f.command(other, '', undefined, token)).status, 403);
+  assert.equal((await f.command(id)).status, 403);
+  assert.equal((await f.command(id, '', undefined, token, { origin: parent.env.TEHARNESS_HUB_URL })).status, 403);
+  assert.equal((await f.request('/api/state', undefined, { [RUN_TOKEN_HEADER]: token })).status, 403);
+  assert.equal((await f.request('/api/settings', { maxWorkersPerLead: 16 }, { authorization: `Bearer ${token}` })).status, 403);
+  assert.equal((await f.request(`/api/leads/${id}/dispatch-worker`, { objective: 'Denied' }, { [RUN_TOKEN_HEADER]: token })).status, 403);
+  assert.equal((await f.command(id, '', { task: 'Denied', computerId: 'somewhere' }, token)).status, 404);
+  assert.equal((await f.command(id, '', { task: token }, token)).status, 400);
+
+  const delegatedFolder = path.join(f.folder, 'nested folder');
+  fs.mkdirSync(delegatedFolder);
+  const started = runCli(parent, 'start', '--task', 'Fixture delegated objective',
+    '--provider', 'claude', '--model', 'claude-sonnet-5-5', '--effort', 'medium', '--folder', './nested folder', '--wait');
+  void started.catch(() => {});
+  const worker = await f.attemptFor('Fixture delegated objective');
+  assert.equal(DELEGATION_ENV.some((key) => key in worker.env), false);
+  assert.equal(worker.env.CLAUDE_CONFIG_DIR, f.accountHome);
+  assert.equal(worker.cwd, delegatedFolder);
+
+  const listed = JSON.parse((await runCli(parent, 'status')).stdout).workers;
+  assert.equal(listed.length, 1);
+  const [row] = listed;
+  assert.equal(row.parentLeadId, id);
+  assert.equal(row.parentReplyId, replyId);
+  assert.equal(row.dispatchSource, 'lead');
+  assert.equal(row.status, 'running');
+  assert.equal(row.effort, 'medium');
+  assert.equal((await f.command(id, `/${row.id}/result`, undefined, token)).status, 409);
+  assert.equal((await f.command(other, `/${row.id}/result`, undefined, token)).status, 403);
+
+  if (process.platform === 'linux') {
+    const journal = path.join(f.stateDir, 'running-clis');
+    const records = fs.readdirSync(journal).map((name) => fs.readFileSync(path.join(journal, name), 'utf8'));
+    assert.equal(records.length, 2);
+    assert.ok(records.some((record) => JSON.parse(record).runId === row.id));
+    assert.ok(records.every((record) => !record.includes(token)));
+  }
+
+
+  const queued = await f.request(`/api/leads/${id}/message`, { text: `Fixture queued work ${token}` });
+  assert.equal(queued.status, 202);
+  const output = `Checked fixture output ${'x'.repeat(1800)} END OF FULL RESULT`;
+  worker.finish(output);
+  const [accepted, terminal] = (await started).stdout.trim().split('\n').map(JSON.parse);
+  assert.equal(accepted.worker.id, row.id);
+  assert.equal(terminal.worker.output, output);
+  assert.deepEqual(JSON.parse((await runCli(parent, 'result', row.id)).stdout), terminal);
+  assert.equal(JSON.parse((await runCli(parent, 'status', row.id)).stdout).worker.status, 'done');
+  assert.equal((await f.getLead(id)).pendingWorkerResults.length, 1);
+  assert.equal(results(await f.getLead(id)).length, 0);
+  assert.equal(f.attempts.length, 2);
+  const saved = await until(() => {
+    const disk = JSON.parse(fs.readFileSync(path.join(f.stateDir, 'harness-state.json'), 'utf8'));
+    const stateLead = disk.leads.find((row) => row.id === id);
+    return stateLead.queue.length === 2 && stateLead;
+  });
+  assert.equal(saved.pendingWorkerResults, undefined);
+  assert.deepEqual(saved.queue.map(({ id }) => id), [queued.data.queueId, `worker_result_${row.id}`]);
+  assert.equal(JSON.stringify(saved.queue).includes(token), false);
+
+  parent.delta(`Fixture echoed concatenated capability: abc${token.slice(0, 20)}`);
+  parent.delta(`${token.slice(20)}xyz`);
+  const live = await f.getLead(id);
+  assert.equal(live.messages.find((m) => m.id === replyId).text.includes(token), false);
+  parent.finish(`Fixture echoed concatenated capability: abc${token}xyz`);
+  const queuedAttempt = await f.attemptFor('Fixture queued work');
+  assert.equal(queuedAttempt.prompt.includes(token), false);
+  assert.equal(results(await f.getLead(id)).length, 0);
+  queuedAttempt.finish('Queued work done');
+  const followup = await f.attemptFor(`(${row.id}) finished`);
+  const lead = await f.getLead(id);
+  assert.equal(results(lead).length, 1);
+  assert.equal(results(lead)[0].id, `worker_result_${row.id}`);
+  assert.equal(results(lead)[0].role, 'system');
+  assert.equal(results(lead)[0].workerResult.workerId, row.id);
+  assert.equal(lead.messages.find((msg) => msg.text === 'Fixture owner asks the lead').role, 'user');
+  assert.match(followup.prompt, /Checked fixture output.*…/);
+  assert.match(followup.prompt, new RegExp(`teharness worker result ${row.id}`));
+  assert.doesNotMatch(followup.prompt, /END OF FULL RESULT/);
+  assert.equal((await f.command(id, '', undefined, token)).status, 403);
+  assert.equal(RUN_TOKEN_PATTERN.test(followup.env.TEHARNESS_RUN_TOKEN), true);
+  assert.equal(followup.env.TEHARNESS_RUN_TOKEN !== token, true);
+  assert.equal((await f.request(`/api/leads/${id}/workers/${row.id}/result`)).data.worker.output, output);
+  followup.finish();
+  await until(async () => (await f.getLead(id)).status === 'ready');
+  await f.close();
+  for (const file of [path.join(f.stateDir, 'harness-state.json'), path.join(f.stateDir, 'events.jsonl'),
+    path.join(f.stateDir, 'worker-results', id, `${row.id}.json`)]) {
+    assert.equal(fs.readFileSync(file, 'utf8').includes(token), false, path.basename(file));
+  }
+});
+
+test('default concurrency and turn limits hold under parallel starts, and settings validate atomically', async (t) => {
+  const f = await fixture(t);
+  const limits = (await f.request('/api/settings')).data.settings;
+  assert.equal(limits.maxWorkersPerLead, 3);
+  assert.equal(limits.maxWorkersPerTurn, 6);
+  assert.equal((await f.request('/api/settings', { maxWorkersPerLead: 1, maxWorkersPerTurn: -1 })).status, 400);
+  assert.equal((await f.request('/api/settings')).data.settings.maxWorkersPerLead, 3);
+
+  const id = await f.addLead();
+  const replyId = await f.chat(id, 'Keep the parent lead busy');
+  const parent = await f.attemptFor('Keep the parent lead busy');
+  const startWorker = (number) => f.command(id, '', { task: `Limit fixture ${number}` }, parent.env.TEHARNESS_RUN_TOKEN);
+  const admitted = await Promise.all([1, 2, 3, 4].map(startWorker));
+  assert.deepEqual(admitted.map((r) => r.status).sort(), [201, 201, 201, 429]);
+  assert.equal(admitted.find((r) => r.status === 429).data.error, 'worker_lead_limit');
+  for (const row of admitted.filter((r) => r.status === 201)) {
+    assert.equal(row.data.worker.folder, f.folder);
+    assert.equal(row.data.worker.provider, 'claude');
+  }
+  await until(() => f.attempts.filter((a) => a.prompt?.includes('Limit fixture')).length === 3);
+  for (const attempt of f.attempts.slice(1)) attempt.finish();
+  await until(async () => (await f.getLead(id)).pendingWorkerResults?.length === 3);
+  assert.equal((await f.request('/api/settings', { maxWorkersPerLead: 1 })).status, 200);
+
+  for (const number of [5, 6, 7]) {
+    assert.equal((await startWorker(number)).status, 201);
+    const attempt = await f.attemptFor(`Limit fixture ${number}`);
+    assert.deepEqual(await startWorker(8).then(({ status, data }) => [status, data.error]),
+      [429, number === 7 ? 'worker_turn_limit' : 'worker_lead_limit']);
+    attempt.finish();
+    await until(async () => (await f.getLead(id)).pendingWorkerResults?.length === number - 1);
+  }
+  const lead = await f.getLead(id);
+  assert.equal(lead.messages.find((m) => m.id === replyId).delegatedWorkersStarted, 6);
+  assert.equal(results(lead).length, 0);
+  assert.equal((await f.request('/api/settings', { maxWorkersPerTurn: 0 })).status, 200);
+  await f.close();
+  await f.start();
+  const persisted = (await f.request('/api/settings')).data.settings;
+  assert.equal(persisted.maxWorkersPerLead, 1);
+  assert.equal(persisted.maxWorkersPerTurn, 0);
+});
+
+test('failed, stopped and successful results survive restart, including an archive saved before state', async (t) => {
+  const f = await fixture(t);
+  const id = await f.addLead();
+  await f.chat(id, 'Persist the busy parent');
+  const parent = await f.attemptFor('Persist the busy parent');
+  const outputIds = {};
+  for (const status of ['failed', 'stopped', 'done']) {
+    const response = await f.command(id, '', { task: `Restart objective ${status}` }, parent.env.TEHARNESS_RUN_TOKEN);
+    assert.equal(response.status, 201);
+    const worker = await f.attemptFor(`Restart objective ${status}`);
+    const workerId = response.data.worker.id;
+    outputIds[status] = workerId;
+    if (status === 'stopped') {
+      assert.equal((await f.request(`/api/leads/${id}/workers/${workerId}/stop`, {})).data.stopped, true);
+    } else {
+      worker.finish(`Fixture terminal ${status}`, status === 'failed');
+    }
+    await until(async () => (await f.getLead(id)).pendingWorkerResults?.some((entry) => entry.workerId === workerId));
+  }
+  assert.equal(results(await f.getLead(id)).length, 0);
+  await f.close();
+  const stateFile = path.join(f.stateDir, 'harness-state.json');
+  const disk = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const lead = disk.leads.find((row) => row.id === id);
+  lead.queue = lead.queue.filter((entry) => entry.opts?.workerResult?.workerId !== outputIds.done);
+  lead.workers.find((row) => row.id === outputIds.done).status = 'running';
+  fs.writeFileSync(stateFile, JSON.stringify(disk));
+
+  await f.start();
+  const retriedParent = await until(() => f.attempts.find((attempt) => attempt !== parent && attempt.prompt?.includes('Persist the busy parent')));
+  assert.equal(results(await f.getLead(id)).length, 0);
+  retriedParent.finish('Retried parent done');
+  for (const [status, workerId] of Object.entries(outputIds)) {
+    const notification = await f.attemptFor(`(${workerId}) ${status === 'done' ? 'finished' : status}`);
+    assert.equal((await f.request(`/api/leads/${id}/workers/${workerId}/result`)).data.worker.status, status);
+    assert.equal(results(await f.getLead(id)).filter((m) => m.workerResult.workerId === workerId).length, 1);
+    notification.finish();
+  }
+  await until(async () => (await f.getLead(id)).status === 'ready');
+  const before = f.attempts.length;
+  await f.close();
+  await f.start();
+  const restored = await f.getLead(id);
+  assert.equal(results(restored).length, 3);
+  assert.equal(restored.pendingWorkerResults.length, 0);
+  assert.equal(f.attempts.length, before);
+});
+
+test('subscription waits count toward the turn limit and resume within the lead limit', async (t) => {
+  const f = await fixture(t);
+  assert.equal((await f.request('/api/settings', { maxWorkersPerLead: 1, maxWorkersPerTurn: 2 })).status, 200);
+  const id = await f.addLead();
+  const replyId = await f.chat(id, 'Hold the lead through quota recovery');
+  const parent = await f.attemptFor('Hold the lead through quota recovery');
+  assert.equal((await f.request('/api/telogins', {
+    action: 'update', id: 'acc-claude-local', catalog: { status: 'limited', resetAt: new Date(Date.now() + 3600_000).toISOString() },
+  })).status, 200);
+  const start = (task) => f.command(id, '', { task }, parent.env.TEHARNESS_RUN_TOKEN);
+  const first = await start('Parked fixture first');
+  const second = await start('Parked fixture second');
+  assert.equal(first.status, 202);
+  assert.equal(second.status, 202);
+  assert.equal(first.data.worker.status, 'waiting-for-reset');
+  assert.equal((await start('Third')).data.error, 'worker_turn_limit');
+  assert.equal(f.attempts.length, 1);
+  assert.equal(results(await f.getLead(id)).length, 0);
+  const secondHome = path.join(f.folder, 'second-fixture-account');
+  fs.mkdirSync(secondHome);
+  assert.equal((await f.request('/api/telogins', {
+    action: 'add', id: 'fixture-second', label: 'Fixture second', provider: 'claude', profileDir: secondHome,
+  })).status, 200);
+  const firstAttempt = await f.attemptFor('Parked fixture first');
+  assert.equal(firstAttempt.env.CLAUDE_CONFIG_DIR, secondHome);
+  assert.equal((await f.command(id, `/${second.data.worker.id}`, undefined, parent.env.TEHARNESS_RUN_TOKEN)).data.worker.status, 'waiting-for-reset');
+  firstAttempt.finish('First recovered worker');
+  const secondAttempt = await f.attemptFor('Parked fixture second');
+  secondAttempt.finish('Second recovered worker');
+  const lead = await until(async () => {
+    const current = await f.getLead(id);
+    return current.pendingWorkerResults?.length === 2 && current;
+  });
+  assert.equal(lead.messages.find((message) => message.id === replyId).delegatedWorkersStarted, 2);
+});
+
+test('Read leads get no delegation capability and local vendor launch specs do not inherit a parent token', async (t) => {
+  const f = await fixture(t);
+  const id = await f.addLead({ mode: 'READ' });
+  await f.chat(id, 'Inspect the Read fixture', { mode: 'READ' });
+  const parent = await f.attemptFor('Inspect the Read fixture');
+  assert.equal(DELEGATION_ENV.some((key) => key in parent.env), false);
+  assert.doesNotMatch(parent.prompt, /teharness worker/);
+  parent.finish();
+  const injected = Object.fromEntries(DELEGATION_ENV.map((key) => [key, `fixture-${key}`]));
+  for (const provider of ['codex', 'claude', 'grok', 'antigravity']) {
+    const local = buildDriverLaunchSpec(provider, { cwd: f.folder, delegationEnv: injected });
+    assert.equal(DELEGATION_ENV.every((key) => local.env[key] === injected[key]), true, provider);
+    const ordinary = buildDriverLaunchSpec(provider, { cwd: f.folder, env: injected });
+    assert.equal(DELEGATION_ENV.some((key) => key in ordinary.env), false, provider);
+    const remote = buildDriverLaunchSpec(provider, {
+      cwd: '/fixture', env: injected, delegationEnv: injected, remote: { sshTarget: 'fixture-host' },
+    });
+    for (const key of DELEGATION_ENV) {
+      assert.equal(key in remote.env, false, provider);
+      assert.equal(remote.remote.remoteCommand.includes(injected[key]), false, provider);
+      assert.ok(remote.remote.remoteCommand.includes(`-u ${key}`), provider);
+    }
+  }
+});
+
+test('a local custom CLI inherits the same command and can delegate to a registered subscription', async (t) => {
+  const f = await fixture(t);
+  const script = path.join(f.folder, 'custom-fixture.mjs');
+  fs.writeFileSync(script, `
+    import { execFile, spawn } from 'node:child_process';
+    const prompt = process.argv[2];
+    if (!prompt.includes('teharness worker start')) process.exit(3);
+    if (prompt.includes('<worker-result>')) {
+      console.log('Custom CLI acknowledged the worker result.');
+    } else {
+      execFile(process.execPath, [${JSON.stringify(cli)}, 'worker', 'start', '--task', 'Custom fixture worker'],
+        (error, stdout) => error ? process.exit(4) : process.stdout.write(stdout));
+    }
+  `);
+  const configured = await f.request('/api/telogins', {
+    action: 'add_custom_provider', id: 'custom-fixture', kind: 'custom-cli', label: 'Fixture custom CLI',
+    command: process.execPath, argsTemplate: [script, '{prompt}'], model: 'fixture-model',
+  });
+  assert.equal(configured.status, 200, JSON.stringify(configured.data));
+  const id = await f.addLead({ provider: 'custom', customProviderId: 'custom-fixture' });
+  await f.chat(id, 'Custom fixture parent');
+  const worker = await f.attemptFor('Custom fixture worker');
+  worker.finish('Custom fixture output');
+  const lead = await until(async () => {
+    const current = await f.getLead(id);
+    return current.messages.some((m) => m.text.includes('Custom CLI acknowledged the worker result.')) && current;
+  });
+  assert.equal(results(lead).length, 1);
+  assert.equal(results(lead)[0].workerResult.summary, 'Custom fixture output');
+});
+
+for (const retry of [true, false]) {
+  test(`delegated worker restart ${retry ? 'retries' : 'reports interruption'} once under its original ID`, async (t) => {
+    const f = await fixture(t);
+    const id = await f.addLead();
+    const parentReplyId = await f.chat(id, 'Start one restartable delegated worker');
+    const parent = await f.attemptFor('Start one restartable delegated worker');
+    const task = 'Finish the delegated restart fixture';
+    const accepted = await f.command(id, '', { task }, parent.env.TEHARNESS_RUN_TOKEN);
+    assert.equal(accepted.status, 201);
+    const { id: workerId } = accepted.data.worker;
+    const original = await f.attemptFor(task);
+    if (!retry) assert.equal((await f.request('/api/settings', { resumeOnRestart: false })).status, 200);
+    original.delta('Partial worker evidence before shutdown');
+    parent.finish('Parent acceptance complete');
+    await until(async () => (await f.getLead(id)).status === 'ready');
+    await f.close();
+    const pathToState = path.join(f.stateDir, 'harness-state.json');
+    const saved = JSON.parse(fs.readFileSync(pathToState, 'utf8')).leads.find((row) => row.id === id);
+    assert.equal(saved.workers.find((worker) => worker.id === workerId).restartDispatch.pending, retry);
+    assert.equal(JSON.stringify(saved).includes(parent.env.TEHARNESS_RUN_TOKEN), false);
+    await f.start();
+
+    if (retry) {
+      const resumed = await until(() => f.attempts.find((a) => a !== original && a.prompt?.includes(task)));
+      assert.match(resumed.prompt, /Check the current state of the folder first/);
+      assert.equal(resumed.args[resumed.args.indexOf('--resume') + 1], 'fixture-thread-2');
+      assert.equal(results(await f.getLead(id)).length, 0);
+      resumed.finish('Checked delegated result after restart');
+    }
+    const notification = await f.attemptFor(`(${workerId}) ${retry ? 'finished' : 'failed'}`);
+    const archived = await f.request(`/api/leads/${id}/workers/${workerId}/result`);
+    assert.equal(archived.status, 200, JSON.stringify(archived.data));
+    assert.equal(archived.data.worker.dispatchSource, 'lead');
+    assert.equal(archived.data.worker.parentReplyId, parentReplyId);
+    assert.equal(archived.data.worker.status, retry ? 'done' : 'failed');
+    assert.match(notification.prompt, retry ? /Checked delegated result after restart/ : /The hub restarted/);
+    notification.finish();
+    await until(async () => (await f.getLead(id)).status === 'ready');
+    await f.close();
+
+    const events = fs.readFileSync(path.join(f.stateDir, 'events.jsonl'), 'utf8');
+    assert.equal(events.includes(parent.env.TEHARNESS_RUN_TOKEN), false);
+    const restarts = events.trim().split('\n').map(JSON.parse).filter((row) =>
+      row.type === 'worker_lost_on_restart' && row.workerId === workerId);
+    assert.equal(restarts.length, 1);
+    assert.equal(restarts[0].willResume, retry);
+    const before = f.attempts.length;
+    await f.start();
+    const restored = await f.getLead(id);
+    assert.deepEqual(results(restored).map((message) => message.id), [`worker_result_${workerId}`]);
+    assert.equal(restored.workers.filter((worker) => worker.id === workerId).length, 1);
+    assert.equal(restored.queue.count, 0);
+    assert.equal(f.attempts.length, before);
+  });
+}
+
+test('a running delegated worker switches subscriptions with one result under the original ID', async (t) => {
+  const f = await fixture(t);
+  const id = await f.addLead();
+  await f.chat(id, 'Delegate independently of the parent subscription');
+  const parent = await f.attemptFor('Delegate independently of the parent subscription');
+  const task = 'Inspect the delegated failover fixture';
+  const start = await f.command(id, '', { task }, parent.env.TEHARNESS_RUN_TOKEN);
+  assert.equal(start.status, 201);
+  const workerId = start.data.worker.id;
+  const first = await f.attemptFor(task);
+  assert.equal(first.env.CLAUDE_CONFIG_DIR, f.accountHome);
+
+  const secondHome = path.join(f.folder, 'fixture-backup-account');
+  fs.mkdirSync(secondHome);
+  const account = await f.request('/api/telogins', {
+    action: 'add', provider: 'claude', id: 'fixture-backup', label: 'Fixture backup', profileDir: secondHome,
+  });
+  assert.equal(account.status, 200);
+  first.delta('Retained inspection evidence');
+  first.finish("You've hit your 5-hour limit · resets in 1h", true);
+  const alternate = await until(() => f.attempts.find((a) => a !== first && a.prompt?.includes(task)));
+  assert.equal(alternate.env.CLAUDE_CONFIG_DIR, secondHome);
+  assert.match(alternate.prompt, /Retained inspection evidence/);
+  alternate.finish('Checked output on backup subscription');
+  const pending = await until(async () => {
+    const lead = await f.getLead(id);
+    return lead.pendingWorkerResults.length === 1 && lead;
+  });
+  assert.equal(pending.pendingWorkerResults[0].workerId, workerId);
+  assert.equal(pending.workers.find((worker) => worker.id === workerId).failover.toAccountLabel, 'Fixture backup');
+  assert.equal(results(pending).length, 0);
+  parent.finish('Parent ready');
+  const notice = await f.attemptFor(`(${workerId}) finished`);
+  notice.finish();
+  const done = await until(async () => {
+    const lead = await f.getLead(id);
+    return lead.status === 'ready' && lead;
+  });
+  assert.deepEqual(results(done).map((message) => message.id), [`worker_result_${workerId}`]);
+});
+
+test('Fleet Native, Off, and Auto/Max deliver distinct prompts and subagent/hook boundaries', async (t) => {
+  const f = await fixture(t);
+  await f.request('/api/settings', { fleetMode: 'native' });
+  const id = await f.addLead();
+  await f.chat(id, 'Native fixture asks the lead');
+  const parent = await f.attemptFor('Native fixture asks the lead');
+  assert.match(parent.prompt, /Fleet is Native: run parallel work with your Agent tool \(Claude Code subagents/);
+  assert.match(parent.prompt, /another vendor or another computer, one worker at a time\. To start one, run `teharness worker start --task/);
+  assert.match(parent.prompt, /teharness worker result <id>/);
+  assert.doesNotMatch(parent.prompt, /To delegate distinct Work tasks/);
+  parent.finish();
+
+  await f.request('/api/settings', { fleetMode: 'off' });
+  const offId = await f.addLead();
+  await f.chat(offId, 'Off fixture asks the lead');
+  const offAttempt = await f.attemptFor('Off fixture asks the lead');
+  assert.match(offAttempt.prompt, /Fleet is Off: NO subagents, NO TEHarness workers, and NO Fleet contracts/);
+  assert.doesNotMatch(offAttempt.prompt, /teharness worker start/);
+  offAttempt.finish();
+
+  await f.request('/api/settings', { fleetMode: 'max' });
+  const other = await f.addLead();
+  await f.chat(other, 'Max fixture asks the lead');
+  const max = await f.attemptFor('Max fixture asks the lead');
+  assert.match(max.prompt, /Fleet is Max-Ship \(frenzy mode · f\(x\)-managed from live hardware headroom, f\(x\) signal: widthMode=ultrafast\)/);
+  assert.match(max.prompt, /To delegate distinct Work tasks, run `teharness worker start --task/);
+  assert.doesNotMatch(max.prompt, /Fleet is Native/);
+  max.finish();
+});

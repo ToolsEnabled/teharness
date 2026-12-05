@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>TEHarness Computer</title>
+  <link rel="stylesheet" href="frame.css">
+</head>
+<body>
+  <main class="computer-stage" data-state="connecting" aria-label="TEHarness Computer">
+    <iframe class="computer-frame" title="Interactive computer" src="novnc/view.html?work=0" allow="fullscreen"></iframe>
+    <div class="computer-status-layer" role="status" aria-live="polite">
+      <div class="computer-status-pill">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status">Connecting…</span>
+        <button class="pill-btn" id="reconnect" type="button" hidden>Reconnect</button>
+      </div>
+    </div>
+    <div class="computer-hud" aria-label="Computer controls">
+      <button class="hud-handle" id="hud-toggle" type="button" aria-label="Show computer controls" aria-expanded="false"></button>
+      <div class="hud-bar">
+        <span class="hud-state"><span class="status-dot" aria-hidden="true"></span><span id="hud-status">Connecting…</span></span>
+        <button class="hud-btn hud-touch-only" id="touch" type="button" aria-label="Switch touch mode">Direct touch</button>
+        <button class="hud-btn" id="fullscreen" type="button">Full screen</button>
+      </div>
+    </div>
+  </main>
+  <script src="frame.js"></script>
+</body>
+</html>

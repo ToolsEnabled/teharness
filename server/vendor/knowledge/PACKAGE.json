@@ -1,0 +1,13 @@
+{
+  "name": "knowledge",
+  "version": "1.8.6",
+  "license": "MIT",
+  "source": "https://github.com/ToolsEnabled/knowledge",
+  "sourceCommit": "68cdc6ee5ac7dee4c8e7021c54ed054b7390dda9",
+  "sha256": {
+    "knowledge.py": "232da8f1ced6901abe56ce6a936a829adf35767c6dec13d88ad145a1cbaa97ba",
+    "knowledge_rules.py": "1e84d7940e8040c69eba3121601d5bf8afc085f86a293c84354367e944c7fc11",
+    "memory_layer.py": "abeec2d4fe52e2bb9fb643b8f24fbf266ad28137a41f26d74585c8cafb35fa3d",
+    "rules.json": "3854f5a392ab0914e14d2f37ab1a3906cc2b74ad61f3577f904df9016c216d97"
+  }
+}

@@ -1,0 +1,1119 @@
+<!doctype html>
+<html lang="en" data-te-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>TEHarness — Multi-Lead GUI (Beta)</title>
+  <link rel="modulepreload" href="/app.js">
+  <link rel="icon" href="/assets/brand-icon.svg">
+  <link rel="preload" href="/assets/geist-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/assets/geist-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/away.css">
+</head>
+<body>
+  <div id="studio" class="studio-shell">
+    <!-- LEFT RAIL: Brand · Workspaces & Leads · Unified Collective Card -->
+    <aside id="left-rail" class="left-rail" aria-label="Leads and Workspace">
+      <div class="rail-header">
+        <div class="brand-lockup">
+          <img src="/assets/brand-icon.svg" alt="" class="brand-icon" width="26" height="26">
+          <span class="brand-word"><b>TE</b>Harness</span>
+        </div>
+        <div class="rail-header-actions">
+          <button id="btn-palette" class="icon-btn" type="button" title="Command Palette (⌘K)" aria-label="Command Palette">⌘K</button>
+          <button id="btn-resume-chat" class="icon-btn" type="button" title="Resume Old Chat (/resume)" aria-label="Resume Old Chat">↺</button>
+          <button id="btn-settings" class="icon-btn" type="button" title="Settings &amp; Connected Computers (Alt+,)" aria-label="Settings">⚙</button>
+          <button id="btn-feedback" class="icon-btn" type="button" title="Send Anonymous Feedback (/feedback)" aria-label="Send Feedback">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 3.5A1.5 1.5 0 0 1 4 2h8a1.5 1.5 0 0 1 1.5 1.5v6A1.5 1.5 0 0 1 12 11H6.2L3 13.6V11H4a1.5 1.5 0 0 1-1.5-1.5v-6Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+          </button>
+          <button id="btn-shortcuts" class="icon-btn" type="button" title="Keyboard Shortcuts (?)" aria-label="Keyboard Shortcuts">?</button>
+          <button id="btn-theme" class="icon-btn" type="button" title="Switch Dark / Light Theme (Alt+T)" aria-label="Toggle Theme">☾</button>
+          <button id="btn-close-rail" class="icon-btn mobile-only" type="button" title="Close Leads Rail" aria-label="Close Leads Rail">×</button>
+        </div>
+      </div>
+
+      <div class="rail-section-head">
+        <span>Workspaces &amp; Leads</span>
+        <span class="rail-head-btns">
+          <button id="btn-new-workspace" class="btn-new-lead" type="button" title="Add or configure a Unified Workspace">+ WS</button>
+          <button id="btn-new-lead" class="btn-new-lead" type="button">+ New Lead</button>
+        </span>
+      </div>
+
+      <div class="lead-search-wrap">
+        <svg class="lead-search-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.6" stroke="currentColor" stroke-width="1.5"/><path d="m10.5 10.5 3.3 3.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        <input id="lead-search" class="lead-search-input" type="search" autocomplete="off" spellcheck="false" placeholder="Filter leads, models, branches…" aria-label="Filter leads, models, or branches">
+        <button id="lead-search-clear" class="lead-search-clear hidden" type="button" aria-label="Clear filter">✕</button>
+      </div>
+
+      <nav id="leads-list" class="leads-list" aria-label="Active Leads"></nav>
+
+      <!-- Unified Collective Card: Live Collective Field canvas + Quota Saved + Connected Subscriptions -->
+      <section id="quota-saved" class="collective-card" aria-label="Collective Field, Quota Saved, and Subscriptions">
+        <canvas id="collective-field-canvas" class="collective-canvas" aria-hidden="true"></canvas>
+        <div class="collective-content">
+          <div class="collective-head">
+            <span class="collective-title">Collective</span>
+            <button id="btn-fleet-hub" class="btn-accounts" type="button" aria-haspopup="dialog" title="Inspect Fleet V6 Hub, FRA Connected Computers & Windows/Linux Workers">Fleet</button>
+            <button id="btn-tevault" class="btn-accounts" type="button" aria-haspopup="dialog">TEVault</button>
+            <button id="btn-telogins" class="btn-accounts" type="button" title="Manage Local TELogins BYO CLIs &amp; TECI API Key (Alt+A)">TELogins</button>
+          </div>
+          <button id="quota-card" class="collective-metrics" type="button" title="Inspect Routing, Local t(x) Hysteresis &amp; Opt-In TECI API">
+            <div class="quota-card-num">
+              <strong id="quota-dollars">0 turns</strong>
+              <span id="quota-mult" class="quota-mult">Direct CLIs</span>
+            </div>
+            <div class="quota-card-sub">
+              <span id="quota-sub">0% offloaded · 0 tok</span>
+            </div>
+            <div class="meter-track"><div id="quota-bar" class="meter-fill" style="width:0%"></div></div>
+            <div class="quota-foot">
+              <span id="rail-api-status" class="api-foot-tag">Direct CLIs</span>
+              <span id="gpu-live-dot" class="live-dot-text">0 phone-home</span>
+            </div>
+          </button>
+          <div id="subs-strip" class="subs-strip" aria-label="Connected Subscriptions"></div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- CENTER STAGE: Active Lead Header · Tabs · Chat / Workers / Diffs / Offload / Doctor -->
+    <main class="center-stage" id="center-stage">
+      <header class="stage-topbar">
+        <div class="stage-lead-info">
+          <button id="btn-toggle-rail" class="icon-btn mobile-only" type="button" title="Toggle Leads Rail" aria-label="Toggle Leads Rail" aria-controls="left-rail" aria-expanded="false">☰</button>
+          <span id="stage-provider-badge" class="prov-pill prov-antigravity">AGY</span>
+          <div class="stage-title-group">
+            <div class="stage-title-line">
+              <h1 id="stage-lead-title" class="stage-title">Primary Workspace</h1>
+              <button type="button" id="rename-lead" class="icon-btn" aria-label="Rename lead" title="Rename lead" hidden>✎</button>
+              <dialog id="rename-lead-dialog" aria-labelledby="rename-lead-label">
+                <form id="rename-lead-form">
+                  <label id="rename-lead-label" for="rename-lead-input">Lead name</label>
+                  <input id="rename-lead-input" class="field-input" required>
+                  <button type="submit" class="btn-primary">Save</button>
+                  <button type="button" id="cancel-rename" class="btn-ghost">Cancel</button>
+                </form>
+              </dialog>
+            </div>
+            <div class="stage-meta">
+              <button id="exec-mode-pill" class="exec-mode-badge" type="button" title="Click to toggle Preview / Live CLI execution mode (Alt+E)">○ Preview</button>
+              <button id="stage-branch" class="mono-code branch-copy-chip" type="button" title="Click to copy branch name">main</button>
+              <span id="stage-saved" class="meta-quiet">0 turns · 0% offloaded</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="stage-tabs" role="tablist" aria-label="Lead Views">
+          <button class="tab-btn active" data-view="chat" type="button" role="tab" aria-selected="true">Chat</button>
+          <button class="tab-btn" data-view="workers" type="button" role="tab" aria-selected="false"><span>Workers</span> <span id="tab-workers-cnt" class="tab-cnt">0</span></button>
+          <button class="tab-btn" data-view="diffs" type="button" role="tab" aria-selected="false"><span>Diffs</span> <span id="tab-diffs-cnt" class="tab-cnt">0</span></button>
+          <button class="tab-btn" data-view="offload" type="button" role="tab" aria-selected="false"><span>Offload</span></button>
+          <button class="tab-btn" data-view="doctor" type="button" role="tab" aria-selected="false"><span>System</span> <span id="tab-doctor-badge" class="tab-cnt">OK</span></button>
+        </div>
+
+        <div class="stage-actions">
+          <span id="gui-beta-badge" class="gui-beta-badge" title="TEHarness GUI (Beta)">Beta</span>
+          <button id="btn-needs" class="pill-toggle needs-chip" type="button" aria-controls="needs-panel" aria-expanded="false" title="Needs you (Alt+N for next item)" hidden></button>
+          <button id="btn-fork-lead" class="pill-toggle" type="button" title="Fork conversation into an independent branch (Shift+click to open in Side Chat)">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.75" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="3.5" r="1.75" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="12.5" r="1.75" stroke="currentColor" stroke-width="1.4"/><path d="M4.5 5.25v1.5c0 1.4 1.1 2.25 3.5 2.75M11.5 5.25v1.5c0 1.4-1.1 2.25-3.5 2.75M8 9.5v1.25" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <span class="fork-pill-lbl">Fork</span>
+          </button>
+          <button id="btn-toggle-side" class="pill-toggle active" type="button" aria-label="Side Chat and Board" aria-controls="side-dock" title="Toggle Side Chat and Board (Alt+S)">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><line x1="10" y1="2.5" x2="10" y2="13.5" stroke="currentColor" stroke-width="1.4"/></svg>
+            <span class="side-pill-lbl">Side</span>
+            <span id="side-active-dot" class="side-active-dot" aria-hidden="true"></span>
+            <span id="side-count-badge" class="sr-only">1</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Pending Worker Ask Banner (amber: needs you) -->
+      <section id="needs-panel" class="needs-panel" aria-label="Needs you" hidden>
+        <ul id="needs-list"></ul>
+      </section>
+      <section id="needs-detail" class="needs-detail" aria-label="Selected item" tabindex="-1" hidden>
+        <span id="needs-detail-text"></span>
+        <div id="needs-actions" hidden>
+          <button id="btn-needs-approve" class="pill-toggle" type="button" aria-describedby="needs-detail-text">Approve</button>
+          <button id="btn-needs-deny" class="pill-toggle" type="button" aria-describedby="needs-detail-text">Deny</button>
+        </div>
+        <button id="btn-needs-close" class="pill-toggle" type="button" aria-label="Close selected item">Close</button>
+      </section>
+      <div id="ask-banner" class="ask-banner hidden" role="alert"></div>
+      <section id="away-panel" class="away-panel" aria-labelledby="away-heading" hidden></section>
+
+      <!-- Dynamic Center View Container (isolated stack prevents full reflow on tab switch) -->
+      <div class="stage-views">
+      <section id="view-chat" class="view-pane active" aria-label="Lead Chat">
+        <div id="chat-stream" class="chat-stream">
+          <div id="chat-transcript"></div>
+          <dialog id="queue-detail" aria-labelledby="queue-detail-title">
+            <h2 id="queue-detail-title">Queued messages</h2>
+            <p id="queue-detail-status" role="status"></p>
+            <ol id="queue-detail-items"></ol>
+            <form method="dialog"><button type="submit" autofocus>Close</button></form>
+          </dialog>
+          <section id="chat-queue" class="chat-queue" aria-label="Queued messages" hidden></section>
+        </div>
+
+        <!-- Unified Top-Lit Glass Composer Dock + Slash Command Popover -->
+        <div class="composer-wrap">
+          <section id="chat-goal-loop" class="chat-goal-loop" aria-label="Active goal and loop" hidden></section>
+          <section id="chat-queue-edit" class="chat-queue-edit" aria-label="Editing queued message" hidden></section>
+          <div id="slash-popover" class="slash-popover hidden" role="listbox" aria-label="Slash Commands"></div>
+          <form id="main-composer" class="composer-box">
+            <textarea id="main-input" class="composer-textarea" rows="2" placeholder="Message this lead directly or type / for commands…"></textarea>
+            <div class="composer-toolbar">
+              <div class="composer-controls">
+                <div class="mini-seg" role="group" aria-label="Mode">
+                  <button type="button" class="mini-seg-btn" data-mode="READ">Ask</button>
+                  <button type="button" class="mini-seg-btn active" data-mode="ACT">Work</button>
+                </div>
+
+                <div class="model-select-wrap">
+                  <select id="ctrl-model" class="topbar-model-select composer-model-select" aria-label="Active Lead Model" title="Switch model for this lead (Alt+M)"></select>
+                </div>
+
+                <div id="effort-ctrl" class="stepper-ctrl" role="group" aria-label="Effort">
+                  <span class="stepper-lbl">Effort</span>
+                  <button type="button" id="btn-effort-prev" class="stepper-arrow" aria-label="Previous effort level">‹</button>
+                  <span class="stepper-choice">
+                    <span id="effort-display" class="stepper-val">High</span>
+                    <select id="ctrl-effort" aria-label="Effort">
+                    <option value="low">Low</option>
+                    <option value="medium">Medium</option>
+                    <option value="high" selected>High</option>
+                    <option value="xhigh">XHigh</option>
+                  </select>
+                  </span>
+                  <button type="button" id="btn-effort-next" class="stepper-arrow" aria-label="Next effort level">›</button>
+                </div>
+
+                <div id="parallel-ctrl" class="stepper-ctrl" role="group" aria-label="Fleet">
+                  <span class="stepper-lbl">Fleet</span>
+                  <button type="button" id="btn-parallel-prev" class="stepper-arrow" aria-label="Previous Fleet mode">‹</button>
+                  <span class="stepper-choice">
+                    <span id="parallel-display" class="stepper-val">Standard</span>
+                    <select id="ctrl-parallel" aria-label="Fleet mode">
+                    <option value="off">Off</option>
+                    <option value="native">Native</option>
+                    <option value="normal" selected>Standard</option>
+                    <option value="extra">Efficient-Fast</option>
+                    <option value="max">Max-Ship</option>
+                  </select>
+                  </span>
+                  <button type="button" id="btn-parallel-next" class="stepper-arrow" aria-label="Next Fleet mode">›</button>
+                </div>
+
+                <div id="speed-tier-ctrl" class="stepper-ctrl speed-tier-ctrl hidden" role="group" aria-label="Provider Speed Tier">
+                  <span class="stepper-lbl">Tier</span>
+                  <button type="button" id="btn-tier-prev" class="stepper-arrow" aria-label="Previous speed tier">‹</button>
+                  <span class="stepper-choice">
+                    <span id="speed-tier-display" class="stepper-val">Standard</span>
+                    <select id="ctrl-speed-tier" aria-label="Provider Speed Tier">
+                    <option value="standard" selected>Standard</option>
+                    <option value="fast">Fast</option>
+                    <option value="ultrafast">Ultrafast</option>
+                  </select>
+                  </span>
+                  <button type="button" id="btn-tier-next" class="stepper-arrow" aria-label="Next speed tier">›</button>
+                </div>
+
+                <div id="teci-nodes-ctrl" class="stepper-ctrl" role="group" aria-label="Global TECI Max Nodes">
+                  <span class="stepper-lbl">TECI</span>
+                  <button type="button" id="btn-teci-nodes-prev" class="stepper-arrow" aria-label="Halve global TECI max nodes">‹</button>
+                  <span class="stepper-choice">
+                    <span id="teci-nodes-display" class="stepper-val">0n</span>
+                  </span>
+                  <button type="button" id="btn-teci-nodes-next" class="stepper-arrow" aria-label="Double global TECI max nodes">›</button>
+                </div>
+
+                <button type="button" id="ctrl-offload-chip" class="quiet-ctrl-btn" title="Click to configure TECI Offload &amp; t(x) Activation">t(x): auto</button>
+                <button type="button" id="btn-busy-mode" class="quiet-ctrl-btn" aria-pressed="false" title="Enter steers active turns while busy (Alt+Q to switch to Queue)">Enter: Steer</button>
+              </div>
+              <div class="composer-submit-group">
+                <button type="button" id="btn-stop-lead" class="stop-btn hidden" title="Interrupt running turn (/stop)">■ Stop</button>
+                <button type="submit" id="main-send-btn" class="send-btn">Send ↵</button>
+              </div>
+            </div>
+            <div id="speed-tier-note" class="speed-tier-note hidden" role="status"></div>
+          </form>
+        </div>
+      </section>
+
+      <section id="view-workers" class="view-pane" inert aria-hidden="true" aria-label="Checked Workers DAG"></section>
+      <section id="view-diffs" class="view-pane" inert aria-hidden="true" aria-label="Git Worktree Diffs"></section>
+      <section id="view-offload" class="view-pane" inert aria-hidden="true" aria-label="Routing, Local t(x) Hysteresis and Opt-In TECI API"></section>
+      <section id="view-doctor" class="view-pane" inert aria-hidden="true" aria-label="Autonomous System Doctor"></section>
+      </div>
+    </main>
+
+    <!-- DRAGGABLE RESIZER HANDLE FOR SIDE CHAT -->
+    <div id="side-resizer" class="side-resizer" role="separator" aria-orientation="vertical" title="Drag to resize Side Chat (double-click to reset)"></div>
+
+    <!-- RIGHT SIDE DOCK: Full-Height Single Side Chat & Board -->
+    <aside id="side-dock" class="side-dock" aria-label="Side Chat">
+      <header class="side-dock-head">
+        <div class="side-dock-tabs" role="tablist">
+          <button id="side-tab-chats" class="side-tab active" type="button" role="tab">Side Chat</button>
+          <button id="side-tab-board" class="side-tab" type="button" role="tab">Board</button>
+        </div>
+        <div class="side-dock-controls">
+          <select id="pin-lead-select" class="pin-select" aria-label="Pin a lead to side chat">
+            <option value="">+ Pin…</option>
+          </select>
+          <button id="btn-quick-spawn-side" class="icon-btn" type="button" title="Spawn a new Lead straight into Side Chat">+</button>
+          <button id="btn-close-side" class="icon-btn mobile-only" type="button" aria-label="Close Side Chat and Board">×</button>
+        </div>
+      </header>
+      <div id="side-chats-stack" class="side-chats-stack"></div>
+      <div id="side-board-pane" class="side-board-pane hidden">
+        <div class="board-list"></div>
+        <form id="board-form" class="side-win-form">
+          <input id="board-input" class="side-win-input" type="text" placeholder="Post cross-lead note to Board…">
+          <button class="side-win-send" type="submit">Post</button>
+        </form>
+      </div>
+    </aside>
+  </div>
+
+  <!-- SPAWN DIRECT LEAD MODAL -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="modal-title">Spawn Direct Lead</h2>
+        <button id="modal-close" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <form id="spawn-form" class="modal-body">
+        <label id="spawn-ws-wrap" class="field-label">
+          <span>Workspace</span>
+          <select id="spawn-ws-select" class="field-input" aria-label="Workspace"></select>
+        </label>
+        <label class="field-label">
+          <span>Computer</span>
+          <select id="spawn-computer" class="field-input" aria-label="Target Computer">
+            <option value="local">This computer (online)</option>
+          </select>
+          <span id="spawn-ws-note" class="field-hint hidden"></span>
+        </label>
+        <div class="field-label">
+          <span>Vendor / Agent</span>
+          <div id="spawn-provider-grid" class="provider-grid"></div>
+        </div>
+        <div class="field-row">
+          <label class="field-label">
+            <span>Model</span>
+            <select id="spawn-model" class="field-input" aria-label="Lead Model"></select>
+          </label>
+          <label id="spawn-effort-wrap" class="field-label">
+            <span>Effort Level</span>
+            <select id="spawn-effort" class="field-input" aria-label="Effort Level">
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high" selected>High</option>
+              <option value="xhigh">XHigh</option>
+              <option value="max">Max</option>
+            </select>
+          </label>
+        </div>
+        <label id="spawn-account-wrap" class="field-label">
+          <span>Subscription <span class="field-hint">(optional · scoped to vendor &amp; computer)</span></span>
+          <select id="spawn-account" class="field-input" aria-label="Subscription Account">
+            <option value="">Automatic (failover)</option>
+          </select>
+        </label>
+        <label class="field-label">
+          <span>Lead name (optional)</span>
+          <input id="spawn-name" class="field-input" type="text" placeholder="Automatic name">
+        </label>
+        <label class="field-label">
+          <span>Workspace Folder <span class="field-hint">(local git repo enables live diffs &amp; PR staging)</span></span>
+          <input id="spawn-workspace" class="field-input mono-code" type="text" placeholder="/path/to/repo or ~/workspace/teharness">
+        </label>
+        <div class="field-row">
+          <label class="field-label">
+            <span>Mode</span>
+            <select id="spawn-mode" class="field-input" aria-label="Lead Mode">
+              <option value="ACT" selected>Work (ACT)</option>
+              <option value="READ">Ask (READ)</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>Git Worktree Branch</span>
+            <input id="spawn-branch" class="field-input mono-code" type="text" placeholder="feat/auth-refactor">
+          </label>
+        </div>
+        <label class="checkbox-row">
+          <input id="spawn-pin-side" type="checkbox">
+          <span>Open immediately in the <strong>Side Chat</strong> (keep main lead focused)</span>
+        </label>
+        <div class="modal-foot">
+          <button id="spawn-cancel" class="btn-ghost" type="button">Cancel</button>
+          <button class="btn-primary" type="submit">Spawn Lead</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- LOCAL TELOGINS & OPT-IN INTEGRATIONS MODAL -->
+  <div id="vault-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="vault-title">
+    <div class="modal-card vault-card">
+      <div class="modal-head">
+        <h2 id="vault-title">TEVault</h2>
+        <button id="vault-close" class="icon-btn" type="button" aria-label="Close TEVault">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="vault-actions"><strong id="vault-scope">Encrypted user vault</strong><button id="vault-refresh" class="btn-accounts" type="button">Refresh</button></div>
+        <div class="vault-tabs" role="tablist">
+          <button type="button" data-vault-tab="logins">Logins</button><button type="button" data-vault-tab="cards">Cards</button>
+          <button type="button" data-vault-tab="tokens">Tokens &amp; OAuth</button><button type="button" data-vault-tab="details">Opaque Details</button>
+          <button type="button" data-vault-tab="policy">Policy &amp; Security</button>
+        </div>
+        <section data-vault-panel="logins">
+          <div class="vault-actions"><input id="vault-search" type="search" aria-label="Search saved sites and accounts" placeholder="Search sites and accounts" autocomplete="off"><button id="vault-add" class="btn-accounts" type="button">Add login</button></div>
+          <form id="vault-form" hidden><label>Site<input name="site" required maxlength="253"></label><label>Username<input name="username" required maxlength="1024"></label>
+            <label>Password<input name="password" type="password" required maxlength="1024"></label><label>Label<input name="label" maxlength="200"></label>
+            <label>TOTP secret (optional)<input name="totpSecret" type="password" maxlength="512"></label><label>Notes<textarea name="notes" maxlength="1000"></textarea></label>
+            <label><input name="replace" type="checkbox" value="true"> Replace/update an existing login</label><button id="vault-save" class="btn-accounts" type="submit">Save login</button></form>
+          <ul id="vault-list" aria-label="Saved sites and accounts"></ul>
+        </section>
+        <section data-vault-panel="cards" hidden><form id="vault-card-form"><label>Label<input name="label" required></label><label>Cardholder<input name="cardholderName" required></label>
+          <label>Card number<input name="number" inputmode="numeric" required></label><label>Expiry month<input name="expMonth" required></label><label>Expiry year<input name="expYear" required></label>
+          <label>CVC<input name="cvc" type="password" required></label><label>Billing ZIP<input name="billingZip"></label><button class="btn-accounts">Add card</button></form><ul id="vault-card-list"></ul></section>
+        <section data-vault-panel="tokens" hidden><form id="vault-token-form"><label>Service/site<input name="site" required></label><label>Label<input name="label" required></label>
+          <label>Token<input name="token" type="password" required></label><label>Scopes (comma-separated)<input name="scopes"></label><button class="btn-accounts">Add token</button></form><ul id="vault-token-list"></ul></section>
+        <section data-vault-panel="details" hidden><p>Encrypted answers and vault details captured from inline chat cards. Only labels and opaque references are listed here.</p><ul id="vault-record-list" aria-label="Saved opaque vault details"></ul></section>
+        <section data-vault-panel="policy" hidden><form id="vault-policy-form"><label>Consent mode<select name="approvalMode"><option value="ask">Ask</option><option value="allowlisted">Allowlisted only</option><option value="deny">Deny</option></select></label>
+          <label>Max per transaction (USD)<input name="maxPerTransactionUsd" type="number" min="0" step="0.01"></label><label>Daily cap (USD)<input name="dailyCapUsd" type="number" min="0" step="0.01"></label>
+          <button class="btn-accounts">Save policy</button></form><p>Secrets are encrypted locally and API responses expose opaque metadata only.</p></section>
+        <div id="vault-save-status" role="status"></div>
+        <div id="vault-status" role="status"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="telogins-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="telogins-title">
+    <div class="modal-card telogins-modal-card">
+      <div class="modal-head">
+        <div class="modal-title-row">
+          <h2 id="telogins-title">Local TELogins &amp; Opt-In Integrations</h2>
+          <span class="privacy-note" title="100% local by default; zero phone-home; keys stored in the local state directory">0 Phone-Home</span>
+        </div>
+        <button id="telogins-close" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body telogins-body">
+        <p class="telogins-lead-copy">
+          <strong>TEHarness ($0 Forever)</strong> runs locally with zero ToolsEnabled phone-home. Your own CLIs (Codex, Claude, Gemini, Grok) connect directly to their providers; hosted TECI offload stays <strong>OFF</strong> unless you opt in.
+        </p>
+
+        <section class="exec-mode-card" aria-label="Execution Mode">
+          <div>
+            <div class="exec-mode-title">Execution Mode</div>
+            <div id="exec-mode-desc" class="exec-mode-desc">Preview runs instant local dry-run (0 quota burn). Flip to Live CLI to stream real local CLIs.</div>
+          </div>
+          <div class="exec-seg" role="tablist" aria-label="Preview or Live CLI">
+            <button id="exec-mode-preview" class="exec-seg-btn active" type="button" data-exec-mode="preview" role="tab" aria-selected="true">Preview</button>
+            <button id="exec-mode-live" class="exec-seg-btn" type="button" data-exec-mode="live-cli" role="tab" aria-selected="false">Live CLI</button>
+          </div>
+        </section>
+
+        <section class="telogins-section" aria-label="Local BYO CLIs">
+          <div class="telogins-sec-head">
+            <span class="telogins-sec-title">Subscription Priority &amp; Load Balancing</span>
+            <button id="telogins-refresh" class="side-mini-btn" type="button">↻ Re-detect PATH</button>
+          </div>
+          <p class="telogins-priority-copy">Drag to set priority &amp; toggle on/off — higher-ranked subscriptions get more work &amp; models promoted first while other enabled accounts still balance load.</p>
+          <div id="telogins-filter-bar" class="telogins-filter-bar" aria-label="Filter Subscriptions">
+            <div class="telogins-filter-pills" role="tablist" aria-label="Filter by Vendor">
+              <button type="button" class="tl-filter-btn active" data-tl-filter="all" role="tab" aria-selected="true">All</button>
+              <button type="button" class="tl-filter-btn" data-tl-filter="codex" role="tab" aria-selected="false">Codex</button>
+              <button type="button" class="tl-filter-btn" data-tl-filter="claude" role="tab" aria-selected="false">Claude</button>
+              <button type="button" class="tl-filter-btn" data-tl-filter="antigravity" role="tab" aria-selected="false">Antigravity</button>
+              <button type="button" class="tl-filter-btn" data-tl-filter="grok" role="tab" aria-selected="false">Grok</button>
+              <button type="button" class="tl-filter-btn" data-tl-filter="custom" role="tab" aria-selected="false">Custom</button>
+            </div>
+            <div class="telogins-filter-pills tl-window-pills" role="radiogroup" aria-label="Usage window">
+              <button type="button" class="tl-filter-btn active" data-tl-window="7d" role="radio" aria-checked="true" title="Show remaining weekly (7-day) usage">7d</button>
+              <button type="button" class="tl-filter-btn" data-tl-window="5h" role="radio" aria-checked="false" title="Show remaining 5-hour usage">5h</button>
+            </div>
+            <input id="telogins-search" class="field-input telogins-search-input" type="search" autocomplete="off" spellcheck="false" placeholder="Filter accounts…" aria-label="Filter subscriptions">
+          </div>
+          <div id="telogins-accounts-list" class="telogins-list"></div>
+          <div id="telogins-account-error" role="alert"></div>
+          <form id="telogins-enroll-form" class="field-row">
+            <label>Provider<select name="provider"><option>codex</option><option>claude</option><option>grok</option><option>gemini</option></select></label>
+            <label>Profile label<input name="label" required placeholder="Work subscription"></label>
+            <label>Plan<select name="planType"><option>free</option><option>plus</option><option>pro</option><option>team</option><option>max</option></select></label>
+            <label>Role<select name="roleGrant"><option>both</option><option>lead</option><option>worker</option><option>none</option></select></label>
+            <label><input name="lastResort" type="checkbox"> Last resort only</label><label><input name="creditsAllowed" type="checkbox"> Existing credits allowed</label>
+            <button class="btn-accounts" type="submit">Enroll isolated profile</button>
+          </form>
+          <div class="field-row"><button id="telogins-probe-sync" class="btn-accounts" type="button">Probe / Sync</button>
+            <div><strong>Lead models</strong><div id="telogins-models-lead"></div></div><div><strong>Worker models</strong><div id="telogins-models-worker"></div></div></div>
+        </section>
+
+        <!-- ADD ANY API KEY OR CUSTOM CLI (UNIVERSAL AGENT REGISTRY) -->
+        <section id="custom-provider-card" class="teci-key-card" aria-label="Add Any API Key or Custom CLI">
+          <div class="teci-key-head">
+            <div>
+              <div class="teci-key-title">Add Any API Key or Custom CLI</div>
+              <div class="teci-key-desc">Bring any OpenAI/Anthropic-compatible API key or any local agent CLI — switch mid-chat with automatic context handoff. Keys are stored in the local state directory.</div>
+            </div>
+            <div class="exec-seg" role="tablist" aria-label="Custom Provider Kind">
+              <button id="custom-tab-api" class="exec-seg-btn active" type="button" data-custom-tab="api" role="tab" aria-selected="true">Any API Key</button>
+              <button id="custom-tab-cli" class="exec-seg-btn" type="button" data-custom-tab="cli" role="tab" aria-selected="false">Any Custom CLI</button>
+            </div>
+          </div>
+
+          <div id="extra-clis-strip" class="extra-clis-strip hidden" aria-label="Detected Extra CLIs on PATH"></div>
+          <div id="custom-providers-list" class="telogins-list hidden" aria-label="Registered Custom Providers"></div>
+
+          <form id="custom-api-form" class="custom-provider-form">
+            <div class="custom-form-row">
+              <select id="custom-api-preset" class="field-input custom-preset-select" aria-label="API Provider Preset">
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="groq">Groq</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="fireworks">Fireworks</option>
+                <option value="ollama">Ollama / Local</option>
+                <option value="custom">Custom URL</option>
+              </select>
+              <input id="custom-api-label" class="field-input teci-key-input" type="text" autocomplete="off" spellcheck="false" placeholder="Label (e.g. OpenRouter DeepSeek)" required>
+            </div>
+            <div class="custom-form-row">
+              <input id="custom-api-url" class="field-input mono-code teci-key-input" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.openai.com/v1" value="https://api.openai.com/v1" required>
+              <input id="custom-api-model" class="field-input mono-code telogins-model-input" type="text" autocomplete="off" spellcheck="false" placeholder="gpt-6.2-sol" required>
+            </div>
+            <div class="teci-key-form">
+              <input id="custom-api-key" class="field-input mono-code teci-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="API Key (stored locally, masked on read)">
+              <button id="btn-add-custom-api" class="btn-primary" type="submit">+ Add API Key</button>
+            </div>
+          </form>
+
+          <form id="custom-cli-form" class="custom-provider-form hidden">
+            <div class="custom-form-row">
+              <input id="custom-cli-label" class="field-input teci-key-input" type="text" autocomplete="off" spellcheck="false" placeholder="Label (e.g. Aider Local)" required>
+              <input id="custom-cli-cmd" class="field-input mono-code teci-key-input" type="text" autocomplete="off" spellcheck="false" placeholder="Command (e.g. aider, opencode, gemini)" required>
+            </div>
+            <div class="custom-form-row">
+              <input id="custom-cli-args" class="field-input mono-code teci-key-input" type="text" autocomplete="off" spellcheck="false" placeholder="Args template (e.g. --message {prompt} · empty = stdin)">
+            </div>
+            <div class="teci-key-form">
+              <input id="custom-cli-env" class="field-input mono-code telogins-model-input" type="text" autocomplete="off" spellcheck="false" placeholder="Optional ENV var">
+              <input id="custom-cli-key" class="field-input mono-code teci-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="Optional API key for environment variable">
+              <button id="btn-add-custom-cli" class="btn-primary" type="submit">+ Add Custom CLI</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- OPTIONAL BYO LOCAL / OLLAMA URL (hidden per D151) -->
+        <section class="teci-key-card hidden" hidden aria-hidden="true" aria-label="Optional BYO Local Ollama or OpenAI-Compatible URL">
+          <div class="teci-key-head">
+            <div>
+              <div class="teci-key-title">BYO Local / Ollama URL (Optional · Off by Default)</div>
+              <div class="teci-key-desc">Connect your own local Ollama or OpenAI-compatible inference server (e.g. <code>http://127.0.0.1:11434/v1</code>). Never probed unless configured and enabled.</div>
+            </div>
+            <div class="optin-head-right">
+              <span id="byo-local-badge" class="api-status-badge status-offline">Off</span>
+              <label class="switch-wrap" title="Enable BYO Local / Ollama URL">
+                <input id="byo-local-toggle" type="checkbox" aria-label="Enable BYO Local URL">
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+          <form id="byo-local-form" class="teci-key-form">
+            <input id="byo-local-url" class="field-input mono-code teci-key-input" type="url" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:11434/v1">
+            <input id="byo-local-model" class="field-input mono-code telogins-model-input" type="text" autocomplete="off" spellcheck="false" placeholder="llama3.2">
+            <button id="btn-save-byo-local" class="btn-ghost" type="submit">Save</button>
+            <button id="btn-test-byo-local" class="btn-ghost" type="button">Test</button>
+          </form>
+        </section>
+
+        <!-- OPT-IN FREE TECI API ($0 RESEARCH PREVIEW) -->
+        <section class="teci-key-card" aria-label="Opt-In Free TECI API">
+          <div class="teci-key-head">
+            <div>
+              <div class="teci-key-title">Opt-In Closed-Source TECI API ($0 Free Research Preview)</div>
+              <div class="teci-key-desc">OFF by default. When explicitly enabled, non-high-stakes turns can call our hosted closed-source <strong>TECI</strong> (<em>ToolsEnabled Collective Intelligence</em>) API endpoint. High-stakes tasks always fail closed locally.</div>
+            </div>
+            <div class="optin-head-right">
+              <span id="telogins-api-badge" class="api-status-badge status-offline">Off (Direct CLIs)</span>
+              <label class="switch-wrap" title="Opt into Free TECI API Preview">
+                <input id="teci-api-optin-toggle" type="checkbox" aria-label="Enable Opt-In TECI API">
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+          <form id="telogins-url-form" class="teci-key-form">
+            <input id="telogins-api-url" class="field-input mono-code teci-key-input" type="url" autocomplete="off" spellcheck="false" placeholder="https://toolsenabled.ai/api/v1/teci">
+            <button id="btn-save-teci-url" class="btn-ghost" type="submit">Save URL</button>
+            <button id="btn-test-teci-api" class="btn-ghost" type="button">Test Health</button>
+          </form>
+          <form id="telogins-key-form" class="teci-key-form">
+            <input id="telogins-api-key" class="field-input mono-code teci-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="Optional TECI_API_KEY (teci_… · preview works at $0 without a key)">
+            <button id="btn-save-teci-key" class="btn-primary" type="submit">Save Key</button>
+            <button id="btn-clear-teci-key" class="btn-ghost hidden" type="button">Clear</button>
+          </form>
+          <div class="teci-key-meta">
+            <span id="telogins-key-status">Opt-in OFF · zero ToolsEnabled phone-home</span>
+            <span id="telogins-endpoint-meta" class="mono-code">not active</span>
+          </div>
+        </section>
+
+        <!-- OPT-IN TEHARNESS CONNECT ($8/mo managed relay, up to 6 computers; your own relay: no ToolsEnabled charge) -->
+        <section class="teci-key-card" aria-label="Opt-In TEHarness Connect">
+          <div class="teci-key-head">
+            <div>
+              <div class="teci-key-title">Opt-In TEHarness Connect ($8/mo · up to 6 managed relay connections)</div>
+              <div class="teci-key-desc">Reach your computers across networks through an end-to-end sealed relay. The managed ToolsEnabled relay is <strong>$8/mo (up to 6 computers)</strong>. Self-hosted means a relay you run yourself (the MIT toolsenabled-relay together with an account service you run that signs its leases); ToolsEnabled charges nothing for it. Computers you reach over SSH need neither and are free.</div>
+            </div>
+            <div class="optin-head-right">
+              <span id="connect-badge" class="api-status-badge status-offline">Off</span>
+              <label class="switch-wrap" title="Enable TEHarness Connect">
+                <input id="connect-optin-toggle" type="checkbox" aria-label="Enable TEHarness Connect">
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+          <button id="view-connected-computers" class="btn-ghost" type="button">View connected computers</button>
+          <form id="connect-form" class="teci-key-form">
+            <select id="connect-mode-select" class="field-input connect-mode-select" aria-label="Connect Relay Mode">
+              <option value="self-hosted">Your own relay ($0 from ToolsEnabled)</option>
+              <option value="managed">Managed Encrypted Relay ($8/mo · 6 max)</option>
+            </select>
+            <input id="connect-relay-url" class="field-input mono-code teci-key-input" type="url" autocomplete="off" spellcheck="false" placeholder="Your relay's address (needed for self-hosted)">
+            <button id="btn-save-connect" class="btn-ghost" type="submit">Save</button>
+          </form>
+        </section>
+
+        <div class="modal-foot">
+          <button id="telogins-done" class="btn-primary" type="button">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- KEYBOARD SHORTCUTS MODAL -->
+  <div id="shortcuts-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+    <div class="modal-card shortcuts-modal-card">
+      <div class="modal-head">
+        <h2 id="shortcuts-title">Keyboard Shortcuts</h2>
+        <button id="shortcuts-close" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body shortcuts-body">
+        <div class="shortcut-group">
+          <div class="shortcut-group-title">Navigation &amp; Modals</div>
+          <div class="shortcut-row"><span>Open Command Palette</span><span class="kbd-combo"><kbd>⌘</kbd><kbd>K</kbd> <span class="kbd-or">/</span> <kbd>Ctrl</kbd><kbd>K</kbd></span></div>
+          <div class="shortcut-row"><span>Local TELogins &amp; Any API Key / CLI</span><span class="kbd-combo"><kbd>Alt</kbd><kbd>A</kbd></span></div>
+          <div class="shortcut-row"><span>Settings &amp; Connected Computers</span><span class="kbd-combo"><kbd>Alt</kbd><kbd>,</kbd></span></div>
+          <div class="shortcut-row"><span>Cycle Active Leads</span><span class="kbd-combo"><kbd>Alt</kbd><kbd>[</kbd> <span class="kbd-or">/</span> <kbd>Alt</kbd><kbd>]</kbd></span></div>
+          <div class="shortcut-row"><span>Next item that needs you</span><span class="kbd-combo"><kbd>Alt</kbd><kbd>N</kbd></span></div>
+          <div class="shortcut-row"><span>Keyboard Shortcuts Reference</span><span class="kbd-combo"><kbd>?</kbd></span></div>
+          <div class="shortcut-row"><span>Stop Active Turn (Esc Closes Dialog First)</span><span class="kbd-combo"><kbd>Ctrl</kbd><kbd>C</kbd> <span class="kbd-or">/</span> <kbd>Esc</kbd></span></div>
+          <div class="shortcut-row"><span>Copy Selected Text / Paste into Composer</span><span class="kbd-combo"><kbd>Ctrl</kbd><kbd>C</kbd> <span class="kbd-or">/</span> <kbd>Ctrl</kbd><kbd>V</kbd></span></div>
+          <div class="shortcut-row"><span>Exit TEHarness</span><span class="kbd-combo"><kbd>/quit</kbd> <span class="kbd-or">/</span> <kbd>Ctrl</kbd><kbd>Esc</kbd></span></div>
+        </div>
+        <div class="shortcut-group">
+          <div class="shortcut-group-title">Layout &amp; Views</div>
+          <div class="shortcut-row"><span>Toggle Side Chat Pane</span><span class="kbd-combo"><kbd>Alt</kbd><kbd>S</kbd></span></div>
+          <div class="shortcut-row"><span>Switch Dark / Light Theme</span><span class="kbd-combo"><kbd>Alt</kbd><kbd>T</kbd></span></div>
+          <div class="shortcut-row"><span>Toggle Preview / Live CLI Execution Mode</span><span class="kbd-combo"><kbd>Alt</kbd><kbd>E</kbd></span></div>
+          <div class="shortcut-row"><span>Switch Active Lead Model</span><span class="kbd-combo"><kbd>Alt</kbd><kbd>M</kbd></span></div>
+          <div class="shortcut-row"><span>Fork Active Conversation (Shift for Side Chat)</span><span class="kbd-combo"><kbd>Alt</kbd><kbd>F</kbd></span></div>
+          <div class="shortcut-row"><span>Switch Views (Chat / Workers / Diffs / Offload / Doctor)</span><span class="kbd-combo"><kbd>Alt</kbd><kbd>1</kbd>–<kbd>5</kbd></span></div>
+        </div>
+        <div class="shortcut-group">
+          <div class="shortcut-group-title">Composer</div>
+          <div class="shortcut-row"><span>Open Slash Command Autocomplete</span><span class="kbd-combo"><kbd>/</kbd></span></div>
+          <div class="shortcut-row"><span>Send Prompt to Active Lead</span><span class="kbd-combo"><kbd>Enter</kbd></span></div>
+          <div class="shortcut-row"><span>Insert Newline in Composer</span><span class="kbd-combo"><kbd>Shift</kbd><kbd>Enter</kbd></span></div>
+          <div class="shortcut-row"><span>Edit Queued Message (↑ / ↓ browse)</span><span class="kbd-combo"><kbd>↑</kbd></span></div>
+          <div class="shortcut-row"><span>Toggle Enter While Busy (Steer / Queue)</span><span class="kbd-combo"><kbd>Alt</kbd><kbd>Q</kbd></span></div>
+        </div>
+        <div class="shortcut-group">
+          <div class="shortcut-group-title">Slash Commands</div>
+          <div class="shortcut-row"><span>Copy Latest Assistant Reply</span><span class="kbd-combo"><kbd>/copy</kbd></span></div>
+          <div class="shortcut-row"><span>Open Shared Board or Post Note</span><span class="kbd-combo"><kbd>/board</kbd></span></div>
+          <div class="shortcut-row"><span>Switch Vendor or Model Mid-Chat</span><span class="kbd-combo"><kbd>/model</kbd></span></div>
+          <div class="shortcut-row"><span>Fork Active Conversation (or --side)</span><span class="kbd-combo"><kbd>/fork</kbd></span></div>
+          <div class="shortcut-row"><span>Spawn Direct Lead or Run Doctor</span><span class="kbd-combo"><kbd>/spawn</kbd> <span class="kbd-or">/</span> <kbd>/doctor</kbd></span></div>
+        </div>
+        <div class="modal-foot">
+          <button id="shortcuts-done" class="btn-primary" type="button">Got It</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="native-workspaces" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="native-workspaces-title">
+    <div class="modal-card">
+      <div class="modal-head"><h2 id="native-workspaces-title">Workspaces</h2>
+        <button type="button" class="icon-btn modal-close" aria-label="Close">✕</button></div>
+      <p class="workspace-path">Browsing files leaves full-machine leads with full-machine access.</p>
+      <div class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- UNIFIED WORKSPACE MODAL (+ Workspace / Edit Allowed Worker Computers) -->
+  <div id="workspace-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="workspace-modal-title">
+    <div id="workspace-modal" class="modal-card">
+      <div class="modal-head">
+        <h2 id="workspace-modal-title">Unified Workspace</h2>
+        <button id="workspace-close" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div id="ws-create-options" class="modal-body hidden">
+        <a id="ws-create-tesi" class="btn-primary" target="_blank" rel="noopener noreferrer">Create in TECI</a>
+        <p class="field-hint">Open the workspace menu in TECI and select New workspace.</p>
+        <button id="ws-create-local" class="btn-ghost" type="button">Set up a local workspace</button>
+      </div>
+      <form id="workspace-form" class="modal-body">
+        <input id="ws-id" type="hidden" value="">
+        <label class="field-label">
+          <span>Workspace Name</span>
+          <input id="ws-name" class="field-input" type="text" placeholder="e.g. teharness" required>
+        </label>
+        <div class="field-row">
+          <label class="field-label">
+            <span>Primary Computer</span>
+            <select id="ws-computer" class="field-input" aria-label="Primary workspace computer">
+              <option value="local">This computer (online)</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>Default Vendor</span>
+            <select id="ws-default-provider" class="field-input" aria-label="Default Vendor">
+              <option value="antigravity">Antigravity</option>
+              <option value="claude">Claude</option>
+              <option value="codex">Codex</option>
+              <option value="grok">Grok</option>
+              <option value="teci">TECI</option>
+            </select>
+          </label>
+        </div>
+        <label class="field-label">
+          <span>Workspace folders</span>
+          <select id="ws-folders" class="field-input" aria-label="Workspace folders"></select>
+        </label>
+        <div id="ws-connected-devices" class="ws-check-grid hidden" aria-live="polite"></div>
+        <p id="ws-managed" class="field-hint hidden">Managed in TECI. <a id="ws-open-tesi" class="hidden" target="_blank" rel="noopener noreferrer">Open workspace in TECI</a></p>
+        <p id="ws-members" class="field-hint"></p>
+        <label class="field-label">
+          <span>Folder setup</span>
+          <select id="ws-folder-mode" class="field-input">
+            <option value="existing">Use an existing folder</option>
+            <option value="new">Create a new folder</option>
+          </select>
+        </label>
+        <label class="field-label">
+          <span>Folder path on the primary computer</span>
+          <input id="ws-path" class="field-input mono-code" type="text" placeholder="~/workspace/teharness">
+        </label>
+        <label class="field-label">
+          <span>Default Model</span>
+          <select id="ws-default-model" class="field-input" aria-label="Default Model"></select>
+        </label>
+        <label class="field-label">
+          <span>Knowledge Scope</span>
+          <select id="ws-knowledge-mode" class="field-input" aria-label="Knowledge Scope">
+            <option value="isolated">Isolated per workspace (no cross-workspace bleed)</option>
+            <option value="host">Shared host Knowledge</option>
+          </select>
+        </label>
+        <label class="field-label">
+          <span>Isolation Tier</span>
+          <select id="ws-isolation-mode" class="field-input" aria-label="Workspace Isolation Tier">
+            <option value="standard">Standard (local folder · isolated Knowledge)</option>
+            <option value="encrypted-folder">Encrypted Folder + OS Fence (workspace key · lightweight)</option>
+            <option value="microvm-luks2">MicroVM + LUKS2 (KVM hardware VM · opt-in)</option>
+          </select>
+        </label>
+        <label class="field-label">
+          <span>Passkey Sharing</span>
+          <select id="ws-passkey-sharing" class="field-input" aria-label="Workspace Passkey Sharing">
+            <option value="inherit">Follow hub passkey scope (default)</option>
+            <option value="on">Allowed in this workspace</option>
+            <option value="off">Blocked in this workspace (never use hardware passkey)</option>
+          </select>
+        </label>
+        <div class="field-label">
+          <span>Attached computers</span>
+          <div id="ws-allowed-computers" class="ws-check-grid"></div>
+        </div>
+        <div class="modal-foot modal-foot-split">
+          <div class="modal-foot-left">
+            <button id="ws-switch" class="btn-ghost" type="button" hidden>Move active lead here</button>
+            <button id="btn-remove-workspace" class="btn-danger-ghost hidden" type="button" title="Remove this folder from TEHarness UI (files on disk are never touched)">Remove from UI</button>
+            <span id="ws-remove-hint" class="ws-remove-hint hidden">Close leads in this folder to hide it from the rail</span>
+          </div>
+          <div class="modal-foot-right">
+            <button id="ws-cancel" class="btn-ghost" type="button">Cancel</button>
+            <button id="btn-save-workspace" class="btn-primary" type="submit">Save Workspace</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="cli-limits" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="cli-limits-title" aria-describedby="cli-limits-scope">
+    <div class="modal-card launch-limits-card">
+      <div class="modal-head">
+        <div class="launch-limits-headtext">
+          <h2 id="cli-limits-title">Launch limits</h2>
+          <p class="launch-limits-scope" id="cli-limits-scope"></p>
+        </div>
+        <button class="icon-btn" id="cli-limits-close" type="button" aria-label="Close">✕</button>
+      </div>
+      <form class="modal-body launch-limits-form" id="cli-limits-form">
+        <div class="launch-editor-scopes">
+          <label class="launch-scope-field">Workspace
+            <select class="launch-select" id="cli-limits-workspace"></select>
+          </label>
+          <label class="launch-scope-field">Computer
+            <select class="launch-select" id="cli-limits-computer"></select>
+          </label>
+        </div>
+        <p class="launch-limits-note" id="cli-limits-inherit" hidden>Blank fields use the default from the broader scope.</p>
+        <div class="launch-limit-rows">
+          <div class="launch-limit-row">
+            <label class="launch-limit-title" for="cli-limit-cpu">CPU limit</label>
+            <p class="launch-limit-help" id="cli-cpu-help">Launches wait while CPU use is above this. 100 turns the check off.</p>
+            <div class="launch-limit-input">
+              <input class="field-input" id="cli-limit-cpu" name="maxCpuPercent" type="number" min="1" max="100" step="1" inputmode="numeric" required aria-describedby="cli-cpu-help cli-cpu-effect">
+              <span class="launch-limit-unit" aria-hidden="true">%</span>
+            </div>
+            <p class="launch-limit-effect" id="cli-cpu-effect"></p>
+          </div>
+          <div class="launch-limit-row">
+            <label class="launch-limit-title" for="cli-limit-clis" id="cli-clis-label">CLIs at once</label>
+            <p class="launch-limit-help" id="cli-clis-help">Counts CLIs running across the hub.</p>
+            <div class="launch-limit-input">
+              <input class="field-input" id="cli-limit-clis" name="maxConcurrentClis" type="number" min="1" step="1" inputmode="numeric" required aria-describedby="cli-clis-help cli-clis-effect">
+              <span class="launch-limit-unit" aria-hidden="true"></span>
+            </div>
+            <p class="launch-limit-effect" id="cli-clis-effect"></p>
+          </div>
+          <div class="launch-limit-row">
+            <label class="launch-limit-title" for="cli-limit-load">Load limit per CPU</label>
+            <p class="launch-limit-help" id="cli-load-help">1-minute load average divided by CPU count. Launches wait at or above this.</p>
+            <div class="launch-limit-input">
+              <input class="field-input" id="cli-limit-load" name="maxLoadPerCore" type="number" min="0" step="any" inputmode="decimal" required aria-describedby="cli-load-help cli-load-effect">
+              <span class="launch-limit-unit" aria-hidden="true"></span>
+            </div>
+            <p class="launch-limit-effect" id="cli-load-effect"></p>
+          </div>
+          <div class="launch-limit-row">
+            <label class="launch-limit-title" for="cli-limit-fallback">Move a lost worker after</label>
+            <p class="launch-limit-help" id="cli-fallback-help">Seconds a computer can stay unreachable before its workers move.</p>
+            <div class="launch-limit-input">
+              <input class="field-input" id="cli-limit-fallback" name="remoteFallbackSec" type="number" min="1" step="1" inputmode="numeric" required aria-describedby="cli-fallback-help cli-fallback-effect">
+              <span class="launch-limit-unit" aria-hidden="true">s</span>
+            </div>
+            <p class="launch-limit-effect" id="cli-fallback-effect"></p>
+          </div>
+        </div>
+        <div class="modal-foot modal-foot-split">
+          <p role="status" class="launch-limits-status" id="cli-limits-status"></p>
+          <div class="modal-foot-right">
+            <button class="btn-ghost" id="cli-limits-cancel" type="button">Cancel</button>
+            <button class="btn-primary" type="submit">Save limits</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- SETTINGS & CONNECTED COMPUTERS MODAL (Alt+,) -->
+  <div id="settings-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+    <div id="settings-modal" class="modal-card telogins-modal-card">
+      <div class="modal-head">
+        <div class="modal-title-row">
+          <h2 id="settings-modal-title">Settings &amp; Connected Computers</h2>
+          <span class="privacy-note">Local config · 0 phone-home</span>
+        </div>
+        <button id="settings-close" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div id="settings-main-panel" class="modal-body">
+        <button id="settings-tevault" class="btn-accounts" type="button" aria-haspopup="dialog">Open TEVault</button>
+        <form id="settings-form" class="custom-provider-form">
+          <section class="exec-mode-card" aria-label="Execution Mode">
+            <div>
+              <div class="exec-mode-title">Execution Mode</div>
+              <div class="exec-mode-desc">Preview runs safe dry runs. Live CLI streams real local CLIs &amp; custom providers.</div>
+            </div>
+            <div class="exec-seg" role="tablist" aria-label="Settings Execution Mode">
+              <button id="set-exec-preview" class="exec-seg-btn active" type="button" data-set-exec="preview" role="tab" aria-selected="true">Preview</button>
+              <button id="set-exec-live" class="exec-seg-btn" type="button" data-set-exec="live-cli" role="tab" aria-selected="false">Live CLI</button>
+            </div>
+          </section>
+          <div class="field-row">
+            <label class="field-label">
+              <span>Turn Time Limit</span>
+              <select id="set-turn-timeout-preset" class="field-input" aria-label="Turn time limit preset">
+                <option value="300">5 minutes</option>
+                <option value="900">15 minutes</option>
+                <option value="1800">30 minutes</option>
+                <option value="3600">1 hour</option>
+                <option value="7200">2 hours</option>
+                <option value="21600">6 hours</option>
+                <option value="43200">12 hours</option>
+                <option value="86400">24 hours</option>
+                <option value="unlimited">Unlimited</option>
+                <option value="custom">Custom…</option>
+              </select>
+              <input id="set-turn-timeout" class="field-input mono-code" type="text" inputmode="text" autocomplete="off" spellcheck="false"
+                value="30m" placeholder="e.g. 45m, 3h, 2d, 900 or unlimited" aria-label="Turn time limit (custom)">
+            </label>
+            <label class="field-label">
+              <span>ACT Permissions</span>
+              <select id="set-act-permission" class="field-input" aria-label="ACT Permissions">
+                <option value="ask">Ask before writes</option>
+                <option value="accept-edits">Accept workspace edits</option>
+                <option value="full">Full autonomous ACT</option>
+              </select>
+            </label>
+          </div>
+          <label class="field-label">
+            <span>Automatic Continuations After The Time Limit</span>
+            <select id="set-turn-continuations-preset" class="field-input" aria-label="Automatic continuations preset">
+              <option value="0">None (stop at the limit)</option>
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3">3</option>
+              <option value="5">5</option>
+              <option value="10">10</option>
+              <option value="unlimited">Unlimited</option>
+              <option value="custom">Custom…</option>
+            </select>
+            <input id="set-turn-continuations" class="field-input mono-code" type="text" inputmode="numeric" autocomplete="off" spellcheck="false"
+              value="2" placeholder="a whole number or unlimited" aria-label="Automatic continuations (custom)">
+          </label>
+          <label class="field-label">
+            <span>Routing Policy</span>
+            <select id="set-offload-policy" class="field-input" aria-label="Routing Policy">
+              <option value="auto">Auto t(x) / LCB</option>
+              <option value="local-only">Direct CLIs (Hosted TECI Off)</option>
+              <option value="teci-api">Opt-In TECI API ($0 Preview)</option>
+              <option value="frontier-only">Frontier Only (No Offload)</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>Global TECI Max Nodes (n)</span>
+            <input id="set-teci-nodes" class="field-input mono-code" type="number" min="1" max="256" step="1" value="8" placeholder="1–256" aria-label="Global TECI max concurrent nodes">
+            <span id="set-teci-nodes-hint" class="field-hint">Hub-wide max concurrent TECI agents only (1–256; shows 0n while TECI API is off; never caps frontier agents).</span>
+          </label>
+          <fieldset class="teci-key-card" aria-label="Fleet Max Concurrent Agents">
+            <legend class="teci-key-title">Fleet Mode Caps (Optional)</legend>
+            <div class="teci-key-desc">All 3 Fleet modes are f(x)-managed from live hardware headroom by default. Enter 1–512 to pin a hub-wide cap, or f(x) for dynamic sizing.</div>
+            <div class="field-row">
+              <label class="field-label">
+                <span>Standard</span>
+                <input id="set-fleet-normal" class="field-input mono-code" type="text" autocomplete="off" spellcheck="false" value="f(x)" placeholder="f(x) or 1–512" aria-label="Fleet Standard max agents">
+              </label>
+              <label class="field-label">
+                <span>Efficient-Fast</span>
+                <input id="set-fleet-extra" class="field-input mono-code" type="text" autocomplete="off" spellcheck="false" value="f(x)" placeholder="f(x) or 1–512" aria-label="Fleet Efficient-Fast max agents">
+              </label>
+              <label class="field-label">
+                <span>Max-Ship</span>
+                <input id="set-fleet-max" class="field-input mono-code" type="text" autocomplete="off" spellcheck="false" value="f(x)" placeholder="f(x) or 1–512" aria-label="Fleet Max-Ship max agents">
+              </label>
+            </div>
+          </fieldset>
+          <label class="field-label">
+            <span>Automatic compute management</span>
+            <select id="set-auto-compute" class="field-input" aria-label="Automatic compute management">
+              <option value="on">On (default)</option>
+              <option value="off">Off</option>
+            </select>
+            <span class="field-hint">Automatically place new leads and workers on the least-busy eligible computer.</span>
+          </label>
+          <label class="field-label">
+            <span>Workspace Isolation Mode</span>
+            <select id="set-microvm-mode" class="field-input" aria-label="MicroVM Mode">
+              <option value="off">Encrypted Folders + OS Fence (default · lightweight)</option>
+              <option value="on">MicroVM Mode (opt-in KVM + LUKS2 hardware isolation)</option>
+            </select>
+            <span id="set-microvm-hint" class="field-hint">When off, protected workspaces encrypt folders with per-workspace keys &amp; OS fencing.</span>
+          </label>
+          <div class="modal-foot" style="padding-top:4px">
+            <button id="btn-save-settings" class="btn-primary" type="submit">Save Settings</button>
+          </div>
+        </form>
+
+        <section id="paired-computers" class="teci-key-card" aria-label="Connected Computers">
+          <div class="teci-key-head">
+            <div>
+              <div class="teci-key-title">Connected Computers</div>
+              <div class="teci-key-desc">On each other computer run <code>npx @toolsenabled/teharness connect</code> (add <code>--allow-work --folder &lt;dir&gt;</code> to let this hub run work there) and approve the short code it shows. Connect this computer the same way with the button below.</div>
+            </div>
+          </div>
+          <div class="teci-key-form">
+            <button id="connect-this-computer" type="button" class="btn-primary">Connect this computer</button>
+            <a id="enroll-computer" href="https://toolsenabled.ai/connect/" class="btn-ghost" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Connect page</a>
+            <a id="manage-computers" href="https://toolsenabled.ai/connect/#connected-computers" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">View my connected computers</a>
+            <button id="refresh-paired" type="button" class="btn-ghost">Refresh</button>
+          </div>
+          <div id="connect-this-code" class="teci-key-desc hidden" role="status" aria-live="polite">
+            <div>Approve this code while signed in to your ToolsEnabled account:</div>
+            <div><strong id="connect-this-code-value" class="mono-code"></strong> · <a id="connect-this-code-link" href="#" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Open the approval page</a></div>
+            <div id="connect-this-code-state"></div>
+          </div>
+          <p id="paired-feedback" class="teci-key-desc" role="status"></p>
+          <div id="settings-paired-list" class="telogins-list"></div>
+        </section>
+
+        <section id="passkey-sharing-card" class="teci-key-card" aria-label="Passkey Sharing">
+          <div class="teci-key-head">
+            <div>
+              <div class="teci-key-title">Passkey Sharing (Per Computer or Per Workspace)</div>
+              <div class="teci-key-desc">Forward a hardware FIDO2 / WebAuthn security key from your view computer (run <code>teharness tui --share-passkey</code> or <code>teharness connect --share-passkey</code> there) scoped either per computer or per workspace, with a touch cue on your view screen.</div>
+            </div>
+            <button id="passkey-master-toggle" type="button" class="role-toggle-btn is-viewer" aria-pressed="false">Passkey Off</button>
+          </div>
+          <div class="teci-key-form">
+            <label for="passkey-scope-select" class="teci-key-desc">Scope:</label>
+            <select id="passkey-scope-select" class="field-input teci-key-input" aria-label="Passkey sharing scope">
+              <option value="computers">Per computer</option>
+              <option value="workspaces">Per workspace</option>
+            </select>
+            <label for="passkey-source-select" class="teci-key-desc">Source:</label>
+            <select id="passkey-source-select" class="field-input teci-key-input">
+              <option value="auto">Auto (connected view computer)</option>
+            </select>
+            <button id="refresh-passkey-sharing" type="button" class="btn-ghost">Refresh</button>
+          </div>
+          <p id="passkey-sharing-feedback" class="teci-key-desc" role="status"></p>
+          <div id="passkey-targets-list" class="telogins-list"></div>
+        </section>
+        <button id="settings-open-ssh-hosts" class="btn-ghost" type="button" aria-controls="settings-ssh-hosts">Manage SSH worker hosts</button>
+
+        <div class="modal-foot">
+          <button id="settings-open-feedback" class="btn-ghost" type="button">Send Feedback</button>
+          <button id="settings-done" class="btn-primary" type="button">Done</button>
+        </div>
+      </div>
+      <div id="settings-ssh-hosts" class="modal-body hidden">
+        <button id="settings-back-from-ssh" class="btn-ghost" type="button">Back to Settings</button>
+        <section class="teci-key-card" aria-label="SSH worker hosts">
+          <p id="ssh-hosts-load-error" class="teci-key-desc hidden" role="status"></p>
+          <div id="settings-computers-list" class="telogins-list"></div>
+          <form id="add-computer-form" class="custom-provider-form">
+            <div class="custom-form-row">
+              <input id="comp-name" class="field-input teci-key-input" type="text" autocomplete="off" spellcheck="false" placeholder="Name (e.g. Build Box)" required>
+              <input id="comp-host" class="field-input mono-code teci-key-input" type="text" autocomplete="off" spellcheck="false" placeholder="Host / SSH alias" required>
+            </div>
+            <div class="teci-key-form">
+              <input id="comp-user" class="field-input mono-code teci-key-input" type="text" autocomplete="off" spellcheck="false" placeholder="SSH user (optional)">
+              <button id="btn-add-computer" class="btn-ghost" type="submit">Add SSH host</button>
+            </div>
+          </form>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- ANONYMOUS FEEDBACK MODAL (D85 — zero email required) -->
+  <div id="feedback-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="feedback-modal-title">
+    <div id="feedback-modal" class="modal-card">
+      <div class="modal-head">
+        <div class="modal-title-row">
+          <h2 id="feedback-modal-title">Send Feedback</h2>
+          <span class="privacy-note">Anonymous · zero email required</span>
+        </div>
+        <button id="feedback-close" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <form id="feedback-form" class="modal-body">
+        <p class="telogins-lead-copy">
+          Feedback is saved locally in the state directory addressed to <strong>support@toolsenabled.ai</strong>. Leave email blank to remain completely anonymous.
+        </p>
+        <div class="field-row">
+          <label class="field-label">
+            <span>Category</span>
+            <select id="feedback-category" class="field-input" aria-label="Feedback Category">
+              <option value="ux">UX &amp; Polish</option>
+              <option value="bug">Bug Report</option>
+              <option value="feature">Feature Request</option>
+              <option value="other">Other</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>Email <span class="field-hint">(optional)</span></span>
+            <input id="feedback-email" class="field-input" type="email" autocomplete="off" placeholder="Optional — stay anonymous">
+          </label>
+        </div>
+        <label class="field-label">
+          <span>Message</span>
+          <textarea id="feedback-message" class="field-input" rows="4" placeholder="What worked well, or what broke or felt rough?" required></textarea>
+        </label>
+        <div class="modal-foot">
+          <button id="feedback-cancel" class="btn-ghost" type="button">Cancel</button>
+          <button id="btn-submit-feedback" class="btn-primary" type="submit">Submit Feedback</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- FLEET V6 HUB & FRA CONNECTED COMPUTERS MODAL -->
+  <div id="fleet-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="fleet-modal-title">
+    <div class="modal-card vault-card">
+      <div class="modal-head">
+        <div class="modal-title-row">
+          <h2 id="fleet-modal-title">Fleet V6 Hub &amp; FRA</h2>
+          <span class="privacy-note">Contract-Enforced · Multi-OS Workers</span>
+        </div>
+        <button id="fleet-close" class="icon-btn" type="button" aria-label="Close Fleet Hub">×</button>
+      </div>
+      <div class="modal-body">
+        <div id="fleet-status-summary"></div>
+        <div class="vault-actions" style="display:flex;gap:8px;align-items:center;margin:10px 0;">
+          <h3 style="margin:0;flex:1;">Attached Computers (Local &amp; FRA)</h3>
+          <button id="fleet-sync-fra" class="btn-accounts" type="button">Sync FRA</button>
+          <button id="fleet-refresh" class="btn-accounts" type="button">Refresh</button>
+        </div>
+        <div id="fleet-computers-list"></div>
+        <h3 style="margin:14px 0 8px;">Fleet Contracts</h3>
+        <div id="fleet-contracts-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- RESUME OLD CHAT MODAL (/resume) -->
+  <div id="resume-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="resume-modal-title">
+    <div id="resume-modal" class="modal-card resume-card">
+      <div class="modal-head">
+        <div class="modal-title-row">
+          <h2 id="resume-modal-title">Resume Old Chat</h2>
+          <span class="privacy-note">Model · Chat Title · Workspace &amp; Computer</span>
+        </div>
+        <button id="resume-close" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body resume-body">
+        <div class="resume-toolbar">
+          <input id="resume-search" class="field-input resume-search-input" type="search" autocomplete="off" spellcheck="false" placeholder="Filter by title, model, workspace, computer, or prompt…" aria-label="Filter closed chats">
+          <button id="resume-refresh" class="btn-ghost" type="button" title="Refresh closed chats">Refresh</button>
+        </div>
+        <div id="resume-list" class="resume-list" role="listbox" aria-label="Resumable closed chats"></div>
+        <div class="modal-foot resume-foot">
+          <span id="resume-count" class="meta-quiet"></span>
+          <button id="resume-done" class="btn-primary" type="button">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- COMMAND PALETTE MODAL -->
+  <div id="palette-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
+    <div class="modal-card palette-card">
+      <input id="palette-input" class="palette-input" type="text" placeholder="Type a command: accounts, spawn lead, model, doctor, offload, theme…">
+      <div id="palette-list" class="palette-list"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

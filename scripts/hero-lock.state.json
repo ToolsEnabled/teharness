@@ -1,0 +1,1432 @@
+{
+ "activationLayer": {
+  "apiEndpoint": "https://api.toolsenabled.ai/v1/teci/place-worker",
+  "apiStatus": "local-gpu",
+  "awakeCount": 3,
+  "formula": "API-calibrated t(x) wake/sleep presets + fail-closed risk guard (local fallback when offline)",
+  "manualOverrideEnabled": false,
+  "preset": "auto",
+  "riskContext": "standard",
+  "sleepCount": 3,
+  "source": "local-fallback",
+  "totalSleepSavedK": 5150,
+  "units": [
+   {
+    "a_u": 0.96,
+    "d_gamma": 0,
+    "d_preset": 0,
+    "d_quota": 0,
+    "d_risk": 0,
+    "id": "act-teci-gate",
+    "kind": "teci",
+    "manual_t": null,
+    "name": "TECI Gate Router",
+    "note": "Always-warm placement router gating sleeping worker tiers",
+    "provider": "teci",
+    "sleepSavedK": 0,
+    "state": "AWAKE",
+    "t_base": 0.25,
+    "t_computed": 0.25,
+    "t_sleep": 0.17,
+    "t_wake": 0.25,
+    "wakeRatePct": 98
+   },
+   {
+    "a_u": 0.88,
+    "d_gamma": 0,
+    "d_preset": 0,
+    "d_quota": 0,
+    "d_risk": 0,
+    "id": "act-teci-verify",
+    "kind": "teci",
+    "manual_t": null,
+    "name": "TECI Verifier Pool (16n)",
+    "note": "Wakes on checkable TEAA / f(x) micro-contracts & test suites",
+    "provider": "teci",
+    "sleepSavedK": 640,
+    "state": "AWAKE",
+    "t_base": 0.54,
+    "t_computed": 0.54,
+    "t_sleep": 0.46,
+    "t_wake": 0.54,
+    "wakeRatePct": 42
+   },
+   {
+    "a_u": 0.81,
+    "d_gamma": -0.02,
+    "d_preset": 0,
+    "d_quota": 0,
+    "d_risk": 0,
+    "id": "act-agy-lead",
+    "kind": "frontier",
+    "manual_t": null,
+    "name": "Antigravity Lead (agy acp)",
+    "note": "Wakes on architecture, multi-file edits, or high-stakes ops",
+    "provider": "antigravity",
+    "sleepSavedK": 920,
+    "state": "AWAKE",
+    "t_base": 0.66,
+    "t_computed": 0.64,
+    "t_sleep": 0.56,
+    "t_wake": 0.64,
+    "wakeRatePct": 31
+   },
+   {
+    "a_u": 0.58,
+    "d_gamma": -0.02,
+    "d_preset": 0,
+    "d_quota": 0.03,
+    "d_risk": 0,
+    "id": "act-codex-dag",
+    "kind": "frontier",
+    "manual_t": null,
+    "name": "Codex DAG Worker Pool",
+    "note": "Sleeping (0 tok/min) — wakes if LCB fails or diff >3 files",
+    "provider": "codex",
+    "sleepSavedK": 1180,
+    "state": "SLEEP",
+    "t_base": 0.7,
+    "t_computed": 0.71,
+    "t_sleep": 0.63,
+    "t_wake": 0.71,
+    "wakeRatePct": 24
+   },
+   {
+    "a_u": 0.52,
+    "d_gamma": -0.02,
+    "d_preset": 0,
+    "d_quota": 0,
+    "d_risk": 0,
+    "id": "act-grok-sweep",
+    "kind": "frontier",
+    "manual_t": null,
+    "name": "Grok Parallel Sweepers",
+    "note": "Sleeping (0 tok/min) — wakes on wide multi-repo search",
+    "provider": "grok",
+    "sleepSavedK": 870,
+    "state": "SLEEP",
+    "t_base": 0.72,
+    "t_computed": 0.7,
+    "t_sleep": 0.62,
+    "t_wake": 0.7,
+    "wakeRatePct": 18
+   },
+   {
+    "a_u": 0.24,
+    "d_gamma": 0,
+    "d_preset": 0,
+    "d_quota": 0,
+    "d_risk": 0,
+    "id": "act-auto-coord",
+    "kind": "coordinator",
+    "manual_t": null,
+    "name": "Manage-My-Leads Coordinator",
+    "note": "Dormant in Direct mode; wakes when Manage-My-Leads is ON",
+    "provider": "teci",
+    "sleepSavedK": 1540,
+    "state": "SLEEP",
+    "t_base": 0.82,
+    "t_computed": 0.82,
+    "t_sleep": 0.74,
+    "t_wake": 0.82,
+    "wakeRatePct": 5
+   }
+  ]
+ },
+ "activeLeadId": "lead-api",
+ "apiClient": {
+  "apiUrl": "https://api.toolsenabled.ai/v1/teci/place-worker",
+  "freeTierNote": "Generous free-tier offload API ($0.05/M overflow) · Optional local GPU fallback",
+  "hasApiKey": false,
+  "localReachable": true,
+  "localUrl": "http://127.0.0.1:18088",
+  "probedAt": "2026-12-02T03:17:39.854Z",
+  "status": "local-gpu"
+ },
+ "apiStatus": "local-gpu",
+ "autoManageLeads": false,
+ "autoManageNote": "Direct mode active — you spawn and steer each lead directly. Flip on \"Manage My Leads\" anytime to let TEHarness rotate & coordinate leads automatically.",
+ "board": [
+  {
+   "at": "2026-12-02T02:29:25.277Z",
+   "author": "lead-dag",
+   "id": "b-101",
+   "provider": "codex",
+   "tag": "CONTRACT",
+   "text": "TEAA / f(x) preflight caught 2 duplicate checks before dispatch; compact contract envelope verified with 0 open points."
+  },
+  {
+   "at": "2026-12-02T02:36:15.277Z",
+   "author": "lead-api",
+   "id": "b-102",
+   "provider": "antigravity",
+   "tag": "OFFLOAD",
+   "text": "Routed 16-node verification tree to TECI Offload API (shared-prefix KV cache enabled). Saved ~148K frontier tokens."
+  },
+  {
+   "at": "2026-12-02T02:40:35.277Z",
+   "author": "lead-ui",
+   "id": "b-103",
+   "provider": "grok",
+   "tag": "UI",
+   "text": "Pinned side lead chat windows synced with Terminal UI SSE bus; keyboard shortcuts Alt+1..6, Alt+A, and Alt+V verified."
+  }
+ ],
+ "brand": "TEHarness",
+ "doctor": {
+  "activeAlerts": [],
+  "activeRoute": {
+   "accountEnabled": true,
+   "accountHealth": "healthy",
+   "cliHealthy": true,
+   "cliInstalled": true,
+   "cliVersion": "2.1.334",
+   "cooldownReason": null,
+   "cooldownUntil": null,
+   "effort": "xhigh",
+   "inCooldown": false,
+   "model": "claude-opus-5-5",
+   "provider": "claude",
+   "rank": 1,
+   "ready": true,
+   "reason": "healthy-local-cli",
+   "source": "telogins-strong-policy",
+   "verifiedInCatalog": false
+  },
+  "alive": true,
+  "autoEscalate": false,
+  "autoHeal": true,
+  "busy": false,
+  "checks": {
+   "activeRunsCount": 0,
+   "checkedAt": "2026-12-02T03:17:34.148Z",
+   "failedWorkersCount": 0,
+   "healthyLeadProviders": [
+    "claude",
+    "codex",
+    "antigravity",
+    "grok"
+   ],
+   "hostCpuCount": 16,
+   "hostLoad1m": 3.6,
+   "hostRamFreePct": 51.3,
+   "installedClis": 4,
+   "staleAsks": [],
+   "stalledLeads": [],
+   "storeHealthy": true
+  },
+  "cooldowns": {},
+  "enabled": true,
+  "failoverChain": [
+   {
+    "accountEnabled": true,
+    "accountHealth": "healthy",
+    "cliHealthy": true,
+    "cliInstalled": true,
+    "cliVersion": "2.1.334",
+    "cooldownReason": null,
+    "cooldownUntil": null,
+    "effort": "xhigh",
+    "inCooldown": false,
+    "model": "claude-opus-5-5",
+    "provider": "claude",
+    "rank": 1,
+    "ready": true,
+    "reason": "healthy-local-cli",
+    "source": "telogins-strong-policy",
+    "verifiedInCatalog": false
+   },
+   {
+    "accountEnabled": true,
+    "accountHealth": "healthy",
+    "cliHealthy": true,
+    "cliInstalled": true,
+    "cliVersion": "0.173.0",
+    "cooldownReason": null,
+    "cooldownUntil": null,
+    "effort": "xhigh",
+    "inCooldown": false,
+    "model": "gpt-6.2-sol",
+    "provider": "codex",
+    "rank": 2,
+    "ready": true,
+    "reason": "healthy-local-cli",
+    "source": "telogins-strong-policy",
+    "verifiedInCatalog": false
+   },
+   {
+    "accountEnabled": true,
+    "accountHealth": "healthy",
+    "cliHealthy": true,
+    "cliInstalled": true,
+    "cliVersion": "1.5.21",
+    "cooldownReason": null,
+    "cooldownUntil": null,
+    "effort": null,
+    "inCooldown": false,
+    "model": "gemini-4-neon-xhigh",
+    "provider": "antigravity",
+    "rank": 3,
+    "ready": true,
+    "reason": "healthy-local-cli",
+    "source": "telogins-strong-policy",
+    "verifiedInCatalog": false
+   },
+   {
+    "accountEnabled": true,
+    "accountHealth": "healthy",
+    "cliHealthy": true,
+    "cliInstalled": true,
+    "cliVersion": "1.0.98",
+    "cooldownReason": null,
+    "cooldownUntil": null,
+    "effort": "xhigh",
+    "inCooldown": false,
+    "model": "grok-4.7",
+    "provider": "grok",
+    "rank": 4,
+    "ready": true,
+    "reason": "healthy-local-cli",
+    "source": "telogins-strong-policy",
+    "verifiedInCatalog": false
+   }
+  ],
+  "lastCheckAt": "2026-12-02T03:17:34.148Z",
+  "lastEscalationAt": null,
+  "lastEscalationSummary": null,
+  "lastWakeAt": null,
+  "lastWakeReason": null,
+  "leadRouteAvailable": true,
+  "modelTiers": {
+   "antigravity": {
+    "accountEnabled": true,
+    "accountHealth": "healthy",
+    "cliHealthy": true,
+    "cliInstalled": true,
+    "cliVersion": "1.5.21",
+    "effort": null,
+    "model": "gemini-4-neon-xhigh",
+    "provider": "antigravity",
+    "source": "telogins-strong-policy",
+    "verifiedInCatalog": false
+   },
+   "claude": {
+    "accountEnabled": true,
+    "accountHealth": "healthy",
+    "cliHealthy": true,
+    "cliInstalled": true,
+    "cliVersion": "2.1.334",
+    "effort": "xhigh",
+    "model": "claude-opus-5-5",
+    "provider": "claude",
+    "source": "telogins-strong-policy",
+    "verifiedInCatalog": false
+   },
+   "codex": {
+    "accountEnabled": true,
+    "accountHealth": "healthy",
+    "cliHealthy": true,
+    "cliInstalled": true,
+    "cliVersion": "0.173.0",
+    "effort": "xhigh",
+    "model": "gpt-6.2-sol",
+    "provider": "codex",
+    "source": "telogins-strong-policy",
+    "verifiedInCatalog": false
+   },
+   "grok": {
+    "accountEnabled": true,
+    "accountHealth": "healthy",
+    "cliHealthy": true,
+    "cliInstalled": true,
+    "cliVersion": "1.0.98",
+    "effort": "xhigh",
+    "model": "grok-4.7",
+    "provider": "grok",
+    "source": "telogins-strong-policy",
+    "verifiedInCatalog": false
+   }
+  },
+  "policy": {
+   "askStaleSec": 300,
+   "autoEscalate": false,
+   "autoHeal": true,
+   "enabled": true,
+   "escalationTimeoutMs": 60000,
+   "nudgeIntervalSec": 600,
+   "preferredProvider": "auto",
+   "stallThresholdSec": 300,
+   "storageOffloadEnabled": false,
+   "watchdogIntervalMs": 15000
+  },
+  "preferredProvider": "auto",
+  "recentJournal": [],
+  "roles": [
+   {
+    "activeRoute": {
+     "effort": "xhigh",
+     "model": "claude-opus-5-5",
+     "provider": "claude",
+     "ready": true
+    },
+    "alertCount": 0,
+    "alerts": [],
+    "authority": [
+     "Detect genuinely silent/hung runs via progress inactivity (lastActivityAt) and cleanly cancel stuck runs",
+     "Flag stale unresolved asks and failed workers on the shared board and Doctor journal",
+     "Escalate persistent unhealed failures to a strong current-generation TELogins CLI Doctor session (live-cli mode)"
+    ],
+    "hardBoundaries": [
+     "Never interrupt a healthy Lead turn that has recent streaming activity",
+     "Never downgrade Doctor or Lead execution to legacy or worker-only models",
+     "Never rewrite user git history or delete user files"
+    ],
+    "id": "lead-doctor",
+    "lastCheckAt": "2026-12-02T03:17:34.148Z",
+    "mandate": "Run alongside active Leads, unblock stalled work, fix root causes permanently, and never punt actionable failures.",
+    "scope": "Active Leads, silent/hung turn recovery, stale asks, failed workers, and strong-tier diagnostic escalation.",
+    "shortName": "Lead",
+    "status": "healthy",
+    "title": "Lead Doctor & Big Brother"
+   },
+   {
+    "activeRoute": {
+     "effort": "xhigh",
+     "model": "claude-opus-5-5",
+     "provider": "claude",
+     "ready": true
+    },
+    "alertCount": 0,
+    "alerts": [],
+    "authority": [
+     "Re-probe unhealthy local CLI drivers automatically via Local TELogins",
+     "Enforce strong current-generation model tiers and reject legacy/worker-only model IDs",
+     "Apply bounded cooldowns on quota/rate-limit failures and rotate cleanly to the next healthy provider",
+     "Suppress single-provider exhaustion noise whenever another healthy lead provider exists"
+    ],
+    "hardBoundaries": [
+     "Never read, copy, print, or transmit OAuth tokens, cookies, or API keys",
+     "Never modify user CLI login files or account bindings on disk",
+     "Never silently fall back to deprecated or low-capability models"
+    ],
+    "id": "route-doctor",
+    "lastCheckAt": "2026-12-02T03:17:34.148Z",
+    "mandate": "Keep a healthy current-generation strong route available at all times with automatic limit-aware failover and noise suppression.",
+    "scope": "Local TELogins CLI drivers (claude, codex, antigravity, grok), strong model-tier policy, and failover circuit-breakers.",
+    "shortName": "Route",
+    "status": "healthy",
+    "title": "TELogins Route & Driver Watchdog"
+   },
+   {
+    "activeRoute": null,
+    "alertCount": 0,
+    "alerts": [],
+    "authority": [
+     "Verify crash-safe atomic store health on every watchdog cycle and raise immediate alerts on persistence errors",
+     "Monitor host memory pressure and CPU load margins for safe local execution",
+     "Persist Doctor journal, health counters, and cooldown state atomically across restarts"
+    ],
+    "hardBoundaries": [
+     "Never monitor, alert on, move, or prune user disk space unless storageOffloadEnabled is explicitly enabled",
+     "Never restart or kill active healthy Lead processes during normal operation",
+     "Never depend on external cloud control planes or secondary workstations"
+    ],
+    "id": "host-doctor",
+    "lastCheckAt": "2026-12-02T03:17:34.148Z",
+    "mandate": "Protect harness state integrity and runtime stability without interfering with user storage or unrelated workloads.",
+    "scope": "Crash-safe state store health, host memory/load safety margins, and orphaned runtime hygiene.",
+    "shortName": "Host",
+    "status": "healthy",
+    "title": "Runtime & Store Integrity Guard"
+   }
+  ],
+  "state": "watching",
+  "stats": {
+   "totalChecks": 138,
+   "totalEscalations": 0,
+   "totalRemediations": 0,
+   "totalWakes": 0
+  },
+  "storageOffloadEnabled": false,
+  "suppressedAlerts": [],
+  "suppressedAlertsCount": 0
+ },
+ "doctorPolicy": {
+  "askStaleSec": 300,
+  "autoEscalate": false,
+  "autoHeal": true,
+  "enabled": true,
+  "escalationTimeoutMs": 60000,
+  "nudgeIntervalSec": 600,
+  "preferredProvider": "auto",
+  "stallThresholdSec": 300,
+  "storageOffloadEnabled": false,
+  "watchdogIntervalMs": 15000
+ },
+ "doctorState": {
+  "cooldowns": {},
+  "lastCheckAt": "2026-12-02T03:17:34.148Z",
+  "lastEscalationAt": null,
+  "lastEscalationSummary": null,
+  "lastWakeAt": null,
+  "lastWakeReason": null,
+  "recentJournal": [],
+  "stats": {
+   "totalChecks": 138,
+   "totalEscalations": 0,
+   "totalRemediations": 0,
+   "totalWakes": 0
+  }
+ },
+ "execMode": "preview",
+ "leads": [
+  {
+   "agents": 16,
+   "asks": [
+    {
+     "answer": null,
+     "at": "2026-12-02T02:40:05.277Z",
+     "id": "ask-1",
+     "options": [
+      "Auto-fallback to local GPU (Recommended)",
+      "Keep API-only strict mode"
+     ],
+     "resolved": false,
+     "summary": "Prefer local GPU health endpoint (:18088) automatically whenever no TECI_API_KEY is configured?",
+     "worker": "worker-offload-client"
+    }
+   ],
+   "branch": "feat/place-worker-v1",
+   "diffs": [
+    {
+     "added": 142,
+     "file": "server/lib/fx-contract.mjs",
+     "hunk": "@@ -84,6 +84,22 @@ export function classifyTaskPlacement(promptText, opts) {\n   const preflight = preflightContract({ title: promptText, mode: opts.mode });\n   if (preflight.failClosed || opts.policyMode === 'frontier-only') {\n-    return { offloaded: false, reason: 'POLICY_DEFAULT' };\n+    return {\n+      offloaded: false,\n+      failClosed: true,\n+      failClosedReason: preflight.highStakes.reason || 'POLICY_FRONTIER_ONLY',\n+      savedTokensK: 0,\n+    };\n   }\n+  return {\n+    offloaded: true,\n+    failClosed: false,\n+    taskClass: 'verify-draft',\n+    nodes: 16,\n+    preflight,\n+  };\n }",
+     "removed": 11,
+     "status": "modified"
+    },
+    {
+     "added": 68,
+     "file": "server/lib/telogins-local.mjs",
+     "hunk": "@@ -0,0 +1,18 @@\n+// Detects user's own installed CLIs via PATH only.\n+// Strictly never reads vendor OAuth tokens or pools credentials across users.\n+export function detectCliOnPath(binName) {\n+  return {\n+    bin: binName,\n+    installed: true,\n+    readsVendorOAuth: false,\n+  };\n+}",
+     "removed": 0,
+     "status": "added"
+    }
+   ],
+   "effort": "high",
+   "id": "lead-api",
+   "isGitRepo": false,
+   "messages": [
+    {
+     "at": "2026-12-02T02:28:05.277Z",
+     "effort": "high-fast",
+     "id": "m-1",
+     "mode": "ACT",
+     "role": "user",
+     "text": "Wire the unified `/v1/teci/place-worker` placement client so direct leads automatically offload checkable TEAA/f(x) micro-contracts to TECI and fail closed to our own subscriptions on high-stakes ops."
+    },
+    {
+     "at": "2026-12-02T02:30:25.277Z",
+     "contract": {
+      "checks": [
+       {
+        "name": "contract-preflight (0 open)",
+        "pass": true
+       },
+       {
+        "name": "high-stakes-fail-closed",
+        "pass": true
+       },
+       {
+        "name": "no-secrets-scan",
+        "pass": true
+       }
+      ],
+      "elapsedSec": 0.84,
+      "id": "fc_place_v1_01",
+      "placement": "TECI 16-node tree",
+      "savedTokensK": 148,
+      "schema": "teaa.fx.receipt.v1",
+      "title": "Verify placement client + fail-closed markers"
+     },
+     "elapsedSec": 4.8,
+     "id": "m-2",
+     "model": "Gemini 4 Neon (agy acp)",
+     "role": "assistant",
+     "routeBadge": "Frontier Lead + TECI 16n Offload",
+     "steps": [
+      {
+       "detail": "0 open · 312 B",
+       "label": "TEAA/f(x) Preflight",
+       "status": "done"
+      },
+      {
+       "detail": "preset=auto · 16n offload",
+       "label": "t(x) Activation Gate",
+       "status": "done"
+      },
+      {
+       "detail": "0.84s · 28.6x prefill",
+       "label": "Execute 16n Verifier Tree",
+       "status": "done"
+      },
+      {
+       "detail": "fc_place_v1_01 · verified ✓",
+       "label": "Emit f(x) Receipt",
+       "status": "done"
+      }
+     ],
+     "text": "Implemented the `teci.place_worker.v1` client bridge in `server/lib/api-client.mjs` with open-core `f(x)` contract validation in `server/lib/fx-contract.mjs`.\n\n```js\n// Public TEAA/f(x) preflight + offload placement check\nconst plan = classifyTaskPlacement(prompt, {\n  mode: 'ACT',\n  apiStatus: 'free-tier',\n});\nif (plan.failClosed) routeToFrontier(plan);\n```\n\n- **Local TELogins router:** Detects installed CLIs (`agy`, `codex`, `claude`, `grok`) via `PATH` only without reading vendor OAuth tokens; stores masked keys in `state/telogins-local.json` (`0600`).\n- **Fail-closed guard:** High-stakes markers (`deploy`, `billing`, `oauth`, `secrets`, `>3 files`) always stay on your connected frontier CLI.\n- **Offloaded checks:** Dispatched 16-node TECI verification tree — **all checks passed in 0.84s** under the free offload tier (`$0.05/M` overflow)."
+    }
+   ],
+   "mode": "ACT",
+   "model": "gemini-4-neon",
+   "modelLabel": "Gemini 4 Neon",
+   "modelShort": "Gem 4 Neon",
+   "name": "API & Offload Bridge",
+   "offloadPct": 48,
+   "prStatus": null,
+   "provider": "antigravity",
+   "speed": "fast",
+   "status": "working",
+   "tokensSavedK": 420,
+   "unread": 0,
+   "workers": [
+    {
+     "checks": [
+      "preflight-0-open",
+      "no-secrets"
+     ],
+     "elapsedSec": 0.84,
+     "id": "w-101",
+     "kvSavings": "28.6x prefill",
+     "logs": [
+      "[preflight] TEAA/f(x) contract validated: 0 open points, 312 B envelope",
+      "[offload] Dispatched 16-seat verification tree (28.6x shared-prefix prefill)",
+      "[receipt] teaa.fx.receipt.v1 PASS in 0.84s — saved ~148K frontier tokens ✓"
+     ],
+     "name": "contract-verifier",
+     "nodes": 16,
+     "placement": "teci",
+     "role": "Verifier Tree (16n)",
+     "status": "done"
+    },
+    {
+     "checks": [
+      "handshake-test",
+      "no-token-read"
+     ],
+     "elapsedSec": 19.2,
+     "id": "w-102",
+     "kvSavings": "Frontier lead",
+     "logs": [
+      "[cli] Detected local agy binary on PATH (readsVendorOAuth=false)",
+      "[acp] Handshake verified over stdio transport on branch feat/place-worker-v1",
+      "[stream] Awaiting scoped diff verification from frontier lead…"
+     ],
+     "name": "agy-acp-relay",
+     "nodes": 1,
+     "placement": "frontier",
+     "provider": "antigravity",
+     "role": "ACP Subagent Adapter",
+     "status": "running"
+    },
+    {
+     "checks": [
+      "json-strict",
+      "anti-repeat"
+     ],
+     "elapsedSec": 0.31,
+     "id": "w-103",
+     "kvSavings": "14.5x prefill",
+     "logs": [
+      "[ast] Checked 4 module exports against teci.place_worker.v1 schema",
+      "[guard] Confirmed 0 duplicate checks and 0 high-stakes marker violations",
+      "[done] Schema guard passed in 0.31s (14.5x prefill reuse) ✓"
+     ],
+     "name": "schema-guard-check",
+     "nodes": 4,
+     "placement": "teci",
+     "role": "Pre-Dispatch AST Guard",
+     "status": "done"
+    }
+   ],
+   "workspace": "~/workspace/teharness"
+  },
+  {
+   "agents": 8,
+   "asks": [],
+   "branch": "feat/teaa-fx-core",
+   "diffs": [
+    {
+     "added": 96,
+     "file": "core/auto-coordinator-plugin.mjs",
+     "hunk": "@@ -0,0 +1,16 @@\n+export function createAutoCoordinator({ enabled = false, leads, board }) {\n+  return {\n+    enabled,\n+    routeIncoming(prompt) {\n+      if (!this.enabled) {\n+        return { delegated: false, reason: 'DIRECT_LEAD_MODE' };\n+      }\n+      const target = selectLeastLoadedLead(leads, prompt);\n+      board.post({ author: 'teharness-auto', tag: 'ROUTE', text: `Routed task to ${target.name}` });\n+      return { delegated: true, leadId: target.id };\n+    },\n+  };\n+}",
+     "removed": 0,
+     "status": "added"
+    }
+   ],
+   "effort": "xhigh",
+   "id": "lead-dag",
+   "isGitRepo": false,
+   "messages": [
+    {
+     "at": "2026-12-02T02:32:25.277Z",
+     "effort": "xhigh-normal",
+     "id": "m-201",
+     "mode": "ACT",
+     "role": "user",
+     "text": "Keep direct user-spawned leads as the default execution path while keeping the automated coordinator mountable as the opt-in \"Manage My Leads\" toggle."
+    },
+    {
+     "at": "2026-12-02T02:34:25.277Z",
+     "contract": {
+      "checks": [
+       {
+        "name": "contract-preflight (0 open)",
+        "pass": true
+       },
+       {
+        "name": "zero-external-deps",
+        "pass": true
+       }
+      ],
+      "elapsedSec": 0.52,
+      "id": "fc_teaa_core_02",
+      "placement": "TECI 8-node verifier",
+      "savedTokensK": 94,
+      "schema": "teaa.fx.receipt.v1",
+      "title": "Isolate TEAA / f(x) contract core + opt-in coordinator"
+     },
+     "elapsedSec": 6.1,
+     "id": "m-202",
+     "model": "GPT-5.3 Codex",
+     "role": "assistant",
+     "routeBadge": "Direct Lead · TEAA / f(x) Core",
+     "steps": [
+      {
+       "detail": "0 open · 248 B",
+       "label": "TEAA/f(x) Preflight",
+       "status": "done"
+      },
+      {
+       "detail": "preset=auto · 8n verifier",
+       "label": "t(x) Activation Gate",
+       "status": "done"
+      },
+      {
+       "detail": "0.52s · 12.0x prefill",
+       "label": "Execute 8n Verifier Tree",
+       "status": "done"
+      },
+      {
+       "detail": "fc_teaa_core_02 · verified ✓",
+       "label": "Emit f(x) Receipt",
+       "status": "done"
+      }
+     ],
+     "text": "Carved out the standalone **TEAA / f(x) Contract Core** (`preflight`, `fail-closed guard`, `receipt builder`, `board`) with zero mandatory coordinator lock-in.\n\n- **Direct mode (default):** Zero background wake loops, zero ghost resumes, zero mandatory orchestration overhead.\n- **Opt-in \"Manage My Leads\":** Mounted cleanly behind the toggle whenever a user wants automated cross-lead routing.\n- **Contract Preflight:** Active across all leads with deduplicated checks and `0` open review points."
+    }
+   ],
+   "mode": "ACT",
+   "model": "gpt-5.3-codex",
+   "modelLabel": "GPT-5.3 Codex",
+   "modelShort": "GPT-5.3",
+   "name": "TEAA Contract Core",
+   "offloadPct": 39,
+   "prStatus": null,
+   "provider": "codex",
+   "speed": "normal",
+   "status": "ready",
+   "tokensSavedK": 310,
+   "unread": 0,
+   "workers": [
+    {
+     "checks": [
+      "0 openPoints",
+      "no-dupes"
+     ],
+     "elapsedSec": 0.24,
+     "id": "w-201",
+     "kvSavings": "11.2x prefill",
+     "logs": [
+      "[preflight] Deduplicated 2 redundant assertions before dispatch",
+      "[contract] Verified openPoints=0 on feat/teaa-fx-core envelope",
+      "[done] Completed 4-seat preflight sweep in 0.24s ✓"
+     ],
+     "name": "contract-preflight",
+     "nodes": 4,
+     "placement": "teci",
+     "role": "TEAA Preflight Check",
+     "status": "done"
+    },
+    {
+     "checks": [
+      "schema-valid",
+      "fail-closed-ok"
+     ],
+     "elapsedSec": 0.41,
+     "id": "w-202",
+     "kvSavings": "12.0x prefill",
+     "logs": [
+      "[schema] Validated teaa.fx.receipt.v1 required fields across 4 leads",
+      "[safety] Verified high-stakes markers route strictly fail-closed",
+      "[done] Receipt audit passed in 0.41s (12.0x prefill) ✓"
+     ],
+     "name": "receipt-schema-audit",
+     "nodes": 4,
+     "placement": "teci",
+     "role": "f(x) Receipt Verifier",
+     "status": "done"
+    }
+   ],
+   "workspace": "~/workspace/teharness"
+  },
+  {
+   "agents": 12,
+   "asks": [],
+   "branch": "feat/gui-and-tui",
+   "diffs": [
+    {
+     "added": 214,
+     "file": "web/app.css",
+     "hunk": "@@ -1,8 +1,14 @@\n .app-shell {\n   display: grid;\n-  grid-template-columns: 260px 1fr;\n+  grid-template-columns: 264px minmax(0, 1fr) var(--side-dock-w, 380px);\n   height: 100dvh;\n   background: var(--t-page);\n   color: var(--t-text);\n }",
+     "removed": 48,
+     "status": "modified"
+    }
+   ],
+   "effort": "high",
+   "id": "lead-ui",
+   "isGitRepo": false,
+   "messages": [
+    {
+     "at": "2026-12-02T02:36:05.277Z",
+     "effort": "high-ultrafast",
+     "id": "m-301",
+     "mode": "ACT",
+     "role": "user",
+     "text": "Hillclimb both TEHarness GUI and TEHarness TUI with individual lead chat windows on the side and a shared real-time event stream."
+    },
+    {
+     "at": "2026-12-02T02:38:15.277Z",
+     "contract": {
+      "checks": [
+       {
+        "name": "zero-console-errors",
+        "pass": true
+       },
+       {
+        "name": "side-chat-sync",
+        "pass": true
+       }
+      ],
+      "elapsedSec": 0.45,
+      "id": "fc_ui_hillclimb_03",
+      "placement": "TECI 8-node check",
+      "savedTokensK": 82,
+      "schema": "teaa.fx.receipt.v1",
+      "title": "Playwright 1440px + 390px + PTY visual checks"
+     },
+     "elapsedSec": 3.4,
+     "id": "m-302",
+     "model": "Grok 4.7 Code",
+     "role": "assistant",
+     "routeBadge": "Direct Lead + UI Verifier",
+     "steps": [
+      {
+       "detail": "0 open · 274 B",
+       "label": "TEAA/f(x) Preflight",
+       "status": "done"
+      },
+      {
+       "detail": "preset=auto · 8n verifier",
+       "label": "t(x) Activation Gate",
+       "status": "done"
+      },
+      {
+       "detail": "0.45s · 16.4x prefill",
+       "label": "Execute 8n UI Verifier",
+       "status": "done"
+      },
+      {
+       "detail": "fc_ui_hillclimb_03 · verified ✓",
+       "label": "Emit f(x) Receipt",
+       "status": "done"
+      }
+     ],
+     "text": "Built synchronized multi-lead side docks across both surfaces:\n\n- **TEHarness GUI:** 3-zone layout (Left Leads + Accounts Rail · Center Primary Stage with Chat/DAG/Diffs/Offload · Right **Side Lead Chat Windows** stacked live with independent composers & 1-click swap).\n- **TEHarness TUI:** Live Left Leads Rail, `Alt+V` split side-lead chat pane, `Alt+A` Local TELogins & API key modal, `Alt+G` Manage My Leads toggle, and `Alt+N` Spawn Lead modal."
+    }
+   ],
+   "mode": "ACT",
+   "model": "grok-4.7-code",
+   "modelLabel": "Grok 4.7 Code",
+   "modelShort": "Grok 4.7",
+   "name": "Harness GUI & TUI",
+   "offloadPct": 44,
+   "prStatus": null,
+   "provider": "grok",
+   "speed": "ultrafast",
+   "status": "working",
+   "tokensSavedK": 265,
+   "unread": 1,
+   "workers": [
+    {
+     "checks": [
+      "1440x900 dark/light",
+      "390x844 mobile"
+     ],
+     "elapsedSec": 2.1,
+     "id": "w-301",
+     "kvSavings": "16.4x prefill",
+     "logs": [
+      "[gui] Verified 0px horizontal overflow at 1440x900, 1280x800, 390x844",
+      "[tui] Verified glibc wcwidth <= W across 44 frames (0 overflow)",
+      "[capture] Streaming side-by-side Dark + Light visual diff checks…"
+     ],
+     "name": "layout-visual-check",
+     "nodes": 8,
+     "placement": "teci",
+     "role": "Playwright Snapshotter",
+     "status": "running"
+    }
+   ],
+   "workspace": "~/workspace/teharness"
+  },
+  {
+   "agents": 32,
+   "asks": [],
+   "branch": "main",
+   "diffs": [],
+   "effort": "auto",
+   "id": "lead-teci",
+   "isGitRepo": false,
+   "messages": [
+    {
+     "at": "2026-12-02T02:38:05.277Z",
+     "elapsedSec": 0.62,
+     "id": "m-401",
+     "model": "TECI Offload Engine",
+     "role": "assistant",
+     "routeBadge": "TECI Offload · Ready",
+     "steps": [
+      {
+       "detail": "256 seats ready",
+       "label": "Health Probe",
+       "status": "done"
+      },
+      {
+       "detail": "preset=auto · low-cost tier",
+       "label": "t(x) Activation Gate",
+       "status": "done"
+      },
+      {
+       "detail": "0.16s · 28.6x prefill",
+       "label": "Shared-KV Pool Warmup",
+       "status": "done"
+      },
+      {
+       "detail": "pool-ready · verified ✓",
+       "label": "Emit f(x) Receipt",
+       "status": "done"
+      }
+     ],
+     "text": "TECI Offload Engine is connected as your low-cost verification and micro-task tier so frontier subscriptions stretch ~1.7x further.\n\n- **Free-tier hosted API:** Configure `TECI_API_KEY` in Local TELogins (`$0.05/M` overflow) or run against an optional local GPU endpoint.\n- **Fail-closed safety:** High-stakes and multi-file contracts always remain on your connected frontier CLI subscriptions.\n- **Checked receipts:** Every offloaded task emits a structured `teaa.fx.receipt.v1` verification receipt."
+    }
+   ],
+   "mode": "ACT",
+   "model": "teci-2b-moe-v2.6",
+   "modelLabel": "TECI-2B-MoE (0.35B)",
+   "modelShort": "TECI-2B",
+   "name": "TECI Offload Pool",
+   "offloadPct": 100,
+   "prStatus": null,
+   "provider": "teci",
+   "speed": "ultrafast",
+   "status": "ready",
+   "tokensSavedK": 590,
+   "unread": 0,
+   "workers": [
+    {
+     "checks": [
+      "health-verified",
+      "receipt-ready"
+     ],
+     "elapsedSec": 0.16,
+     "id": "w-401",
+     "kvSavings": "28.6x prefill",
+     "logs": [
+      "[probe] Local offload health check responded OK (256 seats available)",
+      "[pool] Shared-prefix KV cache warm across 32 concurrent verification seats",
+      "[ready] Accepting checkable TEAA/f(x) micro-contracts ✓"
+     ],
+     "name": "shared-kv-pool",
+     "nodes": 32,
+     "placement": "teci",
+     "role": "Offload Worker Pool",
+     "status": "done"
+    }
+   ],
+   "workspace": "~/workspace/teci-harness"
+  }
+ ],
+ "offloadPolicy": {
+  "apiEndpoint": "https://api.toolsenabled.ai/v1/teci/place-worker",
+  "apiPricePerMillionUsd": 0.05,
+  "clopperPearsonAlpha": 0.05,
+  "frontierAvgPerMillionUsd": 9,
+  "lcbThreshold": 0.85,
+  "localEndpoint": "http://127.0.0.1:18088",
+  "metrics": {
+   "avgTreeSavingsX": 1.82,
+   "dollarsSavedToday": 18.42,
+   "frontierContracts": 737,
+   "frontierTokensSavedM": 14.8,
+   "kvSpeedupX": 28.6,
+   "offloadPct": 41.9,
+   "offloadedContracts": 532,
+   "quotaMultiplierX": 1.72,
+   "totalContracts": 1269
+  },
+  "mode": "auto",
+  "taskClasses": [
+   {
+    "avgLatencyMs": 620,
+    "id": "verify-draft",
+    "label": "Verification & Test Drafts",
+    "lcb95": 0.94,
+    "n": 407,
+    "route": "teci-tree-16",
+    "status": "qualified"
+   },
+   {
+    "avgLatencyMs": 210,
+    "id": "receipt-draft",
+    "label": "JSON / Receipt Schemas",
+    "lcb95": 0.96,
+    "n": 32,
+    "route": "teci-single",
+    "status": "qualified"
+   },
+   {
+    "avgLatencyMs": 290,
+    "id": "triage",
+    "label": "Log Triage & Ask Routing",
+    "lcb95": 0.91,
+    "n": 30,
+    "route": "teci-single",
+    "status": "qualified"
+   },
+   {
+    "avgLatencyMs": 840,
+    "id": "code-micro",
+    "label": "Scoped Micro-Code (≤3 files)",
+    "lcb95": 0.87,
+    "n": 37,
+    "route": "teci-tree-16",
+    "status": "qualified"
+   },
+   {
+    "avgLatencyMs": 410,
+    "id": "math-micro",
+    "label": "Symbolic & Math Checks",
+    "lcb95": 0.89,
+    "n": 12,
+    "route": "teci-tree-8",
+    "status": "qualified"
+   },
+   {
+    "avgLatencyMs": 180,
+    "id": "summarize",
+    "label": "Diff & Context Digestion",
+    "lcb95": 0.95,
+    "n": 10,
+    "route": "teci-single",
+    "status": "qualified"
+   },
+   {
+    "avgLatencyMs": null,
+    "id": "multi-file",
+    "label": "Multi-File Refactors (>3 files)",
+    "lcb95": null,
+    "n": 377,
+    "route": "frontier",
+    "status": "fail-closed"
+   },
+   {
+    "avgLatencyMs": null,
+    "id": "high-stakes",
+    "label": "Deploy / Auth / Billing / Secrets",
+    "lcb95": null,
+    "n": 360,
+    "route": "frontier",
+    "status": "fail-closed"
+   }
+  ]
+ },
+ "providers": {
+  "antigravity": {
+   "color": "#38bdf8",
+   "connected": true,
+   "id": "antigravity",
+   "model": "Gemini 4 Neon",
+   "models": [
+    {
+     "id": "gemini-4-neon",
+     "label": "Gemini 4 Neon",
+     "short": "Gem 4 Neon"
+    },
+    {
+     "id": "gemini-4-pro",
+     "label": "Gemini 4 Pro",
+     "short": "Gem 4 Pro"
+    },
+    {
+     "id": "gemini-4-neon-xhigh",
+     "label": "Gemini 4 Neon xhigh",
+     "short": "Gem 4 xhigh"
+    },
+    {
+     "id": "gemini-4-flash",
+     "label": "Gemini 4 Flash",
+     "short": "Gem 4 Flash"
+    }
+   ],
+   "name": "Antigravity",
+   "note": "External harness via native ACP & headless subagent",
+   "protocol": "agy acp / -p",
+   "quotaRemainingPct": 76,
+   "short": "AGY"
+  },
+  "claude": {
+   "color": "#fbbf24",
+   "connected": true,
+   "id": "claude",
+   "model": "Claude Opus 4.6",
+   "models": [
+    {
+     "id": "claude-opus-4-6",
+     "label": "Claude Opus 4.6",
+     "short": "Opus 4.6"
+    },
+    {
+     "id": "claude-sonnet-4-6",
+     "label": "Claude Sonnet 4.6",
+     "short": "Sonnet 4.6"
+    },
+    {
+     "id": "claude-opus-5-5",
+     "label": "Claude Opus 5.5",
+     "short": "Opus 5.5"
+    },
+    {
+     "id": "claude-fable-5-2",
+     "label": "Claude Fable 5.2",
+     "short": "Fable 5.2"
+    },
+    {
+     "id": "claude-haiku-4-5",
+     "label": "Claude Haiku 4.5",
+     "short": "Haiku 4.5"
+    }
+   ],
+   "name": "Claude Code",
+   "note": "User CLI session — deep architectural reasoning",
+   "protocol": "claude-code-cli",
+   "quotaRemainingPct": 54,
+   "short": "CLD"
+  },
+  "codex": {
+   "color": "#34d399",
+   "connected": true,
+   "id": "codex",
+   "model": "GPT-5.3 Codex",
+   "models": [
+    {
+     "id": "gpt-5.3-codex",
+     "label": "GPT-5.3 Codex",
+     "short": "GPT-5.3"
+    },
+    {
+     "id": "gpt-5.3-codex-spark",
+     "label": "GPT-5.3 Spark",
+     "short": "Spark"
+    },
+    {
+     "id": "gpt-6.2-sol",
+     "label": "GPT-6.2 Sol",
+     "short": "GPT-6.2 Sol"
+    },
+    {
+     "id": "gpt-6.2-astra",
+     "label": "GPT-6.2 Astra",
+     "short": "GPT-6.2 Astra"
+    },
+    {
+     "id": "gpt-5.2-codex",
+     "label": "GPT-5.2 Codex",
+     "short": "GPT-5.2"
+    }
+   ],
+   "name": "OpenAI Codex",
+   "note": "User subscription CLI — direct lead & frontier escalation",
+   "protocol": "codex app-server",
+   "quotaRemainingPct": 68,
+   "short": "CDX"
+  },
+  "grok": {
+   "color": "#c084fc",
+   "connected": true,
+   "id": "grok",
+   "model": "Grok 4.7 Code",
+   "models": [
+    {
+     "id": "grok-4.7-code",
+     "label": "Grok 4.7 Code",
+     "short": "Grok 4.7"
+    },
+    {
+     "id": "grok-4.7-fast",
+     "label": "Grok 4.7 Fast",
+     "short": "Grok Fast"
+    },
+    {
+     "id": "grok-4.7",
+     "label": "Grok 4.7",
+     "short": "Grok 4.7"
+    }
+   ],
+   "name": "xAI Grok",
+   "note": "User subscription CLI — fast parallel sweeps",
+   "protocol": "grok-cli",
+   "quotaRemainingPct": 89,
+   "short": "GRK"
+  },
+  "teci": {
+   "color": "#2dd4bf",
+   "connected": true,
+   "id": "teci",
+   "model": "TECI-2B-MoE (0.35B)",
+   "models": [
+    {
+     "id": "teci-2b-moe-v2.6",
+     "label": "TECI-2B-MoE (0.35B)",
+     "short": "TECI-2B"
+    }
+   ],
+   "name": "TECI + Harness",
+   "note": "Free-tier offload API ($0.05/M overflow) or optional local GPU engine",
+   "protocol": "teci.place_worker.v1",
+   "quotaRemainingPct": 99,
+   "short": "TECI"
+  }
+ },
+ "serverTime": "2026-12-02T03:17:44.358Z",
+ "sideLeadIds": [
+  "lead-dag",
+  "lead-ui"
+ ],
+ "telemetry": {
+  "hostCpuCount": 16,
+  "hostLoad1m": 3.55,
+  "hostRamTotalGiB": 46.7,
+  "hostRamUsedGiB": 22.9,
+  "localLlmDutyPct": 5,
+  "localLlmModel": "TECI Local Engine",
+  "localLlmReachable": true,
+  "localLlmSeats": 256,
+  "localLlmTempC": 55,
+  "localLlmVramCapMiB": 3930,
+  "localLlmVramUsedMiB": 2940,
+  "probedAt": "2026-12-02T03:17:39.854Z"
+ },
+ "telogins": {
+  "accounts": [
+   {
+    "apiKeyMasked": null,
+    "authKind": "local-cli",
+    "cliBin": "agy",
+    "cliDetected": true,
+    "cliLocation": "~/.local/bin/agy",
+    "driverHealthy": true,
+    "driverProtocol": "ndjson",
+    "driverVersion": "1.5.21",
+    "enabled": true,
+    "hasApiKey": false,
+    "health": "healthy",
+    "id": "acc-antigravity-local",
+    "label": "Antigravity (agy)",
+    "lastCheckedAt": "2026-12-02T02:43:04.126Z",
+    "note": "Local user CLI via native ACP & headless subagent (no token reads)",
+    "priority": 1,
+    "provider": "antigravity",
+    "quotaRemainingPct": 76,
+    "short": "AGY"
+   },
+   {
+    "apiKeyMasked": null,
+    "authKind": "local-cli",
+    "cliBin": "codex",
+    "cliDetected": true,
+    "cliLocation": "~/.local/bin/codex",
+    "driverHealthy": true,
+    "driverProtocol": "json-rpc",
+    "driverVersion": "0.173.0",
+    "enabled": true,
+    "hasApiKey": false,
+    "health": "healthy",
+    "id": "acc-codex-local",
+    "label": "Codex CLI (codex)",
+    "lastCheckedAt": "2026-12-02T02:43:04.122Z",
+    "note": "Local user subscription CLI — direct lead & frontier escalation",
+    "priority": 2,
+    "provider": "codex",
+    "quotaRemainingPct": 68,
+    "short": "CDX"
+   },
+   {
+    "apiKeyMasked": null,
+    "authKind": "local-cli",
+    "cliBin": "grok",
+    "cliDetected": true,
+    "cliLocation": "~/.local/bin/grok",
+    "driverHealthy": true,
+    "driverProtocol": "acp-json-rpc",
+    "driverVersion": "1.0.98",
+    "enabled": true,
+    "hasApiKey": false,
+    "health": "healthy",
+    "id": "acc-grok-local",
+    "label": "Grok CLI (grok)",
+    "lastCheckedAt": "2026-12-02T02:43:04.127Z",
+    "note": "Local user subscription CLI — fast parallel sweeps",
+    "priority": 3,
+    "provider": "grok",
+    "quotaRemainingPct": 89,
+    "short": "GRK"
+   },
+   {
+    "apiKeyMasked": null,
+    "authKind": "local-cli",
+    "cliBin": "claude",
+    "cliDetected": true,
+    "cliLocation": "~/.local/bin/claude",
+    "driverHealthy": true,
+    "driverProtocol": "ndjson",
+    "driverVersion": "2.1.334",
+    "enabled": true,
+    "hasApiKey": false,
+    "health": "healthy",
+    "id": "acc-claude-local",
+    "label": "Claude Code (claude)",
+    "lastCheckedAt": "2026-12-02T02:43:04.125Z",
+    "note": "Local user CLI session — deep architectural reasoning",
+    "priority": 4,
+    "provider": "claude",
+    "quotaRemainingPct": 54,
+    "short": "CLD"
+   },
+   {
+    "apiKeyMasked": null,
+    "authKind": "byok-api",
+    "cliBin": null,
+    "cliDetected": false,
+    "cliLocation": null,
+    "driverHealthy": true,
+    "driverProtocol": "openai-sse-http",
+    "driverVersion": null,
+    "enabled": true,
+    "hasApiKey": false,
+    "health": "healthy",
+    "id": "acc-teci-api",
+    "label": "TECI Free-Tier API",
+    "lastCheckedAt": "2026-12-02T02:43:04.128Z",
+    "note": "Generous free-tier offload API ($0.05/M overflow) + optional local GPU fallback",
+    "priority": 5,
+    "provider": "teci",
+    "quotaRemainingPct": 99,
+    "short": "TECI"
+   }
+  ],
+  "detectedClis": {
+   "antigravity": {
+    "bin": "agy",
+    "healthy": true,
+    "installed": true,
+    "location": "~/.local/bin/agy",
+    "protocol": "ndjson",
+    "version": "1.5.21"
+   },
+   "claude": {
+    "bin": "claude",
+    "healthy": true,
+    "installed": true,
+    "location": "~/.local/bin/claude",
+    "protocol": "ndjson",
+    "version": "2.1.334"
+   },
+   "codex": {
+    "bin": "codex",
+    "healthy": true,
+    "installed": true,
+    "location": "~/.local/bin/codex",
+    "protocol": "json-rpc",
+    "version": "0.173.0"
+   },
+   "grok": {
+    "bin": "grok",
+    "healthy": true,
+    "installed": true,
+    "location": "~/.local/bin/grok",
+    "protocol": "acp-json-rpc",
+    "version": "1.0.98"
+   }
+  },
+  "doctorModelTiers": {
+   "antigravity": {
+    "effort": null,
+    "model": "gemini-4-neon-xhigh"
+   },
+   "claude": {
+    "effort": "xhigh",
+    "model": "claude-opus-5-5"
+   },
+   "codex": {
+    "effort": "xhigh",
+    "model": "gpt-6.2-sol"
+   },
+   "grok": {
+    "effort": "xhigh",
+    "model": "grok-4.7"
+   }
+  },
+  "failoverOrder": [
+   "acc-antigravity-local",
+   "acc-codex-local",
+   "acc-grok-local",
+   "acc-claude-local",
+   "acc-teci-api"
+  ],
+  "localOnly": true,
+  "readsVendorOAuth": false,
+  "storageMode": "0600",
+  "summary": {
+   "detectedCliCount": 4,
+   "enabledCount": 5,
+   "hasTeciApiKey": false,
+   "healthyCount": 5,
+   "primaryAccountId": "acc-antigravity-local",
+   "primaryProvider": "antigravity",
+   "totalAccounts": 5
+  },
+  "teciApiKey": {
+   "apiUrl": "https://api.toolsenabled.ai/v1/teci/place-worker",
+   "configured": false,
+   "masked": null,
+   "source": "none",
+   "tierLabel": "Free-Tier Offload ($0.05/M overflow) · Optional local GPU fallback",
+   "updatedAt": "2026-12-02T02:27:37.981Z"
+  }
+ },
+ "uiBuildId": "095811c312d0",
+ "version": "0.1.0"
+}

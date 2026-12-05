@@ -1,0 +1,58 @@
+name: Customer npm installation
+on:
+  push:
+    branches: [qualification, qualification-npm-install]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.x
+      - name: Check the customer release
+        run: bash scripts/release-preflight.sh
+      - name: Pack the release
+        run: |
+          archive=$(npm pack --offline --silent --pack-destination "$RUNNER_TEMP")
+          cd "$RUNNER_TEMP"
+          sha256sum "$archive" > SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: customer-package
+          path: |
+            ${{ runner.temp }}/*.tgz
+            ${{ runner.temp }}/SHA256SUMS.txt
+          if-no-files-found: error
+  install:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, ubuntu-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    env:
+      TEHARNESS_NO_LIVE_BRIDGE: '1'
+      TEHARNESS_DISABLE_REMOTE_PROBES: '1'
+      TECI_API_URL: http://127.0.0.1:9
+      TECI_LOCAL_URL: http://127.0.0.1:9
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.x
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: customer-package
+          path: ${{ runner.temp }}/customer-package
+      - name: Install and start the downloaded customer package
+        run: python scripts/qualify-customer-install.py

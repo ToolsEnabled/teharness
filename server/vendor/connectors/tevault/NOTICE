@@ -1,0 +1,39 @@
+ToolsEnabled
+Copyright (c) 2026 ToolsEnabled
+
+TEAA Vault ports the credential-vault logic of the ToolsEnabled desktop
+application 1.0.50 (public source, commit 26e1dd7). That application is
+licensed under the MIT License. The grant for this directory is the LICENSE
+file beside this NOTICE. That file controls; nothing in this NOTICE alters,
+adds to, or narrows it.
+
+Copyright holder : ToolsEnabled
+Publisher        : ToolsEnabled, Inc.
+
+Files of record in the 1.0.50 tree, and what this directory took from them:
+
+- shell/vault-access-policy.cjs
+  Opt-out access file, absent versus unreadable, a deny that was set, atomic
+  0600 writes, principal shape. Adapted to a site scope the vault does not
+  widen (see src/policy.js).
+- shell/vault-credential-page.cjs
+  Name-only answers, bounded removal reasons, and the rule that a surplus
+  field is withheld rather than shown (see src/guard.js).
+- shell/vault-presence.cjs
+  Unreadable is never reported as empty. Error text from the store is not
+  carried to the caller. The value-returning verbs of that file are not
+  ported: a TEAA Vault tool does not return a secret.
+- shell/vault-credential-approval.cjs
+  One decision, one removal. The owner later replaced the per-call prompt
+  with the two tool groups in the 2026-10-23 loginvault authority model.
+  The bounded reason list remains.
+- src/vault-credentials-settings.js
+  The screen rule: no value, no prefix, no length. TEAA Vault has no screen;
+  the same rule is the output guard.
+- shell/main.cjs
+  Who is asking is taken from the process environment, never from the tool
+  arguments. An action that cannot be recorded does not happen.
+
+The Firefox session capture, automatic re-login, and profile-copy handoff
+follow the 2026-10-23 loginvault brief. They are not in the 1.0.50 vault
+files. Chrome and Edge are not implemented.

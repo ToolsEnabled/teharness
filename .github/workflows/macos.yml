@@ -1,0 +1,111 @@
+name: Native macOS qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Stages to run
+        type: choice
+        options:
+          - full
+          - standalone
+          - worker
+          - launcher
+        default: full
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    if: github.ref == 'refs/heads/qualification'
+    name: macOS 15 / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    env:
+      TECI_API_URL: http://127.0.0.1:9
+      TECI_LOCAL_URL: http://127.0.0.1:9
+      TEHARNESS_NO_LIVE_BRIDGE: '1'
+      TEHARNESS_DISABLE_REMOTE_PROBES: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.19.0
+      - name: Verify the native runner
+        id: native
+        run: |
+          sw_vers
+          uname -sm
+          node --version
+          test "$(node -p process.platform)" = darwin
+          test "$(node -p process.arch)" = "${{ matrix.arch }}"
+      - name: Pack the local source for installation
+        id: pack
+        run: |
+          archive=$(npm pack --silent --offline --ignore-scripts --pack-destination "$RUNNER_TEMP")
+          test -s "$RUNNER_TEMP/$archive"
+          echo "TEHARNESS_TEST_TARBALL=$RUNNER_TEMP/$archive" >> "$GITHUB_ENV"
+          shasum -a 256 "$RUNNER_TEMP/$archive"
+      - name: Build and qualify the standalone zero-prerequisite macOS bundle and install.sh
+        if: ${{ !cancelled() && (inputs.scope == 'full' || inputs.scope == 'standalone') && steps.native.outcome == 'success' }}
+        run: python3 scripts/qualify-standalone-macos.py --arch "${{ matrix.arch }}" --artifacts "$RUNNER_TEMP/teharness-proof/standalone"
+      - name: Exercise the installed worker launcher with a simulated provider CLI
+        if: ${{ !cancelled() && inputs.scope != 'standalone' && steps.pack.outcome == 'success' }}
+        env:
+          QUALIFICATION_SCOPE: ${{ inputs.scope }}
+        run: |
+          component=worker
+          if [ "$QUALIFICATION_SCOPE" = launcher ]; then component=launcher; fi
+          python3 scripts/qualify-macos.py --component "$component" --tarball "$TEHARNESS_TEST_TARBALL" --artifacts "$RUNNER_TEMP/teharness-proof/worker"
+      - name: Start the Fleet hub and dispatch a checked Connect worker
+        if: ${{ !cancelled() && inputs.scope != 'launcher' && inputs.scope != 'standalone' && steps.native.outcome == 'success' }}
+        run: |
+          export HOME=$(mktemp -d "$RUNNER_TEMP/teharness-fleet.XXXXXX")
+          node --test tests/test_fleet_runtime_rebind.mjs tests/test_worker_delegation.mjs tests/test_fleet_fra_attachment.mjs
+      - name: Exercise the installed terminal and watchdog
+        if: ${{ !cancelled() && inputs.scope == 'full' && steps.pack.outcome == 'success' }}
+        run: python3 scripts/qualify-macos.py --component core --tarball "$TEHARNESS_TEST_TARBALL" --artifacts "$RUNNER_TEMP/teharness-proof/core"
+      - name: Exercise the installed GUI in Safari
+        if: ${{ !cancelled() && inputs.scope == 'full' && steps.pack.outcome == 'success' }}
+        run: |
+          sudo -n /usr/bin/safaridriver --enable
+          python3 scripts/qualify-macos.py --component safari --tarball "$TEHARNESS_TEST_TARBALL" --artifacts "$RUNNER_TEMP/teharness-proof/safari"
+      - name: Launch the installed TUI in Terminal.app and open the default browser
+        if: ${{ !cancelled() && inputs.scope == 'full' && steps.pack.outcome == 'success' }}
+        run: python3 scripts/qualify-macos.py --component desktop --tarball "$TEHARNESS_TEST_TARBALL" --artifacts "$RUNNER_TEMP/teharness-proof/desktop"
+      - name: Open the installed GUI with the explicitly selected Chromium browser
+        if: ${{ !cancelled() && inputs.scope == 'full' && steps.pack.outcome == 'success' }}
+        run: python3 scripts/qualify-macos.py --component chromium --tarball "$TEHARNESS_TEST_TARBALL" --artifacts "$RUNNER_TEMP/teharness-proof/chromium"
+      - name: Run the complete Node suite
+        if: ${{ !cancelled() && inputs.scope == 'full' && steps.native.outcome == 'success' }}
+        run: |
+          export HOME=$(mktemp -d "$RUNNER_TEMP/teharness-suite.XXXXXX")
+          npm test
+      - name: Upgrade a package-local workspace into the same npm prefix
+        if: ${{ !cancelled() && inputs.scope == 'full' && steps.pack.outcome == 'success' }}
+        run: |
+          previous=e76eac3707bd9e71501d6927f309f8f3980e1b9f
+          staging=$(mktemp -d "$RUNNER_TEMP/teharness-previous.XXXXXX")
+          git archive "$previous" | tar -x -C "$staging"
+          old_archive=$(cd "$staging" && npm pack --offline --ignore-scripts --silent --pack-destination "$staging")
+          echo "Qualifying upgrade from $previous"
+          python3 scripts/qualify-npm-upgrade.py --previous "$staging/$old_archive" --current "$TEHARNESS_TEST_TARBALL" --artifacts "$RUNNER_TEMP/teharness-proof/upgrade"
+      - name: Retain the installed-app results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-${{ matrix.arch }}-results
+          path: ${{ runner.temp }}/teharness-proof
+          retention-days: 3

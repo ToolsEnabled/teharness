@@ -1,0 +1,43 @@
+{
+  "version": "0.1.0",
+  "uiBuildId": "855f2b90c80e",
+  "capturedAt": "2026-12-02T17:47:26.453Z",
+  "source": "teharness-current-build",
+  "shots": {
+    "guiDark": {
+      "file": "gui-dark.png",
+      "width": 2880,
+      "height": 1800,
+      "bytes": 651459,
+      "sha256": "648a41b851616858978caa7751b200eb730730ce2519f300d5f62b575f20cf6c"
+    },
+    "guiLight": {
+      "file": "gui-light.png",
+      "width": 2880,
+      "height": 1800,
+      "bytes": 727685,
+      "sha256": "4dc7acd8ad5bbc672d2f9e47370d835b40baf74b6881a44b6bbf043821fca1ef"
+    },
+    "tuiDark": {
+      "file": "tui-dark.png",
+      "width": 1320,
+      "height": 824,
+      "bytes": 195546,
+      "sha256": "cd31a79828dd30ba594eb4477b4dbf64b2691d3c4585a4b342ea0491451c8b1f"
+    },
+    "tuiLight": {
+      "file": "tui-light.png",
+      "width": 1320,
+      "height": 824,
+      "bytes": 197180,
+      "sha256": "0b4c360a85adaedc70deed5ba91268c0147e7cf6db60b4ea37827ca30889c45f"
+    },
+    "tuiHero": {
+      "file": "tui-hero.png",
+      "width": 1320,
+      "height": 824,
+      "bytes": 135727,
+      "sha256": "11b5cdcc0982c582e5af992f8243a79732e46afb84fcbd631d1943847bbbd7d8"
+    }
+  }
+}

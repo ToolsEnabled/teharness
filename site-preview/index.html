@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>TEHarness — your models, thinking as one</title>
+  <meta name="description" content="Source-available (FSL-1.1-MIT) multi-lead 24-bit terminal harness for your Claude Code, Codex, Antigravity and Grok CLIs. Live tool traces, conversation forking, isolated git worktrees, and a receipt for every turn.">
+  <meta name="theme-color" content="#09090b">
+  <link rel="canonical" href="https://toolsenabled.ai/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="ToolsEnabled TEHarness">
+  <meta property="og:title" content="TEHarness — your models, thinking as one">
+  <meta property="og:description" content="Source-available (FSL-1.1-MIT) multi-lead 24-bit terminal harness for your Claude Code, Codex, Antigravity and Grok CLIs. Live tool traces, conversation forking, isolated git worktrees, and a receipt for every turn.">
+  <meta property="og:url" content="https://toolsenabled.ai/">
+  <meta property="og:image" content="https://toolsenabled.ai/assets/shots/tui-dark.png">
+  <meta property="og:image:width" content="2640">
+  <meta property="og:image:height" content="1648">
+  <meta property="og:image:alt" content="TEHarness 24-bit terminal UI showing multi-lead sidebar, live tool traces, and full-height side chat in Obsidian Dark">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="TEHarness — your models, thinking as one">
+  <meta name="twitter:description" content="Source-available (FSL-1.1-MIT) multi-lead 24-bit terminal harness for your Claude Code, Codex, Antigravity and Grok CLIs. Live tool traces, conversation forking, isolated git worktrees, and a receipt for every turn.">
+  <meta name="twitter:image" content="https://toolsenabled.ai/assets/shots/tui-dark.png">
+  <meta name="twitter:image:alt" content="TEHarness 24-bit terminal UI showing multi-lead sidebar, live tool traces, and full-height side chat in Obsidian Dark">
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="icon" type="image/svg+xml" href="../web/assets/brand-icon.svg">
+  <link rel="preload" href="../web/assets/geist-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="nav" id="top">
+    <div class="wrap nav-row">
+      <a class="brand" href="#top" aria-label="ToolsEnabled TEHarness">
+        <img src="../web/assets/brand-icon.svg" alt="" width="26" height="26" decoding="async">
+        <span class="brand-co">ToolsEnabled</span><span class="brand-sep">/</span><span class="brand-word"><b>TE</b>Harness</span>
+      </a>
+      <nav class="nav-links" aria-label="Sections">
+        <a href="#surface">Live views</a>
+        <a href="#adopt">Quick start</a>
+        <a href="#collective">What you get</a>
+        <a href="#open-core">Open core</a>
+        <a href="#pricing">Pricing</a>
+        <a href="#research">Research</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="btn-feedback-nav" class="link-btn" type="button">Feedback</button>
+        <button id="btn-theme" class="ghost-btn" type="button" aria-label="Switch theme"><span id="theme-icon" aria-hidden="true">☀</span> <span id="theme-label">Light</span></button>
+        <a class="solid-btn" href="#quickstart">Install</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- HERO: full-bleed panoramic collective wave field inspired by the Terminal Hero. -->
+    <section class="hero" id="hero" aria-labelledby="hero-title">
+      <canvas id="hero-field" class="hero-field" aria-hidden="true"></canvas>
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Source-available · FSL-1.1-MIT · Zero runtime dependencies</p>
+          <h1 id="hero-title">Your models,<br>thinking <span class="as-one">as one.</span></h1>
+          <p class="lede">Run your Claude Code, Codex, Antigravity, and Grok CLIs side by side in one native 24-bit terminal UI — with live tool traces and a receipt for every turn.</p>
+
+          <div class="quickstart" id="quickstart">
+            <div class="qs-tabs" role="tablist" aria-label="Command">
+              <button id="qs-tab-install" class="qs-tab active" type="button" role="tab" aria-selected="true" aria-controls="qs-panel" tabindex="0" data-cmd="npm install -g @toolsenabled/teharness">Install</button>
+              <button id="qs-tab-tui" class="qs-tab" type="button" role="tab" aria-selected="false" aria-controls="qs-panel" tabindex="-1" data-cmd="teharness">Terminal</button>
+              <button id="qs-tab-doctor" class="qs-tab" type="button" role="tab" aria-selected="false" aria-controls="qs-panel" tabindex="-1" data-cmd="teharness doctor">Doctor</button>
+            </div>
+            <div id="qs-panel" class="qs-line" role="tabpanel" aria-labelledby="qs-tab-install">
+              <span class="qs-prompt" aria-hidden="true">$</span>
+              <code id="qs-command">npm install -g @toolsenabled/teharness</code>
+              <button id="btn-copy-cmd" class="solid-btn small" type="button" data-copy-target="qs-command">Copy</button>
+            </div>
+            <p class="qs-next">
+              Then run <button class="inline-cmd" type="button" data-copy="teharness"><code>teharness</code></button> to open the 24-bit terminal UI.
+            </p>
+          </div>
+
+          <ul class="hero-meta" aria-label="Adoption highlights">
+            <li>Your existing CLI subscriptions</li>
+            <li>No account or API key</li>
+            <li>Node 20+</li>
+            <li>Direct CLIs · zero phone-home</li>
+          </ul>
+        </div>
+
+        <div class="constellation" id="constellation" aria-label="Four leads and the collective">
+          <span class="mind mind-claude" data-mind="claude" style="left:6%;top:14%"><i></i>Claude</span>
+          <span class="mind mind-antigravity flip" data-mind="antigravity" style="left:92%;top:14%"><i></i>Antigravity</span>
+          <span class="mind mind-codex" data-mind="codex" style="left:6%;top:82%"><i></i>Codex</span>
+          <span class="mind mind-grok flip" data-mind="grok" style="left:92%;top:82%"><i></i>Grok</span>
+          <div class="core" id="core">
+            <div class="core-tile"><img src="../web/assets/brand-icon.svg" alt="" width="60" height="60" decoding="async"></div>
+            <p class="core-wordmark" aria-hidden="true">H A R N E S S</p>
+            <p class="core-tagline">OPEN MULTI-LEAD HARNESS &middot; MANY MINDS, ONE ANSWER</p>
+            <div class="core-status" role="status" aria-live="off">
+              <span class="quorum" id="core-quorum" aria-hidden="true"></span>
+              <span id="core-text">4 leads working</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ONE SURFACE: Real auto-captured Terminal and Terminal Hero screenshots -->
+    <section class="section" id="surface" aria-labelledby="surface-title">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="sec-kicker">24-bit native terminal</p>
+          <h2 id="surface-title">One terminal for every lead.</h2>
+          <p>Captured automatically from the current TEHarness build on every release. Toggle Light or Dark above to inspect both Obsidian Dark and Porcelain Light.</p>
+        </div>
+
+        <div class="window">
+          <div class="window-bar">
+            <div class="window-meta">
+              <span id="preview-mode-label" class="window-title">TEHarness Terminal</span>
+              <span id="preview-build-meta" class="window-sync">Synced live on your machine</span>
+            </div>
+            <div class="seg" role="tablist" aria-label="Terminal view">
+              <button id="prev-tab-tui" class="seg-btn active" type="button" role="tab" aria-selected="true" aria-controls="preview-tui" tabindex="0">Leads</button>
+              <button id="prev-tab-hero" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="preview-hero" tabindex="-1">Hero</button>
+            </div>
+          </div>
+
+          <div id="preview-tui" class="shot-stage shot-term" role="tabpanel" aria-labelledby="prev-tab-tui" aria-label="TEHarness Terminal live build screenshot">
+            <figure class="shot-frame">
+              <img id="shot-tui" class="shot-img" src="./assets/shots/tui-dark.png" width="1320" height="824" alt="TEHarness 24-bit Terminal UI in Obsidian Dark and Porcelain Light with multi-lead sidebar, full-height Side Chat, and tool-call traces" loading="eager" decoding="sync">
+              <figcaption class="shot-caption">
+                <span class="shot-cap-main">Locked Obsidian Dark &amp; Porcelain Light · <span class="mono">Ctrl+O</span> tool traces · <span class="mono">Shift+Arrows</span> nav · <span class="mono">Tab</span> Side Chat · <span class="mono">Alt+C</span> copy</span>
+                <span id="shot-tui-theme" class="shot-cap-tag">Obsidian Dark</span>
+              </figcaption>
+            </figure>
+          </div>
+
+          <div id="preview-hero" class="shot-stage shot-term hidden" role="tabpanel" aria-labelledby="prev-tab-hero" aria-label="TEHarness Terminal Hero live build screenshot">
+            <figure class="shot-frame">
+              <img id="shot-hero" class="shot-img" src="./assets/shots/tui-hero.png" width="1320" height="824" alt="TEHarness Terminal Hero view featuring the 4-mind Unicode Braille constructive wave interference field" loading="eager" decoding="sync">
+              <figcaption class="shot-caption">
+                <span class="shot-cap-main">Terminal Hero (<span class="mono">Alt+6</span>) · 4-mind Unicode Braille constructive interference field · live connected minds &amp; collective gate</span>
+                <span class="shot-cap-tag">144&times;40 PTY</span>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- QUICK START & ZERO-FRICTION ADOPTION -->
+    <section class="section" id="adopt" aria-labelledby="adopt-title">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="sec-kicker">Quick start</p>
+          <h2 id="adopt-title">Running in under a minute.</h2>
+          <p>TEHarness sits on top of the coding CLIs you already use. Nothing to sign up for, no keys to copy, and nothing sent over the network by default.</p>
+        </div>
+
+        <ol class="qs-steps">
+          <li class="qs-step">
+            <div class="qs-step-top">
+              <span class="step-n">01</span><h3>Install</h3>
+              <button class="copy-mini step-copy" type="button" data-copy="npm install -g @toolsenabled/teharness" aria-label="Copy install command">Copy</button>
+            </div>
+            <div class="cmd-chip cmd-full">
+              <span class="qs-prompt" aria-hidden="true">$</span>
+              <code>npm install -g @toolsenabled/teharness</code>
+            </div>
+            <div class="spec-pills"><span>Node 20+</span><span>0 runtime deps</span><span>FSL-1.1-MIT</span></div>
+            <p>One global package. Node 20 or newer, zero runtime dependencies, source-available (FSL-1.1-MIT, converts to MIT in 2 years).</p>
+          </li>
+          <li class="qs-step">
+            <div class="qs-step-top"><span class="step-n">02</span><h3>Start</h3></div>
+            <div class="cmd-stack">
+              <div class="cmd-chip">
+                <span class="qs-prompt" aria-hidden="true">$</span>
+                <code>teharness</code>
+                <span class="cmd-note">terminal UI</span>
+                <button class="copy-mini" type="button" data-copy="teharness" aria-label="Copy teharness command">Copy</button>
+              </div>
+              <div class="cmd-chip">
+                <span class="qs-prompt" aria-hidden="true">$</span>
+                <code>teharness doctor</code>
+                <span class="cmd-note">check CLIs</span>
+                <button class="copy-mini" type="button" data-copy="teharness doctor" aria-label="Copy teharness doctor command">Copy</button>
+              </div>
+            </div>
+            <p>Starts your local hub and opens the 24-bit terminal UI directly, using the CLIs already on your <span class="mono">PATH</span>.</p>
+          </li>
+          <li class="qs-step">
+            <div class="qs-step-top"><span class="step-n">03</span><h3>Add a lead</h3></div>
+            <div class="cli-pills" aria-label="Supported coding CLIs">
+              <span><i class="dot m-claude"></i>Claude Code</span>
+              <span><i class="dot m-codex"></i>Codex</span>
+              <span><i class="dot m-antigravity"></i>Antigravity</span>
+              <span><i class="dot m-grok"></i>Grok</span>
+            </div>
+            <p>Pick a CLI on your <span class="mono">PATH</span>, set its vendor, model, and effort, and start in read-only <span class="mono">Ask</span> or <span class="mono">Work</span>. Choose which computer it runs on over SSH too.</p>
+          </li>
+        </ol>
+
+        <div class="truth-strip" aria-label="Why it is easy to adopt">
+          <div class="truth">
+            <h3>Your CLIs, your subscriptions</h3>
+            <p>Drives Claude Code, Codex, Antigravity, and Grok straight from your <span class="mono">PATH</span>. No new account and no API key. Or plug in any other coding CLI or any API key.</p>
+          </div>
+          <div class="truth">
+            <h3>Direct CLIs · zero phone-home</h3>
+            <p>Your CLIs talk straight to their providers from your machine. TEHarness makes no ToolsEnabled network calls unless you opt in.</p>
+          </div>
+          <div class="truth">
+            <h3>Zero runtime dependencies</h3>
+            <p>Node 20 or newer, FSL-1.1-MIT source you can read, run, and self-host (converts to MIT in 2 years), with nothing external pulled in at runtime.</p>
+          </div>
+          <div class="truth">
+            <h3>No lock-in</h3>
+            <p>Credentials stay on your machine, never pooled on a server. Fork any conversation across vendors anytime.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- WHAT YOU GET: miniature product UI cards -->
+    <section class="section" id="collective" aria-labelledby="collective-title">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="sec-kicker">What you get</p>
+          <h2 id="collective-title">Many minds. One answer.</h2>
+          <p>Run leads side by side in Main + Side Chat, lock a thread to read-only whenever you want, inspect live tool-call traces, and get a receipt for every turn.</p>
+        </div>
+
+        <ol class="steps">
+          <!-- Card 1: two lead panes side by side with vendor, model and effort pills -->
+          <li class="step">
+            <div class="mini-stage" aria-hidden="true">
+              <div class="mini-panes">
+                <div class="mini-pane">
+                  <div class="mini-pane-head"><i class="dot m-claude"></i><b>Parser fix</b></div>
+                  <div class="mini-pills"><span>Claude</span><span>Opus 5.5</span><span>High</span></div>
+                  <p class="mini-line">Patching leap-year rule in <span class="mono">src/dates.js</span>.</p>
+                </div>
+                <div class="mini-pane">
+                  <div class="mini-pane-head"><i class="dot m-codex"></i><b>Edge tests</b></div>
+                  <div class="mini-pills"><span>Codex</span><span>GPT-6.2 Sol</span><span>Med</span></div>
+                  <p class="mini-line">Adding 1900 / 2000 / 2024 test cases.</p>
+                </div>
+              </div>
+            </div>
+            <span class="step-n">01</span>
+            <h3>Several leads, side by side</h3>
+            <p>Open leads across vendors in one terminal — each with its own vendor, model, effort, and worker size. Pop a second lead into a full-height Side Chat or fork any thread across vendors.</p>
+          </li>
+
+          <!-- Card 2: Ask / Work switch, write request politely declined in Ask mode -->
+          <li class="step">
+            <div class="mini-stage" aria-hidden="true">
+              <div class="mini-ask">
+                <div class="mini-ask-bar">
+                  <span class="mini-seg"><b class="on">Ask</b><b>Work</b></span>
+                  <span class="mini-ro">Read-only</span>
+                </div>
+                <div class="mini-q">Rename the billing table and run the migration.</div>
+                <div class="mini-decline">
+                  <i class="amber-dot"></i>
+                  <span>This thread is in Ask mode, so no files or commands were run. Switch to Work when you want me to apply it.</span>
+                </div>
+              </div>
+            </div>
+            <span class="step-n">02</span>
+            <h3>Read-only Ask mode</h3>
+            <p>Keep any lead in <span class="mono">Ask</span> mode to read code, trace bugs, and compare plans without modifying a file. Flip to <span class="mono">Work</span> only when you want edits.</p>
+          </li>
+
+          <!-- Card 3: Honest turn receipt -->
+          <li class="step">
+            <div class="mini-stage" aria-hidden="true">
+              <div class="mini-receipt">
+                <div class="mini-rc-head">
+                  <span class="mini-rc-who"><i class="dot m-antigravity"></i><b>Antigravity</b> · Gemini 4 Neon</span>
+                  <span class="receipt-mode">Work</span>
+                </div>
+                <dl class="mini-rc-grid">
+                  <div><dt>Where</dt><dd class="mono">local · auth-fix</dd></div>
+                  <div><dt>Time</dt><dd>9.8 s</dd></div>
+                  <div><dt>Changed</dt><dd class="mono">auth.js, auth.test.js</dd></div>
+                  <div><dt>Tokens</dt><dd>4,120</dd></div>
+                </dl>
+              </div>
+            </div>
+            <span class="step-n">03</span>
+            <h3>Live traces &amp; turn receipts</h3>
+            <p>Expand live thinking and tool-call dropdowns (<span class="mono">Ctrl+O</span> in terminal) and get a plain record of what ran, where, how long it took, tokens used, and exact files changed.</p>
+          </li>
+        </ol>
+
+        <div class="features">
+          <article class="feature"><h3>Isolated git worktrees</h3><p>Run work inside separate git worktrees with live diffs and <span class="mono">.env</span> files kept hidden, so nothing touches your main branch until you review it.</p></article>
+          <article class="feature"><h3>Fast spatial terminal nav</h3><p>Built for speed over local terminals and SSH: <span class="mono">Shift+Arrows</span> walks leads &amp; tabs, <span class="mono">Tab</span> pops Side Chat, <span class="mono">Ctrl+O</span> expands traces, <span class="mono">Alt+C</span> copies over SSH.</p></article>
+          <article class="feature"><h3>Your other computers over SSH</h3><p>Choose the computer alongside vendor, model, and effort when you start a lead, and run leads and workers on any of your own machines over SSH.</p></article>
+        </div>
+      </div>
+    </section>
+
+    <!-- OPEN CORE -->
+    <section class="section" id="open-core" aria-labelledby="open-title">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="sec-kicker">Open core</p>
+          <h2 id="open-title">Open on your machine.<br>Hosted TECI only if you want it.</h2>
+          <p>The harness is source-available under FSL-1.1-MIT (free to read, run, and modify; converts to MIT in 2 years). The hosted TECI model is optional and stays off unless you switch it on.</p>
+        </div>
+        <div class="split">
+          <article class="panel">
+            <p class="panel-tag">FSL-1.1-MIT · runs locally</p>
+            <h3><span class="brand-word"><b>TE</b>Harness</span></h3>
+            <p class="panel-lede">Runs on your computer with zero runtime dependencies and Direct CLIs by default.</p>
+            <ul class="ticks">
+              <li>Native 24-bit terminal UI with Obsidian Dark &amp; Porcelain Light themes</li>
+              <li>Workspace-grouped leads, ONE full-height Side Chat, and conversation forking</li>
+              <li>Live CLI tool-call &amp; thinking traces, read-only <span class="mono">Ask</span> mode, and 3-Role Autonomous Doctor</li>
+              <li>Drives your installed CLIs without reading their OAuth token files</li>
+              <li>Isolated git worktrees, live diffs, and a receipt for every turn</li>
+            </ul>
+          </article>
+          <div class="split-join" aria-hidden="true"><span>opt-in</span></div>
+          <article class="panel panel-light">
+            <p class="panel-tag">Hosted · toolsenabled.ai/api/v1/teci</p>
+            <h3>TECI <span class="quiet">+ TECI harness</span></h3>
+            <p class="panel-lede">ToolsEnabled Collective Intelligence: our hosted model, available as a free research preview.</p>
+            <ul class="ticks">
+              <li>Free research preview: no key and no account</li>
+              <li>Off by default — turn it on or off any time</li>
+              <li>12 requests a minute, answers up to 256 tokens</li>
+              <li>Model weights and training stay on our servers; the harness stays open</li>
+              <li>Turn it off anytime and the local harness keeps working directly with your CLIs</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- PRICING -->
+    <section class="section" id="pricing" aria-labelledby="pricing-title">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="sec-kicker">Pricing</p>
+          <h2 id="pricing-title">Start free on your own subscriptions.</h2>
+          <p>The harness is free. The managed relay across your own machines is $8 a month. The TECI API is a free research preview.</p>
+        </div>
+        <div class="tiers">
+          <article class="tier">
+            <div class="tier-head"><h3>TEHarness</h3></div>
+            <p class="price">$0 <span>forever</span></p>
+            <p>The full local terminal harness, source-available (FSL-1.1-MIT): multi-lead 24-bit terminal UI, read-only mode, full-height Side Chat, and isolated worktrees. No account and no telemetry.</p>
+            <ul class="ticks">
+              <li>Uses your own Claude Code, Codex, Grok, and Antigravity CLIs</li>
+              <li>Or bring any other coding CLI or any API key</li>
+              <li>Direct CLIs by default: zero ToolsEnabled phone-home</li>
+              <li>Self-hosted relay on your own network included</li>
+            </ul>
+            <a class="ghost-btn wide" href="#quickstart">Install locally</a>
+          </article>
+          <article class="tier tier-key">
+            <div class="tier-head"><h3>TECI API</h3><span class="tier-flag">Research preview</span></div>
+            <p class="price">$0 <span>preview</span></p>
+            <p>ToolsEnabled Collective Intelligence, hosted. Off until you turn it on in the harness, and no key is needed while the preview lasts.</p>
+            <ul class="ticks">
+              <li>Opt-in hosted endpoint at <span class="mono">toolsenabled.ai/api/v1/teci</span></li>
+              <li>12 requests a minute, answers up to 256 tokens</li>
+              <li>Your local leads stay on your own machine</li>
+            </ul>
+            <a class="solid-btn wide" href="https://toolsenabled.ai/api/v1/teci/health" rel="noopener">See the live endpoint</a>
+          </article>
+          <article class="tier">
+            <div class="tier-head"><h3>TEHarness Connect</h3></div>
+            <p class="price">$8 <span>/ month</span></p>
+            <p>A managed relay so you can reach your own computers from anywhere, with nothing to forward or host.</p>
+            <ul class="ticks">
+              <li>Up to 6 of your own computers on any network</li>
+              <li>No port forwarding or server setup</li>
+              <li>Cancel any time. Self-hosted stays $0</li>
+            </ul>
+            <button id="btn-pro-burst" class="ghost-btn wide" type="button">Ask about Connect</button>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- RESEARCH -->
+    <section class="section" id="research" aria-labelledby="research-title">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="sec-kicker">Preprints</p>
+          <h2 id="research-title">Open research behind the work.</h2>
+          <p>Four preprints on multi-agent execution, guard rules, safety benchmarks, and tool boundaries.</p>
+        </div>
+        <div class="papers">
+          <a class="paper" href="https://zenodo.org/records/23757776" rel="noopener"><div class="paper-top"><span class="mono">Zenodo 23757776</span><span class="paper-ext" aria-hidden="true">↗</span></div><b>TEAA</b><p>Multi-agent execution architecture and explicit task delegation.</p></a>
+          <a class="paper" href="https://zenodo.org/records/23757785" rel="noopener"><div class="paper-top"><span class="mono">Zenodo 23757785</span><span class="paper-ext" aria-hidden="true">↗</span></div><b>f(x)</b><p>Fail-closed guard rules and structured execution receipts.</p></a>
+          <a class="paper" href="https://zenodo.org/records/23439764" rel="noopener"><div class="paper-top"><span class="mono">Zenodo 23439764</span><span class="paper-ext" aria-hidden="true">↗</span></div><b>Head Gasket Bench</b><p>Reproducible harness safety and boundary evaluation benchmark.</p></a>
+          <a class="paper" href="https://zenodo.org/records/23439871" rel="noopener"><div class="paper-top"><span class="mono">Zenodo 23439871</span><span class="paper-ext" aria-hidden="true">↗</span></div><b>Byte-Interval Mediation</b><p>Deterministic mediation over tool and code boundaries.</p></a>
+        </div>
+      </div>
+    </section>
+
+    <!-- CLOSING: install again + launch-ready docs & repo links -->
+    <section class="closing" aria-labelledby="closing-title">
+      <canvas id="closing-field" class="closing-field" aria-hidden="true"></canvas>
+      <div class="wrap closing-inner">
+        <h2 id="closing-title">Bring your models.<br>Start the collective.</h2>
+        <div class="closing-cmd">
+          <div class="qs-line solo">
+            <span class="qs-prompt" aria-hidden="true">$</span>
+            <code id="closing-command">npm install -g @toolsenabled/teharness</code>
+            <button id="btn-copy-closing" class="solid-btn small" type="button" data-copy-target="closing-command">Copy</button>
+          </div>
+          <p class="closing-sub">Then run <button class="inline-cmd" type="button" data-copy="teharness"><code>teharness</code></button> to open the 24-bit terminal UI.</p>
+        </div>
+        <div class="next-links" aria-label="Documentation and source">
+          <a class="launch-link" data-launch-url="" data-launch-id="closing-docs" role="link" aria-disabled="true">Documentation <span class="launch-tag">At launch</span></a>
+          <a class="launch-link" data-launch-url="" data-launch-id="closing-github" role="link" aria-disabled="true">GitHub repository <span class="launch-tag">At launch</span></a>
+          <a class="launch-link" data-launch-url="" data-launch-id="closing-npm" role="link" aria-disabled="true">npm package <span class="launch-tag">At launch</span></a>
+          <button id="btn-feedback-closing" class="ghost-btn small-h" type="button">Send feedback</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-row">
+      <span><b>ToolsEnabled</b> · TEHarness (FSL-1.1-MIT)</span>
+      <span class="footer-links">
+        <a class="launch-inline" data-launch-url="" data-launch-id="footer-docs" role="link" aria-disabled="true">Docs (at launch)</a>
+        <a class="launch-inline" data-launch-url="" data-launch-id="footer-github" role="link" aria-disabled="true">GitHub (at launch)</a>
+        <button id="btn-security-footer" class="link-btn" type="button">Security</button>
+        <button id="btn-feedback-footer" class="link-btn" type="button">Send feedback</button>
+      </span>
+    </div>
+  </footer>
+
+  <!-- Feedback: no email required; optional email field if the visitor wants a reply. -->
+  <div id="feedback-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="feedback-title">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h2 id="feedback-title">Send feedback</h2>
+          <p>No email required — include yours optionally if you would like a reply. Opens a draft in your mail app; nothing is sent automatically.</p>
+        </div>
+        <button id="btn-feedback-close" class="ghost-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <form id="feedback-form" class="modal-body">
+        <div class="field">
+          <span class="field-label">Topic</span>
+          <div class="topics">
+            <button class="topic-pill active" type="button" aria-pressed="true" data-topic="General">General</button>
+            <button class="topic-pill" type="button" aria-pressed="false" data-topic="Bug">Bug</button>
+            <button class="topic-pill" type="button" aria-pressed="false" data-topic="Feature">Feature</button>
+            <button class="topic-pill" type="button" aria-pressed="false" data-topic="Connect relay">Connect relay</button>
+            <button class="topic-pill" type="button" aria-pressed="false" data-topic="Security">Security</button>
+          </div>
+        </div>
+        <label class="field">
+          <span class="field-label">Email <span class="field-opt">(optional)</span></span>
+          <input id="fb-email" class="field-input" type="email" autocomplete="email" placeholder="Only if you want a reply">
+        </label>
+        <label class="field">
+          <span class="field-label">Message</span>
+          <textarea id="fb-message" class="field-input" rows="4" required placeholder="What worked, what felt rough, or what you want next"></textarea>
+        </label>
+        <div id="fb-status" class="fb-status hidden" role="status" aria-live="polite"></div>
+        <div class="modal-foot">
+          <button id="btn-feedback-cancel" class="ghost-btn" type="button">Cancel</button>
+          <button class="solid-btn" type="submit">Open draft</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1117 @@
+#!/usr/bin/env node
+// Account-bound & workspace-scoped native placement + remote-lead + reverse-MCP transport.
+// Device credentials never enter the TESI engine or guest; all calls authenticate via the local broker (:4470).
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {scopeRelativePath} from './guest-connected-computer.mjs';
+import {serveGuestMcp} from './guest-connected-computer.mjs';
+
+const requireFromHere = createRequire(import.meta.url);
+const WORKER_MCP_METHODS = new Set(['submit', 'resume', 'amend', 'answer']);
+const IDEMPOTENT_WORK_METHODS = new Set(['options', 'inspect', 'events', 'determinacy', 'review', 'library']);
+
+function resolveLocalSibling(relFromTree) {
+  const candidates = [];
+  if (typeof process.env.TESI_PRODUCT_TREE === 'string' && process.env.TESI_PRODUCT_TREE.trim()) {
+    candidates.push(path.resolve(process.env.TESI_PRODUCT_TREE.trim(), relFromTree));
+  }
+  candidates.push(
+    path.resolve(import.meta.dirname, '..', relFromTree),
+    path.resolve(import.meta.dirname, '..', '..', '..', '..', relFromTree),
+    path.resolve(import.meta.dirname, '..', 'tree', relFromTree),
+  );
+  // Customer VM bootstrap fallback: /opt/tesi/bootstrap/guest-connected-work.mjs resolves the active product tree.
+  const productsRoot = path.resolve(import.meta.dirname, '..', 'products');
+  if (fs.existsSync(productsRoot)) {
+    const currentTree = path.join(productsRoot, 'current', 'tree', relFromTree);
+    candidates.push(currentTree);
+    try {
+      const entries = fs.readdirSync(productsRoot, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && /^[0-9a-f]{64}$/.test(e.name))
+        .map((e) => {
+          const full = path.join(productsRoot, e.name, 'tree', relFromTree);
+          let mtimeMs = 0;
+          try { mtimeMs = fs.statSync(full).mtimeMs; } catch { mtimeMs = 0; }
+          return { full, mtimeMs };
+        })
+        .filter((e) => e.mtimeMs > 0)
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const e of entries) candidates.push(e.full);
+    } catch { /* ignore unreadable products dir */ }
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+async function loadWorkerMcpSupport() {
+  const resolverPath = resolveLocalSibling(path.join('vendor', 'fleet', 'runtime', 'src', 'lib', 'worker-instance-mcps.js'));
+  const muxPath = resolveLocalSibling(path.join('src', 'mcp-reverse-mux.mjs'));
+  if (!resolverPath || !muxPath) return null;
+  try {
+    const resolver = requireFromHere(resolverPath);
+    const muxMod = await import(pathToFileURL(muxPath).href);
+    if (typeof resolver?.resolveWorkerInstanceMcps !== 'function' || typeof muxMod?.createReverseMcpMux !== 'function') return null;
+    return { resolveWorkerInstanceMcps: resolver.resolveWorkerInstanceMcps, createReverseMcpMux: muxMod.createReverseMcpMux };
+  } catch {
+    return null;
+  }
+}
+
+function parseWorkerScopeFromEnv(env, { spaceId = null, fencedFolder = null } = {}) {
+  const raw = env?.TESI_WORKSPACE_SCOPE_JSON;
+  let parsed = null;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) parsed = obj;
+    } catch { /* ignore malformed env */ }
+  }
+  const effectiveSpace = parsed?.spaceId || spaceId || env?.TESI_WORKSPACE_ID || null;
+  const effectiveFence = parsed?.fencedFolder || fencedFolder || env?.TESI_WORKSPACE_FENCED_FOLDER || null;
+  if (!parsed && !effectiveSpace && !effectiveFence) return null;
+  return {
+    ...(parsed || {}),
+    ...(effectiveSpace ? { spaceId: effectiveSpace } : {}),
+    ...(effectiveFence ? { fencedFolder: effectiveFence } : {}),
+  };
+}
+
+export async function runWorkerMcpMux({
+  transport,
+  pairId,
+  runId,
+  serverCatalog,
+  instanceRoot,
+  workspaceTargets = null,
+  ownerKnowledgeAllowed = true,
+  spaceIdOverride,
+  accountIdOverride,
+  idleMs = 15_000,
+  noOpenTimeoutMs = 180_000,
+  maxLifetimeMs = 1_800_000,
+  onReady = null,
+  baseEnv = process.env,
+}) {
+  const support = await loadWorkerMcpSupport();
+  if (!support) return { close() {}, done: Promise.resolve() };
+  const controller = new AbortController();
+  let sawOpen = false;
+  let closed = false;
+  let idleTimer = null;
+  let noOpenTimer = null;
+  let maxTimer = null;
+
+  const stop = (reason = 'worker_mux_done') => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(idleTimer);
+    clearTimeout(noOpenTimer);
+    clearTimeout(maxTimer);
+    try { mux.closeAll(reason); } catch {}
+    controller.abort();
+  };
+
+  const mux = support.createReverseMcpMux({
+    runId,
+    lead: { name: `worker-${String(pairId).slice(0, 12)}` },
+    serverCatalog,
+    instanceRoot,
+    workspaceTargets,
+    ownerKnowledgeAllowed,
+    baseEnv,
+    sendFrame: ({ runId: rId, channelId, data, line }) => transport.request('mcp.frame', {
+      runId: rId,
+      channelId,
+      connId: channelId,
+      data,
+      ...(line !== undefined ? { line } : {}),
+    }, pairId, { spaceIdOverride, accountIdOverride }),
+    sendClose: ({ runId: rId, channelId, reason }) => transport.request('mcp.close', {
+      runId: rId,
+      channelId,
+      connId: channelId,
+      reason,
+    }, pairId, { spaceIdOverride, accountIdOverride }),
+  });
+
+  const sub = await transport.subscribeEvents({
+    pairId,
+    runId,
+    spaceIdOverride,
+    accountIdOverride,
+    signal: controller.signal,
+    onFrame: (frame) => {
+      if (closed || !frame || typeof frame !== 'object') return;
+      const kind = frame.t || frame.type;
+      if (kind === 'mcp.open') {
+        sawOpen = true;
+        clearTimeout(noOpenTimer);
+        clearTimeout(idleTimer);
+      }
+      mux.onPush(frame);
+      if (kind === 'mcp.close' && sawOpen && mux.activeCount() === 0) {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => stop('worker_idle'), idleMs);
+        idleTimer.unref?.();
+      }
+    },
+  });
+
+  noOpenTimer = setTimeout(() => {
+    if (!sawOpen) stop('worker_no_mcp_open');
+  }, noOpenTimeoutMs);
+  noOpenTimer.unref?.();
+
+  maxTimer = setTimeout(() => stop('worker_max_lifetime'), maxLifetimeMs);
+  maxTimer.unref?.();
+
+  try { onReady?.(); } catch {}
+
+  const done = Promise.resolve(sub?.done)
+    .catch(() => {})
+    .finally(() => stop('worker_stream_ended'));
+
+  return { close: () => stop('manual_close'), done };
+}
+
+const fail = (code, message = code) => {
+  const err = new Error(message || code);
+  err.code = code;
+  throw err;
+};
+const PAIR_RE = /^pair-[a-f0-9]{32}$/;
+const MAX_RESPONSE_BYTES = 1048576;
+const MAX_REQUEST_BYTES = 1048576;
+
+export const WORK_METHODS = Object.freeze([
+  'options',
+  'submit',
+  'inspect',
+  'events',
+  'amend',
+  'answer',
+  'pause',
+  'resume',
+  'cancel',
+  'determinacy',
+  'review',
+  'library',
+]);
+
+const TRANSPORT_FAILURE_CODES = new Set([
+  'device_offline',
+  'device_timeout',
+  'relay_closed',
+  'device_disconnected',
+  'device_reconnected',
+  'device_unconfigured',
+  'device_unavailable',
+  'device_response_size',
+  'vm_capability_unavailable',
+  'loopback_broker_required',
+  'computer_not_ready',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+]);
+
+export function isTransportFailureCode(rawCode) {
+  const code = String(rawCode || '').trim();
+  if (!code) return true;
+  if (TRANSPORT_FAILURE_CODES.has(code) || TRANSPORT_FAILURE_CODES.has(code.toLowerCase())) return true;
+  if (/^UND_ERR_/i.test(code)) return true;
+  return false;
+}
+
+// Ensure probed resources carry BOTH the complete Fleet v1 host-resource-sampler schema
+// (required by fleet-host-resources.js normalizeResources & fleet-computer-transport.js measureOne)
+// AND the v2 flat metrics, with measuredAtMs clamped <= nowMs against peer NTP skew.
+export function normalizeProbeResources(raw = {}, fallbackHost = {}) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const fb = fallbackHost && typeof fallbackHost === 'object' && !Array.isArray(fallbackHost) ? fallbackHost : {};
+  const nowMs = Date.now();
+  const cpuCount = Number.isInteger(r.cpuCount) && r.cpuCount >= 1 && r.cpuCount <= 4096 ? r.cpuCount
+    : (Number.isInteger(r.cpu?.logicalProcessors) && r.cpu.logicalProcessors >= 1 && r.cpu.logicalProcessors <= 4096 ? r.cpu.logicalProcessors : null);
+  const rawBusy = typeof r.cpuBusyPercent === 'number' && Number.isFinite(r.cpuBusyPercent) ? r.cpuBusyPercent
+    : (typeof r.cpu?.busyPercent === 'number' && Number.isFinite(r.cpu.busyPercent) ? r.cpu.busyPercent : null);
+  const cpuBusyPercent = rawBusy !== null ? Math.min(100, Math.max(0, rawBusy)) : null;
+  const totalMemBytes = typeof r.totalMemBytes === 'number' && Number.isFinite(r.totalMemBytes) && r.totalMemBytes > 0 ? Math.trunc(r.totalMemBytes)
+    : (typeof r.memory?.physicalTotalBytes === 'number' && Number.isFinite(r.memory.physicalTotalBytes) && r.memory.physicalTotalBytes > 0 ? Math.trunc(r.memory.physicalTotalBytes) : null);
+  const rawAvail = typeof r.availMemBytes === 'number' && Number.isFinite(r.availMemBytes) && r.availMemBytes >= 0 ? Math.trunc(r.availMemBytes)
+    : (typeof r.memory?.physicalAvailableBytes === 'number' && Number.isFinite(r.memory.physicalAvailableBytes) && r.memory.physicalAvailableBytes >= 0 ? Math.trunc(r.memory.physicalAvailableBytes) : null);
+  const availMemBytes = rawAvail !== null && totalMemBytes !== null ? Math.min(rawAvail, totalMemBytes) : rawAvail;
+  const freeDiskBytes = typeof r.freeDiskBytes === 'number' && Number.isFinite(r.freeDiskBytes) && r.freeDiskBytes >= 0 ? Math.trunc(r.freeDiskBytes)
+    : (typeof r.disk?.freeBytes === 'number' && Number.isFinite(r.disk.freeBytes) && r.disk.freeBytes >= 0 ? Math.trunc(r.disk.freeBytes) : null);
+  const idleProcessors = typeof r.idleProcessors === 'number' && Number.isFinite(r.idleProcessors) ? r.idleProcessors
+    : (cpuCount !== null && cpuBusyPercent !== null ? Math.round(cpuCount * (100 - cpuBusyPercent)) / 100 : null);
+  const rawMeasured = typeof r.measuredAtMs === 'number' && Number.isFinite(r.measuredAtMs) && r.measuredAtMs >= 0
+    ? Math.trunc(r.measuredAtMs)
+    : nowMs;
+  const measuredAtMs = Math.min(rawMeasured, nowMs);
+  const maxAgeMs = typeof r.maxAgeMs === 'number' && Number.isFinite(r.maxAgeMs) ? r.maxAgeMs : 30000;
+  const host = r.host && typeof r.host === 'object' && !Array.isArray(r.host)
+    ? {
+        ...r.host,
+        hostname: typeof r.host.hostname === 'string' && r.host.hostname ? r.host.hostname : (fb.computerId || fb.name || 'connected-computer'),
+        platform: typeof r.host.platform === 'string' && r.host.platform ? r.host.platform : (fb.platform || 'linux'),
+        arch: typeof r.host.arch === 'string' && r.host.arch ? r.host.arch : (fb.arch || 'x64'),
+      }
+    : {
+        hostname: fb.computerId || fb.name || 'connected-computer',
+        platform: fb.platform || 'linux',
+        arch: fb.arch || 'x64',
+      };
+  const ioWaitRaw = typeof r.cpu?.ioWaitPercent === 'number' && Number.isFinite(r.cpu.ioWaitPercent) && r.cpu.ioWaitPercent >= 0
+    ? r.cpu.ioWaitPercent
+    : null;
+  const ioWaitPercent = ioWaitRaw !== null && cpuBusyPercent !== null && cpuBusyPercent + ioWaitRaw <= 100.01
+    ? ioWaitRaw
+    : null;
+  const windowMs = typeof r.cpu?.windowMs === 'number' && Number.isFinite(r.cpu.windowMs) && r.cpu.windowMs >= 250 && r.cpu.windowMs <= 2000
+    ? r.cpu.windowMs
+    : 500;
+  const cpuSource = ['node:os.cpus', 'linux:/proc/stat'].includes(r.cpu?.source)
+    ? r.cpu.source
+    : (host.platform === 'linux' ? 'linux:/proc/stat' : 'node:os.cpus');
+  const cpuKnown = cpuCount !== null && cpuBusyPercent !== null;
+
+  const memSource = ['node:os.freemem', 'linux:/proc/meminfo:MemAvailable', 'darwin:vm_stat'].includes(r.memory?.source)
+    ? r.memory.source
+    : (host.platform === 'linux' ? 'linux:/proc/meminfo:MemAvailable' : 'node:os.freemem');
+  const memKnown = totalMemBytes !== null && availMemBytes !== null && availMemBytes <= totalMemBytes;
+  const commit = r.memory?.commit && typeof r.memory.commit === 'object' && !Array.isArray(r.memory.commit)
+    ? r.memory.commit
+    : {usedBytes: null, limitBytes: null, reason: 'NOT_MEASURED'};
+
+  const state = r.state === 'unavailable'
+    ? 'unavailable'
+    : (cpuKnown && memKnown ? 'available' : (cpuKnown || memKnown ? 'partial' : 'unknown'));
+
+  return {
+    schemaVersion: 1,
+    state,
+    reason: state === 'available' ? null : (r.reason || 'MEASUREMENT_UNAVAILABLE'),
+    measuredAtMs,
+    maxAgeMs,
+    host,
+    cpu: {
+      logicalProcessors: cpuKnown ? cpuCount : null,
+      busyPercent: cpuKnown ? cpuBusyPercent : null,
+      ioWaitPercent: cpuKnown ? ioWaitPercent : null,
+      windowMs: cpuKnown ? windowMs : null,
+      source: cpuKnown ? cpuSource : null,
+      reason: cpuKnown ? null : 'CPU_UNAVAILABLE',
+    },
+    memory: {
+      physicalTotalBytes: memKnown ? totalMemBytes : null,
+      physicalAvailableBytes: memKnown ? availMemBytes : null,
+      source: memKnown ? memSource : null,
+      reason: memKnown ? null : 'PHYSICAL_MEMORY_UNAVAILABLE',
+      commit,
+    },
+    ...(freeDiskBytes !== null ? {disk: {freeBytes: freeDiskBytes}} : {}),
+    cpuCount,
+    idleProcessors,
+    cpuBusyPercent,
+    totalMemBytes,
+    availMemBytes,
+    freeDiskBytes,
+  };
+}
+
+export function derivedPairComputerId(pairId) {
+  if (typeof pairId !== 'string') return null;
+  const trimmed = pairId.trim();
+  if (!/^pair-[a-f0-9]{32}$/.test(trimmed)) return null;
+  return `device-${crypto.createHash('sha256').update(trimmed).digest('hex').slice(0, 24)}`;
+}
+
+function normalizeRegistryPlatform(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'win32' || s.startsWith('win')) return 'win32';
+  if (s === 'darwin' || s === 'macos' || s === 'mac' || s === 'osx') return 'darwin';
+  if (s === 'linux' || s.includes('ubuntu') || s.includes('debian')) return 'linux';
+  return null;
+}
+
+export function isCliEntrypoint(argv1, metaUrl) {
+  if (!argv1 || typeof argv1 !== 'string') return false;
+  const resolved = path.resolve(argv1);
+  if (metaUrl === pathToFileURL(resolved).href) return true;
+  try {
+    return metaUrl === pathToFileURL(fs.realpathSync(resolved)).href;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveStableSelfScript(resolvedPath = path.resolve(import.meta.dirname, 'guest-connected-work.mjs')) {
+  const m = String(resolvedPath).match(/^(.*\/(?:releases|products))\/([0-9a-f]{64})\/(tree\/connected-computer\/guest-connected-work\.mjs)$/);
+  if (m) {
+    const viaCurrent = path.join(m[1], 'current', m[3]);
+    try {
+      if (fs.existsSync(viaCurrent) && fs.realpathSync(viaCurrent) === fs.realpathSync(resolvedPath)) {
+        const canonicalCurrent = path.join(m[1], 'current', 'tree', 'connected-computer', 'guest-connected-work.mjs');
+        if (m[3] !== 'tree/connected-computer/guest-connected-work.mjs' && fs.existsSync(canonicalCurrent)) {
+          return canonicalCurrent;
+        }
+        return viaCurrent;
+      }
+    } catch { /* fallback to resolvedPath */ }
+  }
+  return resolvedPath;
+}
+
+const REGISTRY_PLACEHOLDER_LOCAL = new Set(['local', 'tesi-guest']);
+const SAFE_REGISTRY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+
+export function reconcileConnectedComputersRegistry({
+  registryFile,
+  localComputerId = null,
+  rows = [],
+  brokerUrl = process.env.TESI_CONNECTED_COMPUTER_URL || 'http://127.0.0.1:4470',
+  tokenFile = process.env.TESI_CONNECTED_COMPUTER_TOKEN_FILE || '/etc/tesi/model-token',
+  command = process.execPath,
+  script = resolveStableSelfScript(),
+  isWorkspaceScoped = false,
+} = {}) {
+  if (!registryFile || typeof registryFile !== 'string' || !registryFile.trim()) {
+    return { updated: false, created: false, computers: [] };
+  }
+  const base = new URL(brokerUrl);
+  if (base.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)
+    || base.username || base.password || base.pathname !== '/' || base.search || base.hash) {
+    fail('loopback_broker_required');
+  }
+  if (typeof tokenFile !== 'string' || !path.isAbsolute(tokenFile) || tokenFile.includes('\0')) {
+    fail('vm_capability_unavailable');
+  }
+  const cleanLocalId = typeof localComputerId === 'string' && SAFE_REGISTRY_ID.test(localComputerId.trim())
+    ? localComputerId.trim()
+    : null;
+  const candidateRows = Array.isArray(rows) ? rows : [];
+  const fileExists = fs.existsSync(registryFile);
+  let previous;
+  let currentRaw = '';
+  if (fileExists) {
+    const st = fs.lstatSync(registryFile);
+    if (!st.isFile() || st.isSymbolicLink() || (process.platform !== 'win32' && ((st.mode & 0o077) !== 0 || st.nlink !== 1)) || st.size > 65536) {
+      fail('registry_unsafe');
+    }
+    currentRaw = fs.readFileSync(registryFile, 'utf8');
+    previous = JSON.parse(currentRaw);
+  } else {
+    const hasPairedPeer = candidateRows.some(r => r && typeof r.pairId === 'string' && (r.computerId || derivedPairComputerId(r.pairId)));
+    if (!cleanLocalId || !hasPairedPeer) {
+      return { updated: false, created: false, computers: [] };
+    }
+    fs.mkdirSync(path.dirname(registryFile), { recursive: true, mode: 0o700 });
+    previous = {
+      version: 1,
+      localComputerId: cleanLocalId,
+      computers: [{ computerId: cleanLocalId, local: true, enrolled: true }],
+    };
+  }
+
+  const prevLocal = typeof previous.localComputerId === 'string' && SAFE_REGISTRY_ID.test(previous.localComputerId)
+    ? previous.localComputerId
+    : null;
+  const effectiveLocalId = cleanLocalId && (!prevLocal || REGISTRY_PLACEHOLDER_LOCAL.has(prevLocal))
+    ? cleanLocalId
+    : (prevLocal || cleanLocalId);
+  if (!effectiveLocalId) {
+    return { updated: false, created: false, computers: [] };
+  }
+
+  const prevRows = Array.isArray(previous.computers) ? previous.computers : [];
+  const prevByPair = new Map();
+  const byPair = new Map();
+  const staticRows = [];
+  for (const existing of prevRows) {
+    if (!existing || typeof existing !== 'object') continue;
+    if (!existing.connectedPairId) {
+      const isPlaceholderLocal = (existing.local || (!existing.dispatch && !existing.probe))
+        && REGISTRY_PLACEHOLDER_LOCAL.has(existing.computerId);
+      if (isPlaceholderLocal && effectiveLocalId) {
+        if (!staticRows.some(r => r.computerId === effectiveLocalId)) {
+          staticRows.push({ ...existing, computerId: effectiveLocalId, local: true });
+        }
+      } else if (!staticRows.some(r => r.computerId === existing.computerId)) {
+        staticRows.push(existing);
+      }
+    } else {
+      prevByPair.set(existing.connectedPairId, existing);
+      if (isWorkspaceScoped) {
+        byPair.set(existing.connectedPairId, existing);
+      }
+    }
+  }
+  if (!staticRows.some(r => r.computerId === effectiveLocalId)) {
+    staticRows.unshift({ computerId: effectiveLocalId, local: true, enrolled: true });
+  }
+
+  const seenComputerIds = new Set(staticRows.map(r => r.computerId).filter(Boolean));
+  for (const row of candidateRows) {
+    if (!row || typeof row.pairId !== 'string' || !row.pairId) continue;
+    const prior = prevByPair.get(row.pairId) || null;
+    const resolvedComputerId = (typeof row.computerId === 'string' && SAFE_REGISTRY_ID.test(row.computerId) ? row.computerId : null)
+      || (typeof prior?.computerId === 'string' && SAFE_REGISTRY_ID.test(prior.computerId) ? prior.computerId : null)
+      || derivedPairComputerId(row.pairId);
+    if (!resolvedComputerId || seenComputerIds.has(resolvedComputerId)) continue;
+    seenComputerIds.add(resolvedComputerId);
+
+    const args = [
+      '--pair', row.pairId,
+      '--broker', base.href,
+      '--token-file', tokenFile,
+    ];
+    const hasFreshProbe = Boolean(row.computerId);
+    const enrolled = hasFreshProbe
+      ? (row.available !== false && row.connected !== false)
+      : (prior ? prior.enrolled !== false : true);
+    const allowWorkers = row.allowWorkers !== false && row.workAllowed !== false && prior?.allowWorkers !== false;
+    const workspaces = Array.isArray(row.workspaces)
+      ? row.workspaces
+      : (Array.isArray(prior?.workspaces) ? prior.workspaces : null);
+    const platform = normalizeRegistryPlatform(row.platform || row.os || row.resources?.host?.platform || prior?.platform);
+    const folder = typeof row.folder === 'string' && row.folder
+      ? row.folder
+      : (typeof prior?.folder === 'string' && prior.folder ? prior.folder : null);
+    byPair.set(row.pairId, {
+      computerId: resolvedComputerId,
+      connectedPairId: row.pairId,
+      enrolled,
+      ...(allowWorkers === false ? { allowWorkers: false } : {}),
+      ...(workspaces && workspaces.length ? { workspaces } : {}),
+      ...(platform ? { platform } : {}),
+      ...(folder ? { folder } : {}),
+      runtimeRevision: row.runtimeRevision || prior?.runtimeRevision || 'tesi-connect-v2',
+      ...(allowWorkers === false
+        ? (prior?.probe ? { probe: prior.probe } : {})
+        : {
+            probe: { kind: 'json-stdio', command, args: [script, ...args, '--probe'] },
+            dispatch: { kind: 'json-stdio', command, args: [script, ...args, '--dispatch'], timeoutMs: 620000 },
+          }),
+    });
+  }
+
+  const computers = [...staticRows, ...byPair.values()];
+  const nextDoc = { ...previous, version: 1, localComputerId: effectiveLocalId, computers };
+  const serialized = JSON.stringify(nextDoc) + '\n';
+  if (fileExists && serialized === currentRaw) {
+    return { updated: false, created: false, computers };
+  }
+  const tmp = `${registryFile}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, serialized, { mode: 0o600, flag: 'wx' });
+  fs.renameSync(tmp, registryFile);
+  return { updated: true, created: !fileExists, computers };
+}
+
+export function createGuestWorkTransport({
+  brokerUrl = process.env.TESI_CONNECTED_COMPUTER_URL || 'http://127.0.0.1:4470',
+  tokenFile = process.env.TESI_CONNECTED_COMPUTER_TOKEN_FILE || '/etc/tesi/model-token',
+  token: explicitToken = process.env.TESI_CONNECTED_COMPUTER_TOKEN || null,
+  accountId = process.env.TESI_WORKSPACE_ACCOUNT_ID || null,
+  spaceId = process.env.TESI_WORKSPACE_ID || process.env.TESI_WORKSPACE_SPACE_ID || null,
+  fencedFolder = process.env.TESI_WORKSPACE_FENCED_FOLDER || null,
+  allowedPairIds = null,
+  fetchImpl = fetch,
+  registryFile = process.env.TOOLSENABLED_COMPUTERS_CONFIG,
+  command = process.execPath,
+  script = resolveStableSelfScript(),
+  spawnImpl = spawn,
+} = {}) {
+  const base = new URL(brokerUrl);
+  if (base.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)
+    || base.username || base.password || base.pathname !== '/' || base.search || base.hash) {
+    fail('loopback_broker_required');
+  }
+  const pairAllow = Array.isArray(allowedPairIds) ? new Set(allowedPairIds) : null;
+  const cleanAccountId = typeof accountId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(accountId.trim())
+    ? accountId.trim()
+    : null;
+
+  function readToken() {
+    if (typeof explicitToken === 'string' && explicitToken.trim()) {
+      const trimmed = explicitToken.trim();
+      if (/[\r\n]/.test(trimmed)) fail('vm_capability_unavailable');
+      return trimmed;
+    }
+    const st = fs.lstatSync(tokenFile);
+    if (!st.isFile() || st.isSymbolicLink() || (process.platform !== 'win32' && (st.mode & 0o077) !== 0) || st.size > 4096) {
+      fail('vm_capability_unavailable');
+    }
+    const token = fs.readFileSync(tokenFile, 'utf8').trim();
+    if (!token || /[\r\n]/.test(token)) fail('vm_capability_unavailable');
+    return token;
+  }
+
+  function authHeaders(token, accountIdOverride) {
+    const acct = accountIdOverride !== undefined ? accountIdOverride : cleanAccountId;
+    return {
+      authorization: 'Bearer ' + token,
+      'content-type': 'application/json',
+      ...(typeof acct === 'string' && acct ? {'x-tesi-account-id': acct} : {}),
+    };
+  }
+
+  async function requestOnce(op, params, pairId, {timeoutMs, spaceIdOverride, accountIdOverride}) {
+    if (pairId && pairAllow && !pairAllow.has(pairId)) fail('device_workspace_not_attached');
+    if (op !== 'status' && pairAllow && pairAllow.size === 0) fail('device_workspace_not_attached');
+    const token = readToken();
+    const effectiveSpace = spaceIdOverride !== undefined ? spaceIdOverride : spaceId;
+    let response;
+    try {
+      response = await fetchImpl(new URL('/v1/device/call', base), {
+        method: 'POST',
+        redirect: 'error',
+        headers: authHeaders(token, accountIdOverride),
+        body: JSON.stringify({
+          op,
+          params,
+          ...(pairId ? {pairId} : {}),
+          ...(effectiveSpace ? {spaceId: effectiveSpace} : {}),
+          ...(timeoutMs !== undefined ? {timeoutMs} : {}),
+        }),
+      });
+    } catch (err) {
+      fail(err?.code || 'device_unavailable', err?.message || 'device_unavailable');
+    }
+    let bytes = 0, chunks = [];
+    for await (const chunk of response.body) {
+      bytes += chunk.length;
+      if (bytes > MAX_RESPONSE_BYTES) fail('device_response_size');
+      chunks.push(Buffer.from(chunk));
+    }
+    const result = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!response.ok) {
+      const errCode = typeof result.error === 'string' ? result.error : result.error?.code || 'device_unavailable';
+      const errMsg = typeof result.message === 'string'
+        ? result.message
+        : (typeof result.error?.message === 'string' ? result.error.message : errCode);
+      fail(errCode, errMsg);
+    }
+    return result && Object.hasOwn(result, 'value') ? result.value : result;
+  }
+
+  async function request(op, params = {}, pairId, opts = {}) {
+    const canRetryReconnect = op === 'status' || op === 'probe'
+      || (op === 'work' && IDEMPOTENT_WORK_METHODS.has(params?.method));
+    try {
+      return await requestOnce(op, params, pairId, opts);
+    } catch (err) {
+      if (!canRetryReconnect || err?.code !== 'device_reconnected') throw err;
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      return requestOnce(op, params, pairId, opts);
+    }
+  }
+
+  async function subscribeEvents({pairId, runId, spaceIdOverride, accountIdOverride, onFrame, signal} = {}) {
+    if (!PAIR_RE.test(pairId || '') || typeof runId !== 'string' || !runId || typeof onFrame !== 'function') {
+      fail('work_request_invalid');
+    }
+    if (pairAllow && !pairAllow.has(pairId)) fail('device_workspace_not_attached');
+    const token = readToken();
+    const effectiveSpace = spaceIdOverride !== undefined ? spaceIdOverride : spaceId;
+    const response = await fetchImpl(new URL('/v1/device/events', base), {
+      method: 'POST',
+      redirect: 'error',
+      headers: authHeaders(token, accountIdOverride),
+      body: JSON.stringify({
+        pairId,
+        runId,
+        ...(effectiveSpace ? {spaceId: effectiveSpace} : {}),
+      }),
+      signal,
+    });
+    if (!response.ok) {
+      let errCode = 'device_unavailable';
+      try {
+        const body = await response.json();
+        if (typeof body?.error === 'string') errCode = body.error;
+      } catch {}
+      fail(errCode);
+    }
+    const done = (async () => {
+      let pending = Buffer.alloc(0);
+      for await (const chunk of response.body) {
+        pending = Buffer.concat([pending, Buffer.from(chunk)]);
+        for (;;) {
+          const nl = pending.indexOf(10);
+          if (nl < 0) break;
+          if (nl > MAX_RESPONSE_BYTES) fail('device_response_size');
+          const line = pending.subarray(0, nl).toString('utf8').trim();
+          pending = pending.subarray(nl + 1);
+          if (line) onFrame(JSON.parse(line));
+        }
+        if (pending.length > MAX_RESPONSE_BYTES) fail('device_response_size');
+      }
+      const tail = pending.toString('utf8').trim();
+      if (tail) onFrame(JSON.parse(tail));
+    })();
+    done.catch(() => {});
+    return {done};
+  }
+
+  async function refresh() {
+    let status;
+    try {
+      status = await request('status');
+    } catch {
+      return [];
+    }
+    const devices = (Array.isArray(status?.computers) ? status.computers : [])
+      .filter((device) => !pairAllow || pairAllow.has(device.pairId));
+    const rows = await Promise.all(devices.map(async (device) => {
+      if (device.state !== 'connected') {
+        return {...device, available: false};
+      }
+      try {
+        const probed = await request('probe', {}, device.pairId);
+        const resources = normalizeProbeResources(probed?.resources, {...device, ...probed});
+        return {...device, ...probed, resources, available: probed?.available !== false};
+      } catch (e) {
+        return {...device, available: false, reason: e.code || 'device_unavailable'};
+      }
+    }));
+    if (registryFile) {
+      reconcileConnectedComputersRegistry({
+        registryFile,
+        rows,
+        brokerUrl: base.href,
+        tokenFile,
+        command,
+        script,
+        isWorkspaceScoped: Boolean(spaceId || pairAllow),
+      });
+    }
+    return rows;
+  }
+
+  let discovering;
+  function list() {
+    return discovering ??= (refresh().finally(() => { discovering = null; }));
+  }
+
+  function inferLocalInstanceRoot() {
+    for (const candidate of [process.env.TESI_INSTANCE_ROOT, process.env.TEAA_INSTANCE_ROOT]) {
+      if (typeof candidate === 'string' && candidate.trim() && path.isAbsolute(candidate.trim())) return candidate.trim();
+    }
+    for (const probePath of [script, tokenFile, registryFile]) {
+      if (typeof probePath !== 'string' || !probePath) continue;
+      const m = path.resolve(probePath).match(/^(\/.+?)\/releases\/(?:[0-9a-f]{64}|current)\/tree\//);
+      if (m) return m[1];
+    }
+    if (typeof tokenFile === 'string' && path.isAbsolute(tokenFile)) {
+      const dir = path.dirname(tokenFile);
+      if (fs.existsSync(path.join(dir, 'knowledge')) || fs.existsSync(path.join(dir, 'vault')) || fs.existsSync(path.join(dir, 'fleet'))) {
+        return dir;
+      }
+    }
+    return null;
+  }
+
+  async function spawnDetachedWorkerMux({ pairId, runId, spaceIdOverride, accountIdOverride, fence, instanceRootOverride = null }) {
+    const muxArgs = [
+      script,
+      '--worker-mcp-mux',
+      '--pair', pairId,
+      '--run', runId,
+      '--broker', base.href,
+      '--token-file', tokenFile,
+      ...(spaceIdOverride || spaceId ? ['--space-id', spaceIdOverride || spaceId] : []),
+      ...(accountIdOverride || cleanAccountId ? ['--account-id', accountIdOverride || cleanAccountId] : []),
+      ...(fence ? ['--fenced-folder', fence] : []),
+    ];
+    const childEnv = {
+      ...process.env,
+      ...(instanceRootOverride && !process.env.TESI_INSTANCE_ROOT && !process.env.TEAA_INSTANCE_ROOT
+        ? { TESI_INSTANCE_ROOT: instanceRootOverride } : {}),
+      ...(tokenFile && !process.env.TESI_CONNECTED_COMPUTER_TOKEN_FILE ? { TESI_CONNECTED_COMPUTER_TOKEN_FILE: tokenFile } : {}),
+      ...(explicitToken ? { TESI_CONNECTED_COMPUTER_TOKEN: explicitToken } : {}),
+      ...(pairAllow ? { TESI_ALLOWED_PAIR_IDS: [...pairAllow].join(',') } : {}),
+    };
+    let child;
+    try {
+      child = spawnImpl(command, muxArgs, {
+        detached: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: childEnv,
+        windowsHide: true,
+      });
+    } catch {
+      return false;
+    }
+    return new Promise((resolve) => {
+      let buf = '';
+      let settled = false;
+      const alive = () => child.exitCode === null && child.signalCode === null;
+      const finish = (ready) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        child.stdout?.removeListener('data', onData);
+        child.removeListener('error', onExit);
+        child.removeListener('exit', onExit);
+        child.removeListener('close', onExit);
+        try { child.stdout?.destroy(); } catch {}
+        if (ready) {
+          try { child.unref(); } catch {}
+        } else {
+          try { child.kill(); } catch {}
+        }
+        resolve(Boolean(ready));
+      };
+      const onExit = () => finish(false);
+      const onData = (chunk) => {
+        buf += chunk.toString('utf8');
+        while (buf.includes('\n')) {
+          const nl = buf.indexOf('\n');
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          let parsed;
+          try {
+            parsed = JSON.parse(line);
+          } catch {
+            finish(false);
+            return;
+          }
+          if (parsed?.ready === true) {
+            setImmediate(() => finish(alive()));
+            return;
+          }
+          if (parsed && typeof parsed === 'object') {
+            finish(false);
+            return;
+          }
+        }
+      };
+      const timer = setTimeout(() => finish(false), 2000);
+      timer.unref?.();
+      child.once('error', onExit);
+      child.once('exit', onExit);
+      child.once('close', onExit);
+      child.stdout?.on('data', onData);
+    });
+  }
+
+  const transportApi = {
+    list,
+    request,
+    readFile(pairId, filePath, maxBytes = 131072, { spaceIdOverride, accountIdOverride } = {}) {
+      return request('read', { path: filePath, maxBytes }, pairId, { spaceIdOverride, accountIdOverride });
+    },
+    subscribeEvents,
+    async probe(pairId) {
+      const probed = await request('probe', {}, pairId);
+      return {...probed, resources: normalizeProbeResources(probed?.resources, probed)};
+    },
+    async writeInput(pairId, relativePath, bytes, { fencedSubpath = null, maxBytes = 131072, spaceIdOverride, accountIdOverride } = {}) {
+      if (!PAIR_RE.test(pairId || '')) fail('work_request_invalid');
+      if (pairAllow && !pairAllow.has(pairId)) fail('device_workspace_not_attached');
+      if (typeof relativePath !== 'string' || !relativePath.trim()) fail('work_request_invalid');
+      const clean = relativePath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+      if (!clean || clean.split('/').some(seg => !seg || seg === '.' || seg === '..')) fail('work_request_invalid');
+      let scopedPath;
+      try { scopedPath = scopeRelativePath(clean, fencedSubpath ?? fencedFolder); }
+      catch (err) { fail(err?.message === 'path_escape' ? 'path_escape' : 'work_request_invalid'); }
+      if (!scopedPath) fail('work_request_invalid');
+      const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(String(bytes ?? ''), 'utf8');
+      const boundedMax = Math.max(1, Math.min(Number.isSafeInteger(maxBytes) ? maxBytes : 131072, 131072));
+      if (buf.byteLength > boundedMax) fail('work_request_size');
+      const base64 = buf.toString('base64');
+      try {
+        return await request('write', { path: scopedPath, base64 }, pairId, { spaceIdOverride, accountIdOverride });
+      } catch (err) {
+        if (err?.code !== 'path_missing') throw err;
+        const effectiveFence = fencedSubpath ?? fencedFolder ?? null;
+        return request('work', {
+          method: 'stageInput',
+          args: { path: clean, base64 },
+          ...(effectiveFence ? { fencedFolder: effectiveFence } : {}),
+        }, pairId, { spaceIdOverride, accountIdOverride });
+      }
+    },
+    async readOutput(pairId, relPath, {fencedSubpath = null, maxBytes = 131072, spaceIdOverride, accountIdOverride} = {}) {
+      if (!PAIR_RE.test(pairId || '')) fail('work_request_invalid');
+      if (pairAllow && !pairAllow.has(pairId)) fail('device_workspace_not_attached');
+      let scopedPath;
+      try { scopedPath = scopeRelativePath(relPath, fencedSubpath ?? fencedFolder); }
+      catch (err) { fail(err?.message === 'path_escape' ? 'path_escape' : 'work_request_invalid'); }
+      if (!scopedPath) fail('work_request_invalid');
+      const boundedMax = Math.max(1, Math.min(Number.isSafeInteger(maxBytes) ? maxBytes : 131072, 131072));
+      const res = await request('read', {path: scopedPath, maxBytes: boundedMax}, pairId, {spaceIdOverride, accountIdOverride});
+      if (!res || typeof res.base64 !== 'string') fail('device_unavailable');
+      return {path: scopedPath, base64: res.base64};
+    },
+    async call(pairId, method, args, {fencedFolderOverride, spaceIdOverride, accountIdOverride, timeoutMs, detachedWorkerMux = false} = {}) {
+      if (!PAIR_RE.test(pairId || '') || !WORK_METHODS.includes(method)) fail('work_request_invalid');
+      if (pairAllow && !pairAllow.has(pairId)) fail('device_workspace_not_attached');
+      if (method === 'library') {
+        const p = await request('probe', {}, pairId, {spaceIdOverride, accountIdOverride});
+        if (p?.available === false) fail(p.reason || 'work_unavailable');
+        return {bundles: [], complete: true};
+      }
+      const fence = fencedFolderOverride !== undefined ? fencedFolderOverride : fencedFolder;
+      let mcpServers;
+      let mcpRunId;
+      const isWin32GeminiSubmit = method === 'submit'
+        && args?.contract?.provider === 'gemini'
+        && registryFile
+        && (() => {
+          try {
+            const reg = JSON.parse(fs.readFileSync(registryFile, 'utf8'));
+            const entry = (Array.isArray(reg?.computers) ? reg.computers : []).find((c) => c?.connectedPairId === pairId);
+            return entry?.platform === 'win32';
+          } catch {
+            return false;
+          }
+        })();
+      if (WORKER_MCP_METHODS.has(method) && (!args || args.mcpRunId === undefined) && !isWin32GeminiSubmit) {
+        const support = await loadWorkerMcpSupport();
+        if (support) {
+          const scope = parseWorkerScopeFromEnv(process.env, { spaceId: spaceIdOverride ?? spaceId, fencedFolder: fence });
+          const fallbackInstRoot = inferLocalInstanceRoot();
+          const muxResolveEnv = fallbackInstRoot && !process.env.TESI_INSTANCE_ROOT && !process.env.TEAA_INSTANCE_ROOT
+            ? { ...process.env, TESI_INSTANCE_ROOT: fallbackInstRoot }
+            : process.env;
+          const resolved = support.resolveWorkerInstanceMcps({
+            env: muxResolveEnv,
+            workspaceScope: scope,
+            nodeId: `remote-${pairId.slice(0, 12)}`,
+            includeToolkits: true,
+          });
+          const names = Object.keys(resolved.mcpServers || {});
+          if (names.length > 0 && resolved.instanceRoot) {
+            mcpServers = names;
+            mcpRunId = `wrun_${crypto.randomBytes(10).toString('hex')}`;
+            try {
+              if (detachedWorkerMux) {
+                const muxReady = await spawnDetachedWorkerMux({ pairId, runId: mcpRunId, spaceIdOverride, accountIdOverride, fence, instanceRootOverride: resolved.instanceRoot });
+                if (!muxReady) {
+                  mcpServers = undefined;
+                  mcpRunId = undefined;
+                }
+              } else {
+                await runWorkerMcpMux({
+                  transport: transportApi,
+                  pairId,
+                  runId: mcpRunId,
+                  serverCatalog: resolved.mcpServers,
+                  instanceRoot: resolved.instanceRoot,
+                  workspaceTargets: scope,
+                  ownerKnowledgeAllowed: scope?.ownerKnowledgeAllowed !== false,
+                  spaceIdOverride,
+                  accountIdOverride,
+                });
+              }
+            } catch {
+              // If event subscription is unavailable (e.g. test stub without /v1/device/events), omit worker reverse-MCP cleanly.
+              mcpServers = undefined;
+              mcpRunId = undefined;
+            }
+          }
+        }
+      }
+      return request(
+        'work',
+        {
+          method,
+          args,
+          ...(fence ? {fencedFolder: fence} : {}),
+          ...(mcpServers ? {mcpServers, mcpRunId} : {}),
+        },
+        pairId,
+        {
+          timeoutMs: timeoutMs ?? (method === 'events' || method === 'inspect' || method === 'submit' ? 620000 : 120000),
+          spaceIdOverride,
+          accountIdOverride,
+        },
+      );
+    },
+  };
+  return transportApi;
+}
+
+export function createConnectedWorkClient(envOrOpts = process.env) {
+  const isEnv = envOrOpts && typeof envOrOpts === 'object' && !Object.hasOwn(envOrOpts, 'request') && (
+    Object.hasOwn(envOrOpts, 'TESI_CONNECTED_COMPUTER_URL') ||
+    Object.hasOwn(envOrOpts, 'TESI_CONNECTED_COMPUTER_TOKEN') ||
+    Object.hasOwn(envOrOpts, 'TESI_CONNECTED_COMPUTER_TOKEN_FILE') ||
+    Object.hasOwn(envOrOpts, 'TESI_WORKSPACE_ACCOUNT_ID') ||
+    Object.hasOwn(envOrOpts, 'PATH')
+  );
+  if (!isEnv && envOrOpts && typeof envOrOpts.request === 'function') return envOrOpts;
+  const rawPairs = isEnv
+    ? (envOrOpts.TESI_WORKSPACE_PAIR_IDS !== undefined ? envOrOpts.TESI_WORKSPACE_PAIR_IDS : envOrOpts.TESI_ALLOWED_PAIR_IDS)
+    : undefined;
+  const parsedPairs = rawPairs !== undefined ? String(rawPairs).split(',').map(s => s.trim()).filter(Boolean) : null;
+  return createGuestWorkTransport(isEnv ? {
+    brokerUrl: envOrOpts.TESI_CONNECTED_COMPUTER_URL || 'http://127.0.0.1:4470',
+    tokenFile: envOrOpts.TESI_CONNECTED_COMPUTER_TOKEN_FILE || '/etc/tesi/model-token',
+    token: envOrOpts.TESI_CONNECTED_COMPUTER_TOKEN || null,
+    accountId: envOrOpts.TESI_WORKSPACE_ACCOUNT_ID || null,
+    spaceId: envOrOpts.TESI_WORKSPACE_ID || envOrOpts.TESI_WORKSPACE_SPACE_ID || null,
+    fencedFolder: envOrOpts.TESI_WORKSPACE_FENCED_FOLDER || null,
+    allowedPairIds: parsedPairs,
+    registryFile: envOrOpts.TOOLSENABLED_COMPUTERS_CONFIG,
+  } : envOrOpts);
+}
+
+export function createGuestWorkAdapter(transport) {
+  const tools = [
+    {
+      name: 'connected_computer_work_list',
+      description: 'Discover this workspace’s connected computers, measured resources, chosen work scope and native availability; sync native placement.',
+      inputSchema: {type: 'object', properties: {}, additionalProperties: false},
+    },
+    ...WORK_METHODS.map(method => ({
+      name: 'connected_computer_work_' + method,
+      description: `${method} a retained native Fleet contract on this workspace’s connected computer. Retain idempotencyKey and contractId; inspect uncertain effects before resuming.`,
+      inputSchema: {
+        type: 'object',
+        required: ['pairId', 'args'],
+        properties: {
+          pairId: {type: 'string', pattern: '^pair-[a-f0-9]{32}$'},
+          args: {type: 'object'},
+        },
+        additionalProperties: false,
+      },
+    })),
+  ];
+  return {
+    tools,
+    async call(name, args = {}) {
+      try {
+        let value;
+        if (name === 'connected_computer_work_list') {
+          if (Object.keys(args).length) fail('work_request_invalid');
+          value = await transport.list();
+        } else {
+          const method = name.replace('connected_computer_work_', '');
+          if (!tools.some(t => t.name === name) || Object.keys(args).some(k => !['pairId', 'args'].includes(k))) {
+            fail('work_request_invalid');
+          }
+          value = await transport.call(args.pairId, method, args.args);
+        }
+        return {isError: false, content: [{type: 'text', text: JSON.stringify(value)}]};
+      } catch (e) {
+        return {isError: true, content: [{type: 'text', text: JSON.stringify({error: e.code || 'device_unavailable', replayAllowed: false})}]};
+      }
+    },
+  };
+}
+
+if (isCliEntrypoint(process.argv[1], import.meta.url)) {
+  const argv = process.argv.slice(2), get = key => argv[argv.indexOf(key) + 1];
+  const isDispatch = argv.includes('--dispatch');
+  const rawAllowed = process.env.TESI_ALLOWED_PAIR_IDS !== undefined
+    ? process.env.TESI_ALLOWED_PAIR_IDS
+    : process.env.TESI_WORKSPACE_PAIR_IDS;
+  const allowed = rawAllowed !== undefined ? rawAllowed.split(',').map(s => s.trim()).filter(Boolean) : null;
+  const transport = createGuestWorkTransport({
+    brokerUrl: argv.includes('--broker') ? get('--broker') : undefined,
+    tokenFile: argv.includes('--token-file') ? get('--token-file') : undefined,
+    accountId: argv.includes('--account-id') ? get('--account-id') : undefined,
+    spaceId: argv.includes('--space-id') ? get('--space-id') : undefined,
+    fencedFolder: argv.includes('--fenced-folder') ? get('--fenced-folder') : undefined,
+    allowedPairIds: allowed,
+  });
+  try {
+    if (argv.includes('--worker-mcp-mux')) {
+      const pairId = get('--pair');
+      const runId = get('--run');
+      const support = await loadWorkerMcpSupport();
+      if (!support || !pairId || !runId) {
+        process.stdout.write('{"ready":false}\n');
+      } else {
+        const scope = parseWorkerScopeFromEnv(process.env, {
+          spaceId: argv.includes('--space-id') ? get('--space-id') : null,
+          fencedFolder: argv.includes('--fenced-folder') ? get('--fenced-folder') : null,
+        });
+        const cliTokenFile = argv.includes('--token-file') ? get('--token-file') : null;
+        const baseEnv = cliTokenFile && !process.env.TESI_CONNECTED_COMPUTER_TOKEN_FILE
+          ? { ...process.env, TESI_CONNECTED_COMPUTER_TOKEN_FILE: cliTokenFile }
+          : process.env;
+        const selfInstMatch = path.resolve(process.argv[1] || '').match(/^(\/.+?)\/releases\/(?:[0-9a-f]{64}|current)\/tree\//);
+        const muxEnv = selfInstMatch && !baseEnv.TESI_INSTANCE_ROOT && !baseEnv.TEAA_INSTANCE_ROOT
+          ? { ...baseEnv, TESI_INSTANCE_ROOT: selfInstMatch[1] }
+          : baseEnv;
+        const resolved = support.resolveWorkerInstanceMcps({
+          env: muxEnv,
+          workspaceScope: scope,
+          nodeId: `remote-${pairId.slice(0, 12)}`,
+          includeToolkits: true,
+        });
+        if (!resolved.instanceRoot || !Object.keys(resolved.mcpServers || {}).length) {
+          process.stdout.write('{"ready":false}\n');
+        } else {
+          const handle = await runWorkerMcpMux({
+            transport,
+            pairId,
+            runId,
+            serverCatalog: resolved.mcpServers,
+            instanceRoot: resolved.instanceRoot,
+            workspaceTargets: scope,
+            ownerKnowledgeAllowed: scope?.ownerKnowledgeAllowed !== false,
+            onReady: () => { process.stdout.write('{"ready":true}\n'); },
+          });
+          await handle.done;
+        }
+      }
+    } else if (argv.includes('--read-output')) {
+      const out = await transport.readOutput(get('--pair'), get('--read-output'), {
+        fencedSubpath: argv.includes('--fenced-subpath') ? get('--fenced-subpath') : null,
+      });
+      process.stdout.write(JSON.stringify(out) + '\n');
+    } else if (argv.includes('--write-input')) {
+      let stdinRaw = '';
+      for await (const chunk of process.stdin) {
+        stdinRaw += chunk;
+        if (Buffer.byteLength(stdinRaw) > MAX_REQUEST_BYTES) fail('work_request_size');
+      }
+      const parsedIn = JSON.parse(stdinRaw || '{}');
+      if (!parsedIn || typeof parsedIn.base64 !== 'string') fail('work_request_invalid');
+      const out = await transport.writeInput(get('--pair'), get('--write-input'), Buffer.from(parsedIn.base64, 'base64'), {
+        fencedSubpath: argv.includes('--fenced-subpath') ? get('--fenced-subpath') : null,
+        maxBytes: argv.includes('--max-bytes') ? Number(get('--max-bytes')) : 131072,
+      });
+      process.stdout.write(JSON.stringify(out) + '\n');
+    } else if (argv.includes('--probe')) {
+      const row = await transport.probe(get('--pair'));
+      if (row.available === false) fail('work_unavailable');
+      process.stdout.write(JSON.stringify(row.resources) + '\n');
+    } else if (isDispatch) {
+      let bytes = '';
+      for await (const chunk of process.stdin) {
+        bytes += chunk;
+        if (Buffer.byteLength(bytes) > MAX_REQUEST_BYTES) fail('work_request_size');
+      }
+      const tool = argv.at(-1), method = tool.replace(/^fleet\.contract\./, '');
+      process.stdout.write(JSON.stringify(await transport.call(get('--pair'), method, JSON.parse(bytes || '{}'), { detachedWorkerMux: true })) + '\n');
+    } else {
+      transport.list().catch(() => {});
+      const timer = setInterval(() => transport.list().catch(() => {}), 15000);
+      timer.unref();
+      serveGuestMcp(createGuestWorkAdapter(transport));
+    }
+  } catch (e) {
+    const rawCode = String(e?.code || 'device_unavailable');
+    if (isDispatch && !isTransportFailureCode(rawCode)) {
+      const upperCode = rawCode.toUpperCase().replace(/[^A-Z0-9_]/g, '_').replace(/^[^A-Z]+/, 'ERR_') || 'DEVICE_ERROR';
+      const safeCode = upperCode.length < 2 ? `${upperCode}_ERR` : upperCode.slice(0, 128);
+      process.stderr.write(JSON.stringify({error: {code: safeCode, message: String(e?.message || safeCode)}}) + '\n');
+    } else {
+      process.stderr.write(rawCode + '\n');
+    }
+    process.exitCode = 1;
+  }
+}

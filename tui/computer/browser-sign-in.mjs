@@ -1,0 +1,237 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import { createHash } from 'node:crypto';
+import path from 'node:path';
+import net from 'node:net';
+import { fileURLToPath } from 'node:url';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createVault } from '../../server/vendor/connectors/tevault/src/vault.js';
+import { readHardwareFidoRelay } from '../../server/vendor/connectors/tevault/src/browser-chrome.js';
+import { vaultEnvironment } from '../../server/lib/workspace-vault.mjs';
+
+const exec = promisify(execFile);
+const host = fileURLToPath(new URL('./host.py', import.meta.url));
+const state = (cardId, reason) => ({ cardId, reason, state: reason === 'unavailable' ? 'unavailable' : 'needs_person' });
+const allowedAccount = value => typeof value === 'string' && /^[\w.+@-]{1,120}$/.test(value) && value !== 'unidentified';
+function sameSiteOrigin(a, b) {
+  if (a === b) return true;
+  try {
+    const ua = new URL(a), ub = new URL(b);
+    if (ua.protocol !== 'https:' || ub.protocol !== 'https:' || ua.port || ub.port) return false;
+    const ha = ua.hostname.toLowerCase(), hb = ub.hostname.toLowerCase();
+    return ha === hb || ha === 'www.' + hb || hb === 'www.' + ha;
+  } catch { return false; }
+}
+
+function cardCall(dir, account, action, value, token) {
+  return new Promise((resolve, reject) => {
+    let line = '';
+    const socket = net.createConnection(path.join(dir, 'sign-in.sock'));
+    socket.setEncoding('utf8').setTimeout(7000, () => socket.destroy(new Error('Card timed out')));
+    socket.on('error', reject);
+    socket.on('connect', () => socket.write(JSON.stringify({ account, action, value, token }) + '\n'));
+    socket.on('data', chunk => {
+      line += chunk;
+      if (line.length > 4096) socket.destroy(new Error('Invalid card response'));
+    });
+    socket.on('end', () => {
+      try { resolve(JSON.parse(line)); } catch { reject(Error('Card unavailable')); }
+    });
+  });
+}
+
+function fallbackRuntimeDir(env = process.env) {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  const suffix = uid !== null
+    ? String(uid)
+    : String(env?.USERNAME || env?.USER || 'user').replace(/[^A-Za-z0-9._-]/g, '_');
+  return path.join(os.tmpdir(), `teharness-runtime-${suffix}`);
+}
+
+async function nativeRuntime() {
+  const configured = process.env.XDG_RUNTIME_DIR || '';
+  if (process.platform === 'linux') {
+    if (configured && await fs.stat(path.join(configured, 'bus')).then(s => s.isSocket(), () => false)) return configured;
+    return typeof process.getuid === 'function' ? '/run/user/' + process.getuid() : fallbackRuntimeDir();
+  }
+  return configured || fallbackRuntimeDir();
+}
+
+export async function signInBrowser(flow, scope, { observeOnly = false, fillAllowed = true } = {}) {
+  const { cardId, account } = flow;
+  if (!/^[a-f0-9]{32}$/.test(cardId) || !/^[a-zA-Z0-9_-]{1,120}$/.test(flow.id || '') ||
+      (account && !allowedAccount(account)) || flow.workspaceId !== scope.workspaceId || flow.vaultScope !== scope.vaultScope)
+    return state(cardId, 'unavailable');
+  try {
+    const expected = new URL(flow.url);
+    if (expected.protocol !== 'https:' || expected.hostname !== flow.site || expected.port || expected.username || expected.password ||
+        expected.search || expected.hash) return state(cardId, 'unavailable');
+    const dir = path.join(await nativeRuntime(), 'teharness-computer', cardId);
+    const req = JSON.parse(await fs.readFile(path.join(dir, 'request.json'), 'utf8'));
+    const prepared = req.url === expected.href || (new URL(req.url).origin === expected.origin &&
+      await fs.stat(path.join(dir, 'destination-' + createHash('sha256').update(expected.href).digest('hex'))).then(s => s.isFile(), () => false));
+    if (!prepared || req.workspace !== (scope.workspaceId || 'local') || req.assisted !== true)
+      return state(cardId, 'unavailable');
+    if (await fs.stat(path.join(dir, 'closed')).then(() => true, () => false)) return state(cardId, 'unavailable');
+    if (!observeOnly) await exec('python3', [host, 'open-sign-in', cardId], { timeout: 75000, maxBuffer: 8192 });
+    let claim;
+    const call = (action, value) => cardCall(dir, account, action, value, claim);
+    const observe = async (waitForChange = false) => {
+      let result;
+      const until = Date.now() + (waitForChange ? 5500 : 3000);
+      do {
+        result = await call('observe');
+        if (!['loading', 'unavailable'].includes(result.state) &&
+            (!waitForChange || result.state === 'signed_in' || result.state === 'wrong_account' || result.state === 'challenge')) break;
+        await delay(180);
+      } while (Date.now() < until);
+      return result;
+    };
+    const passkeyAllowed = scope.passkeyAllowed !== false;
+    const relayStatus = () => passkeyAllowed
+      ? readHardwareFidoRelay(vaultEnvironment(scope))
+      : { connected: false, device: null, operationPending: false, completedOperations: 0 };
+    const project = result => {
+      if (result.state === 'signed_in' && allowedAccount(result.account) && (!account || account === result.account)) {
+        const actual = new URL(result.url);
+        if (sameSiteOrigin(actual.origin, expected.origin) && !actual.username && !actual.password && !actual.search && !actual.hash &&
+            actual.pathname.length <= 1024 && /^\/[\w./%~-]*$/.test(actual.pathname)) {
+          return { state: 'signed_in', cardId, account: result.account, url: actual.href };
+        }
+      }
+      if (result.state === 'passkey') {
+        const relay = relayStatus();
+        const connected = Boolean(passkeyAllowed && relay.connected);
+        return {
+          ...state(cardId, connected ? 'passkey_pending' : 'passkey_unavailable'),
+          passkey: {
+            connected,
+            allowed: passkeyAllowed,
+            device: connected ? (relay.device || 'teharness-passkey-relay') : null,
+            operationPending: Boolean(connected && relay.operationPending),
+          },
+        };
+      }
+      return state(cardId, ['login_required','challenge','wrong_account','unavailable'].includes(result.state) ? result.state : 'unverified');
+    };
+    const maybeTriggerPasskey = async currentResult => {
+      if (observeOnly || currentResult?.state !== 'passkey' || !currentResult.hasTrigger) return currentResult;
+      const relay = relayStatus();
+      if (!passkeyAllowed || !relay.connected) return currentResult;
+      let ownClaim = false;
+      try {
+        if (!claim) {
+          const res = await call('claim');
+          if (res.state !== 'claimed' || !res.token) return currentResult;
+          claim = res.token;
+          ownClaim = true;
+        }
+        const trig = await call('trigger_passkey');
+        if (trig.state === 'triggered') {
+          await delay(300);
+          return await observe(true);
+        }
+      } finally {
+        if (ownClaim && claim) {
+          await call('release').catch(() => {});
+          claim = undefined;
+        }
+      }
+      return currentResult;
+    };
+    // The page shows exactly this account in its own chrome on the expected origin.
+    const shownAccount = (r, anywhere) => r.state === 'unverified' && account && typeof r.url === 'string' &&
+      sameSiteOrigin(new URL(r.url).origin, expected.origin) && (anywhere ? r.accountShown === true : r.accountInChrome === true)
+      ? { state: 'signed_in', account, url: r.url } : r;
+    let result = shownAccount(await observe(), false);
+    if (result.state === 'passkey') {
+      result = await maybeTriggerPasskey(result);
+      return project(result);
+    }
+    if (observeOnly || !fillAllowed || ['signed_in','wrong_account','challenge'].includes(result.state)) return project(result);
+    if (result.state === 'unverified') {
+      const entry = await call('enter');
+      if (entry.state === 'navigating') {
+        await delay(300);
+        result = await observe();
+      }
+      // Script-rendered sites show the login form (or redirect to it) after the
+      // document finishes loading. Give the page a few seconds to render.
+      for (const until = Date.now() + 6000; result.state === 'unverified' && Date.now() < until;) {
+        await delay(400);
+        result = shownAccount(await call('observe'), false);
+        if (result.state === 'loading') result = { state: 'unverified' };
+      }
+    }
+    if (result.state !== 'login_required' || !account || !flow.hasLogin) return project(result);
+    const isolated = scope.vaultDir && scope.workspaceId && scope.vaultScope === 'workspace:' + scope.workspaceId;
+    const bindings = (process.env.TEHARNESS_SIGN_IN_CONNECTOR_WORKSPACE_ID || process.env.TEHARNESS_OWNER_WORKSPACE_ID || '')
+      .split(',').map(s => s.trim()).filter(Boolean);
+    const owner = scope.vaultScope === 'user' && !scope.vaultDir && scope.workspaceId &&
+      (scope.ownerVaultAllowed === true || bindings.includes(scope.workspaceId));
+    // An externally configured vault executable is a different custody provider.
+    // Never read the local default store on its behalf.
+    if (!(isolated || owner) || process.env.TEHARNESS_TEVAULT_BIN) return state(cardId, 'login_required');
+    const reservation = await call('claim');
+    if (reservation.state !== 'claimed' || !reservation.token) return project(result);
+    claim = reservation.token;
+    // The native gate checks policy and the saved account on each call. The
+    // driver has one attached card. No other browser/profile can be selected.
+    const driver = {
+      name: 'teharness-card',
+      attachExistingTab: async ({ site }) => site !== flow.site ? null : ({
+        facts: async () => {
+          const now = await call('observe');
+          return { url: now.state === 'login_required' ? expected.href : 'about:blank' };
+        },
+        fill: async (field, value) => {
+          if (!['username','password'].includes(field)) return 'no-field';
+          return (await call(field, value)).state === 'filled' ? 'ok' : 'no-field';
+        },
+        close: async () => {},
+      }),
+    };
+    const vault = createVault({ env: vaultEnvironment(scope), home: scope.vaultDir || undefined, driver });
+    const fill = async field => {
+      const ack = await vault.call('vault_fill', { site: flow.site, account, field, exact_account: true });
+      return ack?.ok && ack.site === flow.site && ack.label === account && ack.field === field &&
+        ack.filled === true && ack.submitted === false;
+    };
+    try {
+      try {
+        await fs.writeFile(path.join(dir, 'assisted-' + flow.id), '', { flag: 'wx', mode: 0o600 });
+      } catch (e) {
+        if (e.code === 'EEXIST') return project(result);
+        throw e;
+      }
+      result = await observe();
+      // One username step, then at most one password submission. Persist the
+      // attempt before either action, including across server restarts.
+      for (let step = 0; step < 2 && result.state === 'login_required'; step++) {
+        if (!result.password && step > 0) break;
+        if (result.username && !await fill('username')) break;
+        if (result.password && !await fill('password')) break;
+        if ((await call('submit')).state !== 'submitted') break;
+        const submittedPassword = result.password;
+        await delay(300);
+        result = await observe(true);
+        if (submittedPassword) {
+          // A submitting login page briefly looks like a challenge. Follow it
+          // until the site settles, and accept the account it now shows in its
+          // own chrome on this origin as the account whose login was just submitted.
+          for (const until = Date.now() + 8000; Date.now() < until &&
+            !['signed_in', 'wrong_account', 'passkey'].includes(result.state) && !result.accountShown;) {
+            await delay(400);
+            result = await call('observe');
+          }
+          result = shownAccount(result, true);
+          break;
+        }
+      }
+      if (result.state === 'passkey') result = await maybeTriggerPasskey(result);
+      return project(result);
+    } finally { await vault.closeAll(); await call('release').catch(() => {}); }
+  } catch { return state(cardId, 'unavailable'); }
+}

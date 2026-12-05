@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /v1/
+Disallow: /campaign-track/
+
+Sitemap: https://toolsenabled.ai/sitemap.xml

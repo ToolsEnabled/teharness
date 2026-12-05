@@ -1,0 +1,654 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>TEHarness Computer</title><style>
+html,body{margin:0;width:100%;height:100%;height:var(--vv-h,100dvh);overflow:hidden;background:#142230;color:#f1f5f9;font:13px/18px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+#screen{position:relative;margin:0;width:100%;height:100%;overflow:hidden;background:#142230;touch-action:none}
+#screen>div{display:flex!important;align-items:center;justify-content:center;width:100%!important;height:100%!important;overflow:hidden!important}
+canvas{flex:none;outline:none;box-sizing:border-box;touch-action:none}
+html[data-standalone-zoom="true"] #screen{overflow:auto;touch-action:none}
+html[data-standalone-zoom="true"] #screen>div{width:var(--sz-w,100%)!important;height:var(--sz-h,100%)!important;align-items:flex-start;justify-content:flex-start}
+html[data-standalone-zoom="true"] #screen canvas{max-width:none;max-height:none}
+#notice{position:fixed;left:16px;bottom:16px;max-width:calc(100vw - 32px);box-sizing:border-box;padding:8px 13px;border:1px solid rgba(148,163,184,.28);border-radius:10px;background:rgba(15,23,42,.92);color:#f1f5f9;box-shadow:0 4px 18px rgba(2,6,23,.45);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);z-index:5}
+#notice:empty{display:none}
+#notice button{margin-left:10px;min-height:32px;padding:5px 12px;border:1px solid rgba(148,163,184,.35);border-radius:8px;background:rgba(30,41,59,.95);color:#f8fafc;font:inherit;font-weight:500;cursor:pointer}
+@media(pointer:coarse){#notice button{min-height:44px}}
+#tesi-touch-overlay{position:fixed;inset:0;pointer-events:none;z-index:4;overflow:hidden}
+#tesi-touch-cursor{position:absolute;left:0;top:0;width:22px;height:22px;transform:translate(-2px,-2px);opacity:0;transition:opacity .18s ease;will-change:transform;filter:drop-shadow(0 1px 2px rgba(0,0,0,.32))}
+#tesi-touch-cursor[data-visible="true"]{opacity:1}
+#tesi-touch-cursor[data-idle="true"]{opacity:.52}
+#tesi-touch-ripple{position:absolute;left:0;top:0;width:36px;height:36px;margin:-18px 0 0 -18px;border-radius:50%;border:2px solid #0066cc;background:rgba(0,102,204,.14);transform:scale(.25);opacity:0;pointer-events:none}
+#tesi-touch-ripple[data-kind="tap"]{border-color:rgba(29,29,31,.55);background:rgba(29,29,31,.10)}
+#tesi-touch-ripple[data-active="true"]{animation:tesiRipple .28s cubic-bezier(.2,.8,.2,1) forwards}
+@keyframes tesiRipple{0%{transform:scale(.28);opacity:.95}100%{transform:scale(1.18);opacity:0}}
+#tesi-standalone-bar{position:fixed;right:max(10px,env(safe-area-inset-right,0px));bottom:max(10px,env(safe-area-inset-bottom,0px));display:none;align-items:center;gap:6px;padding:4px;border:1px solid rgba(0,0,0,.12);border-radius:999px;background:rgba(255,255,255,.94);box-shadow:0 2px 12px rgba(0,0,0,.12);z-index:6;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+#tesi-standalone-bar[data-shown="true"]{display:inline-flex}
+#tesi-standalone-bar button{min-width:44px;height:44px;padding:0 12px;border:0;border-radius:999px;background:transparent;color:#1d1d1f;font:500 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;cursor:pointer;touch-action:manipulation}
+#tesi-standalone-bar button[aria-pressed="true"]{background:#e8f1fb;color:#0066cc}
+#tesi-standalone-keys{position:fixed;left:0;top:0;width:1px;height:1px;margin:0;padding:0;border:0;outline:0;opacity:0;resize:none;overflow:hidden;background:transparent;color:transparent;caret-color:transparent;font-size:16px;pointer-events:none}
+</style><div id="screen"></div><div id="tesi-touch-overlay" aria-hidden="true"><svg id="tesi-touch-cursor" viewBox="0 0 22 22"><path d="M2.5 2L17.5 10.2L10.6 11.8L13.8 18.4L11.1 19.7L7.9 13.1L2.5 17.5Z" fill="#1d1d1f" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/></svg><div id="tesi-touch-ripple"></div></div><div id="tesi-standalone-bar" role="toolbar" aria-label="Mobile computer controls"><button type="button" data-sa="mode" aria-pressed="false">Direct</button><button type="button" data-sa="zoom" aria-pressed="false">Zoom</button><button type="button" data-sa="keys" aria-pressed="false">Keyboard</button></div><textarea id="tesi-standalone-keys" rows="1" aria-label="Type on your computer" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" inputmode="text" enterkeyhint="enter" tabindex="-1"></textarea><div id="notice" role="status">Connecting to your computer…</div><script type="module">
+import RFB from './core/rfb.js';
+const notice=document.querySelector('#notice'),encoder=new TextEncoder(),limit=65536;
+const bounded=text=>typeof text==='string'&&text.length<=limit&&encoder.encode(text).byteLength<=limit;
+const tell=message=>{if(parent!==window)parent.postMessage(message,location.origin);};
+for(const event of ['keydown','pointerdown','wheel','touchstart'])document.addEventListener(event,e=>{if(e.isTrusted)tell({type:'tesi-user-input'});},{capture:true,passive:true});
+const spaceParam=(()=>{const q=new URLSearchParams(location.search),s=q.get('space');if(s)return s;const p=q.get('path');return p&&/^\/?api\/computer\/socket(?:\?|$)/.test(p)?new URL(p,'http://localhost').searchParams.get('space')||null:null;})();
+const url=new URL('../api/computer/socket',location.href);if(spaceParam)url.searchParams.set('space',spaceParam);url.protocol=location.protocol==='https:'?'wss:':'ws:';
+const screenBox=document.querySelector('#screen'),BACKGROUND='#142230';
+const cursorEl=document.querySelector('#tesi-touch-cursor'),rippleEl=document.querySelector('#tesi-touch-ripple');
+const saBar=document.querySelector('#tesi-standalone-bar'),saKeys=document.querySelector('#tesi-standalone-keys');
+let rfb=null,connected=false,attempt=0,retryTimer=null,pageKeyboard=false;
+const clipboardReady=()=>tell({type:'tesi-clipboard-ready',ready:connected&&rfb?.capabilities.clipboard===true});
+const MIN_W=280,MIN_H=240,MAX_AREA=5000000;
+const MIN_DESKTOP_WIDTH=1024;
+// Retain desktop layout in narrow panes. noVNC still scales to the measured viewport.
+const remoteResizeTarget=({w,h})=>{
+ const width=Math.floor(w),height=Math.floor(h);
+ if(width===0||height===0||width>=MIN_DESKTOP_WIDTH)return {w:width,h:height};
+ const maxHeight=Math.floor(MAX_AREA/MIN_DESKTOP_WIDTH);
+ const scaledHeight=Math.round(height*MIN_DESKTOP_WIDTH/width);
+ return {w:MIN_DESKTOP_WIDTH,h:Math.min(scaledHeight,maxHeight)};
+};
+const room=()=>{const r=screenBox.getBoundingClientRect();return {w:Math.floor(r.width),h:Math.floor(r.height)};};
+const coarsePointer=()=>{try{return matchMedia('(pointer: coarse)').matches||navigator.maxTouchPoints>0;}catch{return false;}};
+const phoneClass=()=>{try{if(!coarsePointer())return false;const sw=Math.min(screen.width||0,screen.height||0);if(sw>0)return sw<600;return parent===window&&matchMedia('(hover: none) and (pointer: coarse)').matches&&Math.min(innerWidth,innerHeight)<600;}catch{return false;}};
+const roomy=()=>{const s=room();return s.w>=MIN_W&&s.h>=MIN_H&&s.w*s.h<=MAX_AREA;};
+const workParam=new URLSearchParams(location.search).get('work');
+let working=workParam==='1',waiting=workParam===null&&parent!==window;
+let parentZoomed=false,saZoom=1;
+const canSize=()=>!working&&!waiting&&!parentZoomed&&saZoom<=1.04&&roomy();
+const pageZooms=parent!==window&&new URLSearchParams(location.search).get('zoom')==='1';
+let claimedAt=0,noteTimer=null,settle=null,sizeTimer=null,fitGeneration=0;
+let lastReportedW=0,lastReportedH=0;
+
+const syncVisibleHeight=()=>{
+ const vv=window.visualViewport;
+ if(parent===window&&vv&&vv.scale===1&&vv.height>0){
+  document.documentElement.style.setProperty('--vv-h',Math.round(vv.height)+'px');
+ }else{
+  document.documentElement.style.removeProperty('--vv-h');
+ }
+ if(rfb&&connected&&rfb.scaleViewport){try{rfb._updateScale();}catch{}}
+};
+window.visualViewport?.addEventListener('resize',syncVisibleHeight);
+syncVisibleHeight();
+
+const reportDesktopSize=(force=false)=>{
+ if(!connected)return;
+ const canvas=screenBox.querySelector('canvas');
+ if(!canvas)return;
+ const w=canvas.width,h=canvas.height;
+ if(w<64||h<64)return;
+ if(!force&&w===lastReportedW&&h===lastReportedH)return;
+ lastReportedW=w;lastReportedH=h;
+ tell({type:'tesi-desktop-size',width:w,height:h});
+};
+
+const settledRoom=()=>new Promise(resolve=>{
+ const generation=++fitGeneration,start=performance.now();let previous=null,stable=0;
+ const sample=()=>{
+  if(generation!==fitGeneration)return resolve(null);
+  const next=room(),valid=next.w>=MIN_W&&next.h>=MIN_H&&next.w*next.h<=MAX_AREA;
+  if(valid&&previous&&next.w===previous.w&&next.h===previous.h)stable++;else stable=0;
+  previous=next;
+  if(valid&&stable>=2)return resolve(next);
+  if(performance.now()-start>=750)return resolve(valid?next:null);
+  setTimeout(sample,32);
+ };
+ setTimeout(sample,0);
+});
+const claim=async(force=false)=>{
+ const wanted=await settledRoom();
+ if(!wanted||!rfb||!connected||(!force&&!canSize()))return false;
+ const current=room();
+ if(current.w!==wanted.w||current.h!==wanted.h)return claim(force);
+ claimedAt=Date.now();
+ rfb.resizeSession=false;
+ rfb.resizeSession=true;
+ if(!canSize())rfb.resizeSession=false;
+ return true;
+};
+const say=(text,action)=>{clearTimeout(noteTimer);notice.textContent=text;if(action){const b=document.createElement('button');b.type='button';b.textContent=action.text;b.addEventListener('click',action.run);notice.append(b);}};
+const sizeNote=()=>{
+ if(!connected||waiting)return;const canvas=screenBox.querySelector('canvas');if(!canvas)return;
+ const mine=room(),wanted=remoteResizeTarget(mine);
+ const same=Math.abs(canvas.width-wanted.w)<=8&&Math.abs(canvas.height-wanted.h)<=8;
+ if(working&&roomy()){
+  if(notice.dataset.kind!=='work'||(!same&&!notice.querySelector('button'))){notice.dataset.kind='work';say('TEHarness is working in your computer, so its desktop keeps its size until TEHarness is done. Shown scaled to fit.',same?null:{text:'Fit now',run:()=>{notice.dataset.kind='';say('');claim(true);clearTimeout(settle);settle=setTimeout(sizeNote,1600);}});noteTimer=setTimeout(()=>{if(notice.dataset.kind==='work'){notice.dataset.kind='';notice.textContent='';}},8000);}
+  return;
+ }
+ if(!roomy()){
+  if(notice.dataset.kind!=='small'){notice.dataset.kind='small';say(mine.w*mine.h>MAX_AREA?'Larger than your computer’s desktop can grow: shown scaled to fit.':'Too small to resize your computer’s desktop to it: shown scaled to fit.');noteTimer=setTimeout(()=>{if(notice.dataset.kind==='small'){notice.dataset.kind='';notice.textContent='';}},8000);}
+  return;
+ }
+ if(same||Date.now()-claimedAt<1500){if(notice.dataset.kind){notice.dataset.kind='';say('');}if(!same){clearTimeout(settle);settle=setTimeout(sizeNote,1600);}return;}
+ if(notice.dataset.kind!=='other'){notice.dataset.kind='other';say('Your computer’s desktop is sized for another device that has it open.',{text:'Fit to this screen',run:()=>{notice.dataset.kind='';say('');claim(true);clearTimeout(settle);settle=setTimeout(sizeNote,1600);}});}
+};
+const crisp=()=>{const canvas=screenBox.querySelector('canvas');if(!canvas)return;const k=canvas.getBoundingClientRect().width*devicePixelRatio/canvas.width;const whole=Math.abs(k-Math.round(k))<0.02&&Math.round(k)>=2;const want=whole?'pixelated':'';if(canvas.style.imageRendering!==want)canvas.style.imageRendering=want;};
+const later=()=>{clearTimeout(settle);settle=setTimeout(sizeNote,400);crisp();reportDesktopSize();syncCursorVisual();};
+const sizeSoon=()=>{clearTimeout(sizeTimer);sizeTimer=setTimeout(()=>{if(rfb&&connected&&canSize())claim();},150);};
+new MutationObserver(later).observe(screenBox,{subtree:true,attributes:true,attributeFilter:['width','height','style'],childList:true});
+let lastBoxW=0,lastBoxH=0;
+if(typeof ResizeObserver==='function'){
+ new ResizeObserver(()=>{const cur=room();if(rfb&&connected&&rfb.scaleViewport){try{rfb._updateScale();}catch{}}if(cur.w!==lastBoxW||cur.h!==lastBoxH){lastBoxW=cur.w;lastBoxH=cur.h;const want=canSize();if(want){claimedAt=Date.now();sizeSoon();}else if(rfb&&rfb.resizeSession)rfb.resizeSession=false;later();}else syncCursorVisual();}).observe(screenBox);
+}
+addEventListener('resize',()=>{syncVisibleHeight();const want=canSize();if(want)claimedAt=Date.now();if(!want&&rfb&&rfb.resizeSession)rfb.resizeSession=false;if(want)sizeSoon();later();});
+function release(){
+ if(!rfb)return;
+ if(connected)sizeSoon();else rfb.resizeSession=canSize();
+}
+function setWorking(next){
+ if(working===next)return;working=next;clearTimeout(sizeTimer);
+ if(working){if(rfb)rfb.resizeSession=false;notice.dataset.kind='';}
+ else release();
+ later();
+}
+if(waiting)setTimeout(()=>{if(waiting){waiting=false;release();later();}},400);
+
+// ---- Mobile & touch ergonomics: Trackpad vs Direct-Tap, 2-finger scroll & right-click, long-press ripple, pinch-zoom & pan ----
+let touchMode=(()=>{try{const s=localStorage.getItem('tesi.computer.touchMode');if(s==='trackpad'||s==='direct')return s;}catch{}return 'direct';})();
+let curDeskX=640,curDeskY=400,curInit=false,btnMask=0,cursorIdleTimer=0;
+const touchLog=[];
+window.__tesiTouchState={
+ get mode(){return touchMode;},
+ get cursor(){return {x:curDeskX,y:curDeskY,initialized:curInit};},
+ get buttonMask(){return btnMask;},
+ get parentZoomed(){return parentZoomed;},
+ get standaloneZoom(){return saZoom;},
+ get events(){return touchLog;},
+};
+const recordTouch=ev=>{touchLog.push(ev);if(touchLog.length>120)touchLog.shift();};
+
+function ensureCursor(canvas){
+ if(!canvas||canvas.width<64||canvas.height<64)return false;
+ if(!curInit){curDeskX=Math.round(canvas.width/2);curDeskY=Math.round(canvas.height/2);curInit=true;}
+ else{curDeskX=Math.max(0,Math.min(canvas.width-1,curDeskX));curDeskY=Math.max(0,Math.min(canvas.height-1,curDeskY));}
+ return true;
+}
+
+function syncCursorVisual(active=false){
+ if(!cursorEl)return;
+ const canvas=rfb?._canvas||screenBox.querySelector('canvas');
+ if(!coarsePointer()||touchMode!=='trackpad'||!connected||!canvas||!ensureCursor(canvas)){
+  cursorEl.dataset.visible='false';
+  return;
+ }
+ const b=canvas.getBoundingClientRect();
+ if(b.width<10||b.height<10){cursorEl.dataset.visible='false';return;}
+ const cx=b.left+(curDeskX/Math.max(1,canvas.width-1))*b.width;
+ const cy=b.top+(curDeskY/Math.max(1,canvas.height-1))*b.height;
+ cursorEl.style.transform=`translate(${Math.round(cx*10)/10-2}px,${Math.round(cy*10)/10-2}px)`;
+ cursorEl.dataset.visible='true';
+ if(active){
+  cursorEl.dataset.idle='false';
+  clearTimeout(cursorIdleTimer);
+  cursorIdleTimer=setTimeout(()=>{cursorEl.dataset.idle='true';},2600);
+ }
+}
+
+function showRippleAtDesk(dx,dy,kind='tap'){
+ if(!rippleEl)return;
+ const canvas=rfb?._canvas||screenBox.querySelector('canvas');
+ if(!canvas||!canvas.width||!canvas.height)return;
+ const b=canvas.getBoundingClientRect();
+ if(!b.width||!b.height)return;
+ const cx=b.left+(dx/Math.max(1,canvas.width-1))*b.width;
+ const cy=b.top+(dy/Math.max(1,canvas.height-1))*b.height;
+ rippleEl.dataset.active='false';
+ rippleEl.dataset.kind=kind;
+ rippleEl.style.left=Math.round(cx)+'px';
+ rippleEl.style.top=Math.round(cy)+'px';
+ void rippleEl.offsetWidth;
+ rippleEl.dataset.active='true';
+}
+
+function clientToDesk(canvas,cx,cy){
+ const b=canvas.getBoundingClientRect();
+ if(!b.width||!b.height||!canvas.width||!canvas.height)return {dx:0,dy:0,rx:0.5,ry:0.5,b};
+ const rx=Math.max(0,Math.min(1,(cx-b.left)/b.width));
+ const ry=Math.max(0,Math.min(1,(cy-b.top)/b.height));
+ return {
+  dx:Math.max(0,Math.min(canvas.width-1,Math.round(rx*(canvas.width-1)))),
+  dy:Math.max(0,Math.min(canvas.height-1,Math.round(ry*(canvas.height-1)))),
+  rx,ry,b,
+ };
+}
+
+function deskToRfbElem(dx,dy){
+ const sc=rfb?._display?.scale||1;
+ return {x:dx*sc,y:dy*sc};
+}
+
+function sendPtrMove(dx,dy){
+ if(!connected||!rfb||rfb.viewOnly)return;
+ const canvas=rfb._canvas;if(!canvas||canvas.width<1)return;
+ curDeskX=Math.max(0,Math.min(canvas.width-1,Math.round(dx)));
+ curDeskY=Math.max(0,Math.min(canvas.height-1,Math.round(dy)));
+ curInit=true;
+ const p=deskToRfbElem(curDeskX,curDeskY);
+ rfb._mousePos={x:p.x,y:p.y};
+ rfb._sendMouse(p.x,p.y,btnMask);
+ syncCursorVisual(true);
+ recordTouch({type:'move',x:curDeskX,y:curDeskY,mask:btnMask});
+}
+
+function sendPtrButton(dx,dy,down,mask){
+ if(!connected||!rfb||rfb.viewOnly)return;
+ const canvas=rfb._canvas;if(!canvas||canvas.width<1)return;
+ curDeskX=Math.max(0,Math.min(canvas.width-1,Math.round(dx)));
+ curDeskY=Math.max(0,Math.min(canvas.height-1,Math.round(dy)));
+ curInit=true;
+ if(down)btnMask|=mask;else btnMask&=~mask;
+ const p=deskToRfbElem(curDeskX,curDeskY);
+ rfb._mouseButtonMask=btnMask;
+ rfb._mousePos={x:p.x,y:p.y};
+ rfb._sendMouse(p.x,p.y,btnMask);
+ syncCursorVisual(true);
+ recordTouch({type:down?'down':'up',x:curDeskX,y:curDeskY,button:mask,mask:btnMask});
+}
+
+function pulseButton(dx,dy,mask,rippleKind){
+ sendPtrMove(dx,dy);
+ sendPtrButton(dx,dy,true,mask);
+ sendPtrButton(dx,dy,false,mask);
+ if(rippleKind)showRippleAtDesk(dx,dy,rippleKind);
+}
+
+function setTouchMode(next,persist=false){
+ if(next!=='trackpad'&&next!=='direct')return;
+ touchMode=next;
+ if(persist){try{localStorage.setItem('tesi.computer.touchMode',touchMode);}catch{}}
+ syncCursorVisual(true);
+ syncStandaloneBar();
+ tell({type:'tesi-touch-mode-changed',mode:touchMode});
+}
+
+function applyStandaloneZoom(nextScale,cx,cy){
+ if(parent!==window)return;
+ const canvas=screenBox.querySelector('canvas');if(!canvas||!canvas.width)return;
+ const clamped=Math.max(1,Math.min(4,nextScale));
+ const prev=saZoom;
+ saZoom=clamped<=1.04?1:clamped;
+ if(saZoom===1){
+  delete document.documentElement.dataset.standaloneZoom;
+  document.documentElement.style.removeProperty('--sz-w');
+  document.documentElement.style.removeProperty('--sz-h');
+  screenBox.scrollLeft=0;screenBox.scrollTop=0;
+ }else{
+  const r=room();
+  document.documentElement.dataset.standaloneZoom='true';
+  document.documentElement.style.setProperty('--sz-w',Math.round(r.w*saZoom)+'px');
+  document.documentElement.style.setProperty('--sz-h',Math.round(r.h*saZoom)+'px');
+  if(cx!==undefined&&cy!==undefined&&prev>0){
+   const ratio=saZoom/prev;
+   screenBox.scrollLeft=Math.max(0,(screenBox.scrollLeft+cx)*ratio-cx);
+   screenBox.scrollTop=Math.max(0,(screenBox.scrollTop+cy)*ratio-cy);
+  }
+ }
+ if(rfb&&connected&&rfb.scaleViewport){try{rfb._updateScale();}catch{}}
+ syncStandaloneBar();
+ syncCursorVisual();
+}
+
+function syncStandaloneBar(){
+ if(!saBar)return;
+ const show=parent===window&&coarsePointer()&&connected;
+ saBar.dataset.shown=show?'true':'false';
+ if(!show)return;
+ const mBtn=saBar.querySelector('[data-sa="mode"]'),zBtn=saBar.querySelector('[data-sa="zoom"]'),kBtn=saBar.querySelector('[data-sa="keys"]');
+ if(mBtn){mBtn.textContent=touchMode==='trackpad'?'Trackpad':'Direct';mBtn.setAttribute('aria-pressed',touchMode==='trackpad'?'true':'false');}
+ if(zBtn){const z=saZoom>1.04;zBtn.textContent=z?'Fit':'Zoom';zBtn.setAttribute('aria-pressed',z?'true':'false');}
+ if(kBtn){const k=document.activeElement===saKeys;kBtn.setAttribute('aria-pressed',k?'true':'false');}
+}
+
+// Gesture state machine on screenBox for coarse/touch pointers
+let gState=null,lastTapTime=0,lastTapDesk=null;
+const LONGPRESS_MS=450,TAP_MAX_MS=280,TAP_SLOP_PX=12,SCROLL_STEP_PX=16;
+const clearLongPress=()=>{if(gState?.lpTimer){clearTimeout(gState.lpTimer);gState.lpTimer=0;}};
+
+screenBox.addEventListener('mousedown',e=>{if(pageKeyboard||document.activeElement===saKeys)e.preventDefault();},true);
+
+screenBox.addEventListener('touchstart',e=>{
+ if(!coarsePointer()||!connected||!rfb)return;
+ const canvas=rfb._canvas;if(!canvas||canvas.width<1)return;
+ ensureCursor(canvas);
+ e.preventDefault();
+ e.stopPropagation();
+ if(!pageKeyboard&&document.activeElement!==saKeys&&rfb.focusOnClick)rfb.focus();
+
+ const now=Date.now(),touches=e.touches;
+ if(touches.length===1&&!gState){
+  const t=touches[0],startDesk=clientToDesk(canvas,t.clientX,t.clientY);
+  const dbl=now-lastTapTime<320&&lastTapDesk&&Math.hypot(t.clientX-lastTapDesk.cx,t.clientY-lastTapDesk.cy)<28;
+  gState={
+   mode:'one',
+   touchIds:[t.identifier],
+   startAt:now,
+   startX:t.clientX,startY:t.clientY,
+   lastX:t.clientX,lastY:t.clientY,
+   maxMove:0,
+   startDesk,
+   dblDrag:Boolean(dbl),
+   dragStarted:false,
+   panStarted:false,
+   done:false,
+   lpTimer:0,
+  };
+  if(!dbl){
+   gState.lpTimer=setTimeout(()=>{
+    if(!gState||gState.mode!=='one'||gState.done||gState.maxMove>10)return;
+    gState.done=true;
+    const tx=touchMode==='trackpad'?curDeskX:gState.startDesk.dx;
+    const ty=touchMode==='trackpad'?curDeskY:gState.startDesk.dy;
+    pulseButton(tx,ty,0x4,'right');
+   },LONGPRESS_MS);
+  }
+  syncCursorVisual(true);
+  return;
+ }
+
+ if(touches.length>=2){
+  if(gState?.mode==='two')return;
+  clearLongPress();
+  if(gState?.dragStarted){sendPtrButton(curDeskX,curDeskY,false,0x1);gState.dragStarted=false;}
+  if(gState?.panStarted){tell({type:'tesi-pan-touch',phase:'end'});gState.panStarted=false;}
+  const t0=touches[0],t1=touches[1];
+  const d0=Math.max(1,Math.hypot(t1.clientX-t0.clientX,t1.clientY-t0.clientY));
+  const midX=(t0.clientX+t1.clientX)/2,midY=(t0.clientY+t1.clientY)/2;
+  gState={
+   mode:'two',
+   touchIds:[t0.identifier,t1.identifier],
+   twoKind:'undecided',
+   startAt:now,
+   d0,
+   saStartZoom:saZoom,
+   mid0X:midX,mid0Y:midY,
+   lastMidX:midX,lastMidY:midY,
+   maxSpread:0,maxMid:0,
+   scrollAccX:0,scrollAccY:0,
+   scrollDesk:touchMode==='trackpad'?{dx:curDeskX,dy:curDeskY}:clientToDesk(canvas,midX,midY),
+  };
+ }
+},{passive:false});
+
+screenBox.addEventListener('touchmove',e=>{
+ if(!gState||!connected||!rfb)return;
+ const canvas=rfb._canvas;if(!canvas||canvas.width<1)return;
+ e.preventDefault();
+ e.stopPropagation();
+ const touches=e.touches;
+
+ if(gState.mode==='one'&&touches.length===1){
+  if(gState.done)return;
+  const t=touches[0];
+  const dxCss=t.clientX-gState.lastX,dyCss=t.clientY-gState.lastY;
+  gState.lastX=t.clientX;gState.lastY=t.clientY;
+  const dist=Math.hypot(t.clientX-gState.startX,t.clientY-gState.startY);
+  if(dist>gState.maxMove)gState.maxMove=dist;
+  if(gState.maxMove<6)return;
+  if(gState.maxMove>=10)clearLongPress();
+
+  if(touchMode==='trackpad'){
+   if(gState.dblDrag&&!gState.dragStarted){
+    gState.dragStarted=true;
+    sendPtrButton(curDeskX,curDeskY,true,0x1);
+   }
+   const b=canvas.getBoundingClientRect();
+   const step=Math.hypot(dxCss,dyCss);
+   const baseRatio=Math.max(1,(canvas.width/Math.max(260,b.width))*0.55);
+   const accel=Math.min(2.6,1+step*0.045);
+   sendPtrMove(curDeskX+dxCss*baseRatio*accel,curDeskY+dyCss*baseRatio*accel);
+   if(parentZoomed&&parent!==window){
+    tell({type:'tesi-edge-reveal',rx:curDeskX/Math.max(1,canvas.width-1),ry:curDeskY/Math.max(1,canvas.height-1)});
+   }
+  }else{
+   const zoomedNow=(parent!==window&&parentZoomed)||(parent===window&&saZoom>1.04);
+   if(zoomedNow&&!gState.dblDrag){
+    if(parent!==window){
+     if(!gState.panStarted){
+      gState.panStarted=true;
+      tell({type:'tesi-pan-touch',phase:'start',clientX:gState.startX,clientY:gState.startY});
+     }
+     tell({type:'tesi-pan-touch',phase:'move',clientX:t.clientX,clientY:t.clientY});
+    }else{
+     screenBox.scrollLeft-=dxCss;
+     screenBox.scrollTop-=dyCss;
+    }
+   }else{
+    const cur=clientToDesk(canvas,t.clientX,t.clientY);
+    if(!gState.dragStarted){
+     gState.dragStarted=true;
+     sendPtrMove(gState.startDesk.dx,gState.startDesk.dy);
+     sendPtrButton(gState.startDesk.dx,gState.startDesk.dy,true,0x1);
+    }
+    sendPtrMove(cur.dx,cur.dy);
+   }
+  }
+  return;
+ }
+
+ if(gState.mode==='two'&&touches.length>=2){
+  const t0=touches[0],t1=touches[1];
+  const dNow=Math.max(1,Math.hypot(t1.clientX-t0.clientX,t1.clientY-t0.clientY));
+  const midX=(t0.clientX+t1.clientX)/2,midY=(t0.clientY+t1.clientY)/2;
+  const spreadDiff=Math.abs(dNow-gState.d0);
+  const midDiff=Math.hypot(midX-gState.mid0X,midY-gState.mid0Y);
+  if(spreadDiff>gState.maxSpread)gState.maxSpread=spreadDiff;
+  if(midDiff>gState.maxMid)gState.maxMid=midDiff;
+
+  if(gState.twoKind==='undecided'){
+   if(spreadDiff>=14&&spreadDiff>midDiff*0.78){
+    gState.twoKind='pinch';
+    if(parent!==window&&pageZooms)tell({type:'tesi-pinch',phase:'start',clientX:gState.mid0X,clientY:gState.mid0Y});
+   }else if(midDiff>=10){
+    gState.twoKind='scroll';
+   }
+  }
+
+  if(gState.twoKind==='pinch'){
+   const ratio=dNow/gState.d0;
+   if(parent!==window&&pageZooms){
+    tell({type:'tesi-pinch',phase:'move',ratio,clientX:midX,clientY:midY});
+   }else if(parent===window){
+    applyStandaloneZoom(gState.saStartZoom*ratio,midX,midY);
+   }
+  }else if(gState.twoKind==='scroll'){
+   const stepX=midX-gState.lastMidX,stepY=midY-gState.lastMidY;
+   gState.scrollAccX+=stepX;
+   gState.scrollAccY+=stepY;
+   const sx=gState.scrollDesk.dx,sy=gState.scrollDesk.dy;
+   sendPtrMove(sx,sy);
+   while(gState.scrollAccY<=-SCROLL_STEP_PX){
+    sendPtrButton(sx,sy,true,0x10);sendPtrButton(sx,sy,false,0x10);
+    gState.scrollAccY+=SCROLL_STEP_PX;
+   }
+   while(gState.scrollAccY>=SCROLL_STEP_PX){
+    sendPtrButton(sx,sy,true,0x8);sendPtrButton(sx,sy,false,0x8);
+    gState.scrollAccY-=SCROLL_STEP_PX;
+   }
+   while(gState.scrollAccX<=-SCROLL_STEP_PX){
+    sendPtrButton(sx,sy,true,0x40);sendPtrButton(sx,sy,false,0x40);
+    gState.scrollAccX+=SCROLL_STEP_PX;
+   }
+   while(gState.scrollAccX>=SCROLL_STEP_PX){
+    sendPtrButton(sx,sy,true,0x20);sendPtrButton(sx,sy,false,0x20);
+    gState.scrollAccX-=SCROLL_STEP_PX;
+   }
+  }
+  gState.lastMidX=midX;gState.lastMidY=midY;
+ }
+},{passive:false});
+
+const finishTouch=e=>{
+ if(!gState)return;
+ e.preventDefault();
+ e.stopPropagation();
+ if(e.type==='touchcancel'){
+  if(e.changedTouches.length && !Array.from(e.changedTouches).some(t=>gState.touchIds.includes(t.identifier)))return;
+  clearLongPress();
+  if(gState.dragStarted)sendPtrButton(curDeskX,curDeskY,false,0x1);
+  if(gState.panStarted)tell({type:'tesi-pan-touch',phase:'end'});
+  if(gState.twoKind==='pinch'&&parent!==window&&pageZooms)tell({type:'tesi-pinch',phase:'end'});
+  lastTapTime=0;lastTapDesk=null;gState=null;
+  return;
+ }
+ const canvas=rfb?._canvas;
+ const now=Date.now();
+ clearLongPress();
+
+ if(gState.mode==='one'&&e.touches.length===0){
+  if(gState.dragStarted){
+   sendPtrButton(curDeskX,curDeskY,false,0x1);
+  }else if(gState.panStarted){
+   tell({type:'tesi-pan-touch',phase:'end'});
+  }else if(!gState.done&&now-gState.startAt<=TAP_MAX_MS&&gState.maxMove<=TAP_SLOP_PX&&canvas){
+   const tx=touchMode==='trackpad'?curDeskX:gState.startDesk.dx;
+   const ty=touchMode==='trackpad'?curDeskY:gState.startDesk.dy;
+   pulseButton(tx,ty,0x1,'tap');
+   lastTapTime=now;
+   lastTapDesk={cx:gState.startX,cy:gState.startY};
+   tell({type:'tesi-tap-point',rx:tx/Math.max(1,canvas.width-1),ry:ty/Math.max(1,canvas.height-1)});
+  }
+  gState=null;
+  return;
+ }
+
+ if(gState.mode==='two'&&e.touches.length===0){
+  if(gState.twoKind==='pinch'){
+   if(parent!==window&&pageZooms)tell({type:'tesi-pinch',phase:'end'});
+  }else if(gState.twoKind==='undecided'&&now-gState.startAt<=340&&gState.maxSpread<14&&gState.maxMid<14&&canvas){
+   const tx=touchMode==='trackpad'?curDeskX:gState.scrollDesk.dx;
+   const ty=touchMode==='trackpad'?curDeskY:gState.scrollDesk.dy;
+   pulseButton(tx,ty,0x4,'right');
+  }
+  gState=null;
+ }
+};
+screenBox.addEventListener('touchend',finishTouch,{passive:false});
+screenBox.addEventListener('touchcancel',finishTouch,{passive:false});
+
+const RETRY_MS=[1000,2000,4000,8000,15000,15000,15000,15000,15000];
+function open(){
+ clearTimeout(retryTimer);
+ screenBox.replaceChildren();
+ lastReportedW=0;lastReportedH=0;btnMask=0;
+ const r=new RFB(screenBox,url.href,{remoteResizeTarget});rfb=r;
+ if(coarsePointer())r._gestures?.detach();
+ r.background=BACKGROUND;
+ r.scaleViewport=true;r.focusOnClick=!pageKeyboard;r.clipViewport=false;
+ r.resizeSession=canSize();
+ r.addEventListener('capabilities',()=>{if(rfb===r)clipboardReady();});
+ r.addEventListener('connect',()=>{
+  if(rfb!==r)return;
+  if(coarsePointer())r._gestures?.detach();
+  const again=attempt>0;connected=true;attempt=0;claimedAt=Date.now();notice.dataset.kind='';notice.textContent='';
+  later();reportDesktopSize(true);syncStandaloneBar();syncCursorVisual(true);
+  tell({type:'tesi-display-connected'});clipboardReady();
+  if(!pageKeyboard&&document.activeElement!==saKeys)r.focus();
+  if(again)sizeSoon();
+ });
+ r.addEventListener('disconnect',()=>{
+  if(rfb!==r)return;const was=connected;connected=false;clearTimeout(noteTimer);clearTimeout(settle);clearTimeout(sizeTimer);notice.dataset.kind='';
+  syncStandaloneBar();syncCursorVisual();
+  if(was||attempt===0)tell({type:'tesi-display-disconnected'});
+  if(attempt<RETRY_MS.length){notice.textContent='Connection lost. Reconnecting to your computer…';retryTimer=setTimeout(open,RETRY_MS[attempt++]);}
+  else notice.textContent='Connection closed. Use Reconnect to return to your computer.';
+ });
+ r.addEventListener('securityfailure',()=>{if(rfb!==r)return;connected=false;attempt=RETRY_MS.length;syncStandaloneBar();tell({type:'tesi-display-disconnected'});notice.textContent='The computer connection could not be authenticated.';});
+ r.addEventListener('clipboard',event=>{if(rfb===r&&connected&&bounded(event.detail?.text))tell({type:'tesi-clipboard-received',text:event.detail.text});});
+}
+open();
+
+addEventListener('focus',()=>{if(connected&&!pageKeyboard&&document.activeElement!==saKeys)rfb.focus();});
+
+const KEYS={'backspace':[[0xff08,'Backspace']],'enter':[[0xff0d,'Enter']],'tab':[[0xff09,'Tab']],'delete':[[0xffff,'Delete']],'left':[[0xff51,'ArrowLeft']],'up':[[0xff52,'ArrowUp']],'right':[[0xff53,'ArrowRight']],'down':[[0xff54,'ArrowDown']],'escape':[[0xff1b,'Escape']],'alt-tab':[[0xffe9,'AltLeft'],[0xff09,'Tab']],'alt-f4':[[0xffe9,'AltLeft'],[0xffc1,'F4']],'ctrl-w':[[0xffe3,'ControlLeft'],[0x77,'KeyW']],'ctrl-t':[[0xffe3,'ControlLeft'],[0x74,'KeyT']],'ctrl-n':[[0xffe3,'ControlLeft'],[0x6e,'KeyN']],'ctrl-tab':[[0xffe3,'ControlLeft'],[0xff09,'Tab']],'ctrl-alt-del':[]};
+const keyOf=ch=>{const cp=ch.codePointAt(0);if(cp===10||cp===13)return 0xff0d;if(cp===9)return 0xff09;if(cp<0x20||cp===0x7f)return 0;return cp<=0xff&&(cp<0x80||cp>=0xa0)?cp:cp>=0x100?0x01000000+cp:0;};
+const sendSpecialKey=name=>{
+ if(!connected||!rfb||rfb.viewOnly||!Object.hasOwn(KEYS,name))return;
+ if(name==='ctrl-alt-del')rfb.sendCtrlAltDel();
+ else{const keys=KEYS[name];for(const [symbol,code] of keys)rfb.sendKey(symbol,code,true);for(const [symbol,code] of [...keys].reverse())rfb.sendKey(symbol,code,false);}
+};
+const sendTypedText=text=>{
+ if(!connected||!rfb||rfb.viewOnly||typeof text!=='string'||text.length>256)return;
+ let last=0;for(const ch of text){const cp=ch.codePointAt(0),key=cp===10&&last===13?0:keyOf(ch);last=cp;if(key){rfb.sendKey(key,null,true);rfb.sendKey(key,null,false);}}
+};
+
+// Standalone mobile bar & keyboard support when opened directly in a browser tab
+if(saBar&&saKeys){
+ const SA_PAD='\u200b'.repeat(8);
+ let saLast=SA_PAD,saComp=false;
+ const padSa=()=>{if(saKeys.value!==SA_PAD)saKeys.value=SA_PAD;saLast=SA_PAD;try{saKeys.setSelectionRange(SA_PAD.length,SA_PAD.length);}catch{}};
+ const SA_DOWN={Backspace:'backspace',Enter:'enter',Tab:'tab',Delete:'delete',ArrowLeft:'left',ArrowUp:'up',ArrowRight:'right',ArrowDown:'down',Escape:'escape'};
+ saKeys.addEventListener('keydown',e=>{const k=SA_DOWN[e.key];if(!k||e.isComposing||e.keyCode===229)return;e.preventDefault();e.stopPropagation();sendSpecialKey(k);});
+ saKeys.addEventListener('compositionstart',()=>{saComp=true;});
+ saKeys.addEventListener('compositionend',()=>{saComp=false;onSaInput();});
+ const onSaInput=()=>{
+  const v=saKeys.value;let p=0;const n=Math.min(v.length,saLast.length);while(p<n&&v[p]===saLast[p])p++;
+  for(const _ of [...saLast.slice(p)])sendSpecialKey('backspace');
+  const added=v.slice(p).replace(/\u200b/g,'');if(added)sendTypedText(added);
+  saLast=v;if(!saComp)padSa();
+ };
+ saKeys.addEventListener('input',onSaInput);
+ saKeys.addEventListener('focusin',()=>{padSa();if(rfb)rfb.focusOnClick=false;syncStandaloneBar();});
+ saKeys.addEventListener('focusout',()=>{if(rfb)rfb.focusOnClick=!pageKeyboard;syncStandaloneBar();});
+ saBar.addEventListener('mousedown',e=>{if(document.activeElement===saKeys&&e.target.closest('button'))e.preventDefault();});
+ saBar.addEventListener('click',e=>{
+  const b=e.target.closest('button[data-sa]');if(!b)return;
+  const act=b.dataset.sa;
+  if(act==='mode')setTouchMode(touchMode==='trackpad'?'direct':'trackpad',true);
+  else if(act==='zoom')applyStandaloneZoom(saZoom>1.04?1:2,innerWidth/2,innerHeight/2);
+  else if(act==='keys'){if(document.activeElement===saKeys)saKeys.blur();else{padSa();saKeys.focus({preventScroll:true});}}
+ });
+}
+
+addEventListener('message',event=>{
+ if(event.origin!==location.origin||event.source!==parent)return;
+ const data=event.data;
+ if(data?.type==='tesi-clipboard-send'){
+  if(typeof data.id!=='string'||!/^[A-Za-z0-9-]{1,80}$/.test(data.id))return;
+  const answer=ok=>tell({type:'tesi-clipboard-result',id:data.id,ok});
+  if(!connected||rfb.viewOnly||rfb.capabilities.clipboard!==true||!bounded(data.text)){answer(false);return;}
+  try{rfb.clipboardPasteFrom(data.text);answer(true);}catch{answer(false);}return;
+ }
+ if(data?.type==='tesi-work'){const was=waiting;waiting=false;const next=data.busy===true;if(next!==working)setWorking(next);else if(was){release();later();}reportDesktopSize(true);return;}
+ if(data?.type==='tesi-keyboard'){pageKeyboard=data.open===true;if(rfb)rfb.focusOnClick=!pageKeyboard;return;}
+ if(data?.type==='tesi-touch-sync'){
+  if(data.mode==='trackpad'||data.mode==='direct'){touchMode=data.mode;syncCursorVisual(true);}
+  if(typeof data.zoomed==='boolean'&&parentZoomed!==data.zoomed){parentZoomed=data.zoomed;if(parentZoomed&&rfb?.resizeSession)rfb.resizeSession=false;else if(!parentZoomed&&canSize())sizeSoon();}
+  reportDesktopSize(true);
+  return;
+ }
+ if(data?.type==='tesi-touch-mode'){
+  setTouchMode(data.mode,data.persist===true);
+  return;
+ }
+ if(!connected)return;
+ if(data?.type==='tesi-wake-tap'){
+  const canvas=rfb?._canvas;if(!canvas||canvas.width<1)return;
+  const rx=Math.max(0,Math.min(1,Number(data.rx)||0.5)),ry=Math.max(0,Math.min(1,Number(data.ry)||0.5));
+  const dx=Math.round(rx*(canvas.width-1)),dy=Math.round(ry*(canvas.height-1));
+  if(touchMode==='direct'){pulseButton(dx,dy,0x1,'tap');tell({type:'tesi-tap-point',rx,ry});}
+  else{sendPtrMove(dx,dy);}
+  return;
+ }
+ if(data?.type==='tesi-glide'){
+  const canvas=rfb?._canvas;if(!canvas||canvas.width<1)return;
+  ensureCursor(canvas);
+  const b=canvas.getBoundingClientRect();
+  const baseRatio=Math.max(1,(canvas.width/Math.max(260,b.width))*0.55);
+  sendPtrMove(curDeskX+(Number(data.dx)||0)*baseRatio*1.15,curDeskY+(Number(data.dy)||0)*baseRatio*1.15);
+  return;
+ }
+ if(data?.type==='tesi-fit'){
+  if(!roomy()){notice.dataset.kind='';sizeNote();return;}
+  if(working&&data.force!==true){notice.dataset.kind='';sizeNote();return;}
+  notice.dataset.kind='';say('');claim(true).then(ok=>{if(ok){clearTimeout(settle);settle=setTimeout(sizeNote,1600);}});
+  return;
+ }
+ if(data?.type==='tesi-focus'){if(!pageKeyboard)rfb.focus();return;}
+ if(data?.type==='tesi-type'){sendTypedText(data.text);return;}
+ if(data?.type==='tesi-send-key'){sendSpecialKey(data.key);return;}
+ if(data?.type==='tesi-open-app'){
+  const keys={files:[[0xffeb,'MetaLeft'],[0x65,'KeyE']],browser:[[0xffeb,'MetaLeft'],[0x62,'KeyB']],terminal:[[0xffe3,'ControlLeft'],[0xffe9,'AltLeft'],[0x74,'KeyT']]}[data.name];
+  if(!keys)return;for(const [symbol,code] of keys)rfb.sendKey(symbol,code,true);for(const [symbol,code] of [...keys].reverse())rfb.sendKey(symbol,code,false);if(!pageKeyboard)rfb.focus();
+ }
+});
+tell({type:'tesi-viewer-ready',can:['type','fit','touch']});
+</script></html>

@@ -1,0 +1,57 @@
+.away-panel {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-block-size: min(31dvh, 18rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  margin: 8px 12px 0;
+  padding: 10px 12px;
+  color: var(--text);
+  background: var(--bg-surface-hi);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.away-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-block-end: 6px;
+}
+
+.away-head h2 { margin: 0; font-size: 14px; }
+
+.away-panel ul { margin: 0; padding: 0; list-style: none; }
+.away-panel .away-totals { display: flex; flex-wrap: wrap; gap: 4px 12px; font-weight: 600; }
+.away-panel .away-leads,
+.away-panel .away-recent { margin-block-start: 6px; padding-block-start: 5px; border-block-start: 1px solid var(--border); }
+.away-leads,
+.away-recent { color: var(--text-2); }
+.away-recent li { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.away-recent time { flex-shrink: 0; }
+.away-panel button {
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.away-panel button:hover { background: var(--bg-hover); }
+.away-panel button:focus-visible { outline: 2px solid var(--collective); outline-offset: 1px; }
+.away-event { padding: 0 3px; text-align: start; text-decoration: underline; text-underline-offset: 2px; }
+
+/* The composer attaches its command list above itself. Limit the list to the
+   remaining chat space while the digest takes up room in the normal flow. */
+.away-panel:not([hidden]) + .stage-views .slash-popover:not(.hidden) {
+  display: flex;
+  flex-direction: column;
+  max-block-size: var(--away-slash-room);
+}
+.away-panel:not([hidden]) + .stage-views .slash-list { min-block-size: 0; }
+.away-panel:not([hidden]) + .stage-views .slash-pop-head { flex-shrink: 0; }

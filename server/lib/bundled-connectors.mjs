@@ -1,0 +1,154 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import { userStateDirectory } from './state-migration.mjs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const vendor = fileURLToPath(new URL('../vendor/connectors/', import.meta.url));
+const manifest = JSON.parse(fs.readFileSync(path.join(vendor, 'manifest.json'), 'utf8'));
+const cli = path.resolve(vendor, manifest.launcher);
+const engineDigest = manifest.toolsengine.sha256;
+
+export function connectorSpecs(workspace, { stateDir = null, vaultDir = null } = {}) {
+  return {
+    toolsengine: { command: process.execPath, args: [cli, 'connector', 'toolsengine', path.resolve(workspace)] },
+    tevault: { command: process.execPath, args: [cli, 'connector', 'tevault', ...(vaultDir ? ['--vault-dir', vaultDir] : [])],
+      ...(vaultDir ? { env: { TEVAULT_DIR: vaultDir, TEVAULT_HOME: vaultDir } } : {}) },
+    telogins: { command: process.execPath, args: [cli, 'connector', 'telogins', ...(stateDir ? ['--state-dir', stateDir] : [])] },
+  };
+}
+
+// Only the shipped program and its dependencies are cached. The workspace and vault stay separate.
+function engineProgram() {
+  const cacheRoot = process.platform === 'win32'
+    ? process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
+    : process.env.XDG_CACHE_HOME || path.join(os.homedir(), process.platform === 'darwin' ? 'Library/Caches' : '.cache');
+  const cache = path.join(cacheRoot, 'teharness', 'connectors');
+  const destination = path.join(cache, 'toolsengine-' + engineDigest);
+  const entry = path.join(destination, manifest.toolsengine.entryInArchive);
+  if (fs.existsSync(entry)) return entry;
+  const archive = path.join(vendor, manifest.toolsengine.archive);
+  if (createHash('sha256').update(fs.readFileSync(archive)).digest('hex') !== engineDigest) {
+    throw new Error('The installed ToolsEngine archive failed its integrity check. Reinstall this release.');
+  }
+  fs.mkdirSync(cache, { recursive: true, mode: 0o700 });
+  const staging = fs.mkdtempSync(path.join(cache, '.install-'));
+  try {
+    const tar = process.platform === 'win32' ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+    const unpack = spawnSync(tar, ['-xzf', archive, '-C', staging], { stdio: 'pipe', windowsHide: true });
+    if (unpack.error || unpack.status !== 0 || !fs.statSync(path.join(staging, manifest.toolsengine.entryInArchive), { throwIfNoEntry: false })?.isFile()) {
+      throw new Error('Unable to unpack bundled ToolsEngine with the system tar utility.');
+    }
+    try { fs.renameSync(staging, destination); }
+    catch (error) { if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code) || !fs.existsSync(entry)) throw error; }
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+  return entry;
+}
+
+export async function runConnector(name, workspace) {
+  if (name === 'fleet') {
+    const fleetCli = fileURLToPath(new URL('../vendor/fleet/runtime/bin/fleetV6.js', import.meta.url));
+    const stateDir = process.env.TEHARNESS_STATE_DIR || userStateDirectory();
+    const fleetRoot = process.env.TEHARNESS_FLEET_STATE_ROOT || path.join(stateDir, 'fleet');
+    const ownerCtx = process.env.TEHARNESS_FLEET_OWNER_CONTEXT || path.join(stateDir, 'fleet-owner.json');
+    const args = ['serve', '--attach', '--state-root', fleetRoot, '--actor', process.env.TEHARNESS_FLEET_ACTOR || 'codex', '--tree-key', 'teaa', '--result-view', 'lead', '--tool-names', 'underscore'];
+    if (fs.existsSync(ownerCtx)) args.push('--owner-context', ownerCtx);
+    process.argv = [process.execPath, fleetCli, ...args];
+    await import(pathToFileURL(fleetCli).href);
+    return;
+  }
+  if (name === 'teci') {
+    const { serveTeciMcp } = await import('./teci-mcp.mjs');
+    return serveTeciMcp({ defaultCwd: workspace || process.env.TEHARNESS_TECI_CWD || process.cwd() });
+  }
+  if (name === 'knowledge') {
+    const configFile = workspace || process.env.TEHARNESS_KNOWLEDGE_CONFIG;
+    if (!configFile || !fs.existsSync(configFile)) {
+      throw new Error('Knowledge connector requires an existing --config <config.json> file.');
+    }
+    const bundled = fileURLToPath(new URL('../vendor/knowledge/knowledge.py', import.meta.url));
+    const overrideScript = typeof process.env.TEHARNESS_KNOWLEDGE_PY === 'string' && process.env.TEHARNESS_KNOWLEDGE_PY.trim()
+      ? path.resolve(process.env.TEHARNESS_KNOWLEDGE_PY.trim())
+      : null;
+    const script = overrideScript && fs.existsSync(overrideScript) ? overrideScript : bundled;
+    if (!fs.existsSync(script)) {
+      throw new Error('Bundled Knowledge MCP server script (knowledge.py) was not found.');
+    }
+    const pythonBin = process.env.TEHARNESS_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+    const childEnv = { ...process.env, TEHARNESS_KNOWLEDGE_ISOLATED: '1', TEHARNESS_KNOWLEDGE_CONFIG: path.resolve(configFile) };
+    delete childEnv.KNOWLEDGE_OWNER_CONFIG;
+    delete childEnv.KNOWLEDGE_OWNER_PID;
+    delete childEnv.KNOWLEDGE_OWNER_START;
+    return new Promise((resolve, reject) => {
+      const child = spawn(pythonBin, ['-I', script, '--config', path.resolve(configFile), '--owner-launch'], {
+        env: childEnv,
+        stdio: 'inherit',
+        shell: false,
+        windowsHide: true,
+      });
+      const forward = new Map();
+      for (const sig of ['SIGTERM', 'SIGINT']) {
+        const fn = () => { try { child.kill(sig); } catch {} };
+        forward.set(sig, fn);
+        process.on(sig, fn);
+      }
+      child.once('error', (err) => {
+        for (const [sig, fn] of forward) process.off(sig, fn);
+        reject(err);
+      });
+      child.once('exit', (code) => {
+        for (const [sig, fn] of forward) process.off(sig, fn);
+        process.exitCode = code ?? 1;
+        resolve();
+      });
+    });
+  }
+  if (name === 'microvm') {
+    const { serveMicroVmMcp } = await import('./microvm-mcp.mjs');
+    const opts = typeof workspace === 'object' && workspace !== null
+      ? workspace
+      : { socketPath: workspace || process.env.TEHARNESS_MICROVM_PORTAL_SOCK || '' };
+    return serveMicroVmMcp(opts);
+  }
+  if (!['tevault', 'toolsengine', 'telogins'].includes(name)) throw new Error('Choose toolsengine, tevault, telogins, teci, knowledge, or microvm.');
+  if (name === 'telogins') {
+    const { serveTeloginsMcp } = await import('./telogins-mcp.mjs');
+    return serveTeloginsMcp({ stateDir: process.env.TEHARNESS_STATE_DIR || workspace || undefined });
+  }
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  const [minMajor, minMinor] = manifest[name].minNode.split('.').map(Number);
+  if (major < minMajor || (major === minMajor && minor < minMinor)) {
+    throw new Error(`Bundled ${name} requires Node ${manifest[name].minNode} or later.`);
+  }
+  let entry, args;
+  if (name === 'tevault') {
+    if (workspace) {
+      const vaultDir = path.resolve(workspace);
+      fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
+      process.env.TEVAULT_DIR = vaultDir;
+      process.env.TEVAULT_HOME = vaultDir;
+      process.env.TEAA_VAULT_HOME = vaultDir;
+    }
+    entry = path.join(vendor, manifest.tevault.entry);
+    args = ['mcp'];
+  } else {
+    const cwd = path.resolve(workspace || process.cwd());
+    if (!fs.statSync(cwd).isDirectory()) throw new Error('ToolsEngine needs an existing workspace directory.');
+    entry = engineProgram();
+    args = ['--workspace', cwd, '--tool-names', 'underscore'];
+    // Reuse the browser discovery shipped with TEVault (Chrome, Chromium, or Edge).
+    const { findChrome } = await import('../vendor/connectors/tevault/src/browser-chrome.js');
+    let browser = process.env.TEHARNESS_BROWSER_EXECUTABLE;
+    if (!browser) {
+      try { browser = findChrome({ ...process.env, TEVAULT_CHROME: '', TEAA_VAULT_CHROME: '' }).binary; }
+      catch { /* File and web tools work without an installed browser. */ }
+    }
+    args.push(...(browser ? ['--browser-executable', browser] : ['--no-browser']));
+  }
+  process.argv = [process.execPath, entry, ...args];
+  await import(pathToFileURL(entry).href);
+}

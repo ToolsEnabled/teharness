@@ -1,0 +1,353 @@
+{
+  "schema": "fleet-v4-native-harness/1",
+  "contract": "v4-native-execution/1",
+  "authority": "hostByteAuthority",
+  "byteStore": "byte-coordination-host",
+  "byteAuthority": "existing-ByteAuthority",
+  "duplicateAuthority": false,
+  "codeMode": {
+    "policy": "reuse-existing-pi-or-codex-only",
+    "mandatory": false,
+    "pi": {
+      "available": true,
+      "engine": "pi",
+      "mandatory": false,
+      "constructedHere": false,
+      "packageName": "@earendil-works/pi-codemode",
+      "version": "1.4.0",
+      "exportName": "CodemodeSandbox",
+      "modulePath": "${FLEET_PI_CODEMODE_PACKAGE_DIR}/dist/index.js",
+      "reason": "Reuses Pi CodemodeSandbox. This module does not construct another engine."
+    },
+    "codex": {
+      "available": false,
+      "engine": "codex",
+      "mandatory": false,
+      "constructedHere": false,
+      "reason": "This checkout has no Codex CodeMode package. Pi CodeMode is not a substitute."
+    }
+  },
+  "columns": [
+    "direct",
+    "fleetWorker"
+  ],
+  "pi": {
+    "commandInstalled": false,
+    "package": "@earendil-works/pi-coding-agent",
+    "packageVersion": "1.4.0",
+    "extension": "src/lib/providers/pi-fleet-extension.mjs",
+    "direct": {
+      "supported": true,
+      "interface": "sdk",
+      "edit": "official-schema-mediated",
+      "write": "unmediated",
+      "bash": "unmediated",
+      "reason": "Official Pi read and edit operations observe delivered ranges and publish disjoint spans through hostByteAuthority on byte-coordination-host. write and bash stay native and unmediated."
+    },
+    "fleetWorker": {
+      "integration": "pi-rpc",
+      "protocol": "official-rpc",
+      "supportedCommands": [
+        "get_state",
+        "prompt",
+        "clear_queue",
+        "abort",
+        "set_thinking_level"
+      ],
+      "toolExecution": "official-runtime-through-native-extension",
+      "driver": "src/lib/providers/pi-rpc-worker.js",
+      "lifecycleEvidence": "recording-transport",
+      "liveProviderTurn": false,
+      "minimumNativeLevel": 4,
+      "genericFork": "PI_FORK_UNSUPPORTED",
+      "validationClient": "validation/pi/rpc-client.js",
+      "validationIsolationFlagsAreNotTheProductPath": true,
+      "liveProvider": false,
+      "shell": {
+        "kind": "shell",
+        "coreKind": "shell",
+        "mediated": false,
+        "intercepted": false,
+        "mandatoryBoundary": false,
+        "published": false,
+        "reason": "Calling this adapter does not intercept that writer. The execution contract only sees calls made through it."
+      },
+      "officialRuntimeSmoke": "model-free-start-and-synthetic-transcript-resume",
+      "transactionalLifecycle": "V4-SQLite-recording-transport",
+      "freshObservationScopeOnResume": true
+    },
+    "privateOfficialInstall": {
+      "version": "1.4.0",
+      "configuration": "FLEET_PI_PACKAGE",
+      "copied": false
+    },
+    "runtimeLoaderImport": "b1408bdc34bf78c242e0facccb7f0b040625b7fb"
+  },
+  "grok": {
+    "driver": "acp",
+    "acpPermissionMethod": "session/request_permission",
+    "acpPermissionMediatesBytes": false,
+    "hooks": {
+      "failOpen": true,
+      "mandatoryBoundary": false
+    },
+    "context": {
+      "setter": false,
+      "recommendationField": "recommendedTokens",
+      "configurationField": "selectedTokens"
+    },
+    "direct": {
+      "nativeTools": "unmediated",
+      "nativeToolRemoval": false,
+      "registration": "src/lib/providers/grok-native-registration.js directRegistration",
+      "executable": "grok mcp add",
+      "fleetTools": "existing-host-mcp",
+      "mediatesBytes": false,
+      "officialDiscovery": "34-tools-on-existing-V4-entry",
+      "modelFreeHostTools": "read-patch-stale-refusal"
+    },
+    "fleetWorker": {
+      "mediatedWhenFleetIsTheWriter": true,
+      "hookIsNotAGrant": true,
+      "autoObserve": false,
+      "executable": "src/lib/agent-engine/acp-process.js startAcpSession",
+      "fleetTools": "existing-worker-host-mcp",
+      "nativeTools": "unmediated",
+      "liveProviderTurn": false,
+      "officialIsolatedStartup": "refused-ACP_AUTH_REQUIRED",
+      "recordingLifecycle": "product-host-launcher-and-ACP-driver",
+      "officialEstablishedStartup": "passed-existing-owner-wrapper-no-model-turn",
+      "establishedSelectedModel": "grok-4.7",
+      "establishedSelectedEffort": "high",
+      "unsignedProfileClassification": "authentication/setup-unknown; not a provider-policy hold"
+    }
+  },
+  "unmediatedWriters": [
+    {
+      "kind": "shell",
+      "coreKind": "shell",
+      "mediated": false,
+      "intercepted": false,
+      "mandatoryBoundary": false,
+      "published": false,
+      "reason": "Calling this adapter does not intercept that writer. The execution contract only sees calls made through it."
+    },
+    {
+      "kind": "subprocess",
+      "coreKind": "subprocess",
+      "mediated": false,
+      "intercepted": false,
+      "mandatoryBoundary": false,
+      "published": false,
+      "reason": "Calling this adapter does not intercept that writer. The execution contract only sees calls made through it."
+    },
+    {
+      "kind": "formatter",
+      "coreKind": "formatter",
+      "mediated": false,
+      "intercepted": false,
+      "mandatoryBoundary": false,
+      "published": false,
+      "reason": "Calling this adapter does not intercept that writer. The execution contract only sees calls made through it."
+    },
+    {
+      "kind": "git",
+      "coreKind": "git",
+      "mediated": false,
+      "intercepted": false,
+      "mandatoryBoundary": false,
+      "published": false,
+      "reason": "Calling this adapter does not intercept that writer. The execution contract only sees calls made through it."
+    },
+    {
+      "kind": "create",
+      "coreKind": "create",
+      "mediated": false,
+      "intercepted": false,
+      "mandatoryBoundary": false,
+      "published": false,
+      "reason": "Calling this adapter does not intercept that writer. The execution contract only sees calls made through it."
+    },
+    {
+      "kind": "delete",
+      "coreKind": "delete",
+      "mediated": false,
+      "intercepted": false,
+      "mandatoryBoundary": false,
+      "published": false,
+      "reason": "Calling this adapter does not intercept that writer. The execution contract only sees calls made through it."
+    },
+    {
+      "kind": "rename",
+      "coreKind": "rename",
+      "mediated": false,
+      "intercepted": false,
+      "mandatoryBoundary": false,
+      "published": false,
+      "reason": "Calling this adapter does not intercept that writer. The execution contract only sees calls made through it."
+    },
+    {
+      "kind": "mcp-other",
+      "coreKind": "mcp",
+      "mediated": false,
+      "intercepted": false,
+      "mandatoryBoundary": false,
+      "published": false,
+      "reason": "Calling this adapter does not intercept that writer. The execution contract only sees calls made through it."
+    },
+    {
+      "kind": "exterior",
+      "coreKind": "unmanaged",
+      "mediated": false,
+      "intercepted": false,
+      "mandatoryBoundary": false,
+      "published": false,
+      "reason": "Calling this adapter does not intercept that writer. The execution contract only sees calls made through it."
+    }
+  ],
+  "sourceBase": "836b8fce437ff962d97f79923734735f21f277db",
+  "coreImport": "f52b1a09a1e906209d0df81fb6a09a48e9e66dfc",
+  "coreFixes": [
+    "2c0ac4cc26f77d78800219394c92af6440f97559",
+    "54e0440a8352bff4a079133f79bb866f4d8b06d6",
+    "f52b1a09a1e906209d0df81fb6a09a48e9e66dfc"
+  ],
+  "versions": {
+    "claude": {
+      "command": "claude",
+      "version": "2.1.310",
+      "package": "@anthropic-ai/claude-code",
+      "preToolUseCanBlock": true,
+      "failClosedField": "onFailure",
+      "failClosedValue": "block",
+      "failClosedDocumentedSince": "2.1.295",
+      "allowSkipsNativeChecks": true
+    },
+    "codex": {
+      "command": "codex",
+      "version": "0.164.0",
+      "package": "@openai/codex",
+      "preToolUseCanBlockWhenHookRuns": true,
+      "failClosedField": null,
+      "untrustedHooksDoNotRun": true,
+      "hookErrorCanContinueTool": true,
+      "writeStdinSkipsSecondPreToolUse": true
+    }
+  },
+  "mandatoryMediation": false,
+  "newExecutor": false,
+  "nativeToolsDisabled": false,
+  "permissionBypass": false,
+  "missingNativeInterception": {
+    "claude": "Claude Code 2.1.310 PreToolUse has no field that runs Edit, Write, NotebookEdit, or MultiEdit through ByteAuthority. permissionDecision allow skips native checks; deny blocks the native tool; updatedInput still runs it. claude mcp list does not load --mcp-config.",
+    "codex": "Codex 0.164.0 HookHandlerConfig has no onFailure. PreToolUsePermissionDecisionWire allow or deny does not replace apply_patch. mcpServer/tool/call calls an MCP tool on a thread and does not intercept apply_patch. mcpServerStatus/list only loads configured MCP servers. codex mcp list does not spawn them."
+  },
+  "rows": [
+    {
+      "provider": "claude",
+      "path": "direct",
+      "surface": "Edit/Write/NotebookEdit/MultiEdit",
+      "decision": "native-permissions-preserved",
+      "attachment": "mandatory-interception-missing"
+    },
+    {
+      "provider": "claude",
+      "path": "worker",
+      "surface": "Edit/Write/NotebookEdit/MultiEdit",
+      "decision": "native-permissions-preserved",
+      "attachment": "not-attached-to-worker-argv"
+    },
+    {
+      "provider": "claude",
+      "path": "direct",
+      "surface": "host.read_file/host.write_file/host.patch_file",
+      "decision": "existing-fleet-v3-serve",
+      "attachment": "private-claude-config-mcp-list"
+    },
+    {
+      "provider": "claude",
+      "path": "worker",
+      "surface": "host.read_file/host.write_file/host.patch_file",
+      "decision": "existing-production-mcp",
+      "attachment": "worker-mcp-config-not-a-deny-hook"
+    },
+    {
+      "provider": "claude",
+      "path": "both",
+      "surface": "Bash/PowerShell",
+      "decision": "unsupported-alternate-writer",
+      "attachment": "not-disabled"
+    },
+    {
+      "provider": "codex",
+      "path": "direct",
+      "surface": "apply_patch/Edit/Write",
+      "decision": "native-permissions-preserved",
+      "attachment": "mandatory-interception-missing"
+    },
+    {
+      "provider": "codex",
+      "path": "worker",
+      "surface": "apply_patch/Edit/Write",
+      "decision": "native-permissions-preserved",
+      "attachment": "not-attached-trust-and-fail-open"
+    },
+    {
+      "provider": "codex",
+      "path": "direct",
+      "surface": "host.read_file/host.write_file/host.patch_file",
+      "decision": "existing-fleet-v3-serve",
+      "attachment": "private-codex-home-mcpServerStatus-list"
+    },
+    {
+      "provider": "codex",
+      "path": "worker",
+      "surface": "host.read_file/host.write_file/host.patch_file",
+      "decision": "existing-production-mcp",
+      "attachment": "worker-mcp-servers-c-override"
+    },
+    {
+      "provider": "codex",
+      "path": "both",
+      "surface": "Bash/exec_command/write_stdin",
+      "decision": "unsupported-alternate-writer",
+      "attachment": "not-disabled"
+    },
+    {
+      "provider": "codex",
+      "path": "both",
+      "surface": "code-mode host",
+      "decision": "unchanged-existing-process",
+      "attachment": "not-this-adapter"
+    },
+    {
+      "provider": "both",
+      "path": "both",
+      "surface": "PermissionRequest",
+      "decision": "no-decision",
+      "attachment": "native-prompt-continues"
+    },
+    {
+      "provider": "both",
+      "path": "both",
+      "surface": "PostToolUse",
+      "decision": "cannot-undo",
+      "attachment": "not-mediation"
+    },
+    {
+      "provider": "both",
+      "path": "both",
+      "surface": "create",
+      "decision": "existing-host.write_file",
+      "attachment": "missing-file-create-existing-replace-requires-read"
+    },
+    {
+      "provider": "both",
+      "path": "both",
+      "surface": "delete/rename",
+      "decision": "unsupported-not-mediated",
+      "attachment": "no-host-delete-or-rename-tool"
+    }
+  ],
+  "integratedMatrixSource": "6ae5f79435bd6560482a81f22b7dfa8268c55f45; retained Claude/Codex rows from producer"
+}
