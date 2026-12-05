@@ -39,6 +39,7 @@ import {
 import fs from 'node:fs';
 import os from 'node:os';
 import { isTrustedLocalRequest } from './lib/local-request-guard.mjs';
+import { createOperatorGate, OPERATOR_AUTH_ENV, OPERATOR_MODES, OPERATOR_PROOF_PATH, resolveOperatorAuthPolicy, TECI_TOKEN_HEADER } from './lib/operator-auth.mjs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
@@ -223,6 +224,7 @@ import { createResourceGuard, readLocalResources, resourceReading, validCpuPerce
 import { launchFields, launchScopeEquals, launchDefaults, launchOverridesFor, resolveLaunchLimits } from './lib/launch-policy.mjs';
 import { stopRemoteLease } from './lib/remote-shell.mjs';
 import { REMOTE_LEASE_MS, REMOTE_LIVE_LEASE_MS } from './lib/remote-lease.mjs';
+import { TWIN_LABEL, TWIN_MAX_ROUNDS, twinLeadName, twinWorkPrompt, twinCheckPrompt, twinFixPrompt, twinStep } from './lib/fleet-twin.mjs';
 import {
   DEFAULT_FLEET_LIMITS,
   DEFAULT_TECI_NODES,
@@ -544,9 +546,9 @@ export function formatHubUrl(host, port) {
 // requests made by a page from another site.
 export { isTrustedLocalRequest };
 
-// The local API has no sign-in: whoever can reach the listening address can start turns that run
-// commands as this user. The request guard above only stops web pages; it cannot stop another
-// computer on the network. So the hub listens on loopback only, unless the operator opts in.
+// The local API's operator token (server/lib/operator-auth.mjs) travels over plain HTTP: anyone who can
+// see traffic to the listening address can capture it and start turns that run commands as this user.
+// So the hub listens on loopback only, unless the operator opts in.
 export function isLoopbackBindHost(host) {
   const h = String(host || '').trim().toLowerCase().replace(/^\[(.*)\]$/, '$1');
   return h === 'localhost' || h === '::1' || /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(h);
@@ -555,7 +557,7 @@ export function isLoopbackBindHost(host) {
 function networkBindRefused(host) {
   return Object.assign(new Error(
     `TEHarness listens on this computer only (127.0.0.1), and ${host} is reachable from other computers. `
-    + 'Its local API has no sign-in, so anyone who could reach that address could run commands here. '
+    + 'Its sign-in token travels unencrypted over plain HTTP, so anyone on that network could capture it and run commands here. '
     + 'To use this hub from another computer, run "teharness connect --ssh <this computer>" there, or use TEHarness Connect. '
     + 'To accept the risk on a network you fully control, set TEHARNESS_ALLOW_NETWORK_BIND=1.'
   ), { code: 'NETWORK_BIND_REFUSED' });
@@ -1572,6 +1574,29 @@ function createOwnedServer(options, stateDir, owner) {
   const defaultExecMode = explicitExecMode || normalizeExecMode(process.env.TEHARNESS_EXEC_MODE);
 
   const accessPath = owner.accessPath;
+  // Operator sign-in (server/lib/operator-auth.mjs). The CLI passes operatorAuth: 'policy', which applies the
+  // install's migration record: a new install requires a credential at once, an existing one gets a limited
+  // transition so programs started by the previous release keep working. Direct library use (tests,
+  // embedding) gets the mode it asks for, TEHARNESS_OPERATOR_AUTH, or "transition".
+  const operatorGate = (() => {
+    const requested = options.operatorAuth ?? null;
+    let mode;
+    let policy = null;
+    if (requested === 'policy') {
+      const freshState = !fs.existsSync(path.join(stateDir, 'harness-state.json'));
+      policy = resolveOperatorAuthPolicy(stateDir, { freshState });
+      mode = policy.mode;
+    } else if (requested !== null) {
+      if (!OPERATOR_MODES.includes(requested)) throw new Error(`operatorAuth must be "policy", "required" or "transition".`);
+      mode = requested;
+    } else {
+      const fromEnv = String(process.env[OPERATOR_AUTH_ENV] || '').trim().toLowerCase();
+      mode = OPERATOR_MODES.includes(fromEnv) ? fromEnv : 'transition';
+    }
+    // Only a hub started by the CLI lists itself in the per-user hub registry (by port, for `teharness auth token`).
+    return createOperatorGate({ stateDir, mode, policy, register: requested === 'policy',
+      log: (line) => console.warn(`[teharness] ${line}`) });
+  })();
   const store = createSerializedStore({ stateDir, accessPath,
     validateState: value => Boolean(value && typeof value === 'object' && Array.isArray(value.leads) && typeof value.execMode === 'string') });
   const chatArchive = createChatArchive({ stateDir, accessPath });
@@ -1617,6 +1642,9 @@ function createOwnedServer(options, stateDir, owner) {
   const connectHub = options.connectHub ?? createConnectHub({
     getConnectConfig: () => teloginsStore.getConnectConfig(),
     getHubUrl: () => workerHubUrl,
+    // A paired computer of the same account reaches this hub's API through the encrypted relay. The relay
+    // bridge presents this hub's operator token on its behalf; the peer itself never receives the token.
+    getHubAuthorization: () => `Bearer ${operatorGate.tokenForInternalUse()}`,
     ...(options.connectStateDir ? { stateDir: options.connectStateDir } : {}),
     ...(options.connectOrigin ? { origin: options.connectOrigin } : {}),
     ...(options.connectFetch ? { fetchImpl: options.connectFetch } : {}),
@@ -1699,7 +1727,7 @@ function createOwnedServer(options, stateDir, owner) {
   let nextLeadNumber = 1;
   function allocateLeadName() {
     // Reserve a number before spawn yields for Git discovery.
-    nextLeadNumber = Math.max(nextLeadNumber, state.leads.length + 1);
+    nextLeadNumber = Math.max(nextLeadNumber, state.leads.filter((lead) => !lead.twinOf).length + 1);
     const names = new Set(state.leads.map(lead => String(lead.name).toLowerCase()));
     let name;
     do {
@@ -2826,20 +2854,36 @@ function createOwnedServer(options, stateDir, owner) {
   // runtime 2.1.27+), from a probe no older than ten minutes. Missing or stale means "not carried".
   const CONNECT_CAPABILITY_MAX_AGE_MS = 10 * 60_000;
   const connectReverseMcpByPair = new Map();
-  function connectReverseMcpCapabilities(connectComp) {
+  function freshConnectReverseMcpEntry(connectComp) {
+    const now = Date.now();
     const pairId = connectComp?.connectedPairId;
     const probed = pairId ? connectReverseMcpByPair.get(pairId) : null;
-    if (probed && Date.now() - probed.at <= CONNECT_CAPABILITY_MAX_AGE_MS) return probed.caps;
+    const validProbed = probed && (now - probed.at <= CONNECT_CAPABILITY_MAX_AGE_MS)
+      ? { at: probed.at, caps: probed.caps || null }
+      : null;
     const cache = computerResourcesCache;
-    if (!cache || Date.now() - cache.atMs > CONNECT_CAPABILITY_MAX_AGE_MS) return null;
-    const byId = cache.body?.resourcesById || {};
-    const res = [pairId, connectComp?.computerId].filter(Boolean).map((id) => byId[id]).find((row) => row && typeof row === 'object');
-    return res?.reverseMcpCapabilities || null;
+    let validCached = null;
+    if (cache && (now - cache.atMs <= CONNECT_CAPABILITY_MAX_AGE_MS)) {
+      const byId = cache.body?.resourcesById || {};
+      const res = [pairId, connectComp?.computerId].filter(Boolean).map((id) => byId[id]).find((row) => row && typeof row === 'object');
+      if (res && res.probeRestricted !== true && res.resourceNote !== 'Probe unavailable' && res.resourceNote !== 'Probe timed out') {
+        validCached = { at: cache.atMs, caps: res.reverseMcpCapabilities || null };
+      }
+    }
+    if (validProbed && validCached) return validCached.at >= validProbed.at ? validCached : validProbed;
+    return validProbed || validCached;
+  }
+
+  function connectReverseMcpCapabilities(connectComp) {
+    return freshConnectReverseMcpEntry(connectComp)?.caps || null;
   }
 
   async function connectComputerProviders(connectComp, provider) {
     const cached = connectWorkerProviders(connectComp);
-    if (!provider || cached.has(provider) || !connectComp?.connectedPairId) return cached;
+    const needsWin32GeminiProbe = (provider === 'antigravity' || provider === 'gemini')
+      && String(connectComp?.platform || '').toLowerCase() === 'win32'
+      && !freshConnectReverseMcpEntry(connectComp);
+    if (!provider || (cached.has(provider) && !needsWin32GeminiProbe) || !connectComp?.connectedPairId) return cached;
     try {
       const { body: inventory } = await probeConnectedComputerResources(connectConfig, {
         pairId: connectComp.connectedPairId,
@@ -3393,10 +3437,18 @@ function createOwnedServer(options, stateDir, owner) {
               // instead of failing or running blind.
               const peerClis = new Set(Array.isArray(connectComp.clis) ? connectComp.clis.map((c) => String(c || '').toLowerCase()) : []);
               const peerCaps = connectComp.cliCapabilities && typeof connectComp.cliCapabilities === 'object' ? connectComp.cliCapabilities : {};
-              const altCandidates = (typeof teloginsStore?.providerPriority === 'function' ? teloginsStore.providerPriority() : ['claude', 'codex', 'grok'])
-                .filter((cand) => cand && cand !== effectiveWorkerProvider && ['claude', 'codex', 'grok'].includes(cand)
-                  && knowledgeCapableOnConnect(cand, connectComp.platform).ok
-                  && (peerCaps[cand] === true || peerClis.has(cand)));
+              const peerHasCand = (cand) => {
+                if (cand === 'antigravity') {
+                  return peerCaps.gemini === true || peerCaps.antigravity === true
+                    || peerClis.has('agy') || peerClis.has('gemini') || peerClis.has('antigravity');
+                }
+                return peerCaps[cand] === true || peerClis.has(cand);
+              };
+              const altCandidates = (typeof teloginsStore?.providerPriority === 'function' ? teloginsStore.providerPriority() : ['claude', 'codex', 'grok', 'antigravity'])
+                .filter((cand) => cand && cand !== effectiveWorkerProvider && ['claude', 'codex', 'grok', 'antigravity'].includes(cand)
+                  && !connectProviderHold(connectComp, cand)
+                  && knowledgeCapableOnConnect(cand, connectComp.platform, { reverseMcpCapabilities }).ok
+                  && peerHasCand(cand));
               if (knowledgeOpts.knowledgePolicy !== 'notice' && altCandidates.length > 0) {
                 effectiveWorkerProvider = altCandidates[0];
                 effectiveWorkerModel = undefined;
@@ -3715,6 +3767,223 @@ function createOwnedServer(options, stateDir, owner) {
     if (remaining.length === queue.length) return false;
     lead.queue = remaining;
     return true;
+  }
+
+  // Fleet Twin mode (server/lib/fleet-twin.mjs): a hidden twin lead works alongside each lead and checks its answers.
+  // A twin is a lead record with twinOf = its lead's id, kept right after its lead in state.leads and never sent to
+  // clients in the lead list. Its turns carry opts.twinRun; settleTwinTurn moves the lead's twinCycle on.
+  function twinOfLead(lead) {
+    if (!lead?.twinLeadId) return null;
+    return state.leads.find((row) => row.id === lead.twinLeadId && row.twinOf === lead.id) || null;
+  }
+
+  function twinModeApplies(lead) {
+    return state.fleetMode === 'twin' && Boolean(lead) && !lead.twinOf && lead.provider !== 'teci';
+  }
+
+  function ensureTwinLead(lead) {
+    const same = {
+      computerId: lead.computerId || LOCAL_COMPUTER_ID,
+      computerName: lead.computerName,
+      accountId: lead.accountId || null,
+      accountLabel: lead.accountLabel,
+      accountInfo: lead.accountInfo,
+      provider: lead.provider,
+      customProviderId: lead.customProviderId || null,
+      customProviderLabel: lead.customProviderLabel || null,
+      workspaceId: lead.workspaceId,
+      model: lead.model,
+      modelLabel: lead.modelLabel,
+      modelShort: lead.modelShort,
+      modelEfforts: [...(lead.modelEfforts || [])],
+      workspace: lead.workspace,
+      branch: lead.branch,
+      effort: lead.effort,
+      speedTier: lead.speedTier,
+      agents: lead.agents,
+      isGitRepo: Boolean(lead.isGitRepo),
+    };
+    let twin = twinOfLead(lead);
+    if (twin) {
+      if (leadIsBusy(twin)) return twin;
+      // A different vendor, account, computer or folder starts the twin's session afresh.
+      if (twin.provider !== same.provider || (twin.accountId || null) !== same.accountId
+          || (twin.computerId || LOCAL_COMPUTER_ID) !== same.computerId || twin.workspace !== same.workspace
+          || (twin.customProviderId || null) !== same.customProviderId) {
+        delete twin.cliSession;
+        twin.cliSessionId = null;
+        twin.providerSessionId = null;
+        twin.threadId = null;
+      }
+      Object.assign(twin, same, { name: twinLeadName(lead.name), mode: 'READ' });
+      return twin;
+    }
+    twin = {
+      id: `lead-${crypto.randomBytes(3).toString('hex')}`,
+      name: twinLeadName(lead.name),
+      twinOf: lead.id,
+      ...same,
+      cliSessionId: null,
+      providerSessionId: null,
+      threadId: null,
+      pendingHandoffContext: null,
+      status: 'ready',
+      mode: 'READ',
+      parallelism: lead.parallelism,
+      unread: 0,
+      offloadPct: 0,
+      tokensSavedK: 0,
+      tokensUsed: 0,
+      totalTurns: 0,
+      offloadedTurns: 0,
+      prStatus: null,
+      messages: [],
+      asks: [],
+      workers: [],
+      diffs: [],
+    };
+    ensureLeadFields(twin);
+    state.leads.splice(state.leads.indexOf(lead) + 1, 0, twin);
+    lead.twinLeadId = twin.id;
+    store.appendEvent({ type: 'lead_twin_spawned', leadId: twin.id, twinOf: lead.id, provider: twin.provider,
+      model: twin.model, computerId: twin.computerId });
+    return twin;
+  }
+
+  // Before the lead's request turn is submitted: the cycle exists before that turn can finish.
+  function prepareTwinCycle(lead, userText, cycleId) {
+    const previous = lead.twinCycle;
+    const twin = ensureTwinLead(lead);
+    // A newer request replaces an unfinished cycle; the twin's queued turns for it are dropped.
+    stripLeadQueuedKind(twin, (item) => Boolean(item.opts?.twinRun));
+    twin.twinRequest = { cycleId, text: String(userText || '').slice(0, 12000) };
+    lead.twinCycle = { id: cycleId, twinLeadId: twin.id, status: 'working', round: 0, startedAt: nowIso() };
+    return () => { lead.twinCycle = previous; };
+  }
+
+  // After the lead's request turn is accepted: the twin starts working on the same request.
+  function startTwinWork(lead, userText, cycleId) {
+    const cycle = lead.twinCycle;
+    if (cycle?.id !== cycleId || cycle.status === 'done') return;
+    const twin = twinOfLead(lead);
+    let outcomes = null;
+    if (twin && leadIsAvailable(twin) && leadPlacementAllowed(twin)) {
+      outcomes = submitLeadMessages([twin], userText, {
+        mode: 'READ',
+        promptOverride: twinWorkPrompt({ userText, leadName: lead.name }),
+        messageKind: 'twin-work',
+        twinRun: { cycleId, leadId: lead.id, kind: 'work', round: 0 },
+      });
+    }
+    if (!outcomes || outcomes[0]?.saveFailed) {
+      lead.twinCycle = { ...lead.twinCycle, status: 'done', outcome: 'unavailable', updatedAt: nowIso() };
+      appendTwinNote(lead, 'Twin could not start on this request.', lead.twinCycle);
+      return;
+    }
+    store.appendEvent({ type: 'lead_twin_cycle_started', leadId: lead.id, twinLeadId: twin.id, cycleId });
+  }
+
+  function appendTwinNote(lead, text, cycle) {
+    const twin = twinOfLead(lead) || lead;
+    const prov = getLeadProviderMeta(twin);
+    appendLeadControlNotice(lead, 'twin-note', text, {
+      provider: twin.provider,
+      providerLabel: TWIN_LABEL,
+      routeBadge: `${prov.name} · ${twin.modelShort || twin.model || ''} · check ${cycle?.round || 1}`,
+      twin: { cycleId: cycle?.id || null, round: cycle?.round || 0, verdict: cycle?.verdict || null,
+        outcome: cycle?.outcome || null },
+    });
+    if (lead.id !== state.activeLeadId && !(state.sideLeadIds || []).includes(lead.id)) lead.unread = (lead.unread || 0) + 1;
+  }
+
+  // Called from settleLeadGoalAndLoop for every finished turn; returns the next step to run after the finish.
+  function settleTwinTurn(lead, turn, assistantMsg, { ok, parked, reason } = {}) {
+    const run = turn?.opts?.twinRun;
+    if (!run || parked) return null;
+    const owner = run.kind === 'work' || run.kind === 'check'
+      ? state.leads.find((row) => row.id === run.leadId && row.twinLeadId === lead.id) || null
+      : lead;
+    if (!owner) return null;
+    const step = twinStep(owner.twinCycle, run, {
+      ok: Boolean(ok) && !assistantMsg?.signInBlocker,
+      text: assistantMsg?.text || '',
+      reason: reason || '',
+    }, TWIN_MAX_ROUNDS);
+    if (step.stale) return null;
+    const cycleId = step.cycle.id;
+    owner.twinCycle = { ...step.cycle, updatedAt: nowIso() };
+    if (step.cycle.status === 'done') {
+      owner.twinCycle.finishedAt = owner.twinCycle.updatedAt;
+      store.appendEvent({ type: 'lead_twin_cycle_finished', leadId: owner.id, cycleId,
+        outcome: step.cycle.outcome || null, checks: step.cycle.round || 0 });
+    }
+    if (step.note && step.dispatch !== 'fix') appendTwinNote(owner, step.note, owner.twinCycle);
+    if (step.dispatch === 'check') {
+      const answer = assistantMsg?.text || '';
+      return () => dispatchTwinCheck(owner, cycleId, answer);
+    }
+    if (step.dispatch === 'fix') {
+      const { note, issues } = step;
+      return () => dispatchTwinFix(owner, cycleId, note, issues);
+    }
+    return null;
+  }
+
+  function dispatchTwinCheck(lead, cycleId, answer) {
+    const cycle = lead.twinCycle;
+    if (closing || !state.leads.includes(lead) || cycle?.id !== cycleId || cycle.status !== 'checking') return;
+    const twin = twinOfLead(lead);
+    let outcomes = null;
+    if (twin && leadIsAvailable(twin) && leadPlacementAllowed(twin)) {
+      const userText = twin.twinRequest?.cycleId === cycleId ? twin.twinRequest.text : '';
+      outcomes = submitLeadMessages([twin], `Check ${cycle.round} of the lead's answer`, {
+        mode: 'READ',
+        promptOverride: twinCheckPrompt({ userText, leadName: lead.name, answer, round: cycle.round }),
+        messageKind: 'twin-check',
+        twinRun: { cycleId, leadId: lead.id, kind: 'check', round: cycle.round },
+      });
+    }
+    if (!outcomes || outcomes[0]?.saveFailed) {
+      lead.twinCycle = { ...cycle, status: 'done', outcome: 'unavailable', updatedAt: nowIso() };
+      appendTwinNote(lead, 'Twin could not start its check.', lead.twinCycle);
+      saveState();
+      broadcast('state');
+    }
+  }
+
+  function dispatchTwinFix(lead, cycleId, note, issues) {
+    const cycle = lead.twinCycle;
+    if (closing || !state.leads.includes(lead) || cycle?.id !== cycleId || cycle.status !== 'fixing') return;
+    let outcomes = null;
+    if (leadIsAvailable(lead) && leadPlacementAllowed(lead)) {
+      // The twin's points are the fix turn's own message in the lead's chat, shown under the Twin label.
+      outcomes = submitLeadMessages([lead], note, {
+        promptOverride: twinFixPrompt({ issues, round: cycle.round }),
+        messageRole: 'system',
+        messageKind: 'twin-fix',
+        messageLabel: TWIN_LABEL,
+        twinRun: { cycleId, leadId: lead.id, kind: 'fix', round: cycle.round },
+      });
+    }
+    if (!outcomes || outcomes[0]?.saveFailed) {
+      lead.twinCycle = { ...cycle, status: 'done', outcome: 'issues', updatedAt: nowIso() };
+      appendTwinNote(lead, note, lead.twinCycle);
+      saveState();
+      broadcast('state');
+    }
+  }
+
+  // The operator stopped or deleted the lead: its cycle ends and the twin stops working on it.
+  function stopTwinCycle(lead) {
+    const cycle = lead?.twinCycle;
+    if (!cycle || lead.twinOf || cycle.status === 'done') return;
+    lead.twinCycle = { ...cycle, status: 'done', outcome: 'stopped', updatedAt: nowIso() };
+    const twin = twinOfLead(lead);
+    if (!twin) return;
+    stripLeadQueuedKind(twin, (item) => Boolean(item.opts?.twinRun));
+    if (leadIsBusy(twin)) {
+      interruptLead(twin, 'Stopped with its lead', { silent: true, cause: 'twin_lead' }).catch(() => {});
+    }
   }
 
   function appendLeadControlNotice(lead, kind, text, extra = {}) {
@@ -4256,8 +4525,11 @@ function createOwnedServer(options, stateDir, owner) {
       }
     }
 
+    const twinFollowup = settleTwinTurn(lead, turn, assistantMsg, { ok, parked, reason });
+
     return {
       afterFinish() {
+        if (twinFollowup) setImmediate(twinFollowup);
         if (scheduleGoalId) {
           setImmediate(() => scheduleNextGoalTurn(lead.id, scheduleGoalId));
         }
@@ -5097,6 +5369,8 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   async function interruptLead(lead, reason = 'Interrupted by operator', { silent = false, restart = false, cause = 'operator', activeOnly = false } = {}) {
+    // An operator stop or delete ends the lead's twin cycle; a hub restart does not (the turns resume after it).
+    if (!restart && (cause === 'operator' || cause === 'lead_deleted')) stopTwinCycle(lead);
     const run = activeRuns.get(lead.id) || null;
     const cancelledWait = restart || activeOnly || cause === 'stall' ? false : clearParkedLeadTurns(lead, reason);
     if (cancelledWait === null) return { saveFailed: true };
@@ -6039,6 +6313,7 @@ function createOwnedServer(options, stateDir, owner) {
       ...currentTeciNodesPolicy(state),
       activeNodes: activeTeciNodeCount(),
     }),
+    onContractCompleted: (ev) => deliverFleetContractCompletionToLead(ev),
   });
 
   const microVmRuntime = createWorkspaceMicroVmRuntime({
@@ -6182,8 +6457,15 @@ function createOwnedServer(options, stateDir, owner) {
           };
         }
       }
+      const probedAtMs = Date.now();
+      for (const dev of body.devices) {
+        if (!dev || !dev.id || dev.id === 'local' || dev.workAllowed !== true || dev.status === 'offline'
+          || dev.probeRestricted === true || dev.resourceNote === 'Probe unavailable' || dev.resourceNote === 'Probe timed out') continue;
+        connectProviderHealthByPair.set(dev.id, dev.providerHealth && typeof dev.providerHealth === 'object' ? dev.providerHealth : {});
+        connectReverseMcpByPair.set(dev.id, { at: probedAtMs, caps: dev.reverseMcpCapabilities || null });
+      }
       fleetHubBridge.recordPeerCapabilities(body.devices);
-      computerResourcesCache = { atMs: Date.now(), body };
+      computerResourcesCache = { atMs: probedAtMs, body };
       if (runtimeReady && !closing) broadcast('state');
       if (!closing && state.leads.some((l) => l.queue?.length)) {
         try { scheduleAllLeadQueues(); } catch {}
@@ -8976,7 +9258,7 @@ function createOwnedServer(options, stateDir, owner) {
     const ready = state.leads.filter((lead) => {
       // The demo depicts busy leads without starting turns that could hold the real queue.
       const demoBusy = state.execMode === 'preview' && lead.demoAutoRouteBusy && !lead.totalTurns;
-      return lead.workspaceId === addressed.workspaceId && leadPlacementAllowed(lead) && !demoBusy && lead.status === 'ready' && !leadIsBusy(lead)
+      return !lead.twinOf && lead.workspaceId === addressed.workspaceId && leadPlacementAllowed(lead) && !demoBusy && lead.status === 'ready' && !leadIsBusy(lead)
         && !lead.queue?.length && leadIsAvailable(lead);
     });
     for (const account of accounts) {
@@ -9458,7 +9740,7 @@ function createOwnedServer(options, stateDir, owner) {
     return {
       ...publicState,
       pendingApprovals: approvalBroker.list(),
-      leads: (state.leads || []).map(clientLeadView),
+      leads: (state.leads || []).filter((lead) => !lead.twinOf).map(clientLeadView),
       fleetLimits: normalizeFleetLimits(state.fleetLimits),
       parallelismLevels: parallelismLevels(teloginsStore.usableCliAccountCount(), state.fleetLimits),
       teciNodes: teciPol.effectiveNodes,
@@ -9715,6 +9997,7 @@ function createOwnedServer(options, stateDir, owner) {
             passkeyAllowed: leadPasskeyAllowed,
             teciApiEnabled: teciMcpActive && !privateWebsite,
             teciHubUrl: workerHubUrl,
+            teciToken: teciMcpActive && !privateWebsite ? operatorGate.teciTokenFor(lead.id) : null,
             teciNodes: teciMcpActive && !privateWebsite ? teciPol.effectiveNodes : 0,
             activationPreset,
             fleetEnabled: fxSignal.fleetEnabled,
@@ -9976,6 +10259,37 @@ function createOwnedServer(options, stateDir, owner) {
     });
     saveState();
     scheduleLeadQueue(lead);
+  }
+
+  // J2: Wake a lead between turns when a Fleet contract it submitted completes, using the same lead queue.
+  function deliverFleetContractCompletionToLead(ev) {
+    if (!ev || !ev.leadId || !ev.contractId) return false;
+    const lead = state.leads.find((l) => l.id === ev.leadId);
+    if (!lead || deletingLeads.has(lead.id)) return false;
+    const msgId = `fleet-contract-${ev.contractId}`;
+    if (lead.messages.some((m) => m.id === msgId) || lead.queue.some((q) => q.userId === msgId)) return false;
+    const status = String(ev.status || 'completed');
+    const detail = scrubSecrets(String(ev.summary || `Contract ${ev.contractId} reached status ${status}.`)).slice(0, WORKER_SUMMARY_LIMIT);
+    const label = ev.title ? ` "${scrubSecrets(ev.title)}"` : '';
+    const text = `Fleet contract ${ev.contractId}${label} ${status}:\n\n<fleet-contract-result>\n${detail}\n</fleet-contract-result>\n\nInspect full outcome via fleet_contract_inspect (contractId: ${ev.contractId}).`;
+    lead.queue.push({
+      id: msgId,
+      userId: msgId,
+      text,
+      at: nowIso(),
+      opts: {
+        mode: lead.mode,
+        model: lead.model,
+        effort: lead.effort,
+        savedSpeedTier: lead.speedTier,
+        fleetContractResult: { contractId: ev.contractId, status, summary: detail, title: ev.title || null },
+      },
+      ...(ev.parentRoute ? { route: ev.parentRoute } : {}),
+      execMode: state.execMode === 'preview' ? 'preview' : 'live-cli',
+    });
+    saveState();
+    scheduleLeadQueue(lead);
+    return true;
   }
 
   function recoverWorkerResults() {
@@ -12213,6 +12527,9 @@ function createOwnedServer(options, stateDir, owner) {
               computerId, sshTarget: remoteComputer.sshTarget, identity: null, at: nowIso(),
               leaseMs: Number(options.remoteLeaseMs) > 0 ? Number(options.remoteLeaseMs) : REMOTE_LIVE_LEASE_MS,
             };
+            // Saved at once, not only when the wrapper reports its identity: a hub killed in between must still
+            // know a remote CLI may be running (recovery then waits out the wrapper's own lease).
+            if (!closing) saveState();
           }
           if (!isRemote && fleetHubBridge.enabled && delegation.fxSignal?.fleetEnabled && proc?.pid) {
             fleetHubBridge.writeLeadRequestFacts({
@@ -14210,6 +14527,7 @@ function createOwnedServer(options, stateDir, owner) {
       parallelism: lead.parallelism || 'auto',
       text: promptText,
       ...(opts.forcedSteer ? { steering: 'steered' } : {}),
+      ...(opts.messageLabel ? { provider: lead.provider, providerLabel: opts.messageLabel } : {}),
       ...(retainedTurn ? { queueId: retainedTurn.id } : {}),
     };
     const turn = {
@@ -14240,6 +14558,8 @@ function createOwnedServer(options, stateDir, owner) {
         ...(opts.messageRole ? { messageRole: opts.messageRole } : {}),
         ...(opts.messageKind ? { messageKind: opts.messageKind } : {}),
         ...(opts.forcedSteer ? { forcedSteer: true } : {}),
+        ...(opts.messageLabel ? { messageLabel: opts.messageLabel } : {}),
+        ...(opts.twinRun ? { twinRun: opts.twinRun } : {}),
         ...(Number.isSafeInteger(opts.reachRail) && opts.reachRail > 0 ? { reachRail: opts.reachRail } : {}),
         ...(typeof opts.reachRequest === 'string' && opts.reachRequest ? { reachRequest: opts.reachRequest.slice(0, 100_000) } : {}),
       },
@@ -14775,6 +15095,19 @@ function createOwnedServer(options, stateDir, owner) {
     const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     const pathname = url.pathname;
 
+    // Browser sign-in: `teharness gui` opens /?login=<one-time code>. A valid code becomes an HttpOnly
+    // SameSite=Strict session cookie; the code is removed from the address either way.
+    if ((req.method === 'GET' || req.method === 'HEAD') && !pathname.startsWith('/api/') && url.searchParams.has('login')) {
+      const sid = operatorGate.redeemLoginCode(url.searchParams.get('login'));
+      url.searchParams.delete('login');
+      // Collapse leading slashes/backslashes so crafted paths like /.//evil.example/?login=x can never produce a protocol-relative redirect.
+      const safeRedirectPath = '/' + String(pathname || '').replace(/^[\\/]+/, '');
+      const headers = { location: `${safeRedirectPath}${url.search}`, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' };
+      if (sid) headers['set-cookie'] = operatorGate.sessionCookie(sid);
+      res.writeHead(302, headers);
+      return res.end();
+    }
+
     try {
       await startupRecovery;
       const browserTool = pathname.match(/^\/api\/leads\/([a-zA-Z0-9_-]+)\/browser-sign-in$/);
@@ -14785,9 +15118,73 @@ function createOwnedServer(options, stateDir, owner) {
         || /^Bearer\s+thrun_/i.test(String(req.headers.authorization || ''))) {
         return sendJson(res, 403, { ok: false, error: 'worker_capability_scope', message: 'A Work lead token only authorizes its own worker commands.' });
       }
+      // Every other /api/* request needs the operator (server/lib/operator-auth.mjs). The two worker routes
+      // above carry their own run tokens. /api/teci/mcp-call is the TECI tool route that leads' TECI MCP
+      // servers call: it takes either the operator's credential or that lead's TECI capability, checked in
+      // the route below once the lead it names is known.
+      let operatorVia = null;
+      if (pathname.startsWith('/api/') && pathname !== '/api/teci/mcp-call') {
+        const verdict = operatorGate.check(req, pathname);
+        if (!verdict.ok) {
+          res.setHeader('www-authenticate', 'Bearer realm="teharness"');
+          return sendJson(res, 401, {
+            ok: false,
+            error: verdict.error,
+            message: verdict.error === 'operator_auth_invalid'
+              ? 'The operator token sent with this request is not this hub\'s token.'
+              : 'Sign in to this hub: TEHarness programs on this computer read the operator token from the hub\'s state folder. '
+                + 'For a browser, open the hub with `teharness gui` or `teharness auth login-url`.',
+          });
+        }
+        operatorVia = verdict.via;
+        if (verdict.via === 'legacy') res.setHeader('x-teharness-operator-auth', 'transition');
+      }
+      if (req.method === 'GET' && pathname === '/api/operator/auth') {
+        return sendJson(res, 200, { ok: true, operatorAuth: operatorGate.status(), via: operatorVia });
+      }
+      if (req.method === 'POST' && pathname === '/api/operator/login-code') {
+        // Only a program holding the token may mint browser sessions. During the transition a caller without
+        // a credential must not be able to create a session that outlives the transition.
+        if (operatorVia !== 'token') {
+          return sendJson(res, 403, { ok: false, error: 'operator_token_required', message: 'A browser sign-in code needs the operator token.' });
+        }
+        const { code, expiresInSec } = operatorGate.createLoginCode();
+        const base = `http://${req.headers.host || `127.0.0.1:${operatorGate.port}`}`;
+        return sendJson(res, 200, { ok: true, code, expiresInSec, url: `${base}/?login=${code}` });
+      }
+      if (req.method === 'POST' && pathname === '/api/operator/enforce') {
+        if (operatorVia !== 'token' && operatorVia !== 'session') {
+          return sendJson(res, 403, { ok: false, error: 'operator_token_required', message: 'Enforcing sign-in needs the operator token or a signed-in browser.' });
+        }
+        return sendJson(res, 200, { ok: true, operatorAuth: operatorGate.enforce('operator') });
+      }
+      if (req.method === 'POST' && pathname === '/api/operator/logout') {
+        operatorGate.revokeSession(req);
+        res.setHeader('set-cookie', operatorGate.clearedCookie());
+        return sendJson(res, 200, { ok: true });
+      }
       if (req.method === 'POST' && pathname === '/api/teci/mcp-call') {
         if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers.origin !== undefined) {
           return sendJson(res, 403, { ok: false, error: 'loopback_only' });
+        }
+        // This route spends the owner's TECI API credit. A lead's TECI MCP server shows its own capability
+        // (TEHARNESS_TECI_TOKEN, bound to that lead); anything else needs the operator's credential (or, during
+        // the sign-in transition only, nothing, like every other route).
+        const teciShown = typeof req.headers[TECI_TOKEN_HEADER] === 'string' ? req.headers[TECI_TOKEN_HEADER].trim() : '';
+        if (!teciShown) {
+          const verdict = operatorGate.check(req, pathname);
+          if (!verdict.ok) {
+            res.setHeader('www-authenticate', 'Bearer realm="teharness"');
+            return sendJson(res, 401, { ok: false, error: verdict.error === 'operator_auth_invalid' ? verdict.error : 'teci_capability_required',
+              message: 'The TECI tool route needs the calling lead\'s TECI capability or the operator token.' });
+          }
+          if (verdict.via === 'legacy') res.setHeader('x-teharness-operator-auth', 'transition');
+        }
+        const body = await readJsonBody(req);
+        if (teciShown && !operatorGate.checkTeciToken(teciShown, typeof body?.leadId === 'string' ? body.leadId : '')) {
+          res.setHeader('www-authenticate', 'Bearer realm="teharness"');
+          return sendJson(res, 401, { ok: false, error: 'teci_capability_invalid',
+            message: 'This TECI capability does not belong to the lead named in the request.' });
         }
         if (isTeciApiKeyMissing()) {
           return sendJson(res, 401, {
@@ -14800,7 +15197,6 @@ function createOwnedServer(options, stateDir, owner) {
         if (!isTeciApiActive(state)) {
           return sendJson(res, 403, { ok: false, error: 'teci_api_not_enabled' });
         }
-        const body = await readJsonBody(req);
         const objective = String(body?.objective || '').trim();
         if (!objective || objective.length > 2_000_000) {
           return sendJson(res, 400, { ok: false, error: 'invalid_objective' });
@@ -14964,6 +15360,13 @@ function createOwnedServer(options, stateDir, owner) {
         return sendJson(res, 200, { ok: true, plan });
       }
 
+      if (req.method === 'GET' && pathname === OPERATOR_PROOF_PATH) {
+        // Before a TEHarness program sends its token, it asks the hub to prove it already holds it.
+        const answer = operatorGate.proofFor(url.searchParams.get('nonce'));
+        if (!answer) return sendJson(res, 400, { ok: false, error: 'invalid_nonce' });
+        res.setHeader('cache-control', 'no-store');
+        return sendJson(res, 200, { ok: true, ...answer });
+      }
       if (req.method === 'GET' && pathname === '/health') {
         const apiStatus = apiClient.getApiStatus();
         const teloginsSnap = teloginsStore.getPublicSnapshot({
@@ -14993,6 +15396,7 @@ function createOwnedServer(options, stateDir, owner) {
           service: 'teharness',
           version: state.version,
           execMode: state.execMode,
+          operatorAuth: operatorGate.publicStatus(),
           uptimeSec: Math.round((Date.now() - serverStartedAt) / 1000),
           activeChildPids: getActiveChildPids(),
           storeHealthy: Boolean(storeHealth.healthy),
@@ -15679,6 +16083,10 @@ function createOwnedServer(options, stateDir, owner) {
                     };
                     const key = `th-qs-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
                     const sub = await fleetHubBridge.submitContract({ idempotencyKey: key, contract: subContract });
+                    const submittedId = sub?.data?.contract?.contractId || sub?.data?.contractId || null;
+                    if (sub?.ok && submittedId && lead?.id) {
+                      fleetHubBridge.watchLeadContract?.({ leadId: lead.id, contractId: submittedId, title: node.title || node.id });
+                    }
                     return { ok: sub.ok, output: JSON.stringify(sub.data || {}), fallbackFrom, fallbackReason };
                   }
                   if (lead && state.execMode === 'live-cli' && body.dispatchFrontierWorkers === true) {
@@ -16367,7 +16775,7 @@ function createOwnedServer(options, stateDir, owner) {
             && (!Number.isSafeInteger(body.fleetCustomLimit) || body.fleetCustomLimit <= 0
               || (hasFleetMode && !isFleetMode(resolvedFleetMode))))) {
           return sendJson(res, 400, { ok: false, error: 'invalid_fleet_mode',
-            message: 'Choose a Fleet mode (off, native, standard, efficient-fast, max-ship) or a positive whole number of agents.' });
+            message: 'Choose a Fleet mode (off, native, standard, efficient-fast, max-ship, twin) or a positive whole number of agents.' });
         }
         let validatedFleetLimits = null;
         if (Object.hasOwn(body, 'fleetLimits')) {
@@ -17266,7 +17674,7 @@ function createOwnedServer(options, stateDir, owner) {
           if (!leadIsAvailable(lead) || lead.queue?.length) {
             return sendJson(res, 409, { error: 'lead_work_pending', message: 'Clear the lead queue before deleting the lead.' });
           }
-          if (state.leads.length <= 1 && state.execMode !== 'live-cli') {
+          if (state.leads.filter((l) => !l.twinOf).length <= 1 && state.execMode !== 'live-cli') {
             return sendJson(res, 400, {
               ok: false,
               error: 'last_lead_protected',
@@ -17280,6 +17688,18 @@ function createOwnedServer(options, stateDir, owner) {
           } finally {
             deletingLeads.delete(lead.id);
           }
+          // Its Fleet twin goes with it. The twin's transcript is kept in lead history, not offered as a chat of its own.
+          const deletedTwin = twinOfLead(lead);
+          if (deletedTwin) {
+            deletingLeads.add(deletedTwin.id);
+            try {
+              await interruptLead(deletedTwin, 'Lead deleted', { silent: true, cause: 'lead_deleted' });
+              await workerRunner.stopAllForLead(deletedTwin, 'Lead deleted');
+            } finally {
+              deletingLeads.delete(deletedTwin.id);
+            }
+            store.saveLeadHistorySync(deletedTwin);
+          }
           // Durably flush full transcript + archive metadata (title, model, workspace, computer, cliSession)
           // before removing the lead from active state so /resume always restores it cleanly.
           store.saveLeadHistorySync(lead);
@@ -17292,10 +17712,10 @@ function createOwnedServer(options, stateDir, owner) {
             computerName: archiveCompName,
             closedAt: nowIso(),
           });
-          state.leads = state.leads.filter((l) => l.id !== lead.id);
+          state.leads = state.leads.filter((l) => l.id !== lead.id && l.twinOf !== lead.id);
           state.sideLeadIds = (state.sideLeadIds || []).filter((id) => id !== lead.id);
           if (state.activeLeadId === lead.id) {
-            const nextActive = state.leads[0] || null;
+            const nextActive = state.leads.find((l) => !l.twinOf) || null;
             state.activeLeadId = nextActive ? nextActive.id : null;
             if (nextActive) nextActive.unread = 0;
           }
@@ -17856,11 +18276,15 @@ function createOwnedServer(options, stateDir, owner) {
             body.effort = effCheck.effort;
           }
 
+          // Fleet Twin: the request also goes to the lead's twin, which then checks the lead's answer.
+          const twinCycleId = !signInWorkflowPrompt && !isIncomingNativeSlash && twinModeApplies(targetLead)
+            ? `tw_${crypto.randomBytes(4).toString('hex')}` : null;
           const options = {
             mode: signInWorkflowPrompt ? (body.mode || 'ACT') : body.mode,
             model: body.model, effort: body.effort, touchedFiles: body.touchedFiles,
             nativeSlash: signInWorkflowPrompt ? false : (body.nativeSlash === true),
             autoRoutedFrom, autoRouteReason,
+            ...(twinCycleId ? { twinRun: { cycleId: twinCycleId, leadId: targetLead.id, kind: 'request', round: 0 } } : {}),
             ...(signInWorkflowPrompt ? {
               promptOverride: signInWorkflowPrompt,
               signInWorkflowPrompt: true,
@@ -17872,13 +18296,20 @@ function createOwnedServer(options, stateDir, owner) {
           const routeReceipt = { autoRouted, autoRoutedFrom, autoRouteReason };
           const previousSignInWorkflow = signInWorkflowPrompt ? lead.signInWorkflow : undefined;
           if (signInWorkflowPrompt && lead.signInWorkflow) lead.signInWorkflow = null;
+          const undoTwinCycle = twinCycleId ? prepareTwinCycle(targetLead, text, twinCycleId) : null;
           const steered = targetLead === lead && body.busyAction === 'steer'
             ? steerLeadMessage(lead, text, body, request, routeReceipt, options) : null;
           const [result] = steered ? [await steered]
             : submitLeadMessages([targetLead], text, options, { request, routeReceipt }) || [];
           if (!result || result.saveFailed) {
             if (signInWorkflowPrompt && previousSignInWorkflow !== undefined) lead.signInWorkflow = previousSignInWorkflow;
+            undoTwinCycle?.();
             return queueSaveError(res);
+          }
+          if (twinCycleId) {
+            startTwinWork(targetLead, text, twinCycleId);
+            saveState();
+            broadcast('state');
           }
           return sendJson(res, result.queued ? 202 : 200, {
             ok: true,
@@ -19014,6 +19445,7 @@ function createOwnedServer(options, stateDir, owner) {
     computersStore,
     apiClient,
     store,
+    operatorAuth: operatorGate,
     microVmRuntime,
     fleetHubBridge,
     workerRestartVerifier,
@@ -19047,8 +19479,11 @@ function createOwnedServer(options, stateDir, owner) {
               return;
             }
             console.warn(`[teharness] WARNING: listening on ${boundAddress}, which other computers can reach. `
-              + 'The local API has no sign-in: anyone who can reach this address can run commands on this computer.');
+              + (operatorGate.mode === 'required'
+                ? 'Requests need the operator token, but it travels unencrypted over plain HTTP.'
+                : 'Sign-in is still in its transition period: anyone who can reach this address can run commands on this computer.'));
           }
+          operatorGate.setPort(actualPort);
           const delegationHost = ['::', '::1'].includes(boundAddress) ? '[::1]'
             : (['0.0.0.0', '127.0.0.1'].includes(boundAddress) ? '127.0.0.1' : null);
           workerHubUrl = delegationHost ? normalizeWorkerHubUrl(`http://${delegationHost}:${actualPort}`) : null;
@@ -19117,6 +19552,7 @@ function createOwnedServer(options, stateDir, owner) {
     clearInterval(remoteProbeTimer);
     healthLifetime.abort();
     workerRestartVerifier.stop();
+    operatorGate.close();
     doctorEngine.stop();
     await awaitBounded(Promise.all([
       passkeySharingManager.stop().catch(() => {}),
@@ -19252,7 +19688,7 @@ if (isDirectEntry()) {
   const execMode = args.includes('--live') ? 'live-cli' : undefined;
   const teciApiEnabled = args.includes('--teci-api') || process.env.TECI_API_ENABLED === '1';
 
-  const instance = createHarnessServer({ host, port, localLlmUrl, apiUrl, execMode, teciApiEnabled });
+  const instance = createHarnessServer({ host, port, localLlmUrl, apiUrl, execMode, teciApiEnabled, operatorAuth: 'policy' });
   instance.listen().then(({ url }) => {
     console.log(`[teharness-server] listening on ${url} (state=${instance.stateFile})`);
   }).catch((err) => {

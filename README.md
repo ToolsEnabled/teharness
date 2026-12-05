@@ -258,3 +258,12 @@ For private answers that can be entered in the terminal, use the existing TEVaul
 ```tevault-card
 {"title":"Application details","site":"example.org","kind":"answers","fields":[{"key":"reference","label":"Private reference","type":"secret"},{"key":"delivery","label":"Delivery preference","type":"select","options":["Email","Phone"]}]}
 ```
+
+**Where the TEVault key lives.** A new vault keeps its encryption key in the operating system's credential store on macOS (login Keychain) and Windows (DPAPI, bound to your Windows account) when that store answers without a prompt. Otherwise, and by default on Linux, the key is `vault.key` (mode 0600) beside `vault.enc`: agents reach TEVault headless over SSH, where the Linux Secret Service is usually locked, and a key held there would make the vault unreadable to them until someone signs in to the desktop. To use the Secret Service (GNOME Keyring, KWallet) on Linux anyway, set `TEVAULT_KEY_STORE=os` before the first use, or move an existing key:
+
+```bash
+teharness vault key-store status          # where the key is (never prints it)
+teharness vault key-store migrate --to os # or --to file; add --vault-dir <dir> for another vault
+```
+
+A migration copies the key, proves the vault opens with the copy, and only then removes the old one; if anything fails, nothing changes. When the OS store is locked or missing the key, TEVault reports it (`VAULT_KEYSTORE_LOCKED`) and never creates a new key over existing records. `TEVAULT_KEY_STORE=file` keeps keys in files everywhere. A key file that other OS users can read is refused until you run `chmod 600` on it (replace the key if others could have copied it).

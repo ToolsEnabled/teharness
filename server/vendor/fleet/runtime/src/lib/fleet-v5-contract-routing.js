@@ -704,7 +704,9 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
           continue;
         }
         if (!row) {
-          try { row = { key, ...write(key, { schema: 1, ...identity, computerId: id, binding: peer?.binding || 'local', phase: 'reserved', createdAt: now(), lastSeenAt: peer?.lastSeenAt || null, ...(decision ? { placement: decision } : {}),
+          const submitterScope = fleetWorkspaceScope.currentWorkspaceScope();
+          const retainedWorkspaceScope = submitterScope ? JSON.parse(JSON.stringify(submitterScope)) : null;
+          try { row = { key, ...write(key, { schema: 1, ...identity, computerId: id, binding: peer?.binding || 'local', phase: 'reserved', createdAt: now(), lastSeenAt: peer?.lastSeenAt || null, workspaceScope: retainedWorkspaceScope, ...(decision ? { placement: decision } : {}),
             ...(!isLocalComputerId(id) ? outputMeta : {}),
             ...(effortNow?.effortChoice ? { effort: { effortChoice: effortNow.effortChoice, productEffort: effortNow.productEffort } } : {}) }, 0) }; }
           catch (error) {
@@ -883,7 +885,17 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
       if (revives && hubBudget?.policy() && originalReservation) {
         reserveRoute(marked.value, safeRouteCount(originalReservation.count, 1));
       }
-      const result = await transport.call(peer, method, args);
+      // Security / Knowledge isolation (computers r2 MAJOR): routed resume/amend/answer must always run
+      // under the contract submitter's retained workspaceScope, NEVER the current caller's scope (or owner
+      // host Knowledge when an unscoped admin calls resume). Legacy route rows without recorded workspaceScope
+      // pass ownerKnowledgeAllowed:false on reviving mutations so host Knowledge can never attach blindly.
+      const hasRecordedScope = Object.prototype.hasOwnProperty.call(row.value, 'workspaceScope');
+      const retainedScope = hasRecordedScope
+        ? (row.value.workspaceScope ? fleetWorkspaceScope.normalizeWorkspaceScope(row.value.workspaceScope) : null)
+        : (revives ? { spaceId: null, ownerKnowledgeAllowed: false } : undefined);
+      const result = retainedScope === undefined
+        ? await transport.call(peer, method, args)
+        : await fleetWorkspaceScope.withRetainedWorkspaceScope(retainedScope, () => transport.call(peer, method, args));
       // Determinacy returns feedback, rather than a contract record.
       if (method === 'determinacy') write(row.key, { ...marked.value, pending: null, lastSeenAt: now() }, marked.revision);
       else remember(marked, result);
@@ -1105,8 +1117,8 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
     const running = scan();
     return { stop() { stopped = true; }, loops, running };
   }
-  async function review(args = {}) {
-    const view = await local.review(args);
+  async function review(args = {}, caller = undefined) {
+    const view = await local.review(args, caller);
     const contract = args?.contract;
     if (!view || typeof view !== 'object' || !contract || typeof contract !== 'object' || Array.isArray(contract)
         || contract.computerId !== undefined || typeof placement?.platforms !== 'function') {

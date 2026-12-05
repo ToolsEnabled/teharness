@@ -39,6 +39,8 @@ import { completionTimestamp, fmtDuration, shortToolName, toolNamesLine, toolSum
 import { createViewPasskeyClientBridge, readViewPasskeyConfig, writeViewPasskeyConfig } from '../server/lib/passkey-sharing.mjs';
 import { connectStateDir, readGrant } from '../server/lib/connect-pairing.mjs';
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
+import { candidateOperatorTokens, chooseOperatorToken, OPERATOR_TOKEN_ENV, saveHubCredential, tokenFingerprint, verifyHubHoldsToken } from '../server/lib/operator-auth.mjs';
+import { fetchRemoteOperatorToken } from '../server/lib/remote-tui.mjs';
 
 // Settings modal rows: Exec Mode, ACT Perm, Time Limit, Continue, Theme, MicroVM, Computers, Passkey, Fleet Std/Fast/Ship, Auto Compute.
 const SETTINGS_ROWS = 12;
@@ -64,6 +66,81 @@ const argVal = (flag, fallback = null) => {
 const hasFlag = (flag) => argv.includes(flag);
 
 const BASE_URL = (argVal('--url', process.env.TEHARNESS_URL || 'http://127.0.0.1:45280')).replace(/\/+$/, '');
+// Operator sign-in (server/lib/operator-auth.mjs). The launcher hands this terminal the hub's token in the
+// environment; it is read once and removed so programs started from here do not inherit it. Started on
+// its own, the terminal looks for a token that matches the fingerprint the hub publishes in /health.
+// A token is sent only after the hub has proved it holds it (fresh challenge, HMAC answer), and proved again
+// after every lost connection, because whatever answers on the port after a restart may not be the hub.
+// A refused token (401) is dropped and looked up again; for a hub reached through an SSH tunnel the launcher
+// names the saved credential (TEHARNESS_HUB_CREDENTIAL_KEY, "ssh:<host>:<port>"), and the terminal can ask
+// the remote computer for the current token over the same verified SSH route.
+const HUB_CREDENTIAL_KEY_ENV = 'TEHARNESS_HUB_CREDENTIAL_KEY';
+const hubAuth = {
+  envToken: String(process.env[OPERATOR_TOKEN_ENV] || '').trim() || null,
+  token: null, verified: false, rejected: false, pending: null, missUntil: 0, sshRetryAt: 0,
+  credentialKey: /^ssh:.+:\d{1,5}$/.test(String(process.env[HUB_CREDENTIAL_KEY_ENV] || '')) ? String(process.env[HUB_CREDENTIAL_KEY_ENV]) : null,
+};
+hubAuth.token = hubAuth.envToken;
+delete process.env[OPERATOR_TOKEN_ENV];
+delete process.env[HUB_CREDENTIAL_KEY_ENV];
+function hubAuthHeaders(extra = {}) {
+  return hubAuth.token && hubAuth.verified ? { ...extra, authorization: `Bearer ${hubAuth.token}` } : extra;
+}
+// Called with every hub answer: a 401 means the token is not (or no longer) this hub's.
+function noteHubStatus(status) {
+  if (status !== 401 || !hubAuth.token) return;
+  hubAuth.verified = false;
+  hubAuth.rejected = true;
+  hubAuth.missUntil = Math.max(hubAuth.missUntil, Date.now() + 5000);
+}
+// Called when the connection to the hub was lost: prove the hub again before the next request carries the token.
+function noteHubDisconnected() {
+  hubAuth.verified = false;
+}
+async function findHubToken() {
+  const res = await fetch(`${BASE_URL}/health`, { signal: AbortSignal.timeout(3000) });
+  const health = res.ok ? await res.json().catch(() => null) : null;
+  const stateDir = resolveHarnessStateDir();
+  const credentialKeys = hubAuth.credentialKey ? [hubAuth.credentialKey] : [];
+  const chosen = chooseOperatorToken(candidateOperatorTokens(BASE_URL, { stateDir, credentialKeys }), health);
+  if (chosen) return chosen.token;
+  const fingerprint = health?.operatorAuth?.fingerprint;
+  if (hubAuth.credentialKey && fingerprint && Date.now() >= hubAuth.sshRetryAt) {
+    hubAuth.sshRetryAt = Date.now() + 60_000;
+    const [, sshHost, remotePort] = /^ssh:(.+):(\d{1,5})$/.exec(hubAuth.credentialKey);
+    try {
+      const token = await fetchRemoteOperatorToken({ sshHost, remotePort: Number(remotePort) });
+      if (tokenFingerprint(token) === fingerprint) {
+        try { saveHubCredential(stateDir, hubAuth.credentialKey, token); } catch { /* still usable for this session */ }
+        return token;
+      }
+    } catch { /* the connection status shows the refusal */ }
+  }
+  return hubAuth.envToken;
+}
+async function ensureHubAuth() {
+  if ((hubAuth.token && hubAuth.verified) || Date.now() < hubAuth.missUntil) return;
+  hubAuth.pending ??= (async () => {
+    try {
+      if (hubAuth.rejected || !hubAuth.token) {
+        // A refused token fails the proof below (the hub does not hold it), so it is never sent again.
+        const found = await findHubToken();
+        hubAuth.rejected = false;
+        hubAuth.token = found || null;
+      }
+      hubAuth.verified = Boolean(hubAuth.token) && await verifyHubHoldsToken(BASE_URL, hubAuth.token);
+    } catch {
+      hubAuth.verified = false;
+    }
+    if (!hubAuth.verified) {
+      // Not proved: the hub may be down, or it restarted with a new token. Look the token up again next time.
+      hubAuth.rejected = true;
+      hubAuth.missUntil = Date.now() + (hubAuth.token ? 3000 : 30_000);
+    }
+    hubAuth.pending = null;
+  })();
+  await hubAuth.pending;
+}
 const SNAPSHOT_SIZE = argVal('--snapshot-ansi', null); // e.g. "168x46"
 const SNAPSHOT_VIEW = argVal('--view', 'leads');
 const SNAPSHOT_MODAL = argVal('--modal', null);
@@ -302,11 +379,12 @@ const EFFORT_BASES = ['auto', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'
 const EFFORT_LABELS = { auto: 'Auto', minimal: 'Min', low: 'Low', medium: 'Med', high: 'High', xhigh: 'XHigh', max: 'Max', ultra: 'Ultra', unlimited: '∞Unlim' };
 const SPEED_MODES = ['normal', 'fast', 'ultrafast'];
 const SPEED_LABELS = { normal: 'Normal', fast: 'Fast', ultrafast: 'Ultrafast' };
-// Fleet modes (all Fleet modes tune f(x)): Off, Native, Standard (auto), Efficient-Fast (fast), Max-Ship (ultrafast).
-const PARALLEL_LEVELS = ['off', 'native', 'normal', 'extra', 'max'];
-const PARALLEL_LABELS = { off: 'Off', native: 'Native', normal: 'Standard', extra: 'Efficient-Fast', max: 'Max-Ship' };
-const PARALLEL_COMPACT_LABELS = { off: 'Off', native: 'Native', normal: 'Standard', extra: 'Eff-Fast', max: 'Max-Ship' };
-const DEFAULT_PARALLEL_CAPS = { off: 0, native: 1, normal: null, extra: null, max: null };
+// Fleet modes (all Fleet modes tune f(x)): Off, Native, Standard (auto), Efficient-Fast (fast), Max-Ship (ultrafast),
+// Twin (Standard sizing plus a hidden twin lead that works alongside each lead and checks its answers).
+const PARALLEL_LEVELS = ['off', 'native', 'normal', 'extra', 'max', 'twin'];
+const PARALLEL_LABELS = { off: 'Off', native: 'Native', normal: 'Standard', extra: 'Efficient-Fast', max: 'Max-Ship', twin: 'Twin' };
+const PARALLEL_COMPACT_LABELS = { off: 'Off', native: 'Native', normal: 'Standard', extra: 'Eff-Fast', max: 'Max-Ship', twin: 'Twin' };
+const DEFAULT_PARALLEL_CAPS = { off: 0, native: 1, normal: null, extra: null, max: null, twin: null };
 const SPEED_TIER_LABELS = { standard: 'Std', fast: 'Fast', ultrafast: 'Ultra' };
 const PROVIDER_ORDER = ['antigravity', 'codex', 'grok', 'claude', 'teci'];
 const FALLBACK_PROVIDER_MODELS = {
@@ -378,9 +456,9 @@ const SLASH_COMMANDS = [
   { cmd: '/settings',  args: '[k] [v]',  desc: 'Exec mode, ACT perm, time limit, continue, fleet caps (fleet standard|fast|max-ship <f(x)|1..512>)' },
   { cmd: '/theme',     args: '[dark|light]', desc: 'Switch Dark ⇄ Light color theme' },
   { cmd: '/effort',    args: '[level]',  desc: 'Set vendor effort level for active model' },
-  { cmd: '/fleet',     args: '[off|native|standard|fast|max-ship|12f|sync]', desc: 'Open Computers & Fleet modal, set Fleet f(x) mode, cap (#f), or sync FRA' },
-  { cmd: '/size',      args: '[off|native|standard|fast|max-ship|12f]', desc: 'Alias for /fleet' },
-  { cmd: '/parallel',  args: '[off|native|standard|fast|max-ship|12f]', desc: 'Alias for /fleet' },
+  { cmd: '/fleet',     args: '[off|native|standard|fast|max-ship|twin|12f|sync]', desc: 'Open Computers & Fleet modal, set Fleet f(x) mode, cap (#f), or sync FRA' },
+  { cmd: '/size',      args: '[off|native|standard|fast|max-ship|twin|12f]', desc: 'Alias for /fleet' },
+  { cmd: '/parallel',  args: '[off|native|standard|fast|max-ship|twin|12f]', desc: 'Alias for /fleet' },
   { cmd: '/fast',      args: '[on|off]', desc: 'Toggle Fast on supported models' },
   { cmd: '/ultrafast', args: '[on|off]', desc: 'Toggle Ultrafast on supported Codex models' },
   { cmd: '/sidebar',   args: '',         desc: 'Pull left sidebar in/out (Ctrl+B · Alt+L)' },
@@ -2182,7 +2260,7 @@ function parallelismText(level, compact = false) {
   if (norm === 'off' || norm === 'native') return label;
   const cap = getParallelismCaps()[norm];
   if (cap === null || cap === undefined) return label;
-  const shortBase = norm === 'normal' ? 'Std' : norm === 'extra' ? 'Fast' : 'Ship';
+  const shortBase = norm === 'normal' ? 'Std' : norm === 'extra' ? 'Fast' : norm === 'twin' ? 'Twin' : 'Ship';
   return compact ? `${shortBase}·${cap}` : `${label} · ${cap}`;
 }
 
@@ -2195,6 +2273,7 @@ function parallelismToast(level) {
   if (norm === 'normal') return `Fleet → Standard (${capNote}) · everyday auto workflow + hooks`;
   if (norm === 'extra') return `Fleet → Efficient-Fast (${capNote}) · parallel fan-out across devices`;
   if (norm === 'max') return `Fleet → Max-Ship (${capNote}) · frenzy mode across all devices (high usage)`;
+  if (norm === 'twin') return `Fleet → Twin (${capNote}) · a twin lead works alongside each lead and checks its answers`;
   return `Fleet → ${parallelismText(norm)}`;
 }
 
@@ -2240,7 +2319,7 @@ async function setLeadSpeedTier(lead, nextTier) {
 async function setFleetSelection(value) {
   const choice = parseFleetSelection(value, getLeadParallelism(targetLeadForComposer()));
   if (!choice) {
-    setToast('Usage: /fleet [off|native|standard|efficient-fast|max-ship|12f]', 'amber', 3200);
+    setToast('Usage: /fleet [off|native|standard|efficient-fast|max-ship|twin|12f]', 'amber', 3200);
     return;
   }
   await patchSettingsAction(choice, choice.fleetCustomLimit
@@ -3388,9 +3467,10 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
   timer?.unref?.();
   let res;
   try {
+    if (!((hubAuth.token && hubAuth.verified) || Date.now() < hubAuth.missUntil)) await ensureHubAuth();
     res = await request(`${BASE_URL}${ep}`, {
       method,
-      headers: body !== undefined ? { 'content-type': 'application/json', ...headers } : headers,
+      headers: hubAuthHeaders(body !== undefined ? { 'content-type': 'application/json', ...headers } : headers),
       body: body !== undefined ? JSON.stringify(body) : undefined,
       ...(ctrl ? { signal: ctrl.signal } : {}),
     });
@@ -3402,6 +3482,7 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
   } finally {
     if (timer) clearTimeout(timer);
   }
+  noteHubStatus(res.status);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw Object.assign(new Error(data.message || data.error || `HTTP ${res.status}`), { status: res.status, code: data.error });
   if (body?.requestId && data.ok !== true) throw new Error('The send receipt could not be read. Retry the same message.');
@@ -3424,7 +3505,9 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
 async function vaultCall(ep = '/api/vault', method = 'GET', body = undefined) {
   const headers = { 'X-TEHarness-Vault': '1' };
   if (body !== undefined) headers['content-type'] = 'application/json';
-  const res = await fetch(`${BASE_URL}${ep}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  await ensureHubAuth();
+  const res = await fetch(`${BASE_URL}${ep}`, { method, headers: hubAuthHeaders(headers), body: body === undefined ? undefined : JSON.stringify(body) });
+  noteHubStatus(res.status);
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.ok !== true) throw new Error(data.message || data.error || `HTTP ${res.status}`);
   return data;
@@ -3826,7 +3909,9 @@ async function handleLoginsCommand(parts) {
 
 async function fetchTelogins() {
   try {
-    const res = await fetch(`${BASE_URL}/api/telogins`);
+    await ensureHubAuth();
+    const res = await fetch(`${BASE_URL}/api/telogins`, { headers: hubAuthHeaders() });
+    noteHubStatus(res.status);
     if (!res.ok) return;
     const data = await res.json().catch(() => null);
     if (data && typeof data === 'object') {
@@ -3955,9 +4040,12 @@ async function fetchOlderMessages(leadId, history) {
   history.pending = true;
   try {
     const params = new URLSearchParams({ before, limit: HISTORY_PAGE_SIZE });
+    await ensureHubAuth();
     const res = await fetch(`${BASE_URL}/api/leads/${encodeURIComponent(leadId)}/messages?${params}`, {
+      headers: hubAuthHeaders(),
       signal: AbortSignal.timeout(10000),
     });
+    noteHubStatus(res.status);
     if (!res.ok) return;
     const page = await res.json();
     if (olderMessagesByLead.get(leadId) !== history || !page.ok || !Array.isArray(page.messages) ||
@@ -3992,10 +4080,17 @@ function clearSseTimers() {
 function connectSse() {
   if (ui.closing) return;
   clearSseTimers();
+  if (!(hubAuth.token && hubAuth.verified) && Date.now() >= hubAuth.missUntil) {
+    // Find the hub's token (and have the hub prove it holds it) first, so the stream does not start with a
+    // refused request or send the token to whatever took over the port.
+    void ensureHubAuth().then(() => connectSse());
+    return;
+  }
   let disconnected = false;
   const reconnect = (delayMs = 2000) => {
     if (disconnected || ui.closing) return;
     disconnected = true;
+    noteHubDisconnected();
     clearSseTimers();
     ui.connected = false;
     scheduleRender();
@@ -4016,7 +4111,7 @@ function connectSse() {
     }
     sseForceFullResync = false;
     const transport = u.protocol === 'https:' ? https : http;
-    const req = transport.get(u, { headers: { accept: 'text/event-stream' } }, (res) => {
+    const req = transport.get(u, { headers: hubAuthHeaders({ accept: 'text/event-stream' }) }, (res) => {
       if (sseConnectTimer) { clearTimeout(sseConnectTimer); sseConnectTimer = null; }
       const bumpInactivity = () => {
         if (sseInactivityTimer) clearTimeout(sseInactivityTimer);
@@ -4030,6 +4125,7 @@ function connectSse() {
       // A broken socket closes an established response without emitting 'end'.
       res.once('close', () => reconnect());
       if (res.statusCode !== 200 || !/^text\/event-stream\b/i.test(res.headers['content-type'] || '')) {
+        noteHubStatus(res.statusCode);
         res.destroy();
         reconnect();
         return;
@@ -4802,6 +4898,7 @@ function ensureViewPasskeyBridge() {
     const stableIdentity = localViewComputerIdentity();
     viewPasskeyBridge = createViewPasskeyClientBridge({
       hubUrl: BASE_URL,
+      hubHeaders: () => hubAuthHeaders(),
       ...stableIdentity,
       getConfig: () => viewPasskeyCfg,
       onTouchChange: ({ touchRequired, touchLine }) => {
@@ -11772,7 +11869,35 @@ function buildFrame(rawW, rawH) {
   else if (ui.view === 'diffs') centerRes = renderDiffsView(centerW, bodyH, bodyStartRow, leftW);
   else if (ui.view === 'offload') centerRes = renderOffloadView(centerW, bodyH, bodyStartRow, leftW);
   else if (ui.view === 'system') centerRes = renderSystemView(centerW, bodyH, bodyStartRow, leftW);
-  else if (ui.view === 'hero') centerRes = renderHeroView(centerW, bodyH, bodyStartRow, leftW);
+  else if (ui.view === 'hero') {
+    if (
+      !SNAPSHOT_SIZE
+      && heroViewCache
+      && heroViewCache.W === centerW
+      && heroViewCache.H === bodyH
+      && heroViewCache.startRow === bodyStartRow
+      && heroViewCache.colOffset === leftW
+      && heroViewCache.animTimeMs === ui.heroTimeMs
+      && heroViewCache.theme === ui.theme
+      && heroViewCache.server === ui.server
+    ) {
+      centerRes = { lines: heroViewCache.lines.slice(), localHits: heroViewCache.localHits };
+    } else {
+      const rendered = renderHeroView(centerW, bodyH, bodyStartRow, leftW);
+      heroViewCache = {
+        W: centerW,
+        H: bodyH,
+        startRow: bodyStartRow,
+        colOffset: leftW,
+        animTimeMs: ui.heroTimeMs,
+        theme: ui.theme,
+        server: ui.server,
+        lines: rendered.lines.slice(),
+        localHits: rendered.localHits,
+      };
+      centerRes = rendered;
+    }
+  }
   else if (away.digest) centerRes = away.draw(centerW, bodyH, ui.server?.leads || [],
     { renderCard, padCell, wrapWords, cellLen, colors: C, muted: RD.muted, bold: BOLD }, needsAttention(ui.server));
   else centerRes = renderMainLeadsView(centerW, bodyH, bodyStartRow, leftW);
@@ -11837,14 +11962,23 @@ function syncHeroTimer() {
   }
 }
 
+let heroViewCache = null;
+let stdoutBackpressured = false;
+let renderDeferredForDrain = false;
+
 function scheduleRender(forceFull = false) {
   syncComposerDraft();
   syncHeroTimer();
   if (forceFull) {
     lastRenderedLines = [];
     lastRenderedDims = '';
+    heroViewCache = null;
   }
   if (renderQueued || ui.closing || SNAPSHOT_SIZE) return;
+  if (stdoutBackpressured) {
+    renderDeferredForDrain = true;
+    return;
+  }
   renderQueued = true;
   setImmediate(() => {
     renderQueued = false;
@@ -11854,6 +11988,10 @@ function scheduleRender(forceFull = false) {
 
 function renderLive() {
   if (ui.closing || terminalSuspended) return;
+  if (stdoutBackpressured) {
+    renderDeferredForDrain = true;
+    return;
+  }
   const W = process.stdout.columns || 120;
   const H = process.stdout.rows || 36;
   const lines = buildFrame(W, H);
@@ -11872,7 +12010,17 @@ function renderLive() {
   lastRenderedLines = lines;
   lastRenderedDims = dims;
   const prefix = fullRedraw ? '\x1b[?2026h\x1b[?7l\x1b[?25l\x1b[2J' : '\x1b[?2026h\x1b[?7l\x1b[?25l';
-  process.stdout.write(`${prefix}${out}\x1b[?7h\x1b[?2026l`);
+  const ok = process.stdout.write(`${prefix}${out}\x1b[?7h\x1b[?2026l`);
+  if (ok === false && !stdoutBackpressured) {
+    stdoutBackpressured = true;
+    process.stdout.once('drain', () => {
+      stdoutBackpressured = false;
+      if (renderDeferredForDrain && !ui.closing) {
+        renderDeferredForDrain = false;
+        scheduleRender();
+      }
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------

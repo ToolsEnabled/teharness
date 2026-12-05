@@ -34,6 +34,7 @@ Usage:
   teharness connect --pair-only           Pair and exit
   teharness connect --status              Show whether this computer is connected (never prints the credential)
   teharness connect --disconnect          Forget this computer's Connect credential and saved remote hub
+  teharness connect network <command>     Private device network: join | status | leave (see connect network --help)
 
 Options:
   --name <name>          Name shown for this computer (default: its hostname)
@@ -94,7 +95,12 @@ function openBrowser(url) {
   try { spawn(cmd, args, { stdio: 'ignore', detached: true }).on('error', () => {}).unref(); } catch { /* the link is printed */ }
 }
 
-export async function runConnectCommand(argv, { stdout = process.stdout, stderr = process.stderr, launchTui = null } = {}) {
+export async function runConnectCommand(argv, { stdout = process.stdout, stderr = process.stderr, launchTui = null,
+  tunnelOperatorToken = null } = {}) {
+  if (argv[0] === 'network') {
+    const { runConnectNetworkCommand } = await import('./connect-network-command.mjs');
+    return runConnectNetworkCommand(argv.slice(1), { stdout, stderr });
+  }
   const opts = parse([...argv]);
   if (opts.help) { stdout.write(HELP); return 0; }
   const stateDir = connectStateDir();
@@ -129,7 +135,9 @@ export async function runConnectCommand(argv, { stdout = process.stdout, stderr 
       const tunnel = await openSshHubTunnel({ sshHost: target.display, remotePort, localPort });
       try {
         const tuiArgs = opts.sharePasskey === true ? ['--share-passkey'] : (opts.sharePasskey === false ? ['--no-share-passkey'] : []);
-        return await launchTui(tunnel.url, tuiArgs);
+        const operatorToken = typeof tunnelOperatorToken === 'function'
+          ? await tunnelOperatorToken(tunnel.url, tunnel.sshHost, tunnel.remotePort) : null;
+        return await launchTui(tunnel.url, tuiArgs, { operatorToken });
       } finally {
         await tunnel.stop();
       }
@@ -228,7 +236,7 @@ export async function runConnectCommand(argv, { stdout = process.stdout, stderr 
     try {
       proxy = await createConnectHubProxy({ host, peerSelector: opts.peer || null });
       const tuiArgs = opts.sharePasskey === true ? ['--share-passkey'] : (opts.sharePasskey === false ? ['--no-share-passkey'] : []);
-      return await launchTui(proxy.url, tuiArgs);
+      return await launchTui(proxy.url, tuiArgs, { operatorToken: proxy.operatorToken });
     } finally {
       if (proxy) await proxy.close().catch(() => {});
       await host.stop().catch(() => {});

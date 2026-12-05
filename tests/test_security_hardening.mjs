@@ -38,12 +38,14 @@ test('only loopback addresses count as local bind hosts', () => {
 test('the hub refuses to listen on a network address unless the operator opts in', async (t) => {
   for (const host of ['0.0.0.0', '::', '192.0.2.10']) {
     const dir = tempDir(t, 'teharness-bind-');
+    // Start from a port nothing else holds, so the check after the refusal measures this hub only
+    // (another service on a randomly picked port made this test fail on the base release too).
     let port;
     do port = 45000 + Math.floor(Math.random() * 500); while (!(await portIsFree(port)));
     const hub = createHarnessServer({ stateDir: dir, host, port, execMode: 'preview', allowNetworkBind: false });
     await assert.rejects(hub.listen(), (err) => {
       assert.equal(err.code, 'NETWORK_BIND_REFUSED');
-      assert.match(err.message, /no sign-in/);
+      assert.match(err.message, /plain HTTP/);
       assert.match(err.message, /TEHARNESS_ALLOW_NETWORK_BIND=1/);
       return true;
     }, host);

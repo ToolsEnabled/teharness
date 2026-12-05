@@ -166,6 +166,8 @@ function validateHubProxyPath(rawPath) {
   const normalized = path.posix.normalize(rawPath);
   if (normalized !== rawPath || normalized.includes('..')) return null;
   if (normalized === '/api/events') return { rejected: 400, error: 'sse_stream_unsupported' };
+  // Browser sign-in codes and the sign-in policy belong to the people at this computer, not to a peer.
+  if (normalized === '/api/operator' || normalized.startsWith('/api/operator/')) return null;
   if (normalized !== '/health' && !normalized.startsWith('/api/')) return null;
   return { path: normalized };
 }
@@ -197,9 +199,13 @@ function passkeyTargetCapability({ platform = process.platform, env = process.en
  * /teharness/v1/hub/* so a remote client can run its TUI 100% locally over the encrypted Connect relay.
  */
 export function createMachineBridge({ allowWork = false, folder = null, name = os.hostname(), env = process.env,
-  spawnImpl = spawn, hubUrl = null, fetchImpl = globalThis.fetch, passkeyShare = null,
+  spawnImpl = spawn, hubUrl = null, hubAuthorization = null, fetchImpl = globalThis.fetch, passkeyShare = null,
   platform = process.platform, pythonBin = 'python3' } = {}) {
   const resolveHubOrigin = () => normalizeLoopbackHubOrigin(typeof hubUrl === 'function' ? hubUrl() : hubUrl);
+  const resolveHubAuthorization = () => {
+    const value = typeof hubAuthorization === 'function' ? hubAuthorization() : hubAuthorization;
+    return typeof value === 'string' && /^Bearer thop_[A-Za-z0-9_-]{43}$/.test(value) ? value : null;
+  };
   const resolvePasskeyConfig = () => {
     const raw = typeof passkeyShare === 'function' ? passkeyShare() : passkeyShare;
     if (!raw) return { enabled: false, allowedTargets: [] };
@@ -528,6 +534,10 @@ export function createMachineBridge({ allowWork = false, folder = null, name = o
       if (!checked) return json(403, { error: 'hub_path_forbidden' });
       if (checked.rejected) return json(checked.rejected, { error: checked.error });
       const fwdHeaders = { origin };
+      // The peer was authenticated by the sealed relay handshake; this computer's hub token is added here
+      // and never travels to the peer. Anything the peer sent as authorization is not forwarded.
+      const hubAuth = resolveHubAuthorization();
+      if (hubAuth) fwdHeaders.authorization = hubAuth;
       const rawInHeaders = init.headers || {};
       const readHeader = (k) => {
         if (typeof rawInHeaders.get === 'function') return rawInHeaders.get(k);

@@ -1,7 +1,10 @@
 // Encrypted local store. AES-256-GCM over one JSON document; the key comes from
-// a key file (default, created 0600 on first use) or a passphrase file (scrypt).
-// No desktop keyring, no network. Primitives are node:crypto only (scrypt,
-// AES-256-GCM, SHA-256), the same family 1.0.50's NOTICE lists.
+// the operating system's credential store (macOS Keychain, Windows DPAPI, or the
+// Linux Secret Service when opted in), a key file (created 0600 on first use; the
+// fallback, and the default on Linux), or a passphrase file (scrypt). Where the
+// key lives and how it moves between places: key-store.js. No network.
+// Primitives are node:crypto only (scrypt, AES-256-GCM, SHA-256), the same
+// family 1.0.50's NOTICE lists.
 //
 // Ported from the 1.0.50 vault's *behaviour*, which the app implements outside
 // the open-source tree (tools/secrets.ps1 on Windows, a keyring helper on
@@ -13,6 +16,10 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { emptyDoc, migrateV1, downgradeToV1, isIdentityCookie, isDomainCookie, validLabel, SCHEMA } from './accounts.js';
+import {
+  DPAPI_BLOB, KEYSTORE_MARKER, keyIdOf, keyStorePolicy, newVaultUsesOsStore, osKeyStore, readKeyStoreMarker,
+  validKeyText, vaultIdOf, writeKeyStoreMarker,
+} from './key-store.js';
 
 // The AAD names the envelope format. Schema 1 (TEVault 0.1.x) used
 // 'teaa-vault store v1' and still opens with it. Schema 2 (several accounts per
@@ -58,9 +65,9 @@ export function defaultHome(env = process.env) {
   return userVault;
 }
 
-// Atomic 0600 write: temporary file, fsync, rename, fsync of the folder.
-// Read the key file only as a private regular file of this user: no symlink is followed, a file owned by
-// someone else is refused, and a group/world-accessible key is narrowed to 0600 before use.
+// Read the key file only as a private regular file of this user: no symlink is followed, and a file owned
+// by someone else or readable by other OS users is refused (VAULT_KEY_NOT_PRIVATE). A loose key is not
+// narrowed and used: it may already have been copied, so the owner fixes the mode and rotates.
 export function readPrivateKeyFile(file) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
@@ -70,7 +77,9 @@ export function readPrivateKeyFile(file) {
       if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
         throw Object.assign(new Error('The vault key belongs to another user.'), { code: 'VAULT_KEY_NOT_PRIVATE' });
       }
-      if (st.mode & 0o077) fs.fchmodSync(fd, 0o600);
+      if (st.mode & 0o077) {
+        throw Object.assign(new Error(`The vault key can be read by other OS users (mode ${(st.mode & 0o777).toString(8)}).`), { code: 'VAULT_KEY_NOT_PRIVATE' });
+      }
     }
     return fs.readFileSync(fd, 'utf8');
   } finally {
@@ -78,6 +87,7 @@ export function readPrivateKeyFile(file) {
   }
 }
 
+// Atomic 0600 write: temporary file, fsync, rename, fsync of the folder.
 export function writePrivate(file, data) {
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
@@ -124,7 +134,7 @@ const sha256 = buf => crypto.createHash('sha256').update(buf).digest('hex');
 const fail = (code, message = 'The vault could not be migrated safely; nothing was changed.') => Object.assign(new Error(message), { code });
 
 export class Store {
-  constructor(home, env = process.env) {
+  constructor(home, env = process.env, options = null) {
     this.home = home;
     this.env = env;
     fs.mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -135,13 +145,15 @@ export class Store {
     this._pass = null;
     this._salt = null;
     this._readCache = null;
+    this._lockDepth = 0;
+    this._sharedOsKeyCache = options?.osKeyCache instanceof Map ? options.osKeyCache : null;
   }
 
   // { ok, key, kdf } or { ok:false, code }. The first run creates a key file;
   // an existing store whose key file is gone is KEY_MISSING, never a fresh key
   // (a fresh key would make the existing records unreadable and then let the
   // next save overwrite them).
-  resolveKey() {
+  resolveKey(_again = false) {
     const exists = fs.existsSync(this.file);
     const passFile = this.env.TEAA_VAULT_PASSPHRASE_FILE || this.env.TEVAULT_PASSPHRASE_FILE;
     if (passFile) {
@@ -161,16 +173,234 @@ export class Store {
       }
       return { ok: true, key: this._key, kdf: { kdf: 'scrypt', salt } };
     }
-    const keyFile = this.env.TEAA_VAULT_KEY_FILE || this.env.TEVAULT_KEY_FILE || path.join(this.home, 'vault.key');
+    // An explicitly named key file is always used as a file. Otherwise vault.keystore.json says where the key
+    // lives (key-store.js); without it the key is vault.key, as in every earlier version.
+    const explicitKeyFile = this.env.TEAA_VAULT_KEY_FILE || this.env.TEVAULT_KEY_FILE || '';
+    const keyFile = explicitKeyFile || path.join(this.home, 'vault.key');
+    let marker = null;
+    if (!explicitKeyFile) {
+      try { marker = readKeyStoreMarker(this.home); } catch (e) { return { ok: false, code: e.code || 'VAULT_KEYSTORE_MARKER_INVALID' }; }
+      if (marker?.backend === 'os') return this._osKey(marker);
+    }
     if (!fs.existsSync(keyFile)) {
-      if (exists) return { ok: false, code: 'VAULT_KEY_MISSING' };
-      writePrivate(keyFile, crypto.randomBytes(32).toString('base64') + '\n');
+      if (exists || _again) return { ok: false, code: 'VAULT_KEY_MISSING' };
+      const made = this._firstKey(keyFile, { tryOs: !explicitKeyFile && !marker, explicit: Boolean(explicitKeyFile) });
+      if (!made.ok) return made;
+      return this.resolveKey(true);
     }
     let key;
     try { key = Buffer.from(readPrivateKeyFile(keyFile).trim(), 'base64'); }
     catch (e) { return { ok: false, code: e.code === 'VAULT_KEY_NOT_PRIVATE' ? e.code : 'VAULT_KEY_MISSING' }; }
     if (key.length !== 32) return { ok: false, code: 'VAULT_KEY_INVALID' };
     return { ok: true, key, kdf: { kdf: 'keyfile' } };
+  }
+
+  // The first key of a new vault, made under the vault lock so that two processes opening a new vault at the same
+  // time cannot each make a key (the vault would be sealed with one and the other kept, losing its records).
+  // Re-checked under the lock; returns { ok } and the caller reads whatever key now exists.
+  _firstKey(keyFile, { tryOs, explicit }) {
+    let unlock;
+    try { unlock = this.lock(); } catch (e) { return { ok: false, code: e.code || 'VAULT_BUSY' }; }
+    try {
+      if (fs.existsSync(this.file) || fs.existsSync(keyFile)) return { ok: true };
+      if (!explicit) {
+        let marker;
+        try { marker = readKeyStoreMarker(this.home); } catch (e) { return { ok: false, code: e.code || 'VAULT_KEYSTORE_MARKER_INVALID' }; }
+        if (marker?.backend === 'os') return { ok: true };
+        if (marker) tryOs = false;
+      }
+      if (tryOs) {
+        const created = this._createKey(keyFile);
+        if (created) return created.ok ? { ok: true } : created;
+      }
+      if (!fs.existsSync(keyFile)) writePrivate(keyFile, crypto.randomBytes(32).toString('base64') + '\n');
+      return { ok: true };
+    } finally { unlock(); }
+  }
+
+  _keyStore() {
+    return osKeyStore(this.env, this.home, this._keyStoreOptions || {});
+  }
+
+  _clearSharedOsKeyCache() {
+    if (!this._sharedOsKeyCache) return;
+    const prefix = `${path.resolve(this.home)}:`;
+    for (const k of this._sharedOsKeyCache.keys()) {
+      if (k.startsWith(prefix)) this._sharedOsKeyCache.delete(k);
+    }
+  }
+
+  // Key held by the OS store. Cached per instance and (when configured via options.osKeyCache, e.g. vault-ui)
+  // at process level per vault home + marker/DPAPI stamp so repeated HTTP requests never re-spawn PowerShell/Keychain.
+  // A locked or missing item is reported; a new key is never made here.
+  _osKey(marker) {
+    let blobStamp = '';
+    if (marker.provider === 'dpapi') {
+      try {
+        const st = fs.statSync(path.join(this.home, DPAPI_BLOB));
+        blobStamp = `:${st.mtimeMs}:${st.size}`;
+      } catch {
+        blobStamp = ':missing';
+      }
+    }
+    const ident = `${marker.provider}:${marker.id}:${marker.keyId}${blobStamp}`;
+    if (this._osKeyCache?.ident === ident) return { ok: true, key: this._osKeyCache.key, kdf: { kdf: 'keyfile' } };
+    const sharedKey = this._sharedOsKeyCache ? `${path.resolve(this.home)}:${ident}` : null;
+    if (sharedKey && this._sharedOsKeyCache.has(sharedKey)) {
+      const cached = this._sharedOsKeyCache.get(sharedKey);
+      this._osKeyCache = { ident, key: cached };
+      return { ok: true, key: cached, kdf: { kdf: 'keyfile' } };
+    }
+    const os = this._keyStore();
+    if (!os || os.name !== marker.provider) return { ok: false, code: 'VAULT_KEYSTORE_UNAVAILABLE' };
+    const got = os.lookup(marker.id);
+    if (!got.ok) {
+      this._clearSharedOsKeyCache();
+      return { ok: false, code: got.code || 'VAULT_KEYSTORE_UNAVAILABLE' };
+    }
+    if (!validKeyText(got.secret)) {
+      this._clearSharedOsKeyCache();
+      return { ok: false, code: 'VAULT_KEY_INVALID' };
+    }
+    if (keyIdOf(got.secret) !== marker.keyId) {
+      this._clearSharedOsKeyCache();
+      return { ok: false, code: 'VAULT_KEY_MISMATCH' };
+    }
+    const key = Buffer.from(got.secret.trim(), 'base64');
+    this._osKeyCache = { ident, key };
+    if (sharedKey) {
+      this._clearSharedOsKeyCache();
+      this._sharedOsKeyCache.set(sharedKey, key);
+    }
+    return { ok: true, key, kdf: { kdf: 'keyfile' } };
+  }
+
+  // First key of a new vault (no vault.enc, no key file, no marker). Under the key-store policy the key goes to
+  // the OS store when that store answers now without a prompt and reads the key back; otherwise null (the caller
+  // writes vault.key, recording why when the OS store was tried). Policy "os" refuses instead of falling back.
+  _createKey(keyFile) {
+    let policy;
+    try { policy = keyStorePolicy(this.env); } catch (e) { return { ok: false, code: e.code }; }
+    const platform = this._keyStoreOptions?.platform || process.platform;
+    if (!newVaultUsesOsStore(policy, platform)) return null;
+    const os = this._keyStore();
+    const refuse = (code) => (policy === 'os' ? { ok: false, code } : null);
+    if (!os) return refuse('VAULT_KEYSTORE_UNAVAILABLE');
+    const probe = os.probe();
+    if (!probe.ok) {
+      if (policy === 'os') return { ok: false, code: probe.code || 'VAULT_KEYSTORE_UNAVAILABLE' };
+      writePrivate(keyFile, crypto.randomBytes(32).toString('base64') + '\n');
+      writeKeyStoreMarker(this.home, { backend: 'file', fallback: { tried: os.name, code: probe.code || 'VAULT_KEYSTORE_UNAVAILABLE', at: new Date().toISOString() } });
+      return null;
+    }
+    const text = crypto.randomBytes(32).toString('base64') + '\n';
+    const id = vaultIdOf(this.home);
+    const stored = os.store(id, text);
+    const back = stored.ok ? os.lookup(id) : stored;
+    if (!back.ok || back.secret?.trim() !== text.trim()) {
+      try { os.clear(id); } catch { /* nothing usable was stored */ }
+      return refuse(back.code || 'VAULT_KEYSTORE_UNAVAILABLE');
+    }
+    writeKeyStoreMarker(this.home, { backend: 'os', provider: os.name, id, keyId: keyIdOf(text), createdAt: new Date().toISOString() });
+    this._osKeyCache = null; this._clearSharedOsKeyCache();
+    return this._osKey(readKeyStoreMarker(this.home));
+  }
+
+  // Where this vault's key is: counts and names only, never the key.
+  keyStoreStatus() {
+    let marker = null;
+    let markerError = null;
+    try { marker = readKeyStoreMarker(this.home); } catch (e) { markerError = e.code; }
+    const explicitKeyFile = this.env.TEAA_VAULT_KEY_FILE || this.env.TEVAULT_KEY_FILE || '';
+    const passFile = this.env.TEAA_VAULT_PASSPHRASE_FILE || this.env.TEVAULT_PASSPHRASE_FILE || '';
+    let policy = null;
+    try { policy = keyStorePolicy(this.env); } catch (e) { policy = e.code; }
+    return {
+      ok: !markerError,
+      backend: passFile ? 'passphrase' : explicitKeyFile ? 'file' : (marker?.backend || 'file'),
+      provider: marker?.backend === 'os' ? marker.provider : null,
+      explicitKeyFile: Boolean(explicitKeyFile),
+      keyFilePresent: fs.existsSync(explicitKeyFile || path.join(this.home, 'vault.key')),
+      vaultPresent: fs.existsSync(this.file),
+      policy,
+      fallback: marker?.fallback || null,
+      ...(markerError ? { code: markerError } : {}),
+    };
+  }
+
+  // Move the key between the key file and the OS store without losing the vault. Under the vault lock:
+  //  1. read the current key and open vault.enc with it (refuse if it does not open);
+  //  2. write the key to the target and read it back;
+  //  3. switch vault.keystore.json, then open vault.enc again through a fresh reader that uses only the target;
+  //  4. only then remove the old copy. Any failure before 4 restores the previous marker and removes the new copy.
+  // Returns names and counts only.
+  migrateKeyStore(to) {
+    if (!['os', 'file'].includes(to)) throw fail('VAULT_KEYSTORE_TARGET_INVALID', 'Choose --to os or --to file.');
+    if (this.env.TEAA_VAULT_KEY_FILE || this.env.TEVAULT_KEY_FILE || this.env.TEAA_VAULT_PASSPHRASE_FILE || this.env.TEVAULT_PASSPHRASE_FILE) {
+      throw fail('VAULT_KEYSTORE_EXPLICIT', 'This vault uses an explicitly named key or passphrase file; it is not moved.');
+    }
+    const unlock = this.lock();
+    try {
+      const before = readKeyStoreMarker(this.home);
+      const from = before?.backend === 'os' ? 'os' : 'file';
+      if (from === to) return { ok: true, changed: false, backend: to, provider: before?.provider || null };
+      const current = this.resolveKey();
+      if (!current.ok) throw fail(current.code, 'The current key could not be read; nothing was changed.');
+      const keyText = `${current.key.toString('base64')}\n`;
+      const exists = fs.existsSync(this.file);
+      const proof = exists ? sha256(Buffer.from(JSON.stringify(unseal(fs.readFileSync(this.file, 'utf8'), current.key)))) : null;
+      const keyFile = path.join(this.home, 'vault.key');
+      const os = this._keyStore();
+      if (!os) throw fail('VAULT_KEYSTORE_UNAVAILABLE', 'This platform has no supported OS credential store.');
+      const reopen = () => {
+        const fresh = new Store(this.home, this.env);
+        fresh._keyStoreOptions = this._keyStoreOptions;
+        const k = fresh.resolveKey();
+        if (!k.ok || !k.key.equals(current.key)) return false;
+        return !exists || sha256(Buffer.from(JSON.stringify(unseal(fs.readFileSync(this.file, 'utf8'), k.key)))) === proof;
+      };
+      const restore = () => {
+        if (before) writeKeyStoreMarker(this.home, before);
+        else try { fs.unlinkSync(path.join(this.home, KEYSTORE_MARKER)); } catch { /* none */ }
+        this._osKeyCache = null; this._clearSharedOsKeyCache();
+      };
+      if (to === 'os') {
+        const probe = os.probe();
+        if (!probe.ok) throw fail(probe.code || 'VAULT_KEYSTORE_UNAVAILABLE', 'The OS credential store is not available now; nothing was changed.');
+        const id = vaultIdOf(this.home);
+        const stored = os.store(id, keyText);
+        const back = stored.ok ? os.lookup(id) : stored;
+        if (!back.ok || back.secret?.trim() !== keyText.trim()) {
+          try { os.clear(id); } catch { /* nothing usable stored */ }
+          throw fail(back.code || 'VAULT_KEYSTORE_UNAVAILABLE', 'The OS credential store did not keep the key; nothing was changed.');
+        }
+        writeKeyStoreMarker(this.home, { backend: 'os', provider: os.name, id, keyId: keyIdOf(keyText), createdAt: new Date().toISOString(), migratedFrom: 'file' });
+        this._osKeyCache = null; this._clearSharedOsKeyCache();
+        let opened = false;
+        try { opened = reopen(); } catch { opened = false; }
+        if (!opened) {
+          restore();
+          try { os.clear(id); } catch { /* best effort */ }
+          throw fail('VAULT_KEYSTORE_VERIFY_FAILED', 'The vault did not open with the stored copy; the key file was kept and nothing else changed.');
+        }
+        try { fs.unlinkSync(keyFile); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+        try { const dfd = fs.openSync(this.home, 'r'); try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); } } catch { /* best effort */ }
+        return { ok: true, changed: true, backend: 'os', provider: os.name, vaultVerified: exists, keyFileRemoved: true };
+      }
+      // os -> file
+      writePrivate(keyFile, keyText);
+      writeKeyStoreMarker(this.home, { backend: 'file', migratedFrom: before.provider, at: new Date().toISOString() });
+      this._osKeyCache = null; this._clearSharedOsKeyCache();
+      let opened = false;
+      try { opened = reopen(); } catch { opened = false; }
+      if (!opened) {
+        restore();
+        try { fs.unlinkSync(keyFile); } catch { /* best effort */ }
+        throw fail('VAULT_KEYSTORE_VERIFY_FAILED', 'The vault did not open with the key file; the OS copy was kept and nothing else changed.');
+      }
+      const cleared = os.name === before.provider ? os.clear(before.id) : { ok: false };
+      return { ok: true, changed: true, backend: 'file', provider: null, vaultVerified: exists, osCopyRemoved: Boolean(cleared.ok) };
+    } finally { unlock(); }
   }
 
   // { readable, code, data }. ABSENT (no file yet) is readable and empty.
@@ -212,7 +442,14 @@ export class Store {
     }
   }
 
+  // Cross-process lock (a directory). Re-entrant within this Store, so a step that already holds it (transact,
+  // migrate) can make a new vault's first key under the same lock.
   lock(timeoutMs = 8000) {
+    if (this._lockDepth > 0) {
+      this._lockDepth += 1;
+      let released = false;
+      return () => { if (!released) { released = true; this._lockDepth -= 1; } };
+    }
     const end = Date.now() + timeoutMs;
     for (;;) {
       try { fs.mkdirSync(this.lockDir, { mode: 0o700 }); break; }
@@ -223,7 +460,14 @@ export class Store {
         sleepSync(25);
       }
     }
-    return () => { try { fs.rmdirSync(this.lockDir); } catch { /* already gone */ } };
+    this._lockDepth = 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this._lockDepth -= 1;
+      if (this._lockDepth === 0) { try { fs.rmdirSync(this.lockDir); } catch { /* already gone */ } }
+    };
   }
 
   // Read-modify-write under a cross-process lock. fn gets the document and may

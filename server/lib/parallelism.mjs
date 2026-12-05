@@ -14,6 +14,8 @@
  *   - max:    Max-Ship — Full frenzy mode across all eligible connected devices (absorbs Unlimited):
  *             widthMode='ultrafast' (full live hardware headroom M, adaptive fan-out, all-device
  *             FREE_ROOM placement).
+ *   - twin:   Twin — Standard f(x) sizing, plus a hidden twin lead per lead that works on each operator request
+ *             alongside it (read-only) and checks the finished answer (server/lib/fleet-twin.mjs).
  *
  * All three Fleet modes default to dynamic f(x) sizing (no static ceiling). Users may optionally
  * apply a hard hub-wide cap via `/fleet <N>f` or per-mode ceilings in Settings.
@@ -25,6 +27,7 @@ export const PARALLELISM_LEVELS = Object.freeze([
   'normal',
   'extra',
   'max',
+  'twin',
 ]);
 
 export const PARALLELISM_LABELS = Object.freeze({
@@ -33,6 +36,7 @@ export const PARALLELISM_LABELS = Object.freeze({
   normal: 'Standard',
   extra: 'Efficient-Fast',
   max: 'Max-Ship',
+  twin: 'Twin',
 });
 
 export const PARALLELISM_COMPACT_LABELS = Object.freeze({
@@ -41,6 +45,7 @@ export const PARALLELISM_COMPACT_LABELS = Object.freeze({
   normal: 'Standard',
   extra: 'Eff-Fast',
   max: 'Max-Ship',
+  twin: 'Twin',
 });
 
 export const PARALLELISM_ALIASES = Object.freeze({
@@ -65,9 +70,11 @@ export const PARALLELISM_ALIASES = Object.freeze({
   unlimited: 'max',
   unlim: 'max',
   ultrafast: 'max',
+  twin: 'twin',
+  twins: 'twin',
 });
 
-export const FLEET_MODES = Object.freeze(['normal', 'extra', 'max']);
+export const FLEET_MODES = Object.freeze(['normal', 'extra', 'max', 'twin']);
 export const FLEET_CONFIGURABLE_LEVELS = Object.freeze(['normal', 'extra', 'max']);
 export const FLEET_CAP_MAX = 512;
 export const PARALLELISM_CEILING = 22;
@@ -104,6 +111,7 @@ const TO_LEGACY_SPEED = Object.freeze({
   normal: 'normal',
   extra: 'fast',
   max: 'ultrafast',
+  twin: 'normal',
 });
 
 const STANDARD_FLEET_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
@@ -224,6 +232,7 @@ export function normalizeFleetLimits(raw = null) {
  *   - normal: null (f(x) Standard curve) or user-configured integer
  *   - extra:  null (f(x) Efficient-Fast curve) or user-configured integer
  *   - max:    null (f(x) Max-Ship full headroom) or user-configured integer
+ *   - twin:   the Standard ceiling (Twin sizes workers like Standard)
  */
 export function parallelismLevels(usableSubscriptions = 1, customLimits = null) {
   const limits = normalizeFleetLimits(customLimits);
@@ -233,6 +242,7 @@ export function parallelismLevels(usableSubscriptions = 1, customLimits = null) 
     normal: limits.normal,
     extra: limits.extra,
     max: limits.max,
+    twin: limits.normal,
   };
 }
 
@@ -392,7 +402,7 @@ export function fxSignalForFleet(level, {
   }
 
   const validCustom = Number.isSafeInteger(customLimit) && customLimit > 0 ? customLimit : null;
-  const maxAgents = validCustom ?? (limits[norm] ?? null);
+  const maxAgents = validCustom ?? (limits[norm === 'twin' ? 'normal' : norm] ?? null);
   const widthMode = norm === 'extra'
     ? 'fast'
     : norm === 'max'
@@ -472,6 +482,8 @@ export function fleetWorkflowGuidance({
     modeSummary = `Fleet is ${label} (frenzy mode · ${capPhrase}, f(x) signal: widthMode=${widthMode}): maximize safe parallel decomposition, verification, and wide fan-out ${devicePhrase} using full live CPU/RAM headroom across all eligible worker devices (note: burns usage quickly).`;
   } else if (norm === 'extra') {
     modeSummary = `Fleet is ${label} (high-throughput parallel mode · ${capPhrase}, f(x) signal: widthMode=${widthMode}): push noticeably faster with clean, non-overlapping parallel contracts/graphs spread ${devicePhrase}, avoiding redundant or speculative work.`;
+  } else if (norm === 'twin') {
+    modeSummary = `Fleet is ${label} (Standard f(x) sizing plus a twin · ${capPhrase}, f(x) signal: widthMode=${widthMode}): every operator request also goes to a twin lead with the same model, which works on it alongside the lead in read-only mode and then checks the lead's finished answer. When the twin reports problems, the lead checks each one itself and fixes the ones that hold. Size the team with f(x) as in Standard ${devicePhrase}.`;
   } else {
     modeSummary = `Fleet is ${label} (standard auto workflow · ${capPhrase}, f(x) signal: widthMode=${widthMode}): size the team with f(x) to match the task, live capacity and available model usage. Do small or sequential tasks directly and use checked Fleet contracts for independent work that benefits from parallel execution ${devicePhrase}.`;
   }

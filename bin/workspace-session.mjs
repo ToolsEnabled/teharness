@@ -1,14 +1,16 @@
 import { execFile } from 'node:child_process';
 import { constants, promises as fs } from 'node:fs';
 import {installedStateDirectory} from '../server/lib/state-migration.mjs';
+import {hubAuthHeaders} from '../server/lib/operator-auth.mjs';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
+const hubStateDirectory = () => installedStateDirectory(fileURLToPath(new URL('../', import.meta.url)));
 export async function workspaceProfile(file) {
-  file ??= path.join(installedStateDirectory(fileURLToPath(new URL('../', import.meta.url))), 'workspace-session.json');
+  file ??= path.join(hubStateDirectory(), 'workspace-session.json');
   let handle;
   try {
     handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -55,8 +57,12 @@ export async function desktopHandle(origin) {
   const profile = await workspaceProfile();
   if (!profile || origin !== profile.harnessOrigin) return '';
   const cookie = await nativeSession(profile);
+  // Operator sign-in (server/lib/operator-auth.mjs): this helper runs as the hub's owner, reads the hub's token
+  // from its state folder, and sends it only after the hub proves it holds it. The TECI cookie identifies the
+  // workspace session; the token authorizes the call.
+  const auth = await hubAuthHeaders(origin, { stateDir: hubStateDirectory() });
   const response = await fetch(origin + '/api/workspace-files/session', {
-    method:'POST', headers:{Origin:origin,Cookie:cookie}, redirect:'error', signal:AbortSignal.timeout(10000)
+    method:'POST', headers:{...auth, Origin:origin, Cookie:cookie}, redirect:'error', signal:AbortSignal.timeout(10000)
   });
   if (!response.ok) throw Error('Workspace session refused.');
   const data = await response.json();

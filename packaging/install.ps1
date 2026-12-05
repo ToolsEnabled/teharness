@@ -11,13 +11,13 @@
 #
 # Usage:
 #   irm https://toolsenabled.ai/install.ps1 | iex
-#   .\install.ps1 [-Version 0.2.3] [-Prefix "$env:LOCALAPPDATA\Programs\TEHarness"] [-NoModifyPath]
+#   .\install.ps1 [-Version 0.2.4] [-Prefix "$env:LOCALAPPDATA\Programs\TEHarness"] [-NoModifyPath]
 #
 # Environment: TEHARNESS_VERSION, TEHARNESS_PREFIX, TEHARNESS_DOWNLOAD_BASE, and
 #   TEHARNESS_NO_MODIFY_PATH=1 to leave your PATH unchanged (same as -NoModifyPath).
 
 param(
-  [string]$Version = $(if ($env:TEHARNESS_VERSION) { $env:TEHARNESS_VERSION } else { "0.2.3" }),
+  [string]$Version = $(if ($env:TEHARNESS_VERSION) { $env:TEHARNESS_VERSION } else { "0.2.4" }),
   [string]$Prefix = $(if ($env:TEHARNESS_PREFIX) { $env:TEHARNESS_PREFIX } else { "" }),
   [string]$DownloadBase = $(if ($env:TEHARNESS_DOWNLOAD_BASE) { $env:TEHARNESS_DOWNLOAD_BASE } else { "" }),
   [switch]$NoModifyPath

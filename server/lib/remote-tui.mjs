@@ -6,6 +6,7 @@
  * traffic crosses SSH (`ssh -N -L` loopback port-forward) or the end-to-end encrypted
  * ToolsEnabled Connect relay (`/teharness/v1/hub/*`).
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -13,6 +14,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { BRIDGE_PREFIX } from './connect-relay.mjs';
 import { isLocalProgramRequest } from './local-request-guard.mjs';
+import { OPERATOR_PROOF_PATH, operatorProof, PROOF_NONCE_PATTERN } from './operator-auth.mjs';
 
 export const REMOTE_HUB_CONFIG_FILE = 'remote-hub.json';
 const REMOTE_HUB_CONFIG_VERSION = 1;
@@ -221,6 +223,63 @@ export function buildSshTunnelArgs({ sshHost, localPort, remotePort = 45280 }) {
     '-L', `127.0.0.1:${lp}:127.0.0.1:${rp}`,
     target.destination,
   ];
+}
+
+const OPERATOR_TOKEN_LINE = /^thop_[A-Za-z0-9_-]{43}$/;
+
+/**
+ * Ask the remote computer for its hub's operator token over the same verified SSH route the tunnel uses.
+ * The remote `teharness auth token --port <port>` reads the token from the hub's private state folder; the
+ * token only ever travels inside the SSH connection. Tries the command as-is (Windows, or teharness on the
+ * login PATH), then through sh with ~/.local/bin added (non-interactive POSIX shells often omit it).
+ */
+export async function fetchRemoteOperatorToken({ sshHost, remotePort = 45280, spawnImpl = spawn, sshBin = 'ssh', timeoutMs = 20000 } = {}) {
+  const target = parseSshTarget(sshHost);
+  const rp = validatePortNumber(remotePort, 45280);
+  const base = [
+    '-T', '-x',
+    '-o', 'BatchMode=yes',
+    '-o', 'StrictHostKeyChecking=yes',
+    '-o', 'ConnectTimeout=10',
+    '-o', 'ForwardAgent=no',
+    '-o', 'ClearAllForwardings=yes',
+    ...(target.sshPort ? ['-p', String(target.sshPort)] : []),
+    '--', target.destination,
+  ];
+  const commands = [
+    `teharness auth token --port ${rp}`,
+    `sh -c 'PATH="$HOME/.local/bin:$PATH:/usr/local/bin"; exec teharness auth token --port ${rp}'`,
+  ];
+  let lastError = 'no answer';
+  for (const command of commands) {
+    const result = await new Promise((resolve) => {
+      let out = '';
+      let err = '';
+      let settled = false;
+      const child = spawnImpl(sshBin, [...base, command], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, timeoutMs);
+      timer.unref?.();
+      child.stdout?.setEncoding('utf8');
+      child.stderr?.setEncoding('utf8');
+      child.stdout?.on('data', (chunk) => { out = (out + chunk).slice(-4096); });
+      child.stderr?.on('data', (chunk) => { err = (err + chunk).slice(-1024); });
+      const finish = (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ code, out, err });
+      };
+      child.once('error', (e) => { err = e.message; finish(-1); });
+      child.once('close', (code) => finish(code));
+    });
+    const line = result.out.trim().split(/\r?\n/).pop() || '';
+    if (result.code === 0 && OPERATOR_TOKEN_LINE.test(line)) return line;
+    // Never echo stdout: on success it is the secret. stderr is the remote's explanation.
+    lastError = result.err.trim().split(/\r?\n/).pop() || `exit ${result.code}`;
+    if (result.code === 255) break; // ssh itself failed; the second form would fail the same way
+  }
+  throw Object.assign(new Error(`Could not read the hub's operator token on ${target.display}: ${lastError}`),
+    { code: 'REMOTE_OPERATOR_TOKEN_UNAVAILABLE' });
 }
 
 async function defaultProbeHealth(url, timeoutMs = 800) {
@@ -497,12 +556,32 @@ export async function createConnectHubProxy({
     pollTimer.unref?.();
   };
 
+  // Every request here reaches the paired computer's hub with that hub's operator rights, so this port
+  // needs its own secret too: the terminal UI started for this connection receives it, nobody else does.
+  const proxyToken = `thop_${crypto.randomBytes(32).toString('base64url')}`;
+  const proxyTokenBuf = Buffer.from(`Bearer ${proxyToken}`);
+  const hasProxyToken = (req) => {
+    const shown = Buffer.from(String(req.headers.authorization || ''));
+    return shown.length === proxyTokenBuf.length && crypto.timingSafeEqual(shown, proxyTokenBuf);
+  };
+
   const server = http.createServer(async (req, res) => {
-    // Every request here is forwarded to the paired computer's hub as a trusted local call, so a web
-    // page open on this computer must not be able to use this port.
-    if (!isLocalProgramRequest(req)) {
-      res.writeHead(403, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'request_refused', reason: 'Only TEHarness on this computer can use this connection.' }));
+    // The terminal checks that this port holds the secret it was given before sending it (the same challenge
+    // a hub answers): HMAC(secret, challenge) proves possession without revealing the secret.
+    if (isLocalProgramRequest(req) && String(req.method || 'GET').toUpperCase() === 'GET') {
+      const asked = new URL(req.url || '/', 'http://127.0.0.1');
+      if (asked.pathname === OPERATOR_PROOF_PATH) {
+        const nonce = asked.searchParams.get('nonce') || '';
+        const ok = PROOF_NONCE_PATTERN.test(nonce);
+        res.writeHead(ok ? 200 : 400, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify(ok ? { ok: true, proof: operatorProof(proxyToken, nonce) } : { ok: false, error: 'invalid_nonce' }));
+        return;
+      }
+    }
+    // A web page open on this computer must not be able to use this port, and neither may another program.
+    if (!isLocalProgramRequest(req) || !hasProxyToken(req)) {
+      res.writeHead(isLocalProgramRequest(req) ? 401 : 403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'request_refused', reason: 'Only the TEHarness terminal started for this connection can use it.' }));
       return;
     }
     const reqUrl = req.url || '/';
@@ -567,5 +646,5 @@ export async function createConnectHubProxy({
     await new Promise((resolve) => server.close(() => resolve()));
   };
 
-  return { url, port: boundPort, peer: targetPeer, close };
+  return { url, port: boundPort, peer: targetPeer, close, operatorToken: proxyToken };
 }

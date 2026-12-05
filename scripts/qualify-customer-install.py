@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 import time
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 work = Path(os.environ["RUNNER_TEMP"])
 package = work / "customer-package"
@@ -38,8 +38,11 @@ with log_path.open("w") as log:
                 break
             time.sleep(0.1)
         assert match and server.poll() is None, log_path.read_text(errors="replace")
+        # A new install requires operator sign-in; the token is in the install's private state folder.
+        token = (work / "TEHarness state" / "operator-token").read_text().strip()
         def read(path):
-            with urlopen(match[0] + path, timeout=12) as response:
+            req = Request(match[0] + path, headers={"Authorization": "Bearer " + token} if path.startswith("/api/") else {})
+            with urlopen(req, timeout=12) as response:
                 return response.read()
         assert json.loads(read("/health"))["ok"] is True
         assert b"TEHarness" in read("/")

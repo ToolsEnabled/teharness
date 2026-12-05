@@ -5,7 +5,7 @@ for (const [k,v] of Object.entries(process.env)) {
 }
 const cmd = process.argv[2];
 if(process.argv.includes('--help')) {
- console.log('TEVault — opaque credentials for agents\nUsage: tevault [mcp|list|token count SITE|token save/replace/status SITE ACCOUNT NAME KIND|ensure-auth <site> [account] [--url=<url>] [--sso-site=<site>] [--sso-account=<acct>] [--passkey-wait-ms=300000] [--person-wait-ms=300000] [--export-profile] [--no-capture-inline]|refresh [site] [account]|wait-passkey <site> [account] [--timeout-ms=300000]|migrate|downgrade-schema1]\nDefault: MCP over stdio. list: safe site and account inventory.\nrefresh [site] [account]: probe and persist refreshed/parent-domain cookies for stored sessions (values-free JSON output).\nmigrate: convert a schema-1 store (TEVault 0.1.x, one account per site) to schema 2 (several accounts per site) after a verified backup; prints counts only.\ndowngrade-schema1: rollback helper for TEVault 0.1.1; backs up the schema-2 store, then writes schema 1 (one login and one session per site).\nUse vault_sign_in, vault_fill, vault_capture through MCP; passwords and cookies never return.\nTEVAULT_* and original TEAA_VAULT_* variables are supported.\nThe existing encrypted store remains ~/.local/share/teaa-vault.');
+ console.log('TEVault — opaque credentials for agents\nUsage: tevault [mcp|list|token count SITE|token save/replace/status SITE ACCOUNT NAME KIND|ensure-auth <site> [account] [--url=<url>] [--sso-site=<site>] [--sso-account=<acct>] [--passkey-wait-ms=300000] [--person-wait-ms=300000] [--export-profile] [--no-capture-inline]|refresh [site] [account]|wait-passkey <site> [account] [--timeout-ms=300000]|migrate|downgrade-schema1|key-store status|key-store migrate --to os|file]\nDefault: MCP over stdio. list: safe site and account inventory.\nrefresh [site] [account]: probe and persist refreshed/parent-domain cookies for stored sessions (values-free JSON output).\nmigrate: convert a schema-1 store (TEVault 0.1.x, one account per site) to schema 2 (several accounts per site) after a verified backup; prints counts only.\ndowngrade-schema1: rollback helper for TEVault 0.1.1; backs up the schema-2 store, then writes schema 1 (one login and one session per site).\nkey-store: where the vault key lives. New vaults use the OS credential store on macOS (Keychain) and Windows (DPAPI) when it answers without a prompt, else vault.key (0600); Linux uses vault.key unless TEVAULT_KEY_STORE=os (Secret Service). TEVAULT_KEY_STORE=auto|os|file. "migrate --to os|file" moves an existing key after proving the vault opens with the new copy.\nUse vault_sign_in, vault_fill, vault_capture through MCP; passwords and cookies never return.\nTEVAULT_* and original TEAA_VAULT_* variables are supported.\nThe existing encrypted store remains ~/.local/share/teaa-vault.');
 } else if (cmd === 'token') {
  const {serviceToken}=await import('../src/service-token.js');
  try {
@@ -81,6 +81,17 @@ if(process.argv.includes('--help')) {
    if (!r.ok) process.exitCode = r.state === 'passkey_pending' ? 3 : 1;
   }
  } finally { await v.closeAll(); }
+} else if (cmd === 'key-store') {
+ // tevault key-store status | migrate --to os|file   (key-store.js; prints names and counts only, never the key)
+ const {Store, defaultHome}=await import('../src/store.js');
+ const sub = process.argv[3] || 'status';
+ const toIdx = process.argv.indexOf('--to');
+ try {
+  const s=new Store(defaultHome(process.env), process.env);
+  if (sub === 'status') console.log(JSON.stringify(s.keyStoreStatus()));
+  else if (sub === 'migrate') console.log(JSON.stringify(s.migrateKeyStore(toIdx > 0 ? process.argv[toIdx + 1] : '')));
+  else { console.error('Usage: tevault key-store status | tevault key-store migrate --to os|file'); process.exitCode = 2; }
+ } catch (e) { console.log(JSON.stringify({ ok:false, code: typeof e?.code === 'string' ? e.code : 'VAULT_ERROR', message: typeof e?.message === 'string' ? e.message : undefined })); process.exitCode=2; }
 } else if (cmd === 'migrate' || cmd === 'downgrade-schema1') {
  const {Store, defaultHome}=await import('../src/store.js');
  try {

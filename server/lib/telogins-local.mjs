@@ -800,9 +800,8 @@ export function createLocalTeloginsStore({
   function loadSettings() {
     // The file can hold provider API keys: read it only as a private file of this user (local-json.mjs).
     const parsed = parseLocalJson(readPrivateFile(filePath, accessPath, {
-      repair: !readOnly,
-      onLoose: (mode) => console.warn(`[teharness] ${filePath} was readable by other users (mode ${mode.toString(8)})`
-        + `${readOnly ? '' : '; narrowed to 600'}. Rotate any API keys it holds if other people use this computer.`),
+      onLoose: (mode) => console.warn(`[teharness] ${filePath} is readable by other users (mode ${mode.toString(8)}); `
+        + 'it is not used until you run `chmod 600` on it. Rotate any API keys it holds if other people use this computer.'),
     }));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid settings file');
     return normalizeLoadedStore(parsed, initialApiUrl, detectedClis);
@@ -883,9 +882,11 @@ export function createLocalTeloginsStore({
       try {
         store = loadSettings();
         unreadableSettings = false;
-      } catch {
-        return { ok: false, status: 503, error: 'account_settings_unreadable',
-          message: 'Could not read the existing account settings. Restore the settings file before saving changes.' };
+      } catch (error) {
+        // Never overwrite a file we could not read (it may hold keys): refuse until it is readable again.
+        return { ok: false, status: 503, error: error.code === 'NOT_PRIVATE' ? 'account_settings_not_private' : 'account_settings_unreadable',
+          message: error.code === 'NOT_PRIVATE' ? error.message
+            : 'Could not read the existing account settings. Restore the settings file before saving changes.' };
       }
     }
     const previous = store, previousClis = detectedClis, previousExtras = detectedExtraClis;

@@ -153,46 +153,199 @@ export function hubSpecHash({ nodePath, fleetCli, args = [], cwd = process.cwd()
   })).digest('hex');
 }
 
-export function readProcessStartIdentity(pid, { platform = process.platform, readStartTime = vendoredProcessStartTime } = {}) {
-  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+export function pidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  try { process.kill(pid, 0); return true; } catch (err) { return err?.code === 'EPERM'; }
+}
+
+const IDENTITY_CACHE_MS = 30_000;
+const identityCache = new Map();
+
+export function readProcessStartIdentity(pid, { platform = process.platform, readStartTime = vendoredProcessStartTime, now = Date.now() } = {}) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return null;
   if (platform === 'linux') {
     try {
       const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-      const val = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      const end = stat.lastIndexOf(')');
+      const fields = stat.slice(end + 2).trim().split(/\s+/);
+      if (end < 0 || fields[0] === 'Z') return null;
+      const val = fields[19];
       return /^\d+$/.test(val) ? val : undefined;
-    } catch { return undefined; }
+    } catch { return null; }
   }
+  if (platform !== 'win32') return undefined;
+  const usingDefaultReader = readStartTime === vendoredProcessStartTime;
+  if (usingDefaultReader) {
+    const hit = identityCache.get(pid);
+    if (hit && now - hit.at < IDENTITY_CACHE_MS && (hit.start === undefined || pidAlive(pid))) {
+      return hit.start;
+    }
+  }
+  let val = undefined;
   if (typeof readStartTime === 'function') {
     try {
-      const val = readStartTime(pid);
-      return val !== null && val !== undefined && String(val).trim() ? String(val).trim() : undefined;
-    } catch { return undefined; }
+      const raw = readStartTime(pid);
+      if (raw === null) val = null;
+      else if (raw !== undefined && String(raw).trim()) val = String(raw).trim();
+    } catch { val = undefined; }
   }
-  return undefined;
+  if (usingDefaultReader) {
+    // Cache both verified start times and negative (undefined) failures so Windows never storms PowerShell.
+    if (val === null) identityCache.delete(pid);
+    else identityCache.set(pid, { start: val, at: now });
+  }
+  return val;
 }
 
 export function readProcessStartTicks(pid, platform = process.platform) {
-  return readProcessStartIdentity(pid, { platform });
+  const val = readProcessStartIdentity(pid, { platform });
+  return typeof val === 'string' ? val : undefined;
 }
 
 /**
- * Check whether pid is still the exact same process recorded with startTicks.
- * Uses /proc start ticks on Linux and vendored Fleet processStartIdentity on win32/darwin.
- * Returns { alive, verified }: verified=false when no start identity could be checked
- * (missing startTicks or unsupported platform), so callers can treat an unresponsive record as stale.
+ * Whether the process a record names is still that process:
+ *   'same'          alive and its start identity matches the recorded one;
+ *   'different'     the pid now belongs to another process;
+ *   'dead'          no such process (or zombie);
+ *   'unverifiable'  alive, but no identity is available (missing startTime, macOS, or failed Windows lookup).
  */
-export function checkSameProcessAlive(pid, startTicks, { platform = process.platform, readStartTime = vendoredProcessStartTime } = {}) {
-  if (!Number.isSafeInteger(pid) || pid <= 1) return { alive: false, verified: true };
-  try { process.kill(pid, 0); } catch (err) { if (err?.code !== 'EPERM') return { alive: false, verified: true }; }
-  if (startTicks === undefined || startTicks === null || startTicks === '') return { alive: true, verified: false };
-  const now = readProcessStartIdentity(pid, { platform, readStartTime });
-  if (now === undefined) return { alive: true, verified: false };
-  return { alive: String(now) === String(startTicks), verified: true };
+export function hubProcessState(pid, recordedStart, { platform = process.platform, readStart = null, readStartTime = vendoredProcessStartTime } = {}) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return 'dead';
+  if (!pidAlive(pid)) return 'dead';
+  const start = typeof readStart === 'function'
+    ? readStart(pid)
+    : readProcessStartIdentity(pid, { platform, readStartTime });
+  if (start === null) return 'dead';
+  if (start === undefined || recordedStart === undefined || recordedStart === null || recordedStart === '') return 'unverifiable';
+  return String(start) === String(recordedStart) ? 'same' : 'different';
 }
 
-/** Same process, not merely the same pid: start identity must match where the platform has it. */
+export function checkSameProcessAlive(pid, startTicks, options = {}) {
+  const state = hubProcessState(pid, startTicks, options);
+  if (state === 'same') return { alive: true, verified: true };
+  if (state === 'unverifiable') return { alive: true, verified: false };
+  return { alive: false, verified: true };
+}
+
+/** Same process, not merely the same pid. Unverifiable identity is not "same". */
 export function sameProcessAlive(pid, startTicks, opts = {}) {
-  return checkSameProcessAlive(pid, startTicks, opts).alive;
+  return hubProcessState(pid, startTicks, opts) === 'same';
+}
+
+/**
+ * The supervisor's "another starter won" check. A verified live hub always wins. A hub whose
+ * identity cannot be verified wins too, unless the bridge already found exactly that record stale
+ * (alive pid, no identity, no status answer past the start grace) and named it in the spec.
+ */
+export function liveHubBlocksStart(live, staleRecord = null, options = {}) {
+  if (!live || !Number.isSafeInteger(live.pid)) return false;
+  const state = hubProcessState(live.pid, live.startTime, options);
+  if (state === 'same') return true;
+  if (state !== 'unverifiable') return false;
+  const named = staleRecord && staleRecord.pid === live.pid
+    && String(staleRecord.startTime ?? '') === String(live.startTime ?? '');
+  return !named;
+}
+
+function runtimeFiles(root) {
+  const out = [];
+  const walk = (rel) => {
+    const dir = path.join(root, rel);
+    for (const name of fs.readdirSync(dir).sort()) {
+      const relPath = rel ? path.join(rel, name) : name;
+      const st = fs.lstatSync(path.join(root, relPath));
+      if (st.isDirectory()) walk(relPath);
+      else if (st.isFile()) out.push(relPath);
+      else throw new Error(`Fleet runtime holds a non-regular file: ${relPath}`);
+    }
+  };
+  walk('');
+  return out;
+}
+
+/** Content digest of a runtime tree: every regular file's relative path and bytes. */
+export function runtimeDigest(root) {
+  const hash = crypto.createHash('sha256');
+  for (const rel of runtimeFiles(root)) {
+    const bytes = fs.readFileSync(path.join(root, rel));
+    hash.update(`${rel.split(path.sep).join('/')}\0${bytes.length}\0`);
+    hash.update(bytes);
+  }
+  return hash.digest('hex');
+}
+
+const STAGED_MARKER = '.teharness-staged.json';
+
+function renameWithRetry(src, dest) {
+  let lastErr = null;
+  for (let i = 0; i < 6; i += 1) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (err?.code !== 'EPERM' && err?.code !== 'EBUSY' && err?.code !== 'EACCES') throw err;
+      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40 * (i + 1)); } catch {}
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * Copy the release's Fleet runtime once into <stagingRoot>/<digest>/runtime (0700, verified against
+ * the source digest) so an in-place upgrade never replaces code under a running independent hub.
+ */
+export function stageFleetRuntime({ fleetCli, stagingRoot, keep = 3, inUse = [] }) {
+  const srcRoot = path.dirname(path.dirname(fleetCli));
+  const rel = path.relative(srcRoot, fleetCli);
+  const digest = runtimeDigest(srcRoot);
+  const id = digest.slice(0, 24);
+  const dest = path.join(stagingRoot, id);
+  const stagedCli = path.join(dest, 'runtime', rel);
+  if (readPrivateJson(path.join(dest, STAGED_MARKER))?.digest === digest && fs.existsSync(stagedCli)) return stagedCli;
+  fs.mkdirSync(stagingRoot, { recursive: true, mode: 0o700 });
+  const tmp = path.join(stagingRoot, `.${id}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+  try {
+    fs.mkdirSync(tmp, { mode: 0o700 });
+    fs.cpSync(srcRoot, path.join(tmp, 'runtime'), { recursive: true, errorOnExist: true, force: false });
+    const copied = runtimeDigest(path.join(tmp, 'runtime'));
+    if (copied !== digest) throw new Error('Fleet runtime changed while it was being staged; try again');
+    writePrivateJson(path.join(tmp, STAGED_MARKER), { digest, source: srcRoot, version: runtimeVersion(fleetCli), stagedAt: new Date().toISOString() });
+    try {
+      renameWithRetry(tmp, dest);
+    } catch (err) {
+      if (readPrivateJson(path.join(dest, STAGED_MARKER))?.digest !== digest) throw err;
+    }
+  } finally {
+    if (fs.existsSync(tmp)) fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  pruneStagedRuntimes(stagingRoot, { keep, inUse: [...inUse, dest] });
+  return stagedCli;
+}
+
+function pruneStagedRuntimes(stagingRoot, { keep, inUse }) {
+  const protectedRoots = new Set(inUse.filter(Boolean).map(p => path.resolve(p)));
+  let entries;
+  try {
+    entries = fs.readdirSync(stagingRoot).filter(name => /^[0-9a-f]{24}$/.test(name)).map((name) => {
+      const dir = path.join(stagingRoot, name);
+      const marker = readPrivateJson(path.join(dir, STAGED_MARKER));
+      return { dir, at: Date.parse(marker?.stagedAt || '') || 0 };
+    }).sort((a, b) => b.at - a.at);
+  } catch { return; }
+  for (const entry of entries.slice(keep)) {
+    if (protectedRoots.has(path.resolve(entry.dir))) continue;
+    try { fs.rmSync(entry.dir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+/** The staged runtime directory (<stagingRoot>/<id>) a CLI path lives in, or null. */
+export function stagedRuntimeRootOf(cli, stagingRoot) {
+  if (typeof cli !== 'string' || !cli) return null;
+  const relative = path.relative(path.resolve(stagingRoot), path.resolve(cli));
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+  const id = relative.split(path.sep)[0];
+  return /^[0-9a-f]{24}$/.test(id) ? path.join(stagingRoot, id) : null;
 }
 
 export function readPrivateJson(file) {
@@ -235,8 +388,8 @@ async function main(argv) {
   // proceed so Fleet's own hub run can safely reclaim the stale hub.json.
   const live = typeof spec.hubRecordFile === 'string' ? readPrivateJson(spec.hubRecordFile) : null;
   if (live && Number.isSafeInteger(live.pid)) {
-    const check = checkSameProcessAlive(live.pid, live.startTime);
-    if (check.alive && (check.verified || !spec.ignoreUnverifiedHub)) {
+    const stale = spec.staleRecord || (spec.ignoreUnverifiedHub ? { pid: live.pid, startTime: live.startTime } : null);
+    if (liveHubBlocksStart(live, stale)) {
       process.exitCode = 0;
       return;
     }

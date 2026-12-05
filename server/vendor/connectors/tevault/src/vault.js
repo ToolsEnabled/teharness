@@ -88,7 +88,11 @@ const DETAIL = {
   VAULT_KEY_MISSING: 'The vault\'s key is not available, so what it holds is unknown.',
   VAULT_KEY_MISMATCH: 'The vault could not be opened with this key, so what it holds is unknown.',
   VAULT_KEY_INVALID: 'The key file is not 32 random bytes in base64.',
-  VAULT_KEY_NOT_PRIVATE: 'The key file is a link or belongs to another user, so it is not used.',
+  VAULT_KEY_NOT_PRIVATE: 'The key file is a link, belongs to another user, or can be read by other users, so it is not used. Make it private (chmod 600) and replace the key if others could have read it.',
+  VAULT_KEYSTORE_LOCKED: 'The vault\'s key is in the operating system\'s credential store, which is locked for this session (for example an SSH session, or before sign-in). Sign in to the desktop, or move the key to a file with "tevault key-store migrate --to file".',
+  VAULT_KEYSTORE_UNAVAILABLE: 'The vault\'s key is in the operating system\'s credential store, which is not available here, so what the vault holds is unknown.',
+  VAULT_KEYSTORE_MARKER_INVALID: 'The record of where the vault\'s key is (vault.keystore.json) could not be read, so no key was used or created.',
+  VAULT_KEYSTORE_POLICY_INVALID: 'TEVAULT_KEY_STORE must be auto, os or file.',
   VAULT_BUSY: 'The vault is busy; try again.',
   VAULT_MIGRATION_NEEDED: 'This vault store is still in the TEVault 0.1.x format (one account per site), so nothing was changed. An admin runs "tevault migrate" once; reading keeps working meanwhile.',
   VAULT_FORMAT_UNKNOWN: 'The vault store is in a format this version does not know, so what it holds is unknown.',
@@ -278,11 +282,11 @@ function directlySetIsNewer(acc, saved) {
   return Number.isFinite(at) && at > (saved?.timePasswordChanged || 0);
 }
 
-export function createVault({ env = process.env, home = defaultHome(env), driver, groups, phoneApprover, renderWait, openInlineSession, inlineContext, fetchImpl = fetch, authorizeCodeProvider = null, openAuthorizeUrl = null, x402Signer = null, checkoutExecutor = null } = {}) {
+export function createVault({ env = process.env, home = defaultHome(env), driver, groups, phoneApprover, renderWait, openInlineSession, inlineContext, fetchImpl = fetch, authorizeCodeProvider = null, openAuthorizeUrl = null, x402Signer = null, checkoutExecutor = null, osKeyCache = null } = {}) {
   // How long a page is re-read before it is judged (see readPage).
   const wait = { timeoutMs: 10000, quietMs: 1200, pollMs: 250, ...(renderWait || {}) };
   const enabled = new Set((groups || env.TEAA_VAULT_GROUPS || env.TEVAULT_GROUPS || 'use,admin').split(',').map(s => s.trim()).filter(Boolean));
-  const store = new Store(home, env);
+  const store = new Store(home, env, osKeyCache ? { osKeyCache } : null);
   const policy = new Policy(home, env);
   const audit = new Audit(home, store);
   let activeAuditBase = null;

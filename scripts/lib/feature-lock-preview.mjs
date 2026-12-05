@@ -38,11 +38,38 @@ export async function temporaryState(operation, root = os.tmpdir()) {
   }
 }
 
-export function request(url, route, { body, ...options } = {}) {
+// The preview hub starts as a new install, so its API needs the operator token (server/lib/operator-auth.mjs).
+// The fixture reads it from the private state folder, like any TEHarness program on the computer.
+const previewTokens = new Map(); // hub origin -> operator token
+
+export async function readPreviewToken(dir) {
+  try {
+    const value = (await fs.readFile(path.join(dir, 'operator-token'), 'utf8')).trim();
+    return /^thop_[A-Za-z0-9_-]{43}$/.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function operatorHeaders(url) {
+  const token = previewTokens.get(new URL(url).origin);
+  return token ? { authorization: `Bearer ${token}` } : {};
+}
+
+/** A one-time address that signs a browser in to the preview hub. */
+export async function signedInUrl(url) {
+  const reply = await request(url, '/api/operator/login-code', { method: 'POST' });
+  if (reply.status !== 200) return url;
+  return JSON.parse(reply.bytes.toString('utf8')).url || url;
+}
+
+export function request(url, route, { body, headers = {}, ...options } = {}) {
   // Match curl's request-to-body measurement using Node's native HTTP client.
   const started = performance.now();
   return new Promise((resolve, reject) => {
-    const req = http.request(new URL(route, url), { signal: AbortSignal.timeout(3000), ...options }, response => {
+    const req = http.request(new URL(route, url), {
+      signal: AbortSignal.timeout(3000), ...options, headers: { ...operatorHeaders(url), ...headers },
+    }, response => {
       const chunks = [];
       response.on('data', chunk => chunks.push(chunk));
       response.once('error', reject);
@@ -91,6 +118,8 @@ export async function withPreview(root, dir, operation, {
       child.once('exit', code => finish(reject, new Error(`Preview hub exited ${code}: ${stderr.trim()}`)));
     });
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(listening), 'Preview process returned a loopback address');
+    const token = await readPreviewToken(dir);
+    if (token) previewTokens.set(new URL(listening).origin, token);
     onPid(child.pid, listening);
     return await operation(listening);
   } finally {

@@ -280,6 +280,32 @@ function safetySlicesOf(requestKey) {
 
 function resetScopes() { scopes.clear(); safetySlices.clear(); loader = null; }
 
+/**
+ * Max-Ship: the person chose Max-Ship in the hosting application. The application stamps it on the request it
+ * starts (fleetLevel 'max' in the request facts above); a lead never writes it. A job that carries no request facts
+ * at all (a lead on another computer, a direct caller; whatever effort it wrote) follows the hub's own saved Fleet
+ * mode, which only the hosting application writes (`<stateRoot>.budget/hub-budget-policy.json`). A request stamped
+ * with any other level, or by an engine that stamps no level (a requestId with no fleetLevel), is not Max-Ship.
+ * TESI's engine stamps no level and writes no hub policy, so a customer computer is never Max-Ship by this test.
+ * `hubMode` may be a function; it is then read only for a job with no request stamp.
+ */
+function isMaxShip(scope, hubMode = null) {
+  if (scope && normalizeFleetLevel(scope.fleetLevel) !== undefined) return normalizeFleetLevel(scope.fleetLevel) === 'max';
+  if (scope && typeof scope.requestId === 'string' && scope.requestId) return false;
+  let mode = hubMode;
+  if (typeof hubMode === 'function') { try { mode = hubMode(); } catch { mode = null; } }
+  return normalizeFleetLevel(mode) === 'max';
+}
+
+/** The hub's saved Fleet mode, or null. Read-only; never throws. */
+function hubFleetMode(stateRoot) {
+  if (typeof stateRoot !== 'string' || !stateRoot) return null;
+  try {
+    const value = JSON.parse(fs.readFileSync(path.join(`${stateRoot}.budget`, 'hub-budget-policy.json'), 'utf8'));
+    return value && typeof value.mode === 'string' ? value.mode : null;
+  } catch { return null; }
+}
+
 const net = require('node:net');
 const CONFIDENCE_THRESHOLD = 0.95;
 const DEFAULT_SAFETY_MODE = 'customer-commercial';
@@ -734,4 +760,4 @@ function assertWholeGoalSafety(input = {}) {
 module.exports = Object.freeze({ SCHEMA, FOLDER, factsDir, processStartTicks, lineage, readRequestFacts,
   normalizeSafetyBlock, rememberSafetySlice, safetySlicesOf,
   CONFIDENCE_THRESHOLD, DEFAULT_SAFETY_MODE, resolveSafetyMode, extractTargetInventory, evaluateWholeGoalSafety, assertWholeGoalSafety,
-  rememberScope, setScopeLoader, scopeOf, resetScopes });
+  rememberScope, setScopeLoader, scopeOf, resetScopes, isMaxShip, hubFleetMode });

@@ -1349,13 +1349,24 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     return record;
   }
   // Returns a stored gate when the digest is new, or null when the retained
-  // result already covers this check set, task text and inputs.
-  async function computeDeterminacy(record) {
+  // result already covers this check set, task text and inputs. `maxShip`
+  // (maxShipJob below) also takes a judgement made off the submit path; with
+  // `later` it never runs or waits for one: the judgement is queued and lands
+  // on a later read.
+  async function computeDeterminacy(record, { maxShip = false, later = false } = {}) {
     const folder = declaredFolder(record.contract);
     if (!folder) return null;
     const material = gateMaterial(record);
     const digest = determinacyLib.gateDigest(material);
     if (record.determinacy?.digest === digest && record.determinacy.run?.status) return null;
+    if (maxShip) {
+      const judged = absenceFeedback.get(digest)?.gate;
+      if (judged) return judged;
+      if (later) { judgeAbsenceLater(record); return null; }
+    }
+    return runDeterminacyGate(folder, material, digest);
+  }
+  async function runDeterminacyGate(folder, material, digest) {
     let run;
     try {
       if (typeof authorizeWorkspace !== 'function' || await authorizeWorkspace(folder) !== folder)
@@ -1399,6 +1410,89 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     const seen = new Set(prior.map(gateIdentity));
     return next.filter(check => !seen.has(gateIdentity(check)));
   }
+  // Max-Ship is the user's mode, stamped on the job by the hosting application (fleet-request-facts.js isMaxShip).
+  // Like standalone Fleet V5/V6, Max-Ship never blocks or refuses a submit on the absence gate. The gate still runs
+  // asynchronously after admission so its full result stays on the record
+  // (`determinacy`, with every check's status) and a failing check is named in `determinacyFeedback` and returned with
+  // the submit or amendment; it never refuses and never takes away a verified result. Every other mode is unchanged.
+  const maxShipJob = value => requestScopes.isMaxShip(value, () => requestScopes.hubFleetMode(identity?.stateRoot));
+  // What a Max-Ship job carries as `determinacyFeedback` and returns with its submit or amendment. status: pending
+  // (judged after admission, below), passed, weak-checks (each check that also passes on the empty or omitted
+  // workspace is named) or not-run (with the gate's reason).
+  function determinacyFeedbackFor(failing, gate, pendingDigest = null) {
+    if (!gate?.digest) return pendingDigest ? { mode: 'feedback', status: 'pending', digest: pendingDigest,
+      note: 'Max-Ship: the completion checks are judged against an empty and an omitted workspace after admission, off the submit path. The result is recorded on this contract (determinacy and determinacyFeedback); it never refuses or holds it.' } : null;
+    if (failing?.length) return { mode: 'feedback', status: 'weak-checks', digest: gate.digest,
+      checks: failing.map(row => ({ id: row.id, mutant: row.mutant })),
+      note: 'Max-Ship: these completion checks also pass on an empty or omitted workspace. Recorded as feedback; the contract was not refused.' };
+    return { mode: 'feedback', status: gate.run?.status === 'passed' ? 'passed' : 'not-run', digest: gate.digest,
+      ...(gate.run?.status !== 'passed' && gate.run?.reason ? { reason: gate.run.reason } : {}) };
+  }
+  // Max-Ship judges a new submission's completion checks after admission, never on the submit path: standalone
+  // Fleet V5/V6 ran no absence gate before preparation. A judgement copies the workspace and runs each check twice
+  // under the native process guardian, whose probe blocks this process (about a second on a loaded computer), so
+  // judgements yield to admission: one at a time, and while Max-Ship work waits for a slot or a queue round runs, at
+  // most one per ABSENCE_FEEDBACK_YIELD_MS (a few percent of this process); with nothing waiting, the rest at once.
+  // Each result is kept by gate digest until the job's record takes it (its next inspect or capacity retry:
+  // computeDeterminacy with maxShip). A hub restart forgets them; the next inspect queues the judgement again.
+  const ABSENCE_FEEDBACK_CONCURRENCY = 1;
+  const ABSENCE_FEEDBACK_YIELD_MS = 60000;
+  const ABSENCE_FEEDBACK_QUIET_MS = 600;
+  const ABSENCE_FEEDBACK_KEPT = 512;
+  const absenceFeedback = new Map();
+  const absenceFeedbackQueue = [];
+  let absenceFeedbackRunning = 0;
+  let absenceFeedbackLastAt = 0;
+  let lastAdmissionActivityAt = 0;
+  let absenceFeedbackTimer = null;
+  function noteAdmissionActivity() { lastAdmissionActivityAt = Date.now(); }
+  function pumpAbsenceFeedback() {
+    if (absenceFeedbackRunning >= ABSENCE_FEEDBACK_CONCURRENCY || !absenceFeedbackQueue.length) return;
+    const nowMs = Date.now();
+    const admitting = Boolean(draining) || (waitingKnown !== false && maxShipWaiting);
+    const waitMs = admitting
+      ? (absenceFeedbackLastAt > 0
+          ? Math.max(0, absenceFeedbackLastAt + ABSENCE_FEEDBACK_YIELD_MS - nowMs)
+          : Math.max(0, lastAdmissionActivityAt + ABSENCE_FEEDBACK_QUIET_MS - nowMs))
+      : 0;
+    if (waitMs > 0) {
+      if (!absenceFeedbackTimer) {
+        absenceFeedbackTimer = setTimeout(() => { absenceFeedbackTimer = null; pumpAbsenceFeedback(); }, Math.min(waitMs, 250));
+        absenceFeedbackTimer.unref?.();
+      }
+      return;
+    }
+    const job = absenceFeedbackQueue.shift();
+    absenceFeedbackRunning += 1;
+    absenceFeedbackLastAt = Date.now();
+    job().finally(() => { absenceFeedbackRunning -= 1; absenceFeedbackLastAt = Date.now(); pumpAbsenceFeedback(); });
+  }
+  /** The finished judgement for this record's digest, or null. Never runs anything. */
+  function judgedAbsence(record) {
+    if (!declaredFolder(record.contract)) return null;
+    return absenceFeedback.get(determinacyLib.gateDigest(gateMaterial(record)))?.gate || null;
+  }
+  /** Queue the judgement for this record's digest (once per digest) and return the digest, or null with no folder. */
+  function judgeAbsenceLater(record) {
+    const folder = declaredFolder(record.contract);
+    if (!folder) return null;
+    const material = gateMaterial(record);
+    const digest = determinacyLib.gateDigest(material);
+    if (absenceFeedback.has(digest)) return digest;
+    const entry = { gate: null, promise: null };
+    entry.promise = new Promise(resolve => {
+      absenceFeedbackQueue.push(async () => {
+        let gate = null;
+        try { gate = await runDeterminacyGate(folder, material, digest); } catch { gate = null; }
+        entry.gate = gate;
+        resolve(gate);
+      });
+    });
+    absenceFeedback.set(digest, entry);
+    while (absenceFeedback.size > ABSENCE_FEEDBACK_KEPT) absenceFeedback.delete(absenceFeedback.keys().next().value);
+    setImmediate(pumpAbsenceFeedback);
+    return digest;
+  }
   function refuseDeterminacy(action, failing, digest) {
     const listed = failing.map(row => `check '${row.id}' passes on the ${row.mutant} workspace`).join('; ');
     const how = failing.map(row => `checkId ${JSON.stringify(row.id)}`).join(', ');
@@ -1437,7 +1531,7 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
   }
   // Same check set, task text and inputs submit will hash, so a waiver taken
   // from review.determinacy.digest still matches the submit gate.
-  async function reviewAbsence(contract) {
+  async function reviewAbsence(contract, { maxShip = false } = {}) {
     const folder = declaredFolder(contract);
     if (!folder) return null;
     const compiled = contract.compose === undefined ? null : compiledComposition(contract);
@@ -1445,11 +1539,22 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     const requirements = normalizedRequirements(work.contract);
     const record = { contract: { ...structuredClone(contract), requirements }, amendments: [] };
     const material = gateMaterial(record);
+    const digest = determinacyLib.gateDigest(material);
+    if (maxShip) {
+      const judged = absenceFeedback.get(digest)?.gate || null;
+      if (judged) {
+        return { digest: judged.digest, durationMs: judged.durationMs, copy: judged.copy, mode: 'feedback',
+          checks: determinacyLib.projectGate({ gate: judged, checks: material.checks, waivers: [], digest: judged.digest }) };
+      }
+      return { digest, durationMs: 0, mode: 'feedback', status: 'pending',
+        note: 'Max-Ship: completion checks are judged after submission as feedback, never synchronously on draft review.',
+        checks: determinacyLib.projectGate({ gate: null, checks: material.checks, waivers: [], digest }) };
+    }
     const authorized = typeof authorizeWorkspace === 'function' && await authorizeWorkspace(folder) === folder;
     const run = authorized
       ? await determinacyLib.runAbsenceGate({ workspace: folder, ...material, ...determinacyRun })
       : determinacyLib.absenceNotRun('workspace-unauthorized', material);
-    const stored = determinacyLib.storedGate(run.digest === determinacyLib.gateDigest(material) ? run : { ...run, digest: determinacyLib.gateDigest(material) }, now());
+    const stored = determinacyLib.storedGate(run.digest === digest ? run : { ...run, digest }, now());
     return { digest: stored.digest, durationMs: stored.durationMs, copy: stored.copy,
       checks: determinacyLib.projectGate({ gate: stored, checks: material.checks, waivers: [], digest: stored.digest }) };
   }
@@ -2391,16 +2496,19 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
         semantics: structuredClone(bundle.semantics || { kind: 'prompt' }), source, jobs, events })),
       uncomposed: { ...stats.uncomposed } };
   }
-  async function review({ contract } = {}) {
+  async function review({ contract } = {}, caller = undefined, internal = null) {
     assertObject(contract, 'contract');
     const view = await beforeView(contract);
     try { const compiled = compiledComposition(contract); const checks = [...(normalizedRequirements(composedWork(contract, compiled).contract).checks || []), ...(compiled?.tasks || []).flatMap(task => task.checks)]; view.completion = contractReview.completionSummary([...new Map(checks.map(check => [check.id, check])).values()], 'unknown'); } catch { /* Draft review stays nonblocking. */ }
     // The absence gate runs here, before any worker is prepared, so a check
     // that passes on an empty or omitted workspace is visible on the draft.
+    // In Max-Ship mode, draft review stays nonblocking (feedback-only after submit).
     // Review still stores nothing and still does not refuse the contract.
     // Submit is what refuses, unless a waiver for that check and digest exists.
     try {
-      const absence = await reviewAbsence(contract);
+      const reviewScope = internal?.stamped || effortOriginFor(caller)?.stamped || null;
+      const maxShipReview = maxShipJob(reviewScope);
+      const absence = await reviewAbsence(contract, { maxShip: maxShipReview });
       if (absence) view.determinacy = absence;
     } catch { /* Draft review stays nonblocking. */ }
     view.fixes = contractReview.authoringFixes(contract, view);
@@ -2588,12 +2696,13 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
       await admitWaiting().catch(() => {});
     }
     const reusingPrepared = Boolean(previous && waitingPreFirstTurnResume(previous.value));
-    const before = reusingPrepared && previous.value.review?.before
+    const before = previous?.value?.review?.before
       ? structuredClone(previous.value.review.before)
       : await beforeView(isAutomatic ? effectiveContract : contract);
     let picked = null;
     let contractId;
     let record;
+    let submitDeterminacyFeedback = null;
     if (reusingPrepared) {
       const saved = previous.value;
       contractId = saved.contractId;
@@ -2636,11 +2745,25 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     // refuses the submit unless that check id and this digest were waived.
     // The same digest is reused on inspect, amend and resubmit when the
     // commands, task text and inputs are unchanged.
-    const seededDeterminacy = await computeDeterminacy({ contract: normalizedContract, amendments: [] });
+    // Max-Ship (the person's mode, stamped by the hosting application; maxShipJob) is judged after admission, off
+    // the submit path, and never refused (judgeAbsenceLater, determinacyFeedbackFor). Its submit uses a judgement
+    // already made for the same digest: its waiting record's own on a capacity retry, or a finished run.
+    noteAdmissionActivity();
     const gateRecord = { contract: normalizedContract, amendments: [] };
+    const maxShipSubmit = maxShipJob(effortResolved);
+    let seededDeterminacy = null;
+    let pendingDeterminacy = null;
+    if (maxShipSubmit) {
+      const priorGate = previous?.value?.determinacy?.run?.status ? previous.value.determinacy : null;
+      const sameDigest = priorGate && declaredFolder(normalizedContract)
+        && priorGate.digest === determinacyLib.gateDigest(gateMaterial(gateRecord));
+      seededDeterminacy = (sameDigest ? priorGate : null) || judgedAbsence(gateRecord);
+      if (!seededDeterminacy) pendingDeterminacy = judgeAbsenceLater(gateRecord);
+    } else seededDeterminacy = await computeDeterminacy(gateRecord);
     const submitWaivers = waiversFor(gateRecord, seededDeterminacy);
     const submitFailures = failingGateRows(gateRecord, seededDeterminacy, submitWaivers);
-    if (submitFailures.length) refuseDeterminacy('submit', submitFailures, seededDeterminacy.digest);
+    if (submitFailures.length && !maxShipSubmit) refuseDeterminacy('submit', submitFailures, seededDeterminacy.digest);
+    submitDeterminacyFeedback = maxShipSubmit ? determinacyFeedbackFor(submitFailures, seededDeterminacy, pendingDeterminacy) : null;
     record = { schema: 'ai.toolsenabled/fleet-v5-contract/v1', contractId, idempotencyKey, inputDigest,
       ...submittedOwnership(caller, internal),
       revision: 1, intentRevision: 1, status: 'preparing', contract: normalizedContract, ...effortRecordFields(effortResolved), amendments: [], selection: picked.selection,
@@ -2649,6 +2772,7 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
       checkedOutcome: { status: 'unknown' }, operation: { kind: 'submit', status: 'pending' },
       ...(seededDeterminacy ? { determinacy: seededDeterminacy } : {}),
       ...(submitWaivers.length ? { determinacyWaivers: submitWaivers } : {}),
+      ...(submitDeterminacyFeedback ? { determinacyFeedback: submitDeterminacyFeedback } : {}),
       review: { before, events: [] }, ...(reviewer===contractReview.reviewContract && typeof before.contractDigest==='string' ? {reviewSource:{version:1,contract:structuredClone(isAutomatic ? effectiveContract : contract)}} : {}), ...(compiled ? { composition: { promptSha256: compiled.promptSha256,
         compositionSha256: compiled.compositionSha256, checklist: compiled.checklist, bundles: compiled.bundles,
         ...(compiled.tasks.length ? { tasks: compiled.tasks.map((task, index) => ({ requirementId: task.requirementId,
@@ -2769,7 +2893,8 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
         if(snapshot?.binding?.jobId===contractId && snapshot.conversation.threadId===resumed.result.threadId && snapshot.state==='running')record.ownedExecution.snapshot=snapshot;
       }
       save(record, storeRevision); storeRevision += 1;
-      return { disposition: 'submitted', contract: recordView(record), execution: { job: execution, resume: resumed }, review: structuredClone(before) };
+      return { disposition: 'submitted', contract: recordView(record), execution: { job: execution, resume: resumed }, review: structuredClone(before),
+        ...(record.determinacyFeedback ? { determinacy: structuredClone(record.determinacyFeedback) } : {}) };
     } catch (cause) {
       const cancelled = read(key)?.value;
       if (cancelled?.operation?.placementFenced === true)
@@ -2803,8 +2928,9 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
               ? `${capacitySummary ? `Waiting on capacity (${capacitySummary}). ` : ''}Queued: Fleet admits this contract automatically, oldest first, when a tree slot frees. Resubmitting the identical contract is also safe; only cancel ends the wait.`
               : null }, updatedAt: now() };
         save(waiting, storeRevision);
-        if (admission.retryable) noteWaiting();
-        return { disposition: status, contract: recordView(waiting), reason: cause.code, review: structuredClone(before) };
+        if (admission.retryable) noteWaiting(maxShipJob(waiting));
+        return { disposition: status, contract: recordView(waiting), reason: cause.code, review: structuredClone(before),
+          ...(waiting.determinacyFeedback ? { determinacy: structuredClone(waiting.determinacyFeedback) } : {}) };
       }
       const definiteNoEffect = ['FLEET_V5_CONFIGURATION_CHANGED', 'FLEET_V5_PREPARATION_REFUSED'].includes(cause.code);
       record = { ...record, revision: record.revision + 1, status: definiteNoEffect ? 'failed' : mutationMayHaveOccurred ? 'unknown' : 'failed',
@@ -3365,11 +3491,20 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
       // text and inputs) does not re-run. verified and accepted require a
       // pass or a recorded waiver for every completion command.
       if (declaredFolder(record.contract)) {
-        const refreshed = await computeDeterminacy(record);
+        // Max-Ship: the judgement made after admission lands here, and stays on the record as feedback; it never
+        // takes away a verified or accepted result (maxShipJob, determinacyFeedbackFor).
+        const maxShipRecord = maxShipJob(record);
+        const refreshed = await computeDeterminacy(record, { maxShip: maxShipRecord, later: maxShipRecord });
         if (refreshed) record.determinacy = refreshed;
         paintDeterminacy(record);
+        if (maxShipRecord && record.determinacy?.run?.status && (refreshed || record.determinacyFeedback?.status === 'pending')) {
+          const feedback = determinacyFeedbackFor(failingGateRows(record, record.determinacy, waiversFor(record, record.determinacy)), record.determinacy);
+          if (feedback) record.determinacyFeedback = feedback;
+        }
         if (determinacyBlocks(record) && ['verified', 'accepted'].includes(record.checkedOutcome?.status))
-          record.checkedOutcome = { ...record.checkedOutcome, status: 'unknown', determinacy: 'blocked' };
+          record.checkedOutcome = maxShipRecord
+            ? { ...record.checkedOutcome, determinacy: 'feedback' }
+            : { ...record.checkedOutcome, status: 'unknown', determinacy: 'blocked' };
       }
       if (cooperative) await new Promise(resolve => setImmediate(resolve));
       if (record.review) record.review = recordReviewEvents(record, rows).review;
@@ -4072,17 +4207,29 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     // that passes on an empty or omitted workspace refuses the amendment
     // before any native rule or work mutation, unless that check and digest
     // were waived.
-    const refreshedDeterminacy = await computeDeterminacy({ ...latest.value, contract: updatedContract });
+    // Max-Ship: judged asynchronously as feedback only (maxShipJob); the amendment is never blocked or refused.
+    const maxShipAmend = maxShipJob(latest.value);
+    const amendGateCandidate = { ...latest.value, contract: updatedContract };
+    const refreshedDeterminacy = await computeDeterminacy(amendGateCandidate, { maxShip: maxShipAmend, later: maxShipAmend });
     // Determinacy can yield while inspect retains progress. Rebase the pending
     // intent on that exact row, without retrying any native mutation.
     latest = await findById(contractId);
     amendable(latest);
     const amendedRecord = { ...latest.value, contract: updatedContract, ...(refreshedDeterminacy ? { determinacy: refreshedDeterminacy } : {}) };
     const amendmentWaivers = waiversFor(amendedRecord, amendedRecord.determinacy);
+    let amendmentDeterminacyFeedback = null;
     if (refreshedDeterminacy) {
       const introduced = new Set(introducedGateChecks(activeCompletionChecks(latest.value), activeCompletionChecks(amendedRecord)).map(check => check.id));
       const amendmentFailures = failingGateRows(amendedRecord, refreshedDeterminacy, amendmentWaivers).filter(row => introduced.has(row.id));
-      if (amendmentFailures.length) refuseDeterminacy('amend', amendmentFailures, refreshedDeterminacy.digest);
+      if (amendmentFailures.length && !maxShipAmend) refuseDeterminacy('amend', amendmentFailures, refreshedDeterminacy.digest);
+      // The feedback describes every completion check of the amended contract, not only the ones it introduced.
+      amendmentDeterminacyFeedback = maxShipAmend
+        ? determinacyFeedbackFor(failingGateRows(amendedRecord, refreshedDeterminacy, amendmentWaivers), refreshedDeterminacy) : null;
+    } else if (maxShipAmend && declaredFolder(updatedContract)) {
+      const amendDigest = determinacyLib.gateDigest(gateMaterial(amendedRecord));
+      if (latest.value.determinacy?.digest !== amendDigest || !latest.value.determinacy?.run?.status) {
+        amendmentDeterminacyFeedback = determinacyFeedbackFor([], null, amendDigest);
+      }
     }
     const amendmentRevision = latest.value.revision + 1;
     const marker = `[fleet-v5-amendment:${contractId}:${amendmentRevision}]`;
@@ -4158,10 +4305,12 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
         operation: { kind: 'amend', status: 'confirmed', amendment },
         execution: { ...pending.execution, controlRevision: workResult?.revision ?? ruleResult?.revision ?? controlRevision ?? pending.execution.controlRevision },
         ...(refreshedDeterminacy ? { determinacy: refreshedDeterminacy } : {}),
-        ...(amendmentWaivers.length ? { determinacyWaivers: amendmentWaivers } : {}), updatedAt: now() };
+        ...(amendmentWaivers.length ? { determinacyWaivers: amendmentWaivers } : {}),
+        ...(amendmentDeterminacyFeedback ? { determinacyFeedback: amendmentDeterminacyFeedback } : {}), updatedAt: now() };
       const recorded = withEvent(done, amendmentEvent(amendment), event => event.type === 'amendment' && event.marker === marker);
       if (declaredFolder(recorded.contract)) paintDeterminacy(recorded);
-      save(recorded, storeRevision); return { disposition: 'amended', contract: recordView(recorded), execution: { rules: ruleResult, work: workResult } };
+      save(recorded, storeRevision); return { disposition: 'amended', contract: recordView(recorded), execution: { rules: ruleResult, work: workResult },
+        ...(amendmentDeterminacyFeedback ? { determinacy: structuredClone(amendmentDeterminacyFeedback) } : {}) };
     } catch (cause) {
       if (cause?.code === 'FLEET_CONTROL_STALE_REVISION' && !ruleResult) {
         const reverted = { ...latest.value, revision: pending.revision + 1, intentRevision: pending.revision + 1, updatedAt: now() };
@@ -4792,12 +4941,33 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
   // After a scan that could attempt nothing (all backed off or without a
   // retained request), commit-driven calls skip rescanning for a while.
   let quietUntil = 0;
-  function noteWaiting() { waitingKnown = true; quietUntil = 0; armCapacityRetry(); }
+  // Max-Ship (the user's mode, maxShipJob): queued contracts start as soon as a worker finishes, matching
+  // standalone Fleet V5/V6 admission responsiveness. While a Max-Ship job waits, the queue is rescanned on every
+  // slot release (host-agent-mode.js scheduleLeadAlerts and openshell-agent-host.js onSlotReleased) and is never
+  // quieted; the periodic retry is a backstop every MAX_SHIP_RETRY_MS; a failed retry backs off for seconds
+  // (at most MAX_SHIP_BACKOFF_MS), never up to an hour; and a job held back for a reason of its own does not
+  // stop the Max-Ship jobs queued behind it. Every other job keeps capacityRetryMs, quietUntil and hour backoff.
+  const MAX_SHIP_RETRY_MS = 2000;
+  const MAX_SHIP_BACKOFF_MS = 10000;
+  let maxShipWaiting = false;
+  let capacityTimerDue = 0;
+  function noteWaiting(maxShip = false) { noteAdmissionActivity(); waitingKnown = true; quietUntil = 0; if (maxShip) maxShipWaiting = true; armCapacityRetry(); }
   function armCapacityRetry() {
-    if (capacityTimer || !Number.isFinite(capacityRetryMs) || capacityRetryMs <= 0) return;
-    capacityTimer = setTimeout(() => { capacityTimer = null; admitWaiting().catch(() => {}); }, capacityRetryMs);
+    if (!Number.isFinite(capacityRetryMs) || capacityRetryMs <= 0) return;
+    const delayMs = maxShipWaiting ? Math.min(capacityRetryMs, MAX_SHIP_RETRY_MS) : capacityRetryMs;
+    const due = Date.now() + delayMs;
+    if (capacityTimer) {
+      if (capacityTimerDue <= due) return;
+      clearTimeout(capacityTimer);
+    }
+    capacityTimerDue = due;
+    capacityTimer = setTimeout(() => { capacityTimer = null; admitWaiting().catch(() => {}); }, delayMs);
     if (typeof capacityTimer.unref === 'function') capacityTimer.unref();
   }
+  // A reason that is this computer being full (or its readings), as opposed to a reason that belongs to one job alone
+  // (its request's own number, its saved width, its depth, where it was placed).
+  const COMPUTER_WIDE = /^(?:computer-|unreadable-)|^(?:memory|cpu|processor|disk|swap|running|ceiling|cap|error|width|hub-fleet|hub-teci)$/;
+  const ownBlock = limitedBy => Array.isArray(limitedBy) && limitedBy.length > 0 && !limitedBy.some(reason => COMPUTER_WIDE.test(String(reason)));
   function recordUsesUnlimitedWidth(record) {
     return Boolean(
       record?.contract?.workforce?.maxAgents === null
@@ -4841,20 +5011,45 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
   }
   async function drainOnce() {
     const admitted = [];
-    if (waitingKnown === false || Date.now() < quietUntil || !(await slotFree({ unlimited: true }))) {
+    if (waitingKnown === false || Date.now() < quietUntil) {
       if (waitingKnown !== false) armCapacityRetry();
       return admitted;
     }
-    const queue = waitingQueue();
+    let queue = null;
+    if (!(await slotFree({ unlimited: true, ...(maxShipWaiting ? { maxShip: true } : {}) }))) {
+      // After a restart, maxShipWaiting starts false; inspect the queue once so waiting Max-Ship
+      // contracts are checked against Max-Ship headroom even while Standard capacity is full.
+      if (waitingKnown === null && !maxShipWaiting) {
+        queue = waitingQueue();
+        waitingKnown = queue.length > 0;
+        maxShipWaiting = queue.some(record => maxShipJob(record));
+        if (!maxShipWaiting || !(await slotFree({ unlimited: true, maxShip: true }))) {
+          if (waitingKnown) armCapacityRetry();
+          return admitted;
+        }
+      } else {
+        armCapacityRetry();
+        return admitted;
+      }
+    }
+    if (!queue) queue = waitingQueue();
     waitingKnown = queue.length > 0;
+    const maxShipQueued = queue.map(record => maxShipJob(record));
+    maxShipWaiting = maxShipQueued.some(Boolean);
+    if (waitingKnown) noteAdmissionActivity();
     let attempted = false;
-    for (const record of queue) {
+    for (const [index, record] of queue.entries()) {
       if ((admissionBackoff.get(record.contractId)?.until || 0) > Date.now()) continue;
       const source = record.reviewSource?.contract || record.capacityRequest?.contract;
       if (!source) continue; // Pre-queue records without a retained request still accept a lead resubmit.
-      const unlimited = recordUsesUnlimitedWidth(record);
-      if (!(await slotFree(unlimited ? { unlimited: true } : null))) {
+      const maxShip = maxShipQueued[index];
+      const unlimited = recordUsesUnlimitedWidth(record) || maxShip;
+      // A job of another mode is measured more strictly than Max-Ship: its being full does not stop a Max-Ship job
+      // behind it, and neither does a Max-Ship job's own reason (ownBlock).
+      const passOn = limitedBy => (!maxShip && maxShipQueued.slice(index + 1).some(Boolean)) || (maxShip && ownBlock(limitedBy));
+      if (!(await slotFree(unlimited ? { unlimited: true, ...(maxShip ? { maxShip: true } : {}) } : null))) {
         if (!unlimited) continue;
+        if (passOn(null)) continue;
         break;
       }
       // A job whose request is on an Auto choice also waits for the computer and for its own request. The host answers
@@ -4862,7 +5057,7 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
       // is at its own number lets the jobs of other requests behind it through; a full computer stops the round.
       let preview = null;
       if (typeof admissionPreview === 'function') { try { preview = await admissionPreview(record); } catch { preview = null; } }
-      if (preview && preview.admit === false) { if (preview.reason === 'request-full') continue; break; }
+      if (preview && preview.admit === false) { if (preview.reason === 'request-full' || passOn(preview.capacity?.limitedBy)) continue; break; }
       // The original submission's control-revision precondition was already
       // met; it is not part of inputDigest and would refuse every retry.
       const { expectedControlRevision: _met, ...request } = structuredClone(source);
@@ -4880,13 +5075,16 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
         if (result?.disposition === 'waiting_capacity') {
           if (result.contract?.operation?.capacity?.limitedBy?.includes('request')) continue;
           if (!unlimited && result.contract?.operation?.capacity?.limitedBy?.includes('cap')) continue;
+          if (passOn(result.contract?.operation?.capacity?.limitedBy)) continue;
           break;
         }
         admitted.push(record.contractId);
       } catch (cause) {
         const prev = admissionBackoff.get(record.contractId);
         const failures = (prev?.failures || 0) + 1;
-        const until = Date.now() + Math.min(capacityRetryMs * 2 ** failures, 3600000);
+        const until = Date.now() + (maxShip
+          ? Math.min(Math.min(capacityRetryMs, MAX_SHIP_RETRY_MS) * 2 ** failures, MAX_SHIP_BACKOFF_MS)
+          : Math.min(capacityRetryMs * 2 ** failures, 3600000));
         const code = typeof cause?.code === 'string' && cause.code ? cause.code : 'ADMISSION_RETRY_FAILED';
         const message = typeof cause?.message === 'string' && cause.message ? cause.message.slice(0, 400) : 'Admission retry failed.';
         admissionBackoff.set(record.contractId, { failures, until, code, message, at: now() });
@@ -4895,9 +5093,14 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     const remaining = attempted ? waitingQueue().length : queue.length;
     if (remaining) {
       waitingKnown = true;
-      if (!attempted) quietUntil = Date.now() + capacityRetryMs / 2;
+      if (!attempted && !maxShipWaiting) quietUntil = Date.now() + capacityRetryMs / 2;
       armCapacityRetry();
-    } else waitingKnown = false;
+    } else {
+      waitingKnown = false;
+      maxShipWaiting = false;
+      if (absenceFeedbackQueue.length) setImmediate(pumpAbsenceFeedback);
+    }
+    if (admitted.length) noteAdmissionActivity();
     return admitted;
   }
   async function admitWaiting() {
@@ -4969,7 +5172,11 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
   requestScopes.setScopeLoader(contractId => {
     const value = readByContractId(contractId)?.value;
     if (!value) return null;
-    return { effortChoice: value.effortChoice ?? value.contract?.productEffort ?? value.contract?.userEffort, requestId: value.requestId ?? null };
+    // fleetLevel and maxAgents are the hosting application's stamp (Max-Ship admission reads fleetLevel); a record
+    // saved without them reads exactly as before.
+    return { effortChoice: value.effortChoice ?? value.contract?.productEffort ?? value.contract?.userEffort, requestId: value.requestId ?? null,
+      ...(value.fleetLevel !== undefined ? { fleetLevel: value.fleetLevel } : {}),
+      ...(value.maxAgents !== undefined ? { maxAgents: value.maxAgents } : {}) };
   });
   function waitingSummary() {
     if (waitingKnown === false) return [];

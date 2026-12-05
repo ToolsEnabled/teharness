@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pidAlive, readPrivateJson, stagedRuntimeRootOf } from './fleet-hub-supervisor.mjs';
 
 const vendor = fileURLToPath(new URL('../vendor/connectors/', import.meta.url));
 const manifest = JSON.parse(fs.readFileSync(path.join(vendor, 'manifest.json'), 'utf8'));
@@ -49,16 +50,59 @@ function engineProgram() {
   return entry;
 }
 
+// The runtime entry of the hub serving this Fleet state, from Fleet's own private hub record.
+// Security (n1): verifies regular-file + owner uid on hub.json and restricts entry strictly to
+// <stateDir>/fleet-runtimes/<24hex>/runtime/bin/fleetV6.js or the bundled release CLI.
+// The hub record's token is never read, stored, or printed here.
+export function servingFleetEntry(fleetRoot, treeKey = 'teaa', { releaseCli = null } = {}) {
+  try {
+    const record = readPrivateJson(path.join(fleetRoot, 'workers', 'openshell-tree', treeKey, 'hub.json'));
+    const entry = typeof record?.entry === 'string' ? record.entry : null;
+    if (!entry || !path.isAbsolute(entry) || path.basename(entry) !== 'fleetV6.js') return null;
+    if (!pidAlive(record.pid)) return null;
+    const st = fs.lstatSync(entry);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return null;
+    const realEntry = fs.realpathSync(entry);
+    const rawStagingRoot = path.join(path.dirname(path.resolve(fleetRoot)), 'fleet-runtimes');
+    let stagingRoot = rawStagingRoot;
+    try { stagingRoot = fs.realpathSync(rawStagingRoot); } catch {}
+    const stagedRoot = stagedRuntimeRootOf(realEntry, stagingRoot);
+    const allowedStaged = stagedRoot !== null
+      && realEntry === path.resolve(stagedRoot, 'runtime', 'bin', 'fleetV6.js');
+    let allowedRelease = false;
+    if (typeof releaseCli === 'string' && releaseCli) {
+      try { allowedRelease = realEntry === fs.realpathSync(releaseCli); } catch {}
+    }
+    return (allowedStaged || allowedRelease) ? realEntry : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveFleetConnectorActor(rawActor) {
+  const p = String(rawActor || '').trim().toLowerCase();
+  if (p === 'local') return 'local';
+  if (p === 'claude') return 'claude';
+  if (p === 'grok') return 'grok';
+  if (p === 'antigravity' || p === 'agy' || p === 'gemini') return 'gemini';
+  if (p === 'opencode') return 'opencode';
+  if (p === 'pi') return 'pi';
+  return 'codex';
+}
+
 export async function runConnector(name, workspace) {
   if (name === 'fleet') {
     const fleetCli = fileURLToPath(new URL('../vendor/fleet/runtime/bin/fleetV6.js', import.meta.url));
     const stateDir = process.env.TEHARNESS_STATE_DIR || userStateDirectory();
     const fleetRoot = process.env.TEHARNESS_FLEET_STATE_ROOT || path.join(stateDir, 'fleet');
     const ownerCtx = process.env.TEHARNESS_FLEET_OWNER_CONTEXT || path.join(stateDir, 'fleet-owner.json');
-    const args = ['serve', '--attach', '--state-root', fleetRoot, '--actor', process.env.TEHARNESS_FLEET_ACTOR || 'codex', '--tree-key', 'teaa', '--result-view', 'lead', '--tool-names', 'underscore'];
+    const actor = resolveFleetConnectorActor(process.env.TEHARNESS_FLEET_ACTOR);
+    const args = ['serve', '--attach', '--state-root', fleetRoot, '--actor', actor, '--tree-key', 'teaa', '--result-view', 'lead', '--tool-names', 'underscore'];
     if (fs.existsSync(ownerCtx)) args.push('--owner-context', ownerCtx);
-    process.argv = [process.execPath, fleetCli, ...args];
-    await import(pathToFileURL(fleetCli).href);
+    const cli = servingFleetEntry(fleetRoot, 'teaa', { releaseCli: fleetCli }) || fleetCli;
+    process.argv = [process.execPath, cli, ...args];
+    await import(pathToFileURL(cli).href);
     return;
   }
   if (name === 'teci') {

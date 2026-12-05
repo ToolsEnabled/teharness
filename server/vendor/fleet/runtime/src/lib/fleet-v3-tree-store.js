@@ -153,7 +153,7 @@ class TreeStore {
           CREATE TABLE IF NOT EXISTS history_counts (kind TEXT NOT NULL,scope TEXT NOT NULL,total INTEGER NOT NULL,
             PRIMARY KEY(kind,scope)) WITHOUT ROWID;
           PRAGMA user_version=${VERSION}; COMMIT;`);
-        this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
+        this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;');
       }
       // Cold evidence is checked when read, not rescanned on every restart.
       // A full offline PRAGMA quick_check still covers every archive page.

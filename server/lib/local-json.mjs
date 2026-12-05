@@ -9,11 +9,12 @@ export function parseLocalJson(bytes) {
 
 /**
  * Read a file that holds credentials (for example provider API keys in telogins-local.json).
- * POSIX: never follows a symlink, refuses a file owned by another user, and narrows a group/world-accessible
- * file to 0600 before reading it (`repair: false` only reports). `onLoose(mode)` hears about a loose mode so the
- * caller can tell the owner the keys may have been readable by others.
+ * POSIX: never follows a symlink, and refuses (code NOT_PRIVATE) a file owned by another user or one that other
+ * OS users can read or write. A loose file is not silently narrowed and used: its keys may already have been
+ * copied, so the owner has to see it, fix the mode (`chmod 600`) and rotate the keys. `onLoose(mode)` hears
+ * about the loose mode first so the caller can say so.
  */
-export function readPrivateFile(file, accessPath = (f) => f, { repair = true, onLoose = () => {} } = {}) {
+export function readPrivateFile(file, accessPath = (f) => f, { onLoose = () => {} } = {}) {
   const fd = fs.openSync(accessPath(file), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
     const st = fs.fstatSync(fd);
@@ -23,8 +24,10 @@ export function readPrivateFile(file, accessPath = (f) => f, { repair = true, on
         throw Object.assign(new Error(`${file} is owned by another user`), { code: 'NOT_PRIVATE' });
       }
       if (st.mode & 0o077) {
-        onLoose(st.mode & 0o777);
-        if (repair) fs.fchmodSync(fd, 0o600);
+        const mode = st.mode & 0o777;
+        onLoose(mode);
+        throw Object.assign(new Error(`${file} can be read by other OS users (mode ${mode.toString(8)}). `
+          + `Run \`chmod 600 ${file}\` and rotate any API keys it holds; it is not used until then.`), { code: 'NOT_PRIVATE', mode });
       }
     }
     return fs.readFileSync(fd);

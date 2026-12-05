@@ -25,9 +25,29 @@ ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+# The fresh hub requires operator sign-in: its token is read from the hub's private state folder.
+HUB_AUTH = {"url": None, "token": None}
+
+
+def read_hub_token(state_dir):
+    try:
+        value = (Path(state_dir) / "operator-token").read_text().strip()
+    except OSError:
+        return None
+    return value if re.fullmatch(r"thop_[A-Za-z0-9_-]{43}", value) else None
+
+
+def signed_in(url):
+    """A one-time browser sign-in address for the hub page."""
+    return request(url + "/api/operator/login-code", "POST")["url"] if HUB_AUTH["token"] else url + "/"
+
+
 def request(url, method="GET", body=None, timeout=15):
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if HUB_AUTH["token"] and HUB_AUTH["url"] and url.startswith(HUB_AUTH["url"] + "/"):
+        headers["Authorization"] = "Bearer " + HUB_AUTH["token"]
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with HTTP.open(req, timeout=timeout) as response:
             return json.load(response)
@@ -137,7 +157,7 @@ def _run_safari_session(url, workspace, artifacts, endpoint, info):
             lead = request(url + "/api/leads", "POST", {"name": "Safari qualification", "workspace": str(workspace),
                                                        "mode": "READ", "provider": "claude"})["lead"]
             request(url + "/api/settings", "POST", {"activeLeadId": lead["id"], "execMode": "preview"})
-            call("/url", "POST", {"url": url + "/"})
+            call("/url", "POST", {"url": signed_in(url)})
             wait_for(lambda: script("return document.querySelector('#stage-lead-title')?.textContent.includes('Safari qualification')"),
                      "active lead in Safari")
             message = "Safari preview verification"
@@ -237,6 +257,7 @@ def qualify(args, artifacts, report, work):
             match = re.search(r"TEHarness GUI: (http://127\.0\.0\.1:\d+)", hub_log.read_text(errors="replace"))
             return match.group(1) if match else None
         url = wait_for(address, "the installed hub's ephemeral address", process=hub)
+        HUB_AUTH.update(url=url, token=read_hub_token(work / "hub-state"))
         health = request(url + "/health")
         if health.get("ok") is not True or health.get("execMode") != "preview":
             raise RuntimeError("The installed hub failed /health")

@@ -135,10 +135,12 @@ function decideAdmission({ capacity, computerRunning = 0, choice = null, request
  * Measure the computer now and decide for one new agent. Returns the decision with the measurement behind it.
  */
 function admitAgent({ ledger, env = process.env, folder, choice = null, requestRunning = 0, fleetLevel = undefined, maxAgents = undefined,
-  ceiling = width.CAPACITY_CEILING, measure = width.measuredComputerCapacity } = {}) {
+  ceiling = width.CAPACITY_CEILING, measure = width.measuredComputerCapacity, maxShip = false } = {}) {
   const seen = ledger ? ledger.snapshot() : { running: 0, recent: 0, own: 0, hubs: 1 };
   const computerRunning = seen.running;
-  const measured = measure({ env, folder, running: computerRunning, recent: seen.recent, ceiling });
+  // maxShip: the person's Max-Ship mode (fleet-request-facts.js isMaxShip); M is measured as fleet-tree-width.js
+  // maxShipHeadroom describes. Every other mode measures exactly as before.
+  const measured = measure({ env, folder, running: computerRunning, recent: seen.recent, ceiling, ...(maxShip ? { maxShip: true } : {}) });
   const decision = decideAdmission({ capacity: measured.capacity, computerRunning, choice, requestRunning, fleetLevel, maxAgents });
   return Object.freeze({ ...decision, capacity: measured.capacity, limitedBy: measured.limitedBy, terms: measured.terms,
     computer: seen, widths: widthsFor(measured.capacity) });

@@ -40,7 +40,7 @@ const require = createRequire(import.meta.url);
 const mkTempDir = (prefix) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 
 test('Fleet modes define 5 f(x)-tuned modes: Off, Native, Standard, Efficient-Fast, Max-Ship with dynamic defaults and aliases', () => {
-  assert.deepEqual(PARALLELISM_LEVELS, ['off', 'native', 'normal', 'extra', 'max']);
+  assert.deepEqual(PARALLELISM_LEVELS, ['off', 'native', 'normal', 'extra', 'max', 'twin']);
   assert.equal(PARALLELISM_LABELS.off, 'Off');
   assert.equal(PARALLELISM_LABELS.native, 'Native');
   assert.equal(PARALLELISM_LABELS.normal, 'Standard');
@@ -52,15 +52,15 @@ test('Fleet modes define 5 f(x)-tuned modes: Off, Native, Standard, Efficient-Fa
   assert.equal(PARALLELISM_CEILING, 22);
 
   assert.deepEqual(DEFAULT_FLEET_LIMITS, { normal: null, extra: null, max: null });
-  assert.deepEqual(parallelismLevels(0), { off: 0, native: 1, normal: null, extra: null, max: null });
-  assert.deepEqual(parallelismLevels(40), { off: 0, native: 1, normal: null, extra: null, max: null });
+  assert.deepEqual(parallelismLevels(0), { off: 0, native: 1, normal: null, extra: null, max: null, twin: null });
+  assert.deepEqual(parallelismLevels(40), { off: 0, native: 1, normal: null, extra: null, max: null, twin: null });
 
   // Untouched legacy 7-mode defaults migrate cleanly to pure f(x) dynamic defaults; custom caps are preserved.
   assert.deepEqual(normalizeFleetLimits({ auto: null, normal: 6, extra: 10, max: 22, unlimited: null }), {
     normal: null, extra: null, max: null,
   });
   assert.deepEqual(parallelismLevels(3, { normal: 8, extra: 14, max: 30 }), {
-    off: 0, native: 1, normal: 8, extra: 14, max: 30,
+    off: 0, native: 1, normal: 8, extra: 14, max: 30, twin: 8,
   });
 
   // Aliases & legacy names map cleanly to the 5 modes
@@ -372,7 +372,7 @@ test('hub: 5 Fleet modes enforce Off=0, Native=1, f(x) dynamic defaults, custom 
     const st0 = await j('/api/state');
     assert.equal(st0.fleetMode, 'normal');
     assert.deepEqual(st0.fleetLimits, { normal: null, extra: null, max: null });
-    assert.deepEqual(st0.parallelismLevels, { off: 0, native: 1, normal: null, extra: null, max: null });
+    assert.deepEqual(st0.parallelismLevels, { off: 0, native: 1, normal: null, extra: null, max: null, twin: null });
     assert.ok(st0.speedNotes?.codex?.fast, 'speedNotes in state');
     assert.ok(Array.isArray(st0.providerPriority), 'providerPriority in state');
 
@@ -420,7 +420,7 @@ test('hub: 5 Fleet modes enforce Off=0, Native=1, f(x) dynamic defaults, custom 
     });
     assert.equal(okSettings.ok, true);
     assert.deepEqual(okSettings.state.fleetLimits, { normal: 2, extra: 12, max: null });
-    assert.deepEqual(okSettings.state.parallelismLevels, { off: 0, native: 1, normal: 2, extra: 12, max: null });
+    assert.deepEqual(okSettings.state.parallelismLevels, { off: 0, native: 1, normal: 2, extra: 12, max: null, twin: 2 });
 
     // Both leads draw from the same two slots while requesting different settings.
     const other = await j('/api/leads', 'POST', { name: 'Second Fleet fixture', provider: 'claude', workspace: stateDir, parallelism: 'off' });

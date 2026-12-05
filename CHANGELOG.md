@@ -5,6 +5,20 @@ All notable changes to **TEHarness** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-05
+
+### Added
+- **Fleet Mode `Twin`:** Independent hidden `READ`-mode peer verification alongside Standard `f(x)` execution across server, TUI, and Web UI without escalating to Max-Ship.
+- **Max-Ship Burst Admission & Independent Fleet Hub Parity:** Content-addressed Fleet runtime staging, `teharness fleet-hub <status|stop>`, non-blocking Max-Ship burst admission (`<1.4s` slot-to-start under heavy concurrency), per-workspace remote Knowledge catalog routing with persisted submitter scope on contract mutations, and contract-completion lead-queue wake.
+- **Local Operator Authentication & Vault Hardening:** 256-bit `0600` operator token (`thop_`), `/health/operator-proof` HMAC challenge-response, `HttpOnly; SameSite=Strict` port-scoped login redemption (with open-redirect normalization), strict private-key file permission checks, and cached OS keyring lookups in TEVault.
+- **ToolsEnabled Connect Private Network CLI (`teharness connect network`):** Connects customer devices via single-use auth-key files (`0700`/`0600`, zero-filled and shredded on exit) without exposing keys in process arguments.
+- **Windows Connect Gemini Reverse-MCP Hardening:** Fresh capability-probe synchronization on connected peers, immediate cache invalidation on peer downgrade, and fail-closed Connect worker fallback substitution.
+
+### Fixed
+- **TUI Hero Responsiveness & Web Canvas Timing:** Memoizes the TUI Hero view between animation ticks (24.5x faster keystroke latency on wide terminals while keeping the locked Hero bit-identical), coalesces `stdout` backpressure on slow links, and eliminates double `requestAnimationFrame` wakeups in `web/collective-field.js`.
+- **Fleet Actor Alias Normalization & Computer Card Portal Isolation:** Normalizes `agy`/`antigravity`/`gemini`/`opencode`/`pi`/`local` in `teharness connector fleet` and `mapLeadProviderToFleetActor`, isolates native Firefox on `dbus-run-session`'s private D-Bus in `tui/computer/host.py`, and disables `xdg-desktop-portal` dialogs/notifications in both environment and `user.js`.
+- **Documentation Hygiene:** Cleaned legacy research-preview comments in docs and `server/lib/api-client.mjs`.
+
 ## [0.2.3] - 2026-12-05
 
 ### Fixed

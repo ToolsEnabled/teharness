@@ -110,5 +110,5 @@ Use this step-by-step playbook before making `@toolsenabled/teharness` public on
 - [ ] **Verify `toolsenabled.ai` production site:**
   - HTTP `200`, valid TLS certificate, Collective Dark (`#050506`) & Light (`#fbfbfc`) toggle working, zero 404 assets.
   - Submit one end-to-end test note through the Feedback modal and verify delivery to `support@toolsenabled.ai`.
-- [ ] **Verify opt-in hosted TECI API health:** Confirm `https://toolsenabled.ai/api/v1/teci/health` responds `200` (`live_backend_available: true`, keyless `$0` Free Research Preview) and enabling Hosted TECI in TELogins transitions cleanly from `Direct CLIs` to `free-tier` with real measured savings accounting starting from `$0.00`.
+- [ ] **Verify opt-in hosted TECI API health:** Confirm `https://toolsenabled.ai/api/v1/teci/health` responds `200` (`live_backend_available: true`, `$0` Free Research Preview with free ToolsEnabled account API key) and enabling Hosted TECI in TELogins transitions cleanly from `Direct CLIs` to `free-tier` with real measured savings accounting starting from `$0.00`.
 - [ ] **Monitor channels:** Watch `security@toolsenabled.ai`, `support@toolsenabled.ai`, and GitHub Issues for first-24h onboarding friction or regressions.

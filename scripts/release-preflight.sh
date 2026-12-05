@@ -686,7 +686,14 @@ try {
   assert.ok(baseUrl, `clean serve did not print listen URL: ${out}`);
   const health = await (await fetch(`${baseUrl}/health`)).json();
   assert.equal(health.ok, true, 'clean /health ok must be true');
-  const stRes = await fetch(`${baseUrl}/api/state`);
+  const unauthRes = await fetch(`${baseUrl}/api/state`);
+  assert.equal(unauthRes.status, 401, `clean /api/state without operator token must return 401, got ${unauthRes.status}`);
+  const opTokenFile = path.join(workDir, 'state', 'operator-token');
+  const opStat = fs.statSync(opTokenFile);
+  if (process.platform !== 'win32') assert.equal(opStat.mode & 0o077, 0, 'clean operator-token must be 0600');
+  const opToken = fs.readFileSync(opTokenFile, 'utf8').trim();
+  const stRes = await fetch(`${baseUrl}/api/state`, { headers: { authorization: `Bearer ${opToken}` } });
+  assert.equal(stRes.status, 200, `clean /api/state with operator token must return 200, got ${stRes.status}`);
   const stRaw = await stRes.text();
   const st = JSON.parse(stRaw);
   assert.equal(st.telemetry?.localLlmReachable, false, 'clean boot must have localLlmReachable === false');

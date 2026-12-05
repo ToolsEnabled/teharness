@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { mapLeadProviderToFleetActor } from '../server/lib/fleet-hub-bridge.mjs';
+import { resolveFleetConnectorActor } from '../server/lib/bundled-connectors.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const fleetRuntime = path.join(root, 'server', 'vendor', 'fleet', 'runtime');
@@ -21,11 +22,29 @@ function fleetProviderIds() {
 test('every lead provider maps to an actor the bundled Fleet accepts', () => {
   const known = new Set([...fleetProviderIds(), 'local']);
   assert.ok(known.has('gemini') && known.has('codex'), 'the bundled Fleet describes gemini and codex');
-  for (const provider of ['claude', 'codex', 'grok', 'antigravity', 'Antigravity', 'custom', 'copilot', '', undefined]) {
+  for (const provider of ['claude', 'codex', 'grok', 'antigravity', 'Antigravity', 'agy', 'AGY', 'gemini', 'opencode', 'pi', 'local', 'custom', 'copilot', '', undefined]) {
     const actor = mapLeadProviderToFleetActor(provider);
     assert.ok(known.has(actor), `${String(provider)} maps to "${actor}", which Fleet refuses`);
+    const connActor = resolveFleetConnectorActor(provider);
+    assert.ok(known.has(connActor), `connector actor ${String(provider)} maps to "${connActor}", which Fleet refuses`);
   }
   assert.equal(mapLeadProviderToFleetActor('antigravity'), 'gemini');
+  assert.equal(mapLeadProviderToFleetActor('agy'), 'gemini');
+  assert.equal(mapLeadProviderToFleetActor('AGY'), 'gemini');
+  assert.equal(mapLeadProviderToFleetActor('gemini'), 'gemini');
   assert.equal(mapLeadProviderToFleetActor('claude'), 'claude');
   assert.equal(mapLeadProviderToFleetActor('grok'), 'grok');
+  assert.equal(mapLeadProviderToFleetActor('opencode'), 'opencode');
+  assert.equal(mapLeadProviderToFleetActor('pi'), 'pi');
+  assert.equal(mapLeadProviderToFleetActor('local'), 'codex');
+  assert.equal(mapLeadProviderToFleetActor('local', { allowLocal: true }), 'local');
+
+  // Connector CLI (`teharness connector fleet`) normalizes TEHARNESS_FLEET_ACTOR so
+  // --actor agy / antigravity never crashes fleetV6.js with FLEET_CALL_INPUT_INVALID.
+  assert.equal(resolveFleetConnectorActor('agy'), 'gemini');
+  assert.equal(resolveFleetConnectorActor('antigravity'), 'gemini');
+  assert.equal(resolveFleetConnectorActor('gemini'), 'gemini');
+  assert.equal(resolveFleetConnectorActor('local'), 'local');
+  assert.equal(resolveFleetConnectorActor('unknown-provider'), 'codex');
+  assert.equal(resolveFleetConnectorActor(''), 'codex');
 });

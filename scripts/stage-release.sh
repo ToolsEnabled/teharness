@@ -8,8 +8,9 @@
 #      `SHA256SUMS.txt`, and `RELEASE-MANIFEST.json`.
 #   3. Clean-room global install smoke test into an isolated temporary prefix:
 #      `teharness --version`, `--help`, `doctor`, `serve --port 0` (`/health`,
-#      `/api/state` measured-zero check, `/` GUI HTML, `/api/leads`), and
-#      `teharness run --url ... "Smoke check"`.
+#      operator sign-in required on the fresh install (`/api/state` without the
+#      operator token is 401), `/api/state` measured-zero check with the token,
+#      `/` GUI HTML, `/api/leads`), and `teharness run --url ... "Smoke check"`.
 #
 # Never pushes to GitHub or npm. Tears down all temporary artifacts on exit.
 #
@@ -236,11 +237,29 @@ if [ -z "${BOUND_URL}" ]; then
 fi
 echo "       listening at ${BOUND_URL} (pid=${SERVER_PID})"
 
-node --input-type=commonjs - "${BOUND_URL}" "${PKG_VERSION}" <<'NODE_HTTP'
+# A fresh install requires operator sign-in (server/lib/operator-auth.mjs). The hub wrote its token to the
+# clean-room state folder (0600); the checks below read it there, never print it, and also prove that a request
+# without it is refused.
+node --input-type=commonjs - "${BOUND_URL}" "${PKG_VERSION}" "${TMP_STATE}" <<'NODE_HTTP'
 (async () => {
-  const [baseUrl, expectedVersion] = process.argv.slice(2);
+  const [baseUrl, expectedVersion, stateDir] = process.argv.slice(2);
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const tokenFile = path.join(stateDir, 'operator-token');
+  const st = fs.statSync(tokenFile);
+  if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+    throw new Error(`operator-token is readable by other users (mode ${(st.mode & 0o777).toString(8)})`);
+  }
+  const token = fs.readFileSync(tokenFile, 'utf8').trim();
+  if (!/^thop_[A-Za-z0-9_-]{43}$/.test(token)) throw new Error('operator-token does not hold an operator token');
+  const unauth = await fetch(`${baseUrl}/api/state`);
+  await unauth.body?.cancel?.();
+  if (unauth.status !== 401) {
+    throw new Error(`GET /api/state without the operator token returned HTTP ${unauth.status}; a fresh install must require sign-in (401)`);
+  }
+  const auth = { authorization: `Bearer ${token}` };
   const mustOk = async (pathname) => {
-    const res = await fetch(`${baseUrl}${pathname}`);
+    const res = await fetch(`${baseUrl}${pathname}`, pathname.startsWith('/api/') ? { headers: auth } : {});
     const text = await res.text();
     if (res.status !== 200) {
       throw new Error(`GET ${pathname} returned HTTP ${res.status}: ${text.slice(0, 200)}`);
@@ -277,7 +296,7 @@ node --input-type=commonjs - "${BOUND_URL}" "${PKG_VERSION}" <<'NODE_HTTP'
     throw new Error(`Unexpected /api/board payload: ${JSON.stringify(boardRes)}`);
   }
 
-  console.log(`       HTTP checks OK (/health=200, /api/state measured=$0.00/0%/0, /=200 ${guiHtml.length}B, /api/leads/${firstLeadId}=200, /api/board=${boardRes.count})`);
+  console.log(`       HTTP checks OK (/health=200, /api/state no token=401, /api/state measured=$0.00/0%/0, /=200 ${guiHtml.length}B, /api/leads/${firstLeadId}=200, /api/board=${boardRes.count})`);
 })().catch((err) => {
   console.error(err?.message || err);
   process.exit(1);
@@ -285,15 +304,16 @@ node --input-type=commonjs - "${BOUND_URL}" "${PKG_VERSION}" <<'NODE_HTTP'
 NODE_HTTP
 
 RUN_JSON="$(env "${CLEAN_ENV[@]}" "${BIN_TEHARNESS}" run --url "${BOUND_URL}" --timeout 15 --json "Smoke check")"
-node --input-type=commonjs - "${RUN_JSON}" "${BOUND_URL}" <<'NODE_RUN'
+node --input-type=commonjs - "${RUN_JSON}" "${BOUND_URL}" "${TMP_STATE}" <<'NODE_RUN'
 (async () => {
   const out = JSON.parse(process.argv[2]);
   const baseUrl = process.argv[3];
+  const token = require('node:fs').readFileSync(require('node:path').join(process.argv[4], 'operator-token'), 'utf8').trim();
   const replyText = typeof out?.text === 'string' ? out.text : (typeof out?.answer === 'string' ? out.answer : '');
   if (!out || !out.ok || !replyText.trim()) {
     throw new Error(`Unexpected teharness run --json output: ${process.argv[2]}`);
   }
-  const st = await (await fetch(`${baseUrl}/api/state`)).json();
+  const st = await (await fetch(`${baseUrl}/api/state`, { headers: { authorization: `Bearer ${token}` } })).json();
   const m = st?.offloadPolicy?.metrics;
   if (!m || m.measured !== true || m.dollarsSavedToday !== 0 || m.totalContracts !== 0) {
     throw new Error(`Preview one-shot run mutated real metrics: ${JSON.stringify(m)}`);

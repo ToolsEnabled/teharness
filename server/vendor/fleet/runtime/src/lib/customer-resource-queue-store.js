@@ -26,7 +26,7 @@ function openQueueStore(journal, migrate) {
     } finally { inTransaction = false; }
   }
   try {
-    db.exec('PRAGMA busy_timeout=1000; PRAGMA synchronous=FULL;');
+    db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;');
     transaction(() => {
       db.exec('CREATE TABLE IF NOT EXISTS requests (seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS requests_by_state ON requests(state,seq)');
     });

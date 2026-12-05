@@ -11,6 +11,7 @@
  */
 import { connectStateDir, startClaim, waitForApproval, readGrant, deviceStatus, normalizeOrigin,
   DEFAULT_CONNECT_ORIGIN } from './connect-pairing.mjs';
+import { sanitizeReverseMcpCapabilities } from './connected-computers.mjs';
 
 /** Settings stores the self-hosted relay as an http(s) URL; the relay listens for WebSockets at /v1/rendezvous. */
 export function relaySocketUrl(value) {
@@ -24,6 +25,7 @@ export function relaySocketUrl(value) {
 }
 
 export function createConnectHub({ getConnectConfig = () => ({ enabled: false }), getHubUrl = () => null,
+  getHubAuthorization = () => null,
   stateDir = connectStateDir(),
   origin = process.env.TEHARNESS_CONNECT_ORIGIN || DEFAULT_CONNECT_ORIGIN, fetchImpl = globalThis.fetch,
   hostFactory = null, allowInsecureLoopback = false, log = () => {}, now = () => Date.now() } = {}) {
@@ -72,7 +74,7 @@ export function createConnectHub({ getConnectConfig = () => ({ enabled: false })
     const { createConnectHost, createMachineBridge } = await import('./connect-relay.mjs');
     const factory = hostFactory || createConnectHost;
     return factory({ stateDir, relayUrl: relaySocketUrl(config.relayUrl), fetchImpl, allowInsecureLoopback,
-      bridge: createMachineBridge({ allowWork: false, hubUrl: getHubUrl }), log });
+      bridge: createMachineBridge({ allowWork: false, hubUrl: getHubUrl, hubAuthorization: getHubAuthorization }), log });
   }
 
   /** Starts, restarts or stops relay sessions to match pairing + the Connect switch. */
@@ -117,12 +119,14 @@ export function createConnectHub({ getConnectConfig = () => ({ enabled: false })
         try { probes.set(peer.relayPairId, await host.probe(peer.relayPairId)); } catch { /* listed without details */ }
       }
       const probe = probes.get(peer.relayPairId);
+      const reverseMcpCapabilities = sanitizeReverseMcpCapabilities(probe?.reverseMcpCapabilities);
       out.push({ id: peer.relayPairId, deviceId: peer.peerDeviceId || null, name: probe?.name || 'Connected computer',
         status: peer.state === 'connected' ? 'connected' : 'offline', transport: 'ToolsEnabled Connect relay',
         workAllowed: peer.state === 'connected' && probe?.allowWork === true,
         hasHub: peer.state === 'connected' && probe?.hasHub === true,
         passkeyShare: peer.state === 'connected' && probe?.passkeyShare ? probe.passkeyShare : null,
         passkeyTarget: peer.state === 'connected' && probe?.passkeyTarget ? probe.passkeyTarget : null,
+        ...(reverseMcpCapabilities ? { reverseMcpCapabilities } : {}),
         clis: probe?.clis || null, platform: probe?.platform || null });
     }
     return out;

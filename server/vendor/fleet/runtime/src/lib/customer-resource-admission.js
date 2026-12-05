@@ -134,25 +134,33 @@ function createLaunchCostEstimator({ maxSamples = 32, defaultBytes = DEFAULT_POL
   return Object.freeze({ observe, estimate, snapshot: () => Object.fromEntries([...byTier].map(([tier, rows]) => [tier, rows.map(row => ({ ...row }))])) });
 }
 
-function normalizedSample(value, now, maxAgeMs) {
+function normalizedSample(value, now, maxAgeMs, { memoryAndDisk = false } = {}) {
   const result = sampler.normalizeResources(value, { now, maxAgeMs });
-  return result?.state === 'available' ? result : null;
+  if (result?.state === 'available') return result;
+  // Max-Ship: memory and disk must be read; a processor or pressure figure that is still warming up is left out.
+  return memoryAndDisk && result?.state === 'partial' && result.memory?.reason === null && result.disk?.reason === null ? result : null;
 }
 
 function psiMax(sample, kind) {
   return finite(sample?.pressure?.[kind]?.some?.avg10) ? sample.pressure[kind].some.avg10 : null;
 }
 
+// maxShip: the user's Max-Ship mode, passed by the host (host-agent-mode.js, fleet-request-facts.js isMaxShip).
+// Max-Ship matches standalone Fleet V5/V6 launch admission: no processor-busy or storage-wait hold — only real
+// CPU, memory and disk capacity bound it. For Max-Ship the memory floor, memory pressure (PSI memory) and the disk floor still hold a
+// launch; processor busy, remaining processor cores and PSI cpu/io do not (the processor is already counted in M,
+// fleet-tree-width.js), and a processor figure that is still warming up does not make the reading unusable. Every
+// other launch, and the product default, is decided exactly as before.
 function capacityDecision({ self, placement = null, tier = 'other', reservedBytes = 0,
   reservedCpuCores = 0, reservedDiskBytes = 0,
   measuredProcessGroup = null, launchCostBytes = null, launchCpuCores = null, launchDiskBytes = null,
-  policy = DEFAULT_POLICY, now = Date.now } = {}) {
+  policy = DEFAULT_POLICY, now = Date.now, maxShip = false } = {}) {
   const config = normalizePolicy(policy);
   if (config.enabled === false) return Object.freeze({ admit: true, waitReason: null, code: null, metrics: { disabled: true } });
   const nowValue = typeof now === 'function' ? now() : now;
   const currentNow = finite(nowValue) ? nowValue : Date.now();
   const readings = [self, placement].filter(value => value !== null && value !== undefined);
-  const valid = readings.map(value => normalizedSample(value, currentNow, config.sampleMaxAgeMs));
+  const valid = readings.map(value => normalizedSample(value, currentNow, config.sampleMaxAgeMs, { memoryAndDisk: maxShip === true }));
   if (!readings.length || valid.some(value => value === null)) return Object.freeze({ admit: false,
     waitReason: 'resource-measurement-unavailable', code: 'RESOURCE_MEASUREMENT_UNAVAILABLE',
     metrics: { selfState: self?.state || 'missing', placementState: placement?.state || null } });
@@ -189,6 +197,13 @@ function capacityDecision({ self, placement = null, tier = 'other', reservedByte
   if (combined.availableMemoryBytes < reservation.totalBytes + reservedBytes + launchBytes
       || metrics.remainingMemoryBytes < memoryPressureFloor) return Object.freeze({ admit: false,
     waitReason: 'resource-pressure-memory', code: 'RESOURCE_PRESSURE_MEMORY', metrics });
+  if (maxShip === true) {
+    if (combined.psiMemory >= config.psiMemoryAvg10)
+      return Object.freeze({ admit: false, waitReason: 'resource-pressure-psi', code: 'RESOURCE_PRESSURE_PSI', metrics, maxShip: true });
+    if (metrics.remainingDiskBytes < 0 || combined.diskFreeBytes < diskReserveBytes)
+      return Object.freeze({ admit: false, waitReason: 'resource-pressure-disk', code: 'RESOURCE_PRESSURE_DISK', metrics, maxShip: true });
+    return Object.freeze({ admit: true, waitReason: null, code: null, metrics, maxShip: true });
+  }
   if (combined.busyPercent >= config.cpuPressurePercent || metrics.remainingCpuCores < 0) return Object.freeze({ admit: false,
     waitReason: 'resource-pressure-cpu', code: 'RESOURCE_PRESSURE_CPU', metrics });
   if (combined.psiCpu >= config.psiCpuAvg10 || combined.psiMemory >= config.psiMemoryAvg10 || combined.psiIo >= config.psiIoAvg10)
@@ -301,9 +316,16 @@ function createDurableAdmissionQueue({ file, fsImpl = fs, now = Date.now } = {})
       if (!row.cancelRequested && isAttached(row.requestId)) return row;
     return null;
   }
-  function reserveNext({ requestId = null, isAttached = () => true, hold = null, prepareOnly = false, evaluate = () => ({ admit: false, waitReason: 'resource-measurement-unavailable' }) } = {}) {
+  // ownRow (Max-Ship only): the caller reserves its own queued launch when the reading admits it, instead of waiting
+  // for the oldest queued launch of this computer to start first. Accepted work is never dropped or reordered in
+  // the journal; only the head-of-line wait is skipped.
+  function ownQueued(requestId) {
+    const row = requestId === null ? null : rows.get(requestId);
+    return row && row.state === 'queued' && !row.cancelRequested ? row : null;
+  }
+  function reserveNext({ requestId = null, isAttached = () => true, hold = null, prepareOnly = false, ownRow = false, evaluate = () => ({ admit: false, waitReason: 'resource-measurement-unavailable' }) } = {}) {
     recoverDeadReservations();
-    const row = firstQueued(isAttached);
+    const row = (ownRow === true && ownQueued(requestId)) || firstQueued(isAttached);
     if (!row) return { disposition: 'idle', row: null };
     // A caller can execute only its own callback. Older accepted work without
     // an attached callback remains queued until its native dispatcher returns.
@@ -472,6 +494,7 @@ function createNativeResourceGate({
     const requestId = spec.requestId || spec.sessionId || spec.nodeId;
     const jobId = spec.jobId || spec.objectiveRef || requestId;
     const tier = normalizeTier(spec.tier || spec.productTier || 'other');
+    const maxShip = spec.maxShip === true;
     const id = identity(requestId, 'requestId');
     const job = identity(jobId, 'jobId');
     queue.accept({ requestId: id, jobId: job, tier });
@@ -491,13 +514,16 @@ function createNativeResourceGate({
         if (signal.aborted) continue;
         const policy = config();
         const reservation = queue.reserveNext({
-          requestId: id, isAttached: candidate => inflight.has(candidate), hold: readHold(), prepareOnly:true, evaluate: current => {
+          requestId: id, ownRow: maxShip, isAttached: candidate => inflight.has(candidate), hold: readHold(), prepareOnly:true, evaluate: current => {
           const reserved = queue.reservedCosts();
           const estimated = costs.estimate(current.tier, processGroup);
           const raw = capacityDecision({ self: last.self, placement: last.placement, tier: current.tier,
             reservedBytes: reserved.bytes, reservedCpuCores: reserved.cpuCores, reservedDiskBytes: reserved.diskBytes,
             measuredProcessGroup: processGroup, launchCostBytes: estimated.bytes, launchCpuCores: estimated.cpuCores,
-            launchDiskBytes: estimated.diskBytes, policy, now });
+            launchDiskBytes: estimated.diskBytes, policy, now, ...(maxShip ? { maxShip: true } : {}) });
+          // Max-Ship is decided on its own current reading: memory and disk pressure hold it while they last, and
+          // the shared recovery latch (three healthy samples after any processor or storage-wait pressure) does not.
+          if (maxShip) return raw;
           // A physical sample may be shared, while reservations can change
           // between callers. Always price the new reservation against current use.
           if (last.observedAtMs === last.atMs && raw.admit)

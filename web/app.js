@@ -200,6 +200,7 @@ const PARALLELISM_LEVELS = [
   ['normal', 'Standard'],
   ['extra', 'Efficient-Fast'],
   ['max', 'Max-Ship'],
+  ['twin', 'Twin'],
 ];
 const PARALLELISM_IDS = PARALLELISM_LEVELS.map(([id]) => id);
 const PARALLELISM_ALIASES = {
@@ -224,8 +225,10 @@ const PARALLELISM_ALIASES = {
   unlimited: 'max',
   unlim: 'max',
   ultrafast: 'max',
+  twin: 'twin',
+  twins: 'twin',
 };
-const DEFAULT_PARALLELISM_CAPS = { off: 0, native: 1, normal: null, extra: null, max: null };
+const DEFAULT_PARALLELISM_CAPS = { off: 0, native: 1, normal: null, extra: null, max: null, twin: null };
 const SPEED_TIER_LABELS = {
   standard: 'Standard',
   fast: 'Fast',
@@ -487,13 +490,14 @@ function getFleetTooltip(level) {
   const k = resolveParallelismId(level);
   const name = (PARALLELISM_LEVELS.find(([id]) => id === k)?.[1]) || 'Standard';
   const cap = getParallelismCap(k);
-  const usage = '(/fleet off|native|standard|efficient-fast|max-ship|12f)';
+  const usage = '(/fleet off|native|standard|efficient-fast|max-ship|twin|12f)';
   if (k !== 'off' && k !== 'native' && state?.fleetCustomLimit) return `Fleet: ${name} · ${state.fleetCustomLimit} agents max across the hub ${usage}`;
   if (k === 'off') return `Fleet: Off — no subagents or workers ${usage}`;
   if (k === 'native') return `Fleet: Native — provider's own subagents only ${usage}`;
   const capDesc = cap === null || cap === undefined ? 'f(x)-managed from live headroom' : `up to ${cap} max hub-wide`;
   if (k === 'normal') return `Fleet: Standard — everyday auto workflow + hooks (${capDesc}) ${usage}`;
   if (k === 'extra') return `Fleet: Efficient-Fast — strong non-wasteful parallel fan-out across devices (${capDesc}) ${usage}`;
+  if (k === 'twin') return `Fleet: Twin — a twin lead works alongside each lead and checks its answers (${capDesc}) ${usage}`;
   return `Fleet: Max-Ship — frenzy mode using full hardware headroom across all devices (${capDesc}; high usage) ${usage}`;
 }
 
@@ -1266,7 +1270,8 @@ if (typeof document !== 'undefined') {
 
 function renderStatusBanner() {
   if (typeof document === 'undefined' || !document.body) return;
-  const order = ['connection', 'render-error', 'update-ready'];
+  // Sign-in first: while this browser has no operator session nothing else on the page can work.
+  const order = ['operator-auth', 'connection', 'render-error', 'update-ready'];
   const activeKey = order.find((k) => statusBanners.has(k)) || null;
   let el = document.getElementById('teharness-status-banner');
   if (!activeKey) {
@@ -1362,6 +1367,32 @@ function scheduleDeferredUiReload(nextBuildId) {
   return false;
 }
 
+// Operator sign-in (server/lib/operator-auth.mjs): shown whenever the hub refuses this browser, on the first
+// load or later (session expired, or the sign-in transition ended while this page was open).
+let operatorCheckInFlight = false;
+async function checkOperatorSession() {
+  if (operatorCheckInFlight || typeof fetch !== 'function') return;
+  operatorCheckInFlight = true;
+  try {
+    const res = await fetch('/api/operator/auth', { cache: 'no-store' });
+    if (res.status === 401) {
+      const data = await res.json().catch(() => ({}));
+      if (/^operator_/.test(String(data.error || ''))) showOperatorSignIn();
+    }
+  } catch { /* hub unreachable: the connection banner already says so */ } finally {
+    operatorCheckInFlight = false;
+  }
+}
+
+function showOperatorSignIn() {
+  setStatusBanner('operator-auth', {
+    text: 'This browser is not signed in to this hub. On this computer run `teharness auth login-url` '
+      + '(or open the hub with `teharness app`) and open the address it prints.',
+    actionLabel: 'Reload',
+    onAction: () => location.reload(),
+  });
+}
+
 async function api(path, method = 'GET', body = undefined, headers = {}, options = {}) {
   const defaultTimeout = typeof DEFAULT_API_TIMEOUT_MS === 'number' ? DEFAULT_API_TIMEOUT_MS : 25000;
   const timeoutMs = Number.isFinite(Number(options?.timeoutMs)) && Number(options.timeoutMs) > 0
@@ -1391,6 +1422,7 @@ async function api(path, method = 'GET', body = undefined, headers = {}, options
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401 && /^operator_/.test(String(data.error || ''))) showOperatorSignIn();
     const error = new Error(data.message || data.error || `HTTP ${res.status}`);
     error.code = data.error;
     error.status = res.status;
@@ -7693,7 +7725,7 @@ function setFleetSelection(value) {
   const numbered = /^\d+f$/.test(norm) ? Number(norm.slice(0, -1)) : null;
   const validCount = Number.isSafeInteger(numbered) && numbered > 0;
   if (!aliased && !validCount) {
-    showToast('Usage: /fleet [off|native|standard|efficient-fast|max-ship|12f]');
+    showToast('Usage: /fleet [off|native|standard|efficient-fast|max-ship|twin|12f]');
     return;
   }
   const cur = resolveParallelismId(state?.fleetMode || activeLead()?.parallelism || 'normal');
@@ -10496,6 +10528,11 @@ async function boot() {
   try {
     const res = await fetch('/api/state');
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      // Operator sign-in: this browser has no session for this hub (server/lib/operator-auth.mjs).
+      showOperatorSignIn();
+      return;
+    }
     if (!res.ok) throw new Error(data.message || data.error || `HTTP ${res.status}`);
     const rawSeq = res.headers.get('x-teharness-state-seq');
     if (rawSeq !== null && /^\d+$/.test(rawSeq)) initialSeq = Number(rawSeq);
@@ -10534,6 +10571,9 @@ async function boot() {
           actionLabel: 'Reload',
           onAction: triggerBuildReload,
         });
+        // A browser session that expired or was signed out makes the stream fail the same way as a lost hub;
+        // ask once whether this browser is still signed in, and say so if not.
+        void checkOperatorSession();
       }
     },
   });

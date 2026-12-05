@@ -13,7 +13,7 @@ const { constants } = require('node:os');
 
 const HELPER = path.join(__dirname, 'linux-process-supervisor.py');
 const PYTHON = '/usr/bin/python3';
-const { requireHostWorkerNative } = require('./host-worker-prerequisite');
+const { requireHostWorkerNative, requireHostWorkerNativeAsync } = require('./host-worker-prerequisite');
 const COMPLETE_KEYS = ['version', 'nonce', 'type', 'started', 'quiescent', 'cancelled',
   'exitCode', 'exitSignal', 'reason', 'observedChildren', 'reapedChildren'].sort().join(',');
 const REASONS = new Set([null, 'INPUT_INVALID', 'NATIVE_UNAVAILABLE', 'EXEC_FAILED', 'CANCELLED', 'OBSERVER_FAILED']);
@@ -177,7 +177,7 @@ class LinuxOwnedChild extends EventEmitter {
   unref() { this._native.unref(); return this; }
 }
 
-function spawnLinuxOwned(command, args = [], options = {}, dependencies = {}) {
+function validateLinuxOwnedArgs(command, args, options, dependencies) {
   if (process.platform !== 'linux') throw failure('LINUX_PROCESS_PLATFORM_UNSUPPORTED');
   if (typeof command !== 'string' || !command || command.includes('\0')
       || !Array.isArray(args) || args.some(arg => typeof arg !== 'string' || arg.includes('\0'))
@@ -193,10 +193,24 @@ function spawnLinuxOwned(command, args = [], options = {}, dependencies = {}) {
   }
   const stat = fs.lstatSync(HELPER);
   if (!stat.isFile() || stat.isSymbolicLink()) throw failure('LINUX_PROCESS_HELPER_UNAVAILABLE');
+}
+
+function spawnLinuxOwned(command, args = [], options = {}, dependencies = {}) {
+  validateLinuxOwnedArgs(command, args, options, dependencies);
   // Select on each launch, with the same strict probe used by host setup.
   // The guardian rechecks exactly that backend before releasing its root.
   const { backend } = requireHostWorkerNative({ spawnSyncImpl: dependencies.spawnSyncImpl });
   return new LinuxOwnedChild(command, args, options, dependencies, backend);
 }
 
-module.exports = Object.freeze({ spawnLinuxOwned });
+async function spawnLinuxOwnedAsync(command, args = [], options = {}, dependencies = {}) {
+  validateLinuxOwnedArgs(command, args, options, dependencies);
+  // Identical fail-closed per-launch probe, executed asynchronously so concurrent
+  // verification checks and admission never block the hub event loop.
+  const { backend } = dependencies.spawnSyncImpl
+    ? requireHostWorkerNative({ spawnSyncImpl: dependencies.spawnSyncImpl })
+    : await requireHostWorkerNativeAsync({ execFileImpl: dependencies.execFileImpl });
+  return new LinuxOwnedChild(command, args, options, dependencies, backend);
+}
+
+module.exports = Object.freeze({ spawnLinuxOwned, spawnLinuxOwnedAsync });

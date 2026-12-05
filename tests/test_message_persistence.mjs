@@ -54,7 +54,10 @@ test('an optional UTF-8 BOM preserves workspace history and local settings', t =
   assert.deepEqual(store.load(() => assert.fail('valid workspace was replaced')).state, history);
   assert.deepEqual(fs.readdirSync(stateDir), ['harness-state.json']);
   const file = path.join(stateDir, 'telogins-local.json');
-  fs.writeFileSync(file, '\ufeff' + JSON.stringify({ teciApiEnabled: true, apiUrl: 'http://127.0.0.1:0' }));
+  // The account settings file is private (0600), as TEHarness writes it; a file other users can read is
+  // refused (tests/test_telogins_private_file.mjs).
+  fs.writeFileSync(file, '\ufeff' + JSON.stringify({ teciApiEnabled: true, apiUrl: 'http://127.0.0.1:0' }), { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
   const settings = createLocalTeloginsStore({ stateDir });
   assert.equal(settings.isTeciApiEnabled(), true);
   assert.equal(settings.applyMutation({ action: 'set_teci_api', enabled: false }).ok, true);
@@ -294,7 +297,12 @@ test('unwritable storage refuses a board note and the whole send before starting
 async function launch(dir) {
   const cli = fileURLToPath(new URL('../bin/teharness.mjs', import.meta.url));
   const child = spawn(process.execPath, [cli, 'serve', '--port', '0'], {
+    // Persistence is under test here, not operator sign-in (tests/test_operator_auth.mjs covers `serve`): the
+    // documented transition override keeps these raw fetches working on a new state folder.
+    // XDG_STATE_HOME inside the test folder: the hub's per-user registry entry must not land in the real state.
     env: { ...process.env, PATH: path.dirname(process.execPath), TEHARNESS_STATE_DIR: dir,
+      XDG_STATE_HOME: path.join(dir, 'xdg-state'),
+      TEHARNESS_OPERATOR_AUTH: 'transition',
       TECI_API_URL: 'http://127.0.0.1:0', TECI_LOCAL_URL: 'http://127.0.0.1:0' },
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });

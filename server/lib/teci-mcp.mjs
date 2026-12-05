@@ -363,10 +363,14 @@ function buildObjectiveForTool(name, args, defaultCwd) {
 export async function serveTeciMcp({
   hubUrl = process.env.TEHARNESS_HUB_URL || 'http://127.0.0.1:45280',
   leadId = process.env.TEHARNESS_LEAD_ID || '',
+  teciToken = process.env.TEHARNESS_TECI_TOKEN || '',
   defaultCwd = process.env.TEHARNESS_TECI_CWD || process.cwd(),
   input = process.stdin,
   output = process.stdout,
 } = {}) {
+  // The lead's TECI capability (set by the hub in this server's MCP entry). Programs this server starts
+  // (git, for diffs) do not need it.
+  delete process.env.TEHARNESS_TECI_TOKEN;
   const send = (value) => output.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
   const pending = new Set();
 
@@ -374,7 +378,7 @@ export async function serveTeciMcp({
     const base = String(hubUrl || '').replace(/\/+$/, '');
     const resp = await fetch(`${base}/api/teci/mcp-call`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...(teciToken ? { 'x-teharness-teci': String(teciToken) } : {}) },
       body: JSON.stringify({
         tool: toolName,
         leadId: leadId || undefined,

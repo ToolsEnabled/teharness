@@ -230,6 +230,20 @@ function writeFileAtomic(destPath, data) {
   fs.renameSync(tmpPath, destPath);
 }
 
+// Isolated hubs start as new installs, so their API needs the operator token from their private state folder.
+const hubTokens = new Map(); // origin -> operator token
+function registerHubToken(url, stateDir) {
+  try {
+    const value = fs.readFileSync(path.join(stateDir, 'operator-token'), 'utf8').trim();
+    if (/^thop_[A-Za-z0-9_-]{43}$/.test(value)) hubTokens.set(new URL(url).origin, value);
+  } catch { /* an older hub without operator sign-in */ }
+}
+async function signedIn(url) {
+  if (!hubTokens.has(new URL(url).origin)) return url;
+  const res = await httpJson(new URL('/api/operator/login-code', url).href, 'POST', {});
+  return res.status === 200 && res.json?.url ? res.json.url : url;
+}
+
 function httpJson(urlStr, method = 'GET', bodyObj = null, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
@@ -241,9 +255,10 @@ function httpJson(urlStr, method = 'GET', bodyObj = null, timeoutMs = 8000) {
         path: u.pathname + u.search,
         method,
         timeout: timeoutMs,
-        headers: payload
-          ? { 'Content-Type': 'application/json', 'Content-Length': payload.length }
-          : undefined,
+        headers: {
+          ...(hubTokens.has(u.origin) ? { authorization: `Bearer ${hubTokens.get(u.origin)}` } : {}),
+          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {}),
+        },
       },
       (res) => {
         const chunks = [];
@@ -745,7 +760,7 @@ async function captureGuiShots(serverUrl, stageDir, tmpBaseDir) {
 
       await Promise.all([
         page.waitForResponse((res) => new URL(res.url()).pathname === '/api/state' && res.ok(), { timeout: 12000 }),
-        page.goto(serverUrl, { waitUntil: 'load', timeout: 15000 }),
+        page.goto(await signedIn(serverUrl), { waitUntil: 'load', timeout: 15000 }),
       ]);
 
       await page.waitForSelector('button[data-toggle-tools="m-2"]', { timeout: 10000 });
@@ -789,7 +804,7 @@ async function captureGuiShots(serverUrl, stageDir, tmpBaseDir) {
         }, theme);
         await Promise.all([
           fbPage.waitForResponse((res) => new URL(res.url()).pathname === '/api/state' && res.ok(), { timeout: 12000 }),
-          fbPage.goto(serverUrl, { waitUntil: 'load', timeout: 15000 }),
+          fbPage.goto(await signedIn(serverUrl), { waitUntil: 'load', timeout: 15000 }),
         ]);
         await fbPage.waitForSelector('button[data-toggle-tools="m-2"]', { timeout: 10000 });
         await fbPage.click('button[data-toggle-tools="m-2"]');
@@ -862,6 +877,7 @@ export async function refreshSiteShots({ out = DEFAULT_OUT_DIR, also = [] } = {}
   try {
     // 1. Bootstrap clean demo state inside isolated tmpStateDir, then seed D74-clean showcase traces.
     const bootstrap = await startIsolatedServer({ stateDir: tmpStateDir });
+    registerHubToken(bootstrap.url, tmpStateDir);
     try {
       const initRes = await httpJson(`${bootstrap.url}/api/settings`, 'POST', { uiTheme: 'dark' });
       if (initRes.status !== 200) {
@@ -874,6 +890,7 @@ export async function refreshSiteShots({ out = DEFAULT_OUT_DIR, also = [] } = {}
 
     // 2. Boot isolated server on seeded state (OS-assigned port; honest live-cli display, zero spawns).
     server = await startIsolatedServer({ stateDir: tmpStateDir, execMode: 'live-cli' });
+    registerHubToken(server.url, tmpStateDir);
     const health = await httpJson(`${server.url}/health`);
     if (health.status !== 200 || !health.json?.ok) {
       throw new Error(`Isolated server /health failed: status=${health.status}`);

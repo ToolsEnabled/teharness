@@ -65,8 +65,23 @@ def measure_cells(s: str):
     return total, wide_chars
 
 
+def _operator_auth_headers():
+    token = (os.environ.get("TEHARNESS_OPERATOR_TOKEN") or "").strip()
+    if not token:
+        state_dir = os.environ.get("TEHARNESS_STATE_DIR")
+        if state_dir:
+            try:
+                cand = open(os.path.join(state_dir, "operator-token"), encoding="utf-8").read().strip()
+                if re.fullmatch(r"thop_[A-Za-z0-9_-]{43}", cand):
+                    token = cand
+            except OSError:
+                pass
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 def api_get(path: str):
-    with urllib.request.urlopen(f"{BASE_URL}{path}", timeout=3) as r:
+    req = urllib.request.Request(f"{BASE_URL}{path}", headers=_operator_auth_headers())
+    with urllib.request.urlopen(req, timeout=3) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -74,7 +89,7 @@ def api_post(path: str, payload: dict):
     req = urllib.request.Request(
         f"{BASE_URL}{path}",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"content-type": "application/json"},
+        headers={"content-type": "application/json", **_operator_auth_headers()},
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=3) as r:
@@ -959,6 +974,7 @@ def check_launcher_shutdown(args, stop_signal, signal_on_raw=False, paused_outpu
         isolated = dict(env, TEHARNESS_STATE_DIR=state_dir, TECI_LOCAL_URL="http://127.0.0.1:9",
                         TECI_API_URL="http://127.0.0.1:9", TEHARNESS_EXEC_MODE="preview",
                         TEHARNESS_FLEET_HUB="0")
+        isolated.pop("TEHARNESS_OPERATOR_TOKEN", None)
         if signal_on_raw:
             # Deliver a real signal at the first instant shell input changes, even on fast hosts.
             preload = os.path.join(state_dir, "signal-on-raw.cjs")

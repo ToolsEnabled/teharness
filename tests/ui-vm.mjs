@@ -14,6 +14,10 @@ import * as turnTimeline from '../web/turn-timeline.js';
 import * as launchCapacityHelpers from '../web/launch-capacity.js';
 import { createViewPasskeyClientBridge, readViewPasskeyConfig, writeViewPasskeyConfig } from '../server/lib/passkey-sharing.mjs';
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
+import { connectStateDir, readGrant } from '../server/lib/connect-pairing.mjs';
+import { candidateOperatorTokens, chooseOperatorToken, OPERATOR_TOKEN_ENV, saveHubCredential, tokenFingerprint, verifyHubHoldsToken } from '../server/lib/operator-auth.mjs';
+import { fetchRemoteOperatorToken } from '../server/lib/remote-tui.mjs';
+import { parseTurnTimeoutSec, parseMaxContinuations, formatDurationSec } from '../server/lib/turn-defaults.mjs';
 
 export function readSource(file) {
   return readFileSync(new URL('../' + file, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -51,9 +55,12 @@ export function loadTui({ fetch, createAwayView = () => ({ banner: null, dismiss
     ...turnTimeline,
     ...launchCapacityHelpers,
     createViewPasskeyClientBridge, readViewPasskeyConfig, writeViewPasskeyConfig, resolveHarnessStateDir,
+    connectStateDir, readGrant,
+    candidateOperatorTokens, chooseOperatorToken, OPERATOR_TOKEN_ENV, saveHubCredential, tokenFingerprint, verifyHubHoldsToken,
+    fetchRemoteOperatorToken, parseTurnTimeoutSec, parseMaxContinuations, formatDurationSec,
     setImmediate() {}, clearInterval() {}, ...globals,
   };
   return vm.runInNewContext(source.slice(0, end).replace(/^import .*;\n/gm, '')
     .replace('fileURLToPath(import.meta.url)', '"/fixture/teharness-tui.mjs"')
-    + '\n({ ui, away, buildFrame, cellLen, stripAnsi, handleKey, handleSlashCommand, applyHubState, installTerminalRestoration, cleanupAndExit, copyableRenderedLine, get memoKey() { return mainViewMemo.key; } })', context);
+    + '\nhubAuth.missUntil = Infinity;\n({ ui, away, buildFrame, cellLen, stripAnsi, handleKey, handleSlashCommand, applyHubState, installTerminalRestoration, cleanupAndExit, copyableRenderedLine, get memoKey() { return mainViewMemo.key; } })', context);
 }

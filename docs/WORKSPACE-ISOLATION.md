@@ -7,7 +7,7 @@ TEHarness supports three workspace isolation tiers so individuals and teams can 
 | Tier | Mode ID | At-Rest Encryption | Runtime Isolation | Platform Support |
 | --- | --- | --- | --- | --- |
 | **Tier 1** | `standard` | Host disk encryption | Per-workspace Knowledge & TEVault scoping | Linux, macOS, Windows |
-| **Tier 2** | `encrypted-folder` | OS disk encryption (note: `workspace-encryption.mjs` AES-256-GCM key-envelope primitives are experimental and do **not** automatically encrypt live workspace files on disk) | Linux `bwrap` mount/PID/IPC/UTS namespace portal fence (`server/lib/portal-fence.mjs`) + per-workspace Knowledge & TEVault scoping | Linux (full `bwrap` fence + Knowledge/Vault scoping), macOS/Windows (Knowledge/Vault isolation) |
+| **Tier 2** | `encrypted-folder` (shown as *Fenced Folder*) | Host disk encryption only. A per-workspace key with per-member `scrypt` envelopes is created, but the folder's files are **not yet encrypted on disk**: the AES-256-GCM folder sealing in `server/lib/workspace-encryption.mjs` is not wired into runs. Use Tier 3 for encryption at rest. | Linux `bwrap` mount/PID/IPC/UTS namespace portal fence (`server/lib/portal-fence.mjs`) | Linux (full `bwrap` fence), macOS/Windows (Knowledge/Vault isolation only: no fence and no folder encryption) |
 | **Tier 3** | `microvm-luks2` | LUKS2 `AES-256-XTS` (512-bit key, Argon2id) unlocked strictly inside the guest Linux kernel | Hardware KVM MicroVM (`qemu-system-x86_64`, `-nic none`, `-monitor none`, `-no-reboot`) + scoped virtio-serial `microvm` MCP portal | Linux x86_64 with `/dev/kvm`, `qemu-system-x86_64`, and `cryptsetup` |
 
 ## Trust Boundary & Local Keyfiles

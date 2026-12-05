@@ -20,6 +20,7 @@ import {
   writeViewPasskeyConfig,
 } from '../server/lib/passkey-sharing.mjs';
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
+import { hubAuthHeaders } from '../server/lib/operator-auth.mjs';
 
 const HELP = `teharness passkey — share a hardware passkey from your view computer per computer or per workspace
 
@@ -76,6 +77,7 @@ async function hubRequest(baseUrl, method, pathname, body = undefined) {
   const res = await fetch(`${origin}${pathname}`, {
     method,
     headers: {
+      ...await hubAuthHeaders(origin, { stateDir: resolveHarnessStateDir() }),
       origin,
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
     },

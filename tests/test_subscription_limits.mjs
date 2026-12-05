@@ -113,7 +113,9 @@ test('an unreadable existing account file is preserved until it is repaired', t 
   const dir = mkTempDir('teharness-settings-repair-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'telogins-local.json');
-  fs.writeFileSync(file, '{');
+  // Private (0600) like the file TEHarness writes: this checks an unreadable file, not a loose one.
+  fs.writeFileSync(file, '{', { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
   const store = createLocalTeloginsStore({ stateDir: dir });
   const change = { action: 'set_byo_local', enabled: true, url: 'http://127.0.0.1:43210' };
   assert.equal(store.applyMutation(change).status, 503);

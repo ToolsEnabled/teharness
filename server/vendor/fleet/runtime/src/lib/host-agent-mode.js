@@ -363,7 +363,11 @@ function startHostAgentMode({ config, actor, treeKey = null, allowNamedTree = fa
         // Fleet retains the worker node across resumes and saves a new session ID for every launch.
         const jobId = tree.document.fleetControl?.tasks?.[spec.nodeId]?.lane || spec.nodeId;
         const tier = config.resourceTier || clean.TESI_RESOURCE_TIER || clean.TESI_RESOURCE_RUNTIME;
-        return resources.start({ requestId: spec.sessionId, jobId, tier,
+        // Max-Ship (the person's mode, stamped by the hosting application; fleet-request-facts.js isMaxShip) launches
+        // on memory and disk readings without the processor and storage-wait holds (customer-resource-admission.js).
+        const facts = require('./fleet-request-facts');
+        const maxShip = facts.isMaxShip(facts.scopeOf(jobId), () => facts.hubFleetMode(config.stateRoot));
+        return resources.start({ requestId: spec.sessionId, jobId, tier, ...(maxShip ? { maxShip: true } : {}),
           signal: launchOptions?.resourceSignal, onWaiting: launchOptions?.onResourceWait },
           () => nativeLauncher.start(spec, launchOptions));
       },
@@ -424,7 +428,7 @@ function startHostAgentMode({ config, actor, treeKey = null, allowNamedTree = fa
       ...(control ? { recordStopEvidence: control.recordStopEvidence, getAssignment: control.assignment, getRules: control.rulesFor, recordAssignment: control.ensureTask, controlRequest: control.request, laneTurn: control.laneTurn, scheduleTick: control.scheduleTick, pendingVerification: control.pendingVerification, finishVerification: control.finishVerification, getPermissionProfiles: control.permissionProfiles, statusIntroduction: observability.introduction, recordMetrics: observability.record } : {}), mode: 'host', enableRoleControl, rootSessionId, workspaceRoot: folder, env: clean, launcher, recordedTier: config.tier || 'unrestricted',
       unrestrictedFileRoot: config.setupKind !== 'plugin' && config.tier === 'unrestricted', ...limits,
       root, document: tree.document, history: store.history(tree.treeFile), persist: (document, options) => store.saveTree(tree.treeFile, document, options), nodeFolder: tree.nodeFolder,
-      codexEndpoint: () => null, onExecutionEnded: scheduleLeadAlerts });
+      codexEndpoint: () => null, onExecutionEnded: scheduleLeadAlerts, onSlotReleased: scheduleLeadAlerts });
     if (fleetV2 && !ambient) {
       const refresh = require('./fleet-v2-scope-refresh');
       scopeRefresh = refresh.createScopeRefresh({ initialScope: config.fleetV2Scope,
@@ -584,7 +588,7 @@ function startHostAgentMode({ config, actor, treeKey = null, allowNamedTree = fa
     capacity: async (options = null) => {
       await ready;
       return typeof host.slotUse === 'function'
-        ? host.slotUse({ parentNodeId: null, ...(options?.unlimited ? { unlimited: true } : {}) }) : null;
+        ? host.slotUse({ parentNodeId: null, ...(options?.unlimited ? { unlimited: true } : {}), ...(options?.maxShip ? { maxShip: true } : {}) }) : null;
     },
     // The request's facts for the turn behind a lead's connection (fleet-request-facts.js): code puts the choice on
     // the job. The key is the verified local process of the connection, never a tool argument.

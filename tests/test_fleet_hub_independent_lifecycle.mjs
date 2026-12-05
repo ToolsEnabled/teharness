@@ -17,13 +17,20 @@ import {
   resolveHubLifecycle,
   checkSameProcessAlive,
   readProcessStartIdentity,
+  runtimeDigest,
   sameProcessAlive,
+  stageFleetRuntime,
   systemdScopePlan,
 } from '../server/lib/fleet-hub-supervisor.mjs';
 import { fleetWorkflowGuidance } from '../server/lib/parallelism.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BUNDLED_RUNTIME = path.join(ROOT, 'server', 'vendor', 'fleet', 'runtime');
+// Test hubs keep their computer-ledger rows out of the shared per-user ledger live hubs read.
+const TEST_LEDGER = fs.mkdtempSync(path.join(os.tmpdir(), 'th-ledger-'));
+fs.chmodSync(TEST_LEDGER, 0o700);
+process.env.TOOLSENABLED_COMPUTER_LEDGER_DIR = TEST_LEDGER;
+process.on('exit', () => { try { fs.rmSync(TEST_LEDGER, { recursive: true, force: true }); } catch {} });
 // Session isolation works on every platform; the systemd scope has its own test below.
 const SESSION_ENV = { ...process.env, TEHARNESS_FLEET_HUB_SYSTEMD: '0' };
 
@@ -183,7 +190,9 @@ test('a TEHarness restart leaves the Fleet hub running and the next start attach
 
   await first.stop(); // TEHarness shutdown
   assert.ok(alive(before.pid), 'hub process survives TEHarness shutdown');
-  const status = hubStatus(cli, stateDir);
+  // A hub answers only callers running its own runtime entry: the staged copy, not the release file.
+  assert.equal(hubStatus(cli, stateDir), null, "the release file is not the hub's runtime");
+  const status = hubStatus(before.entry, stateDir);
   assert.equal(status?.hub?.pid, before.pid, 'the same hub still answers');
 
   const second = bridge(stateDir, cli);
@@ -211,6 +220,10 @@ test('after a release switch the old hub keeps serving its leads and is replaced
   const releases = tempDir(t, 'th-indep-uprel-');
   const oldCli = releaseRuntime(releases, 'r1');
   const newCli = releaseRuntime(releases, 'r2');
+  // The next release ships different runtime bytes (identical bytes would be the same runtime).
+  const newPkg = path.join(path.dirname(path.dirname(newCli)), 'package.json');
+  const newMeta = JSON.parse(fs.readFileSync(newPkg, 'utf8'));
+  fs.writeFileSync(newPkg, JSON.stringify({ ...newMeta, version: `${newMeta.version}-r2` }));
   stopHubAfter(t, stateDir, oldCli);
 
   const first = bridge(stateDir, oldCli);
@@ -219,7 +232,8 @@ test('after a release switch the old hub keeps serving its leads and is replaced
   await first.stop();
 
   // A lead turn is in progress on the old hub.
-  const lead = await attachLead(t, oldCli, stateDir);
+  // Lead connections run the hub's own runtime entry, as the TEHarness lead catalog configures them.
+  const lead = await attachLead(t, oldHub.entry, stateDir);
   assert.ok(lead.attached, `lead proxy attached: ${lead.output().slice(0, 400)}`);
 
   const upgraded = bridge(stateDir, newCli, { hubUpgradeCheckMs: 0 });
@@ -227,7 +241,7 @@ test('after a release switch the old hub keeps serving its leads and is replaced
   assert.equal(await upgraded.ensureStarted(), true);
   assert.equal(hubRecord(stateDir).pid, oldHub.pid, 'busy hub is not replaced');
   assert.match(upgraded.getQuickSummary().pendingHubUpgrade, /runtime/);
-  assert.equal(recordedRuntime(stateDir), path.dirname(path.dirname(oldCli)), 'no rebind under a live hub');
+  assert.equal(recordedRuntime(stateDir), path.dirname(path.dirname(oldHub.entry)), 'no rebind under a live hub');
   const cat = upgraded.ensureLeadMcpCatalog({ leadId: 'lead-x', provider: 'claude', cwd: stateDir, mode: 'ACT', fleetEnabled: true });
   const fleetServer = JSON.parse(fs.readFileSync(cat.catalogPath, 'utf8')).mcpServers.fleet;
   assert.equal(fleetServer.args[0], oldHub.entry, 'new lead turns connect through the runtime the hub admits');
@@ -235,13 +249,17 @@ test('after a release switch the old hub keeps serving its leads and is replaced
   // The turn ends; the next check finds the hub idle and moves it to the new release.
   lead.proc.stdin.end();
   lead.proc.kill('SIGTERM');
-  await waitFor(() => (hubStatus(oldCli, stateDir)?.orchestratorCounts?.attached || 0) === 0, 30000, 300);
+  await waitFor(() => (hubStatus(oldHub.entry, stateDir)?.orchestratorCounts?.attached || 0) === 0, 30000, 300);
   assert.equal(await upgraded.ensureStarted(), true);
   const newHub = await waitFor(() => { const r = hubRecord(stateDir); return r && r.pid !== oldHub.pid && alive(r.pid) ? r : null; }, 60000, 300);
   assert.ok(newHub, 'idle hub replaced');
   assert.equal(alive(oldHub.pid), false, 'old hub stopped through Fleet');
-  assert.equal(fs.realpathSync(newHub.entry), fs.realpathSync(newCli));
-  assert.equal(recordedRuntime(stateDir), path.dirname(path.dirname(newCli)), 'rebound to the new runtime');
+  // The hub runs from a verified content-addressed copy of the new release's runtime.
+  const staged = path.dirname(path.dirname(newHub.entry));
+  assert.ok(staged.startsWith(path.join(stateDir, 'fleet-runtimes') + path.sep), `staged copy: ${newHub.entry}`);
+  assert.equal(runtimeDigest(staged), runtimeDigest(path.dirname(path.dirname(newCli))), 'same bytes as the new release');
+  assert.notEqual(path.dirname(path.dirname(oldHub.entry)), staged);
+  assert.equal(recordedRuntime(stateDir), staged, 'rebound to the new runtime');
   assert.equal(upgraded.getQuickSummary().pendingHubUpgrade, null);
   const cat2 = upgraded.ensureLeadMcpCatalog({ leadId: 'lead-x', provider: 'claude', cwd: stateDir, mode: 'ACT', fleetEnabled: true });
   assert.equal(JSON.parse(fs.readFileSync(cat2.catalogPath, 'utf8')).mcpServers.fleet.args[0], newHub.entry);
@@ -324,7 +342,7 @@ test('stopping a KillMode=mixed TEHarness service does not kill the independent 
   assert.match(serviceCgroup, /teharness-fleet-hub-[0-9a-f]{12}-[0-9a-z]+\.scope$/, 'hub lives in its own scope');
   assert.doesNotMatch(serviceCgroup, new RegExp(unit), 'not in the TEHarness service cgroup');
   assert.ok(alive(hub.pid), 'hub survived the service stop');
-  assert.equal(hubStatus(cli, stateDir)?.hub?.pid, hub.pid, 'and still answers');
+  assert.equal(hubStatus(hub.entry, stateDir)?.hub?.pid, hub.pid, 'and still answers');
   const environ = fs.readFileSync(`/proc/${hub.pid}/environ`, 'utf8').split('\0').find((kv) => kv.startsWith('DBUS_SESSION_BUS_ADDRESS='));
   assert.equal(environ, 'DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/teharness-svc-bus', 'hub keeps the service\'s hidden bus');
 
@@ -424,6 +442,10 @@ test('M2: a submitted waiting_capacity Fleet contract survives a TEHarness resta
   const workDir = tempDir(t, 'th-contract-work-');
   const cli1 = releaseRuntime(releases, 'r1');
   const cli2 = releaseRuntime(releases, 'r2');
+  // Distinct runtime bytes so content-addressed staging treats r2 as a new release.
+  const pkg2 = path.join(path.dirname(path.dirname(cli2)), 'package.json');
+  const meta2 = JSON.parse(fs.readFileSync(pkg2, 'utf8'));
+  fs.writeFileSync(pkg2, JSON.stringify({ ...meta2, version: `${meta2.version}-r2` }));
   stopHubAfter(t, stateDir, cli1);
   stopHubAfter(t, stateDir, cli2);
 
@@ -483,4 +505,32 @@ test('M2: a submitted waiting_capacity Fleet contract survives a TEHarness resta
   assert.equal(afterObj?.status, 'waiting_capacity', 'queued contract status intact after restart');
 
   await b2.stopHub();
+});
+
+test('the independent hub runs from a verified content-addressed copy of the release runtime', (t) => {
+  const base = tempDir(t, 'th-stage-');
+  const cli = releaseRuntime(base, 'r1');
+  const root = (c) => path.dirname(path.dirname(c));
+  const stagingRoot = path.join(base, 'state', 'fleet-runtimes');
+  const a = stageFleetRuntime({ fleetCli: cli, stagingRoot });
+  assert.equal(stageFleetRuntime({ fleetCli: cli, stagingRoot }), a, 'same bytes, same copy: a restart attaches to the same hub');
+  assert.notEqual(root(a), root(cli));
+  assert.equal(runtimeDigest(root(a)), runtimeDigest(root(cli)));
+  assert.equal(fs.statSync(stagingRoot).mode & 0o777, 0o700);
+  // An in-place upgrade (same release path, new bytes) stages a new copy; the copy a hub runs is untouched.
+  const hubFile = path.join(root(cli), 'src', 'lib', 'fleet-hub.js');
+  fs.appendFileSync(hubFile, '\n// next version\n');
+  const b = stageFleetRuntime({ fleetCli: cli, stagingRoot });
+  assert.notEqual(b, a);
+  assert.doesNotMatch(fs.readFileSync(path.join(root(a), 'src', 'lib', 'fleet-hub.js'), 'utf8'), /next version/);
+  assert.match(fs.readFileSync(path.join(root(b), 'src', 'lib', 'fleet-hub.js'), 'utf8'), /next version/);
+  // Old copies are pruned beyond the newest three, never one in use.
+  const copies = [a, b];
+  for (let i = 0; i < 3; i++) {
+    fs.appendFileSync(hubFile, `\n// v${i}\n`);
+    copies.push(stageFleetRuntime({ fleetCli: cli, stagingRoot, inUse: [path.dirname(root(a))] }));
+  }
+  assert.ok(fs.existsSync(a), 'in-use copy kept');
+  assert.equal(fs.existsSync(b), false, 'unused old copy pruned');
+  assert.ok(copies.slice(-3).every((c) => fs.existsSync(c)));
 });

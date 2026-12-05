@@ -138,6 +138,81 @@ function reportKnowledgeMiss({ pairId, method, reason, policy }) {
   } catch { /* logging never blocks dispatch */ }
 }
 
+// ---- Knowledge for the Fleet-hub route ----
+// Fleet reaches a Connect computer by running this file as a json-stdio command, once per call, with the calling
+// lead's Fleet workspace scope in TESI_WORKSPACE_SCOPE_JSON. The hub publishes per-workspace catalogs in a private
+// file named by --knowledge-catalogs: one entry per isolated workspace (keyed by Fleet scope spaceId) and one
+// host entry for calls with no workspace scope.
+export const REMOTE_KNOWLEDGE_SCHEMA = 'teharness/fleet-remote-knowledge/v1';
+const WORKSPACE_KEY_RE = /^[A-Za-z0-9_-]{1,120}$/;
+
+export function callerWorkspaceFromEnv(env = process.env) {
+  let scope = null;
+  const raw = env?.TESI_WORKSPACE_SCOPE_JSON;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      scope = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { malformed: true };
+    } catch { scope = { malformed: true }; }
+  }
+  const id = [scope?.spaceId, scope?.workspaceId, env?.TESI_WORKSPACE_ID].find((v) => typeof v === 'string' && v.trim());
+  return { workspaceId: id ? id.trim() : null, scope };
+}
+
+function validPublishedEntry(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  const catalog = entry.catalog;
+  if (!catalog || typeof catalog !== 'object' || Array.isArray(catalog) || !Object.keys(catalog).length) return false;
+  for (const spec of Object.values(catalog)) {
+    if (!spec || typeof spec.command !== 'string' || !spec.command || (spec.args !== undefined && !Array.isArray(spec.args))) return false;
+  }
+  return entry.scope === undefined || entry.scope === null || (typeof entry.scope === 'object' && !Array.isArray(entry.scope));
+}
+
+// Pick the published catalog for the calling workspace. Every miss carries a reason; nothing falls back to another
+// workspace's store, and a scoped call that names no workspace (or carries ownerKnowledgeAllowed:false) never receives host.
+export function selectPublishedKnowledgeCatalog(file, env = process.env) {
+  if (typeof file !== 'string' || !path.isAbsolute(file)) return { ok: false, reason: 'knowledge_catalogs_path_invalid' };
+  let doc;
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.isSymbolicLink() || (process.platform !== 'win32' && (st.mode & 0o077) !== 0)) {
+      return { ok: false, reason: 'knowledge_catalogs_unsafe' };
+    }
+    doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    return { ok: false, reason: err?.code === 'ENOENT' ? 'knowledge_catalogs_not_published' : 'knowledge_catalogs_unreadable' };
+  }
+  if (!doc || doc.schema !== REMOTE_KNOWLEDGE_SCHEMA || typeof doc.workspaces !== 'object' || doc.workspaces === null || Array.isArray(doc.workspaces)) {
+    return { ok: false, reason: 'knowledge_catalogs_invalid' };
+  }
+  const { workspaceId, scope } = callerWorkspaceFromEnv(env);
+  let entry;
+  if (workspaceId) {
+    if (!WORKSPACE_KEY_RE.test(workspaceId)) return { ok: false, reason: 'workspace_id_invalid' };
+    entry = Object.hasOwn(doc.workspaces, workspaceId) ? doc.workspaces[workspaceId] : null;
+    if (!entry) return { ok: false, reason: 'workspace_knowledge_not_published' };
+  } else {
+    if (scope?.malformed) return { ok: false, reason: 'workspace_scope_malformed' };
+    if (scope && (scope.ownerKnowledgeAllowed === false || scope.fencedFolder)) return { ok: false, reason: 'workspace_knowledge_unidentified' };
+    entry = doc.host || null;
+    if (!entry) return { ok: false, reason: 'host_knowledge_not_published' };
+  }
+  if (typeof entry.reason === 'string' && entry.reason) return { ok: false, reason: entry.reason.slice(0, 120) };
+  if (!validPublishedEntry(entry)) return { ok: false, reason: 'knowledge_catalog_entry_invalid' };
+  const entryScope = entry.scope || null;
+  if (workspaceId && entryScope?.spaceId && entryScope.spaceId !== workspaceId) return { ok: false, reason: 'knowledge_catalog_entry_mismatch' };
+  if (!workspaceId && entryScope?.ownerKnowledgeAllowed === false) return { ok: false, reason: 'knowledge_catalog_entry_mismatch' };
+  return { ok: true, reason: null, catalog: entry.catalog, scope: entryScope, workspaceId };
+}
+
+export function brokerSpaceForCall({ noSpace = false, spaceIdArg = undefined, mappedSpaces = [], env = process.env } = {}) {
+  const { workspaceId } = callerWorkspaceFromEnv(env);
+  if (workspaceId && Array.isArray(mappedSpaces) && mappedSpaces.includes(workspaceId)) return workspaceId;
+  if (noSpace) return '';
+  return spaceIdArg;
+}
+
 // Release gate: ok only if this build can carry a real Knowledge server to a remote turn end to end.
 export async function knowledgeAttachSelfCheck({ timeoutMs = 45_000 } = {}) {
   const support = await loadWorkerMcpSupport();
@@ -718,6 +793,7 @@ export function createGuestWorkTransport({
   spawnImpl = spawn,
   knowledgePolicy = undefined,
   stateDir = null,
+  knowledgeCatalogFile = null,
 } = {}) {
   const base = new URL(brokerUrl);
   if (base.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)
@@ -1364,9 +1440,25 @@ export function createGuestWorkTransport({
             let catalog = null;
             let scope = null;
             let instanceRoot = null;
+            let catalogInjected = false;
             if (workerMcpCatalog && typeof workerMcpCatalog === 'object' && Object.keys(workerMcpCatalog).length) {
               catalog = workerMcpCatalog;
               scope = workerMcpScope && typeof workerMcpScope === 'object' ? workerMcpScope : null;
+              catalogInjected = true;
+            } else if (knowledgeCatalogFile) {
+              const objective = args?.contract?.objective;
+              if (typeof objective === 'string' && objective.startsWith(KNOWLEDGE_MISS_NOTICE_PREFIX)) {
+                knowledgeMiss = 'submitter_marked_knowledge_unattached';
+              } else {
+                const published = selectPublishedKnowledgeCatalog(knowledgeCatalogFile, process.env);
+                if (published.ok) {
+                  catalog = published.catalog;
+                  scope = published.scope;
+                  catalogInjected = true;
+                } else {
+                  knowledgeMiss = published.reason;
+                }
+              }
             } else if (support.resolveWorkerInstanceMcps) {
               scope = parseWorkerScopeFromEnv(process.env, { spaceId: spaceIdOverride ?? spaceId, fencedFolder: fence });
               const fallbackInstRoot = inferLocalInstanceRoot();
@@ -1468,8 +1560,8 @@ export function createGuestWorkTransport({
                   const muxReady = await spawnDetachedWorkerMux({
                     pairId, runId: mcpRunId, spaceIdOverride, accountIdOverride, fence,
                     instanceRootOverride: instanceRoot,
-                    catalog: instanceRoot ? null : catalog,
-                    scope: instanceRoot ? null : scope,
+                    catalog: (catalogInjected || !instanceRoot) ? catalog : null,
+                    scope: (catalogInjected || !instanceRoot) ? scope : null,
                     maxLifetimeMs: workerMcpMaxLifetimeMs,
                     ownerPid: workerMcpOwnerPid,
                     reportDir: workerMcpReportDir,
@@ -1630,14 +1722,15 @@ if (isCliEntrypoint(process.argv[1], import.meta.url)) {
   // workspace scope still selects the remote worker's reverse-MCP servers (TESI_WORKSPACE_SCOPE_JSON).
   const noSpace = argv.includes('--no-space');
   const rawAllowedSpaces = argv.includes('--allowed-spaces') ? String(get('--allowed-spaces') || '') : '';
-  const allowedSpaces = new Set(rawAllowedSpaces.split(',').map((s) => s.trim()).filter((s) => /^[A-Za-z0-9_-]{1,80}$/.test(s)));
+  const rawMappedSpaces = argv.includes('--mapped-spaces') ? String(get('--mapped-spaces') || '') : '';
+  const mappedSpacesList = [...new Set([rawAllowedSpaces, rawMappedSpaces].join(',').split(',').map((s) => s.trim()).filter((s) => /^[A-Za-z0-9_-]{1,80}$/.test(s)))];
   const firstSpaceIdx = argv.indexOf('--space-id');
   const lastSpaceIdx = argv.lastIndexOf('--space-id');
   const configuredSpace = !noSpace && firstSpaceIdx >= 0 ? argv[firstSpaceIdx + 1] : undefined;
   const trailingSpace = lastSpaceIdx >= 0 && (noSpace || lastSpaceIdx !== firstSpaceIdx) ? argv[lastSpaceIdx + 1] : null;
-  const requestedSpace = trailingSpace || process.env.TESI_WORKSPACE_ID || process.env.TESI_WORKSPACE_SPACE_ID || null;
-  const mappedSpace = requestedSpace && allowedSpaces.has(requestedSpace) ? requestedSpace : null;
-  const resolvedCliSpace = mappedSpace !== null ? mappedSpace : (noSpace ? '' : configuredSpace);
+  const envBrokerSpace = brokerSpaceForCall({ noSpace, spaceIdArg: configuredSpace, mappedSpaces: mappedSpacesList });
+  const trailingMapped = trailingSpace && mappedSpacesList.includes(trailingSpace) ? trailingSpace : null;
+  const resolvedCliSpace = trailingMapped !== null ? trailingMapped : envBrokerSpace;
   const transport = createGuestWorkTransport({
     brokerUrl: argv.includes('--broker') ? get('--broker') : undefined,
     tokenFile: argv.includes('--token-file') ? get('--token-file') : undefined,
@@ -1646,6 +1739,7 @@ if (isCliEntrypoint(process.argv[1], import.meta.url)) {
     fencedFolder: argv.includes('--fenced-folder') ? get('--fenced-folder') : undefined,
     allowedPairIds: allowed,
     stateDir: argv.includes('--state-dir') ? get('--state-dir') : undefined,
+    knowledgeCatalogFile: argv.includes('--knowledge-catalogs') ? get('--knowledge-catalogs') : null,
   });
   try {
     if (argv.includes('--worker-mcp-mux')) {

@@ -824,7 +824,7 @@ export function createTeciApiClient({
   }
 
   /**
-   * Call POST ${apiUrl}/place-worker (supports keyless $0 research preview OR optional Bearer key).
+   * Call POST ${apiUrl}/place-worker (authenticates with Bearer TECI_API_KEY for hosted endpoints; loopback dev endpoints may omit auth).
    */
   async function placeWorker({
     contract,
@@ -1099,7 +1099,7 @@ export function createTeciApiClient({
   }
 
   /**
-   * Call POST ${apiUrl}/complete (supports keyless $0 research preview OR optional Bearer key).
+   * Call POST ${apiUrl}/complete (authenticates with Bearer TECI_API_KEY for hosted endpoints; loopback dev endpoints may omit auth).
    */
   async function complete({
     messages,

@@ -256,7 +256,7 @@ export function mountCollectiveField(canvas, options = {}) {
     raf = 0;
     if (!shouldAnimate()) { paint(stillTime()); return; }
     if (now - lastPaint >= 1000 / opt.fps - 2) { lastPaint = now; paint(now); }
-    const due = Math.max(0, lastPaint + 1000 / opt.fps - performance.now());
+    const due = Math.max(0, lastPaint + 1000 / opt.fps - performance.now() + 2);
     wakeTimer = setTimeout(() => { wakeTimer = 0; if (!destroyed && !raf) raf = requestAnimationFrame(frame); }, due);
   }
 

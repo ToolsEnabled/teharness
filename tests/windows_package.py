@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 import zipfile
@@ -59,11 +60,36 @@ def terminal(argv, env, cwd):
             reader.join(timeout=2)
 
 
+# Operator sign-in (server/lib/operator-auth.mjs): every /api/* call needs the hub's token, which the hub
+# keeps in its state folder. Hubs started here are remembered by address with the folder they use.
+HUB_TOKENS = {}
+
+
+def remember_hub(url, state_dir):
+    token = (Path(state_dir) / "operator-token").read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"thop_[A-Za-z0-9_-]{43}", token), "the hub wrote no operator token"
+    HUB_TOKENS[urlparse(url).netloc] = token
+    return token
+
+
+def auth_headers(url):
+    token = HUB_TOKENS.get(urlparse(url).netloc)
+    return {"Authorization": "Bearer " + token} if token else {}
+
+
 def request(url, payload=None):
     data = None if payload is None else json.dumps(payload).encode()
-    req = urllib.request.Request(url, data, headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(url, data, headers={"Content-Type": "application/json", **auth_headers(url)})
     with urllib.request.urlopen(req, timeout=8) as response:
         return json.load(response)
+
+
+def refused_without_token(url):
+    try:
+        urllib.request.urlopen(url + "/api/state", timeout=8)
+    except urllib.error.HTTPError as error:
+        return error.code == 401
+    return False
 
 
 def check_unicode_editing(tui, url):
@@ -187,7 +213,10 @@ def check_delayed_snapshot(exe, env, root, url):
             upstream = http.client.HTTPConnection(urlparse(url).netloc)
             try:
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                upstream.request(self.command, self.path, body, {"Content-Type": "application/json"})
+                headers = {"Content-Type": "application/json"}
+                if self.headers.get("Authorization"):
+                    headers["Authorization"] = self.headers["Authorization"]  # the terminal's operator token
+                upstream.request(self.command, self.path, body, headers)
                 response = upstream.getresponse()
                 if self.path.startswith("/api/events"):
                     self.send_response(response.status)
@@ -263,6 +292,7 @@ def check_disconnected_draft(exe, env, root):
         first_hub = processes.enter_context(ExitStack())
         _, log = first_hub.enter_context(terminal([exe, "serve", "--port", "0"], env, root))
         url = wait_until(lambda: re.search(r"TEHarness GUI:\s*(http://127\.0\.0\.1:\d+)", log()), "hub address").group(1)
+        remember_hub(url, root / "Disconnected hub state")
         tui, frame = processes.enter_context(terminal([exe, "tui", "--url", url], env, root))
         wait_until(lambda: "Harness GUI & TUI" in frame(), "terminal startup")
         draft = "Keep the unsent draft"
@@ -321,6 +351,9 @@ def main():
                 with terminal(command, env, root) as (_, output):
                     match = wait_until(lambda: re.search(r"TEHarness GUI:\s*(http://127\.0\.0\.1:\d+)", output()), "server did not print its address")
                     url = match.group(1)
+                    remember_hub(url, local / "teharness")
+                    # A new install requires sign-in at once; the replacement keeps that decision.
+                    assert refused_without_token(url), "/api/state answered without the operator token"
                     health = request(url + "/health")
                     assert health["ok"] and health["service"] == "teharness" and health["execMode"] == "preview"
                     assert b"TEHarness" in urllib.request.urlopen(url, timeout=5).read()
@@ -332,7 +365,8 @@ def main():
                                                capture_output=True, text=True, timeout=10)
                         assert reuse.returncode == 0 and url in reuse.stderr
                         assert "TEHarness running:" not in reuse.stdout
-                        with urllib.request.urlopen(url + "/api/events?patch=1", timeout=8) as stream:
+                        events = urllib.request.Request(url + "/api/events?patch=1", headers=auth_headers(url))
+                        with urllib.request.urlopen(events, timeout=8) as stream:
                             assert any(stream.readline().strip() == b"event: state" for _ in range(10))
                         with terminal([exe, "tui", "--url", url], env, root) as (tui, frame):
                             wait_until(lambda: "Harness GUI & TUI" in frame(), "lead view did not render")

@@ -71,35 +71,33 @@ function enrichCheckEnvironment(baseEnv, { platform = process.platform } = {}) {
   return withWin32PreserveSymlinks(env, platform);
 }
 
-function runCheck(check, { cwd, env: callerEnv, signal }) {
+async function runCheck(check, { cwd, env: callerEnv, signal }) {
   const env = enrichCheckEnvironment(callerEnv);
+  const started = performance.now();
+  const scanCheck = require('./bounded-scan-guard').inspectCommandScanBounds(check.command, { cwd });
+  if (!scanCheck.ok) {
+    return { id: check.id, status: 'failed', exitCode: null, signal: null, durationMs: Math.round(performance.now() - started),
+      timedOut: false, outputTail: `${scanCheck.code}: ${scanCheck.message}`, outputTailBytes: OUTPUT_TAIL_BYTES, error: scanCheck.code };
+  }
+  let child;
+  try {
+    const options = { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], terminateDescendantsOnRootExit: true };
+    // Verification is explicitly a lead-authored command in the inherited
+    // host environment, rather than a provider login or observer launch.
+    const dependencies = { safeLaunchEnvironment: environment => ({ ...environment }) };
+    if (process.platform === 'linux') child = await require('./linux-process-control').spawnLinuxOwnedAsync('sh', ['-c', check.command], options, dependencies);
+    else if (process.platform === 'win32') {
+      const launch = buildWindowsCheckLaunch(check.command, options);
+      child = require('./windows-job-control').spawnInJob(launch.command, launch.args, launch.options, dependencies);
+    }
+    else child = spawn(check.command, { cwd, env, shell: true, detached: true, stdio: options.stdio });
+  } catch (error) {
+    return { id: check.id, status: 'failed', exitCode: null, signal: null, durationMs: Math.round(performance.now() - started),
+      timedOut: false, outputTail: String(error.code || 'SPAWN_FAILED'), outputTailBytes: OUTPUT_TAIL_BYTES, error: error.code || 'SPAWN_FAILED' };
+  }
   return new Promise(resolve => {
-    const started = performance.now();
     let tail = Buffer.alloc(0), timedOut = false, spawnError = null;
     const append = chunk => { tail = Buffer.concat([tail, Buffer.from(chunk)]).subarray(-OUTPUT_TAIL_BYTES); };
-    const scanCheck = require('./bounded-scan-guard').inspectCommandScanBounds(check.command, { cwd });
-    if (!scanCheck.ok) {
-      resolve({ id: check.id, status: 'failed', exitCode: null, signal: null, durationMs: Math.round(performance.now() - started),
-        timedOut: false, outputTail: `${scanCheck.code}: ${scanCheck.message}`, outputTailBytes: OUTPUT_TAIL_BYTES, error: scanCheck.code });
-      return;
-    }
-    let child;
-    try {
-      const options = { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], terminateDescendantsOnRootExit: true };
-      // Verification is explicitly a lead-authored command in the inherited
-      // host environment, rather than a provider login or observer launch.
-      const dependencies = { safeLaunchEnvironment: environment => ({ ...environment }) };
-      if (process.platform === 'linux') child = require('./linux-process-control').spawnLinuxOwned('sh', ['-c', check.command], options, dependencies);
-      else if (process.platform === 'win32') {
-        const launch = buildWindowsCheckLaunch(check.command, options);
-        child = require('./windows-job-control').spawnInJob(launch.command, launch.args, launch.options, dependencies);
-      }
-      else child = spawn(check.command, { cwd, env, shell: true, detached: true, stdio: options.stdio });
-    } catch (error) {
-      resolve({ id: check.id, status: 'failed', exitCode: null, signal: null, durationMs: Math.round(performance.now() - started),
-        timedOut: false, outputTail: String(error.code || 'SPAWN_FAILED'), outputTailBytes: OUTPUT_TAIL_BYTES, error: error.code || 'SPAWN_FAILED' });
-      return;
-    }
     const kill = () => {
       if (typeof child.terminateJob === 'function') { child.terminateJob().catch(() => {}); }
       else if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') child.kill('SIGKILL'); } }

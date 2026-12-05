@@ -187,7 +187,8 @@ test('Connect machine bridge exposes hasHub + allowlisted /teharness/v1/hub/* an
 
   // Verify local SSE stream serves initial hub state over Connect proxy
   const sseText = await new Promise((resolve, reject) => {
-    const req = http.get(`${proxy.url}/api/events?patch=1`, (res) => {
+    // The proxy answers only the terminal holding its secret (operator sign-in, remote-tui.mjs).
+    const req = http.get(`${proxy.url}/api/events?patch=1`, { headers: { authorization: `Bearer ${proxy.operatorToken}` } }, (res) => {
       let buf = '';
       res.setEncoding('utf8');
       res.on('data', (chunk) => {
@@ -201,7 +202,7 @@ test('Connect machine bridge exposes hasHub + allowlisted /teharness/v1/hub/* an
 
   // Verify real local TUI connects to Connect proxy URL and renders cleanly
   const snap = await execFileAsync(process.execPath, [cliPath, 'tui', '--url', proxy.url, '--snapshot-ansi', '120x32'], {
-    env: { PATH: process.env.PATH, HOME: stateDir, TEHARNESS_STATE_DIR: stateDir },
+    env: { PATH: process.env.PATH, HOME: stateDir, TEHARNESS_STATE_DIR: stateDir, TEHARNESS_OPERATOR_TOKEN: proxy.operatorToken },
     timeout: 15000,
   });
   assert.match(stripVTControlCharacters(snap.stdout), /API & Offload Bridge|MAIN LEAD/);

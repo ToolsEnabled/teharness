@@ -471,13 +471,13 @@ async function runAbsenceGate({ workspace, checks, taskText = '', inputs = [], r
   try {
     copyInfo = { method: made.method, logical: made.logical, charged: made.charged, maxCopyBytes: made.maxCopyBytes, refused: null };
     for (const row of await runCapped(made.root, runnable, options)) byId.get(row.id).push({ id: 'empty', result: row.result, ...(row.reason ? { reason: row.reason } : {}) });
-  } finally { fs.rmSync(made.parent, { recursive: true, force: true }); }
+  } finally { await fs.promises.rm(made.parent, { recursive: true, force: true }).catch(() => {}); }
   const omittedParent = fs.mkdtempSync(path.join(tmpdir, 'fleet-v5-mutant-'));
   const omittedRoot = path.join(omittedParent, 'work');
   fs.mkdirSync(omittedRoot);
   try {
     for (const row of await runCapped(omittedRoot, runnable, options)) byId.get(row.id).push({ id: 'omitted', result: row.result, ...(row.reason ? { reason: row.reason } : {}) });
-  } finally { fs.rmSync(omittedParent, { recursive: true, force: true }); }
+  } finally { await fs.promises.rm(omittedParent, { recursive: true, force: true }).catch(() => {}); }
   const rows = runnable.map(check => summarizeAbsence(String(check.id), byId.get(String(check.id))));
   const status = rows.every(row => row.status === 'passed') ? 'passed' : rows.some(row => row.status === 'failed') ? 'failed' : 'not-run';
   const reason = status === 'failed' ? 'weak-check' : status === 'not-run' ? (rows.find(row => row.reason)?.reason || 'not-run') : null;

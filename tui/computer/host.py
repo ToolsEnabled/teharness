@@ -33,6 +33,85 @@ HERE = Path(__file__).resolve().parent
 BASE = Path(os.environ['XDG_RUNTIME_DIR']) / 'teharness-computer'
 
 
+FIREFOX_USER_JS_PREFS = (
+    ('datareporting.policy.firstRunURL', '""'),
+    ('browser.aboutwelcome.enabled', 'false'),
+    ('trailhead.firstrun.didSeeAboutWelcome', 'true'),
+    ('browser.startup.homepage_override.mstone', '"ignore"'),
+    ('browser.shell.checkDefaultBrowser', 'false'),
+    ('browser.tabs.warnOnClose', 'false'),
+    # Keep file choosers, URI handoffs, print dialogs, and notifications inside the
+    # private display instead of escaping through host xdg-desktop-portal on Wayland.
+    ('widget.use-xdg-desktop-portal.file-picker', '0'),
+    ('widget.use-xdg-desktop-portal.mime-handler', '0'),
+    ('widget.use-xdg-desktop-portal.open-uri', '0'),
+    ('widget.use-xdg-desktop-portal.settings', '0'),
+    ('widget.use-xdg-desktop-portal.location', '0'),
+    ('widget.use-xdg-desktop-portal.native-messaging', '0'),
+    ('alerts.useSystemBackend', 'false'),
+    ('print.prefer_system_dialog', 'false'),
+)
+
+
+def write_firefox_user_js(profile_path):
+    profile_path = Path(profile_path)
+    user_js = profile_path / 'user.js'
+    current = user_js.read_text(encoding='utf-8', errors='replace') if user_js.exists() else ''
+    missing = [
+        f'user_pref("{name}", {value});\n'
+        for name, value in FIREFOX_USER_JS_PREFS
+        if f'"{name}"' not in current
+    ]
+    if missing or not user_js.exists():
+        prefix = current if (not current or current.endswith('\n')) else current + '\n'
+        user_js.write_text(prefix + ''.join(missing), encoding='utf-8')
+        try:
+            os.chmod(user_js, 0o600)
+        except OSError:
+            pass
+
+
+def is_snap_firefox(firefox_bin=None, snap_bin='/snap/bin/firefox'):
+    snap_path = Path(snap_bin)
+    if not snap_path.exists():
+        return False
+    resolved_bin = firefox_bin or shutil.which('firefox')
+    if not resolved_bin:
+        return True
+    try:
+        real = str(Path(resolved_bin).resolve())
+        if real.startswith('/snap/') or Path(resolved_bin) == snap_path:
+            return True
+    except OSError:
+        pass
+    try:
+        head = Path(resolved_bin).read_bytes()[:4096]
+        if b'/snap/bin/firefox' in head or b'snap run firefox' in head:
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def firefox_browser_env(env, is_chrome, is_snap=None, host_bus_path=None):
+    browser_env = dict(env)
+    browser_env['GTK_USE_PORTAL'] = '0'
+    browser_env['GIO_USE_PORTALS'] = '0'
+    browser_env['GDK_DEBUG'] = 'no-portals'
+    for key in ('DBUS_STARTER_ADDRESS', 'DBUS_STARTER_BUS_TYPE', 'AT_SPI_BUS_ADDRESS'):
+        browser_env.pop(key, None)
+    if is_chrome:
+        return browser_env
+    use_snap = is_snap_firefox() if is_snap is None else bool(is_snap)
+    # Native Firefox stays on dbus-run-session's isolated private bus (never the host bus).
+    # Confined Snap Firefox needs the user systemd bus to spawn its snap cgroup scope,
+    # while portal env vars + user.js prefs prevent dialogs/notifications escaping to host.
+    if use_snap:
+        bus_path = host_bus_path if host_bus_path is not None else (BASE.parent / 'bus')
+        browser_env['DBUS_SESSION_BUS_ADDRESS'] = 'unix:path=' + str(bus_path)
+    return browser_env
+
+
 def xauth_path(session):
     # Snap/AppArmor X11 profiles (<abstractions/X> and snapd's x11 interface) allow
     # `owner /run/user/[0-9]*/xauth_* r`, whereas nested subdirs under /run/user/<uid>/
@@ -168,18 +247,6 @@ def _start_with_auth(session, runtime, twin, auth, url, profile, assisted, profi
     wait_for(lambda:b'window id #' in xread('xprop','-root','_NET_SUPPORTING_WM_CHECK').stdout,wm)
     launch('xfce4-panel')
     xread('xsetroot','-solid','#142230')
-    def write_firefox_user_js(profile_path):
-        user_js = profile_path / 'user.js'
-        if not user_js.exists():
-            user_js.write_text(
-                'user_pref("datareporting.policy.firstRunURL", "");\n'
-                'user_pref("browser.aboutwelcome.enabled", false);\n'
-                'user_pref("trailhead.firstrun.didSeeAboutWelcome", true);\n'
-                'user_pref("browser.startup.homepage_override.mstone", "ignore");\n'
-                'user_pref("browser.shell.checkDefaultBrowser", false);\n'
-                'user_pref("browser.tabs.warnOnClose", false);\n'
-            )
-            os.chmod(user_js, 0o600)
 
     is_chrome = assisted or form
     staged_profile = None
@@ -212,7 +279,7 @@ def _start_with_auth(session, runtime, twin, auth, url, profile, assisted, profi
         selection = ['-profile',str(path)]
     # Confined Firefox can connect as its own Unix peer without exporting the X cookie.
     subprocess.run(['xhost','+SI:localuser:'+pwd.getpwuid(os.getuid()).pw_name],env=env,check=True,stdout=subprocess.DEVNULL)
-    browser_env = env if is_chrome else dict(env, DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(BASE.parent/'bus'))
+    browser_env = firefox_browser_env(env, is_chrome=is_chrome)
     sock_name = 'form.sock' if form else 'sign-in.sock'
     pid_name = 'form.pid' if form else 'sign-in.pid'
     if is_chrome:

@@ -176,6 +176,31 @@ function busyFigure(headroom = {}) {
   return finite(headroom.load1) ? headroom.load1 : null;
 }
 
+// Max-Ship (fleetLevel 'max', fleet-request-facts.js isMaxShip). The hosting application stamps it from the user's
+// chosen mode; a lead never writes it. Like standalone Fleet V5/V6, Max-Ship avoids stale-swap, storage-wait and
+// unreadable-CPU holds while real memory, disk and processor work still bound it:
+//   - swap that was filled earlier holds nothing unless memory is under pressure now (Linux PSI memory "some" avg10
+//     at or above MAX_SHIP_MEMORY_PRESSURE); an unreadable pressure figure keeps the swap rule exactly as it is;
+//   - time a processor spends waiting for storage (iowait) is idle, not busy, and the load average (which counts
+//     threads blocked on storage) is not used in its place;
+//   - a processor figure that cannot be read is left out of M instead of answering "no room". Memory and disk must
+//     still be read: an unreadable memory or disk figure is still no room;
+//   - busy processors are compared with the processors they were measured over (e.g. a CPU quota): the busy figure
+//     is machine-wide (the kernel's whole table), while `cpus` follows a CPU quota, so under a quota of 8 on a
+//     16-processor computer 8.84 busy processors read as "none free" while half the computer was idle.
+// Every other mode keeps the formula exactly as it was.
+const MAX_SHIP_MEMORY_PRESSURE = 10;
+function maxShipHeadroom(headroom = {}) {
+  const out = { ...headroom };
+  if (finite(headroom.busyProcessorsWithoutWait)) out.busyProcessors = Math.max(0, headroom.busyProcessorsWithoutWait);
+  if (!finite(out.busyProcessors)) out.load1 = null;
+  else if (Number.isSafeInteger(headroom.busyProcessorCount) && headroom.busyProcessorCount >= 1) out.cpus = headroom.busyProcessorCount;
+  if (finite(headroom.memoryPressureAvg10) && headroom.memoryPressureAvg10 < MAX_SHIP_MEMORY_PRESSURE) {
+    delete out.swapUsedPercent; delete out.swapTotalBytes; delete out.swapFreeBytes;
+  }
+  return out;
+}
+
 /** Slots each headroom figure leaves, or null for a figure that is unknown. */
 function swapHeadroomSlots(headroom = {}, costs = costsFrom(), held = 0) {
   const total = headroom.swapTotalBytes;
@@ -384,7 +409,7 @@ function processorTimes(cpus = os.cpus()) {
  * every thread blocked anywhere, without bound, while this figure is processor time and cannot exceed the
  * processor count. Null when the table cannot be read, and the caller then uses os.cpus().
  */
-function linuxProcessorTimes({ procRoot = '/proc', count = null } = {}) {
+function linuxProcessorTimes({ procRoot = '/proc', count = null, wait = false } = {}) {
   let text;
   try { text = fs.readFileSync(path.join(procRoot, 'stat'), 'utf8'); } catch { return null; }
   const line = /^cpu\s+(.+)$/m.exec(text);
@@ -395,15 +420,16 @@ function linuxProcessorTimes({ procRoot = '/proc', count = null } = {}) {
   const total = fields.reduce((sum, value) => sum + value, 0);
   // Only the idle column is idle. Time waiting for storage (iowait) is NOT free room: a processor stalled on a
   // saturated disk cannot carry another worker, and counting that wait as idle admits the most work exactly where
-  // the computer is already stalled. It stays inside total, so it is charged as busy.
+  // the computer is already stalled. It stays inside total, so it is charged as busy. With `wait`, the storage-wait
+  // column is reported beside it for Max-Ship only (maxShipHeadroom), which counts it as idle.
   const idle = fields[3];
   const processors = Number.isSafeInteger(count) && count >= 1 ? count : (text.match(/^cpu\d+\s/gm) || []).length;
-  return processors >= 1 ? { idle, total, count: processors } : null;
+  return processors >= 1 ? { idle, total, count: processors, ...(wait ? { iowait: fields.length > 4 ? fields[4] : 0 } : {}) } : null;
 }
 /** The processor times of this system: the kernel table on Linux, os.cpus() anywhere else or when it cannot be read. */
 function hostProcessorTimes({ platform = process.platform, procRoot = '/proc' } = {}) {
   if (platform === 'linux' && procRoot) {
-    const times = linuxProcessorTimes({ procRoot, count: typeof os.availableParallelism === 'function' ? null : os.cpus().length });
+    const times = linuxProcessorTimes({ procRoot, count: typeof os.availableParallelism === 'function' ? null : os.cpus().length, wait: true });
     if (times) return times;
   }
   return processorTimes();
@@ -417,6 +443,12 @@ function busyProcessors({ nowMs = Date.now(), read = processorTimes, state = cpu
   if (nowMs - state.previous.atMs >= minWindowMs && spent > 0) {
     const share = 1 - (current.idle - state.previous.idle) / spent;
     state.busy = Math.min(current.count, Math.max(0, share * current.count));
+    // The processors that figure was measured over (the kernel's whole table on Linux), for Max-Ship (maxShipHeadroom).
+    state.count = current.count;
+    // The same window with storage wait counted as idle (Max-Ship only; see maxShipHeadroom).
+    state.busyWithoutWait = finite(current.iowait) && finite(state.previous.iowait)
+      ? Math.min(state.busy, Math.max(0, (1 - (current.idle + current.iowait - state.previous.idle - state.previous.iowait) / spent) * current.count))
+      : null;
     state.previous = { ...current, atMs: nowMs };
   }
   return state.busy;
@@ -463,17 +495,38 @@ function sampledBusyProcessors({ nowMs = Date.now(), read = hostProcessorTimes, 
   return busyProcessors({ nowMs, read, state, minWindowMs: state.busy === null ? CPU_SAMPLE_MIN_MS : minWindowMs });
 }
 
+/** Linux PSI memory "some" avg10 (percent), or null where it cannot be read. Read by Max-Ship only. */
+function readMemoryPressure({ platform = process.platform, procRoot = '/proc' } = {}) {
+  if (platform !== 'linux' || !procRoot) return null;
+  try {
+    const match = /^some\s+avg10=([0-9]+(?:\.[0-9]+)?)\b/m.exec(fs.readFileSync(path.join(procRoot, 'pressure', 'memory'), 'utf8'));
+    const value = match ? Number(match[1]) : NaN;
+    return Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
+  } catch { return null; }
+}
+
 function readHostHeadroom({ folder = os.tmpdir(), platform = process.platform, procRoot = '/proc', cgroupRoot = '/sys/fs/cgroup', freeMem = os.freemem,
-  busy = platform === 'win32' ? ensureProcessorSample : sampledBusyProcessors, loadAverage = () => os.loadavg()[0] } = {}) {
+  busy = platform === 'win32' ? ensureProcessorSample : sampledBusyProcessors, loadAverage = () => os.loadavg()[0],
+  busyWithoutWait = busy === sampledBusyProcessors ? () => cpuSampler.busyWithoutWait : () => null,
+  busyCount = busy === sampledBusyProcessors || busy === ensureProcessorSample ? () => cpuSampler.count : () => null } = {}) {
   const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
   const hostBytes = hostMemoryAvailableBytes({ platform, procRoot, freeMem });
   const cgroupBytes = readCgroupMemoryAvailableBytes({ platform, procRoot, cgroupRoot });
   const effectiveBytes = memoryAvailableBytes({ platform, procRoot, cgroupRoot, freeMem });
   const swap = readHostSwap({ platform, procRoot });
+  const memoryPressure = readMemoryPressure({ platform, procRoot });
+  let waitFree = null;
+  try { waitFree = busyWithoutWait(); } catch { waitFree = null; }
+  let measuredOver = null;
+  try { measuredOver = busyCount(); } catch { measuredOver = null; }
   return {
     memoryAvailableBytes: effectiveBytes,
     ...(finite(cgroupBytes) ? { cgroupMemoryAvailableBytes: cgroupBytes, hostMemoryAvailableBytes: hostBytes } : {}),
     ...(swap ? swap : {}),
+    // Reported beside the formula's figures and read by Max-Ship only (maxShipHeadroom).
+    ...(finite(memoryPressure) ? { memoryPressureAvg10: memoryPressure } : {}),
+    ...(finite(waitFree) ? { busyProcessorsWithoutWait: waitFree } : {}),
+    ...(Number.isSafeInteger(measuredOver) && measuredOver >= 1 ? { busyProcessorCount: measuredOver } : {}),
     cpus,
     // busyProcessors is the busy-processor figure of the formula, from sampled processor times. load1 is the load
     // average where the system has one (the sampled figure on Windows, as before): it is reported beside the busy
@@ -507,7 +560,9 @@ const RECENT_ADMISSION_MS = 15000;
  * A processor, memory or disk reading that cannot be read is NO room: M is then 1, or what is already running, and
  * `unreadable` names the readings. It is never left out of the minimum, which would call a blind computer empty.
  */
-function computerCapacity({ headroom = {}, costs = costsFrom(), running = 0, recent = 0, ceiling = CAPACITY_CEILING } = {}) {
+function computerCapacity({ headroom: measuredHeadroom = {}, costs = costsFrom(), running = 0, recent = 0, ceiling = CAPACITY_CEILING,
+  maxShip = false } = {}) {
+  const headroom = maxShip ? maxShipHeadroom(measuredHeadroom) : measuredHeadroom;
   const held = whole(running);
   const fresh = Math.min(held, whole(recent));
   const charged = {
@@ -523,7 +578,8 @@ function computerCapacity({ headroom = {}, costs = costsFrom(), running = 0, rec
   const slots = headroomSlots(charged, costs, held);
   const terms = { memory: slots.memory, processor: slots.cpu, disk: slots.disk, ...(slots.swap !== undefined ? { swap: slots.swap } : {}) };
   const cap = Number.isSafeInteger(ceiling) && ceiling >= 1 ? ceiling : CAPACITY_CEILING;
-  const unreadable = unreadableReadings(headroom);
+  // Max-Ship leaves an unreadable processor figure out of the minimum; memory and disk must still be read.
+  const unreadable = unreadableReadings(headroom).filter(name => !maxShip || name !== 'processor');
   if (unreadable.length) return { capacity: Math.max(1, Math.min(cap, held)), limitedBy: unreadable.map(name => `unreadable-${name}`),
     terms, ceiling: cap, running: held, recent: fresh, unreadable };
   const known = Object.entries({ ceiling: cap, ...terms }).filter(([, value]) => Number.isSafeInteger(value));
@@ -548,9 +604,10 @@ function unreadableReadings(headroom = {}) {
  * use is not offered them, and a busy moment does not make the two rows come and go. An unreadable memory, disk or
  * processor count is no room here too.
  */
-function computerRoom({ headroom = {}, costs = costsFrom(), running = 0, ceiling = CAPACITY_CEILING } = {}) {
+function computerRoom({ headroom = {}, costs = costsFrom(), running = 0, ceiling = CAPACITY_CEILING, maxShip = false } = {}) {
   const idle = finite(headroom.cpus) ? 0 : null;
-  return computerCapacity({ headroom: { ...headroom, load1: idle, busyProcessors: idle }, costs, running, recent: 0, ceiling }).capacity;
+  return computerCapacity({ headroom: { ...headroom, load1: idle, busyProcessors: idle, busyProcessorsWithoutWait: idle }, costs, running, recent: 0, ceiling,
+    ...(maxShip ? { maxShip: true } : {}) }).capacity;
 }
 
 /**
@@ -559,12 +616,13 @@ function computerRoom({ headroom = {}, costs = costsFrom(), running = 0, ceiling
  * the program that lists accounts, is read here.
  */
 function measuredComputerCapacity({ env = process.env, folder, running = 0, recent = 0, ceiling = CAPACITY_CEILING,
-  readHeadroom = readHostHeadroom, nowMs = Date.now() } = {}) {
+  readHeadroom = readHostHeadroom, nowMs = Date.now(), maxShip = false } = {}) {
   try {
     const headroom = readHeadroom({ folder });
     const costs = costsFrom(env, nowMs);
     const floor = floorState(env, nowMs);
-    return { ...computerCapacity({ headroom, costs, running, recent, ceiling }), room: computerRoom({ headroom, costs, running, ceiling }),
+    const mode = maxShip ? { maxShip: true } : {};
+    return { ...computerCapacity({ headroom, costs, running, recent, ceiling, ...mode }), room: computerRoom({ headroom, costs, running, ceiling, ...mode }),
       headroom, costs, ...(floor.active ? { floorUntil: floor.until } : {}) };
   } catch {
     return { capacity: Math.max(1, whole(running)), room: Math.max(1, whole(running)), limitedBy: ['error'], terms: {}, ceiling,
@@ -1031,7 +1089,7 @@ function formatSlotCapacityDiagnostic(measured, { used = 0, limit = measured?.wi
  * folder as `hubIdentity`, so the account term learns from its records.
  */
 function measuredTreeWidth({ env = process.env, setting, explicit = false, ceiling = 64, occupied = 0,
-  providers = null, folder, document = null, workers = null, hubIdentity = null, readHeadroom = readHostHeadroom } = {}) {
+  providers = null, folder, document = null, workers = null, hubIdentity = null, readHeadroom = readHostHeadroom, maxShip = false } = {}) {
   try {
     const accounts = availableAccounts({ env });
     const learned = learning.learnedConcurrency({ env, accounts, providers, document, hubIdentity });
@@ -1039,7 +1097,7 @@ function measuredTreeWidth({ env = process.env, setting, explicit = false, ceili
     const headroom = readHeadroom({ folder });
     const costs = costsFrom(env);
     const width = computeTreeWidth({ setting, explicit, ceiling, occupied, providers, accounts, learned, running,
-      headroom, costs });
+      headroom: maxShip ? maxShipHeadroom(headroom) : headroom, costs });
     return { ...width, headroom, costs };
   } catch {
     const width = Number.isSafeInteger(setting) && setting >= 1 ? setting : 1;
@@ -1073,6 +1131,9 @@ module.exports = {
   CAPACITY_CEILING,
   RECENT_ADMISSION_MS,
   computerCapacity,
+  MAX_SHIP_MEMORY_PRESSURE,
+  maxShipHeadroom,
+  readMemoryPressure,
   unreadableReadings,
   computerRoom,
   measuredComputerCapacity,

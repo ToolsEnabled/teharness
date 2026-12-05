@@ -258,7 +258,7 @@ function capitalized(word) {
  * (`hubIdentity`): workers set the running floor; the account learner still
  * records outcomes from the rest, but its figures never bound the width.
  */
-function measureSlotBounds({ env = process.env, occupied = 0, folder, workers = null, document = null, hubIdentity = null, unlimited = false, readHeadroom = null } = {}) {
+function measureSlotBounds({ env = process.env, occupied = 0, folder, workers = null, document = null, hubIdentity = null, unlimited = false, readHeadroom = null, maxShip = false } = {}) {
   let saved = DEFAULT_SLOT_BOUNDS;
   let explicit = false;
   try {
@@ -279,7 +279,7 @@ function measureSlotBounds({ env = process.env, occupied = 0, folder, workers = 
   // measuredTreeWidth never throws and never answers below 1.
   const measured = treeWidthLib.measuredTreeWidth({ env, setting: effectiveSetting, explicit: effectiveExplicit,
     ceiling: dynamicCeiling, occupied, providers: WORKER_PROVIDERS, folder, workers, document, hubIdentity,
-    ...(typeof readHeadroom === 'function' ? { readHeadroom } : {}) });
+    ...(typeof readHeadroom === 'function' ? { readHeadroom } : {}), ...(maxShip ? { maxShip: true } : {}) });
   return {
     bounds: Object.freeze({ maxChildren: measured.width, maxDepth: effectiveDepth }),
     measured,
@@ -497,6 +497,9 @@ function createOpenShellAgentHost({
   statusIntroduction = () => '',
   recordMetrics = () => {},
   onExecutionEnded = () => {},
+  // Called when a worker gives back its slot without its session failing or stopping (its finished turn left it
+  // completed and idle, or its session was released). The hub retries capacity-waiting submits on it.
+  onSlotReleased = () => {},
   folderScope = null,
   continuationLedger = () => require('./owner-request-store').readAll({ kinds: ['T'], includeRemoved: true }),
   continuationEnabled = () => require('./runtime-policy').runtimePolicy().continuationEnabled,
@@ -699,11 +702,11 @@ function createOpenShellAgentHost({
   }
   // Measured for each admission; fixed test bounds win.
   const treeHome = typeof nodeFolder === 'function' ? path.dirname(path.dirname(nodeFolder('tree'))) : null;
-  const measureBounds = ({ unlimited = false } = {}) => {
+  const measureBounds = ({ unlimited = false, maxShip = false } = {}) => {
     if (slotBounds) return { bounds: slotBounds, measured: null };
     const workers = document.nodes.filter(occupiesSlot);
     return measureSlotBounds({ env, folder: workspaceRoot, occupied: workers.length, workers, document, hubIdentity: treeHome, unlimited,
-      readHeadroom: readComputerHeadroom });
+      readHeadroom: readComputerHeadroom, ...(maxShip ? { maxShip: true } : {}) });
   };
   const currentBounds = () => measureBounds().bounds;
   const capacityDiagnosticFor = (measured, used, limit) => (measured
@@ -730,20 +733,26 @@ function createOpenShellAgentHost({
   const requestScopeFor = contractId => (typeof contractId === 'string' && contractId
     ? require('./fleet-request-facts').scopeOf(contractId) : null);
   const autoScope = scope => Boolean(scope && scope.widthMode && scope.widthMode !== 'level');
+  // Max-Ship, the person's mode (fleet-request-facts.js isMaxShip): the request's own stamp, else, for a job with no
+  // request facts, the hub's saved mode. Max-Ship work is measured as fleet-tree-width.js maxShipHeadroom describes
+  // and, like an Auto choice, is not held to the saved tree width. Every other mode is measured as before.
+  const maxShipScope = scope => require('./fleet-request-facts').isMaxShip(scope, () => hubBudget?.policy()?.mode ?? null);
   const requestAgentsNow = (scope, except = null) => document.nodes.filter(child => child !== except && occupiesSlot(child)
     && requestScopeFor(child.objectiveRef)?.requestKey === scope.requestKey).length;
   function computerAdmission(scope, except = null) {
     const budget = hubBudget?.preview();
     if (budget && !budget.admit) return budget;
-    if (slotBounds || !autoScope(scope)) return null;
+    const isMaxShip = maxShipScope(scope);
+    if (slotBounds || (!autoScope(scope) && !isMaxShip)) return null;
     const hubPolicy = hubBudget?.policy();
     const effectiveMaxAgents = hubPolicy
       ? (Number.isSafeInteger(hubPolicy.maxAgents) && hubPolicy.maxAgents >= 1 ? hubPolicy.maxAgents : null)
-      : scope.maxAgents;
+      : (scope?.maxAgents ?? null);
     const decision = computerLedgerLib.admitAgent({ ledger: ledgerOfComputer(), env, folder: workspaceRoot,
-      choice: scope.effortChoice, requestRunning: requestAgentsNow(scope, except),
-      fleetLevel: scope.fleetLevel,
+      choice: scope?.effortChoice ?? null, requestRunning: scope?.requestKey ? requestAgentsNow(scope, except) : 0,
+      fleetLevel: scope?.fleetLevel ?? (isMaxShip ? 'max' : undefined),
       maxAgents: effectiveMaxAgents,
+      ...(isMaxShip ? { maxShip: true } : {}),
       ...(typeof readComputerHeadroom === 'function' ? { measure: options => require('./fleet-tree-width')
         .measuredComputerCapacity({ ...options, readHeadroom: readComputerHeadroom }) } : {}) });
     if (decision.admit) return decision;
@@ -898,7 +907,10 @@ function createOpenShellAgentHost({
         verifications.delete(nodeId);
         if (!closing && pendingVerification(nodeId)?.id !== pending.id) setImmediate(() => verificationTick(nodeId));
         const verifiedNode = byId(nodeId);
-        if (!closing && verifiedNode) scheduleCompletedIdleReap(verifiedNode);
+        if (!closing && verifiedNode) {
+          scheduleCompletedIdleReap(verifiedNode);
+          if (releasedSlot(verifiedNode)) { try { onSlotReleased(verifiedNode.nodeId); } catch { /* a lead alert must not change verification cleanup */ } }
+        }
       });
   }
   // Recover even if the provider session did not survive the hub restart.
@@ -2083,6 +2095,9 @@ function createOpenShellAgentHost({
       await continuation.tick(node);
       await laneTick(node);
       scheduleCompletedIdleReap(node);
+      // A finished turn that leaves the worker completed and idle gives its slot back now (releasedSlot): say so, so
+      // a capacity-waiting submit starts at once instead of at the next periodic retry.
+      if (releasedSlot(node)) { try { onSlotReleased(node.nodeId); } catch { /* a lead alert must not change the turn boundary */ } }
     }).catch(() => {});
   }
 
@@ -2384,7 +2399,9 @@ function createOpenShellAgentHost({
     delete node.idleReleased;
     await reapCompletedIdleWorkers({ excludeNodeId: node.nodeId, force: !slotBounds });
     const resumeScope = requestScopeFor(node?.objectiveRef);
-    const { bounds, measured } = measureBounds({ unlimited: Boolean(node?.workforceMembership && node.workforceMembership.maxAgents === null) || autoScope(resumeScope) });
+    const resumeMaxShip = maxShipScope(resumeScope);
+    const { bounds, measured } = measureBounds({ unlimited: Boolean(node?.workforceMembership && node.workforceMembership.maxAgents === null) || autoScope(resumeScope) || resumeMaxShip,
+      maxShip: resumeMaxShip });
     const siblings = childrenOf(node.parentNodeId || null).filter(child => child !== node && occupiesSlot(child)).length;
     const neverStarted = node.prepared === true && !node.sessionId && !node.threadId && node.state === 'stopped';
     const taskForNode = document.fleetControl?.tasks?.[node.nodeId] || null;
@@ -2728,6 +2745,9 @@ function createOpenShellAgentHost({
     }
     if (after === 'failed' || after === 'stopped') {
       try { onExecutionEnded(after); } catch { /* a lead alert must not change session cleanup */ }
+    } else if (session) {
+      // Any other end of a live session (a paused or released worker) also gives its slot back.
+      try { onSlotReleased(node.nodeId); } catch { /* a lead alert must not change session cleanup */ }
     }
     return turnWasRunning;
   }
@@ -2949,7 +2969,8 @@ function createOpenShellAgentHost({
       ? Boolean(caller.node?.workforceMembership && caller.node.workforceMembership.maxAgents === null)
       : Boolean(request.workforce && request.workforce.maxAgents === null);
     const effortScope = requestScopeFor(caller.kind === 'node' ? caller.node?.objectiveRef : request.workforce?.contractId || request.objectiveRef);
-    const { bounds, measured } = measureBounds({ unlimited: unlimitedWorkforce || autoScope(effortScope) });
+    const spawnMaxShip = maxShipScope(effortScope);
+    const { bounds, measured } = measureBounds({ unlimited: unlimitedWorkforce || autoScope(effortScope) || spawnMaxShip, maxShip: spawnMaxShip });
     // This receipt is issued only before the first node/assignment mutation.
     // A TREE_SLOT_LIMIT from a later resume is not evidence of no preparation.
     const admission = (kind, used, limit, extra = {}) => ({ preparationAdmission: {
@@ -4093,8 +4114,8 @@ function createOpenShellAgentHost({
   }
   // The one width count every admission path uses: direct children of a
   // parent that occupy a slot by the rule above, less any caller-owned ids.
-  function slotUse({ parentNodeId = null, exclude = [], unlimited = false } = {}) {
-    const bounds = measureBounds({ unlimited }).bounds;
+  function slotUse({ parentNodeId = null, exclude = [], unlimited = false, maxShip = false } = {}) {
+    const bounds = measureBounds({ unlimited: unlimited || maxShip, maxShip }).bounds;
     const skip = new Set(exclude);
     const occupants = childrenOf(parentNodeId).filter(child => !skip.has(child.nodeId) && occupiesSlot(child)).map(child => child.nodeId);
     const budget = hubBudget?.preview();

@@ -15,6 +15,13 @@ function currentWorkspaceScope() {
   return workspaceScopeStore.getStore() || null;
 }
 
+// Run fn in exactly a retained scope: a recorded scope is re-entered, and a recorded "no scope" runs outside
+// any caller's scope. Work a lead started (graph parts submitted later by the scheduler, or routed contract
+// mutations) is then placed, and gets Knowledge, as that lead's workspace, never as whichever caller invokes it.
+function withRetainedWorkspaceScope(scope, fn) {
+  return scope ? workspaceScopeStore.run(scope, fn) : workspaceScopeStore.exit(fn);
+}
+
 function fail(code, message) {
   throw Object.assign(new Error(message), { code });
 }
@@ -371,5 +378,6 @@ module.exports = Object.freeze({
   readWorkspaceScopeFromEnv,
   enforceToolWorkspaceScope,
   withWorkspaceScope,
+  withRetainedWorkspaceScope,
   currentWorkspaceScope,
 });

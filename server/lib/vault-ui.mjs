@@ -337,8 +337,16 @@ function publicSites(result) {
   })) }));
 }
 
+// Process-level OS credential-store key cache shared across short-lived Vault instances in vault-ui,
+// avoiding synchronous Windows PowerShell DPAPI / macOS Keychain spawns on every HTTP request.
+const VAULT_UI_OS_KEY_CACHE = new Map();
+
+export function clearVaultUiKeyCache() {
+  VAULT_UI_OS_KEY_CACHE.clear();
+}
+
 async function withNative(vaultDir, fn) {
-  const vault = createVault({ env: scopeEnv(vaultDir), home: vaultDir || undefined });
+  const vault = createVault({ env: scopeEnv(vaultDir), home: vaultDir || undefined, osKeyCache: VAULT_UI_OS_KEY_CACHE });
   try { return await fn(vault); } finally { await vault.closeAll(); }
 }
 

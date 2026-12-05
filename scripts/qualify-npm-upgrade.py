@@ -14,6 +14,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 
 
@@ -66,9 +67,18 @@ def install(npm, archive, files, prefix, env, log):
     return cli, root
 
 
+# Operator sign-in (server/lib/operator-auth.mjs): a hub that writes an operator token to its state folder
+# requires it on /api/*. Older releases write none and need none.
+HUB_TOKENS = {}
+
+
 def api(url, route, body=None):
     data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(url + route, data=data, headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    token = HUB_TOKENS.get(urllib.parse.urlsplit(url).netloc)
+    if token and route.startswith("/api/"):
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(url + route, data=data, headers=headers)
     with HTTP.open(request, timeout=12) as response:
         return json.load(response)
 
@@ -84,7 +94,7 @@ def until(check, description):
 
 
 @contextmanager
-def hub(cli, env, home, log):
+def hub(cli, env, home, log, state_dir):
     with log.open("wb") as output:
         proc = subprocess.Popen([cli, "serve", "--host", "127.0.0.1", "--port", "0"],
                                 env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
@@ -95,7 +105,13 @@ def hub(cli, env, home, log):
             url = until(listening, "the installed hub").group(1)
             health = api(url, "/health")
             require(health.get("ok") and health.get("execMode") == "preview", "Expected a healthy private Preview hub")
-            yield url
+            token_file = Path(state_dir) / "operator-token"
+            if health.get("operatorAuth"):
+                require(token_file.is_file(), "The hub requires sign-in but wrote no operator token")
+                token = token_file.read_text(encoding="utf-8").strip()
+                require(re.fullmatch(r"thop_[A-Za-z0-9_-]{43}", token), "The operator token file holds no token")
+                HUB_TOKENS[urllib.parse.urlsplit(url).netloc] = token
+            yield url, (health.get("operatorAuth") or {}).get("mode")
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -108,7 +124,26 @@ def hub(cli, env, home, log):
             require(proc.returncode == 0, f"Hub shutdown returned {proc.returncode}; see {log.name}")
 
 
-def records(state, lead_id, state_dir=None):
+def saved_state(state_dir):
+    """Read a saved workspace the way the hub does: since history format split-v1 each lead's messages live in
+    lead-history/<lead id>.json beside harness-state.json, not in it (server/lib/store.mjs)."""
+    state_dir = Path(state_dir)
+    state = json.loads((state_dir / "harness-state.json").read_bytes())
+    if state.get("historyFormat") == "split-v1":
+        for lead in state.get("leads") or []:
+            if not isinstance(lead, dict) or not isinstance(lead.get("id"), str) or isinstance(lead.get("messages"), list):
+                continue
+            history = state_dir / "lead-history" / (re.sub(r"[^A-Za-z0-9._-]", "_", lead["id"]) + ".json")
+            lead["messages"] = json.loads(history.read_bytes())["messages"] if history.exists() else []
+    return state
+
+
+def saved_history_bytes(state_dir, lead_id):
+    history = Path(state_dir) / "lead-history" / (re.sub(r"[^A-Za-z0-9._-]", "_", lead_id) + ".json")
+    return history.read_bytes() if history.exists() else None
+
+
+def records(state, lead_id):
     matches = [lead for lead in state["leads"] if lead["id"] == lead_id]
     require(len(matches) == 1, "Expected one saved lead with its original ID")
     lead = matches[0]
@@ -189,10 +224,11 @@ def qualify(args, work, out, report):
         report["previousLayout"] = "package-local via old installed default"
     workspace = home / "workspace"
     workspace.mkdir()
-    with hub(cli, old_env, home, out / "previous-hub.log") as url:
+    with hub(cli, old_env, home, out / "previous-hub.log", old_env.get("TEHARNESS_STATE_DIR") or legacy) as (url, _):
         before = seed(url, workspace)
     source = legacy / "harness-state.json"
-    require(records(json.loads(source.read_bytes()), before["leadId"], state_dir=legacy) == before, "Old package did not persist the accepted records")
+    require(records(saved_state(legacy), before["leadId"]) == before, "Old package did not persist the accepted records")
+    history = saved_history_bytes(legacy, before["leadId"])
     require(not durable.exists(), "Durable destination unexpectedly existed before migration")
     (out / "before.json").write_text(json.dumps(before, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     original = digest(source.read_bytes())
@@ -204,14 +240,18 @@ def qualify(args, work, out, report):
             and Path(migrated["destination"]).samefile(durable), "The staged command did not migrate the expected workspace")
     require(digest(source.read_bytes()) == original == digest((durable / source.name).read_bytes()),
             "Source and migrated workspace bytes changed during migration")
+    require(saved_history_bytes(legacy, before["leadId"]) == history == saved_history_bytes(durable, before["leadId"]),
+            "The lead's saved message history changed during migration")
     upgraded_cli, upgraded_root = install(npm, current, new_files, prefix, env, out / "install-current.log")
     require(upgraded_cli == cli and upgraded_root == root, "npm installed into a different prefix")
     require(not source.exists(), "npm did not replace the old package-local state")
-    with hub(upgraded_cli, env, home, out / "upgraded-hub.log") as url:
+    with hub(upgraded_cli, env, home, out / "upgraded-hub.log", durable) as (url, sign_in_mode):
         after = records(api(url, "/api/state"), before["leadId"])
+    # An upgraded install keeps its programs working through the recorded sign-in transition.
+    report["upgradedOperatorAuth"] = sign_in_mode
     (out / "after.json").write_text(json.dumps(after, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     added = verify_preserved(before, after)
-    verify_preserved(after, records(json.loads((durable / source.name).read_bytes()), before["leadId"], state_dir=durable))
+    verify_preserved(after, records(saved_state(durable), before["leadId"]))
     report.update(leadId=before["leadId"], messageIds=[m["id"] for m in before["messages"]],
                   boardIds=[b["id"] for b in before["board"]], newBoardIdsOnRestart=added, migratedWorkspaceSha256=original)
 

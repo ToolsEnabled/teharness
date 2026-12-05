@@ -21,7 +21,18 @@ test('no user-facing label claims Tier 2 encrypts files while folder sealing is 
   }
   assert.match(read('web/index.html'), /value="encrypted-folder">[^<]*not yet encrypted on disk/);
   const doc = read('docs/WORKSPACE-ISOLATION.md');
-  assert.match(doc, /\*\*Tier 2\*\*[^\n]*(?:not yet encrypted on disk|not\*\* automatically encrypt live workspace files on disk)/);
+  const tier2 = doc.split('\n').find(line => line.includes('**Tier 2**')) || '';
+  assert.match(tier2, /not yet encrypted on disk/);
+  // No cell of the Tier 2 row may promise folder encryption (the platform column once did).
+  assert.doesNotMatch(tier2.replace(/not yet encrypted on disk/g, '').replace(/no folder encryption/g, ''), /folder encryption|encrypted folders?\b/i);
+  // The shipped security policy is a user-facing claim too.
+  const policy = read('SECURITY.md');
+  assert.doesNotMatch(policy, /Tier-2 AES-256-GCM encrypted folders|encrypted folders? with filename hiding/i, 'SECURITY.md still claims Tier-2 folder encryption');
+  assert.match(policy, /Tier 2 does not encrypt the folder's files on disk/);
+  // README and the other docs must not claim it either.
+  for (const file of ['README.md', ...fs.readdirSync(path.join(ROOT, 'docs')).filter(f => f.endsWith('.md')).map(f => `docs/${f}`)]) {
+    assert.doesNotMatch(read(file), /Tier-2 AES-256-GCM encrypted folders|encrypted folders? with filename hiding/i, `${file} claims Tier-2 folder encryption`);
+  }
 });
 
 test('the hub reports which tiers encrypt workspace files at rest', async () => {

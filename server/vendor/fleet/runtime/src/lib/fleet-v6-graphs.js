@@ -238,7 +238,7 @@ function createFleetV6Graphs({ store, nativeContracts, identity = {}, workspaceR
     return persist(record, expectedRevision);
   }
   function view(record) {
-    const copy = structuredClone(record); delete copy.storageKey;
+    const copy = structuredClone(record); delete copy.storageKey; delete copy.workspaceScope;
     const tokenFields = [['input', 'inputTokens'], ['output', 'outputTokens'], ['cacheRead', 'cacheReadTokens'], ['cacheWrite', 'cacheWriteTokens']];
     const validSubtotal = value => Number.isSafeInteger(value?.subtotal) && value.subtotal >= 0;
     const validCount = value => Number.isSafeInteger(value) && value >= 0;
@@ -509,6 +509,14 @@ function createFleetV6Graphs({ store, nativeContracts, identity = {}, workspaceR
     const carriedOwner = record.owner ? { owner: record.owner } : null;
     const stampedOptions = record.effortFacts ? { stamped: record.effortFacts, ...carriedOwner }
       : record.effortLeadTurn === true ? { leadTurn: true, ...carriedOwner } : carriedOwner;
+    // Retain the submitting lead's workspace scope so placement and remote Knowledge follow the lead
+    // that asked for the graph, not whichever caller's inspect drives this scheduler.
+    const scopeLib = require('./fleet-workspace-scope');
+    const retainedScope = Object.hasOwn(record, 'workspaceScope')
+      ? (record.workspaceScope ? scopeLib.normalizeWorkspaceScope(record.workspaceScope) : null) : undefined;
+    const submitPart = (...submitArgs) => (retainedScope === undefined
+      ? nativeContracts.submit(...submitArgs)
+      : scopeLib.withRetainedWorkspaceScope(retainedScope, () => nativeContracts.submit(...submitArgs)));
     const readTeciRuntimeConfig = () => {
       const budgetPol = typeof hubBudget?.teciPolicy === 'function' ? hubBudget.teciPolicy() : null;
       const customPol = typeof getTeciPolicy === 'function' ? getTeciPolicy() : null;
@@ -536,7 +544,7 @@ function createFleetV6Graphs({ store, nativeContracts, identity = {}, workspaceR
       const edgeInputs = deps.map(input => ({ ...input }));
       if (contract.requirements) contract.requirements.inputs = [...prior, ...edgeInputs]; else contract.inputs = [...prior, ...edgeInputs];
       if (edgeInputs.length) contract.objective += `\n\nVerified dependency context:\n${edgeInputs.map(item => `- ${item.description} (${item.reference})`).join('\n')}`;
-      try { const receipt = await nativeContracts.submit({ contract: placedContract(contract), idempotencyKey: node.idempotencyKey }, undefined, stampedOptions); const native = receipt?.contract;
+      try { const receipt = await submitPart({ contract: placedContract(contract), idempotencyKey: node.idempotencyKey }, undefined, stampedOptions); const native = receipt?.contract;
         if (!native?.contractId) node.status = 'unknown'; else { node.native = { contractId: native.contractId, revision: native.revision, status: native.status, execution: native.execution || null, disposition: receipt.disposition }; node.status = 'submitted'; }
       } catch (cause) { node.status = cause.code === 'FLEET_HUB_CAPACITY' ? 'pending' : 'unknown'; node.submitError = { code: cause.code || 'FLEET_V6_SUBMIT_RECONCILE_UNKNOWN' }; }
       save(record, record.revision);
@@ -639,7 +647,7 @@ function createFleetV6Graphs({ store, nativeContracts, identity = {}, workspaceR
       node.status = 'submitting'; node.idempotencyKey = idForNode(record, node.id);
       save(record, record.revision);
       try {
-        const receipt = await nativeContracts.submit({ contract: placedContract(contract), idempotencyKey: node.idempotencyKey }, undefined, stampedOptions);
+        const receipt = await submitPart({ contract: placedContract(contract), idempotencyKey: node.idempotencyKey }, undefined, stampedOptions);
         const native = receipt?.contract;
         if (!native?.contractId) { node.status = 'unknown'; node.submitDisposition = receipt?.disposition || 'unknown'; }
         else {
@@ -706,6 +714,9 @@ function createFleetV6Graphs({ store, nativeContracts, identity = {}, workspaceR
       && normalized.nodes.every(node => widthModeOf(choiceOf(node.contract)) !== 'level');
     const stampedOptions = effortFacts ? { stamped: effortFacts, ...carriedOwner }
       : effortLeadTurn ? { leadTurn: true, ...carriedOwner } : carriedOwner;
+    // The submitting lead's workspace scope, retained for the parts this scheduler submits later (null: none).
+    const submitterScope = require('./fleet-workspace-scope').currentWorkspaceScope();
+    const workspaceScope = submitterScope ? JSON.parse(JSON.stringify(submitterScope)) : null;
     // Guard preparation encodes commands. Check the original typed graph first
     // so credential text in a command cannot disappear behind that encoding.
     assertNoPlaintextMemorySecrets(mapRuleStorage(normalized, 'encode'));
@@ -853,12 +864,13 @@ function createFleetV6Graphs({ store, nativeContracts, identity = {}, workspaceR
       const derivedKey = idForNode({ idempotencyKey: normalized.idempotencyKey }, node.id);
       if (derivedKey.length > 200) fail('FLEET_V6_GRAPH_IDEMPOTENCY_INVALID', `Derived native idempotency key for ${node.id} exceeds the V5 limit.`);
       if (typeof nativeContracts.preflight === 'function') await nativeContracts.preflight({ contract: node.contract, idempotencyKey: derivedKey }, undefined, stampedOptions);
-      await nativeContracts.review({ contract: node.contract });
+      await nativeContracts.review({ contract: node.contract }, caller, stampedOptions);
     }));
     const record = { schema: 'ai.toolsenabled/fleet-v6-graph/v1', graphId, identity: fullIdentity, identityDigest, graphIdempotencyKey: graphKey, storageKey, idempotencyKey: normalized.idempotencyKey,
       inputDigest: digest, runtimeDirectory, revision: 1, status: 'preparing', maxConcurrent: normalized.maxConcurrent,
       ...(effortFacts ? { effortFacts } : effortLeadTurn ? { effortLeadTurn: true } : {}), ...(autoWidth ? { autoWidth: true } : {}),
       ...(owner ? { owner } : {}),
+      workspaceScope,
       ...(admission ? { admission } : {}),
       retainedNodeCount: normalized.nodes.length, actualWorkerCount: normalized.nodes.length,
       nodes: normalized.nodes.map(node => ({ ...node, status: 'pending', native: null })), finalGuards: normalized.finalGuards, createdAt: now(), updatedAt: now() };

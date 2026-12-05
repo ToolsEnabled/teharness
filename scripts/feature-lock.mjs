@@ -14,7 +14,7 @@ import { createStateStreamReader } from '../web/state-stream.js';
 import { inspectSources } from './lib/feature-lock-inventory.mjs';
 import { measureGuiIdle } from './lib/feature-lock-gui.mjs';
 import {
-  cliPath, jsonRequest, previewEnv, request, settings, temporaryState, waitFor, withPreview,
+  cliPath, jsonRequest, operatorHeaders, previewEnv, request, settings, signedInUrl, temporaryState, waitFor, withPreview,
 } from './lib/feature-lock-preview.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -109,7 +109,7 @@ function subscribe(url, route, reader) {
   const chunks = [];
   let pending = '';
   let error;
-  const req = http.get(new URL(route, url), res => {
+  const req = http.get(new URL(route, url), { headers: operatorHeaders(url) }, res => {
     if (res.statusCode !== 200 || !res.headers['content-type']?.startsWith('text/event-stream')) {
       error = new Error(`${route} did not return HTTP 200 SSE`);
       res.resume();
@@ -300,7 +300,7 @@ async function optionalGui(url, dir) {
     console.warn('GUI idle could not be checked: PLAYWRIGHT_PATH is unset.');
     return;
   }
-  const result = await measureGuiIdle(url, previewEnv(dir), {
+  const result = await measureGuiIdle(await signedInUrl(url), previewEnv(dir), {
     playwrightPath: path.resolve(playwrightPath),
     executablePath: process.env.TEHARNESS_FEATURE_LOCK_CHROME || undefined,
   });

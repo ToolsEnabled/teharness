@@ -913,10 +913,10 @@ const CORE_TOOLS = [
   }, { effect: 'local-read' }),
   define('fleet.contract.review', 'Dry-run lint a draft contract for open points, prose folder scope, determinacy and copy-pasteable fixes; stores nothing.', schema({
     contract: { type: 'object', required: ['objective'], additionalProperties: false, properties: V5_CONTRACT_PROPERTIES }
-  }, ['contract']), async args => {
+  }, ['contract']), async (args, context) => {
     const host = require('./tree-host-registry').treeSpawnHost();
     if (!host?.fleetV5Contracts) throw Object.assign(new Error('Fleet V5 contract capability is unavailable on this host.'), { code: 'FLEET_V5_CAPABILITY_UNAVAILABLE' });
-    return host.fleetV5Contracts.review(args);
+    return host.fleetV5Contracts.review(args, context);
   }, { effect: 'local-read' }),
   define('fleet.contract.library', 'List built-in and retained contract snippets with usage/ambiguity stats; filter by search, label or computerId.', schema({
     computerId: { type: 'string', minLength: 1, description: 'Target computerId; omit for local + routed coverage.' },

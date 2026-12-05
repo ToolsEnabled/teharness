@@ -643,6 +643,7 @@ export function createViewPasskeyClientBridge({
   stableComputerName = null,
   getConfig = () => ({ enabled: false, allowedTargets: [] }),
   onTouchChange = () => {},
+  hubHeaders = () => ({}),
   fetchImpl = globalThis.fetch,
   env = process.env,
   pythonBin = 'python3',
@@ -674,7 +675,7 @@ export function createViewPasskeyClientBridge({
     const base = String(typeof hubUrl === 'function' ? hubUrl() : hubUrl).replace(/\/$/, '');
     const res = await fetchImpl(`${base}${pathname}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin: base },
+      headers: { ...hubHeaders(), 'content-type': 'application/json', origin: base },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
     });

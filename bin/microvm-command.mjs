@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 import { probeMicroVmHost, readIsolationRegistry } from '../server/lib/workspace-microvm.mjs';
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
+import { hubAuthHeaders } from '../server/lib/operator-auth.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BUILDER_SCRIPT = path.resolve(__dirname, '../server/vendor/microvm/build-microvm-image.sh');
@@ -40,6 +41,7 @@ export async function runMicroVmCommand(argv = []) {
     for (const candidate of probeUrls) {
       try {
         const res = await fetch(`${candidate.replace(/\/+$/, '')}/api/workspaces/isolation-host`, {
+          headers: await hubAuthHeaders(candidate, { stateDir }),
           signal: AbortSignal.timeout(1500),
         });
         if (res.ok) {
