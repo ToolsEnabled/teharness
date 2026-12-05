@@ -5,6 +5,21 @@ All notable changes to **TEHarness** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-05
+
+### Fixed
+- **TECI API, Doctor, Savings & Workspace Diff Hardening:**
+  - `server/lib/api-client.mjs` classifies `401`/`403` responses with a configured API key as `invalid-key` instead of `key-required`.
+  - `server/lib/teci-workspace-assist.mjs` raises `readSafeLocalGitDiff` `maxBuffer` to 8 MB, excludes lockfiles with a `--stat` fallback on `ENOBUFS`, enforces strict UTF-8 byte caps (`sliceToUtf8Bytes`), rejects non-NUL invalid-UTF-8 binary blobs, and XML-escapes `<teci-pre-inspect>` attributes.
+  - `teharness savings` keeps offline reads strictly read-only (`readOnly: true`, `deferCliDiscovery: true`) and enforces the hosted API key gate; `teharness doctor` inspects live `/api/state` with bounded timeouts, displays a truthful `✗` unhealthy indicator, and directs operators to `https://toolsenabled.ai/account/#teci-api`.
+  - `/api/savings`, CLI output, and `acc-teci-api` health/notes consistently report `INVALID KEY`, `KEY REQUIRED`, and `UNREACHABLE` states and migrate legacy saved notes.
+- **Process Lifecycle, Teardown & Event-Storm Stability:**
+  - Stops non-reattachable (`cancelled`/`failed`/`stopped`/`missing`) prior Connect reverse-MCP muxes on hub restart, registers `SIGTERM`/`SIGUSR2` handlers before readiness emission, makes mux report writes write-once and `ENOENT`-safe, and awaits stopped muxes cleanly on `hub.close()`.
+  - Deduplicates unchanged `telogins` add/upsert syncs to avoid unnecessary state saves, event-log writes, and SSE state broadcasts while preserving real edits.
+  - Tracks live spawned CLI child processes cross-platform and cleanly drains/terminates them on `hub.close()` without affecting independent Fleet hub survival.
+- **Cross-OS Test & CI Reliability:**
+  - Prevents leaked detached Fleet hub processes during `tests/test_tui_pty.py` launcher shutdown checks, surfaces `terminal.log` tails on macOS qualification failures, introduces shared LIFO `t.after` cleanup (`tests/helpers/cleanup.mjs`) with resilient directory removal across 17 test suites, and widens the cold Node+Python `computer prepare` test timeout.
+
 ## [0.2.2] - 2026-12-05
 
 ### Added

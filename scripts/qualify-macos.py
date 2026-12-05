@@ -69,8 +69,17 @@ def service(argv, env, cwd, log):
 
 def run(argv, env, cwd, output, timeout=120):
     with output.open("wb") as log:
-        subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                       timeout=timeout, check=True)
+        proc = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                              timeout=timeout, check=False)
+    if proc.returncode != 0:
+        try:
+            tail = output.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
+            if tail:
+                sys.stderr.write(f"--- tail of {output} (exit {proc.returncode}) ---\n" + "\n".join(tail) + "\n--- end tail ---\n")
+                sys.stderr.flush()
+        except OSError:
+            pass
+        raise subprocess.CalledProcessError(proc.returncode, argv)
 
 
 def safari(url, env, workspace, artifacts):

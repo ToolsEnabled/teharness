@@ -8,6 +8,7 @@
 // These tests run the real registry builder, the real guest-connected-work CLI, the real Fleet registry
 // transport and the real contract router against a loopback broker that refuses unknown spaces the same way.
 import test from 'node:test';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -34,7 +35,7 @@ const TEHARNESS_SCOPE = { workspaceId: 'ws-personal', spaceId: 'ws-personal', ow
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-broker-scope-'));
   fs.chmodSync(dir, 0o700);
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  afterLifo(t, () => rmDirResilient(dir));
   return dir;
 }
 
@@ -70,7 +71,7 @@ async function startBroker(t, { spaces = [] } = {}) {
     return send(400, { error: 'request_refused' });
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => { server.closeAllConnections?.(); return new Promise(resolve => server.close(resolve)); });
+  afterLifo(t, () => { server.closeAllConnections?.(); return new Promise(resolve => server.close(resolve)); });
   return { url: `http://127.0.0.1:${server.address().port}/`, bodies };
 }
 

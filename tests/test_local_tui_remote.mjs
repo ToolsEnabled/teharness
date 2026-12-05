@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -57,7 +58,7 @@ test('parseSshTarget and buildSshTunnelArgs validate targets and strictly enforc
 
 test('remote-hub.json persists ssh/url/connect targets privately (0600) and clears cleanly', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-remote-cfg-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
 
   assert.equal(readRemoteHubConfig(dir), null);
   writeRemoteHubConfig(dir, { transport: 'ssh', sshHost: 'alice@example.net', remotePort: 45289, localPort: 45289 });
@@ -80,11 +81,11 @@ test('remote-hub.json persists ssh/url/connect targets privately (0600) and clea
 
 test('openSshHubTunnel reuses an already-healthy forwarded hub and otherwise opens a supervised local forward', async (t) => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-ssh-tun-'));
-  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(stateDir));
 
   const hub = createHarnessServer({ host: '127.0.0.1', port: 0, stateDir, execMode: 'preview' });
   const bound = await hub.listen();
-  t.after(() => hub.close());
+  afterLifo(t, () => hub.close());
 
   // 1. Reuse existing already-healthy tunnel on localPort without spawning SSH
   let spawnCalls = 0;
@@ -126,7 +127,7 @@ test('openSshHubTunnel reuses an already-healthy forwarded hub and otherwise ope
     spawnImpl: (bin, args, opts) => spawn(bin, [fakeSsh, ...args], opts),
     timeoutMs: 8000,
   });
-  t.after(() => tunnel.stop());
+  afterLifo(t, () => tunnel.stop());
   assert.equal(tunnel.reused, false);
   assert.equal(tunnel.url, `http://127.0.0.1:${fakePort}`);
 
@@ -144,11 +145,11 @@ test('openSshHubTunnel reuses an already-healthy forwarded hub and otherwise ope
 
 test('Connect machine bridge exposes hasHub + allowlisted /teharness/v1/hub/* and Connect hub proxy runs local TUI end-to-end', async (t) => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-connect-tui-'));
-  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(stateDir));
 
   const hub = createHarnessServer({ host: '127.0.0.1', port: 0, stateDir, execMode: 'preview' });
   const bound = await hub.listen();
-  t.after(() => hub.close());
+  afterLifo(t, () => hub.close());
 
   const bridge = createMachineBridge({ allowWork: false, name: 'Remote Hub Machine', hubUrl: () => bound.url });
 
@@ -181,7 +182,7 @@ test('Connect machine bridge exposes hasHub + allowlisted /teharness/v1/hub/* an
   };
 
   const proxy = await createConnectHubProxy({ host: fakeHost, peerSelector: 'Remote Hub', pollIdleMs: 5000 });
-  t.after(() => proxy.close());
+  afterLifo(t, () => proxy.close());
   assert.equal(proxy.peer.name, 'Remote Hub Machine');
 
   // Verify local SSE stream serves initial hub state over Connect proxy
@@ -209,14 +210,14 @@ test('Connect machine bridge exposes hasHub + allowlisted /teharness/v1/hub/* an
 test('teharness connect --ssh saves remote hub and teharness tui automatically uses saved remote hub unless --local is passed', async (t) => {
   const clientDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-auto-remote-client-'));
   const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-auto-remote-hub-'));
-  t.after(() => {
-    fs.rmSync(clientDir, { recursive: true, force: true });
-    fs.rmSync(hubDir, { recursive: true, force: true });
+  afterLifo(t, () => {
+    rmDirResilient(clientDir);
+    rmDirResilient(hubDir);
   });
 
   const hub = createHarnessServer({ host: '127.0.0.1', port: 0, stateDir: hubDir, execMode: 'preview' });
   const bound = await hub.listen();
-  t.after(() => hub.close());
+  afterLifo(t, () => hub.close());
 
   const env = { PATH: process.env.PATH, HOME: clientDir, TEHARNESS_STATE_DIR: clientDir };
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -14,7 +15,7 @@ const source = fileURLToPath(new URL('../', import.meta.url));
 
 test('hot reload keeps drafts and the outstanding request inside the same terminal launcher', { timeout: 45000 }, async (t) => {
   const install = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness reload '));
-  t.after(() => fs.rmSync(install, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(install));
   for (const item of ['bin', 'server', 'tui', 'web', 'package.json']) {
     fs.cpSync(path.join(source, item), path.join(install, item), { recursive: true });
   }
@@ -57,14 +58,14 @@ test('hot reload keeps drafts and the outstanding request inside the same termin
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  afterLifo(t, () => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
   const url = 'http://127.0.0.1:' + server.address().port;
   function launch() {
     const proc = spawn(process.execPath, [path.join(install, 'bin/teharness.mjs'), 'tui', '--url', url, '--hot-reload'],
       { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
         env: { ...process.env, XDG_STATE_HOME: install, LOCALAPPDATA: install } });
     const closed = once(proc, 'close');
-    t.after(async () => {
+    afterLifo(t, async () => {
       if (proc.exitCode !== null) return;
       proc.stdin.end('\x1b[27;5u');
       if (!await Promise.race([closed.then(() => true), delay(2000, false, { ref: false })])) proc.kill();

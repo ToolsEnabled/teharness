@@ -952,9 +952,13 @@ def check_launcher_shutdown(args, stop_signal, signal_on_raw=False, paused_outpu
         except BlockingIOError:
             pass
         os.set_blocking(writer, True)
-    with tempfile.TemporaryDirectory() as state_dir:
+    state_dir = tempfile.mkdtemp(prefix="teharness-tui-pty-")
+    try:
+        # Disable independent Fleet hub auto-start so shutdown tests never spawn a detached Fleet
+        # supervisor outside proc's process group (which would otherwise keep writing to state_dir).
         isolated = dict(env, TEHARNESS_STATE_DIR=state_dir, TECI_LOCAL_URL="http://127.0.0.1:9",
-                        TECI_API_URL="http://127.0.0.1:9", TEHARNESS_EXEC_MODE="preview")
+                        TECI_API_URL="http://127.0.0.1:9", TEHARNESS_EXEC_MODE="preview",
+                        TEHARNESS_FLEET_HUB="0")
         if signal_on_raw:
             # Deliver a real signal at the first instant shell input changes, even on fast hosts.
             preload = os.path.join(state_dir, "signal-on-raw.cjs")
@@ -1017,6 +1021,17 @@ tty.ReadStream.prototype.setRawMode = function (enabled) {
             if paused_output:
                 os.close(reader)
                 os.close(writer)
+    finally:
+        for _attempt in range(20):
+            try:
+                shutil.rmtree(state_dir)
+                break
+            except FileNotFoundError:
+                break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            shutil.rmtree(state_dir, ignore_errors=True)
 
 
 check_launcher_shutdown(["--url", BASE_URL], signal.SIGTERM)

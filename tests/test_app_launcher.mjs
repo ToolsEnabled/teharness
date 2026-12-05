@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import test from 'node:test';
 import { execFile, fork, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -109,7 +110,7 @@ test('macOS finds a browser installed for the current user', () => {
 
 test('macOS reports when Launch Services refuses to open the window', { skip: process.platform === 'win32' }, async (t) => {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-opener-'));
-  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(bin));
   const opener = path.join(bin, 'open');
   const env = { HOME: bin, PATH: bin, TEHARNESS_APP: 'browser' };
   fs.writeFileSync(opener, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
@@ -120,7 +121,7 @@ test('macOS reports when Launch Services refuses to open the window', { skip: pr
 
 test('macOS opens the default browser after a spawn failure only in automatic mode', { skip: process.platform === 'win32' }, async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-launch-handoff-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(home));
   const contents = path.join(home, 'Applications', 'Google Chrome.app', 'Contents', 'MacOS');
   fs.mkdirSync(contents, { recursive: true });
   fs.writeFileSync(path.join(contents, 'Google Chrome'), '#!/bin/sh\nexit 0\n', { mode: 0o600 });
@@ -141,7 +142,7 @@ test('macOS opens the default browser after a spawn failure only in automatic mo
 
 test('macOS opens an explicit WebKit request in Safari through Launch Services', { skip: process.platform === 'win32' }, async (t) => {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-safari-'));
-  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(bin));
   const argsFile = path.join(bin, 'argv');
   const env = { PATH: bin, TEHARNESS_APP: 'webkit', ARGS_FILE: argsFile };
   const url = new URL('spaces and ampersands?x=1&y=2', URL1).href;
@@ -154,7 +155,7 @@ test('macOS opens an explicit WebKit request in Safari through Launch Services',
 
 test('app reports an occupied HTTP port before creating state and verifies health at the selected address', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-app-ports-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   const state = path.join(dir, 'state');
   const env = { ...process.env, PATH: dir, TEHARNESS_STATE_DIR: state, TEHARNESS_APP: 'webkit', DISPLAY: '', WAYLAND_DISPLAY: '' };
   if (process.platform !== 'win32') fs.writeFileSync(path.join(dir, 'open'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
@@ -162,7 +163,7 @@ test('app reports an occupied HTTP port before creating state and verifies healt
   async function listen(handler) {
     const server = http.createServer(handler);
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+    afterLifo(t, () => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
     return server.address().port;
   }
   const hubPort = await listen((req, res) => {
@@ -192,14 +193,14 @@ test('app reports an occupied HTTP port before creating state and verifies healt
 
 test('the Mac app checks the hub base path and opens the original browser URL', { skip: process.platform === 'win32' }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-app-url-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   const hits = [];
   const server = http.createServer((req, res) => {
     hits.push(req.url);
     res.end(JSON.stringify({ ok: req.url === '/team/health', service: 'teharness' }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  afterLifo(t, () => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const url = `http://127.0.0.1:${server.address().port}/team/?view=board#today`;
   const preload = path.join(dir, 'darwin.cjs');
   const argsFile = path.join(dir, 'args');
@@ -214,7 +215,7 @@ test('the Mac app checks the hub base path and opens the original browser URL', 
 
 test('the app releases a new hub on startup disconnect and keeps an accepted hub running', { timeout: 45000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-app-startup-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   const env = { ...process.env, PATH: '', TEHARNESS_STATE_DIR: dir, TEHARNESS_APP_STARTUP: '1',
     TECI_LOCAL_URL: 'http://127.0.0.1:1', TECI_API_URL: 'http://127.0.0.1:1' };
   for (const accept of [false, true]) {

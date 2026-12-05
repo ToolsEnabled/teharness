@@ -1,5 +1,6 @@
 // Knowledge reaches every TEHarness turn on a Connect computer, or the turn is refused loudly (2026-12-05).
 import assert from 'node:assert/strict';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -23,7 +24,7 @@ const PAIR = `pair-${'a'.repeat(32)}`;
 
 function tmpdir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-kattach-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   return dir;
 }
 
@@ -59,7 +60,7 @@ async function startBroker(t, { withEvents = false } = {}) {
     res.writeHead(404); res.end('{}');
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  t.after(() => { server.closeAllConnections?.(); server.close(); });
+  afterLifo(t, () => { server.closeAllConnections?.(); server.close(); });
   return { url: `http://127.0.0.1:${server.address().port}`, calls, frames, push: (f) => push?.(f), hasStream: () => Boolean(push) };
 }
 

@@ -2,6 +2,7 @@
 // restart or release switch must leave the hub, its running workers and its contract queue alive,
 // as standalone Fleet hubs always did. These tests start real bundled Fleet hubs in private state.
 import test from 'node:test';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -29,7 +30,7 @@ const SESSION_ENV = { ...process.env, TEHARNESS_FLEET_HUB_SYSTEMD: '0' };
 function tempDir(t, prefix) {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   fs.chmodSync(dir, 0o700);
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   return dir;
 }
 
@@ -68,7 +69,7 @@ function bridge(stateDir, fleetCli, extra = {}) {
 
 // Whatever a test leaves running is stopped through Fleet itself.
 function stopHubAfter(t, stateDir, fleetCli) {
-  t.after(async () => {
+  afterLifo(t, async () => {
     const rec = hubRecord(stateDir);
     if (!rec || !alive(rec.pid)) return;
     const cli = rec.entry && fs.existsSync(rec.entry) ? rec.entry : fleetCli;
@@ -100,7 +101,7 @@ async function attachLead(t, fleetCli, stateDir) {
   proc.stdout.on('data', (d) => { out += d; });
   proc.stderr.on('data', () => {});
   proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'parity-test', version: '1' } } })}\n`);
-  t.after(() => { try { proc.kill('SIGKILL'); } catch {} });
+  afterLifo(t, () => { try { proc.kill('SIGKILL'); } catch {} });
   const attached = await waitFor(() => (hubStatus(fleetCli, stateDir)?.orchestratorCounts?.attached || 0) > 0, 30000, 300);
   return { proc, attached, output: () => out };
 }
@@ -186,7 +187,7 @@ test('a TEHarness restart leaves the Fleet hub running and the next start attach
   assert.equal(status?.hub?.pid, before.pid, 'the same hub still answers');
 
   const second = bridge(stateDir, cli);
-  t.after(() => second.stop().catch(() => {}));
+  afterLifo(t, () => second.stop().catch(() => {}));
   assert.equal(await second.ensureStarted(), true);
   const after = hubRecord(stateDir);
   assert.equal(after.pid, before.pid, 'the restarted TEHarness attached; no second hub');
@@ -222,7 +223,7 @@ test('after a release switch the old hub keeps serving its leads and is replaced
   assert.ok(lead.attached, `lead proxy attached: ${lead.output().slice(0, 400)}`);
 
   const upgraded = bridge(stateDir, newCli, { hubUpgradeCheckMs: 0 });
-  t.after(() => upgraded.stop().catch(() => {}));
+  afterLifo(t, () => upgraded.stop().catch(() => {}));
   assert.equal(await upgraded.ensureStarted(), true);
   assert.equal(hubRecord(stateDir).pid, oldHub.pid, 'busy hub is not replaced');
   assert.match(upgraded.getQuickSummary().pendingHubUpgrade, /runtime/);
@@ -306,7 +307,7 @@ setInterval(() => {}, 1 << 30);
     `--setenv=XDG_RUNTIME_DIR=${process.env.XDG_RUNTIME_DIR}`, ...hubEnv,
     process.execPath, sim, stateDir, cli, lifecycle, readyFile], { env, encoding: 'utf8', timeout: 30000 });
   assert.equal(run.status, 0, `service started: ${run.stderr}`);
-  t.after(() => spawnSync('systemctl', ['--user', 'stop', unit], { env, timeout: 30000 }));
+  afterLifo(t, () => spawnSync('systemctl', ['--user', 'stop', unit], { env, timeout: 30000 }));
   const ready = await waitFor(() => { try { return JSON.parse(fs.readFileSync(readyFile, 'utf8')); } catch { return null; } }, 120000, 300);
   assert.ok(ready?.running, `stand-in TEHarness started its hub: ${JSON.stringify(ready)}`);
   const hub = hubRecord(stateDir);
@@ -329,7 +330,7 @@ test('stopping a KillMode=mixed TEHarness service does not kill the independent 
 
   // The restarted TEHarness attaches to it.
   const again = createFleetHubBridge({ stateDir, enabled: true, fleetCli: cli, connectConfig: {}, hubLifecycle: 'independent' });
-  t.after(() => again.stop().catch(() => {}));
+  afterLifo(t, () => again.stop().catch(() => {}));
   assert.equal(await again.ensureStarted(), true);
   assert.equal(again.getQuickSummary().hubPid, hub.pid, 'attached to the surviving hub, no second hub');
   assert.equal(again.getQuickSummary().hubIsolation, 'systemd-scope');
@@ -391,13 +392,13 @@ test('M3: strong process start identity detects recycled pids across platforms a
   // Initialize the Fleet state directory first, stop the hub cleanly, then plant an unverifiable stale hub.json
   // pointing at a live unrelated sleeper process (simulating PID reuse after an unclean exit/reboot).
   const b0 = bridge(stateDir, cli);
-  t.after(() => b0.stop().catch(() => {}));
+  afterLifo(t, () => b0.stop().catch(() => {}));
   assert.equal(await b0.ensureStarted(), true);
   await b0.stopHub();
   await b0.stop();
 
   const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { stdio: 'ignore' });
-  t.after(() => { try { sleeper.kill('SIGKILL'); } catch {} });
+  afterLifo(t, () => { try { sleeper.kill('SIGKILL'); } catch {} });
   const staleHubFile = path.join(stateDir, 'fleet', 'workers', 'openshell-tree', 'teaa', 'hub.json');
   fs.mkdirSync(path.dirname(staleHubFile), { recursive: true, mode: 0o700 });
   fs.writeFileSync(staleHubFile, JSON.stringify({
@@ -409,7 +410,7 @@ test('M3: strong process start identity detects recycled pids across platforms a
   }), { mode: 0o600 });
 
   const b = bridge(stateDir, cli);
-  t.after(() => b.stop().catch(() => {}));
+  afterLifo(t, () => b.stop().catch(() => {}));
   assert.equal(await b.ensureStarted(), true);
   const rec = hubRecord(stateDir);
   assert.ok(rec && rec.pid !== sleeper.pid, 'stale unverified hub.json replaced by a live hub');
@@ -439,7 +440,7 @@ test('M2: a submitted waiting_capacity Fleet contract survives a TEHarness resta
   };
 
   const b1 = createFleetHubBridge({ stateDir, enabled: true, fleetCli: cli1, connectConfig: {}, hubLifecycle: 'independent', env: testEnv });
-  t.after(() => b1.stop().catch(() => {}));
+  afterLifo(t, () => b1.stop().catch(() => {}));
   assert.equal(await b1.ensureStarted(), true);
   const hubBefore = hubRecord(stateDir);
   assert.ok(hubBefore?.pid);
@@ -471,7 +472,7 @@ test('M2: a submitted waiting_capacity Fleet contract survives a TEHarness resta
   // and M1 active-contract check MUST prevent idle upgrade while waiting_capacity is queued!
   await b1.stop();
   const b2 = createFleetHubBridge({ stateDir, enabled: true, fleetCli: cli2, connectConfig: {}, hubLifecycle: 'independent', hubUpgradeCheckMs: 500, env: testEnv });
-  t.after(() => b2.stop().catch(() => {}));
+  afterLifo(t, () => b2.stop().catch(() => {}));
   assert.equal(await b2.ensureStarted(), true);
   assert.equal(b2.getQuickSummary().hubPid, hubBefore.pid, 'surviving hub pid unchanged across restart');
   assert.ok(b2.getQuickSummary().pendingHubUpgrade, 'upgrade deferred while waiting_capacity contract is queued');

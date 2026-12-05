@@ -113,9 +113,17 @@ function parseRetryAfterSec(res, data, nowMs = Date.now()) {
   return DEFAULT_RATE_LIMIT_RETRY_SEC;
 }
 
-function classifyHttpErrorReason(status, data) {
+function extractExplicitErrorCode(data) {
   if (typeof data?.error?.code === 'string' && data.error.code.trim()) return data.error.code.trim();
+  if (typeof data?.error === 'string' && data.error.trim()) return data.error.trim();
+  if (typeof data?.code === 'string' && data.code.trim()) return data.code.trim();
   if (typeof data?.fallback_reason === 'string' && data.fallback_reason.trim()) return data.fallback_reason.trim();
+  return '';
+}
+
+function classifyHttpErrorReason(status, data) {
+  const explicit = extractExplicitErrorCode(data);
+  if (explicit) return explicit;
   if (status === 401) return 'api_key_required';
   if (status === 403) return 'invalid_api_key';
   if (status === 429) return 'rate_limited';
@@ -234,23 +242,24 @@ export function createTeciApiClient({
   }
 
   function recordAuthFailure(status, data, currentKey) {
-    const code = classifyHttpErrorReason(status, data);
+    const explicitCode = extractExplicitErrorCode(data);
     const hasKey = Boolean(String(currentKey || '').trim());
-    const authState = (!hasKey || code === 'api_key_required') ? 'key-required' : 'invalid-key';
+    const authState = (!hasKey || explicitCode === 'api_key_required') ? 'key-required' : 'invalid-key';
     remoteState.authError = authState;
     remoteState.lastRejectedKeyHash = hashApiKeyForState(currentKey);
     remoteState.authSignupUrl = (typeof data?.error?.signup_url === 'string' && data.error.signup_url.trim())
       ? data.error.signup_url.trim()
-      : TECI_API_SIGNUP_URL;
+      : ((typeof data?.signup_url === 'string' && data.signup_url.trim()) ? data.signup_url.trim() : TECI_API_SIGNUP_URL);
+    const serverMessage = (typeof data?.error?.message === 'string' && data.error.message.trim())
+      ? data.error.message.trim()
+      : ((typeof data?.message === 'string' && data.message.trim()) ? data.message.trim() : '');
     return {
       authState,
-      reason: authState === 'key-required' ? 'api_key_required' : (code || 'invalid_api_key'),
+      reason: authState === 'key-required' ? 'api_key_required' : (explicitCode || 'invalid_api_key'),
       signupUrl: remoteState.authSignupUrl,
-      errorMessage: (typeof data?.error?.message === 'string' && data.error.message.trim())
-        ? data.error.message.trim()
-        : (authState === 'key-required'
-            ? `Free ToolsEnabled account API key required. Generate a free key at ${remoteState.authSignupUrl} and save it in TELogins.`
-            : `TECI API key was rejected or revoked. Generate a fresh free key at ${remoteState.authSignupUrl}.`),
+      errorMessage: serverMessage || (authState === 'key-required'
+        ? `Free ToolsEnabled account API key required. Generate a free key at ${remoteState.authSignupUrl} and save it in TELogins.`
+        : `TECI API key was rejected or revoked. Generate a fresh free key at ${remoteState.authSignupUrl}.`),
     };
   }
 

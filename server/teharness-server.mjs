@@ -9424,10 +9424,12 @@ function createOwnedServer(options, stateDir, owner) {
     }
     const apiStatus = apiClient.getApiStatus();
     const apiClientDetail = apiClient.getStatusDetail();
+    const liveTeciReachable = apiClientDetail.teciApiReachable !== null ? apiClientDetail.teciApiReachable : teciApiProbe.reachable;
     const telogins = teloginsStore.getPublicSnapshot({
       localLlmReachable: apiClient.telemetry.localLlmReachable,
       byoLocalReachable: byoLocalReachable(),
-      teciApiReachable: teciApiProbe.reachable,
+      teciApiReachable: liveTeciReachable,
+      teciApiAuthError: apiClientDetail.authError,
     });
     const telemetry = {
       ...apiClient.telemetry,
@@ -11405,6 +11407,7 @@ function createOwnedServer(options, stateDir, owner) {
               }
             } else {
               priorWorker.connectOrphanStoppedAt = nowIso();
+              stopConnectRunKnowledge(priorWorker);
               if (saved.missing || savedStatus === 'paused') {
                 await cancelActiveConnectTurnById(priorContract, 'Recovered turn started again after the hub restart');
                 if (connectRun.cancelled || closing) return;
@@ -14882,8 +14885,17 @@ function createOwnedServer(options, stateDir, owner) {
 
       if (req.method === 'GET' && pathname === '/api/savings') {
         const teciPol = currentTeciNodesPolicy(state);
+        const apiDetail = apiClient.getStatusDetail();
+        const liveTeciReachable = apiDetail.teciApiReachable !== null ? apiDetail.teciApiReachable : teciApiProbe.reachable;
         const snapshot = buildSavingsSnapshot({
-          state: { ...state, teciApiKeyMissing: isTeciApiKeyMissing(), teciApiSignupUrl: TECI_API_SIGNUP_URL },
+          state: {
+            ...state,
+            teciApiKeyMissing: isTeciApiKeyMissing(),
+            teciApiSignupUrl: TECI_API_SIGNUP_URL,
+            apiStatus: apiDetail.status,
+            apiAuthError: apiDetail.authError,
+            teciApiReachable: liveTeciReachable,
+          },
           teciPolicy: teciPol,
           activeTeciNodes: activeTeciNodeCount(),
         });
@@ -15240,10 +15252,13 @@ function createOwnedServer(options, stateDir, owner) {
       }
 
       if (req.method === 'GET' && pathname === '/api/telogins') {
+        const apiDetail = apiClient.getStatusDetail();
+        const liveTeciReachable = apiDetail.teciApiReachable !== null ? apiDetail.teciApiReachable : teciApiProbe.reachable;
         const snap = teloginsStore.getPublicSnapshot({
           localLlmReachable: apiClient.telemetry.localLlmReachable,
           byoLocalReachable: byoLocalReachable(),
-          teciApiReachable: teciApiProbe.reachable,
+          teciApiReachable: liveTeciReachable,
+          teciApiAuthError: apiDetail.authError,
         });
         return sendJson(res, 200, {
           ok: true,
@@ -15261,12 +15276,15 @@ function createOwnedServer(options, stateDir, owner) {
           syncProvidersFromTelogins();
           const snap = fullSnapshot();
           broadcast('state', snap);
+          const apiDetail = apiClient.getStatusDetail();
+          const liveTeciReachable = apiDetail.teciApiReachable !== null ? apiDetail.teciApiReachable : teciApiProbe.reachable;
           return sendJson(res, 200, {
             ok: true,
             telogins: teloginsStore.getPublicSnapshot({
               localLlmReachable: apiClient.telemetry.localLlmReachable,
               byoLocalReachable: byoLocalProbe.reachable,
-              teciApiReachable: teciApiProbe.reachable,
+              teciApiReachable: liveTeciReachable,
+              teciApiAuthError: apiDetail.authError,
             }),
             state: snap,
           });
@@ -15284,6 +15302,36 @@ function createOwnedServer(options, stateDir, owner) {
           ]);
           probes = driverProbes;
         }
+        const isAddOrUpsert = action === 'add' || action === 'upsert';
+        const isTeciApiTarget = body.provider === 'teci' || body.id === 'acc-teci-api';
+        const hasSecretWrite = Object.prototype.hasOwnProperty.call(body, 'apiKey');
+        const teloginsFingerprint = () => {
+          const pub = teloginsStore.getPublicSnapshot({
+            localLlmReachable: apiClient.telemetry.localLlmReachable,
+          });
+          const stripVolatile = (val) => {
+            if (Array.isArray(val)) return val.map(stripVolatile);
+            if (val && typeof val === 'object') {
+              const out = {};
+              for (const k of Object.keys(val).sort()) {
+                if (k === 'lastCheckedAt' || k === 'generatedAt' || k === 'probedAt' || k === 'updatedAt') continue;
+                out[k] = stripVolatile(val[k]);
+              }
+              return out;
+            }
+            return val;
+          };
+          const rawTeciKey = isTeciApiTarget ? String(teloginsStore.getEffectiveApiKey?.() || '') : '';
+          return JSON.stringify({
+            pub: stripVolatile(pub),
+            byoUrl: enabledByoUrl(),
+            teciNodes: state.teciNodes,
+            teciNodesSaved: state.teciNodesSaved,
+            apiStatus: apiClient.getApiStatus(),
+            teciKeyHash: rawTeciKey ? crypto.createHash('sha256').update(rawTeciKey).digest('hex') : '',
+          });
+        };
+        const beforeFingerprint = isAddOrUpsert && !hasSecretWrite ? teloginsFingerprint() : null;
         const previousByoUrl = enabledByoUrl();
         const mutation = teloginsStore.applyMutation(body, {
           probes,
@@ -15310,17 +15358,23 @@ function createOwnedServer(options, stateDir, owner) {
           try { persistFleetPolicy(); } catch {}
           if (nextTeciPol.effectiveNodes > 0) void runResourceSweep().catch(() => {});
         }
-        saveState();
-        store.appendEvent({
-          type: 'telogins_mutated',
-          action: mutation.action,
-          apiStatus: apiClient.getApiStatus(),
-        });
+        const unchangedMutation = beforeFingerprint !== null && teloginsFingerprint() === beforeFingerprint;
+        if (!unchangedMutation) {
+          saveState();
+          store.appendEvent({
+            type: 'telogins_mutated',
+            action: mutation.action,
+            apiStatus: apiClient.getApiStatus(),
+          });
+        }
         const snapshot = fullSnapshot();
-        broadcast('state', snapshot);
-        resumeSubscriptionWork();
+        if (!unchangedMutation) {
+          broadcast('state', snapshot);
+          resumeSubscriptionWork();
+        }
         return sendJson(res, 200, {
           ok: true,
+          ...(unchangedMutation ? { unchanged: true } : {}),
           action: mutation.action,
           result: mutation.result,
           apiStatus: snapshot.apiStatus,
@@ -19089,8 +19143,40 @@ function createOwnedServer(options, stateDir, owner) {
         fleetHubBridge.stop().catch(() => {}),
         microVmRuntime.stopAllWorkspaceVms().catch(() => {}),
       ]), shutdownStepTimeoutMs);
-      for (const pid of getActiveChildPids()) killTree(pid, { graceMs: Math.min(1000, shutdownStepTimeoutMs) });
+      const childGraceMs = Math.min(1000, shutdownStepTimeoutMs);
+      const remainingChildPids = new Set(getActiveChildPids());
+      for (const pid of remainingChildPids) killTree(pid, { graceMs: childGraceMs });
+      const waitRemainingPids = remainingChildPids.size > 0
+        ? new Promise((resolve) => {
+            const deadline = Date.now() + childGraceMs + 250;
+            const pidAlive = (pid) => {
+              try { process.kill(pid, 0); return true; } catch (err) { return err?.code === 'EPERM'; }
+            };
+            let escalated = false;
+            const tick = () => {
+              for (const pid of [...remainingChildPids]) {
+                if (!pidAlive(pid)) remainingChildPids.delete(pid);
+              }
+              if (remainingChildPids.size === 0 || Date.now() >= deadline) return resolve();
+              if (!escalated && Date.now() >= deadline - 250) {
+                escalated = true;
+                for (const pid of remainingChildPids) {
+                  if (process.platform !== 'win32') {
+                    try { process.kill(-pid, 'SIGKILL'); } catch {}
+                    try { process.kill(pid, 'SIGKILL'); } catch {}
+                  }
+                }
+              }
+              const t = setTimeout(tick, 25);
+              t.unref?.();
+            };
+            tick();
+          })
+        : Promise.resolve();
       await awaitBounded(Promise.all([
+        cliProcesses.stopAll({ graceMs: Math.min(800, shutdownStepTimeoutMs), killFn: killTree }).catch(() => {}),
+        waitRemainingPids,
+        cachedDirectConnectWorkTransport?.waitForDetachedMuxesStopped?.({ timeoutMs: Math.min(1500, shutdownStepTimeoutMs) }).catch(() => {}),
         Promise.all([...pendingLeadCloses].map((p) => Promise.resolve(p).catch(() => {}))),
         Promise.all([...activeDrivers].map((driver) => driver.close().catch(() => {}))),
       ]), shutdownStepTimeoutMs);

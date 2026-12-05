@@ -280,7 +280,7 @@ test('Lead Doctor keeps a long Connect turn whose computer still reports it runn
     // The control: a computer that stops answering is stopped by Lead Doctor after the threshold.
     const stopped = await waitFor(async () => {
       const v = await leadView(api, dead);
-      return /Lead Doctor stopped this turn/.test(v.text) ? v : null;
+      return v.lead.status !== 'working' && /Lead Doctor stopped this turn/.test(v.text) ? v : null;
     }, 120_000, 'Lead Doctor to stop the unreachable turn');
     assert.notEqual(stopped.lead.status, 'working');
 

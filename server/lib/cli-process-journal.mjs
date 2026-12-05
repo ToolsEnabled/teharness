@@ -63,12 +63,22 @@ export function createCliProcessJournal(stateDir) {
     try { bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch {}
   }
   const owner = readProcessIdentity(process.pid);
+  const liveChildren = new Map();
 
   function remove(file) {
     try { fs.unlinkSync(file); } catch {}
   }
 
   function track(child, runId) {
+    if (child && typeof child.once === 'function') {
+      const pid = Number.isSafeInteger(child.pid) && child.pid > 0 ? child.pid : null;
+      if (child.exitCode == null && child.signalCode == null) {
+        liveChildren.set(child, { child, pid, runId });
+        const release = () => liveChildren.delete(child);
+        child.once('exit', release);
+        child.once('close', release);
+      }
+    }
     const identity = readProcessIdentity(child?.pid);
     if (!bootId || !owner || !identity || identity.parent !== process.pid) return;
     const created = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -150,5 +160,79 @@ export function createCliProcessJournal(stateDir) {
     return outcomes;
   }
 
-  return { track, reap };
+  function getLivePids() {
+    const pids = new Set();
+    for (const { child, pid } of liveChildren.values()) {
+      if (child.exitCode != null || child.signalCode != null) continue;
+      if (Number.isSafeInteger(pid) && pid > 0) pids.add(pid);
+    }
+    return [...pids];
+  }
+
+  async function stopAll({ graceMs = 800, killFn = null } = {}) {
+    const active = [...liveChildren.values()].filter(({ child }) => child.exitCode == null && child.signalCode == null);
+    if (active.length === 0) return [];
+    const waitMs = Math.max(50, Number(graceMs) || 800);
+    const signalOne = (entry, sig) => {
+      const { child, pid } = entry;
+      if (process.platform !== 'win32' && Number.isSafeInteger(pid) && pid > 0) {
+        try { process.kill(-pid, sig); } catch {}
+        try { process.kill(pid, sig); } catch {}
+      }
+      if (typeof child.kill === 'function') {
+        try { child.kill(sig); } catch {}
+      }
+    };
+    const isAlive = (entry) => {
+      const { child, pid } = entry;
+      if (child.exitCode != null || child.signalCode != null) return false;
+      if (!liveChildren.has(child)) return false;
+      if (Number.isSafeInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch (err) {
+          return err?.code === 'EPERM';
+        }
+      }
+      return false;
+    };
+    const waitForExit = (entry, timeoutMs) => new Promise((resolve) => {
+      if (!isAlive(entry)) return resolve(true);
+      let done = false;
+      const finish = (stopped) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        clearInterval(poll);
+        entry.child.removeListener?.('exit', onExit);
+        entry.child.removeListener?.('close', onExit);
+        resolve(stopped);
+      };
+      const onExit = () => finish(true);
+      entry.child.once('exit', onExit);
+      entry.child.once('close', onExit);
+      const poll = setInterval(() => { if (!isAlive(entry)) finish(true); }, 25);
+      poll.unref?.();
+      const timer = setTimeout(() => finish(!isAlive(entry)), timeoutMs);
+      timer.unref?.();
+    });
+
+    for (const entry of active) {
+      if (typeof killFn === 'function') {
+        try { killFn(entry.child, { graceMs: waitMs }); } catch { signalOne(entry, 'SIGTERM'); }
+      } else {
+        signalOne(entry, 'SIGTERM');
+      }
+    }
+    const stoppedAfterTerm = await Promise.all(active.map((entry) => waitForExit(entry, waitMs)));
+    const stragglers = active.filter((_, idx) => !stoppedAfterTerm[idx] && isAlive(active[idx]));
+    if (stragglers.length > 0) {
+      for (const entry of stragglers) signalOne(entry, 'SIGKILL');
+      await Promise.all(stragglers.map((entry) => waitForExit(entry, 300)));
+    }
+    return active.map((entry) => ({ runId: entry.runId, pid: entry.pid, stopped: !isAlive(entry) }));
+  }
+
+  return { track, reap, getLivePids, stopAll };
 }

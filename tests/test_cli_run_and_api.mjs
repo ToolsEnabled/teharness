@@ -7,6 +7,7 @@
  *   (d) `teharness doctor --json` and plain text with empty PATH honestly report 0 installed CLIs.
  */
 import test from 'node:test';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
@@ -111,7 +112,7 @@ test('run follows the accepted FIFO ticket across history pages while other turn
     return send(404, { error: 'not_found' });
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
+  afterLifo(t, () => new Promise(resolve => server.close(resolve)));
   const { stdout } = await execFileAsync(process.execPath, [CLI_BIN, 'run', 'queued', '--url',
     `http://127.0.0.1:${server.address().port}`, '--json']);
   assert.equal(JSON.parse(stdout).text, 'my queued answer');
@@ -128,7 +129,7 @@ test('run returns a removed ticket as a cancellation, even with an earlier succe
     res.end(JSON.stringify(data));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
+  afterLifo(t, () => new Promise(resolve => server.close(resolve)));
   await assert.rejects(execFileAsync(process.execPath, [CLI_BIN, 'run', 'cancelled', '--url',
     `http://127.0.0.1:${server.address().port}`, '--json']), err => {
     assert.equal(err.code, 1);
@@ -156,7 +157,7 @@ test('an immediate run finishes its own reply while a different turn is working 
     res.end(JSON.stringify(data));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
+  afterLifo(t, () => new Promise(resolve => server.close(resolve)));
   const { stdout } = await execFileAsync(process.execPath, [CLI_BIN, 'run', 'immediate', '--url',
     `http://127.0.0.1:${server.address().port}`, '--timeout', '2', '--json']);
   assert.equal(JSON.parse(stdout).text, 'my answer');
@@ -168,7 +169,7 @@ test('interrupting an unsaved standalone preview removes its private temporary w
   skip: process.platform === 'win32', timeout: 30000,
 }, async t => {
   const scratch = makeTempDir('teharness-interrupted-preview-');
-  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(scratch));
   const health = await stalledHealth(t);
   const env = { ...process.env, TMPDIR: scratch, TEHARNESS_EXEC_MODE: 'preview',
     TECI_LOCAL_URL: health.url, TECI_API_URL: 'http://127.0.0.1:0' };
@@ -216,7 +217,7 @@ test('GET /api/leads/:id returns lead & totalMessages, and 404 with plain-Englis
     assert.ok(typeof missData.message === 'string' && missData.message.includes('does-not-exist'));
   } finally {
     await srv.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    rmDirResilient(stateDir);
   }
 });
 
@@ -268,7 +269,7 @@ test('GET /api/board supports ?q= case-insensitive filtering and ?limit= capping
     assert.ok(typeof badData.message === 'string' && badData.message.length > 0);
   } finally {
     await srv.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    rmDirResilient(stateDir);
   }
 });
 
@@ -281,7 +282,7 @@ async function stalledHealth(t) {
     res.write('{', () => pendingBodies.emit(req.url));
   });
   await new Promise(resolve => health.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => {
+  afterLifo(t, () => new Promise(resolve => {
     health.close(resolve);
     health.closeAllConnections();
   }));
@@ -295,7 +296,7 @@ async function stalledHealth(t) {
 
 test('standalone commands sharing a state directory preserve every acknowledged prompt', async t => {
   const stateDir = makeTempDir('teharness-shared-runs-');
-  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(stateDir));
   const prompts = ['first simultaneous command', 'second simultaneous command'];
   const env = { ...process.env, TEHARNESS_STATE_DIR: stateDir, TEHARNESS_EXEC_MODE: 'preview',
     TECI_LOCAL_URL: 'http://127.0.0.1:0', TECI_API_URL: 'http://127.0.0.1:0', PATH: '' };
@@ -314,7 +315,7 @@ test('standalone commands sharing a state directory preserve every acknowledged 
 
 test('an active hub owns its directory until close and a failed bind releases its own directory', async t => {
   const root = makeTempDir('teharness-hub-ownership-');
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(root));
   const open = (dir, port = 0) => createHarnessServer({ stateDir: path.join(root, dir), port,
     host: '127.0.0.1', probeVersionsOnStart: false, localLlmUrl: 'http://127.0.0.1:0' });
   const first = open('first');
@@ -337,7 +338,7 @@ test('an active hub owns its directory until close and a failed bind releases it
 
 test('retargeting a directory alias leaves each running hub writing to its original workspace', async t => {
   const root = makeTempDir('teharness-state-alias-');
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(root));
   const firstDir = path.join(root, 'first'), secondDir = path.join(root, 'second');
   const alias = path.join(root, 'selected');
   fs.mkdirSync(firstDir);
@@ -365,7 +366,7 @@ test('retargeting a directory alias leaves each running hub writing to its origi
 
 test('a restored copy can write independently while its source hub is still active', async t => {
   const root = makeTempDir('teharness-copy-owner-');
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(root));
   const source = path.join(root, 'source'), copy = path.join(root, 'copy');
   const start = dir => createHarnessServer({ stateDir: dir, port: 0, probeVersionsOnStart: false,
     execMode: 'preview', localLlmUrl: 'http://127.0.0.1:0' });
@@ -394,7 +395,7 @@ test('a restored copy can write independently while its source hub is still acti
 
 test('ownership cleanup can be retried without blocking or writing into a newer owner', async t => {
   const dir = makeTempDir('teharness-retry-owner-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   const start = () => createHarnessServer({ stateDir: dir, port: 0, probeVersionsOnStart: false,
     localLlmUrl: 'http://127.0.0.1:0', execMode: 'preview' });
   const old = start();
@@ -425,7 +426,7 @@ test('ownership cleanup can be retried without blocking or writing into a newer 
 
 test('moving a live physical state directory cannot redirect its writes', async t => {
   const root = makeTempDir('teharness-physical-move-');
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(root));
   const initial = path.join(root, 'original'), moved = path.join(root, 'moved');
   const hub = createHarnessServer({ stateDir: initial, port: 0, probeVersionsOnStart: false,
     execMode: 'preview', localLlmUrl: 'http://127.0.0.1:0' });
@@ -457,7 +458,7 @@ test('without a descriptor path each persistent store refuses a replaced physica
   skip: process.platform === 'win32' && 'Windows pins the directory against rename',
 }, async t => {
   const root = makeTempDir('teharness-identity-fallback-');
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(root));
   const dir = path.join(root, 'workspace');
   const stat = fs.statSync;
   const noDescriptorPath = t.mock.method(fs, 'statSync', (file, ...args) =>
@@ -505,9 +506,9 @@ test('IPv6 loopback shares one reachable hub with Doctor, one-shot and the nativ
     host: '[::1]', port: 0, stateDir, localLlmUrl: offline, apiUrl: offline,
     execMode: 'preview', probeVersionsOnStart: false,
   });
-  t.after(async () => {
+  afterLifo(t, async () => {
     await hub.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    rmDirResilient(stateDir);
   });
   let bound;
   try {
@@ -546,7 +547,7 @@ test('IPv6 loopback shares one reachable hub with Doctor, one-shot and the nativ
 test('hub shutdown cancels outstanding health reads before their own deadlines', { timeout: 60000 }, async t => {
   const health = await stalledHealth(t);
   const stateDir = makeTempDir('teharness-r26-close-');
-  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(stateDir));
   const hub = createHarnessServer({
     stateDir, port: 0, localLlmUrl: health.url, execMode: 'preview', probeVersionsOnStart: false,
   });
@@ -596,13 +597,13 @@ test('Ollama health refresh uses the opted-in endpoint and discards stale or can
     }
   });
   await new Promise(resolve => local.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => { local.close(resolve); local.closeAllConnections(); }));
+  afterLifo(t, () => new Promise(resolve => { local.close(resolve); local.closeAllConnections(); }));
   const base = 'http://127.0.0.1:' + local.address().port;
   const dir = makeTempDir('teharness-byo-health-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   const hub = createHarnessServer({ stateDir: dir, port: 0, localLlmUrl: 'http://127.0.0.1:0', probeVersionsOnStart: false });
   const { url } = await hub.listen();
-  t.after(() => hub.close());
+  afterLifo(t, () => hub.close());
   const post = async (route, payload) => (await fetch(url + route, { method: 'POST',
     headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })).json();
   const configure = (endpoint, enabled = true) => post('/api/telogins', { action: 'set_byo_local', url: endpoint, enabled });
@@ -715,7 +716,7 @@ test('Windows terminates the owned process if its tree helper fails or hangs', {
 
 test('standalone --json run reports a state initialization failure in its output', async t => {
   const dir = makeTempDir('teharness-unavailable-state-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   const file = path.join(dir, 'harness-state.json');
   fs.mkdirSync(file);
   await assert.rejects(execFileAsync(process.execPath, [CLI_BIN, 'run', 'test', '--port', '0', '--json'], {
@@ -791,7 +792,7 @@ test('teharness run "Verify one-shot CLI" --port 0 --json exits 0 with valid JSO
     }
     assert.equal(emptyFailed, true, 'empty teharness run prompt must exit 1');
   } finally {
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    rmDirResilient(stateDir);
   }
 });
 
@@ -828,7 +829,7 @@ test('teharness doctor with empty PATH honestly reports 0 installed CLIs in both
     assert.match(textOut, /Install claude, codex, agy, grok, or gemini — or add any API key in TELogins/);
     assert.equal(textOut.includes('4/4 local CLIs enabled'), false);
   } finally {
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    rmDirResilient(stateDir);
   }
 });
 
@@ -859,7 +860,7 @@ test('runProcess reports a child that exits without reading its input instead of
   const uncaught = [];
   const onUncaught = (err) => uncaught.push(err?.code || String(err));
   process.prependListener('uncaughtException', onUncaught);
-  t.after(() => process.removeListener('uncaughtException', onUncaught));
+  afterLifo(t, () => process.removeListener('uncaughtException', onUncaught));
   const result = await runProcess('/bin/sh', ['-c', 'exec 0<&-; sleep 0.2; exit 3'], {
     input: 'x'.repeat(1 << 20),
     timeoutMs: 10_000,

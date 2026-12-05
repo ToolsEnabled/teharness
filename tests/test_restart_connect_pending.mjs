@@ -15,6 +15,7 @@ import test from 'node:test';
 
 import { createHarnessServer } from '../server/teharness-server.mjs';
 import { healthyResources } from './fixture-resources.mjs';
+import { lifoCleanup, afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 
 const PAIR = 'pair-44444444444444444444444444444444';
 const NAME = 'WORKSTATION-LIN';
@@ -122,20 +123,14 @@ async function fakeBroker() {
       for (const r of streams) { try { r.end(); } catch {} }
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
-      fs.rmSync(tokenDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      rmDirResilient(tokenDir);
     },
   };
 }
 
 
-// One cleanup stack per test, run newest first: hubs close before their broker and state folder go away.
-function cleanups(t) {
-  const stack = [];
-  t.after(async () => {
-    for (const fn of stack.reverse()) await fn();
-  });
-  return (fn) => stack.push(fn);
-}
+// Shared per-test LIFO cleanup stack: hubs close before their broker and state folder go away.
+const cleanups = lifoCleanup;
 
 function hubOptions(stateDir, broker, extra = {}) {
   return {
@@ -180,7 +175,7 @@ async function interruptedPairLead(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-restart-pair-state-'));
   defer(async () => {
     await broker.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    rmDirResilient(dir);
   });
   const first = createHarnessServer(hubOptions(dir, broker));
   let leadId;
@@ -403,7 +398,7 @@ test('a worker result queued at startup for a lead on a paired computer waits fo
 test('a pending worker dispatch of a lead on a paired computer stays pending until the computer is known', { timeout: 120_000 }, async (t) => {
   const { broker, dir, leadId, defer } = await interruptedPairLead(t);
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'th-restart-pair-folder-'));
-  defer(() => fs.rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  defer(() => rmDirResilient(folder));
   const objective = 'Summarize the fixture folder';
   rewriteSaved(dir, (saved) => {
     const ws = saved.workspaces.find((w) => w.id === 'ws-pair');
@@ -459,7 +454,7 @@ test('a pending worker dispatch of a lead on a paired computer stays pending unt
 async function storeLead(t, { allowWorkers }) {
   const defer = cleanups(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-restart-store-state-'));
-  defer(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  defer(() => rmDirResilient(dir));
   const spawns = [];
   const options = {
     port: 0, host: '127.0.0.1', stateDir: dir, localLlmUrl: 'http://127.0.0.1:1', execMode: 'live-cli',

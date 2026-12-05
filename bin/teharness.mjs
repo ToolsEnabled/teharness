@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createHarnessServer, formatHubUrl, resolveHarnessStateDir } from '../server/teharness-server.mjs';
 import { createLocalTeloginsStore, DEFAULT_TECI_API_URL } from '../server/lib/telogins-local.mjs';
-import { createTeciApiClient, DEFAULT_LOCAL_LLM_URL } from '../server/lib/api-client.mjs';
+import { createTeciApiClient, DEFAULT_LOCAL_LLM_URL, requiresTeciApiKey, TECI_API_SIGNUP_URL } from '../server/lib/api-client.mjs';
 import { probeAllDrivers } from '../server/lib/engine-drivers.mjs';
 import { createTurnDeadline } from '../server/lib/approvals.mjs';
 import { formatDurationSec, parseWaitSec } from '../server/lib/turn-defaults.mjs';
@@ -194,7 +194,7 @@ Options:
 
 Environment:
   TEHARNESS_EXEC_MODE          Execution mode: live-cli (default for interactive TUI) or preview
-  TECI_API_KEY                 Optional free-tier TECI API key (never leaked in /api/state)
+  TECI_API_KEY                 Free ToolsEnabled account API key (required for hosted toolsenabled.ai; never leaked in /api/state)
   TECI_API_URL                 Override hosted TECI placement API URL
   TECI_LOCAL_URL               Legacy optional local offload endpoint URL (off by default)
   TEHARNESS_HOST               Default server bind host
@@ -328,13 +328,22 @@ async function runSavings(flags) {
     try {
       if (fs.existsSync(statePath)) persisted = JSON.parse(fs.readFileSync(statePath, 'utf8'));
     } catch { /* default zero snapshot */ }
-    const telogins = createLocalTeloginsStore({ stateDir });
+    const telogins = createLocalTeloginsStore({ stateDir, readOnly: true, deferCliDiscovery: true });
     const apiEnabled = telogins.isTeciApiEnabled();
+    const apiUrl = telogins.getApiUrl();
+    const hasKey = Boolean(telogins.getEffectiveApiKey());
+    const keyRequired = requiresTeciApiKey(apiUrl);
+    const keyMissing = Boolean(apiEnabled && keyRequired && !hasKey);
     const polMode = String(persisted?.offloadPolicy?.mode || 'auto');
-    const apiActive = Boolean(apiEnabled && !['frontier-only', 'local-only', 'teci-local'].includes(polMode));
+    const apiActive = Boolean(apiEnabled && !keyMissing && !['frontier-only', 'local-only', 'teci-local'].includes(polMode));
     const savedNodes = Math.max(1, Math.min(256, Number(persisted?.teciNodesSaved ?? persisted?.teciNodes ?? 1) || 1));
     snapshot = buildSavingsSnapshot({
-      state: persisted,
+      state: {
+        ...persisted,
+        teciApiKeyMissing: keyMissing,
+        teciApiSignupUrl: TECI_API_SIGNUP_URL,
+        apiStatus: keyMissing ? 'key-required' : (apiActive ? 'free-tier' : 'offline-fallback'),
+      },
       teciPolicy: { apiActive, savedNodes, effectiveNodes: apiActive ? savedNodes : 0 },
       activeTeciNodes: 0,
     });
@@ -358,11 +367,20 @@ async function runDoctor(flags, meta) {
     getApiUrl: () => store.getApiUrl(),
     localLlmUrl,
     getApiKey: () => store.getEffectiveApiKey(),
+    isTeciApiEnabled: () => store.isTeciApiEnabled(),
   });
 
-  const [localProbe, serverProbe, driverProbes, gitProbe] = await Promise.all([
+  const shouldProbeRemoteOffline = Boolean(
+    store.isTeciApiEnabled()
+    && (!requiresTeciApiKey(store.getApiUrl()) || Boolean(store.getEffectiveApiKey()))
+    && process.env.TEHARNESS_DISABLE_REMOTE_PROBES !== '1'
+  );
+  const [localProbe, serverProbe, remoteProbe, driverProbes, gitProbe] = await Promise.all([
     localLlmUrl ? apiClient.probeLocalHealth({ timeoutMs: 900 }) : Promise.resolve({ reachable: false, apiStatus: apiClient.getApiStatus(), telemetry: apiClient.telemetry }),
     probeUrlHealth(serverUrl, 900),
+    shouldProbeRemoteOffline
+      ? apiClient.probeRemoteHealth({ timeoutMs: 1500, retries: 0 }).catch(() => ({ probed: false, reachable: null }))
+      : Promise.resolve({ probed: false, reachable: null }),
     discovery.then(result => probeAllDrivers({ discovery: result, localLlmUrl,
       byoLocalUrl: store.isByoLocalEnabled() ? store.getByoLocalUrl() : '', timeoutMs: 2500 })),
     discovery.then(({ launches }) => {
@@ -371,62 +389,101 @@ async function runDoctor(flags, meta) {
     }),
   ]);
 
-  store.setDriverProbes(driverProbes);
-  const telogins = store.getPublicSnapshot({
-    localLlmReachable: localProbe.reachable,
-    byoLocalReachable: driverProbes.ollama.reachable,
-  });
-  const apiStatus = apiClient.getApiStatus();
   const gitOk = gitProbe?.outcome === RUN_OUTCOME.SUCCESS;
   const gitVersion = gitOk ? gitProbe.stdout.trim().replace(/^git version\s+/i, '') : null;
 
-  const doctorModelTiers = resolveAllDoctorModelTiers({ teloginsSnapshot: telogins });
   let liveDoctor = null;
+  let liveState = null;
   let wakeResult = null;
   if (serverProbe.reachable) {
+    const cleanServerUrl = serverUrl.replace(/\/+$/, '');
     try {
-      const docRes = await fetch(`${serverUrl.replace(/\/+$/, '')}/api/doctor`);
+      const [docRes, stateRes] = await Promise.all([
+        fetch(`${cleanServerUrl}/api/doctor`, { signal: AbortSignal.timeout(2500) }),
+        fetch(`${cleanServerUrl}/api/state`, { signal: AbortSignal.timeout(2500) }).catch(() => null),
+      ]);
       if (docRes.ok) {
         const parsed = await docRes.json();
         liveDoctor = parsed.doctor || null;
       }
+      if (stateRes && stateRes.ok) {
+        liveState = await stateRes.json().catch(() => null);
+      }
       if (flags.clearCooldowns) {
-        const cRes = await fetch(`${serverUrl.replace(/\/+$/, '')}/api/doctor/clear-cooldowns`, {
+        const cRes = await fetch(`${cleanServerUrl}/api/doctor/clear-cooldowns`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(flags.provider ? { provider: flags.provider } : {}),
+          signal: AbortSignal.timeout(2500),
         });
         const cJson = await cRes.json().catch(() => null);
         if (cJson?.doctor) liveDoctor = cJson.doctor;
       }
       if (flags.provider && !flags.clearCooldowns) {
-        const pRes = await fetch(`${serverUrl.replace(/\/+$/, '')}/api/doctor/policy`, {
+        const pRes = await fetch(`${cleanServerUrl}/api/doctor/policy`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ preferredProvider: flags.provider }),
+          signal: AbortSignal.timeout(2500),
         });
         const pJson = await pRes.json().catch(() => null);
         if (pJson?.doctor) liveDoctor = pJson.doctor;
       }
       if (flags.diagnose) {
-        const dRes = await fetch(`${serverUrl.replace(/\/+$/, '')}/api/doctor/diagnose`, { method: 'POST' });
+        const dRes = await fetch(`${cleanServerUrl}/api/doctor/diagnose`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(4000),
+        });
         const dJson = await dRes.json().catch(() => null);
         if (dJson?.doctor) liveDoctor = dJson.doctor;
       }
       if (flags.wake || flags.escalate) {
-        const wRes = await fetch(`${serverUrl.replace(/\/+$/, '')}/api/doctor/wake`, {
+        const wRes = await fetch(`${cleanServerUrl}/api/doctor/wake`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             reason: flags.reason || (flags.escalate ? 'CLI teharness doctor --escalate' : 'CLI teharness doctor --wake'),
             escalate: Boolean(flags.escalate),
           }),
+          signal: AbortSignal.timeout(4000),
         });
         wakeResult = await wRes.json().catch(() => null);
         if (wakeResult?.doctor) liveDoctor = wakeResult.doctor;
       }
     } catch {}
   }
+
+  const effectiveApiUrl = liveState?.apiClient?.apiUrl || liveState?.telogins?.teciApi?.url || store.getApiUrl();
+  const effectiveTeciEnabled = typeof liveState?.telogins?.teciApi?.enabled === 'boolean'
+    ? liveState.telogins.teciApi.enabled
+    : store.isTeciApiEnabled();
+  const effectiveApiStatus = typeof liveState?.apiStatus === 'string'
+    ? liveState.apiStatus
+    : apiClient.getApiStatus();
+  const effectiveAuthError = liveState?.apiClient?.authError
+    ?? (effectiveApiStatus === 'invalid-key' || effectiveApiStatus === 'key-required' ? effectiveApiStatus : null);
+  const effectiveTeciReachable = typeof liveState?.apiClient?.teciApiReachable === 'boolean'
+    ? liveState.apiClient.teciApiReachable
+    : (typeof liveState?.telogins?.teciApi?.reachable === 'boolean'
+        ? liveState.telogins.teciApi.reachable
+        : (remoteProbe?.probed ? Boolean(remoteProbe.reachable) : null));
+  const effectiveKeyRequired = typeof liveState?.teciApiKeyRequired === 'boolean'
+    ? liveState.teciApiKeyRequired
+    : requiresTeciApiKey(effectiveApiUrl);
+  const effectiveKeyMissing = typeof liveState?.teciApiKeyMissing === 'boolean'
+    ? liveState.teciApiKeyMissing
+    : Boolean(effectiveTeciEnabled && effectiveKeyRequired && !store.getEffectiveApiKey());
+  const effectiveSignupUrl = liveState?.teciApiSignupUrl || TECI_API_SIGNUP_URL;
+
+  store.setDriverProbes(driverProbes);
+  const telogins = store.getPublicSnapshot({
+    localLlmReachable: localProbe.reachable,
+    byoLocalReachable: driverProbes.ollama.reachable,
+    teciApiReachable: effectiveTeciReachable,
+    teciApiAuthError: effectiveAuthError,
+  });
+  const apiStatus = effectiveApiStatus;
+  const doctorModelTiers = resolveAllDoctorModelTiers({ teloginsSnapshot: telogins });
 
   const cliEntries = Object.entries(telogins.detectedClis || {});
   const installedCliNames = cliEntries.filter(([, info]) => info && info.installed).map(([prov]) => prov);
@@ -466,7 +523,13 @@ async function runDoctor(flags, meta) {
     },
     api: {
       apiStatus,
-      apiUrl: store.getApiUrl(),
+      apiUrl: effectiveApiUrl,
+      teciApiEnabled: effectiveTeciEnabled,
+      teciApiKeyRequired: effectiveKeyRequired,
+      teciApiKeyMissing: effectiveKeyMissing,
+      apiAuthError: effectiveAuthError,
+      teciApiReachable: effectiveTeciReachable,
+      signupUrl: effectiveSignupUrl,
       localLlmUrl,
       localLlmReachable: localProbe.reachable,
       localLlmSeats: localProbe.reachable ? apiClient.telemetry.localLlmSeats : 0,
@@ -504,8 +567,19 @@ async function runDoctor(flags, meta) {
     console.log('    → Install claude, codex, agy, grok, or gemini — or add any API key in TELogins');
   }
   console.log(`  ${mark(installedCliCount > 0)} Local TELogins:   ${telogins.summary.enabledCount}/${telogins.summary.totalAccounts} configured accounts enabled (${installedCliCount}/${totalCliCount} local CLIs installed, mode ${telogins.storageMode})`);
-  console.log(`  ${mark(telogins.teciApiKey.configured)} TECI API Key:     ${telogins.teciApiKey.configured ? `${telogins.teciApiKey.masked} (source: ${telogins.teciApiKey.source})` : 'not set (optional free-tier key)'}`);
-  console.log(`  ✓ TECI API Status:  ${apiStatus} (endpoint: ${store.getApiUrl()})`);
+  const keyConfigured = Boolean(liveState?.telogins?.teciApi?.keyConfigured ?? telogins.teciApiKey.configured);
+  const keyMasked = liveState?.telogins?.teciApi?.keyMasked ?? telogins.teciApiKey.masked;
+  const keySource = liveState?.telogins?.teciApi?.keySource ?? telogins.teciApiKey.source;
+  const apiStatusHealthy = !effectiveTeciEnabled || ['free-tier', 'hosted-preview', 'local-gpu'].includes(apiStatus);
+  console.log(`  ${mark(keyConfigured)} TECI API Key:     ${keyConfigured ? `${keyMasked} (source: ${keySource})` : (effectiveKeyRequired ? `not set (required for hosted TECI — free key at ${effectiveSignupUrl})` : 'not set (custom endpoint)')}`);
+  console.log(`  ${apiStatusHealthy ? '✓' : '✗'} TECI API Status:  ${apiStatus} (endpoint: ${effectiveApiUrl})`);
+  if (apiStatus === 'key-required' || effectiveKeyMissing) {
+    console.log(`    → Generate a free ToolsEnabled account API key at ${effectiveSignupUrl} and save it in TELogins (or export TECI_API_KEY)`);
+  } else if (apiStatus === 'invalid-key' || effectiveAuthError === 'invalid-key') {
+    console.log(`    → Saved TECI API key was rejected or revoked (HTTP 401/403) — generate a fresh free key at ${effectiveSignupUrl}`);
+  } else if (effectiveTeciEnabled && (apiStatus === 'offline-fallback' || effectiveTeciReachable === false)) {
+    console.log('    → TECI endpoint is unreachable — verify TECI_API_URL / network; turns fall back cleanly to your frontier CLI');
+  }
   if (localLlmUrl) console.log(`  ${mark(localProbe.reachable)} Local GPU Probe:  ${localProbe.reachable ? `online at ${localLlmUrl} (${apiClient.telemetry.localLlmSeats} seats)` : `offline at ${localLlmUrl} (optional)`}`);
   console.log(`  ${mark(serverProbe.reachable)} Harness Server:   ${serverProbe.reachable ? `online at ${serverUrl} (v${serverProbe.data?.version || meta.version}, execMode=${serverProbe.data?.execMode || 'preview'})` : `not running at ${serverUrl} (run \`teharness\` to start)`}`);
   console.log('  Doctor Strong Model Tiers (via Local TELogins):');

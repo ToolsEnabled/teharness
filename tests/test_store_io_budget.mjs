@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -24,7 +25,7 @@ function writeMetrics(metrics) {
 
 test('split history migration retains a 4 MB C3 workspace and keeps state and mutation I/O bounded', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-store-budget-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   const options = { host: '127.0.0.1', port: 0, stateDir: dir, execMode: 'preview',
     probeVersionsOnStart: false, localLlmUrl: 'http://127.0.0.1:0', teciApiUrl: 'http://127.0.0.1:0' };
 
@@ -64,7 +65,7 @@ test('split history migration retains a 4 MB C3 workspace and keeps state and mu
 
   const hub = createHarnessServer(options);
   // A failed assertion must not leave the hub holding the test process open.
-  t.after(() => hub.close().catch(() => {}));
+  afterLifo(t, () => hub.close().catch(() => {}));
   const url = (await hub.listen()).url;
   const stateResponse = await fetch(url + '/api/state');
   const stateBody = await stateResponse.text();
@@ -115,7 +116,7 @@ test('split history migration retains a 4 MB C3 workspace and keeps state and mu
   await hub.close();
 
   const restarted = createHarnessServer(options);
-  t.after(() => restarted.close().catch(() => {}));
+  afterLifo(t, () => restarted.close().catch(() => {}));
   const restartedUrl = (await restarted.listen()).url;
   for (const lead of legacy.leads) {
     const full = await (await fetch(`${restartedUrl}/api/leads/${lead.id}/messages?limit=500`)).json();

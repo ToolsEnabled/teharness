@@ -1,5 +1,6 @@
 // Turn time limit and automatic continuation settings: unlimited, custom values and durations.
 import assert from 'node:assert/strict';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -102,10 +103,10 @@ test('a limit longer than one setTimeout is chained instead of firing at once', 
 
 test('settings refuse an invalid time limit or continuation count and keep the saved choice', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-turn-limits-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   const hub = createHarnessServer({ port: 0, stateDir: dir, localLlmUrl: 'http://127.0.0.1:1' });
   await hub.listen();
-  t.after(() => hub.close());
+  afterLifo(t, () => hub.close());
   const url = `http://127.0.0.1:${hub.server.address().port}`;
   const post = async (body) => {
     const res = await fetch(`${url}/api/settings`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });

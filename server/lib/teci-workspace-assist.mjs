@@ -98,14 +98,43 @@ function scoreNameAgainstTerms(relPath, terms) {
   return score;
 }
 
+function sliceToUtf8Bytes(str, maxBytes) {
+  if (Buffer.byteLength(str, 'utf8') <= maxBytes) return str;
+  const buf = Buffer.from(str, 'utf8');
+  let end = Math.max(0, Math.min(buf.length, Math.floor(maxBytes)));
+  // Walk back past UTF-8 continuation bytes so we never split a multi-byte character.
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString('utf8');
+}
+
+function looksBinaryContent(text) {
+  if (!text) return false;
+  if (text.includes('\0')) return true;
+  let bad = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 0xfffd) {
+      bad += 1;
+      if (bad >= 8) return true;
+    }
+  }
+  return bad >= 3 && (bad / text.length) > 0.05;
+}
+
+function escapeXmlAttr(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 function smartSliceFileContent(cleanText, maxFileBytes, terms) {
   if (Buffer.byteLength(cleanText, 'utf8') <= maxFileBytes) return cleanText;
   const maxChars = Math.max(2048, Math.floor(maxFileBytes * 0.95));
-  if (cleanText.length <= maxChars) return cleanText;
-  if (!terms.length) return cleanText.slice(0, maxChars);
+  if (!terms.length) return sliceToUtf8Bytes(cleanText, maxFileBytes);
 
   const lines = cleanText.split('\n');
-  const headChars = Math.min(3500, Math.floor(maxChars * 0.2));
+  const headBytes = Math.min(3500, Math.floor(maxFileBytes * 0.2));
   const hitScores = [];
   for (let i = 0; i < lines.length; i += 1) {
     const low = lines[i].toLowerCase();
@@ -115,17 +144,17 @@ function smartSliceFileContent(cleanText, maxFileBytes, terms) {
     }
     if (s > 0) hitScores.push({ line: i, score: s });
   }
-  if (!hitScores.length) return cleanText.slice(0, maxChars);
+  if (!hitScores.length) return sliceToUtf8Bytes(cleanText, maxFileBytes);
   hitScores.sort((a, b) => b.score - a.score || a.line - b.line);
   const topLine = hitScores[0].line;
-  const head = cleanText.slice(0, headChars);
-  const remainChars = Math.max(1500, maxChars - head.length - 80);
+  const head = sliceToUtf8Bytes(cleanText, headBytes);
   const radius = 80;
   const startLine = Math.max(0, topLine - radius);
   const endLine = Math.min(lines.length, topLine + radius * 2);
-  let excerpt = lines.slice(startLine, endLine).join('\n');
-  if (excerpt.length > remainChars) excerpt = excerpt.slice(0, remainChars);
-  return `${head}\n/* ... localized around L${startLine + 1}-L${endLine} ... */\n${excerpt}`;
+  const marker = `\n/* ... localized around L${startLine + 1}-L${endLine} ... */\n`;
+  const remainBytes = Math.max(512, maxFileBytes - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(marker, 'utf8'));
+  const excerpt = sliceToUtf8Bytes(lines.slice(startLine, endLine).join('\n').slice(0, maxChars), remainBytes);
+  return sliceToUtf8Bytes(`${head}${marker}${excerpt}`, maxFileBytes);
 }
 
 export function collectSafeWorkspaceFiles(
@@ -215,7 +244,7 @@ export function collectSafeWorkspaceFiles(
     if (scannedFiles >= maxFiles || totalBytes >= maxTotalBytes) break;
     let raw;
     try { raw = fs.readFileSync(item.full, 'utf8'); } catch { continue; }
-    if (raw.includes('\0')) continue;
+    if (looksBinaryContent(raw)) continue;
     // Never ship config/infra/data files containing env-style or literal secrets/credentials off-machine.
     if (isConfigSensitiveRelPath(item.rel) && detectStrictSecretOrAuthRisk({ text: raw }).failClosed) continue;
     const clean = scrubSecrets(raw);
@@ -509,7 +538,7 @@ export function formatPreInspectHint(apiOutput, { file = '', kind = 'inspect', l
   const clean = scrubSecrets(String(apiOutput || '')).trim();
   if (!clean) return null;
   const body = clean.length > 2500 ? `${clean.slice(0, 2500)}\n... [truncated]` : clean;
-  return `\n\n<teci-pre-inspect file="${scrubSecrets(String(file || ''))}" kind="${kind}" latency_ms="${Math.round(latencyMs || 0)}">\n${body}\n</teci-pre-inspect>`;
+  return `\n\n<teci-pre-inspect file="${escapeXmlAttr(scrubSecrets(String(file || '')))}" kind="${escapeXmlAttr(String(kind || 'inspect'))}" latency_ms="${Math.round(latencyMs || 0)}">\n${body}\n</teci-pre-inspect>`;
 }
 
 function findSafeGitRepoCandidates(root, query = '') {
@@ -576,18 +605,35 @@ export function readSafeLocalGitDiff(cwd, { maxChars = 140_000, includeStagedFal
   if (!root || !fs.existsSync(root)) return null;
   const totalBudgetMs = Math.max(200, Math.min(5000, Number(deadlineMs) || 1500));
   const deadlineAt = Date.now() + totalBudgetMs;
+  const LOCKFILE_EXCLUDES = ['--', '.', ':!*.lock', ':!package-lock.json', ':!yarn.lock', ':!pnpm-lock.yaml'];
   const runDiffIn = (repoDir, extraArgs) => {
     const remainingMs = deadlineAt - Date.now();
     if (remainingMs <= 40) return '';
     try {
-      const out = execFileSync('git', ['-C', repoDir, 'diff', '--no-color', ...extraArgs], {
+      const out = execFileSync('git', ['-C', repoDir, 'diff', '--no-color', ...extraArgs, ...LOCKFILE_EXCLUDES], {
         encoding: 'utf8',
         timeout: Math.min(1200, remainingMs),
-        maxBuffer: 1024 * 1024,
+        maxBuffer: 8 * 1024 * 1024,
         stdio: ['ignore', 'pipe', 'ignore'],
       });
       return scrubSecrets(String(out || '')).trim();
-    } catch {
+    } catch (err) {
+      // On huge dirty trees exceeding maxBuffer, fall back to bounded --stat summary rather than dropping to null.
+      const remStat = deadlineAt - Date.now();
+      if ((err?.code === 'ENOBUFS' || /maxBuffer/i.test(String(err?.message || ''))) && remStat > 40) {
+        try {
+          const statOut = execFileSync('git', ['-C', repoDir, 'diff', '--no-color', '--stat', ...extraArgs], {
+            encoding: 'utf8',
+            timeout: Math.min(1000, remStat),
+            maxBuffer: 1024 * 1024,
+            stdio: ['ignore', 'pipe', 'ignore'],
+          });
+          const cleanStat = scrubSecrets(String(statOut || '')).trim();
+          return cleanStat ? `[diff truncated: large dirty tree; showing --stat]\n${cleanStat}` : '';
+        } catch {
+          return '';
+        }
+      }
       return '';
     }
   };
@@ -623,7 +669,7 @@ export function readSafeSingleCodeFile(filePath, cwd, { maxChars = 100_000 } = {
     const st = fs.statSync(target);
     if (!st.isFile() || st.size <= 0 || st.size > 512_000) return null;
     const raw = fs.readFileSync(target, 'utf8');
-    if (raw.includes('\0')) return null;
+    if (looksBinaryContent(raw)) return null;
     const clean = scrubSecrets(raw);
     return { rel, content: clean.length > maxChars ? clean.slice(0, maxChars) : clean };
   } catch {

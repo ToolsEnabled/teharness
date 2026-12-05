@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
+import { rmDirResilient } from './helpers/cleanup.mjs';
 import net from 'node:net';
 import { once, EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
@@ -48,11 +49,11 @@ test('CLI prepare stores a private request and cancellation precedes launch', as
   await once(bus, 'listening');
   t.after(async () => {
     await new Promise(resolve => bus.close(resolve));
-    fs.rmSync(temp,{force:true,recursive:true});
+    rmDirResilient(temp);
   });
   const env = {...process.env, HOME:temp, XDG_CONFIG_HOME:temp, XDG_RUNTIME_DIR:temp};
   const cli = fileURLToPath(new URL('../bin/teharness.mjs',import.meta.url));
-  const run = (...args) => spawnSync(process.execPath,[cli,'computer',...args],{env,encoding:'utf8',timeout:5000});
+  const run = (...args) => spawnSync(process.execPath,[cli,'computer',...args],{env,encoding:'utf8',timeout:25_000});
   const prepared = run('prepare','https://example.test/');
   assert.equal(prepared.status,0,prepared.stderr);
   const [,id] = prepared.stdout.trim().match(/^\[TEHarness computer: ([a-f0-9]{32})\]$/);
@@ -96,7 +97,7 @@ test('framed viewer exchanges its local launch file once and connects the select
   let socket, timeout;
   t.after(async () => {
     clearTimeout(timeout); watch.close(); socket?.terminate(); child.kill(); await exited;
-    fs.rmSync(temp,{recursive:true,force:true});
+    rmDirResilient(temp);
   });
   await Promise.race([opened,new Promise((_,reject) => {timeout=setTimeout(()=>reject(Error('Firefox launcher did not run')),5000);})]);
   const bootstrap = fileURLToPath(fs.readFileSync(path.join(temp,'opened'),'utf8'));
@@ -123,7 +124,7 @@ test('framed viewer exchanges its local launch file once and connects the select
 
 test('an SSH terminal targets its paired viewer on activation and checks it without launching a browser', t => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'th-paired-'));
-  t.after(() => fs.rmSync(temp,{recursive:true,force:true}));
+  t.after(() => rmDirResilient(temp));
   const config = path.join(temp,'teharness');
   fs.mkdirSync(config);
   fs.writeFileSync(path.join(config,'computer-viewers.json'),JSON.stringify({'192.0.2.10':'terminal'}));
@@ -209,6 +210,6 @@ print(json.dumps({'xauth': xp, 'active': active_stable, 'stale': stale_stable}))
     assert.equal(out.stale, fs.realpathSync(path.join(oldDir, 'host.py')));
   } finally {
     await new Promise((resolve) => bus.close(resolve));
-    fs.rmSync(temp, { recursive: true, force: true });
+    rmDirResilient(temp);
   }
 });

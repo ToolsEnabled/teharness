@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -44,7 +45,7 @@ test('an unconfirmed TECI offload reports the Direct CLI route', () => {
 
 test('a TECI lead with the hosted API turned off never calls a TECI engine on this computer', { timeout: 20000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-teci-off-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   const localHits = [];
   const local = http.createServer((req, res) => {
     localHits.push(`${req.method} ${req.url}`);
@@ -57,7 +58,7 @@ test('a TECI lead with the hosted API turned off never calls a TECI engine on th
     res.end('data: {"choices":[{"delta":{"content":"from the local GPU port"}}]}\n\ndata: [DONE]\n\n');
   });
   await new Promise(resolve => local.listen(0, '127.0.0.1', resolve));
-  t.after(() => local.close());
+  afterLifo(t, () => local.close());
   const localUrl = `http://127.0.0.1:${local.address().port}`;
 
   const hub = createHarnessServer({
@@ -66,7 +67,7 @@ test('a TECI lead with the hosted API turned off never calls a TECI engine on th
     localLlmUrl: localUrl, probeVersionsOnStart: false,
   });
   const { url } = await hub.listen();
-  t.after(() => hub.close());
+  afterLifo(t, () => hub.close());
   const call = async (pathname, method = 'GET', body) => {
     const res = await fetch(url + pathname, {
       method, headers: body ? { 'content-type': 'application/json' } : undefined,

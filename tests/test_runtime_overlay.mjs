@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -72,7 +73,7 @@ function fakeCliProcess(provider, onUserPrompt) {
 
 test('runtime overlay is a complete no-op when absent or disabled', async (t) => {
   const dir = makeTmpDir();
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
 
   const baseHooks = buildFleetHooksObject({ provider: 'claude' });
   const prep = prepareRuntimeOverlayStatic({
@@ -101,7 +102,7 @@ test('runtime overlay is a complete no-op when absent or disabled', async (t) =>
 
 test('runtime overlay merges Claude hooks, preserves Fleet hooks, and re-delivers compact context', async (t) => {
   const dir = makeTmpDir();
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
 
   const hookCmd = path.join(dir, 'before-turn.mjs');
   fs.writeFileSync(hookCmd, `#!/usr/bin/env node
@@ -192,7 +193,7 @@ process.stdin.on('end', () => {
 
 test('runtime overlay falls back to last-good cache on command failure and skips isolated workspaces', async (t) => {
   const dir = makeTmpDir();
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
 
   const failCmd = path.join(dir, 'fail-hook.mjs');
   fs.writeFileSync(failCmd, '#!/usr/bin/env node\nprocess.stderr.write("boom\\n"); process.exit(1);\n', { mode: 0o755 });
@@ -239,7 +240,7 @@ test('runtime overlay falls back to last-good cache on command failure and skips
 
 test('createHarnessServer applies runtime overlay end-to-end on live Claude and Antigravity turns', async (t) => {
   const dir = makeTmpDir();
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
 
   const workDir = path.join(dir, 'workspace');
   fs.mkdirSync(workDir, { recursive: true });
@@ -297,7 +298,7 @@ process.stdin.on('end', () => {
       });
     },
   });
-  t.after(async () => { await srv.close(); });
+  afterLifo(t, async () => { await srv.close(); });
 
   const { url: base } = await srv.listen();
 
@@ -372,7 +373,7 @@ test('a beforeTurn hook that exits without reading its input is reported, not an
   const uncaught = [];
   const onUncaught = (err) => uncaught.push(err?.code || String(err));
   process.prependListener('uncaughtException', onUncaught);
-  t.after(() => process.removeListener('uncaughtException', onUncaught));
+  afterLifo(t, () => process.removeListener('uncaughtException', onUncaught));
   const prepared = {
     active: true,
     baseDir: os.tmpdir(),

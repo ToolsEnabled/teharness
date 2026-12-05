@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -17,7 +18,7 @@ const source = fileURLToPath(new URL('../', import.meta.url));
 // names, after a pause in typing, and keep the draft.
 test('hot reload follows a release link into the newly installed release and keeps the draft', { timeout: 60000, skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness follow '));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(root));
   const releases = ['r1', 'r2'].map((name) => {
     const dir = path.join(root, 'releases', name);
     for (const item of ['bin', 'server', 'tui', 'web', 'package.json']) {
@@ -40,14 +41,14 @@ test('hot reload follows a release link into the newly installed release and kee
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  afterLifo(t, () => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
   const url = 'http://127.0.0.1:' + server.address().port;
   // The launcher is the old release's own bin, as when the owner started it before the switch.
   const proc = spawn(process.execPath, [path.join(releases[0], 'bin/teharness.mjs'), 'tui', '--url', url, '--hot-reload'],
     { stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, XDG_STATE_HOME: root, TEHARNESS_TUI_FOLLOW: current } });
   const closed = once(proc, 'close');
-  t.after(async () => {
+  afterLifo(t, async () => {
     if (proc.exitCode !== null) return;
     proc.stdin.end('\x1b[27;5u');
     if (!await Promise.race([closed.then(() => true), delay(2000, false, { ref: false })])) proc.kill();

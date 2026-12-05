@@ -599,7 +599,7 @@ function defaultAccounts(detected, checkedAt) {
     health: 'fallback',
     quotaRemainingPct: 99,
     lastCheckedAt: checkedAt,
-    note: 'Opt-in keyless $0 TECI research preview (toolsenabled.ai/api/v1/teci · off by default)',
+    note: 'Opt-in hosted TECI API (free ToolsEnabled account key at toolsenabled.ai/account/#teci-api · off by default)',
     computerId: 'local',
     profileDir: null,
     limitedUntil: null,
@@ -731,7 +731,9 @@ function normalizeLoadedStore(raw, fallbackApiUrl, detected) {
             ? Math.max(0, Math.min(100, Math.round(a.quotaRemainingPct)))
             : (cat?.defaultQuotaPct ?? 100),
           lastCheckedAt: typeof a.lastCheckedAt === 'string' ? a.lastCheckedAt : null,
-          note: typeof a.note === 'string' ? a.note.slice(0, 200) : (cat?.note || ''),
+          note: (provider === 'teci' && typeof a.note === 'string' && /\bkeyless\b/i.test(a.note))
+            ? 'Opt-in hosted TECI API (free ToolsEnabled account key at toolsenabled.ai/account/#teci-api · off by default)'
+            : (typeof a.note === 'string' ? a.note.slice(0, 200) : (cat?.note || '')),
           computerId: cleanComputerId(a.computerId),
           profileDir: cleanComputerId(a.computerId) === 'local'
             ? cleanProfileDir(a.profileDir)
@@ -1007,7 +1009,7 @@ export function createLocalTeloginsStore({
     return changed;
   }
 
-  function recomputeHealth({ localLlmReachable = false } = {}) {
+  function recomputeHealth({ localLlmReachable = false, teciApiReachable = null, teciApiAuthError = null } = {}) {
     const nowMs = Date.now();
     clearExpiredLimits(nowMs);
     const checkedAt = nowIso();
@@ -1057,6 +1059,10 @@ export function createLocalTeloginsStore({
           acc.health = 'rate-limited';
         } else if (isTeciApiEnabled() && keyRequiredForUrl && !hasTeciKey) {
           acc.health = 'key-required';
+        } else if (isTeciApiEnabled() && (teciApiAuthError === 'invalid-key' || teciApiAuthError === 'key-required')) {
+          acc.health = teciApiAuthError;
+        } else if (isTeciApiEnabled() && teciApiReachable === false && !localLlmReachable) {
+          acc.health = 'unreachable';
         } else if ((isTeciApiEnabled() && (!keyRequiredForUrl || hasTeciKey)) || hasTeciKey || localLlmReachable) {
           acc.health = 'healthy';
         } else {
@@ -1117,8 +1123,8 @@ export function createLocalTeloginsStore({
     }
   }
 
-  function getPublicSnapshot({ localLlmReachable = false, byoLocalReachable = false, teciApiReachable = null } = {}) {
-    recomputeHealth({ localLlmReachable });
+  function getPublicSnapshot({ localLlmReachable = false, byoLocalReachable = false, teciApiReachable = null, teciApiAuthError = null } = {}) {
+    recomputeHealth({ localLlmReachable, teciApiReachable, teciApiAuthError });
     const effectiveKey = getEffectiveApiKey();
     const accounts = store.accounts.filter((acc) => !acc.catalog?.placeholder).map((acc, idx) => {
       const probe = driverProbes[acc.provider] || null;
@@ -1209,6 +1215,7 @@ export function createLocalTeloginsStore({
         signupUrl: TECI_API_SIGNUP_URL,
         apiKeyRequired: requiresTeciApiKey(getApiUrl()),
         keyMissing: Boolean(isTeciApiEnabled() && requiresTeciApiKey(getApiUrl()) && !effectiveKey),
+        authError: teciApiAuthError || (Boolean(isTeciApiEnabled() && requiresTeciApiKey(getApiUrl()) && !effectiveKey) ? 'key-required' : null),
         reachable: isTeciApiEnabled() ? teciApiReachable : null,
         keyConfigured: Boolean(effectiveKey),
         keyMasked: maskSecret(effectiveKey),

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Account-bound & workspace-scoped native placement + remote-lead + reverse-MCP transport.
 // Device credentials never enter the TESI engine or guest; all calls authenticate via the local broker (:4470).
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -300,34 +300,79 @@ const fail = (code, message = code) => {
   throw err;
 };
 
+// Parse macOS `/bin/ps -ww -o stat=,command= -p <pid>` output for detached reverse-MCP mux identity.
+export function parseDarwinPsOutput(output, runId) {
+  if (typeof output !== 'string' || typeof runId !== 'string' || !runId) return false;
+  const trimmed = output.trim();
+  if (!trimmed) return false;
+  const match = trimmed.match(/^(\S+)\s+([\s\S]+)$/);
+  if (!match) return false;
+  const [, stat, cmd] = match;
+  if (stat.startsWith('Z')) return false;
+  const tokens = cmd.split(/\s+/);
+  return tokens.includes('--worker-mcp-mux') && tokens.includes(runId);
+}
+
 // Is `pid` the detached reverse-MCP mux of `runId`? true / false; null when the process is alive but
 // its command line cannot be read on this platform (so a reused pid cannot be ruled out).
-export function detachedMuxProcessMatches(pid, runId) {
+export function detachedMuxProcessMatches(pid, runId, { platform = process.platform, execPs = null, killCheck = null } = {}) {
   if (!Number.isSafeInteger(pid) || pid <= 0 || typeof runId !== 'string' || !runId) return false;
   try {
-    process.kill(pid, 0);
+    if (typeof killCheck === 'function') killCheck(pid);
+    else process.kill(pid, 0);
   } catch (err) {
     if (err?.code !== 'EPERM') return false;
   }
-  if (process.platform !== 'linux') return null;
-  if (processIsZombie(pid)) return false;
-  try {
-    const argv = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
-    return argv.includes('--worker-mcp-mux') && argv.includes(runId);
-  } catch {
-    return false;
+  if (platform === 'linux') {
+    if (processIsZombie(pid)) return false;
+    try {
+      const argv = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+      return argv.includes('--worker-mcp-mux') && argv.includes(runId);
+    } catch {
+      return false;
+    }
   }
+  if (platform === 'darwin') {
+    try {
+      const out = typeof execPs === 'function'
+        ? execPs(pid)
+        : execFileSync('/bin/ps', ['-ww', '-o', 'stat=,command=', '-p', String(pid)], {
+            encoding: 'utf8',
+            timeout: 2000,
+            stdio: ['ignore', 'pipe', 'ignore'],
+          });
+      return parseDarwinPsOutput(String(out ?? ''), runId);
+    } catch (err) {
+      if (err?.status === 1) return false;
+      return null;
+    }
+  }
+  return null;
 }
 
-// Linux: a process that exited but was not yet reaped by its parent still answers kill(pid, 0).
+// Linux/macOS: a process that exited but was not yet reaped by its parent still answers kill(pid, 0).
 function processIsZombie(pid) {
-  if (process.platform !== 'linux') return false;
-  try {
-    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
-  } catch {
-    return false;
+  if (process.platform === 'linux') {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
+    } catch {
+      return false;
+    }
   }
+  if (process.platform === 'darwin') {
+    try {
+      const stat = execFileSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], {
+        encoding: 'utf8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      return stat.startsWith('Z');
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 const PAIR_RE = /^pair-[a-f0-9]{32}$/;
 const MAX_RESPONSE_BYTES = 1048576;
@@ -866,6 +911,33 @@ export function createGuestWorkTransport({
 
   // Detached reverse-MCP mux children started by this transport, by run, so their owner can stop them.
   const detachedMuxChildren = new Map();
+  // Exit promises for detached muxes that were explicitly stopped, so hub.close() can wait briefly
+  // for them to exit and flush reports before tearing down state directories.
+  const stoppingMuxExits = new Set();
+  const trackStoppingMuxExit = (promise) => {
+    if (!promise || typeof promise.then !== 'function') return;
+    const tracked = Promise.resolve(promise).catch(() => {});
+    stoppingMuxExits.add(tracked);
+    tracked.finally(() => stoppingMuxExits.delete(tracked));
+  };
+  const waitForPidExit = (pid, timeoutMs = 2000) => {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const deadline = Date.now() + Math.max(50, timeoutMs);
+      const check = () => {
+        try {
+          process.kill(pid, 0);
+          if (processIsZombie(pid)) return resolve();
+        } catch (err) {
+          if (err?.code !== 'EPERM') return resolve();
+        }
+        if (Date.now() >= deadline) return resolve();
+        const t = setTimeout(check, 25);
+        t.unref?.();
+      };
+      check();
+    });
+  };
 
   // Resolves false, or { ready: true, pid } once the child reports it is subscribed.
   async function spawnDetachedWorkerMux({ pairId, runId, spaceIdOverride, accountIdOverride, fence, instanceRootOverride = null, catalog = null, scope = null, adopt = false, maxLifetimeMs = null, ownerPid = null, reportDir = null }) {
@@ -935,7 +1007,15 @@ export function createGuestWorkTransport({
         if (ready) {
           try { child.unref(); } catch {}
           detachedMuxChildren.set(runId, child);
-          child.once('exit', () => { if (detachedMuxChildren.get(runId) === child) detachedMuxChildren.delete(runId); });
+          child.__muxExitPromise = new Promise((done) => {
+            const onDone = () => {
+              if (detachedMuxChildren.get(runId) === child) detachedMuxChildren.delete(runId);
+              done();
+            };
+            if (child.exitCode !== null || child.signalCode !== null) return onDone();
+            child.once('exit', onDone);
+            child.once('close', onDone);
+          });
         } else {
           try { child.kill(); } catch {}
         }
@@ -1139,10 +1219,38 @@ export function createGuestWorkTransport({
       const signal = handover && process.platform !== 'win32' ? 'SIGUSR2' : 'SIGTERM';
       const child = detachedMuxChildren.get(runId);
       if (child && child.exitCode === null && child.signalCode === null) {
-        try { child.kill(signal); return true; } catch { return false; }
+        try {
+          trackStoppingMuxExit(child.__muxExitPromise || waitForPidExit(child.pid));
+          child.kill(signal);
+          return true;
+        } catch {
+          return false;
+        }
       }
       if (detachedMuxProcessMatches(pid, runId) !== true) return false;
-      try { process.kill(pid, signal); return true; } catch { return false; }
+      try {
+        trackStoppingMuxExit(waitForPidExit(pid));
+        process.kill(pid, signal);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async waitForDetachedMuxesStopped({ timeoutMs = 1500 } = {}) {
+      if (stoppingMuxExits.size === 0) return true;
+      const pending = [...stoppingMuxExits];
+      let timer = null;
+      try {
+        return await Promise.race([
+          Promise.allSettled(pending).then(() => true),
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(false), Math.max(50, timeoutMs));
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     },
     readFile(pairId, filePath, maxBytes = 131072, { spaceIdOverride, accountIdOverride } = {}) {
       return request('read', { path: filePath, maxBytes }, pairId, { spaceIdOverride, accountIdOverride });
@@ -1560,7 +1668,50 @@ if (isCliEntrypoint(process.argv[1], import.meta.url)) {
         // --max-lifetime-ms: the turn's own limit, from the hub (0 = an Unlimited turn: no fixed lifetime;
         // the hub stops this mux when the turn ends).
         const lifetimeArg = argv.includes('--max-lifetime-ms') ? Number(get('--max-lifetime-ms')) : NaN;
-        const handle = await runWorkerMcpMux({
+        const reportDir = argv.includes('--report-dir') ? get('--report-dir') : null;
+        let handle = null;
+        let reportWritten = false;
+        let stoppedBySignal = false;
+        let pendingSignalAction = null;
+        // M1 fix: write once, and only if the hub-created report directory already exists; never recreate a
+        // deleted stateDir after hub shutdown, uninstall, or test cleanup (skip silently on ENOENT).
+        const writeReport = (reason) => {
+          if (reportWritten || !reportDir || !path.isAbsolute(reportDir)) return;
+          reportWritten = true;
+          try {
+            if (!fs.existsSync(reportDir)) return;
+            const name = `${runId}${argv.includes('--adopt-channels') ? '-adopted' : ''}.json`;
+            const stats = typeof handle?.report === 'function' ? handle.report() : {};
+            fs.writeFileSync(path.join(reportDir, name), `${JSON.stringify({ at: new Date().toISOString(), exit: reason, ...stats })}\n`, { mode: 0o600 });
+          } catch {}
+        };
+        // Stopped by its owner at the end of the turn: close the channels and the backends it started.
+        const stopMux = () => {
+          stoppedBySignal = true;
+          if (!handle) {
+            pendingSignalAction = 'stop';
+            return;
+          }
+          handle.close();
+          writeReport('stopped');
+          setTimeout(() => process.exit(0), 2000).unref();
+        };
+        // Owner gone, or replaced by a new mux for the same run (handover): leave the run's channels open
+        // on the computer so the next mux can adopt them; closing them would end the CLI's Knowledge
+        // session. Backends see their stdin close and exit with this process.
+        const leaveChannelsOpen = (reason) => {
+          if (!handle) {
+            pendingSignalAction = reason;
+            return;
+          }
+          writeReport(reason);
+          process.exit(0);
+        };
+        // Register signal handlers BEFORE onReady announces {"ready":true} so an immediate SIGTERM/SIGUSR2
+        // from the hub can never hit Node's default signal handler before stopMux is installed.
+        process.once('SIGTERM', stopMux);
+        if (process.platform !== 'win32') process.once('SIGUSR2', () => leaveChannelsOpen('handover'));
+        handle = await runWorkerMcpMux({
           transport,
           pairId,
           runId,
@@ -1574,32 +1725,8 @@ if (isCliEntrypoint(process.argv[1], import.meta.url)) {
           adoptOrphanChannels: argv.includes('--adopt-channels'),
           onReady: () => { process.stdout.write('{"ready":true}\n'); },
         });
-        const reportDir = argv.includes('--report-dir') ? get('--report-dir') : null;
-        // M1 fix: write only if the hub-created report directory already exists; never recreate a deleted
-        // stateDir after hub shutdown, uninstall, or test cleanup (skip silently on ENOENT).
-        const writeReport = (reason) => {
-          if (!reportDir || !path.isAbsolute(reportDir)) return;
-          try {
-            if (!fs.existsSync(reportDir)) return;
-            const name = `${runId}${argv.includes('--adopt-channels') ? '-adopted' : ''}.json`;
-            fs.writeFileSync(path.join(reportDir, name), `${JSON.stringify({ at: new Date().toISOString(), exit: reason, ...handle.report() })}\n`, { mode: 0o600 });
-          } catch {}
-        };
-        // Stopped by its owner at the end of the turn: close the channels and the backends it started.
-        const stopMux = () => {
-          handle.close();
-          writeReport('stopped');
-          setTimeout(() => process.exit(0), 2000).unref();
-        };
-        // Owner gone, or replaced by a new mux for the same run (handover): leave the run's channels open
-        // on the computer so the next mux can adopt them; closing them would end the CLI's Knowledge
-        // session. Backends see their stdin close and exit with this process.
-        const leaveChannelsOpen = (reason) => {
-          writeReport(reason);
-          process.exit(0);
-        };
-        process.once('SIGTERM', stopMux);
-        if (process.platform !== 'win32') process.once('SIGUSR2', () => leaveChannelsOpen('handover'));
+        if (pendingSignalAction === 'stop') stopMux();
+        else if (pendingSignalAction) leaveChannelsOpen(pendingSignalAction);
         const ownerPid = argv.includes('--owner-pid') ? Number(get('--owner-pid')) : NaN;
         if (Number.isSafeInteger(ownerPid) && ownerPid > 0) {
           const ownerWatch = setInterval(() => {
@@ -1618,6 +1745,7 @@ if (isCliEntrypoint(process.argv[1], import.meta.url)) {
         }
         await handle.done;
         writeReport('ended');
+        if (stoppedBySignal) process.exit(0);
       } else {
         const scope = parseWorkerScopeFromEnv(process.env, {
           spaceId: argv.includes('--space-id') ? get('--space-id') : null,

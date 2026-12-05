@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,7 +11,7 @@ test('ps ownership protects a live hub and releases its claim while its PID is s
   skip: !['darwin', 'linux'].includes(process.platform), timeout: 30000,
 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-ps-owner-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   const module = new URL('../server/lib/state-directory-owner.mjs', import.meta.url);
   const setup = `
     import { claimStateDirectory } from ${JSON.stringify(module.href)};
@@ -25,7 +26,7 @@ test('ps ownership protects a live hub and releases its claim while its PID is s
     setInterval(() => {}, 1000);
   `, dir], { stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = once(owner, 'close');
-  t.after(async () => { owner.kill(); await closed; });
+  afterLifo(t, async () => { owner.kill(); await closed; });
   await Promise.race([
     once(owner.stdout, 'data').then(([chunk]) => assert.match(chunk.toString(), /claimed/)),
     closed.then(() => { throw new Error('Owner exited before claiming the directory'); }),

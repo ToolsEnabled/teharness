@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
@@ -38,7 +39,7 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function mkTempDir(t, prefix) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   return dir;
 }
 
@@ -107,7 +108,7 @@ async function startMockTeciServer(t, handler) {
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  afterLifo(t, () => new Promise((resolve) => server.close(resolve)));
   return {
     baseUrl: `http://127.0.0.1:${port}/api/v1/teci`,
     getRequests: () => requests,
@@ -718,7 +719,7 @@ test('Real-vs-Preview isolation, live hub /api/savings + /api/teci/{context-dige
     localLlmUrl: '',
     teciApiEnabled: true,
   });
-  t.after(() => prevHub.close());
+  afterLifo(t, () => prevHub.close());
   const { url: prevUrl } = await prevHub.listen();
   const prevDig = await (await fetch(`${prevUrl}/api/teci/context-digest`, {
     method: 'POST',
@@ -746,7 +747,7 @@ test('Real-vs-Preview isolation, live hub /api/savings + /api/teci/{context-dige
     localLlmUrl: '',
     teciApiEnabled: true,
   });
-  t.after(() => liveHub.close());
+  afterLifo(t, () => liveHub.close());
   const { url: liveUrl } = await liveHub.listen();
 
   // Set global 4n
@@ -833,7 +834,7 @@ test('Hosted toolsenabled.ai key gate on live hub: enforces 0n + key-required + 
   const dir = mkTempDir(t, 'teh-hosted-key-gate-');
   const savedKeyEnv = process.env.TECI_API_KEY;
   delete process.env.TECI_API_KEY;
-  t.after(() => {
+  afterLifo(t, () => {
     if (savedKeyEnv !== undefined) process.env.TECI_API_KEY = savedKeyEnv;
   });
 
@@ -847,7 +848,7 @@ test('Hosted toolsenabled.ai key gate on live hub: enforces 0n + key-required + 
     teciApiEnabled: true,
     probeVersionsOnStart: false,
   });
-  t.after(() => hub.close());
+  afterLifo(t, () => hub.close());
   const { url } = await hub.listen();
 
   // Save preferred 6n while no key is configured on hosted URL -> effective nodes MUST stay 0n!

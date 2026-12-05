@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import { buildQuotaSaverSplitPlan, packageSubtaskForTeci } from '../server/lib/fleet-teci-router.mjs';
 import { getFxOffloadProfile } from '../server/lib/fx-contract.mjs';
@@ -16,9 +18,15 @@ import {
   buildPreTurnDigestRequest,
   buildPreTurnInspectRequests,
   buildPreTurnLocalizationEnvelope,
+  collectSafeWorkspaceFiles,
+  formatPreInspectHint,
   readSafeLocalGitDiff,
+  readSafeSingleCodeFile,
   stripHubVaultGuidancePrefix,
 } from '../server/lib/teci-workspace-assist.mjs';
+
+const execFileAsync = promisify(execFile);
+const CLI_BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'teharness.mjs');
 import { createHarnessServer } from '../server/teharness-server.mjs';
 
 test('Saver localization budget scales cleanly to 320KB/96 files and exposes files map', () => {
@@ -596,5 +604,196 @@ test('Quota Saver auto-inspects top localized files when prompt omits explicit f
     assert.equal(autoModeReqs.length, 0, 'Auto mode should not auto-inspect unmentioned files');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.2.3 customer hardening: 401 revoked key, unreachable URL, offline savings read-only/key-gate, and live doctor diagnostics', async (t) => {
+  const savedKeyEnv = process.env.TECI_API_KEY;
+  delete process.env.TECI_API_KEY;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'teci-v023-cust-'));
+  const fakeHome = path.join(root, 'home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  const runBareCli = async (args, extraEnv = {}) => {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_BIN, ...args], {
+      env: {
+        PATH: process.platform === 'win32' ? (process.env.PATH || '') : '/usr/bin:/bin',
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        LANG: 'C.UTF-8',
+        TEHARNESS_DISABLE_REMOTE_PROBES: '1',
+        ...extraEnv,
+      },
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+    return { stdout, stderr };
+  };
+
+  const cleanups = [];
+  t.after(async () => {
+    for (const fn of cleanups.reverse()) {
+      try { await fn(); } catch { /* best-effort teardown */ }
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    if (savedKeyEnv !== undefined) process.env.TECI_API_KEY = savedKeyEnv;
+  });
+
+  // 1. Offline `teharness savings` on empty stateDir MUST NOT create files and MUST enforce hosted key gate
+  const emptyState = path.join(root, 'empty-state');
+  fs.mkdirSync(emptyState, { recursive: true });
+  const offZero = await runBareCli(['savings', '--port', '45993'], { TEHARNESS_STATE_DIR: emptyState });
+  assert.deepEqual(fs.readdirSync(emptyState), [], 'offline teharness savings must stay strictly read-only');
+  assert.match(offZero.stdout, /TECI API:\s+OFF \(0n/);
+
+  fs.writeFileSync(path.join(emptyState, 'telogins-local.json'), JSON.stringify({
+    version: 1,
+    apiUrl: 'https://toolsenabled.ai/api/v1/teci',
+    teciApiEnabled: true,
+    teciApiKey: null,
+    accounts: [{ id: 'acc-teci-api', provider: 'teci', authKind: 'byok-api', note: 'Opt-in keyless $0 TECI research preview' }],
+  }), { mode: 0o600 });
+  fs.writeFileSync(path.join(emptyState, 'harness-state.json'), JSON.stringify({
+    version: '0.2.2',
+    execMode: 'live-cli',
+    teciNodes: 16,
+    teciNodesSaved: 16,
+    activationLayer: { preset: 'saver' },
+    offloadPolicy: { mode: 'auto' },
+  }));
+  const offNoKey = await runBareCli(['savings', '--port', '45993'], { TEHARNESS_STATE_DIR: emptyState });
+  assert.match(offNoKey.stdout, /TECI API:\s+KEY REQUIRED \(0n/, 'offline savings must enforce hosted key gate');
+  const docNoKey = await runBareCli(['doctor', '--port', '45993'], { TEHARNESS_STATE_DIR: emptyState });
+  assert.match(docNoKey.stdout, /✗ TECI API Status:\s+key-required/);
+  assert.match(docNoKey.stdout, /required for hosted TECI/);
+  assert.doesNotMatch(docNoKey.stdout, /optional free-tier key/i);
+
+  // 2. Live hub + 401 revoked key (top-level string error + message)
+  const mock401 = http.createServer((req, res) => {
+    if (req.url?.endsWith('/health')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, status: 'ready', auth_required: true }));
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'invalid_api_key', message: 'API key revoked or invalid' }));
+  });
+  await new Promise((r) => mock401.listen(0, '127.0.0.1', r));
+  cleanups.push(async () => {
+    mock401.closeAllConnections?.();
+    await new Promise((r) => mock401.close(r));
+  });
+  const mock401Url = `http://127.0.0.1:${mock401.address().port}/api/v1/teci`;
+  const state401 = path.join(root, 'state-401');
+  fs.mkdirSync(state401, { recursive: true });
+  fs.writeFileSync(path.join(state401, 'telogins-local.json'), JSON.stringify({
+    version: 1,
+    apiUrl: mock401Url,
+    teciApiEnabled: true,
+    teciApiKey: ['teci', 'revoked', '112233445566'].join('_'),
+    accounts: [{ id: 'acc-teci-api', provider: 'teci', authKind: 'byok-api', note: 'Opt-in keyless $0 TECI research preview' }],
+  }), { mode: 0o600 });
+
+  const hub401 = createHarnessServer({
+    port: 0, host: '127.0.0.1', stateDir: state401, execMode: 'live-cli',
+    teciApiEnabled: true, apiUrl: mock401Url,
+    probeVersionsOnStart: false, skipAutoStartFleet: true, attachConnectors: false,
+  });
+  cleanups.push(() => hub401.close());
+  const { url: url401 } = await hub401.listen();
+
+  const mcp401 = await fetch(`${url401}/api/teci/mcp-call`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ tool: 'teci_eval_exact', objective: '2 + 2', taskClass: 'math-micro' }),
+  });
+  const mcp401Json = await mcp401.json();
+  assert.equal(mcp401.status, 401);
+  assert.equal(mcp401Json.reason, 'invalid_api_key', '401 with key sent must classify as invalid_api_key, not api_key_required');
+  assert.match(String(mcp401Json.message || ''), /revoked or invalid/i);
+
+  const st401 = await (await fetch(`${url401}/api/state`)).json();
+  assert.equal(st401.apiStatus, 'invalid-key');
+  const tl401 = await (await fetch(`${url401}/api/telogins`)).json();
+  const acc401 = tl401.accounts.find((a) => a.id === 'acc-teci-api');
+  assert.equal(acc401?.health, 'invalid-key', 'acc-teci-api must report invalid-key after 401');
+  assert.doesNotMatch(String(acc401?.note || ''), /keyless/i, 'stale keyless note must be migrated on load');
+
+  const sav401 = await (await fetch(`${url401}/api/savings`)).json();
+  assert.equal(sav401.apiStatus, 'invalid-key');
+  assert.equal(sav401.apiAuthError, 'invalid-key');
+  const savCli401 = await runBareCli(['savings', '--url', url401], { TEHARNESS_STATE_DIR: state401 });
+  assert.match(savCli401.stdout, /TECI API:\s+INVALID KEY/);
+  const docCli401 = await runBareCli(['doctor', '--url', url401], { TEHARNESS_STATE_DIR: state401 });
+  assert.match(docCli401.stdout, /✗ TECI API Status:\s+invalid-key/);
+  assert.match(docCli401.stdout, /rejected or revoked/i);
+
+  // 3. Live hub + unreachable TECI_API_URL
+  const stateDead = path.join(root, 'state-dead');
+  fs.mkdirSync(stateDead, { recursive: true });
+  const deadUrl = 'http://127.0.0.1:1/api/v1/teci';
+  const hubDead = createHarnessServer({
+    port: 0, host: '127.0.0.1', stateDir: stateDead, execMode: 'live-cli',
+    teciApiEnabled: true, apiUrl: deadUrl,
+    probeVersionsOnStart: false, skipAutoStartFleet: true, attachConnectors: false,
+  });
+  cleanups.push(() => hubDead.close());
+  const { url: urlDead } = await hubDead.listen();
+
+  const mcpDead = await fetch(`${urlDead}/api/teci/mcp-call`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ tool: 'teci_eval_exact', objective: '2 + 2', taskClass: 'math-micro' }),
+  });
+  assert.equal(mcpDead.status, 503);
+  const tlDead = await (await fetch(`${urlDead}/api/telogins`)).json();
+  assert.equal(tlDead.accounts.find((a) => a.id === 'acc-teci-api')?.health, 'unreachable');
+  const savDead = await (await fetch(`${urlDead}/api/savings`)).json();
+  assert.equal(savDead.teciApiReachable, false);
+  const savCliDead = await runBareCli(['savings', '--url', urlDead], { TEHARNESS_STATE_DIR: stateDead });
+  assert.match(savCliDead.stdout, /TECI API:\s+UNREACHABLE/);
+  const docCliDead = await runBareCli(['doctor', '--url', urlDead], { TEHARNESS_STATE_DIR: stateDead });
+  assert.match(docCliDead.stdout, /✗ TECI API Status:\s+offline-fallback/);
+  assert.match(docCliDead.stdout, /unreachable/i);
+});
+
+test('v0.2.3 D326 hardening: >1MB & >8MB dirty git diff, UTF-8 byte cap, XML attr escaping, and non-NUL binary filter', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'teci-v023-d326-'));
+  try {
+    // 1. Huge dirty git diff (1.65 MB -> bounded slice; >8.5 MB -> --stat fallback, never null)
+    const repo = path.join(root, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'dev@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Dev'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'big.mjs'), 'export const row = 0;\n');
+    execFileSync('git', ['add', 'big.mjs'], { cwd: repo });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+
+    // 1.65 MB dirty diff (> old 1MB maxBuffer)
+    fs.writeFileSync(path.join(repo, 'big.mjs'), 'export const row = "0123456789abcdef0123456789abcdef";\n'.repeat(30_000));
+    const medDiff = readSafeLocalGitDiff(repo, { maxChars: 140_000, deadlineMs: 4000 });
+    assert.ok(medDiff && medDiff.length > 1000 && medDiff.length <= 140_000, '1.65MB dirty diff must not silently drop to null');
+
+    // 9 MB huge dirty diff (> 8MB maxBuffer -> must fall back to --stat summary)
+    fs.writeFileSync(path.join(repo, 'big.mjs'), 'export const huge = "0123456789abcdef0123456789abcdef0123456789abcdef";\n'.repeat(130_000));
+    const hugeDiff = readSafeLocalGitDiff(repo, { maxChars: 140_000, deadlineMs: 4000 });
+    assert.ok(hugeDiff && hugeDiff.includes('--stat') && hugeDiff.includes('big.mjs'), '9MB dirty diff must fall back cleanly to --stat');
+
+    // 2. UTF-8 multi-byte cap + non-NUL binary filter
+    const ws = path.join(root, 'ws');
+    fs.mkdirSync(ws, { recursive: true });
+    fs.writeFileSync(path.join(ws, 'unicode.mjs'), `// ${'🚀'.repeat(10_000)}\nexport function calc() { return 42; }\n`);
+    fs.writeFileSync(path.join(ws, 'nonul-bin.mjs'), Buffer.from([0xff, 0xfe, 0x80, 0x81, 0x82, 0x83, 0x90, 0x91]));
+    fs.writeFileSync(path.join(ws, 'ok.mjs'), 'export const ok = 1;\n');
+    const col = collectSafeWorkspaceFiles(ws, { query: 'calc unicode nonul ok', maxFiles: 10, maxFileBytes: 28_000, maxTotalBytes: 320_000 });
+    assert.equal(col.files['nonul-bin.mjs'], undefined, 'non-NUL invalid-UTF-8 binary blob must be excluded from localization');
+    assert.equal(readSafeSingleCodeFile('nonul-bin.mjs', ws), null, 'non-NUL binary blob must be rejected by readSafeSingleCodeFile');
+    assert.ok(col.files['unicode.mjs'], 'valid UTF-8 multi-byte source file must remain included');
+    assert.ok(Buffer.byteLength(col.files['unicode.mjs'], 'utf8') <= 28_000, 'UTF-8 byte cap must be strictly enforced on multi-byte files');
+    assert.ok(!col.files['unicode.mjs'].includes('\uFFFD'), 'UTF-8 slicing must not split a multi-byte character');
+
+    // 3. XML attribute escaping in formatPreInspectHint
+    const hint = formatPreInspectHint('{"ok":true}', { file: 'a"b<c>&d.mjs', kind: 'js-ts-syntax', latencyMs: 4 });
+    assert.ok(hint && hint.includes('file="a&quot;b&lt;c&gt;&amp;d.mjs"'), `expected escaped XML attr, got: ${hint}`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -14,7 +15,7 @@ const BUNDLED_RUNTIME = path.join(ROOT, 'server', 'vendor', 'fleet', 'runtime');
 function tempDir(t, prefix) {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   fs.chmodSync(dir, 0o700);
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   return dir;
 }
 
@@ -37,7 +38,7 @@ function recordedRuntime(stateDir) {
 
 function bridge(t, stateDir, fleetCli) {
   const b = createFleetHubBridge({ stateDir, enabled: true, fleetCli, connectConfig: {} });
-  t.after(() => b.stop().catch(() => {}));
+  afterLifo(t, () => b.stop().catch(() => {}));
   return b;
 }
 

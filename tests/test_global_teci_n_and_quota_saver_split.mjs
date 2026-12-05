@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -37,7 +38,7 @@ const contractPreflight = require('../server/vendor/fleet/runtime/tools/contract
 
 const mkTempDir = (t, prefix = 'teh-fleet-n-') => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterLifo(t, () => rmDirResilient(dir));
   return dir;
 };
 
@@ -62,7 +63,7 @@ async function startMockTeciServer(t, handler) {
     }
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
+  afterLifo(t, () => server.close());
   return `http://127.0.0.1:${server.address().port}/api/v1/teci`;
 }
 
@@ -654,7 +655,7 @@ test('POST /api/fleet plan-split and submit-split work end-to-end on the TEHarne
     probeVersionsOnStart: false,
     readResources: healthyResources,
   });
-  t.after(() => harness.close());
+  afterLifo(t, () => harness.close());
   const { url } = await harness.listen();
   const post = async (p, body) => (await fetch(`${url}${p}`, {
     method: 'POST',

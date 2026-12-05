@@ -260,6 +260,9 @@ export function buildSavingsSnapshot({
       teciApiActive: apiActive,
       teciApiKeyMissing: Boolean(state?.teciApiKeyMissing),
       teciApiSignupUrl: String(state?.teciApiSignupUrl || 'https://toolsenabled.ai/account/#teci-api'),
+      apiStatus: typeof state?.apiStatus === 'string' ? state.apiStatus : null,
+      apiAuthError: typeof state?.apiAuthError === 'string' ? state.apiAuthError : null,
+      teciApiReachable: typeof state?.teciApiReachable === 'boolean' ? state.teciApiReachable : null,
       teciNodes: effectiveNodes,
       teciNodesSaved: savedNodes,
       teciNodesActive: activeNodes,
@@ -326,6 +329,9 @@ export function buildSavingsSnapshot({
     teciApiActive: apiActive,
     teciApiKeyMissing: Boolean(state?.teciApiKeyMissing),
     teciApiSignupUrl: String(state?.teciApiSignupUrl || 'https://toolsenabled.ai/account/#teci-api'),
+    apiStatus: typeof state?.apiStatus === 'string' ? state.apiStatus : null,
+    apiAuthError: typeof state?.apiAuthError === 'string' ? state.apiAuthError : null,
+    teciApiReachable: typeof state?.teciApiReachable === 'boolean' ? state.teciApiReachable : null,
     teciNodes: effectiveNodes,
     teciNodesSaved: savedNodes,
     teciNodesActive: activeNodes,
@@ -371,11 +377,16 @@ export function formatCliSavingsStatus(snapshot, { json = false } = {}) {
   if (json) return JSON.stringify(snapshot, null, 2);
   if (!snapshot || typeof snapshot !== 'object') return 'TECI Savings: unavailable';
   const r = snapshot.real || {};
-  const nodeLine = snapshot.teciApiActive
-    ? `ON (${snapshot.teciNodesActive}/${snapshot.teciNodes}n active · preset ${snapshot.preset})`
-    : (snapshot.teciApiKeyMissing
-        ? `KEY REQUIRED (0n · free key at ${snapshot.teciApiSignupUrl || 'https://toolsenabled.ai/account/#teci-api'})`
-        : `OFF (0n · saved ${snapshot.teciNodesSaved}n)`);
+  const signupUrl = snapshot.teciApiSignupUrl || 'https://toolsenabled.ai/account/#teci-api';
+  const nodeLine = (snapshot.apiAuthError === 'invalid-key' || snapshot.apiStatus === 'invalid-key')
+    ? `INVALID KEY (rejected/revoked — refresh free key at ${signupUrl})`
+    : (!snapshot.teciApiActive && (snapshot.teciApiKeyMissing || snapshot.apiStatus === 'key-required'))
+        ? `KEY REQUIRED (0n · free key at ${signupUrl})`
+        : (snapshot.teciApiActive && (snapshot.teciApiReachable === false || snapshot.apiStatus === 'offline-fallback'))
+            ? `UNREACHABLE (0/${snapshot.teciNodes}n · endpoint offline, falling back to frontier CLI)`
+            : (snapshot.teciApiActive
+                ? `ON (${snapshot.teciNodesActive}/${snapshot.teciNodes}n active · preset ${snapshot.preset})`
+                : `OFF (0n · saved ${snapshot.teciNodesSaved}n)`);
   if (snapshot.preview) {
     return [
       'TEHarness Savings Status [PREVIEW — simulated mode, real savings isolated at $0.00]',
