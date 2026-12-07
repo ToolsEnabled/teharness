@@ -59,7 +59,7 @@ async function nativeRuntime() {
   return configured || fallbackRuntimeDir();
 }
 
-export async function signInBrowser(flow, scope, { observeOnly = false, fillAllowed = true } = {}) {
+export async function signInBrowser(flow, scope, { observeOnly = false, fillAllowed = true, openCard = null } = {}) {
   const { cardId, account } = flow;
   if (!/^[a-f0-9]{32}$/.test(cardId) || !/^[a-zA-Z0-9_-]{1,120}$/.test(flow.id || '') ||
       (account && !allowedAccount(account)) || flow.workspaceId !== scope.workspaceId || flow.vaultScope !== scope.vaultScope)
@@ -75,7 +75,10 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
     if (!prepared || req.workspace !== (scope.workspaceId || 'local') || req.assisted !== true)
       return state(cardId, 'unavailable');
     if (await fs.stat(path.join(dir, 'closed')).then(() => true, () => false)) return state(cardId, 'unavailable');
-    if (!observeOnly) await exec('python3', [host, 'open-sign-in', cardId], { timeout: 75000, maxBuffer: 8192 });
+    if (!observeOnly) {
+      if (typeof openCard === 'function') await openCard(cardId, dir);
+      else await exec('python3', [host, 'open-sign-in', cardId], { timeout: 75000, maxBuffer: 8192 });
+    }
     let claim;
     const call = (action, value) => cardCall(dir, account, action, value, claim);
     const observe = async (waitForChange = false) => {
@@ -93,12 +96,14 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
     const relayStatus = () => passkeyAllowed
       ? readHardwareFidoRelay(vaultEnvironment(scope))
       : { connected: false, device: null, operationPending: false, completedOperations: 0 };
-    const project = result => {
+    const preferredMethod = ['session', 'passkey', 'password', 'sso'].includes(flow.preferredMethod || flow.lastSuccessfulMethod)
+      ? (flow.preferredMethod || flow.lastSuccessfulMethod) : null;
+    const project = (result, method = null) => {
       if (result.state === 'signed_in' && allowedAccount(result.account) && (!account || account === result.account)) {
         const actual = new URL(result.url);
         if (sameSiteOrigin(actual.origin, expected.origin) && !actual.username && !actual.password && !actual.search && !actual.hash &&
             actual.pathname.length <= 1024 && /^\/[\w./%~-]*$/.test(actual.pathname)) {
-          return { state: 'signed_in', cardId, account: result.account, url: actual.href };
+          return { state: 'signed_in', cardId, account: result.account, url: actual.href, ...(method ? { method } : {}) };
         }
       }
       if (result.state === 'passkey') {
@@ -146,11 +151,16 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
       sameSiteOrigin(new URL(r.url).origin, expected.origin) && (anywhere ? r.accountShown === true : r.accountInChrome === true)
       ? { state: 'signed_in', account, url: r.url } : r;
     let result = shownAccount(await observe(), false);
+    if (result.state === 'signed_in') return project(result, 'session');
     if (result.state === 'passkey') {
       result = await maybeTriggerPasskey(result);
-      return project(result);
+      return project(result, result.state === 'signed_in' ? 'passkey' : null);
     }
-    if (observeOnly || !fillAllowed || ['signed_in','wrong_account','challenge'].includes(result.state)) return project(result);
+    const hasFillableFields = r => (r.state === 'login_required' || r.state === 'challenge') && Boolean(r.username || r.password);
+    if (observeOnly || result.state === 'wrong_account') return project(result);
+    if (result.state === 'challenge' && !(fillAllowed && account && flow.hasLogin && hasFillableFields(result))) return project(result);
+    // D352 Step 2: even when no login is stored in TEVault, visit/enter the sign-in screen
+    // first to probe whether the site supports passkey (NFC security key) or passwordless auth.
     if (result.state === 'unverified') {
       const entry = await call('enter');
       if (entry.state === 'navigating') {
@@ -165,7 +175,24 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
         if (result.state === 'loading') result = { state: 'unverified' };
       }
     }
-    if (result.state !== 'login_required' || !account || !flow.hasLogin) return project(result);
+    if (result.state === 'signed_in') return project(result, 'session');
+    if (result.state === 'passkey') {
+      result = await maybeTriggerPasskey(result);
+      return project(result, result.state === 'signed_in' ? 'passkey' : null);
+    }
+    // D352 Step 2: when NO TEVault login is stored OR the login's preferred/last-successful
+    // method is passkey, try the site's passkey/security-key option FIRST.
+    if (result.state === 'login_required' && result.hasPasskey && (!flow.hasLogin || preferredMethod === 'passkey')) {
+      const relay = relayStatus();
+      if (passkeyAllowed && relay.connected) {
+        const pkRes = await maybeTriggerPasskey({ state: 'passkey', hasTrigger: result.hasTrigger !== false });
+        return project(pkRes, pkRes.state === 'signed_in' ? 'passkey' : null);
+      }
+      if (!flow.hasLogin) {
+        return project({ state: 'passkey', hasTrigger: result.hasTrigger !== false });
+      }
+    }
+    if (!fillAllowed || !hasFillableFields(result) || !account || !flow.hasLogin) return project(result);
     const isolated = scope.vaultDir && scope.workspaceId && scope.vaultScope === 'workspace:' + scope.workspaceId;
     const bindings = (process.env.TEHARNESS_SIGN_IN_CONNECTOR_WORKSPACE_ID || process.env.TEHARNESS_OWNER_WORKSPACE_ID || '')
       .split(',').map(s => s.trim()).filter(Boolean);
@@ -173,7 +200,7 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
       (scope.ownerVaultAllowed === true || bindings.includes(scope.workspaceId));
     // An externally configured vault executable is a different custody provider.
     // Never read the local default store on its behalf.
-    if (!(isolated || owner) || process.env.TEHARNESS_TEVAULT_BIN) return state(cardId, 'login_required');
+    if (!(isolated || owner) || process.env.TEHARNESS_TEVAULT_BIN) return project(result);
     const reservation = await call('claim');
     if (reservation.state !== 'claimed' || !reservation.token) return project(result);
     claim = reservation.token;
@@ -184,7 +211,7 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
       attachExistingTab: async ({ site }) => site !== flow.site ? null : ({
         facts: async () => {
           const now = await call('observe');
-          return { url: now.state === 'login_required' ? expected.href : 'about:blank' };
+          return { url: hasFillableFields(now) ? expected.href : 'about:blank' };
         },
         fill: async (field, value) => {
           if (!['username','password'].includes(field)) return 'no-field';
@@ -207,12 +234,20 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
         throw e;
       }
       result = await observe();
+      let filledPassword = false;
       // One username step, then at most one password submission. Persist the
       // attempt before either action, including across server restarts.
-      for (let step = 0; step < 2 && result.state === 'login_required'; step++) {
+      for (let step = 0; step < 2 && hasFillableFields(result); step++) {
         if (!result.password && step > 0) break;
-        if (result.username && !await fill('username')) break;
-        if (result.password && !await fill('password')) break;
+        if (result.username && result.usernameMatches !== true && !await fill('username')) break;
+        if (result.password && !filledPassword) {
+          if (!await fill('password')) break;
+          filledPassword = true;
+        }
+        if (result.state === 'challenge' || result.canSubmit === false) {
+          result = await observe();
+          break;
+        }
         if ((await call('submit')).state !== 'submitted') break;
         const submittedPassword = result.password;
         await delay(300);
@@ -230,8 +265,12 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
           break;
         }
       }
-      if (result.state === 'passkey') result = await maybeTriggerPasskey(result);
-      return project(result);
+      let usedPasskey = false;
+      if (result.state === 'passkey') {
+        usedPasskey = true;
+        result = await maybeTriggerPasskey(result);
+      }
+      return project(result, result.state === 'signed_in' ? (usedPasskey ? 'passkey' : 'password') : null);
     } finally { await vault.closeAll(); await call('release').catch(() => {}); }
   } catch { return state(cardId, 'unavailable'); }
 }

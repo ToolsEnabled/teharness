@@ -1,15 +1,15 @@
 // TECI decides membership and handles file operations in the chosen workspace.
 // Catalogs are private to the requesting client and never enter the hub snapshot.
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { effectiveUserHomeDir } from './state-migration.mjs';
 
 const require = createRequire(import.meta.url);
 const empty = () => ({ workspaces: [] });
 
 export function localTesiProfile(directory = process.env.TEHARNESS_TESI_PROFILE_DIR ||
-    path.join(os.homedir(), '.local', 'state', 'tesi-local-app', 'owner')) {
+    path.join(effectiveUserHomeDir(), '.local', 'state', 'tesi-local-app', 'owner')) {
   // The private installer publishes the selected OS profile and listening port here.
   try {
     const st = fs.lstatSync(directory);

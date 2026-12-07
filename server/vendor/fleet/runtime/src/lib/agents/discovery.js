@@ -13,6 +13,7 @@
  */
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { spawnHidden } = require('../proc/hidden-spawn');
@@ -36,97 +37,336 @@ function readEndpoints(file = ENDPOINTS_FILE) {
   return parsed;
 }
 
-const MACOS_FALLBACK_CLI_SET = new Set(['codex', 'agy', 'claude', 'grok', 'gemini']);
+const FALLBACK_CLI_SET = new Set(['codex', 'agy', 'claude', 'grok', 'gemini']);
 const MACOS_DEFAULT_SYSTEM_BIN_DIRS = Object.freeze(['/opt/homebrew/bin', '/usr/local/bin']);
+const LINUX_DEFAULT_SYSTEM_BIN_DIRS = Object.freeze(['/usr/local/bin']);
+const LINUX_DEFAULT_OPT_DIRS = Object.freeze(['/opt']);
+const LINUX_DEFAULT_USR_SHARE_DIRS = Object.freeze(['/usr/share']);
+const SEMVER_DIR_RE = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 
-/** macOS app-bundle & standard non-login-shell CLI fallback candidates (consulted only on darwin after PATH misses). */
-function macosCliFallbackCandidates(command, env = {}, options = {}) {
+function isPlatformAbs(p, platform) {
+  if (typeof p !== 'string') return false;
+  const t = p.trim();
+  if (!t) return false;
+  return path.isAbsolute(t) || (platform === 'win32' && path.win32.isAbsolute(t));
+}
+
+function readEnvStr(env, key, platform) {
+  if (!env || typeof env !== 'object') return '';
+  if (Object.hasOwn(env, key) && typeof env[key] === 'string') return env[key];
+  if (platform === 'win32') {
+    const low = key.toLowerCase();
+    for (const k of Object.keys(env)) {
+      if (k.toLowerCase() === low && typeof env[k] === 'string') return env[k];
+    }
+  }
+  return '';
+}
+
+function readEnvAbs(env, key, platform) {
+  const v = readEnvStr(env, key, platform).trim();
+  return isPlatformAbs(v, platform) ? v : '';
+}
+
+function listSemverSubdirsDesc(dir) {
+  let entries;
+  try { entries = fs.readdirSync(dir); } catch { return []; }
+  const parse = (s) => {
+    const m = SEMVER_DIR_RE.exec(String(s || ''));
+    if (!m) return null;
+    return { major: Number(m[1]) || 0, minor: Number(m[2] ?? 0) || 0, patch: Number(m[3] ?? 0) || 0, pre: m[4] || null };
+  };
+  return entries
+    .filter(name => typeof name === 'string' && SEMVER_DIR_RE.test(name))
+    .sort((a, b) => {
+      const pa = parse(a), pb = parse(b);
+      if (pb.major !== pa.major) return pb.major - pa.major;
+      if (pb.minor !== pa.minor) return pb.minor - pa.minor;
+      if (pb.patch !== pa.patch) return pb.patch - pa.patch;
+      if (!pa.pre && pb.pre) return -1;
+      if (pa.pre && !pb.pre) return 1;
+      return String(b).localeCompare(String(a));
+    })
+    .slice(0, 16);
+}
+
+function isContainedInRoot(realTarget, realRoot, platform) {
+  if (!realTarget || !realRoot) return false;
+  const t = platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+  const r = platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+  const pref = r.endsWith(path.sep) ? r : `${r}${path.sep}`;
+  return t.startsWith(pref);
+}
+
+const ISOLATED_SEAT_HOME_RE = /[\\/](?:\.local[\\/]share[\\/][A-Za-z0-9._-]+[\\/]homes|\.telogins[\\/](?:accounts|seats))(?:[\\/]|$)/;
+
+/** Cross-platform consumer app-bundle & user-tool CLI fallback candidates (strictly AFTER PATH misses, bare-PATH hermetic). */
+function isFencedSandboxPath(env, homeDir) {
+  if (!homeDir || !env || typeof env !== 'object') return false;
+  if (!Object.prototype.hasOwnProperty.call(env, 'PATH') || typeof env.PATH !== 'string') return false;
+  const rawPath = env.PATH.trim();
+  if (!rawPath) return true;
+  const entries = rawPath.split(':').map((s) => s.trim()).filter(Boolean);
+  if (!entries.length) return true;
+  const normHome = path.resolve(homeDir);
+  return entries.every((e) => {
+    const norm = path.resolve(e);
+    return norm === normHome || norm.startsWith(normHome + '/');
+  });
+}
+
+function nestedHostRealHome(homeDir, platform, allowHostSys) {
+  if (!homeDir || !allowHostSys || platform !== process.platform) return null;
+  if (!ISOLATED_SEAT_HOME_RE.test(homeDir)) return null;
+  try {
+    const realHome = os.userInfo().homedir;
+    if (realHome && homeDir.startsWith(realHome + '/') && homeDir !== realHome) return realHome;
+  } catch { /* ignore */ }
+  return null;
+}
+
+function platformCliFallbackCandidates(command, env = {}, options = {}) {
   const platform = options.platform || process.platform;
-  if (platform !== 'darwin' || !MACOS_FALLBACK_CLI_SET.has(command)) return [];
-  const homeDir = typeof env?.HOME === 'string' && path.isAbsolute(env.HOME.trim()) ? env.HOME.trim() : '';
-  const hasExplicitSysApps = options.systemApplicationsDir !== undefined || Array.isArray(options.applicationsDirs);
-  const hasExplicitSysBins = Array.isArray(options.systemBinDirs);
-  if (!homeDir && !hasExplicitSysApps && !hasExplicitSysBins) return [];
+  if (!FALLBACK_CLI_SET.has(command)) return [];
 
   const candidates = [];
   const seen = new Set();
   const push = (candidate, contentsDir = null) => {
-    if (typeof candidate !== 'string' || !candidate || !path.isAbsolute(candidate) || seen.has(candidate)) return;
+    if (typeof candidate !== 'string' || !candidate || !isPlatformAbs(candidate, platform) || seen.has(candidate)) return;
     seen.add(candidate);
     candidates.push({ candidate, contentsDir });
   };
 
-  const rawAppDirs = Array.isArray(options.applicationsDirs)
-    ? options.applicationsDirs
-    : (options.systemApplicationsDir !== undefined
-        ? [options.systemApplicationsDir]
-        : (homeDir ? ['/Applications'] : []));
-  const allAppDirs = rawAppDirs
-    .filter(d => typeof d === 'string' && d.trim() && path.isAbsolute(d.trim()))
-    .map(d => d.trim());
-  if (homeDir) allAppDirs.push(path.join(homeDir, 'Applications'));
+  if (platform === 'darwin') {
+    const homeDir = readEnvAbs(env, 'HOME', 'darwin');
+    const hasExplicitSysApps = options.systemApplicationsDir !== undefined || Array.isArray(options.applicationsDirs);
+    const hasExplicitSysBins = Array.isArray(options.systemBinDirs);
+    if (!homeDir && !hasExplicitSysApps && !hasExplicitSysBins) return [];
 
-  if (command === 'codex') {
-    for (const appsDir of allAppDirs) {
-      const contentsDir = path.join(appsDir, 'Codex.app', 'Contents');
-      push(path.join(contentsDir, 'Resources', 'codex'), contentsDir);
+    const allowHostSys = Boolean(homeDir) && !isFencedSandboxPath(env, homeDir);
+    const rawAppDirs = Array.isArray(options.applicationsDirs)
+      ? options.applicationsDirs
+      : (options.systemApplicationsDir !== undefined
+          ? [options.systemApplicationsDir]
+          : (allowHostSys ? ['/Applications'] : []));
+    const allAppDirs = rawAppDirs
+      .filter(d => typeof d === 'string' && isPlatformAbs(d, 'darwin'))
+      .map(d => d.trim());
+    if (homeDir) allAppDirs.push(path.join(homeDir, 'Applications'));
+
+    if (command === 'codex') {
+      for (const appsDir of allAppDirs) {
+        const contentsDir = path.join(appsDir, 'Codex.app', 'Contents');
+        push(path.join(contentsDir, 'Resources', 'codex'), contentsDir);
+        push(path.join(contentsDir, 'Resources', 'app.asar.unpacked', 'codex'), contentsDir);
+      }
+      if (homeDir) push(path.join(homeDir, 'Library', 'Application Support', 'Codex', 'bin', 'codex'));
+    } else if (command === 'claude') {
+      if (homeDir) {
+        const ccDir = path.join(homeDir, 'Library', 'Application Support', 'Claude', 'claude-code');
+        for (const ver of listSemverSubdirsDesc(ccDir)) push(path.join(ccDir, ver, 'claude'), ccDir);
+      }
+      for (const appsDir of allAppDirs) {
+        const contentsDir = path.join(appsDir, 'Claude.app', 'Contents');
+        push(path.join(contentsDir, 'Helpers', 'claude'), contentsDir);
+      }
+      if (homeDir) push(path.join(homeDir, '.claude', 'local', 'claude'));
+    } else if (command === 'agy') {
+      for (const appsDir of allAppDirs) {
+        const contentsDir = path.join(appsDir, 'Antigravity.app', 'Contents');
+        push(path.join(contentsDir, 'Resources', 'app', 'bin', 'agy'), contentsDir);
+        push(path.join(contentsDir, 'Resources', 'app', 'bin', 'antigravity'), contentsDir);
+        push(path.join(contentsDir, 'Resources', 'agy'), contentsDir);
+      }
+      if (homeDir) {
+        push(path.join(homeDir, 'Library', 'Application Support', 'Antigravity', 'bin', 'agy'));
+        push(path.join(homeDir, 'Library', 'Application Support', 'Antigravity', 'bin', 'antigravity'));
+        push(path.join(homeDir, '.antigravity', 'antigravity', 'bin', 'agy'));
+        push(path.join(homeDir, '.antigravity', 'bin', 'agy'));
+      }
     }
-  } else if (command === 'agy') {
-    for (const appsDir of allAppDirs) {
-      const contentsDir = path.join(appsDir, 'Antigravity.app', 'Contents');
-      push(path.join(contentsDir, 'Resources', 'app', 'bin', 'agy'), contentsDir);
-      push(path.join(contentsDir, 'Resources', 'app', 'bin', 'antigravity'), contentsDir);
-      push(path.join(contentsDir, 'Resources', 'agy'), contentsDir);
+
+    if (homeDir) {
+      push(path.join(homeDir, '.local', 'bin', command));
+      push(path.join(homeDir, '.npm-global', 'bin', command));
+      push(path.join(homeDir, '.bun', 'bin', command));
+      push(path.join(homeDir, '.volta', 'bin', command));
+      const nvmDir = path.join(homeDir, '.nvm', 'versions', 'node');
+      for (const ver of listSemverSubdirsDesc(nvmDir)) push(path.join(nvmDir, ver, 'bin', command), nvmDir);
+    }
+    const darwinRealHome = nestedHostRealHome(homeDir, 'darwin', allowHostSys);
+    if (darwinRealHome) {
+      push(path.join(darwinRealHome, '.local', 'bin', command));
+      if (command === 'agy') push(path.join(darwinRealHome, '.antigravity', 'bin', 'agy'));
+    }
+    const sysBinDirs = hasExplicitSysBins ? options.systemBinDirs : (allowHostSys ? MACOS_DEFAULT_SYSTEM_BIN_DIRS : []);
+    for (const dir of sysBinDirs) {
+      if (typeof dir !== 'string' || !isPlatformAbs(dir, 'darwin')) continue;
+      push(path.join(dir.trim(), command));
+    }
+    return candidates;
+  }
+
+  if (platform === 'win32') {
+    const userProfile = readEnvAbs(env, 'USERPROFILE', 'win32');
+    const localAppData = readEnvAbs(env, 'LOCALAPPDATA', 'win32');
+    const appData = readEnvAbs(env, 'APPDATA', 'win32');
+    if (!userProfile && !localAppData && !appData) return [];
+
+    const programsDir = localAppData ? path.join(localAppData, 'Programs') : '';
+    if (command === 'claude') {
+      if (appData) {
+        const ccDir = path.join(appData, 'Claude', 'claude-code');
+        for (const ver of listSemverSubdirsDesc(ccDir)) push(path.join(ccDir, ver, 'claude.exe'), ccDir);
+      }
+      if (localAppData) {
+        const acDir = path.join(localAppData, 'AnthropicClaude');
+        push(path.join(acDir, 'claude.exe'), acDir);
+        push(path.join(programsDir, 'claude-code', 'claude.exe'), programsDir);
+      }
+      if (userProfile) push(path.join(userProfile, '.local', 'bin', 'claude.exe'));
+      if (appData) push(path.join(appData, 'npm', 'claude.cmd'));
+      if (userProfile) push(path.join(userProfile, '.bun', 'bin', 'claude.exe'));
+    } else if (command === 'codex') {
+      if (localAppData) {
+        push(path.join(programsDir, 'Codex', 'resources', 'codex.exe'), programsDir);
+        push(path.join(programsDir, 'Codex', 'codex.exe'), programsDir);
+      }
+      if (userProfile) push(path.join(userProfile, '.local', 'bin', 'codex.exe'));
+      if (appData) push(path.join(appData, 'npm', 'codex.cmd'));
+      if (userProfile) push(path.join(userProfile, '.bun', 'bin', 'codex.exe'));
+    } else if (command === 'agy') {
+      if (localAppData) {
+        const agyDir = path.join(programsDir, 'Antigravity', 'resources', 'app', 'bin');
+        push(path.join(agyDir, 'agy.cmd'), programsDir);
+        push(path.join(agyDir, 'agy.exe'), programsDir);
+        push(path.join(agyDir, 'antigravity.cmd'), programsDir);
+        push(path.join(localAppData, 'agy', 'bin', 'agy.exe'));
+        push(path.join(localAppData, 'agy', 'bin', 'agy.cmd'));
+        push(path.join(localAppData, 'Antigravity', 'bin', 'agy.exe'));
+        push(path.join(localAppData, 'Antigravity', 'bin', 'agy.cmd'));
+      }
+      if (userProfile) {
+        push(path.join(userProfile, '.antigravity', 'bin', 'agy.exe'));
+        push(path.join(userProfile, '.antigravity', 'bin', 'agy.cmd'));
+        push(path.join(userProfile, '.local', 'bin', 'agy.exe'));
+        push(path.join(userProfile, '.local', 'bin', 'agy.cmd'));
+      }
+      if (appData) {
+        push(path.join(appData, 'npm', 'agy.cmd'));
+        push(path.join(appData, 'npm', 'antigravity.cmd'));
+      }
+    } else if (command === 'gemini' || command === 'grok') {
+      if (userProfile) {
+        push(path.join(userProfile, '.local', 'bin', `${command}.exe`));
+        push(path.join(userProfile, '.local', 'bin', `${command}.cmd`));
+      }
+      if (appData) push(path.join(appData, 'npm', `${command}.cmd`));
+      if (userProfile) push(path.join(userProfile, '.bun', 'bin', `${command}.exe`));
+    }
+    return candidates;
+  }
+
+  if (platform === 'linux') {
+    const homeDir = readEnvAbs(env, 'HOME', 'linux');
+    const hasExplicitOpt = Array.isArray(options.optDirs);
+    const hasExplicitShare = Array.isArray(options.usrShareDirs);
+    const hasExplicitSysBins = Array.isArray(options.systemBinDirs);
+    if (!homeDir && !hasExplicitOpt && !hasExplicitShare && !hasExplicitSysBins) return [];
+
+    const allowHostSys = Boolean(homeDir) && !isFencedSandboxPath(env, homeDir);
+    const optDirs = (hasExplicitOpt ? options.optDirs : (allowHostSys ? LINUX_DEFAULT_OPT_DIRS : []))
+      .filter(d => typeof d === 'string' && isPlatformAbs(d, 'linux'))
+      .map(d => d.trim());
+    const usrShareDirs = (hasExplicitShare ? options.usrShareDirs : (allowHostSys ? LINUX_DEFAULT_USR_SHARE_DIRS : []))
+      .filter(d => typeof d === 'string' && isPlatformAbs(d, 'linux'))
+      .map(d => d.trim());
+
+    if (command === 'claude') {
+      if (homeDir) {
+        const ccDir = path.join(homeDir, '.config', 'Claude', 'claude-code');
+        for (const ver of listSemverSubdirsDesc(ccDir)) push(path.join(ccDir, ver, 'claude'), ccDir);
+        push(path.join(homeDir, '.claude', 'local', 'claude'));
+      }
+    } else if (command === 'codex') {
+      for (const optDir of optDirs) {
+        const codexRoot = path.join(optDir, 'Codex');
+        push(path.join(codexRoot, 'resources', 'codex'), codexRoot);
+      }
+    } else if (command === 'agy') {
+      for (const optDir of optDirs) {
+        const agyRoot = path.join(optDir, 'Antigravity');
+        push(path.join(agyRoot, 'resources', 'app', 'bin', 'agy'), agyRoot);
+        push(path.join(agyRoot, 'resources', 'app', 'bin', 'antigravity'), agyRoot);
+      }
+      for (const shareDir of usrShareDirs) {
+        const shareRoot = path.join(shareDir, 'antigravity');
+        push(path.join(shareRoot, 'resources', 'app', 'bin', 'agy'), shareRoot);
+        push(path.join(shareRoot, 'resources', 'app', 'bin', 'antigravity'), shareRoot);
+      }
+      if (homeDir) {
+        push(path.join(homeDir, '.antigravity', 'antigravity', 'bin', 'agy'));
+        push(path.join(homeDir, '.antigravity', 'bin', 'agy'));
+      }
+    }
+
+    if (homeDir) push(path.join(homeDir, '.local', 'bin', command));
+    const linuxRealHome = nestedHostRealHome(homeDir, 'linux', allowHostSys);
+    if (linuxRealHome) {
+      push(path.join(linuxRealHome, '.local', 'bin', command));
+      if (command === 'agy') push(path.join(linuxRealHome, '.antigravity', 'bin', 'agy'));
+    }
+    const sysBinDirs = hasExplicitSysBins ? options.systemBinDirs : (allowHostSys ? LINUX_DEFAULT_SYSTEM_BIN_DIRS : []);
+    for (const dir of sysBinDirs) {
+      if (typeof dir !== 'string' || !isPlatformAbs(dir, 'linux')) continue;
+      push(path.join(dir.trim(), command));
     }
     if (homeDir) {
-      push(path.join(homeDir, '.antigravity', 'antigravity', 'bin', 'agy'));
-      push(path.join(homeDir, '.antigravity', 'bin', 'agy'));
+      push(path.join(homeDir, '.npm-global', 'bin', command));
+      push(path.join(homeDir, '.bun', 'bin', command));
+      push(path.join(homeDir, '.volta', 'bin', command));
+      const nvmDir = path.join(homeDir, '.nvm', 'versions', 'node');
+      for (const ver of listSemverSubdirsDesc(nvmDir)) push(path.join(nvmDir, ver, 'bin', command), nvmDir);
     }
-  } else if (command === 'claude') {
-    if (homeDir) push(path.join(homeDir, '.claude', 'local', 'claude'));
+    return candidates;
   }
 
-  if (homeDir) {
-    push(path.join(homeDir, '.local', 'bin', command));
-    push(path.join(homeDir, '.npm-global', 'bin', command));
-    push(path.join(homeDir, '.bun', 'bin', command));
-  }
-  const sysBinDirs = hasExplicitSysBins ? options.systemBinDirs : (homeDir ? MACOS_DEFAULT_SYSTEM_BIN_DIRS : []);
-  for (const dir of sysBinDirs) {
-    if (typeof dir !== 'string' || !dir.trim() || !path.isAbsolute(dir.trim())) continue;
-    push(path.join(dir.trim(), command));
-  }
-  return candidates;
+  return [];
 }
 
-/** The first executable named `command` on the environment's PATH (or macOS app/user/brew fallback), or null. */
+/** The first executable named `command` on the environment's PATH (or cross-platform consumer app/user fallback), or null. */
 function findOnPath(command, env = process.env, options = {}) {
   const platform = options.platform || process.platform;
-  const delim = platform === 'win32' ? ';' : ':';
-  const dirs = String(env?.PATH || '').split(delim).filter(dir => dir && path.isAbsolute(dir));
+  const windows = platform === 'win32';
+  const delim = windows ? ';' : ':';
+  const pathVal = readEnvStr(env, 'PATH', platform);
+  const dirs = String(pathVal || '').split(delim)
+    .map(dir => (windows ? dir.replace(/^"(.*)"$/, '$1') : dir).trim())
+    .filter(dir => dir && isPlatformAbs(dir, platform));
+  const exts = windows && !path.extname(command) ? ['.exe', '.com', '.cmd', '.bat'] : [''];
   for (const dir of dirs) {
-    const candidate = path.join(dir, command);
-    try {
-      const stat = fs.statSync(candidate);
-      if (!stat.isFile()) continue;
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch { /* not here */ }
+    for (const ext of exts) {
+      const candidate = path.join(dir, command + ext);
+      try {
+        const stat = fs.statSync(candidate);
+        if (!stat.isFile()) continue;
+        if (!windows) fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      } catch { /* not here */ }
+    }
   }
-  for (const { candidate, contentsDir } of macosCliFallbackCandidates(command, env, options)) {
+  for (const { candidate, contentsDir } of platformCliFallbackCandidates(command, env, options)) {
     try {
       if (contentsDir) {
-        const lstat = fs.lstatSync(candidate);
-        if (lstat.isSymbolicLink()) {
-          const realTarget = fs.realpathSync(candidate);
-          const realRoot = fs.realpathSync(contentsDir);
-          const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
-          if (!realTarget.startsWith(rootPrefix)) continue;
-        }
+        fs.lstatSync(candidate);
+        const realTarget = fs.realpathSync(candidate);
+        const realRoot = fs.realpathSync(contentsDir);
+        if (!isContainedInRoot(realTarget, realRoot, platform)) continue;
       }
       const stat = fs.statSync(candidate);
       if (!stat.isFile()) continue;
-      fs.accessSync(candidate, fs.constants.X_OK);
+      if (!windows) fs.accessSync(candidate, fs.constants.X_OK);
+      else if (!/\.(exe|com|cmd|bat)$/i.test(candidate)) continue;
       return candidate;
     } catch { /* not here */ }
   }

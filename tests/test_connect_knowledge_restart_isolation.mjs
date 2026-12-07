@@ -531,3 +531,116 @@ test('D321: queued continuation on paired Connect computer waits for reconnect i
     return submits.length >= 1 && l?.queue?.count === 0 && l?.messages.some((m) => String(m.text || '').includes('d321-recovered-ok'));
   }, { label: 'D321 held continuation drains and completes once peer reconnects' });
 });
+
+// ---------------------------------------------------------------------------
+// 5. SAB-05 / SAB-C12 (U20/D350): startup empty Connect catalog + pairId/deviceId alias + automatic reconnect resume
+// ---------------------------------------------------------------------------
+test('SAB-05 / SAB-C12: hub restart holds queued Connect lead with pairId/deviceId alias while catalog is empty and auto-resumes when peer reconnects', { timeout: 60000 }, async (t) => {
+  const bag = makeBag(t);
+  const stateDir = bag.tempDir('th-sab05-grace-');
+  const localWorkDir = bag.tempDir('th-sab05-local-');
+  const winDeviceId = 'device-win-iso';
+  const extraRemoteFolder = 'C:\\Work\\IsoExtraAlias';
+  const control = { state: 'offline', emptyCatalog: true, delayMs: 0 };
+  const broker = makeBroker(control);
+  await new Promise((resolve) => broker.listen(0, '127.0.0.1', resolve));
+  bag.add(() => new Promise((resolve) => { broker.closeAllConnections?.(); broker.close(() => resolve()); }));
+  const brokerUrl = `http://127.0.0.1:${broker.address().port}`;
+  const tokenFile = path.join(stateDir, 'broker-token.json');
+  fs.writeFileSync(tokenFile, JSON.stringify({ token: 'sab05-token' }), { mode: 0o600 });
+  const connectConfig = { brokerUrl, tokenFile, localName: 'test-host' };
+
+  const submits = [];
+  const transport = {
+    async call(pairId, method, args = {}) {
+      if (method === 'submit') {
+        const id = `ctr_sab05_${submits.length + 1}`;
+        submits.push({ pairId, contractId: id });
+        return { contractId: id, status: 'in_progress', revision: 1 };
+      }
+      if (method === 'inspect') {
+        return { contractId: args.contractId, status: 'completed', revision: 2, reportedOutcome: { items: [{ text: 'sab05-auto-recovered-ok' }] } };
+      }
+      return { ok: true };
+    },
+  };
+
+  const seededState = {
+    version: 1,
+    execMode: 'live-cli',
+    resumeOnRestart: true,
+    activeLeadId: 'lead-sab05',
+    workspaces: [{
+      id: 'ws-sab05',
+      name: 'Sab05AliasWS',
+      path: localWorkDir,
+      computerId: winDeviceId,
+      knowledgeMode: 'isolated',
+      computers: [
+        { computerId: 'local', allowWorkers: true },
+        { computerId: winDeviceId, allowWorkers: true },
+      ],
+      folders: [
+        { computerId: 'local', path: localWorkDir },
+        { computerId: winDeviceId, path: REMOTE_FOLDER },
+        { computerId: winDeviceId, path: extraRemoteFolder },
+      ],
+    }],
+    leads: [{
+      id: 'lead-sab05',
+      name: 'Win Grace Alias Lead',
+      provider: 'claude',
+      model: 'claude-opus-4-6',
+      mode: 'ACT',
+      status: 'ready',
+      workspaceId: 'ws-sab05',
+      workspace: extraRemoteFolder,
+      computerId: PAIR_ID,
+      messages: [{ id: 'm_u_sab05_1', role: 'user', text: 'Continue after restart once peer reconnects', at: new Date().toISOString() }],
+      workers: [],
+      queue: [{
+        id: 'q_sab05_1',
+        userId: 'm_u_sab05_1',
+        text: 'Continue after restart once peer reconnects',
+        at: new Date().toISOString(),
+        attempt: 1,
+        execMode: 'live-cli',
+        route: { provider: 'claude', computerId: PAIR_ID, workspaceId: 'ws-sab05', workspace: extraRemoteFolder, accountId: null, customProviderId: null },
+      }],
+    }],
+  };
+  fs.writeFileSync(path.join(stateDir, 'harness-state.json'), JSON.stringify(seededState, null, 2), { mode: 0o600 });
+
+  const hub = createHarnessServer({
+    stateDir, port: 0, execMode: 'live-cli', enableFleetHub: false,
+    readResources: healthyResources, localLlmUrl: 'http://127.0.0.1:1',
+    detectCliOnPath: () => ({ installed: false }),
+    connectStartupGraceMs: 20_000,
+    connectConfig, directConnectWorkTransport: transport,
+  });
+  bag.add(async () => { try { await hub.close(); } catch {} });
+  const { url } = await hub.listen();
+
+  // While broker returns emptyCatalog=true, turn MUST stay visibly queued (never falsely skipped as permission-removed!)
+  const heldLead = await until(async () => {
+    const { data } = await apiJson(url, '/api/state');
+    const l = data.leads.find((x) => x.id === 'lead-sab05');
+    return l?.queue?.count === 1 && /Waiting for .* to reconnect\./.test(String(l.queue.previews?.[0]?.statusLine || '')) ? l : null;
+  }, { label: 'SAB-05 queued continuation held while Connect catalog is empty' });
+  assert.equal(heldLead.messages.some((m) => String(m.text || '').includes('Workspace permission for this computer was removed')), false);
+
+  // Stay offline for 800ms to confirm startup grace does not prematurely expire or skip
+  await sleep(800);
+  const stillHeld = (await apiJson(url, '/api/state')).data.leads.find((x) => x.id === 'lead-sab05');
+  assert.equal(stillHeld?.queue?.count, 1);
+  assert.equal(stillHeld.messages.some((m) => String(m.text || '').includes('Workspace permission for this computer was removed')), false);
+
+  // Now bring Connect peer online WITHOUT manual refresh -> startup retry timer MUST automatically re-query & resume!
+  control.emptyCatalog = false;
+  control.state = 'connected';
+  await until(async () => {
+    const { data } = await apiJson(url, '/api/state');
+    const l = data.leads.find((x) => x.id === 'lead-sab05');
+    return submits.length >= 1 && l?.queue?.count === 0 && l?.messages.some((m) => String(m.text || '').includes('sab05-auto-recovered-ok'));
+  }, { timeoutMs: 12000, label: 'SAB-05 auto-resume on peer reconnect via startup grace timer' });
+});

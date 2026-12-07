@@ -1,16 +1,21 @@
 {
   "name": "knowledge",
-  "version": "1.8.6",
+  "version": "1.9.5",
   "license": "MIT",
   "source": "https://github.com/ToolsEnabled/knowledge",
   "sourceCommit": "68cdc6ee5ac7dee4c8e7021c54ed054b7390dda9",
   "sha256": {
-    "knowledge.py": "89b598f74fb5abee3b05cd4196158abf27861522d8252e0376b203d22fcc1d33",
-    "knowledge_rules.py": "1e84d7940e8040c69eba3121601d5bf8afc085f86a293c84354367e944c7fc11",
-    "memory_layer.py": "abeec2d4fe52e2bb9fb643b8f24fbf266ad28137a41f26d74585c8cafb35fa3d",
+    "knowledge.py": "1944dfd51f16b79dc8de82bcbc15303871de3d9d4c19a638d9479ee07723f28e",
+    "knowledge_rules.py": "fec9fac1676b3352a96c017dedaf683af7143e1f42b17769ba64caf11abbd1cc",
+    "memory_layer.py": "3c9b9eaacae86782d6a85eeb77aa869f236a07144c6b0503339dd4f8c74195a4",
     "rules.json": "3854f5a392ab0914e14d2f37ab1a3906cc2b74ad61f3577f904df9016c216d97"
   },
-  "localPatches": [
-    "knowledge.py: GIT_SSH_COMMAND adds StrictHostKeyChecking=yes, ForwardAgent=no, ForwardX11=no, ClearAllForwardings=yes, PermitLocalCommand=no (TEHarness security batch 2026-12-05; upstream the same change)"
+  "changes": [
+    "1.9.0: 12,500-token CURRENT size-budget enforcement, RESTRUCTURE_REQUIRED write refusal, age_out to <slug>-history graveyard, 4000B non-rule entry cap, vendor-safe MCP response paging",
+    "1.9.1: Moved/split/merged/aged-out entries keep stored text byte-for-byte verbatim; provenance and neutralized citations rendered at read time via display_text",
+    "1.9.2: Cross-platform file locking (fcntl/msvcrt/atomic fallback) and cross-platform git subprocess handling in knowledge.py and memory_layer.py; hardened GIT_SSH_COMMAND; age_out graveyard_read redirect; RAM efficiency (lazy history, streaming active blob & graveyard search, bounded LRU caches, compact search index)",
+    "1.9.3: Rule-heavy brief budget deadlock fix (enforce 8,000-token non-rule cap with budgetNotice when protected kind=rule entries alone exceed 12,500 tokens and 0 stale candidates remain; protect newest substantive notes and latest reorganize pointers from self-age-out loops; dry_run budget validation)",
+    "1.9.4: Codex / short-cap MCP client view=\"orient\" 24,000-byte UTF-8 response budget (detected via initialize.params.clientInfo.name or KNOWLEDGE_ORIENT_MAX_BYTES env override), UTF-8-safe slicing with exact post-render byte safety cap and clean hasMore/nextCall pagination, preserving 48,000-byte default for Claude/Antigravity/default clients and explicit caller limit overrides",
+    "1.9.5: Fresh rule rendering & provenance-backed rule filing: restore authoritative OWNER RULES IN FORCE headers; strip QUOTE NOT FOUND / quote not checked / Verify unchecked distrust banners and Filed by unknown noise while keeping quoteVerified in structured audit metadata; cleanly label reviewed, reviewed+owner-approved, and unreviewed entries; allow clean operational kind=\"rule\" entries citing verifiable owner provenance (capture filename, structured provenance, Owner + YYYY-MM-DD + session/source/prior entry, or optional clean quote) with optional owner_approved flag while rejecting ungrounded rules and tampered local spool captures"
   ]
 }

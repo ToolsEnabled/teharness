@@ -47,14 +47,17 @@ import {
   normalizeTeciEffort,
 } from './model-catalog.mjs';
 import { fleetPolicy } from './parallelism.mjs';
-import { stampLimitStoppedReceipt } from './subscription-limits.mjs';
+import { creditNoticeMatchesModel, stampLimitStoppedReceipt } from './subscription-limits.mjs';
 import {
+  agyModelCapacityFailure,
   codexFailure,
   continuationPrompt,
+  corruptedSessionFailure,
   failoverRoute,
   makeSubscriptionWait,
   nextSubscriptionModel,
   reportSubscriptionFailure,
+  transientProviderFailure,
 } from './subscription-continuation.mjs';
 import { recoveryPrompt, trimWorkerHistory } from './restart-recovery.mjs';
 import { createTurnDeadline, WAITING_FOR_APPROVAL, withApprovalNotices } from './approvals.mjs';
@@ -74,7 +77,7 @@ export function validateEffortForModel(model, rawEffort) {
     return { ok: false, error: 'invalid_model', message: 'Model was not found in the catalog.' };
   }
   if (rawEffort === undefined || rawEffort === null) {
-    return { ok: true, effort: effectiveEffort(model, null) };
+    return { ok: true, effort: effectiveEffort(model, model?.inferredEffort || null) };
   }
   if (typeof rawEffort !== 'string') {
     return { ok: false, error: 'invalid_effort', message: 'Effort must be a string or null.' };
@@ -84,7 +87,7 @@ export function validateEffortForModel(model, rawEffort) {
     return { ok: true, effort: normalizeTeciEffort(trimmed, model.defaultEffort || TECI_DEFAULT_EFFORT) };
   }
   if (!trimmed || trimmed.toLowerCase() === 'auto') {
-    return { ok: true, effort: effectiveEffort(model, null) };
+    return { ok: true, effort: effectiveEffort(model, model?.inferredEffort || null) };
   }
   const allowed = Array.isArray(model.efforts) ? model.efforts : [];
   if (allowed.length === 0) {
@@ -104,12 +107,32 @@ export function validateEffortForModel(model, rawEffort) {
   return { ok: true, effort: trimmed };
 }
 
+const WORKER_VENDOR_ALIASES = Object.freeze({
+  agy: 'antigravity',
+  gemini: 'antigravity',
+  antigravity: 'antigravity',
+  claude: 'claude',
+  codex: 'codex',
+  grok: 'grok',
+  ollama: 'ollama',
+  teci: 'teci',
+  auto: 'auto',
+});
+
+function normalizeWorkerVendorAlias(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return WORKER_VENDOR_ALIASES[trimmed.toLowerCase()] || trimmed;
+}
+
 export function createWorkerRunner({
   computersStore,
   teloginsStore,
   apiClient,
   instanceProviders,
   resolveModel,
+  inferProviderFromModel = null,
   expandLocalPath,
   detectCliOnPath,
   recordObservedMetrics,
@@ -149,9 +172,11 @@ export function createWorkerRunner({
   admit,
   onWorkerNotice,
   onTeloginsChange = null,
+  getWorkspaceAllowedAccountIds = () => null,
   buildWorkerCapabilities = null,
   spawnImpl,
   runImpl,
+  resolveCliCommand = null,
 }) {
   const activeWorkers = new Map(); // workerId -> { leadId, worker, driver, timers, cancelled }
 
@@ -358,8 +383,11 @@ export function createWorkerRunner({
       if (!pressure || request.explicit) onWorkerTerminal(lead, targetWorker);
     }
     if (pressure && stopped && !request.explicit) {
-      targetWorker.usage = entry?.driver?.getUsage() || targetWorker.usage;
-      if (targetWorker.usage) recordCliUsage(lead, targetWorker.usage);
+      const drvUsage = entry?.driver?.getUsage();
+      if (drvUsage && (drvUsage.inputTokens || drvUsage.outputTokens || drvUsage.cachedTokens)) {
+        targetWorker.usage = drvUsage;
+        recordCliUsage(lead, drvUsage, targetWorker.provider);
+      }
       const next = targetWorker.restartDispatch?.pending ? ' It will retry when memory returns.' : '';
       onWorkerNotice(lead, targetWorker, 'worker_resource_paused', `${reason}.${next}`);
       if (!targetWorker.restartDispatch?.pending) {
@@ -440,7 +468,19 @@ export function createWorkerRunner({
     if (wait && activeWorkers.has(retained.id)) return null;
     const parentRoute = previousWorker ? previousWorker.parentRoute : (retained?.parentRoute ?? getLeadRoute(lead));
     const chooseByPriority = wait?.chooseByPriority === true;
-    const vendorChoice = retained?.vendorChoice || String(body.provider || '').trim() || lead.provider;
+    const rawBodyProvider = normalizeWorkerVendorAlias(body.provider);
+    const inferredModelProvider = (!rawBodyProvider || rawBodyProvider === 'auto')
+      && typeof body.model === 'string' && body.model.trim()
+      && typeof inferProviderFromModel === 'function'
+      ? (() => {
+          const cand = normalizeWorkerVendorAlias(inferProviderFromModel(body.model) || '');
+          return cand && cand !== 'teci' && cand !== 'te' && instanceProviders[cand] ? cand : '';
+        })()
+      : '';
+    const effectiveBodyProvider = (rawBodyProvider && rawBodyProvider !== 'auto')
+      ? rawBodyProvider
+      : (inferredModelProvider || rawBodyProvider);
+    const vendorChoice = retained?.vendorChoice || effectiveBodyProvider || lead.provider;
     const auto = vendorChoice === 'auto';
     const requestedTeciApi = body.kind === 'teci-api';
     const teciApiEnabled = teloginsStore.isTeciApiEnabled();
@@ -477,15 +517,17 @@ export function createWorkerRunner({
         && workerPlacementAllowed(lead, previousWorker.computerId, previousWorker.folder)));
     if (!placementAllowed()) return { ok: false, status: 400, error: 'worker_computer_not_allowed' };
 
+    const workspaceAllowedIds = () => (typeof getWorkspaceAllowedAccountIds === 'function' ? getWorkspaceAllowedAccountIds(workspaceId) : null);
     const pickContinuation = (provider, excludeIds = [], probeUnknown = false) => teloginsStore.subscriptionContinuation(computerId, {
       provider,
       providers: availableSubscriptionVendors(computerId),
       excludeIds,
       probeUnknown,
+      allowedAccountIds: workspaceAllowedIds(),
     });
     const resumePick = wait ? pickContinuation(chooseByPriority ? null : wait.requestedProvider, [], Date.parse(wait.retryAt) <= Date.now()) : null;
     if (wait && !resumePick.account && !(wait.allowDefault && Date.parse(wait.resetsAt || wait.retryAt) <= Date.now()
-      && !teloginsStore.pickCliAccount(wait.fromProvider, null, computerId).known
+      && !teloginsStore.pickCliAccount(wait.fromProvider, null, computerId, { allowedAccountIds: workspaceAllowedIds() }).known
       && availableSubscriptionVendors(computerId).includes(wait.fromProvider))) return null;
     if (resumePick && !resumePick.provider) resumePick.provider = wait.fromProvider;
 
@@ -493,6 +535,7 @@ export function createWorkerRunner({
     const balanced = auto && !wait ? teloginsStore.pickBalancedCliAccount(computerId, {
       providers: execMode === 'live-cli' ? availableSubscriptionVendors(computerId) : undefined,
       reserve: true,
+      allowedAccountIds: workspaceAllowedIds(),
     }) : null;
     if (balanced && !balanced.account && execMode !== 'live-cli') {
       return { ok: false, status: 409, error: 'no_usable_subscription',
@@ -501,15 +544,17 @@ export function createWorkerRunner({
     const requestedProvider = wait?.requestedProvider || (auto ? (balanced?.provider || lead.provider) : vendorChoice);
     if (auto) body = { ...body, provider: requestedProvider };
 
-    let provider = lead.provider;
+    let provider = inferredModelProvider || lead.provider;
     if (body.provider !== undefined && body.provider !== null && String(body.provider).trim() !== '') {
-      const reqProv = String(body.provider).trim();
+      const reqProv = (rawBodyProvider === 'auto' && inferredModelProvider)
+        ? inferredModelProvider
+        : normalizeWorkerVendorAlias(body.provider);
       if (!instanceProviders[reqProv]) {
         return {
           ok: false,
           status: 400,
           error: 'unknown_provider',
-          message: `Unknown vendor "${reqProv}". Choose claude, codex, antigravity, grok, or ollama.`,
+          message: `Unknown vendor "${String(body.provider).trim()}". Choose claude, codex, antigravity, grok, or ollama.`,
         };
       }
       provider = reqProv;
@@ -539,7 +584,7 @@ export function createWorkerRunner({
       }
       effort = effCheck.effort;
     } else {
-      const inherited = (sameProviderAsLead && resolvedModel.id === lead.model) ? lead.effort : null;
+      const inherited = resolvedModel.inferredEffort || ((sameProviderAsLead && resolvedModel.id === lead.model) ? lead.effort : null);
       effort = effectiveEffort(resolvedModel, inherited);
     }
     const speedTier = effectiveSpeedTier(resolvedModel, typeof body.speedTier === 'string'
@@ -548,7 +593,7 @@ export function createWorkerRunner({
 
     let accountId = retained?.accountId || null;
     if (!retained && Object.prototype.hasOwnProperty.call(body, 'accountId')) {
-      const accCheck = teloginsStore.validateCliAccount(provider, body.accountId, computerId);
+      const accCheck = teloginsStore.validateCliAccount(provider, body.accountId, computerId, { allowedAccountIds: workspaceAllowedIds() });
       if (!accCheck.ok) {
         return { ok: false, status: 400, error: accCheck.error, message: accCheck.message };
       }
@@ -599,6 +644,8 @@ export function createWorkerRunner({
     const autoSaverCandidate = Boolean(
       !requestedTeciApi
       && !body._skipAutoTeci
+      && body.reach !== true
+      && body.reachRouted !== true
       && teciAllowedByPolicy
       && activationPreset !== 'frontier'
       && autoAllowedByTx
@@ -645,13 +692,26 @@ export function createWorkerRunner({
 
     const leadFleet = getFleetPolicy(lead);
     const parallelism = leadFleet.mode;
+    const isReachWorker = body.reach === true
+      || body.reachRouted === true
+      || previousWorker?.reach === true
+      || previousWorker?.reachRouted === true;
     // A cross-computer reach step is the lead's own single step, not delegation: it runs in Fleet Off too.
-    if (parallelism === 'off' && body.reach !== true) {
+    if (parallelism === 'off' && !isReachWorker) {
+      const offMessage = `This lead has Fleet set to Off (0 subagents/workers). Switch Fleet to Standard, Efficient-Fast, or Max-Ship to delegate work.`;
+      if (previousWorker || retained) {
+        const pending = previousWorker || retained;
+        if (pending.statusLine !== offMessage) {
+          pending.statusLine = offMessage;
+          saveState();
+          broadcast('state');
+        }
+      }
       return {
         ok: false,
         status: 429,
         error: 'parallelism_limit',
-        message: `This lead has Fleet set to Off (0 subagents/workers). Switch Fleet to Standard, Efficient-Fast, or Max-Ship to delegate work.`,
+        message: offMessage,
       };
     }
     // No count limit per lead: Fleet Off refuses above, Native admits one worker through the hub budget below,
@@ -753,7 +813,10 @@ export function createWorkerRunner({
       } else if (provider !== 'ollama' || auto) {
         initialPick = balanced?.account && !accountId
           ? { ...teloginsStore.pickCliAccount(provider, balanced.account.id, computerId), provider }
-          : { ...teloginsStore.pickCliAccount(provider, accountId, computerId, { reserve: true, affinityId: previousWorker?.computerId === computerId ? previousWorker.cliSession?.accountId : null }), provider };
+          : { ...teloginsStore.pickCliAccount(provider, accountId, computerId, { model: resolvedModel.id, reserve: true, affinityId: previousWorker?.computerId === computerId ? previousWorker.cliSession?.accountId : null }), provider };
+        if (initialPick.modelUnavailable) {
+          return {ok:false, status:409, error:'subscription_model_unavailable', message:'The selected Claude subscriptions do not include this model.'};
+        }
         if (initialPick.limitedAccount || initialPick.allLimited || initialPick.needsSignIn || (auto && !initialPick.account)) {
           const limited = initialPick.limitedAccount || initialPick.soonestReset;
           initialLimit = {
@@ -769,8 +832,10 @@ export function createWorkerRunner({
           return {
             ok: false,
             status: 400,
-            error: 'subscription_unavailable',
-            message: `No enabled ${prov.name} subscription is available on ${computerName}. Enable one in TELogins or choose Automatic.`,
+            error: initialPick.workspaceRestricted ? 'account_not_in_workspace' : 'subscription_unavailable',
+            message: initialPick.workspaceRestricted
+              ? `No ${prov.name} subscription is enabled for this workspace's TELogins isolation policy (/isolation) on ${computerName}.`
+              : `No enabled ${prov.name} subscription is available on ${computerName}. Enable one in TELogins or choose Automatic.`,
           };
         }
       }
@@ -786,12 +851,12 @@ export function createWorkerRunner({
     }
     if (previousWorker && !previousWorker.restartDispatch?.pending) return { ok: false, error: 'recovery_cancelled' };
     const cwd = isRemote ? folder : resolvedLocalDir;
-    const savedSession = previousWorker?.computerId === computerId ? previousWorker.cliSession : null;
+    let savedSession = previousWorker?.computerId === computerId ? previousWorker.cliSession : null;
     if (savedSession && previousWorker.status !== 'connection-lost' && (savedSession.provider !== provider || savedSession.computerId !== computerId
         || savedSession.cwd !== cwd || savedSession.accountId !== (initialPick.account?.id || null))) {
       return { ok: false, error: 'saved_worker_session_unavailable' };
     }
-    const accInfo = teloginsStore.describeLeadAccount(provider, accountId, computerId, computerName);
+    const accInfo = teloginsStore.describeLeadAccount(provider, accountId, computerId, computerName, {model:resolvedModel.id});
     const wid = continuing?.id || `w_${crypto.randomBytes(3).toString('hex')}`;
     const startedAt = Date.now();
     const isPreview = !callTeciApi && execMode !== 'live-cli';
@@ -801,7 +866,9 @@ export function createWorkerRunner({
       parentRoute,
       parentReplyId: delegation?.parentReplyId || null,
       dispatchSource: delegation ? 'lead' : 'operator',
+      ...(body.reach === true ? { reach: true } : {}),
       ...(body.reachRouted === true ? { reachRouted: true, reachRound: Number(body.reachRound) || 0 } : {}),
+      ...(body.pinComputer === true || body.reach === true || body.reachRouted === true ? { pinComputer: true } : {}),
       name: callTeciApi
         ? `teci-api-${wid.slice(-3)}`
         : (isPreview ? `preview-worker-${wid.slice(-3)}` : `worker-${computerId}-${wid.slice(-3)}`),
@@ -854,6 +921,9 @@ export function createWorkerRunner({
           kind: callTeciApi ? 'teci-api' : undefined,
           title: promptTitle, objective, provider, model: resolvedModel.id, effort, speedTier, accountId,
           computerId, folder, mode,
+          ...(body.reach === true ? { reach: true } : {}),
+          ...(body.reachRouted === true ? { reachRouted: true, reachRound: Number(body.reachRound) || 0 } : {}),
+          ...(body.pinComputer === true || body.reach === true || body.reachRouted === true ? { pinComputer: true } : {}),
           touchedFiles: Array.isArray(body.touchedFiles) ? body.touchedFiles : [],
           checks: Array.isArray(body.checks) ? body.checks : undefined,
         },
@@ -885,7 +955,10 @@ export function createWorkerRunner({
     const grant = !isPreview && !callTeciApi && DRIVER_SPECS[launchProvider]?.bin
       ? admit({ computerId, workspaceId, kind: 'worker' }) : null;
     const slotKey = `direct:${wid}`;
-    const reachOutsideFleet = body.reach === true && leadFleet.mode === 'off';
+    const reachOutsideFleet = body.reach === true
+      || body.reachRouted === true
+      || previousWorker?.reach === true
+      || previousWorker?.reachRouted === true;
     const budget = !callTeciApi && !reachOutsideFleet && (!grant || grant.ok)
       ? fleetBudget?.claim(slotKey, { nativeFallback: true }) : null;
     // Enforce this lead's own per-lead Fleet cap (e.g. Native = 1 or custom <N>f) even when another lead
@@ -914,6 +987,14 @@ export function createWorkerRunner({
       return { ok: false, status: 400, error: 'teci_api_disabled', message: 'TECI API is off (0n). Enable TECI API to run TECI workers.' };
     }
     if (slotWait && !teciSlotWait && (isPreview || leadFleet.mode === 'native' || leadFleet.mode === 'off')) {
+      if (previousWorker || retained) {
+        const pending = previousWorker || retained;
+        if (pending.statusLine !== slotWait.message) {
+          pending.statusLine = slotWait.message;
+          saveState();
+          broadcast('state');
+        }
+      }
       return { ok: false, status: 429, error: 'parallelism_limit', message: slotWait.message };
     }
     if (waitForCapacity) {
@@ -1029,6 +1110,7 @@ export function createWorkerRunner({
         prompt: hostedPrompt,
         contract: { ...routing.preflight, objective: hostedPrompt },
         mode: 'teci-api',
+        effort,
         includePreview: true,
         maxTokens: Number.isInteger(Number(body.maxTokens)) ? Number(body.maxTokens) : 4096,
         taskClass: localReadPackage?.taskClass || routing.taskClass,
@@ -1208,11 +1290,35 @@ export function createWorkerRunner({
     let totalUsage = w.usage;
     const addUsage = (usage) => {
       if (!usage || (!usage.inputTokens && !usage.outputTokens && !usage.cachedTokens)) return;
-      recordCliUsage(lead, usage);
+      let delta = {
+        inputTokens: Number(usage.inputTokens) || 0,
+        outputTokens: Number(usage.outputTokens) || 0,
+        cachedTokens: Number(usage.cachedTokens) || 0,
+      };
+      const curTid = w.cliSession?.threadId || savedSession?.threadId || null;
+      if (activeProvider === 'antigravity' && curTid) {
+        const prevAgy = w.agyCumulativeUsage?.threadId === curTid ? w.agyCumulativeUsage : null;
+        if (prevAgy && (prevAgy.outputTokens > 0 || prevAgy.cachedTokens > 0)
+          && delta.outputTokens >= prevAgy.outputTokens && delta.cachedTokens >= prevAgy.cachedTokens) {
+          delta = {
+            inputTokens: Math.max(0, delta.inputTokens - (prevAgy.inputTokens || 0)),
+            outputTokens: Math.max(0, delta.outputTokens - (prevAgy.outputTokens || 0)),
+            cachedTokens: Math.max(0, delta.cachedTokens - (prevAgy.cachedTokens || 0)),
+          };
+        }
+        w.agyCumulativeUsage = {
+          threadId: curTid,
+          inputTokens: prevAgy ? Math.max(prevAgy.inputTokens || 0, Number(usage.inputTokens) || 0) : (Number(usage.inputTokens) || 0),
+          outputTokens: prevAgy ? Math.max(prevAgy.outputTokens || 0, Number(usage.outputTokens) || 0) : (Number(usage.outputTokens) || 0),
+          cachedTokens: prevAgy ? Math.max(prevAgy.cachedTokens || 0, Number(usage.cachedTokens) || 0) : (Number(usage.cachedTokens) || 0),
+        };
+      }
+      if (!delta.inputTokens && !delta.outputTokens && !delta.cachedTokens) return;
+      recordCliUsage(lead, delta, activeProvider);
       totalUsage = {
-        inputTokens: (totalUsage?.inputTokens || 0) + (usage.inputTokens || 0),
-        outputTokens: (totalUsage?.outputTokens || 0) + (usage.outputTokens || 0),
-        cachedTokens: (totalUsage?.cachedTokens || 0) + (usage.cachedTokens || 0),
+        inputTokens: (totalUsage?.inputTokens || 0) + delta.inputTokens,
+        outputTokens: (totalUsage?.outputTokens || 0) + delta.outputTokens,
+        cachedTokens: (totalUsage?.cachedTokens || 0) + delta.cachedTokens,
       };
       w.usage = totalUsage;
     };
@@ -1377,6 +1483,17 @@ export function createWorkerRunner({
       const modelEffort = effectiveEffort(model, matchesRequested ? (wait?.effort ?? effort) : null);
       const modelSpeedTier = effectiveSpeedTier(model, matchesRequested ? (wait?.speedTier ?? speedTier) : null);
       const cliModelId = provider === 'ollama' ? (teloginsStore.getByoLocalModel() || model.id) : launchModelId(model, modelEffort);
+      if (provider === 'claude') {
+        const pin = previousWorker?.cliSession?.accountId || (!from && matchesRequested ? accountId : null);
+        const selection = teloginsStore.pickCliAccount(provider, pin, computerId, {
+          model:cliModelId, affinityId:picked.account?.id, excludeIds:[...triedAccountIds],
+          probeUnknown:Boolean(wait && from === wait && Date.parse(wait.retryAt) <= Date.now()),
+        });
+        if (selection.modelUnavailable || (selection.known && !selection.account) || (pin && !selection.account)) {
+          return finalizeWorker({ok:false, error:'No enabled Claude subscription is available for this model.'});
+        }
+        picked = {...picked, account:selection.account};
+      }
       const cliEffort = model.effortInModelId ? undefined : (modelEffort || undefined);
       let attemptPrompt = previousWorker && !queuedWorker ? recoveryPrompt(objective) : objective;
       Object.assign(w, { provider, model: model.id, modelLabel: model.label, effort: modelEffort });
@@ -1412,6 +1529,7 @@ export function createWorkerRunner({
         : {};
       const reachWords = workerPromptSuffix(lead, w) || '';
       const driver = createCliDriver(provider, {
+        ...(!isRemote && typeof resolveCliCommand === 'function' && resolveCliCommand(provider) ? { command: resolveCliCommand(provider) } : {}),
         onSpawn(proc) {
           trackWorkerProcess(wid, entry, proc);
           trackCli(wid)(proc);
@@ -1424,6 +1542,7 @@ export function createWorkerRunner({
         threadId: ['antigravity', 'grok', 'codex'].includes(provider) ? priorThread : undefined,
         cwd,
         delegationEnv: workerCap.env,
+        disableSubagents: Boolean(workerCap.disableSubagents || leadFleet.mode === 'off' || w.leafReach === true),
         isolatedKnowledge: Boolean(workerCap.isolatedKnowledge),
         extraStripEnv: workerCap.extraStripEnv,
         portalFence: workerCap.portalFence,
@@ -1436,7 +1555,8 @@ export function createWorkerRunner({
         accountHome: provider === 'antigravity' ? profileDir : undefined,
         actPermission,
         ...(provider === 'claude' && reachWords.trim() ? { appendSystemPrompt: reachWords.trim() } : {}),
-        printTimeoutSec: turnTimeoutSec === 0 ? 0 : Math.max(60, turnTimeoutSec),
+        // Keep agy's internal print-timeout 30s past entry.deadline so worker time_limit handling wins cleanly.
+        printTimeoutSec: turnTimeoutSec === 0 ? 0 : Math.max(60, turnTimeoutSec + 30),
         remote: isRemote ? { sshTarget: remoteTarget, sshCommand: getSshCommand() } : undefined,
         spawnImpl,
         runImpl,
@@ -1449,6 +1569,7 @@ export function createWorkerRunner({
       let attemptDone = false;
       let lastEmitAt = 0;
       let lastCodexError = null;
+      let usedTool = false;
 
       const cleanupDriver = (skipRemoteStop = false) => {
         if (entry.cleaning) return entry.cleaning;
@@ -1484,7 +1605,7 @@ export function createWorkerRunner({
       function subscriptionStillEligible() {
         if (!driverSpec?.bin) return true;
         const probeUnknown = Boolean(wait && from === wait && Date.parse(wait.retryAt) <= Date.now());
-        const current = teloginsStore.pickCliAccount(provider, cliAccount?.id || null, computerId, { probeUnknown });
+        const current = teloginsStore.pickCliAccount(provider, cliAccount?.id || null, computerId, { probeUnknown, model:cliModelId });
         return cliAccount
           ? current.account?.id === cliAccount.id && current.account.profileDir === cliAccount.profileDir
           : !current.known;
@@ -1509,6 +1630,21 @@ export function createWorkerRunner({
 
       function retrySubscriptionLimit(event, usage, authFailure = null) {
         if (!driverSpec?.bin || (!authFailure && event.status !== 'limit_reached' && !event.limitReached)) return false;
+        if (event.limitInfo?.rateLimitType === 'model_usage_credits') {
+          const info = event.limitInfo;
+          const matched = modelSpeedTier === 'standard' && cliAccount && creditNoticeMatchesModel(info, cliModelId);
+          if (matched) teloginsStore.markModelCreditRequired(cliAccount, cliModelId, computerId);
+          addUsage(usage);
+          const stop = () => finalizeWorker({ok:false, error:info.reason + ' on ' + signInLabel + '.'});
+          prepareRetry().then(ready => {
+            if (!ready) return;
+            if (!matched || accountId || usedTool || streamedText || previousWorker?.cliSession) return stop();
+            triedAccountIds.add(cliAccount.id);
+            const next = teloginsStore.pickCliAccount(provider, null, computerId, {model:cliModelId, excludeIds:[...triedAccountIds]});
+            return next.account ? launchWorkerAttempt({...next, provider}, null, modelOverride) : stop();
+          }).catch(err => finalizeWorker({ok:false, error:err.message}));
+          return true;
+        }
         addUsage(usage);
         const info = reportSubscriptionFailure(teloginsStore, event, cliAccount, signInLabel, authFailure);
         onTeloginsChange?.();
@@ -1534,8 +1670,10 @@ export function createWorkerRunner({
       }
 
       function retryCodexFailure(event, usage) {
-        if (provider !== 'codex' || event.status === 'completed') return false;
-        const failure = codexFailure(event) || codexFailure(lastCodexError);
+        if ((provider !== 'codex' && provider !== 'antigravity') || event.status === 'completed') return false;
+        const failure = provider === 'codex'
+          ? (codexFailure(event) || codexFailure(lastCodexError))
+          : agyModelCapacityFailure(event);
         if (!failure) return false;
         if (failure.kind === 'needs-sign-in') return retrySubscriptionLimit(event, usage, failure);
         if (capacityRetried) return false;
@@ -1548,7 +1686,7 @@ export function createWorkerRunner({
             finalizeWorker({ ok: false, error: failure.reason });
             return;
           }
-          const route = teloginsStore.pickCliAccount(provider, cliAccount?.id || null, computerId);
+          const route = teloginsStore.pickCliAccount(provider, cliAccount?.id || null, computerId, { allowedAccountIds: workspaceAllowedIds() });
           if ((cliAccount && route.account?.id !== cliAccount.id) || (!cliAccount && route.known)) {
             finalizeWorker({ ok: false, error: failure.reason });
             return;
@@ -1557,6 +1695,42 @@ export function createWorkerRunner({
           w.logs.push(`[model-capacity] Retrying on ${next.id} with the same subscription.`);
           store.appendEvent({ type: 'worker_model_failover', leadId: lead.id, workerId: wid, ...w.modelFailover });
           await launchWorkerAttempt({ provider, account: route.account }, null, next);
+        }).catch((err) => finalizeWorker({ ok: false, error: err.message }));
+        return true;
+      }
+
+      function retryWorkerProviderError(event, usage) {
+        if (provider !== 'antigravity' || event.status === 'completed' || w.providerErrorRetried) return false;
+        const activeThread = w.cliSession?.threadId || priorThread || null;
+        const corrupted = activeThread ? corruptedSessionFailure(provider, event) : null;
+        const transient = !corrupted ? transientProviderFailure(provider, event) : null;
+        if (!corrupted && !transient) return false;
+        w.providerErrorRetried = true;
+        addUsage(usage);
+        const reason = (corrupted || transient).reason;
+        w.logs.push(
+          corrupted
+            ? `[live-cli] Antigravity reported a corrupted tool-call session (${reason}); retrying in a fresh session.`
+            : `[live-cli] Antigravity returned a temporary backend error (${reason}); continuing worker.`
+        );
+        prepareRetry().then(async (ready) => {
+          if (!ready || finished || entry.cancelled || isClosing()) return;
+          if (corrupted) {
+            delete w.cliSession;
+            delete w.agyCumulativeUsage;
+            savedSession = null;
+          } else if (activeThread) {
+            savedSession = { provider, computerId, cwd, accountId: cliAccount?.id || null, threadId: String(activeThread) };
+          }
+          const route = teloginsStore.pickCliAccount(provider, cliAccount?.id || null, computerId, { allowedAccountIds: workspaceAllowedIds() });
+          const nextPicked = route?.account ? { ...route, provider } : { provider, account: cliAccount || null };
+          await launchWorkerAttempt(nextPicked, corrupted ? {
+            fromProvider: provider,
+            fromAccountId: cliAccount?.id || null,
+            fromAccountLabel: signInLabel,
+            attempted: true,
+            context: workerHandoff(provider, streamedText),
+          } : null, modelOverride);
         }).catch((err) => finalizeWorker({ ok: false, error: err.message }));
         return true;
       }
@@ -1583,6 +1757,7 @@ export function createWorkerRunner({
 
       driver.onEvent((ev) => {
         if (attemptDone || finished || entry.cancelled) return;
+        if (['tool_call','tool_result','approval_request'].includes(ev.type)) usedTool = true;
         if (ev.type === 'turn_accepted' && ev.threadId && ['claude', 'antigravity', 'grok', 'codex'].includes(provider)) {
           w.cliSession = { provider, computerId, cwd, accountId: cliAccount?.id || null, threadId: String(ev.threadId) };
           saveState();
@@ -1653,7 +1828,7 @@ export function createWorkerRunner({
           const refused = isProviderSafetyRefusal(ev) || ev.haltRetries === true;
           const ok = ev.status === 'completed' && !refused;
           if (isClosing() && !ok) return;
-          if (!refused && (retryCodexFailure(ev, usage) || retrySubscriptionLimit(ev, usage))) return;
+          if (!refused && (retryCodexFailure(ev, usage) || retrySubscriptionLimit(ev, usage) || retryWorkerProviderError(ev, usage))) return;
           cleanupDriver().catch(() => {});
           const finalText = ok && typeof ev.text === 'string'
             ? responseAcc.reconcileFinal(scrubSecrets(ev.text), { preserveEarlierSegments: provider !== 'codex' })
@@ -1707,7 +1882,8 @@ export function createWorkerRunner({
         } catch (err) {
           if (attemptDone || finished || entry.cancelled) return;
           attemptDone = true;
-          if (retryCodexFailure(err, driver.getUsage())) return;
+          const errUsage = driver.getUsage();
+          if (retryCodexFailure(err, errUsage) || retrySubscriptionLimit(err, errUsage) || retryWorkerProviderError(err, errUsage)) return;
           cleanupDriver().catch(() => {});
           finalizeWorker({
             ok: false,

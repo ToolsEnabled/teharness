@@ -456,3 +456,115 @@ test('E2E hub: TE > TE Orch routes via hosted metadata-only API, rotates/moves c
   const startCalls = received.filter((r) => r.json.operation === 'start');
   assert.equal(startCalls.at(-1).json.fleetMode, 'twin');
 });
+
+
+test('API-key-only TE Orch: available immediately with a ToolsEnabled API key even with 0 BYO CLIs', async (t) => {
+  const savedEnvKeys = {};
+  for (const k of ['TECI_API_KEY', 'TEHARNESS_API_KEY', 'TOOLSENABLED_API_KEY', 'TE_API_KEY']) {
+    if (Object.hasOwn(process.env, k)) { savedEnvKeys[k] = process.env[k]; delete process.env[k]; }
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(savedEnvKeys)) process.env[k] = v;
+  });
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-teorch-apikey-'));
+  const workspaceDir = path.join(stateDir, 'workspace');
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const { server: orchServer, received } = makeMockOrchServer((req, res, { json }) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    const first = json.available[0];
+    res.end(JSON.stringify({
+      ok: true,
+      provider: first.provider,
+      model: first.model,
+      effort: first.efforts.includes('medium') ? 'medium' : first.efforts[0],
+      freshSession: true,
+      reasonCode: 'routed_api_key_only',
+    }));
+  });
+  await new Promise((r) => orchServer.listen(0, '127.0.0.1', r));
+  t.after(() => { orchServer.closeAllConnections?.(); orchServer.close(); });
+
+  const teOrchApiUrl = `http://127.0.0.1:${orchServer.address().port}/api/v1/te-orch`;
+  const hub = createHarnessServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    defaultWorkspace: workspaceDir,
+    execMode: 'live-cli',
+    enableFleetHub: false,
+    disableExternalPasskeyRelay: true,
+    tesiProfile: null,
+    probeVersionsOnStart: false,
+    apiUrl: 'http://127.0.0.1:1/api/v1/teci',
+    localLlmUrl: 'http://127.0.0.1:1',
+    readResources: async () => ({ cpuBusyPercent: 5, load1m: 0.5, cores: 8, totalMemBytes: 16e9, availMemBytes: 8e9 }),
+    sampleResources: () => ({ availableBytes: 8e9, totalBytes: 16e9, load1m: 0.5, cores: 8, cpuBusyPercent: 5.0 }),
+    teOrchApiUrl,
+    teOrchTimeoutMs: 1500,
+    // Zero BYO CLIs installed on this machine
+    detectCliOnPath: (bin) => ({ bin, installed: false, path: null }),
+  });
+  const { url } = await hub.listen();
+  const operatorToken = readOperatorToken(fs.realpathSync(stateDir));
+  t.after(async () => { await hub.close(); fs.rmSync(stateDir, { recursive: true, force: true }); });
+
+  const api = async (method, p, body) => {
+    const r = await fetch(`${url}${p}`, {
+      method,
+      headers: {
+        'content-type': 'application/json',
+        origin: url,
+        authorization: `Bearer ${operatorToken}`,
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: r.status, json: await r.json() };
+  };
+
+  hub.teloginsStore.setDriverProbes({
+    claude: { installed: false, path: null },
+    codex: { installed: false, path: null },
+    antigravity: { installed: false, path: null },
+    grok: { installed: false, path: null },
+  });
+  for (const acc of hub.teloginsStore.getPublicSnapshot().accounts) {
+    if (acc.authKind === 'local-cli') {
+      hub.teloginsStore.applyMutation({ action: 'update', id: acc.id, enabled: false });
+    }
+  }
+
+  // 1. With 0 CLIs and 0 API key -> unavailable with clear API-key-or-CLI hint
+  const stBefore = await api('GET', '/api/state');
+  const orchBefore = stBefore.json.te.choices.find((c) => c.id === 'orch');
+  assert.equal(orchBefore.available, false);
+  assert.equal(orchBefore.unavailableReason, 'Add a ToolsEnabled API key (/accounts) or sign in to a CLI');
+
+  const blocked = await api('POST', '/api/leads', { name: 'No Key Yet', provider: 'te', model: 'orch', workspace: workspaceDir });
+  assert.equal(blocked.status, 400);
+
+  // 2. Paste ToolsEnabled API key (still 0 BYO CLIs!) -> TE Orch is immediately available & routes cleanly to teci
+  hub.teloginsStore.applyMutation({ action: 'set_api_key', teciApiKey: 'teci_' + 'k'.repeat(40) });
+
+  const stAfter = await api('GET', '/api/state');
+  const orchAfter = stAfter.json.te.choices.find((c) => c.id === 'orch');
+  assert.equal(orchAfter.available, true);
+  assert.equal(orchAfter.unavailableReason, null);
+  assert.equal(orchAfter.apiKeyMissing, false);
+
+  const created = await api('POST', '/api/leads', { name: 'API Key Orch', provider: 'te', model: 'orch', effort: 'auto', workspace: workspaceDir });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  assert.equal(created.json.lead.provider, 'teci');
+  assert.equal(created.json.lead.model, 'teci-preview');
+  assert.equal(created.json.lead.te?.kind, 'orch');
+  assert.ok(['low', 'medium', 'high'].includes(created.json.lead.effort));
+  assert.ok(received.some((r) => r.json.operation === 'start' && r.json.available.some((a) => a.provider === 'teci')));
+
+  // 3. Switching an existing TECI lead into TE Orch works cleanly with API key only
+  const directTeci = await api('POST', '/api/leads', { name: 'Direct TECI', provider: 'te', model: 'teci-preview', workspace: workspaceDir });
+  assert.equal(directTeci.status, 201);
+  const switched = await api('PATCH', `/api/leads/${directTeci.json.lead.id}`, { provider: 'te', model: 'orch', effort: 'high' });
+  assert.equal(switched.status, 200, JSON.stringify(switched.json));
+  assert.equal(switched.json.lead.provider, 'teci');
+  assert.equal(switched.json.lead.te?.kind, 'orch');
+});

@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { effectiveUserHomeDir, nonSeatXdgDir } from './state-migration.mjs';
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,120}$/;
 export const LUKS_MAGIC = Buffer.from([0x4c, 0x55, 0x4b, 0x53, 0xba, 0xbe]); // "LUKS\xba\xbe"
@@ -48,10 +49,11 @@ export function resolveMicroVmGuestImage(stateDir = null, env = process.env) {
   const candidates = [];
   if (env?.TEHARNESS_MICROVM_IMAGE_DIR) candidates.push(path.resolve(env.TEHARNESS_MICROVM_IMAGE_DIR));
   if (stateDir) candidates.push(path.join(path.resolve(stateDir), 'microvm-images'));
-  if (env?.XDG_STATE_HOME && path.isAbsolute(env.XDG_STATE_HOME)) {
-    candidates.push(path.join(env.XDG_STATE_HOME, 'teharness', 'microvm-images'));
+  const cleanXdgState = nonSeatXdgDir(env?.XDG_STATE_HOME);
+  if (cleanXdgState) {
+    candidates.push(path.join(cleanXdgState, 'teharness', 'microvm-images'));
   }
-  const homeDir = env?.HOME || os.homedir();
+  const homeDir = effectiveUserHomeDir(env);
   if (homeDir) {
     candidates.push(path.join(homeDir, '.local', 'state', 'teharness', 'microvm-images'));
   }

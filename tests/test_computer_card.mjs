@@ -92,7 +92,7 @@ test('framed viewer exchanges its local launch file once and connects the select
   fs.writeFileSync(path.join(temp,'ssh'),'#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/routed"\nprintf "RFB 003.008\\n"\ncat >/dev/null\n',{mode:0o700});
   const id = 'c'.repeat(32);
   const child = spawn(process.execPath,[fileURLToPath(new URL('../tui/computer/viewer.mjs',import.meta.url)),id],
-    {env:{...process.env,HOME:temp,TMPDIR:temp,PATH:temp+':'+process.env.PATH,TEHARNESS_COMPUTER_HOST:'test-host'},stdio:'ignore'});
+    {env:{...process.env,HOME:temp,TMPDIR:temp,PATH:temp+':'+process.env.PATH,TEHARNESS_COMPUTER_HOST:'test-host',SSH_TTY:'',SSH_CONNECTION:''},stdio:'ignore'});
   const exited = once(child,'exit');
   let socket, timeout;
   t.after(async () => {

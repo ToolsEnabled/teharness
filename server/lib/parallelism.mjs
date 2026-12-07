@@ -520,7 +520,9 @@ export function offParallelGuidance() {
 
 /** Lead-prompt guidance when Fleet is Native: parallel work goes only to the CLI's own subagents. */
 export function nativeParallelGuidance(provider) {
-  const own = NATIVE_SUBAGENTS[provider] || "your CLI's own built-in subagents or parallel commands, if it has them";
+  const norm = String(provider || '').trim().toLowerCase();
+  const key = (norm === 'agy' || norm === 'gemini') ? 'antigravity' : norm;
+  const own = NATIVE_SUBAGENTS[key] || "your CLI's own built-in subagents or parallel commands, if it has them";
   return `Fleet is Native: run parallel work with ${own}, not with Fleet contracts or TEHarness workers. `
     + 'Use a TEHarness worker only for a task that needs another vendor or another computer, one worker at a time.';
 }

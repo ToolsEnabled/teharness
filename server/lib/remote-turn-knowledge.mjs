@@ -14,10 +14,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ensureIsolatedWorkspaceKnowledge } from './workspace-knowledge.mjs';
+import { resolveStableReleasePath } from './operator-mcp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-export const BUNDLED_TEHARNESS_CLI = path.resolve(HERE, '..', '..', 'bin', 'teharness.mjs');
-export const BUNDLED_KNOWLEDGE_PY = path.resolve(HERE, '..', 'vendor', 'knowledge', 'knowledge.py');
+export const BUNDLED_TEHARNESS_CLI = resolveStableReleasePath(path.resolve(HERE, '..', '..', 'bin', 'teharness.mjs'));
+export const BUNDLED_KNOWLEDGE_PY = resolveStableReleasePath(path.resolve(HERE, '..', 'vendor', 'knowledge', 'knowledge.py'));
 
 // Strict/notice policy, the miss notice and the refusal message live in the transport
 // (vendor/fleet/connected-computer/guest-connected-work.mjs) so every caller shares one wording.
@@ -30,7 +31,7 @@ export const BUNDLED_KNOWLEDGE_PY = path.resolve(HERE, '..', 'vendor', 'knowledg
 export function knowledgeCapableOnConnect(provider, platform, { reverseMcpCapabilities = null } = {}) {
   const p = String(provider || '').toLowerCase();
   const os_ = String(platform || '').toLowerCase();
-  if ((p === 'antigravity' || p === 'gemini') && (os_ === 'win32' || os_.startsWith('win'))) {
+  if ((p === 'antigravity' || p === 'gemini' || p === 'agy') && (os_ === 'win32' || os_.startsWith('win'))) {
     if (reverseMcpCapabilities && typeof reverseMcpCapabilities === 'object' && reverseMcpCapabilities.gemini === true) {
       return { ok: true, reason: null };
     }
@@ -43,6 +44,9 @@ export function knowledgeCapableOnConnect(provider, platform, { reverseMcpCapabi
 export function buildRemoteTurnMcpCatalog({
   knowledgeScope,
   workspaceId = null,
+  computerCardCapability = null,
+  vaultScope = null,
+  microVmPortalSocket = null,
   nodePath = process.execPath,
   teharnessCli = BUNDLED_TEHARNESS_CLI,
   knowledgePy = BUNDLED_KNOWLEDGE_PY,
@@ -65,10 +69,51 @@ export function buildRemoteTurnMcpCatalog({
       ...(wsId ? { TEHARNESS_WORKSPACE_ID: String(wsId) } : {}),
     },
   };
+  const catalog = { knowledge };
+  if (computerCardCapability && typeof computerCardCapability === 'object'
+      && computerCardCapability.hubUrl && computerCardCapability.leadId && computerCardCapability.runToken) {
+    // Runs strictly on the hub inside mcp-reverse-mux.mjs: neither the hub URL nor the per-turn
+    // scoped run token is ever transmitted to the remote computer.
+    catalog.computer = {
+      command: nodePath,
+      args: [teharnessCli, 'connector', 'computer'],
+      env: {
+        TEHARNESS_HUB_URL: String(computerCardCapability.hubUrl),
+        TEHARNESS_LEAD_ID: String(computerCardCapability.leadId),
+        TEHARNESS_RUN_TOKEN: String(computerCardCapability.runToken),
+        ...(wsId ? { TEHARNESS_WORKSPACE_ID: String(wsId) } : {}),
+      },
+    };
+  }
+  if (vaultScope && typeof vaultScope === 'object' && !vaultScope.disabled && vaultScope.vaultScope !== 'off') {
+    // Hub-hosted TEVault MCP over reverse-MCP: raw vault files/keys/passwords never leave the hub.
+    const vaultDir = typeof vaultScope.vaultDir === 'string' && vaultScope.vaultDir.trim() ? path.resolve(vaultScope.vaultDir.trim()) : null;
+    catalog.tevault = {
+      command: nodePath,
+      args: [teharnessCli, 'connector', 'tevault', ...(vaultDir ? ['--vault-dir', vaultDir] : [])],
+      env: {
+        ...(vaultDir ? { TEVAULT_DIR: vaultDir, TEVAULT_HOME: vaultDir, TEAA_VAULT_HOME: vaultDir } : {}),
+        ...(vaultScope.passkeyAllowed === false ? { TEVAULT_HARDWARE_SECURITY_KEY: '0' } : {}),
+        ...(wsId ? { TEHARNESS_WORKSPACE_ID: String(wsId) } : {}),
+      },
+    };
+  }
+  if (typeof microVmPortalSocket === 'string' && microVmPortalSocket.trim() && fs.existsSync(microVmPortalSocket.trim())) {
+    // Hub-hosted MicroVM MCP over reverse-MCP so Windows/macOS/remote-Linux agents can work inside the encrypted MicroVM.
+    const sockPath = path.resolve(microVmPortalSocket.trim());
+    catalog.microvm = {
+      command: nodePath,
+      args: [teharnessCli, 'connector', 'microvm', '--socket', sockPath, ...(wsId ? ['--workspace', String(wsId)] : [])],
+      env: {
+        TEHARNESS_MICROVM_PORTAL_SOCK: sockPath,
+        ...(wsId ? { TEHARNESS_WORKSPACE_ID: String(wsId) } : {}),
+      },
+    };
+  }
   return {
     ok: true,
     reason: null,
-    catalog: { knowledge },
+    catalog,
     scope: {
       ...(wsId ? { spaceId: String(wsId), workspaceId: String(wsId) } : {}),
       knowledgeScope: knowledgeScope.knowledgeScope || (isolated ? `workspace:${wsId}` : 'host'),

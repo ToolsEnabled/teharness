@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { effectiveUserHomeDir } from './state-migration.mjs';
 
 const enrollmentUrl = 'https://toolsenabled.ai/connect/';
 const managementUrl = enrollmentUrl + '#connected-computers';
@@ -60,10 +61,16 @@ export function sanitizeReverseMcpCapabilities(raw) {
   return Object.keys(out).length ? out : null;
 }
 
+const VALID_CONNECT_STATES = new Set([
+  'connected', 'paused', 'offline', 'unavailable',
+  'disconnected', 'connecting', 'reconnecting',
+  'starting', 'syncing', 'pending', 'unknown', 'stale', 'degraded',
+]);
+
 function displayDevice(row, workerOverrides = null) {
   if (!row || typeof row.pairId !== 'string' || !/^pair-[a-zA-Z0-9_-]+$/.test(row.pairId) ||
       typeof row.name !== 'string' || !row.name.trim() ||
-      !['connected', 'paused', 'offline'].includes(row.state)) {
+      typeof row.state !== 'string' || !VALID_CONNECT_STATES.has(row.state.toLowerCase())) {
     throw new Error('Invalid Connect inventory');
   }
   const hasOverride = workerOverrides && typeof workerOverrides[row.pairId] === 'boolean';
@@ -82,14 +89,15 @@ function displayDevice(row, workerOverrides = null) {
 
 const publicOrigin = new URL(enrollmentUrl).origin;
 
-function connectorStateDir() {
-  const configuredDir = process.env.TEHARNESS_CONNECT_STATE_DIR || process.env.TESI_CONNECT_STATE_DIR;
+function connectorStateDir(env = process.env) {
+  const configuredDir = env?.TEHARNESS_CONNECT_STATE_DIR || env?.TESI_CONNECT_STATE_DIR;
   if (configuredDir) return configuredDir;
-  if (process.platform === 'darwin') return path.join(os.homedir(), 'Library', 'Application Support', 'TESI', 'Connect');
+  const home = effectiveUserHomeDir(env);
+  if (process.platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'TESI', 'Connect');
   if (process.platform === 'win32') {
-    return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'TESI', 'Connect', 'state');
+    return path.join(env?.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'TESI', 'Connect', 'state');
   }
-  return path.join(os.homedir(), '.local', 'share', 'tesi-connect');
+  return path.join(home, '.local', 'share', 'tesi-connect');
 }
 
 // The installer's device credential authorizes only this computer's own status.
@@ -288,7 +296,7 @@ export async function measureLocalCpuBusyPercent() {
   return localCpuMeasureInflight;
 }
 
-export async function readLocalHostResources({ diskPath = os.homedir() } = {}) {
+export async function readLocalHostResources({ diskPath = effectiveUserHomeDir() } = {}) {
   const totalMemBytes = os.totalmem();
   let availMemBytes = os.freemem();
   if (process.platform === 'linux') {
@@ -301,7 +309,8 @@ export async function readLocalHostResources({ diskPath = os.homedir() } = {}) {
   let freeDiskBytes = null;
   try {
     if (typeof fs.statfs === 'function') {
-      const st = await fs.statfs(diskPath || os.homedir());
+      const targetFsPath = diskPath || effectiveUserHomeDir();
+      const st = await fs.statfs(targetFsPath).catch(() => fs.statfs(os.tmpdir()));
       const bavail = Number(st?.bavail);
       const bsize = Number(st?.bsize);
       if (Number.isFinite(bavail) && Number.isFinite(bsize) && bsize > 0) {
@@ -358,7 +367,7 @@ function extractPeerResources(raw) {
 // Viewer-only peers (allowWorkers === false or HTTP 403) are marked cleanly without failing the rest.
 export async function probeConnectedComputerResources(config = {}, {
   fetchImpl = fetch,
-  diskPath = os.homedir(),
+  diskPath = effectiveUserHomeDir(),
   probeTimeoutMs = 3500,
   pairId = null,
 } = {}) {

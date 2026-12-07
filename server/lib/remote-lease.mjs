@@ -92,6 +92,9 @@ feeder=$!
     touch "$stamp" || break
     if [[ "$line" != 'TEHARNESS_HEARTBEAT' ]]; then
       printf '%s\\n' "$line" >> "$spool" || break
+      if [[ "${'${TEHARNESS_REMOTE_SINGLE_LINE_STDIN:-0}'}" == 1 ]]; then
+        : > "$eof_flag" 2>/dev/null || :
+      fi
     fi
   done
   : > "$eof_flag" 2>/dev/null || :
@@ -116,7 +119,8 @@ feeder=$!
 TEHARNESS_LEASE_OWNER="$owner_tag" "$@" <"$fifo" 3<&- &
 cli=$!
 wait "$cli"
-report 'TEHARNESS_REMOTE_EXIT=%s\\n' "$token"
+rc=$?
+report 'TEHARNESS_REMOTE_EXIT=%s\\t%s\\n' "$token" "$rc"
 shutdown
 `;
 

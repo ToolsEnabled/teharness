@@ -11,7 +11,15 @@ does not interpret, summarize, or rewrite owner words.
 """
 from __future__ import annotations
 
-import fcntl
+import time
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 import hashlib
 import json
 import os
@@ -1846,11 +1854,56 @@ class MemoryStore:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock_path = self.root / 'ledger.lock'
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        locked = False
+        atomic_path = None
+        atomic_fd = None
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            elif msvcrt is not None:
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        time.sleep(0.02)
+            else:
+                atomic_path = lock_path.with_name(lock_path.name + '.atomic')
+                while True:
+                    try:
+                        atomic_fd = os.open(atomic_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                        os.write(atomic_fd, f'{os.getpid()}\n'.encode('ascii'))
+                        locked = True
+                        break
+                    except FileExistsError:
+                        time.sleep(0.02)
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if locked:
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                elif msvcrt is not None:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                elif atomic_path is not None:
+                    if atomic_fd is not None:
+                        try:
+                            os.close(atomic_fd)
+                        except OSError:
+                            pass
+                    try:
+                        os.unlink(atomic_path)
+                    except OSError:
+                        pass
             os.close(fd)
 
 

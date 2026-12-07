@@ -210,12 +210,23 @@ test('PATH wins over all fallbacks, bare-PATH without HOME stays hermetic, and n
     assert.equal(detectCliOnPath(bin, { env: { PATH: '' }, platform: 'darwin' }).installed, false);
   }
 
-  // Non-darwin platforms NEVER probe macOS fallbacks
+  // Non-darwin platforms NEVER probe macOS .app bundle fallbacks
   const envEmpty = { PATH: '', HOME: home };
+  const cleanHomeNoLinuxBins = path.join(root, 'home-no-linux-bins');
+  const emptyLinuxBins = path.join(root, 'empty-linux-bins');
+  fs.mkdirSync(cleanHomeNoLinuxBins, { recursive: true });
+  fs.mkdirSync(emptyLinuxBins, { recursive: true });
   for (const plat of ['linux', 'win32']) {
     for (const bin of ['codex', 'agy', 'claude', 'grok']) {
       assert.equal(macosCliFallbackCandidates(bin, envEmpty, { platform: plat, applicationsDirs: [sysApps], systemBinDirs: [brewDir] }).length, 0);
-      assert.equal(detectCliOnPath(bin, { env: envEmpty, platform: plat, applicationsDirs: [sysApps], systemBinDirs: [brewDir] }).installed, false);
+      assert.equal(detectCliOnPath(bin, {
+        env: { PATH: '', HOME: cleanHomeNoLinuxBins },
+        platform: plat,
+        applicationsDirs: [sysApps],
+        systemBinDirs: [emptyLinuxBins],
+        optDirs: [emptyLinuxBins],
+        usrShareDirs: [emptyLinuxBins],
+      }).installed, false);
     }
   }
 

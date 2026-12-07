@@ -845,12 +845,15 @@ export function createPasskeySharingManager({
   pythonBin = 'python3',
   sshCommand = 'ssh',
   spawnImpl = spawn,
+  externalRelayPollMs = 3000,
   env = process.env,
 } = {}) {
   if (!stateDir) throw new Error('stateDir is required');
   const filePath = path.join(stateDir, CONFIG_FILENAME);
   const isExternalRelayAllowed = () =>
     typeof allowExternalRelay === 'function' ? Boolean(allowExternalRelay()) : Boolean(allowExternalRelay);
+  const extPollMs = Math.max(50, Math.min(Number.isFinite(Number(externalRelayPollMs)) ? Number(externalRelayPollMs) : 3000, 30000));
+  let lastExternalRelayKey = '';
 
   let hasSavedConfig = false;
   let config = {
@@ -1427,6 +1430,8 @@ export function createPasskeySharingManager({
             connected: false,
             mode: 'disabled',
             device: null,
+            operation_pending: false,
+            completed_operations: 0,
             updated: process.uptime(),
             updatedEpochMs: Date.now(),
           }
@@ -1436,6 +1441,8 @@ export function createPasskeySharingManager({
             connected: Boolean(ext),
             mode: ext ? 'external' : 'idle',
             device: ext ? ext.name : 'teharness-passkey-relay',
+            operation_pending: Boolean(ext?.operationPending),
+            completed_operations: Number.isInteger(ext?.completedOperations) ? ext.completedOperations : 0,
             updated: process.uptime(),
             updatedEpochMs: Date.now(),
           };
@@ -1668,13 +1675,29 @@ export function createPasskeySharingManager({
       if (isLocal && isExternalRelayAllowed()) {
         const ext = detectExternalLocalFidoRelay(env);
         if (ext) {
+          runner.sawExternalRelay = true;
           runner.mode = 'external';
           runner.connected = true;
+          lastExternalRelayKey = `1:${ext.name}:${ext.operationPending ? 1 : 0}:${ext.completedOperations}`;
           writeLocalDisabledMarker(false);
           maybeNotifyChange();
-          runner.restartTimer = setTimeout(launch, 6000);
+          runner.restartTimer = setTimeout(launch, extPollMs);
           runner.restartTimer.unref?.();
           return;
+        }
+        const hadExternal = runner.mode === 'external' || runner.sawExternalRelay === true;
+        if (hadExternal) {
+          runner.mode = 'idle';
+          runner.connected = false;
+          lastExternalRelayKey = '0';
+          writeLocalDisabledMarker(false);
+          maybeNotifyChange();
+          const curSrc = getSource();
+          if (!curSrc?.keyPresent) {
+            runner.restartTimer = setTimeout(launch, extPollMs);
+            runner.restartTimer.unref?.();
+            return;
+          }
         }
       }
       if (isLocal && env?.TEHARNESS_PASSKEY_MOCK_TARGET !== '1') {
@@ -1683,7 +1706,12 @@ export function createPasskeySharingManager({
         } catch {
           runner.mode = 'uhid_unavailable';
           runner.connected = false;
+          writeLocalDisabledMarker(false);
           maybeNotifyChange();
+          if (isExternalRelayAllowed()) {
+            runner.restartTimer = setTimeout(launch, extPollMs);
+            runner.restartTimer.unref?.();
+          }
           return;
         }
       }
@@ -1838,7 +1866,17 @@ export function createPasskeySharingManager({
     for (const runner of targetRunners.values()) {
       if (runner.mode === 'external') {
         const ext = detectExternalLocalFidoRelay(env);
-        runner.connected = Boolean(config.enabled && ext);
+        const nowConnected = Boolean(config.enabled && ext);
+        const changed = runner.connected !== nowConnected;
+        runner.connected = nowConnected;
+        if (config.enabled) {
+          if (!ext) runner.mode = 'idle';
+          lastExternalRelayKey = ext
+            ? `1:${ext.name}:${ext.operationPending ? 1 : 0}:${ext.completedOperations}`
+            : '0';
+          writeLocalDisabledMarker(false);
+        }
+        if (changed) maybeNotifyChange();
       } else if (env?.TEHARNESS_PASSKEY_MOCK_TARGET === '1' && runner.isLocal) {
         runner.connected = Boolean(config.enabled && src?.keyPresent);
       } else if (runner.child) {
@@ -2294,8 +2332,29 @@ export function createPasskeySharingManager({
 
   let touchPollTimer = null;
   let lastLocalTouchKey = '';
+  function syncExternalLocalRelayMarker() {
+    if (stopped || !config.enabled || !isExternalRelayAllowed()) return;
+    const localRunner = targetRunners.get('local');
+    if (!localRunner || localRunner.mode !== 'external') return;
+    const ext = detectExternalLocalFidoRelay(env);
+    const key = ext
+      ? `1:${ext.name}:${ext.operationPending ? 1 : 0}:${ext.completedOperations}`
+      : '0';
+    if (key === lastExternalRelayKey) return;
+    lastExternalRelayKey = key;
+    if (!ext) {
+      localRunner.mode = 'idle';
+      localRunner.connected = false;
+      writeLocalDisabledMarker(false);
+      maybeNotifyChange();
+      return;
+    }
+    localRunner.connected = true;
+    writeLocalDisabledMarker(false);
+  }
   function pollLocalTouchCue() {
     if (stopped || !isExternalRelayAllowed()) return;
+    syncExternalLocalRelayMarker();
     const cur = readLocalTouchCueState(env);
     const key = `${cur.touchRequired ? 1 : 0}:${cur.touchLine || ''}`;
     if (key !== lastLocalTouchKey) {

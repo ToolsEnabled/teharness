@@ -20,7 +20,7 @@ import https from 'node:https';
 import { readTerminalTesiCatalog } from '../server/lib/tesi-workspace-catalog.mjs';
 import {terminalWorkspaces} from './workspace-picker.mjs';
 import {workspaceFetch} from '../bin/workspace-session.mjs';
-import { spawnAccountChoices, workspaceSwitchComputer, tesiWorkspaceUrl, computerInventory, allConnectedComputers, formatComputerResourcesSummary, workspaceForLead, workspaceGroups, workspaceFolders, workspacePeople, workspaceMembers, workerComputers, workerDispatchComputers, workspaceFolderForComputer, workspaceOtherComputers } from '../web/workspaces.js';
+import { spawnAccountChoices, workspaceSwitchComputer, workspaceConnectorScopesLocked, tesiWorkspaceUrl, computerInventory, allConnectedComputers, formatComputerResourcesSummary, workspaceForLead, workspaceGroups, workspaceFolders, workspacePeople, workspaceMembers, workerComputers, workerDispatchComputers, workspaceFolderForComputer, workspaceOtherComputers } from '../web/workspaces.js';
 import { randomUUID } from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -31,6 +31,7 @@ import { createNeedsTerminal, readNeedsBell, saveNeedsBell } from './lib/needs-t
 import { needsAttention, needsDetails, needsLabel, needsApprovalEndpoint } from '../web/needs.js';
 import { messageSubscriptionWait, subscriptionWake, workerSubscriptionWait } from '../web/subscription-wait.js';
 import { createSnapshotOrder, createStateStreamReader } from '../web/state-stream.js';
+import { requestChangeConfirmation } from '../web/change-confirmation.js';
 import { parseTurnTimeoutSec, parseMaxContinuations, formatDurationSec } from '../server/lib/turn-defaults.mjs';
 import { parseFleetLimitValue, parseFleetSelection, parseTeciNodesSelection, resolveParallelismAlias, stepTeciNodesValue } from '../server/lib/parallelism.mjs';
 import { emptyReplyNote, isDoneNote } from '../web/turn-note.js';
@@ -38,6 +39,7 @@ import { launchCapacity, formatLaunchCpuLimit, formatLaunchLoad, formatLaunchPer
 import { completionTimestamp, fmtDuration, shortToolName, toolNamesLine, toolSummary, turnFooterParts, turnTimeline } from '../web/turn-timeline.js';
 import { createViewPasskeyClientBridge, readViewPasskeyConfig, writeViewPasskeyConfig } from '../server/lib/passkey-sharing.mjs';
 import { connectStateDir, readGrant } from '../server/lib/connect-pairing.mjs';
+import { resolveWorkspaceIsolation, parseIsolationCommandArgs, formatWorkspaceIsolationSummary } from '../server/lib/workspace-isolation.mjs';
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
 import { candidateOperatorTokens, chooseOperatorToken, OPERATOR_TOKEN_ENV, saveHubCredential, tokenFingerprint, verifyHubHoldsToken } from '../server/lib/operator-auth.mjs';
 import { fetchRemoteOperatorToken } from '../server/lib/remote-tui.mjs';
@@ -393,6 +395,8 @@ const FALLBACK_PROVIDER_MODELS = {
     { id: 'gemini-4-carbon',  label: 'Gemini 4 Carbon',  short: 'Gem 4 Carbon',  efforts: ['low', 'medium', 'high'], defaultEffort: 'high', speeds: [] },
     { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', short: 'Gem 4 Hydro', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', speeds: [] },
     { id: 'gemini-pro-orchestrator-neon', label: 'Gemini Orchestrator Neon', short: 'Gem Orch Neon', efforts: [], defaultEffort: null, speeds: [] },
+    { id: 'gemini-pro-orchestrator', label: 'Gemini Orchestrator Carbon', short: 'Gem Orch Carbon', efforts: [], defaultEffort: null, speeds: [] },
+    { id: 'gemini-pro-orchestrator-argon', label: 'Gemini Orchestrator Argon', short: 'Gem Orch Argon', efforts: [], defaultEffort: null, speeds: [] },
   ],
   codex: [
     { id: 'gpt-6.2-sol',   label: 'GPT-6.2 Sol',   short: 'GPT-6.2 Sol',   efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'high', speeds: ['fast', 'ultrafast'] },
@@ -434,10 +438,10 @@ const SLASH_COMMANDS = [
   { cmd: '/rename',    args: '<name>',   desc: 'Rename the current lead' },
   { cmd: '/model',     args: '[p:m]',    desc: 'Switch agent/model mid-chat (Alt+M)' },
   { cmd: '/use',       args: '<agent>',  desc: 'Switch vendor mid-chat with handoff' },
-  { cmd: '/offload',   args: '[on|off]', desc: 'Turn the free TECI API on or off (Alt+O)' },
-  { cmd: '/teci',      args: '[1n..256n|on|off]', desc: 'Set global max concurrent TECI nodes (n; 0n when API off) or toggle API (Alt+S)' },
+  { cmd: '/offload',   args: '[on|off]', desc: 'Quota Saver, Fleet cap (f) & TECI API settings (Alt+O)' },
+  { cmd: '/teci',      args: '[1n..256n|on|off]', desc: 'Set TECI scheduler concurrency cap (n; 0n when off) — TECI effort uses Low/Med/High' },
   { cmd: '/add-api',   args: '<l> <u>',  desc: 'Add any OpenAI/Anthropic API key' },
-  { cmd: '/add-cli',   args: '<l> <c>',  desc: 'Register any local custom CLI agent' },
+  { cmd: '/add-cli',   args: '[all|codex|claude|gemini|grok]', desc: 'Search & add installed vendor CLIs (or custom CLI)' },
   { cmd: '/stop',      args: '',         desc: 'Interrupt running turn on target lead' },
   { cmd: '/sign-in',   args: '[site]', desc: 'Opens a TEVault or Computer card · a request may follow' },
   { cmd: '/form-completion', args: '[prompt]', desc: 'Prepare form with auto login in a Computer card for review/submit' },
@@ -465,6 +469,7 @@ const SLASH_COMMANDS = [
   { cmd: '/worker',    args: '[computer] [--provider vendor] <task>', desc: 'Dispatch worker on target computer' },
   { cmd: '/files', args: '', desc: 'Browse signed-in TECI workspace folders' },
   { cmd: '/workspace', args: '[add ...]', desc: 'List or add unified workspaces' },
+  { cmd: '/isolation', args: '[status | knowledge=... tevault=... telogins=... encryption=...]', desc: 'Configure workspace Knowledge, TEVault, TELogins & local encryption' },
   { cmd: '/computer', args: '', desc: 'Open the latest Firefox card in this chat' },
   { cmd: '/computers', args: '[name] [work|viewer]', desc: 'Manage computers & toggle Work ⇄ Viewer only' },
   { cmd: '/passkey',   args: '[on|off|mode|workspace|target|source|share]', desc: 'Share hardware passkey per computer or workspace (on/off)' },
@@ -1563,7 +1568,8 @@ const ui = {
   selectedWorkerIdx: 0,
   spinFrame: 0,
   heroTimeMs: Math.round(FIELD_PERIOD_MS * 0.04), // deterministic convergence-beat snapshot frame (live advances at 8 fps on Hero)
-  modal: SNAPSHOT_MODAL || null, // null | 'spawn' | 'model' | 'palette' | 'resume' | 'offload' | 'accounts' | 'computers' | 'help' | 'settings' | 'board' | 'queue'
+  modal: SNAPSHOT_MODAL || null,
+  changeConfirmation: null, // null | 'spawn' | 'model' | 'palette' | 'resume' | 'offload' | 'accounts' | 'computers' | 'help' | 'settings' | 'board' | 'queue'
   modalIdx: SNAPSHOT_MODAL_INDEX,
   modalQuery: SNAPSHOT_FILTER || '',
   archivedChats: [],
@@ -1791,7 +1797,7 @@ function getTeChoicesForComputer(isRemoteComp = false) {
   const te = ui.server?.te;
   const raw = Array.isArray(te?.choices) && te.choices.length > 0
     ? te.choices
-    : [{ id: 'teci', label: 'TECI 1', provider: 'teci', model: 'teci-preview', efforts: [...TECI_EFFORTS], defaultEffort: 'medium', localOnly: true, apiOn: Boolean(ui.server?.teciApiEnabled) }];
+    : [{ id: 'teci', label: 'TECI 1', provider: 'teci', model: 'teci-preview', efforts: [...TECI_EFFORTS], defaultEffort: 'medium', localOnly: false, apiOn: Boolean(ui.server?.teciApiEnabled) }];
   return raw.filter((c) => !isRemoteComp || !c.localOnly);
 }
 
@@ -2319,11 +2325,24 @@ function parallelismToast(level) {
   return `Fleet → ${parallelismText(norm)}`;
 }
 
+function parseAgyEffortSuffixUi(modelId) {
+  const m = /^(.+)-(minimal|low|medium|high|xhigh|max|ultra)$/i.exec(String(modelId || '').trim());
+  return m ? { base: m[1], effort: m[2].toLowerCase() } : null;
+}
+
+function stripAgyEffortSuffixUi(modelId) {
+  return parseAgyEffortSuffixUi(modelId)?.base || null;
+}
+
 function getLeadModelEntry(lead) {
   if (!lead || lead.provider === 'custom' || lead.customProviderId) return null;
   const models = getProviderModels(lead.provider);
   if (!models.length) return null;
-  return (lead.model && models.find((m) => m.id === lead.model || m.label === lead.model || m.short === lead.model)) || models[0] || null;
+  const stripped = lead.provider === 'antigravity' && lead.model ? stripAgyEffortSuffixUi(lead.model) : null;
+  return (lead.model && models.find((m) => m.id === lead.model || m.label === lead.model || m.short === lead.model))
+    || (stripped && models.find((m) => m.id === stripped))
+    || models[0]
+    || null;
 }
 
 function getLeadSupportedSpeedTiers(lead) {
@@ -2407,6 +2426,34 @@ async function cycleLeadParallelism(delta = 1) {
 }
 
 let pendingTeciSize = null;
+
+function activeReachWorker(lead) {
+  return (lead?.workers || []).find((w) => w && (w.reachRouted === true || w.reach === true) && (w.status === 'running' || w.status === 'waiting-for-resources')) || null;
+}
+
+const FLEET_OFFLOAD_CAPS = Object.freeze([null, 1, 2, 4, 8, 12, 16, 24, 32]);
+
+function currentHubFleetCap(st = ui.server) {
+  const raw = st?.fleetCustomLimit;
+  return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+}
+
+function formatFleetCapPill(cap) {
+  return cap ? `${cap}f` : 'f(x)';
+}
+
+async function stepOffloadFleetCap(delta = 1) {
+  const cur = currentHubFleetCap();
+  const idx = FLEET_OFFLOAD_CAPS.indexOf(cur);
+  const baseIdx = idx >= 0 ? idx : (delta > 0 ? 0 : FLEET_OFFLOAD_CAPS.length);
+  const nextCap = FLEET_OFFLOAD_CAPS[(baseIdx + delta + FLEET_OFFLOAD_CAPS.length) % FLEET_OFFLOAD_CAPS.length];
+  const mode = resolveParallelismAlias(ui.server?.fleetMode) || 'normal';
+  const targetMode = nextCap !== null && !['normal', 'extra', 'max', 'twin'].includes(mode) ? 'normal' : mode;
+  await patchSettingsAction(
+    { fleetMode: targetMode, fleetCustomLimit: nextCap },
+    nextCap ? `Quota Saver · Fleet cap → ${nextCap}f hub-wide` : 'Quota Saver · Fleet cap → f(x) dynamic',
+  );
+}
 
 function savedTeciNodesPref(st = ui.server) {
   if (typeof st?.teciNodesSaved === 'number' && Number.isFinite(st.teciNodesSaved) && st.teciNodesSaved >= 1) {
@@ -2525,7 +2572,7 @@ function getSpawnVendorsForComputer(comp) {
   const cliSet = Array.isArray(comp?.clis) && comp.clis.length > 0
     ? new Set(comp.clis.map((c) => String(c || '').toLowerCase()))
     : null;
-  if (cliSet?.has('agy')) connectSupported.add('antigravity');
+  if (!cliSet || cliSet.has('agy') || cliSet.has('gemini') || cliSet.has('antigravity')) connectSupported.add('antigravity');
   const cliBinMap = { antigravity: 'agy', codex: 'codex', grok: 'grok', claude: 'claude' };
   const orderedProvs = getOrderedProviders().filter((id) => id !== 'teci');
   const builtIns = [];
@@ -2534,7 +2581,7 @@ function getSpawnVendorsForComputer(comp) {
     if (isConnectComp && !connectSupported.has(id)) continue;
     if (cliSet && id !== 'teci') {
       const bin = cliBinMap[id];
-      if (bin && !cliSet.has(bin) && !cliSet.has(id)) continue;
+      if (bin && !cliSet.has(bin) && !cliSet.has(id) && !(id === 'antigravity' && cliSet.has('gemini'))) continue;
     }
     const p = ui.server?.providers?.[id] || {};
     const meta = DEFAULT_TELOGIN_META[id] || { short: id.slice(0, 4).toUpperCase(), name: id };
@@ -2586,7 +2633,7 @@ function getSpawnVendorsForComputer(comp) {
     models: teChoices.map((c) => c.id === 'orch'
       ? {
           id: 'orch',
-          label: c.available === false ? `${c.label} (${c.unavailableReason || 'Sign in to a CLI first'})` : `${c.label} · manages the lead for you`,
+          label: c.available === false ? `${c.label} (${c.unavailableReason || 'Add a ToolsEnabled API key (/accounts) or sign in to a CLI'})` : `${c.label} · manages the lead for you`,
           short: c.label,
           efforts: Array.isArray(c.efforts) ? c.efforts : ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
           defaultEffort: c.defaultEffort || 'auto',
@@ -2654,7 +2701,7 @@ function getAllModelPickerItems(lead = activeLead()) {
           customProviderId: null,
           customKind: null,
           modelId: 'orch',
-          label: c.available === false ? `${c.label} (${c.unavailableReason || 'Sign in to a CLI first'})` : `${c.label} · manages the lead for you`,
+          label: c.available === false ? `${c.label} (${c.unavailableReason || 'Add a ToolsEnabled API key (/accounts) or sign in to a CLI'})` : `${c.label} · manages the lead for you`,
           short: c.label,
           efforts: Array.isArray(c.efforts) ? c.efforts : ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
           groupIdx: gIdx,
@@ -2720,7 +2767,10 @@ function resolveLeadModel(lead) {
   }
   const provId = lead?.provider || 'antigravity';
   const models = getProviderModels(provId);
-  const byId = lead?.model ? models.find((m) => m.id === lead.model || m.label === lead.model) : null;
+  const stripped = ui.view !== 'hero' && provId === 'antigravity' && lead?.model ? stripAgyEffortSuffixUi(lead.model) : null;
+  const byId = lead?.model
+    ? (models.find((m) => m.id === lead.model || m.label === lead.model) || (stripped ? models.find((m) => m.id === stripped) : null))
+    : null;
   const chosen = byId || models[0];
   const rawId = lead?.model || chosen?.id || provId;
   const rawLabel = lead?.modelLabel || chosen?.label || lead?.model || ui.server?.providers?.[provId]?.model || provId;
@@ -3178,14 +3228,20 @@ function helpRows(query = '') {
       ['F2', 'Mouse-select mode'],
       ['/messages', 'Pick a message to copy'],
     ]],
-    ['ENGINE', [
+    ['ENGINE & QUOTA SAVER', [
       ['Alt+E', 'Preview ⇄ Live CLI'],
-      ['Alt+O', 'TECI API on / off'],
-      ['Alt+S', 'Global TECI max nodes (n)'],
-      ['Alt+T', 't(x) preset'],
+      ['Alt+O', 'Quota Saver, Fleet cap (f) & TECI API'],
+      ['Alt+S', 'TECI scheduler concurrency cap (n)'],
+      ['Alt+T', 't(x) Quota Saver preset'],
       ['Alt+R', 't(x) risk context'],
       ['Alt+K', 'Fill inline TEVault card'],
       ...(hostedWorkerEnabled() ? [['Alt+D', 'Dispatch hosted worker']] : []),
+    ]],
+    ['OFFLOAD TAB · EMPTY COMPOSER', [
+      ['↑ / ↓', 'Cycle t(x) preset'],
+      ['f', 'Cycle hub Fleet cap (f(x) / #f)'],
+      ['n', 'Step TECI scheduler cap (n)'],
+      ['o', 'Toggle TECI API on / off'],
     ]],
     ['WORKERS TAB · EMPTY COMPOSER', [
       ['↑ / ↓', 'Select worker'],
@@ -3320,6 +3376,7 @@ async function selectLeadTarget(lead, item) {
     provider: item.provider,
     workspaceId: lead.workspaceId,
     model: item.modelId,
+    ...(item.inferredEffort ? { effort: item.inferredEffort } : {}),
     ...(item.customProviderId ? { customProviderId: item.customProviderId } : { customProviderId: null }),
   };
   try {
@@ -3392,7 +3449,8 @@ function sideLeads({ forHeroLock = false } = {}) {
   return leads.filter((l) => l.id !== mainId).slice(0, 1);
 }
 
-function getActiveNativeCommands(provider = targetLeadForComposer()?.provider) {
+function getActiveNativeCommands(rawProvider = targetLeadForComposer()?.provider) {
+  const provider = (rawProvider === 'gemini' || rawProvider === 'agy') ? 'antigravity' : rawProvider;
   if (!provider || !NATIVE_CLI_PROVIDER_TAGS[provider]) return [];
   const raw = Array.isArray(ui.nativeCommandsByProvider?.[provider]) ? ui.nativeCommandsByProvider[provider] : [];
   const owned = new Set(SLASH_COMMANDS.map((c) => c.cmd.toLowerCase()));
@@ -3410,7 +3468,8 @@ function getActiveNativeCommands(provider = targetLeadForComposer()?.provider) {
     }));
 }
 
-function findOtherProvidersForNativeCmd(cmdName, excludeProvider) {
+function findOtherProvidersForNativeCmd(cmdName, rawExcludeProvider) {
+  const excludeProvider = (rawExcludeProvider === 'gemini' || rawExcludeProvider === 'agy') ? 'antigravity' : rawExcludeProvider;
   const low = String(cmdName || '').toLowerCase();
   const compact = low.replace(/[-_]/g, '');
   const out = [];
@@ -3425,7 +3484,8 @@ function findOtherProvidersForNativeCmd(cmdName, excludeProvider) {
   return out;
 }
 
-function resolveNativeCmdForProvider(provider, cmdName) {
+function resolveNativeCmdForProvider(rawProvider, cmdName) {
+  const provider = (rawProvider === 'gemini' || rawProvider === 'agy') ? 'antigravity' : rawProvider;
   if (!provider || !NATIVE_CLI_PROVIDER_TAGS[provider]) return null;
   const list = Array.isArray(ui.nativeCommandsByProvider?.[provider]) ? ui.nativeCommandsByProvider[provider] : [];
   const low = String(cmdName || '').toLowerCase();
@@ -3605,6 +3665,10 @@ function applyHubState(next) {
 
 const DEFAULT_API_TIMEOUT_MS = 25000;
 async function apiCall(ep, method = 'GET', body = undefined, headers = {}, options = {}) {
+  const confirmation = !options?.skipConfirm
+    ? requestChangeConfirmation(ep, method, body, () => ui.server, confirmHighImpactChange)
+    : null;
+  if (confirmation) await confirmation;
   const request = ep === '/api/workspace-files' || ep.startsWith('/api/workspace-files/') ? workspaceFetch : fetch;
   const timeoutMs = Number.isFinite(Number(options?.timeoutMs)) && Number(options.timeoutMs) > 0
     ? Number(options.timeoutMs)
@@ -3648,6 +3712,24 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
     if (!appliedState) scheduleRender();
   }
   return data;
+}
+
+function confirmHighImpactChange(confirmation) {
+  if (ui.changeConfirmation) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    ui.changeConfirmation = { ...confirmation, previousModal: ui.modal, offset: 0, maxOffset: 0, resolve };
+    ui.modal = 'confirm-change';
+    scheduleRender();
+  });
+}
+
+function finishChangeConfirmation(accepted) {
+  if (!ui.changeConfirmation) return;
+  const { previousModal, resolve } = ui.changeConfirmation;
+  ui.changeConfirmation = null;
+  ui.modal = previousModal || null;
+  scheduleRender();
+  resolve(accepted);
 }
 
 async function vaultCall(ep = '/api/vault', method = 'GET', body = undefined) {
@@ -3714,12 +3796,31 @@ function openComputerCard(message) {
 function openComputerViewer(id) {
   if (!/^[a-f0-9]{32}$/.test(String(id || ''))) return setToast('No computer card in this conversation', 'amber');
   if (openComputerViewers.has(id)) return setToast('This computer viewer is already open', 'mint');
-  const child = spawn(process.execPath, [path.join(__dirname, 'computer', 'viewer.mjs'), id],
-    { detached: true, stdio: 'ignore' });
+  const useHubTicket = typeof fetch === 'function' && typeof BASE_URL === 'string' && /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+/.test(BASE_URL);
+  const child = spawn(process.execPath, [path.join(__dirname, 'computer', 'viewer.mjs'), id], {
+    detached: true,
+    stdio: useHubTicket ? ['pipe', 'ignore', 'ignore'] : 'ignore',
+    ...(useHubTicket ? { env: { ...process.env, TEHARNESS_COMPUTER_TICKET_STDIN: '1' } } : {}),
+  });
   openComputerViewers.add(id);
   child.once('close', () => openComputerViewers.delete(id));
   child.once('error', () => setToast('Could not start the computer viewer', 'rose'));
-  child.once('exit', code => { if (code) setToast('Computer viewer exited. Check Firefox and the configured host.', 'rose'); });
+  child.once('exit', code => { if (code) setToast('Computer viewer exited. Check your browser and hub connection.', 'rose'); });
+  if (useHubTicket && child.stdin && typeof child.stdin.end === 'function') {
+    child.stdin.on('error', () => {});
+    apiCall('/api/computer/viewer-ticket', 'POST', { cardId: id }, {}, { timeoutMs: 3000 })
+      .then((ticket) => {
+        if (ticket?.ok && typeof ticket.openPath === 'string' && child.stdin.writable) {
+          const viewerUrl = `${BASE_URL.replace(/\/+$/, '')}${ticket.openPath}`;
+          child.stdin.end(JSON.stringify({ viewerUrl }) + '\n');
+        } else if (child.stdin.writable) {
+          child.stdin.end();
+        }
+      })
+      .catch(() => {
+        try { if (child.stdin.writable) child.stdin.end(); } catch {}
+      });
+  }
   child.unref();
 }
 
@@ -4080,6 +4181,7 @@ async function fetchTelogins() {
 
 let nativeCommandsInflight = null;
 async function fetchNativeCommands() {
+  if (SNAPSHOT_SIZE) return;
   if (nativeCommandsInflight) return nativeCommandsInflight;
   nativeCommandsInflight = (async () => {
     try {
@@ -4136,11 +4238,8 @@ async function fetchInitialState() {
     if (ui.modal === 'accounts') await fetchTelogins();
     if (ui.modal === 'resume') await fetchArchivedChats();
     if (SNAPSHOT_SIZE && ui.view === 'system') await fetchSystemConnectedComputers(true);
-    if (SNAPSHOT_SIZE) {
-      if (SNAPSHOT_DRAFT.startsWith('/')) await fetchNativeCommands();
-    } else {
-      void fetchNativeCommands();
-    }
+    if (SNAPSHOT_SIZE && SNAPSHOT_DRAFT.startsWith('/')) await fetchNativeCommands();
+    else void fetchNativeCommands();
   } catch (err) {
     ui.connected = false;
     setToast(`Server offline (${BASE_URL}): ${err.message}`, 'rose', 5000);
@@ -4696,9 +4795,15 @@ function openWorkspaceEditor(ws, initial = {}) {
     id: ws?.id || 'ws-' + randomUUID(), name: ws?.name || initial.name || '',
     ws, folderMode: ws ? 'keep' : initial.mode || 'keep',
     path: initial.path || '', computerId, index: 0,
-    knowledgeMode: ws ? (ws.knowledgeMode || (ws.fencedFolder || ws.isolationMode === 'microvm-luks2' ? 'isolated' : 'host')) : 'isolated',
+    knowledgeMode: ws ? (ws.policy?.knowledgeMode || ws.knowledgeMode || (ws.isolatedKnowledge ? 'isolated' : 'host')) : 'isolated',
+    vaultScope: ws ? (ws.policy?.vaultScope || ws.vaultScope || (ws.isolatedVault ? 'workspace' : 'shared')) : 'shared',
+    isolatedVault: ws?.isolatedVault === true,
     isolationMode: ws?.isolationMode || 'standard',
-    passkeySharing: ws?.passkeySharing || 'inherit',
+    passkeySharing: ws?.policy?.passkeySharing || ws?.passkeySharing || 'inherit',
+    computerCardIsolation: ws?.policy?.computerCardIsolation || ws?.computerCardIsolation || 'auto',
+    folderAccess: ws?.policy?.folderAccess || ws?.folderAccess || (ws?.folderScope === 'restricted' ? 'workspace' : 'open'),
+    crossComputerAccess: ws?.policy?.crossComputerAccess || ws?.crossComputerAccess || 'workspace',
+    boardSharing: ws?.policy?.boardSharing || ws?.boardSharing || 'shared',
     attached: new Map(workspaceMembers(ws || {computerId}).map(m => [m.computerId, m.allowWorkers !== false])),
     hosts: computerInventory(getComputersList(), [], ws),
   };
@@ -4724,13 +4829,21 @@ async function saveWorkspace(draft) {
   draft.saving = true;
   try {
     const computers = Array.from(draft.attached, ([computerId, allowWorkers]) => ({computerId, allowWorkers}));
+    const scopesLocked = workspaceConnectorScopesLocked(draft.ws, draft.isolationMode);
     await apiCall('/api/workspaces', 'POST', {
       action: 'upsert', id: draft.id, name: draft.name.trim(),
       folderAction: draft.folderMode === 'keep' ? undefined : {mode: draft.folderMode, computerId: draft.computerId, path: draft.path.trim()},
       computerId: draft.computerId, computers,
-      knowledgeMode: draft.knowledgeMode,
+      knowledgeMode: scopesLocked ? 'isolated' : draft.knowledgeMode,
+      vaultScope: scopesLocked ? 'workspace' : (draft.vaultScope || 'shared'),
+      isolatedVault: !scopesLocked ? (draft.vaultScope === 'workspace') : undefined,
       isolationMode: draft.isolationMode,
       passkeySharing: draft.passkeySharing || 'inherit',
+      computerCardIsolation: draft.computerCardIsolation || 'auto',
+      folderAccess: scopesLocked ? 'workspace' : (draft.folderAccess || 'open'),
+      crossComputerAccess: scopesLocked ? 'workspace' : (draft.crossComputerAccess || 'workspace'),
+      boardSharing: scopesLocked ? 'workspace' : (draft.boardSharing || 'shared'),
+      hostMcps: scopesLocked ? 'workspace' : (draft.boardSharing || 'shared'),
     });
     if (ui.workspaceDraft === draft && ui.modal === 'workspace-edit') ui.modal = null;
     setToast(`Saved workspace "${draft.name}"`, 'mint');
@@ -4754,6 +4867,181 @@ async function switchWorkspace(ws, folder) {
     ui.modal = null;
     setToast(`Moved ${lead.name} to ${ws.name}`, 'mint');
   } catch (e) { setToast(e.message, 'rose'); }
+}
+
+function resolveIsolationTargetWorkspace(explicitWsId = null) {
+  const workspaces = Array.isArray(ui.server?.workspaces) ? ui.server.workspaces : [];
+  if (!workspaces.length) return null;
+  if (explicitWsId) {
+    const q = String(explicitWsId).trim().toLowerCase();
+    const byId = workspaces.find((w) => String(w.id || '').toLowerCase() === q);
+    if (byId) return byId;
+    const byName = workspaces.find((w) => String(w.name || '').toLowerCase() === q);
+    if (byName) return byName;
+    return null;
+  }
+  const lead = activeLead();
+  const leadWs = lead ? workspaceForLead(lead, workspaces) : null;
+  return leadWs
+    || workspaces.find((w) => w.id === ui.server?.defaultWorkspaceId)
+    || workspaces[0]
+    || null;
+}
+
+async function openWorkspaceIsolationModal(explicitWsId = null) {
+  const ws = resolveIsolationTargetWorkspace(explicitWsId);
+  if (!ws) return setToast(explicitWsId ? `Workspace "${explicitWsId}" not found` : 'No workspace found — create one with /workspace add', 'amber');
+  const iso = resolveWorkspaceIsolation(ws);
+  const tiers = ['standard', 'encrypted-folder', 'microvm-luks2'];
+  const draft = {
+    wsId: ws.id,
+    wsName: ws.name || ws.id,
+    ws,
+    index: 0,
+    saving: false,
+    loading: true,
+    knowledgeMode: iso.knowledgeMode,
+    tevaultMode: iso.tevaultMode,
+    teloginsMode: iso.teloginsMode,
+    encryptionMode: iso.encryptionMode,
+    passkeySharing: iso.passkeySharing,
+    minEncRank: Math.max(0, tiers.indexOf(iso.encryptionMode)),
+    locked: iso.locked,
+    selectedAccounts: new Set(iso.teloginsAccounts || []),
+    computers: [],
+    accounts: [],
+  };
+  ui.isolationDraft = draft;
+  ui.modal = 'workspace-isolation';
+  scheduleRender();
+  try {
+    const data = await apiCall(`/api/workspaces/${encodeURIComponent(ws.id)}/isolation`);
+    if (ui.isolationDraft !== draft || ui.modal !== 'workspace-isolation') return;
+    if (data?.isolation) {
+      draft.knowledgeMode = data.isolation.knowledgeMode;
+      draft.tevaultMode = data.isolation.tevaultMode;
+      draft.teloginsMode = data.isolation.teloginsMode;
+      draft.encryptionMode = data.isolation.encryptionMode;
+      draft.passkeySharing = data.isolation.passkeySharing;
+      draft.minEncRank = Math.max(0, tiers.indexOf(data.isolation.encryptionMode));
+      draft.locked = data.isolation.locked || draft.locked;
+      draft.selectedAccounts = new Set(data.isolation.teloginsAccounts || []);
+    }
+    draft.computers = Array.isArray(data?.computers) ? data.computers : [];
+    draft.accounts = Array.isArray(data?.availableAccounts) ? data.availableAccounts : [];
+    draft.loading = false;
+    scheduleRender();
+  } catch (e) {
+    if (ui.isolationDraft === draft) {
+      draft.loading = false;
+      scheduleRender();
+    }
+    setToast(e.message, 'amber');
+  }
+}
+
+async function saveWorkspaceIsolation(draft) {
+  if (!draft || draft.saving) return;
+  draft.saving = true;
+  scheduleRender();
+  try {
+    const res = await apiCall(`/api/workspaces/${encodeURIComponent(draft.wsId)}/isolation`, 'PATCH', {
+      knowledgeMode: draft.knowledgeMode,
+      tevaultMode: draft.tevaultMode,
+      teloginsMode: draft.teloginsMode,
+      teloginsAccounts: [...draft.selectedAccounts],
+      encryptionMode: draft.encryptionMode,
+      passkeySharing: draft.passkeySharing,
+    });
+    if (ui.isolationDraft === draft && ui.modal === 'workspace-isolation') ui.modal = null;
+    setToast(`Saved: ${formatWorkspaceIsolationSummary(res?.workspaceName || draft.wsName, res?.isolation || draft)}`, 'mint', 4000);
+  } catch (e) {
+    setToast(e.message, 'rose', 4000);
+  } finally {
+    draft.saving = false;
+    scheduleRender();
+  }
+}
+
+async function handleIsolationCommand(argText) {
+  const parsed = parseIsolationCommandArgs(argText);
+  if (!parsed.ok) return setToast(parsed.error, 'amber', 4500);
+  const ws = resolveIsolationTargetWorkspace(parsed.workspaceId);
+  if (!ws) {
+    return setToast(parsed.workspaceId
+      ? `Workspace "${parsed.workspaceId}" not found`
+      : 'No workspace found — create one with /workspace add', 'amber');
+  }
+  if (parsed.action === 'open') {
+    await openWorkspaceIsolationModal(ws.id);
+    return;
+  }
+  if (parsed.action === 'status') {
+    try {
+      const data = await apiCall(`/api/workspaces/${encodeURIComponent(ws.id)}/isolation`);
+      setToast(formatWorkspaceIsolationSummary(data?.workspaceName || ws.name, data?.isolation || resolveWorkspaceIsolation(ws)), 'mint', 4500);
+    } catch {
+      setToast(formatWorkspaceIsolationSummary(ws.name, resolveWorkspaceIsolation(ws)), 'mint', 4500);
+    }
+    return;
+  }
+  try {
+    const res = await apiCall(`/api/workspaces/${encodeURIComponent(ws.id)}/isolation`, 'PATCH', parsed.patch);
+    setToast(`Updated: ${formatWorkspaceIsolationSummary(res?.workspaceName || ws.name, res?.isolation || resolveWorkspaceIsolation(ws))}`, 'mint', 4200);
+  } catch (e) {
+    setToast(e.message, 'rose', 4200);
+  }
+}
+
+function workspaceIsolationModalKey(str, key) {
+  const d = ui.isolationDraft;
+  if (!d || d.saving) return;
+  const workspaces = Array.isArray(ui.server?.workspaces) ? ui.server.workspaces : [];
+  const showAccounts = d.teloginsMode === 'workspace' && Array.isArray(d.accounts) && d.accounts.length > 0;
+  const count = 6 + (showAccounts ? d.accounts.length : 0);
+  if (key.name === 'return') return void saveWorkspaceIsolation(d);
+  if (key.name === 'tab') {
+    d.index = (d.index + (key.shift ? -1 : 1) + count) % count;
+    scheduleRender();
+    return;
+  }
+  const nav = menuNavIndex(key.name, d.index, count);
+  if (nav !== null) {
+    d.index = nav;
+    scheduleRender();
+    return;
+  }
+  const isCycle = ['left', 'right', 'space'].includes(key.name) || str === ' ';
+  if (!isCycle) return;
+  const step = key.name === 'left' ? -1 : 1;
+  if (d.index === 0 && workspaces.length > 1) {
+    const cur = Math.max(0, workspaces.findIndex((w) => w.id === d.wsId));
+    const nextWs = workspaces[(cur + step + workspaces.length) % workspaces.length];
+    if (nextWs) void openWorkspaceIsolationModal(nextWs.id);
+  } else if (d.index === 1) {
+    if (!d.locked?.knowledge) d.knowledgeMode = d.knowledgeMode === 'isolated' ? 'host' : 'isolated';
+  } else if (d.index === 2) {
+    if (!d.locked?.tevault) d.tevaultMode = d.tevaultMode === 'isolated' ? 'host' : 'isolated';
+  } else if (d.index === 3) {
+    d.teloginsMode = d.teloginsMode === 'workspace' ? 'all' : 'workspace';
+    if (d.teloginsMode !== 'workspace' && d.index >= 6) d.index = 3;
+  } else if (d.index === 4) {
+    const tiers = ['standard', 'encrypted-folder', 'microvm-luks2'];
+    const allowed = tiers.slice(d.minEncRank);
+    const curIdx = Math.max(0, allowed.indexOf(d.encryptionMode));
+    d.encryptionMode = allowed[(curIdx + step + allowed.length) % allowed.length];
+  } else if (d.index === 5) {
+    const opts = ['inherit', 'on', 'off'];
+    const curIdx = Math.max(0, opts.indexOf(d.passkeySharing || 'inherit'));
+    d.passkeySharing = opts[(curIdx + step + opts.length) % opts.length];
+  } else if (showAccounts && d.index >= 6) {
+    const acc = d.accounts[d.index - 6];
+    if (acc?.id) {
+      if (d.selectedAccounts.has(acc.id)) d.selectedAccounts.delete(acc.id);
+      else d.selectedAccounts.add(acc.id);
+    }
+  }
+  scheduleRender();
 }
 
 function safeComputerDisplayName(...values) {
@@ -5137,8 +5425,13 @@ function workspaceEditorKey(str, key) {
   const managed = d.ws?.managedBy === 'tesi';
   const knowledgeIdx = managed ? -1 : 3 + d.hosts.length;
   const isolationIdx = managed ? -1 : 4 + d.hosts.length;
-  const passkeyIdx = managed ? -1 : 5 + d.hosts.length;
-  const firstFolder = managed ? 0 : 6 + d.hosts.length;
+  const vaultIdx = managed ? -1 : 5 + d.hosts.length;
+  const passkeyIdx = managed ? -1 : 6 + d.hosts.length;
+  const cardIsoIdx = managed ? -1 : 7 + d.hosts.length;
+  const folderAccessIdx = managed ? -1 : 8 + d.hosts.length;
+  const crossCompIdx = managed ? -1 : 9 + d.hosts.length;
+  const boardSharingIdx = managed ? -1 : 10 + d.hosts.length;
+  const firstFolder = managed ? 0 : 11 + d.hosts.length;
   const folder = folders[d.index - firstFolder];
   const count = firstFolder + folders.length + workspacePeople(d.ws).length + Number(managed && Boolean(tesiWorkspaceUrl(d.ws)));
   if (managed && (key.name === 'return' || str === 'o')) return openTesiWorkspace(d.ws);
@@ -5152,8 +5445,12 @@ function workspaceEditorKey(str, key) {
   } else if (managed || d.index >= firstFolder) return;
   else if (d.index === knowledgeIdx) {
     if (['left', 'right', 'space'].includes(key.name) || str === ' ') {
-      const locked = Boolean(d.ws?.fencedFolder || d.isolationMode === 'encrypted-folder' || d.isolationMode === 'microvm-luks2');
-      if (!locked) d.knowledgeMode = d.knowledgeMode === 'isolated' ? 'host' : 'isolated';
+      if (!workspaceConnectorScopesLocked(d.ws, d.isolationMode)) {
+        const modes = ['host', 'synced', 'isolated'];
+        const curIdx = Math.max(0, modes.indexOf(d.knowledgeMode || 'host'));
+        const step = key.name === 'left' ? -1 : 1;
+        d.knowledgeMode = modes[(curIdx + step + modes.length) % modes.length];
+      }
     }
   } else if (d.index === isolationIdx) {
     if (['left', 'right', 'space'].includes(key.name) || str === ' ') {
@@ -5163,7 +5460,15 @@ function workspaceEditorKey(str, key) {
       const curIdx = Math.max(0, allowed.indexOf(d.isolationMode));
       const step = key.name === 'left' ? -1 : 1;
       d.isolationMode = allowed[(curIdx + step + allowed.length) % allowed.length];
-      if (d.isolationMode !== 'standard') d.knowledgeMode = 'isolated';
+    }
+  } else if (d.index === vaultIdx) {
+    if ((['left', 'right', 'space'].includes(key.name) || str === ' ') &&
+        !workspaceConnectorScopesLocked(d.ws, d.isolationMode)) {
+      const scopes = ['shared', 'workspace', 'off'];
+      const curIdx = Math.max(0, scopes.indexOf(d.vaultScope || (d.isolatedVault ? 'workspace' : 'shared')));
+      const step = key.name === 'left' ? -1 : 1;
+      d.vaultScope = scopes[(curIdx + step + scopes.length) % scopes.length];
+      d.isolatedVault = d.vaultScope === 'workspace';
     }
   } else if (d.index === passkeyIdx) {
     if (['left', 'right', 'space'].includes(key.name) || str === ' ') {
@@ -5171,6 +5476,28 @@ function workspaceEditorKey(str, key) {
       const curIdx = Math.max(0, opts.indexOf(d.passkeySharing || 'inherit'));
       const step = key.name === 'left' ? -1 : 1;
       d.passkeySharing = opts[(curIdx + step + opts.length) % opts.length];
+    }
+  } else if (d.index === cardIsoIdx) {
+    if (['left', 'right', 'space'].includes(key.name) || str === ' ') {
+      const opts = ['auto', 'microvm', 'host-isolated', 'off'];
+      const curIdx = Math.max(0, opts.indexOf(d.computerCardIsolation || 'auto'));
+      const step = key.name === 'left' ? -1 : 1;
+      d.computerCardIsolation = opts[(curIdx + step + opts.length) % opts.length];
+    }
+  } else if (d.index === folderAccessIdx) {
+    if ((['left', 'right', 'space'].includes(key.name) || str === ' ') && !workspaceConnectorScopesLocked(d.ws, d.isolationMode)) {
+      d.folderAccess = d.folderAccess === 'workspace' ? 'open' : 'workspace';
+    }
+  } else if (d.index === crossCompIdx) {
+    if ((['left', 'right', 'space'].includes(key.name) || str === ' ') && !workspaceConnectorScopesLocked(d.ws, d.isolationMode)) {
+      const opts = ['shared', 'workspace', 'local'];
+      const curIdx = Math.max(0, opts.indexOf(d.crossComputerAccess || 'workspace'));
+      const step = key.name === 'left' ? -1 : 1;
+      d.crossComputerAccess = opts[(curIdx + step + opts.length) % opts.length];
+    }
+  } else if (d.index === boardSharingIdx) {
+    if ((['left', 'right', 'space'].includes(key.name) || str === ' ') && !workspaceConnectorScopesLocked(d.ws, d.isolationMode)) {
+      d.boardSharing = d.boardSharing === 'workspace' ? 'shared' : 'workspace';
     }
   } else if (d.index === 1) {
     if (['left', 'right', 'space'].includes(key.name)) {
@@ -5358,7 +5685,7 @@ const DEFAULT_TELOGIN_META = {
   codex:       { short: 'CDX', name: 'Codex CLI',       cli: 'codex', defaultQuota: 68 },
   grok:        { short: 'GRK', name: 'Grok CLI',        cli: 'grok', defaultQuota: 89 },
   claude:      { short: 'CLD', name: 'Claude Code',     cli: 'claude', defaultQuota: 54 },
-  teci:        { short: 'TECI', name: 'TECI Engine', cli: 'teci-api', defaultQuota: 99 },
+  teci:        { short: 'TECI 1', name: 'TECI 1', cli: 'teci-api', defaultQuota: 99 },
 };
 
 function getExecMode() {
@@ -5368,13 +5695,12 @@ function getExecMode() {
 async function toggleExecMode(explicitMode = null) {
   const prevMode = getExecMode();
   const next = explicitMode || (prevMode === 'live-cli' ? 'preview' : 'live-cli');
-  if (ui.server) {
-    ui.server = { ...ui.server, execMode: next };
-    mainViewMemo.key = '';
-    scheduleRender();
-  }
   try {
     await apiCall('/api/settings', 'POST', { execMode: next });
+    if (ui.server) {
+      ui.server = { ...ui.server, execMode: next };
+      mainViewMemo.key = '';
+    }
     setToast(
       next === 'live-cli'
         ? 'Exec Mode → LIVE CLI (real local CLIs & live git diffs)'
@@ -5591,6 +5917,8 @@ function getTeloginsModel() {
             note: typeof a.note === 'string' ? a.note.trim() : '',
             detected,
             enabled,
+            fallbackOnly: Boolean(a.fallbackOnly),
+            lastResort: Boolean(a.lastResort || a.fallbackOnly),
             isLimited,
             limitedUntil: a.limitedUntil || null,
             limitedReason: a.limitedReason || null,
@@ -5736,6 +6064,129 @@ async function removeCustomProviderAction(acct) {
   }
 }
 
+const ADD_CLI_VENDORS = new Set(['all', 'codex', 'claude', 'gemini', 'agy', 'antigravity', 'grok', 'openai', 'anthropic', 'google', 'xai']);
+
+async function openAddCliModal(vendor = 'all', { autoAddAll = false } = {}) {
+  const cleanVendor = String(vendor || 'all').trim().toLowerCase() || 'all';
+  ui.addCliState = {
+    vendor: cleanVendor,
+    loading: true,
+    adding: false,
+    candidates: [],
+    addedPaths: [],
+    note: '',
+  };
+  ui.modal = 'add-cli';
+  ui.modalIdx = 0;
+  scheduleRender();
+  try {
+    const disc = await apiCall(`/api/telogins/discover-clis?vendor=${encodeURIComponent(cleanVendor)}`);
+    const candidates = Array.isArray(disc?.candidates) ? disc.candidates : [];
+    if (ui.modal !== 'add-cli') return;
+    ui.addCliState.loading = false;
+    ui.addCliState.candidates = candidates;
+    if (autoAddAll && candidates.length > 0) {
+      await addAllDiscoveredClisAction(cleanVendor);
+      return;
+    }
+    if (!candidates.length) {
+      ui.addCliState.note = cleanVendor === 'all'
+        ? 'No vendor CLIs found on PATH or desktop app folders.'
+        : `No ${cleanVendor} CLI found on PATH or desktop app folders.`;
+      setToast(ui.addCliState.note, 'amber', 3600);
+    }
+    scheduleRender();
+  } catch (e) {
+    if (ui.addCliState) {
+      ui.addCliState.loading = false;
+      ui.addCliState.note = `Discovery failed: ${e.message}`;
+    }
+    setToast(`CLI discovery failed: ${e.message}`, 'rose', 3200);
+    scheduleRender();
+  }
+}
+
+async function addSingleDiscoveredCliAction(item) {
+  if (!item || !ui.addCliState || ui.addCliState.adding) return;
+  ui.addCliState.adding = true;
+  scheduleRender();
+  try {
+    const res = await apiCall('/api/telogins/add-cli', 'POST', {
+      vendor: item.vendor,
+      provider: item.provider,
+      bin: item.bin,
+      path: item.path,
+      source: item.source,
+    });
+    if (res?.state) applyHubState(res.state);
+    const addedList = Array.isArray(res?.added) ? res.added : [];
+    const addedSet = new Set(addedList.map((a) => a.path));
+    ui.addCliState.candidates = (ui.addCliState.candidates || []).map((c) => (
+      addedSet.has(c.path) ? { ...c, alreadyAdded: true } : c
+    ));
+    ui.addCliState.addedPaths = [...new Set([...(ui.addCliState.addedPaths || []), ...addedSet])];
+    ui.addCliState.note = `Added ${item.bin} (${item.source}): ${item.path}`;
+    setToast(`Added ${item.bin} → ${item.path}`, 'mint', 3800);
+  } catch (e) {
+    ui.addCliState.note = `Add failed: ${e.message}`;
+    setToast(`Add CLI failed: ${e.message}`, 'rose', 3200);
+  } finally {
+    if (ui.addCliState) ui.addCliState.adding = false;
+    scheduleRender();
+  }
+}
+
+async function addAllDiscoveredClisAction(vendor = 'all') {
+  if (!ui.addCliState || ui.addCliState.adding) return;
+  ui.addCliState.adding = true;
+  scheduleRender();
+  try {
+    const res = await apiCall('/api/telogins/add-cli', 'POST', { addAll: true, vendor });
+    if (res?.state) applyHubState(res.state);
+    const addedList = Array.isArray(res?.added) ? res.added : [];
+    const addedSet = new Set(addedList.map((a) => a.path));
+    ui.addCliState.candidates = (ui.addCliState.candidates || []).map((c) => (
+      addedSet.has(c.path) ? { ...c, alreadyAdded: true } : c
+    ));
+    ui.addCliState.addedPaths = addedList.map((a) => `${a.bin}: ${a.path}`);
+    if (addedList.length > 0) {
+      const summary = addedList.map((a) => `${a.bin} (${a.path})`).join(', ');
+      ui.addCliState.note = `Added ${addedList.length} CLI${addedList.length === 1 ? '' : 's'}: ${summary}`;
+      setToast(`Added ${addedList.length} CLI${addedList.length === 1 ? '' : 's'}: ${summary}`, 'mint', 4600);
+    } else {
+      ui.addCliState.note = 'No installed vendor CLIs found to add.';
+      setToast(ui.addCliState.note, 'amber', 3400);
+    }
+  } catch (e) {
+    ui.addCliState.note = `Add all failed: ${e.message}`;
+    setToast(`Add all CLIs failed: ${e.message}`, 'rose', 3200);
+  } finally {
+    if (ui.addCliState) ui.addCliState.adding = false;
+    scheduleRender();
+  }
+}
+
+async function handleAddCliCommand(parts) {
+  const first = String(parts?.[0] || '').trim().toLowerCase();
+  if (!first) {
+    await openAddCliModal('all', { autoAddAll: false });
+    return;
+  }
+  if (first === 'all' && parts.length === 1) {
+    await openAddCliModal('all', { autoAddAll: true });
+    return;
+  }
+  if (ADD_CLI_VENDORS.has(first) && parts.length === 1) {
+    await openAddCliModal(first, { autoAddAll: false });
+    return;
+  }
+  if (parts.length === 1) {
+    setToast('Use /add-cli [all|codex|claude|gemini|grok] or /add-cli <label> <command> [args]', 'amber', 3600);
+    return;
+  }
+  await addCustomProviderFromSlash('custom-cli', parts);
+}
+
 async function addCustomProviderFromSlash(kind, parts) {
   if (kind === 'api-key') {
     const [label, baseUrl, model, apiKey] = parts;
@@ -5786,6 +6237,16 @@ async function reorderTeloginAccount(acct, direction) {
   if (idx < 0) return;
   const nextIdx = idx + delta;
   if (nextIdx < 0 || nextIdx >= nonCustom.length) {
+    if (direction === 'up' && idx === 0 && (acct.lastResort || acct.fallbackOnly)) {
+      try {
+        await apiCall('/api/telogins', 'POST', { action: 'update', id: acct.id, lastResort: false, fallbackOnly: false });
+        setToast(`Priority #1: ${acct.short} (${acct.name}) promoted from last-resort`, 'cyan', 2200);
+        scheduleRender();
+      } catch (e) {
+        setToast(e.message, 'rose');
+      }
+      return;
+    }
     setToast(`${acct.short} is already at ${direction === 'up' ? 'top' : 'bottom'} priority`, 'sub', 1800);
     return;
   }
@@ -6444,7 +6905,7 @@ async function handleSlashCommand(raw) {
     return sendPrompt(passText, 'steer', { nativeSlash: true });
   }
   const isOwnedCommand = SLASH_COMMANDS.some((c) => c.cmd.toLowerCase() === cmd.toLowerCase())
-    || ['/new', '/interrupt', '/delete', '/telogins', '/parallelism', '/rail', '/workspaces', '/live', '/offload', '/fleet'].includes(cmd.toLowerCase());
+    || ['/new', '/interrupt', '/delete', '/telogins', '/parallelism', '/rail', '/workspaces', '/live', '/offload', '/fleet', '/setup', '/start'].includes(cmd.toLowerCase());
   if (!isOwnedCommand) {
     const lead = targetLeadForComposer();
     if (lead && NATIVE_CLI_PROVIDER_TAGS[lead.provider]) {
@@ -6513,27 +6974,80 @@ async function handleSlashCommand(raw) {
       const { items } = getAllModelPickerItems(lead);
       const qRaw = arg.trim();
       const q = qRaw.toLowerCase();
+      const tuiProvAliases = {
+        agy: 'antigravity', gemini: 'antigravity', gem: 'antigravity', google: 'antigravity', antigravity: 'antigravity',
+        cld: 'claude', anthropic: 'claude', claude: 'claude',
+        cdx: 'codex', openai: 'codex', codex: 'codex',
+        grk: 'grok', xai: 'grok', grok: 'grok',
+        teci: 'teci', te: 'te',
+      };
+      const matchesProvToken = (it, tok) => {
+        const mapped = tuiProvAliases[tok] || tok;
+        return it.provider.toLowerCase() === mapped
+          || it.provider.toLowerCase().startsWith(mapped)
+          || it.providerShort.toLowerCase() === tok
+          || it.providerName.toLowerCase().includes(tok);
+      };
+      const tuiModelAliases = {
+        'gemini-4-neon-xhigh': 'gemini-4-neon',
+        'gemini-4-pro': 'gemini-4-carbon',
+        'gemini-3.8-pro': 'gemini-4-carbon',
+        'gemini-3-1-pro': 'gemini-4-carbon',
+        'gemini-3.1-pro': 'gemini-4-carbon',
+        'gemini-3.8-flash': 'gemini-4-hydrogen',
+        'gemini-3-flash': 'gemini-4-hydrogen',
+        'gemini-3.0-flash': 'gemini-4-hydrogen',
+        'gemini-4-flash': 'gemini-4-hydrogen',
+        'gemini-pro-orchestrator-carbon': 'gemini-pro-orchestrator',
+        'grok-4.7-code': 'grok-4.7',
+        'grok-4.7-fast': 'grok-4.7-build-fast',
+        'gpt-5.3-codex': 'gpt-6.2-sol',
+        'gpt-5.3-codex-spark': 'gpt-6.2-astra',
+        'gpt-5.2-codex': 'gpt-6.1-sol',
+        'claude-opus-4-6': 'claude-opus-5-5',
+        'claude-sonnet-4-6': 'claude-sonnet-5-5',
+        'claude-haiku-4-5': 'claude-haiku-5-5',
+        'teci-2b-moe-v2.6': 'teci-preview',
+      };
+      const findModelItem = (pool, query) => {
+        if (!query) return pool[0] || null;
+        const aliasedQuery = tuiModelAliases[query] || query;
+        const direct = pool.find((it) =>
+          it.modelId.toLowerCase() === aliasedQuery
+          || it.modelId.toLowerCase() === query
+          || it.modelId.toLowerCase().includes(aliasedQuery)
+          || it.short.toLowerCase().includes(query)
+          || it.label.toLowerCase().includes(query)
+        );
+        if (direct) return direct;
+        const parsedAgy = parseAgyEffortSuffixUi(query);
+        if (parsedAgy) {
+          const baseLow = (tuiModelAliases[parsedAgy.base.toLowerCase()] || parsedAgy.base).toLowerCase();
+          const agyHit = pool.find((it) => it.provider === 'antigravity' && it.modelId.toLowerCase() === baseLow);
+          if (agyHit) {
+            const mEntry = getProviderModels('antigravity').find((m) => m.id === agyHit.modelId);
+            const validEff = !Array.isArray(mEntry?.efforts) || !mEntry.efforts.length || mEntry.efforts.includes(parsedAgy.effort);
+            return validEff ? { ...agyHit, inferredEffort: parsedAgy.effort } : agyHit;
+          }
+        }
+        return null;
+      };
       let match = null;
       if (q.includes(':')) {
         const [pPart, mPart] = q.split(':', 2);
         const pNorm = pPart.trim();
         const mNorm = (mPart || '').trim();
-        match = items.find((it) =>
-          (it.provider.toLowerCase().startsWith(pNorm) || it.providerShort.toLowerCase() === pNorm || it.providerName.toLowerCase().includes(pNorm)) &&
-          (!mNorm || it.modelId.toLowerCase().includes(mNorm) || it.short.toLowerCase().includes(mNorm) || it.label.toLowerCase().includes(mNorm))
-        );
+        match = findModelItem(items.filter((it) => matchesProvToken(it, pNorm)), mNorm);
       } else if (cmd === '/use') {
         const [pTok, ...mRest] = q.split(/\s+/);
         const mSub = mRest.join(' ');
-        match = items.find((it) =>
-          (it.provider.toLowerCase().startsWith(pTok) || it.providerShort.toLowerCase() === pTok || it.providerName.toLowerCase().includes(pTok)) &&
-          (!mSub || it.modelId.toLowerCase().includes(mSub) || it.short.toLowerCase().includes(mSub) || it.label.toLowerCase().includes(mSub))
-        );
+        match = findModelItem(items.filter((it) => matchesProvToken(it, pTok)), mSub);
       } else {
         // First match current provider (fast same-vendor switch), then search across ALL providers + custom!
         const sameProv = items.filter((it) => it.provider === lead.provider && (it.customProviderId || null) === (lead.customProviderId || null));
-        match = sameProv.find((it) => it.modelId.toLowerCase() === q || it.modelId.toLowerCase().includes(q) || it.short.toLowerCase().includes(q) || it.label.toLowerCase().includes(q))
-          || items.find((it) => it.modelId.toLowerCase() === q || it.modelId.toLowerCase().includes(q) || it.short.toLowerCase().includes(q) || it.label.toLowerCase().includes(q) || it.provider.toLowerCase() === q || it.providerName.toLowerCase().includes(q));
+        match = findModelItem(sameProv, q)
+          || findModelItem(items, q)
+          || items.find((it) => matchesProvToken(it, q));
       }
       if (match) {
         await selectLeadTarget(lead, match);
@@ -6547,7 +7061,9 @@ async function handleSlashCommand(raw) {
   } else if (cmd === '/add-api') {
     await addCustomProviderFromSlash('api-key', rest);
   } else if (cmd === '/add-cli') {
-    await addCustomProviderFromSlash('custom-cli', rest);
+    await handleAddCliCommand(rest);
+  } else if (cmd === '/setup' || cmd === '/start') {
+    setToast('1) /add-cli all  ·  2) /accounts (free key: toolsenabled.ai/account/#teci-api)  ·  3) prompt or /spawn', 'white', 6000);
   } else if (cmd === '/stop' || cmd === '/interrupt') {
     await interruptLeadAction(targetLeadForComposer());
   } else if (cmd === '/close' || cmd === '/delete') {
@@ -6828,6 +7344,8 @@ async function handleSlashCommand(raw) {
     } else {
       openWorkspaceList();
     }
+  } else if (cmd === '/isolation') {
+    await handleIsolationCommand(arg);
   } else if (cmd === '/worker') {
     const lead = activeLead();
     if (!lead) {
@@ -7216,12 +7734,13 @@ function renderLeftRail(railW, H, startRow) {
     const prov = isHero ? (st?.providers?.[lead.provider] || { short: 'AGY' }) : resolveLeadProviderInfo(lead);
     const pCol = PROV_COLOR[lead.provider] || C.white;
     const hasAsk = (lead.asks || []).some((a) => !a.resolved);
+    const reachActive = !isHero && activeReachWorker(lead);
     // Collective rule: lead dot is its mind hue; amber = needs you; rose = failed
     const dot = hasAsk
       ? `${C.amber}▲`
       : lead.status === 'failed' || lead.status === 'error'
         ? `${C.rose}✗`
-        : lead.status === 'working'
+        : (lead.status === 'working' || reachActive)
           ? `${pCol}${SPINNER[ui.spinFrame % SPINNER.length]}`
           : `${pCol}●`;
 
@@ -7545,11 +8064,12 @@ function renderSideLeadsColumn(sideW, H, startRow) {
   const hasAsk = (lead.asks || []).some((a) => !a.resolved);
 
   const topY = startRow + lines.length;
+  const sideReach = activeReachWorker(lead);
   const dot = hasAsk
     ? `${C.amber}▲`
     : lead.status === 'failed' || lead.status === 'error'
       ? `${C.rose}✗`
-      : lead.status === 'working'
+      : (lead.status === 'working' || sideReach)
         ? `${pCol}${SPINNER[ui.spinFrame % SPINNER.length]}`
         : `${pCol}●`;
   const modePlain = isRead ? ' Ask ' : ' ✦W ';
@@ -8004,13 +8524,17 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     const spawnBtn = `${C.bgPrimary}${C.inkDark}${BOLD}${spawnBtnPlain}${RST}`;
     const emptyTitle = `${C.white}◎ ${BOLD}NO ACTIVE LEADS`;
     const showSpawnBtn = cellLen(emptyTitle) + 1 + cellLen(spawnBtnPlain) <= cardInnerW;
-    const primaryMsg = truncPlain('No active leads · Press Alt+N or /new to spawn a lead', cardInnerW);
-    const secondaryMsg = truncPlain('Use Alt+A for local CLI accounts · Ctrl+P for Palette · F1 for Help', cardInnerW);
+    const gsLines = [
+      `${C.white}${BOLD}${truncPlain('Getting Started', cardInnerW)}${RST}`,
+      `${C.white}1. ${BOLD}Add installed CLIs:${RST} ${C.cyan}${truncPlain('/add-cli all (or /add-cli codex|claude|gemini|grok)', Math.max(12, cardInnerW - 22))}`,
+      `${C.white}2. ${BOLD}Free ToolsEnabled API key (TECI + TE Orch):${RST} ${RD.sub}${truncPlain('/accounts (Alt+A / Esc then a) → toolsenabled.ai/account/#teci-api', Math.max(12, cardInnerW - 46))}`,
+      `${C.white}3. ${BOLD}Spawn your first lead:${RST} ${RD.sub}${truncPlain('type a prompt or /spawn (teharness --update anytime)', Math.max(12, cardInnerW - 25))}`,
+    ];
     const cardLines = renderCard(
       W,
       emptyTitle,
       showSpawnBtn ? spawnBtn : `${RD.sub}Alt+N`,
-      [`${C.white}${primaryMsg}`, `${RD.muted}${secondaryMsg}`],
+      gsLines,
       2,
       C.borderHi
     );
@@ -8059,6 +8583,7 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     JSON.stringify(pendingAsk || null), away.banner || '', lead.workspaceId, providerPresentation, messagesKey, anySpin ? ui.spinFrame : 0,
     ui.expandToolTrace ? 1 : 0, queueSignature,
     ui.scrollOffset, ui.mainHasNewOutput ? 1 : 0, ui.showLeftRail ? 1 : 0, ui.showSideChats ? 1 : 0, isTargeted ? 1 : 0, honest ? 1 : 0, activePaletteMode,
+    (() => { const rw = activeReachWorker(lead); return rw ? `${rw.id}:${rw.status}:${ui.spinFrame}` : ''; })(),
   ].join('|');
   const memoKey = buildMemoKey();
   if (!hasWaitingMessage && mainViewMemo.key === memoKey && mainViewMemo.res) {
@@ -8151,6 +8676,17 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
   fixedTop.push(padCell(h2, W, C.bgMain));
   fixedTop.push(padCell(queued ? `  ${RD.sub}${composerHead(queued, W - 4)}` : `${RD.borderLo}${'─'.repeat(W)}`, W, C.bgMain));
 
+  const activeReach = activeReachWorker(lead);
+  if (activeReach && !isWorking) {
+    const targetName = activeReach.computerName || computerDisplayName(activeReach.computerId || 'remote');
+    const waitDetail = activeReach.status === 'waiting-for-resources'
+      ? (activeReach.statusLine || 'waiting for CPU/RAM capacity on target workstation')
+      : 'running cross-computer step (result will resume this lead automatically)';
+    const spinGlyph = SPINNER[ui.spinFrame % SPINNER.length];
+    const prefixPlain = `  ${spinGlyph} REACHING ${targetName}: `;
+    const detailTxt = truncPlain(waitDetail, Math.max(8, W - cellLen(prefixPlain) - 2));
+    fixedTop.push(padCell(`  ${C.cyan}${BOLD}${spinGlyph} REACHING ${targetName}${RST}${C.bgMain}${RD.sub}: ${C.white}${detailTxt}`, W, C.bgMain));
+  }
   const activeGoalBanner = lead.goal && ['active', 'paused', 'blocked'].includes(lead.goal.status) ? lead.goal : null;
   if (activeGoalBanner) {
     const modeTag = activeGoalBanner.mode === 'provider' && activeGoalBanner.providerStyle ? activeGoalBanner.providerStyle : 'std';
@@ -8602,8 +9138,21 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
   const bodyLines = [];
   // Clean editorial top breathing line when chat has room (redundant in-stream brand banner removed!)
   if (msgs.length === 0) {
+    const gsInnerW = Math.max(24, W - 8);
+    const gsCard = renderCard(
+      W,
+      `${C.white}◈ ${BOLD}GETTING STARTED`,
+      `${RD.sub}${truncPlain(lead.name || 'ready', 20)}`,
+      [
+        `${C.white}1. ${BOLD}Add installed CLIs:${RST} ${C.cyan}${truncPlain('/add-cli all (or /add-cli codex|claude|gemini|grok)', Math.max(12, gsInnerW - 22))}`,
+        `${C.white}2. ${BOLD}Free ToolsEnabled API key (TECI + TE Orch):${RST} ${RD.sub}${truncPlain('/accounts (Alt+A / Esc then a) → toolsenabled.ai/account/#teci-api', Math.max(12, gsInnerW - 46))}`,
+        `${C.white}3. ${BOLD}Spawn your first lead:${RST} ${RD.sub}${truncPlain('type a prompt below or /spawn (teharness --update anytime)', Math.max(12, gsInnerW - 25))}`,
+      ],
+      2,
+      C.borderLo
+    );
     bodyLines.push(padCell('', W, C.bgMain));
-    bodyLines.push(padCell(`  ${RD.sub}Send a prompt below to start working with ${C.white}${BOLD}${lead.name}${RST}${C.bgMain}${RD.sub}.`, W, C.bgMain));
+    for (const gl of gsCard) bodyLines.push(gl);
   } else if (!mainTr.partial && msgLines.length + 1 <= availBody) {
     bodyLines.push(padCell('', W, C.bgMain));
   }
@@ -9392,13 +9941,42 @@ function renderOffloadView(W, H, startRow, colOffset) {
     savingsLine = `${RD.sub}Savings: ${meterBar(offPct / 100, savBarW, C.white)}${C.bgCard}  ${C.white}${BOLD}${offPct}%${cardInnerW >= 78 ? ' offloaded' : ''}${RST}${C.bgCard} ${RD.sub}(${m.offloadedContracts ?? 0}/${m.totalContracts ?? 0}) · ${C.white}${fmtSavedUsd(m.dollarsSavedToday ?? 0)}${cardInnerW >= 78 ? ' today' : ''} · ${RD.sub}${fmtQuotaMult(m.quotaMultiplierX)}`;
   }
 
+  const hubFleetCap = currentHubFleetCap(st);
+  const effCapN = displayedTeciSize(targetLeadForComposer());
+  const teciCapOn = teciApiOn(st);
+  const fCapVal = formatFleetCapPill(hubFleetCap);
+  const fCapPlain = ` − ${fCapVal} + `;
+  const nCapPlain = teciCapOn ? ` − ${effCapN}n + ` : ' 0n (off) ';
+  const capsRowY = startRow + rows.length + 6;
+  const fLabel = tightPol ? 'Fleet: ' : 'Fleet f: ';
+  const nLabel = tightPol ? ' TECI n: ' : '  TECI cap n: ';
+  let capsLine = `${RD.sub}Caps:    ${RD.muted}${fLabel}${C.bgPill}${C.white}${BOLD}${fCapPlain}${RST}${C.bgCard}${RD.muted}${nLabel}${teciCapOn ? `${C.bgPill}${C.white}${BOLD}` : `${C.bgPillLo}${RD.muted}`}${nCapPlain}${RST}${C.bgCard}`;
+  const capsExtra = cardInnerW >= 94 ? ` ${RD.dim}· TECI depth uses Effort (low/med/high)` : '';
+  if (cellLen(capsLine) + cellLen(capsExtra) <= cardInnerW) capsLine += capsExtra;
+  if (remForEng >= 8) {
+    const fx0 = colOffset + 5 + 9 + cellLen(fLabel);
+    if (fx0 + cellLen(fCapPlain) - 1 <= cardMaxX) {
+      localHits.push({ row: capsRowY, x1: fx0, x2: fx0 + 2, action: () => void stepOffloadFleetCap(-1), label: 'FleetCap-' });
+      localHits.push({ row: capsRowY, x1: fx0 + 3, x2: fx0 + cellLen(fCapPlain) - 1, action: () => void stepOffloadFleetCap(1), label: 'FleetCap+' });
+    }
+    const nx0 = fx0 + cellLen(fCapPlain) + cellLen(nLabel);
+    if (nx0 + cellLen(nCapPlain) - 1 <= cardMaxX) {
+      if (teciCapOn) {
+        localHits.push({ row: capsRowY, x1: nx0, x2: nx0 + 2, action: () => stepTeciSize(-1), label: 'Agents-' });
+        localHits.push({ row: capsRowY, x1: nx0 + 3, x2: nx0 + cellLen(nCapPlain) - 1, action: () => stepTeciSize(1), label: 'Agents+' });
+      } else {
+        localHits.push({ row: capsRowY, x1: nx0, x2: nx0 + cellLen(nCapPlain) - 1, action: () => { ui.modal = 'offload'; ui.modalIdx = offloadModalIdx(); scheduleRender(); }, label: 'OffloadSettings' });
+      }
+    }
+  }
+
   const engTitle = cardInnerW >= 80
-    ? `${C.white}◈ ${BOLD}ENGINE — ROUTING & OFFLOAD`
-    : `${C.white}◈ ${BOLD}ENGINE & OFFLOAD`;
-  const engHdrRight = tightPol ? apiTag : `${RD.sub}Alt+O TECI on/off · Alt+A API`;
+    ? `${C.white}◈ ${BOLD}ENGINE — QUOTA SAVER & OFFLOAD`
+    : `${C.white}◈ ${BOLD}QUOTA SAVER & OFFLOAD`;
+  const engHdrRight = tightPol ? apiTag : `${RD.sub}f Fleet cap · n TECI cap · Alt+O`;
   const polRow = preview ? `${RD.sub}Exec:    ${apiTag}` : tightPol ? `${RD.sub}Policy:  ${modePills}` : `${RD.sub}Policy:  ${modePills}  ${apiTag}`;
   if (remForEng >= 5) {
-    const engBody = [polRow, engLine, savingsLine].slice(0, Math.max(1, remForEng - 4));
+    const engBody = [polRow, engLine, savingsLine, ...(remForEng >= 8 ? [capsLine] : [])].slice(0, Math.max(1, remForEng - 4));
     rows.push(...renderCard(W, engTitle, engHdrRight, engBody));
   }
   if (!(actUnits.length > 6 && H <= 33) && H - rows.length >= 7) rows.push(padCell('', W, C.bgMain));
@@ -9951,6 +10529,7 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
         if (t.reason && t.state === 'waiting' && !selected) wrapInto(t.reason, 4, C.amber);
       }
       if (!list.length) rows.push(`${RD.muted}No computer in this selection can run launches.`);
+      else if (launch.viewerOnlyNotice) wrapInto(launch.viewerOnlyNotice, 2, C.amber);
 
       // Launches that are waiting, each opens its lead or worker.
       if (waits.length) {
@@ -10187,7 +10766,15 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
       ? `${headPart}  ${resCol}${joinFitting(resBrief.split(' · '), ' · ', availRight)}`
       : headPart;
     compRows.push(line1);
-    const compLeadStats = leadsByComp.get(c.local ? 'local' : c.id) || null;
+    const compLeadIds = c.local ? ['local'] : [...new Set([c.id, ...(Array.isArray(c.ids) ? c.ids : []), ...(Array.isArray(c.sshAliasIds) ? c.sshAliasIds : [])].filter(Boolean))];
+    let compLeadStats = null;
+    for (const lid of compLeadIds) {
+      const hit = leadsByComp.get(lid);
+      if (!hit) continue;
+      if (!compLeadStats) compLeadStats = { total: 0, working: 0 };
+      compLeadStats.total += hit.total;
+      compLeadStats.working += hit.working;
+    }
     const leadTag = compLeadStats && compLeadStats.total > 0
       ? ` ${RD.dim}· ${C.white}${compLeadStats.total}L${compLeadStats.working > 0 ? `${C.mint} (${compLeadStats.working} run)` : ''}${RST}${C.bgCard}`
       : '';
@@ -10440,9 +11027,10 @@ function renderBottomChrome(W, dockStartRow) {
     const effPartW = showEffort ? (EFFORT_FIELD + 4) + 2 : 0;
     const labelsExtraW = (showEffort ? 7 : 0) + 6;
     const coreW = (cx - 1) + 3 + effPartW + (PAR_FIELD + 4) + tierW;
-    showAgents = coreW + 1 + cellLen(agPlain) <= W;
-    showPalette = showAgents && coreW + 1 + cellLen(agPlain) + 1 + cellLen(palPlain) <= W;
-    rightW = (showAgents ? cellLen(agPlain) : 0) + (showPalette ? 1 + cellLen(palPlain) : 0);
+    // Non-Hero composer keeps TECI effort strictly in Low/Medium/High and moves raw n / f caps into Offload/Quota Saver.
+    showAgents = false;
+    showPalette = coreW + 1 + cellLen(palPlain) <= W;
+    rightW = showPalette ? cellLen(palPlain) : 0;
     const showLabels = coreW + labelsExtraW + 1 + rightW + 1 <= W;
     const addStepper = (label, value, valueStyle, step, name) => {
       if (showLabels) addSeg(`${label} `, `${C.bgDock}${bDim}${label} `, null, '');
@@ -10491,6 +11079,9 @@ function renderBottomChrome(W, dockStartRow) {
       registerHit(rDock, palX, palX + cellLen(palPlain) - 1, () => openPaletteModal(), 'Palette');
       dock += `${C.bgDock} ${C.bgPill}${bSub}${BOLD}${palPlain}${RST}`;
     }
+  } else if (showPalette) {
+    registerHit(rDock, agX, agX + cellLen(palPlain) - 1, () => openPaletteModal(), 'Palette');
+    dock += `${C.bgPill}${bSub}${BOLD}${palPlain}${RST}`;
   }
   rows.push(padCell(dock, W, C.bgDock));
 
@@ -10714,7 +11305,8 @@ function getPaletteItems() {
     { label: 'Copy Last Reply (/copy · Alt+C)', action: () => { ui.modal = null; copyLeadContent('last'); } },
     { label: `Toggle Tool & Thinking Trace (${ui.expandToolTrace ? 'Expanded' : 'Collapsed'}) (/trace · Ctrl+O)`, action: () => { ui.modal = null; toggleToolTrace(); } },
     { label: `Toggle Mouse-Select Mode (${ui.mouseSelectMode ? 'ON — Drag Select' : 'OFF — Clicks'}) (/select · F2)`, action: () => { ui.modal = null; toggleMouseSelectMode(); } },
-    { label: `Cycle global TECI max nodes (${displayedTeciSize(targetLeadForComposer())}n) (Alt+S)`, action: () => { ui.modal = null; stepTeciSize(1, true); } },
+    { label: `Cycle TECI scheduler cap (${displayedTeciSize(targetLeadForComposer())}n) (Alt+S)`, action: () => { ui.modal = null; stepTeciSize(1, true); } },
+    { label: `Cycle Quota Saver Fleet cap (${formatFleetCapPill(currentHubFleetCap())}) (Offload)`, action: () => { ui.modal = null; void stepOffloadFleetCap(1); } },
     { label: `Turn TECI API ${teciApiOn() ? 'OFF' : 'ON'} (/offload · Alt+O)`, action: () => { ui.modal = null; toggleTeciApi(); } },
     { label: 'Open TEHarness Collective Field Hero (/hero · Alt+H)', action: () => { ui.modal = null; ui.view = 'hero'; } },
     { label: 'Inspect / Wake Autonomous System Doctor (/doctor · Alt+5)', action: () => { ui.modal = null; ui.view = 'system'; } },
@@ -10724,6 +11316,7 @@ function getPaletteItems() {
     { label: 'Open Shared Board (/board)',                    action: () => { openBoardModal(); } },
     { label: 'Computers & Fleet — Toggle Work ⇄ Viewer Only (/computers · /fleet)', action: () => { void openComputersModal(); } },
     { label: 'Passkey Sharing — Per Computer or Per Workspace (/passkey)', action: () => { void openPasskeyModal(); } },
+    { label: 'Workspace Isolation — Knowledge, TEVault, TELogins & Encryption (/isolation)', action: () => { void openWorkspaceIsolationModal(); } },
     { label: 'Open Settings: Exec Mode, ACT Perm, Timeout & Theme (/settings · Alt+,)', action: () => { ui.modal = 'settings'; ui.settingsIdx = 0; } },
     { label: 'Keyboard Shortcuts & Help Overlay (/help · F1)', action: () => { openHelpModal(); } },
     { label: 'Select & Copy a Chat Message (/messages · Ctrl+Shift+C)', action: () => { ui.modal = null; openMessageChoices(); } },
@@ -10791,7 +11384,7 @@ function menuWindow(count, selected, room) {
 
 function overlayModal(frameRows, W, H) {
   if (!ui.modal) return frameRows;
-  const maxBoxW = ui.modal === 'resume' ? 84
+  const maxBoxW = (ui.modal === 'resume' || ui.modal === 'add-cli') ? 84
     : (ui.modal === 'spawn' ? 96
     : ((ui.modal === 'accounts' || ui.modal === 'computers' || ui.modal === 'passkey') ? 80
       : (ui.modal === 'help' ? 104 : (ui.modal === 'board' ? 78
@@ -10845,7 +11438,17 @@ function overlayModal(frameRows, W, H) {
   const escHint = () => ['Esc', ui.modalQuery ? 'clear filter' : 'close'];
   const posTag = (index, count) => (count > 0 ? `${index + 1}/${count}` : '');
 
-  if (ui.modal === 'messages') {
+  if (ui.modal === 'confirm-change' && ui.changeConfirmation) {
+    const confirmation = ui.changeConfirmation;
+    const title = stripVTControlCharacters(confirmation.title).replace(/[\x00-\x1f\x7f]/g, ' ');
+    const details = confirmation.warnings.flatMap((warning) => wrapWords(`• ${warning}`, innerW));
+    const visibleRows = Math.max(1, H - 9);
+    confirmation.maxOffset = Math.max(0, details.length - visibleRows);
+    confirmation.offset = Math.min(confirmation.offset, confirmation.maxOffset);
+    pushTitle(title, confirmation.maxOffset ? `${confirmation.offset + 1}-${Math.min(details.length, confirmation.offset + visibleRows)}/${details.length}` : '', `${C.amber}${BOLD}`);
+    lines.push(...details.slice(confirmation.offset, confirmation.offset + visibleRows).map((line) => `${RD.text}${line}`));
+    setKeys([...(confirmation.maxOffset ? [['↑↓', 'scroll']] : []), ['Y', confirmation.action], ['Esc', 'cancel']]);
+  } else if (ui.modal === 'messages') {
     const count = messageChoices.length;
     const sel = Math.max(0, Math.min(count - 1, ui.modalIdx));
     pushTitle('Select a message', posTag(sel, count));
@@ -10993,11 +11596,13 @@ function overlayModal(frameRows, W, H) {
   } else if (ui.modal === 'workspace-edit') {
     const d = ui.workspaceDraft;
     const managed = d.ws?.managedBy === 'tesi';
+    const scopesLocked = workspaceConnectorScopesLocked(d.ws, d.isolationMode);
+    const scopeHint = scopesLocked ? '(locked by isolation)' : '(←/→)';
     const items = managed ? [] : ['Name: ' + d.name, 'Folder setup: ' + ({keep: d.ws ? 'Keep current folders' : 'Add folders later', existing: 'Use existing folder', new: 'Create new folder'}[d.folderMode]) + ' (←/→)', 'Folder path: ' + (d.folderMode === 'keep' ? '—' : d.path), ...d.hosts.map(h => {
       const attached = d.attached.has(h.id);
       const permission = attached ? (d.attached.get(h.id) ? 'workers allowed' : 'viewer only') : '';
       return `[${attached ? 'x' : ' '}] ${h.name || h.id} ${permission}${h.id === d.computerId ? ' · primary' : ''}`;
-    }), `Knowledge: ${d.knowledgeMode === 'isolated' ? 'Isolated per workspace' : 'Shared host'} ${(d.ws?.fencedFolder || d.isolationMode === 'encrypted-folder' || d.isolationMode === 'microvm-luks2') ? '(locked)' : '(←/→)'}`, `Isolation: ${({ standard: 'Standard', 'encrypted-folder': 'Fenced Folder + key (not encrypted on disk)', 'microvm-luks2': 'MicroVM + LUKS2' })[d.isolationMode] || d.isolationMode} (←/→)`, `Passkey: ${({ inherit: 'Follow hub scope', on: 'Allowed in this workspace', off: 'Blocked in this workspace' })[d.passkeySharing || 'inherit'] || 'Follow hub scope'} (←/→)`];
+    }), `Knowledge: ${scopesLocked ? 'Isolated per workspace' : ({ host: 'Shared host (live sync)', synced: 'Synced workspace (global rules + projects)', isolated: 'Isolated per workspace' }[d.knowledgeMode || 'host'] || 'Shared host')} ${scopeHint}`, `Isolation: ${({ standard: 'Standard', 'encrypted-folder': 'Fenced Folder + key (not encrypted on disk)', 'microvm-luks2': 'MicroVM + LUKS2' })[d.isolationMode] || d.isolationMode} (←/→)`, `TEVault: ${scopesLocked ? 'Workspace-only vault' : ({ shared: 'Shared user vault', workspace: 'Workspace-only vault', off: 'Off (disabled)' }[d.vaultScope || (d.isolatedVault ? 'workspace' : 'shared')] || 'Shared user vault')} ${scopeHint}`, `Passkey: ${({ inherit: 'Follow hub scope', on: 'Allowed in this workspace', off: 'Blocked in this workspace' })[d.passkeySharing || 'inherit'] || 'Follow hub scope'} (←/→)`, `Computer Cards: ${({ auto: 'Auto (MicroVM when ready)', microvm: 'MicroVM only (strict KVM)', 'host-isolated': 'Isolated host browser', off: 'Disabled' }[d.computerCardIsolation || 'auto'] || 'Auto')} (←/→)`, `Folder Access: ${scopesLocked || d.folderAccess === 'workspace' ? 'Workspace folders only' : 'Easy access (any folder)'} ${scopeHint}`, `Cross-Computer: ${scopesLocked ? 'Workspace computers only' : ({ shared: 'All online computers', workspace: 'Workspace computers only', local: 'This computer only' }[d.crossComputerAccess || 'workspace'] || 'Workspace computers only')} ${scopeHint}`, `Board & MCPs: ${scopesLocked || d.boardSharing === 'workspace' ? 'Workspace-only' : 'Shared (easy access)'} ${scopeHint}`];
     items.push(...workspaceFolders(d.ws).map(f => `Folder: ${f.name || f.path} · ${d.ws?.computers?.find(c => c.computerId === f.computerId)?.name || f.computerId}`),
       ...workspacePeople(d.ws).map(person => 'Workspace access: ' + person));
     if (managed && tesiWorkspaceUrl(d.ws)) items.push(tesiWorkspaceUrl(d.ws));
@@ -11007,15 +11612,45 @@ function overlayModal(frameRows, W, H) {
     items.slice(win.start, win.end).forEach((label, i) => lines.push(selRow(win.start + i === sel, label)));
     const hostCount = managed ? 0 : d.hosts.length;
     const onHost = !managed && sel >= 3 && sel < 3 + hostCount;
-    const onFolder = !managed && sel >= 6 + hostCount && sel < 6 + hostCount + workspaceFolders(d.ws).length;
+    const onFolder = !managed && sel >= 11 + hostCount && sel < 11 + hostCount + workspaceFolders(d.ws).length;
     setKeys(managed
       ? [['↑↓', 'select'], ['Enter', 'open TECI workspace'], ['Esc', 'close']]
       : [['↑↓/Tab', 'select'], ['Enter', 'save'],
         ...(onHost ? [['Space', 'attach'], ['w', 'allow workers'], ['p', 'set primary']] : []),
         ...(onFolder ? [['s', 'move active lead here'], ['l', 'new lead here']] : []),
         ...(sel === 0 || sel === 2 ? [['Type', 'edit'], ['Ctrl+U', 'clear']] : []),
-        ...(sel === 1 || (sel >= 3 + hostCount && sel < 6 + hostCount) ? [['←/→', 'change']] : []),
+        ...(sel === 1 || (sel >= 3 + hostCount && sel < 11 + hostCount) ? [['←/→', 'change']] : []),
         ['Esc', 'cancel']], 2);
+  } else if (ui.modal === 'workspace-isolation' && ui.isolationDraft) {
+    const d = ui.isolationDraft;
+    const encLabels = {
+      standard: 'Standard (host disk)',
+      'encrypted-folder': 'Fenced Folder + workspace key (local)',
+      'microvm-luks2': 'MicroVM + LUKS2 (encrypted at rest)',
+    };
+    const pkLabels = { inherit: 'Follow hub scope', on: 'Allowed in workspace', off: 'Blocked in workspace' };
+    const wsCount = Array.isArray(ui.server?.workspaces) ? ui.server.workspaces.length : 1;
+    const compNames = (d.computers || []).map((c) => c.name || c.id).join(', ');
+    const items = [
+      `Workspace: ${d.wsName}${wsCount > 1 ? ' (←/→)' : ''}`,
+      `Knowledge: ${d.knowledgeMode === 'isolated' ? 'Isolated per workspace' : 'Shared host'} ${d.locked?.knowledge ? '(locked)' : '(←/→)'}`,
+      `TEVault:   ${d.tevaultMode === 'isolated' ? 'Isolated per workspace' : 'Shared host'} ${d.locked?.tevault ? '(locked)' : '(←/→)'}`,
+      `TELogins:  ${d.teloginsMode === 'workspace' ? `Workspace allowlist (${d.selectedAccounts.size} seats)` : 'All accounts across paired computers'} (←/→)`,
+      `Encryption: ${encLabels[d.encryptionMode] || d.encryptionMode} (←/→)`,
+      `Passkey:   ${pkLabels[d.passkeySharing || 'inherit'] || 'Follow hub scope'} (←/→)`,
+    ];
+    if (d.teloginsMode === 'workspace' && Array.isArray(d.accounts) && d.accounts.length > 0) {
+      for (const acc of d.accounts) {
+        const checked = d.selectedAccounts.has(acc.id);
+        items.push(`  [${checked ? 'x' : ' '}] ${acc.label || acc.id} (${acc.provider} · ${acc.computerId || 'local'})`);
+      }
+    }
+    const sel = Math.max(0, Math.min(items.length - 1, d.index));
+    pushTitle(`◈ WORKSPACE ISOLATION — ${d.wsName}`, posTag(sel, items.length));
+    if (compNames) lines.push(`  ${RD.sub}Systems: ${compNames}${d.loading ? ' · loading…' : ''}`);
+    const win = menuWindow(items.length, sel, listRoom(items.length, compNames ? 3 : 2, 0, 2));
+    items.slice(win.start, win.end).forEach((label, i) => lines.push(selRow(win.start + i === sel, label)));
+    setKeys([['↑↓/Tab', 'select'], ['←/→/Space', 'change'], ['Enter', 'save'], ['Esc', 'cancel']], 2);
   } else if (ui.modal === 'spawn' && !getAllowedDispatchWorkerComputersForLead(ui.spawnScope).length) {
     const choices = spawnWorkspaceChoices();
     const wsRow = spawnWorkspaceRow(innerW, (_f, lbl) => `${C.white}${BOLD}▸ ${C.white}${lbl.padEnd(10)}`, choices);
@@ -11289,7 +11924,7 @@ function overlayModal(frameRows, W, H) {
       const selected = idx === sel;
       const rowBg = selected ? C.bgModalHi : C.bgModal;
       const ptr = selected ? `${C.white}${BOLD} ▸ ` : '   ';
-      const rowText = queueRowText(idx + 1, item.text, item.statusLine, Math.max(12, innerW - 3));
+      const rowText = queueRowText(idx + 1, item.displayLabel || item.text, item.statusLine, Math.max(12, innerW - 3));
       addModalHit(lines.length, () => { ui.modalIdx = idx; scheduleRender(); });
       lines.push(padCell(`${rowBg}${ptr}${selected ? C.white : RD.text}${rowText}${RST}`, innerW, rowBg));
     });
@@ -11329,16 +11964,44 @@ function overlayModal(frameRows, W, H) {
     }
     setKeys([...(entries.length > 1 ? [['↑↓', 'browse'], ['PgUp/PgDn', 'page'], ['Home/End', 'first/last']] : []), ['/board <msg>', 'post'], ['Enter/Esc', 'close']]);
   } else if (ui.modal === 'offload') {
-    pushTitle('◈ TECI API · FREE', teciApiOn() ? 'now on' : 'now off');
-    setKeys([['↑↓', 'choose'], ['Space', 'apply'], ['Enter', 'apply & close'], ['Esc', 'close']]);
-    OFFLOAD_MODES.forEach((om, i) => {
-      const sel = i === ui.modalIdx % OFFLOAD_MODES.length;
-      const cur = (om.id === 'on') === teciApiOn();
-      addModalHit(lines.length, () => { ui.modalIdx = i; void setOffloadMode(om.id); });
+    const teciOnNow = teciApiOn();
+    const curPreset = ui.server?.activationLayer?.preset || 'auto';
+    const presetLabel = TX_PRESETS.find((p) => p.id === curPreset)?.label || curPreset;
+    const hubCap = currentHubFleetCap();
+    const effN = displayedTeciSize(targetLeadForComposer());
+    const savedN = savedTeciNodesPref();
+    const offloadRows = [
+      {
+        label: `TECI API: ${teciOnNow ? 'ON (Free)' : 'OFF'}`,
+        desc: teciOnNow ? 'Free hosted TECI takes checkable tasks; per-request depth uses Effort (low/med/high)' : 'Every worker runs on your CLI subscriptions (0n TECI scheduler cap)',
+        act: () => void setOffloadMode(teciOnNow ? 'off' : 'on'),
+      },
+      {
+        label: `Quota Saver Mode: ${presetLabel}`,
+        desc: 'Cycle t(x) activation preset: Quota Saver / Auto t(x) / Max Frontier',
+        act: () => cycleTxPreset(),
+      },
+      {
+        label: `Fleet Agent Cap (f): ${formatFleetCapPill(hubCap)}`,
+        desc: hubCap ? `Hub-wide Fleet cap pinned to ${hubCap}f (←/→ steps f(x), 1f..32f; /fleet 12f for custom)` : 'Dynamic f(x) hardware-aware Fleet sizing (←/→ pins 1f..32f cap)',
+        act: () => void stepOffloadFleetCap(1),
+      },
+      {
+        label: `TECI Scheduler Cap (n): ${teciOnNow ? `${effN}n` : `0n (saved ${savedN}n)`}`,
+        desc: 'Max simultaneous TECI workers in Quota Saver (never caps frontier agents; effort sets per-request depth)',
+        act: () => stepTeciSize(1, true),
+      },
+    ];
+    pushTitle('◈ QUOTA SAVER & OFFLOAD', teciOnNow ? `${formatFleetCapPill(hubCap)} · ${effN}n` : `${formatFleetCapPill(hubCap)} · 0n`);
+    setKeys([['↑↓', 'row'], ['←/→/Space', 'change'], ['Enter', 'apply & close'], ['Esc', 'close']]);
+    const selRow = ((ui.modalIdx % offloadRows.length) + offloadRows.length) % offloadRows.length;
+    offloadRows.forEach((row, i) => {
+      const sel = i === selRow;
+      addModalHit(lines.length, () => { ui.modalIdx = i; row.act(); });
       lines.push(sel
-        ? `${C.bgModalHi}${C.white}${BOLD} ▸ ${om.label} ${cur ? '✓' : ''}`
-        : `${C.bgModal}${RD.text}   ${om.label} ${cur ? `${C.white}✓` : ''}`);
-      lines.push(`${C.bgModal}     ${RD.muted}${truncPlain(om.desc, innerW - 5)}`);
+        ? `${C.bgModalHi}${C.white}${BOLD} ▸ ${row.label}`
+        : `${C.bgModal}${RD.text}   ${row.label}`);
+      lines.push(`${C.bgModal}     ${RD.muted}${truncPlain(row.desc, innerW - 5)}`);
     });
   } else if (ui.modal === 'accounts') {
     const tl = getTeloginsModel();
@@ -11490,6 +12153,41 @@ function overlayModal(frameRows, W, H) {
     if (blockRows >= 4) lines.push(acctToastLine || addRow);
     else if (acctToastLine && !ui.apiKeyEditing) lines[lines.length - 1] = acctToastLine;
     if (blockRows >= 5) lines.push(`${RD.muted}  Security:  Local TELogins · zero vendor OAuth token reads.`);
+  } else if (ui.modal === 'add-cli') {
+    const stAdd = ui.addCliState || { vendor: 'all', loading: false, adding: false, candidates: [], note: '' };
+    const items = Array.isArray(stAdd.candidates) ? stAdd.candidates : [];
+    const selIdx = items.length ? ((ui.modalIdx % items.length) + items.length) % items.length : 0;
+    const vTitle = stAdd.vendor === 'all' ? 'ALL VENDORS' : String(stAdd.vendor || 'all').toUpperCase();
+    pushTitle(`◈ ADD CLI — ${vTitle}`, stAdd.loading ? 'scanning…' : `${items.length} found`);
+    lines.push(`${RD.muted}  Cross-platform search (PATH + Desktop Apps + Homebrew/nvm/Bun/Volta)`);
+    lines.push(rule());
+    if (stAdd.loading) {
+      lines.push(`${C.amber}  Scanning installed ${vTitle} CLIs…`);
+    } else if (!items.length) {
+      lines.push(`${RD.sub}  ${truncPlain(stAdd.note || 'No matching CLI binaries found on this computer.', Math.max(20, innerW - 4))}`);
+      lines.push(`${RD.muted}  Tip: install a CLI or run /add-cli <label> <command> [args]`);
+    } else {
+      const room = listRoom(items.length, 4);
+      const win = menuWindow(items.length, selIdx, room);
+      for (let i = win.start; i < win.end; i++) {
+        const it = items[i];
+        const sel = i === selIdx;
+        const rowBg = sel ? C.bgLit : C.bgModal;
+        const badge = it.alreadyAdded ? `${C.mint}✓ Added` : `${C.cyan}+ Add`;
+        const tag = `${String(it.bin || it.vendor).padEnd(7)} [${it.source || 'PATH'}]`;
+        const rightW = cellLen(badge) + 2;
+        const pathBudget = Math.max(12, innerW - 4 - cellLen(tag) - 2 - rightW);
+        const pathTxt = truncPlain(it.path || '', pathBudget);
+        const leftTxt = `${sel ? `${C.white}${BOLD}▸ ` : '  '}${C.white}${BOLD}${tag}${RST}${rowBg}  ${RD.sub}${pathTxt}`;
+        const gap = Math.max(1, innerW - cellLen(leftTxt) - cellLen(badge) - 1);
+        lines.push(padCell(`${rowBg}${leftTxt}${' '.repeat(gap)}${badge} `, innerW, rowBg));
+      }
+    }
+    if (stAdd.note) {
+      lines.push(rule());
+      lines.push(`${C.white}  ${truncPlain(stAdd.note, Math.max(20, innerW - 4))}`);
+    }
+    setKeys([...(items.length ? [['↑↓', 'choose'], ['Enter', 'add selected'], ['a', 'add all']] : []), ['r', 'rescan'], escHint()]);
   } else if (ui.modal === 'help') {
     // Every shortcut, grouped. One column on a narrow terminal, two newspaper columns on a wide one.
     // ↑/↓, PgUp/PgDn, Home/End scroll; typing filters (keys, action or section name).
@@ -12204,6 +12902,10 @@ function handleMouseClick(col, row) {
     const b = ui.modalBounds;
     const inside = Boolean(b && col >= b.x1 && col <= b.x2 && row >= b.y1 && row <= b.y2);
     if (!inside) {
+      if (ui.changeConfirmation) {
+        finishChangeConfirmation(false);
+        return true;
+      }
       if ((ui.modal === 'vault-login' || ui.modal === 'vault-card') && vaultDraft?.saving) return true;
       if (ui.modal === 'vault-login' || ui.modal === 'vault-card') { clearVaultDraftSecrets(); vaultDraft = null; }
       if (ui.modal === 'vault' || ui.modal === 'vault-login' || ui.modal === 'vault-card') vaultView = null;
@@ -12301,6 +13003,19 @@ function handleKey(str, key = {}) {
     return;
   }
   if (key.ctrl && name === 'escape') { cleanupAndExit(0); return; }
+  if (ui.changeConfirmation) {
+    const confirmation = ui.changeConfirmation;
+    if (name === 'escape' || (name === 'n' && !key.ctrl && !key.meta)) {
+      finishChangeConfirmation(false);
+    } else if (name === 'y' && !key.ctrl && !key.meta) {
+      finishChangeConfirmation(true);
+    } else if (['up', 'down', 'scroll-up', 'scroll-down'].includes(name)) {
+      const step = name.endsWith('up') ? -1 : 1;
+      confirmation.offset = Math.max(0, Math.min(confirmation.maxOffset, confirmation.offset + step));
+      scheduleRender();
+    }
+    return;
+  }
   if (key.ctrl && name === 'c') {
     if (key.shift && !key.meta) {
       const text = currentSelectionText() || (ui.modal === 'messages' && messageChoices[ui.modalIdx]?.text)
@@ -12601,6 +13316,7 @@ function handleKey(str, key = {}) {
       return;
     }
     if (ui.modal === 'workspace-edit') return workspaceEditorKey(str, key);
+    if (ui.modal === 'workspace-isolation') return workspaceIsolationModalKey(str, key);
     if (ui.modal === 'spawn') {
       const comps = getAllowedDispatchWorkerComputersForLead(ui.spawnScope);
       if (!comps.length) {
@@ -12893,15 +13609,24 @@ function handleKey(str, key = {}) {
       return;
     }
     if (ui.modal === 'offload') {
-      const nav = menuNavIndex(name, ui.modalIdx % OFFLOAD_MODES.length, OFFLOAD_MODES.length);
+      const OFFLOAD_ROWS = 4;
+      const selRow = ((ui.modalIdx % OFFLOAD_ROWS) + OFFLOAD_ROWS) % OFFLOAD_ROWS;
+      const nav = menuNavIndex(name, selRow, OFFLOAD_ROWS);
+      const applyRow = (dir) => {
+        if (selRow === 0) void setOffloadMode(teciApiOn() ? 'off' : 'on');
+        else if (selRow === 1) {
+          const ids = TX_PRESETS.map((p) => p.id);
+          const cur = ui.server?.activationLayer?.preset || 'auto';
+          setTxPreset(ids[(ids.indexOf(cur) + dir + ids.length) % ids.length]);
+        } else if (selRow === 2) void stepOffloadFleetCap(dir);
+        else if (selRow === 3) stepTeciSize(dir, dir > 0);
+      };
       if (nav !== null) ui.modalIdx = nav;
       else if (name === 'space' || str === ' ' || name === 'left' || name === 'right') {
-        const chosen = OFFLOAD_MODES[ui.modalIdx % OFFLOAD_MODES.length];
-        void setOffloadMode(chosen.id);
+        applyRow(name === 'left' ? -1 : 1);
       } else if (name === 'return') {
-        const chosen = OFFLOAD_MODES[ui.modalIdx % OFFLOAD_MODES.length];
+        applyRow(1);
         ui.modal = null;
-        void setOffloadMode(chosen.id);
       }
       scheduleRender();
       return;
@@ -13132,6 +13857,23 @@ function handleKey(str, key = {}) {
         return;
       } else if (key.meta && (str === ',' || name === ',' || key.sequence === '\x1b,')) {
         ui.modal = null;
+      }
+      scheduleRender();
+      return;
+    }
+    if (ui.modal === 'add-cli') {
+      const stAdd = ui.addCliState || { vendor: 'all', candidates: [] };
+      const items = Array.isArray(stAdd.candidates) ? stAdd.candidates : [];
+      if (name === 'return' && items.length > 0) {
+        const idx = ((ui.modalIdx % items.length) + items.length) % items.length;
+        void addSingleDiscoveredCliAction(items[idx]);
+      } else if (str === 'a' || str === 'A') {
+        void addAllDiscoveredClisAction(stAdd.vendor || 'all');
+      } else if (str === 'r' || str === 'R') {
+        void openAddCliModal(stAdd.vendor || 'all', { autoAddAll: false });
+      } else {
+        const nav = menuNavIndex(name, ui.modalIdx, items.length, Math.max(1, (process.stdout.rows || 36) - 12));
+        if (nav !== null) ui.modalIdx = nav;
       }
       scheduleRender();
       return;
@@ -13382,6 +14124,13 @@ function handleKey(str, key = {}) {
     if (str === 'y' || name === 'y') { copyActiveDiffAction(); return; }
     if (str === 'w' || name === 'w') { createWorktreeAction(); return; }
     if (str === 'p' || name === 'p') { stagePrAction(); return; }
+  }
+
+  // Offload view (Alt+4) empty-draft quick keys: f Fleet cap (f), n TECI scheduler cap (n), o toggle TECI API
+  if (ui.view === 'offload' && !ui.draft && !key.meta && !key.ctrl) {
+    if (str === 'f' || name === 'f') { void stepOffloadFleetCap(1); return; }
+    if (str === 'n' || name === 'n') { stepTeciSize(1, true); return; }
+    if (str === 'o' || name === 'o') { void setOffloadMode(teciApiOn() ? 'off' : 'on'); return; }
   }
 
   if (ui.view === 'system' && !ui.draft && !key.meta && !key.ctrl) {
@@ -13708,7 +14457,7 @@ process.stdout.on('resize', () => scheduleRender(true));
 
 setInterval(() => {
   ui.spinFrame = (ui.spinFrame + 1) % SPINNER.length;
-  if (ui.view !== 'hero' && ui.server?.leads?.some((l) => l.status === 'working')) scheduleRender();
+  if (ui.view !== 'hero' && ui.server?.leads?.some((l) => l.status === 'working' || activeReachWorker(l))) scheduleRender();
 }, 260).unref();
 
 // Hot self-reload hook: if teharness-tui.mjs is upgraded on disk, exit cleanly with code 75

@@ -43,7 +43,7 @@ export const DOCTOR_MODEL_TIERS = Object.freeze({
   }),
   antigravity: Object.freeze({
     provider: 'antigravity',
-    preferredModels: Object.freeze(['gemini-4-neon-xhigh', 'gemini-4-hydrogen-xhigh', 'gemini-4-neon-high', 'gemini-4-carbon-high']),
+    preferredModels: Object.freeze(['gemini-4-neon-xhigh', 'gemini-4-carbon-high', 'gemini-4-neon-high']),
     preferredEfforts: Object.freeze([]),
     fallbackModel: 'gemini-4-neon-xhigh',
     fallbackEffort: null,
@@ -136,15 +136,18 @@ const DISALLOWED_MODEL_PATTERNS = Object.freeze([
   /^gpt-6(?:-astra|-sol|-luna)$/,
   /^gpt-6\.1-(?:sol|terra)$/,
   /^gpt-daybreak-/,
+  /^gemini-3(?:\.0)?-flash/,
   /^gemini-3\.8-flash/,
+  /^gemini-4-flash/,
+  /^gemini-4-hydrogen/,
   /^gemini-4-argon/,
   /^grok-4\.(?:5|6)(?:\b|[-.])/,
   /^grok-4\.7-build-fast$/,
 ]);
 
 const AUTH_ERROR_RE = /(unauthorized|invalid[_ -]?api[_ -]?key|authentication failed|not logged in|please login|expired token|http\s*401|http\s*403)/i;
-const EXPLICIT_WAIT_TOOL_RE = /^(?:schedule|swarm_wait|wait|sleep|timer|delay|wait_for_[a-z0-9_]+|mcp__[a-z0-9_-]+__(?:schedule|wait|sleep|timer|swarm_wait))$/i;
-const WAIT_DURATION_TEXT_RE = /\b(?:duration(?:_?seconds)?|seconds|timeout(?:_?sec)?|wait(?:_?sec)?)\s*[:=]\s*(\d+)\b/i;
+const EXPLICIT_WAIT_TOOL_RE = /^(?:schedule|swarm_wait|wait|sleep|timer|delay|wait_for_[a-z0-9_]+|worker_wait|workstation_task|workstation_run|fleet_wait|agent_wait|task_wait|invoke_subagent|run_workflow|mcp__[a-z0-9_-]+__(?:schedule|wait|sleep|timer|swarm_wait|wait_for_[a-z0-9_]+|worker_wait|workstation_task|workstation_run|fleet_wait|agent_wait|task_wait))$/i;
+const WAIT_DURATION_TEXT_RE = /\b(?:duration(?:_?seconds)?|seconds|timeout(?:_?sec)?|wait(?:_?sec)?)\b["']?\s*[:=]\s*(\d+)\b/i;
 
 export function normalizeDoctorProvider(raw) {
   const key = String(raw || '').trim().toLowerCase();
@@ -210,7 +213,10 @@ export function resolveDoctorModelTier(providerRaw, { customTiers = null, availa
 
   if (Array.isArray(availableModels) && availableModels.length > 0) {
     const availSet = new Set(availableModels.filter((m) => typeof m === 'string'));
-    const chosen = candidates.find((m) => availSet.has(m));
+    const chosen = candidates.find((m) => (
+      availSet.has(m)
+      || (provider === 'antigravity' && availSet.has(m.replace(/-(?:minimal|low|medium|high|xhigh|max|ultra)$/i, '')))
+    ));
     if (chosen) {
       return {
         provider,
@@ -239,7 +245,7 @@ export function resolveDoctorModelTier(providerRaw, { customTiers = null, availa
 }
 
 function selectDoctorProviderAccount(accounts, provider) {
-  const enabled = accounts.filter((a) => a && a.provider === provider && a.enabled !== false);
+  const enabled = accounts.filter((a) => a && (a.provider === provider || normalizeDoctorProvider(a.provider) === provider) && a.enabled !== false);
   if (!enabled.length) return null;
   const localEnabled = enabled.filter((a) => !a.computerId || a.computerId === 'local');
   const pool = localEnabled.length ? localEnabled : enabled;
@@ -262,7 +268,7 @@ export function resolveAllDoctorModelTiers({ teloginsSnapshot = null, customTier
   const out = {};
   for (const provider of LEAD_PROVIDER_ORDER) {
     const tier = resolveDoctorModelTier(provider, { customTiers });
-    const cli = clis[provider] || {};
+    const cli = clis[provider] || (provider === 'antigravity' ? (clis.agy || clis.gemini || {}) : {});
     const acct = selectDoctorProviderAccount(accounts, provider);
     out[provider] = {
       ...tier,
@@ -546,7 +552,8 @@ export function createDoctorEngine({
       const row = tiers[prov];
       const cd = cooldowns[prov] || null;
       const inCooldown = Boolean(cd);
-      const healthyReady = Boolean(row && row.accountEnabled && row.cliInstalled && row.cliHealthy);
+      const accountHealthy = Boolean(row && row.accountEnabled && row.accountHealth === 'healthy');
+      const healthyReady = Boolean(accountHealthy && row.cliInstalled && row.cliHealthy);
       return {
         rank: idx + 1,
         ...row,
@@ -560,9 +567,11 @@ export function createDoctorEngine({
             ? 'healthy-local-cli'
             : !row?.accountEnabled
               ? 'provider-disabled'
-              : row?.cliInstalled
-                ? 'cli-unhealthy'
-                : 'cli-not-on-path',
+              : row?.accountHealth !== 'healthy'
+                ? `account-${row?.accountHealth || 'unhealthy'}`
+                : row?.cliInstalled
+                  ? 'cli-unhealthy'
+                  : 'cli-not-on-path',
       };
     });
 
@@ -571,15 +580,16 @@ export function createDoctorEngine({
     // Fallback 1: if all healthy providers are cooling down, pick the healthy one whose cooldown expires soonest
     if (!selected) {
       const coolingHealthy = chain
-        .filter((c) => c.accountEnabled && c.cliInstalled && c.cliHealthy && c.inCooldown)
+        .filter((c) => c.accountEnabled && c.accountHealth === 'healthy' && c.cliInstalled && c.cliHealthy && c.inCooldown)
         .sort((a, b) => Date.parse(a.cooldownUntil || '') - Date.parse(b.cooldownUntil || ''));
       if (coolingHealthy.length > 0) {
         selected = { ...coolingHealthy[0], reason: 'all-healthy-in-cooldown-soonest' };
       }
     }
-    // Fallback 2: enabled preview policy provider
+    // Fallback 2: enabled preview policy provider (prefer healthy account state when present)
     if (!selected) {
-      selected = chain.find((c) => c.accountEnabled && !c.inCooldown)
+      selected = chain.find((c) => c.accountEnabled && c.accountHealth === 'healthy' && !c.inCooldown)
+        || chain.find((c) => c.accountEnabled && !c.inCooldown)
         || chain.find((c) => c.accountEnabled)
         || chain[0];
     }
@@ -638,14 +648,58 @@ export function createDoctorEngine({
     return null;
   }
 
-  function extractRequestedWaitSec(toolEvent) {
+  function parseToolEventInputObj(toolEvent) {
+    if (!toolEvent || typeof toolEvent !== 'object') return null;
+    if (toolEvent.input && typeof toolEvent.input === 'object') return toolEvent.input;
+    if (typeof toolEvent.input === 'string') {
+      const trimmed = toolEvent.input.trim();
+      if (trimmed.startsWith('{') && trimmed.length <= 32768) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === 'object') return parsed;
+        } catch {}
+      }
+    }
+    return null;
+  }
+
+  function resolveEffectiveToolEventName(toolEvent, parsedInput) {
+    const rawName = String(toolEvent?.name || toolEvent?.tool || toolEvent?.type || '').trim();
+    if (/^call_mcp_tool$/i.test(rawName) && parsedInput) {
+      const innerTool = String(parsedInput.ToolName || parsedInput.toolName || parsedInput.tool_name || '').trim();
+      const innerArgs = parsedInput.Arguments || parsedInput.arguments || null;
+      if (/^worker_start$/i.test(innerTool)) {
+        return innerArgs && innerArgs.wait === true ? 'worker_wait' : 'worker_start';
+      }
+      if (innerTool) return innerTool;
+    }
+    if (/^(?:mcp__[a-z0-9_-]+__)?worker_start$/i.test(rawName)) {
+      const innerArgs = parsedInput?.Arguments || parsedInput?.arguments || parsedInput || toolEvent?.args || toolEvent?.params || null;
+      if (innerArgs && innerArgs.wait === true) return 'worker_wait';
+    }
+    return rawName;
+  }
+
+  function extractRequestedWaitSec(toolEvent, parsedInput = null) {
     if (!toolEvent || typeof toolEvent !== 'object') return 0;
-    const sources = [toolEvent.input, toolEvent.args, toolEvent.params, toolEvent];
+    const inputObj = parsedInput || parseToolEventInputObj(toolEvent);
+    const sources = [
+      inputObj?.Arguments,
+      inputObj?.arguments,
+      inputObj,
+      toolEvent.args,
+      toolEvent.params,
+      toolEvent,
+    ];
     for (const src of sources) {
       if (!src || typeof src !== 'object') continue;
-      for (const key of ['DurationSeconds', 'durationSeconds', 'duration_seconds', 'seconds', 'waitSec', 'timeoutSec']) {
+      for (const key of ['DurationSeconds', 'durationSeconds', 'duration_seconds', 'NotificationTimeoutSeconds', 'notificationTimeoutSeconds', 'seconds', 'waitSec', 'timeoutSec']) {
         const val = Number(src[key]);
         if (Number.isFinite(val) && val > 0) return Math.min(86400, Math.round(val));
+      }
+      for (const msKey of ['waitTimeoutMs', 'timeoutMs']) {
+        const msVal = Number(src[msKey]);
+        if (Number.isFinite(msVal) && msVal >= 1000) return Math.min(86400, Math.ceil(msVal / 1000));
       }
     }
     for (const text of [toolEvent.summary, toolEvent.detail, toolEvent.command, typeof toolEvent.input === 'string' ? toolEvent.input : '']) {
@@ -667,11 +721,18 @@ export function createDoctorEngine({
       : [];
     const nameSet = new Set();
     let requestedWaitSec = 0;
+    let allEventsExplicitWait = runningEvents.length > 0;
     for (const te of runningEvents) {
-      const rawName = String(te.name || te.tool || te.type || '').trim();
+      const parsedInput = parseToolEventInputObj(te);
+      const rawName = resolveEffectiveToolEventName(te, parsedInput);
       if (rawName) nameSet.add(rawName);
-      const req = extractRequestedWaitSec(te);
+      const req = extractRequestedWaitSec(te, parsedInput);
       if (req > requestedWaitSec) requestedWaitSec = req;
+      const evExplicit = Boolean(rawName) && (
+        EXPLICIT_WAIT_TOOL_RE.test(rawName)
+        || (/^run_command$/i.test(rawName) && req > 0)
+      );
+      if (!evExplicit) allEventsExplicitWait = false;
     }
     if (nameSet.size === 0 && run?.openToolNames) {
       for (const n of run.openToolNames) {
@@ -680,7 +741,9 @@ export function createDoctorEngine({
       }
     }
     const toolNames = [...nameSet].slice(0, 6);
-    const isExplicitWait = toolNames.length > 0 && toolNames.every((n) => EXPLICIT_WAIT_TOOL_RE.test(n));
+    const isExplicitWait = runningEvents.length > 0
+      ? (toolNames.length > 0 && allEventsExplicitWait)
+      : (toolNames.length > 0 && toolNames.every((n) => EXPLICIT_WAIT_TOOL_RE.test(n)));
     const stallSec = Math.max(30, Number(policy?.stallThresholdSec) || 300);
     const configuredOpenSec = Number(policy?.openToolTimeoutSec);
     const baseCeilingSec = Number.isFinite(configuredOpenSec) && configuredOpenSec >= 60
@@ -770,8 +833,8 @@ export function createDoctorEngine({
     }
 
     const { tiers, chain, selected: route } = buildFailoverChain(teloginsSnap, policy);
-    const healthyLeadProviders = chain.filter((t) => t.accountEnabled && t.cliInstalled && t.cliHealthy && !t.inCooldown);
-    const enabledLeadProviders = chain.filter((t) => t.accountEnabled && !t.inCooldown);
+    const healthyLeadProviders = chain.filter((t) => t.accountEnabled && t.accountHealth === 'healthy' && t.cliInstalled && t.cliHealthy && !t.inCooldown);
+    const enabledLeadProviders = chain.filter((t) => t.accountEnabled && t.accountHealth === 'healthy' && !t.inCooldown);
     const leadOk = st.execMode === 'live-cli'
       ? healthyLeadProviders.length > 0
       : (healthyLeadProviders.length > 0 || enabledLeadProviders.length > 0);
@@ -863,6 +926,7 @@ export function createDoctorEngine({
             toolNames: toolInfo.toolNames,
             elapsedSec: Math.floor(toolInfo.silenceMs / 1000),
             ceilingSec: toolInfo.ceilingSec,
+            requestedWaitSec: toolInfo.requestedWaitSec,
             isExplicitWait: toolInfo.isExplicitWait,
           });
         }
@@ -1137,6 +1201,8 @@ export function createDoctorEngine({
     };
   }
 
+  let inflightWatchdog = null;
+
   async function runDiagnostics({ trigger = 'watchdog', forceJournal = false } = {}) {
     const ds = ensurePersistedState();
     const policy = getPolicy();
@@ -1148,36 +1214,57 @@ export function createDoctorEngine({
     }
     busy = true;
     ds.stats.totalChecks += 1;
-    try {
-      let scan = await collectDeterministicChecks();
-      leadRouteAvailable = scan.leadOk;
-      activeRoute = scan.route;
-      failoverChain = scan.chain;
-      activeAlerts = scan.actionable;
-      suppressedAlerts = scan.suppressed;
-      lastChecks = scan.checks;
-      ds.lastCheckAt = scan.checks.checkedAt;
+    const pass = (async () => {
+      try {
+        let scan = await collectDeterministicChecks();
+        leadRouteAvailable = scan.leadOk;
+        activeRoute = scan.route;
+        failoverChain = scan.chain;
+        activeAlerts = scan.actionable;
+        suppressedAlerts = scan.suppressed;
+        lastChecks = scan.checks;
+        ds.lastCheckAt = scan.checks.checkedAt;
 
-      const currentKeys = new Set(scan.actionable.map(alertKey));
-      const newActionable = scan.actionable.filter((a) => !lastActionableSet.has(alertKey(a)));
-      lastActionableSet = currentKeys;
+        const currentKeys = new Set(scan.actionable.map(alertKey));
+        const newActionable = scan.actionable.filter((a) => !lastActionableSet.has(alertKey(a)));
+        lastActionableSet = currentKeys;
 
-      const action = decideWakeAction({
-        doctorAlive: policy.enabled,
-        doctorBusy: false,
-        manualWakeRequested: trigger === 'manual',
-        hasNewActionableAlert: newActionable.length > 0,
-        hasBlockedWork: scan.expiredProviderWaits.size > 0 || scan.checks.stalledLeads.length > 0 || scan.checks.staleAsks.length > 0,
-        noLeadDue: !scan.leadOk,
-        hasActiveWork: scan.checks.activeRunsCount > 0,
-        workNudgeDue: false,
-      });
+        const action = decideWakeAction({
+          doctorAlive: policy.enabled,
+          doctorBusy: false,
+          manualWakeRequested: trigger === 'manual',
+          hasNewActionableAlert: newActionable.length > 0,
+          hasBlockedWork: scan.expiredProviderWaits.size > 0 || scan.checks.stalledLeads.length > 0 || scan.checks.staleAsks.length > 0,
+          noLeadDue: !scan.leadOk,
+          hasActiveWork: scan.checks.activeRunsCount > 0,
+          workNudgeDue: false,
+        });
 
-      let remediations = [];
-      if (policy.autoHeal && (action === 'wakeUrgentAlert' || action === 'wakeBlocked' || action === 'wakeNoLead' || trigger === 'diagnose')) {
-        remediations = await runDeterministicRemediation(scan, { allowDriverReprobe: true });
-        if (remediations.length > 0) {
-          ds.stats.totalRemediations += remediations.length;
+        let remediations = [];
+        if (policy.autoHeal && (action === 'wakeUrgentAlert' || action === 'wakeBlocked' || action === 'wakeNoLead' || trigger === 'diagnose')) {
+          remediations = await runDeterministicRemediation(scan, { allowDriverReprobe: true });
+          if (remediations.length > 0) {
+            ds.stats.totalRemediations += remediations.length;
+            scan = await collectDeterministicChecks();
+            leadRouteAvailable = scan.leadOk;
+            activeRoute = scan.route;
+            failoverChain = scan.chain;
+            activeAlerts = scan.actionable;
+            suppressedAlerts = scan.suppressed;
+            lastChecks = scan.checks;
+            ds.lastCheckAt = scan.checks.checkedAt;
+          }
+        }
+
+        // Optional auto-escalation only when explicitly enabled AND unresolved new alerts remain
+        let escalation = null;
+        if (policy.autoEscalate && newActionable.length > 0 && scan.actionable.length > 0) {
+          escalation = await runStrongAgentEscalation({
+            scan,
+            reason: `Auto-escalated unresolved alerts: ${scan.actionable.slice(0, 3).join('; ')}`,
+            role: 'lead-doctor',
+          });
+          // Refresh route/failover chain after any cooldown updates
           scan = await collectDeterministicChecks();
           leadRouteAvailable = scan.leadOk;
           activeRoute = scan.route;
@@ -1185,58 +1272,42 @@ export function createDoctorEngine({
           activeAlerts = scan.actionable;
           suppressedAlerts = scan.suppressed;
           lastChecks = scan.checks;
-          ds.lastCheckAt = scan.checks.checkedAt;
         }
-      }
 
-      // Optional auto-escalation only when explicitly enabled AND unresolved new alerts remain
-      let escalation = null;
-      if (policy.autoEscalate && newActionable.length > 0 && scan.actionable.length > 0) {
-        escalation = await runStrongAgentEscalation({
-          scan,
-          reason: `Auto-escalated unresolved alerts: ${scan.actionable.slice(0, 3).join('; ')}`,
-          role: 'lead-doctor',
-        });
-        // Refresh route/failover chain after any cooldown updates
-        scan = await collectDeterministicChecks();
-        leadRouteAvailable = scan.leadOk;
-        activeRoute = scan.route;
-        failoverChain = scan.chain;
-        activeAlerts = scan.actionable;
-        suppressedAlerts = scan.suppressed;
-        lastChecks = scan.checks;
-      }
+        if (forceJournal || newActionable.length > 0 || remediations.length > 0 || escalation?.executed) {
+          const primaryRole = scan.actionable.some((a) => a.startsWith('STORE_') || a.startsWith('HIGH_MEMORY_'))
+            ? 'host-doctor'
+            : scan.actionable.some((a) => a.startsWith('DRIVER_') || a.startsWith('PROVIDER_'))
+              ? 'route-doctor'
+              : 'lead-doctor';
+          const summary = scan.actionable.length === 0
+            ? `All 3 Doctor roles healthy on ${scan.route.provider}:${scan.route.model}${scan.route.effort ? ` (${scan.route.effort})` : ''} — 0 actionable alerts (${scan.suppressed.length} suppressed).`
+            : `Doctor observed ${scan.actionable.length} actionable alert(s): ${scan.actionable.slice(0, 3).join('; ')}`;
+          appendJournal({
+            kind: remediations.length > 0 ? 'remediation' : (escalation?.executed ? 'escalation' : (trigger === 'diagnose' ? 'diagnostic' : 'alert')),
+            role: primaryRole,
+            summary,
+            details: [
+              ...remediations,
+              ...(escalation?.summary ? [`Escalation (${escalation.mode}): ${escalation.summary}`] : []),
+              `Lead route available: ${scan.leadOk}`,
+              `Healthy CLI providers: ${scan.checks.healthyLeadProviders.join(', ') || 'none (preview fallback)'}`,
+              `Host RAM free: ${scan.checks.hostRamFreePct}% · load1m: ${scan.checks.hostLoad1m}`,
+            ],
+            route: scan.route,
+            remediated: remediations.length > 0,
+          });
+        }
 
-      if (forceJournal || newActionable.length > 0 || remediations.length > 0 || escalation?.executed) {
-        const primaryRole = scan.actionable.some((a) => a.startsWith('STORE_') || a.startsWith('HIGH_MEMORY_'))
-          ? 'host-doctor'
-          : scan.actionable.some((a) => a.startsWith('DRIVER_') || a.startsWith('PROVIDER_'))
-            ? 'route-doctor'
-            : 'lead-doctor';
-        const summary = scan.actionable.length === 0
-          ? `All 3 Doctor roles healthy on ${scan.route.provider}:${scan.route.model}${scan.route.effort ? ` (${scan.route.effort})` : ''} — 0 actionable alerts (${scan.suppressed.length} suppressed).`
-          : `Doctor observed ${scan.actionable.length} actionable alert(s): ${scan.actionable.slice(0, 3).join('; ')}`;
-        appendJournal({
-          kind: remediations.length > 0 ? 'remediation' : (escalation?.executed ? 'escalation' : (trigger === 'diagnose' ? 'diagnostic' : 'alert')),
-          role: primaryRole,
-          summary,
-          details: [
-            ...remediations,
-            ...(escalation?.summary ? [`Escalation (${escalation.mode}): ${escalation.summary}`] : []),
-            `Lead route available: ${scan.leadOk}`,
-            `Healthy CLI providers: ${scan.checks.healthyLeadProviders.join(', ') || 'none (preview fallback)'}`,
-            `Host RAM free: ${scan.checks.hostRamFreePct}% · load1m: ${scan.checks.hostLoad1m}`,
-          ],
-          route: scan.route,
-          remediated: remediations.length > 0,
-        });
+        onStateChange();
+        return getSnapshot();
+      } finally {
+        busy = false;
+        if (inflightWatchdog === pass) inflightWatchdog = null;
       }
-
-      onStateChange();
-      return getSnapshot();
-    } finally {
-      busy = false;
-    }
+    })();
+    if (trigger === 'watchdog' || trigger === 'startup') inflightWatchdog = pass;
+    return pass;
   }
 
   function busyAction() {
@@ -1250,6 +1321,7 @@ export function createDoctorEngine({
   }
 
   async function diagnose() {
+    if (inflightWatchdog) await inflightWatchdog.catch(() => {});
     if (busy) return busyAction();
     await runDiagnostics({ trigger: 'diagnose', forceJournal: true });
     return { ok: true, doctor: getSnapshot() };
@@ -1269,6 +1341,7 @@ export function createDoctorEngine({
         doctor: getSnapshot(),
       };
     }
+    if (inflightWatchdog) await inflightWatchdog.catch(() => {});
     if (busy) return busyAction();
 
     busy = true;

@@ -17,7 +17,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { createHarnessServer, formatHubUrl, resolveHarnessStateDir } from '../server/teharness-server.mjs';
+import { createHarnessServer, formatHubUrl, inferProviderFromModel, normalizeVendorAlias, providerHasModel, resolveHarnessStateDir, resolveProviderModel } from '../server/teharness-server.mjs';
 import { createLocalTeloginsStore, DEFAULT_TECI_API_URL } from '../server/lib/telogins-local.mjs';
 import { createTeciApiClient, DEFAULT_LOCAL_LLM_URL, requiresTeciApiKey, TECI_API_SIGNUP_URL } from '../server/lib/api-client.mjs';
 import { probeAllDrivers } from '../server/lib/engine-drivers.mjs';
@@ -156,10 +156,11 @@ Usage:
                                Check for or install the latest TEHarness release (alias: --update)
   teharness app [options]      Open the companion desktop GUI window (beta)
   teharness connectors [dir]   Print native MCP configuration for both bundled connectors
-  teharness connector <name>   Start toolsengine [workspace], tevault, telogins, teci, knowledge, or microvm over stdio
+  teharness connector <name>   Start toolsengine [workspace], tevault, telogins, teci, knowledge, microvm, or computer over stdio
   teharness vault key-store status|migrate --to os|file [--vault-dir <dir>]
                                Where the TEVault key lives (OS credential store or vault.key); move it safely
-  teharness microvm <cmd>      Check MicroVM host readiness (status) or build the Linux KVM guest image (build-image)
+  teharness microvm <cmd>      Check MicroVM host readiness (status), build LUKS2 image (build-image), or Computer Card image (build-computer-image)
+  teharness workspace <cmd>    Inspect/update workspace sharing vs. isolation policy (list, policy, sync-knowledge)
   teharness migrate-state --from <old-dir> [--to <new-dir>] [--json]
                                Copy an old workspace to durable per-user storage before updating
   teharness computer prepare URL   Create a computer card for the operator to open
@@ -317,7 +318,7 @@ async function signedInUrl(url, token) {
   return url;
 }
 
-async function launchTuiProcess(url, extraArgs = [], { operatorToken = null, credentialKey = null } = {}) {
+async function launchTuiProcess(url, extraArgs = [], { operatorToken = null, credentialKey = null, computerHost = null } = {}) {
   const hotReload = extraArgs.includes('--hot-reload');
   // The hub token goes to this terminal only (never into this process's environment, which may host a hub
   // whose agents inherit it). The terminal reads it once and removes it from its own environment.
@@ -327,6 +328,7 @@ async function launchTuiProcess(url, extraArgs = [], { operatorToken = null, cre
     ...process.env,
     ...(operatorToken ? { [OPERATOR_TOKEN_ENV]: operatorToken } : {}),
     ...(credentialKey ? { TEHARNESS_HUB_CREDENTIAL_KEY: credentialKey } : {}),
+    ...(computerHost ? { TEHARNESS_COMPUTER_HOST: computerHost } : {}),
   };
   let session = null;
   let exiting = false;
@@ -405,10 +407,18 @@ async function runUpdate(flags, meta) {
 async function runSavings(flags) {
   const host = flags.host || process.env.TEHARNESS_HOST || '127.0.0.1';
   const port = Number.isFinite(flags.port) ? flags.port : (Number(process.env.TEHARNESS_PORT) || 45280);
-  const baseUrl = String(flags.url || `http://${host}:${port}`).replace(/\/+$/, '');
+  const envUrl = (!flags.host && !Number.isFinite(flags.port))
+    ? (process.env.TEHARNESS_HUB_URL || process.env.TEHARNESS_URL || '')
+    : '';
+  const baseUrl = String(flags.url || envUrl || formatHubUrl(host, port)).replace(/\/+$/, '');
   let snapshot = null;
   try {
-    const res = await fetch(`${baseUrl}/api/savings`, { signal: AbortSignal.timeout(2500) });
+    const probe = await probeUrlHealth(baseUrl, 1500);
+    const auth = probe.reachable ? bearer(await operatorTokenFor(hubBaseUrl(baseUrl), probe.data)) : {};
+    const res = await fetch(`${baseUrl}/api/savings`, {
+      headers: { 'x-teharness-client': '1', ...auth },
+      signal: AbortSignal.timeout(2500),
+    });
     if (res.ok) {
       const data = await res.json();
       if (data && data.schema === 'teharness.savings.snapshot.v1') snapshot = data;
@@ -451,7 +461,10 @@ async function runDoctor(flags, meta) {
 
   const host = flags.host || process.env.TEHARNESS_HOST || '127.0.0.1';
   const port = Number.isFinite(flags.port) ? flags.port : Number(process.env.TEHARNESS_PORT || 45280);
-  const serverUrl = flags.url || formatHubUrl(host, port);
+  const envDoctorUrl = (!flags.host && !Number.isFinite(flags.port))
+    ? (process.env.TEHARNESS_HUB_URL || process.env.TEHARNESS_URL || '')
+    : '';
+  const serverUrl = flags.url || envDoctorUrl || formatHubUrl(host, port);
   const localLlmUrl = flags.llmUrl || process.env.TECI_LOCAL_URL || '';
   const apiUrl = flags.apiUrl || process.env.TECI_API_URL || DEFAULT_TECI_API_URL;
 
@@ -475,7 +488,7 @@ async function runDoctor(flags, meta) {
     shouldProbeRemoteOffline
       ? apiClient.probeRemoteHealth({ timeoutMs: 1500, retries: 0 }).catch(() => ({ probed: false, reachable: null }))
       : Promise.resolve({ probed: false, reachable: null }),
-    discovery.then(result => probeAllDrivers({ discovery: result, localLlmUrl,
+    discovery.then(result => probeAllDrivers({ discovery: result, cliOverrides: store.getCliOverrides?.(), localLlmUrl,
       byoLocalUrl: store.isByoLocalEnabled() ? store.getByoLocalUrl() : '', timeoutMs: 2500 })),
     discovery.then(({ launches }) => {
       const git = launches.get('git');
@@ -528,7 +541,7 @@ async function runDoctor(flags, meta) {
         const dRes = await fetch(`${cleanServerUrl}/api/doctor/diagnose`, {
           method: 'POST',
           headers: auth,
-          signal: AbortSignal.timeout(4000),
+          signal: AbortSignal.timeout(15_000),
         });
         const dJson = await dRes.json().catch(() => null);
         if (dJson?.doctor) liveDoctor = dJson.doctor;
@@ -541,7 +554,7 @@ async function runDoctor(flags, meta) {
             reason: flags.reason || (flags.escalate ? 'CLI teharness doctor --escalate' : 'CLI teharness doctor --wake'),
             escalate: Boolean(flags.escalate),
           }),
-          signal: AbortSignal.timeout(4000),
+          signal: AbortSignal.timeout(flags.escalate ? 70_000 : 15_000),
         });
         wakeResult = await wRes.json().catch(() => null);
         if (wakeResult?.doctor) liveDoctor = wakeResult.doctor;
@@ -971,7 +984,7 @@ async function openRemoteHubTransport(spec, { saveRemote = false, waitPeerMs = 1
       await tunnel.stop();
       throw err;
     }
-    return { url: tunnel.url, close: tunnel.stop, operatorToken, credentialKey: `ssh:${tunnel.sshHost}:${tunnel.remotePort}` };
+    return { url: tunnel.url, close: tunnel.stop, operatorToken, credentialKey: `ssh:${tunnel.sshHost}:${tunnel.remotePort}`, computerHost: tunnel.sshHost };
   }
   if (spec.transport === 'url') {
     const normalized = normalizeAppUrl(spec.url);
@@ -1037,7 +1050,7 @@ async function runTui(flags, passthrough) {
     const conn = await openRemoteHubTransport(explicitRemote, { saveRemote: Boolean(flags.saveRemote) });
     let code = 0;
     try {
-      code = await launchTuiProcess(conn.url, passthrough, { operatorToken: conn.operatorToken, credentialKey: conn.credentialKey });
+      code = await launchTuiProcess(conn.url, passthrough, { operatorToken: conn.operatorToken, credentialKey: conn.credentialKey, computerHost: conn.computerHost || null });
     } finally {
       await conn.close();
     }
@@ -1062,7 +1075,7 @@ async function runTui(flags, passthrough) {
         const conn = await openRemoteHubTransport(saved, { waitPeerMs: saved.transport === 'connect' ? 4000 : 12000 });
         let code = 0;
         try {
-          code = await launchTuiProcess(conn.url, passthrough, { operatorToken: conn.operatorToken, credentialKey: conn.credentialKey });
+          code = await launchTuiProcess(conn.url, passthrough, { operatorToken: conn.operatorToken, credentialKey: conn.credentialKey, computerHost: conn.computerHost || null });
         } finally {
           await conn.close();
         }
@@ -1347,8 +1360,30 @@ async function runOneShot(flags, passthrough) {
       if (!targetLead) return;
     } else if (flags.provider || flags.model) {
       const active = leads.find((l) => l.id === st.activeLeadId) || leads[0];
-      const matchesActive = (!flags.provider || active.provider === flags.provider)
-        && (!flags.model || active.model === flags.model);
+      const normReqProvider = flags.provider ? normalizeVendorAlias(flags.provider) : null;
+      const reqModelTrim = typeof flags.model === 'string' ? flags.model.trim() : '';
+      const reqModelLow = reqModelTrim.toLowerCase();
+      let providerMatches = true;
+      if (normReqProvider === 'te') {
+        if (['teci-preview', 'teci', 'teci-1', 'teci 1', 'teci1'].includes(reqModelLow)) {
+          providerMatches = active.provider === 'teci';
+        } else {
+          providerMatches = active.te?.kind === 'orch';
+        }
+      } else if (normReqProvider) {
+        providerMatches = active.provider === normReqProvider || active.customProviderId === flags.provider;
+      } else if (reqModelTrim) {
+        const inferredProv = inferProviderFromModel(reqModelTrim);
+        if (inferredProv === 'te') providerMatches = active.te?.kind === 'orch';
+        else if (inferredProv) providerMatches = active.provider === inferredProv;
+      }
+      const modelMatches = !reqModelTrim
+        || (normReqProvider === 'te' && (!reqModelLow || reqModelLow === 'orch' || reqModelLow === 'te-orch') && active.te?.kind === 'orch')
+        || active.model === reqModelTrim
+        || (!['custom', 'ollama'].includes(active.provider)
+            && providerHasModel(active.provider, reqModelTrim)
+            && resolveProviderModel(active.provider, reqModelTrim).id === active.model);
+      const matchesActive = providerMatches && modelMatches;
       if (matchesActive) {
         targetLead = active;
       } else {
@@ -1443,7 +1478,9 @@ async function main() {
       }
       if (!socketPath) throw new Error('Usage: teharness connector microvm --socket <portal.sock> [--workspace <id>]');
       workspace = { socketPath, workspaceId };
-    } else if (extra.length) throw new Error('Usage: teharness connector <toolsengine|tevault|fleet|telogins|teci|knowledge|microvm> [workspace]');
+    } else if (name === 'computer') {
+      workspace = {};
+    } else if (extra.length) throw new Error('Usage: teharness connector <toolsengine|tevault|fleet|telogins|teci|knowledge|microvm|computer> [workspace]');
     return runConnector(name, workspace);
   }
   if (action === 'vault' && name === 'key-store') {
@@ -1501,6 +1538,17 @@ async function main() {
       process.exitCode = await runMicroVmCommand(process.argv.slice(3));
     } catch (err) {
       console.error(`[teharness microvm] ${err.message}`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (process.argv[2] === 'workspace') {
+    const { runWorkspaceCommand } = await import('./workspace-command.mjs');
+    try {
+      process.exitCode = await runWorkspaceCommand(process.argv.slice(3));
+    } catch (err) {
+      console.error(`[teharness workspace] ${err.message}`);
       process.exitCode = 1;
     }
     return;

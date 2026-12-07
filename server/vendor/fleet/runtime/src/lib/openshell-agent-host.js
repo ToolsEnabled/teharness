@@ -1194,7 +1194,7 @@ function createOpenShellAgentHost({
         if (!model) throw Object.assign(new Error('The listed Codex account names no model for this task.'), { code: 'FLEET_ACCOUNT_MODEL_MISMATCH' });
         route = { ...route, admission: 'ordinary-work', model, ...(sameProvider && node.accountRoute?.effort ? { effort: node.accountRoute.effort } : {}) };
       }
-    } else if (entry.provider === 'grok') {
+    } else if (entry.provider === 'grok' || entry.provider === 'agy' || entry.provider === 'gemini' || entry.provider === 'antigravity') {
       const model = sameProvider ? node.model : crossProviderModel;
       if (model) route = { ...route, model };
     }

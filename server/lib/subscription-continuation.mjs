@@ -30,12 +30,34 @@ export function codexFailure(eventOrError) {
 // "NOT_FOUND (code 404): Requested entity was not found." after a 21-minute turn (agy 1.5.22,
 // 2026-12-03). The local conversation is intact: resuming it with --conversation succeeded at once.
 // Limits (429) are handled as subscription limits, and request or permission errors are not transient.
-const AGY_TRANSIENT_STATUS = /\b(?:NOT_FOUND \(code 404\)|INTERNAL \(code 500\)|UNAVAILABLE \(code 503\)|DEADLINE_EXCEEDED \(code 504\)|transport error \((?:NotFound|Internal|Unavailable|DeadlineExceeded), HTTP (?:404|500|503|504)\))/;
+const AGY_TRANSIENT_STATUS = /\b(?:NOT_FOUND \(code 404\)|INTERNAL \(code 500\)|UNAVAILABLE \(code 503\)|DEADLINE_EXCEEDED \(code 504\)|MODEL_CAPACITY_EXHAUSTED|PREFILL_QUEUE_OVERLOADED|Overloaded prefill queue|no capacity available|experiencing high demand|(?:selected )?model is (?:currently )?(?:at capacity|overloaded)|(?:server|backend|service) is (?:currently )?overloaded|transport error \((?:NotFound|Internal|Unavailable|DeadlineExceeded), HTTP (?:404|500|503|504)\))/i;
+const AGY_MODEL_CAPACITY_RE = /\b(?:MODEL_CAPACITY_EXHAUSTED|PREFILL_QUEUE_OVERLOADED|Overloaded prefill queue|no capacity available|experiencing high demand|(?:selected )?model is (?:currently )?(?:at capacity|overloaded)|(?:server|backend|service) is (?:currently )?overloaded|at capacity)\b/i;
+
+export function agyModelCapacityFailure(eventOrError) {
+  if (!eventOrError || eventOrError.status === 'completed' || eventOrError.limitReached) return null;
+  const reason = scrubSecrets(String(eventOrError.text || eventOrError.message || '')).replace(/\s+/g, ' ').trim();
+  if (!reason || !AGY_MODEL_CAPACITY_RE.test(reason)) return null;
+  return { kind: 'model-capacity', reason: reason.slice(0, 240) };
+}
 
 export function transientProviderFailure(provider, event) {
-  if (provider !== 'antigravity' || !event || event.status === 'completed' || event.limitReached) return null;
+  const p = String(provider || '').toLowerCase();
+  if ((p !== 'antigravity' && p !== 'agy' && p !== 'gemini') || !event || event.status === 'completed' || event.limitReached) return null;
   const reason = scrubSecrets(String(event.text || event.message || '')).replace(/\s+/g, ' ').trim();
   return AGY_TRANSIENT_STATUS.test(reason) ? { reason: reason.slice(0, 240) } : null;
+}
+
+// An interrupted Antigravity turn or rotated seat HOME can leave an unpaired tool call or missing UUID
+// inside the persisted conversation. Resuming the same --conversation repeats the error permanently
+// (e.g. `conversation "<uuid>" not found` in agy 1.5.x); dropping the broken thread once and continuing
+// in a fresh conversation with handoff context recovers automatically.
+const AGY_CORRUPTED_SESSION = /\b(?:missing tool call id|no tool call found for function call|function_response.*without.*function_call|function call output.*not found|tool_use_id.*without.*tool_result|unpaired tool call|function call turn comes immediately after|function response turn comes immediately after|number of function response parts|conversation\s+(?:"[^"]*"|'[^']*'|[0-9a-f-]{8,})\s+not\s+found|failed\s+to\s+load\s+conversation|invalid\s+conversation\s+id|unknown\s+conversation)\b/i;
+
+export function corruptedSessionFailure(provider, event) {
+  const p = String(provider || '').toLowerCase();
+  if ((p !== 'antigravity' && p !== 'agy' && p !== 'gemini') || !event || event.status === 'completed' || event.limitReached) return null;
+  const reason = scrubSecrets(String(event.text || event.message || '')).replace(/\s+/g, ' ').trim();
+  return AGY_CORRUPTED_SESSION.test(reason) ? { reason: reason.slice(0, 240) } : null;
 }
 
 const PERMANENT_REMOTE_ERROR = /\b(?:Permission denied|Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|Could not resolve hostname|Name or service not known|No such file or directory|command not found|Authentication failed|INVALID_ARGUMENT|PERMISSION_DENIED)\b/i;
@@ -60,10 +82,32 @@ export function isRetryableConnectionLoss(eventOrError, { isRemote = false } = {
 }
 
 export async function nextSubscriptionModel(driver, models, currentModel) {
-  const anchor = models.findIndex((model) => model.id === currentModel);
+  if (!Array.isArray(models) || !models.length) return null;
+  const dProv = String(driver?.provider || '').toLowerCase();
+  const isAgy = dProv === 'antigravity' || dProv === 'agy' || dProv === 'gemini';
+  let anchor = models.findIndex((model) => model.id === currentModel);
+  if (anchor < 0 && isAgy && typeof currentModel === 'string') {
+    const baseId = currentModel.replace(/-(?:minimal|low|medium|high|xhigh|max|ultra)$/i, '');
+    if (baseId !== currentModel) anchor = models.findIndex((model) => model.id === baseId);
+  }
   if (anchor < 0) return null;
-  const available = new Set(await driver.listSubscriptionModels().catch(() => []));
   const candidates = [...models.slice(anchor + 1), ...models.slice(0, anchor)];
+  if (!candidates.length) return null;
+  if (isAgy) {
+    const cur = models[anchor];
+    const isOrch = /^gemini-pro-orchestrator(?:$|-)/i.test(String(cur?.id || ''));
+    const isFlash = /hydrogen|flash/i.test(String(cur?.id || ''));
+    const sameFamily = candidates.filter((m) => /^gemini-pro-orchestrator(?:$|-)/i.test(String(m?.id || '')) === isOrch);
+    if (!isFlash) {
+      const nonFlash = sameFamily.find((m) => !/hydrogen|flash/i.test(String(m?.id || '')));
+      if (nonFlash) return nonFlash;
+    }
+    return sameFamily[0] || candidates[0] || null;
+  }
+  const listed = typeof driver?.listSubscriptionModels === 'function'
+    ? await driver.listSubscriptionModels().catch(() => [])
+    : [];
+  const available = new Set(listed);
   return candidates.find((model) => available.has(model.id)) || null;
 }
 

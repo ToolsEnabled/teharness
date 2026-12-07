@@ -16,10 +16,13 @@
  */
 import { StringDecoder } from 'node:string_decoder';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { operatorMcp, disabledDotArgs, codexMcpArgs, acpMcpServers, provisionAgyMcp } from './operator-mcp.mjs';
-import { isMacosCliFallbackCommand, resolveLocalCommand, spawnLocalCommand } from './local-command.mjs';
+import { operatorMcp, disabledDotArgs, codexMcpArgs, acpMcpServers, provisionAgyMcp, provisionAgyHooks } from './operator-mcp.mjs';
+import { resolveLocalCommand, resolveLocalCommandDetailed, spawnLocalCommand } from './local-command.mjs';
+import { effectiveUserHomeDir, isIsolatedSeatPath } from './state-migration.mjs';
 
 import {
   scrubEnvForSubscriptionCli,
@@ -48,9 +51,11 @@ import { KNOWN_EFFORTS, TECI_DEFAULT_EFFORT, normalizeTeciEffort } from './model
 import {
   createTurnLimitTracker,
   detectAgyLimit,
+  detectAgyStderrLimit,
   detectClaudeLimit,
   detectCodexLimit,
   detectGrokLimit,
+  parseAgyStderrError,
 } from './subscription-limits.mjs';
 
 export const ENGINE_CONTRACT_VERSION = 1;
@@ -188,25 +193,78 @@ function resolveDriverCommand(defaultBin, opts, env) {
     systemApplicationsDir: opts.systemApplicationsDir,
     applicationsDirs: opts.applicationsDirs,
     systemBinDirs: opts.systemBinDirs,
+    optDirs: opts.optDirs,
+    usrShareDirs: opts.usrShareDirs,
   };
-  const resolved = resolveLocalCommand(defaultBin, env, lookupOpts);
-  if (resolved && isMacosCliFallbackCommand(resolved.executable, defaultBin, env, lookupOpts)) {
-    return resolved.executable;
+  const resolved = resolveLocalCommandDetailed(defaultBin, env, lookupOpts);
+  if (resolved && resolved.fromFallback) {
+    return resolved.displayPath || resolved.executable;
   }
   return defaultBin;
+}
+
+const SEAT_XDG_ENV_KEYS = Object.freeze([
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+]);
+
+function isInsideHomePrefix(candidatePath, homePath) {
+  if (typeof candidatePath !== 'string' || typeof homePath !== 'string') return false;
+  const cand = candidatePath.trim();
+  const base = homePath.trim().replace(/[\\/]+$/, '');
+  if (!cand || !base) return false;
+  return cand === base || cand.startsWith(`${base}/`) || cand.startsWith(`${base}\\`);
 }
 
 function buildLocalLaunchSpec(provider, opts = {}) {
   const cwd = opts.cwd || process.cwd();
   const mode = opts.mode === 'READ' ? 'READ' : 'ACT';
+  const realHome = effectiveUserHomeDir(opts.env || process.env);
   const baseEnv = scrubEnvForSubscriptionCli(opts.env || process.env, {
     extraStrip: opts.extraStripEnv || [],
     allowKeys: opts.allowEnvKeys || [],
   });
+  if (provider === 'claude' && opts.configDir) {
+    for (const key of Object.keys(baseEnv)) if (key.toUpperCase() === 'CLAUDE_CONFIG_DIR') delete baseEnv[key];
+  }
   Object.assign(baseEnv, opts.delegationEnv, accountProfileEnv(provider, opts));
+  if (provider === 'antigravity' && opts.accountHome) {
+    for (const key of SEAT_XDG_ENV_KEYS) {
+      if (baseEnv[key] && !isInsideHomePrefix(baseEnv[key], opts.accountHome)) {
+        delete baseEnv[key];
+      }
+    }
+  } else {
+    for (const key of SEAT_XDG_ENV_KEYS) {
+      if (baseEnv[key] && isIsolatedSeatPath(baseEnv[key]) && !isInsideHomePrefix(baseEnv[key], baseEnv.HOME || '')) {
+        delete baseEnv[key];
+      }
+    }
+  }
+  const targetPlatform = opts.platform || process.platform;
+  if (!opts.remote && realHome && targetPlatform === process.platform) {
+    baseEnv.TEHARNESS_REAL_HOME = realHome;
+    const hasCustomEnv = Boolean(opts.env && typeof opts.env === 'object');
+    if (!hasCustomEnv || Boolean(opts.accountHome)) {
+      const localBin = path.join(realHome, '.local', 'bin');
+      const delim = targetPlatform === 'win32' ? ';' : ':';
+      try {
+        if (fs.existsSync(localBin)) {
+          const curPath = String(baseEnv.PATH ?? (hasCustomEnv ? '' : (process.env.PATH || '')));
+          const parts = curPath.split(delim).filter(Boolean);
+          if (!parts.includes(localBin)) {
+            baseEnv.PATH = [...parts, localBin].join(delim);
+          }
+        }
+      } catch {}
+    }
+  }
   const connectors = ['codex', 'claude', 'grok', 'antigravity'].includes(provider) ? operatorMcp({ ...opts, env: baseEnv }) : null;
 
-  if (connectors) baseEnv.TEHARNESS_MCP_CONFIG = connectors.file;
+  if (connectors && !opts.remote) baseEnv.TEHARNESS_MCP_CONFIG = connectors.file;
+  else if (opts.remote) delete baseEnv.TEHARNESS_MCP_CONFIG;
 
   if (provider === 'codex') {
     const env = { ...baseEnv };
@@ -247,7 +305,7 @@ function buildLocalLaunchSpec(provider, opts = {}) {
     }
     // Claude Code per-session settings: fast mode (billed to usage credits) and/or deterministic Fleet hooks.
     const claudeSettings = {};
-    if (opts.speedTier === 'fast') claudeSettings.fastMode = true;
+    if (opts.speedTier === 'fast' || opts.speedTier === 'standard') claudeSettings.fastMode = opts.speedTier === 'fast';
     if (opts.claudeHooks && typeof opts.claudeHooks === 'object' && Object.keys(opts.claudeHooks).length > 0) {
       claudeSettings.hooks = opts.claudeHooks;
     }
@@ -307,21 +365,33 @@ function buildLocalLaunchSpec(provider, opts = {}) {
     }
     if (opts.threadId) args.push('--conversation', String(opts.threadId));
     // agy has no `hooks` settings key: `--settings {"hooks":...}` exits with `unknown setting "hooks"`
-    // before the turn starts (agy 1.5.22). agy loads hooks only from hooks.json files, so per-turn Fleet
-    // hooks are not passed on the command line; opts.agyHooks is ignored here.
-    if (mode !== 'READ' && opts.actPermission === 'full') args.push('--dangerously-skip-permissions');
+    // before the turn starts (agy 1.5.22+). Provision per-turn Fleet hooks via ~/.gemini/config/hooks.json
+    // (parallel to provisionAgyMcp) and gate execution per-turn on TEHARNESS_AGY_HOOKS_ACTIVE=1.
+    const agyBypass = mode !== 'READ' && opts.actPermission === 'full';
+    if (agyBypass) args.push('--dangerously-skip-permissions');
+    if (opts.disableSubagents === true) {
+      args.push('--settings', JSON.stringify({
+        permissions: { deny: ['invoke_subagent', 'spawn_agent', 'run_workflow'] },
+      }));
+    }
+    const agyHooks = opts.agyHooks && typeof opts.agyHooks === 'object' && Object.keys(opts.agyHooks).length > 0
+      ? opts.agyHooks
+      : null;
 
     const env = {
       ...baseEnv,
       AGY_CLI_DISABLE_AUTO_UPDATE: '1',
+      ...(agyBypass ? { TEHARNESS_AGY_BYPASS: '1' } : {}),
+      ...(agyHooks ? { TEHARNESS_AGY_HOOKS_ACTIVE: '1' } : {}),
     };
-    if (connectors) env.TEHARNESS_MCP_CONFIG = connectors.file;
+    if (connectors && !opts.remote) env.TEHARNESS_MCP_CONFIG = connectors.file;
     return {
       provider: 'antigravity',
       protocol: 'ndjson',
       command: resolveDriverCommand('agy', opts, env),
       args,
       ...(connectors ? { agyMcp: connectors } : {}),
+      ...(agyHooks ? { agyHooks } : {}),
       cwd,
       env,
       shell: false,
@@ -463,7 +533,12 @@ export function buildDriverLaunchSpec(provider, opts = {}) {
     allowKeys: opts.allowEnvKeys || [],
   });
   // Local lead capabilities must never be serialized into a remote SSH command.
-  const local = buildLocalLaunchSpec(provider, { ...opts, cwd: os.homedir(), delegationEnv: undefined });
+  const localSshCwd = [effectiveUserHomeDir(opts.env || process.env), os.homedir(), process.cwd(), os.tmpdir()]
+    .find((candidate) => {
+      if (typeof candidate !== 'string' || !candidate.trim()) return false;
+      try { return fs.statSync(candidate).isDirectory(); } catch { return false; }
+    }) || os.tmpdir();
+  const local = buildLocalLaunchSpec(provider, { ...opts, cwd: localSshCwd, delegationEnv: undefined });
   const launchEnv = accountProfileEnv(provider, opts);
   for (const [k, v] of Object.entries(local.env)) {
     if (baseEnv[k] !== v) launchEnv[k] = v;
@@ -483,12 +558,13 @@ export function buildDriverLaunchSpec(provider, opts = {}) {
     args: local.args,
     token,
     leaseSec: Math.max(1, Math.ceil(effectiveLeaseMs / 1000)),
+    singleLineStdin: provider === 'antigravity',
   });
   return {
     ...local,
     command: opts.remote.sshCommand || 'ssh',
     args: sshArgv(opts.remote.sshTarget, remoteCommand),
-    cwd: os.homedir(),
+    cwd: localSshCwd,
     env: baseEnv,
     agentCwd: remoteCwd,
     remote: {
@@ -721,8 +797,12 @@ export function parseAgyStreamLine(obj) {
   const events = [];
   const kind = String(obj.event || '').toLowerCase();
 
-  if (kind === 'init') {
-    events.push({ type: 'turn_accepted', threadId: obj.conversation_id || null, model: obj.init?.model || null });
+  if (kind === 'init' || kind === 'session_start') {
+    events.push({
+      type: 'turn_accepted',
+      threadId: obj.conversation_id || obj.session_id || obj.init?.conversation_id || null,
+      model: obj.init?.model || obj.model || null,
+    });
   } else if (kind === 'step_update' && obj.step_update && typeof obj.step_update === 'object') {
     const step = obj.step_update;
     const state = String(step.state || '').toUpperCase();
@@ -771,17 +851,29 @@ export function parseAgyStreamLine(obj) {
   } else if (kind === 'result' && obj.result && typeof obj.result === 'object') {
     const result = obj.result;
     if (result.usage && typeof result.usage === 'object') {
+      const uncachedIn = Number(result.usage.input_tokens) || 0;
+      const cacheWrite = Number(result.usage.cache_write_tokens) || 0;
       const cached = Number(result.usage.cache_read_tokens) || 0;
       events.push({
         type: 'usage',
-        // agy counts cached tokens inside input_tokens; report them apart, like the other CLIs.
-        inputTokens: Math.max(0, (Number(result.usage.input_tokens) || 0) - cached),
+        // agy 1.5.x reports uncached input_tokens separately from cache_read_tokens; preserve uncached + cache_write.
+        inputTokens: Math.max(0, uncachedIn + cacheWrite),
         outputTokens: Number(result.usage.output_tokens) || 0,
         cachedTokens: cached,
       });
     }
     const limitInfo = detectAgyLimit(obj);
     const ok = !limitInfo && String(result.status || '').toUpperCase() === 'SUCCESS';
+    const rawErrText = !ok
+      ? [
+          typeof result.error === 'string' ? result.error : null,
+          result.error?.short_error,
+          result.error?.message,
+          result.short_error,
+          result.message,
+          result.response,
+        ].find((v) => typeof v === 'string' && v.trim())
+      : null;
     events.push({
       type: 'turn_completed',
       status: limitInfo ? 'failed' : (ok ? 'completed' : 'failed'),
@@ -791,7 +883,7 @@ export function parseAgyStreamLine(obj) {
         ? limitInfo.reason
         : (ok
             ? (typeof result.response === 'string' ? result.response : undefined)
-            : (typeof result.error === 'string' && result.error.trim() ? result.error.trim() : 'Antigravity reported an error.')),
+            : (rawErrText ? rawErrText.trim() : 'Antigravity reported an error.')),
       payload: obj,
     });
   }
@@ -932,7 +1024,7 @@ export function createCliDriver(provider, opts = {}) {
   // The folder the agent itself is told about (on the other computer for a remote lead).
   const agentCwd = spec.agentCwd || spec.cwd;
   // REMOTE_RUN: the CLI's process id on the other computer, read from the marker it prints on stderr.
-  const remote = spec.remote ? { identity: null, started: false, disconnected: false, normalExit: false, stops: [], heartbeat: null } : null;
+  const remote = spec.remote ? { identity: null, started: false, disconnected: false, normalExit: false, exitStatus: null, stops: [], heartbeat: null } : null;
   const fetchImpl = opts.fetchImpl || ((...args) => globalThis.fetch(...args));
 
   const listeners = new Set();
@@ -1150,6 +1242,21 @@ export function createCliDriver(provider, opts = {}) {
         return true;
       }
       if (msg.id === acp.promptReqId && reason) {
+        const limitInfo = detectGrokLimit(msg);
+        if (limitInfo) {
+          clearTimeout(acp.timer);
+          acp.pendingPrompt = null;
+          emit({
+            type: 'turn_completed',
+            status: 'failed',
+            stopReason: 'subscription_limit_reached',
+            limitReached: true,
+            limitInfo,
+            text: limitInfo.reason,
+            payload: msg.error,
+          });
+          return true;
+        }
         acpFail(`The agent reported an error: ${reason}`);
         return true;
       }
@@ -1337,6 +1444,7 @@ export function createCliDriver(provider, opts = {}) {
     if (child && !child.killed && child.exitCode === null) return child;
 
     if (spec.agyMcp && !spec.remote) provisionAgyMcp(spec.agyMcp, spec.env);
+    if (spec.agyHooks && !spec.remote) provisionAgyHooks(spec.agyHooks, spec.env);
     const proc = spawnImpl(spec.command, spec.args, {
       cwd: spec.cwd,
       env: spec.env,
@@ -1465,6 +1573,32 @@ export function createCliDriver(provider, opts = {}) {
       if (openTurnEnded) return;
       if (!turnOpen && !disconnected) return;
       openTurnEnded = true;
+      if (!disconnected && provider === 'antigravity') {
+        const stderrLimit = detectAgyStderrLimit(errTail);
+        if (stderrLimit) {
+          emit({
+            type: 'turn_completed',
+            status: 'failed',
+            stopReason: 'subscription_limit_reached',
+            limitReached: true,
+            limitInfo: stderrLimit,
+            text: stderrLimit.reason,
+          });
+          return;
+        }
+        const structuredErr = parseAgyStderrError(errTail);
+        const structuredMsg = structuredErr && [structuredErr.short_error, structuredErr.message, structuredErr.error]
+          .find((v) => typeof v === 'string' && v.trim());
+        if (structuredMsg) {
+          emit({
+            type: 'turn_completed',
+            status: 'failed',
+            stopReason: 'cli_exited',
+            text: `${why} ${structuredMsg.trim()}`,
+          });
+          return;
+        }
+      }
       const lines = errTail.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-3).join(' · ');
       const disconnectCause = disconnected
         ? (remote?.leaseExpired ? 'lease_expired' : (remote?.backpressureStalled ? 'backpressure' : 'ssh_closed'))
@@ -1515,11 +1649,65 @@ export function createCliDriver(provider, opts = {}) {
       remote.heartbeat.unref();
       beat();
     }
+    let procCloseHandled = false;
+    let pipeDrainGraceTimer = null;
+    const clearPipeDrainGrace = () => {
+      if (pipeDrainGraceTimer) {
+        clearTimeout(pipeDrainGraceTimer);
+        pipeDrainGraceTimer = null;
+      }
+    };
+    const handleProcFinalClose = (code) => {
+      if (procCloseHandled) return;
+      procCloseHandled = true;
+      clearPipeDrainGrace();
+      if (remote) clearInterval(remote.heartbeat);
+      splitter.flush();
+      const disconnected = Boolean(remote && !remote.normalExit && (code === 255 || remote.disconnected || remote.identity));
+      const effectiveCode = remote?.normalExit && remote.exitStatus !== null ? remote.exitStatus : code;
+      if (remote) remote.disconnected = disconnected;
+      if (child === proc) child = null;
+      endOpenTurn(disconnected ? 'The SSH connection was lost.' : `The ${spec.command} CLI exited before the turn finished (code ${effectiveCode ?? 'none'}).`, disconnected);
+      if (spec.protocol === 'json-rpc') closeCodexRequests(
+        disconnected ? 'The SSH connection was lost.' : 'Codex CLI exited during a request',
+        { connectionLost: disconnected },
+      );
+    };
+    const armPipeDrainGrace = (code = null, graceMs = 1500) => {
+      if (procCloseHandled || pipeDrainGraceTimer) return;
+      pipeDrainGraceTimer = setTimeout(() => {
+        pipeDrainGraceTimer = null;
+        if (procCloseHandled) return;
+        try { proc.stdout?.destroy(); } catch {}
+        try { proc.stderr?.destroy(); } catch {}
+        if (!remote) {
+          try { killTree(proc, { graceMs: 200 }); } catch {}
+        } else {
+          clearInterval(remote.heartbeat);
+          try { proc.stdin?.end(); } catch {}
+          stopRemote().catch(() => {});
+          try { proc.kill('SIGTERM'); } catch {}
+        }
+        handleProcFinalClose(code ?? proc.exitCode);
+      }, graceMs);
+      pipeDrainGraceTimer.unref?.();
+    };
+    const maybeArmAgyStderrErrorDrain = () => {
+      if (provider !== 'antigravity' || !turnOpen || openTurnEnded) return;
+      if (!parseAgyStderrError(errTail)) return;
+      if (remote) {
+        remote.normalExit = true;
+        if (remote.exitStatus == null) remote.exitStatus = 1;
+      }
+      try { proc.stdin?.end(); } catch {}
+      armPipeDrainGrace(1, 1500);
+    };
     proc.stderr?.on('data', (chunk) => {
       const text = chunk.toString('utf8');
       if (!remote) {
         maybeEmitStderrActivity(text);
-        errTail = (errTail + text).slice(-1200);
+        errTail = (errTail + text).slice(-1600);
+        maybeArmAgyStderrErrorDrain();
         return;
       }
       const lines = (remoteLine + text).split('\n');
@@ -1534,19 +1722,29 @@ export function createCliDriver(provider, opts = {}) {
         } else if (line === `TEHARNESS_REMOTE_LEASE_EXPIRED=${spec.remote.token}`) {
           remote.disconnected = true;
           remote.leaseExpired = true;
-        } else if (line === `TEHARNESS_REMOTE_EXIT=${spec.remote.token}`) {
+        } else if (line === `TEHARNESS_REMOTE_EXIT=${spec.remote.token}` || line.startsWith(`TEHARNESS_REMOTE_EXIT=${spec.remote.token}\t`)) {
           remote.normalExit = true;
+          const tabIdx = line.indexOf('\t');
+          if (tabIdx >= 0) {
+            const parsedRc = Number(line.slice(tabIdx + 1).trim());
+            if (Number.isInteger(parsedRc) && parsedRc >= 0) remote.exitStatus = parsedRc;
+          }
+          armPipeDrainGrace(remote.exitStatus ?? 0, 1500);
         } else if (
           !line.startsWith('TEHARNESS_REMOTE_PID=')
           && !/^setsid: child \d+ did not exit normally(?::.*)?$/i.test(line.trim())
         ) {
           nonControlLines.push(line);
-          errTail = (errTail + line + '\n').slice(-1200);
+          errTail = (errTail + line + '\n').slice(-1600);
         }
       }
-      if (nonControlLines.length) maybeEmitStderrActivity(nonControlLines.join('\n'));
+      if (nonControlLines.length) {
+        maybeEmitStderrActivity(nonControlLines.join('\n'));
+        maybeArmAgyStderrErrorDrain();
+      }
     });
     proc.on('error', (err) => {
+      clearPipeDrainGrace();
       if (remote) clearInterval(remote.heartbeat);
       if (child === proc) {
         child = null;
@@ -1555,17 +1753,11 @@ export function createCliDriver(provider, opts = {}) {
       endOpenTurn(`The ${spec.command} CLI could not start (${err?.code || 'error'}).`);
     });
     proc.stdin?.on('error', () => {});
+    proc.on('exit', (code) => {
+      armPipeDrainGrace(code, 1500);
+    });
     proc.on('close', (code) => {
-      if (remote) clearInterval(remote.heartbeat);
-      splitter.flush();
-      const disconnected = Boolean(remote && !remote.normalExit && (code === 255 || remote.disconnected || remote.identity));
-      if (remote) remote.disconnected = disconnected;
-      if (child === proc) child = null;
-      endOpenTurn(disconnected ? 'The SSH connection was lost.' : `The ${spec.command} CLI exited before the turn finished (code ${code ?? 'none'}).`, disconnected);
-      if (spec.protocol === 'json-rpc') closeCodexRequests(
-        disconnected ? 'The SSH connection was lost.' : 'Codex CLI exited during a request',
-        { connectionLost: disconnected },
-      );
+      handleProcFinalClose(code);
     });
 
     return proc;
@@ -1862,6 +2054,11 @@ export function createCliDriver(provider, opts = {}) {
           event: 'user',
           message: { role: 'user', content: [{ type: 'text', text: prompt }] },
         });
+        // Close stdin on local single-turn runs so agy never stalls waiting for a second stdin line;
+        // keep stdin open on SSH remote runs where REMOTE_HEARTBEAT keeps the remote lease alive.
+        if (!remote) {
+          try { child?.stdin?.end(); } catch {}
+        }
         opts.onTurnSent?.();
       } else {
         writeJsonLine({
@@ -2028,14 +2225,33 @@ export function createCliDriver(provider, opts = {}) {
         const proc = child;
         const wait = waitForExit
           ? new Promise((resolve) => {
+              let exitSeenTimer = null;
               const done = (result) => {
                 clearTimeout(timer);
+                if (exitSeenTimer) clearTimeout(exitSeenTimer);
                 proc.removeListener('close', onClose);
+                proc.removeListener('exit', onExit);
                 resolve(result);
               };
               const onClose = () => done(true);
-              const timer = setTimeout(() => done(false), 2500);
-              proc.once('close', onClose);
+              const onExit = () => {
+                if (exitSeenTimer) return;
+                exitSeenTimer = setTimeout(() => {
+                  try { proc.stdout?.destroy(); } catch {}
+                  try { proc.stderr?.destroy(); } catch {}
+                  done(true);
+                }, 800);
+                exitSeenTimer.unref?.();
+              };
+              const hasExited = () => Number.isInteger(proc.exitCode)
+                || (typeof proc.signalCode === 'string' && proc.signalCode.length > 0);
+              const timer = setTimeout(() => done(hasExited()), 2500);
+              if (hasExited()) {
+                onExit();
+              } else {
+                proc.once('close', onClose);
+                proc.once('exit', onExit);
+              }
             })
           : null;
         try { child.stdin?.end(); } catch {}
@@ -2056,10 +2272,12 @@ export function createCliDriver(provider, opts = {}) {
  */
 export async function probeDriverHealth(provider, {
   discovery = null,
+  command = null,
   byoLocalUrl = '',
-  timeoutMs = 3000,
+  timeoutMs = undefined,
   signal,
 } = {}) {
+  const resolvedTimeoutMs = timeoutMs ?? (provider === 'antigravity' ? 8000 : 3000);
   const spec = DRIVER_SPECS[provider];
   const checkedAt = new Date().toISOString();
   if (!spec) {
@@ -2084,7 +2302,7 @@ export async function probeDriverHealth(provider, {
     const abort = () => ctrl.abort();
     if (signal?.aborted) abort();
     else signal?.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(abort, timeoutMs);
+    const timer = setTimeout(abort, resolvedTimeoutMs);
     try {
       for (const url of targets) {
         if (ctrl.signal.aborted) break;
@@ -2114,9 +2332,14 @@ export async function probeDriverHealth(provider, {
     }
   }
 
-  discovery ??= await refreshCliPathCacheAsync({ bins: [spec.bin] });
-  const detected = discovery.results[spec.bin];
-  const launch = discovery.launches.get(spec.bin);
+  const overrideLaunch = typeof command === 'string' && command.trim()
+    ? resolveLocalCommand(command.trim())
+    : null;
+  discovery ??= overrideLaunch ? null : await refreshCliPathCacheAsync({ bins: [spec.bin] });
+  const detected = overrideLaunch
+    ? { bin: spec.bin, installed: true, location: command.trim() }
+    : discovery.results[spec.bin];
+  const launch = overrideLaunch || discovery.launches.get(spec.bin);
   if (!launch) {
     return {
       provider,
@@ -2132,12 +2355,13 @@ export async function probeDriverHealth(provider, {
 
   const env = scrubEnvForSubscriptionCli(process.env);
   if (provider === 'antigravity') env.AGY_CLI_DISABLE_AUTO_UPDATE = '1';
+  const effectiveTimeoutMs = resolvedTimeoutMs;
 
   const res = await runProcess(launch.executable, [...launch.prefix, ...spec.versionArgs], {
     spawnImpl: spawn,
     env,
     signal,
-    timeoutMs,
+    timeoutMs: effectiveTimeoutMs,
     maxOutputBytes: 4096,
   });
 
@@ -2161,7 +2385,18 @@ export async function probeDriverHealth(provider, {
 export async function probeAllDrivers(opts = {}) {
   const keys = Object.keys(DRIVER_SPECS);
   const discovery = opts.discovery || await refreshCliPathCacheAsync({ bins: keys.map(p => DRIVER_SPECS[p].bin).filter(Boolean) });
-  const results = await Promise.all(keys.map((p) => probeDriverHealth(p, { ...opts, discovery })));
+  const overrides = opts.cliOverrides && typeof opts.cliOverrides === 'object' ? opts.cliOverrides : {};
+  const results = await Promise.all(keys.map((p) => {
+    const perDriverTimeoutMs = p === 'antigravity'
+      ? (opts.antigravityTimeoutMs ?? (typeof opts.timeoutMs === 'number' ? Math.max(opts.timeoutMs, 8000) : undefined))
+      : opts.timeoutMs;
+    return probeDriverHealth(p, {
+      ...opts,
+      timeoutMs: perDriverTimeoutMs,
+      discovery,
+      command: overrides[p]?.path || overrides[p] || null,
+    });
+  }));
   return Object.fromEntries(results.map((r) => [r.provider, r]));
 }
 

@@ -1,0 +1,26 @@
+# Every pull request to ToolsEnabled/teharness requires final Owner approval
+# after all automated PR Doctor and Release Preflight gates pass.
+* @ToolsEnabled-Inc
+
+# High-sensitivity locked & boundary areas (explicit owner sign-off required):
+# - Locked Terminal UI Hero & theme invariants
+/tui/ @ToolsEnabled-Inc
+
+# - Thin metadata-only hosted API clients, update, and hub authentication boundaries
+/server/lib/te-orch/ @ToolsEnabled-Inc
+/server/lib/api-client.mjs @ToolsEnabled-Inc
+/server/lib/self-update.mjs @ToolsEnabled-Inc
+/server/lib/operator-auth.mjs @ToolsEnabled-Inc
+/server/lib/safety-guard.mjs @ToolsEnabled-Inc
+/server/lib/local-request-guard.mjs @ToolsEnabled-Inc
+
+# - Packaging, installers, release preflight, and contributor doctor gates
+/packaging/ @ToolsEnabled-Inc
+/scripts/ @ToolsEnabled-Inc
+
+# - CI workflows, governance, license, and zero-dependency package manifest
+/.github/ @ToolsEnabled-Inc
+/package.json @ToolsEnabled-Inc
+/LICENSE @ToolsEnabled-Inc
+/SECURITY.md @ToolsEnabled-Inc
+/CONTRIBUTING.md @ToolsEnabled-Inc

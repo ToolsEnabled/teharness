@@ -355,7 +355,7 @@ test('narrow terminals: rows shed whole parts instead of ending mid-figure', () 
     const preset = gate.find((row) => row.includes('● Auto'));
     assert.match(preset, /◎ Standard/, `${where}: the risk setting shows whole beside the preset ("${preset.trim()}")`);
     assert.doesNotMatch(preset, /…/, `${where}: the preset row is not cut`);
-    const engine = cardRows(tui, rows, 'ENGINE & OFFLOAD');
+    const engine = cardRows(tui, rows, 'QUOTA SAVER & OFFLOAD');
     const route = engine.find((row) => row.includes('Route:'));
     assert.match(route, /Local Preview( \(simulation\))?( · 0n \(API off( · saved \d+n)?\))? *$/,
       `${where}: the route row ends at a whole fact ("${route.trim()}")`);

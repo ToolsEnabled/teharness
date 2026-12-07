@@ -24,6 +24,8 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { connectStateDir, ensureIdentity, readGrant, normalizeOrigin, privateWrite } from './connect-pairing.mjs';
+import { resolveLocalCommand, spawnLocalCommand } from './local-command.mjs';
+import { effectiveUserHomeDir } from './state-migration.mjs';
 import {
   PASSKEY_CTAPHID_SCRIPT_PATH,
   createWireFrameReader,
@@ -131,8 +133,9 @@ export function createConnectVault({ stateDir = connectStateDir() } = {}) {
   return Object.freeze({ getSecret, setSecret, getOrCreateSecret });
 }
 
-function findOnPath(bin, env = process.env) {
-  const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+function findOnPath(bin, env = process.env, platform = process.platform) {
+  if (resolveLocalCommand(bin, env, { platform })) return true;
+  const exts = platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
   for (const dir of String(env.PATH || '').split(path.delimiter).filter(Boolean)) {
     for (const ext of exts) {
       const candidate = path.join(dir, bin + ext);
@@ -226,7 +229,41 @@ export function createMachineBridge({ allowWork = false, folder = null, name = o
     realFolder = fs.realpathSync(folder);
     if (!fs.statSync(realFolder).isDirectory()) fail('CONNECT_FOLDER_REQUIRED', 'The work folder must be a folder.');
   }
-  const inside = candidate => candidate === realFolder || candidate.startsWith(realFolder + path.sep);
+  const normPath = (p) => process.platform === 'win32' ? String(p || '').toLowerCase() : String(p || '');
+  const realFolderNorm = normPath(realFolder);
+  const inside = candidate => {
+    const c = normPath(candidate);
+    return c === realFolderNorm || c.startsWith(realFolderNorm + path.sep);
+  };
+
+  function resolveWindowsSpawn(bin, args) {
+    if (process.platform !== 'win32') return { command: bin, args };
+    // Resolve bare CLI names on PATH so npm .cmd shims run via node.exe (shell: false) instead of throwing EINVAL on Node 22+
+    let resolved = bin;
+    if (!path.isAbsolute(bin) && !bin.includes('\\') && !bin.includes('/')) {
+      const dirs = String(env.PATH || '').split(path.delimiter).filter(Boolean);
+      const exts = ['.exe', '.cmd', '.bat', ''];
+      outer: for (const dir of dirs) {
+        for (const ext of exts) {
+          const cand = path.join(dir, bin + ext);
+          try { if (fs.statSync(cand).isFile()) { resolved = cand; break outer; } } catch {}
+        }
+      }
+    }
+    if (/\.(cmd|bat)$/i.test(resolved)) {
+      try {
+        const text = fs.readFileSync(resolved, 'utf8');
+        const m = /"%dp0%\\([^"]+\.(?:js|cjs|mjs))"/i.exec(text) || /"%~dp0([^"]+\.(?:js|cjs|mjs))"/i.exec(text);
+        if (m) {
+          const scriptPath = path.resolve(path.dirname(resolved), m[1]);
+          if (fs.existsSync(scriptPath)) {
+            return { command: process.execPath, args: [scriptPath, ...args] };
+          }
+        }
+      } catch {}
+    }
+    return { command: resolved, args };
+  }
 
   async function runCommand(input) {
     const argv = input?.argv;
@@ -246,7 +283,10 @@ export function createMachineBridge({ allowWork = false, folder = null, name = o
     const started = Date.now();
     return await new Promise(resolve => {
       let child;
-      try { child = spawnImpl(argv[0], argv.slice(1), { cwd, env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); }
+      const launchSpec = resolveWindowsSpawn(argv[0], argv.slice(1));
+      try {
+        child = spawnLocalCommand(launchSpec.command, launchSpec.args, { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], spawnImpl });
+      }
       catch { resolve(json(200, { code: null, error: 'spawn_failed', stdout: '', stderr: '', truncated: false, elapsedMs: 0 })); return; }
       const out = { stdout: [], stderr: [], bytes: { stdout: 0, stderr: 0 }, truncated: false };
       const collect = stream => chunk => {
@@ -433,7 +473,7 @@ export function createMachineBridge({ allowWork = false, folder = null, name = o
     const url = new URL(requestPath, 'http://bridge.invalid');
     const method = String(init.method || 'GET').toUpperCase();
     if (method === 'GET' && url.pathname === `${BRIDGE_PREFIX}/probe`) {
-      const clis = Object.fromEntries(CLI_BINS.map(bin => [bin, findOnPath(bin, env)]));
+      const clis = Object.fromEntries(CLI_BINS.map(bin => [bin, findOnPath(bin, env, platform)]));
       const pkCfg = resolvePasskeyConfig();
       let passkeyInfo = { enabled: false, keyPresent: false, deviceName: null, allowedTargets: [] };
       if (pkCfg.enabled) {
@@ -445,7 +485,7 @@ export function createMachineBridge({ allowWork = false, folder = null, name = o
           allowedTargets: pkCfg.allowedTargets,
         };
       }
-      return json(200, { name, platform, arch: process.arch, home: os.homedir(),
+      return json(200, { name, platform, arch: process.arch, home: effectiveUserHomeDir(env),
         cpus: os.cpus().length, memoryGb: Math.round(os.totalmem() / 2 ** 30), clis,
         allowWork: Boolean(allowWork), folder: realFolder, hasHub: Boolean(resolveHubOrigin()),
         passkeyShare: passkeyInfo, passkeyTarget: passkeyTargetCapability({ platform, env }) });

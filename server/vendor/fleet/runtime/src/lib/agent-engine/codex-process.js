@@ -66,8 +66,68 @@ function validateInvocation(command, args) {
  * be found on this machine's layout; ELECTRON_RUN_AS_NODE stays with it for the
  * reason documented below. */
 const MACOS_DEFAULT_SYSTEM_BIN_DIRS = Object.freeze(['/opt/homebrew/bin', '/usr/local/bin']);
+const LINUX_DEFAULT_SYSTEM_BIN_DIRS = Object.freeze(['/usr/local/bin']);
+const LINUX_DEFAULT_OPT_DIRS = Object.freeze(['/opt']);
+const CODEX_SEMVER_RE = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 
-function resolveMacosCodexFallback(env, options = {}) {
+function isCodexPlatformAbs(p, platform) {
+  if (typeof p !== 'string') return false;
+  const t = p.trim();
+  if (!t) return false;
+  return path.isAbsolute(t) || (platform === 'win32' && path.win32.isAbsolute(t));
+}
+
+function readCodexEnv(env, key, platform) {
+  if (!env || typeof env !== 'object') return '';
+  if (Object.hasOwn(env, key) && typeof env[key] === 'string') return env[key];
+  if (platform === 'win32') {
+    const low = key.toLowerCase();
+    for (const k of Object.keys(env)) {
+      if (k.toLowerCase() === low && typeof env[k] === 'string') return env[k];
+    }
+  }
+  return '';
+}
+
+function readCodexEnvAbs(env, key, platform) {
+  const v = readCodexEnv(env, key, platform).trim();
+  return isCodexPlatformAbs(v, platform) ? v : '';
+}
+
+function listNvmNodeVersionsDesc(nvmDir) {
+  let entries;
+  try { entries = fs.readdirSync(nvmDir); } catch { return []; }
+  const parse = (s) => {
+    const m = CODEX_SEMVER_RE.exec(String(s || ''));
+    if (!m) return null;
+    return { major: Number(m[1]) || 0, minor: Number(m[2] ?? 0) || 0, patch: Number(m[3] ?? 0) || 0, pre: m[4] || null };
+  };
+  return entries
+    .filter(name => typeof name === 'string' && CODEX_SEMVER_RE.test(name))
+    .sort((a, b) => {
+      const pa = parse(a), pb = parse(b);
+      if (pb.major !== pa.major) return pb.major - pa.major;
+      if (pb.minor !== pa.minor) return pb.minor - pa.minor;
+      if (pb.patch !== pa.patch) return pb.patch - pa.patch;
+      if (!pa.pre && pb.pre) return -1;
+      if (pa.pre && !pb.pre) return 1;
+      return String(b).localeCompare(String(a));
+    })
+    .slice(0, 16);
+}
+
+function codexCandidateContained(candidate, contentsDir, platform) {
+  if (!contentsDir) return true;
+  fs.lstatSync(candidate);
+  const realTarget = fs.realpathSync(candidate);
+  const realRoot = fs.realpathSync(contentsDir);
+  const t = platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+  const r = platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+  const pref = r.endsWith(path.sep) ? r : `${r}${path.sep}`;
+  return t.startsWith(pref);
+}
+
+function resolvePosixCodexFallback(env, platform, options = {}) {
   const safeEnv = env && typeof env === 'object' ? env : {};
   const pathStr = typeof safeEnv.PATH === 'string' ? safeEnv.PATH : '';
   for (const dir of pathStr.split(':')) {
@@ -81,48 +141,81 @@ function resolveMacosCodexFallback(env, options = {}) {
       }
     } catch { /* not on PATH here */ }
   }
-  const homeDir = typeof safeEnv.HOME === 'string' && path.isAbsolute(safeEnv.HOME.trim()) ? safeEnv.HOME.trim() : '';
-  const hasExplicitSysApps = options.systemApplicationsDir !== undefined || Array.isArray(options.applicationsDirs);
-  const hasExplicitSysBins = Array.isArray(options.systemBinDirs);
-  if (!homeDir && !hasExplicitSysApps && !hasExplicitSysBins) return null;
-
+  const homeDir = readCodexEnvAbs(safeEnv, 'HOME', platform);
   const candidates = [];
-  const rawAppDirs = Array.isArray(options.applicationsDirs)
-    ? options.applicationsDirs
-    : (options.systemApplicationsDir !== undefined
-        ? [options.systemApplicationsDir]
-        : (homeDir ? ['/Applications'] : []));
-  const allAppDirs = rawAppDirs
-    .filter(d => typeof d === 'string' && d.trim() && path.isAbsolute(d.trim()))
-    .map(d => d.trim());
-  if (homeDir) allAppDirs.push(path.join(homeDir, 'Applications'));
 
-  for (const appsDir of allAppDirs) {
-    const contentsDir = path.join(appsDir, 'Codex.app', 'Contents');
-    candidates.push({ candidate: path.join(contentsDir, 'Resources', 'codex'), contentsDir });
-  }
-  if (homeDir) {
-    candidates.push({ candidate: path.join(homeDir, '.local', 'bin', 'codex'), contentsDir: null });
-    candidates.push({ candidate: path.join(homeDir, '.npm-global', 'bin', 'codex'), contentsDir: null });
-    candidates.push({ candidate: path.join(homeDir, '.bun', 'bin', 'codex'), contentsDir: null });
-  }
-  const sysBinDirs = hasExplicitSysBins ? options.systemBinDirs : (homeDir ? MACOS_DEFAULT_SYSTEM_BIN_DIRS : []);
-  for (const dir of sysBinDirs) {
-    if (typeof dir !== 'string' || !dir.trim() || !path.isAbsolute(dir.trim())) continue;
-    candidates.push({ candidate: path.join(dir.trim(), 'codex'), contentsDir: null });
+  if (platform === 'darwin') {
+    const hasExplicitSysApps = options.systemApplicationsDir !== undefined || Array.isArray(options.applicationsDirs);
+    const hasExplicitSysBins = Array.isArray(options.systemBinDirs);
+    if (!homeDir && !hasExplicitSysApps && !hasExplicitSysBins) return null;
+
+    const rawAppDirs = Array.isArray(options.applicationsDirs)
+      ? options.applicationsDirs
+      : (options.systemApplicationsDir !== undefined
+          ? [options.systemApplicationsDir]
+          : (homeDir ? ['/Applications'] : []));
+    const allAppDirs = rawAppDirs
+      .filter(d => typeof d === 'string' && isCodexPlatformAbs(d, 'darwin'))
+      .map(d => d.trim());
+    if (homeDir) allAppDirs.push(path.join(homeDir, 'Applications'));
+
+    for (const appsDir of allAppDirs) {
+      const contentsDir = path.join(appsDir, 'Codex.app', 'Contents');
+      candidates.push({ candidate: path.join(contentsDir, 'Resources', 'codex'), contentsDir });
+      candidates.push({ candidate: path.join(contentsDir, 'Resources', 'app.asar.unpacked', 'codex'), contentsDir });
+    }
+    if (homeDir) {
+      candidates.push({ candidate: path.join(homeDir, 'Library', 'Application Support', 'Codex', 'bin', 'codex'), contentsDir: null });
+      candidates.push({ candidate: path.join(homeDir, '.local', 'bin', 'codex'), contentsDir: null });
+      candidates.push({ candidate: path.join(homeDir, '.npm-global', 'bin', 'codex'), contentsDir: null });
+      candidates.push({ candidate: path.join(homeDir, '.bun', 'bin', 'codex'), contentsDir: null });
+      candidates.push({ candidate: path.join(homeDir, '.volta', 'bin', 'codex'), contentsDir: null });
+      const nvmDir = path.join(homeDir, '.nvm', 'versions', 'node');
+      for (const ver of listNvmNodeVersionsDesc(nvmDir)) {
+        candidates.push({ candidate: path.join(nvmDir, ver, 'bin', 'codex'), contentsDir: nvmDir });
+      }
+    }
+    const sysBinDirs = hasExplicitSysBins ? options.systemBinDirs : (homeDir ? MACOS_DEFAULT_SYSTEM_BIN_DIRS : []);
+    for (const dir of sysBinDirs) {
+      if (typeof dir !== 'string' || !isCodexPlatformAbs(dir, 'darwin')) continue;
+      candidates.push({ candidate: path.join(dir.trim(), 'codex'), contentsDir: null });
+    }
+  } else if (platform === 'linux') {
+    const hasExplicitOpt = Array.isArray(options.optDirs);
+    const hasExplicitSysBins = Array.isArray(options.systemBinDirs);
+    if (!homeDir && !hasExplicitOpt && !hasExplicitSysBins) return null;
+
+    const optDirs = (hasExplicitOpt ? options.optDirs : (homeDir ? LINUX_DEFAULT_OPT_DIRS : []))
+      .filter(d => typeof d === 'string' && isCodexPlatformAbs(d, 'linux'))
+      .map(d => d.trim());
+    for (const optDir of optDirs) {
+      const codexRoot = path.join(optDir, 'Codex');
+      candidates.push({ candidate: path.join(codexRoot, 'resources', 'codex'), contentsDir: codexRoot });
+    }
+    if (homeDir) {
+      candidates.push({ candidate: path.join(homeDir, '.local', 'bin', 'codex'), contentsDir: null });
+    }
+    const sysBinDirs = hasExplicitSysBins ? options.systemBinDirs : (homeDir ? LINUX_DEFAULT_SYSTEM_BIN_DIRS : []);
+    for (const dir of sysBinDirs) {
+      if (typeof dir !== 'string' || !isCodexPlatformAbs(dir, 'linux')) continue;
+      candidates.push({ candidate: path.join(dir.trim(), 'codex'), contentsDir: null });
+    }
+    if (homeDir) {
+      candidates.push({ candidate: path.join(homeDir, '.npm-global', 'bin', 'codex'), contentsDir: null });
+      candidates.push({ candidate: path.join(homeDir, '.bun', 'bin', 'codex'), contentsDir: null });
+      candidates.push({ candidate: path.join(homeDir, '.volta', 'bin', 'codex'), contentsDir: null });
+      const nvmDir = path.join(homeDir, '.nvm', 'versions', 'node');
+      for (const ver of listNvmNodeVersionsDesc(nvmDir)) {
+        candidates.push({ candidate: path.join(nvmDir, ver, 'bin', 'codex'), contentsDir: nvmDir });
+      }
+    }
+  } else {
+    return null;
   }
 
   for (const { candidate, contentsDir } of candidates) {
     try {
-      if (contentsDir) {
-        const lstat = fs.lstatSync(candidate);
-        if (lstat.isSymbolicLink()) {
-          const realTarget = fs.realpathSync(candidate);
-          const realRoot = fs.realpathSync(contentsDir);
-          const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
-          if (!realTarget.startsWith(rootPrefix)) continue;
-        }
-      }
+      if (!codexCandidateContained(candidate, contentsDir, platform)) continue;
       if (!fs.statSync(candidate).isFile()) continue;
       fs.accessSync(candidate, fs.constants.X_OK);
       return candidate;
@@ -131,10 +224,38 @@ function resolveMacosCodexFallback(env, options = {}) {
   return null;
 }
 
+function resolveWindowsCodexFallback(env) {
+  const safeEnv = env && typeof env === 'object' ? env : {};
+  const userProfile = readCodexEnvAbs(safeEnv, 'USERPROFILE', 'win32');
+  const localAppData = readCodexEnvAbs(safeEnv, 'LOCALAPPDATA', 'win32');
+  const appData = readCodexEnvAbs(safeEnv, 'APPDATA', 'win32');
+  if (!userProfile && !localAppData && !appData) return null;
+
+  const candidates = [];
+  if (localAppData) {
+    const programsDir = path.join(localAppData, 'Programs');
+    candidates.push({ candidate: path.join(programsDir, 'Codex', 'resources', 'codex.exe'), contentsDir: programsDir });
+    candidates.push({ candidate: path.join(programsDir, 'Codex', 'codex.exe'), contentsDir: programsDir });
+  }
+  if (userProfile) candidates.push({ candidate: path.join(userProfile, '.local', 'bin', 'codex.exe'), contentsDir: null });
+  if (appData) candidates.push({ candidate: path.join(appData, 'npm', 'codex.cmd'), contentsDir: null });
+  if (userProfile) candidates.push({ candidate: path.join(userProfile, '.bun', 'bin', 'codex.exe'), contentsDir: null });
+
+  for (const { candidate, contentsDir } of candidates) {
+    try {
+      if (!codexCandidateContained(candidate, contentsDir, 'win32')) continue;
+      if (!fs.statSync(candidate).isFile()) continue;
+      return candidate;
+    } catch { /* not installed here */ }
+  }
+  return null;
+}
+
 function resolveInvocation(command, args, env, options = {}) {
   const platform = options.platform || process.platform;
+  const effectiveEnv = env !== undefined ? env : process.env;
   if (platform === 'win32' && command === 'codex') {
-    const appData = (env && env.APPDATA) || process.env.APPDATA;
+    const appData = readCodexEnvAbs(effectiveEnv, 'APPDATA', 'win32');
     if (appData) {
       const entry = path.join(appData, 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
       if (fs.existsSync(entry)) {
@@ -144,16 +265,18 @@ function resolveInvocation(command, args, env, options = {}) {
     /* No npm layout to resolve, so the extension list IS the resolution -- but
        it has to be the WHOLE list, and it has to be searched. See
        resolveOnSearchPath() below for why naming `codex.cmd` was wrong. */
-    const resolved = resolveOnSearchPath('codex', env);
+    const resolved = resolveOnSearchPath('codex', effectiveEnv);
     if (resolved) return { command: resolved, args };
+    const winFallback = resolveWindowsCodexFallback(effectiveEnv);
+    if (winFallback) return { command: winFallback, args };
     /* Nothing on this machine. The bare `.cmd` is kept as the last resort so a
        computer that genuinely has no Codex still fails the way it always has:
        cmd.exe answers 9009, detectCodexVersion() reads that as missing, and the
        person gets CODEX_CLI_NOT_FOUND with its install hint. */
     return { command: 'codex.cmd', args };
   }
-  if (platform === 'darwin' && command === 'codex') {
-    const bundled = resolveMacosCodexFallback(env || process.env, options);
+  if ((platform === 'darwin' || platform === 'linux') && command === 'codex') {
+    const bundled = resolvePosixCodexFallback(effectiveEnv, platform, options);
     if (bundled) return { command: bundled, args };
   }
   return { command, args };
@@ -201,9 +324,9 @@ function windowsPathExtensions(env) {
  * that pinned PATH on purpose -- which is how this module's own tests keep a
  * fixture from finding whatever Codex the test machine happens to have. */
 function resolveOnSearchPath(name, env) {
-  const declared = (env && (env.PATH || env.Path)) || process.env.PATH || '';
-  const extensions = windowsPathExtensions(env);
-  for (const directory of String(declared).split(path.delimiter)) {
+  const declared = env !== undefined ? readCodexEnv(env, 'PATH', 'win32') : (process.env.PATH || process.env.Path || '');
+  const extensions = [...new Set(windowsPathExtensions(env).flatMap(ext => [ext, ext.toLowerCase()]))];
+  for (const directory of String(declared).split(';')) {
     const trimmed = directory.trim().replace(/^"+|"+$/g, '');
     if (!trimmed) continue;
     for (const extension of extensions) {

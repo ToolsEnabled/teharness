@@ -1,6 +1,6 @@
 {
-  "approvedAt": "2026-12-05T01:40:37.657Z",
-  "why": "Owner approved TEHarness keyboard layout (/quit exits everywhere, Ctrl+C interrupts active turn)",
+  "approvedAt": "2026-12-05T21:41:00.573Z",
+  "why": "Update fixture workspace path to ~/workspace/teharness (Hero source & 80x24 frames unchanged)",
   "source": {
     "quorum glyph": {
       "lines": 28,
@@ -26,43 +26,43 @@
   "frames": {
     "144x40": {
       "fieldRows": 20,
-      "field": "1b2173d032f7ced114d6245d99ff5a5130c128ead90c68b86cd8eae5892afd4b",
-      "frame": "070ed591d14733a58d63880ad343061f6ec773fbe36c6421d9cd5930e9ce382d"
+      "field": "00d89d6f870376530e83f48a23e1b97c43a3744ef9841e0f69d8905ccf08d1a7",
+      "frame": "e64e8bca171ebd2aa134663300f96c9cc646ed22fa35db3b1751a4e503c51176"
     },
     "144x40-light": {
       "fieldRows": 20,
-      "field": "acf9919d1940199d953278664e719556bbeb83725768c82e9e1c363d151da87c",
-      "frame": "39f4392ed0c64c6d2758734f2a5e04a2763e3212689fd92a011b0d91ad3ed330"
+      "field": "d6b985ccd9b7b27ce4f51fbba6141b8aa92e2468b2dbd43c9aa0f8d6d30d540e",
+      "frame": "96a671111767d6c4a88ae631483cc9cc8fa0b6a8c30d12689964310e82788e4c"
     },
     "120x34": {
       "fieldRows": 14,
-      "field": "074ed909e780d9fd9f6571d80c99038275cf7cd0deedc535dc06c965fc966031",
-      "frame": "7fa32d34321ceed7c83c475781979d849f823b78286f1e5797257dd84ab81ac4"
+      "field": "b3568b225b01941327512ad9cb57facf8a7764cf54568484a825c900664497c1",
+      "frame": "06a476d8c561a100443a63fb28bae69e11b07cae0f081102808a2fbe4f89d14a"
     },
     "120x34-light": {
       "fieldRows": 14,
-      "field": "168c3b5f570c62740a224775e048a58b01bcae9430f109b051a8a604073575f9",
-      "frame": "cfee631ee8c039392b5ca89140f9032ca3ac2e730a22b32ac92b1d27451e81c2"
+      "field": "7e6348316380d4a0e0a2fcc8ead8ed0da38ae8880953eaf0d4869bcfa17c39a5",
+      "frame": "4bb14911ef6f325fd76b1714d24f1983462dbe3e4a3328b82f97c73307f4c64f"
     },
     "100x28": {
       "fieldRows": 12,
-      "field": "bae7560168f7d7902027b77cdfedd7b1ebf519ed971c6f1d481a539460a411db",
-      "frame": "ef5488688c1088adda8dc6f7fb6bff0b269112a43809cdcd3df5db72b6b69873"
+      "field": "0fcee184b98078801a342ee3e6ea45814f05592451361ef0ff5ffe7b7dbbe49b",
+      "frame": "912abfd08d0e5046aa5995526b431aeb3b78d008710f15e4d42e58e3be05ea80"
     },
     "100x28-light": {
       "fieldRows": 12,
-      "field": "61dca7a215d740ed3f7eb2908cfc71f258f4bd9f78bb9e484ce3db6d095c71b3",
-      "frame": "c4d9dac2144851cdaa3399329c845d65a58ce9fd1039be8d7c402e8e6b109690"
+      "field": "8d35403e637cbb6cf1af60d828a837d19b9d04ae8d2e2c819c694b4b233c836c",
+      "frame": "32df75773ef34696b6449c9f632e5955494ac2b7f89000ad9b95387c3e7a9ce2"
     },
     "96x30": {
       "fieldRows": 10,
-      "field": "e185e5e8a5ceb9422ee04800187f579cf0f03ae7997f23447cd22fb421d5fe1d",
-      "frame": "d307feeac32da2d62728ddb7ad10da4c03306f2bdb457dd9e6655e4bed81dc22"
+      "field": "46503aa2014b88652fb9a02e000b15e31ce3eadebfb12f0f1f315116339730b5",
+      "frame": "3bbb2cf0908b6da9c366f43232b6e4e9f620aabf5903f4c062d0e1f09a20bd1e"
     },
     "96x30-light": {
       "fieldRows": 10,
-      "field": "da1bfc1a508f69db0151e1673ea096e24e3f48d63c30201a93f01997a9788682",
-      "frame": "63248751de0ec00e63ce0ca0c7277efc5691498b4a19de394f5665d6cdb5110a"
+      "field": "bccd9ad1514ea0e687487f0b571daf54a9f4026c7d31a4dca3e5cab9e0b022a2",
+      "frame": "b2b825817044b26b972521dea22ab4c6462e62005d9519ded28848ecd00c9352"
     },
     "80x24": {
       "fieldRows": 9,

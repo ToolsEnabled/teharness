@@ -8,6 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { effectiveUserHomeDir, isIsolatedSeatPath, nonSeatXdgDir } from './state-migration.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const WINDOW_SCRIPT = path.join(ROOT_DIR, 'desktop', 'teharness-window.js');
@@ -75,7 +76,8 @@ export function chooseAppLauncher(url, probes) {
     }
     if (platform === 'darwin') {
       const roots = ['/Applications'];
-      if (env.HOME) roots.push(path.posix.join(env.HOME, 'Applications'));
+      const userHome = effectiveUserHomeDir(env);
+      if (userHome) roots.push(path.posix.join(userHome, 'Applications'));
       for (const name of MAC_CHROMIUM) {
         for (const root of roots) {
           const app = path.posix.join(root, name + '.app');
@@ -147,29 +149,42 @@ async function startDesktopProcess(choice, env) {
   return choice;
 }
 
+export function desktopProcessEnv(env = process.env) {
+  const out = { ...env };
+  if (isIsolatedSeatPath(out.HOME)) {
+    const realHome = effectiveUserHomeDir(out);
+    if (realHome) out.HOME = realHome;
+  }
+  for (const key of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME']) {
+    if (out[key] && !nonSeatXdgDir(out[key])) delete out[key];
+  }
+  return out;
+}
+
 /** Probe this machine and open the window. Returns the choice; throws if nothing could be started. */
 export async function openAppWindow(rawUrl, { env = process.env, platform = process.platform, handoffTimeoutMs = 8000 } = {}) {
   const url = normalizeAppUrl(rawUrl);
   if (!url) throw new Error(`not an http(s) address: ${rawUrl}`);
+  const cleanEnv = desktopProcessEnv(env);
   const choice = chooseAppLauncher(url, {
     platform,
-    env,
-    onPath: (name) => findOnPath(name, env),
+    env: cleanEnv,
+    onPath: (name) => findOnPath(name, cleanEnv),
     exists: (p) => fs.existsSync(p),
     gjsWebKit: gjsHasWebKit,
   });
   if (choice.kind === 'none') return choice;
   if (platform === 'darwin') {
-    if (choice.kind !== 'chromium-app') return macHandoff(choice, env, handoffTimeoutMs);
+    if (choice.kind !== 'chromium-app') return macHandoff(choice, cleanEnv, handoffTimeoutMs);
     try {
-      return await startDesktopProcess(choice, env);
+      return await startDesktopProcess(choice, cleanEnv);
     } catch (err) {
-      const fallback = env.TEHARNESS_APP?.toLowerCase() === 'chromium'
+      const fallback = cleanEnv.TEHARNESS_APP?.toLowerCase() === 'chromium'
         ? { kind: 'browser', command: 'open', args: ['-a', choice.app, url], label: choice.label }
         : { kind: 'browser', command: 'open', args: [url], label: 'default browser' };
-      try { return await macHandoff(fallback, env, handoffTimeoutMs); }
+      try { return await macHandoff(fallback, cleanEnv, handoffTimeoutMs); }
       catch (fallbackError) { throw new Error(`${err.message}. Opening the URL in ${fallback.label} also failed: ${fallbackError.message}`); }
     }
   }
-  return startDesktopProcess(choice, env);
+  return startDesktopProcess(choice, cleanEnv);
 }

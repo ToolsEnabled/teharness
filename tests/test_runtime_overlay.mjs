@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -384,4 +385,272 @@ test('a beforeTurn hook that exits without reading its input is reported, not an
   await sleep(50);
   assert.deepEqual(uncaught, [], 'the hook write error does not escape as an uncaught exception');
   assert.ok(Array.isArray(turn.errors), 'the turn still resolves with its overlay result');
+});
+
+test('runtime overlay runs prompt & beforeTurn on hub for remote turns without passing hub-local hooks or file paths', async (t) => {
+  const dir = makeTmpDir();
+  afterLifo(t, () => rmDirResilient(dir));
+
+  const hookCmd = path.join(dir, 'remote-before-turn.mjs');
+  fs.writeFileSync(hookCmd, `#!/usr/bin/env node
+let raw = '';
+process.stdin.on('data', (c) => { raw += c; });
+process.stdin.on('end', () => {
+  const ev = JSON.parse(raw || '{}');
+  process.stdout.write(JSON.stringify({
+    promptPrefix: 'HUB_REMOTE_CTX:' + ev.provider + ':remote=' + ev.isRemote + ':spilled=' + ev.spilled + ':comp=' + ev.computerName,
+    promptSuffix: 'HUB_REMOTE_SUFFIX',
+  }));
+});
+`, { mode: 0o755 });
+
+  const overlayFile = path.join(dir, 'runtime-overlay.json');
+  fs.writeFileSync(overlayFile, JSON.stringify({
+    name: 'remote-safe-overlay',
+    promptPrefix: 'STATIC_HUB_RULES',
+    env: { LOCAL_ONLY_PATH: '/opt/hub-only/secret.py' },
+    beforeTurn: [
+      { id: 'remote-ok', command: [process.execPath, hookCmd], timeoutMs: 3000 },
+      { id: 'local-only', command: [process.execPath, hookCmd], skipRemote: true, timeoutMs: 3000 },
+    ],
+    hooks: {
+      claude: {
+        Stop: [{ hooks: [{ type: 'command', command: '/usr/bin/python3 /opt/hub-only/stop-guard.py', timeout: 5 }] }],
+      },
+    },
+  }));
+
+  const prep = prepareRuntimeOverlayStatic({
+    stateDir: dir,
+    explicitPath: overlayFile,
+    context: { leadId: 'lead-rem', provider: 'claude', mode: 'ACT', isolatedKnowledge: false, isRemote: true },
+    baseHooks: null,
+  });
+
+  assert.equal(prep.active, true);
+  assert.equal(prep.hooks, null, 'hub-local Claude hooks must never be attached to remote leads');
+  assert.equal(prep.overlayContextFile, null, 'hub-local overlay context file must never be exposed remotely');
+  assert.deepEqual(prep.env, {}, 'hub-local overlay env must not leak to remote OS');
+  assert.equal(prep.beforeTurn.length, 1, 'skipRemote:true entries must be filtered out on remote turns');
+  assert.equal(prep.beforeTurn[0].id, 'remote-ok');
+
+  const turn = await resolveRuntimeOverlayTurnAsync(prep, {
+    leadId: 'lead-rem',
+    provider: 'claude',
+    mode: 'ACT',
+    isRemote: true,
+    spilled: true,
+    computerId: 'pair-remote-1',
+    computerName: 'WORKSTATION-WIN',
+    cwd: 'C:\\Users\\user\\Work',
+    promptText: 'Run remote task',
+  }, { stateDir: dir });
+
+  assert.match(turn.promptPrefix, /STATIC_HUB_RULES/);
+  assert.match(turn.promptPrefix, /HUB_REMOTE_CTX:claude:remote=true:spilled=true:comp=WORKSTATION-WIN/);
+  assert.equal(turn.promptSuffix, 'HUB_REMOTE_SUFFIX');
+  assert.equal(turn.errors.length, 0);
+
+  // Top-level skipRemote:true disables the overlay completely for remote turns
+  const skipFile = path.join(dir, 'skip-remote-overlay.json');
+  fs.writeFileSync(skipFile, JSON.stringify({ name: 'local-only-overlay', skipRemote: true, promptPrefix: 'NO_REMOTE' }));
+  const skipped = prepareRuntimeOverlayStatic({
+    stateDir: dir,
+    explicitPath: skipFile,
+    context: { leadId: 'lead-rem', provider: 'codex', mode: 'ACT', isRemote: true },
+  });
+  assert.equal(skipped.active, false);
+});
+
+test('createHarnessServer delivers hub runtime overlay onto ToolsEnabled Connect remote lead turns', async (t) => {
+  const dir = makeTmpDir('teharness-connect-overlay-');
+  const workDir = path.join(dir, 'work');
+  fs.mkdirSync(workDir, { recursive: true });
+  afterLifo(t, () => rmDirResilient(dir));
+
+  const hostKbCfg = path.join(dir, 'host-knowledge-server.json');
+  fs.writeFileSync(hostKbCfg, JSON.stringify({ repo: workDir }), { mode: 0o600 });
+  const prevHostKb = process.env.TEHARNESS_HOST_KNOWLEDGE_CONFIG;
+  process.env.TEHARNESS_HOST_KNOWLEDGE_CONFIG = hostKbCfg;
+  afterLifo(t, () => {
+    if (prevHostKb === undefined) delete process.env.TEHARNESS_HOST_KNOWLEDGE_CONFIG;
+    else process.env.TEHARNESS_HOST_KNOWLEDGE_CONFIG = prevHostKb;
+  });
+
+  const tokenFile = path.join(dir, 'bridge.token');
+  const token = 'test-overlay-connect-token-123456';
+  fs.writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+  const winPair = 'pair-11111111111111111111111111111111';
+  const submittedObjectives = [];
+  const openStreams = new Set();
+
+  const broker = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/v1/device/events') {
+        res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        res.write('\n');
+        openStreams.add(res);
+        return;
+      }
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      const { op, params = {} } = body;
+      if (op === 'status') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          value: {
+            computers: [{
+              pairId: winPair,
+              name: 'WORKSTATION-WIN',
+              state: 'connected',
+              allowWorkers: true,
+              workAllowed: true,
+              folder: 'C:\\Users\\user\\Work',
+              platform: 'win32',
+              arch: 'x64',
+              cliCapabilities: { codex: true, claude: true },
+              resources: { cpuCount: 16, cpuBusyPercent: 5, totalMemBytes: 32e9, availMemBytes: 24e9, freeDiskBytes: 200e9 },
+            }],
+          },
+        }));
+        return;
+      }
+      if (op === 'probe') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          value: {
+            pairId: winPair,
+            name: 'WORKSTATION-WIN',
+            available: true,
+            allowWorkers: true,
+            workAllowed: true,
+            folder: 'C:\\Users\\user\\Work',
+            platform: 'win32',
+            cliCapabilities: { codex: true, claude: true },
+            resources: { cpuCount: 16, cpuBusyPercent: 5, totalMemBytes: 32e9, availMemBytes: 24e9, freeDiskBytes: 200e9 },
+          },
+        }));
+        return;
+      }
+      if (op === 'work' && params.method === 'submit') {
+        submittedObjectives.push(String(params.args?.contract?.objective || ''));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          value: {
+            contractId: 'fc_overlay_1',
+            status: 'completed',
+            revision: 1,
+            reportedOutcome: { items: [{ text: 'CONNECT_OVERLAY_DONE' }] },
+            checkedOutcome: { status: 'verified' },
+          },
+        }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, value: { status: 'completed', revision: 1, reportedOutcome: { items: [{ text: 'CONNECT_OVERLAY_DONE' }] } } }));
+    });
+  });
+  await new Promise((resolve) => broker.listen(0, '127.0.0.1', resolve));
+  const brokerUrl = `http://127.0.0.1:${broker.address().port}`;
+  afterLifo(t, async () => {
+    for (const s of openStreams) { try { s.end(); } catch {} }
+    await new Promise((resolve) => broker.close(() => resolve()));
+  });
+
+  const hookCmd = path.join(dir, 'connect-overlay.mjs');
+  fs.writeFileSync(hookCmd, `#!/usr/bin/env node
+let raw = '';
+process.stdin.on('data', (c) => { raw += c; });
+process.stdin.on('end', () => {
+  const ev = JSON.parse(raw || '{}');
+  process.stdout.write(JSON.stringify({
+    promptPrefix: 'CONNECT_HUB_OVERLAY:' + ev.provider + ':' + ev.computerName + ':remote=' + ev.isRemote,
+    promptSuffix: 'CONNECT_HUB_SUFFIX',
+  }));
+});
+`, { mode: 0o755 });
+
+  const overlayFile = path.join(dir, 'runtime-overlay.json');
+  fs.writeFileSync(overlayFile, JSON.stringify({
+    name: 'connect-e2e-overlay',
+    promptPrefix: 'CONNECT_STATIC_RULES',
+    beforeTurn: [{ id: 'ctx', command: [process.execPath, hookCmd], timeoutMs: 3000 }],
+    hooks: { claude: { Stop: [{ hooks: [{ type: 'command', command: '/nonexistent/local-hook.py' }] }] } },
+  }));
+
+  const harness = createHarnessServer({
+    host: '127.0.0.1',
+    port: 0,
+    execMode: 'live-cli',
+    stateDir: dir,
+    defaultWorkspace: workDir,
+    resources: healthyResources(),
+    runtimeOverlayPath: overlayFile,
+    connectConfig: { brokerUrl, tokenFile },
+    enableFleetHub: false,
+    remoteKnowledgePolicy: 'notice',
+  });
+  const { url: base } = await harness.listen();
+  afterLifo(t, () => harness.close());
+
+  // Probe Connect inventory and attach the remote Windows computer + folder to an explicit host-knowledge workspace.
+  const probeRes = await fetch(`${base}/api/computers/resources?force=1`);
+  assert.equal(probeRes.status, 200);
+  const wsRes = await fetch(`${base}/api/workspaces`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      action: 'upsert',
+      id: 'ws-connect-overlay',
+      name: 'Connect Overlay Workspace',
+      path: workDir,
+      computerId: 'local',
+      knowledgeMode: 'host',
+      computers: [
+        { computerId: 'local', allowWorkers: true },
+        { computerId: winPair, allowWorkers: true },
+      ],
+      folders: [
+        { computerId: 'local', path: workDir },
+        { computerId: winPair, path: 'C:\\Users\\user\\Work' },
+      ],
+    }),
+  });
+  assert.equal(wsRes.status, 200);
+
+  const leadRes = await fetch(`${base}/api/leads`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: 'Connect Overlay Lead',
+      provider: 'codex',
+      mode: 'ACT',
+      workspaceId: 'ws-connect-overlay',
+      computerId: winPair,
+      workspace: 'C:\\Users\\user\\Work',
+    }),
+  });
+  assert.equal(leadRes.status, 201);
+  const { lead } = await leadRes.json();
+
+  const msgRes = await fetch(`${base}/api/leads/${lead.id}/message`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'Verify Connect overlay injection', mode: 'ACT' }),
+  });
+  assert.equal(msgRes.status, 200);
+
+  for (let i = 0; i < 100; i++) {
+    if (submittedObjectives.length > 0) break;
+    await sleep(50);
+  }
+  assert.equal(submittedObjectives.length, 1, 'Connect contract should be submitted once');
+  assert.match(submittedObjectives[0], /CONNECT_STATIC_RULES/);
+  assert.match(submittedObjectives[0], /CONNECT_HUB_OVERLAY:codex:WORKSTATION-WIN:remote=true/);
+  assert.match(submittedObjectives[0], /Verify Connect overlay injection/);
+  assert.match(submittedObjectives[0], /CONNECT_HUB_SUFFIX/);
 });

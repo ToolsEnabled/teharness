@@ -120,6 +120,11 @@ export function createConnectHub({ getConnectConfig = () => ({ enabled: false })
       }
       const probe = probes.get(peer.relayPairId);
       const reverseMcpCapabilities = sanitizeReverseMcpCapabilities(probe?.reverseMcpCapabilities);
+      const normalizedClis = Array.isArray(probe?.clis)
+        ? probe.clis.map((k) => (k === 'gemini' ? 'agy' : String(k).toLowerCase()))
+        : (probe?.clis && typeof probe.clis === 'object'
+            ? Object.entries(probe.clis).filter(([, ok]) => ok === true).map(([k]) => (k === 'gemini' ? 'agy' : String(k).toLowerCase()))
+            : null);
       out.push({ id: peer.relayPairId, deviceId: peer.peerDeviceId || null, name: probe?.name || 'Connected computer',
         status: peer.state === 'connected' ? 'connected' : 'offline', transport: 'ToolsEnabled Connect relay',
         workAllowed: peer.state === 'connected' && probe?.allowWork === true,
@@ -127,7 +132,9 @@ export function createConnectHub({ getConnectConfig = () => ({ enabled: false })
         passkeyShare: peer.state === 'connected' && probe?.passkeyShare ? probe.passkeyShare : null,
         passkeyTarget: peer.state === 'connected' && probe?.passkeyTarget ? probe.passkeyTarget : null,
         ...(reverseMcpCapabilities ? { reverseMcpCapabilities } : {}),
-        clis: probe?.clis || null, platform: probe?.platform || null });
+        clis: normalizedClis,
+        ...(probe?.clis && typeof probe.clis === 'object' && !Array.isArray(probe.clis) ? { clisMap: probe.clis } : {}),
+        platform: probe?.platform || null });
     }
     return out;
   }

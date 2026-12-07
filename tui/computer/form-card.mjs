@@ -8,70 +8,104 @@ import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { findChrome } from '../../server/vendor/connectors/tevault/src/browser-chrome.js';
 
-const [runtime, profile] = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const runtime = rawArgs[0];
+const profile = rawArgs[1];
+const cdpUrlIdx = rawArgs.indexOf('--cdp-url');
+const cdpHttpUrl = cdpUrlIdx >= 0 ? String(rawArgs[cdpUrlIdx + 1] || '').trim() : '';
 const request = JSON.parse(fs.readFileSync(path.join(runtime, 'request.json'), 'utf8'));
 if (request.form !== true) throw Error('This card does not support form completion');
-
-const browser = spawn(findChrome().binary, [
-  '--remote-debugging-pipe', '--password-store=basic', '--no-first-run', '--no-default-browser-check',
-  '--disable-sync', '--disable-background-networking', '--disable-session-crashed-bubble',
-  '--window-size=1440,900', '--user-data-dir=' + profile, '--new-window', 'about:blank',
-], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
-fs.writeFileSync(path.join(runtime, 'form.pid'), String(browser.pid), { mode: 0o600 });
-browser.once('error', () => process.exit(1));
-browser.once('exit', code => {
-  try { fs.writeFileSync(path.join(runtime, 'browser-exited'), '', { mode: 0o600 }); } catch {}
-  process.exit(code ?? 1);
-});
-process.on('exit', () => { try { browser.kill(); } catch {} });
 
 let sequence = 0;
 const pending = new Map();
 const sessions = new Map(); // sessionId -> { targetId, type, url, parentSessionId }
 let mainSessionId = null;
-let fragment = '';
+let sendCdpPayload = null;
 
-browser.stdio[4].setEncoding('utf8');
-browser.stdio[4].on('data', bytes => {
-  fragment += bytes;
-  for (let i; (i = fragment.indexOf('\0')) >= 0;) {
-    const raw = fragment.slice(0, i);
-    fragment = fragment.slice(i + 1);
-    if (!raw) continue;
-    let msg;
-    try { msg = JSON.parse(raw); } catch { continue; }
-    if (msg.id && pending.has(msg.id)) {
-      pending.get(msg.id)(msg);
-    } else if (msg.method === 'Target.attachedToTarget' && msg.params?.sessionId) {
-      const info = msg.params.targetInfo || {};
-      const sid = msg.params.sessionId;
-      sessions.set(sid, {
-        sessionId: sid,
-        targetId: info.targetId || '',
-        type: info.type || '',
-        url: info.url || '',
-        title: info.title || '',
-        parentSessionId: msg.sessionId || null,
-      });
-      if (info.type === 'iframe' || info.type === 'page') {
-        command('Runtime.enable', {}, sid).catch(() => {});
-        command('DOM.enable', {}, sid).catch(() => {});
-        command('Page.enable', {}, sid).catch(() => {});
-        command('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sid).catch(() => {});
-      }
-    } else if (msg.method === 'Target.detachedFromTarget' && msg.params?.sessionId) {
-      sessions.delete(msg.params.sessionId);
-    } else if (msg.method === 'Target.targetInfoChanged' && msg.params?.targetInfo?.targetId) {
-      const info = msg.params.targetInfo;
-      for (const entry of sessions.values()) {
-        if (entry.targetId === info.targetId) {
-          entry.url = info.url || entry.url;
-          entry.title = info.title || entry.title;
-        }
+function handleCdpMessage(msg) {
+  if (msg.id && pending.has(msg.id)) {
+    pending.get(msg.id)(msg);
+  } else if (msg.method === 'Target.attachedToTarget' && msg.params?.sessionId) {
+    const info = msg.params.targetInfo || {};
+    const sid = msg.params.sessionId;
+    sessions.set(sid, {
+      sessionId: sid,
+      targetId: info.targetId || '',
+      type: info.type || '',
+      url: info.url || '',
+      title: info.title || '',
+      parentSessionId: msg.sessionId || null,
+    });
+    if (info.type === 'iframe' || info.type === 'page') {
+      command('Runtime.enable', {}, sid).catch(() => {});
+      command('DOM.enable', {}, sid).catch(() => {});
+      command('Page.enable', {}, sid).catch(() => {});
+      command('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sid).catch(() => {});
+    }
+  } else if (msg.method === 'Target.detachedFromTarget' && msg.params?.sessionId) {
+    sessions.delete(msg.params.sessionId);
+  } else if (msg.method === 'Target.targetInfoChanged' && msg.params?.targetInfo?.targetId) {
+    const info = msg.params.targetInfo;
+    for (const entry of sessions.values()) {
+      if (entry.targetId === info.targetId) {
+        entry.url = info.url || entry.url;
+        entry.title = info.title || entry.title;
       }
     }
   }
-});
+}
+
+if (cdpHttpUrl) {
+  const versionRes = await fetch(cdpHttpUrl.replace(/\/+$/, '') + '/json/version', { signal: AbortSignal.timeout(10000) });
+  if (!versionRes.ok) throw Error('MicroVM CDP endpoint unavailable');
+  const versionInfo = await versionRes.json();
+  const wsUrl = String(versionInfo?.webSocketDebuggerUrl || '');
+  if (!wsUrl.startsWith('ws://')) throw Error('Invalid MicroVM CDP WebSocket URL');
+  const ws = new WebSocket(wsUrl);
+  await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(Error('MicroVM CDP WebSocket connect timeout')), 10000);
+    ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, { once: true });
+    ws.addEventListener('error', () => { clearTimeout(t); reject(Error('MicroVM CDP WebSocket error')); }, { once: true });
+  });
+  fs.writeFileSync(path.join(runtime, 'form.pid'), String(process.pid), { mode: 0o600 });
+  ws.addEventListener('message', (ev) => {
+    try { handleCdpMessage(JSON.parse(String(ev.data || ''))); } catch {}
+  });
+  ws.addEventListener('close', () => {
+    try { fs.writeFileSync(path.join(runtime, 'browser-exited'), '', { mode: 0o600 }); } catch {}
+    process.exit(0);
+  });
+  process.on('exit', () => { try { ws.close(); } catch {} });
+  sendCdpPayload = (payload) => ws.send(JSON.stringify(payload));
+} else {
+  const browser = spawn(findChrome().binary, [
+    '--remote-debugging-pipe', '--password-store=basic', '--no-first-run', '--no-default-browser-check',
+    '--disable-sync', '--disable-background-networking', '--disable-session-crashed-bubble',
+    '--window-size=1440,900', '--user-data-dir=' + profile, '--new-window', 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+  fs.writeFileSync(path.join(runtime, 'form.pid'), String(browser.pid), { mode: 0o600 });
+  browser.once('error', () => process.exit(1));
+  browser.once('exit', code => {
+    try { fs.writeFileSync(path.join(runtime, 'browser-exited'), '', { mode: 0o600 }); } catch {}
+    process.exit(code ?? 1);
+  });
+  process.on('exit', () => { try { browser.kill(); } catch {} });
+
+  let fragment = '';
+  browser.stdio[4].setEncoding('utf8');
+  browser.stdio[4].on('data', bytes => {
+    fragment += bytes;
+    for (let i; (i = fragment.indexOf('\0')) >= 0;) {
+      const raw = fragment.slice(0, i);
+      fragment = fragment.slice(i + 1);
+      if (!raw) continue;
+      let msg;
+      try { msg = JSON.parse(raw); } catch { continue; }
+      handleCdpMessage(msg);
+    }
+  });
+  sendCdpPayload = (payload) => browser.stdio[3].write(JSON.stringify(payload) + '\0');
+}
 
 function command(method, params = {}, sessionId, timeoutMs = 10000) {
   const id = ++sequence;
@@ -89,7 +123,7 @@ function command(method, params = {}, sessionId, timeoutMs = 10000) {
     const timer = setTimeout(() => finish({ error: { message: 'timeout' } }), method === 'Target.getTargets' ? 15000 : timeoutMs);
     pending.set(id, finish);
     const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
-    browser.stdio[3].write(JSON.stringify(payload) + '\0');
+    sendCdpPayload(payload);
   });
 }
 

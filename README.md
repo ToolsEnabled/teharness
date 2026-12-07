@@ -185,8 +185,8 @@ In the web or terminal chat, type `/sign-in sign me in to Cloudflare` to name a 
 | `Shift+←` / `Shift+→` | Walk the top tabs and the open Side Chat |
 | `Alt+←` / `Alt+→` | Step backward / forward through the hub's Fleet modes |
 | `Alt+↑` / `Alt+↓` | Raise or lower the focused lead's effort |
-| `/fleet 12f` | Set one maximum of 12 Fleet agents across the hub. Use `/fleet auto` for task- and resource-aware sizing without a fixed cap. |
-| `Alt+S` | Double the focused lead's saved TECI size preset, wrapping from 256n to 1n. Hosted TECI sizes each API request independently. |
+| `/fleet 12f` | Set a hub-wide maximum of 12 Fleet agents (also configurable in Quota Saver / Offload settings via `Alt+4` or `Alt+O`). Use `/fleet auto` for dynamic `f(x)` sizing. |
+| `Alt+S` | Step the global TECI scheduler concurrency cap (`1n..256n`; `0n` when TECI API is off). Per-request TECI reasoning depth is set solely by `Low / Medium / High` effort. |
 | `Tab` | Pop out / toggle focus between Main Chat and Side Chat |
 | `Ctrl+B` / `Alt+B` / `Alt+L` | Toggle left workspace & leads sidebar |
 | `Alt+V` / `Ctrl+\` | Toggle full-height **Side Chat** |
@@ -198,7 +198,7 @@ In the web or terminal chat, type `/sign-in sign me in to Cloudflare` to name a 
 | `Alt+A` | Open **Local TELogins** modal (`[/]` reorder priority, load balancing, `TECI_API_KEY`) |
 | `Alt+M` | Open **Model Picker** (with live type-to-filter search) |
 | `Alt+N` | Spawn a new direct lead (choose workspace, computer, vendor, model) |
-| `Alt+O` | Configure optional hosted TECI offload policy |
+| `Alt+O` | Open Quota Saver & Offload settings (TECI API on/off, `t(x)` preset, Fleet cap `f`, and TECI concurrency cap `n`) |
 | `Alt+,` | Open **Settings** modal |
 | `Alt+1` .. `Alt+6` | Switch views: `1` Leads · `2` Workers · `3` Diffs · `4` Offload · `5` System & Doctor · `6` Hero |
 | `Alt+?` | Open Keyboard Help overlay |

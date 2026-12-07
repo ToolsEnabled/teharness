@@ -68,13 +68,16 @@ function renderOnce(url, size, theme) {
     const child = spawn(process.execPath, [TUI, '--url', url, '--snapshot-ansi', size, '--view', 'hero', '--theme', theme], {
       cwd: ROOT, env: { ...process.env, TZ: 'UTC', NO_COLOR: '' }, stdio: ['ignore', 'pipe', 'pipe'],
     });
-    let out = ''; let err = '';
+    const outChunks = [];
+    const errChunks = [];
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`rendering ${size} took longer than 30 s`)); }, 30000);
-    child.stdout.on('data', (c) => { out += c.toString('utf8'); });
-    child.stderr.on('data', (c) => { err += c.toString('utf8'); });
+    child.stdout.on('data', (c) => { outChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)); });
+    child.stderr.on('data', (c) => { errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)); });
     child.on('error', (e) => { clearTimeout(timer); reject(e); });
     child.on('close', (code) => {
       clearTimeout(timer);
+      const out = Buffer.concat(outChunks).toString('utf8');
+      const err = Buffer.concat(errChunks).toString('utf8');
       if (code !== 0 || !out) reject(new Error(`rendering ${size} failed (exit ${code}): ${err.trim().split('\n').pop() || 'no output'}`));
       else resolve(out);
     });

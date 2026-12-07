@@ -150,6 +150,23 @@ function buildEarlierOutline(earlierItems, maxOutlineChars) {
   return { text: `${heading}${lines.join('\n')}\n\n`, count: lines.length };
 }
 
+function summarizeCompletedToolEvents(toolEvents, scrub = scrubSecrets) {
+  if (!Array.isArray(toolEvents) || toolEvents.length === 0) return '';
+  const done = toolEvents.filter((te) => te && te.status === 'done');
+  if (done.length === 0) return '';
+  const samples = done.slice(-8).map((te) => {
+    const name = String(te.name || te.tool || 'tool').trim();
+    let argHint = '';
+    if (typeof te.input === 'string' && te.input.trim()) {
+      const cleanIn = (typeof scrub === 'function' ? scrub(te.input) : te.input).replace(/\s+/g, ' ').trim();
+      argHint = cleanIn.length > 64 ? `(${cleanIn.slice(0, 63)}…)` : `(${cleanIn})`;
+    }
+    return `${name}${argHint}`;
+  });
+  const prefix = done.length > samples.length ? `…+${done.length - samples.length} earlier, ` : '';
+  return `[Completed ${done.length} tool call${done.length === 1 ? '' : 's'} before interruption: ${prefix}${samples.join('; ')}]`;
+}
+
 export function buildConversationHandoff(
   lead,
   fromProviderLabel,
@@ -167,8 +184,10 @@ export function buildConversationHandoff(
   for (const m of lead.messages) {
     if (!m || m.kind === 'handoff') continue;
     if (m.steering && m.steering !== 'steered') continue;
-    if (typeof m.text !== 'string' || !m.text.trim()) continue;
-    const stripped = stripHandoffBoilerplate(m.text);
+    let stripped = typeof m.text === 'string' && m.text.trim() ? stripHandoffBoilerplate(m.text) : '';
+    if (!stripped && String(m.role || '').toLowerCase() === 'assistant') {
+      stripped = summarizeCompletedToolEvents(m.toolEvents, scrub);
+    }
     if (!stripped) continue;
     const safeText = typeof scrub === 'function' ? scrub(stripped) : stripped;
     if (!safeText.trim()) continue;

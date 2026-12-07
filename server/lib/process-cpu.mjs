@@ -33,6 +33,8 @@ async function readProcessTimes() {
   return stdout;
 }
 
+export const MAX_SAMPLED_TREE_PIDS = 256;
+
 export function createPsActivitySampler(readTimes = readProcessTimes) {
   let snapshot, expiresAt;
   return async function sample(rootPid) {
@@ -53,7 +55,7 @@ export function createPsActivitySampler(readTimes = readProcessTimes) {
       if (!Number.isFinite(ticks)) return null;
       total += ticks;
       for (const child of table.children.get(pid) || []) {
-        if (pids.size >= 32) break;
+        if (pids.size >= MAX_SAMPLED_TREE_PIDS) break;
         pids.add(child);
       }
     }

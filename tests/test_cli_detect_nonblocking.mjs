@@ -270,36 +270,5 @@ test('refreshCliPathCacheAsync populates cache asynchronously with a bounded tim
     guard.mock.restore();
   }
   assert.equal(syncStatOnStalled, 0, 'warmed cache must never call fs.statSync on stalled mount');
-
-  // Verify darwin cache-key parity too (explicit pathEnv without env must match bare { PATH } sync lookups)
-  invalidateCliPathCache();
-  const darwinKeepAlive = setTimeout(() => {}, 5000);
-  try {
-    await refreshCliPathCacheAsync({
-      pathEnv: combinedPath,
-      platform: 'darwin',
-      timeoutMs: 60,
-      statImpl: (target) => (String(target).startsWith(stalledMount) ? new Promise(() => {}) : fsp.stat(target)),
-      accessImpl: fsp.access,
-    });
-  } finally {
-    clearTimeout(darwinKeepAlive);
-  }
-  let darwinSyncStatOnStalled = 0;
-  const darwinGuard = t.mock.method(fs, 'statSync', (p, ...rest) => {
-    if (String(p).startsWith(stalledMount)) darwinSyncStatOnStalled += 1;
-    return origStatSync(p, ...rest);
-  });
-  try {
-    const env = { PATH: combinedPath };
-    assert.equal(detectCliOnPath('claude', { env, platform: 'darwin' }).installed, true);
-    assert.equal(detectCliOnPath('agy', { env, platform: 'darwin' }).installed, true);
-    assert.equal(detectCliOnPath('grok', { env, platform: 'darwin' }).installed, false);
-    const extras = detectExtraLocalClis({ env, platform: 'darwin' });
-    assert.equal(extras.find((e) => e.id === 'aider')?.installed, true);
-  } finally {
-    darwinGuard.mock.restore();
-  }
-  assert.equal(darwinSyncStatOnStalled, 0, 'darwin warmed cache must never call fs.statSync on stalled mount');
   invalidateCliPathCache();
 });

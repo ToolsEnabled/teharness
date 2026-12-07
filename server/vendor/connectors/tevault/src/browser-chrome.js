@@ -487,14 +487,16 @@ async function launchChrome({ profileDir, headless, env }) {
   };
 }
 
-async function evaluateCdp(cdp, fnSource, args = []) {
+export async function evaluateCdp(cdp, fnSource, args = [], opts = {}) {
   const callArgs = args.map(a => JSON.stringify(a)).join(',');
   const expression = `(${fnSource})(${callArgs})`;
-  const res = await cdp.send('Runtime.evaluate', {
+  const params = {
     expression,
     returnByValue: true,
     awaitPromise: true,
-  });
+  };
+  if (opts?.userGesture === true) params.userGesture = true;
+  const res = await cdp.send('Runtime.evaluate', params);
   if (res?.exceptionDetails) throw new Error('CDP evaluate exception');
   return res?.result?.value;
 }
@@ -569,10 +571,10 @@ async function attachVisibleChrome(binding) {
   try { await client.connect(); await client.send('Page.enable'); await client.send('Runtime.enable'); await check(); }
   catch (e) { client.close(); throw e; }
   // Origin is checked again inside the same execution context as every action.
-  async function action(script, args = []) {
+  async function action(script, args = [], opts = {}) {
     await check();
     const wrapped = `(...args) => { if (location.origin !== ${JSON.stringify(origin)}) throw new Error('origin changed'); return (${script})(...args); }`;
-    return evaluateCdp(client, wrapped, args);
+    return evaluateCdp(client, wrapped, args, opts);
   }
   const facts = (marker = '', markerCheck = null) => action(FACTS_SCRIPT, [marker, markerCheck ? JSON.stringify(markerCheck) : '']);
   return {
@@ -581,7 +583,7 @@ async function attachVisibleChrome(binding) {
     targetId,
     display: record.display, hasPasskey: false,
     windowId: async () => null,
-    followSignInEntry: () => action(CLICK_SIGN_IN_ENTRY_SCRIPT),
+    followSignInEntry: () => action(CLICK_SIGN_IN_ENTRY_SCRIPT, [], { userGesture: true }),
     async goto(url) {
       let next; try { next = new URL(url); } catch { throw fail('Invalid navigation'); }
       if (next.origin !== origin) throw fail('Navigation origin refused');
@@ -590,13 +592,13 @@ async function attachVisibleChrome(binding) {
     facts, classify: (f, o) => classify(f, o),
     fillCard: (field, value, requestedOrigin) => {
       if (requestedOrigin !== origin) throw fail('Card origin refused');
-      return action(CARD_FILL_SCRIPT, [field, value, origin]);
+      return action(CARD_FILL_SCRIPT, [field, value, origin], { userGesture: true });
     },
-    fill: (kind, value, submit) => action(FILL_SCRIPT, [kind, value, submit ? 'yes' : 'no']),
-    triggerPasskey: () => action(CLICK_PASSKEY_SCRIPT),
-    chooseAuthMethod: (mode = 'password') => action(CLICK_ALT_AUTH_SCRIPT, [mode]),
-    confirmStaySignedIn: () => action(CLICK_STAY_SIGNED_IN_SCRIPT, []),
-    confirmConsent: (category, expectedAccount = '') => action(CLICK_CONSENT_SCRIPT, [category, expectedAccount]),
+    fill: (kind, value, submit) => action(FILL_SCRIPT, [kind, value, submit ? 'yes' : 'no'], { userGesture: true }),
+    triggerPasskey: () => action(CLICK_PASSKEY_SCRIPT, [], { userGesture: true }),
+    chooseAuthMethod: (mode = 'password') => action(CLICK_ALT_AUTH_SCRIPT, [mode], { userGesture: true }),
+    confirmStaySignedIn: () => action(CLICK_STAY_SIGNED_IN_SCRIPT, [], { userGesture: true }),
+    confirmConsent: (category, expectedAccount = '') => action(CLICK_CONSENT_SCRIPT, [category, expectedAccount], { userGesture: true }),
     async settle(before) {
       const end = Date.now() + 12000;
       while (Date.now() < end) {
@@ -772,17 +774,17 @@ async function attachIsolatedInlineWindow(endpoint, { site = '', base, browserWs
     display: endpoint.display || null,
     hasPasskey: false,
     windowId: async () => null,
-    followSignInEntry: () => evaluateCdp(cdp, CLICK_SIGN_IN_ENTRY_SCRIPT),
+    followSignInEntry: () => evaluateCdp(cdp, CLICK_SIGN_IN_ENTRY_SCRIPT, [], { userGesture: true }),
     goto: u => navigateCdp(cdp, u),
     facts: (marker, markerCheck) => pageFactsCdp(cdp, marker, markerCheck),
     classify: (f, o) => classify(f, o),
-    fillCard: (field, value, origin) => evaluateCdp(cdp, CARD_FILL_SCRIPT, [field, value, origin]),
-    fill: (kind, value, submit) => evaluateCdp(cdp, FILL_SCRIPT, [kind, value, submit ? 'yes' : 'no']),
-    triggerPasskey: () => evaluateCdp(cdp, CLICK_PASSKEY_SCRIPT, []),
-    chooseAuthMethod: (mode = 'password') => evaluateCdp(cdp, CLICK_ALT_AUTH_SCRIPT, [mode]),
-    confirmStaySignedIn: () => evaluateCdp(cdp, CLICK_STAY_SIGNED_IN_SCRIPT, []),
-    confirmConsent: (category, expectedAccount = '') => evaluateCdp(cdp, CLICK_CONSENT_SCRIPT, [category, expectedAccount]),
-    evalRaw: (fnSource, args = []) => evaluateCdp(cdp, fnSource, args),
+    fillCard: (field, value, origin) => evaluateCdp(cdp, CARD_FILL_SCRIPT, [field, value, origin], { userGesture: true }),
+    fill: (kind, value, submit) => evaluateCdp(cdp, FILL_SCRIPT, [kind, value, submit ? 'yes' : 'no'], { userGesture: true }),
+    triggerPasskey: () => evaluateCdp(cdp, CLICK_PASSKEY_SCRIPT, [], { userGesture: true }),
+    chooseAuthMethod: (mode = 'password') => evaluateCdp(cdp, CLICK_ALT_AUTH_SCRIPT, [mode], { userGesture: true }),
+    confirmStaySignedIn: () => evaluateCdp(cdp, CLICK_STAY_SIGNED_IN_SCRIPT, [], { userGesture: true }),
+    confirmConsent: (category, expectedAccount = '') => evaluateCdp(cdp, CLICK_CONSENT_SCRIPT, [category, expectedAccount], { userGesture: true }),
+    evalRaw: (fnSource, args = [], opts = {}) => evaluateCdp(cdp, fnSource, args, opts),
     settle: before => settleCdp(cdp, before),
     async passkeyState() { return null; },
     async cleanupPasskey() {},
@@ -907,17 +909,17 @@ async function attachInlineCdpEndpoint(endpoint, { cookies = [], site = '', url 
     display: endpoint.display || null,
     hasPasskey: false,
     windowId: async () => null,
-    followSignInEntry: () => evaluateCdp(cdp, CLICK_SIGN_IN_ENTRY_SCRIPT),
+    followSignInEntry: () => evaluateCdp(cdp, CLICK_SIGN_IN_ENTRY_SCRIPT, [], { userGesture: true }),
     goto: url => navigateCdp(cdp, url),
     facts: (marker, markerCheck) => pageFactsCdp(cdp, marker, markerCheck),
     classify: (f, o) => classify(f, o),
-    fillCard: (field, value, origin) => evaluateCdp(cdp, CARD_FILL_SCRIPT, [field, value, origin]),
-    fill: (kind, value, submit) => evaluateCdp(cdp, FILL_SCRIPT, [kind, value, submit ? 'yes' : 'no']),
-    triggerPasskey: () => evaluateCdp(cdp, CLICK_PASSKEY_SCRIPT, []),
-    chooseAuthMethod: (mode = 'password') => evaluateCdp(cdp, CLICK_ALT_AUTH_SCRIPT, [mode]),
-    confirmStaySignedIn: () => evaluateCdp(cdp, CLICK_STAY_SIGNED_IN_SCRIPT, []),
-    confirmConsent: (category, expectedAccount = '') => evaluateCdp(cdp, CLICK_CONSENT_SCRIPT, [category, expectedAccount]),
-    evalRaw: (fnSource, args = []) => evaluateCdp(cdp, fnSource, args),
+    fillCard: (field, value, origin) => evaluateCdp(cdp, CARD_FILL_SCRIPT, [field, value, origin], { userGesture: true }),
+    fill: (kind, value, submit) => evaluateCdp(cdp, FILL_SCRIPT, [kind, value, submit ? 'yes' : 'no'], { userGesture: true }),
+    triggerPasskey: () => evaluateCdp(cdp, CLICK_PASSKEY_SCRIPT, [], { userGesture: true }),
+    chooseAuthMethod: (mode = 'password') => evaluateCdp(cdp, CLICK_ALT_AUTH_SCRIPT, [mode], { userGesture: true }),
+    confirmStaySignedIn: () => evaluateCdp(cdp, CLICK_STAY_SIGNED_IN_SCRIPT, [], { userGesture: true }),
+    confirmConsent: (category, expectedAccount = '') => evaluateCdp(cdp, CLICK_CONSENT_SCRIPT, [category, expectedAccount], { userGesture: true }),
+    evalRaw: (fnSource, args = [], opts = {}) => evaluateCdp(cdp, fnSource, args, opts),
     settle: before => settleCdp(cdp, before),
     async passkeyState() { return null; },
     async cleanupPasskey() {},
@@ -1189,6 +1191,27 @@ export function readHardwareFidoRelay(env = process.env) {
     if (teharnessStatus.disabledByUser === true || teharnessStatus.enabled === false) {
       return { connected: false, device: null, operationPending: false, completedOperations: 0, source: 'teharness_disabled' };
     }
+    if (teharnessStatus.mode === 'external') {
+      const rawDev = typeof teharnessStatus.device === 'string' ? teharnessStatus.device.trim() : '';
+      const safeFileBase = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(rawDev) && !rawDev.includes('..')
+        ? rawDev.replace(/\.json$/i, '')
+        : '';
+      if (!safeFileBase || safeFileBase === 'teharness-passkey-relay') {
+        return { connected: false, device: null, operationPending: false, completedOperations: 0, source: 'teharness_passkey_relay' };
+      }
+      const extParsed = readStatusJson(path.join(runtimeDir, `${safeFileBase}.json`));
+      if (!extParsed) {
+        return { connected: false, device: null, operationPending: false, completedOperations: 0, source: 'teharness_passkey_relay' };
+      }
+      const connected = extParsed.connected === true;
+      return {
+        connected,
+        device: connected ? safeDev(extParsed.device || extParsed.host || safeFileBase) : null,
+        operationPending: extParsed.operation_pending === true,
+        completedOperations: Number.isInteger(extParsed.completed_operations) ? extParsed.completed_operations : 0,
+        source: 'teharness_passkey_relay',
+      };
+    }
     if (teharnessStatus.connected === true) {
       return {
         connected: true,
@@ -1388,17 +1411,17 @@ export function createChromeDriver({ env = process.env, workRoot, platform = pro
         hasPasskey: Boolean(authenticatorId),
         hasHardwarePasskey: Boolean(hardwarePasskey && !authenticatorId),
         windowId: () => visible ? findX11WindowId({ pid: h.proc?.pid, display: activeDisplay, env }) : Promise.resolve(null),
-        followSignInEntry: () => evaluateCdp(h.cdp, CLICK_SIGN_IN_ENTRY_SCRIPT),
+        followSignInEntry: () => evaluateCdp(h.cdp, CLICK_SIGN_IN_ENTRY_SCRIPT, [], { userGesture: true }),
         goto: url => navigateCdp(h.cdp, url),
         facts: (marker, markerCheck) => pageFactsCdp(h.cdp, marker, markerCheck),
         classify: (f, o) => classify(f, o),
-        fillCard: (field, value, origin) => evaluateCdp(h.cdp, CARD_FILL_SCRIPT, [field, value, origin]),
-        fill: (kind, value, submit) => evaluateCdp(h.cdp, FILL_SCRIPT, [kind, value, submit ? 'yes' : 'no']),
-        triggerPasskey: () => evaluateCdp(h.cdp, CLICK_PASSKEY_SCRIPT, []),
-        chooseAuthMethod: (mode = 'password') => evaluateCdp(h.cdp, CLICK_ALT_AUTH_SCRIPT, [mode]),
-        confirmStaySignedIn: () => evaluateCdp(h.cdp, CLICK_STAY_SIGNED_IN_SCRIPT, []),
-        confirmConsent: (category, expectedAccount = '') => evaluateCdp(h.cdp, CLICK_CONSENT_SCRIPT, [category, expectedAccount]),
-        evalRaw: (fnSource, args = []) => evaluateCdp(h.cdp, fnSource, args),
+        fillCard: (field, value, origin) => evaluateCdp(h.cdp, CARD_FILL_SCRIPT, [field, value, origin], { userGesture: true }),
+        fill: (kind, value, submit) => evaluateCdp(h.cdp, FILL_SCRIPT, [kind, value, submit ? 'yes' : 'no'], { userGesture: true }),
+        triggerPasskey: () => evaluateCdp(h.cdp, CLICK_PASSKEY_SCRIPT, [], { userGesture: true }),
+        chooseAuthMethod: (mode = 'password') => evaluateCdp(h.cdp, CLICK_ALT_AUTH_SCRIPT, [mode], { userGesture: true }),
+        confirmStaySignedIn: () => evaluateCdp(h.cdp, CLICK_STAY_SIGNED_IN_SCRIPT, [], { userGesture: true }),
+        confirmConsent: (category, expectedAccount = '') => evaluateCdp(h.cdp, CLICK_CONSENT_SCRIPT, [category, expectedAccount], { userGesture: true }),
+        evalRaw: (fnSource, args = [], opts = {}) => evaluateCdp(h.cdp, fnSource, args, opts),
         settle: before => settleCdp(h.cdp, before),
         async passkeyState() {
           if (!authenticatorId || !normalizedPk) return null;

@@ -445,7 +445,11 @@ async function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const isDirectFeatureLockEntry = process.argv[1] && (() => {
+  try { return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url); }
+})();
+if (isDirectFeatureLockEntry) {
   main().catch(error => {
     const regression = error instanceof assert.AssertionError;
     console.error(`Feature lock ${regression ? 'failed' : 'could not be checked'}: ${error.message}`);

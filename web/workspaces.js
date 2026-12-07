@@ -7,6 +7,13 @@ export function workspaceForLead(workspaces, lead) {
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+export function workspaceConnectorScopesLocked(workspace) {
+  // Only customer/family fencedFolder workspaces hard-lock Knowledge & TEVault isolation.
+  // Non-fenced workspaces (including encrypted-folder and microvm-luks2) let the operator control
+  // what is isolated vs. shared independently.
+  return Boolean(workspace?.fencedFolder);
+}
+
 export function workspaceFolders(ws) {
   if (Array.isArray(ws?.folders)) return ws.folders;
   return ws?.path ? [{computerId: ws.computerId || 'local', path: ws.path}] : [];
@@ -54,10 +61,24 @@ export function workspaceFolderForComputer(ws, computerId, fallback = '') {
   return typeof fallback === 'string' ? fallback : '';
 }
 
+export function workspaceCrossComputerMode(ws) {
+  if (!ws || typeof ws !== 'object') return 'workspace';
+  if (ws.fencedFolder) return 'workspace';
+  const raw = ws.policy?.crossComputerAccess || ws.crossComputerAccess;
+  return ['shared', 'workspace', 'local'].includes(raw) ? raw : 'workspace';
+}
+
 export function workerComputers(workspaces, lead, inventory) {
   const ws = workspaceForLead(workspaces, lead);
   if (!ws && lead?.workspaceId) return [];
-  const allowed = ws && new Set(workspaceMembers(ws).filter(m => m.allowWorkers !== false).map(m => m.computerId));
+  const crossMode = workspaceCrossComputerMode(ws);
+  if (crossMode === 'local') {
+    return inventory.filter(c => c.id === 'local' && c.workAllowed !== false &&
+      c.reachable !== false && !['offline', 'paused', 'unavailable'].includes(c.status));
+  }
+  const allowed = (ws && crossMode !== 'shared')
+    ? new Set(workspaceMembers(ws).filter(m => m.allowWorkers !== false).map(m => m.computerId))
+    : null;
   if (allowed && lead?.id && !allowed.has(lead.computerId || 'local')) return [];
   if (allowed && lead?.provider === 'custom' && !allowed.has('local')) return [];
   return inventory.filter(c => !c.id.startsWith('pair-') && (!allowed || allowed.has(c.id)) && c.workAllowed !== false &&
@@ -69,7 +90,11 @@ export function workerDispatchComputers(workspaces, lead, inventory, fleetComput
   const base = workerComputers(workspaces, lead, inventory).filter(c => c.id === 'local');
   const ws = workspaceForLead(workspaces, lead);
   if (!ws && lead?.workspaceId) return [];
-  const allowed = ws && new Set(workspaceMembers(ws).filter(m => m.allowWorkers !== false).map(m => m.computerId));
+  const crossMode = workspaceCrossComputerMode(ws);
+  if (crossMode === 'local') return base;
+  const allowed = (ws && crossMode !== 'shared')
+    ? new Set(workspaceMembers(ws).filter(m => m.allowWorkers !== false).map(m => m.computerId))
+    : null;
   if (allowed && lead?.id && !allowed.has(lead.computerId || 'local')) return [];
   if (lead?.provider === 'custom') return base;
   const out = [...base];
@@ -365,7 +390,13 @@ export function allConnectedComputers({
   const localFleetRow = fc => fc.transport === 'local' || fc.computerId === 'local'
     || Boolean(localComputerId && fc.computerId === localComputerId);
   const fleet = (Array.isArray(fleetComputers) ? fleetComputers : []).filter(fc =>
-    fc && (localFleetRow(fc) || fc.connectedPairId || String(fc.computerId || '').startsWith('pair-')));
+    fc && (
+      localFleetRow(fc)
+      || fc.connectedPairId
+      || String(fc.computerId || '').startsWith('pair-')
+      || String(fc.computerId || '').startsWith('device-')
+      || /connect|fra/i.test(String(fc.transport || ''))
+    ));
   const aliases = fleet.map(fc => ({
     id: localFleetRow(fc) ? 'local' : fc.connectedPairId || fc.computerId,
     ids: [fc.computerId, fc.connectedPairId],
@@ -522,6 +553,30 @@ export function allConnectedComputers({
     }
   }
 
+  // 4b. Map unique normalized connected computer names to legacy saved SSH profile IDs (read-only alias list
+  //     for lead-count attribution so SSH leads stay counted under the single connected host without creating
+  //     duplicate computer rows or merging SSH profiles into connected device status).
+  const sshAliasIdsByEntry = new Map();
+  const remoteNameCounts = new Map();
+  for (const e of entries) {
+    if (e.local) continue;
+    const key = normComputerKey(e.name);
+    if (!key) continue;
+    remoteNameCounts.set(key, (remoteNameCounts.get(key) || 0) + 1);
+  }
+  const configuredSsh = (Array.isArray(configured) ? configured : []).filter(
+    (row) => row && row.id && row.id !== 'local' && !row.local && row.sshTarget
+  );
+  for (const e of entries) {
+    if (e.local) continue;
+    const key = normComputerKey(e.name);
+    if (!key || remoteNameCounts.get(key) !== 1) continue;
+    const matched = configuredSsh
+      .filter((row) => normComputerKey(row.name || row.id) === key && !e.ids.includes(row.id))
+      .map((row) => row.id);
+    if (matched.length) sshAliasIdsByEntry.set(e, matched);
+  }
+
   // 5. Normalize status, capability role, per-workspace roles, transport label, and display order.
   const wsList = Array.isArray(workspaces) ? workspaces : [];
   const transportOrder = { Local: 0, Connect: 1, SSH: 2 };
@@ -587,6 +642,7 @@ export function allConnectedComputers({
     return {
       id: e.id,
       ids: e.ids,
+      ...(sshAliasIdsByEntry.has(e) ? { sshAliasIds: sshAliasIdsByEntry.get(e) } : {}),
       name: e.name,
       local: e.local,
       status,

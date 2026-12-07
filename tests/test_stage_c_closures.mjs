@@ -71,7 +71,7 @@ test('computerRuntimeDir and resolveRuntimeDir work cleanly across Windows, macO
     'server/vendor/connectors/tevault/src/browser-chrome.js',
   ]) {
     const src = fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8');
-    assert.ok(/teharness-runtime-/.test(src), `${rel} must use per-user teharness-runtime-<suffix>`);
+    assert.ok(/teharness-runtime-|computerRuntimeDir/.test(src), `${rel} must use per-user teharness-runtime-<suffix>`);
     assert.equal(/['"]teharness-runtime['"]/.test(src), false, `${rel} must not use bare shared teharness-runtime`);
   }
 });

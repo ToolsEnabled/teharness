@@ -1,5 +1,5 @@
 import { checkHostedAnswer } from './fx-contract.mjs';
-import { TECI_DEFAULT_EFFORT, normalizeTeciEffort } from './model-catalog.mjs';
+import { TECI_DEFAULT_EFFORT, normalizeTeciEffort, teciNodesForEffort } from './model-catalog.mjs';
 /**
  * api-client.mjs — Clean Open-Core API Client for Hosted TECI Offload & t(x) Calibration Hooks.
  *
@@ -830,6 +830,7 @@ export function createTeciApiClient({
   async function placeWorker({
     contract,
     mode = 'auto',
+    effort = TECI_DEFAULT_EFFORT,
     includePreview = false,
     maxTokens = 256,
     timeoutMs = 15000,
@@ -921,9 +922,12 @@ export function createTeciApiClient({
 
     const reqMode = ['auto', 'teci-api', 'frontier-only', 'READ', 'ACT'].includes(mode) ? mode : 'auto';
     const clampedMaxTokens = Math.min(65536, Math.max(1, Math.round(Number(maxTokens) || 4096)));
+    const normalizedEffort = normalizeTeciEffort(effort, TECI_DEFAULT_EFFORT);
     const payload = {
       schema: 'teci.place_worker.v1',
       mode: reqMode,
+      effort: normalizedEffort,
+      reasoning_nodes: teciNodesForEffort(normalizedEffort),
       contract: contract && typeof contract === 'object' ? contract : { objective: String(contract || '') },
       include_preview_completion: Boolean(includePreview),
       max_tokens: clampedMaxTokens,
@@ -1182,9 +1186,11 @@ export function createTeciApiClient({
     }
 
     const clampedMaxTokens = Math.min(65536, Math.max(1, Math.round(Number(maxTokens) || 4096)));
+    const normalizedEffort = normalizeTeciEffort(effort, TECI_DEFAULT_EFFORT);
     const body = {
       max_tokens: clampedMaxTokens,
-      effort: normalizeTeciEffort(effort, TECI_DEFAULT_EFFORT),
+      effort: normalizedEffort,
+      reasoning_nodes: teciNodesForEffort(normalizedEffort),
       mode: String(mode || '').toUpperCase() === 'ACT' ? 'ACT' : 'READ',
     };
     if (Array.isArray(messages) && messages.length > 0) {
@@ -1388,7 +1394,7 @@ export function createTeciApiClient({
   /**
    * Backwards-compatible placement hook (`teci.place_worker.v1`).
    */
-  async function requestPlacement({ contract, prompt, mode = 'auto', includePreview = false, maxTokens = 256, timeoutMs = 15000, signal } = {}) {
+  async function requestPlacement({ contract, prompt, mode = 'auto', effort = TECI_DEFAULT_EFFORT, includePreview = false, maxTokens = 256, timeoutMs = 15000, signal } = {}) {
     const enabled = Boolean(isTeciApiEnabled && isTeciApiEnabled()) || process.env.TECI_API_LIVE === '1';
     if (!enabled || mode === 'frontier-only' || mode === 'local-only') {
       return {
@@ -1409,7 +1415,7 @@ export function createTeciApiClient({
       title: String(baseContract.title || fullObjective).slice(0, 120),
       objective: fullObjective,
     };
-    return placeWorker({ contract: mergedContract, mode, includePreview, maxTokens, timeoutMs, signal });
+    return placeWorker({ contract: mergedContract, mode, effort, includePreview, maxTokens, timeoutMs, signal });
   }
 
   async function requestTeciApi(opts = {}) {

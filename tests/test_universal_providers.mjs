@@ -150,7 +150,7 @@ test('current-gen model catalog & backward-compatible legacy aliases resolve cle
   assert.deepEqual(resolveProviderModel('grok', 'grok-4.7').efforts, ['low', 'medium', 'high', 'xhigh']);
 
   assert.equal(resolveProviderModel('teci', 'teci-2b-moe-v2.6').id, 'teci-preview');
-  assert.equal(resolveProviderModel('teci', 'teci-preview').short, 'TECI');
+  assert.equal(resolveProviderModel('teci', 'teci-preview').short, 'TECI 1');
   assert.deepEqual(resolveProviderModel('teci', 'teci-preview').efforts, ['low', 'medium', 'high']);
 });
 

@@ -475,22 +475,22 @@ test('cross-computer reach matrix: every placement, provider and Fleet mode reac
       assert.ok(leadSubmits.length >= 2, `expected the deferral turn plus a continuation, got ${leadSubmits.length}`);
       const first = leadSubmits[0];
       const objective = String(first.args?.contract?.objective || '');
-      for (const needle of ['HUB-LAPTOP', 'Build-Box-Linux-01', 'OFFLINE-BOX', 'Never tell the user to switch computer', '[TEHarness on <computer>: <step>]']) {
+      for (const needle of ['HUB-LAPTOP', 'Build-Box-Linux-01', 'OFFLINE-BOX', 'Never tell the user to switch computer', 'workstation_run']) {
         assert.ok(objective.includes(needle), `contract objective lacks ${needle}`);
       }
       assert.match(objective, /Viewer-Tablet: viewer only, never a work target/);
       assert.ok(!/OTHER-WS-PC/.test(objective), 'a computer of another workspace was offered');
-      assert.ok(!(first.mcpServers || []).includes('workstations'), 'this build has no reverse-MCP mux; no workstations MCP is offered');
+      assert.ok((first.mcpServers || []).includes('workstations'), `workstations MCP not attached: ${JSON.stringify(first.mcpServers)}`);
       assert.equal(first.args.contract.rules.folder_scope.includes('C:\\Work\\fixture\\Work'), true, 'folder rule must stay');
       const cont = leadSubmits.find((s) => /\[TEHarness reach rail 1 of 2\]/.test(String(s.args?.contract?.objective || '')));
       assert.ok(cont, 'no reach-rail continuation was submitted');
-      const hubWorker = out.spawned.find((e) => e.kind === 'claude' && /^XC_STEP run npm config get registry/.test(e.prompt));
-      assert.ok(hubWorker, 'the step did not run on the hub computer');
+      assert.ok(cont.rec?.engine?.tool?.ok, `the remote turn could not use the workstations MCP: ${JSON.stringify(cont.rec?.engine?.tool)?.slice(0, 400)}`);
+      const hubWorker = out.spawned.find((e) => e.kind === 'claude' && /Run exactly this command/.test(e.prompt));
+      assert.ok(hubWorker, `the step did not run on the hub computer: ${JSON.stringify(cont.rec?.engine?.tool?.results)?.slice(0, 900)}`);
+      assert.match(hubWorker.prompt, /npm config get registry/);
       const texts = out.replies.map((m) => m.text).join('\n---\n');
       assert.ok(clean(texts), `a deferral reached the user:\n${texts}`);
-      assert.match(texts, /TEHarness is running this on HUB-LAPTOP through ToolsEnabled Connect/);
-      const back = leadSubmits.find((s) => /<worker-result>/.test(String(s.args?.contract?.objective || '')));
-      assert.ok(back && String(back.args.contract.objective).includes(REGISTRY), 'the hub result did not come back to the lead');
+      assert.ok(texts.includes(REGISTRY), `the hub result did not reach the answer:\n${texts}`);
     });
   }
 
@@ -666,6 +666,7 @@ test('cross-computer reach matrix: every placement, provider and Fleet mode reac
     }
     assert.ok(routedSubmit, 'READ worker step was not routed to WORKSTATION-WIN');
     assert.equal(routedSubmit.args?.contract?.scope?.access, 'read-only', `expected read-only scope.access, got ${JSON.stringify(routedSubmit.args?.contract?.scope)}`);
+    await settle(id);
   });
 
   await t.test('M1 regression: scoped/fenced workspace local reach uses fencedFolder and never falls back to os.homedir()', async () => {

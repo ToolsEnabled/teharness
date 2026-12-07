@@ -36,17 +36,31 @@ If you discover a security vulnerability in TEHarness, please report it privatel
 - Confirmed vulnerabilities will be prioritized for a fix and coordinated disclosure.
 - Please allow reasonable time to investigate and release a patch before publishing exploit details.
 
-## Scope
+## Scope & Safe Harbor Boundary
 
-**In scope:**
-- Local HTTP/SSE server (`server/teharness-server.mjs`, `server/lib/*`)
-- CLI & desktop launcher (`bin/teharness.mjs`, `bin/worker-command.mjs`, `desktop/teharness-window.js`, `server/lib/app-launcher.mjs`)
-- Local TELogins credential storage, permission enforcement, and secret masking (`server/lib/telogins-local.mjs`, `server/lib/store.mjs`)
+ToolsEnabled enforces an explicit **two-tier security research boundary**:
+
+### 1. In-Scope (Good-Faith Safe Harbor — Public Local Codebase ONLY)
+
+Good-faith security research is welcome and protected under safe harbor **strictly** when conducted locally against this public `ToolsEnabled/teharness` (`FSL-1.1-MIT`) codebase running on your own machine or isolated local clone, and reported responsibly before public disclosure via **GitHub Private Vulnerability Reporting** on `ToolsEnabled/teharness` or by emailing `security@toolsenabled.ai`:
+
+- Local HTTP/SSE server, authentication, and request guards (`server/teharness-server.mjs`, `server/lib/*`)
+- CLI, self-updater, and desktop launcher (`bin/teharness.mjs`, `bin/worker-command.mjs`, `server/lib/self-update.mjs`, `desktop/teharness-window.js`, `server/lib/app-launcher.mjs`)
+- Local TELogins credential storage, TEVault key handling, permission enforcement, and secret masking (`server/lib/telogins-local.mjs`, `server/lib/store.mjs`, `server/vendor/connectors/tevault/`)
 - CLI driver safety guard, remote SSH quoting, git worktree fencing, and Autonomous Doctor boundaries (`server/lib/safety-guard.mjs`, `server/lib/remote-shell.mjs`, `server/lib/git-worktree.mjs`, `server/lib/doctor-engine.mjs`)
-- `TEAA`/`f(x)` contract guard bypasses (`server/lib/fx-contract.mjs`)
+- Checked contract guard bypasses and thin-client metadata boundaries (`server/lib/fx-contract.mjs`, `server/lib/te-orch/`)
 - TEHarness GUI (`web/`, incl. `web/collective-field.js`) XSS, injection, or origin handling
 - TEHarness TUI (`tui/teharness-tui.mjs`) escape-sequence injection or terminal safety bugs
+- Standalone packaging installers and CI/PR gate integrity (`packaging/`, `scripts/`, `.github/`)
 
-**Out of scope:**
-- Vulnerabilities inside third-party provider CLIs (`agy`, `codex`, `claude`, `grok`), which should be reported to their respective vendors.
-- Hosted API infrastructure rate limits or non-security account support requests.
+### 2. Strictly Out-of-Scope (Explicitly NO Safe Harbor — Hosted Servers, APIs & Infrastructure)
+
+**There is NO safe harbor and NO authorization** to scan, probe, fuzz, load-test, credential-stuff, scrape, bypass authentication, or run security testing of any kind against:
+
+- `https://toolsenabled.ai` or any ToolsEnabled domains, subdomains, or hosted web properties
+- Any hosted ToolsEnabled API endpoints (including `/api/v1/teci`, `/api/v1/te-orch`, `/api/v1/tesi`, authentication, billing, relay, or download endpoints)
+- Any hosted cloud infrastructure, databases, or third-party hosting providers operated by ToolsEnabled
+- Any other users' accounts, workspaces, sessions, or data
+- Third-party provider CLIs (`agy`, `codex`, `claude`, `grok`), which should be reported directly to their respective vendors
+
+Testing against hosted ToolsEnabled servers, APIs, or infrastructure is **explicitly unauthorized**. Always run security research exclusively against a local checkout or local mock endpoints on `127.0.0.1`.

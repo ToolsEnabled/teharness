@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { canSaveSignInLogin, exactSiteAccounts, signInIdentity, signInSiteAccounts, takeVaultPrompt, validHost } from './vault-ui.mjs';
+import { computerRuntimeDir } from '../../bin/computer-command.mjs';
 
 const run = promisify(execFile);
 // A terminal composer draws its caret as a real block glyph (U+258F); copying the
@@ -114,28 +114,15 @@ async function prepare(flow, scope, { assisted = false } = {}) {
   return id;
 }
 
-function fallbackRuntimeDir(env = process.env) {
-  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
-  const suffix = uid !== null
-    ? String(uid)
-    : String(env?.USERNAME || env?.USER || 'user').replace(/[^A-Za-z0-9._-]/g, '_');
-  return path.join(os.tmpdir(), `teharness-runtime-${suffix}`);
-}
-
 function opened(flow) {
   try {
-    let base = process.env.XDG_RUNTIME_DIR || '';
-    if (process.platform === 'linux') {
-      if (!base || !fs.existsSync(path.join(base, 'bus')) || !fs.statSync(path.join(base, 'bus')).isSocket()) {
-        base = typeof process.getuid === 'function' ? '/run/user/' + process.getuid() : fallbackRuntimeDir();
-      }
-    } else if (!base) {
-      base = fallbackRuntimeDir();
-    }
-    const dir = path.join(base, 'teharness-computer', flow.cardId);
+    if (!flow?.cardId || !/^[a-f0-9]{32}$/.test(flow.cardId)) return false;
+    const dir = computerRuntimeDir(flow.cardId);
     const request = JSON.parse(fs.readFileSync(path.join(dir, 'request.json'), 'utf8'));
     return request.workspace === (flow.workspaceId || 'local') && request.url === flow.url &&
-      fs.statSync(path.join(dir, 'ready')).isFile() && !fs.existsSync(path.join(dir, 'closed'));
+      fs.statSync(path.join(dir, 'ready')).isFile() &&
+      !fs.existsSync(path.join(dir, 'closed')) &&
+      !fs.existsSync(path.join(dir, 'browser-exited'));
   } catch { return false; }
 }
 
@@ -328,9 +315,17 @@ const bareSignIn = /^(?:(?:please\s+)?(?:sign|log)\s+(?:me\s+)?in(?:\s+(?:here|t
 // sign-in for that site, exactly like a bare /sign-in. Plain chat never uses it.
 const courtesySignIn = /^(?:please|pls|ok(?:ay)?|yes|go(?:\s+ahead)?|continue|now|again|try\s+again|do\s+it)(?:[\s,]+(?:please|pls|now|again|thanks?))*[.!]*$/i;
 const resumesSignIn = input => bareSignIn.test(input) || courtesySignIn.test(input);
-const legacySignIn = /^\/sign-in\s+(?:target|retry|cancel|verified|reset|confirm-reset)(?:\s|$)/i;
+// Accept structured compatibility syntax without reserving common prose verbs.
+function isLegacySignIn(text) {
+  const input = String(text).replace(/^\/sign-in(?:\s+|$)/i, '').trim();
+  const [verb, arg, ...rest] = input.split(/\s+/);
+  if (verb?.toLowerCase() === 'target') return Boolean(arg && (pureSiteSignInTarget(arg) || /^https?:\/\//i.test(arg)));
+  if (!arg || !/^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|id-[\w-]+)$/i.test(arg)) return false;
+  if (/^verified$/i.test(verb)) return rest.length === 2 && /^https:\/\//i.test(rest[0]) && accountName(rest[1]);
+  return /^(?:retry|cancel|reset|confirm-reset)$/i.test(verb) && !rest.length;
+}
 const pureSitePhrase = /^(?:(?:please\s+)?(?:sign|log)(?:\s+me)?\s+(?:in(?:\s+to)?|into|in\s+at)\s+|to\s+)?(\S+)(?:\s+as\s+([\w.+@-]+))?[.!]?$/i;
-export const isAssistedSignIn = text => isWebsiteSignIn(text) && !legacySignIn.test(text);
+export const isAssistedSignIn = text => isWebsiteSignIn(text) && !isLegacySignIn(text);
 export const isBareLoginRequest = text => typeof text === 'string' && text.trim() && bareSignIn.test(text.trim());
 
 function pureSiteSignInTarget(input) {
@@ -356,7 +351,7 @@ function pureSiteSignInTarget(input) {
 export function classifySignInMessage({ text, prior = null, blockedTask = null, contextText = '', hasHistory = false } = {}) {
   if (!isWebsiteSignIn(text)) return null;
   const input = text.replace(/^\/sign-in(?:\s+|$)/i, '').trim();
-  if (legacySignIn.test(text)) {
+  if (isLegacySignIn(text)) {
     return { kind: 'structured', input };
   }
   if (prior?.assisted && prior.phase === 'account' && prior.choices?.includes(input)) {
@@ -388,54 +383,88 @@ export function classifySignInMessage({ text, prior = null, blockedTask = null, 
   return { kind: 'workflow_prompt', userPrompt: input, bare: false };
 }
 
-// /sign-in rails when TEHarness itself runs the card. The request stays raw text
-// and the model decides the website; the hub opens the card, fills the saved
-// login, verifies it and sends the same request back signed in. No vault, browser
-// or computer tool call is needed for this turn.
-function hubCardSignInPrompt(prompt, { blockedSite, blockedTaskText, passkey, savedSites }) {
-  const lines = [
-    'Follow the TEHarness /sign-in workflow for the user request below. The request is raw user text: you decide which website it needs.',
-    '- TEHarness signs the person in itself: when your reply ends with the sign-in line, it fills the saved TEVault login, fires the /passkey security-key alert directly if needed (showing a Computer card only if the passkey touch is missed or a manual step is needed), verifies the signed-in account and then sends you this request again, signed in. Do not call vault_ensure_auth, vault_sign_in, a browser or `teharness computer` yourself to sign in.',
-    '- Your only job in this turn is to decide the website. Use the request, this conversation (a pending sign-in blocker, a site discussed earlier) and the saved TEVault sites below. The person does not need to name the site: make the call yourself, then end your reply with exactly one final line: [TEHarness sign-in: <hostname>] with nothing after it.',
-    '- Keep the reply to one or two short sentences and do not start the rest of the request now; it comes back to you signed in.',
-    '- Never ask for passwords, passphrases, verification codes or which account in chat. TEHarness picks the saved account; a security-key touch fires via the /passkey alert without requiring a card press first.',
-    '- If the request needs no website sign-in at all, answer it directly and leave out the sign-in line.',
-  ];
-  if (passkey && typeof passkey === 'object' && passkey.allowed === false) {
-    lines.push('- /passkey sharing is disabled for this workspace; if the site needs a security key the person completes it in the card.');
-  }
-  if (Array.isArray(savedSites) && savedSites.length) {
-    lines.push('- Saved TEVault sites (hostnames): ' + savedSites.slice(0, 200).join(', ') + '.');
-  } else {
-    lines.push('- The saved TEVault site list is unavailable right now; vault_list returns it if you need it.');
-  }
-  if (blockedSite) {
-    lines.push('- Pending sign-in blocker in this conversation: ' + blockedSite + (blockedTaskText ? ' (blocked request: ' + blockedTaskText + ')' : '') + '.');
-  }
-  return lines.join('\n') + '\n\nUser request:\n' + (prompt || 'Continue the current sign-in and task in this conversation.');
+// Only a final or penultimate literal directive outside code fences can ask the hub to
+// prepare an inline Computer Card on behalf of an agent without MCP tools (e.g. SSH / custom CLI).
+export function takeComputerOpenDirective(text) {
+  const raw = String(text ?? '');
+  const trimmed = raw.trimEnd();
+  if (!trimmed) return null;
+  const lines = trimmed.split('\n');
+  const fenced = (index) => lines.slice(0, index).filter((line) => /^\s*```|^\s*~~~/.test(line)).length % 2 === 1;
+  const check = (index) => {
+    if (index < 0 || index >= lines.length || fenced(index)) return null;
+    const match = /^\[TEHarness open-computer: (https:\/\/[^\s\]]+)\][ \t]*$/i.exec(lines[index]);
+    if (!match) return null;
+    const parsed = destination(match[1]);
+    if (!parsed || parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+    return { index, url: parsed.href, site: parsed.hostname.toLowerCase() };
+  };
+  const found = check(lines.length - 1) || (lines.length >= 2 ? check(lines.length - 2) : null);
+  if (!found) return null;
+  const nextLines = [...lines.slice(0, found.index), ...lines.slice(found.index + 1)];
+  return {
+    url: found.url,
+    site: found.site,
+    text: nextLines.join('\n').trimEnd(),
+  };
 }
 
-export function buildSignInWorkflowPrompt(userPrompt, { blockedSite = null, blockedTaskText = '', passkey = null, signedIn = null, hubCard = false, savedSites = null } = {}) {
+export function computerCardWorkflowGuidance({ hasMcp = true, remote = false, mode = 'ACT', microvm = false } = {}) {
+  const readOnly = String(mode || '').toUpperCase() === 'READ';
+  if (hasMcp) {
+    return [
+      'Inline Computer Card (works from any workstation' + (microvm ? ' or MicroVM workspace' : '') + '):',
+      '- You have the `computer` MCP tools (`computer_open`, `computer_sign_in`, `computer_inspect`, `computer_fill`, `computer_navigate`, `computer_screenshot`, `computer_status`, `computer_close`) hosted by the hub and streamed inline into the user chat/UI.',
+      '- Whenever website sign-in, interactive browser review, or form handoff is needed, launch or check a Computer Card directly with `computer_sign_in` or `computer_open` (mode="browser", "form", or "sign-in") — never tell the user to switch computers, switch leads, or open a browser locally.',
+      readOnly
+        ? '- This is a read-only turn: you may open a viewer card, check sign-in status, or inspect visible fields, without mutating form values.'
+        : '- Any card opened via `computer_open` or `computer_sign_in` is attached inline to your reply automatically; never click final Submit/Pay/Send/Checkout (leave the filled card open for the user).',
+      remote
+        ? '- Even though this turn runs on a remote workstation, the hub runs the browser card and workspace TEVault opaquely on your behalf and streams the screen directly to the user.'
+        : '',
+    ].filter(Boolean).join('\n');
+  }
+  return [
+    'Inline Computer Card (works from any workstation):',
+    '- To show an HTTPS webpage inline in chat, end your reply with `[TEHarness open-computer: https://example.com/path]` (HTTPS only, no credentials); the hub prepares and attaches the inline Computer Card automatically.',
+    '- For website sign-in, end with `[TEHarness sign-in: <hostname>]`; never tell the user to switch computers, switch leads, or sign in locally.',
+  ].join('\n');
+}
+
+export function buildSignInWorkflowPrompt(userPrompt, { contextText = '', blockedSite = null, blockedTaskText = '', passkey = null, signedIn = null, signedInCardId = null, hubCard = false, savedSites = null, remoteComputerMcp = false } = {}) {
   const prompt = String(userPrompt || '').trim();
-  if (hubCard && !signedIn) return hubCardSignInPrompt(prompt, { blockedSite, blockedTaskText, passkey, savedSites });
   const lines = [
-    'Follow the TEHarness /sign-in workflow while completing the user request below.',
-    '- Complete the user request directly; never ask for passwords, passphrases, or verification codes in chat, and never reject the prompt just to ask which website when the request or conversation context indicates what to do.',
-    (signedIn ? '- Use TEVault MCP tools first (vault_list, vault_ensure_auth, vault_sign_in, vault_export_profile) to locate saved accounts and authenticate automatically.'
-      : '- Use TEVault MCP tools (vault_list, vault_login_status) to look up saved accounts; vault_ensure_auth, vault_sign_in and vault_export_profile authenticate your own tools.') + ' If a site redirects to a separate identity provider (SSO/IdP), pass sso_site and sso_account when those credentials are stored under the IdP host.',
-    '- When a site or identity provider prompts for a hardware security key or passkey, use the shared /passkey relay (pass passkey_wait_ms and the visible host display when supported by TEVault) and clearly cue the operator to tap their security key; pause only for the physical key touch or human-only challenge.',
+    'Follow the TEHarness /sign-in workflow. Complete the entire user request below. Everything after /sign-in is the task: check the session in the tool that will perform the task first, proceed directly if already signed in, and verify the requested outcome before reporting completion.',
+    '- Never ask for passwords, passphrases, verification codes, or which account in chat, and never reject the prompt to ask which website when the request, conversation context, or workspace Knowledge indicates what to do.',
+    (remoteComputerMcp
+      ? '- Use the hub-bridged `computer` MCP tools (`computer_sign_in`, `computer_open`, `computer_inspect`, `computer_fill`, `computer_navigate`, `computer_screenshot`, `computer_status`) and TEVault MCP tools (`vault_list`, `vault_login_status`, `vault_ensure_auth`, `vault_sign_in`) with ToolsEngine opaque entry to work in the authenticated session from this workstation; TEVault and the browser session run opaquely on the hub and stream inline to the user.'
+      : '- Use scoped TEVault MCP tools (`vault_list`, `vault_login_status`, `vault_ensure_auth`, `vault_sign_in`, `vault_export_profile`) honoring each login\'s saved preferred/last-successful auth method or saved session and ToolsEngine opaque entry by default. If a site redirects to a separate identity provider (SSO/IdP), pass sso_site and sso_account when those credentials are stored under the IdP host.'),
+    '- When a site or identity provider prompts for a hardware security key or passkey, initiate the passkey challenge and use the shared /passkey relay (pass passkey_wait_ms and the visible host display when supported by TEVault) to cue the physical touch; pause only for the physical key touch or human-only challenge, and continue the original task automatically when verification succeeds.',
+    '- For CLI, OAuth connector, or application authorization, start the official flow, complete its pending challenge in the authorized browser, and verify the account back in the initiating tool (a website login alone does not complete its task).',
     '- If a required login is not saved in TEVault, request it only through a private inline TEVault card ([TEVault login: actual.hostname] or a tevault-card), never in plaintext chat.',
     '- When handing off a signed-in web page to the operator, export the authenticated TEVault profile (export_profile: true / vault_export_profile) and open it via `teharness computer prepare <URL> --profile-dir <profile_dir>` — never present an unauthenticated/empty browser card as signed in.',
     signedIn
-      ? '- TEHarness signed the operator in to ' + signedIn + ' in the Computer card. If website sign-in still blocks completion, state the exact step needed and end with [TEHarness sign-in: actual.hostname]. If you prepared a Computer card, put its [TEHarness computer: <id>] line directly before that final line so the operator can open it.'
-      : '- The request is raw user text: you decide which website it needs from the request and this conversation. Website sign-in in this workflow happens in the operator\'s Computer card: as soon as you know the website and it is not already signed in, end your reply with [TEHarness sign-in: actual.hostname]. TEHarness then opens the Computer card, fills the saved TEVault login, and resumes this request signed in.',
+      ? '- TEHarness signed the operator in to ' + signedIn + ' in the Computer card. Resume at the pending step and verify the account in the tool that performs it. If website sign-in still blocks completion, state the exact step needed and end with [TEHarness sign-in: <hostname>]. If you prepared a Computer card, put its [TEHarness computer: <id>] line directly before that final line so the operator can open it.'
+      : '- The request is raw user text: you decide which website it needs from the request, conversation context, and saved TEVault sites (make the call yourself). When the hub should perform website authentication, end your reply with [TEHarness sign-in: <hostname>] as the final line: the hub runs the 4-step sign-in flow (checks stored TEVault login/preferred method or visits the site to try passkey FIRST if no login is saved, resumes this request automatically once signed in, and displays a handoff ONLY when authentication cannot finish automatically — BOTH TEVault Card + Computer Card when no login is stored, or JUST the Computer Card when human verification is needed).',
+    '- This workflow works from any workstation computer (local or remote): the hub runs TEVault fill, /passkey relay, and inline Computer card streaming on your behalf. Never tell the user to switch computers, switch leads, run locally, or re-type /sign-in.',
   ];
+  if (signedIn && /^[a-f0-9]{32}$/.test(signedInCardId || '')) {
+    lines.push('- Verified workspace browser session: ' + signedInCardId + '. Reuse this session for browser work.');
+  }
+  if (Array.isArray(savedSites) && savedSites.length) {
+    lines.push('- Saved TEVault sites (hostnames): ' + savedSites.slice(0, 200).join(', ') + '.');
+  } else if (hubCard && !signedIn) {
+    lines.push('- The saved TEVault site list is unavailable right now; vault_list returns it if you need it.');
+  }
   if (passkey && typeof passkey === 'object') {
     if (passkey.connected && passkey.allowed !== false) {
       lines.push('- /passkey hardware security-key sharing is currently connected and enabled for this workspace.');
     } else if (passkey.allowed === false) {
       lines.push('- Note: /passkey sharing is currently disabled for this workspace; if a security key is required, tell the operator to enable /passkey or complete verification in the browser.');
     }
+  }
+  if (contextText) {
+    lines.push('- Recent conversation context:\n' + contextText);
   }
   if (blockedSite) {
     lines.push('- Pending sign-in blocker in this conversation: ' + blockedSite + (blockedTaskText ? ' (blocked request: ' + blockedTaskText + ')' : '') + '.');
@@ -450,6 +479,7 @@ export function buildFormCompletionWorkflowPrompt(userPrompt, {
   signedIn = null,
   signedInCardId = null,
   savedSites = null,
+  remoteComputerMcp = false,
 } = {}) {
   const prompt = String(userPrompt || '').trim();
   const lines = [
@@ -457,11 +487,19 @@ export function buildFormCompletionWorkflowPrompt(userPrompt, {
     '- Goal: get the entire form prepared and filled inside a live TEHarness Computer card so the ONLY step left for the user is reviewing the filled form and pressing Submit.',
     '- Automatic /sign-in: if the form or portal requires authentication and you are not already signed in, NEVER ask for passwords, passphrases, or verification codes in chat and NEVER type passwords into the form card. End your reply with [TEHarness sign-in: <hostname>] as the sole final line so TEHarness runs /sign-in (TEVault + direct /passkey alert), verifies the account, and automatically resumes this /form-completion request signed in.',
     '- Sensitive non-login answers: never ask for payment cards, SSNs, or private secrets in plaintext chat — use a private tevault-card if needed.',
-    '- Live Computer card form tools (run directly via shell/CLI):',
-    '  1. Open the live form card: `teharness computer form open <HTTPS_URL>`' + (signedInCardId ? ` (pass \`--from-card ${signedInCardId}\` to inherit the signed-in browser session from /sign-in)` : ' (pass `--from-card <signedInCardId>` after /sign-in to inherit the signed-in browser session)') + '.',
-    '  2. Inspect all visible fields across top-level documents and cross-origin iframes: `teharness computer form inspect <cardId>`.',
-    '  3. Fill every applicable field, select dropdowns, toggle checkboxes/radios, attach required files, and advance intermediate Next/Continue steps when safe: `teharness computer form fill <cardId> --json \'<steps>\'`.',
-    '  4. Verify readback values and capture a screenshot (`teharness computer form screenshot <cardId> <out.png>`) to visually verify the filled form is cleanly populated and scrolled into view.',
+    ...(remoteComputerMcp ? [
+      '- Live Computer Card MCP tools (served by the hub over ToolsEnabled Connect — do not run local browser shells):',
+      '  1. Open the live form card: `computer_open` with `{ url: "<HTTPS_URL>", mode: "form"' + (signedInCardId ? `, from_card: "${signedInCardId}"` : '') + ' }`.',
+      '  2. Inspect all visible fields across top-level documents and cross-origin iframes: `computer_inspect` `{ card_id }`.',
+      '  3. Fill applicable fields, dropdowns, checkboxes/radios, and advance safe intermediate steps: `computer_fill` `{ card_id, steps }` (and `computer_navigate` if needed).',
+      '  4. Verify readback values and capture a verification screenshot via `computer_screenshot` `{ card_id }`.',
+    ] : [
+      '- Live Computer card form tools (use `computer` MCP tools `computer_open`/`computer_inspect`/`computer_fill`/`computer_screenshot` or run directly via shell/CLI):',
+      '  1. Open the live form card: `teharness computer form open <HTTPS_URL>`' + (signedInCardId ? ` (pass \`--from-card ${signedInCardId}\` to inherit the signed-in browser session from /sign-in)` : ' (pass `--from-card <signedInCardId>` after /sign-in to inherit the signed-in browser session)') + '.',
+      '  2. Inspect all visible fields across top-level documents and cross-origin iframes: `teharness computer form inspect <cardId>`.',
+      '  3. Fill every applicable field, select dropdowns, toggle checkboxes/radios, attach required files, and advance intermediate Next/Continue steps when safe: `teharness computer form fill <cardId> --json \'<steps>\'`.',
+      '  4. Verify readback values and capture a screenshot (`teharness computer form screenshot <cardId> <out.png>`) to visually verify the filled form is cleanly populated and scrolled into view.',
+    ]),
     '  5. Before any handoff, fill and verify all fields accessible without signing in and advance through safe intermediate steps. Leave the form card open at the furthest usable step. Put its [TEHarness computer: <cardId>] on the penultimate line. End with [TEHarness sign-in: <hostname>] or the inspected public HTTPS login path (for example [TEHarness sign-in: https://portal.example.com/login]). Never include query parameters, fragments, invitation tokens or account recovery links in the sign-in directive. If a CAPTCHA / anti-bot challenge appears, never bypass it — leave it untouched in the Computer card for the user.',
     '- Hard submit boundary: NEVER click final Submit, Apply, Send, Register, Pay, or Checkout (blocked in code). Leave the filled Computer card open (do NOT close it).',
     '- Final reply: briefly summarize what was filled and any remaining item the user should double-check, then end your reply with `[TEHarness computer: <cardId>]` as the exact final line (with nothing after it).',
@@ -630,11 +668,30 @@ export async function prepareAssistedSignIn({ text, prior, scope, blockedTask, c
       return { flow, need: 'account', message: 'Choose the TEVault account for ' + flow.site + ' on the card below: ' + labels.join(', ') + '.' };
     }
     if (!flow.account && labels.length === 1) flow.account = labels[0];
-    flow.hasLogin = rows.some(row => row.label === flow.account && row.hasLogin);
+    const matchedRow = flow.account ? rows.find(row => row.label === flow.account) : null;
+    flow.hasLogin = Boolean(matchedRow?.hasLogin);
+    flow.hasSession = Boolean(matchedRow?.hasSession);
+    flow.hasPasskey = Boolean(matchedRow?.hasPasskey);
+    flow.preferredMethod = matchedRow?.preferredMethod || matchedRow?.lastSuccessfulMethod ||
+      (matchedRow?.hasSession ? 'session' : matchedRow?.hasPasskey ? 'passkey' : matchedRow?.hasLogin ? 'password' : null);
+    flow.lastSuccessfulMethod = matchedRow?.lastSuccessfulMethod || null;
   }
   delete flow.choices;
   if (flow.hasLogin && same && prior.fillAllowed === false) delete flow.browserAttempted;
-  if (flow.browserReceipt?.reason === 'unavailable') delete flow.browserAttempted;
+  if (flow.browserReceipt?.reason === 'unavailable') {
+    delete flow.browserAttempted;
+    delete flow.cardId;
+    delete flow.browserReceipt;
+  } else if (flow.cardId && /^[a-f0-9]{32}$/.test(flow.cardId)) {
+    try {
+      const cardDir = computerRuntimeDir(flow.cardId);
+      if (fs.existsSync(path.join(cardDir, 'closed')) || fs.existsSync(path.join(cardDir, 'browser-exited'))) {
+        delete flow.cardId;
+        delete flow.browserAttempted;
+        delete flow.browserReceipt;
+      }
+    } catch {}
+  }
   if (!flow.cardId) {
     try { flow.cardId = await prepare(flow, scope, { assisted: true }); }
     catch {
@@ -651,7 +708,7 @@ export async function prepareAssistedSignIn({ text, prior, scope, blockedTask, c
 // with a query or login part stays masked as '/sign-in'.
 export function signInDisplayText(text) {
   const shown = String(text || '').trim();
-  return isWebsiteSignIn(shown) && !legacySignIn.test(shown) && !sensitiveAddress(shown) ? shown : '/sign-in';
+  return isWebsiteSignIn(shown) && !isLegacySignIn(shown) && !sensitiveAddress(shown) ? shown : '/sign-in';
 }
 
 // A pasted web address with a query, fragment or login part, or plain HTTP. A
@@ -681,7 +738,7 @@ export function signInSiteHints(text) {
 // courtesy, single-site and account answers carry no task; an address with a
 // query or login part is never kept as task text.
 export function signInTaskText(text, prior = null) {
-  if (!isWebsiteSignIn(text) || legacySignIn.test(text)) return '';
+  if (!isWebsiteSignIn(text) || isLegacySignIn(text)) return '';
   let input = text.replace(/^\/sign-in(?:\s+|$)/i, '').trim();
   if (!input || resumesSignIn(input) || pureSiteSignInTarget(input) || sensitiveAddress(input)) return '';
   if (prior?.phase === 'account' && prior.choices?.includes(input)) return '';
@@ -697,11 +754,16 @@ export function assistedSignInReply(text, prior) {
   return prior.phase === 'waiting' && /^(done|continue|try again|ready|i(?:’|')?m done)[.!]?$/i.test(answer);
 }
 
+const ALLOWED_SIGN_IN_METHODS = new Set(['session', 'passkey', 'password', 'sso']);
+
 export function browserSignInResult(flow, raw) {
   const verified = raw?.state === 'signed_in' && raw.cardId === flow.cardId &&
     authenticatedDestination(flow, raw.url) && accountName(raw.account) &&
     (!flow.account || raw.account === flow.account);
-  if (verified) return { state: 'signed_in', account: raw.account, site: flow.site, url: new URL(raw.url).origin + new URL(raw.url).pathname };
+  if (verified) {
+    const method = ALLOWED_SIGN_IN_METHODS.has(raw.method) ? raw.method : undefined;
+    return { state: 'signed_in', account: raw.account, site: flow.site, url: new URL(raw.url).origin + new URL(raw.url).pathname, ...(method ? { method } : {}) };
+  }
   const reasons = ['login_required', 'challenge', 'passkey_pending', 'passkey_unavailable', 'wrong_account', 'unavailable', 'unverified'];
   const reason = raw?.cardId === flow.cardId && reasons.includes(raw.reason) ? raw.reason : 'unverified';
   const passkey = (reason === 'passkey_pending' || reason === 'passkey_unavailable') && raw?.passkey && typeof raw.passkey === 'object'
@@ -725,9 +787,16 @@ export function formSignInBlocker(text) {
   return blocker && { ...blocker, url: url.href };
 }
 
+// D352 Step 4 exact 2-branch fallback:
+// - Branch A (!hasLogin): launch BOTH TEVault Card + Computer Card when website/passkey probe did not sign in.
+// - Branch B (hasLogin): NEVER launch TEVault Card — return JUST Computer Card for human-only verification.
+// During active pre-timeout passkey_pending, omit both cards so the host /passkey touch cue runs cleanly (D263).
 export function needsPrivateLogin(flow, receipt) {
-  return flow.fillAllowed === true && flow.hasLogin === false && receipt?.state === 'waiting' &&
-    (flow.formCompletion || ['login_required', 'unavailable', 'unverified'].includes(receipt.reason));
+  if (flow.fillAllowed !== true || flow.hasLogin !== false || receipt?.state !== 'waiting') return false;
+  if (receipt.reason === 'passkey_pending' && !flow.passkeyCardFallback && !flow.formCompletion) return false;
+  return flow.formCompletion || [
+    'login_required', 'challenge', 'passkey_unavailable', 'passkey_pending', 'unavailable', 'unverified',
+  ].includes(receipt.reason);
 }
 
 export function browserSignInMessage(flow, receipt) {
@@ -747,7 +816,7 @@ export function browserSignInMessage(flow, receipt) {
     passkey_unavailable: receipt?.passkey?.allowed === false
       ? 'This site requires a security key, but /passkey sharing is off for this workspace. Enable it with /passkey or complete verification in the browser.'
       : 'This site requires a security key. Enable /passkey sharing on your view computer or complete verification in the browser.',
-    challenge: 'Complete the verification shown in the browser.',
+    challenge: 'Complete the verification shown in the browser (click/complete the required human verification in the Computer card below).',
     wrong_account: 'The browser is showing a different account. Select ' + (flow.account || 'the intended account') + ' there.',
     unavailable: 'I couldn’t reach the workspace browser. Try sign-in again.',
     unverified: 'I couldn’t confirm the signed-in account. Open the account menu in the browser so I can check it.',

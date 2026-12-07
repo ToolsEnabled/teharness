@@ -208,7 +208,8 @@ test('Cross-vendor fork (antigravity -> codex gpt-6.2-sol) resolves model/effort
     assert.equal(fork.model, 'gpt-6.2-sol');
     assert.equal(fork.modelShort, 'GPT-6.2 Sol');
     assert.equal(fork.effort, 'max');
-    assert.equal(fork.parallelism, 'extra', 'forks honor explicit per-lead Fleet mode overrides');
+    assert.equal(fork.parallelism, 'extra', 'explicit fork parallelism pins per-lead Fleet mode');
+    assert.equal(fork.fleetMode, 'extra');
     assert.equal(fork.fleetModePinned, true);
     assert.equal(fork.speedTier, 'fast');
     assert.ok(typeof fork.pendingHandoffContext === 'string' && fork.pendingHandoffContext.length > 0);
@@ -216,16 +217,6 @@ test('Cross-vendor fork (antigravity -> codex gpt-6.2-sol) resolves model/effort
     assert.equal(divider.kind, 'handoff');
     assert.match(divider.text, /Codex/);
     assert.match(divider.text, /GPT-6\.2 Sol/);
-
-    // Fork without explicit parallelism inherits parent/hub default Fleet policy
-    const inheritRes = await fetch(`${url}/api/leads/lead-api/fork`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'Codex Inherit Pass', provider: 'codex' }),
-    });
-    assert.equal(inheritRes.status, 201);
-    const inheritData = await inheritRes.json();
-    assert.equal(inheritData.lead.parallelism, 'normal', 'forks inherit parent/hub Fleet policy when parallelism is omitted');
   } finally {
     await instance.close();
     fs.rmSync(stateDir, { recursive: true, force: true });

@@ -113,9 +113,9 @@ function legacyTurn(lead, execMode) {
   };
 }
 
-function disposition(state, attempt, eligible, orphanUnconfirmed, approvalExpired, totalAttempts = 0) {
+function disposition(state, attempt, eligible, orphanUnconfirmed, approvalExpired, totalAttempts = 0, { gracefulConnectDetach = false } = {}) {
   if (approvalExpired) return 'The outstanding approval expired. This turn was not retried.';
-  if (attempt >= MAX_RAPID_RECOVERY_ATTEMPTS || totalAttempts >= MAX_TOTAL_RECOVERY_ATTEMPTS) {
+  if (!gracefulConnectDetach && (attempt >= MAX_RAPID_RECOVERY_ATTEMPTS || totalAttempts >= MAX_TOTAL_RECOVERY_ATTEMPTS)) {
     return 'Recovery was interrupted repeatedly. Automatic retry has ended.';
   }
   if (!state.resumeOnRestart) return 'Automatic restart recovery is off.';
@@ -188,7 +188,17 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
       const nowMs = Date.now();
       const interrupted = streaming.find((m) => m.id === turn?.assistantId)
         || lead.messages?.find((m) => m.id === turn?.assistantId) || streaming.at(-1);
-      const hasProgress = messageHasProgress(interrupted);
+      const inflightWorker = turn?.workerId
+        ? (lead.workers || []).find((w) => w && w.id === turn.workerId) || null
+        : null;
+      const hasLiveConnectContract = Boolean(
+        inflightWorker?.placement === 'connect'
+        && inflightWorker?.connectRoute?.kind === 'lead'
+        && typeof inflightWorker?.contractId === 'string'
+        && inflightWorker.contractId
+      );
+      const gracefulConnectDetach = Boolean(hasLiveConnectContract && inflightWorker.connectDetachedAt);
+      const hasProgress = messageHasProgress(interrupted) || hasLiveConnectContract;
       const totalAttempts = Number(turn?.totalAttempts ?? turn?.attempt ?? 0) || 0;
       const effectiveAttempt = effectiveRecoveryAttempt(turn?.attempt, turn?.startedAt || turn?.at, nowMs, { hasProgress });
       const orphanUnconfirmed = unresolvedRuns.has(turn?.id)
@@ -208,12 +218,11 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
         && turn.execMode === state.execMode && !turn.externalApi && !orphanUnconfirmed && !approvalExpired;
       const note = watchdogDispatched
         ? 'The watchdog continuation had already been claimed. It was not repeated after restart.'
-        : disposition(state, effectiveAttempt, replayable, orphanUnconfirmed, approvalExpired, totalAttempts);
+        : disposition(state, effectiveAttempt, replayable, orphanUnconfirmed, approvalExpired, totalAttempts, { gracefulConnectDetach });
       const retry = Boolean(
         state.resumeOnRestart
         && replayable
-        && effectiveAttempt < MAX_RAPID_RECOVERY_ATTEMPTS
-        && totalAttempts < MAX_TOTAL_RECOVERY_ATTEMPTS
+        && (gracefulConnectDetach || (effectiveAttempt < MAX_RAPID_RECOVERY_ATTEMPTS && totalAttempts < MAX_TOTAL_RECOVERY_ATTEMPTS))
       );
       if (interrupted && !streaming.includes(interrupted)) streaming.push(interrupted);
       if (!interrupted) {
@@ -246,7 +255,8 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
         lead.queue ??= [];
         const recoveredItem = {
           ...receipt, id: receipt.id || `q_${randomUUID()}`, text: prompt, at: receipt.at || new Date().toISOString(),
-          attempt: effectiveAttempt + 1, totalAttempts: totalAttempts + 1,
+          attempt: gracefulConnectDetach ? effectiveAttempt : (effectiveAttempt + 1),
+          totalAttempts: gracefulConnectDetach ? totalAttempts : (totalAttempts + 1),
           resumeFromMessageId: primary.id,
         };
         // Keep explicit forcedSteer messages ahead of recovered interrupted turns so user steering is never inverted.

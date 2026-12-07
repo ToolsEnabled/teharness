@@ -22,6 +22,37 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { effectiveUserHomeDir } from './state-migration.mjs';
+
+const WIN_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+function renameWithRetrySync(src, dest, attempts = 8, delayMs = 25) {
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (err) {
+      const retryable = err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES');
+      if (!retryable || i === attempts - 1) throw err;
+      Atomics.wait(WIN_SLEEP_BUF, 0, 0, delayMs * (i + 1));
+    }
+  }
+}
+
+function tightenWindowsAclBestEffort(target) {
+  if (process.platform !== 'win32') return;
+  try {
+    const user = process.env.USERDOMAIN && process.env.USERNAME
+      ? `${process.env.USERDOMAIN}\${process.env.USERNAME}`
+      : (process.env.USERNAME || '');
+    if (!user) return;
+    spawnSync('icacls.exe', [target, '/inheritance:r', '/grant:r', `${user}:(F)`, 'SYSTEM:(F)', 'Administrators:(F)'], {
+      windowsHide: true,
+      timeout: 5000,
+      stdio: 'ignore',
+    });
+  } catch {}
+}
 
 export const DEFAULT_CONNECT_ORIGIN = 'https://toolsenabled.ai';
 const DEVICE_TOKEN = /^dt_[A-Za-z0-9_-]{40,60}$/;
@@ -42,12 +73,13 @@ const fail = (code, message) => { throw new ConnectPairingError(code, message); 
 export function connectStateDir(env = process.env, platform = process.platform) {
   const configured = env.TEHARNESS_CONNECT_STATE_DIR || env.TESI_CONNECT_STATE_DIR;
   if (configured) return configured;
+  const home = effectiveUserHomeDir(env);
   const legacyAppDir = ['TE', 'SI'].join('');
-  if (platform === 'darwin') return path.join(os.homedir(), 'Library', 'Application Support', legacyAppDir, 'Connect');
+  if (platform === 'darwin') return path.join(home, 'Library', 'Application Support', legacyAppDir, 'Connect');
   if (platform === 'win32') {
-    return path.join(env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), legacyAppDir, 'Connect', 'state');
+    return path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), legacyAppDir, 'Connect', 'state');
   }
-  return path.join(os.homedir(), '.local', 'share', 'tesi-connect');
+  return path.join(home, '.local', 'share', 'tesi-connect');
 }
 
 /** One exact origin: https, or http on a literal loopback address (tests and self-hosting on one box). */
@@ -77,8 +109,14 @@ export function privateWrite(file, text) {
   } finally {
     fs.closeSync(fd);
   }
-  fs.renameSync(tmp, file);
+  try {
+    renameWithRetrySync(tmp, file);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
   if (process.platform !== 'win32') fs.chmodSync(file, 0o600);
+  else tightenWindowsAclBestEffort(file);
 }
 
 function readJsonFile(file) {

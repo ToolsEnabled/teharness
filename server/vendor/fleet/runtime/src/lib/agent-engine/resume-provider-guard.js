@@ -33,6 +33,12 @@
 const PROVIDER_DISPLAY_NAMES = Object.freeze({
   claude: 'Claude',
   codex: 'Codex',
+  gemini: 'Gemini',
+  agy: 'Antigravity',
+  antigravity: 'Antigravity',
+  grok: 'Grok',
+  opencode: 'OpenCode',
+  pi: 'Pi',
   local: 'the local model',
 });
 

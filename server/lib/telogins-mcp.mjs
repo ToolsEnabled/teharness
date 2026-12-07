@@ -1,6 +1,19 @@
 import readline from 'node:readline';
-import path from 'node:path';
 import { createLocalTeloginsStore } from './telogins-local.mjs';
+import { userStateDirectory } from './state-migration.mjs';
+
+const AGY_MODEL_EFFORT_SUFFIX_RE = /^(gemini-(?:4-(?:neon|carbon|hydrogen|argon|pro|flash)|3(?:\.8-pro|-1-pro|\.1-pro|\.8-flash|-flash|\.0-flash)|pro-orchestrator(?:-(?:neon|carbon|argon))?))-(?:low|medium|high|xhigh|max|minimal|ultra)$/i;
+const LEGACY_AGY_MODEL_ALIASES = Object.freeze({
+  'gemini-4-pro': 'gemini-4-carbon',
+  'gemini-3.8-pro': 'gemini-4-carbon',
+  'gemini-3-1-pro': 'gemini-4-carbon',
+  'gemini-3.1-pro': 'gemini-4-carbon',
+  'gemini-4-flash': 'gemini-4-hydrogen',
+  'gemini-3.8-flash': 'gemini-4-hydrogen',
+  'gemini-3-flash': 'gemini-4-hydrogen',
+  'gemini-3.0-flash': 'gemini-4-hydrogen',
+  'gemini-pro-orchestrator-carbon': 'gemini-pro-orchestrator',
+});
 
 export const TELOGINS_TOOLS = Object.freeze([
   { name: 'telogins_presented_models', description: 'List models currently available to a lead or worker without exposing credentials.',
@@ -20,7 +33,14 @@ export function createTeloginsMcpHandler(store) {
         creditsAllowed, quotaWindows }) => ({ id, provider, enabled, health, planType, roleGrant, lastResort, creditsAllowed, quotaWindows })) };
     }
     if (name === 'telogins_select_seat') {
-      const model = store.presentAvailableModels(args).find(row => row.model === args.model);
+      const requested = String(args.model || '').trim();
+      const requestedLower = requested.toLowerCase();
+      const presented = store.presentAvailableModels(args);
+      const suffixedMatch = AGY_MODEL_EFFORT_SUFFIX_RE.exec(requested);
+      const rawBase = suffixedMatch ? suffixedMatch[1].toLowerCase() : requestedLower;
+      const aliasedBase = LEGACY_AGY_MODEL_ALIASES[rawBase] || (suffixedMatch ? rawBase : null);
+      const model = presented.find(row => row.model === requested || row.model.toLowerCase() === requestedLower)
+        || (aliasedBase ? presented.find(row => row.model.toLowerCase() === aliasedBase) : null);
       return model ? { ok: true, model: model.model, provider: model.provider, seatId: model.selectedSeatId,
         usingLastResort: model.usingLastResort } : { ok: false, code: 'MODEL_UNAVAILABLE' };
     }
@@ -29,7 +49,7 @@ export function createTeloginsMcpHandler(store) {
 }
 
 export async function serveTeloginsMcp({ store = null, stateDir = null, input = process.stdin, output = process.stdout } = {}) {
-  const local = store || createLocalTeloginsStore({ stateDir: stateDir || process.env.TEHARNESS_STATE_DIR || path.resolve('state') });
+  const local = store || createLocalTeloginsStore({ stateDir: stateDir || process.env.TEHARNESS_STATE_DIR || userStateDirectory() });
   const call = createTeloginsMcpHandler(local);
   const send = value => output.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
   const pending = new Set();

@@ -75,7 +75,7 @@ test('TELogins profiles, role/model grants, reserves, credits and MCP are exact 
   assert.equal(worker.some(x=>x.model==='model-credit'), true); assert.equal(worker.some(x=>x.model==='model-empty'), false);
   store.applyMutation({action:'update',id:'lead-main',enabled:false}); lead = store.presentAvailableModels({role:'lead'});
   assert.equal(lead.find(x=>x.model==='model-lead').selectedSeatId, 'lead-reserve'); assert.equal(lead.find(x=>x.model==='model-lead').usingLastResort, true);
-  const launch = store.launchLogin('lead-reserve'); assert.equal(launch.command, 'codex'); assert.deepEqual(launch.args, ['login']); assert.ok(launch.env.CODEX_HOME.startsWith(launch.profileDir));
+  const launch = store.launchLogin('lead-reserve'); assert.equal(path.basename(launch.command), 'codex'); assert.deepEqual(launch.args, ['login']); assert.ok(launch.env.CODEX_HOME.startsWith(launch.profileDir));
   const call = createTeloginsMcpHandler(store); assert.equal(TELOGINS_TOOLS.length, 3);
   const models = await call('telogins_presented_models',{role:'worker'}); assert.equal(models.ok, true); assert.equal(models.models.some(x=>x.model==='model-credit'), true);
   const health = await call('telogins_accounts_health',{}); assert.equal(health.ok,true); assert.equal(JSON.stringify(health).includes('token'),false);
@@ -88,4 +88,161 @@ test('GUI and TUI expose the complete TEVault and TELogins controls', () => {
   const tui = readFileSync(new URL('../tui/teharness-tui.mjs', import.meta.url),'utf8');
   for (const label of ['Logins','Cards','Tokens &amp; OAuth','Policy &amp; Security','roleGrant','lastResort','creditsAllowed','Probe / Sync']) assert.ok((html+web).includes(label));
   for (const command of ["action === 'add'", "action === 'replace'", "action === 'rm'", "action === 'request'", "['Logins', 'Cards', 'Tokens', 'Policy']", '/logins enroll']) assert.ok(tui.includes(command));
+});
+
+test('TELogins unifies bridge-schema fallbackOnly/catalog.windows/plan note into lastResort, quotaWindows, and planType', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'teharness-d115-schema-'));
+  const store = createLocalTeloginsStore({ stateDir: dir });
+  for (const account of store.getPublicSnapshot().accounts) store.applyMutation({ action: 'update', id: account.id, enabled: false });
+  const upPrimary = store.applyMutation({
+    action: 'upsert',
+    id: 'tl-codex-primary',
+    provider: 'codex',
+    authKind: 'local-cli',
+    label: 'Codex Primary',
+    note: 'pro · ready · 5h 12% 7d 35% used',
+    fallbackOnly: false,
+    catalog: {
+      status: 'ready',
+      remainingPct: 65,
+      windows: {
+        fiveHour: { remainingPct: 88, resetAt: '2026-12-06T00:00:00Z' },
+        sevenDay: { remainingPct: 65, resetAt: '2026-12-10T00:00:00Z' },
+      },
+    },
+  });
+  assert.equal(upPrimary.ok, true);
+  const upReserve = store.applyMutation({
+    action: 'upsert',
+    id: 'tl-codex-reserve',
+    provider: 'codex',
+    authKind: 'local-cli',
+    label: 'Codex Reserve',
+    note: 'plus · ready · 7d 82% used',
+    fallbackOnly: true,
+    catalog: {
+      status: 'ready',
+      remainingPct: 18,
+      windows: {
+        sevenDay: { remainingPct: 18, resetAt: '2026-12-10T01:12:54Z' },
+      },
+    },
+  });
+  assert.equal(upReserve.ok, true);
+
+  const call = createTeloginsMcpHandler(store);
+  const health = await call('telogins_accounts_health', {});
+  assert.equal(health.ok, true);
+  const primary = health.accounts.find((a) => a.id === 'tl-codex-primary');
+  const reserve = health.accounts.find((a) => a.id === 'tl-codex-reserve');
+  assert.equal(primary.planType, 'pro');
+  assert.equal(primary.lastResort, false);
+  assert.equal(primary.quotaWindows.fiveHourPct, 12);
+  assert.equal(primary.quotaWindows.sevenDayPct, 35);
+  assert.equal(primary.quotaWindows.resetAt, '2026-12-10T00:00:00Z');
+  assert.equal(reserve.planType, 'plus');
+  assert.equal(reserve.lastResort, true);
+  assert.equal(reserve.quotaWindows.sevenDayPct, 82);
+  assert.equal(reserve.quotaWindows.resetAt, '2026-12-10T01:12:54Z');
+
+  // Verify reload from disk preserves unified fields and MCP seat selection marks reserve as usingLastResort
+  store.applyMutation({ action: 'update', id: 'tl-codex-primary', enabled: false });
+  store.applyMutation({ action: 'update', id: 'tl-codex-reserve', modelGrants: { 'gpt-test': 'lead' } });
+  const reloaded = createLocalTeloginsStore({ stateDir: dir });
+  const call2 = createTeloginsMcpHandler(reloaded);
+  const seat = await call2('telogins_select_seat', { role: 'lead', model: 'gpt-test' });
+  assert.equal(seat.ok, true);
+  assert.equal(seat.seatId, 'tl-codex-reserve');
+  assert.equal(seat.usingLastResort, true);
+});
+
+test('TELogins user priority (Alt+A reorder & explicit update) always supersedes stale fallbackOnly/lastResort flags', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'teharness-alt-a-prio-'));
+  const store = createLocalTeloginsStore({
+    stateDir: dir,
+    detectCliOnPath: () => ({ installed: true, path: '/usr/bin/claude', version: '1.0.0' }),
+    probeVersionsOnStart: false,
+  });
+  for (const account of store.getPublicSnapshot().accounts) {
+    store.applyMutation({ action: 'update', id: account.id, enabled: false });
+  }
+  assert.equal(store.applyMutation({
+    action: 'upsert',
+    id: 'tl-claude-first',
+    provider: 'claude',
+    authKind: 'local-cli',
+    label: 'Claude First',
+    note: 'max · ready',
+    fallbackOnly: false,
+    catalog: { status: 'ready', remainingPct: 80 },
+  }).ok, true);
+  assert.equal(store.applyMutation({
+    action: 'upsert',
+    id: 'tl-claude-second',
+    provider: 'claude',
+    authKind: 'local-cli',
+    label: 'Claude Second',
+    note: 'pro · ready',
+    fallbackOnly: true,
+    catalog: { status: 'ready', remainingPct: 95 },
+  }).ok, true);
+
+  // 1. Explicit update { lastResort: false } must clear BOTH lastResort and fallbackOnly even when fallbackOnly was true
+  assert.equal(store.applyMutation({ action: 'update', id: 'tl-claude-second', lastResort: false }).ok, true);
+  let snap = store.getPublicSnapshot().accounts.find((a) => a.id === 'tl-claude-second');
+  assert.equal(snap.lastResort, false);
+  assert.equal(snap.fallbackOnly, false);
+  assert.equal(snap.priorityUserManaged, true);
+
+  // 2. Subsequent automated bridge upsert with stale fallbackOnly: true must NOT override user-managed priority
+  assert.equal(store.applyMutation({
+    action: 'upsert',
+    id: 'tl-claude-second',
+    provider: 'claude',
+    authKind: 'local-cli',
+    label: 'Claude Second',
+    note: 'pro · ready',
+    fallbackOnly: true,
+    catalog: { status: 'ready', remainingPct: 95 },
+  }).ok, true);
+  snap = store.getPublicSnapshot().accounts.find((a) => a.id === 'tl-claude-second');
+  assert.equal(snap.lastResort, false);
+  assert.equal(snap.fallbackOnly, false);
+
+  // 3. Alt+A reorder moving a last-resort account UP clears stale fallbackOnly/lastResort immediately and promotes it in routing
+  assert.equal(store.applyMutation({ action: 'update', id: 'tl-claude-second', lastResort: true }).ok, true);
+  assert.equal(store.getPublicSnapshot().accounts.find((a) => a.id === 'tl-claude-second').lastResort, true);
+  const reordered = store.applyMutation({
+    action: 'reorder',
+    order: ['tl-claude-second', 'tl-claude-first'],
+    id: 'tl-claude-second',
+    direction: 'up',
+  });
+  assert.equal(reordered.ok, true);
+  snap = store.getPublicSnapshot().accounts.find((a) => a.id === 'tl-claude-second');
+  assert.equal(snap.lastResort, false);
+  assert.equal(snap.fallbackOnly, false);
+  assert.equal(snap.priorityUserManaged, true);
+
+  // 4. Reload from disk preserves priorityUserManaged and routing immediately picks the promoted #1 account
+  const reloaded = createLocalTeloginsStore({
+    stateDir: dir,
+    detectCliOnPath: () => ({ installed: true, path: '/usr/bin/claude', version: '1.0.0' }),
+    probeVersionsOnStart: false,
+  });
+  const picked = reloaded.pickCliAccount('claude', null, 'local');
+  assert.equal(picked.account?.id, 'tl-claude-second');
+  assert.equal(reloaded.applyMutation({
+    action: 'upsert',
+    id: 'tl-claude-second',
+    provider: 'claude',
+    authKind: 'local-cli',
+    label: 'Claude Second',
+    note: 'pro · ready',
+    fallbackOnly: true,
+    catalog: { status: 'ready', remainingPct: 95 },
+  }).ok, true);
+  const afterBridge = reloaded.getPublicSnapshot().accounts.find((a) => a.id === 'tl-claude-second');
+  assert.equal(afterBridge.lastResort, false);
+  assert.equal(afterBridge.fallbackOnly, false);
 });

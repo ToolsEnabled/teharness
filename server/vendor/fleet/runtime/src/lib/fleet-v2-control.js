@@ -1074,7 +1074,7 @@ function createFleetControl({ document, persist, history, rootSessionId, command
       }
       if (action === 'account-select') {
         if (input.nodeId) refuse('FLEET_ACCOUNT_SCOPE_INVALID', 'Account selection sets this hub default for future launches; omit nodeId.');
-        if (!['claude', 'codex', 'grok', 'gemini'].includes(input.provider)) refuse('FLEET_ACCOUNT_PROVIDER_UNSUPPORTED', 'Select a Claude/Codex account or a configured provider API-key route.');
+        if (!['claude', 'codex', 'grok', 'gemini', 'agy', 'antigravity'].includes(input.provider)) refuse('FLEET_ACCOUNT_PROVIDER_UNSUPPORTED', 'Select a Claude/Codex account or a configured provider API-key route.');
         let selected = null;
         if (input.active !== false) {
           if (!accounts) refuse('FLEET_ACCOUNT_SERVICE_UNAVAILABLE', 'Configure the existing account-home service on this Fleet host before selecting an account.');

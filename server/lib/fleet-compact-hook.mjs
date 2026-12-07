@@ -8,7 +8,8 @@
  * Never blocks: always exits 0.
  */
 import fs from 'node:fs';
-import { pathToFileURL } from 'node:url';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export function buildCompactOutput({
   raw = {},
@@ -63,6 +64,10 @@ async function main() {
   process.exit(0);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+const isDirectEntry = process.argv[1] && (() => {
+  try { return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url)); }
+})();
+if (isDirectEntry) {
   main().catch(() => process.exit(0));
 }

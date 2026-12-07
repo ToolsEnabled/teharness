@@ -168,7 +168,8 @@ const removedNotice = (lead) => (lead?.messages || []).some((m) => typeof m.text
 const reconnectLine = (lead) => (lead?.messages || []).some((m) => typeof m.text === 'string' && m.text.includes('to reconnect.'));
 
 // First hub: a lead on the paired computer is mid-turn when the hub shuts down, so restart recovery
-// saves its request as "continue once" (attempt 1) at the head of the queue.
+// detaches the live remote Connect contract cleanly and queues its request as "continue once" (attempt 0,
+// preserving retry budget across planned hub hot-swaps) at the head of the queue.
 async function interruptedPairLead(t) {
   const defer = cleanups(t);
   const broker = await fakeBroker();
@@ -205,7 +206,7 @@ async function interruptedPairLead(t) {
   assert.equal(saved.computerName, NAME);
   assert.equal(saved.queue?.length, 1, 'restart recovery queued the interrupted request');
   assert.equal(saved.queue[0].text, PROMPT);
-  assert.equal(saved.queue[0].attempt, 1);
+  assert.equal(saved.queue[0].attempt, 0);
   assert.equal(removedNotice(saved), false);
   return { broker, dir, leadId, defer };
 }

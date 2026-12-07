@@ -132,14 +132,14 @@ test('End-to-end: zero-telemetry payload audit, HTTP 422 escalate_frontier pushe
         capturedPayloads.push(body);
         if (mockMode === 'escalate422') {
           res.writeHead(422, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, escalate_frontier: true, fail_closed: true, error: { code: 'escalate_frontier', message: 'Escalated by V3.6.0' } }));
+          res.end(JSON.stringify({ ok: false, escalate_frontier: true, fail_closed: true, error: { code: 'escalate_frontier', message: 'Escalated by hosted verification' } }));
           return;
         }
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({
           ok: true,
           offload: true,
-          model: 'teci-v360',
+          model: 'teci-preview',
           task_class: 'verify-draft',
           preview_output: '2.1.0 < 2.1.10',
           usage: { prompt_tokens: 400, completion_tokens: 100, total_tokens: 500 },
@@ -221,14 +221,13 @@ test('End-to-end: zero-telemetry payload audit, HTTP 422 escalate_frontier pushe
     assert.equal(st.activationLayer.autoEscalateBias, 0.03);
     assert.equal(teciUnit1.d_escalate, 0.03);
 
-    // Zero-telemetry payload audit: strictly ONLY the 5 documented request keys
+    // Zero-telemetry payload audit: strictly ONLY the documented request keys (zero user/quota telemetry)
     assert.ok(capturedPayloads.length >= 1);
     for (const payload of capturedPayloads) {
-      assert.deepEqual(
-        Object.keys(payload).sort(),
-        ['contract', 'include_preview_completion', 'max_tokens', 'mode', 'schema'],
-        `unexpected telemetry keys in outbound payload: ${JSON.stringify(Object.keys(payload))}`,
-      );
+      const allowedKeys = new Set(['contract', 'effort', 'include_preview_completion', 'max_tokens', 'mode', 'reasoning_nodes', 'schema']);
+      for (const k of Object.keys(payload)) {
+        assert.equal(allowedKeys.has(k), true, `unexpected telemetry key "${k}" in outbound payload: ${JSON.stringify(Object.keys(payload))}`);
+      }
       const rawStr = JSON.stringify(payload);
       assert.ok(!rawStr.includes('quotaRemainingPct') && !rawStr.includes('d_escalate') && !rawStr.includes('autoEscalateBias'));
     }

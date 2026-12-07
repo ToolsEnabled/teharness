@@ -18,6 +18,17 @@ export const CONTRACT_PREFLIGHT_HOOK = path.resolve(LIB_DIR, '../vendor/fleet/ru
 export const FLEET_COMPACT_HOOK = path.resolve(LIB_DIR, './fleet-compact-hook.mjs');
 
 const PRETOOL_FLEET_MATCHER = 'mcp__.*fleet[._](contract[._](submit|amend)|graph[._]submit)$';
+const PRETOOL_FLEET_MATCHER_AGY = 'call_mcp_tool|mcp_tool|mcp__.*fleet[._](contract[._](submit|amend)|graph[._]submit)$';
+
+function resolveStableReleasePath(filePath) {
+  const match = /^(.*)[/\\]releases[/\\][^/\\]+[/\\](server[/\\].*)$/.exec(String(filePath || ''));
+  if (!match) return filePath;
+  const stable = path.join(match[1], 'current', match[2]);
+  try {
+    if (fs.statSync(stable).isFile()) return stable;
+  } catch {}
+  return filePath;
+}
 
 function shellQuote(value) {
   if (process.platform === 'win32') {
@@ -35,11 +46,12 @@ export function buildCompactHookEntry({
   compactHookPath = FLEET_COMPACT_HOOK,
 } = {}) {
   if (!compactHookPath || !fs.existsSync(compactHookPath)) return null;
+  const resolvedCompact = resolveStableReleasePath(compactHookPath);
   return {
     matcher: 'compact',
     hooks: [{
       type: 'command',
-      command: `${shellQuote(nodePath)} ${shellQuote(compactHookPath)}`,
+      command: `${shellQuote(nodePath)} ${shellQuote(resolvedCompact)}`,
       timeout: 10,
     }],
   };
@@ -56,15 +68,17 @@ export function buildFleetHooksObject({
   compactHookPath = FLEET_COMPACT_HOOK,
   includeCompactHook = true,
 } = {}) {
-  const hookProvider = provider === 'antigravity' || provider === 'agy' ? 'agy' : 'claude';
+  const normProv = String(provider || '').trim().toLowerCase();
+  const hookProvider = normProv === 'antigravity' || normProv === 'agy' || normProv === 'gemini' ? 'agy' : 'claude';
   const hooks = {};
 
   if (contractPreflightPath && fs.existsSync(contractPreflightPath)) {
+    const resolvedPreflight = resolveStableReleasePath(contractPreflightPath);
     hooks.PreToolUse = [{
-      matcher: PRETOOL_FLEET_MATCHER,
+      matcher: hookProvider === 'agy' ? PRETOOL_FLEET_MATCHER_AGY : PRETOOL_FLEET_MATCHER,
       hooks: [{
         type: 'command',
-        command: `${shellQuote(nodePath)} ${shellQuote(contractPreflightPath)} --mode hook --provider ${hookProvider}`,
+        command: `${shellQuote(nodePath)} ${shellQuote(resolvedPreflight)} --mode hook --provider ${hookProvider}`,
         timeout: 15,
       }],
     }];

@@ -688,6 +688,9 @@ try:
     wait_plain('Per Workspace')
     buf = ''
     child.send(' ')
+    wait_plain('Live CLI')
+    buf = ''
+    child.send('y')
     wait_plain('LIVE CLI')
 
     # 4. Open /accounts ONCE and verify in-place toggle of account ON -> OFF without reopening!

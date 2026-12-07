@@ -21,8 +21,13 @@ export function computerRuntimeDir(cardId, opts = {}) {
     ? String(uid)
     : String(env?.USERNAME || env?.USER || 'user').replace(/[^A-Za-z0-9._-]/g, '_');
   const tmpRuntime = path.join(os.tmpdir(), `teharness-runtime-${fallbackSuffix}`);
+  const strictRuntime = env?.TEHARNESS_STRICT_RUNTIME_DIR === '1';
   let base = env?.XDG_RUNTIME_DIR || '';
-  if (platform === 'linux') {
+  if (strictRuntime) {
+    if (!base) {
+      throw new Error('XDG_RUNTIME_DIR is required when TEHARNESS_STRICT_RUNTIME_DIR=1');
+    }
+  } else if (platform === 'linux') {
     try {
       if (!base || !fs.statSync(path.join(base, 'bus')).isSocket()) {
         base = uid !== null ? `/run/user/${uid}` : tmpRuntime;

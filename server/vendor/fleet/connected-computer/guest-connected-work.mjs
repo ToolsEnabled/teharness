@@ -4,6 +4,8 @@
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -27,34 +29,48 @@ const AGY_CONNECT_EFFORT_FAMILIES = Object.freeze({
  * Keep Antigravity/Gemini Connect contracts free of `--model *-xhigh --effort medium` conflicts.
  * Returns the original object untouched when no adjustment is needed.
  */
+function clampAgyFamilyEffort(familyEfforts, rawEffort) {
+  let req = typeof rawEffort === 'string' ? rawEffort.trim().toLowerCase() : '';
+  if (req === 'minimal') req = 'low';
+  if (req === 'max' || req === 'ultra') req = 'xhigh';
+  if (familyEfforts.includes(req)) return req;
+  if (req === 'xhigh' && familyEfforts.includes('high')) return 'high';
+  return familyEfforts.includes('high') ? 'high' : familyEfforts[0];
+}
+
 export function normalizeConnectWorkContract(contract) {
   if (!contract || typeof contract !== 'object' || Array.isArray(contract)) return contract;
   const prov = String(contract.provider || '').trim().toLowerCase();
-  if (prov !== 'gemini' && prov !== 'antigravity') return contract;
+  if (prov !== 'gemini' && prov !== 'antigravity' && prov !== 'agy') return contract;
+  const normProv = prov === 'agy' ? 'antigravity' : contract.provider;
   const model = typeof contract.model === 'string' ? contract.model.trim() : '';
-  if (!model) return contract;
+  if (!model) {
+    return normProv !== contract.provider ? { ...contract, provider: normProv } : contract;
+  }
   const suffix = AGY_CONNECT_EFFORT_SUFFIX_RE.exec(model);
   if (suffix) {
-    const alignedEffort = suffix[2].toLowerCase();
-    if (contract.vendorEffort === alignedEffort && contract.model === model) return contract;
-    return { ...contract, model, vendorEffort: alignedEffort };
+    const baseKey = suffix[1].toLowerCase();
+    const familyEfforts = Object.hasOwn(AGY_CONNECT_EFFORT_FAMILIES, baseKey) ? AGY_CONNECT_EFFORT_FAMILIES[baseKey] : null;
+    const alignedEffort = familyEfforts ? clampAgyFamilyEffort(familyEfforts, suffix[2]) : suffix[2].toLowerCase();
+    const normalizedModel = familyEfforts ? `${baseKey}-${alignedEffort}` : model;
+    if (contract.provider === normProv && contract.vendorEffort === alignedEffort && contract.model === normalizedModel) return contract;
+    return { ...contract, provider: normProv, model: normalizedModel, vendorEffort: alignedEffort };
   }
   if (/^gemini-pro-orchestrator(?:$|-)/i.test(model)) {
-    if (contract.vendorEffort === undefined && contract.model === model) return contract;
-    const next = { ...contract, model };
+    if (contract.provider === normProv && contract.vendorEffort === undefined && contract.model === model) return contract;
+    const next = { ...contract, provider: normProv, model };
     delete next.vendorEffort;
     return next;
   }
   const lowerModel = model.toLowerCase();
   const familyEfforts = Object.hasOwn(AGY_CONNECT_EFFORT_FAMILIES, lowerModel) ? AGY_CONNECT_EFFORT_FAMILIES[lowerModel] : null;
   if (familyEfforts) {
-    const req = typeof contract.vendorEffort === 'string' ? contract.vendorEffort.trim().toLowerCase() : '';
-    const eff = familyEfforts.includes(req) ? req : 'high';
-    const fullModel = `${model}-${eff}`;
-    if (contract.model === fullModel && contract.vendorEffort === eff) return contract;
-    return { ...contract, model: fullModel, vendorEffort: eff };
+    const eff = clampAgyFamilyEffort(familyEfforts, contract.vendorEffort);
+    const fullModel = `${lowerModel}-${eff}`;
+    if (contract.provider === normProv && contract.model === fullModel && contract.vendorEffort === eff) return contract;
+    return { ...contract, provider: normProv, model: fullModel, vendorEffort: eff };
   }
-  return contract;
+  return normProv !== contract.provider ? { ...contract, provider: normProv } : contract;
 }
 
 function resolveLocalSibling(relFromTree) {
@@ -374,6 +390,10 @@ export async function runWorkerMcpMux({
       }
       const servedBefore = mux.activeCount();
       mux.onPush(frame);
+      if (kind === 'mux.close') {
+        stop(frame.reason || 'mux_close');
+        return;
+      }
       if (kind === 'mcp.frame' && adoptOrphanChannels && mux.activeCount() > 0) clearTimeout(idleTimer);
       const idleNow = adoptOrphanChannels
         ? kind === 'mcp.close' && mux.activeCount() < servedBefore && mux.activeCount() === 0
@@ -659,7 +679,8 @@ export function isCliEntrypoint(argv1, metaUrl) {
 }
 
 export function resolveStableSelfScript(resolvedPath = path.resolve(MODULE_DIR, 'guest-connected-work.mjs')) {
-  const m = String(resolvedPath).match(/^(.*\/(?:releases|products))\/([0-9a-f]{64})\/(tree\/connected-computer\/guest-connected-work\.mjs)$/);
+  const raw = String(resolvedPath || '');
+  const m = raw.match(/^(.*\/(?:releases|products))\/([0-9a-f]{64})\/(tree\/connected-computer\/guest-connected-work\.mjs)$/);
   if (m) {
     const viaCurrent = path.join(m[1], 'current', m[3]);
     try {
@@ -670,6 +691,13 @@ export function resolveStableSelfScript(resolvedPath = path.resolve(MODULE_DIR, 
         }
         return viaCurrent;
       }
+    } catch { /* fallback to resolvedPath */ }
+  }
+  const thMatch = /^(.*)[/\\]releases[/\\][^/\\]+[/\\](.+)$/.exec(raw);
+  if (thMatch) {
+    const viaCurrent = path.join(thMatch[1], 'current', thMatch[2]);
+    try {
+      if (fs.statSync(viaCurrent).isFile()) return viaCurrent;
     } catch { /* fallback to resolvedPath */ }
   }
   return resolvedPath;
@@ -836,6 +864,7 @@ export function createGuestWorkTransport({
   knowledgePolicy = undefined,
   stateDir = null,
   knowledgeCatalogFile = null,
+  muxReadyTimeoutMs = undefined,
 } = {}) {
   const base = new URL(brokerUrl);
   if (base.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)
@@ -846,6 +875,11 @@ export function createGuestWorkTransport({
   const cleanAccountId = typeof accountId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(accountId.trim())
     ? accountId.trim()
     : null;
+  const envMuxReadyTimeout = Number(process.env.TEHARNESS_MUX_READY_TIMEOUT_MS);
+  const rawMuxReadyTimeout = Number.isFinite(Number(muxReadyTimeoutMs))
+    ? Number(muxReadyTimeoutMs)
+    : (Number.isFinite(envMuxReadyTimeout) && envMuxReadyTimeout > 0 ? envMuxReadyTimeout : 10_000);
+  const effectiveMuxReadyTimeoutMs = Math.min(30_000, Math.max(500, Math.trunc(rawMuxReadyTimeout)));
 
   function readToken() {
     if (typeof explicitToken === 'string' && explicitToken.trim()) {
@@ -922,35 +956,194 @@ export function createGuestWorkTransport({
     }
   }
 
-  async function subscribeEvents({pairId, runId, spaceIdOverride, accountIdOverride, onFrame, signal} = {}) {
+  async function subscribeEvents({
+    pairId,
+    runId,
+    spaceIdOverride,
+    accountIdOverride,
+    onFrame,
+    signal,
+    reconnectInitialDelayMs = 250,
+    reconnectMaxDelayMs = 5000,
+    reconnectMaxFailures = 8,
+    reconnectMaxRapidEmpty = 6,
+  } = {}) {
     if (!PAIR_RE.test(pairId || '') || typeof runId !== 'string' || !runId || typeof onFrame !== 'function') {
       fail('work_request_invalid');
     }
     if (pairAllow && !pairAllow.has(pairId)) fail('device_workspace_not_attached');
-    const token = readToken();
     const effectiveSpace = spaceIdOverride !== undefined ? spaceIdOverride : spaceId;
-    const response = await fetchImpl(new URL('/v1/device/events', base), {
-      method: 'POST',
-      redirect: 'error',
-      headers: authHeaders(token, accountIdOverride),
-      body: JSON.stringify({
-        pairId,
-        runId,
-        ...(effectiveSpace ? {spaceId: effectiveSpace} : {}),
-      }),
-      signal,
+    const eventsUrl = new URL('/v1/device/events', base);
+    const payload = JSON.stringify({
+      pairId,
+      runId,
+      ...(effectiveSpace ? {spaceId: effectiveSpace} : {}),
     });
-    if (!response.ok) {
-      let errCode = 'device_unavailable';
-      try {
-        const body = await response.json();
-        if (typeof body?.error === 'string') errCode = body.error;
-      } catch {}
-      fail(errCode);
+    const TERMINAL_STATUSES = new Set([401, 403, 404, 410]);
+    const TERMINAL_CODES = new Set([
+      'unauthorized',
+      'device_not_found',
+      'run_closed',
+      'run_ended',
+      'unsupported',
+      'work_request_invalid',
+      'vm_capability_unavailable',
+      'device_workspace_not_attached',
+      'redirect_not_allowed',
+    ]);
+    const useNativeHttp = fetchImpl === globalThis.fetch
+      && (eventsUrl.protocol === 'http:' || eventsUrl.protocol === 'https:');
+
+    function makeStatusError(code, status) {
+      const err = new Error(code || 'device_unavailable');
+      err.code = code || 'device_unavailable';
+      err.status = status;
+      err.terminal = TERMINAL_STATUSES.has(status) || TERMINAL_CODES.has(err.code);
+      return err;
     }
-    const done = (async () => {
+
+    function openStreamNative() {
+      return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          const abortErr = new Error('aborted');
+          abortErr.name = 'AbortError';
+          return reject(abortErr);
+        }
+        const token = readToken();
+        const bodyBuf = Buffer.from(payload, 'utf8');
+        const mod = eventsUrl.protocol === 'https:' ? https : http;
+        let settled = false;
+        let activeRes = null;
+        const req = mod.request(eventsUrl, {
+          method: 'POST',
+          headers: {
+            ...authHeaders(token, accountIdOverride),
+            'content-length': String(bodyBuf.length),
+          },
+          timeout: 0,
+        });
+        req.setTimeout(0);
+        const onAbort = () => {
+          try { req.destroy(); } catch {}
+          try { activeRes?.destroy(); } catch {}
+          if (!settled) {
+            settled = true;
+            const abortErr = new Error('aborted');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          }
+        };
+        const cleanup = () => {
+          signal?.removeEventListener('abort', onAbort);
+          try { activeRes?.destroy(); } catch {}
+          try { req.destroy(); } catch {}
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        req.on('socket', (sock) => {
+          try { sock.setKeepAlive(true, 30_000); } catch {}
+          try { sock.setTimeout(0); } catch {}
+        });
+        req.on('error', (err) => {
+          if (!settled) {
+            settled = true;
+            signal?.removeEventListener('abort', onAbort);
+            reject(err);
+          }
+        });
+        req.on('response', (res) => {
+          activeRes = res;
+          res.setTimeout?.(0);
+          const status = Number(res.statusCode || 0);
+          if (status >= 300 && status < 400) {
+            settled = true;
+            cleanup();
+            reject(makeStatusError('redirect_not_allowed', status));
+            return;
+          }
+          if (status < 200 || status >= 300) {
+            const chunks = [];
+            let size = 0;
+            res.on('data', (c) => {
+              if (size < 8192) {
+                chunks.push(Buffer.from(c));
+                size += c.length;
+              }
+            });
+            res.on('end', () => {
+              let errCode = 'device_unavailable';
+              try {
+                const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                if (typeof parsed?.error === 'string') errCode = parsed.error;
+              } catch {}
+              settled = true;
+              cleanup();
+              reject(makeStatusError(errCode, status));
+            });
+            res.on('error', () => {
+              if (!settled) {
+                settled = true;
+                cleanup();
+                reject(makeStatusError('device_unavailable', status));
+              }
+            });
+            return;
+          }
+          settled = true;
+          resolve({ stream: res, cleanup });
+        });
+        req.end(bodyBuf);
+      });
+    }
+
+    async function openStreamFetch() {
+      const token = readToken();
+      const response = await fetchImpl(eventsUrl, {
+        method: 'POST',
+        redirect: 'error',
+        headers: authHeaders(token, accountIdOverride),
+        body: payload,
+        signal,
+      });
+      if (!response.ok) {
+        let errCode = 'device_unavailable';
+        try {
+          const body = await response.json();
+          if (typeof body?.error === 'string') errCode = body.error;
+        } catch {}
+        throw makeStatusError(errCode, Number(response.status || 0));
+      }
+      return {
+        stream: response.body,
+        cleanup: () => {
+          try { response.body?.cancel?.(); } catch {}
+        },
+      };
+    }
+
+    const openOnce = () => (useNativeHttp ? openStreamNative() : openStreamFetch());
+
+    function sleepAbortable(ms) {
+      if (signal?.aborted || ms <= 0) return Promise.resolve();
+      return new Promise((resolve) => {
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        timer.unref?.();
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+
+    async function pumpStream(stream) {
+      const startedAt = Date.now();
+      let framesReceived = 0;
       let pending = Buffer.alloc(0);
-      for await (const chunk of response.body) {
+      for await (const chunk of stream) {
+        if (signal?.aborted) break;
         pending = Buffer.concat([pending, Buffer.from(chunk)]);
         for (;;) {
           const nl = pending.indexOf(10);
@@ -958,12 +1151,87 @@ export function createGuestWorkTransport({
           if (nl > MAX_RESPONSE_BYTES) fail('device_response_size');
           const line = pending.subarray(0, nl).toString('utf8').trim();
           pending = pending.subarray(nl + 1);
-          if (line) onFrame(JSON.parse(line));
+          if (line) {
+            framesReceived += 1;
+            onFrame(JSON.parse(line));
+            if (signal?.aborted) return { framesReceived, durationMs: Date.now() - startedAt };
+          }
         }
         if (pending.length > MAX_RESPONSE_BYTES) fail('device_response_size');
       }
-      const tail = pending.toString('utf8').trim();
-      if (tail) onFrame(JSON.parse(tail));
+      if (!signal?.aborted) {
+        const tail = pending.toString('utf8').trim();
+        if (tail) {
+          framesReceived += 1;
+          onFrame(JSON.parse(tail));
+        }
+      }
+      return { framesReceived, durationMs: Date.now() - startedAt };
+    }
+
+    const initial = await openOnce();
+    const initialDelay = Math.max(10, Number(reconnectInitialDelayMs) || 250);
+    const maxDelay = Math.max(initialDelay, Number(reconnectMaxDelayMs) || 5000);
+    const maxFailures = Math.max(0, Number.isFinite(Number(reconnectMaxFailures)) ? Number(reconnectMaxFailures) : 8);
+    const maxRapidEmpty = Math.max(1, Number.isFinite(Number(reconnectMaxRapidEmpty)) ? Number(reconnectMaxRapidEmpty) : 6);
+
+    const RECONNECT_TERMINAL_STATUSES = new Set([401, 403, 410]);
+    const RECONNECT_TERMINAL_CODES = new Set([
+      'unauthorized',
+      'run_closed',
+      'run_ended',
+      'unsupported',
+      'work_request_invalid',
+      'vm_capability_unavailable',
+      'device_workspace_not_attached',
+      'redirect_not_allowed',
+    ]);
+    const done = (async () => {
+      let current = initial;
+      let consecutiveFailures = 0;
+      let consecutiveRapidEmpty = 0;
+      for (;;) {
+        let pumpErr = null;
+        let stats = { framesReceived: 0, durationMs: 0 };
+        try {
+          stats = await pumpStream(current.stream);
+        } catch (err) {
+          pumpErr = err;
+        } finally {
+          current.cleanup();
+        }
+        if (signal?.aborted) return;
+        if (pumpErr?.code === 'device_response_size') throw pumpErr;
+        if (!pumpErr && (stats.framesReceived > 0 || stats.durationMs >= 1000)) {
+          consecutiveFailures = 0;
+          consecutiveRapidEmpty = 0;
+        } else if (!pumpErr) {
+          consecutiveRapidEmpty += 1;
+          if (consecutiveRapidEmpty >= maxRapidEmpty) return;
+        }
+        if (maxFailures <= 0) return;
+
+        let reconnected = null;
+        while (!signal?.aborted) {
+          const delayMs = Math.min(maxDelay, initialDelay * (2 ** Math.min(consecutiveFailures, 6)));
+          await sleepAbortable(delayMs);
+          if (signal?.aborted) return;
+          try {
+            reconnected = await openOnce();
+            break;
+          } catch (err) {
+            if (signal?.aborted || err?.name === 'AbortError') return;
+            if (RECONNECT_TERMINAL_STATUSES.has(err?.status) || RECONNECT_TERMINAL_CODES.has(err?.code)) return;
+            consecutiveFailures += 1;
+            if (consecutiveFailures >= maxFailures) return;
+          }
+        }
+        if (!reconnected || signal?.aborted) {
+          reconnected?.cleanup?.();
+          return;
+        }
+        current = reconnected;
+      }
     })();
     done.catch(() => {});
     return {done};
@@ -1057,19 +1325,36 @@ export function createGuestWorkTransport({
     });
   };
 
-  // Resolves false, or { ready: true, pid } once the child reports it is subscribed.
-  async function spawnDetachedWorkerMux({ pairId, runId, spaceIdOverride, accountIdOverride, fence, instanceRootOverride = null, catalog = null, scope = null, adopt = false, maxLifetimeMs = null, ownerPid = null, reportDir = null }) {
+  const NON_RETRYABLE_MUX_ERRORS = new Set([
+    'device_revoked',
+    'device_binding',
+    'device_workspace_not_attached',
+    'unauthorized',
+    'account_scope',
+    'connect_not_enabled',
+    'loopback_broker_required',
+  ]);
+
+  // Single attempt to start a detached reverse-MCP mux child and wait for {"ready":true}.
+  async function spawnDetachedWorkerMuxOnce({ pairId, runId, spaceIdOverride, accountIdOverride, fence, instanceRootOverride = null, catalog = null, scope = null, adopt = false, maxLifetimeMs = null, ownerPid = null, reportDir = null }, readyTimeoutMs) {
     let catalogFile = null;
+    let catalogDir = null;
+    const cleanupCatalogDir = () => {
+      if (!catalogDir) return;
+      try { fs.rmSync(catalogDir, { recursive: true, force: true }); } catch {}
+      catalogDir = null;
+    };
     if (catalog && typeof catalog === 'object') {
       // Hand the hub-resolved per-workspace catalog to the detached mux through a private one-shot file
       // (0700 dir, 0600 file); the child reads and removes it before it subscribes.
       try {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-mux-'));
-        if (process.platform !== 'win32') fs.chmodSync(dir, 0o700);
-        catalogFile = path.join(dir, 'catalog.json');
+        catalogDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-mux-'));
+        if (process.platform !== 'win32') fs.chmodSync(catalogDir, 0o700);
+        catalogFile = path.join(catalogDir, 'catalog.json');
         fs.writeFileSync(catalogFile, JSON.stringify({ mcpServers: catalog, scope: scope || null }), { mode: 0o600, flag: 'wx' });
       } catch {
-        return false;
+        cleanupCatalogDir();
+        return { ready: false, retryable: false, detail: 'catalog_write_failed' };
       }
     }
     const muxArgs = [
@@ -1102,26 +1387,31 @@ export function createGuestWorkTransport({
     try {
       child = spawnImpl(command, muxArgs, {
         detached: true,
-        stdio: ['ignore', 'pipe', 'ignore'],
+        stdio: ['ignore', 'pipe', 'pipe'],
         env: childEnv,
         windowsHide: true,
       });
-    } catch {
-      return false;
+    } catch (err) {
+      cleanupCatalogDir();
+      return { ready: false, retryable: false, detail: String(err?.code || err?.message || 'spawn_failed').slice(0, 80) };
     }
     return new Promise((resolve) => {
       let buf = '';
+      let errBuf = '';
       let settled = false;
+      let timedOut = false;
       const alive = () => child.exitCode === null && child.signalCode === null;
-      const finish = (ready) => {
+      const finish = (ready, failReason = null) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         child.stdout?.removeListener('data', onData);
+        child.stderr?.removeListener('data', onErr);
         child.removeListener('error', onExit);
         child.removeListener('exit', onExit);
         child.removeListener('close', onExit);
         try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
         if (ready) {
           try { child.unref(); } catch {}
           detachedMuxChildren.set(runId, child);
@@ -1134,12 +1424,23 @@ export function createGuestWorkTransport({
             child.once('exit', onDone);
             child.once('close', onDone);
           });
-        } else {
-          try { child.kill(); } catch {}
+          resolve({ ready: true, pid: Number.isSafeInteger(child.pid) ? child.pid : null });
+          return;
         }
-        resolve(ready ? { ready: true, pid: Number.isSafeInteger(child.pid) ? child.pid : null } : false);
+        cleanupCatalogDir();
+        try { child.kill('SIGTERM'); } catch {}
+        if (timedOut) {
+          setTimeout(() => { try { if (alive()) child.kill('SIGKILL'); } catch {} }, 1500).unref?.();
+        }
+        const errCode = errBuf.trim().split(/\s+/)[0] || '';
+        const detail = failReason || errCode || (timedOut ? `timeout_${readyTimeoutMs}ms` : 'exited_before_ready');
+        const retryable = !NON_RETRYABLE_MUX_ERRORS.has(errCode);
+        resolve({ ready: false, retryable, timedOut, detail });
       };
       const onExit = () => finish(false);
+      const onErr = (chunk) => {
+        if (errBuf.length < 512) errBuf += chunk.toString('utf8');
+      };
       const onData = (chunk) => {
         buf += chunk.toString('utf8');
         while (buf.includes('\n')) {
@@ -1151,7 +1452,7 @@ export function createGuestWorkTransport({
           try {
             parsed = JSON.parse(line);
           } catch {
-            finish(false);
+            finish(false, 'invalid_ready_json');
             return;
           }
           if (parsed?.ready === true) {
@@ -1159,18 +1460,39 @@ export function createGuestWorkTransport({
             return;
           }
           if (parsed && typeof parsed === 'object') {
-            finish(false);
+            finish(false, 'ready_false');
             return;
           }
         }
       };
-      const timer = setTimeout(() => finish(false), 2000);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        finish(false, `timeout_${readyTimeoutMs}ms`);
+      }, readyTimeoutMs);
       timer.unref?.();
       child.once('error', onExit);
       child.once('exit', onExit);
       child.once('close', onExit);
       child.stdout?.on('data', onData);
+      child.stderr?.on('data', onErr);
     });
+  }
+
+  // Resolves false, or { ready: true, pid } once the child reports it is subscribed.
+  // Uses a CPU-load-tolerant ready budget (default 10s) and one bounded retry on transient startup failure.
+  async function spawnDetachedWorkerMux(opts) {
+    const first = await spawnDetachedWorkerMuxOnce(opts, effectiveMuxReadyTimeoutMs);
+    if (first.ready) return { ready: true, pid: first.pid };
+    if (!first.retryable) return false;
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, 200);
+      t.unref?.();
+    });
+    const retryTimeoutMs = first.timedOut
+      ? Math.max(3000, Math.min(effectiveMuxReadyTimeoutMs, 6000))
+      : effectiveMuxReadyTimeoutMs;
+    const second = await spawnDetachedWorkerMuxOnce(opts, retryTimeoutMs);
+    return second.ready ? { ready: true, pid: second.pid } : false;
   }
 
   const contractScopeFile = stateDir ? path.join(stateDir, 'fleet-contract-knowledge-scope.json') : null;
@@ -1453,13 +1775,24 @@ export function createGuestWorkTransport({
         return {bundles: [], complete: true};
       }
       const fence = fencedFolderOverride !== undefined ? fencedFolderOverride : fencedFolder;
+      const contract = args?.contract;
+      if (method === 'submit' && contract?.provider === 'claude' && contract.claudeSeatRefs?.length) {
+        // Earlier devices accept this contract but silently ignore its account selection.
+        const options = await request('work', {
+          method: 'options', args: {request: {provider: 'claude'}},
+          ...(fence ? {fencedFolder: fence} : {}),
+        }, pairId, {timeoutMs, spaceIdOverride, accountIdOverride});
+        if (options?.claudeSeatRouting !== 1) {
+          fail('claude_seat_routing_unavailable', 'This computer cannot select the Claude subscription enabled in Alt+A. Update Connect or choose a computer with subscription routing.');
+        }
+      }
       let mcpServers;
       let mcpRunId;
       let knowledgeMiss = null;
       const callerChoseRun = typeof args?.mcpRunId === 'string';
       const callerSuppressed = Boolean(args) && args.mcpRunId === null;
       const isWin32GeminiSubmit = method === 'submit'
-        && (args?.contract?.provider === 'gemini' || args?.contract?.provider === 'antigravity')
+        && (args?.contract?.provider === 'gemini' || args?.contract?.provider === 'antigravity' || args?.contract?.provider === 'agy')
         && remoteMcpCapabilities?.gemini !== true
         && registryFile
         && (() => {

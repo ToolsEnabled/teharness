@@ -46,9 +46,9 @@ export function resolveFrontierModelRates(lead = null, providerHint = null) {
   const provider = String(providerHint || lead?.provider || '').toLowerCase();
   if (/(?:^|[-_.\s])(?:opus|ultra|o1-pro|gpt-[0-9.]+-pro)(?:$|[-_.\s])/.test(model)) return FRONTIER_MODEL_RATES.opus;
   if (/(?:^|[-_.\s])(?:astra|o3)(?:$|[-_.\s])/.test(model)) return FRONTIER_MODEL_RATES.astra;
-  if (/(?:^|[-_.\s])(?:haiku|luna|mini|flash|nano)(?:$|[-_.\s])/.test(model)) return FRONTIER_MODEL_RATES.fast;
+  if (/(?:^|[-_.\s])(?:haiku|luna|mini|flash|nano|argon)(?:$|[-_.\s])/.test(model)) return FRONTIER_MODEL_RATES.fast;
   if (/(?:^|[-_.\s])(?:sol|codex|gpt-6|gpt-5)/.test(model) || provider === 'codex') return FRONTIER_MODEL_RATES.sol;
-  if (/(?:^|[-_.\s])(?:neon|gemini)/.test(model) || provider === 'antigravity') return FRONTIER_MODEL_RATES.neon;
+  if (/(?:^|[-_.\s])(?:neon|carbon|hydrogen|gemini)/.test(model) || provider === 'antigravity' || provider === 'agy' || provider === 'gemini') return FRONTIER_MODEL_RATES.neon;
   if (/(?:^|[-_.\s])sonnet(?:$|[-_.\s])/.test(model) || provider === 'claude') return FRONTIER_MODEL_RATES.sonnet;
   if (/(?:^|[-_.\s])grok/.test(model) || provider === 'grok') return FRONTIER_MODEL_RATES.grok;
   return FRONTIER_MODEL_RATES.default;

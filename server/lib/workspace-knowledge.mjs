@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { effectiveUserHomeDir, nonSeatXdgDir } from './state-migration.mjs';
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,120}$/;
 const DOCUMENT_MAGIC = '# Knowledge living document v1\n\n';
@@ -193,8 +194,8 @@ function isExistingFile(candidate) {
 // (numeric-aware) wins, so an upgrade installed next to the previous one is the one used.
 export function discoverLocalKnowledgeInstall({ env = process.env, homeDir } = {}) {
   const roots = [];
-  const xdg = typeof env?.XDG_DATA_HOME === 'string' ? env.XDG_DATA_HOME.trim() : '';
-  if (xdg && path.isAbsolute(xdg)) roots.push(path.join(xdg, 'knowledge-mcp'));
+  const xdg = nonSeatXdgDir(env?.XDG_DATA_HOME);
+  if (xdg) roots.push(path.join(xdg, 'knowledge-mcp'));
   const resolvedHome = homeDir !== undefined
     ? homeDir
     : (typeof env?.HOME === 'string' && env.HOME.trim()
@@ -202,7 +203,15 @@ export function discoverLocalKnowledgeInstall({ env = process.env, homeDir } = {
       : (typeof env?.USERPROFILE === 'string' && env.USERPROFILE.trim()
         ? env.USERPROFILE.trim()
         : (env === process.env ? os.homedir() : '')));
-  if (resolvedHome) roots.push(path.join(resolvedHome, '.local', 'share', 'knowledge-mcp'));
+  if (resolvedHome) {
+    if (homeDir === undefined) {
+      const realHome = effectiveUserHomeDir(env);
+      if (realHome && realHome !== resolvedHome) {
+        roots.push(path.join(realHome, '.local', 'share', 'knowledge-mcp'));
+      }
+    }
+    roots.push(path.join(resolvedHome, '.local', 'share', 'knowledge-mcp'));
+  }
   for (const root of [...new Set(roots.map((item) => path.resolve(item)))]) {
     let names;
     try { names = fs.readdirSync(root); } catch { continue; }
@@ -229,11 +238,168 @@ export function defaultHostKnowledgeConfig(env = process.env, { homeDir } = {}) 
 // (knowledgeMode) wins; only an unset choice falls back to the isolation tier's default. Before this, a protected
 // tier (microvm-luks2 / encrypted-folder) forced an EMPTY isolated store even when the operator chose host Knowledge,
 // so the owner's own Personal/Business leads silently lost their Knowledge.
+const SYNC_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+function readKnowledgeRepoDir(configFile) {
+  if (!configFile || !isExistingFile(configFile)) return null;
+  try {
+    const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    if (typeof cfg?.repo === 'string' && cfg.repo.trim() && fs.existsSync(path.join(cfg.repo.trim(), '.git'))) {
+      return path.resolve(cfg.repo.trim());
+    }
+  } catch {}
+  return null;
+}
+
+function fileLastCommitEpoch(repo, relPath) {
+  const out = gitValue(repo, ['log', '-1', '--format=%ct', '--', relPath]);
+  const n = Number(out);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function ensureIndexEntry(repo, slug) {
+  const idxPath = path.join(repo, 'INDEX.md');
+  const line = `- \`${slug}\` (active): Synced project brief\n`;
+  let cur = '';
+  try { cur = fs.readFileSync(idxPath, 'utf8'); } catch {}
+  if (!cur.includes(`\`${slug}\``)) {
+    const next = cur ? (cur.endsWith('\n') ? cur + line : cur + '\n' + line) : `# Knowledge\n\n${line}`;
+    writePrivateFile(idxPath, next, 0o600);
+    return true;
+  }
+  return false;
+}
+
+function commitPathsIfChanged(repo, relPaths, message) {
+  if (!relPaths.length) return false;
+  const status = gitValue(repo, ['status', '--porcelain', '--', ...relPaths]);
+  if (!status) return false;
+  git(repo, ['add', '--', ...relPaths]);
+  git(repo, [
+    '-c', 'user.name=TEHarness Knowledge Sync',
+    '-c', 'user.email=sync@localhost',
+    'commit', '--only', '-m', message, '--', ...relPaths,
+  ]);
+  // Push to local bare origin when configured cleanly (best-effort)
+  try {
+    const originUrl = gitValue(repo, ['config', '--get', 'remote.origin.url']);
+    if (originUrl && !originUrl.includes('://') && fs.existsSync(originUrl)) {
+      git(repo, ['push', 'origin', 'HEAD']);
+    }
+  } catch {}
+  return true;
+}
+
+/**
+ * Selectively synchronize a scoped ("synced") workspace Knowledge repo with Host Knowledge:
+ *   - Global rules (`rules/global.md`) are pulled from host when `inheritGlobalRules !== false`.
+ *   - Allowlisted project slugs (`syncProjects`) sync two-way by latest git commit timestamp
+ *     (never leaking non-allowlisted workspace projects to host, nor unrelated host projects in).
+ */
+export function syncScopedWorkspaceKnowledge({
+  workspaceDir,
+  hostConfigFile = null,
+  inheritGlobalRules = true,
+  syncProjects = [],
+  workspaceName = 'TEHarness Workspace',
+} = {}) {
+  const wsConfig = ensureIsolatedWorkspaceKnowledge(workspaceDir, { workspaceName });
+  const wsRepo = readKnowledgeRepoDir(wsConfig);
+  const hostRepo = readKnowledgeRepoDir(hostConfigFile);
+  if (!wsRepo || !hostRepo) {
+    return {
+      ok: false,
+      synced: false,
+      reason: !hostRepo ? 'host_knowledge_unavailable' : 'workspace_knowledge_unavailable',
+      pulledGlobalRules: false,
+      pulledProjects: [],
+      pushedProjects: [],
+    };
+  }
+  const slugs = [...new Set(
+    (Array.isArray(syncProjects) ? syncProjects : [])
+      .map((s) => String(s || '').trim().toLowerCase())
+      .filter((s) => SYNC_SLUG_RE.test(s))
+  )].slice(0, 64);
+
+  const wsChanged = [];
+  const hostChanged = [];
+  let pulledGlobalRules = false;
+  const pulledProjects = [];
+  const pushedProjects = [];
+
+  if (inheritGlobalRules !== false) {
+    const hostGlobal = path.join(hostRepo, 'rules', 'global.md');
+    const wsGlobal = path.join(wsRepo, 'rules', 'global.md');
+    if (isExistingFile(hostGlobal)) {
+      const hostBytes = fs.readFileSync(hostGlobal, 'utf8');
+      const wsBytes = isExistingFile(wsGlobal) ? fs.readFileSync(wsGlobal, 'utf8') : null;
+      if (wsBytes !== hostBytes) {
+        writePrivateFile(wsGlobal, hostBytes, 0o600);
+        wsChanged.push('rules/global.md');
+        pulledGlobalRules = true;
+      }
+    }
+  }
+
+  for (const slug of slugs) {
+    const rel = `projects/${slug}/brief.md`;
+    const hostBrief = path.join(hostRepo, 'projects', slug, 'brief.md');
+    const wsBrief = path.join(wsRepo, 'projects', slug, 'brief.md');
+    const hasHost = isExistingFile(hostBrief);
+    const hasWs = isExistingFile(wsBrief);
+    if (!hasHost && !hasWs) continue;
+    const hostText = hasHost ? fs.readFileSync(hostBrief, 'utf8') : null;
+    const wsText = hasWs ? fs.readFileSync(wsBrief, 'utf8') : null;
+    if (hasHost && !hasWs) {
+      writePrivateFile(wsBrief, hostText, 0o600);
+      wsChanged.push(rel);
+      if (ensureIndexEntry(wsRepo, slug)) wsChanged.push('INDEX.md');
+      pulledProjects.push(slug);
+    } else if (hasWs && !hasHost) {
+      writePrivateFile(hostBrief, wsText, 0o600);
+      hostChanged.push(rel);
+      if (ensureIndexEntry(hostRepo, slug)) hostChanged.push('INDEX.md');
+      pushedProjects.push(slug);
+    } else if (hostText !== wsText) {
+      const hostTs = fileLastCommitEpoch(hostRepo, rel) || Math.floor(fs.statSync(hostBrief).mtimeMs / 1000);
+      const wsTs = fileLastCommitEpoch(wsRepo, rel) || Math.floor(fs.statSync(wsBrief).mtimeMs / 1000);
+      if (wsTs > hostTs) {
+        writePrivateFile(hostBrief, wsText, 0o600);
+        hostChanged.push(rel);
+        if (ensureIndexEntry(hostRepo, slug)) hostChanged.push('INDEX.md');
+        pushedProjects.push(slug);
+      } else {
+        writePrivateFile(wsBrief, hostText, 0o600);
+        wsChanged.push(rel);
+        if (ensureIndexEntry(wsRepo, slug)) wsChanged.push('INDEX.md');
+        pulledProjects.push(slug);
+      }
+    }
+  }
+
+  commitPathsIfChanged(wsRepo, [...new Set(wsChanged)], `Sync scoped workspace Knowledge (${workspaceName})`);
+  commitPathsIfChanged(hostRepo, [...new Set(hostChanged)], `Sync allowlisted projects from workspace ${workspaceName}`);
+
+  return {
+    ok: true,
+    synced: true,
+    at: new Date().toISOString(),
+    pulledGlobalRules,
+    pulledProjects,
+    pushedProjects,
+    allowlistedProjects: slugs,
+  };
+}
+
+// Precedence (2026-12-05): a fenced folder (family/customer) is always isolated; then an explicit operator choice
+// (knowledgeMode: host | synced | isolated) wins; only an unset choice falls back to host (default) or isolated.
 export function workspaceKnowledgeMode(workspace) {
   if (!workspace || typeof workspace !== 'object') return 'host';
   if (workspace.fencedFolder) return 'isolated';
-  if (workspace.knowledgeMode === 'host') return 'host';
-  if (workspace.knowledgeMode === 'isolated' || workspace.isolatedKnowledge === true) return 'isolated';
+  const explicit = workspace.policy?.knowledgeMode || workspace.knowledgeMode;
+  if (explicit === 'host' || explicit === 'synced' || explicit === 'isolated') return explicit;
+  if (workspace.isolatedKnowledge === true) return 'isolated';
   if (workspace.isolationMode === 'microvm-luks2' || workspace.isolationMode === 'encrypted-folder') return 'isolated';
   return 'host';
 }
@@ -312,12 +478,28 @@ export function resolveWorkspaceKnowledge({
   const configFile = ensure
     ? ensureIsolatedWorkspaceKnowledge(dir, { workspaceName: workspace?.name || `Workspace ${id}` })
     : path.join(dir, 'config.json');
+  let syncResult = null;
+  if (mode === 'synced' && ensure && resolvedHost) {
+    try {
+      syncResult = syncScopedWorkspaceKnowledge({
+        workspaceDir: dir,
+        hostConfigFile: resolvedHost,
+        inheritGlobalRules: (workspace?.policy?.knowledgeInheritGlobalRules ?? workspace?.knowledgeInheritGlobalRules) !== false,
+        syncProjects: workspace?.policy?.knowledgeSyncProjects ?? workspace?.knowledgeSyncProjects ?? [],
+        workspaceName: workspace?.name || `Workspace ${id}`,
+      });
+    } catch (err) {
+      syncResult = { ok: false, synced: false, reason: String(err?.message || err) };
+    }
+  }
 
   return {
     workspaceId: id,
-    mode: 'isolated',
+    mode: mode === 'synced' ? 'synced' : 'isolated',
     isolated: true,
-    knowledgeScope: `workspace:${id}`,
+    synced: mode === 'synced',
+    syncResult,
+    knowledgeScope: mode === 'synced' ? `workspace-synced:${id}` : `workspace:${id}`,
     configFile,
     dir,
   };

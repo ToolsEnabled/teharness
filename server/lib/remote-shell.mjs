@@ -24,7 +24,17 @@ export const REMOTE_CLI_BINS = Object.freeze(['claude', 'codex', 'grok', 'agy'])
 
 const TARGET_RE = /^[A-Za-z0-9._@-]{1,255}$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const PATH_ENV_NAMES = new Set(['HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GROK_HOME']);
+const PATH_ENV_NAMES = new Set([
+  'HOME',
+  'CLAUDE_CONFIG_DIR',
+  'CODEX_HOME',
+  'GROK_HOME',
+  'GEMINI_CLI_HOME',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+]);
 const REMOTE_PATH_FALLBACK = 'PATH="$PATH:/usr/local/bin:$HOME/.local/bin"';
 
 /**
@@ -93,9 +103,13 @@ export function sshArgv(target, command) {
  * sign-in. `env` sets only the variables the local launch sets explicitly (profile folders and
  * similar); the rest of the environment is the other computer's own.
  */
-export function buildRemoteCliCommand({ cwd, env = {}, command, args = [], unsetEnv = DEFAULT_SENSITIVE_ENV_NAMES, token = randomBytes(16).toString('hex'), leaseSec = null }) {
+export function buildRemoteCliCommand({ cwd, env = {}, command, args = [], unsetEnv = DEFAULT_SENSITIVE_ENV_NAMES, token = randomBytes(16).toString('hex'), leaseSec = null, singleLineStdin = false }) {
   if (typeof command !== 'string' || !command.trim()) throw new Error('A command is required.');
-  const unset = [...new Set(unsetEnv)].filter((n) => ENV_NAME_RE.test(n));
+  const extraHomeUnsets = (env && Object.hasOwn(env, 'HOME'))
+    ? ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME'].filter((k) => !Object.hasOwn(env, k))
+    : [];
+  const singleStdinUnsets = singleLineStdin ? ['TEHARNESS_REMOTE_SINGLE_LINE_STDIN'] : [];
+  const unset = [...new Set([...unsetEnv, ...extraHomeUnsets, ...singleStdinUnsets])].filter((n) => ENV_NAME_RE.test(n));
   const assigns = [];
   for (const [k, v] of Object.entries(env || {})) {
     if (!ENV_NAME_RE.test(k)) throw new Error(`Invalid environment variable name: ${k}`);
@@ -114,10 +128,16 @@ export function buildRemoteCliCommand({ cwd, env = {}, command, args = [], unset
     shellQuote(command),
     ...args.map(shellQuote),
   ];
+  const realHomeExport = env && Object.hasOwn(env, 'HOME') && !Object.hasOwn(env, 'TEHARNESS_REAL_HOME')
+    ? ' && export TEHARNESS_REAL_HOME="$HOME"'
+    : '';
   const leaseExport = Number.isFinite(Number(leaseSec)) && Number(leaseSec) > 0
     ? ` && export TEHARNESS_REMOTE_LEASE_SEC=${Math.round(Number(leaseSec))}`
     : '';
-  return `${REMOTE_PATH_FALLBACK}${leaseExport} && cd -- ${remotePathWord(cwd)} && ${words.join(' ')}`;
+  const singleStdinExport = singleLineStdin
+    ? ' && export TEHARNESS_REMOTE_SINGLE_LINE_STDIN=1'
+    : '';
+  return `${REMOTE_PATH_FALLBACK}${realHomeExport}${leaseExport}${singleStdinExport} && cd -- ${remotePathWord(cwd)} && ${words.join(' ')}`;
 }
 
 /** Reads the remote process id the command above prints on stderr. */

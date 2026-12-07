@@ -799,7 +799,7 @@ test('teharness run "Verify one-shot CLI" --port 0 --json exits 0 with valid JSO
 test('teharness doctor with empty PATH honestly reports 0 installed CLIs in both JSON and human output', async () => {
   const stateDir = makeTempDir('teharness-r26-doc-');
   const cleanEnv = {
-    HOME: process.env.HOME || os.homedir(),
+    HOME: stateDir,
     PATH: '',
     TEHARNESS_STATE_DIR: stateDir,
     TEHARNESS_PORT: '1',

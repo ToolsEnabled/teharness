@@ -301,11 +301,13 @@ test('explicit TECI lead answers consecutive Ask turns, honors chosen effort, re
   const completeCallsBeforeAct = mockApi.requests.filter((r) => r.url === '/api/v1/teci/complete');
   assert.deepEqual(completeCallsBeforeAct.map((r) => r.body?.effort), ['medium', 'high', 'low']);
 
-  // Turn 4: ACT mode still refused locally with 0 extra HTTP calls.
+  // Turn 4: Work (ACT) mode is now allowed on an explicit TECI 1 lead and forwards mode='ACT'.
   assert.ok([200, 202].includes((await jsonReq(url, `/api/leads/${leadId}/message`, 'POST', { text: 'Edit files now.', mode: 'ACT' })).status));
   const r4 = await waitForAssistantCount(url, leadId, 4);
-  assert.match(r4.assistant.text, /Ask mode/i);
-  assert.equal(mockApi.requests.filter((r) => r.url === '/api/v1/teci/complete').length, 3);
+  assert.match(r4.assistant.text, /TECI reply #\d+ \(effort=high\)/);
+  const callsAfterAct = mockApi.requests.filter((r) => r.url === '/api/v1/teci/complete');
+  assert.equal(callsAfterAct.length, 4);
+  assert.equal(callsAfterAct[3].body?.mode, 'ACT');
 
   // Turn 5: HTTP 401 api_key_required -> actionable signup URL and Key Required badge.
   force401 = true;
@@ -316,7 +318,7 @@ test('explicit TECI lead answers consecutive Ask turns, honors chosen effort, re
   assert.match(r5.assistant.text, /Alt\+A/);
   assert.match(r5.assistant.text, /Zero savings counted/i);
   assert.equal(r5.assistant.routeBadge, 'Hosted TECI API · Key Required');
-  assert.equal(mockApi.requests.filter((r) => r.url === '/api/v1/teci/complete').length, 4);
+  assert.equal(mockApi.requests.filter((r) => r.url === '/api/v1/teci/complete').length, 5);
 
   // Turn 6: TECI API turned OFF -> refused locally with 0 extra HTTP calls.
   force401 = false;
@@ -324,7 +326,7 @@ test('explicit TECI lead answers consecutive Ask turns, honors chosen effort, re
   assert.ok([200, 202].includes((await jsonReq(url, `/api/leads/${leadId}/message`, 'POST', { text: 'Fifth Ask while off.', mode: 'READ' })).status));
   const r6 = await waitForAssistantCount(url, leadId, 6);
   assert.equal(r6.assistant.routeBadge, 'Hosted TECI API · Off');
-  assert.equal(mockApi.requests.filter((r) => r.url === '/api/v1/teci/complete').length, 4);
+  assert.equal(mockApi.requests.filter((r) => r.url === '/api/v1/teci/complete').length, 5);
 });
 
 test('frontier lead automatic TECI chat offload still enforces never-two-in-a-row alternation', { timeout: 20000 }, async (t) => {

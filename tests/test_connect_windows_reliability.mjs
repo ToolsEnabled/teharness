@@ -494,7 +494,7 @@ test('after a hub restart the reattached Connect turn gets its Knowledge run ser
   assert.match(String(runId || ''), /^wrun_[0-9a-f]{20}$/, 'the turn was submitted with a Knowledge run');
   assert.equal(transport.attaches.length, 1, `the restarted hub must serve the same run again: ${JSON.stringify(transport.attaches)}`);
   assert.equal(transport.attaches[0].runId, runId);
-  assert.deepEqual(transport.attaches[0].catalog, ['knowledge']);
+  assert.deepEqual(transport.attaches[0].catalog, ['knowledge', 'computer', 'tevault']);
   assert.equal(transport.attaches[0].ownerPid, process.pid, 'the new mux is bound to the hub that owns it');
   assert.equal(transport.attaches[0].maxLifetimeMs, 45 * 60_000, 'the mux lives for the turn limit (default 30 min) plus a 15 min margin');
   assert.ok(transport.muxStops.some((row) => row.runId === runId && !row.handover), 'the mux is stopped when the turn ends');

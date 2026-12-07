@@ -14,7 +14,7 @@
  *   - Generates per-lead 0600 MCP catalogs attaching `fleet`, `tevault`, `toolsengine`, and `telogins`
  *     alongside any operator-configured MCP servers.
  */
-import { agentServers } from './operator-mcp.mjs';
+import { agentServers, resolveStableReleasePath } from './operator-mcp.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -53,8 +53,8 @@ const execFileAsync = promisify(execFile);
 
 const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const BUNDLED_FLEET_CLI = path.resolve(LIB_DIR, '../vendor/fleet/runtime/bin/fleetV6.js');
-export const BUNDLED_GUEST_CONNECTED_WORK = path.resolve(LIB_DIR, '../vendor/fleet/connected-computer/guest-connected-work.mjs');
-export const BUNDLED_TEHARNESS_CLI = path.resolve(LIB_DIR, '../../bin/teharness.mjs');
+export const BUNDLED_GUEST_CONNECTED_WORK = resolveStableReleasePath(path.resolve(LIB_DIR, '../vendor/fleet/connected-computer/guest-connected-work.mjs'));
+export const BUNDLED_TEHARNESS_CLI = resolveStableReleasePath(path.resolve(LIB_DIR, '../../bin/teharness.mjs'));
 export const DEFAULT_TREE_KEY = 'teaa';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost']);
 // The broker workspace the configured Connect inventory is read from (TEHARNESS_CONNECT_WORKSPACE_ID).
@@ -536,6 +536,23 @@ export function createFleetHubBridge({
     const list = readTrackedContracts().filter((c) => c.idempotencyKey !== entry.idempotencyKey && c.contractId !== entry.contractId);
     list.unshift({ ...entry, recordedAt: new Date().toISOString() });
     replacePrivateFile(contractsIndexFile, JSON.stringify({ contracts: list.slice(0, 100) }, null, 2) + '\n', accessPath);
+  }
+
+  function updateTrackedContract(contractId, patch = {}) {
+    if (!contractId) return;
+    invalidateContractCache(contractId, patch?.idempotencyKey || null);
+    const list = readTrackedContracts();
+    let mutated = false;
+    const updated = list.map((item) => {
+      if (item.contractId !== contractId) return item;
+      mutated = true;
+      return { ...item, ...patch, updatedAt: patch.updatedAt || new Date().toISOString() };
+    });
+    if (mutated) {
+      try {
+        replacePrivateFile(contractsIndexFile, JSON.stringify({ contracts: updated.slice(0, 100) }, null, 2) + '\n', accessPath);
+      } catch {}
+    }
   }
 
   function loadSeedComputers() {
@@ -1496,10 +1513,13 @@ export function createFleetHubBridge({
     cwd,
     mode = 'ACT',
     isolatedVaultDir = null,
+    vaultDisabled = false,
     knowledgeScope = null,
     workspaceId = null,
     fencedFolder = null,
     passkeyAllowed = true,
+    boardSharing = 'shared',
+    hostMcps = 'shared',
     teciApiEnabled = false,
     teciHubUrl = null,
     teciToken = null,
@@ -1507,12 +1527,18 @@ export function createFleetHubBridge({
     activationPreset = 'auto',
     fleetEnabled = true,
     microVmPortalSocket = null,
+    computerCardCapability = null,
   }) {
     fs.mkdirSync(mcpLeadsDir, { recursive: true, mode: 0o700 });
     const safeId = String(leadId || 'default').replace(/[^A-Za-z0-9_-]/g, '_');
     const catalogPath = path.join(mcpLeadsDir, `${safeId}-${mode.toLowerCase()}.json`);
-    const servers = { ...loadOperatorExtraMcps() };
+    const servers = hostMcps === 'workspace' ? {} : { ...loadOperatorExtraMcps() };
     if (mode !== 'ACT' || fleetEnabled === false) delete servers.fleet;
+    if (boardSharing === 'workspace' || fencedFolder) {
+      const boardStrip = ['board', 'lead-board', 'shared-board',
+        ...String(process.env.TEHARNESS_ISOLATED_STRIP_MCPS || '').split(',').map((x) => x.trim()).filter(Boolean)];
+      for (const boardName of boardStrip) delete servers[boardName];
+    }
     if (knowledgeScope?.isolated) {
       delete servers.knowledge;
       const extraStrip = String(process.env.TEHARNESS_ISOLATED_STRIP_MCPS || '')
@@ -1535,11 +1561,13 @@ export function createFleetHubBridge({
         TEVAULT_DIR: effectiveVaultDir,
         ...(passkeyAllowed === false ? { TEVAULT_HARDWARE_SECURITY_KEY: '0' } : {}),
       };
-      servers.tevault = {
-        command: nodePath,
-        args: [teharnessCli, 'connector', 'tevault'],
-        env: vaultEnv,
-      };
+      if (!vaultDisabled) {
+        servers.tevault = {
+          command: nodePath,
+          args: [teharnessCli, 'connector', 'tevault'],
+          env: vaultEnv,
+        };
+      }
       servers.telogins = {
         command: nodePath,
         args: [teharnessCli, 'connector', 'telogins'],
@@ -1601,6 +1629,19 @@ export function createFleetHubBridge({
           },
         };
       }
+      if (computerCardCapability && typeof computerCardCapability === 'object'
+          && computerCardCapability.hubUrl && computerCardCapability.leadId && computerCardCapability.runToken) {
+        servers.computer = {
+          command: nodePath,
+          args: [teharnessCli, 'connector', 'computer'],
+          env: {
+            TEHARNESS_HUB_URL: String(computerCardCapability.hubUrl),
+            TEHARNESS_LEAD_ID: String(computerCardCapability.leadId),
+            TEHARNESS_RUN_TOKEN: String(computerCardCapability.runToken),
+            ...(workspaceId ? { TEHARNESS_WORKSPACE_ID: String(workspaceId) } : {}),
+          },
+        };
+      }
     }
 
     // The runtime that serves the hub: the hub admits a lead only through its own entry file.
@@ -1653,7 +1694,7 @@ export function createFleetHubBridge({
     fs.mkdirSync(mcpLeadsDir, { recursive: true, mode: 0o700 });
     const safeId = String(leadId).replace(/[^A-Za-z0-9_-]/g, '_');
     const file = path.join(mcpLeadsDir, safeId + '-browser-sign-in.json');
-    const command = fileURLToPath(new URL('./browser-sign-in-mcp.mjs', import.meta.url));
+    const command = resolveStableReleasePath(fileURLToPath(new URL('./browser-sign-in-mcp.mjs', import.meta.url)));
     replacePrivateFile(file, JSON.stringify({ mcpServers: { browser: { command: nodePath, args: [command], env } } }), accessPath);
     return file;
   }
@@ -2029,7 +2070,8 @@ export function createFleetHubBridge({
         candidateMap.set(cid, { contractId: cid, idempotencyKey: item.idempotencyKey || '', priorStatus: st || 'unknown' });
       }
     }
-    for (const cid of extractWorkContractIds(workSummary)) {
+    const activeWorkIds = new Set(extractWorkContractIds(workSummary));
+    for (const cid of activeWorkIds) {
       if (!candidateMap.has(cid)) {
         candidateMap.set(cid, { contractId: cid, idempotencyKey: '', priorStatus: 'active' });
       }
@@ -2049,6 +2091,13 @@ export function createFleetHubBridge({
       let st = String(d?.status || '').toLowerCase();
 
       if (!insp.ok || !st) {
+        const inspectErrText = `${insp.data?.code || ''} ${insp.data?.error || ''} ${insp.data?.message || ''}`;
+        const definitivelyMissing = /\b(contract_not_found|not_found|not found|unknown contract|404)\b/i.test(inspectErrText);
+        if (definitivelyMissing && !activeWorkIds.has(candidate.contractId)) {
+          updateTrackedContract(candidate.contractId, { status: 'cancelled', checkedStatus: 'missing_on_hub' });
+          verifiedContracts.push({ contractId: candidate.contractId, status: 'cancelled', hubPid: currentPid, prunedStale: true });
+          continue;
+        }
         unrecoveredContracts.push({
           contractId: candidate.contractId,
           status: 'unreachable',
@@ -2068,13 +2117,21 @@ export function createFleetHubBridge({
         const reinsp = await inspectContract({ contractId: candidate.contractId, timeoutSec: 20 }).catch(() => ({ ok: false }));
         const rd = reinsp.ok ? unwrapContractRecord(reinsp.data) : d;
         const rst = String(rd?.status || st).toLowerCase();
-        if (res.ok || LIVE_STATUSES.has(rst) || WAITING_STATUSES.has(rst) || rst === 'completed') {
+        if (res.ok || LIVE_STATUSES.has(rst) || WAITING_STATUSES.has(rst) || rst === 'completed' || rst === 'cancelled') {
           resumedContracts.push({ contractId: candidate.contractId, previousStatus: st, status: rst, hubPid: currentPid });
           if (WAITING_STATUSES.has(rst)) {
             waitingContracts.push({ contractId: candidate.contractId, status: rst, hubPid: currentPid });
           } else {
             verifiedContracts.push({ contractId: candidate.contractId, status: rst, hubPid: currentPid });
           }
+          continue;
+        }
+        // A contract that was already paused prior to this hub restart and is not listed
+        // as active work on the hub was not broken by this restart; keep it tracked as waiting
+        // instead of permanently poisoning lastRecoveryReport across every future restart.
+        if (st === 'paused' && rst === 'paused' && candidate.priorStatus === 'paused' && !activeWorkIds.has(candidate.contractId)) {
+          waitingContracts.push({ contractId: candidate.contractId, status: rst, hubPid: currentPid, priorPaused: true });
+          verifiedContracts.push({ contractId: candidate.contractId, status: rst, hubPid: currentPid, priorPaused: true });
           continue;
         }
         unrecoveredContracts.push({
@@ -2202,6 +2259,7 @@ export function createFleetHubBridge({
     inspectContract,
     cancelContract,
     findConnectWorkerComputer,
+    getLastFraSyncMs: () => lastFraSyncMs,
     recordPeerCapabilities,
     ensureLeadMcpCatalog,
     browserSignInCatalog,

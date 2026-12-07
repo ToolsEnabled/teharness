@@ -25,8 +25,12 @@ test('Antigravity stream: init, tool steps, text and a successful result', () =>
 
   const result = parseAgyStreamLine({ event: 'result', result: { status: 'SUCCESS', response: 'the answer', usage: { input_tokens: 32266, output_tokens: 290, cache_read_tokens: 27745 } } });
   assert.deepEqual(result.map((e) => e.type), ['usage', 'turn_completed']);
-  assert.deepEqual([result[0].inputTokens, result[0].outputTokens, result[0].cachedTokens], [4521, 290, 27745]);
+  assert.deepEqual([result[0].inputTokens, result[0].outputTokens, result[0].cachedTokens], [32266, 290, 27745]);
   assert.deepEqual([result[1].status, result[1].text], ['completed', 'the answer']);
+
+  // Warm-cache multi-step turn where cache_read_tokens >> uncached input_tokens must never clamp inputTokens to 0.
+  const warmResult = parseAgyStreamLine({ event: 'result', result: { status: 'SUCCESS', response: 'done', usage: { input_tokens: 4126, cache_write_tokens: 200, output_tokens: 1119, cache_read_tokens: 434573 } } });
+  assert.deepEqual([warmResult[0].inputTokens, warmResult[0].outputTokens, warmResult[0].cachedTokens], [4326, 1119, 434573]);
 });
 
 test('Antigravity stream: an ERROR result is a failed turn that carries its reason', () => {

@@ -4,9 +4,10 @@
 # SHA256SUMS.txt, and installs into ~/.local without sudo or pre-installed Node.js.
 set -eu
 
-VERSION="${TEHARNESS_VERSION:-0.3.0}"
+VERSION="${TEHARNESS_VERSION:-0.3.1}"
 BASE_URL="${TEHARNESS_DOWNLOAD_BASE:-https://toolsenabled.ai/download/teharness/${VERSION}}"
 PREFIX="${TEHARNESS_PREFIX:-$HOME/.local}"
+NO_MODIFY_PATH="${TEHARNESS_NO_MODIFY_PATH:-0}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -19,8 +20,12 @@ while [ $# -gt 0 ]; do
       BASE_URL="${TEHARNESS_DOWNLOAD_BASE:-https://toolsenabled.ai/download/teharness/${VERSION}}"
       shift 2
       ;;
+    --no-modify-path)
+      NO_MODIFY_PATH="1"
+      shift 1
+      ;;
     -h|--help)
-      echo "Usage: install.sh [--prefix DIR] [--version VER]"
+      echo "Usage: install.sh [--prefix DIR] [--version VER] [--no-modify-path]"
       exit 0
       ;;
     *)
@@ -148,15 +153,54 @@ ln -sf "$DEST/bin/teharness" "$PREFIX/bin/teharness"
 INSTALLED_VER=$("$PREFIX/bin/teharness" --version)
 echo "Installed ${INSTALLED_VER} to ${PREFIX}/bin/teharness"
 
+PREFIX="${PREFIX%/}"
+[ -z "$PREFIX" ] && PREFIX="/"
+BIN_DIR="${PREFIX}/bin"
 case ":${PATH:-}:" in
-  *":${PREFIX}/bin:"*) ;;
+  *":${BIN_DIR}:"*) ;;
   *)
-    PROFILE="$HOME/.zprofile"
-    [ "$OS" = "Linux" ] && PROFILE="$HOME/.bashrc"
-    echo ""
-    echo "Add TEHarness to your PATH:"
-    echo "  export PATH=\"${PREFIX}/bin:\$PATH\""
-    echo "  echo 'export PATH=\"${PREFIX}/bin:\$PATH\"' >> \"${PROFILE}\""
+    if [ "$OS" = "Darwin" ]; then
+      PRIMARY_RC="~/.zshrc"
+      set -- "$HOME/.zshrc" "$HOME/.zprofile"
+    else
+      PRIMARY_RC="~/.bashrc"
+      set -- "$HOME/.bashrc" "$HOME/.profile"
+    fi
+    SAFE_BIN_DIR="1"
+    case "$BIN_DIR" in
+      *'"'*|*'$'*|*'`'*|*\\*|*[[:cntrl:]]*) SAFE_BIN_DIR="0" ;;
+    esac
+    PATH_LINE="export PATH=\"${BIN_DIR}:\$PATH\" # TEHarness"
+    if [ "$NO_MODIFY_PATH" = "1" ] || [ "$NO_MODIFY_PATH" = "true" ] || [ "$SAFE_BIN_DIR" != "1" ]; then
+      echo "Add to PATH: export PATH=\"${BIN_DIR}:\$PATH\""
+    elif [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ]; then
+      PATH_REGISTERED="0"
+      for rc in "$@"; do
+        if [ -f "$rc" ]; then
+          if grep -Fq "${BIN_DIR}:" "$rc" 2>/dev/null || grep -Fq ":${BIN_DIR}" "$rc" 2>/dev/null || grep -Fq "$PATH_LINE" "$rc" 2>/dev/null; then
+            PATH_REGISTERED="1"
+            continue
+          fi
+          if [ ! -w "$rc" ]; then
+            continue
+          fi
+          if [ -s "$rc" ] && [ -n "$(tail -c 1 "$rc" 2>/dev/null || true)" ]; then
+            printf '\n%s\n' "$PATH_LINE" >> "$rc" 2>/dev/null && PATH_REGISTERED="1" || true
+          else
+            printf '%s\n' "$PATH_LINE" >> "$rc" 2>/dev/null && PATH_REGISTERED="1" || true
+          fi
+        else
+          printf '%s\n' "$PATH_LINE" >> "$rc" 2>/dev/null && PATH_REGISTERED="1" || true
+        fi
+      done
+      if [ "$PATH_REGISTERED" = "1" ]; then
+        echo "Added ${BIN_DIR} to PATH. Run: source ${PRIMARY_RC}  (or open a new terminal)"
+      else
+        echo "Add to PATH: export PATH=\"${BIN_DIR}:\$PATH\""
+      fi
+    else
+      echo "Add to PATH: export PATH=\"${BIN_DIR}:\$PATH\""
+    fi
     ;;
 esac
 echo "Run: teharness"

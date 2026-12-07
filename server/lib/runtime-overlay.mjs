@@ -15,6 +15,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildCompactHookEntry, FLEET_COMPACT_HOOK } from './fleet-hooks.mjs';
+import { spawnLocalCommand } from './local-command.mjs';
 import { replacePrivateFile } from './local-json.mjs';
 
 const MAX_PROMPT_BYTES = 64 * 1024;
@@ -48,9 +49,17 @@ function trimText(value, maxBytes = MAX_PROMPT_BYTES) {
   return buf.toString('utf8').replace(/\uFFFD+$/, '').trim();
 }
 
-function normalizeList(value) {
+function normalizeOverlayProvider(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'agy' || s === 'gemini') return 'antigravity';
+  return s;
+}
+
+function normalizeList(value, { providerAliases = false } = {}) {
   if (!Array.isArray(value)) return null;
-  const items = value.map((item) => String(item || '').trim().toLowerCase()).filter(Boolean);
+  const items = value
+    .map((item) => providerAliases ? normalizeOverlayProvider(item) : String(item || '').trim().toLowerCase())
+    .filter(Boolean);
   return items.length ? items : null;
 }
 
@@ -59,11 +68,12 @@ function matchesScope(spec, context) {
   if (spec.enabled === false) return false;
   const skipIsolated = spec.skipIsolatedKnowledge !== false;
   if (skipIsolated && context?.isolatedKnowledge) return false;
+  if (spec.skipRemote === true && context?.isRemote) return false;
   if (spec.skipRecovery === true && context?.isRecovery) return false;
   const modes = normalizeList(spec.modes);
   if (modes && !modes.includes(String(context?.mode || 'ACT').toLowerCase())) return false;
-  const providers = normalizeList(spec.providers);
-  if (providers && !providers.includes(String(context?.provider || '').toLowerCase())) return false;
+  const providers = normalizeList(spec.providers, { providerAliases: true });
+  if (providers && !providers.includes(normalizeOverlayProvider(context?.provider))) return false;
   return true;
 }
 
@@ -256,12 +266,20 @@ export function prepareRuntimeOverlayStatic({
   const beforeTurn = Array.isArray(config.beforeTurn)
     ? config.beforeTurn.filter((entry) => entry && typeof entry === 'object' && Array.isArray(entry.command) && entry.command.length > 0 && matchesScope(entry, context))
     : [];
-  const providerClaudeHooks = topStaticAllowed && context?.provider === 'claude' && config.hooks?.claude && typeof config.hooks.claude === 'object'
+  const isRemote = Boolean(context?.isRemote);
+  // Hub-local provider hooks and local context file paths only exist on the hub OS;
+  // never pass them to a remote SSH or Connect workstation (which may even be a different OS).
+  const normProvider = normalizeOverlayProvider(context?.provider);
+  const providerClaudeHooks = !isRemote && topStaticAllowed && normProvider === 'claude' && config.hooks?.claude && typeof config.hooks.claude === 'object'
     ? config.hooks.claude
     : null;
-  const overlayEnv = topStaticAllowed ? sanitizeOverlayEnv(config.env) : {};
+  const rawAgyHooks = config.hooks?.antigravity || config.hooks?.agy || config.hooks?.gemini || null;
+  const providerAgyHooks = !isRemote && topStaticAllowed && normProvider === 'antigravity' && rawAgyHooks && typeof rawAgyHooks === 'object'
+    ? rawAgyHooks
+    : null;
+  const overlayEnv = !isRemote && topStaticAllowed ? sanitizeOverlayEnv(config.env) : {};
 
-  if (!staticPromptPrefix && !staticPromptSuffix && !staticCompactContext && beforeTurn.length === 0 && !providerClaudeHooks && Object.keys(overlayEnv).length === 0) {
+  if (!staticPromptPrefix && !staticPromptSuffix && !staticCompactContext && beforeTurn.length === 0 && !providerClaudeHooks && !providerAgyHooks && Object.keys(overlayEnv).length === 0) {
     return {
       active: false,
       hooks: baseHooks || null,
@@ -277,7 +295,7 @@ export function prepareRuntimeOverlayStatic({
     };
   }
 
-  const reinjectOnCompact = config.reinjectOnCompact !== false
+  const reinjectOnCompact = !isRemote && config.reinjectOnCompact !== false
     && Boolean(staticPromptPrefix || staticPromptSuffix || beforeTurn.length > 0 || staticCompactContext);
   const overlayContextFile = reinjectOnCompact && stateDir && context?.leadId
     ? overlayContextFilePath(stateDir, context.leadId)
@@ -295,10 +313,10 @@ export function prepareRuntimeOverlayStatic({
   }
 
   if (overlayContextFile) overlayEnv.TEHARNESS_OVERLAY_CONTEXT_FILE = overlayContextFile;
-  if (config.name) overlayEnv.TEHARNESS_RUNTIME_OVERLAY_NAME = String(config.name);
+  if (!isRemote && config.name) overlayEnv.TEHARNESS_RUNTIME_OVERLAY_NAME = String(config.name);
 
   let mergedHooks = baseHooks || null;
-  if (context?.provider === 'claude') {
+  if (!isRemote && normProvider === 'claude') {
     mergedHooks = mergeHooksObjects(mergedHooks, providerClaudeHooks);
     if (overlayContextFile && compactHookPath && fs.existsSync(compactHookPath)) {
       const hasCompactHook = Boolean(mergedHooks?.SessionStart?.some((group) =>
@@ -309,6 +327,8 @@ export function prepareRuntimeOverlayStatic({
         if (entry) mergedHooks = mergeHooksObjects(mergedHooks, { SessionStart: [entry] });
       }
     }
+  } else if (!isRemote && normProvider === 'antigravity' && providerAgyHooks) {
+    mergedHooks = mergeHooksObjects(mergedHooks, providerAgyHooks);
   }
 
   return {
@@ -338,12 +358,12 @@ function runOverlayCommand(command, stdinObj, { cwd, timeoutMs, env }) {
 
     let child;
     try {
-      child = spawn(bin, args, {
+      child = spawnLocalCommand(bin, args, {
         cwd: cwd && fs.existsSync(cwd) ? cwd : undefined,
         env,
-        shell: false,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
+        spawnImpl: spawn,
       });
     } catch (err) {
       resolve({ ok: false, error: String(err?.message || err), stdout: '', stderr: '' });
@@ -493,6 +513,8 @@ function overlayCoalesceKey(entry, id, payload, cwd) {
     payload.workspaceId || '',
     Boolean(payload.isolatedKnowledge),
     payload.provider || '',
+    Boolean(payload.isRemote),
+    payload.computerId || '',
     promptHash,
   ]);
 }
@@ -590,6 +612,10 @@ export async function resolveRuntimeOverlayTurnAsync(prepared, turnContext = {},
     isolatedKnowledge: Boolean(turnContext.isolatedKnowledge),
     isFirstTurn: Boolean(turnContext.isFirstTurn),
     isRecovery: Boolean(turnContext.isRecovery),
+    isRemote: Boolean(turnContext.isRemote),
+    spilled: Boolean(turnContext.spilled),
+    computerId: turnContext.computerId || null,
+    computerName: turnContext.computerName || null,
     promptText: typeof turnContext.promptText === 'string' ? turnContext.promptText.slice(0, 16384) : '',
     stateDir: stateDir || null,
     hubUrl: turnContext.hubUrl || null,
@@ -652,7 +678,7 @@ export async function resolveRuntimeOverlayTurnAsync(prepared, turnContext = {},
   const promptSuffix = trimText(suffixes.join('\n\n'), MAX_PROMPT_BYTES);
   const compactContext = trimText(compacts.join('\n\n') || promptPrefix, MAX_PROMPT_BYTES);
 
-  if (prepared.reinjectOnCompact && compactContext && stateDir && turnContext.leadId) {
+  if (!turnContext.isRemote && prepared.reinjectOnCompact && compactContext && stateDir && turnContext.leadId) {
     try {
       writeLeadOverlayContextFile({ stateDir, leadId: turnContext.leadId, contextText: compactContext, accessPath });
     } catch { /* best-effort */ }

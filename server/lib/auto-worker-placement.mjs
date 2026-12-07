@@ -28,6 +28,34 @@ function finiteNumber(v) {
   return typeof v === 'number' && Number.isFinite(v);
 }
 
+const EXPLICIT_HOST_DIRECTIVE_RE = /(?:(?:you\s+are|i\s+am|currently|strictly|pinned\s+to)\s+)?(?:running|executing|working)\s+directly\s+on\s+([A-Za-z0-9._-]+)|(?:strictly|only|pinned)\s+(?:on|to)\s+([A-Za-z0-9._-]+)/gi;
+const HOST_LOCK_PHRASE_RE = /\b(?:(?:you\s+are|i\s+am|currently|strictly|pinned\s+to)\s+)?(?:running|executing|working)\s+directly\s+on\s+[A-Za-z0-9._-]+\b|\bdo\s+not\s+(?:spill|reroute|offload|emit\s+any\s+teharness\s+reach)\b/i;
+
+function squashHostKey(value) {
+  return String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function findExplicitHostBoundTarget(objective, descriptors) {
+  const text = String(objective || '');
+  if (!text) return null;
+  EXPLICIT_HOST_DIRECTIVE_RE.lastIndex = 0;
+  let match;
+  while ((match = EXPLICIT_HOST_DIRECTIVE_RE.exec(text)) !== null) {
+    const rawHost = (match[1] || match[2] || '').trim();
+    const key = squashHostKey(rawHost);
+    if (!key || key.length < 3) continue;
+    for (const desc of descriptors) {
+      for (const alias of desc.aliases || []) {
+        const ak = squashHostKey(alias);
+        if (ak && (ak === key || (ak.length >= 5 && key.length >= 5 && (ak.startsWith(key) || key.startsWith(ak))))) {
+          return desc;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function normalizePlatform(raw, fallback = null) {
   const s = String(raw || '').trim().toLowerCase();
   if (!s) return fallback;
@@ -100,6 +128,7 @@ export function selectAutoWorkerComputer({
   localPlatform = process.platform,
   localAllowWorkers = true,
   localFolder = '',
+  workspaceRebaseRoots = [],
   resourcesSnapshot = null,
   fleetDevices = [],
   sshComputers = [],
@@ -138,7 +167,10 @@ export function selectAutoWorkerComputer({
   const localGranted = Boolean(localAllowWorkers !== false && workerPlacementAllowed(lead, 'local', localFolder || undefined));
   const localAdmission = localGranted ? evalAdmission('local') : { ok: true };
 
-  const explicitProvider = String(requestedProvider || '').trim().toLowerCase();
+  const rawExplicitProvider = String(requestedProvider || '').trim().toLowerCase();
+  const explicitProvider = (rawExplicitProvider === 'agy' || rawExplicitProvider === 'gemini')
+    ? 'antigravity'
+    : rawExplicitProvider;
   const hasExplicitProvider = Boolean(explicitProvider && explicitProvider !== 'auto');
   const connectAllowedByMode = Boolean(
     (ignoreFleetOff || isFleetModeActive)
@@ -426,7 +458,100 @@ export function selectAutoWorkerComputer({
       allowedComputerIds: allowedIds,
     },
   };
-  const demand = demandOf(contractStub, { memoryFloorBytes });
+  const effectiveRebaseRoots = [];
+  const seenRebaseRoots = new Set();
+  const addRebaseRoot = (raw) => {
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!trimmed.startsWith('/') || trimmed === '/') return;
+    if (seenRebaseRoots.has(trimmed)) return;
+    seenRebaseRoots.add(trimmed);
+    effectiveRebaseRoots.push(trimmed);
+  };
+  for (const r of Array.isArray(workspaceRebaseRoots) ? workspaceRebaseRoots : []) addRebaseRoot(r);
+  addRebaseRoot(localFolder);
+  addRebaseRoot(lead?.workspace);
+  for (const f of folderByFleetId.values()) addRebaseRoot(f);
+
+  // Dynamic check for explicit host-bound prose ("You ARE running directly on <Host> right now")
+  // against live workspace computers (zero hardcoded hostnames). Never spill host-bound work
+  // onto an unrelated computer or incompatible OS!
+  const hostDescriptors = [
+    {
+      kind: 'local',
+      computerId: 'local',
+      fleetId: localFleetId,
+      platform: normalizePlatform(localPlatform, process.platform),
+      aliases: [localDev?.name, localComputerId, 'local'].filter((v) => v && v !== 'local'),
+    },
+    ...[...peerByFleetId.entries()].map(([fid, peer]) => ({
+      kind: 'connect',
+      computerId: peer.connectedPairId || peer.computerId,
+      fleetId: fid,
+      peer,
+      folder: folderByFleetId.get(fid) || peer.folder || null,
+      platform: normalizePlatform(peer.platform || resById.get(peer.connectedPairId || peer.computerId)?.platform, null),
+      aliases: [peer.label, peer.name, peer.computerId, peer.connectedPairId].filter(Boolean),
+    })),
+    ...[...sshByFleetId.entries()].map(([fid, sshComp]) => ({
+      kind: 'ssh',
+      computerId: sshComp.id,
+      fleetId: fid,
+      sshComp,
+      folder: folderByFleetId.get(fid) || null,
+      platform: normalizePlatform(sshComp.platform || sshComp.probe?.platform, 'linux'),
+      aliases: [sshComp.name, sshComp.id, sshComp.host].filter(Boolean),
+    })),
+  ];
+  const explicitBound = findExplicitHostBoundTarget(objective, hostDescriptors);
+  const explicitHostBound = Boolean(explicitBound || HOST_LOCK_PHRASE_RE.test(String(objective || '')));
+  if (explicitBound) {
+    const decision = {
+      computerId: explicitBound.fleetId,
+      code: 'EXPLICIT_HOST_BOUND',
+      reason: `Objective explicitly binds ${explicitBound.aliases[0] || explicitBound.computerId}; kept pinned without cross-host spillover.`,
+      decidedAtMs: nowMs,
+    };
+    if (explicitBound.kind === 'connect') {
+      return {
+        computerId: explicitBound.computerId,
+        connectComp: explicitBound.peer,
+        sshComp: null,
+        folder: explicitBound.folder,
+        decision,
+        candidates,
+      };
+    }
+    if (explicitBound.kind === 'ssh') {
+      return {
+        computerId: explicitBound.computerId,
+        connectComp: null,
+        sshComp: explicitBound.sshComp,
+        folder: explicitBound.folder,
+        decision,
+        candidates,
+      };
+    }
+    return {
+      computerId: 'local',
+      connectComp: null,
+      sshComp: null,
+      folder: localFolder || null,
+      decision,
+      candidates,
+    };
+  }
+
+  const rawDemand = demandOf(contractStub, {
+    memoryFloorBytes,
+    workspaceRoot: localFolder || lead?.workspace || null,
+    ...(effectiveRebaseRoots.length > 0 ? { rebaseRoots: effectiveRebaseRoots } : {}),
+  });
+  // Preserve D354 FRA cross-OS capacity spillover ONLY for genuinely portable workspace prose
+  // (never when systemBoundProse or explicit host-binding is present!).
+  const demand = (rawDemand?.proseOnlyPlatform === true && rawDemand?.noCrossOsCapacitySpill === true && rawDemand?.systemBoundProse !== true && !explicitHostBound && peerByFleetId.size > 0)
+    ? { ...rawDemand, noCrossOsCapacitySpill: false }
+    : (explicitHostBound ? { ...rawDemand, noCrossOsCapacitySpill: true, systemBoundProse: true } : rawDemand);
   const decision = choosePlacement({
     computers,
     localComputerId: localFleetId,

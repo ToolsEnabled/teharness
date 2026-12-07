@@ -1,9 +1,8 @@
-// Rails for /sign-in [USER PROMPT]. Owner 2026-12-05 supersedes D261's "the lead decides
-// first": "/sign-in is owned by the hub, not the model ... the card never depends on the
-// model". The hub resolves the site (a site named in the request, a saved TEVault site the
-// request names, the pending blocker) or shows the site card, opens the TEVault/Computer
-// card in the same response, fills the saved login, verifies it and sends the raw prompt
-// back signed in. No model turn runs before the card, whatever the provider.
+// Frontier rails for /sign-in [USER PROMPT] (owner rule teharness D261): the hub never
+// parses the prompt for a site. The lead receives the raw prompt with tight rails and
+// the saved TEVault hostnames as context, decides the website with no tool calls, and
+// the hub opens the Computer card, fills the saved login, verifies it and sends the
+// raw prompt back signed in. Every live local lead gets the card, whatever its provider.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -91,48 +90,49 @@ function rig(tmp, hubOptions = {}) {
   return r;
 }
 
-test('the hub-card rails give the lead the raw request, the saved sites and one job: decide the website', () => {
+test('the action-first /sign-in rails give the lead the raw request, TEVault tools, saved sites, and 4-step hub handoff', () => {
   const rails = buildSignInWorkflowPrompt('the domain thing is broken again', { hubCard: true, blockedSite: 'app.mailforge.ai', savedSites: ['app.mailforge.ai', 'github.com'] });
-  assert.match(rails, /The request is raw user text: you decide which website it needs\./);
+  assert.match(rails, /Complete the entire user request below/);
+  assert.match(rails, /The request is raw user text: you decide which website it needs/);
   assert.match(rails, /make the call yourself/);
   assert.match(rails, /\[TEHarness sign-in: <hostname>\]/);
-  assert.match(rails, /Do not call vault_ensure_auth, vault_sign_in, a browser/);
+  assert.match(rails, /vault_ensure_auth/);
+  assert.match(rails, /ToolsEngine opaque entry/);
   assert.match(rails, /Never ask for passwords/);
+  assert.match(rails, /Never tell the user to switch computers/i);
+  assert.doesNotMatch(rails, /only job.*website|do not start the rest/i);
   assert.doesNotMatch(rails, /ask one short question|which website\?/i);
   assert.match(rails, /Saved TEVault sites \(hostnames\): app\.mailforge\.ai, github\.com\./);
   assert.match(rails, /Pending sign-in blocker in this conversation: app\.mailforge\.ai/);
   assert.match(rails, /User request:\nthe domain thing is broken again$/);
   assert.match(buildSignInWorkflowPrompt('x', { hubCard: true }), /saved TEVault site list is unavailable right now; vault_list returns it/);
-  // Without a hub card (remote lead) the model keeps the full TEVault workflow,
-  // and the signed-in continuation prompt is unchanged.
   const full = buildSignInWorkflowPrompt('x', {});
   assert.match(full, /vault_list/);
-  assert.doesNotMatch(full, /Your only job in this turn/);
-  assert.match(buildSignInWorkflowPrompt('x', { hubCard: true, signedIn: site }), /TEHarness signed the operator in to portal\.example\.test/);
+  assert.doesNotMatch(full, /only job.*website|do not start the rest/i);
+  assert.match(buildSignInWorkflowPrompt('x', { hubCard: true, signedIn: site, signedInCardId: 'a'.repeat(32) }), /TEHarness signed the operator in to portal\.example\.test/);
+  assert.match(buildSignInWorkflowPrompt('x', { hubCard: true, signedIn: site, signedInCardId: 'a'.repeat(32) }), /Verified workspace browser session:/);
 });
 
-test('/sign-in [USER PROMPT]: the hub resolves the saved site the request names, shows the TEVault card at once, signs in and resumes the raw prompt', async t => {
+test('/sign-in [USER PROMPT]: the lead decides from the raw prompt and saved sites, then the hub signs in and resumes the raw prompt', async t => {
   const tmp = await fixture(t, [site, 'app.mailforge.ai']);
   const r = rig(tmp);
-  r.replies.push('Campaigns checked.');
+  r.replies.push('Mailforge.\n[TEHarness sign-in: app.mailforge.ai]', 'Campaigns checked.');
   await r.start();
   try {
     const lead = await r.lead();
-    const sent = await r.say(lead.id, '/sign-in check my mailforge campaigns');
-    assert.equal(sent.status, 200);
-    // The card is in the same response; no model turn decided anything first.
-    assert.equal(sent.assistantMsg.signInCard.kind, 'tevault');
-    assert.equal(sent.assistantMsg.signInCard.site, 'app.mailforge.ai');
-    assert.equal(sent.assistantMsg.signInCard.account, account);
-    assert.equal(sent.userMsg.text, '/sign-in check my mailforge campaigns');
+    assert.equal((await r.say(lead.id, '/sign-in check my mailforge campaigns')).status, 200);
     const done = await r.until(lead.id, l => l.messages.at(-1)?.text === 'Campaigns checked.' && l.status !== 'working', 'resumed prompt');
-    assert.deepEqual(r.calls.map(c => [c.site, c.task, c.observeOnly, c.spawnsBefore]), [['app.mailforge.ai', 'check my mailforge campaigns', false, 0]]);
-    assert.equal(r.spawns, 1);
-    assert.match(r.prompts[0], /Signed in to app\.mailforge\.ai as sample@example\.com\./);
-    assert.match(r.prompts[0], /check my mailforge campaigns/);
+    // The hub opened nothing before the lead decided: the raw prompt went to the lead first.
+    assert.deepEqual(r.calls.map(c => [c.site, c.task, c.observeOnly, c.spawnsBefore]), [['app.mailforge.ai', 'check my mailforge campaigns', false, 1]]);
+    assert.match(r.prompts[0], /User request:\\ncheck my mailforge campaigns/);
+    assert.match(r.prompts[0], /Saved TEVault sites \(hostnames\): app\.mailforge\.ai, portal\.example\.test\./);
+    // The deciding turn carries no delegation, Fleet or overlay text that asks for the whole task.
+    assert.doesNotMatch(r.prompts[0], /teharness worker start|Fleet is |only job.*website|do not start the rest/i);
+    assert.equal(r.spawns, 2);
+    assert.match(r.prompts[1], /Signed in to app\.mailforge\.ai as sample@example\.com\./);
+    assert.match(r.prompts[1], /check my mailforge campaigns/);
     assert.equal(done.messages.find(m => m.localSignIn)?.browserSignIn?.state, 'signed_in');
-    // The typed /sign-in and the resumed request; no synthetic /sign-in message.
-    assert.deepEqual(r.users(done), ['/sign-in check my mailforge campaigns', 'check my mailforge campaigns']);
+    assert.equal(done.messages.filter(m => m.role === 'user').length, 2);
   } finally { await r.hub.close(); }
 });
 
@@ -140,18 +140,18 @@ test('a person-only challenge waits in the card; done resumes the raw prompt onc
   const tmp = await fixture(t);
   const r = rig(tmp);
   r.browser = 'challenge';
-  r.replies.push('Updated the portal settings.');
+  r.replies.push('Your portal.\n[TEHarness sign-in: ' + site + ']', 'Updated the portal settings.');
   await r.start();
   try {
     const lead = await r.lead();
     assert.equal((await r.say(lead.id, '/sign-in update the portal settings')).status, 200);
     const waiting = await r.until(lead.id, l => l.messages.at(-1)?.turnStatus === 'waiting-for-sign-in' && l.messages.at(-1)?.localSignIn, 'waiting card');
     assert.match(waiting.messages.at(-1).text, /\[TEHarness computer: [a-f0-9]{32}\]/);
-    assert.equal(r.spawns, 0);
+    assert.equal(r.spawns, 1);
     r.browser = 'signed_in';
     assert.equal((await r.say(lead.id, 'done')).status, 200);
     await r.until(lead.id, l => l.messages.at(-1)?.text === 'Updated the portal settings.' && l.status !== 'working', 'resumed prompt');
-    assert.equal(r.spawns, 1);
+    assert.equal(r.spawns, 2);
     assert.equal(r.prompts.filter(p => /Signed in to portal\.example\.test/.test(p)).length, 1);
   } finally { await r.hub.close(); }
 });
@@ -176,9 +176,11 @@ test('a lead without browser tools gets the verified sign-in and a plain note, n
       l.status !== 'working', 'verified sign-in');
     await delay(300);
     const after = await r.read(lead.id);
-    // The hub card signed in once; the custom CLI never ran (it cannot carry a website task).
+    // The card signed in once, after the lead named the site from the raw prompt.
     assert.deepEqual(r.calls.filter(c => !c.observeOnly).map(c => [c.site, c.task]), [['app.mailforge.ai', 'check my mailforge campaigns']]);
-    assert.ok(!fs.existsSync(log), 'no turn ran on the custom CLI lead');
+    const prompts = fs.readFileSync(log, 'utf8').split('\n<<END>>\n').filter(Boolean);
+    assert.equal(prompts.length, 1, 'only the deciding turn ran on the lead');
+    assert.match(prompts[0], /User request:\ncheck my mailforge campaigns/);
     const last = after.messages.at(-1);
     assert.equal(last.browserSignIn?.state, 'signed_in');
     assert.match(last.text, /^Signed in to app\.mailforge\.ai as sample@example\.com\. This lead has no browser tools, so it did not continue the request\./);
@@ -206,14 +208,13 @@ test('a /sign-in turn never reaches the hosted TECI API, even on a TECI lead in 
   await r.start();
   try {
     const lead = await r.lead({ provider: 'teci', mode: 'READ' });
-    const sent = await r.post('/api/leads/' + lead.id + '/message', { text: '/sign-in check my mailforge campaigns', mode: 'READ' });
-    assert.equal(sent.status, 200);
-    // The hub itself answers with the card on a TECI lead too; nothing goes to the hosted API.
-    assert.equal(sent.assistantMsg.signInCard.kind, 'tevault');
-    await r.until(lead.id, l => l.messages.at(-1)?.localSignIn && l.messages.at(-1)?.turnStatus === 'done', 'verified sign-in');
+    assert.equal((await r.post('/api/leads/' + lead.id + '/message', { text: '/sign-in check my mailforge campaigns', mode: 'READ' })).status, 200);
+    const done = await r.until(lead.id, l => l.status !== 'working' && l.messages.at(-1)?.role === 'assistant' &&
+      !l.messages.at(-1)?.streaming && /hosted TECI API/.test(l.messages.at(-1)?.text || ''), 'fail-closed answer');
+    assert.match(done.messages.at(-1).text, /^Sign-in requests never go to the hosted TECI API\./);
     await delay(200);
     assert.ok(!seen.some(line => /mailforge|TEVault|sign-in/i.test(line)), 'no sign-in text reached the hosted API: ' + seen.join(' | ').slice(0, 300));
-    assert.equal(r.calls.filter(c => !c.observeOnly).length, 1);
+    assert.equal(r.calls.length, 0);
     assert.equal(r.spawns, 0);
   } finally { await r.hub.close(); }
 });

@@ -393,21 +393,29 @@ test('every /sign-in on every provider, model, effort, Fleet mode and computer g
     await settle(lead.id);
     await signIn(lead, '/sign-in locked.example.test', 'TEVault cannot be read');
     await settle(lead.id);
-    await signIn(lead, INCIDENT_1, 'incident text with U+258F', { kind: 'tevault', site: 'npmjs.com', account: 'publisher@example.com' });
-    await settle(lead.id);
-    await signIn(lead, '/sign-in\u258F', 'bare with U+258F');
-    await settle(lead.id);
-    await signIn(lead, '/sign-in', 'repeated bare');
-    await settle(lead.id);
-    await signIn(lead, '/sign-in', 'repeated bare again');
-    await settle(lead.id);
-    await signIn(lead, 'log in', 'bare "log in" in Ask mode', { mode: 'READ' });
-    await settle(lead.id);
     const reset = await signIn(lead, '/reset-password', '/reset-password with no site', { kind: 'site' });
     if (reset && reset.command !== '/reset-password') fail(lead, '/reset-password with no site', 'card is not a password-recovery card');
     await settle(lead.id);
     // Model-turn cases below need a turn that runs; store (SSH) turns are queued in this fixture.
     if (lead.computer === 'store') continue;
+    // D256/D261: natural-language `/sign-in [USER PROMPT]` (including U+258F caret) routes to the
+    // frontier lead and NEVER dumps a static website-list card (`kind: 'site'`).
+    setReply(DIRECTIVE);
+    const wpBefore = modelCalls();
+    const wpRes = await post('/api/leads/' + lead.id + '/message', { text: INCIDENT_1, mode: 'ACT' });
+    if (wpRes.status >= 300) { fail(lead, 'workflow prompt with U+258F', 'HTTP ' + wpRes.status); setReply(); continue; }
+    if (wpRes.body?.assistantMsg?.signInCard?.kind === 'site') fail(lead, 'workflow prompt with U+258F', 'dumped static website-list card instead of routing to frontier lead');
+    const wpDone = await turnDone(lead.id, wpBefore, wpRes.body?.assistantMsg?.id, 20000);
+    setReply();
+    const wpUser = wpDone.messages.find(m => m.id === wpRes.body?.userId) || wpDone.messages.find(m => m.role === 'user' && /npm release/.test(m.text || ''));
+    if (wpUser && /\u258F/.test(wpUser.text || '')) fail(lead, 'workflow prompt with U+258F', 'cursor glyph kept in chat');
+    const wpDeadline = Date.now() + 20000;
+    while (Date.now() < wpDeadline) {
+      const cur = await getLead(lead.id);
+      const signedNpm = cur.messages.some(m => m.localSignIn && m.browserSignIn?.state === 'signed_in' && /npmjs\.com/i.test(m.signInCard?.site || m.text || ''));
+      if (signedNpm && cur.status !== 'working' && !(cur.queue || []).length && !cur.messages.some(m => m.localSignIn && m.turnStatus === 'working')) break;
+      await delay(50);
+    }
     // A model turn that ends on a sign-in blocker: the hub shows the card for that site itself.
     setReply(DIRECTIVE);
     const before = modelCalls();
@@ -423,7 +431,11 @@ test('every /sign-in on every provider, model, effort, Fleet mode and computer g
     else if (LOOP.test(blockerMsg.text || '')) fail(lead, 'blocker turn', 'loop sentence: ' + blockerMsg.text);
     else if (!['tevault', 'computer'].includes(blockerMsg.signInCard?.kind) || blockerMsg.signInCard.site !== 'www.npmjs.com')
       fail(lead, 'blocker turn', 'waiting-for-sign-in has no card for its site: ' + JSON.stringify(blockerMsg.signInCard || null));
-    await signIn(lead, INCIDENT_3, 'free text after the blocker (incident)', { kind: 'tevault', site: 'www.npmjs.com' });
+    // Bare /sign-in with U+258F after a pending blocker: instant hub card for the blocker site!
+    await signIn(lead, '/sign-in\u258F', 'bare with U+258F after blocker', { kind: 'tevault', site: 'www.npmjs.com' });
+    await settle(lead.id);
+    // Explicit single-site /sign-in in Ask mode still gets an instant hub card!
+    await signIn(lead, '/sign-in session.example.test', 'explicit site in Ask mode', { mode: 'READ', kind: 'tevault', site: 'session.example.test', account: 'owner@example.com' });
     await settle(lead.id);
     // While the lead is busy with a model turn, /sign-in is still answered at once with a card.
     setReply(LINK, 1500);
@@ -448,7 +460,7 @@ test('every /sign-in on every provider, model, effort, Fleet mode and computer g
           { kind: 'tevault', site: 'session.example.test', account: 'owner@example.com', effort });
         await settle(lead.id);
       }
-      await signIn(lead, '/sign-in', 'Fleet ' + fleetMode + ', bare');
+      await signIn(lead, '/sign-in login.example.test', 'Fleet ' + fleetMode + ', explicit site', { kind: 'tevault', site: 'login.example.test', account: 'owner@example.com' });
       await settle(lead.id);
     }
   }
@@ -457,7 +469,7 @@ test('every /sign-in on every provider, model, effort, Fleet mode and computer g
     const dump = process.env.SIGNIN_MATRIX_ONLY ? await getLead(leads.find(l => l.provider + '@' + l.computer === process.env.SIGNIN_MATRIX_ONLY).id) : null;
     fs.writeFileSync(process.env.SIGNIN_MATRIX_OUT, JSON.stringify({ leads, refused, results, failures, dump }, null, 2));
   }
-  assert.ok(results.length >= leads.length * 13 || failures.length > 60, 'matrix ran: ' + results.length + ' inputs');
+  assert.ok(results.length >= leads.length * 9 || failures.length > 60, 'matrix ran: ' + results.length + ' inputs');
   assert.deepEqual(failures, [], failures.length + ' failures across ' + results.length + ' /sign-in inputs:\n' + failures.slice(0, 40).join('\n'));
   // TEVault was only asked for names and kinds.
   const vaultTools = new Set(fs.readFileSync(vaultLog, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line).name));
@@ -536,11 +548,11 @@ test('a custom CLI lead that ends on a sign-in blocker, or is busy, still gets t
   assert.equal(blocked.signInCard.site, 'www.npmjs.com');
 
   const calls = customCalls();
-  const after = await post(route, { text: INCIDENT_3 });
+  const after = await post(route, { text: '/sign-in' });
   assert.equal(after.status, 200);
   assert.equal(after.body.assistantMsg.signInCard?.kind, 'tevault');
   assert.equal(after.body.assistantMsg.signInCard.site, 'www.npmjs.com');
-  assert.equal(customCalls(), calls, 'no model turn answered /sign-in');
+  assert.equal(customCalls(), calls, 'no model turn answered bare /sign-in with pending blocker');
   await waitFor(async () => !(await getLead(lead.id)).messages.some(m => m.localSignIn && m.turnStatus === 'working'));
 
   setReply(LINK, 1500);

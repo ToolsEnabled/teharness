@@ -845,10 +845,18 @@ function refreshListAsync(file, entry) {
  * True when an availability entry permits `model` (an un-narrowed entry with no
  * stated `models` array permits every model for itself, without widening siblings).
  */
+const GEMINI_EFFORT_MODEL_RE = /^(gemini-[a-z0-9.]+(?:-[a-z0-9.]+)*)-(?:minimal|low|medium|high|xhigh|max|ultra)$/i;
+const GOOGLE_SUBSCRIPTION_PROVIDERS = new Set(['agy', 'gemini', 'antigravity']);
+
 function accountAcceptsModel(entry, model) {
   if (!entry || typeof entry !== 'object') return false;
   if (typeof model !== 'string' || !model) return true;
-  return !Array.isArray(entry.models) || entry.models.includes(model);
+  if (!Array.isArray(entry.models) || entry.models.includes(model)) return true;
+  if (GOOGLE_SUBSCRIPTION_PROVIDERS.has(String(entry.provider || '').toLowerCase())) {
+    const m = GEMINI_EFFORT_MODEL_RE.exec(model);
+    if (m && entry.models.includes(m[1])) return true;
+  }
+  return false;
 }
 
 /**

@@ -99,16 +99,26 @@ export function createLeadOrchestrator({
     return new Date(now()).toISOString();
   }
 
+  function normalizeTeOrchProviderAlias(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    return (s === 'agy' || s === 'gemini') ? 'antigravity' : s;
+  }
+
   function resolveInstalledSet(computerIdOrMap) {
     const raw = (computerIdOrMap && typeof computerIdOrMap === 'object')
       ? computerIdOrMap
       : (typeof installedVendors === 'function' ? installedVendors(computerIdOrMap) : installedVendors);
-    if (raw instanceof Set) return raw;
-    if (Array.isArray(raw)) return new Set(raw);
+    if (raw instanceof Set || Array.isArray(raw)) {
+      const set = new Set();
+      for (const item of raw) {
+        if (item) set.add(normalizeTeOrchProviderAlias(item));
+      }
+      return set;
+    }
     if (raw && typeof raw === 'object') {
       const set = new Set();
       for (const [k, v] of Object.entries(raw)) {
-        if (v) set.add(k === 'agy' ? 'antigravity' : k);
+        if (v) set.add(normalizeTeOrchProviderAlias(k));
       }
       return set;
     }
@@ -137,20 +147,35 @@ export function createLeadOrchestrator({
 
     const deduped = new Map();
     for (const row of presented) {
-      if (!row || !TE_ORCH_VENDOR_SET.has(row.provider)) continue;
-      if (!installed.has(row.provider)) continue;
-      const resolved = typeof resolveModel === 'function' ? resolveModel(row.provider, row.model) : null;
+      const rowProv = normalizeTeOrchProviderAlias(row?.provider);
+      if (!row || !TE_ORCH_VENDOR_SET.has(rowProv)) continue;
+      if (!installed.has(rowProv)) continue;
+      const resolved = typeof resolveModel === 'function' ? resolveModel(rowProv, row.model) : null;
       if (!resolved || !Array.isArray(resolved.efforts) || resolved.efforts.length === 0) continue;
-      const key = `${row.provider}::${resolved.id}`;
+      const key = `${rowProv}::${resolved.id}`;
       if (deduped.has(key)) continue;
       deduped.set(key, {
-        provider: row.provider,
+        provider: rowProv,
         model: resolved.id,
         efforts: [...resolved.efforts],
       });
     }
 
-    return [...deduped.values()].sort((a, b) => priorityRank(a.provider) - priorityRank(b.provider));
+    const ordered = [...deduped.values()].sort((a, b) => priorityRank(a.provider) - priorityRank(b.provider));
+    const { apiKey } = getApiConfig();
+    const hasTeciApiKey = Boolean(String(apiKey || '').trim());
+    if (hasTeciApiKey) {
+      const resolvedTeci = typeof resolveModel === 'function' ? resolveModel('teci', 'teci-preview') : null;
+      const teciEfforts = Array.isArray(resolvedTeci?.efforts) && resolvedTeci.efforts.length
+        ? [...resolvedTeci.efforts]
+        : ['low', 'medium', 'high'];
+      ordered.push({
+        provider: 'teci',
+        model: resolvedTeci?.id || 'teci-preview',
+        efforts: teciEfforts,
+      });
+    }
+    return ordered;
   }
 
   function buildStateTe({ computerId = 'local', apiOn = false, installedOverride = null } = {}) {
@@ -158,14 +183,15 @@ export function createLeadOrchestrator({
     const hasSub = avail.length > 0;
     const { apiUrl, apiKey } = getApiConfig();
     const hasKey = Boolean(String(apiKey || '').trim());
+    const isAvailable = hasSub || hasKey;
     const endpoint = deriveTeOrchBaseUrl(apiUrl, teOrchApiUrl);
     const choices = [
       {
         id: TE_ORCH_CHOICE_ID,
         label: TE_ORCH_LABEL,
         displayName: TE_ORCH_DISPLAY_NAME,
-        available: hasSub,
-        unavailableReason: hasSub ? null : 'Sign in to at least one CLI first',
+        available: isAvailable,
+        unavailableReason: isAvailable ? null : 'Add a ToolsEnabled API key (/accounts) or sign in to a CLI',
         efforts: [...TE_ORCH_EFFORTS],
         defaultEffort: 'auto',
         localOnly: false,
@@ -190,7 +216,7 @@ export function createLeadOrchestrator({
         defaultEffort: 'medium',
         available: true,
         apiOn: Boolean(apiOn),
-        localOnly: true,
+        localOnly: false,
       },
     ];
     return { label: TE_VENDOR_LABEL, choices };
@@ -218,7 +244,7 @@ export function createLeadOrchestrator({
       return {
         ok: false,
         error: 'te_orch_no_subscription',
-        message: `${TE_ORCH_LABEL} needs at least one installed and signed-in CLI subscription (Claude, Codex, Antigravity, or Grok).`,
+        message: `${TE_ORCH_LABEL} needs a ToolsEnabled API key (/accounts) or an installed CLI subscription (Claude, Codex, Antigravity, or Grok).`,
       };
     }
     const res = await decideRemote({

@@ -61,15 +61,44 @@ node bin/teharness.mjs doctor
    - Preserve `Direct CLIs (Hosted TECI Off)` as the default zero-phone-home behavior; never leak raw secrets in `/api/state`, `/api/telogins`, `/api/doctor`, SSE payloads, or logs.
    - Never commit personal names, personal email addresses, private hostnames, private/Tailscale IPs, local user paths, API keys, OAuth tokens, model weights, or runtime `state/` / `shots/` files; keep `node scripts/rebrand.mjs --check` green.
 
-## Verification Checklist
+## Gated Contributor Submission Flow
 
-Run these checks before opening a pull request:
+Every contribution to **TEHarness** goes through a deterministic multi-gate submission pipeline ending with **required Owner approval**:
+
+1. **Fork & Branch:** Fork `ToolsEnabled/teharness`, create a focused branch for one bug fix, feature, or doc improvement, and sign off every commit with DCO (`git commit -s`, adding `Signed-off-by: Your Name <you@example.com>`).
+2. **Run Local Contributor Doctor (`npm run pr:doctor`):** Before opening a PR, run the deterministic contributor gate runner locally:
+   ```bash
+   # Fast pre-submission doctor gate (diff hygiene, security/boundary scan, locks, pack check, targeted tests)
+   npm run pr:doctor:quick
+
+   # Full pre-submission doctor gate (includes full test suite)
+   npm run pr:doctor
+
+   # Machine-readable or PR-ready Markdown scorecard
+   node scripts/pr-doctor.mjs --quick --markdown
+   node scripts/pr-doctor.mjs --quick --json
+   ```
+   Verify the scorecard ends with `READY_FOR_OWNER_GATE: true`.
+3. **Cross-Platform PR Gates CI:** Opening a pull request triggers `.github/workflows/pr-gates.yml` (read-only `pull_request` workflow) across Linux, macOS, and Windows plus `bash scripts/release-preflight.sh`. All required status checks must pass cleanly.
+4. **Final Owner Approval Gate (`.github/CODEOWNERS`):** Every file in this repository requires explicit review and approval from `@ToolsEnabled-Inc` before merge. High-sensitivity areas (`tui/`, `server/lib/te-orch/`, `packaging/`, `.github/`, `package.json`, `scripts/`, `SECURITY.md`) receive extra scrutiny and are automatically flagged in the PR Doctor blast-radius scorecard.
+
+## Hard Repository Boundaries
+
+Contributions that violate these locked boundaries will fail automated gates and cannot be merged:
+
+- **Zero External Runtime Dependencies:** `package.json` must not add `dependencies`, `optionalDependencies`, or `peerDependencies` without explicit prior Owner approval.
+- **Locked TUI Hero & Feature Budgets:** `node scripts/hero-lock.mjs --check` and `node scripts/feature-lock.mjs` must pass unchanged.
+- **Public vs. Closed Boundary:** Only the open `FSL-1.1-MIT` local harness and thin metadata-only API clients belong in this repository. Never add model weights, training pipelines, server-side orchestration core logic, or closed enterprise modules.
+- **Security & Safe Execution:** Never introduce `shell: true` subprocess execution in shipped code, never commit secrets, personal paths/emails, private hostnames/IPs, binary blobs, or `.pyc` files, and keep all tests 100% offline using local `127.0.0.1` mocks.
+- **Responsible Security Research:** Follow the explicit two-tier boundary in [SECURITY.md](SECURITY.md) (local codebase in-scope under safe harbor; hosted `https://toolsenabled.ai` servers and APIs strictly out of scope with no safe harbor).
+
+## Additional Verification Commands
 
 ```bash
-# 1. Syntax checks + Hero lock
+# 1. Syntax checks + Hero lock + Feature lock
 npm run check
 
-# 2. Full Node unit test suite (20+ suites incl. Doctor, fork, tool trace, TUI theme lock, app launcher)
+# 2. Full Node unit test suite
 npm test
 
 # 3. Rebrand check + full release preflight (privacy/secrets scan, npm pack dry-run)
@@ -86,9 +115,9 @@ node tests/verify_and_shoot_gui.mjs
 ## Pull Request Guidelines
 
 - Keep pull requests focused on a single feature, bug fix, or documentation improvement.
-- Describe the motivation, user-visible behavior change, and verification commands you ran.
+- Complete the checklist in `.github/PULL_REQUEST_TEMPLATE.md` and attach the `npm run pr:doctor` scorecard.
 - Include screenshots when modifying `web/` or `tui/` layouts.
 
-## License
+## License & Developer Certificate of Origin
 
-By contributing to TEHarness, you agree that your contributions will be licensed under the [Functional Source License, Version 1.1, MIT Future License (FSL-1.1-MIT)](LICENSE).
+By contributing to TEHarness, you certify under the Developer Certificate of Origin (`Signed-off-by`) that you have the right to submit the work and agree that your contributions will be licensed under the [Functional Source License, Version 1.1, MIT Future License (FSL-1.1-MIT)](LICENSE).

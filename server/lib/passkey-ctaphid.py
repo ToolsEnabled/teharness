@@ -19,6 +19,15 @@ Security invariants:
   - Zero secret, challenge, credential-ID, or RP-ID logging to stderr/stdout logs.
   - Never loops back onto TEHarness's own virtual UHID authenticator.
 """
+import signal
+
+_EARLY_STOP_REQUESTED = [False]
+try:
+    signal.signal(signal.SIGTERM, lambda *_: _EARLY_STOP_REQUESTED.__setitem__(0, True))
+    signal.signal(signal.SIGINT, lambda *_: _EARLY_STOP_REQUESTED.__setitem__(0, True))
+except Exception:
+    pass
+
 import argparse
 import base64
 import errno
@@ -31,7 +40,6 @@ from pathlib import Path
 import re
 import secrets
 import select
-import signal
 import socket
 import struct
 import subprocess
@@ -1728,6 +1736,8 @@ def main():
         server = StdioPasskeyServer(sys.stdin.buffer, sys.stdout.buffer)
         signal.signal(signal.SIGTERM, lambda *_: server.stop())
         signal.signal(signal.SIGINT, lambda *_: server.stop())
+        if _EARLY_STOP_REQUESTED[0]:
+            server.stop()
         server.run()
         return 0
     if args.uhid_stdio:
@@ -1741,6 +1751,8 @@ def main():
         )
         signal.signal(signal.SIGTERM, lambda *_: target.stop())
         signal.signal(signal.SIGINT, lambda *_: target.stop())
+        if _EARLY_STOP_REQUESTED[0]:
+            target.stop()
         target.run()
         return 0
     if args.write_disabled:

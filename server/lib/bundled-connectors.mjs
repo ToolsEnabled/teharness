@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
-import { userStateDirectory } from './state-migration.mjs';
+import { effectiveUserHomeDir, isIsolatedSeatPath, nonSeatXdgDir, userStateDirectory } from './state-migration.mjs';
+import { resolveStableReleasePath } from './operator-mcp.mjs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -9,7 +10,7 @@ import { pidAlive, readPrivateJson, stagedRuntimeRootOf } from './fleet-hub-supe
 
 const vendor = fileURLToPath(new URL('../vendor/connectors/', import.meta.url));
 const manifest = JSON.parse(fs.readFileSync(path.join(vendor, 'manifest.json'), 'utf8'));
-const cli = path.resolve(vendor, manifest.launcher);
+const cli = resolveStableReleasePath(path.resolve(vendor, manifest.launcher));
 const engineDigest = manifest.toolsengine.sha256;
 
 export function connectorSpecs(workspace, { stateDir = null, vaultDir = null } = {}) {
@@ -21,21 +22,55 @@ export function connectorSpecs(workspace, { stateDir = null, vaultDir = null } =
   };
 }
 
+function safeUserTmpConnectorsCache() {
+  const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+  const dir = path.join(os.tmpdir(), `teharness-connectors-${uid}`);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = fs.lstatSync(dir);
+  if (!st.isDirectory() || st.isSymbolicLink() || (typeof process.getuid === 'function' && st.uid !== process.getuid())) {
+    throw new Error('Unsafe temporary connectors cache directory.');
+  }
+  return dir;
+}
+
 // Only the shipped program and its dependencies are cached. The workspace and vault stay separate.
-function engineProgram() {
+export function engineProgram(env = process.env) {
+  const realHome = effectiveUserHomeDir(env);
   const cacheRoot = process.platform === 'win32'
-    ? process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
-    : process.env.XDG_CACHE_HOME || path.join(os.homedir(), process.platform === 'darwin' ? 'Library/Caches' : '.cache');
-  const cache = path.join(cacheRoot, 'teharness', 'connectors');
-  const destination = path.join(cache, 'toolsengine-' + engineDigest);
-  const entry = path.join(destination, manifest.toolsengine.entryInArchive);
-  if (fs.existsSync(entry)) return entry;
+    ? env?.LOCALAPPDATA || path.join(realHome, 'AppData', 'Local')
+    : nonSeatXdgDir(env?.XDG_CACHE_HOME) || path.join(realHome, process.platform === 'darwin' ? 'Library/Caches' : '.cache');
+  const primaryCache = path.join(cacheRoot, 'teharness', 'connectors');
+  const primaryEntry = path.join(primaryCache, 'toolsengine-' + engineDigest, manifest.toolsengine.entryInArchive);
+  if (fs.existsSync(primaryEntry)) return primaryEntry;
+
   const archive = path.join(vendor, manifest.toolsengine.archive);
   if (createHash('sha256').update(fs.readFileSync(archive)).digest('hex') !== engineDigest) {
     throw new Error('The installed ToolsEngine archive failed its integrity check. Reinstall this release.');
   }
-  fs.mkdirSync(cache, { recursive: true, mode: 0o700 });
-  const staging = fs.mkdtempSync(path.join(cache, '.install-'));
+  let cache = primaryCache;
+  let staging = null;
+  try {
+    fs.mkdirSync(cache, { recursive: true, mode: 0o700 });
+    const destination = path.join(cache, 'toolsengine-' + engineDigest);
+    const entry = path.join(destination, manifest.toolsengine.entryInArchive);
+    if (fs.existsSync(entry)) return entry;
+    staging = fs.mkdtempSync(path.join(cache, '.install-'));
+    return unpackToolsEngine(archive, cache, destination, entry, staging);
+  } catch (err) {
+    if (staging) {
+      try { fs.rmSync(staging, { recursive: true, force: true }); } catch {}
+    }
+    if (!['EROFS', 'EACCES', 'EPERM', 'ENOENT'].includes(err?.code)) throw err;
+    cache = safeUserTmpConnectorsCache();
+    const fbDest = path.join(cache, 'toolsengine-' + engineDigest);
+    const fbEntry = path.join(fbDest, manifest.toolsengine.entryInArchive);
+    if (fs.existsSync(fbEntry)) return fbEntry;
+    return unpackToolsEngine(archive, cache, fbDest, fbEntry);
+  }
+}
+
+function unpackToolsEngine(archive, cache, destination, entry, existingStaging = null) {
+  const staging = existingStaging || fs.mkdtempSync(path.join(cache, '.install-'));
   try {
     const tar = process.platform === 'win32' ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
     const unpack = spawnSync(tar, ['-xzf', archive, '-C', staging], { stdio: 'pipe', windowsHide: true });
@@ -158,7 +193,12 @@ export async function runConnector(name, workspace) {
       : { socketPath: workspace || process.env.TEHARNESS_MICROVM_PORTAL_SOCK || '' };
     return serveMicroVmMcp(opts);
   }
-  if (!['tevault', 'toolsengine', 'telogins'].includes(name)) throw new Error('Choose toolsengine, tevault, telogins, teci, knowledge, or microvm.');
+  if (name === 'computer') {
+    const { serveComputerCardMcp } = await import('./computer-card-mcp.mjs');
+    const opts = typeof workspace === 'object' && workspace !== null ? workspace : {};
+    return serveComputerCardMcp(opts);
+  }
+  if (!['tevault', 'toolsengine', 'telogins'].includes(name)) throw new Error('Choose toolsengine, tevault, telogins, teci, knowledge, microvm, or computer.');
   if (name === 'telogins') {
     const { serveTeloginsMcp } = await import('./telogins-mcp.mjs');
     return serveTeloginsMcp({ stateDir: process.env.TEHARNESS_STATE_DIR || workspace || undefined });
@@ -176,6 +216,10 @@ export async function runConnector(name, workspace) {
       process.env.TEVAULT_DIR = vaultDir;
       process.env.TEVAULT_HOME = vaultDir;
       process.env.TEAA_VAULT_HOME = vaultDir;
+    } else if (isIsolatedSeatPath(process.env.HOME)) {
+      const realHome = effectiveUserHomeDir(process.env);
+      if (realHome) process.env.HOME = realHome;
+      if (isIsolatedSeatPath(process.env.XDG_DATA_HOME)) delete process.env.XDG_DATA_HOME;
     }
     entry = path.join(vendor, manifest.tevault.entry);
     args = ['mcp'];

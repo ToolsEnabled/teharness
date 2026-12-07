@@ -352,7 +352,7 @@ test('System Launch Capacity and Fleet placement show Desktop ONCE (merging SSH 
   assert.equal(fx.submitted[0].pairId, winPair);
   // Under #128 strict remote Knowledge, Windows skips blind Gemini and runs on a Knowledge-capable provider.
   assert.notEqual(fx.submitted[0].args.contract.provider, 'gemini');
-  assert.deepEqual(fx.submitted[0].mcpServers, ['knowledge']);
+  assert.deepEqual(fx.submitted[0].mcpServers, ['knowledge', 'computer', 'tevault', 'teharness-workers', 'workstations']);
   assert.match(fx.submitted[0].mcpRunId || '', /^wrun_/);
   assert.equal(fx.submitted[0].args.contract.scope.folder, 'C:\\Users\\user\\Work');
 
@@ -388,7 +388,7 @@ test('System Launch Capacity and Fleet placement show Desktop ONCE (merging SSH 
   assert.ok(finishedWorker, `Expected spilled Connect worker to complete; submitted=${JSON.stringify(fx.submitted.slice(beforeWorkerSubs))}`);
   assert.equal(fx.submitted[beforeWorkerSubs].pairId, winPair);
   assert.notEqual(fx.submitted[beforeWorkerSubs].args.contract.provider, 'gemini');
-  assert.deepEqual(fx.submitted[beforeWorkerSubs].mcpServers, ['knowledge']);
+  assert.deepEqual(fx.submitted[beforeWorkerSubs].mcpServers, ['knowledge', 'computer', 'tevault']);
   assert.match(fx.submitted[beforeWorkerSubs].mcpRunId || '', /^wrun_/);
 
   // 4. Spawning a new Business lead with computerId='local' (no explicit local folder) while local is CPU-blocked

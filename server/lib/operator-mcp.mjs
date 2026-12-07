@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
+import { spawnLocalCommand } from './local-command.mjs';
 
 function encodedTable(value) {
   if (Array.isArray(value)) return '[' + value.map(encodedTable).join(', ') + ']';
@@ -51,7 +52,7 @@ export function operatorMcp(opts = {}) {
   }
   const supplied = parsed?.mcpServers;
   if (!supplied || typeof supplied !== 'object' || Array.isArray(supplied)) return null;
-  const servers = agentServers(supplied);
+  const servers = agentServers(supplied, env);
   const removed = Object.keys(servers).length !== Object.keys(supplied).length;
   const stdio = [];
   for (const [name, row] of Object.entries(servers)) {
@@ -107,65 +108,130 @@ export function acpMcpServers(config) {
 
 // AGY reads its own global MCP config. Register stable stdio entries there, and
 // resolve each entry against the current turn's catalog in the MCP subprocess.
+export function resolveStableReleasePath(rawPath) {
+  const match = /^(.*)[/\\]releases[/\\][^/\\]+[/\\](.+)$/.exec(String(rawPath || ''));
+  if (!match) return rawPath;
+  const stable = path.join(match[1], 'current', match[2]);
+  try {
+    if (fs.statSync(stable).isFile()) return stable;
+  } catch {}
+  return rawPath;
+}
+
+export function resolveStableOperatorMcpLauncher(rawLauncher = fileURLToPath(import.meta.url)) {
+  const match = /^(.*)[/\\]releases[/\\][^/\\]+[/\\]server[/\\]lib[/\\]operator-mcp\.mjs$/.exec(String(rawLauncher || ''));
+  if (!match) return rawLauncher;
+  return resolveStableReleasePath(rawLauncher);
+}
+
 export function provisionAgyMcp(config, env) {
   if (!config?.stdio?.length) return;
   const dir = path.join(env.HOME || env.USERPROFILE || os.homedir(), '.gemini', 'config');
   const file = path.join(dir, 'mcp_config.json');
-  const launcher = fileURLToPath(import.meta.url);
+  const launcher = resolveStableOperatorMcpLauncher(fileURLToPath(import.meta.url));
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (fs.lstatSync(dir).isSymbolicLink()) throw new Error('AGY MCP config directory is linked');
-  const before = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (before && (!before.isFile() || (process.getuid && before.uid !== process.getuid()))) {
-    throw new Error('AGY MCP config must be a regular file owned by this user');
-  }
-  const raw = before ? fs.readFileSync(file, 'utf8') : '';
-  const doc = raw ? JSON.parse(raw) : {};
-  const servers = doc?.mcpServers ?? {};
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)
-      || typeof servers !== 'object' || Array.isArray(servers)) throw new Error('Invalid AGY MCP config');
 
-  const next = { ...servers };
-  let backup;
-  const activeNames = new Set();
-  for (const { name } of config.stdio) {
-    activeNames.add(name);
-    const old = Object.hasOwn(servers, name) ? servers[name] : undefined;
-    if (old?.command === process.execPath && old?.args?.[0] === launcher && old.args[1] === name) continue;
-    const previousLauncher = typeof old?.args?.[0] === 'string'
-      && path.basename(old.args[0]) === 'operator-mcp.mjs' && old.args[1] === name;
-    if (old && !previousLauncher && !backup) {
-      backup = file + '.before-teharness-' + randomUUID();
-      fs.writeFileSync(backup, raw, { flag: 'wx', mode: 0o600 });
+  const maxAttempts = 6;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const before = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (before && (!before.isFile() || (process.getuid && before.uid !== process.getuid()))) {
+      throw new Error('AGY MCP config must be a regular file owned by this user');
     }
-    const fallback = previousLauncher ? old.args[2] : old ? backup : undefined;
-    Object.defineProperty(next, name, { enumerable: true, configurable: true, writable: true, value: {
-      command: process.execPath, args: [launcher, name, ...(fallback ? [fallback] : [])],
-    } });
-  }
-  // Keep previously provisioned operator-mcp.mjs shims pointing at the active release launcher
-  // so omitted per-turn optional servers (e.g. fleet in READ mode) never retain stale candidate paths.
-  for (const [name, entry] of Object.entries(servers)) {
-    if (activeNames.has(name)) continue;
-    if (typeof entry?.args?.[0] !== 'string' || path.basename(entry.args[0]) !== 'operator-mcp.mjs') continue;
-    const regName = typeof entry.args[1] === 'string' && entry.args[1] ? entry.args[1] : name;
-    if (entry.command === process.execPath && entry.args[0] === launcher && entry.args[1] === regName) continue;
-    const fallback = typeof entry.args[2] === 'string' && entry.args[2] ? entry.args[2] : undefined;
-    Object.defineProperty(next, name, { enumerable: true, configurable: true, writable: true, value: {
-      command: process.execPath, args: [launcher, regName, ...(fallback ? [fallback] : [])],
-    } });
-  }
-  if (JSON.stringify(next) === JSON.stringify(servers)) return;
+    const raw = before ? fs.readFileSync(file, 'utf8') : '';
+    const doc = raw ? JSON.parse(raw) : {};
+    const servers = doc?.mcpServers ?? {};
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)
+        || typeof servers !== 'object' || Array.isArray(servers)) throw new Error('Invalid AGY MCP config');
 
-  const temporary = file + '.teharness-' + randomUUID();
-  fs.writeFileSync(temporary, JSON.stringify({ ...doc, mcpServers: next }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-  try {
-    const current = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (current?.ino !== before?.ino || (current && fs.readFileSync(file, 'utf8') !== raw)) {
-      throw new Error('AGY MCP configuration changed during startup. Retry the turn.');
+    const next = { ...servers };
+    let backup;
+    const activeNames = new Set();
+    for (const { name } of config.stdio) {
+      activeNames.add(name);
+      const old = Object.hasOwn(servers, name) ? servers[name] : undefined;
+      if (old?.command === process.execPath && old?.args?.[0] === launcher && old.args[1] === name) continue;
+      const previousLauncher = typeof old?.args?.[0] === 'string'
+        && path.basename(old.args[0]) === 'operator-mcp.mjs' && old.args[1] === name;
+      if (old && !previousLauncher && !backup) {
+        const stableBackup = file + '.before-teharness';
+        if (fs.existsSync(stableBackup)) {
+          backup = stableBackup;
+        } else {
+          backup = file + '.before-teharness-' + randomUUID();
+          fs.writeFileSync(backup, raw, { flag: 'wx', mode: 0o600 });
+        }
+      }
+      const fallback = previousLauncher ? old.args[2] : old ? backup : undefined;
+      Object.defineProperty(next, name, { enumerable: true, configurable: true, writable: true, value: {
+        command: process.execPath, args: [launcher, name, ...(fallback ? [fallback] : [])],
+      } });
     }
-    fs.renameSync(temporary, file);
-  } finally {
-    fs.rmSync(temporary, { force: true });
+    // Keep previously provisioned operator-mcp.mjs shims pointing at the active release launcher
+    // so omitted per-turn optional servers (e.g. fleet in READ mode) never retain stale candidate paths.
+    for (const [name, entry] of Object.entries(servers)) {
+      if (activeNames.has(name)) continue;
+      if (typeof entry?.args?.[0] !== 'string' || path.basename(entry.args[0]) !== 'operator-mcp.mjs') continue;
+      const regName = typeof entry.args[1] === 'string' && entry.args[1] ? entry.args[1] : name;
+      if (entry.command === process.execPath && entry.args[0] === launcher && entry.args[1] === regName) continue;
+      const fallback = typeof entry.args[2] === 'string' && entry.args[2] ? entry.args[2] : undefined;
+      Object.defineProperty(next, name, { enumerable: true, configurable: true, writable: true, value: {
+        command: process.execPath, args: [launcher, regName, ...(fallback ? [fallback] : [])],
+      } });
+    }
+    if (JSON.stringify(next) === JSON.stringify(servers)) return;
+
+    const temporary = file + '.teharness-' + randomUUID();
+    fs.writeFileSync(temporary, JSON.stringify({ ...doc, mcpServers: next }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    try {
+      const current = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (current?.ino !== before?.ino || (current && fs.readFileSync(file, 'utf8') !== raw)) {
+        if (attempt < maxAttempts) continue;
+        throw new Error('AGY MCP configuration changed during startup. Retry the turn.');
+      }
+      fs.renameSync(temporary, file);
+      return;
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
+  }
+}
+
+// AGY loads lifecycle hooks strictly from hooks.json (never CLI --settings).
+// Atomically merge ONLY the dedicated "teharness-fleet" entry into ~/.gemini/config/hooks.json,
+// preserving all other hooks already configured by the user verbatim.
+export function provisionAgyHooks(hooks, env = process.env, entryName = 'teharness-fleet') {
+  if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks) || Object.keys(hooks).length === 0) return;
+  const dir = path.join(env.HOME || env.USERPROFILE || os.homedir(), '.gemini', 'config');
+  const file = path.join(dir, 'hooks.json');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (fs.lstatSync(dir).isSymbolicLink()) throw new Error('AGY hooks directory is linked');
+
+  const maxAttempts = 6;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const before = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (before && (!before.isFile() || before.isSymbolicLink() || (process.getuid && before.uid !== process.getuid()))) {
+      throw new Error('AGY hooks config must be a regular file owned by this user');
+    }
+    const raw = before ? fs.readFileSync(file, 'utf8') : '';
+    const doc = raw.trim() ? JSON.parse(raw) : {};
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error('Invalid AGY hooks config');
+    if (JSON.stringify(doc[entryName]) === JSON.stringify(hooks)) return;
+
+    const next = { ...doc, [entryName]: hooks };
+    const temporary = file + '.teharness-' + randomUUID();
+    fs.writeFileSync(temporary, JSON.stringify(next, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    try {
+      const current = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (current?.ino !== before?.ino || (current && fs.readFileSync(file, 'utf8') !== raw)) {
+        if (attempt < maxAttempts) continue;
+        throw new Error('AGY hooks configuration changed during startup. Retry the turn.');
+      }
+      fs.renameSync(temporary, file);
+      return;
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
   }
 }
 
@@ -234,11 +300,12 @@ if (process.argv[1] && (() => { try { return fs.realpathSync(process.argv[1]) ==
       process.exit(1);
     }
   } else {
-    const child = spawn(descriptor.command, descriptor.args, {
-      env: { ...process.env, ...descriptor.env },
+    const mergedEnv = { ...process.env, ...descriptor.env };
+    const child = spawnLocalCommand(descriptor.command, descriptor.args, {
+      env: mergedEnv,
       stdio: 'inherit',
-      shell: false,
       windowsHide: true,
+      spawnImpl: spawn,
     });
     for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => child.kill(signal));
     child.once('error', () => { process.exitCode = 1; });

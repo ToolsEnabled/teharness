@@ -227,7 +227,7 @@ test('live-cli hub syncs real TELogins quotas into /api/state providers and rend
     assert.match(heroPlain, /CDX\s+OpenAI Codex\s+.*0%/);
     assert.match(heroPlain, /GRK\s+xAI Grok\s+.*0%/);
     assert.match(heroPlain, /CLD\s+Claude Code\s+.*█.*18%/);
-    assert.match(heroPlain, /TECI\s+TECI\s+.*█.*99%/);
+    assert.match(heroPlain, /TECI(?:\s+1)?\s+TECI(?:\s+1)?\s+.*█.*99%/);
   } finally {
     await hub.close?.();
   }

@@ -19,10 +19,27 @@ const { availableAccountsPath, FLEET_WORKER_SEAT, verifiedModelList, accountAcce
 const POLL_ENV = 'TOOLSENABLED_ACCOUNT_CONTINUATION_POLL_MS';
 const DEFAULT_POLL_MS = 60000;
 const READ_TIMEOUT_MS = 15000;
-const CONTINUABLE_PROVIDERS = Object.freeze(['claude', 'codex', 'grok']);
+const CONTINUABLE_PROVIDERS = Object.freeze(['claude', 'codex', 'grok', 'agy', 'gemini', 'antigravity']);
+const GOOGLE_SUBSCRIPTION_PROVIDERS = new Set(['agy', 'gemini', 'antigravity']);
+
+function sameContinuationProvider(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  return a === b || (GOOGLE_SUBSCRIPTION_PROVIDERS.has(a) && GOOGLE_SUBSCRIPTION_PROVIDERS.has(b));
+}
+
+function resolveAllowedContinuationProvider(entryProvider, allowed, currentProvider = null) {
+  if (currentProvider && allowed.includes(currentProvider) && sameContinuationProvider(entryProvider, currentProvider)) {
+    return currentProvider;
+  }
+  if (allowed.includes(entryProvider)) return entryProvider;
+  return allowed.find(provider => sameContinuationProvider(entryProvider, provider)) || null;
+}
 
 // Exhaustion, not a transient throttle: a bare 429 or "rate limit" keeps the
 // ordinary pause, because waiting a moment on the same account can succeed.
+// Google 429 RESOURCE_EXHAUSTED capacity spikes ("No capacity available", "experiencing high demand")
+// are server overloads rather than account exhaustion and are excluded below.
+const SERVER_CAPACITY_TEXT = /\bno capacity available\b|\bexperiencing high demand\b|\b(?:model|server) is (?:currently )?overloaded\b|\btemporarily overloaded\b/i;
 const EXHAUSTED_CODES = /^(?:usage_limit_reached|usageLimitExceeded|QUOTA_EXHAUSTED|insufficient_quota|RESOURCE_EXHAUSTED|credits_exhausted)$/i;
 const EXHAUSTED_TEXT = [
   /\bhit your (?:\w+[ -])?(?:session|usage|weekly|5-hour|five-hour|daily|monthly|opus|sonnet)?[ -]?limit\b/i,
@@ -34,6 +51,9 @@ const EXHAUSTED_TEXT = [
   /\busage[ _-]limit[ _-](?:reached|exceeded)\b/i,
   /\binsufficient[ _]quota\b/i,
   /\bquota (?:exceeded|exhausted)\b|\bexceeded your current quota\b/i,
+  /\bTerminalQuotaError\b/i,
+  /\bexhausted your (?:capacity|quota)\b/i,
+  /\bquota will reset\b/i,
   /\busage balance exhausted\b/i,
   /\b(?:credit|credits|balance) (?:exhausted|depleted|used up)\b/i,
   /\bout of (?:credits|usage)\b/i,
@@ -69,10 +89,10 @@ function resetTime(message, nowMs = Date.now()) {
   if (absolute && Number.isFinite(Date.parse(absolute[1]))) return iso(Date.parse(absolute[1]));
   const retryAfter = value.match(/\bretry-after\s*[:=]\s*(\d+)\b/i);
   if (retryAfter) return iso(nowMs + Number(retryAfter[1]) * 1000);
-  const relative = value.match(/\b(?:try again|resets?|retry|available) in ((?:\s*(?:and\s+)?\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b,?)+)/i);
+  const relative = value.match(/\b(?:try again|resets?|will reset|retry|available) (?:in|after)\s+((?:\s*(?:and\s+)?\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?=\b|\d),?)+)/i);
   if (relative) {
     let ms = 0;
-    for (const [, amount, unit] of relative[1].matchAll(/(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/gi)) {
+    for (const [, amount, unit] of relative[1].matchAll(/(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?=\b|\d)/gi)) {
       const u = unit.toLowerCase();
       ms += Number(amount) * (u.startsWith('d') ? 86400000 : u.startsWith('h') ? 3600000 : u.startsWith('m') ? 60000 : 1000);
     }
@@ -126,8 +146,9 @@ function hasUnnegatedExhaustionMatch(message) {
  */
 function accountExhaustion({ reason, code } = {}, nowMs = Date.now()) {
   const message = text(reason);
-  const byCode = typeof code === 'string' && EXHAUSTED_CODES.test(code.trim());
   const byText = hasUnnegatedExhaustionMatch(message);
+  if (SERVER_CAPACITY_TEXT.test(message) && !byText) return null;
+  const byCode = typeof code === 'string' && EXHAUSTED_CODES.test(code.trim());
   // A payment status alone (a website's checkout page) is not the account.
   if (!byCode && !byText) return null;
   const kind = /weekly/i.test(message) ? 'weekly-limit' : /5-hour|five-hour|session/i.test(message) ? 'session-limit'
@@ -168,17 +189,20 @@ function readAvailableList(program, { env = process.env } = {}) {
  */
 function chooseAccount(list, { providers, exhausted = null, seat = FLEET_WORKER_SEAT, model = null, currentProvider = null } = {}) {
   const allowed = (providers || []).filter(provider => CONTINUABLE_PROVIDERS.includes(provider));
-  return (list?.accounts || []).find(entry => allowed.includes(entry.provider)
+  const found = (list?.accounts || []).find(entry => resolveAllowedContinuationProvider(entry.provider, allowed, currentProvider) !== null
     && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(entry.account)
     && (!Array.isArray(entry.seats) || entry.seats.includes(seat))
-    && !(exhausted && entry.provider === exhausted.provider && entry.account === exhausted.account)
-    && (!model || (currentProvider && entry.provider !== currentProvider) || accountAcceptsModel(entry, model))) || null;
+    && !(exhausted && sameContinuationProvider(entry.provider, exhausted.provider) && entry.account === exhausted.account)
+    && (!model || (currentProvider && !sameContinuationProvider(entry.provider, currentProvider)) || accountAcceptsModel(entry, model))) || null;
+  if (!found) return null;
+  const resolvedProvider = resolveAllowedContinuationProvider(found.provider, allowed, currentProvider);
+  return resolvedProvider && resolvedProvider !== found.provider ? { ...found, provider: resolvedProvider } : found;
 }
 
 /** The earliest future reset among the exhausted account and the list's excluded entries. */
 function earliestReset(list, own, nowMs = Date.now(), providers = null) {
   const values = [own, ...(list?.excluded || [])
-    .filter(row => !providers || providers.includes(row?.provider)).map(row => row?.until)]
+    .filter(row => !providers || providers.some(provider => sameContinuationProvider(provider, row?.provider))).map(row => row?.until)]
     .map(value => Date.parse(value || '')).filter(ms => Number.isFinite(ms) && ms > nowMs);
   return values.length ? iso(Math.min(...values)) : null;
 }
@@ -215,7 +239,7 @@ function continuationText({ record, from, to, failure }) {
  */
 function ownAccountListed(list, { provider = null, account = null, model = null, seat = FLEET_WORKER_SEAT } = {}) {
   if (typeof provider !== 'string' || !provider || typeof account !== 'string' || !account) return false;
-  return (list?.accounts || []).some(entry => entry.provider === provider && entry.account === account
+  return (list?.accounts || []).some(entry => sameContinuationProvider(entry.provider, provider) && entry.account === account
     && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(entry.account)
     && (!Array.isArray(entry.seats) || entry.seats.includes(seat))
     && (!model || accountAcceptsModel(entry, model)));

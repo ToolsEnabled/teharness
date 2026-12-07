@@ -1,0 +1,72 @@
+name: PR Gates
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-gates-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-doctor:
+    name: PR Doctor (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-15, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      TEHARNESS_NO_LIVE_BRIDGE: '1'
+      TEHARNESS_DISABLE_REMOTE_PROBES: '1'
+      TECI_API_URL: http://127.0.0.1:9
+      TECI_LOCAL_URL: http://127.0.0.1:9
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.x
+      - name: Run PR Doctor gates
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set +e
+          OUT_FILE="${RUNNER_TEMP}/pr-doctor-scorecard.md"
+          if [ -n "${PR_BASE_SHA:-}" ]; then
+            node scripts/pr-doctor.mjs --quick --base "$PR_BASE_SHA" --markdown > "$OUT_FILE"
+          else
+            node scripts/pr-doctor.mjs --quick --markdown > "$OUT_FILE"
+          fi
+          RC=$?
+          cat "$OUT_FILE"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "$OUT_FILE" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$RC"
+
+  release-preflight:
+    name: Release Preflight (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TEHARNESS_NO_LIVE_BRIDGE: '1'
+      TEHARNESS_DISABLE_REMOTE_PROBES: '1'
+      TECI_API_URL: http://127.0.0.1:9
+      TECI_LOCAL_URL: http://127.0.0.1:9
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.x
+      - name: Run full release preflight audit
+        run: bash scripts/release-preflight.sh

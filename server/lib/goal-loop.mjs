@@ -83,7 +83,8 @@ export function providerGoalLoopCapability(provider, execMode = 'live-cli') {
       loopReason: 'Preview mode uses TEHarness standard goal & loop engine',
     };
   }
-  const key = String(provider || '').trim().toLowerCase();
+  const rawKey = String(provider || '').trim().toLowerCase();
+  const key = (rawKey === 'agy' || rawKey === 'gemini') ? 'antigravity' : rawKey;
   if (Object.hasOwn(NATIVE_GOAL_PROVIDERS, key)) {
     return { ...NATIVE_GOAL_PROVIDERS[key] };
   }
@@ -1066,7 +1067,126 @@ export function parseWakeSpec(rawWhen, nowMs = Date.now(), { minWakeMs = MIN_SCH
   return { ok: false, error: 'unparseable_wake_spec' };
 }
 
-export function parseSchedulerOutcome(text, nowMs = Date.now(), { minWakeMs = MIN_SCHEDULER_WAKE_MS, maxWakeMs = MAX_SCHEDULER_WAKE_MS } = {}) {
+function parseScheduleToolInput(rawName, rawInput) {
+  const lowerName = String(rawName || '').trim().toLowerCase();
+  const isDirectSchedule = lowerName === 'schedule' || lowerName.endsWith('__schedule') || lowerName.endsWith(':schedule');
+  const isCallMcp = lowerName === 'call_mcp_tool' || lowerName.endsWith('__call_mcp_tool');
+  if (!isDirectSchedule && !isCallMcp) return null;
+  if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+    if (isCallMcp) {
+      const target = String(rawInput.ToolName ?? rawInput.toolName ?? '').trim().toLowerCase();
+      if (target !== 'schedule') return null;
+      const args = rawInput.Arguments ?? rawInput.arguments;
+      return (args && typeof args === 'object' && !Array.isArray(args)) ? args : null;
+    }
+    return rawInput;
+  }
+  if (typeof rawInput !== 'string' || !rawInput.trim()) return null;
+  const trimmed = rawInput.trim();
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      if (isCallMcp) {
+        const target = String(parsed.ToolName ?? parsed.toolName ?? '').trim().toLowerCase();
+        if (target !== 'schedule') return null;
+        const args = parsed.Arguments ?? parsed.arguments;
+        return (args && typeof args === 'object' && !Array.isArray(args)) ? args : null;
+      }
+      return parsed;
+    }
+  } catch {
+    // Connect progress truncates toolEvent.input to 240 chars; recover schedule parameters safely.
+    if (isCallMcp && !/"(?:ToolName|toolName)"\s*:\s*"schedule"/i.test(trimmed)) return null;
+    const durMatch = trimmed.match(/"(?:DurationSeconds|durationSeconds)"\s*:\s*(\d+(?:\.\d+)?)/);
+    const cronMatch = trimmed.match(/"(?:CronExpression|cronExpression)"\s*:\s*"([^"]+)"/);
+    const promptMatch = trimmed.match(/"(?:Prompt|prompt)"\s*:\s*"((?:\\.|[^"\\])*)/);
+    if (!durMatch && !cronMatch) return null;
+    const promptRaw = promptMatch ? promptMatch[1].replace(/\\"/g, '"').replace(/\\n/g, ' ').trim() : '';
+    return {
+      ...(durMatch ? { DurationSeconds: Number(durMatch[1]) } : {}),
+      ...(cronMatch ? { CronExpression: cronMatch[1] } : {}),
+      ...(promptRaw ? { Prompt: promptRaw } : {}),
+    };
+  }
+  return null;
+}
+
+export function extractToolSchedulerWake(toolEvents, nowMs = Date.now(), { minWakeMs = MIN_SCHEDULER_WAKE_MS, maxWakeMs = MAX_SCHEDULER_WAKE_MS } = {}) {
+  if (!Array.isArray(toolEvents) || !toolEvents.length) return null;
+  let sawLaterActionTool = false;
+  for (let i = toolEvents.length - 1; i >= 0; i -= 1) {
+    const ev = toolEvents[i];
+    if (!ev || typeof ev !== 'object') continue;
+    const rawName = String(ev.name || ev.toolName || '').trim();
+    const lowerName = rawName.toLowerCase();
+    const params = parseScheduleToolInput(rawName, ev.input);
+    if (!params) {
+      if (lowerName !== 'update_steps' && lowerName !== 'manage_task' && !lowerName.endsWith('__update_steps') && !lowerName.endsWith('__manage_task')) {
+        sawLaterActionTool = true;
+      }
+      continue;
+    }
+    if (ev.status === 'error') continue;
+    const note = String(params.Prompt ?? params.prompt ?? '').trim().slice(0, 240) || null;
+    const durSec = Number(params.DurationSeconds ?? params.durationSeconds);
+    if (Number.isFinite(durSec) && durSec > 0) {
+      const durMs = Math.round(durSec * 1000);
+      const startedMs = Number(ev.startedAt);
+      const hasStartedAt = Number.isFinite(startedMs) && startedMs > 0 && startedMs <= nowMs;
+      if (hasStartedAt) {
+        const rawWakeAtMs = startedMs + durMs;
+        if (rawWakeAtMs <= nowMs) return null;
+        const delayMs = Math.max(minWakeMs, rawWakeAtMs - nowMs);
+        if (delayMs > maxWakeMs) return null;
+        const wakeAtMs = nowMs + delayMs;
+        return {
+          ok: true,
+          wakeAtMs,
+          wakeAtIso: new Date(wakeAtMs).toISOString(),
+          delayMs,
+          label: formatIntervalMs(delayMs),
+          note,
+        };
+      }
+      if (sawLaterActionTool) return null;
+      const delayMs = Math.max(minWakeMs, durMs);
+      if (delayMs > maxWakeMs) return null;
+      const wakeAtMs = nowMs + delayMs;
+      return {
+        ok: true,
+        wakeAtMs,
+        wakeAtIso: new Date(wakeAtMs).toISOString(),
+        delayMs,
+        label: formatIntervalMs(delayMs),
+        note,
+      };
+    }
+    const cronRaw = typeof (params.CronExpression ?? params.cronExpression) === 'string'
+      ? (params.CronExpression ?? params.cronExpression).trim()
+      : '';
+    if (cronRaw) {
+      const nextMs = nextCronTimeMs(cronRaw, nowMs);
+      if (nextMs !== null) {
+        const delayMs = Math.max(minWakeMs, nextMs - nowMs);
+        if (delayMs <= maxWakeMs) {
+          const wakeAtMs = nowMs + delayMs;
+          return {
+            ok: true,
+            wakeAtMs,
+            wakeAtIso: new Date(wakeAtMs).toISOString(),
+            delayMs,
+            label: formatIntervalMs(delayMs),
+            note,
+          };
+        }
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
+export function parseSchedulerOutcome(text, nowMs = Date.now(), { minWakeMs = MIN_SCHEDULER_WAKE_MS, maxWakeMs = MAX_SCHEDULER_WAKE_MS, toolEvents = null } = {}) {
   const raw = String(text || '');
   const masked = maskCodeForMarkerScan(raw);
   const ranges = [];
@@ -1117,6 +1237,10 @@ export function parseSchedulerOutcome(text, nowMs = Date.now(), { minWakeMs = MI
   }
   for (const m of masked.matchAll(wakeBracketRe)) {
     handleWakeMatch(m, (rm) => rm.match(/\[TEHarness\s+wake\s*:\s*([^\]]+)\]/i)?.[1] || '');
+  }
+
+  if (!outcome && !wakeSpec && Array.isArray(toolEvents) && toolEvents.length) {
+    wakeSpec = extractToolSchedulerWake(toolEvents, nowMs, { minWakeMs, maxWakeMs });
   }
 
   if (!outcome && wakeSpec) {
@@ -1177,7 +1301,7 @@ export function buildSchedulerTurnPrompt(scheduler, turnNumber, { isWake = false
       '- Make real, verified progress on the objective right now (do NOT poll inline in a sleep loop; launch/check async work cleanly).',
       '- Before ending this turn, if any work remains (waiting on a build, training job, remote check, or next phase), you MUST schedule your exact next wake-up time on its own line at the end of your reply:',
       `  ${SCHEDULER_WAKE_FORMAT}`,
-      '  (Relative duration like `15m`, `2h`, `45s`, `1h30m`, or ISO-8601 timestamp like `2026-12-04T19:30:00Z`. TEHarness persists this wake-up to disk and reliably wakes this thread even across server restarts.)',
+      '  (Relative duration like `15m`, `2h`, `45s`, `1h30m`, or ISO-8601 timestamp like `2026-12-04T19:30:00Z`. Each turn runs in a fresh CLI invocation, so emit this marker so TEHarness persists the wake-up to disk across server restarts.)',
       `- Only when the ENTIRE objective is verified complete, include ${SCHEDULER_DONE_MARKER} on its own line at the end of your reply.`,
       '- Only if genuinely blocked on operator input (passkey touch, destructive approval, true ambiguity), include `<!-- SCHEDULER_BLOCKED: brief reason -->`.',
       `- If the operator asked to cancel, include ${SCHEDULER_CANCELLED_MARKER}.`,

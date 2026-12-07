@@ -132,7 +132,7 @@ function demandOf(contract, { memoryFloorBytes = DEFAULT_MEMORY_FLOOR_BYTES, reb
     ...(allowedComputerIds !== null ? { allowedComputerIds } : {}),
     ...(compatiblePlatforms !== null ? { compatiblePlatforms } : {}),
     ...(compatiblePlatforms !== null && platformConstraints.proseOnly
-      ? { proseOnlyPlatform: true, prosePlatformFindings: platformConstraints.findings, ...(platformConstraints.hostBoundProse ? { noCrossOsCapacitySpill: true } : {}) } : {}),
+      ? { proseOnlyPlatform: true, prosePlatformFindings: platformConstraints.findings, ...(platformConstraints.hostBoundProse || platformConstraints.systemBoundProse ? { noCrossOsCapacitySpill: true } : {}), ...(platformConstraints.systemBoundProse ? { systemBoundProse: true } : {}) } : {}),
     heavy: heavyEffort || resourceClass === 'cpu-heavy' || widthMode !== null, // PROTECTION:demand-heavy
     heavyReason: heavyEffort ? 'PRODUCT_EFFORT' : resourceClass === 'cpu-heavy' ? 'RESOURCE_CLASS' : widthMode !== null ? 'FREE_ROOM' : null,
     ...(widthMode !== null ? { widthMode } : {}),

@@ -2,13 +2,14 @@ import { launchCapacity, formatLaunchCpuLimit, formatLaunchLoad, formatLaunchPer
 import { mountVaultRequests, vaultRequestSlot } from './vault-chat.js';
 import {openWorkspacePicker} from './workspace-dialog.js';
 import { createSnapshotOrder, openStateStream, selectionIsSuperseded } from './state-stream.js';
+import { requestChangeConfirmation } from './change-confirmation.js';
 import { emptyReplyNote, isDoneNote } from './turn-note.js';
 import { completionTimestamp, fmtDuration, toolNamesLine, toolSummary, turnFooterParts, turnTimeline } from './turn-timeline.js';
 import { installAwayPanel } from './away.js';
 import { needsApprovalEndpoint } from './needs.js';
 import { installNeedsView } from './needs-view.js';
 import { messageSubscriptionWait, subscriptionWake, workerSubscriptionWait } from './subscription-wait.js';
-import { spawnAccountChoices, workspaceSwitchComputer, workspaceForLead, workspaceFolders, workspacePeople, tesiWorkspaceUrl, workspaceMembers, computerInventory, allConnectedComputers, formatComputerResourcesSummary, workerComputers, workerDispatchComputers, workspaceFolderForComputer, workspaceGroups, workspaceOtherComputers } from './workspaces.js';
+import { spawnAccountChoices, workspaceSwitchComputer, workspaceConnectorScopesLocked, workspaceForLead, workspaceFolders, workspacePeople, tesiWorkspaceUrl, workspaceMembers, computerInventory, allConnectedComputers, formatComputerResourcesSummary, workerComputers, workerDispatchComputers, workspaceFolderForComputer, workspaceGroups, workspaceOtherComputers } from './workspaces.js';
 /* TEHarness GUI — Collective Theme Multi-Lead Client */
 import { bindVault } from './vault.js';
 import { bindFleetPanel } from './fleet-panel.js';
@@ -134,8 +135,8 @@ function computerDisplayNameFor(computerId, fallbackName = null) {
   if (fallbackName && fallbackName !== computerId) return fallbackName;
   return configured?.name || computerId;
 }
-const NATIVE_CLI_PROVIDER_BADGES = { antigravity: 'AGY', claude: 'CLD', codex: 'CDX', grok: 'GRK' };
-const NATIVE_CLI_PROVIDER_LABELS = { antigravity: 'Antigravity', claude: 'Claude Code', codex: 'Codex', grok: 'Grok' };
+const NATIVE_CLI_PROVIDER_BADGES = { antigravity: 'AGY', gemini: 'GEM', claude: 'CLD', codex: 'CDX', grok: 'GRK' };
+const NATIVE_CLI_PROVIDER_LABELS = { antigravity: 'Antigravity', gemini: 'Gemini CLI', claude: 'Claude Code', codex: 'Codex', grok: 'Grok' };
 let codeBlockSeq = 0;
 let codeBlockScope = 'chat';
 let collectiveField = null;
@@ -404,6 +405,8 @@ const DEFAULT_PROVIDER_MODELS = {
     { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', short: 'Gem 4 Carbon', efforts: ['low', 'medium', 'high'], defaultEffort: 'high', speeds: [] },
     { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', short: 'Gem 4 Hydro', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', speeds: [] },
     { id: 'gemini-pro-orchestrator-neon', label: 'Gemini Orchestrator Neon', short: 'Gem Orch Neon', efforts: [], defaultEffort: null, speeds: [] },
+    { id: 'gemini-pro-orchestrator', label: 'Gemini Orchestrator Carbon', short: 'Gem Orch Carbon', efforts: [], defaultEffort: null, speeds: [] },
+    { id: 'gemini-pro-orchestrator-argon', label: 'Gemini Orchestrator Argon', short: 'Gem Orch Argon', efforts: [], defaultEffort: null, speeds: [] },
   ],
   grok: [
     { id: 'grok-4.7', label: 'Grok 4.7', short: 'Grok 4.7', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', speeds: [] },
@@ -419,8 +422,14 @@ const MODEL_ALIASES = {
   'gemini-4-neon': 'gemini-4-neon',
   'gemini-4-neon-xhigh': 'gemini-4-neon',
   'gemini-4-pro': 'gemini-4-carbon',
+  'gemini-3.8-pro': 'gemini-4-carbon',
+  'gemini-3-1-pro': 'gemini-4-carbon',
+  'gemini-3.1-pro': 'gemini-4-carbon',
   'gemini-3.8-flash': 'gemini-4-hydrogen',
+  'gemini-3-flash': 'gemini-4-hydrogen',
+  'gemini-3.0-flash': 'gemini-4-hydrogen',
   'gemini-4-flash': 'gemini-4-hydrogen',
+  'gemini-pro-orchestrator-carbon': 'gemini-pro-orchestrator',
   'grok-4.7-code': 'grok-4.7',
   'grok-4.7-fast': 'grok-4.7-build-fast',
   'gpt-5.3-codex': 'gpt-6.2-sol',
@@ -431,6 +440,15 @@ const MODEL_ALIASES = {
   'claude-haiku-4-5': 'claude-haiku-5-5',
   'teci-2b-moe-v2.6': 'teci-preview',
 };
+
+function parseAgyEffortSuffixWeb(modelId) {
+  const m = /^(.+)-(minimal|low|medium|high|xhigh|max|ultra)$/i.exec(String(modelId || '').trim());
+  return m ? { base: m[1], effort: m[2].toLowerCase() } : null;
+}
+
+function stripAgyEffortSuffixWeb(modelId) {
+  return parseAgyEffortSuffixWeb(modelId)?.base || null;
+}
 
 const CUSTOM_API_PRESETS = {
   openai: { label: 'OpenAI', protocol: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5.2' },
@@ -532,9 +550,9 @@ function getProviderDisplayMeta(providerId, customProviderId = null) {
   }
   const fromState = state?.providers?.[providerId];
   if (fromState) return fromState;
-  const fallbackNames = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', grok: 'Grok', teci: 'TECI' };
+  const fallbackNames = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', gemini: 'Gemini CLI', grok: 'Grok', teci: 'TECI 1' };
   if (providerId === 'te') return { id: 'te', name: state?.te?.label || 'TE', short: 'TE' };
-  const fallbackShorts = { claude: 'CLD', codex: 'CDX', antigravity: 'AGY', grok: 'GRK', teci: 'TECI' };
+  const fallbackShorts = { claude: 'CLD', codex: 'CDX', antigravity: 'AGY', gemini: 'GEM', grok: 'GRK', teci: 'TECI 1' };
   return { id: providerId || 'antigravity', name: fallbackNames[providerId] || providerId || 'Lead', short: fallbackShorts[providerId] || 'AGY' };
 }
 
@@ -557,7 +575,7 @@ function isDirectTeciLeadWeb(lead) {
 function getTeChoices(isRemote = false) {
   const raw = Array.isArray(state?.te?.choices) && state.te.choices.length
     ? state.te.choices
-    : [{ id: 'teci', label: 'TECI 1', provider: 'teci', model: 'teci-preview', efforts: [...TECI_EFFORTS], defaultEffort: 'medium', localOnly: true, apiOn: Boolean(state?.teciApiEnabled) }];
+    : [{ id: 'teci', label: 'TECI 1', provider: 'teci', model: 'teci-preview', efforts: [...TECI_EFFORTS], defaultEffort: 'medium', localOnly: false, apiOn: Boolean(state?.teciApiEnabled) }];
   return raw.filter((c) => !isRemote || !c.localOnly);
 }
 
@@ -568,7 +586,7 @@ function getProviderModels(providerId, customProviderId = null) {
     return getTeChoices(isRemote).map((c) => c.id === 'orch'
       ? {
           id: 'orch',
-          label: c.available === false ? `${c.label} (${c.unavailableReason || 'Sign in to a CLI first'})` : `${c.label} · manages the lead for you`,
+          label: c.available === false ? `${c.label} (${c.unavailableReason || 'Add a ToolsEnabled API key (/accounts) or sign in to a CLI'})` : `${c.label} · manages the lead for you`,
           short: c.label,
           efforts: Array.isArray(c.efforts) ? c.efforts : ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
           defaultEffort: c.defaultEffort || 'auto',
@@ -643,7 +661,10 @@ function resolveLeadModel(lead) {
   const models = getProviderModels(lead?.provider);
   const rawOrig = String(lead?.model || '').trim();
   const raw = MODEL_ALIASES[rawOrig] || rawOrig;
-  const matched = models.find((m) => m.id === raw || m.id === rawOrig || m.label === rawOrig || m.short === rawOrig);
+  const stripped = lead?.provider === 'antigravity' ? stripAgyEffortSuffixWeb(raw) : null;
+  const strippedCanon = stripped ? (MODEL_ALIASES[stripped] || stripped) : null;
+  const matched = models.find((m) => m.id === raw || m.id === rawOrig || m.label === rawOrig || m.short === rawOrig)
+    || (strippedCanon ? models.find((m) => m.id === strippedCanon || m.id === stripped) : null);
   if (matched) {
     return {
       id: matched.id,
@@ -743,7 +764,7 @@ function parseModelSelectValue(rawVal) {
   return { provider: prov, model: rest, customProviderId: null };
 }
 
-function switchLeadModelOrProvider(leadId, rawVal) {
+function switchLeadModelOrProvider(leadId, rawVal, extraEffort = null) {
   const lead = (state?.leads || []).find((l) => l.id === leadId);
   if (!lead || !rawVal) return;
   const parsed = parseModelSelectValue(rawVal);
@@ -758,33 +779,48 @@ function switchLeadModelOrProvider(leadId, rawVal) {
   const modelShort = mObj?.short || (nextProvider === 'custom' ? (pMeta.name || nextModel) : nextModel);
   const modelLabel = mObj?.label || modelShort;
 
-  // Optimistic instant update so mind-hue dot & model badge flip on frame 1
-  if (nextProvider === 'te' && nextModel === 'orch') {
-    lead.te = lead.te?.kind === 'orch' ? lead.te : { v: 1, kind: 'orch', effort: 'auto' };
-    lead.customProviderId = null;
-  } else {
-    delete lead.te;
-    lead.provider = nextProvider === 'te' ? 'teci' : nextProvider;
-    lead.customProviderId = nextCustomId;
-    lead.model = nextModel;
-    lead.modelShort = modelShort;
-    lead.modelLabel = modelLabel;
-    if (lead.provider === 'teci') {
-      lead.modelEfforts = [...TECI_EFFORTS];
-      lead.effort = normalizeTeciEffortWeb(lead.effort);
-    }
-  }
-  renderCache.topbar = '';
-  renderCache.leads = '';
-  renderLeftRail();
-  renderTopBar();
-  renderSideDock();
-
-  const patchBody = { provider: nextProvider, model: nextModel, workspaceId: lead.workspaceId };
+  const patchBody = {
+    provider: nextProvider,
+    model: nextModel,
+    workspaceId: lead.workspaceId,
+    ...(extraEffort ? { effort: extraEffort } : {}),
+  };
   if (nextCustomId) patchBody.customProviderId = nextCustomId;
   else patchBody.customProviderId = null;
 
-  api(`/api/leads/${leadId}`, 'PATCH', patchBody)
+  const display = (nextProvider === 'te' && nextModel === 'orch')
+    ? { te: lead.te?.kind === 'orch' ? lead.te : { v: 1, kind: 'orch', effort: 'auto' }, customProviderId: null }
+    : {
+        te: null,
+        provider: nextProvider === 'te' ? 'teci' : nextProvider,
+        customProviderId: nextCustomId,
+        model: nextModel,
+        modelShort,
+        modelLabel,
+        modelEfforts: (nextProvider === 'te' || nextProvider === 'teci') ? [...TECI_EFFORTS] : (mObj?.efforts || []),
+        ...(extraEffort ? { effort: extraEffort } : {}),
+      };
+
+  const req = typeof patchLeadSettings === 'function'
+    ? patchLeadSettings(leadId, 'model', patchBody, display)
+    : (() => {
+        if (display.te === null) delete lead.te;
+        else if (display.te) lead.te = display.te;
+        if (display.provider) lead.provider = display.provider;
+        lead.customProviderId = display.customProviderId;
+        if (display.model) lead.model = display.model;
+        if (display.modelShort) lead.modelShort = display.modelShort;
+        if (display.modelLabel) lead.modelLabel = display.modelLabel;
+        if (display.modelEfforts) lead.modelEfforts = display.modelEfforts;
+        if (display.effort) lead.effort = display.effort;
+        if (lead.provider === 'teci') lead.effort = normalizeTeciEffortWeb(lead.effort);
+        if (typeof renderCache !== 'undefined') { renderCache.topbar = ''; renderCache.leads = ''; }
+        if (typeof renderLeftRail === 'function') renderLeftRail();
+        if (typeof renderTopBar === 'function') renderTopBar();
+        if (typeof renderSideDock === 'function') renderSideDock();
+        return api(`/api/leads/${leadId}`, 'PATCH', patchBody);
+      })();
+  req
     .then(() => {
       if (crossVendor) {
         showToast(`Switched → ${pMeta.name} · ${modelShort} (context handed off)`);
@@ -819,8 +855,16 @@ const pendingLeadActions = new Map();
 const pendingLeadSends = new Map();
 const stoppingLeads = new Set();
 const draftRequests = new Map();
+const composerSettings = new Map();
+const pendingLeadSettings = new Map();
 try {
   restoreSelections = JSON.parse(sessionStorage.getItem('teharness-pending-selection') || '[]');
+} catch {}
+try {
+  const savedComposer = JSON.parse(sessionStorage.getItem('teharness-composer-settings') || '{}');
+  for (const [id, settings] of Object.entries(savedComposer)) {
+    if (settings && typeof settings === 'object') composerSettings.set(id, settings);
+  }
 } catch {}
 try {
   const saved = JSON.parse(sessionStorage.getItem('teharness-drafts') || '{}');
@@ -854,10 +898,83 @@ function saveDrafts() {
 }
 window.addEventListener('pagehide', saveDrafts);
 
+function composerMode(lead) {
+  return composerSettings.get(lead?.id)?.mode ?? lead?.mode ?? 'ACT';
+}
+
+function leadWithPendingSettings(lead) {
+  if (!lead) return lead;
+  const pending = pendingLeadSettings.get(lead.id);
+  if (!pending) return lead;
+  const merged = { ...lead, ...pending.model?.display, ...pending.parallelism?.display };
+  if (merged.te === null) delete merged.te;
+  return merged;
+}
+
+function messageSettings(lead) {
+  const effectiveLead = leadWithPendingSettings(lead);
+  const model = resolveLeadModel(effectiveLead);
+  const settings = composerSettings.get(effectiveLead.id);
+  const efforts = getLeadEfforts(effectiveLead);
+  const fallbackEffort = effectiveLead.te?.kind === 'orch'
+    ? (effectiveLead.te.effort || 'auto')
+    : (isDirectTeciLeadWeb(effectiveLead) ? normalizeTeciEffortWeb(effectiveLead.effort) : effectiveLead.effort);
+  const rawEffort = settings?.effort ?? fallbackEffort;
+  const effort = isDirectTeciLeadWeb(effectiveLead) ? normalizeTeciEffortWeb(rawEffort) : rawEffort;
+  const tier = settings?.speedTier ?? effectiveLead.speedTier;
+  return {
+    mode: composerMode(effectiveLead),
+    effort: efforts.includes(effort) ? effort : (efforts.includes(model.defaultEffort) ? model.defaultEffort : efforts[0]),
+    speedTier: model.speeds?.includes(tier) ? tier : 'standard',
+  };
+}
+
+function setComposerSettings(lead, changes) {
+  if (!lead?.id) return;
+  composerSettings.set(lead.id, { ...composerSettings.get(lead.id), ...changes });
+  try {
+    sessionStorage.setItem('teharness-composer-settings', JSON.stringify(Object.fromEntries(composerSettings)));
+  } catch {}
+  if (activeLead()?.id === lead.id) {
+    renderCache.topbar = '';
+    renderTopBar();
+  }
+  const sideMode = sideWindowCache.get(lead.id)?.el.querySelector('[data-side-mode]');
+  if (sideMode) {
+    const ask = composerMode(lead) === 'READ';
+    sideMode.classList.toggle('is-read', ask);
+    sideMode.setAttribute('aria-pressed', String(ask));
+    sideMode.textContent = ask ? 'Ask' : 'Work';
+  }
+}
+
+function renderDraftSend(input) {
+  const form = input?.form;
+  const button = form?.querySelector('.send-btn, .side-win-send');
+  if (!button || input.id === 'board-input') return;
+  const key = input.dataset.draftKey;
+  const pending = pendingDrafts.has(key);
+  const main = form.id === 'main-composer';
+  const request = draftRequests.get(key);
+  const comparing = main && isBroadcastComposer();
+  const retry = request && (request.path === '/api/broadcast' ? comparing : !comparing && request.path.endsWith('/message'));
+  const retryMode = request?.body?.mode === 'READ' ? 'Ask' : 'Work';
+  button.textContent = pending ? 'Sending…' : retry ? `Retry ${retryMode}${main ? ' ↵' : ''}`
+    : main ? (comparing ? 'Broadcast ↵' : 'Send ↵') : 'Send';
+  button.setAttribute('aria-busy', String(pending));
+}
+
+function refreshDraftSend(key) {
+  for (const input of document.querySelectorAll('[data-draft-key]')) {
+    if (input.dataset.draftKey === key) renderDraftSend(input);
+  }
+}
+
 function bindDraft(input, key) {
   input.dataset.draftKey = key;
   const value = drafts.get(key) || '';
   if (input.value !== value) input.value = value;
+  renderDraftSend(input);
 }
 
 function recordDraft(input) {
@@ -867,6 +984,7 @@ function recordDraft(input) {
   else drafts.delete(key);
   const pending = pendingDrafts.get(key);
   if (pending) pending.edited = true;
+  renderDraftSend(input);
 }
 
 function newRequestId() {
@@ -888,6 +1006,25 @@ function runLeadAction(leadIds, send) {
   return action;
 }
 
+// Vendor handoffs and Fleet cap edit the shared lead. Keep their controls
+// responsive while ordering a subsequent send after any change it relies on.
+function patchLeadSettings(id, setting, body, display = body) {
+  const pending = pendingLeadSettings.get(id) || {};
+  const request = runLeadAction([id], () => api(`/api/leads/${id}`, 'PATCH', body));
+  pending[setting] = { request, display };
+  pendingLeadSettings.set(id, pending);
+  const refresh = () => { renderCache.topbar = ''; renderCache.leads = ''; renderLeftRail(); renderTopBar(); renderSideDock(); };
+  refresh();
+  const settle = () => {
+    if (pending[setting]?.request !== request) return;
+    delete pending[setting];
+    if (!pending.model && !pending.parallelism) pendingLeadSettings.delete(id);
+    refresh();
+  };
+  request.then(settle, settle);
+  return request;
+}
+
 async function sendDraft(input, path, fields, leadIds = []) {
   const key = input.dataset.draftKey;
   const value = input.value;
@@ -899,12 +1036,17 @@ async function sendDraft(input, path, fields, leadIds = []) {
   const pending = { edited: false };
   pendingDrafts.set(key, pending);
   let request = draftRequests.get(key);
+  let settingsWrites = [];
   if (request?.value !== value || request.path !== path) {
+    settingsWrites = typeof pendingLeadSettings !== 'undefined'
+      ? leadIds.flatMap(id => Object.values(pendingLeadSettings.get(id) || {}).map(change => change.request))
+      : [];
     const body = { text: value.trim(), ...fields };
     body.requestId = newRequestId();
     request = { value, path, body };
-    draftRequests.set(key, request);
+    draftRequests.delete(key);
   }
+  if (typeof refreshDraftSend === 'function') refreshDraftSend(key);
   drafts.set(key, value);
   saveDrafts();
   const recipients = request.body.leadIds ?? (request.body.allowAutoRoute ? state.leads.map(lead => lead.id) : leadIds);
@@ -915,8 +1057,14 @@ async function sendDraft(input, path, fields, leadIds = []) {
     pendingLeadSends.set(addressed.id, { requestId: request.body.requestId, recipients });
     refreshLeadStop(addressed.id);
   }
+  let submitted = false;
   try {
-    const receipt = await runLeadAction(recipients, () => api(request.path, 'POST', request.body));
+    const receipt = await runLeadAction(recipients, async () => {
+      if (settingsWrites.length) await Promise.all(settingsWrites);
+      if (!pending.edited) draftRequests.set(key, request);
+      submitted = true;
+      return api(request.path, 'POST', request.body);
+    });
     if (receipt.delivery === 'steered') {
       showToast(receipt.forced ? 'Interrupted current turn · sending steer now' : 'Current turn received your message');
     } else if (receipt.delivery === 'unconfirmed') {
@@ -941,11 +1089,12 @@ async function sendDraft(input, path, fields, leadIds = []) {
     }
     return receipt;
   } catch (err) {
-    if (err.status >= 400 && err.status < 500 && err.status !== 409 && draftRequests.get(key) === request) draftRequests.delete(key);
-    showToast(err.status === 409 ? `HTTP 409 · ${err.message}` : err.message);
+    if ((!submitted || (err.status >= 400 && err.status < 500 && err.status !== 409)) && draftRequests.get(key) === request) draftRequests.delete(key);
+    showToast(!submitted ? `Message held because the lead change failed. ${err.message}` : (err.status === 409 ? `HTTP 409 · ${err.message}` : err.message));
     return false;
   } finally {
     pendingDrafts.delete(key);
+    if (typeof refreshDraftSend === 'function') refreshDraftSend(key);
     if (pendingStopTarget) {
       pendingLeadSends.delete(addressed.id);
       refreshLeadStop(addressed.id);
@@ -1485,7 +1634,36 @@ function showOperatorSignIn() {
   });
 }
 
+let changeConfirmationPending = false;
+
+function confirmHighImpactChange({ title, warnings, action }) {
+  const dialog = typeof $ === 'function' ? $('#change-confirmation') : null;
+  if (!dialog || typeof dialog.showModal !== 'function') return Promise.resolve(true);
+  if (changeConfirmationPending) return Promise.resolve(false);
+  $('#change-confirmation-title').textContent = title;
+  $('#change-confirmation-apply').textContent = action;
+  $('#change-confirmation-warnings').replaceChildren(...warnings.map((warning) => {
+    const item = document.createElement('li');
+    item.textContent = warning;
+    return item;
+  }));
+  const opener = document.activeElement;
+  changeConfirmationPending = true;
+  return new Promise((resolve) => {
+    dialog.addEventListener('close', () => {
+      changeConfirmationPending = false;
+      if (opener && opener.isConnected && typeof opener.focus === 'function') opener.focus();
+      resolve(dialog.returnValue === 'apply');
+    }, { once: true });
+    dialog.showModal();
+  });
+}
+
 async function api(path, method = 'GET', body = undefined, headers = {}, options = {}) {
+  const confirmation = typeof requestChangeConfirmation === 'function' && typeof confirmHighImpactChange === 'function' && !options?.skipConfirm
+    ? requestChangeConfirmation(path, method, body, () => state, confirmHighImpactChange)
+    : null;
+  if (confirmation) await confirmation;
   const defaultTimeout = typeof DEFAULT_API_TIMEOUT_MS === 'number' ? DEFAULT_API_TIMEOUT_MS : 25000;
   const timeoutMs = Number.isFinite(Number(options?.timeoutMs)) && Number(options.timeoutMs) > 0
     ? Number(options.timeoutMs)
@@ -2117,7 +2295,8 @@ function defaultTeloginsAccounts() {
 
 function providerMetaFromId(rawId) {
   const low = String(rawId || '').toLowerCase();
-  if (low.includes('agy') || low.includes('anti')) return { provider: 'antigravity', short: 'AGY', name: 'Antigravity agy', cli: 'agy' };
+  if (low === 'gemini' || low.includes('gemini-cli')) return { provider: 'gemini', short: 'GEM', name: 'Gemini CLI', cli: 'gemini' };
+  if (low.includes('agy') || low.includes('anti') || low.includes('gemini')) return { provider: 'antigravity', short: 'AGY', name: 'Antigravity agy', cli: 'agy' };
   if (low.includes('codex') || low.includes('cdx')) return { provider: 'codex', short: 'CDX', name: 'Codex CLI', cli: 'codex' };
   if (low.includes('claude') || low.includes('cld')) return { provider: 'claude', short: 'CLD', name: 'Claude Code', cli: 'claude' };
   if (low.includes('grok') || low.includes('grk')) return { provider: 'grok', short: 'GRK', name: 'Grok CLI', cli: 'grok' };
@@ -2144,9 +2323,11 @@ function normalizeTeloginsPayload(payload) {
         ?? (typeof cliProbe === 'object' ? cliProbe?.installed ?? cliProbe?.detected ?? cliProbe?.available : cliProbe)
       );
       const location = item.cliLocation || (typeof cliProbe === 'object' ? cliProbe?.location : null) || null;
+      const rawProv = typeof item.provider === 'string' ? item.provider.trim() : '';
+      const normItemProv = rawProv.toLowerCase() === 'agy' ? 'antigravity' : rawProv;
       return {
         id: item.id || meta.provider,
-        provider: item.provider || meta.provider,
+        provider: normItemProv || meta.provider,
         short: item.short || meta.short,
         name: item.label || item.name || meta.name,
         authKind,
@@ -2431,7 +2612,7 @@ function leadListTargetExists(target, leads, workspaces) {
 }
 
 function renderLeftRail() {
-  const leads = state.leads || [];
+  const leads = (state.leads || []).map(leadWithPendingSettings);
   const mainId = activeLead()?.id;
   const sideSet = new Set(sideLeads().map((l) => l.id));
   const canCloseLead = leads.length > 1;
@@ -2511,7 +2692,8 @@ function renderLeftRail() {
               const mInfo = resolveLeadModel(lead);
               const hasAsk = (lead.asks || []).some((a) => !a.resolved);
               const isFailed = lead.status === 'failed' || lead.status === 'error';
-              const dotCls = hasAsk ? 'dot-ask' : (isFailed ? 'dot-failed' : (lead.status === 'working' ? 'dot-working' : 'dot-ready'));
+              const reachW = activeReachWorkerWeb(lead);
+              const dotCls = hasAsk ? 'dot-ask' : (isFailed ? 'dot-failed' : ((lead.status === 'working' || reachW) ? 'dot-working' : 'dot-ready'));
               const isPinned = sideSet.has(lead.id);
               const isMain = lead.id === mainId;
               const wCount = (lead.workers || []).length;
@@ -2716,7 +2898,7 @@ function toggleSidePane() {
 }
 
 function renderTopBar() {
-  const lead = activeLead();
+  const lead = leadWithPendingSettings(activeLead());
   $('#rename-lead').hidden = !lead;
   const doc = state.doctor || {};
   const openN = Array.isArray(doc.activeAlerts) ? doc.activeAlerts.length : 0;
@@ -2781,11 +2963,11 @@ function renderTopBar() {
   const parCapsKey = [state.fleetMode, state.fleetCustomLimit, state.teciNodes, state.teciNodesSaved, state.teciApiActive, state.teciApiEnabled, pendingTeciNodesWeb?.size, ...Object.values(state.parallelismLevels || {})].join(',');
   const leadParallel = getLeadFleetMode(lead);
   const leadFleetCustom = getLeadFleetCustomLimit(lead);
+  const settings = messageSettings(lead);
   const supportedSpeeds = Array.isArray(mInfo.speeds) ? mInfo.speeds : [];
-  const rawTier = lead.speedTier || 'standard';
-  const effTier = (rawTier !== 'standard' && supportedSpeeds.includes(rawTier)) ? rawTier : 'standard';
+  const effTier = settings.speedTier;
 
-  const tbKey = `${lead.id}|${lead.name}|${lead.provider}|${lead.customProviderId || ''}|${mInfo.id}|${supportedSpeeds.join(',')}|${lead.branch}|${lead.mode}|${lead.effort}|${leadParallel}|${leadFleetCustom || ''}|${effTier}|${parCapsKey}|${lead.status}|${lead.offloadPct}|${lead.tokensSavedK}|${lead.totalTurns || 0}|${realTok}|${(lead.workers || []).length}|${(lead.diffs || []).length}|${state.execMode}|${state.autoManageLeads ? 1 : 0}|${docBadgeTxt}|${sCount}|${sideOpen ? 1 : 0}|${txPreset}|${awakeN}/${totalN}|${honest ? 1 : 0}|${cpKey}|${prioKey}`;
+  const tbKey = `${lead.id}|${lead.name}|${lead.provider}|${lead.customProviderId || ''}|${mInfo.id}|${supportedSpeeds.join(',')}|${lead.branch}|${settings.mode}|${settings.effort}|${leadParallel}|${leadFleetCustom || ''}|${effTier}|${parCapsKey}|${lead.status}|${lead.offloadPct}|${lead.tokensSavedK}|${lead.totalTurns || 0}|${realTok}|${(lead.workers || []).length}|${(lead.diffs || []).length}|${state.execMode}|${state.autoManageLeads ? 1 : 0}|${docBadgeTxt}|${sCount}|${sideOpen ? 1 : 0}|${txPreset}|${awakeN}/${totalN}|${honest ? 1 : 0}|${cpKey}|${prioKey}`;
   if (tbKey === renderCache.topbar) return;
   renderCache.topbar = tbKey;
 
@@ -2832,7 +3014,15 @@ function renderTopBar() {
   }
 
   const savedEl = $('#stage-saved');
-  if (realTok > 0) {
+  const stageReachW = lead.status !== 'working' ? activeReachWorkerWeb(lead) : null;
+  if (stageReachW) {
+    const rHost = stageReachW.computerName || computerDisplayNameFor(stageReachW.computerId) || 'workstation';
+    const rDetail = stageReachW.status === 'waiting-for-resources'
+      ? `Reaching ${rHost} (waiting for capacity)…`
+      : `Reaching ${rHost}…`;
+    savedEl.textContent = rDetail;
+    savedEl.title = stageReachW.statusLine || `Cross-computer reach step running on ${rHost}`;
+  } else if (realTok > 0) {
     const lt = lead.totalTurns ?? 0;
     const lo = lead.offloadPct ?? 0;
     savedEl.textContent = lo > 0
@@ -2868,7 +3058,7 @@ function renderTopBar() {
 
   if (!cachedMiniSegBtns) cachedMiniSegBtns = [...document.querySelectorAll('.mini-seg-btn')];
   for (const b of cachedMiniSegBtns) {
-    b.classList.toggle('active', b.dataset.mode === (lead.mode || 'ACT'));
+    b.classList.toggle('active', b.dataset.mode === settings.mode);
   }
   const modelEfforts = getLeadEfforts(lead);
   const effCtrl = $('#effort-ctrl');
@@ -2884,12 +3074,7 @@ function renderTopBar() {
         effSel.innerHTML = modelEfforts.map((k) => `<option value="${esc(k)}">${esc(labelMap[k] || k)}</option>`).join('');
         effSel.dataset.effKey = effKey;
       }
-      const rawEffort = lead.te?.kind === 'orch'
-        ? (lead.te.effort || 'auto')
-        : (isDirectTeciLeadWeb(lead) ? normalizeTeciEffortWeb(lead.effort) : lead.effort);
-      const effVal = modelEfforts.includes(rawEffort)
-        ? rawEffort
-        : (mInfo.defaultEffort && modelEfforts.includes(mInfo.defaultEffort) ? mInfo.defaultEffort : modelEfforts[0]);
+      const effVal = settings.effort;
       if (effSel) effSel.value = effVal;
       if (effDisp) effDisp.textContent = (EFFORT_LEVELS.find(([k]) => k === effVal)?.[1]) || effVal;
       effCtrl.title = `Reasoning effort (${modelEfforts.join(' · ')}) — matches ${mInfo.label} offerings`;
@@ -2993,7 +3178,7 @@ function updateBroadcastUi() {
   if (box) box.classList.toggle('is-broadcast', comparing);
   if (sendBtn) {
     sendBtn.classList.toggle('is-broadcast', comparing);
-    sendBtn.textContent = comparing ? 'Broadcast ↵' : 'Send ↵';
+    renderDraftSend(inp);
   }
   if (inp) {
     inp.placeholder = comparing
@@ -3011,11 +3196,11 @@ function toggleBroadcastMode(forceVal = undefined) {
 }
 
 async function runBroadcast(input) {
-  const lead = activeLead();
+  const lead = leadWithPendingSettings(activeLead());
   const targetIds = getBroadcastTargetIds();
   if (!targetIds.length) return;
   const result = await sendDraft(input, '/api/broadcast', {
-    leadIds: targetIds, mode: lead?.mode, effort: lead?.effort, speed: lead?.speed,
+    leadIds: targetIds, ...(lead ? messageSettings(lead) : {}), speed: lead?.speed,
   }, targetIds);
   if (result) {
     if (resumedBroadcastDraftKey === input.dataset.draftKey && !input.value) {
@@ -3371,6 +3556,71 @@ function computerCardIdFromMessage(m) {
 function stripComputerCardDirective(m) {
   if (!computerCardIdFromMessage(m)) return m?.text || '';
   return m.text.trimEnd().split('\n').slice(0, -1).join('\n').trimEnd();
+}
+
+let activeInlineComputerCardId = null;
+
+function closeInlineComputerCard() {
+  activeInlineComputerCardId = null;
+  const dock = $('#chat-computer-dock');
+  if (!dock) return;
+  dock.hidden = true;
+  dock.innerHTML = '';
+}
+
+async function openInlineComputerCard(cardId, { popOut = false } = {}) {
+  const id = String(cardId || '').trim();
+  if (!/^[a-f0-9]{32}$/.test(id)) {
+    showToast('Invalid Computer card ID');
+    return;
+  }
+  let ticket = null;
+  try {
+    ticket = await api('/api/computer/viewer-ticket', 'POST', { cardId: id });
+  } catch (err) {
+    if (err?.status === 404 && !String(err?.message || '').toLowerCase().includes('card')) {
+      await api('/api/computer/open', 'POST', { cardId: id });
+      showToast('Opened Computer card in browser');
+      return;
+    }
+    throw err;
+  }
+  if (!ticket?.ok || !ticket.openPath) {
+    throw new Error(ticket?.message || 'Could not open Computer card');
+  }
+  if (popOut) {
+    const win = window.open(ticket.openPath, '_blank', 'noopener');
+    if (!win) {
+      await api('/api/computer/open', 'POST', { cardId: id });
+    }
+    showToast('Opened Computer card in a new browser window');
+    return;
+  }
+  const dock = $('#chat-computer-dock');
+  if (!dock) {
+    window.open(ticket.openPath, '_blank', 'noopener');
+    showToast('Opened Computer card in browser');
+    return;
+  }
+  activeInlineComputerCardId = id;
+  dock.innerHTML = `
+    <div class="chat-computer-dock-bar">
+      <span class="chat-computer-dock-title">◆ COMPUTER · Interactive Screen</span>
+      <div class="chat-computer-dock-actions">
+        <button type="button" class="chat-computer-dock-btn" data-computer-dock-popout="${esc(id)}">Pop out</button>
+        <button type="button" class="chat-computer-dock-btn" data-computer-dock-close>Close</button>
+      </div>
+    </div>
+    <iframe class="chat-computer-dock-frame" src="${esc(ticket.openPath)}" title="TEHarness Computer" allow="fullscreen"></iframe>
+  `;
+  dock.hidden = false;
+  dock.querySelector('[data-computer-dock-popout]')?.addEventListener('click', () => {
+    openInlineComputerCard(id, { popOut: true }).catch((err) => showToast(err?.message || 'Could not pop out Computer card'));
+  });
+  dock.querySelector('[data-computer-dock-close]')?.addEventListener('click', () => {
+    closeInlineComputerCard();
+  });
+  showToast('Opened Computer card inline');
 }
 
 function renderComputerCardSlot(m) {
@@ -3976,16 +4226,7 @@ function renderChatView(force = false) {
     if (!force && renderCache.chat === emptyKey) return;
     renderCache.chat = emptyKey;
     if (transcript) {
-      transcript.innerHTML = `
-        <div class="empty-stage-card" role="region" aria-label="Get Started">
-          <h2 class="empty-stage-title">No active leads yet</h2>
-          <p class="empty-stage-desc">Spawn your first direct lead on Claude, Codex, Antigravity, Grok, or any API key / custom CLI to begin coding.</p>
-          <div class="empty-stage-actions">
-            <button type="button" class="btn-primary" data-spawn-first-lead>+ Spawn Your First Lead</button>
-            <button type="button" class="btn-ghost" data-open-telogins>Configure TELogins</button>
-          </div>
-        </div>
-      `;
+      transcript.innerHTML = renderGettingStartedCardHtml({ noLeads: true });
     }
     return;
   }
@@ -4048,7 +4289,8 @@ function renderChatView(force = false) {
     ? `<div class="load-earlier-wrap"><button type="button" class="btn-ghost load-earlier-btn" data-load-earlier="${esc(lead.id)}" data-before="${remainingOmitted}">Load ${remainingOmitted} earlier message${remainingOmitted === 1 ? '' : 's'}</button></div>`
     : '';
 
-  bucket.innerHTML = loadEarlierHtml + msgs.map((m) => renderSingleMessageHtml(lead, m, honest)).join('') + (totalMsgCount <= 1 ? `
+  const gettingStartedHtml = totalMsgCount === 0 ? renderGettingStartedCardHtml({ noLeads: false, leadName: lead.name }) : '';
+  bucket.innerHTML = loadEarlierHtml + gettingStartedHtml + msgs.map((m) => renderSingleMessageHtml(lead, m, honest)).join('') + (totalMsgCount <= 1 ? `
     <div class="starter-chips">
       <button type="button" class="starter-chip" data-starter="Run a checked verification suite and emit a contract receipt">Run checked verification suite</button>
       <button type="button" class="starter-chip" data-starter="Summarize current worktree diff and stage a clean PR">Audit diff &amp; stage PR</button>
@@ -4122,11 +4364,11 @@ function computerProviders(comp, isRemote, isConnect) {
   const compClis = Array.isArray(comp?.clis) && comp.clis.length ? new Set(comp.clis.map((x) => String(x).toLowerCase())) : null;
   const cliMap = { claude: 'claude', codex: 'codex', antigravity: 'agy', grok: 'grok' };
   const connectSupported = new Set(['claude', 'codex', 'grok']);
-  if (compClis?.has('agy')) connectSupported.add('antigravity');
+  if (!compClis || compClis.has('agy') || compClis.has('gemini') || compClis.has('antigravity')) connectSupported.add('antigravity');
 
   const allBuiltin = Object.values(state?.providers || {})
     .filter(p => p.id !== 'ollama' && (!isRemote || p.id !== 'teci') && (!isConnect || connectSupported.has(p.id)));
-  const builtin = allBuiltin.filter(p => !compClis || p.id === 'teci' || !cliMap[p.id] || compClis.has(cliMap[p.id]) || compClis.has(p.id));
+  const builtin = allBuiltin.filter(p => !compClis || p.id === 'teci' || !cliMap[p.id] || compClis.has(cliMap[p.id]) || compClis.has(p.id) || (p.id === 'antigravity' && compClis.has('gemini')));
   return { allBuiltin, builtin };
 }
 
@@ -4860,7 +5102,7 @@ function renderLaunchScopeControls({ workspaces, computers }) {
     <select class="launch-select" id="launch-computer"><option value="">All computers</option>${computerOptions}</select>`;
 }
 
-function renderLaunchCapacity({ computers, computer, scoped, used, caps, cpu, load, waits, summary, additionalUsage }) {
+function renderLaunchCapacity({ computers, computer, scoped, used, caps, cpu, load, waits, summary, additionalUsage, viewerOnlyNotice = '', viewerOnlyComputers = [] }) {
   const [hub, ...scopeCaps] = caps;
   const tone = !summary.known ? 'unknown' : summary.ready === summary.total && summary.total ? 'ready' : summary.ready ? 'partial' : 'blocked';
   const shown = computer ? [computer] : computers;
@@ -4896,6 +5138,7 @@ function renderLaunchCapacity({ computers, computer, scoped, used, caps, cpu, lo
         ${shown.map(comp => renderLaunchTarget(comp, { selected: comp === computer })).join('')}
       </ul>
     </div>` : ''}
+    ${viewerOnlyNotice && shown.length ? `<p class="panel-sub launch-viewer-notice" role="note" data-viewer-only-count="${esc(viewerOnlyComputers.length)}">${esc(viewerOnlyNotice)}</p>` : ''}
     ${scopeCaps.length ? `<ul class="system-launch-caps" aria-label="Applicable CLI slot limits">
       ${scopeCaps.map(cap => `<li${cap.used >= cap.limit ? ' class="launch-full"' : ''}><small>${esc(cap.scope)}</small> <strong>${esc(cap.name)}</strong> <span>${esc(cap.used)} / ${esc(cap.limit)} slots${cap.used >= cap.limit ? ' · Full' : ''}</span></li>`).join('')}
     </ul>` : ''}`;
@@ -5158,7 +5401,7 @@ function renderDoctorView(force = false) {
     const dotCls = c.online ? 'doc-dot-healthy' : c.status === 'paused' ? 'doc-dot-warn' : 'doc-dot-paused';
     const chipCls = c.online ? 'chip-ok' : c.status === 'paused' ? 'chip-warn' : 'chip-muted';
     const statusLabel = c.online ? 'ONLINE' : c.status === 'paused' ? 'PAUSED' : c.status === 'offline' ? 'OFFLINE' : 'UNCHECKED';
-    const compLeadIds = c.local ? ['local'] : [...new Set([c.id, ...(Array.isArray(c.ids) ? c.ids : [])].filter(Boolean))];
+    const compLeadIds = c.local ? ['local'] : [...new Set([c.id, ...(Array.isArray(c.ids) ? c.ids : []), ...(Array.isArray(c.sshAliasIds) ? c.sshAliasIds : [])].filter(Boolean))];
     let compLeads = null;
     for (const cid of compLeadIds) {
       const hit = leadsByComp.get(cid);
@@ -5530,7 +5773,8 @@ function renderOffloadView(force = false) {
   const effTeciN = displayedTeciNodesWeb();
   const savedTeciN = savedTeciNodesWeb();
   const activeTeciN = Number(state.teciNodesActive ?? state.fleet?.teciNodesActive ?? 0);
-  const offloadKey = `${honest ? 1 : 0}|${preview}|${teciOptIn ? 1 : 0}|${byoOn ? 1 : 0}|${pol.mode}|${effTeciN}|${savedTeciN}|${activeTeciN}|${offloadPct}|${savedUsd}|${totalContracts}|${offloadedContracts}|${savedTokRaw}|${reachMultStr}|${liveHits}|${fallbackCalls}|${tokensIn}|${tokensOut}|${t.localLlmReachable ? 1 : 0}|${t.localLlmTempC ?? ''}|${t.teciApiReachable ?? ''}|${t.teciApiLastLatencyMs ?? ''}|${tx.preset}|${tx.riskContext}|${tx.manualOverrideEnabled ? 1 : 0}|${tx.autoEscalateBias ?? 0}|${actUnits.map((u) => `${u.id}:${u.state}:${u.t_wake}:${u.a_u}:${u.d_escalate ?? 0}`).join(',')}|${apiInfo.code}|${advOverridesOpen ? 1 : 0}`;
+  const hubFleetCap = Number.isSafeInteger(state.fleetCustomLimit) && state.fleetCustomLimit > 0 ? state.fleetCustomLimit : null;
+  const offloadKey = `${honest ? 1 : 0}|${preview}|${teciOptIn ? 1 : 0}|${byoOn ? 1 : 0}|${pol.mode}|${state.fleetMode || ''}|${hubFleetCap ?? 'auto'}|${effTeciN}|${savedTeciN}|${activeTeciN}|${offloadPct}|${savedUsd}|${totalContracts}|${offloadedContracts}|${savedTokRaw}|${reachMultStr}|${liveHits}|${fallbackCalls}|${tokensIn}|${tokensOut}|${t.localLlmReachable ? 1 : 0}|${t.localLlmTempC ?? ''}|${t.teciApiReachable ?? ''}|${t.teciApiLastLatencyMs ?? ''}|${tx.preset}|${tx.riskContext}|${tx.manualOverrideEnabled ? 1 : 0}|${tx.autoEscalateBias ?? 0}|${actUnits.map((u) => `${u.id}:${u.state}:${u.t_wake}:${u.a_u}:${u.d_escalate ?? 0}`).join(',')}|${apiInfo.code}|${advOverridesOpen ? 1 : 0}`;
   if (!force && offloadKey === renderCache.offload) return;
   renderCache.offload = offloadKey;
 
@@ -5660,6 +5904,40 @@ function renderOffloadView(force = false) {
       <div class="panel-card">
         <div class="panel-head">
           <div>
+            <h2 class="panel-title">Quota Saver Caps — Fleet Agents (f) &amp; TECI Concurrency (n)</h2>
+            <div class="panel-sub">Fleet cap (<code>f</code>) bounds simultaneous hub Fleet agents (e.g. <code>12f</code> or dynamic <code>f(x)</code>). TECI concurrency (<code>n</code>) bounds simultaneous TECI workers only — per-request TECI reasoning depth is controlled by <strong>Low / Medium / High</strong> effort.</div>
+          </div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between;margin-top:8px">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="meta-quiet">Fleet Cap (f):</span>
+            ${[
+              ['auto', 'f(x)'],
+              ['4', '4f'],
+              ['8', '8f'],
+              ['12', '12f'],
+              ['16', '16f'],
+              ['24', '24f'],
+              ['32', '32f'],
+            ].map(([val, lbl]) => {
+              const active = val === 'auto' ? hubFleetCap === null : hubFleetCap === Number(val);
+              return `<button type="button" class="policy-btn ${active ? 'active' : ''}" data-offload-fleet-cap="${val}">${lbl}</button>`;
+            }).join('')}
+            <input id="offload-fleet-cap-input" class="field-input mono-code" style="width:84px;padding:4px 8px" type="text" value="${hubFleetCap ? `${hubFleetCap}f` : 'f(x)'}" placeholder="12f / f(x)" aria-label="Custom Fleet cap">
+            <button type="button" id="btn-offload-fleet-cap-apply" class="btn-ghost">Apply</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="meta-quiet">TECI Scheduler Cap (n):</span>
+            <button type="button" id="offload-teci-prev" class="btn-ghost" ${(!teciOn || effTeciN <= 1) ? 'disabled' : ''}>‹</button>
+            <strong id="offload-teci-display" class="mono-code">${teciOn ? `${effTeciN}n` : `0n (saved ${savedTeciN}n)`}</strong>
+            <button type="button" id="offload-teci-next" class="btn-ghost" ${(!teciOn || effTeciN >= 256) ? 'disabled' : ''}>›</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-head">
+          <div>
             <h2 class="panel-title">${honest ? 'Routing Policy &amp; Observed Task Classes' : 'TECI Cost-Offload Route &amp; Qualification Gate'}</h2>
             ${preview ? '<div class="panel-sub">Preview simulates dispatch locally.</div>' : (honest ? '<div class="panel-sub">TEHarness ($0 Forever) runs locally with zero ToolsEnabled phone-home · your own CLIs connect directly to their providers while hosted TECI offload stays OFF unless you opt in</div>' : '')}
           </div>
@@ -5732,6 +6010,38 @@ function renderOffloadView(force = false) {
       .then(() => showToast('Dispatched Frontier worker'))
       .catch((err) => showToast(err.message));
   });
+  const applyOffloadFleetCap = (rawVal) => {
+    const clean = String(rawVal || '').trim().toLowerCase();
+    const isAuto = !clean || clean === 'auto' || clean === 'f(x)' || clean === 'fx' || clean === '0f' || clean === 'unlimited';
+    let nextCap = null;
+    if (!isAuto) {
+      const m = /^(\d+)f?$/.exec(clean);
+      const parsed = m ? Number(m[1]) : NaN;
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 512) {
+        showToast('Enter f(x) or a Fleet cap between 1f and 512f');
+        return;
+      }
+      nextCap = parsed;
+    }
+    const mode = state.fleetMode && ['normal', 'extra', 'max', 'twin'].includes(state.fleetMode) ? state.fleetMode : 'normal';
+    api('/api/settings', 'POST', { fleetMode: mode, fleetCustomLimit: nextCap })
+      .then(() => showToast(nextCap ? `Quota Saver · Fleet cap → ${nextCap}f hub-wide` : 'Quota Saver · Fleet cap → f(x) dynamic'))
+      .catch((err) => showToast(err.message));
+  };
+  pane.querySelectorAll('[data-offload-fleet-cap]').forEach((btn) => {
+    btn.addEventListener('click', () => applyOffloadFleetCap(btn.dataset.offloadFleetCap));
+  });
+  pane.querySelector('#btn-offload-fleet-cap-apply')?.addEventListener('click', () => {
+    applyOffloadFleetCap(pane.querySelector('#offload-fleet-cap-input')?.value);
+  });
+  pane.querySelector('#offload-fleet-cap-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      applyOffloadFleetCap(e.currentTarget.value);
+    }
+  });
+  pane.querySelector('#offload-teci-prev')?.addEventListener('click', () => stepTeciNodesWeb(-1));
+  pane.querySelector('#offload-teci-next')?.addEventListener('click', () => stepTeciNodesWeb(1));
   pane.querySelector('#btn-dispatch-teci')?.addEventListener('click', () => {
     if (!hostedWorkerEnabled()) return;
     dispatchWorkspaceWorker(lead, { kind: 'teci' })
@@ -5755,7 +6065,7 @@ function buildSideWindowElement(lead, isCollapsed) {
   const hasAsk = (lead.asks || []).some((a) => !a.resolved);
   const isFailed = lead.status === 'failed' || lead.status === 'error';
   const dotCls = hasAsk ? 'dot-ask' : (isFailed ? 'dot-failed' : (lead.status === 'working' ? 'dot-working' : 'dot-ready'));
-  const isRead = lead.mode === 'READ';
+  const isRead = (typeof composerMode === 'function' ? composerMode(lead) : lead.mode) === 'READ';
   const { messages: msgs } = chatHistory(lead);
   const groupedOpts = buildGroupedModelOptionsHtml(lead);
   const sideModelControl = `<select class="side-model-select" data-side-model="${esc(lead.id)}" aria-label="Switch vendor or model for ${esc(lead.name)}" title="Switch vendor or model (${esc(prov.name)} · ${esc(mInfo.label)})">${groupedOpts}</select>`;
@@ -5855,7 +6165,7 @@ function buildSideWindowElement(lead, isCollapsed) {
 }
 
 function renderSideDock(force = false) {
-  const sLeads = sideLeads();
+  const sLeads = sideLeads().map(leadWithPendingSettings);
   const mainId = activeLead()?.id;
   const sideSet = new Set(sLeads.map((l) => l.id));
 
@@ -6786,32 +7096,118 @@ function openWorkspaceModal(wsId = null, fallbackPath = null, fallbackComp = nul
   tesiLink.removeAttribute('href');
   if (tesiWorkspaceUrl(ws)) tesiLink.href = tesiWorkspaceUrl(ws);
   tesiLink.classList.toggle('hidden', !tesiLink.hasAttribute('href'));
-  for (const id of ['ws-name', 'ws-computer', 'ws-default-provider', 'ws-folder-mode', 'ws-default-model', 'ws-knowledge-mode', 'ws-isolation-mode', 'ws-passkey-sharing']) {
-    $('#' + id).disabled = managed;
-    $('#' + id).closest('label').classList.toggle('hidden', managed);
+  for (const id of ['ws-name', 'ws-computer', 'ws-default-provider', 'ws-folder-mode', 'ws-default-model', 'ws-policy-preset', 'ws-knowledge-mode', 'ws-vault-scope', 'ws-isolation-mode', 'ws-computer-card-isolation', 'ws-folder-access', 'ws-cross-computer-access', 'ws-board-sharing', 'ws-passkey-sharing']) {
+    const el = $('#' + id);
+    if (!el) continue;
+    el.disabled = managed;
+    el.closest('label')?.classList.toggle('hidden', managed);
   }
-  const wsPkSelect = $('#ws-passkey-sharing');
-  if (wsPkSelect && !managed) {
-    wsPkSelect.value = ws?.passkeySharing || 'inherit';
-  }
+  const presetSelect = $('#ws-policy-preset');
   const isoSelect = $('#ws-isolation-mode');
   const kbSelect = $('#ws-knowledge-mode');
-  const syncIsolationLock = () => {
-    if (!kbSelect || managed) return;
-    const tier = isoSelect?.value || 'standard';
-    const lockedIsolated = Boolean(ws?.fencedFolder || tier === 'encrypted-folder' || tier === 'microvm-luks2');
-    if (lockedIsolated) kbSelect.value = 'isolated';
-    kbSelect.disabled = lockedIsolated;
-  };
-  if (isoSelect && !managed) {
+  const vaultSelect = $('#ws-vault-scope');
+  const syncProjWrap = $('#ws-sync-projects-wrap');
+  const syncProjInput = $('#ws-knowledge-sync-projects');
+  const cardIsoSelect = $('#ws-computer-card-isolation');
+  const folderAccessSelect = $('#ws-folder-access');
+  const crossCompSelect = $('#ws-cross-computer-access');
+  const boardSharingSelect = $('#ws-board-sharing');
+  const wsPkSelect = $('#ws-passkey-sharing');
+  const protectedScopesHint = $('#ws-protected-scopes-hint');
+  if (protectedScopesHint) protectedScopesHint.hidden = true;
+  if (syncProjWrap) syncProjWrap.classList.add('hidden');
+  if (!managed && isoSelect && kbSelect && vaultSelect) {
+    const pol = ws?.policy || {};
     isoSelect.value = ws?.isolationMode || 'standard';
-    isoSelect.onchange = syncIsolationLock;
-  }
-  if (kbSelect && !managed) {
-    const tier = isoSelect?.value || ws?.isolationMode || 'standard';
-    const lockedIsolated = Boolean(ws?.fencedFolder || tier === 'encrypted-folder' || tier === 'microvm-luks2');
-    kbSelect.value = lockedIsolated ? 'isolated' : (ws ? (ws.knowledgeMode || 'host') : 'isolated');
-    kbSelect.disabled = lockedIsolated;
+    let knowledgeMode = ws ? (pol.knowledgeMode || ws.knowledgeMode || (ws.isolatedKnowledge ? 'isolated' : 'host')) : 'isolated';
+    const rawVault = pol.vaultScope || ws?.vaultScope || (ws?.isolatedVault ? 'workspace' : 'shared');
+    const savedVaultScope = rawVault === 'off' ? 'off' : (rawVault === 'workspace' ? 'workspace' : 'user');
+    let vaultScope = savedVaultScope;
+    vaultSelect.dataset.savedScope = savedVaultScope;
+    if (syncProjInput) {
+      const projs = Array.isArray(pol.knowledgeSyncProjects ?? ws?.knowledgeSyncProjects)
+        ? (pol.knowledgeSyncProjects ?? ws?.knowledgeSyncProjects) : [];
+      syncProjInput.value = projs.join(', ');
+    }
+    if (cardIsoSelect) cardIsoSelect.value = pol.computerCardIsolation || ws?.computerCardIsolation || 'auto';
+    if (folderAccessSelect) folderAccessSelect.value = pol.folderAccess || ws?.folderAccess || (ws?.folderScope === 'restricted' ? 'workspace' : 'open');
+    if (crossCompSelect) crossCompSelect.value = pol.crossComputerAccess || ws?.crossComputerAccess || 'workspace';
+    if (boardSharingSelect) boardSharingSelect.value = pol.boardSharing || ws?.boardSharing || 'shared';
+    if (wsPkSelect) wsPkSelect.value = pol.passkeySharing || ws?.passkeySharing || 'inherit';
+
+    const updateSyncWrap = () => {
+      if (syncProjWrap) syncProjWrap.classList.toggle('hidden', managed || kbSelect.value !== 'synced');
+    };
+    const syncPresetIndicator = () => {
+      if (!presetSelect) return;
+      if (kbSelect.value === 'host' && vaultSelect.value === 'user' && folderAccessSelect?.value === 'open'
+          && crossCompSelect?.value === 'shared' && boardSharingSelect?.value === 'shared'
+          && (cardIsoSelect?.value || 'auto') === 'auto' && (wsPkSelect?.value || 'inherit') === 'inherit') {
+        presetSelect.value = 'easy-access';
+      } else if (kbSelect.value === 'synced' && vaultSelect.value === 'user' && folderAccessSelect?.value === 'workspace'
+          && crossCompSelect?.value === 'workspace' && boardSharingSelect?.value === 'shared'
+          && (cardIsoSelect?.value || 'auto') === 'auto' && (wsPkSelect?.value || 'inherit') === 'inherit') {
+        presetSelect.value = 'balanced';
+      } else if (kbSelect.value === 'isolated' && vaultSelect.value === 'workspace' && folderAccessSelect?.value === 'workspace'
+          && crossCompSelect?.value === 'workspace' && boardSharingSelect?.value === 'workspace'
+          && cardIsoSelect?.value === 'microvm' && wsPkSelect?.value === 'off') {
+        presetSelect.value = 'strict';
+      } else {
+        presetSelect.value = 'custom';
+      }
+    };
+
+    kbSelect.onchange = () => { knowledgeMode = kbSelect.value; updateSyncWrap(); syncPresetIndicator(); };
+    vaultSelect.onchange = () => { vaultScope = vaultSelect.value; syncPresetIndicator(); };
+    for (const s of [cardIsoSelect, folderAccessSelect, crossCompSelect, boardSharingSelect, wsPkSelect]) {
+      if (s) s.onchange = syncPresetIndicator;
+    }
+    if (presetSelect) {
+      presetSelect.onchange = () => {
+        if (workspaceConnectorScopesLocked(ws, isoSelect.value)) return;
+        if (presetSelect.value === 'easy-access') {
+          knowledgeMode = 'host'; kbSelect.value = 'host';
+          vaultScope = 'user'; vaultSelect.value = 'user';
+          if (cardIsoSelect) cardIsoSelect.value = 'auto';
+          if (folderAccessSelect) folderAccessSelect.value = 'open';
+          if (crossCompSelect) crossCompSelect.value = 'shared';
+          if (boardSharingSelect) boardSharingSelect.value = 'shared';
+          if (wsPkSelect) wsPkSelect.value = 'inherit';
+        } else if (presetSelect.value === 'balanced') {
+          knowledgeMode = 'synced'; kbSelect.value = 'synced';
+          vaultScope = 'user'; vaultSelect.value = 'user';
+          if (cardIsoSelect) cardIsoSelect.value = 'auto';
+          if (folderAccessSelect) folderAccessSelect.value = 'workspace';
+          if (crossCompSelect) crossCompSelect.value = 'workspace';
+          if (boardSharingSelect) boardSharingSelect.value = 'shared';
+          if (wsPkSelect) wsPkSelect.value = 'inherit';
+        } else if (presetSelect.value === 'strict') {
+          knowledgeMode = 'isolated'; kbSelect.value = 'isolated';
+          vaultScope = 'workspace'; vaultSelect.value = 'workspace';
+          if (cardIsoSelect) cardIsoSelect.value = 'microvm';
+          if (folderAccessSelect) folderAccessSelect.value = 'workspace';
+          if (crossCompSelect) crossCompSelect.value = 'workspace';
+          if (boardSharingSelect) boardSharingSelect.value = 'workspace';
+          if (wsPkSelect) wsPkSelect.value = 'off';
+        }
+        updateSyncWrap();
+      };
+    }
+    isoSelect.onchange = () => {
+      const locked = workspaceConnectorScopesLocked(ws, isoSelect.value);
+      kbSelect.disabled = locked;
+      kbSelect.value = locked ? 'isolated' : knowledgeMode;
+      vaultSelect.disabled = locked;
+      vaultSelect.value = locked ? 'workspace' : vaultScope;
+      if (presetSelect) presetSelect.disabled = locked;
+      if (folderAccessSelect) { folderAccessSelect.disabled = locked; if (locked) folderAccessSelect.value = 'workspace'; }
+      if (crossCompSelect) { crossCompSelect.disabled = locked; if (locked) crossCompSelect.value = 'workspace'; }
+      if (boardSharingSelect) { boardSharingSelect.disabled = locked; if (locked) boardSharingSelect.value = 'workspace'; }
+      if (protectedScopesHint) protectedScopesHint.hidden = !locked;
+      updateSyncWrap();
+      syncPresetIndicator();
+    };
+    isoSelect.onchange();
   }
   $('#ws-allowed-computers').parentElement.classList.toggle('hidden', managed);
   $('#btn-save-workspace').classList.toggle('hidden', managed);
@@ -6926,6 +7322,169 @@ function openWorkspaceModal(wsId = null, fallbackPath = null, fallbackComp = nul
 
   showDialog('workspace-backdrop');
   (chooseType ? $('#ws-create-tesi') : managed ? foldersSelect : $('#ws-name')).focus();
+}
+
+function parseIsolationSlashArgs(rawArgs = '') {
+  const knowledgeModes = ['host', 'isolated'];
+  const tevaultModes = ['host', 'isolated'];
+  const teloginsModes = ['all', 'workspace'];
+  const encryptionModes = ['standard', 'encrypted-folder', 'microvm-luks2'];
+  const passkeyModes = ['inherit', 'on', 'off'];
+  const accountRe = /^[A-Za-z0-9._:@/-]{1,120}$/;
+  const text = String(rawArgs || '').trim();
+  if (!text) return { ok: true, action: 'open', workspaceId: null, patch: {} };
+  if (/^(status|show|info)$/i.test(text)) return { ok: true, action: 'status', workspaceId: null, patch: {} };
+  const tokens = text.split(/\s+/).filter(Boolean);
+  const patch = {};
+  let workspaceId = null;
+  const usage = 'Usage: /isolation [status | knowledge=host|isolated tevault=host|isolated telogins=all|workspace encryption=standard|encrypted-folder|microvm-luks2 passkey=inherit|on|off accounts=id1,id2]';
+  for (const tok of tokens) {
+    const eq = tok.indexOf('=');
+    if (eq <= 0) return { ok: false, error: usage };
+    const k = tok.slice(0, eq).trim().toLowerCase();
+    const v = tok.slice(eq + 1).trim();
+    const lv = v.toLowerCase();
+    if (k === 'workspace' || k === 'ws') {
+      if (!v) return { ok: false, error: usage };
+      workspaceId = v;
+    } else if (k === 'knowledge' || k === 'k' || k === 'knowledgemode') {
+      if (!knowledgeModes.includes(lv)) return { ok: false, error: `knowledge must be host or isolated. ${usage}` };
+      patch.knowledgeMode = lv;
+    } else if (k === 'tevault' || k === 'vault' || k === 'v' || k === 'tevaultmode') {
+      if (!tevaultModes.includes(lv)) return { ok: false, error: `tevault must be host or isolated. ${usage}` };
+      patch.tevaultMode = lv;
+    } else if (k === 'telogins' || k === 'logins' || k === 'l' || k === 'teloginsmode') {
+      if (!teloginsModes.includes(lv)) return { ok: false, error: `telogins must be all or workspace. ${usage}` };
+      patch.teloginsMode = lv;
+    } else if (k === 'encryption' || k === 'enc' || k === 'e' || k === 'tier' || k === 'sandbox' || k === 'isolation' || k === 'encryptionmode' || k === 'isolationmode') {
+      const mapped = lv === 'fenced' || lv === 'folder' ? 'encrypted-folder' : (lv === 'microvm' || lv === 'luks2' ? 'microvm-luks2' : lv);
+      if (!encryptionModes.includes(mapped)) return { ok: false, error: `encryption must be standard, encrypted-folder, or microvm-luks2. ${usage}` };
+      patch.encryptionMode = mapped;
+    } else if (k === 'passkey' || k === 'passkeys' || k === 'passkeysharing') {
+      if (!passkeyModes.includes(lv)) return { ok: false, error: `passkey must be inherit, on, or off. ${usage}` };
+      patch.passkeySharing = lv;
+    } else if (k === 'accounts' || k === 'seats' || k === 'teloginsaccounts') {
+      const list = lv === 'none' || lv === 'clear' || !v ? [] : v.split(',').map((s) => s.trim()).filter(Boolean);
+      if (list.some((id) => !accountRe.test(id))) return { ok: false, error: 'Invalid account ID in accounts= list.' };
+      patch.teloginsAccounts = list;
+    } else {
+      return { ok: false, error: `Unknown /isolation key "${k}". ${usage}` };
+    }
+  }
+  if (!Object.keys(patch).length) return { ok: true, action: 'open', workspaceId, patch: {} };
+  return { ok: true, action: 'patch', workspaceId, patch };
+}
+
+function formatIsolationSummaryText(wsName, iso) {
+  const i = iso || {};
+  const enc = i.encryptionMode === 'microvm-luks2' ? 'MicroVM+LUKS2' : (i.encryptionMode === 'encrypted-folder' ? 'Fenced Folder' : 'Standard');
+  const tl = i.teloginsMode === 'workspace' ? `workspace(${Array.isArray(i.teloginsAccounts) ? i.teloginsAccounts.length : 0})` : 'all';
+  return `${wsName || 'Workspace'} · Knowledge:${i.knowledgeMode || 'host'} · TEVault:${i.tevaultMode || 'host'} · TELogins:${tl} · Enc:${enc}`;
+}
+
+function renderIsolationAccountRows(accounts, selectedSet) {
+  const list = Array.isArray(accounts) ? accounts : [];
+  if (!list.length) return '<span class="field-hint">No CLI subscriptions configured in TELogins yet.</span>';
+  return list.map((acc) => {
+    const checked = selectedSet && selectedSet.has(acc.id) ? ' checked' : '';
+    const label = esc(acc.label || acc.id);
+    const meta = esc(`${acc.provider || ''} · ${acc.computerId || 'local'}`);
+    const val = esc(acc.id);
+    return `<label class="ws-check-row"><input type="checkbox" class="iso-account-cb" value="${val}"${checked}><span>${label}</span><small class="field-hint">${meta}</small></label>`;
+  }).join('');
+}
+
+function resolveWebIsolationWorkspace(explicitWsId = null) {
+  const list = Array.isArray(state?.workspaces) ? state.workspaces : [];
+  if (!list.length) return null;
+  if (explicitWsId) {
+    const q = String(explicitWsId).trim().toLowerCase();
+    return list.find((w) => String(w.id || '').toLowerCase() === q)
+      || list.find((w) => String(w.name || '').toLowerCase() === q)
+      || null;
+  }
+  const lead = activeLead();
+  const leadWs = lead ? workspaceForLead(lead, list) : null;
+  return leadWs || list.find((w) => w.id === state?.defaultWorkspaceId) || list[0] || null;
+}
+
+async function loadIsolationModalForWorkspace(wsId) {
+  const data = await api(`/api/workspaces/${encodeURIComponent(wsId)}/isolation`);
+  const iso = data.isolation || {};
+  const encTiers = ['standard', 'encrypted-folder', 'microvm-luks2'];
+  const minRank = Math.max(0, encTiers.indexOf(iso.encryptionMode || 'standard'));
+  const wsSel = $('#iso-workspace');
+  if (wsSel) wsSel.value = wsId;
+  const sysHint = $('#iso-systems-hint');
+  if (sysHint) {
+    const compText = (data.computers || []).map((c) => c.name || c.id).join(', ');
+    sysHint.textContent = compText ? `Systems in workspace: ${compText}` : 'Systems in workspace: This computer';
+  }
+  const kEl = $('#iso-knowledge-mode');
+  if (kEl) { kEl.value = iso.knowledgeMode || 'host'; kEl.disabled = Boolean(iso.locked?.knowledge); }
+  const vEl = $('#iso-tevault-mode');
+  if (vEl) { vEl.value = iso.tevaultMode || 'host'; vEl.disabled = Boolean(iso.locked?.tevault); }
+  const lEl = $('#iso-telogins-mode');
+  if (lEl) lEl.value = iso.teloginsMode || 'all';
+  const pEl = $('#iso-passkey-sharing');
+  if (pEl) pEl.value = iso.passkeySharing || 'inherit';
+  const eEl = $('#iso-encryption-mode');
+  if (eEl) {
+    eEl.value = iso.encryptionMode || 'standard';
+    for (const opt of Array.from(eEl.options)) {
+      const idx = encTiers.indexOf(opt.value);
+      opt.disabled = idx >= 0 && idx < minRank;
+    }
+  }
+  const accWrap = $('#iso-accounts-wrap');
+  const accList = $('#iso-accounts-list');
+  const selectedSet = new Set(iso.teloginsAccounts || []);
+  if (accList) accList.innerHTML = renderIsolationAccountRows(data.availableAccounts || [], selectedSet);
+  if (accWrap) accWrap.classList.toggle('hidden', (iso.teloginsMode || 'all') !== 'workspace');
+}
+
+async function openIsolationModal(explicitWsId = null) {
+  const workspaces = Array.isArray(state?.workspaces) ? state.workspaces : [];
+  const ws = resolveWebIsolationWorkspace(explicitWsId);
+  if (!ws) return showToast(explicitWsId ? `Workspace "${explicitWsId}" not found` : 'No workspace found — create one first.');
+  const wsSel = $('#iso-workspace');
+  if (wsSel) {
+    wsSel.innerHTML = workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.name || w.id)}</option>`).join('');
+    wsSel.value = ws.id;
+  }
+  showDialog('isolation-backdrop');
+  try {
+    await loadIsolationModalForWorkspace(ws.id);
+  } catch (err) {
+    showToast(`Could not load workspace isolation: ${err.message}`);
+  }
+}
+
+async function handleIsolationSlash(argText) {
+  const parsed = parseIsolationSlashArgs(argText);
+  if (!parsed.ok) return showToast(parsed.error);
+  const ws = resolveWebIsolationWorkspace(parsed.workspaceId);
+  if (!ws) return showToast(parsed.workspaceId ? `Workspace "${parsed.workspaceId}" not found` : 'No workspace found — create one first.');
+  if (parsed.action === 'open') {
+    await openIsolationModal(ws.id);
+    return;
+  }
+  if (parsed.action === 'status') {
+    try {
+      const data = await api(`/api/workspaces/${encodeURIComponent(ws.id)}/isolation`);
+      showToast(formatIsolationSummaryText(data.workspaceName || ws.name, data.isolation));
+    } catch (err) {
+      showToast(err.message);
+    }
+    return;
+  }
+  try {
+    const res = await api(`/api/workspaces/${encodeURIComponent(ws.id)}/isolation`, 'PATCH', parsed.patch);
+    if (res?.state) applyState(res.state);
+    showToast(`Updated: ${formatIsolationSummaryText(res?.workspaceName || ws.name, res?.isolation)}`);
+  } catch (err) {
+    showToast(err.message);
+  }
 }
 
 function syncSettingsExecButtons() {
@@ -7706,15 +8265,10 @@ function setLeadEffort(lead, level) {
     showToast(`${mInfo.label} supports effort: ${allowed.join(', ')}`);
     return;
   }
-  lead.effort = norm;
-  renderCache.topbar = '';
-  renderTopBar();
-  api(`/api/leads/${lead.id}`, 'PATCH', { effort: norm })
-    .then(() => {
-      const lbl = (EFFORT_LEVELS.find(([k]) => k === norm)?.[1]) || norm;
-      showToast(`Effort → ${lbl}`);
-    })
-    .catch((err) => showToast(err.message));
+  if (typeof setComposerSettings === 'function') setComposerSettings(lead, { effort: norm });
+  else lead.effort = norm;
+  const lbl = (EFFORT_LEVELS.find(([k]) => k === norm)?.[1]) || norm;
+  showToast(`Effort → ${lbl}`);
 }
 
 let pendingTeciNodesWeb = null;
@@ -7724,6 +8278,10 @@ function isTeciApiActiveWeb(st = state) {
   const polMode = st?.offloadPolicy?.mode || 'auto';
   const enabled = Boolean(st?.teciApiEnabled ?? st?.apiClient?.teciApiEnabled ?? st?.telogins?.teciApi?.enabled);
   return enabled && !['frontier-only', 'local-only', 'teci-local'].includes(polMode);
+}
+
+function activeReachWorkerWeb(lead) {
+  return (lead?.workers || []).find((w) => w && (w.reachRouted === true || w.reach === true) && (w.status === 'running' || w.status === 'waiting-for-resources')) || null;
 }
 
 function savedTeciNodesWeb(st = state) {
@@ -7831,7 +8389,9 @@ function setFleetSelection(value) {
         showToast('Usage: /fleet default [off|native|standard|efficient-fast|max-ship|twin|12f]');
         return;
       }
-      api(`/api/leads/${lead.id}`, 'PATCH', { fleetModePinned: false })
+      (typeof patchLeadSettings === 'function'
+        ? patchLeadSettings(lead.id, 'parallelism', { fleetModePinned: false }, { fleetModePinned: false })
+        : api(`/api/leads/${lead.id}`, 'PATCH', { fleetModePinned: false }))
         .then(() => showToast(`${lead.name} · Fleet → Hub default`))
         .catch(err => showToast(err.message));
       return;
@@ -7870,7 +8430,9 @@ function setFleetSelection(value) {
       .catch(err => showToast(err.message));
     return;
   }
-  api(`/api/leads/${lead.id}`, 'PATCH', { parallelism: mode, fleetCustomLimit: validCount ? numbered : null })
+  (typeof patchLeadSettings === 'function'
+    ? patchLeadSettings(lead.id, 'parallelism', { parallelism: mode, fleetCustomLimit: validCount ? numbered : null }, { parallelism: mode, fleetMode: mode, fleetCustomLimit: validCount ? numbered : null, fleetModePinned: true })
+    : api(`/api/leads/${lead.id}`, 'PATCH', { parallelism: mode, fleetCustomLimit: validCount ? numbered : null }))
     .then(() => showToast(validCount
       ? `${lead.name} · Fleet → ${modeLabel} · ${numbered}f cap`
       : `${lead.name} · Fleet → ${modeLabel}${mode === 'max' ? ' · frenzy mode (high usage)' : ''}`))
@@ -7897,13 +8459,14 @@ function tryHandleSpeedTierCommand(lead, text) {
     showToast(`${model.label} does not support ${SPEED_TIER_LABELS[tier]}`);
     return true;
   }
+  const curTier = messageSettings(lead).speedTier;
   const option = (match[2] || '').toLowerCase();
   if (!option) {
-    setLeadSpeedTier(lead, lead.speedTier === tier ? 'standard' : tier);
+    setLeadSpeedTier(lead, curTier === tier ? 'standard' : tier);
   } else if (option === 'on' || option === tier) {
     setLeadSpeedTier(lead, tier);
   } else if (option === 'off') {
-    if (lead.speedTier === tier) setLeadSpeedTier(lead, 'standard');
+    if (curTier === tier) setLeadSpeedTier(lead, 'standard');
   } else if (['standard', 'std', 'normal'].includes(option)) {
     setLeadSpeedTier(lead, 'standard');
   } else {
@@ -7926,15 +8489,10 @@ function setLeadSpeedTier(lead, tier) {
     showToast(`${mInfo.label} supports: ${allowed.join(', ')}`);
     return;
   }
-  lead.speedTier = norm;
-  renderCache.topbar = '';
-  renderTopBar();
-  api(`/api/leads/${lead.id}`, 'PATCH', { speedTier: norm })
-    .then(() => {
-      const lbl = SPEED_TIER_LABELS[norm] || norm;
-      showToast(`Provider tier → ${lbl}`);
-    })
-    .catch((err) => showToast(err.message));
+  if (typeof setComposerSettings === 'function') setComposerSettings(lead, { speedTier: norm });
+  else lead.speedTier = norm;
+  const lbl = SPEED_TIER_LABELS[norm] || norm;
+  showToast(`Provider tier → ${lbl}`);
 }
 
 async function copyLastAssistantReply() {
@@ -8007,17 +8565,19 @@ function showSignInUsage(input, command = '/form-completion') {
 }
 
 function sendLeadMessage(input, lead, fields = {}) {
-  const streamingId = chatHistory(lead).messages.findLast((m) => m.streaming)?.id;
-  return sendDraft(input, `/api/leads/${lead.id}/message`, {
-    mode: lead.mode,
-    effort: lead.effort,
-    parallelism: lead.parallelism || 'auto',
-    speedTier: lead.speedTier || 'standard',
+  const effectiveLead = typeof leadWithPendingSettings === 'function' ? leadWithPendingSettings(lead) : lead;
+  const streamingId = chatHistory(effectiveLead).messages.findLast((m) => m.streaming)?.id;
+  const msgCfg = typeof messageSettings === 'function'
+    ? messageSettings(effectiveLead)
+    : { mode: effectiveLead.mode, effort: effectiveLead.effort, speedTier: effectiveLead.speedTier || 'standard' };
+  return sendDraft(input, `/api/leads/${effectiveLead.id}/message`, {
+    ...msgCfg,
+    parallelism: effectiveLead.parallelism || 'auto',
     ...(enterBusyMode === 'queue' ? { busyAction: 'queue' } : { busyAction: 'steer' }),
     ...(enterBusyMode !== 'queue' && streamingId ? { expectedReplyId: streamingId } : {}),
     allowAutoRoute: Boolean(state?.autoManageLeads),
     ...fields,
-  }, [lead.id]);
+  }, [effectiveLead.id]);
 }
 
 async function submitSignIn(input, lead) {
@@ -8026,7 +8586,8 @@ async function submitSignIn(input, lead) {
   return sendLeadMessage(input, lead, { text: input.value, allowAutoRoute: false });
 }
 
-function resolveGuiNativeCommand(provider, cmdName) {
+function resolveGuiNativeCommand(rawProvider, cmdName) {
+  const provider = (rawProvider === 'gemini' || rawProvider === 'agy') ? 'antigravity' : rawProvider;
   if (!provider || !NATIVE_CLI_PROVIDER_BADGES[provider]) return null;
   const list = Array.isArray(nativeCommandsByProvider?.[provider]) ? nativeCommandsByProvider[provider] : [];
   const low = String(cmdName || '').toLowerCase();
@@ -8037,7 +8598,8 @@ function resolveGuiNativeCommand(provider, cmdName) {
   return fuzzy.length === 1 ? fuzzy[0] : null;
 }
 
-function findOtherGuiProvidersForCmd(cmdName, excludeProvider) {
+function findOtherGuiProvidersForCmd(cmdName, rawExcludeProvider) {
+  const excludeProvider = (rawExcludeProvider === 'gemini' || rawExcludeProvider === 'agy') ? 'antigravity' : rawExcludeProvider;
   const low = String(cmdName || '').toLowerCase();
   const compact = low.replace(/[-_]/g, '');
   const out = [];
@@ -8104,11 +8666,13 @@ function getSlashCommands() {
     { cmd: '/settings', desc: 'Open Settings & Connected Computers', badge: 'Alt+,', fn: openSettingsModal },
     { cmd: '/theme', desc: 'Switch Dark / Light theme — or /theme dark | /theme light', badge: 'Alt+T', fn: toggleTheme },
     { cmd: '/workspaces', desc: 'Add or configure a Unified Workspace & allowed worker computers', badge: '+ WS', fn: () => openWorkspaceModal(null) },
+    { cmd: '/isolation', desc: 'Configure workspace Knowledge, TEVault, TELogins & local encryption', badge: 'Iso', fn: () => openIsolationModal(null) },
     { cmd: '/rename', desc: 'Rename the current lead', badge: 'Lead', fn: openLeadRename },
     { cmd: '/feedback', desc: 'Send anonymous feedback to support@toolsenabled.ai (zero email required)', badge: 'D85', fn: () => openFeedbackModal() },
     { cmd: '/spawn', desc: 'Spawn a new direct lead (/spawn [name] or open modal)', badge: 'Lead', fn: () => openSpawnModal(false) },
     { cmd: '/vault', desc: 'Open saved accounts in TEVault', badge: '', fn: () => vaultPanel?.open() },
     { cmd: '/accounts', desc: 'Local TELogins BYO CLIs & TECI Free-Tier API Key', badge: 'Alt+A', fn: openTeloginsModal },
+    { cmd: '/add-cli', args: '[all|codex|claude|gemini|grok]', desc: 'Search & add installed vendor CLIs (Codex, Claude, Gemini/AGY, Grok)', badge: 'CLI', fn: () => { void openAddCliModal('all'); } },
     { cmd: '/stop', desc: 'Interrupt active running turn on this lead', badge: 'Stop', fn: () => interruptLead(activeLead()?.id) },
     { cmd: '/close', desc: 'Close active lead (protected when only 1 lead remains)', badge: 'Lead', fn: () => deleteLead(activeLead()?.id) },
     { cmd: '/mode', desc: `Execution Mode (/mode [live|preview] — currently ${state?.execMode === 'live-cli' ? 'Live CLI' : 'Preview'})`, badge: 'Alt+E', fn: () => setExecMode(state?.execMode === 'live-cli' ? 'preview' : 'live-cli') },
@@ -8121,8 +8685,9 @@ function getSlashCommands() {
     { cmd: '/shortcuts', desc: 'Show Keyboard Shortcuts Reference', badge: '?', fn: openShortcutsModal },
     { cmd: '/quit', desc: 'Exit the TEHarness window', badge: 'Quit', fn: quitAppWindow },
   ];
-  const prov = activeLead()?.provider;
-  const provBadge = NATIVE_CLI_PROVIDER_BADGES[prov];
+  const rawProv = activeLead()?.provider;
+  const prov = (rawProv === 'gemini' || rawProv === 'agy') ? 'antigravity' : rawProv;
+  const provBadge = NATIVE_CLI_PROVIDER_BADGES[rawProv] || NATIVE_CLI_PROVIDER_BADGES[prov];
   const nativeRaw = provBadge && Array.isArray(nativeCommandsByProvider?.[prov]) ? nativeCommandsByProvider[prov] : [];
   if (!nativeRaw.length) return base;
   const owned = new Set(base.map((c) => c.cmd.toLowerCase()));
@@ -8325,6 +8890,10 @@ function tryHandleSlashSubmit(text) {
     else vaultPanel?.open();
     return true;
   }
+  if (cmdName === '/isolation') {
+    void handleIsolationSlash(argText);
+    return true;
+  }
   if (cmdName === '/rename') {
     const lead = activeLead();
     if (lead && argText) api(`/api/leads/${lead.id}`, 'PATCH', { name: argText }).catch(err => showToast(err.message));
@@ -8335,19 +8904,41 @@ function tryHandleSlashSubmit(text) {
     void handleResumeSlash(argText);
     return true;
   }
+  if (cmdName === '/add-cli') {
+    const cleanArg = argText.trim().toLowerCase();
+    if (cleanArg === 'all') {
+      void openAddCliModal('all', { autoAddAll: true });
+    } else if (!cleanArg || ['codex', 'claude', 'gemini', 'agy', 'antigravity', 'grok', 'openai', 'anthropic', 'google', 'xai'].includes(cleanArg)) {
+      void openAddCliModal(cleanArg || 'all', { autoAddAll: false });
+    } else {
+      showToast('Use /add-cli [all|codex|claude|gemini|grok] to discover & add installed CLIs');
+    }
+    return true;
+  }
+  if (cmdName === '/setup' || cmdName === '/start') {
+    showToast('1) /add-cli all · 2) /accounts (free key: toolsenabled.ai/account/#teci-api) · 3) type a prompt or /spawn');
+    return true;
+  }
   if (cmdName === '/use' || cmdName === '/model') {
     const lead = activeLead();
     if (argText && lead) {
+      const aliasMap = {
+        agy: 'antigravity', gemini: 'antigravity', gem: 'antigravity', google: 'antigravity', antigravity: 'antigravity',
+        claude: 'claude', cld: 'claude', anthropic: 'claude',
+        codex: 'codex', cdx: 'codex', openai: 'codex',
+        grok: 'grok', grk: 'grok', xai: 'grok',
+        teci: 'teci',
+      };
       let prov = null;
       let modelArg = argText;
       const colonIdx = argText.indexOf(':');
       if (colonIdx > 0) {
-        prov = argText.slice(0, colonIdx).toLowerCase();
+        const rawProv = argText.slice(0, colonIdx).trim().toLowerCase();
+        prov = aliasMap[rawProv] || rawProv;
         modelArg = argText.slice(colonIdx + 1).trim();
       } else {
         const toks = argText.split(/\s+/);
         const firstLow = toks[0].toLowerCase();
-        const aliasMap = { agy: 'antigravity', antigravity: 'antigravity', claude: 'claude', cld: 'claude', codex: 'codex', cdx: 'codex', grok: 'grok', grk: 'grok', teci: 'teci' };
         if (aliasMap[firstLow]) {
           prov = aliasMap[firstLow];
           modelArg = toks.slice(1).join(' ').trim();
@@ -8356,24 +8947,50 @@ function tryHandleSlashSubmit(text) {
       let targetProv = prov || lead.provider || 'antigravity';
       let models = getProviderModels(targetProv);
       const lowM = modelArg.toLowerCase();
-      let matched = lowM
-        ? models.find((m) => m.id.toLowerCase() === lowM || m.short.toLowerCase() === lowM || m.label.toLowerCase().includes(lowM))
-        : models[0];
+      let inferredEffort = null;
+      const findWebModel = (p, pModels, qLow) => {
+        const aliasedLow = (MODEL_ALIASES[qLow] || qLow).toLowerCase();
+        const direct = pModels.find((m) => m.id.toLowerCase() === aliasedLow || m.id.toLowerCase() === qLow || m.short.toLowerCase() === qLow || m.id.toLowerCase().includes(aliasedLow) || m.label.toLowerCase().includes(qLow));
+        if (direct) return { hit: direct, effort: null };
+        if (p === 'antigravity') {
+          const parsedAgy = parseAgyEffortSuffixWeb(qLow);
+          if (parsedAgy) {
+            const baseCanon = (MODEL_ALIASES[parsedAgy.base] || parsedAgy.base).toLowerCase();
+            const agyHit = pModels.find((m) => m.id.toLowerCase() === baseCanon || m.id.toLowerCase() === parsedAgy.base.toLowerCase());
+            if (agyHit) {
+              const okEff = !Array.isArray(agyHit.efforts) || !agyHit.efforts.length || agyHit.efforts.includes(parsedAgy.effort);
+              return { hit: agyHit, effort: okEff ? parsedAgy.effort : null };
+            }
+          }
+        }
+        return null;
+      };
+      let matched = null;
+      if (!lowM) {
+        matched = models[0];
+      } else {
+        const found = findWebModel(targetProv, models, lowM);
+        if (found) {
+          matched = found.hit;
+          inferredEffort = found.effort;
+        }
+      }
       if (!matched && !prov && lowM) {
         for (const p of getOrderedProviderIds()) {
           const pModels = getProviderModels(p);
-          const hit = pModels.find((m) => m.id.toLowerCase() === lowM || m.short.toLowerCase() === lowM || m.id.toLowerCase().includes(lowM) || m.label.toLowerCase().includes(lowM));
-          if (hit) {
+          const found = findWebModel(p, pModels, lowM);
+          if (found) {
             targetProv = p;
             models = pModels;
-            matched = hit;
+            matched = found.hit;
+            inferredEffort = found.effort;
             break;
           }
         }
       }
       const chosenModel = matched?.id || modelArg || models[0]?.id;
       if (chosenModel) {
-        switchLeadModelOrProvider(lead.id, `${targetProv}::${chosenModel}`);
+        switchLeadModelOrProvider(lead.id, `${targetProv}::${chosenModel}`, inferredEffort);
         return true;
       }
     }
@@ -8383,7 +9000,7 @@ function tryHandleSlashSubmit(text) {
     return true;
   }
   if (cmdName === '/effort') {
-    const lead = activeLead();
+    const lead = leadWithPendingSettings(activeLead());
     if (!lead) return true;
     const allowed = getLeadEfforts(lead);
     if (!allowed.length) {
@@ -8393,7 +9010,7 @@ function tryHandleSlashSubmit(text) {
     if (argText) {
       setLeadEffort(lead, argText);
     } else {
-      const idx = Math.max(0, allowed.indexOf(lead.effort));
+      const idx = Math.max(0, allowed.indexOf(messageSettings(lead).effort));
       setLeadEffort(lead, allowed[(idx + 1) % allowed.length]);
     }
     return true;
@@ -8754,6 +9371,155 @@ function renderResumeModalList() {
   }
 }
 
+let addCliState = { vendor: 'all', loading: false, adding: false, candidates: [], note: '' };
+
+function renderGettingStartedCardHtml({ noLeads = true, leadName = '' } = {}) {
+  const heading = noLeads
+    ? 'Getting Started'
+    : `Getting Started${leadName ? ` · ${esc(leadName)}` : ''}`;
+  return `
+    <div class="empty-stage-card getting-started-card" role="region" aria-label="Getting Started">
+      <h2 class="empty-stage-title">${heading}</h2>
+      <ol class="getting-started-steps">
+        <li><strong>Add installed CLIs:</strong> run <code>/add-cli all</code> (or <code>/add-cli codex|claude|gemini|grok</code>)</li>
+        <li><strong>Add free ToolsEnabled API key (TECI + TE Orch):</strong> open <code>/accounts</code> (<code>Alt+A</code>) → <a href="https://toolsenabled.ai/account/#teci-api" target="_blank" rel="noopener noreferrer">toolsenabled.ai/account/#teci-api</a></li>
+        <li><strong>Spawn your first lead:</strong> type a prompt below or <code>/spawn</code> (<code>teharness --update</code> anytime to update)</li>
+      </ol>
+      <div class="empty-stage-actions">
+        <button type="button" class="btn-primary" data-open-add-cli="all">Add Installed CLIs (/add-cli all)</button>
+        <button type="button" class="btn-ghost" data-open-telogins="1">Configure TELogins (/accounts)</button>
+        ${noLeads ? '<button type="button" class="btn-ghost" data-spawn-first-lead>+ Spawn First Lead</button>' : ''}
+      </div>
+    </div>
+  `;
+}
+
+function renderAddCliModalList() {
+  const listEl = $('#add-cli-list');
+  const countEl = $('#add-cli-count');
+  const statusEl = $('#add-cli-status');
+  const addAllBtn = $('#add-cli-add-all');
+  if (!listEl) return;
+  const items = Array.isArray(addCliState.candidates) ? addCliState.candidates : [];
+  if (statusEl) statusEl.textContent = addCliState.note || '';
+  if (countEl) countEl.textContent = addCliState.loading ? 'Scanning…' : `${items.length} discovered`;
+  if (addAllBtn) addAllBtn.disabled = Boolean(addCliState.loading || addCliState.adding || items.length === 0);
+  if (addCliState.loading) {
+    listEl.innerHTML = '<div class="meta-quiet" style="padding:12px">Scanning PATH, Desktop Apps, Homebrew, nvm, Bun &amp; Volta…</div>';
+    return;
+  }
+  if (!items.length) {
+    listEl.innerHTML = `<div class="meta-quiet" style="padding:12px">${esc(addCliState.note || 'No matching CLIs discovered on this computer.')}</div>`;
+    return;
+  }
+  listEl.innerHTML = items.map((c, idx) => `
+    <div class="resume-item add-cli-item" data-add-cli-idx="${idx}" role="option">
+      <div class="resume-item-head">
+        <strong>${esc(c.bin || c.vendor)}</strong>
+        <span class="badge">${esc(c.source || 'PATH')}</span>
+        <span class="meta-quiet">${esc(c.provider || c.vendor)}</span>
+        <button type="button" class="${c.alreadyAdded ? 'btn-ghost' : 'btn-primary'}" data-add-cli-btn="${idx}" ${addCliState.adding ? 'disabled' : ''}>${c.alreadyAdded ? '✓ Added' : '+ Add'}</button>
+      </div>
+      <div class="meta-quiet add-cli-path"><code>${esc(c.path || '')}</code></div>
+    </div>
+  `).join('');
+  listEl.querySelectorAll('[data-add-cli-btn]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.getAttribute('data-add-cli-btn'));
+      if (Number.isInteger(idx) && items[idx]) void addSingleDiscoveredCli(items[idx]);
+    });
+  });
+}
+
+async function addSingleDiscoveredCli(item) {
+  if (!item || addCliState.adding) return;
+  addCliState.adding = true;
+  renderAddCliModalList();
+  try {
+    const res = await api('/api/telogins/add-cli', 'POST', {
+      vendor: item.vendor,
+      provider: item.provider,
+      bin: item.bin,
+      path: item.path,
+      source: item.source,
+    });
+    if (res?.state) applyState(res.state);
+    const addedSet = new Set((res?.added || []).map((a) => a.path));
+    addCliState.candidates = (addCliState.candidates || []).map((c) => (
+      addedSet.has(c.path) ? { ...c, alreadyAdded: true } : c
+    ));
+    addCliState.note = `Added ${item.bin} (${item.source}): ${item.path}`;
+    showToast(addCliState.note);
+  } catch (err) {
+    addCliState.note = `Add failed: ${err.message}`;
+    showToast(addCliState.note);
+  } finally {
+    addCliState.adding = false;
+    renderAddCliModalList();
+  }
+}
+
+async function addAllDiscoveredClis(vendor = 'all') {
+  if (addCliState.adding) return;
+  addCliState.adding = true;
+  renderAddCliModalList();
+  try {
+    const res = await api('/api/telogins/add-cli', 'POST', { addAll: true, vendor });
+    if (res?.state) applyState(res.state);
+    const added = Array.isArray(res?.added) ? res.added : [];
+    const addedSet = new Set(added.map((a) => a.path));
+    addCliState.candidates = (addCliState.candidates || []).map((c) => (
+      addedSet.has(c.path) ? { ...c, alreadyAdded: true } : c
+    ));
+    if (added.length > 0) {
+      const summary = added.map((a) => `${a.bin} (${a.path})`).join(', ');
+      addCliState.note = `Added ${added.length} CLI${added.length === 1 ? '' : 's'}: ${summary}`;
+      showToast(addCliState.note);
+    } else {
+      addCliState.note = 'No installed vendor CLIs found to add.';
+      showToast(addCliState.note);
+    }
+  } catch (err) {
+    addCliState.note = `Add all failed: ${err.message}`;
+    showToast(addCliState.note);
+  } finally {
+    addCliState.adding = false;
+    renderAddCliModalList();
+  }
+}
+
+async function openAddCliModal(vendor = 'all', { autoAddAll = false } = {}) {
+  closeAllModals();
+  const norm = String(vendor || 'all').trim().toLowerCase() || 'all';
+  const selectVal = ['codex', 'claude', 'gemini', 'grok'].includes(norm)
+    ? norm
+    : ((norm === 'agy' || norm === 'antigravity') ? 'gemini' : 'all');
+  addCliState = { vendor: norm, loading: true, adding: false, candidates: [], note: '' };
+  const sel = $('#add-cli-vendor');
+  if (sel) sel.value = selectVal;
+  showDialog('add-cli-backdrop');
+  renderAddCliModalList();
+  try {
+    const data = await api(`/api/telogins/discover-clis?vendor=${encodeURIComponent(norm)}`);
+    addCliState.loading = false;
+    addCliState.candidates = Array.isArray(data?.candidates) ? data.candidates : [];
+    if (autoAddAll && addCliState.candidates.length > 0) {
+      await addAllDiscoveredClis(norm);
+      return;
+    }
+    if (!addCliState.candidates.length) {
+      addCliState.note = norm === 'all'
+        ? 'No vendor CLIs found on PATH or desktop app folders.'
+        : `No ${norm} CLI found on PATH or desktop app folders.`;
+    }
+    renderAddCliModalList();
+  } catch (err) {
+    addCliState.loading = false;
+    addCliState.note = `Discovery failed: ${err.message}`;
+    renderAddCliModalList();
+  }
+}
+
 async function openResumeModal(initialQuery = '') {
   closeAllModals();
   resumeIdx = 0;
@@ -9009,15 +9775,18 @@ function submitSideComposer(e) {
     void saveQueueEditForLead(id, inp, { isSide: true });
     return;
   }
-  const sideLead = state?.leads?.find((l) => l.id === id);
+  const rawSideLead = state?.leads?.find((l) => l.id === id);
+  const sideLead = typeof leadWithPendingSettings === 'function' ? leadWithPendingSettings(rawSideLead) : rawSideLead;
   if (/^\/(?:sign-in|reset-password|form-completion)(?:[\s\u2580-\u259F\u200B-\u200D\u2060\uFEFF]|$)/i.test(inp.value.trimStart())) return submitSignIn(inp, sideLead);
-  if (tryHandleSpeedTierCommand(sideLead, inp.value.trim())) {
+  if (typeof tryHandleSpeedTierCommand === 'function' && tryHandleSpeedTierCommand(sideLead, inp.value.trim())) {
     inp.value = '';
     recordDraft(inp);
     return;
   }
   const sideStreamingId = sideLead ? chatHistory(sideLead).messages.findLast((m) => m.streaming)?.id : undefined;
   return sendDraft(inp, `/api/leads/${id}/message`, {
+    ...(sideLead && typeof messageSettings === 'function' ? messageSettings(sideLead) : {}),
+    parallelism: sideLead?.parallelism || 'auto',
     ...(enterBusyMode === 'queue' ? { busyAction: 'queue' } : { busyAction: 'steer' }),
     ...(enterBusyMode !== 'queue' && sideStreamingId ? { expectedReplyId: sideStreamingId } : {}),
     allowAutoRoute: Boolean(state?.autoManageLeads),
@@ -9091,6 +9860,19 @@ function wireEvents() {
   $('#btn-theme').addEventListener('click', toggleTheme);
   $('#btn-palette').addEventListener('click', openPalette);
   $('#btn-resume-chat')?.addEventListener('click', () => { void openResumeModal(); });
+  $('#add-cli-close')?.addEventListener('click', () => hideDialog('add-cli-backdrop'));
+  $('#add-cli-done')?.addEventListener('click', () => hideDialog('add-cli-backdrop'));
+  $('#add-cli-backdrop')?.addEventListener('click', (e) => { if (e.target.id === 'add-cli-backdrop') hideDialog('add-cli-backdrop'); });
+  $('#add-cli-vendor')?.addEventListener('change', (e) => { void openAddCliModal(e.target.value || 'all'); });
+  $('#add-cli-refresh')?.addEventListener('click', () => { void openAddCliModal($('#add-cli-vendor')?.value || 'all'); });
+  $('#add-cli-add-all')?.addEventListener('click', () => { void addAllDiscoveredClis($('#add-cli-vendor')?.value || 'all'); });
+  document.addEventListener('click', (e) => {
+    const addCliBtn = e.target.closest?.('[data-open-add-cli]');
+    if (addCliBtn) {
+      const v = addCliBtn.getAttribute('data-open-add-cli') || 'all';
+      void openAddCliModal(v, { autoAddAll: v === 'all' });
+    }
+  });
   $('#resume-close')?.addEventListener('click', () => hideDialog('resume-backdrop'));
   $('#resume-done')?.addEventListener('click', () => hideDialog('resume-backdrop'));
   $('#resume-backdrop')?.addEventListener('click', (e) => { if (e.target.id === 'resume-backdrop') hideDialog('resume-backdrop'); });
@@ -9314,7 +10096,7 @@ function wireEvents() {
           row.className = 'queue-detail-row';
           const textSpan = document.createElement('span');
           textSpan.className = 'queue-detail-text';
-          textSpan.textContent = item.text;
+          textSpan.textContent = item.displayLabel || item.text;
           const actions = document.createElement('span');
           actions.className = 'chat-queue-actions';
           const editBtn = document.createElement('button');
@@ -9464,8 +10246,7 @@ function wireEvents() {
     if (openComputerBtn) {
       const cardId = openComputerBtn.dataset.openComputer;
       try {
-        await api('/api/computer/open', 'POST', { cardId });
-        showToast('Opened Computer card in browser');
+        await openInlineComputerCard(cardId);
       } catch (err) {
         showToast(err?.message || 'Could not open Computer card');
       }
@@ -9515,8 +10296,7 @@ function wireEvents() {
       e.stopPropagation();
       const cardId = openComputerBtn.dataset.openComputer;
       try {
-        await api('/api/computer/open', 'POST', { cardId });
-        showToast('Opened Computer card in browser');
+        await openInlineComputerCard(cardId);
       } catch (err) {
         showToast(err?.message || 'Could not open Computer card');
       }
@@ -9576,7 +10356,7 @@ function wireEvents() {
     const modeBtn = e.target.closest('[data-side-mode]');
     if (modeBtn) {
       const target = state?.leads?.find((l) => l.id === modeBtn.dataset.sideMode);
-      if (target) api(`/api/leads/${target.id}`, 'PATCH', { mode: target.mode === 'READ' ? 'ACT' : 'READ' });
+      if (target) setComposerSettings(target, { mode: composerMode(target) === 'READ' ? 'ACT' : 'READ' });
       return;
     }
     const forkBtn = e.target.closest('[data-fork-side]');
@@ -9726,27 +10506,27 @@ function wireEvents() {
   document.querySelectorAll('.mini-seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const lead = activeLead();
-      if (lead) api(`/api/leads/${lead.id}`, 'PATCH', { mode: btn.dataset.mode });
+      if (lead) setComposerSettings(lead, { mode: btn.dataset.mode });
     });
   });
   const stepEffort = (delta) => {
-    const lead = activeLead();
+    const lead = leadWithPendingSettings(activeLead());
     if (!lead) return;
     const allowed = getLeadEfforts(lead);
     if (!allowed.length) return;
-    const curIdx = allowed.indexOf(lead.effort);
+    const curIdx = allowed.indexOf(messageSettings(lead).effort);
     const startIdx = curIdx >= 0 ? curIdx : 0;
     const nextEffort = allowed[(startIdx + delta + allowed.length) % allowed.length];
     setLeadEffort(lead, nextEffort);
   };
   const stepSpeedTier = (delta) => {
-    const lead = activeLead();
+    const lead = leadWithPendingSettings(activeLead());
     if (!lead) return;
     const mInfo = resolveLeadModel(lead);
     const supported = Array.isArray(mInfo.speeds) ? mInfo.speeds : [];
     if (!supported.length) return;
     const opts = ['standard', ...supported];
-    const cur = opts.includes(lead.speedTier) ? lead.speedTier : 'standard';
+    const cur = messageSettings(lead).speedTier;
     const next = opts[(opts.indexOf(cur) + delta + opts.length) % opts.length];
     setLeadSpeedTier(lead, next);
   };
@@ -9763,12 +10543,12 @@ function wireEvents() {
   $('#btn-tier-prev')?.addEventListener('click', () => stepSpeedTier(-1));
   $('#btn-tier-next')?.addEventListener('click', () => stepSpeedTier(1));
   $('#ctrl-effort').addEventListener('change', (e) => {
-    const lead = activeLead();
+    const lead = leadWithPendingSettings(activeLead());
     if (lead) setLeadEffort(lead, e.target.value);
   });
   $('#ctrl-parallel')?.addEventListener('change', e => setFleetSelection(e.target.value));
   $('#ctrl-speed-tier')?.addEventListener('change', (e) => {
-    const lead = activeLead();
+    const lead = leadWithPendingSettings(activeLead());
     if (lead) setLeadSpeedTier(lead, e.target.value);
   });
   $('#ctrl-model')?.addEventListener('change', (e) => {
@@ -10211,6 +10991,40 @@ function wireEvents() {
   $('#workspace-close')?.addEventListener('click', () => hideDialog('workspace-backdrop'));
   $('#ws-cancel')?.addEventListener('click', () => hideDialog('workspace-backdrop'));
   $('#workspace-backdrop')?.addEventListener('click', (e) => { if (e.target.id === 'workspace-backdrop') hideDialog('workspace-backdrop'); });
+
+  // Workspace Isolation Modal (/isolation)
+  $('#isolation-close')?.addEventListener('click', () => hideDialog('isolation-backdrop'));
+  $('#iso-cancel')?.addEventListener('click', () => hideDialog('isolation-backdrop'));
+  $('#isolation-backdrop')?.addEventListener('click', (e) => { if (e.target.id === 'isolation-backdrop') hideDialog('isolation-backdrop'); });
+  $('#iso-workspace')?.addEventListener('change', (e) => {
+    const wsId = e.target?.value;
+    if (wsId) void loadIsolationModalForWorkspace(wsId).catch((err) => showToast(err.message));
+  });
+  $('#iso-telogins-mode')?.addEventListener('change', (e) => {
+    $('#iso-accounts-wrap')?.classList.toggle('hidden', e.target?.value !== 'workspace');
+  });
+  $('#isolation-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const wsId = $('#iso-workspace')?.value;
+    if (!wsId) return;
+    const teloginsMode = $('#iso-telogins-mode')?.value || 'all';
+    const teloginsAccounts = Array.from(document.querySelectorAll('#iso-accounts-list .iso-account-cb:checked')).map((el) => el.value);
+    try {
+      const res = await api(`/api/workspaces/${encodeURIComponent(wsId)}/isolation`, 'PATCH', {
+        knowledgeMode: $('#iso-knowledge-mode')?.value || 'host',
+        tevaultMode: $('#iso-tevault-mode')?.value || 'host',
+        teloginsMode,
+        teloginsAccounts,
+        encryptionMode: $('#iso-encryption-mode')?.value || 'standard',
+        passkeySharing: $('#iso-passkey-sharing')?.value || 'inherit',
+      });
+      hideDialog('isolation-backdrop');
+      if (res?.state) applyState(res.state);
+      showToast(`Saved: ${formatIsolationSummaryText(res?.workspaceName || wsId, res?.isolation)}`);
+    } catch (err) {
+      showToast(`Could not save workspace isolation: ${err.message}`);
+    }
+  });
   $('#btn-remove-workspace')?.addEventListener('click', async () => {
     const id = $('#btn-remove-workspace')?.dataset.wsId || $('#ws-id')?.value.trim();
     if (!id) return;
@@ -10238,7 +11052,19 @@ function wireEvents() {
     const defaultProvider = $('#ws-default-provider')?.value || 'antigravity';
     const defaultModel = $('#ws-default-model')?.value || undefined;
     const knowledgeMode = $('#ws-knowledge-mode')?.value || undefined;
+    const knowledgeSyncProjects = ($('#ws-knowledge-sync-projects')?.value || '')
+      .split(/[\s,]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+    const vaultSelect = $('#ws-vault-scope');
+    const rawVaultUi = vaultSelect && !vaultSelect.disabled ? vaultSelect.value : null;
+    const vaultScope = rawVaultUi === 'off' ? 'off' : (rawVaultUi === 'workspace' ? 'workspace' : (rawVaultUi === 'user' ? 'shared' : undefined));
+    const isolatedVault = vaultSelect && !vaultSelect.disabled && vaultSelect.value !== vaultSelect.dataset.savedScope
+      ? vaultSelect.value === 'workspace' : undefined;
     const isolationMode = $('#ws-isolation-mode')?.value || undefined;
+    const computerCardIsolation = $('#ws-computer-card-isolation')?.value || undefined;
+    const folderAccess = $('#ws-folder-access')?.value || undefined;
+    const crossComputerAccess = $('#ws-cross-computer-access')?.value || undefined;
+    const boardSharing = $('#ws-board-sharing')?.value || undefined;
+    const hostMcps = boardSharing;
     const passkeySharing = $('#ws-passkey-sharing')?.value || 'inherit';
     const computers = Array.from(workspaceAttachments, ([computerId, allowWorkers]) => ({computerId, allowWorkers}));
     if (!name) return showToast('Enter a workspace name');
@@ -10256,7 +11082,15 @@ function wireEvents() {
         defaultProvider,
         defaultModel,
         knowledgeMode,
+        knowledgeSyncProjects,
+        vaultScope,
+        isolatedVault,
         isolationMode,
+        computerCardIsolation,
+        folderAccess,
+        crossComputerAccess,
+        boardSharing,
+        hostMcps,
         passkeySharing,
         computers,
       });
@@ -10527,7 +11361,7 @@ function wireEvents() {
   });
 
   window.addEventListener('keydown', (e) => {
-    if (isCompositionKey(e)) return;
+    if (isCompositionKey(e) || $('#change-confirmation')?.open) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       openPalette();

@@ -13,14 +13,19 @@ function refusal(code, message) { return Object.assign(new Error(message), { cod
 // Fleet server programs. An agent's own MCP entry that runs one of these (or
 // anything inside this installation) is a person's Fleet registration.
 const RUNTIME_ROOT = require('node:path').resolve(__dirname, '..', '..', '..');
-const FLEET_PROGRAMS = Object.freeze(['fleetV2.js', 'fleetV3.js', 'fleetV4.js', 'toolsenabled-host.js', 'mcp-server.js']);
+const FLEET_PROGRAMS = Object.freeze(['fleetV2.js', 'fleetV3.js', 'fleetV4.js', 'fleetV5.js', 'fleetV6.js', 'toolsenabled-host.js', 'mcp-server.js']);
 const SERVER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const AMBIENT_LIST_TIMEOUT_MS = 20_000;
 const AMBIENT_LIST_MAX_BYTES = 1024 * 1024;
 
 function launchesFleet(row) {
   const path = require('node:path');
-  return [row.command, ...(Array.isArray(row.args) ? row.args : [])].some(value => {
+  const argv = [row.command, ...(Array.isArray(row.args) ? row.args : [])];
+  if (argv.some((v, idx) => v === 'connector' && argv[idx + 1] === 'fleet'
+      && argv.some(a => typeof a === 'string' && /^teharness(?:\.(?:mjs|js|cjs))?$/i.test(path.basename(a))))) {
+    return true;
+  }
+  return argv.some(value => {
     if (typeof value !== 'string' || !path.isAbsolute(value)) return false;
     const resolved = path.resolve(value);
     return FLEET_PROGRAMS.includes(path.basename(resolved))

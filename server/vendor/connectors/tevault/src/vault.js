@@ -270,6 +270,17 @@ export const TOOLS = [
 ];
 
 const KIND_ORDER = ['session', 'login', 'passkey', 'totp'];
+const AUTH_METHODS = new Set(['session', 'passkey', 'password', 'sso']);
+function normalizeAuthMethod(how) {
+  if (typeof how !== 'string') return null;
+  const v = how.trim().toLowerCase();
+  if (AUTH_METHODS.has(v)) return v;
+  if (v === 'stored_session') return 'session';
+  if (v === 'stored_passkey' || v === 'stored_login_passkey' || v === 'hardware_passkey') return 'passkey';
+  if (v === 'stored_login' || v === 'stored_login_totp' || v === 'stored_login_phone') return 'password';
+  if (v === 'stored_sso_session' || v === 'stored_sso_login' || v === 'stored_sso_login_totp') return 'sso';
+  return null;
+}
 const ordered = set => KIND_ORDER.filter(k => set.has(k));
 
 // A password set directly in the vault (tevault-set-login) is newer than any
@@ -815,6 +826,12 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
       if (hasCountUpdate && validPasskey(acc.passkey) && passkeySignCount > (acc.passkey.signCount ?? -1)) {
         acc.passkey = { ...acc.passkey, signCount: passkeySignCount };
       }
+      const succeededMethod = normalizeAuthMethod(how);
+      if (succeededMethod) {
+        acc.lastSuccessfulMethod = succeededMethod;
+        acc.lastSuccessfulMethodAt = now;
+        if (!acc.preferredMethodPinned) acc.preferredMethod = succeededMethod;
+      }
       acc.refreshedAt = new Date().toISOString();
       return undefined;
     });
@@ -1103,7 +1120,7 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
           return { state: 'needs_person', needs: 'sign_in', f, c, passwordTried: passwordTried || idpPasswordTried.size > 0 };
         }
       } else if (hardwarePasskey && !allowPasskey && !passkeyTried && passkeySwitchAttempts < 2
-        && !((f?.hasPassword || f?.hasPasswordOption) && !f?.activeKeyChallenge && activeRec?.login && !pwAlreadyTried && (passkeyWaitMs === null || passkeyWaitMs === undefined) && !readRelayStatus?.()?.operationPending)
+        && !((activeRec?.preferredMethod || activeRec?.lastSuccessfulMethod) !== 'passkey' && (f?.hasPassword || f?.hasPasswordOption) && !f?.activeKeyChallenge && activeRec?.login && !pwAlreadyTried && (passkeyWaitMs === null || passkeyWaitMs === undefined) && !readRelayStatus?.()?.operationPending)
         && (c.state === 'login_form' || c.state === 'push' || c.state === 'unknown')
         && f?.hasPasskeyOption && typeof session.chooseAuthMethod === 'function') {
         // Owner Passkey-First Rule: when a site offers passkey/security key AND hardware FIDO relay is connected,
@@ -1142,7 +1159,7 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
           else { passwordTried = true; }
         }
       } else if (c.state === 'passkey'
-        && !((f?.hasPasswordOption || f?.hasAltMethodToggle) && !f?.activeKeyChallenge && activeRec?.login && !pwAlreadyTried && !allowPasskey && (passkeyWaitMs === null || passkeyWaitMs === undefined) && !readRelayStatus?.()?.operationPending)
+        && !((activeRec?.preferredMethod || activeRec?.lastSuccessfulMethod) !== 'passkey' && (f?.hasPasswordOption || f?.hasAltMethodToggle) && !f?.activeKeyChallenge && activeRec?.login && !pwAlreadyTried && !allowPasskey && (passkeyWaitMs === null || passkeyWaitMs === undefined) && !readRelayStatus?.()?.operationPending)
         && ((!usingIdp && allowPasskey) || hardwarePasskey) && !passkeyTried) {
         passkeyTried = true;
         let pkState = allowPasskey && typeof session.passkeyState === 'function' ? await session.passkeyState().catch(() => null) : null;
@@ -1945,6 +1962,8 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
           label: a.account, ref: a.ref, has: kindsOf(a), label_from: a.labelFrom || 'none',
           ...(a.pendingLogin ? { pending_login: true } : {}),
           ...(a.cookies?.length ? { session_verified: Boolean(a.sessionVerified) } : {}),
+          ...(AUTH_METHODS.has(a.preferredMethod) ? { preferred_method: a.preferredMethod } : {}),
+          ...(AUTH_METHODS.has(a.lastSuccessfulMethod) ? { last_successful_method: a.lastSuccessfulMethod } : {}),
         }));
         const has = KIND_ORDER.filter(k => accounts.some(a => a.has.includes(k)));
         return { site, has, in_scope: policy.checkWithLoaded(site, loadedPolicy).allowed, accounts };
@@ -3072,6 +3091,50 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
 
   const visibleTools = () => TOOLS.filter(t => enabled.has(t.group) && (!browserCredentialsBlocked(env) || vaultStorageOnly(t.name))).map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
 
+  // Persist the proven working sign-in method per login (D352 Step 2). Creates a passwordless
+  // account record when a no-login site succeeds via passkey/session probe so future sign-ins
+  // immediately prefer that established method. Zero secret values.
+  function recordAuthMethod({ site: rawSite, account: rawAccount, method: rawMethod, preferred = false } = {}) {
+    const method = normalizeAuthMethod(rawMethod);
+    if (!method || !validLabel(rawAccount)) return { ok: false, code: 'ARGUMENT_INVALID' };
+    let site;
+    try { site = parseSiteOrThrow(rawSite).host; } catch { return { ok: false, code: 'SITE_INVALID' }; }
+    const label = rawAccount.trim();
+    let out = { ok: false, code: 'STORE_UNREADABLE' };
+    store.transact(d => {
+      const now = new Date().toISOString();
+      let entry = d.sites[site];
+      let acc = entry ? findAccount(entry, label) : null;
+      let created = false;
+      if (!acc) {
+        entry = entry || { site, accounts: [] };
+        acc = {
+          account: label,
+          ref: newRef(),
+          labelFrom: 'site_identity',
+          sessionVerified: true,
+          source: method === 'passkey' ? 'passkey_probe' : 'sign_in_probe',
+          createdAt: now,
+        };
+        entry.accounts.push(acc);
+        d.sites[site] = entry;
+        created = true;
+      }
+      acc.lastSuccessfulMethod = method;
+      acc.lastSuccessfulMethodAt = now;
+      if (preferred) {
+        acc.preferredMethod = method;
+        acc.preferredMethodPinned = true;
+      } else if (!acc.preferredMethodPinned) {
+        acc.preferredMethod = method;
+      }
+      acc.refreshedAt = now;
+      out = { ok: true, code: 'OK', site, account: acc.account, preferredMethod: acc.preferredMethod, lastSuccessfulMethod: acc.lastSuccessfulMethod, created };
+      return undefined;
+    });
+    return out;
+  }
+
   async function closeAll() { for (const k of [...live.keys()]) await closeLive(k); }
 
   return {
@@ -3079,6 +3142,7 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
     saveCard: args => execute({ name: 'vault_save_card', group: 'admin' }, args),
     removeCard: args => execute({ name: 'vault_remove_card', group: 'admin' }, args),
     saveLogin: args => execute({ name: 'vault_save_login', group: 'admin' }, args),
+    recordAuthMethod,
     tools: visibleTools,
     closeAll,
     audit,

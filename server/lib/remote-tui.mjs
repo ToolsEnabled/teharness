@@ -12,9 +12,16 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { BRIDGE_PREFIX } from './connect-relay.mjs';
+import { createComputerCardViewer } from './computer-card-viewer.mjs';
 import { isLocalProgramRequest } from './local-request-guard.mjs';
 import { OPERATOR_PROOF_PATH, operatorProof, PROOF_NONCE_PATTERN } from './operator-auth.mjs';
+import { isLoopbackAddress } from './worker-delegation.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export const REMOTE_HUB_CONFIG_FILE = 'remote-hub.json';
 const REMOTE_HUB_CONFIG_VERSION = 1;
@@ -565,7 +572,114 @@ export async function createConnectHubProxy({
     return shown.length === proxyTokenBuf.length && crypto.timingSafeEqual(shown, proxyTokenBuf);
   };
 
+  function spawnConnectBridgeStream(cardId) {
+    const emitter = new EventEmitter();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let bridgeId = null;
+    let stopped = false;
+    let writeQueue = [];
+    let writeBytes = 0;
+
+    const finish = (err = null) => {
+      if (stopped) return;
+      stopped = true;
+      const idToClose = bridgeId;
+      bridgeId = null;
+      if (idToClose) {
+        void relayHubCall('POST', `/api/computer/bridge/${idToClose}/close`, {
+          headers: { 'content-type': 'application/json' },
+          rawBody: Buffer.from('{}'),
+        }).catch(() => {});
+      }
+      try { stdin.end(); } catch {}
+      try { stdout.end(); } catch {}
+      if (err) emitter.emit('error', err);
+      emitter.emit('exit', err ? 1 : 0);
+    };
+
+    stdin.on('data', (chunk) => {
+      if (stopped) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      writeQueue.push(buf);
+      writeBytes += buf.length;
+    });
+    stdin.once('close', () => finish());
+    stdin.once('end', () => finish());
+
+    (async () => {
+      try {
+        const opened = await relayHubCall('POST', '/api/computer/bridge/open', {
+          headers: { 'content-type': 'application/json' },
+          rawBody: Buffer.from(JSON.stringify({ cardId })),
+        });
+        const parsed = opened.body ? JSON.parse(Buffer.from(opened.body).toString('utf8')) : {};
+        if (opened.status >= 300 || !parsed?.ok || !parsed.bridgeId) {
+          finish(new Error(parsed?.message || `Bridge open failed (HTTP ${opened.status})`));
+          return;
+        }
+        bridgeId = parsed.bridgeId;
+        while (!stopped && !closed) {
+          let payloadBuf = Buffer.alloc(0);
+          if (writeQueue.length) {
+            payloadBuf = Buffer.concat(writeQueue);
+            writeQueue = [];
+            writeBytes = 0;
+            if (payloadBuf.length > 200_000) {
+              writeQueue.unshift(payloadBuf.subarray(200_000));
+              writeBytes = payloadBuf.length - 200_000;
+              payloadBuf = payloadBuf.subarray(0, 200_000);
+            }
+          }
+          const ioRes = await relayHubCall('POST', `/api/computer/bridge/${bridgeId}/io`, {
+            headers: { 'content-type': 'application/json' },
+            rawBody: Buffer.from(JSON.stringify({
+              writeB64: payloadBuf.length ? payloadBuf.toString('base64') : '',
+              waitMs: payloadBuf.length ? 80 : 1200,
+            })),
+          });
+          const ioData = ioRes.body ? JSON.parse(Buffer.from(ioRes.body).toString('utf8')) : {};
+          if (ioRes.status >= 300 || !ioData?.ok) {
+            finish(new Error(ioData?.message || `Bridge IO failed (HTTP ${ioRes.status})`));
+            return;
+          }
+          if (typeof ioData.dataB64 === 'string' && ioData.dataB64.length > 0) {
+            stdout.write(Buffer.from(ioData.dataB64, 'base64'));
+          }
+          if (ioData.ended) {
+            finish();
+            return;
+          }
+        }
+      } catch (err) {
+        finish(err);
+      }
+    })();
+
+    return Object.assign(emitter, {
+      stdin,
+      stdout,
+      kill: () => finish(),
+    });
+  }
+
+  const computerViewer = createComputerCardViewer({
+    rootDir: REPO_ROOT,
+    cardExists: () => true,
+    streamSpawner: spawnConnectBridgeStream,
+  });
+
   const server = http.createServer(async (req, res) => {
+    const rawPathname = (() => {
+      try { return new URL(req.url || '/', 'http://127.0.0.1').pathname; }
+      catch { return '/'; }
+    })();
+    if ((rawPathname.startsWith('/computer/open/') || rawPathname.startsWith('/computer/v/'))
+        && isLoopbackAddress(req.socket?.remoteAddress)
+        && !req.headers.forwarded && !req.headers['x-forwarded-for']
+        && !req.headers['x-forwarded-host'] && !req.headers['x-forwarded-proto']) {
+      if (computerViewer.handleHttp(req, res, rawPathname)) return;
+    }
     // The terminal checks that this port holds the secret it was given before sending it (the same challenge
     // a hub answers): HMAC(secret, challenge) proves possession without revealing the secret.
     if (isLocalProgramRequest(req) && String(req.method || 'GET').toUpperCase() === 'GET') {
@@ -606,6 +720,31 @@ export async function createConnectHubProxy({
       return;
     }
 
+    if (method === 'POST' && parsedUrl.pathname === '/api/computer/viewer-ticket') {
+      try {
+        const rawBody = await readReqBody(req);
+        const body = rawBody.length ? JSON.parse(rawBody.toString('utf8')) : {};
+        const cardId = String(body?.cardId || '').trim();
+        const check = await relayHubCall('POST', '/api/computer/viewer-ticket', {
+          headers: { 'content-type': 'application/json' },
+          rawBody: Buffer.from(JSON.stringify({ cardId })),
+        });
+        const checkData = check.body ? JSON.parse(Buffer.from(check.body).toString('utf8')) : {};
+        if (check.status >= 300 || !checkData?.ok) {
+          res.writeHead(check.status || 404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: checkData?.error || 'computer_card_unavailable', message: checkData?.message || 'This computer card is unavailable.' }));
+          return;
+        }
+        const ticket = computerViewer.mintTicket(cardId);
+        res.writeHead(ticket.ok ? 200 : (ticket.status || 400), { 'content-type': 'application/json' });
+        res.end(JSON.stringify(ticket.ok ? { ...ticket, transport: 'connect-bridge' } : ticket));
+      } catch (err) {
+        res.writeHead(err.status || 502, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.code || 'connect_proxy_error', message: err.message }));
+      }
+      return;
+    }
+
     if (parsedUrl.pathname !== '/health' && !parsedUrl.pathname.startsWith('/api/')) {
       res.writeHead(404, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: 'not_found' }));
@@ -631,6 +770,12 @@ export async function createConnectHubProxy({
     }
   });
 
+  server.on('upgrade', (req, socket, head) => {
+    if (!computerViewer.handleUpgrade(req, socket, head)) {
+      try { socket.destroy(); } catch {}
+    }
+  });
+
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); });
@@ -641,8 +786,10 @@ export async function createConnectHubProxy({
   const close = async () => {
     closed = true;
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    computerViewer.closeAll();
     for (const res of sseClients) { try { res.end(); } catch {} }
     sseClients.clear();
+    try { server.closeIdleConnections?.(); server.closeAllConnections?.(); } catch {}
     await new Promise((resolve) => server.close(() => resolve()));
   };
 

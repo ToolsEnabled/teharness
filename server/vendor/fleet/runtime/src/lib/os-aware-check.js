@@ -1212,11 +1212,15 @@ function collectContractChecks(contract) {
 }
 
 const CANONICAL_PLATFORMS = Object.freeze(['linux', 'win32', 'darwin']);
-const PROSE_REASON_KINDS = new Set(['windows-prose-path', 'posix-prose-path']);
-const POSIX_PROSE_PATH_RE = /(?:^|[\s"'`=(])(\/(?:home|opt|srv|etc|var|proc|Users|Library)\/[A-Za-z0-9_./-]+)/;
-// Bare tool names (powershell, cmd.exe, bash, etc.) and bare %VAR% tokens in prose are never host-binding evidence;
-// only concrete drive/UNC paths or %ENVVAR%\subpath paths in prose act as soft platform preferences.
+const PROSE_REASON_KINDS = new Set(['windows-prose-path', 'posix-prose-path', 'posix-system-prose', 'windows-system-prose']);
+const POSIX_PROSE_PATH_RE = /(?:^|[\s"'`=(])(\/(?:home|opt|srv|etc|var|proc|sys|run|dev|boot|bin|sbin|usr|root|bigdata|Users|Library)\/[A-Za-z0-9_./-]+)/;
+const POSIX_SYSTEM_PATH_RE = /(?:^|[\s"'`=(])(\/(?:etc|proc|sys|run|dev|boot|sbin|bin|usr|opt|var|bigdata|srv|root)\/[^\s"'`),;]+)/;
+const POSIX_SYSTEM_CMD_RE = /\b(?:systemctl|journalctl|squeue|sacct|sbatch|scontrol|scancel|slurm|module\s+load|systemd-run|apt-get|dpkg|yum|dnf|pacman|udevadm|iptables|nft|lsblk|dmesg|chroot|bwrap|unshare|local\s+bash|run\s+bash|bash\s+-[a-z]*c\b|sh\s+-c\b|pinned\s+ssh\b|ssh\s+(?:-[a-zA-Z0-9]+\s+)*[a-zA-Z0-9._@-]+)\b/i;
+// Concrete drive/UNC paths or %ENVVAR%\subpath paths in prose act as platform preferences.
 const WIN32_PROSE_PATH_RE = /(?:^|[\s"'`=(])([A-Za-z]:\\[A-Za-z0-9_.\\/-]+|\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9_.\\/-]+|%(?:LOCALAPPDATA|APPDATA|USERPROFILE|PROGRAMDATA|PROGRAMFILES(?:\(X86\))?|SYSTEMROOT|WINDIR|TEMP|TMP)%[\\/][A-Za-z0-9_.\\/-]+)/i;
+const WIN32_SYSTEM_PATH_RE = /(?:^|[\s"'`=(])([A-Za-z]:\\(?:Windows|Program Files(?: \(x86\))?|ProgramData)\\[^\s"'`),;]+)/i;
+const WIN32_SYSTEM_CMD_RE = /\b(?:powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd\.exe|schtasks(?:\.exe)?|reg\.exe|wmic(?:\.exe)?|icacls|netsh|Get-CimInstance|Get-Service|Start-Service|Stop-Service|Restart-Service|Get-ScheduledTask|Register-ScheduledTask|Get-WinEvent|Get-Process)\b/i;
+const EXPLICIT_HOST_BOUND_PROSE_RE = /\b(?:(?:you\s+are|i\s+am|currently|strictly|pinned\s+to)\s+)?(?:running|executing|working)\s+directly\s+on\s+[A-Za-z0-9._-]+\b|\b(?:strictly|only|directly)\s+on\s+(?:this\s+)?(?:linux|windows|local)\s+(?:host|machine|computer|box)\b|\bdo\s+not\s+(?:spill|reroute|offload|emit\s+any\s+teharness\s+reach)\b/i;
 
 function isStandaloneScopePath(value) {
   if (typeof value !== 'string') return false;
@@ -1316,35 +1320,72 @@ function evaluateContractPlatformCompatibility(contract, candidatePlatforms = CA
     || (platforms.includes('win32') && reasonsByPlatform.win32.every(isAutoTranslatableReason));
   const hasPosixOpen = hardCompatiblePlatforms.some(p => p === 'linux' || p === 'darwin');
   let hostBoundProse = false;
+  let systemBoundProse = false;
   if (hasWin32Open && hasPosixOpen) {
     const prose = [asText(c.objective), asText(c.definitionOfDone), typeof c.scope === 'string' ? c.scope : asText(scope.prompt)].join('\n');
     const hostPosixMatch = /(?:^|[\s"'`(])(\/(?:home|Users)\/[A-Za-z0-9._-]+\/[^\s"'`),;]+)/.exec(prose);
     const hostWinMatch = /(?:^|[\s"'`(])([A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\[^\s"'`),;]+)/.exec(prose);
+    const sysPosixMatch = POSIX_SYSTEM_PATH_RE.exec(prose) || POSIX_SYSTEM_CMD_RE.exec(prose);
+    const sysWinMatch = WIN32_SYSTEM_PATH_RE.exec(prose) || WIN32_SYSTEM_CMD_RE.exec(prose);
+    const explicitHostBoundMatch = EXPLICIT_HOST_BOUND_PROSE_RE.exec(prose);
     const posixMatch = POSIX_PROSE_PATH_RE.exec(prose);
     const winMatch = WIN32_PROSE_PATH_RE.exec(prose);
-    if ((hostPosixMatch && !winMatch) || (hostWinMatch && !posixMatch)) {
+    const hasPosixSignal = Boolean(posixMatch || sysPosixMatch);
+    const hasWinSignal = Boolean(winMatch || sysWinMatch);
+    if ((hostPosixMatch && !hasWinSignal) || (hostWinMatch && !hasPosixSignal) || explicitHostBoundMatch) {
       hostBoundProse = true;
     }
-    if (posixMatch && !winMatch) {
+    if ((sysPosixMatch && !hasWinSignal) || (sysWinMatch && !hasPosixSignal) || explicitHostBoundMatch) {
+      systemBoundProse = true;
+    }
+    if (hasPosixSignal && !hasWinSignal) {
+      const tok = posixMatch ? posixMatch[1] : (sysPosixMatch[1] || sysPosixMatch[0]);
       const reason = {
-        kind: 'posix-prose-path',
-        token: posixMatch[1],
-        detail: `Contract prose references POSIX path \`${posixMatch[1]}\` without Windows host paths.`,
+        kind: posixMatch ? 'posix-prose-path' : 'posix-system-prose',
+        token: tok,
+        detail: posixMatch
+          ? `Contract prose references POSIX path \`${tok}\` without Windows host paths.`
+          : `Contract prose requires POSIX/Linux system command or path \`${tok}\`.`,
       };
       proseReasons.push(reason);
       if (reasonsByPlatform.win32) {
         reasonsByPlatform.win32.push(reason);
       }
-    } else if (winMatch && !posixMatch) {
+    } else if (hasWinSignal && !hasPosixSignal) {
+      const tok = winMatch ? winMatch[1] : (sysWinMatch[1] || sysWinMatch[0]);
       const reason = {
-        kind: 'windows-prose-path',
-        token: winMatch[1],
-        detail: `Contract prose references Windows path \`${winMatch[1]}\` without POSIX host paths.`,
+        kind: winMatch ? 'windows-prose-path' : 'windows-system-prose',
+        token: tok,
+        detail: winMatch
+          ? `Contract prose references Windows path \`${tok}\` without POSIX host paths.`
+          : `Contract prose requires Windows system command or path \`${tok}\`.`,
       };
       proseReasons.push(reason);
       for (const p of platforms) {
         if (p !== 'win32') {
           reasonsByPlatform[p].push(reason);
+        }
+      }
+    } else if (explicitHostBoundMatch) {
+      const wantsLinux = /\blinux\b/i.test(prose) && !/\bwindows\b/i.test(prose);
+      const wantsWin = /\bwindows\b/i.test(prose) && !/\blinux\b/i.test(prose);
+      if (wantsLinux && reasonsByPlatform.win32) {
+        const reason = {
+          kind: 'posix-system-prose',
+          token: explicitHostBoundMatch[0],
+          detail: `Contract prose explicitly binds a Linux host (\`${explicitHostBoundMatch[0]}\`).`,
+        };
+        proseReasons.push(reason);
+        reasonsByPlatform.win32.push(reason);
+      } else if (wantsWin) {
+        const reason = {
+          kind: 'windows-system-prose',
+          token: explicitHostBoundMatch[0],
+          detail: `Contract prose explicitly binds a Windows host (\`${explicitHostBoundMatch[0]}\`).`,
+        };
+        proseReasons.push(reason);
+        for (const p of platforms) {
+          if (p !== 'win32') reasonsByPlatform[p].push(reason);
         }
       }
     }
@@ -1361,6 +1402,7 @@ function evaluateContractPlatformCompatibility(contract, candidatePlatforms = CA
     hardCompatiblePlatforms,
     proseOnlyNarrowing,
     hostBoundProse,
+    systemBoundProse,
     proseReasons,
     reasonsByPlatform,
     checkIssuesByPlatform,
@@ -1481,10 +1523,25 @@ function rebaseContractPathsForWorkspace(contract, rebaseRoots = null) {
   }
 
   let chosen = null;
+  let multiRoots = null;
   for (const candidate of normalizedRoots) {
     const prefix = candidate.root + '/';
     const coversAll = [...collectedPosix].every(tok => tok === candidate.root || tok.startsWith(prefix));
     if (coversAll) { chosen = candidate; break; }
+  }
+  if (!chosen) {
+    const explicitRoots = normalizedRoots
+      .filter(candidate => candidate.kind !== 'projects-parent')
+      .sort((a, b) => b.root.length - a.root.length);
+    if (explicitRoots.length > 1) {
+      const unionCoversAll = [...collectedPosix].every(tok =>
+        explicitRoots.some(candidate => tok === candidate.root || tok.startsWith(candidate.root + '/'))
+      );
+      if (unionCoversAll) {
+        multiRoots = explicitRoots;
+        chosen = explicitRoots[0];
+      }
+    }
   }
   if (!chosen) return unchanged;
 
@@ -1540,19 +1597,24 @@ function rebaseContractPathsForWorkspace(contract, rebaseRoots = null) {
   }
 
   const inferredOutputs = new Set();
+  const activeRoots = multiRoots || [chosen];
   const rewriteString = (str, { isCheckCommand = false } = {}) => {
     if (typeof str !== 'string') return str;
-    if (str === chosen.root) return '.';
-    if (!str.includes(chosen.root)) return str;
-    const escapedRoot = chosen.root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(escapedRoot + '(?:\/([A-Za-z0-9_./-]+))?', 'g');
-    return str.replace(re, (_full, sub) => {
-      const cleanSub = sub ? sub.replace(/^\/+/, '') : '.';
-      if (isCheckCommand && cleanSub !== '.' && cleanSub.includes('.')) {
-        inferredOutputs.add(cleanSub);
-      }
-      return cleanSub;
-    });
+    let out = str;
+    for (const rootEntry of activeRoots) {
+      if (out === rootEntry.root) return '.';
+      if (!out.includes(rootEntry.root)) continue;
+      const escapedRoot = rootEntry.root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(escapedRoot + '(?:\/([A-Za-z0-9_./-]+))?', 'g');
+      out = out.replace(re, (_full, sub) => {
+        const cleanSub = sub ? sub.replace(/^\/+/, '') : '.';
+        if (isCheckCommand && cleanSub !== '.' && cleanSub.includes('.')) {
+          inferredOutputs.add(cleanSub);
+        }
+        return cleanSub;
+      });
+    }
+    return out;
   };
 
   const rewriteNode = (val, parentKey = '') => {
@@ -1629,6 +1691,7 @@ function placementConstraintsForContract(contract, options = {}) {
     compatiblePlatforms: compatible,
     proseOnly: Boolean(evalRes.proseOnlyNarrowing),
     hostBoundProse: Boolean(evalRes.proseOnlyNarrowing && evalRes.hostBoundProse),
+    systemBoundProse: Boolean(evalRes.proseOnlyNarrowing && evalRes.systemBoundProse),
     findings,
   });
 }

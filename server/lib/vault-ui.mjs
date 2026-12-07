@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createVault, TOOLS } from '../vendor/connectors/tevault/src/vault.js';
 import { opaqueOAuthHandle } from '../vendor/connectors/tevault/src/oauth-connect.js';
 import { isLoopbackAddress } from './worker-delegation.mjs';
+import { effectiveUserHomeDir } from './state-migration.mjs';
 
 const bundle = fileURLToPath(new URL('../vendor/connectors/tevault/bin/tevault.js', import.meta.url));
 const clean = (value, max = 1024) => typeof value === 'string' && value.trim() && value.length <= max && !/[\x00-\x1f\x7f]/.test(value);
@@ -194,7 +195,7 @@ function program() {
     return [override, []];
   }
   if (existsSync(bundle)) return [process.execPath, [bundle]];
-  const installed = path.join(os.homedir(), '.local', 'bin', 'tevault');
+  const installed = path.join(effectiveUserHomeDir(), '.local', 'bin', 'tevault');
   if (process.platform !== 'win32' && existsSync(installed)) return [installed, []];
   return [process.execPath, [bundle]];
 }
@@ -235,15 +236,41 @@ export async function savedSiteNames(scope) {
     Array.isArray(row.accounts) && row.accounts.length).map(row => row.site.toLowerCase()))].sort();
 }
 
+export const VALID_AUTH_METHODS = new Set(['session', 'passkey', 'password', 'sso']);
+
 function siteRowAccounts(meta, site) {
   const rows = meta.sites.filter(row => row.site === site);
   if (!rows.length) return [];
   const [row] = rows;
   if (rows.length !== 1 || row.in_scope !== true || !Array.isArray(row.accounts)) throw new Error('Metadata unavailable');
-  return row.accounts.map(({ label, has, pending_login }) => {
+  return row.accounts.map(({ label, has, pending_login, preferred_method, last_successful_method }) => {
     if (typeof label !== 'string' || !Array.isArray(has)) throw new Error('Invalid account metadata');
-    return { label, hasLogin: has.includes('login') && !pending_login, hasSession: has.includes('session') };
+    return {
+      label,
+      hasLogin: has.includes('login') && !pending_login,
+      hasSession: has.includes('session'),
+      ...(has.includes('passkey') ? { hasPasskey: true } : {}),
+      ...(VALID_AUTH_METHODS.has(preferred_method) ? { preferredMethod: preferred_method } : {}),
+      ...(VALID_AUTH_METHODS.has(last_successful_method) ? { lastSuccessfulMethod: last_successful_method } : {}),
+    };
   });
+}
+
+// Persist the winning auth method per login in TEVault (D352 Step 2). Synchronous atomic
+// store transaction so subsequent reads immediately see the recorded preferred/last method.
+export function recordSignInMethod({ site, account, method, preferred = false } = {}, scope = {}) {
+  if (process.env.TEHARNESS_TEVAULT_BIN) return { ok: false, skipped: true };
+  if (!validHost(site) || typeof account !== 'string' || !/^[\w.+@-]{1,120}$/.test(account) || account === 'unidentified') {
+    return { ok: false };
+  }
+  if (!VALID_AUTH_METHODS.has(method)) return { ok: false };
+  try {
+    const vaultDir = scope?.vaultDir || null;
+    const vault = createVault({ env: scopeEnv(vaultDir), home: vaultDir || undefined, osKeyCache: VAULT_UI_OS_KEY_CACHE });
+    return vault.recordAuthMethod({ site, account, method, preferred });
+  } catch {
+    return { ok: false };
+  }
 }
 
 async function siteMetadata(site, scope) {
@@ -332,8 +359,10 @@ const unavailable = saving => [503, { ok: false, message: saving ? 'Could not co
   : 'Could not read TEVault on this computer. Check the local connector and try again.' }];
 
 function publicSites(result) {
-  return result.sites.map(({ site, accounts }) => ({ site, accounts: accounts.map(({ label, has = [] }) => ({
+  return result.sites.map(({ site, accounts }) => ({ site, accounts: accounts.map(({ label, has = [], preferred_method, last_successful_method }) => ({
     label, hasLogin: has.includes('login'), hasSession: has.includes('session'), hasPasskey: has.includes('passkey'), hasTotp: has.includes('totp'),
+    ...(VALID_AUTH_METHODS.has(preferred_method) ? { preferredMethod: preferred_method } : {}),
+    ...(VALID_AUTH_METHODS.has(last_successful_method) ? { lastSuccessfulMethod: last_successful_method } : {}),
   })) }));
 }
 

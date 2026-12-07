@@ -6,13 +6,40 @@ import { claimStateDirectory } from './state-directory-owner.mjs';
 import { resolveRealPathOrAncestor } from './safety-guard.mjs';
 
 const receiptName = '.teharness-state-migration.json';
+const ISOLATED_SEAT_HOME_RE = /[\\/](?:\.local[\\/]share[\\/][A-Za-z0-9._-]+[\\/]homes|\.telogins[\\/](?:accounts|seats))(?:[\\/]|$)/;
 
-export function userStateDirectory() {
-  const home = os.homedir();
+export function isIsolatedSeatPath(rawPath) {
+  return typeof rawPath === 'string' && ISOLATED_SEAT_HOME_RE.test(rawPath.trim());
+}
+
+export function nonSeatXdgDir(rawXdg) {
+  if (typeof rawXdg !== 'string') return '';
+  const trimmed = rawXdg.trim();
+  if (!trimmed || !path.isAbsolute(trimmed) || isIsolatedSeatPath(trimmed)) return '';
+  return trimmed;
+}
+
+export function effectiveUserHomeDir(env = process.env) {
+  const currentHome = (typeof env?.HOME === 'string' && env.HOME.trim())
+    || (typeof env?.USERPROFILE === 'string' && env.USERPROFILE.trim())
+    || os.homedir();
+  if (isIsolatedSeatPath(currentHome)) {
+    const explicitReal = typeof env?.TEHARNESS_REAL_HOME === 'string' ? env.TEHARNESS_REAL_HOME.trim() : '';
+    if (explicitReal && path.isAbsolute(explicitReal) && !isIsolatedSeatPath(explicitReal)) return explicitReal;
+    try {
+      const osUserHome = os.userInfo().homedir;
+      if (osUserHome && path.isAbsolute(osUserHome)) return osUserHome;
+    } catch {}
+  }
+  return currentHome || os.homedir();
+}
+
+export function userStateDirectory(env = process.env) {
+  const home = effectiveUserHomeDir(env);
   const base = process.platform === 'win32'
-    ? process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
-    : process.env.XDG_STATE_HOME;
-  return path.join(base && path.isAbsolute(base) ? base : path.join(home, '.local', 'state'), 'teharness');
+    ? env?.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
+    : nonSeatXdgDir(env?.XDG_STATE_HOME);
+  return path.join(base || path.join(home, '.local', 'state'), 'teharness');
 }
 
 function syncDirectory(dir) {

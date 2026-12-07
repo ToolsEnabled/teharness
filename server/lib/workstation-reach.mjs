@@ -117,11 +117,19 @@ export function detectDeferral(text, { names = [] } = {}) {
   const userActs = new RegExp(String.raw`\b(?:on|at|from|in|into)\s+${P}(?![A-Za-z0-9-])`, 'i');
   const yourself = new RegExp(String.raw`\byourself\b`, 'i');
   const placeAnywhere = new RegExp(String.raw`${P}(?![A-Za-z0-9-])`, 'i');
+  // Ordinary worker status narration, hub reach notices, or bulleted status findings ("- Check X on Host: active")
+  // must NEVER false-trigger cross-computer auto-spawning unless they explicitly ask the user to act/switch.
+  const reachNoticeRe = /^\[TEHarness reach\]/i;
+  const activeNarrationRe = /^(?:(?:I\s+am|I'm|I’m|we\s+are|we're|we’re|currently|now|still|already)\s+(?:running|executing|checking|inspecting|verifying|working|collecting|reading|testing|building)|(?:running|executing|checking|inspecting|verifying|working|collecting|reading|testing|building)\s+(?:the\s+|a\s+|strictly\s+|local\s+|read-only\s+)|you\s+are\s+running\s+directly\s+on)\b/i;
+  const statusOutcomeReportRe = /^[^:\n]{1,100}:\s*(?:ok|pass|passed|green|active|running|done|complete|completed|verified|clean|healthy|inactive|stopped|ready|found|0\b|none\b)/i;
+  const explicitUserDeferralRe = /\b(?:yourself|switch\s+to\s+a|select\s+a\s+lead|can['’]?t\s+reach|cannot\s+reach|no\s+access\s+to|unable\s+to\s+reach)\b/i;
   const hits = [];
   let family = null;
   for (const raw of answerSentences(text)) {
     const plain = stripMarkdown(raw).slice(0, 4000);
     const head = lead(raw).slice(0, 4000);
+    if (reachNoticeRe.test(plain) || reachNoticeRe.test(head)) continue;
+    if ((activeNarrationRe.test(head) || statusOutcomeReportRe.test(head)) && !explicitUserDeferralRe.test(plain)) continue;
     let hit = null;
     for (const [fam, re] of tests) {
       const subject = fam === 'fleet-on' || fam === 'sign-in-handoff' ? head : plain;
@@ -234,7 +242,7 @@ const neverDefer = (via) => `Never tell the user to switch computer, switch lead
 
 // placement: 'local' (hub CLI lead: the worker command), 'connect' (remote lead: the `workstations` MCP when `mcp`),
 // 'ssh' or 'marker' (no tool here: the step line), 'worker' (a worker: the step line, run by the hub for its lead).
-export function reachInstructions({ roster, here, placement = 'local', mcp = false, fleetOff = false, readOnly = false, workerCommand = 'teharness', via = REACH_VIA_DEFAULT } = {}) {
+export function reachInstructions({ roster, here, placement = 'local', mcp = false, fleetOff = false, readOnly = false, leafReach = false, workerCommand = 'teharness', via = REACH_VIA_DEFAULT } = {}) {
   const rows = roster || [];
   const targets = rows.filter((row) => row.workTarget);
   const viewers = rows.filter((row) => !row.workTarget && row.viewerOnly);
@@ -252,15 +260,22 @@ export function reachInstructions({ roster, here, placement = 'local', mcp = fal
     lines.push('Reach them with the `workstations` MCP tools (served by the hub over ToolsEnabled Connect): `workstations_list`, `workstation_run` {computer, command} (runs a command in that computer\'s work folder; Windows uses cmd), `workstation_task` {computer, task} (a full agent there: read or write files, install, open a browser; for the hub computer\'s browser, npm configuration or files use the hub computer), `workstation_status` {id} for a step still running.',
       `If those tools are missing in this session, ${step}`,
       'Your folder rule limits what you touch directly on this computer; it does not limit the other workstations, which you reach only through these tools.');
+  } else if (placement === 'worker' && leafReach) {
+    const hereRow = targets.find((row) => row.id === here) || null;
+    const hereLabel = hereRow?.name || 'this computer';
+    lines.push(`You are already executing directly on ${hereLabel} for this routed cross-computer step. Complete the local work here and report the concrete result; do NOT emit \`[TEHarness on ...]\` reach lines.`);
   } else if (placement === 'worker') {
-    lines.push(`If part of your task needs another workstation, do not tell anyone to move the work: ${step}`);
+    lines.push(
+      `FRA (${via}) lets you read, edit, and run commands on every listed authorized workstation in this workspace (including across OSes — never refuse because this worker runs on Windows or another OS, or lacks direct access to another workstation's local paths). If part of your task needs another workstation, do not tell anyone to move the work: ${step}`,
+      'Your folder rule limits what you touch directly on this computer; it does not limit the other workstations, which the hub reaches for you.',
+    );
   } else {
     lines.push(`To act on another workstation, ${step}`,
       'Your folder rule limits what you touch directly on this computer; it does not limit the other workstations, which the hub reaches for you.');
   }
   if (fleetOff && placement !== 'worker') lines.push('Fleet is Off: reaching another workstation is your own single step, not delegation, so it works in Fleet Off.');
   if (readOnly) lines.push('This is a read-only turn: read and inspect on other workstations; change nothing there.');
-  lines.push('For a website sign-in, end with `[TEHarness sign-in: <hostname>]`; the hub opens the card on the hub computer.');
+  lines.push('For an interactive browser or website sign-in from ANY workstation, call the `computer` MCP tools (`computer_open`, `computer_sign_in`, `computer_inspect`, `computer_fill`, `computer_navigate`, `computer_screenshot`) when available — hosted by the hub and streamed inline to the user — or end your reply with `[TEHarness sign-in: <hostname>]` / `[TEHarness open-computer: https://<url>]`.');
   lines.push(neverDefer(via));
   return lines.join('\n');
 }

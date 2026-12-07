@@ -63,7 +63,7 @@ await send('Page.navigate', { url: request.url });
 // and submit target are checked again at the moment of every credential operation.
 async function interact(expectedOrigin, expectedAccount, action, value) {
   if (!window.isSecureContext || window !== window.top)
-    return { state: 'challenge' };
+    return { state: 'unavailable' };
   if (document.readyState === 'loading') return { state: 'loading' };
   const sameSiteOrigin = (a, b) => {
     if (a === b) return true;
@@ -87,14 +87,13 @@ async function interact(expectedOrigin, expectedAccount, action, value) {
   if (action === 'trigger_passkey') {
     const btn = passkeyButtons.find(el => !/^try again$/i.test((el.innerText || el.value || el.getAttribute('aria-label') || '').trim()))
       || (passkeyPrompt ? passkeyButtons[0] : null);
-    if (!btn) return { state: hasPasskeyScreen ? 'passkey' : 'challenge', hasTrigger: false };
+    if (!btn) return { state: hasPasskeyScreen ? 'passkey' : 'unverified', hasTrigger: false };
     btn.click();
     return { state: 'triggered' };
   }
-  if (!sameSiteOrigin(location.origin, expectedOrigin)) {
-    return hasPasskeyScreen ? { state: 'passkey', hasTrigger: passkeyButtons.length > 0 } : { state: 'challenge' };
-  }
+  const onSite = sameSiteOrigin(location.origin, expectedOrigin);
   const address = location.origin + location.pathname;
+  const loginRoute = /\/(?:login|log-in|sign-?in|oauth2?|authorize)(?:[/.]|$)/i.test(location.pathname);
   const authRoute = /\/(?:login|log-in|sign-?in|oauth2?|authorize|challenge|mfa|recover|reset|changepassword|forgot|sign-?up|register)(?:[/.]|$)/i.test(location.pathname);
   const forms = [...document.forms].filter(visible);
   const inputs = [...document.querySelectorAll('input')].filter(visible);
@@ -103,18 +102,24 @@ async function interact(expectedOrigin, expectedAccount, action, value) {
     .some(el => visible(el) && el.getBoundingClientRect().width >= 140 && el.getBoundingClientRect().height >= 50);
   const managedChallenge = !passwords.length && document.querySelector('script[src*="/cdn-cgi/challenge-platform/"]') &&
     /just a moment|verifying|security verification|checking your browser/i.test(document.title + ' ' + text);
-  if (managedChallenge || interactiveChallenge)
+  const otpChallenge = inputs.some(e => e.autocomplete === 'one-time-code') ||
+    /\b(?:enter (?:your |the |a )?(?:verification|security|one-time) code|approve (?:the|this) sign-in)\b/i.test(text);
+  const captchaChallenge = interactiveChallenge ||
+    /\b(?:verify you are human|complete (?:the |this )?captcha)\b/i.test(text);
+  const challengeSignal = Boolean(managedChallenge || captchaChallenge || otpChallenge);
+  if (managedChallenge || (otpChallenge && !passwords.length))
     return { state: 'challenge' };
-  if (passkeyPrompt && !passwords.length)
+  if (passkeyPrompt && !passwords.length && !interactiveChallenge)
     return { state: 'passkey', hasTrigger: passkeyButtons.length > 0 };
-  if (inputs.some(e => e.autocomplete === 'one-time-code') ||
-      /\b(?:enter (?:your |the |a )?(?:verification|security|one-time) code|verify you are human|approve (?:the|this) sign-in|complete (?:the |this )?captcha)\b/i.test(text))
-    return { state: 'challenge' };
+  if (!onSite) {
+    if (challengeSignal) return { state: 'challenge' };
+    return hasPasskeyScreen ? { state: 'passkey', hasTrigger: passkeyButtons.length > 0 } : { state: 'unverified' };
+  }
   if (/\/(?:reset|recover|forgot|signup|sign-up|register|changepassword|password\/new)(?:[/.]|$)/i.test(location.pathname) ||
       inputs.some(e => e.autocomplete === 'new-password'))
-    return { state: 'unverified' };
+    return challengeSignal ? { state: 'challenge' } : { state: 'unverified' };
 
-  if (!authRoute && !passwords.length) {
+  if (!authRoute && !passwords.length && !challengeSignal) {
     if (expectedOrigin === 'https://dash.cloudflare.com') {
       // This endpoint authenticates the browser's current session. Read only
       // the principal, in this isolated world, independently of dashboard HTML.
@@ -175,39 +180,93 @@ async function interact(expectedOrigin, expectedAccount, action, value) {
     if (labels.size > 1) return { state: 'unverified' };
   }
 
+  const loginButtonLabel = /^(?:log ?in|sign ?in|continue|next|submit)$/i;
+  const nonLoginActionPath = /(?:sign[-_]?up|register|reset|forgot|changepassword|delete|remove|recover|checkout|subscribe|newsletter|unsubscribe|contact|feedback|search|settings|profile)/i;
+  const isPasswordField = e => e.type === 'password' && e.autocomplete !== 'new-password';
+  const isUsernameField = e => {
+    if (!['text', 'email'].includes(e.type) || e.autocomplete === 'one-time-code') return false;
+    const meta = (e.name || '') + ' ' + (e.id || '') + ' ' + (e.placeholder || '') + ' ' + (e.getAttribute('aria-label') || '');
+    if (/(?:otp|totp|2fa|two[-_\s]?factor|mfa|captcha|verification|security[-_\s]?code|sms[-_\s]?code|passcode|token|challenge|recovery|\b(?:code|pin)\b)/i.test(meta)) return false;
+    return ['email', 'username'].includes(e.autocomplete) ||
+      /(?:user|email|login|identifier)/i.test((e.name || '') + ' ' + (e.id || '')) ||
+      [e.placeholder, e.getAttribute('aria-label')].some(s =>
+        /^(?:user ?name|e-?mail|user ?name or e-?mail|e-?mail or user ?name|e-?mail address|login|account|identifier)(?:\s*[:*])?$/i.test((s || '').trim())) ||
+      e.type === 'email';
+  };
+  const checkPasswordBinding = (container, { inputsOnly = false } = {}) => {
+    const fixed = [...(container.querySelectorAll?.('input[autocomplete="username"],input[type="email"]') || [])]
+      .filter(e => (!inputsOnly || !e.form) && (e.readOnly || e.disabled || e.type === 'hidden')).map(e => (e.value || '').trim());
+    const shown = inputsOnly ? [] : ((container.innerText || '').match(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g) || []);
+    const identities = new Set([...fixed, ...shown].filter(Boolean));
+    if (!expectedAccount || identities.size !== 1) return 'skip';
+    return identities.has(expectedAccount) ? 'ok' : 'wrong_account';
+  };
+  const allSubmitControls = [...document.querySelectorAll('button,input[type="submit"],input[type="image"]')];
   const candidates = [];
   for (const form of forms) {
     const fields = inputs.filter(e => e.form === form && !e.disabled && !e.readOnly);
-    const password = fields.filter(e => e.type === 'password');
-    const username = fields.filter(e => ['text', 'email'].includes(e.type) &&
-      (['email','username'].includes(e.autocomplete) || /(?:user|email|login|identifier)/i.test(e.name + ' ' + e.id) || e.type === 'email'));
+    const password = fields.filter(isPasswordField);
+    const username = fields.filter(isUsernameField);
     if (password.length > 1 || username.length > 1 || (!password.length && !username.length)) continue;
-    const submit = [...form.querySelectorAll('button,input[type="submit"]')].filter(e =>
-      visible(e) && !e.disabled && e.form === form &&
-      /^(?:log ?in|sign ?in|continue|next|submit)$/i.test((e.innerText || e.value || e.getAttribute('aria-label') || '').trim()));
-    if (submit.length !== 1 || (!authRoute && !password.length)) continue;
+    if (!loginRoute && !password.length) continue;
     if (password.length && !username.length) {
       // A preselected account on the password step can differ from the
       // requested account. Withhold the password unless this form binds it.
-      const fixed = [...form.querySelectorAll('input[autocomplete="username"],input[type="email"]')]
-        .filter(e => e.readOnly || e.type === 'hidden').map(e => e.value.trim());
-      const shown = (form.innerText || '').match(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g) || [];
-      const identities = new Set([...fixed, ...shown].filter(Boolean));
-      if (!expectedAccount || identities.size !== 1) continue;
-      if (!identities.has(expectedAccount)) return { state: 'wrong_account' };
+      const binding = checkPasswordBinding(form);
+      if (binding === 'wrong_account') return { state: 'wrong_account' };
+      if (binding !== 'ok') continue;
     }
-    const button = submit[0];
-    const target = new URL(button.getAttribute('formaction') || form.action || location.href, document.baseURI);
-    const method = (button.getAttribute('formmethod') || form.method).toLowerCase();
-    // A GET form is accepted only for script-handled sign-in: submit() below
-    // cancels any native GET submission so credentials never enter a URL.
-    if (!sameSiteOrigin(target.origin, expectedOrigin) || target.username || target.password || !['post', 'get'].includes(method) ||
-        !['', '_self'].includes(button.getAttribute('formtarget') || form.target) ||
-        /(?:sign[-_]?up|register|reset|delete|remove|recover|checkout)/i.test(target.pathname)) continue;
-    candidates.push({ password: password[0], username: username[0], button, form, nativeGet: method === 'get' });
+    const formButtons = [...form.querySelectorAll('button,input[type="submit"]')].filter(e => visible(e) && e.form === form);
+    const submit = formButtons.filter(e => !e.disabled && loginButtonLabel.test((e.innerText || e.value || e.getAttribute('aria-label') || '').trim()));
+    if (!loginRoute && submit.length !== 1) continue;
+    const button = submit.length === 1 ? submit[0] : null;
+    const rawAction = button?.getAttribute('formaction') || form.getAttribute?.('action') || (typeof form.action === 'string' ? form.action : '') || location.href;
+    let target;
+    try { target = new URL(rawAction, document.baseURI || location.href); } catch { continue; }
+    const method = (button?.getAttribute('formmethod') || form.getAttribute?.('method') || (typeof form.method === 'string' ? form.method : '') || 'post').toLowerCase();
+    const formTarget = button?.getAttribute('formtarget') || form.getAttribute?.('target') || (typeof form.target === 'string' ? form.target : '') || '';
+    if (!sameSiteOrigin(target.origin, expectedOrigin) || target.username || target.password ||
+        nonLoginActionPath.test(target.pathname)) continue;
+    const badFormAction = allSubmitControls.some(e => {
+      if (e.form !== form) return false;
+      const fa = e.getAttribute('formaction');
+      if (!fa) return false;
+      try {
+        const u = new URL(fa, document.baseURI || location.href);
+        return !sameSiteOrigin(u.origin, expectedOrigin) || Boolean(u.username || u.password) || nonLoginActionPath.test(u.pathname);
+      } catch { return true; }
+    });
+    if (badFormAction) continue;
+    if (!button) {
+      const anyLoginBtn = formButtons.some(e => loginButtonLabel.test((e.innerText || e.value || e.getAttribute('aria-label') || '').trim()));
+      const nonLoginSubmit = formButtons.some(e =>
+        (e.type || '').toLowerCase() !== 'button' && !loginButtonLabel.test((e.innerText || e.value || e.getAttribute('aria-label') || '').trim()));
+      const loginFormHint = /(?:login|log[-_]?in|sign[-_]?in|auth)/i.test((form.id || '') + ' ' + (form.name || '') + ' ' + target.pathname);
+      if (nonLoginSubmit || (!password.length && !anyLoginBtn && !loginFormHint)) continue;
+    }
+    // A GET form is accepted for submit only for script-handled sign-in: submit()
+    // below cancels any native GET submission so credentials never enter a URL.
+    const canSubmit = Boolean(button && !challengeSignal && ['post', 'get'].includes(method) && ['', '_self'].includes(formTarget));
+    candidates.push({ password: password[0], username: username[0], button, form, nativeGet: method === 'get', canSubmit });
+  }
+  if (!candidates.length && loginRoute && !nonLoginActionPath.test(location.pathname)) {
+    // Support same-site login screens whose visible inputs live outside a <form>
+    // (fill-only before returning the Computer card; never auto-submit).
+    const freeFields = inputs.filter(e => !e.form && !e.disabled && !e.readOnly);
+    const password = freeFields.filter(isPasswordField);
+    const username = freeFields.filter(isUsernameField);
+    if (password.length <= 1 && username.length <= 1 && (password.length || username.length)) {
+      let ok = true;
+      if (password.length && !username.length) {
+        const binding = checkPasswordBinding(document, { inputsOnly: true });
+        if (binding === 'wrong_account') return { state: 'wrong_account' };
+        ok = binding === 'ok';
+      }
+      if (ok) candidates.push({ password: password[0], username: username[0], button: null, form: null, nativeGet: false, canSubmit: false });
+    }
   }
   if (candidates.length === 1) {
-    const { username, password, button, form, nativeGet } = candidates[0];
+    const { username, password, button, form, nativeGet, canSubmit } = candidates[0];
     if (action === 'username' || action === 'password') {
       const input = action === 'password' ? password : username;
       if (!input) return { state: 'unverified' };
@@ -217,7 +276,8 @@ async function interact(expectedOrigin, expectedAccount, action, value) {
       return { state: 'filled' };
     }
     if (action === 'submit') {
-      if ((password && !password.value) || (username && !username.value)) return { state: 'unverified' };
+      if (challengeSignal) return { state: 'challenge' };
+      if (!canSubmit || !button || (password && !password.value) || (username && !username.value)) return { state: 'unverified' };
       // Page handlers run before this last window listener. If none of them took
       // over the submission, cancel it rather than send credentials in a GET URL.
       let refused = false;
@@ -228,8 +288,15 @@ async function interact(expectedOrigin, expectedAccount, action, value) {
       try { button.click(); } finally { if (nativeGet) window.removeEventListener('submit', guard); }
       return { state: refused ? 'unverified' : 'submitted' };
     }
-    return { state: 'login_required', username: !!username, password: !!password };
+    const fieldInfo = {
+      username: !!username,
+      password: !!password,
+      usernameMatches: Boolean(username && expectedAccount && (username.value || '').trim().toLowerCase() === expectedAccount.toLowerCase()),
+      canSubmit: Boolean(canSubmit),
+    };
+    return challengeSignal ? { state: 'challenge', ...fieldInfo } : { state: 'login_required', ...fieldInfo };
   }
+  if (challengeSignal) return { state: 'challenge' };
   if (action === 'enter' && !authRoute && !passwords.length) {
     const links = [...document.querySelectorAll('a[href]')].filter(el => {
       if (!visible(el) || !/^(?:sign in|log in|login)$/i.test(el.innerText.trim())) return false;
@@ -240,7 +307,7 @@ async function interact(expectedOrigin, expectedAccount, action, value) {
     const urls = new Set(links.map(el => el.href));
     if (urls.size === 1) { location.assign(links[0].href); return { state: 'navigating' }; }
   }
-  if (authRoute || passwords.length) return { state: authRoute ? 'challenge' : 'unverified' };
+  if (authRoute || passwords.length) return { state: 'unverified' };
   // Report where the page shows exactly the requested account outside page
   // content and form fields: accountShown anywhere in the page chrome (used only
   // right after the caller submitted that account's saved login), accountInChrome

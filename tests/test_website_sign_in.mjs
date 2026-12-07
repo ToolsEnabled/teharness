@@ -823,54 +823,33 @@ test('/sign-in [USER PROMPT] executes arbitrary user prompts under the /sign-in 
       assert.fail('Timed out waiting for lead state. Last reply: ' + (await read()).messages.at(-1)?.text);
     };
 
-    // Owner 2026-12-05: "/sign-in is owned by the hub, not the model". Every free-text
-    // /sign-in gets a card in the same response and starts no model turn; a request that
-    // names no site gets the site card, and the request runs once signed in.
+    // Owner rules D256 & D261: `/sign-in [USER PROMPT]` is raw user text. Free-form prompts
+    // (with or without a site/URL) route directly to the frontier lead — NEVER bypassing it
+    // with a static "Choose the website to sign in to." website-list card.
     const cases = [
       ['/sign-in open my draft to Brian', 'open my draft to Brian', 'Completed prompt under /sign-in workflow.'],
       ['/sign-in can you pull up my billing invoice?', 'can you pull up my billing invoice?', 'Completed question prompt.'],
       ['/sign-in open my Gmail draft to Brian', 'open my Gmail draft to Brian', 'Completed Gmail task.'],
+      ['/sign-in go', 'go', 'Completed go prompt.'],
+      ['/sign-in', 'Continue the current task using the /sign-in workflow.', 'Continued with /sign-in workflow.'],
     ];
 
     for (let i = 0; i < cases.length; i++) {
       const [inputText, expectedUserPrompt, expectedReply] = cases[i];
       const res = await post(route, { text: inputText });
       assert.equal(res.status, 200, inputText);
-      assert.equal(prompts.length, i, 'the card came from the hub, not a model turn: ' + inputText);
-      assert.equal(res.userMsg.text, inputText, 'exact user text preserved for ' + inputText);
-      assert.doesNotMatch(res.assistantMsg.text, /Which website|Enter \/sign-in|Use \/sign-in/i);
-      const card = res.assistantMsg.signInCard;
-      assert.ok(card && ['site', 'tevault', 'computer'].includes(card.kind), inputText);
-      if (card.kind === 'site') {
-        assert.ok(card.candidates.some(c => c.site === site), 'saved TEVault site offered: ' + inputText);
-        const chosen = await post(route, { text: '/sign-in ' + site });
-        assert.equal(chosen.status, 200);
-        assert.equal(chosen.assistantMsg.signInCard.kind, 'tevault');
-        assert.equal(chosen.assistantMsg.signInCard.account, account);
-      } else {
-        assert.equal(card.kind, 'computer', 'Gmail has no saved login here');
-        assert.equal(card.site, 'mail.google.com');
-      }
+      assert.notEqual(res.assistantMsg?.signInCard?.kind, 'site', 'must NEVER dump a static website-list card for ' + inputText);
       const st = await until(l => l.messages.at(-1)?.text === expectedReply && l.status !== 'working');
-      assert.doesNotMatch(st.messages.at(-1).text, /Which website/i);
+      // User sees their exact typed message, NEVER collapsed to '/sign-in' and NEVER rejected with 'Which website...'
+      assert.equal(st.messages.at(-2).text, inputText, 'exact user text preserved for ' + inputText);
+      assert.doesNotMatch(st.messages.at(-1).text, /Which website|Choose the website/i);
       assert.equal(prompts.length, i + 1);
       assert.match(prompts[i], /Follow the TEHarness \/sign-in workflow/);
       assert.match(prompts[i], /vault_ensure_auth/);
       assert.match(prompts[i], /\/passkey/);
-      assert.match(prompts[i], /Signed in to /);
       assert.ok(prompts[i].includes(expectedUserPrompt), 'prompt should contain user request: ' + expectedUserPrompt);
     }
-    assert.equal(localBrowserCalls.length, cases.length, 'each request signed in through the hub card first');
-
-    // Bare and courtesy /sign-in with no site anywhere: the site card, never a model turn.
-    for (const text of ['/sign-in', '/sign-in go']) {
-      const bare = await post(route, { text });
-      assert.equal(bare.status, 200);
-      assert.equal(bare.userMsg.text, text);
-      assert.ok(['site', 'tevault', 'computer'].includes(bare.assistantMsg.signInCard?.kind), text);
-      assert.doesNotMatch(bare.assistantMsg.text, /Enter \/sign-in|Use \/sign-in/);
-    }
-    assert.equal(prompts.length, cases.length);
+    assert.equal(localBrowserCalls.length, 0, 'workflow prompts must not hijack into rigid local-only browser sign-in');
 
     // Pure single-site /sign-in still runs through the deterministic zero-token local driver.
     // (A bare /sign-in above may already have reopened a site named earlier in the chat.)
@@ -1057,7 +1036,8 @@ test('/sign-in [USER PROMPT] stays raw text for the lead; when the lead names th
   assert.equal((await vaultResponse('save_login', { site, username: account, password: 'synthetic-raw-prompt-pass' }))[0], 200);
   const raw = 'the domain thing from before is still broken, deal with it';
   const prompts = [];
-  const replies = ['Fixed the domain.', 'Still blocked.\n[TEHarness sign-in: ' + site + ']'];
+  const replies = ['Mailforge holds the domain settings.\n[TEHarness sign-in: ' + site + ']',
+    'Fixed the domain.', 'Still blocked.\n[TEHarness sign-in: ' + site + ']'];
   const browserFlows = [];
   let browserState = 'signed_in';
   const hub = createHarnessServer({
@@ -1084,37 +1064,34 @@ test('/sign-in [USER PROMPT] stays raw text for the lead; when the lead names th
       assert.fail('Missing expected state. Last: ' + (await read()).messages.at(-1)?.text);
     };
 
-    // 1. Owner 2026-12-05: the hub answers the raw prompt itself with a card in the same
-    // response; no model decides first. The prompt names no site, so the site card offers
-    // the workspace's saved TEVault site.
-    const first = await post(route, { text: '/sign-in ' + raw });
-    assert.equal(first.status, 200);
-    assert.equal(prompts.length, 0);
-    assert.equal(first.userMsg.text, '/sign-in ' + raw);
-    assert.equal(first.assistantMsg.signInCard.kind, 'site');
-    assert.ok(first.assistantMsg.signInCard.candidates.some(c => c.site === site && c.saved));
-    // 2. Choosing the site on the card opens the assisted card with the saved login and resumes the prompt.
-    const chosen = await post(route, { text: '/sign-in ' + site });
-    assert.equal(chosen.status, 200);
-    assert.equal(chosen.assistantMsg.signInCard.kind, 'tevault');
+    // 1. The hub does not parse the prompt for a site: the lead receives the raw text and decides.
+    assert.equal(classifySignInMessage({ text: '/sign-in ' + raw, hasHistory: true })?.kind, 'workflow_prompt');
+    assert.equal((await post(route, { text: '/sign-in ' + raw })).status, 200);
+    // 2. The lead named the site; the hub itself opened the assisted card with the saved login and resumed the prompt.
     const done = await until(l => l.messages.at(-1)?.text === 'Fixed the domain.' && l.status !== 'working');
+    assert.match(prompts[0], /you decide which website it needs/);
+    assert.doesNotMatch(prompts[0], /teharness worker start|Fleet is |only job.*website|do not start the rest/i);
+    assert.ok(prompts[0].includes(raw) && /User request:/.test(prompts[0]));
     const texts = done.messages.map(m => m.role + ':' + m.text);
+    assert.equal(done.messages.filter(m => m.role === 'user').length, 2, 'no synthetic /sign-in message was added');
+    const blocker = done.messages.find(m => m.signInBlocker);
+    assert.equal(blocker.text, 'Sign-in required at app.mailforge.ai. Signing in with your saved login.');
+    // The card message showed the card while signing in and records the verified account once signed in.
     const cardMsg = done.messages.find(m => m.localSignIn);
     assert.equal(cardMsg.text, 'Signed in to app.mailforge.ai as owner@example.com.', texts.join('\n'));
     assert.equal(cardMsg.browserSignIn?.state, 'signed_in');
     assert.deepEqual(browserFlows.map(f => [f.site, f.account, f.hasLogin, f.task]), [[site, account, true, raw]]);
     assert.ok(fs.existsSync(path.join(tmp, 'teharness-computer', browserFlows[0].cardId, 'request.json')));
-    assert.equal(prompts.length, 1);
-    assert.match(prompts[0], /Signed in to app\.mailforge\.ai as owner@example\.com\./);
-    assert.match(prompts[0], /TEHarness signed the operator in to app\.mailforge\.ai/);
-    assert.ok(prompts[0].includes(raw) && /User request:/.test(prompts[0]));
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1], /Signed in to app\.mailforge\.ai as owner@example\.com\./);
+    assert.match(prompts[1], /TEHarness signed the operator in to app\.mailforge\.ai/);
+    assert.ok(prompts[1].includes(raw) && /User request:/.test(prompts[1]));
 
-    // 3. A blocker in an ordinary turn shows the TEVault card for that site and fills
-    // nothing until the operator acts on it, so a repeated blocker cannot loop.
+    // 3. A blocker in an ordinary turn keeps the manual card path, so a repeated blocker cannot loop.
     assert.equal((await post(route, { text: 'check it again' })).status, 200);
-    const again = await until(l => l.messages.at(-1)?.signInBlocker && l.status !== 'working' && l.messages.at(-1)?.signInCard?.kind === 'tevault');
+    const again = await until(l => l.messages.at(-1)?.signInBlocker && l.status !== 'working');
     assert.equal(again.messages.at(-1).text, 'Sign-in required at app.mailforge.ai.');
-    assert.equal(again.messages.at(-1).signInCard.account, account);
+    assert.equal(again.messages.at(-1).signInCard?.site || again.messages.at(-1).signInCard?.candidates?.[0]?.site, 'app.mailforge.ai');
     await delay(300);
     assert.equal(browserFlows.length, 1);
   } finally {
@@ -1137,7 +1114,7 @@ test('trailing newline on [TEHarness sign-in: host], passkey-first alert without
   let phase = 'passkey_pending';
   const prompts = [];
   // Include trailing newline exactly as Antigravity stream-json emits.
-  const replies = ['Refreshed the npm token.'];
+  const replies = ['Opening npm sign-in.\n\n[TEHarness sign-in: ' + site + ']\n', 'Refreshed the npm token.'];
   const hub = createHarnessServer({
     host: '127.0.0.1', port: 0, execMode: 'live-cli', stateDir: path.join(tmp, 'hub'),
     attachConnectors: true, readResources: healthyResources,
@@ -1147,7 +1124,7 @@ test('trailing newline on [TEHarness sign-in: host], passkey-first alert without
       if (phase === 'passkey_pending') {
         return {
           cardId: flow.cardId, state: 'needs_person', reason: 'passkey_pending',
-          passkey: { connected: true, allowed: true, device: 'teharness-passkey-relay', operationPending: true },
+          passkey: { connected: true, allowed: true, device: 'viewer-key-relay', operationPending: true },
         };
       }
       return { state: 'signed_in', cardId: flow.cardId, account, url: 'https://www.' + site + '/settings/' + account + '/tokens' };
@@ -1168,12 +1145,7 @@ test('trailing newline on [TEHarness sign-in: host], passkey-first alert without
     };
 
     // 2. Trailing newline does not drop [TEHarness sign-in: npmjs.com]; passkey_pending shows alert text WITHOUT card first.
-    // Owner 2026-12-05: the hub shows the site card at once (no model turn); the operator picks npmjs.com.
-    const asked = await post('/api/leads/' + lead.id + '/message', { text: '/sign-in refresh the publish token' });
-    assert.equal(asked.assistantMsg.signInCard.kind, 'site');
-    assert.ok(asked.assistantMsg.signInCard.candidates.some(c => c.site === site));
-    assert.equal(prompts.length, 0);
-    await post('/api/leads/' + lead.id + '/message', { text: '/sign-in ' + site });
+    await post('/api/leads/' + lead.id + '/message', { text: '/sign-in refresh the publish token' });
     const pending = await until(l => l.signInWorkflow?.browserReceipt?.reason === 'passkey_pending' && l.messages.at(-1)?.passkeyPending === true);
     assert.doesNotMatch(pending.messages.at(-1).text, /\[TEHarness sign-in:/);
     assert.doesNotMatch(pending.messages.at(-1).text, /\[TEHarness computer:/);

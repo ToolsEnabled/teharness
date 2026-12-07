@@ -15,9 +15,11 @@ import { buildDriverLaunchSpec } from '../server/lib/engine-drivers.mjs';
 import {
   TECI_DEFAULT_EFFORT,
   TECI_EFFORTS,
+  TECI_EFFORT_NODE_BUDGET,
   effectiveEffort,
   isTeciModel,
   normalizeTeciEffort,
+  teciNodesForEffort,
 } from '../server/lib/model-catalog.mjs';
 import { readOperatorToken } from '../server/lib/operator-auth.mjs';
 import { TE_ORCH_EFFORTS } from '../server/lib/te-orch/index.mjs';
@@ -110,6 +112,13 @@ test('apiClient.complete clamps legacy/unsupported effort values cleanly before 
   const baseUrl = `http://127.0.0.1:${srv.address().port}/api/v1/teci`;
   const client = createTeciApiClient({ getApiUrl: () => baseUrl, getApiKey: () => '' });
 
+  assert.deepEqual(TECI_EFFORT_NODE_BUDGET, { low: 8, medium: 32, high: 256 });
+  assert.equal(teciNodesForEffort('low'), 8);
+  assert.equal(teciNodesForEffort('medium'), 32);
+  assert.equal(teciNodesForEffort('high'), 256);
+  assert.equal(teciNodesForEffort('xhigh'), 256);
+  assert.equal(teciNodesForEffort('minimal'), 8);
+
   for (const [sent, expected] of [
     ['low', 'low'],
     ['medium', 'medium'],
@@ -124,7 +133,13 @@ test('apiClient.complete clamps legacy/unsupported effort values cleanly before 
     const out = await client.complete({ prompt: 'ping', effort: sent });
     assert.equal(out.ok, true);
     assert.equal(received.at(-1).effort, expected, `expected ${String(sent)} -> ${expected}`);
+    assert.equal(received.at(-1).reasoning_nodes, teciNodesForEffort(expected), `reasoning_nodes for ${expected}`);
   }
+
+  const placed = await client.placeWorker({ contract: { objective: 'check syntax' }, mode: 'teci-api', effort: 'high' });
+  assert.equal(placed.ok, true);
+  assert.equal(received.at(-1).effort, 'high');
+  assert.equal(received.at(-1).reasoning_nodes, 256);
 });
 
 test('hub E2E: TECI exposes strictly low|medium|high, clamps legacy requests & persisted state, and keeps TE Orch separate', async (t) => {

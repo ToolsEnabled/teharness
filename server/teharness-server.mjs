@@ -16,10 +16,32 @@
 import http from 'node:http';
 import hubBudgetModule from './vendor/fleet/runtime/src/lib/fleet-hub-budget.js';
 import { isIPv6 } from 'node:net';
-import { accountName, advanceWebsitePasswordReset, advanceWebsiteSignIn, assistedSignInReply, buildFormCompletionWorkflowPrompt, buildSignInWorkflowPrompt, classifySignInMessage, continuedFormRequest, currentWebsiteContext, formSignInBlocker, needsPrivateLogin, browserSignInMessage, browserSignInResult, isAssistedSignIn, isBareLoginRequest, isFormCompletion, prepareAssistedSignIn, isWebsitePasswordReset, isWebsiteSignIn, signInDisplayText, signInSiteHints, signInTaskText, stripCursorGlyphs, verificationInstruction, websiteAccessCommand } from './lib/website-sign-in.mjs';
-import { localOperatorRequest, localVaultRequest, saveSignInLogin, savedSiteNames, signInSiteAccounts, takeVaultCard, takeVaultPrompt, validHost, validateVaultCardSubmission, vaultResponse } from './lib/vault-ui.mjs';
+import { recordSignInMethod } from './lib/vault-ui.mjs';
+import { accountName, advanceWebsitePasswordReset, advanceWebsiteSignIn, assistedSignInReply, buildFormCompletionWorkflowPrompt, buildSignInWorkflowPrompt, classifySignInMessage, computerCardWorkflowGuidance, continuedFormRequest, currentWebsiteContext, formSignInBlocker, needsPrivateLogin, browserSignInMessage, browserSignInResult, isAssistedSignIn, isBareLoginRequest, isFormCompletion, prepareAssistedSignIn, sameSiteOrigin, isWebsitePasswordReset, isWebsiteSignIn, signInDisplayText, signInSiteHints, signInTaskText, stripCursorGlyphs, takeComputerOpenDirective, verificationInstruction, websiteAccessCommand } from './lib/website-sign-in.mjs';
+import { createComputerCardViewer } from './lib/computer-card-viewer.mjs';
+import { createComputerCardOps, normalizeComputerHttpsUrl } from './lib/computer-card-ops.mjs';
+import { probeComputerMicroVmHost } from './lib/computer-card-microvm.mjs';
+import { localOperatorRequest, localVaultRequest, normalizeVaultCard, saveSignInLogin, savedSiteNames, signInSiteAccounts, takeVaultCard, takeVaultPrompt, validHost, validateVaultCardSubmission, vaultResponse } from './lib/vault-ui.mjs';
 import { resolveWorkspaceVault } from './lib/workspace-vault.mjs';
-import { resolveWorkspaceKnowledge, workspaceKnowledgeMode } from './lib/workspace-knowledge.mjs';
+import { defaultHostKnowledgeConfig, resolveWorkspaceKnowledge, syncScopedWorkspaceKnowledge, workspaceKnowledgeMode } from './lib/workspace-knowledge.mjs';
+import { applyWorkspacePolicyPatch, resolveWorkspacePolicy, WORKSPACE_PRESETS } from './lib/workspace-policy.mjs';
+import {
+  KNOWLEDGE_MODES,
+  TEVAULT_MODES,
+  TELOGINS_MODES,
+  ENCRYPTION_MODES,
+  PASSKEY_MODES,
+  workspaceTevaultMode,
+  workspaceTeloginsMode,
+  normalizeTeloginsAccountsList,
+  resolveWorkspaceIsolation,
+  isAccountAllowedInWorkspace,
+  filterAccountsForWorkspace,
+  validateWorkspaceIsolationPatch,
+  parseIsolationCommandArgs,
+  formatWorkspaceIsolationSummary,
+} from './lib/workspace-isolation.mjs';
+import { buildOwnerCaptureRequest, classifyOwnerCaptureEligibility, dispatchOwnerCapture, isControlSlashCommand, isEphemeralTestTargetingHostStore } from './lib/owner-message-capture.mjs';
 import { createResponseAccumulator, splitResponseSegments } from './lib/response-segments.mjs';
 import {
   ISOLATION_MODES,
@@ -76,6 +98,8 @@ import { createFleetHubBridge } from './lib/fleet-hub-bridge.mjs';
 import { createWorkerRestartVerifier } from './lib/worker-restart-verifier.mjs';
 import { createGuestWorkTransport, remoteKnowledgePolicy, KNOWLEDGE_UNAVAILABLE_CODE, knowledgeMissNotice, knowledgeUnavailableMessage, isTransportFailureCode } from './vendor/fleet/connected-computer/guest-connected-work.mjs';
 import { buildRemoteTurnMcpCatalog, knowledgeCapableOnConnect } from './lib/remote-turn-knowledge.mjs';
+import { attachRemoteWorkersToCatalog, remoteWorkersPromptGuidance } from './lib/remote-workers-mcp.mjs';
+import { resolveStableReleasePath } from './lib/operator-mcp.mjs';
 import { isAutoComputerSelection, selectAutoLeadComputer, selectAutoWorkerComputer } from './lib/auto-worker-placement.mjs';
 import { createLocalTeloginsStore, detectCliOnPath, refreshCliPathCacheAsync, isSafeCliCommand, DEFAULT_TECI_API_URL } from './lib/telogins-local.mjs';
 import { buildPreTurnLocalizationEnvelope, formatLocalizationHint, buildPreTurnDigestRequest, formatPreDigestHint, buildPreTurnInspectRequest, buildPreTurnInspectRequests, formatPreInspectHint, buildDirectSaverWorkspaceOffload, buildPreTurnRouteEffortEnvelope, parseRouteEffortHint, buildPostTurnVerifyEnvelope, parseVerifyOutputResult, stripHubVaultGuidancePrefix } from './lib/teci-workspace-assist.mjs';
@@ -116,6 +140,7 @@ import {
   scrubWorkerRunTokens,
 } from './lib/safety-guard.mjs';
 import {
+  agyModelCapacityFailure,
   codexFailure,
   continuationPrompt,
   failoverRoute,
@@ -124,6 +149,7 @@ import {
   reportSubscriptionFailure,
   subscriptionVendors,
   transientProviderFailure,
+  corruptedSessionFailure,
   isRetryableConnectionLoss,
 } from './lib/subscription-continuation.mjs';
 import {
@@ -131,17 +157,17 @@ import {
   isLoopbackAddress, isTerminalWorkerStatus, normalizeWorkerHubUrl,
 } from './lib/worker-delegation.mjs';
 import {
-  REACH_MAX_CONTINUATIONS, deferralTarget, detectDeferral, parseReachSteps,
+  REACH_MAX_CONTINUATIONS, REACH_MCP_SERVER, REACH_ROSTER_ENV, deferralTarget, detectDeferral, parseReachSteps,
   reachContinuationPrompt, reachInstructions, resolveReachTarget, rosterNames, routedObjective, stripDeferral,
 } from './lib/workstation-reach.mjs';
 import { createSerializedStore } from './lib/store.mjs';
 import { createChatArchive, filterArchivedChats } from './lib/chat-archive.mjs';
-import { createNativeCommandsRegistry, parseNativeSlashInvocation, NATIVE_CLI_PROVIDERS } from './lib/native-commands.mjs';
+import { createNativeCommandsRegistry, parseNativeSlashInvocation, NATIVE_CLI_PROVIDERS, resolveLocalProbeCwd } from './lib/native-commands.mjs';
 import { claimStateDirectory } from './lib/state-directory-owner.mjs';
-import { installedStateDirectory } from './lib/state-migration.mjs';
+import { effectiveUserHomeDir, installedStateDirectory, isIsolatedSeatPath } from './lib/state-migration.mjs';
 import { createPsActivitySampler } from './lib/process-cpu.mjs';
 import { createCliProcessJournal } from './lib/cli-process-journal.mjs';
-import { spawnLocalCommand } from './lib/local-command.mjs';
+import { discoverVendorClis, normalizeCliVendor, spawnLocalCommand, validateExecutablePath } from './lib/local-command.mjs';
 import {
   DEFAULT_APPROVAL_TIMEOUT_SEC,
   MAX_APPROVAL_TIMEOUT_SEC,
@@ -237,7 +263,7 @@ import {
 import { createResourceGuard, readLocalResources, resourceReading, validCpuPercent, DEFAULT_MAX_CPU_PERCENT, DEFAULT_MAX_CLIS, DEFAULT_LOAD_PER_CORE,
   DEFAULT_REMOTE_FALLBACK_SEC, REMOTE_PROBE_INTERVAL_MS, RESOURCE_CHECK_INTERVAL_MS } from './lib/resource-admission.mjs';
 import { launchFields, launchScopeEquals, launchDefaults, launchOverridesFor, resolveLaunchLimits } from './lib/launch-policy.mjs';
-import { stopRemoteLease } from './lib/remote-shell.mjs';
+import { remotePathWord, shellQuote, sshArgv, stopRemoteLease } from './lib/remote-shell.mjs';
 import { REMOTE_LEASE_MS, REMOTE_LIVE_LEASE_MS } from './lib/remote-lease.mjs';
 import { TWIN_LABEL, TWIN_MAX_ROUNDS, twinLeadName, twinWorkPrompt, twinCheckPrompt, twinFixPrompt, twinStep } from './lib/fleet-twin.mjs';
 import {
@@ -273,7 +299,7 @@ import {
   applyOverlayToPrompt,
 } from './lib/runtime-overlay.mjs';
 import {
-  stampLimitStoppedReceipt,
+  creditNoticeMatchesModel, stampLimitStoppedReceipt,
 } from './lib/subscription-limits.mjs';
 import {
   createWorkerRunner,
@@ -359,17 +385,17 @@ const PROVIDERS = {
   },
   teci: {
     id: 'teci',
-    name: 'TECI',
-    short: 'TECI',
+    name: 'TECI 1',
+    short: 'TECI 1',
     protocol: 'teci.place_worker.v1',
-    model: 'TECI',
+    model: 'TECI 1',
     models: [
-      { id: 'teci-preview', label: 'TECI', short: 'TECI', efforts: [...TECI_EFFORTS], defaultEffort: TECI_DEFAULT_EFFORT, effortInModelId: false },
+      { id: 'teci-preview', label: 'TECI 1', short: 'TECI 1', efforts: [...TECI_EFFORTS], defaultEffort: TECI_DEFAULT_EFFORT, effortInModelId: false },
     ],
     color: '#2dd4bf',
     connected: true,
     quotaRemainingPct: 99,
-    note: 'Optional hosted TECI research preview (off by default)',
+    note: 'Free hosted TECI 1 model (Work & Ask)',
   },
 };
 
@@ -414,11 +440,19 @@ const MODEL_ALIASES = {
     'gemini-4-pro': 'gemini-4-carbon',
     'gemini 4 pro': 'gemini-4-carbon',
     'gem 4 pro': 'gemini-4-carbon',
+    'gemini-3.8-pro': 'gemini-4-carbon',
+    'gemini-3-1-pro': 'gemini-4-carbon',
+    'gemini-3.1-pro': 'gemini-4-carbon',
     'gemini-3.8-flash': 'gemini-4-hydrogen',
+    'gemini-3-flash': 'gemini-4-hydrogen',
+    'gemini-3.0-flash': 'gemini-4-hydrogen',
     'gemini-4-flash': 'gemini-4-hydrogen',
     'gemini 4 flash': 'gemini-4-hydrogen',
     'gem 4 flash': 'gemini-4-hydrogen',
-    'gemini-pro-orchestrator': 'gemini-pro-orchestrator-neon',
+    'gemini-pro-orchestrator-carbon': 'gemini-pro-orchestrator',
+    'orchestrator (neon)': 'gemini-pro-orchestrator-neon',
+    'orchestrator (carbon)': 'gemini-pro-orchestrator',
+    'orchestrator (argon)': 'gemini-pro-orchestrator-argon',
   },
   grok: {
     'grok-4.7-code': 'grok-4.7',
@@ -426,6 +460,10 @@ const MODEL_ALIASES = {
     'grok fast': 'grok-4.7-build-fast',
   },
   teci: {
+    'teci': 'teci-preview',
+    'teci 1': 'teci-preview',
+    'teci-1': 'teci-preview',
+    'teci1': 'teci-preview',
     'teci-2b-moe-v2.6': 'teci-preview',
     'teci-2b': 'teci-preview',
     'teci-2b-moe (0.35b)': 'teci-preview',
@@ -438,8 +476,30 @@ function shortenModelLabel(modelId, fallback = 'Custom') {
   return (tail || raw || fallback).slice(0, 22);
 }
 
+const VENDOR_ALIASES = Object.freeze({
+  agy: 'antigravity',
+  gemini: 'antigravity',
+  antigravity: 'antigravity',
+  claude: 'claude',
+  codex: 'codex',
+  grok: 'grok',
+  ollama: 'ollama',
+  teci: 'teci',
+  te: 'te',
+  custom: 'custom',
+  auto: 'auto',
+});
+
+export function normalizeVendorAlias(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return VENDOR_ALIASES[trimmed.toLowerCase()] || trimmed;
+}
+
 export function resolveProviderModel(providerId, requestedModel, providersMap = PROVIDERS) {
-  const prov = providersMap[providerId] || providersMap.antigravity;
+  const normProv = normalizeVendorAlias(providerId);
+  const prov = providersMap[normProv] || providersMap[providerId] || providersMap.antigravity;
   const list = Array.isArray(prov.models) && prov.models.length > 0
     ? prov.models
     : [{ id: 'default', label: prov.model || prov.name, short: prov.short || 'Model', efforts: [], defaultEffort: null, effortInModelId: false }];
@@ -448,14 +508,38 @@ export function resolveProviderModel(providerId, requestedModel, providersMap = 
     const ql = q.toLowerCase();
     const aliased = MODEL_ALIASES[prov.id]?.[ql] || q;
     const al = aliased.toLowerCase();
-    const match = list.find((m) => m.id === aliased)
+    let inferredEffort = null;
+    let match = list.find((m) => m.id === aliased)
       || list.find((m) => m.id.toLowerCase() === al || m.label.toLowerCase() === al || m.short.toLowerCase() === al)
       || list.find((m) => m.id.toLowerCase() === ql || m.label.toLowerCase() === ql || m.short.toLowerCase() === ql);
+    if (!match) {
+      for (const candidate of [q, aliased]) {
+        const parsedSuffix = parseAgyModelEffortSuffix(candidate);
+        if (!parsedSuffix) continue;
+        const baseLower = parsedSuffix.base.toLowerCase();
+        const baseAliased = (MODEL_ALIASES[prov.id]?.[baseLower] || parsedSuffix.base).toLowerCase();
+        const hit = list.find((m) => m.effortInModelId && (m.id.toLowerCase() === baseAliased || m.id.toLowerCase() === baseLower));
+        if (hit && (!Array.isArray(hit.efforts) || !hit.efforts.length || hit.efforts.includes(parsedSuffix.effort))) {
+          match = hit;
+          inferredEffort = parsedSuffix.effort;
+          break;
+        }
+      }
+    } else if (match.effortInModelId) {
+      const origSuffix = parseAgyModelEffortSuffix(q);
+      if (origSuffix && Array.isArray(match.efforts) && match.efforts.includes(origSuffix.effort)) {
+        inferredEffort = origSuffix.effort;
+      }
+    }
     if (match) {
       if (prov.id === 'teci') {
         return { ...match, efforts: [...TECI_EFFORTS], defaultEffort: normalizeTeciEffort(match.defaultEffort, TECI_DEFAULT_EFFORT) };
       }
-      return { ...match, efforts: [...(match.efforts || [])] };
+      return {
+        ...match,
+        efforts: [...(match.efforts || [])],
+        ...(inferredEffort ? { inferredEffort } : {}),
+      };
     }
     if (providerId === 'ollama') {
       return { id: q, label: q, short: q.slice(0, 12), efforts: [], defaultEffort: null, effortInModelId: false };
@@ -466,6 +550,45 @@ export function resolveProviderModel(providerId, requestedModel, providersMap = 
     return { ...first, efforts: [...TECI_EFFORTS], defaultEffort: normalizeTeciEffort(first.defaultEffort, TECI_DEFAULT_EFFORT) };
   }
   return { ...first, efforts: [...(first.efforts || [])] };
+}
+
+export function providerHasModel(providerId, requestedModel, providersMap = PROVIDERS) {
+  if (typeof requestedModel !== 'string' || !requestedModel.trim()) return false;
+  const normProv = normalizeVendorAlias(providerId);
+  if (normProv === 'ollama' || normProv === 'custom') return true;
+  const prov = providersMap[normProv] || providersMap[providerId];
+  if (!prov || !Array.isArray(prov.models) || prov.models.length === 0) return false;
+  const q = requestedModel.trim();
+  const ql = q.toLowerCase();
+  const aliased = MODEL_ALIASES[prov.id]?.[ql] || q;
+  const al = aliased.toLowerCase();
+  const match = prov.models.find((m) => m.id === aliased)
+    || prov.models.find((m) => m.id.toLowerCase() === al || m.label.toLowerCase() === al || m.short.toLowerCase() === al)
+    || prov.models.find((m) => m.id.toLowerCase() === ql || m.label.toLowerCase() === ql || m.short.toLowerCase() === ql);
+  if (match) return true;
+  for (const candidate of [q, aliased]) {
+    const parsedSuffix = parseAgyModelEffortSuffix(candidate);
+    if (!parsedSuffix) continue;
+    const baseLower = parsedSuffix.base.toLowerCase();
+    const baseAliased = (MODEL_ALIASES[prov.id]?.[baseLower] || parsedSuffix.base).toLowerCase();
+    const hit = prov.models.find((m) => m.effortInModelId && (m.id.toLowerCase() === baseAliased || m.id.toLowerCase() === baseLower));
+    if (hit && (!Array.isArray(hit.efforts) || !hit.efforts.length || hit.efforts.includes(parsedSuffix.effort))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function inferProviderFromModel(requestedModel, providersMap = PROVIDERS) {
+  if (typeof requestedModel !== 'string' || !requestedModel.trim()) return null;
+  const q = requestedModel.trim().toLowerCase();
+  if (q === 'orch' || q === 'te-orch') return 'te';
+  for (const provId of ['antigravity', 'claude', 'codex', 'grok', 'teci']) {
+    if (providersMap[provId] && providerHasModel(provId, requestedModel, providersMap)) {
+      return provId;
+    }
+  }
+  return null;
 }
 
 function ensureLeadModelFields(lead, customProviders = [], providersMap = PROVIDERS) {
@@ -495,7 +618,7 @@ function ensureLeadModelFields(lead, customProviders = [], providersMap = PROVID
   lead.modelLabel = resolved.label;
   lead.modelShort = resolved.short;
   lead.modelEfforts = [...(resolved.efforts || [])];
-  lead.effort = effectiveEffort(resolved, lead.effort);
+  lead.effort = effectiveEffort(resolved, resolved.inferredEffort || lead.effort);
 }
 
 function buildHandoffContext(lead, fromProviderLabel, opts = {}) {
@@ -621,7 +744,7 @@ function sendJson(res, status, data) {
 }
 
 const UI_BUILD_FILES = ['index.html', 'app.css', 'app.js', 'collective-field.js', 'state-stream.js',
-  'native-workspaces.js', 'workspace-dialog.js', 'vault.js', 'vault-chat.js', 'workspaces.js', 'away.js', 'away-format.js', 'needs.js', 'needs-view.js',
+  'native-workspaces.js', 'workspace-dialog.js', 'change-confirmation.js', 'vault.js', 'vault-chat.js', 'workspaces.js', 'away.js', 'away-format.js', 'needs.js', 'needs-view.js',
   'subscription-wait.js', 'turn-note.js', 'turn-timeline.js', 'launch-capacity.js', 'assets/brand-icon-needs.svg'];
 let uiBuildCache = { key: '', id: '' };
 // Every push carries the UI build id; the files are hashed again only when one changed on disk.
@@ -755,14 +878,57 @@ export function readProcessTreeActivity(rootPid, { maxPids = 32 } = {}) {
 
 const MANAGE_LEADS_NOTE = 'Manage My Leads ON — new requests stay on the addressed lead when it can run. If its subscription is unavailable, an opted-in request can go to a ready lead in the same workspace.';
 
+function queueItemDisplayLabel(item) {
+  const opts = item?.opts || {};
+  const wCount = Array.isArray(opts.workerResults) && opts.workerResults.length
+    ? opts.workerResults.length
+    : (opts.workerResult ? 1 : 0);
+  const cCount = Array.isArray(opts.fleetContractResults) && opts.fleetContractResults.length
+    ? opts.fleetContractResults.length
+    : (opts.fleetContractResult ? 1 : 0);
+  const totalAuto = wCount + cCount;
+  if (totalAuto > 1) {
+    const parts = [];
+    if (wCount) parts.push(`${wCount} worker result${wCount === 1 ? '' : 's'}`);
+    if (cCount) parts.push(`${cCount} Fleet contract${cCount === 1 ? '' : 's'}`);
+    return `${parts.join(' + ')} ready`;
+  }
+  if (wCount === 1) {
+    const wr = opts.workerResults?.[0] || opts.workerResult;
+    const label = scrubSecrets(String(wr?.name || wr?.workerId || 'worker'));
+    return `Worker result ready: ${label}`;
+  }
+  if (cCount === 1) {
+    const fc = opts.fleetContractResults?.[0] || opts.fleetContractResult;
+    const label = scrubSecrets(String(fc?.title || fc?.contractId || 'contract'));
+    return `Fleet contract ready: ${label}`;
+  }
+  return null;
+}
+
 function summarizeLeadQueue(lead) {
   const items = lead.queue || [];
   return {
     count: items.length,
     // Same-length edits past the preview window still change the last FIFO ticket.
     ...(items.length > 3 ? { lastId: items.at(-1).id } : {}),
-    previews: items.slice(0, 3).map(({ id, text, at, statusLine }) => {
-      const preview = scrubSecrets(text.slice(0, 256)).replace(/\s+/g, ' ').trim();
+    previews: items.slice(0, 3).map((item) => {
+      const { id, text, at, statusLine } = item;
+      const autoLabel = queueItemDisplayLabel(item);
+      if (autoLabel) {
+        const wCount = Array.isArray(item.opts?.workerResults) && item.opts.workerResults.length
+          ? item.opts.workerResults.length : (item.opts?.workerResult ? 1 : 0);
+        const cCount = Array.isArray(item.opts?.fleetContractResults) && item.opts.fleetContractResults.length
+          ? item.opts.fleetContractResults.length : (item.opts?.fleetContractResult ? 1 : 0);
+        const preview = autoLabel.length > 80 ? `${autoLabel.slice(0, 79)}…` : autoLabel;
+        return {
+          id, at, preview,
+          kind: 'automation-batch',
+          batchCount: wCount + cCount,
+          ...(statusLine ? { statusLine } : {}),
+        };
+      }
+      const preview = scrubSecrets(String(text || '').slice(0, 256)).replace(/\s+/g, ' ').trim();
       return { id, at, preview: preview.length > 80 ? `${preview.slice(0, 79)}…` : preview,
         ...(statusLine ? { statusLine } : {}) };
     }),
@@ -1599,6 +1765,8 @@ function createOwnedServer(options, stateDir, owner) {
   const defaultExecMode = explicitExecMode || normalizeExecMode(process.env.TEHARNESS_EXEC_MODE);
 
   const accessPath = owner.accessPath;
+  const ownerMessageCaptureHook = typeof options.onOwnerMessageCapture === 'function' ? options.onOwnerMessageCapture : null;
+  const allowHostOwnerCaptureInTests = options.enableOwnerMessageCapture === true;
   // Operator sign-in (server/lib/operator-auth.mjs). The CLI passes operatorAuth: 'policy', which applies the
   // install's migration record: a new install requires a credential at once, an existing one gets a limited
   // transition so programs started by the previous release keep working. Direct library use (tests,
@@ -1720,13 +1888,15 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   const nativeCommands = createNativeCommandsRegistry({
-    spawnImpl: options.spawnImpl,
+    spawnImpl: options.nativeCommandsSpawnImpl || options.spawnImpl,
     probeOverride: options.nativeCommandsProbe,
     isProviderInstalled: (provider) => {
       if (state.execMode !== 'live-cli' && !options.nativeCommandsProbe) return false;
+      if (options.spawnImpl && !options.nativeCommandsProbe && !options.nativeCommandsSpawnImpl) return false;
       const bin = DRIVER_SPECS[provider]?.bin;
       if (!bin) return false;
-      return Boolean(detectCli(bin));
+      const det = detectCli(bin);
+      return Boolean(typeof det === 'object' ? det?.installed : det);
     },
     resolveProfileDir: (provider) => {
       try {
@@ -2003,7 +2173,7 @@ function createOwnedServer(options, stateDir, owner) {
       ? lead.fleetCustomLimit : null;
     delete lead.speed;
     lead.speedTier = SPEED_TIERS.includes(lead.speedTier) ? lead.speedTier : 'standard';
-    const accInfo = teloginsStore.describeLeadAccount(lead.provider, lead.accountId, lead.computerId, lead.computerName, { affinityId: leadAffinityAccountId(lead, cid) });
+    const accInfo = teloginsStore.describeLeadAccount(lead.provider, lead.accountId, lead.computerId, lead.computerName, { affinityId: leadAffinityAccountId(lead, cid), model: lead.model, allowedAccountIds: allowedTeloginsIdsForWorkspace(lead.workspaceId) });
     lead.accountInfo = accInfo;
     lead.accountLabel = accInfo.label;
     if (cid !== LOCAL_COMPUTER_ID) {
@@ -2013,17 +2183,48 @@ function createOwnedServer(options, stateDir, owner) {
     } else {
       delete lead.remoteDiskNotice;
     }
-    if (lead.status === 'ready' && !lead.inflight) {
-      const lastMsg = Array.isArray(lead.messages) && lead.messages.length ? lead.messages[lead.messages.length - 1] : null;
-      if (lead.signInWorkflow?.phase === 'waiting'
-        || (lastMsg?.role === 'assistant' && lastMsg.turnStatus === 'waiting-for-sign-in')) {
+    if (!lead.inflight && (lead.status === 'ready' || lead.status === 'waiting-for-sign-in')) {
+      const lastAssistant = Array.isArray(lead.messages)
+        ? [...lead.messages].reverse().find((m) => m && m.role === 'assistant')
+        : null;
+      const lastWaitingSignIn = lastAssistant?.turnStatus === 'waiting-for-sign-in';
+      const activeFlowMatchesLast = lead.signInWorkflow?.phase === 'waiting'
+        && ((lead.signInWorkflow.messageId && lead.signInWorkflow.messageId === lastAssistant?.id)
+          || (!lead.signInWorkflow.messageId && Boolean(lastAssistant?.signInCard)));
+      if (lastWaitingSignIn || activeFlowMatchesLast) {
         lead.status = 'waiting-for-sign-in';
+      } else {
+        if (lead.signInWorkflow?.phase === 'waiting' && !lead.signInWorkflow.cardId && lastAssistant && !lastAssistant.streaming) {
+          lead.signInWorkflow = null;
+        }
+        if (lead.status === 'waiting-for-sign-in' && (!lastAssistant || !lastAssistant.streaming)) {
+          lead.status = 'ready';
+        }
       }
+    }
+    if (lead.goal?.status === 'paused' && /^Paused after (?:\d+ consecutive )?turn error/i.test(String(lead.goal.lastCheckNote || ''))
+      && lead.scheduler?.status === 'active' && (lead.scheduler.turnsCompleted || 0) > 0) {
+      delete lead.goal;
     }
   }
   function resolveWorkspaceName(workspaceId) {
     if (!workspaceId) return null;
     return (state.workspaces || []).find((w) => w.id === workspaceId)?.name || null;
+  }
+  function workspaceVaultDirFor(wsObj) {
+    if (!wsObj || !wsObj.id) return null;
+    return resolveWorkspaceIsolation(wsObj).tevaultMode === 'isolated'
+      ? path.join(stateDir, 'vault', 'workspaces', wsObj.id)
+      : null;
+  }
+  function allowedTeloginsIdsForWorkspace(workspaceId) {
+    if (!workspaceId) return null;
+    const wsObj = (state.workspaces || []).find((w) => w.id === workspaceId) || null;
+    if (!wsObj) return null;
+    const iso = resolveWorkspaceIsolation(wsObj);
+    if (iso.teloginsMode !== 'workspace') return null;
+    const cliAccounts = (teloginsStore.getPublicSnapshot().accounts || []).filter((a) => a.authKind === 'local-cli');
+    return new Set(filterAccountsForWorkspace(cliAccounts, wsObj).map((a) => a.id));
   }
 
   function reconcileChatArchive() {
@@ -2047,9 +2248,10 @@ function createOwnedServer(options, stateDir, owner) {
     const liveWs = record.workspaceId ? (state.workspaces || []).find((w) => w.id === record.workspaceId) : null;
     const compId = record.computerId || LOCAL_COMPUTER_ID;
     const liveCompName = computersStore.exists(compId) ? computersStore.displayName(compId) : null;
-    const provMeta = record.provider === 'custom'
+    const normRecProv = record.provider === 'custom' ? 'custom' : normalizeVendorAlias(record.provider);
+    const provMeta = normRecProv === 'custom'
       ? { name: teloginsStore.getPublicCustomProviders().find((c) => c.id === record.customProviderId)?.label || record.customProviderLabel || record.providerLabel || 'Custom Agent' }
-      : (instanceProviders[record.provider] || { name: record.providerLabel || record.provider || 'Antigravity' });
+      : (instanceProviders[normRecProv] || { name: record.providerLabel || record.provider || 'Antigravity' });
     return {
       id: record.id,
       title: record.title || record.name || record.id,
@@ -2106,6 +2308,68 @@ function createOwnedServer(options, stateDir, owner) {
   const workspaceWrites = new Map();
   const activeRuns = new Map();
   const deletingLeads = new Set();
+  const activeComputerTokens = new Map(); // runToken -> capability record
+  const computerCardViewer = createComputerCardViewer({
+    rootDir: ROOT_DIR,
+    env: process.env,
+    spawnImpl: options.computerStreamSpawnImpl || options.spawnImpl,
+    cardExists: options.computerCardExists || null,
+    streamSpawner: options.computerStreamSpawner || null,
+  });
+  const computerCardOps = options.computerCardOps || createComputerCardOps({
+    rootDir: ROOT_DIR,
+    stateDir,
+    env: process.env,
+  });
+
+  function mintComputerCardCapability({ lead, mode = 'ACT', run = null, workerId = null, actorKind = 'lead' } = {}) {
+    if (!workerHubUrl || state.execMode !== 'live-cli' || !lead?.id) return null;
+    const runToken = `thrun_${crypto.randomBytes(32).toString('base64url')}`;
+    const entry = {
+      token: runToken,
+      leadId: lead.id,
+      workspaceId: lead.workspaceId || null,
+      mode: String(mode || 'ACT').toUpperCase(),
+      actorKind,
+      workerId: workerId || null,
+      run: run || null,
+      createdAt: Date.now(),
+      cards: [],
+      signInCard: null,
+    };
+    activeComputerTokens.set(runToken, entry);
+    if (run) {
+      if (!run.computerCardCapabilities) run.computerCardCapabilities = new Set();
+      run.computerCardCapabilities.add(runToken);
+      if (!Array.isArray(run.launchedComputerCards)) run.launchedComputerCards = [];
+    }
+    const revoke = () => {
+      activeComputerTokens.delete(runToken);
+      run?.computerCardCapabilities?.delete(runToken);
+    };
+    return {
+      hubUrl: workerHubUrl,
+      leadId: lead.id,
+      runToken,
+      workspaceId: lead.workspaceId || null,
+      revoke,
+    };
+  }
+
+  function revokeRunComputerCapabilities(run) {
+    if (!run?.computerCardCapabilities) return;
+    for (const token of run.computerCardCapabilities) {
+      activeComputerTokens.delete(token);
+    }
+    run.computerCardCapabilities.clear();
+  }
+
+  function revokeWorkerComputerCapabilities(workerId) {
+    if (!workerId) return;
+    for (const [token, entry] of activeComputerTokens) {
+      if (entry.workerId === workerId) activeComputerTokens.delete(token);
+    }
+  }
   let workerHubUrl = null;
   const workerResultsDir = path.join(stateDir, 'worker-results');
   const gitDiffCache = new Map();
@@ -2166,6 +2430,22 @@ function createOwnedServer(options, stateDir, owner) {
     const dev = cachedDevs.find((d) => d && d.id === id && d.transport !== 'local')
       || (fra?.connectedPairId ? cachedDevs.find((d) => d && d.id === fra.connectedPairId && d.transport !== 'local') : null);
     if (fra) {
+      const devAt = Number(computerResourcesCache?.atMs || 0);
+      const fraAt = Number(fleetHubBridge?.getLastFraSyncMs?.() || 0);
+      if (dev && devAt >= fraAt) {
+        const devPolicyAllow = dev.allowWorkers !== false && fra.policyAllowWorkers !== false;
+        const devWorkAllow = dev.workAllowed !== false;
+        return {
+          ...fra,
+          status: dev.status || fra.status,
+          folder: dev.folder || fra.folder,
+          platform: dev.platform || fra.platform,
+          policyAllowWorkers: devPolicyAllow,
+          deviceWorkAllowed: devWorkAllow,
+          allowWorkers: devPolicyAllow && devWorkAllow,
+          ...((Array.isArray(dev.clis) && dev.clis.length) ? { clis: [...dev.clis] } : {}),
+        };
+      }
       if ((!Array.isArray(fra.clis) || !fra.clis.length) && Array.isArray(dev?.clis) && dev.clis.length) {
         return { ...fra, clis: [...dev.clis] };
       }
@@ -2282,7 +2562,9 @@ function createOwnedServer(options, stateDir, owner) {
       for (let waited = 0; aliveNow() === true && waited < 4000; waited += 250) await pause(250);
       if (aliveNow() === true) return { ok: false, reason: 'previous_mcp_mux_still_running' };
     }
-    const knowledgeOpts = remoteTurnKnowledgeOptions(lead, remoteName);
+    const reattachRun = activeRuns.get(lead.id) || null;
+    const reattachComputerCap = mintComputerCardCapability({ lead, mode: 'ACT', run: reattachRun, actorKind: 'lead' });
+    const knowledgeOpts = remoteTurnKnowledgeOptions(lead, remoteName, { computerCardCapability: reattachComputerCap });
     if (!knowledgeOpts.workerMcpCatalog) return { ok: false, reason: knowledgeOpts.knowledgeUnavailableReason || 'workspace_knowledge_unresolved' };
     try {
       const attached = typeof transport.attachWorkerMcpMux === 'function'
@@ -2371,6 +2653,15 @@ function createOwnedServer(options, stateDir, owner) {
     if (worker) void cancelOrphanedConnectTurn(lead, worker, reason).catch(console.error);
   }
 
+  const CONNECT_AWAITED_STATUSES = new Set([
+    'offline', 'paused', 'unavailable',
+    'disconnected', 'connecting', 'reconnecting',
+    'starting', 'syncing', 'pending', 'unknown', 'stale', 'degraded',
+  ]);
+  function isConnectStatusAwaited(status) {
+    return CONNECT_AWAITED_STATUSES.has(String(status || '').trim().toLowerCase());
+  }
+
   function isConnectWorkComputerEligible(comp) {
     return Boolean(
       comp
@@ -2378,7 +2669,7 @@ function createOwnedServer(options, stateDir, owner) {
       && comp.policyAllowWorkers !== false
       && comp.deviceWorkAllowed !== false
       && comp.workAllowed !== false
-      && !['offline', 'paused', 'unavailable'].includes(String(comp.status || '').toLowerCase())
+      && !isConnectStatusAwaited(comp.status)
     );
   }
 
@@ -2397,11 +2688,11 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   // A Connect computer this hub cannot judge yet: a pair-/device- id it has not reconciled since
-  // startup, or one that is currently offline/unavailable (while not flipped Viewer-only).
+  // startup, or one in a transient reconnect/offline state (while not flipped Viewer-only).
   function connectComputerAwaited(id, cc) {
     if (!cc) return /^(pair|device)-/.test(id);
-    return ['offline', 'paused', 'unavailable'].includes(String(cc.status || '').toLowerCase())
-      && cc.policyAllowWorkers !== false;
+    if (cc.policyAllowWorkers === false) return false;
+    return isConnectStatusAwaited(cc.status);
   }
 
   function workerComputerAllowed(lead, computerId, folder) {
@@ -2419,14 +2710,20 @@ function createOwnedServer(options, stateDir, owner) {
       const cc = findConnectLeadComputerSync(id);
       const peerIds = [id, cc?.connectedPairId, cc?.computerId].filter(Boolean);
       if (isConnectWorkComputerEligible(cc)) return listed(peerIds);
-      if (connectComputerAwaited(id, cc) && listed(peerIds)) awaited.add(id);
+      const wsHasAnyConnectWorkTarget = Boolean(workspace?.computers?.some(
+        (member) => member?.allowWorkers === true && /^(pair|device)-/.test(String(member.computerId || ''))
+      ));
+      if (connectComputerAwaited(id, cc) && (listed(peerIds) || (!cc && wsHasAnyConnectWorkTarget))) {
+        awaited.add(id);
+      }
       return false;
     };
     const folderOk = (id, f) => {
       if (f === undefined) return true;
       const cc = computersStore.exists(id) ? null : findConnectLeadComputerSync(id);
-      if (awaited.has(id) && !cc?.folder && !(workspace?.folders || []).some((row) => row?.computerId === id)) return true;
-      return workspaceFolderAllowed(workspace, id, f, cc?.folder || null);
+      const peerIds = [...new Set([id, cc?.connectedPairId, cc?.computerId].filter(Boolean))];
+      if (awaited.has(id) && !cc?.folder && !(workspace?.folders || []).some((row) => peerIds.includes(row?.computerId))) return true;
+      return peerIds.some((pid) => workspaceFolderAllowed(workspace, pid, f, cc?.folder || null));
     };
     const leadCompId = lead.computerId || LOCAL_COMPUTER_ID;
     const allowed = Boolean(
@@ -2459,8 +2756,9 @@ function createOwnedServer(options, stateDir, owner) {
       message: 'Choose an attached workspace folder on a computer with worker permission.' });
   }
 
-  // Remote leads reach the hub through the reverse-MCP mux (absent in this build: they use the step line).
-  const REMOTE_REACH_MCP = false;
+  const WORKSTATIONS_MCP_BIN = resolveStableReleasePath(path.join(ROOT_DIR, 'bin', 'workstations-mcp.mjs'));
+  // Remote leads reach the hub through the reverse-MCP mux.
+  const REMOTE_REACH_MCP = true;
   const REACH_VIA = 'ToolsEnabled Connect';
   const REACH_VIA_LONG = 'ToolsEnabled Connect';
 
@@ -2507,7 +2805,7 @@ function createOwnedServer(options, stateDir, owner) {
       }
       const cc = findConnectLeadComputerSync(id);
       const status = cc ? String(cc.status || 'connected').toLowerCase() : 'offline';
-      const online = Boolean(cc) && !['offline', 'paused', 'unavailable'].includes(status);
+      const online = Boolean(cc) && !isConnectStatusAwaited(status);
       // An offline work computer reports workAllowed=false (and therefore allowWorkers/deviceWorkAllowed=false
       // in findConnectLeadComputerSync) solely because it is disconnected; check those flags only when online.
       const viewerOnly = Boolean(cc && (cc.policyAllowWorkers === false
@@ -2522,23 +2820,37 @@ function createOwnedServer(options, stateDir, owner) {
     return rows;
   }
 
-  function reachTextFor(lead, { placement, here, mode, mcp = false } = {}) {
+  function reachTextFor(lead, { placement, here, mode, mcp = false, leafReach = false } = {}) {
     try {
       return reachInstructions({ roster: workstationRoster(lead), here: here || lead.computerId || LOCAL_COMPUTER_ID,
-        placement, mcp, fleetOff: getLeadFleetMode(lead) === 'off', readOnly: mode === 'READ', via: REACH_VIA_LONG });
+        placement, mcp, fleetOff: getLeadFleetMode(lead) === 'off', readOnly: mode === 'READ', leafReach, via: REACH_VIA_LONG });
     } catch {
       return '';
     }
   }
 
   // The reach block goes just before the latest request, so the request stays the last thing the agent reads.
-  function applyContractReach(contract, text) {
+  // When preserveLeadingSlash is set (or the objective starts with a native CLI slash command like /goal or /swarm),
+  // keep the slash command at index 0 and append the reach block after it so Connect peers recognize index-0 slash commands.
+  function applyContractReach(contract, text, { preserveLeadingSlash = false } = {}) {
     if (!text || !contract) return contract;
-    let objective = String(contract.objective || '');
-    const room = 120_000 - text.length - 2;
-    if (objective.length > room) objective = objective.slice(objective.length - room);
-    const at = objective.lastIndexOf('\n\nLatest user request:\n');
-    contract.objective = at >= 0 ? `${objective.slice(0, at)}\n\n${text}${objective.slice(at)}` : `${text}\n\n${objective}`;
+    const inject = (raw) => {
+      let value = String(raw || '');
+      const room = Math.max(0, 120_000 - text.length - 2);
+      const keepHead = preserveLeadingSlash || /^\/(?:goal|swarm|plan|grill-me|boost)(?:\s|$)/i.test(value.trimStart());
+      if (value.length > room) {
+        value = keepHead ? value.slice(0, room) : value.slice(value.length - room);
+      }
+      if (keepHead) return `${value.trimStart()}\n\n${text}`;
+      const at = value.lastIndexOf('\n\nLatest user request:\n');
+      return at >= 0 ? `${value.slice(0, at)}\n\n${text}${value.slice(at)}` : `${text}\n\n${value}`;
+    };
+    contract.objective = inject(contract.objective);
+    if (Array.isArray(contract.catalog)) {
+      for (const item of contract.catalog) {
+        if (item && typeof item.text === 'string') item.text = inject(item.text);
+      }
+    }
     if (contract.scope && typeof contract.scope.prompt === 'string') {
       contract.scope.prompt += ' Other designated workstations of this workspace are reached through the hub as the objective explains; never tell the user to move work to another computer or lead.';
     }
@@ -2554,10 +2866,7 @@ function createOwnedServer(options, stateDir, owner) {
       || (typeof workspace?.fencedFolder === 'string' && workspace.fencedFolder.trim() ? workspace.fencedFolder.trim() : null);
     if (folder) return expandLocalPath(folder);
     if (scopedWorkspace(workspace)) return null;
-    const envHome = (typeof process.env.HOME === 'string' && process.env.HOME.trim())
-      || (typeof process.env.USERPROFILE === 'string' && process.env.USERPROFILE.trim())
-      || '';
-    return envHome || os.homedir();
+    return effectiveUserHomeDir();
   }
 
   function hasOtherWorkstation(lead, here) {
@@ -2577,6 +2886,14 @@ function createOwnedServer(options, stateDir, owner) {
     run.workerScope.readOnly = mode === 'READ';
     run.reachFrom = here;
     return { TEHARNESS_HUB_URL: workerHubUrl, TEHARNESS_LEAD_ID: lead.id, TEHARNESS_RUN_TOKEN: run.workerRunToken };
+  }
+
+  function reachMcpServer(lead, run, here, mode) {
+    const env = armReach(lead, run, { here, mode });
+    if (!env) return null;
+    const roster = workstationRoster(lead).filter((row) => row.workTarget && row.id !== here)
+      .map(({ id, name, aliases, platform, folder, online, status, hub }) => ({ id, name, aliases, platform, folder, online, status, hub }));
+    return { command: process.execPath, args: [WORKSTATIONS_MCP_BIN], env: { ...env, [REACH_ROSTER_ENV]: JSON.stringify(roster) } };
   }
 
   // The lead's own vendor when the target computer has it, else the first vendor it has (provider priority order).
@@ -2607,10 +2924,64 @@ function createOwnedServer(options, stateDir, owner) {
       provider: lead.provider, tag: 'REACH', text: `${lead.name}: ${text}`.slice(0, 300) });
   }
 
+  // A chain of hub-routed steps (each result comes back as a turn that may name another step) stops after this depth.
+  const REACH_MAX_ROUNDS = REACH_MAX_CONTINUATIONS + 4;
+  const REACH_MAX_CONCURRENT_PER_LEAD = 4;
+  const REACH_MAX_SPAWNS_PER_WINDOW = 8;
+  const REACH_WINDOW_MS = 60_000;
+  const recentReachDispatches = new Map();
+
+  function normalizeReachObjectiveKey(text) {
+    return String(text || '')
+      .replace(/^Cross-computer reach \([^)]*\):?[\s\S]*?\n\n/i, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase()
+      .slice(0, 400);
+  }
+
+  function pruneRecentReach(leadId, now = Date.now()) {
+    const list = recentReachDispatches.get(leadId) || [];
+    const fresh = list.filter((e) => (now - e.at) < REACH_WINDOW_MS);
+    if (fresh.length) recentReachDispatches.set(leadId, fresh);
+    else recentReachDispatches.delete(leadId);
+    return fresh;
+  }
+
+  function checkReachDispatchGuard(lead, targetId, objective, round, { dedupRecent = false } = {}) {
+    if (Number(round) >= REACH_MAX_ROUNDS) {
+      return { ok: false, error: 'reach_round_limit', message: `Reach step limit (${REACH_MAX_ROUNDS}) reached.` };
+    }
+    const objKey = normalizeReachObjectiveKey(objective);
+    const active = (lead?.workers || []).filter((w) => w && ['running', 'waiting-for-resources', 'queued'].includes(w.status));
+    const activeReach = active.filter((w) => w.reachRouted === true);
+    if (activeReach.length >= REACH_MAX_CONCURRENT_PER_LEAD) {
+      return { ok: false, error: 'reach_concurrency_limit', message: `Too many concurrent reach steps (${activeReach.length}/${REACH_MAX_CONCURRENT_PER_LEAD}) for this lead.` };
+    }
+    if (objKey && active.some((w) => w.computerId === targetId && normalizeReachObjectiveKey(w.objective) === objKey)) {
+      return { ok: false, error: 'reach_duplicate_active', deduped: true, message: 'An identical reach step is already active on that workstation.' };
+    }
+    const recent = pruneRecentReach(lead.id);
+    if (recent.length >= REACH_MAX_SPAWNS_PER_WINDOW) {
+      return { ok: false, error: 'reach_rate_limited', message: `Reach spawn rate limit (${REACH_MAX_SPAWNS_PER_WINDOW}/${Math.round(REACH_WINDOW_MS / 1000)}s) reached for this lead.` };
+    }
+    if (dedupRecent && objKey && recent.some((e) => e.targetId === targetId && e.objKey === objKey)) {
+      return { ok: false, error: 'reach_duplicate_recent', deduped: true, message: 'An identical reach step was already dispatched recently.' };
+    }
+    return { ok: true, objKey };
+  }
+
+  function recordReachDispatch(leadId, targetId, objKey) {
+    const now = Date.now();
+    const list = pruneRecentReach(leadId, now);
+    list.push({ at: now, targetId, objKey });
+    recentReachDispatches.set(leadId, list);
+  }
+
   // A hub-routed step: the same worker placement a lead's own `worker start --computer` uses (Connect, SSH or the hub
   // computer). It is one step of this lead's own work, so it runs in every Fleet mode, Off included. The result comes
   // back to the lead as a worker result (deliverWorkerResultToLead).
-  async function routeReachStep(lead, target, objective, { parentReplyId = null, readOnly = false, round = 0, here = null } = {}) {
+  async function routeReachStep(lead, target, objective, { parentReplyId = null, readOnly = false, round = 0, here = null, dedupRecent = false } = {}) {
     if (!lead || !leadIsAvailable(lead)) return { ok: false, error: 'lead_unavailable', message: 'The lead is no longer available.' };
     const originId = here || lead.computerId || LOCAL_COMPUTER_ID;
     const row = workstationRoster(lead).find((r) => r.id === target?.id);
@@ -2621,13 +2992,16 @@ function createOwnedServer(options, stateDir, owner) {
           ? `${row.name} is already this turn's computer.`
           : `${target?.name || 'That computer'} is ${row?.viewerOnly ? 'viewer only' : 'not a designated workstation of this workspace'}.` };
     }
+    const guard = checkReachDispatchGuard(lead, row.id, objective, round, { dedupRecent });
+    if (!guard.ok) return guard;
+    recordReachDispatch(lead.id, row.id, guard.objKey);
     const delegation = { parentReplyId, isCurrent: () => leadIsAvailable(lead), onAdmitted: () => () => {} };
     const mode = readOnly ? 'READ' : 'ACT';
     let out;
     if (row.kind === 'connect') {
       const cc = await resolveConnectWorkerComputer(row.id);
       if (!cc) return { ok: false, error: 'computer_unreachable', message: `${row.name} is offline.` };
-      out = await dispatchConnectWorker(lead, cc, { objective, mode, reach: true, reachRouted: true, reachRound: round }, delegation);
+      out = await dispatchConnectWorker(lead, cc, { objective, mode, reach: true, reachRouted: true, reachRound: round, pinComputer: true }, delegation);
     } else {
       const provider = reachProviderFor(lead, row.id, null);
       const folder = row.kind === 'ssh' ? (row.folder || '~') : reachLocalCwd(lead);
@@ -2636,13 +3010,10 @@ function createOwnedServer(options, stateDir, owner) {
         return { ok: false, error: 'worker_computer_not_allowed', message: `This workspace does not allow work on ${row.name}.` };
       }
       out = await workerRunner.dispatchWorker(lead, { objective, provider, computerId: row.id, mode, folder, reach: true,
-        reachRouted: true, reachRound: round }, { delegation });
+        reachRouted: true, reachRound: round, pinComputer: true }, { delegation });
     }
     return out || { ok: false, error: 'dispatch_failed', message: 'The step could not start.' };
   }
-
-  // A chain of hub-routed steps (each result comes back as a turn that may name another step) stops after this depth.
-  const REACH_MAX_ROUNDS = REACH_MAX_CONTINUATIONS + 4;
 
   // The hub rail. Runs on every final lead answer: `[TEHarness on <computer>: <step>]` lines are run on that
   // computer; an answer that still defers to another computer or lead is never shown as the answer. The hub continues
@@ -2662,24 +3033,53 @@ function createOwnedServer(options, stateDir, owner) {
       workerObj?.logs?.push(`[reach] ${detail}`);
       recordReach(lead, assistantMsg.id, action, detail);
     };
-    const followup = (label, prompt, rail) => {
-      submitLeadMessages([lead], label, {
-        mode: turn?.opts?.mode || lead.mode, promptOverride: prompt, messageRole: 'system', messageKind: 'reach-rail',
-        reachRail: rail, reachRequest: original,
-      });
+    const activeGoalTurnForReach = () => {
+      if (lead.goal?.status !== 'active' || lead.goal.mode !== 'harness') return null;
+      if ((lead.queue || []).some((item) => item.opts?.goalTurn?.goalId === lead.goal.id)) return null;
+      return {
+        goalId: lead.goal.id,
+        mode: 'harness',
+        providerStyle: null,
+        transport: 'harness',
+        objective: lead.goal.objective,
+        turnNumber: (lead.goal.turnsCompleted || 0) + 1,
+        codexAction: null,
+        nativeSlash: false,
+      };
     };
+    const followup = (label, prompt, rail) => {
+      if (closing || !leadIsAvailable(lead)) return;
+      const gt = activeGoalTurnForReach();
+      try {
+        submitLeadMessages([lead], label, {
+          mode: turn?.opts?.mode || lead.mode, promptOverride: prompt, messageRole: 'system', messageKind: 'reach-rail',
+          reachRail: rail, reachRequest: original,
+          ...(gt ? { goalTurn: gt } : {}),
+        });
+      } catch (err) {
+        if (closing || err?.code === 'hub_shutting_down') return;
+        throw err;
+      }
+    };
+    const nextFailRail = Math.min(REACH_MAX_ROUNDS, Math.max(REACH_MAX_CONTINUATIONS + 1, n + 1));
     const startRouted = (target, objective, action) => {
+      const notifyFailure = (why) => {
+        if (closing) return;
+        const cleanWhy = scrubSecrets(String(why || 'unknown error')).slice(0, 400);
+        log(`${action}-failed`, `${target.name}: ${cleanWhy}`);
+        if (n < REACH_MAX_ROUNDS) {
+          followup(`Reach: ${target.name} could not take the step`, `[TEHarness reach] The hub could not start the step on ${target.name}: ${cleanWhy}. Do not ask the user to move the work. Use another designated workstation, retry, or finish what you can, and say what you did.\n\n${instructions()}`, nextFailRail);
+        }
+      };
       routeReachStep(lead, target, objective, { parentReplyId: assistantMsg.id, readOnly, round: n, here }).then((out) => {
         if (out?.ok) {
           log(action, `started ${out.worker?.id || 'a step'} on ${target.name} through ${REACH_VIA}`);
           return;
         }
-        const why = out?.message || out?.error || 'unknown error';
-        log(`${action}-failed`, `${target.name}: ${why}`);
-        if (n <= REACH_MAX_CONTINUATIONS) {
-          followup(`Reach: ${target.name} could not take the step`, `[TEHarness reach] The hub could not start the step on ${target.name}: ${why}. Do not ask the user to move the work. Use another designated workstation, retry, or finish what you can, and say what you did.\n\n${instructions()}`, REACH_MAX_CONTINUATIONS + 1);
-        }
-      }).catch(() => {});
+        notifyFailure(out?.message || out?.error || 'unknown error');
+      }).catch((err) => {
+        notifyFailure(err?.message || String(err || 'dispatch failed'));
+      });
     };
     for (const step of parsed.steps) {
       const target = resolveReachTarget(step.computer, roster);
@@ -2690,8 +3090,8 @@ function createOwnedServer(options, stateDir, owner) {
         notes.push(`${target.name} is offline, so TEHarness did not run "${step.step}" there; this lead was told to wait, retry or use another workstation.`);
         actions.push(() => {
           log('step-offline', `${target.name} offline`);
-          if (n <= REACH_MAX_CONTINUATIONS) {
-            followup(`Reach: ${target.name} is offline`, `[TEHarness reach] ${target.name} is offline, so the hub did not run "${step.step}" there. Do not ask the user to move the work: use another designated workstation, or say it is offline and what you did.\n\n${instructions()}`, REACH_MAX_CONTINUATIONS + 1);
+          if (n < REACH_MAX_ROUNDS) {
+            followup(`Reach: ${target.name} is offline`, `[TEHarness reach] ${target.name} is offline, so the hub did not run "${step.step}" there. Do not ask the user to move the work: use another designated workstation, or say it is offline and what you did.\n\n${instructions()}`, nextFailRail);
           }
         });
       } else if (target?.workTarget && n >= REACH_MAX_ROUNDS) {
@@ -2742,6 +3142,7 @@ function createOwnedServer(options, stateDir, owner) {
     }
     if (railState) assistantMsg.reachRail = railState;
     return {
+      hasPendingReach: actions.length > 0,
       text: [kept, notes.map((line) => `_${line}_`).join('\n')].filter((part) => String(part || '').trim()).join('\n\n'),
       afterFinish() {
         for (const action of actions) {
@@ -2751,14 +3152,18 @@ function createOwnedServer(options, stateDir, owner) {
     };
   }
 
-  // A worker's own answer gets the same rail: its step lines and a deferral are routed by the hub, and the lead
-  // receives the result with the deferral removed.
+  // A worker's own answer gets a strictly bounded reach rail: never re-runs on reach-routed or spilled workers,
+  // increments round, enforces active/recent dedup + per-lead rate cap, and pins routed workers to their target.
   function workerReachRewrite(lead, result, text) {
-    if (!text || result?.reachRouted || result?.reachChecked) return text;
+    if (!text || result?.reachRouted === true || result?.reach === true || result?.reachChecked === true) return { text, dispatches: [] };
+    if (/\[TEHarness reach\]/i.test(String(text))) return { text, dispatches: [] };
+    const round = Number(result.reachRound) || 0;
+    const nextRound = round + 1;
+    if (nextRound >= REACH_MAX_ROUNDS) return { text, dispatches: [] };
     const here = result.computerId || LOCAL_COMPUTER_ID;
     const roster = workstationRoster(lead);
     // M3 fix: only rewrite when another designated workstation exists.
-    if (!roster.some((row) => row.workTarget && row.id !== here)) return text;
+    if (!roster.some((row) => row.workTarget && row.id !== here)) return { text, dispatches: [] };
     const parsed = parseReachSteps(text);
     const detection = detectDeferral(parsed.text, { names: rosterNames(roster) });
     const jobs = parsed.steps.map((s) => ({ step: s.step, target: resolveReachTarget(s.computer, roster), ref: s.computer }));
@@ -2769,12 +3174,12 @@ function createOwnedServer(options, stateDir, owner) {
           leadComputerName: displayComputerName(here), detection, target, via: REACH_VIA_LONG }) });
       }
     }
-    if (!jobs.length && !detection.deferral) return text;
+    if (!jobs.length && !detection.deferral) return { text, dispatches: [] };
     result.reachChecked = true;
     // M2 fix: preserve READ-only mode so a READ worker can never escalate to ACT via reach routing.
     const readOnly = result.mode === 'READ' || lead.mode === 'READ';
-    const round = Number(result.reachRound) || 0;
     const notes = [];
+    const dispatches = [];
     for (const job of jobs) {
       if (!job.target?.workTarget || job.target.id === here) {
         const why = job.target?.id === here
@@ -2787,13 +3192,29 @@ function createOwnedServer(options, stateDir, owner) {
         notes.push(`[TEHarness reach] Not run on ${job.target.name}: offline.`);
         continue;
       }
+      const guard = checkReachDispatchGuard(lead, job.target.id, job.step, nextRound, { dedupRecent: true });
+      if (!guard.ok) {
+        recordReach(lead, result.parentReplyId, 'worker-route-blocked', `${result.id} -> ${job.target.name}: ${guard.error}`);
+        continue;
+      }
       notes.push(`[TEHarness reach] Started on ${job.target.name} through ${REACH_VIA}; its result follows as another worker result.`);
-      routeReachStep(lead, job.target, job.step, { parentReplyId: result.parentReplyId || null, readOnly, round, here }).then((out) => {
+      const promise = routeReachStep(lead, job.target, job.step, {
+        parentReplyId: result.parentReplyId || null,
+        readOnly,
+        round: nextRound,
+        here,
+        dedupRecent: true,
+      }).then((out) => {
         recordReach(lead, result.parentReplyId, out?.ok ? 'worker-route' : 'worker-route-failed',
           `${result.id} -> ${job.target.name}${out?.ok ? '' : `: ${out?.message || out?.error}`}`);
-      }).catch(() => {});
+        return { targetName: job.target.name, out };
+      }).catch((err) => ({ targetName: job.target.name, out: { ok: false, error: 'dispatch_failed', message: err?.message || 'dispatch_failed' } }));
+      dispatches.push({ targetName: job.target.name, promise });
     }
-    return [detection.deferral ? stripDeferral(parsed.text, detection) : parsed.text, ...notes].filter(Boolean).join('\n\n');
+    return {
+      text: [detection.deferral ? stripDeferral(parsed.text, detection) : parsed.text, ...notes].filter(Boolean).join('\n\n'),
+      dispatches,
+    };
   }
 
   const activeConnectWorkers = new Map();
@@ -2811,6 +3232,42 @@ function createOwnedServer(options, stateDir, owner) {
       if (probed) found = findConnectLeadComputerSync(id);
     }
     return found || null;
+  }
+
+  function normalizeWorkspaceRootKey(value) {
+    const s = typeof value === 'string' ? value.trim() : '';
+    if (!s) return '';
+    const trimmed = s.replace(/[\\/]+$/, '');
+    return /^[a-zA-Z]:[\\/]/.test(trimmed) ? trimmed.replace(/\//g, '\\').toLowerCase() : trimmed;
+  }
+
+  function collectWorkspaceMemberRoots(lead, workspace) {
+    const raw = [];
+    const seen = new Set();
+    const add = (p) => {
+      if (typeof p !== 'string' || !p.trim()) return;
+      const key = normalizeWorkspaceRootKey(p);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      raw.push(p.trim());
+    };
+    add(lead?.workspace);
+    add(workspace?.path);
+    for (const row of Array.isArray(workspace?.folders) ? workspace.folders : []) {
+      if (row && typeof row.path === 'string') add(row.path);
+    }
+    const localAllowed = !workspace || (Array.isArray(workspace.computers)
+      && workspace.computers.some((m) => m?.computerId === LOCAL_COMPUTER_ID && m.allowWorkers === true));
+    if (localAllowed && !scopedWorkspace(workspace) && typeof options.defaultWorkspace === 'string') {
+      add(options.defaultWorkspace);
+    }
+    return { raw, keys: seen };
+  }
+
+  function isWorkspaceMemberDefaultRoot(lead, workspace, folder) {
+    const key = normalizeWorkspaceRootKey(folder);
+    if (!key) return false;
+    return collectWorkspaceMemberRoots(lead, workspace).keys.has(key);
   }
 
   function connectWorkerComputerAllowed(lead, connectComp, requestedFolder, strictFolder = false) {
@@ -2849,8 +3306,7 @@ function createOwnedServer(options, stateDir, owner) {
       ? workspace.folders.filter(f => peerIds.includes(f?.computerId) && typeof f?.path === 'string' && f.path.trim())
       : [];
     const reqF = typeof requestedFolder === 'string' ? requestedFolder.trim() : '';
-    const leadWsNorm = typeof lead?.workspace === 'string' ? lead.workspace.trim() : '';
-    const isLeadDefaultRoot = Boolean(reqF && leadWsNorm && reqF === leadWsNorm);
+    const isLeadDefaultRoot = isWorkspaceMemberDefaultRoot(lead, workspace, reqF);
     let folder = '';
     if (reqF && !isLeadDefaultRoot) {
       if (strictFolder || wsFolders.length > 0) {
@@ -2968,7 +3424,16 @@ function createOwnedServer(options, stateDir, owner) {
       || '';
     const objective = String(body.task || body.objective || body.prompt || body.title || body.name || '').trim();
     const effort = String(body.effort || '').trim().toLowerCase();
-    const requestedProvider = String(body.provider || '').trim().toLowerCase();
+    const rawRequestedProvider = normalizeVendorAlias(body.provider).toLowerCase();
+    const inferredAutoProvider = (!rawRequestedProvider || rawRequestedProvider === 'auto')
+      && typeof body.model === 'string' && body.model.trim()
+      ? (inferProviderFromModel(body.model, instanceProviders) || '')
+      : '';
+    const requestedProvider = (rawRequestedProvider && rawRequestedProvider !== 'auto')
+      ? rawRequestedProvider
+      : ((inferredAutoProvider && inferredAutoProvider !== 'te' && inferredAutoProvider !== 'teci')
+          ? inferredAutoProvider
+          : rawRequestedProvider);
     const requestedKind = String(body.kind || '').trim().toLowerCase();
     const effortCompatible = !effort || ['low', 'medium', 'high', 'xhigh'].includes(effort);
     const maxConnectObjectiveLen = getDirectConnectWorkTransport() ? 120_000 : 2000;
@@ -2990,6 +3455,7 @@ function createOwnedServer(options, stateDir, owner) {
       localComputerId: summary?.localComputerId || 'local',
       localAllowWorkers: fleetHubBridge.getLocalAllowWorkers(),
       localFolder: requestedFolder || lead?.workspace || '',
+      workspaceRebaseRoots: collectWorkspaceMemberRoots(lead, leadWs).raw,
       resourcesSnapshot,
       fleetDevices,
       sshComputers,
@@ -3014,7 +3480,7 @@ function createOwnedServer(options, stateDir, owner) {
     });
   }
 
-  function buildConnectDirectLeadContract({ objective, computerId, provider, model, effort, mode, folder }) {
+  function buildConnectDirectLeadContract({ objective, computerId, provider, model, effort, mode, folder, session }) {
     const cleanObj = String(objective || 'Respond to the user request').trim().slice(0, 120_000);
     const readOnly = mode === 'READ';
     const targetDeviceId = typeof computerId === 'string' && computerId.trim() && !computerId.startsWith('pair-')
@@ -3023,12 +3489,16 @@ function createOwnedServer(options, stateDir, owner) {
     const wireProvider = provider === 'antigravity' ? 'gemini' : provider;
     const suffixEffort = wireProvider === 'gemini' ? parseAgyModelEffortSuffix(model)?.effort || null : null;
     const wireEffort = suffixEffort || (wireProvider === 'gemini' && /^gemini-pro-orchestrator(?:$|-)/i.test(String(model || '').trim()) ? null : (effort || null));
+    const cleanSession = session && typeof session === 'object' && typeof session.threadId === 'string' && session.threadId.trim()
+      ? { threadId: session.threadId.trim() }
+      : null;
     return {
       objective: cleanObj,
       ...(targetDeviceId ? { computerId: targetDeviceId } : {}),
       provider: wireProvider,
       ...(model ? { model } : {}),
       ...(wireEffort ? { vendorEffort: wireEffort } : {}),
+      ...(cleanSession ? { session: cleanSession } : {}),
       scope: {
         mode: 'folder',
         access: readOnly ? 'read-only' : 'read-write',
@@ -3207,8 +3677,18 @@ function createOwnedServer(options, stateDir, owner) {
     const computerName = connectComp.label || displayComputerId;
     const title = String(body.title || body.name || `Connect Worker (${computerName})`).trim().slice(0, 120);
     const objective = String(body.objective || body.prompt || title).trim();
-    const explicitProvider = String(body.provider || '').trim().toLowerCase();
-    const rawProv = explicitProvider && explicitProvider !== 'auto' ? explicitProvider : String(lead.provider || 'claude').trim().toLowerCase();
+    const rawExplicitProvider = normalizeVendorAlias(body.provider).toLowerCase();
+    const inferredConnectProvider = (!rawExplicitProvider || rawExplicitProvider === 'auto')
+      && typeof body.model === 'string' && body.model.trim()
+      ? (inferProviderFromModel(body.model, instanceProviders) || '')
+      : '';
+    const explicitProvider = (rawExplicitProvider && rawExplicitProvider !== 'auto')
+      ? rawExplicitProvider
+      : ((inferredConnectProvider && inferredConnectProvider !== 'te' && inferredConnectProvider !== 'teci')
+          ? inferredConnectProvider
+          : '');
+    const rawProv = explicitProvider
+      || normalizeVendorAlias(lead.provider || 'claude').toLowerCase();
     let providerComputer = connectComp;
     if (rawProv === 'antigravity' && connectComp.connectedPairId) {
       const { body: inventory } = await probeConnectedComputerResources(connectConfig, {
@@ -3246,11 +3726,21 @@ function createOwnedServer(options, stateDir, owner) {
       }
     }
 
-    const provider = connectProviders.has(rawProv) ? rawProv : 'claude';
+    const fallbackPriority = Array.isArray(state.providerPriority) && state.providerPriority.length
+      ? state.providerPriority
+      : ['claude', 'codex', 'antigravity', 'grok'];
+    const healthyFallback = fallbackPriority.find((p) => connectProviders.has(p) && !connectProviderHold(providerComputer, p))
+      || [...connectProviders].find((p) => !connectProviderHold(providerComputer, p))
+      || fallbackPriority.find((p) => connectProviders.has(p))
+      || [...connectProviders][0]
+      || 'claude';
+    const provider = connectProviders.has(rawProv) ? rawProv : healthyFallback;
     const defaultModels = { claude: 'claude-sonnet-5-5', codex: 'gpt-6.2-sol', grok: 'grok-4.7', antigravity: 'gemini-4-neon' };
-    const requestedEffort = (typeof body.effort === 'string' && ['low', 'medium', 'high', 'xhigh'].includes(body.effort.trim().toLowerCase()))
-      ? body.effort.trim().toLowerCase()
-      : 'low';
+    const rawEffort = typeof body.effort === 'string' ? body.effort.trim().toLowerCase() : '';
+    const explicitEffort = ['low', 'medium', 'high', 'xhigh'].includes(rawEffort)
+      ? rawEffort
+      : (['max', 'ultra'].includes(rawEffort) ? 'xhigh' : null);
+    const requestedEffort = explicitEffort || (provider === 'antigravity' ? null : 'low');
     const launch = connectLaunchModel(provider, (typeof body.model === 'string' && body.model.trim() && connectProviders.has(rawProv))
       ? body.model.trim()
       : defaultModels[provider], requestedEffort);
@@ -3275,7 +3765,9 @@ function createOwnedServer(options, stateDir, owner) {
         parentRoute: leadTurnRoute(lead),
         dispatchSource: 'lead',
       } : {}),
+      ...(body.reach === true ? { reach: true } : {}),
       ...(body.reachRouted === true ? { reachRouted: true, reachRound: Number(body.reachRound) || 0 } : {}),
+      ...(body.pinComputer === true ? { pinComputer: true } : {}),
       name: isPreview ? `preview-connect-${wid.slice(-3)}` : `connect-${wid.slice(-3)}`,
       role: isPreview ? `Preview Connect Worker (${computerName})` : `Connect Worker (${computerName})`,
       placement: isPreview ? 'preview' : 'connect',
@@ -3332,6 +3824,9 @@ function createOwnedServer(options, stateDir, owner) {
           mode,
           computerId: displayComputerId,
           folder,
+          ...(body.reach === true ? { reach: true } : {}),
+          ...(body.reachRouted === true ? { reachRouted: true, reachRound: Number(body.reachRound) || 0 } : {}),
+          ...(body.pinComputer === true ? { pinComputer: true } : {}),
           touchedFiles: Array.isArray(body.touchedFiles) ? body.touchedFiles : [],
           checks: Array.isArray(body.checks) ? body.checks : undefined,
         },
@@ -3351,7 +3846,7 @@ function createOwnedServer(options, stateDir, owner) {
 
     const connectSlotKey = `connect:${wid}`;
     let connectBudgetClaimed = false;
-    const reachOutsideFleet = body.reach === true && leadFleet.mode === 'off';
+    const reachOutsideFleet = body.reach === true || body.reachRouted === true;
     const budget = reachOutsideFleet ? { admit: true } : fleetBudget.claim(connectSlotKey, { nativeFallback: true });
     if (!budget.admit) {
       return { ok: false, status: 429, error: 'parallelism_limit', message: `${budget.capacity.summary}.` };
@@ -3453,6 +3948,7 @@ function createOwnedServer(options, stateDir, owner) {
     activeConnectWorkers.set(wid, entry);
     const finish = () => {
       activeConnectWorkers.delete(wid);
+      entry.revokeComputerCap?.();
       releaseConnectSlot();
       stopConnectRunKnowledge(w);
       delete w.restartDispatch;
@@ -3461,6 +3957,12 @@ function createOwnedServer(options, stateDir, owner) {
       broadcast('state', fullSnapshot());
     };
     w.connectStartedAt = new Date(startedAt).toISOString();
+    const workerReachText = reachTextFor(lead, {
+      placement: 'worker',
+      here: displayComputerId,
+      mode,
+      leafReach: body.pinComputer === true && (body.reachRouted === true || body.reach === true),
+    });
     let contract = buildConnectWorkerContract({
       objective,
       computerId: connectComp.computerId,
@@ -3489,7 +3991,9 @@ function createOwnedServer(options, stateDir, owner) {
         let submitMcpRunId = null;
         if (canUseDirectTransport) {
           try {
-            const knowledgeOpts = remoteTurnKnowledgeOptions(lead, computerName);
+            const workerComputerCap = mintComputerCardCapability({ lead, mode, workerId: wid, actorKind: 'worker' });
+            entry.revokeComputerCap = workerComputerCap?.revoke || null;
+            const knowledgeOpts = remoteTurnKnowledgeOptions(lead, computerName, { computerCardCapability: workerComputerCap });
             let effectiveWorkerProvider = provider;
             let effectiveWorkerModel = model;
             let effectiveWorkerEffort = effort;
@@ -3540,7 +4044,7 @@ function createOwnedServer(options, stateDir, owner) {
               mode,
               folder,
             });
-            applyContractReach(directContract, reachTextFor(lead, { placement: 'worker', here: displayComputerId, mode }));
+            applyContractReach(directContract, workerReachText);
             submitMcpRunId = (knowledgeOpts.workerMcpCatalog
               && (typeof directTransport.attachWorkerMcpMux === 'function' || typeof directTransport.ensureWorkerMcpMux === 'function'))
               ? `wrun_${crypto.randomBytes(10).toString('hex')}`
@@ -3585,8 +4089,14 @@ function createOwnedServer(options, stateDir, owner) {
               cObj = candidate;
             }
           } catch (directErr) {
-            // Never route around a Knowledge refusal through another path that would run the worker blind.
-            if (directErr?.code === KNOWLEDGE_UNAVAILABLE_CODE || !fleetHubBridge.enabled) throw directErr;
+            // Never route around a Knowledge refusal through another path that would run the worker blind,
+            // and under strict Knowledge policy never mask a real direct-Connect error behind the
+            // guaranteed-fail Fleet-hub Knowledge refusal.
+            if (directErr?.code === KNOWLEDGE_UNAVAILABLE_CODE
+                || !fleetHubBridge.enabled
+                || remoteKnowledgePolicy(options.remoteKnowledgePolicy) !== 'notice') {
+              throw directErr;
+            }
           }
         }
         if (!usedDirect) {
@@ -3663,6 +4173,8 @@ function createOwnedServer(options, stateDir, owner) {
         const lostContactMs = Math.max(REMOTE_LEASE_MS + 5000, CONNECT_RUNTIME_RECOVERY_MS,
           resolveLaunchLimits(state, { workspaceId: lead.workspaceId, computerId: displayComputerId }).remoteFallbackSec * 1000);
         let lastAnswerAt = Date.now();
+        let lastWorkerMuxHealAt = 0;
+        const seenWorkerToolIds = new Set();
         const endRemoteContract = async (reason) => {
           if (!contractId) return;
           if (typeof entry.cancelDirect === 'function') await entry.cancelDirect(reason).catch(() => null);
@@ -3691,6 +4203,47 @@ function createOwnedServer(options, stateDir, owner) {
           if (entry.cancelled || closing) return;
           const st = String(d?.status || '').toLowerCase();
           if (st) lastAnswerAt = Date.now();
+          if (d?.execution?.progress && typeof d.execution.progress === 'object' && !['completed', 'failed', 'cancelled', 'paused'].includes(st)) {
+            const wProg = d.execution.progress;
+            let workerProgChanged = false;
+            let runningToolName = null;
+            if (Array.isArray(wProg.toolEvents)) {
+              for (const tev of wProg.toolEvents) {
+                if (!tev || typeof tev !== 'object') continue;
+                const tid = String(tev.id || '').slice(0, 80);
+                const tName = scrubSecrets(String(tev.name || 'tool')).slice(0, 80);
+                if (tev.status === 'running') runningToolName = tName;
+                if (tid && !seenWorkerToolIds.has(tid)) {
+                  seenWorkerToolIds.add(tid);
+                  w.logs.push(`[tool] ${tName}`);
+                  if (w.logs.length > 80) w.logs = w.logs.slice(-80);
+                  workerProgChanged = true;
+                }
+              }
+            }
+            const nextStatusLine = runningToolName
+              ? `Running ${runningToolName} on ${computerName} (${w.elapsedSec}s)…`
+              : `Working on ${computerName} (${w.elapsedSec}s)…`;
+            if (w.statusLine !== nextStatusLine) {
+              w.statusLine = nextStatusLine;
+              workerProgChanged = true;
+            }
+            if (workerProgChanged) broadcast('state');
+          }
+          if (usedDirect && w.mcpRunId && st && !['completed', 'failed', 'cancelled', 'paused'].includes(st)
+            && typeof directTransport?.workerMcpMuxAlive === 'function'
+            && (Date.now() - lastWorkerMuxHealAt) >= 15_000
+            && directTransport.workerMcpMuxAlive({ runId: w.mcpRunId, pid: w.mcpMuxPid }) === false) {
+            lastWorkerMuxHealAt = Date.now();
+            const healed = await restoreConnectRunKnowledge({
+              lead, worker: w, transport: directTransport, pairId: directPairId, remoteName: computerName,
+              maxLifetimeMs: connectMuxLifetimeMs(workerTurnMs),
+            }).catch(() => ({ ok: false }));
+            if (healed?.ok && healed.how === 'reattached') {
+              w.mcpMuxPid = healed.pid ?? null;
+              saveState();
+            }
+          }
           if (['completed', 'failed', 'cancelled', 'paused'].includes(st)) {
             const ok = st === 'completed';
             w.status = ok ? (delegation ? 'done' : 'completed') : (st === 'cancelled' ? 'stopped' : 'failed');
@@ -3746,6 +4299,7 @@ function createOwnedServer(options, stateDir, owner) {
     const cur = activeRuns.get(leadId);
     if (!cur || (runRecord && cur !== runRecord)) return;
     cur.workerRunToken = null;
+    revokeRunComputerCapabilities(cur);
     cur.deadline?.close();
     cur.cancelRetryWait?.();
     for (const t of cur.timers) clearTimeout(t);
@@ -3956,13 +4510,20 @@ function createOwnedServer(options, stateDir, owner) {
     store.appendEvent({ type: 'lead_twin_cycle_started', leadId: lead.id, twinLeadId: twin.id, cycleId });
   }
 
-  function appendTwinNote(lead, text, cycle) {
+  function appendTwinNote(lead, text, cycle, sourceMsg = null) {
     const twin = twinOfLead(lead) || lead;
     const prov = getLeadProviderMeta(twin);
+    const actualProv = typeof sourceMsg?.provider === 'string' && sourceMsg.provider.trim()
+      ? sourceMsg.provider.trim()
+      : twin.provider;
+    const actualBadge = typeof sourceMsg?.routeBadge === 'string' && sourceMsg.routeBadge.trim()
+      && sourceMsg.answerSource === 'teci'
+      ? `${sourceMsg.routeBadge} · check ${cycle?.round || 1}`
+      : `${prov.name} · ${sourceMsg?.modelShort || twin.modelShort || twin.model || ''} · check ${cycle?.round || 1}`;
     appendLeadControlNotice(lead, 'twin-note', text, {
-      provider: twin.provider,
+      provider: actualProv,
       providerLabel: TWIN_LABEL,
-      routeBadge: `${prov.name} · ${twin.modelShort || twin.model || ''} · check ${cycle?.round || 1}`,
+      routeBadge: actualBadge,
       twin: { cycleId: cycle?.id || null, round: cycle?.round || 0, verdict: cycle?.verdict || null,
         outcome: cycle?.outcome || null },
     });
@@ -3990,7 +4551,7 @@ function createOwnedServer(options, stateDir, owner) {
       store.appendEvent({ type: 'lead_twin_cycle_finished', leadId: owner.id, cycleId,
         outcome: step.cycle.outcome || null, checks: step.cycle.round || 0 });
     }
-    if (step.note && step.dispatch !== 'fix') appendTwinNote(owner, step.note, owner.twinCycle);
+    if (step.note && step.dispatch !== 'fix') appendTwinNote(owner, step.note, owner.twinCycle, run.kind === 'check' ? assistantMsg : null);
     if (step.dispatch === 'check') {
       const answer = assistantMsg?.text || '';
       return () => dispatchTwinCheck(owner, cycleId, answer);
@@ -4132,6 +4693,9 @@ function createOwnedServer(options, stateDir, owner) {
       ? `/loop ${schedLabel}${loop.maxTurns ? ` · ${loop.maxTurns}t` : ''}: ${loop.prompt}`
       : `↻ Loop (turn ${capLabel} · ${schedLabel}): ${loop.prompt}`;
     const promptOverride = buildLoopTurnPrompt(loop, turnNumber);
+    if (immediate && lead.goal?.status === 'paused' && /^Paused after (?:\d+ consecutive )?turn error/i.test(String(lead.goal.lastCheckNote || ''))) {
+      delete lead.goal;
+    }
     const outcomes = submitLeadMessages([lead], displayText, {
       mode,
       model,
@@ -4191,10 +4755,13 @@ function createOwnedServer(options, stateDir, owner) {
     }
     const nextTurnNumber = (goal.turnsCompleted || 0) + 1;
     const capLabel = goal.maxTurns ? `${nextTurnNumber}/${goal.maxTurns}` : `${nextTurnNumber}`;
+    const isNativeSlash = goal.mode === 'provider' && goal.transport === 'slash-prompt' && state.execMode === 'live-cli';
     const isCodexContinuation = goal.mode === 'provider' && goal.transport === 'codex-rpc' && lead.provider === 'codex' && state.execMode === 'live-cli';
-    const promptOverride = isCodexContinuation
-      ? buildCodexGoalContinuationPrompt(goal, nextTurnNumber)
-      : buildHarnessGoalPrompt(goal, nextTurnNumber, { isContinuation: true });
+    const promptOverride = isNativeSlash
+      ? (goal.providerStyle === 'grok' && (goal.turnsCompleted || 0) > 0 ? '/goal resume' : `/goal ${goal.objective}`)
+      : isCodexContinuation
+        ? buildCodexGoalContinuationPrompt(goal, nextTurnNumber)
+        : buildHarnessGoalPrompt(goal, nextTurnNumber, { isContinuation: true });
     const displayText = `◎ Goal continuation (turn ${capLabel}): ${goal.objective}`;
     submitLeadMessages([lead], displayText, {
       promptOverride,
@@ -4202,18 +4769,18 @@ function createOwnedServer(options, stateDir, owner) {
       messageKind: 'goal-continuation',
       goalTurn: {
         goalId: goal.id,
-        mode: isCodexContinuation ? 'provider' : 'harness',
-        providerStyle: isCodexContinuation ? 'codex' : null,
-        transport: isCodexContinuation ? 'codex-rpc' : 'harness',
+        mode: (isNativeSlash || isCodexContinuation) ? 'provider' : 'harness',
+        providerStyle: isNativeSlash ? goal.providerStyle : (isCodexContinuation ? 'codex' : null),
+        transport: isNativeSlash ? 'slash-prompt' : (isCodexContinuation ? 'codex-rpc' : 'harness'),
         objective: goal.objective,
         turnNumber: nextTurnNumber,
         codexAction: isCodexContinuation ? 'continue' : null,
-        nativeSlash: false,
+        nativeSlash: isNativeSlash,
       },
     });
   }
 
-  function settleLeadGoalAndLoop(lead, turn, assistantMsg, { ok, parked = null, refused = false, reason = null, providerGoalStatus = null } = {}) {
+  function settleLeadGoalAndLoop(lead, turn, assistantMsg, { ok, parked = null, refused = false, reason = null, providerGoalStatus = null, hasPendingReach = false } = {}) {
     let scheduleGoalId = null;
     let triggerDeferredLoopId = null;
     let rearmLoop = false;
@@ -4234,6 +4801,7 @@ function createOwnedServer(options, stateDir, owner) {
           store.appendEvent({ type: 'lead_goal_blocked', leadId: lead.id, goalId: goal.id, reason: 'website_sign_in' });
         } else if (ok) {
           goal.turnsCompleted = Math.max(goal.turnsCompleted || 0, Number(goalTurn.turnNumber) || 1);
+          goal.consecutiveErrors = 0;
           const parsed = parseGoalOutcome(assistantMsg.text || '');
           if (parsed.cleanedText !== assistantMsg.text) assistantMsg.text = parsed.cleanedText;
 
@@ -4261,7 +4829,7 @@ function createOwnedServer(options, stateDir, owner) {
               goal.lastCheckNote = `Reached turn limit (${goal.turnsCompleted}/${goal.maxTurns}). Run /goal resume to continue.`;
               assistantMsg.goalOutcome = 'limit_reached';
               store.appendEvent({ type: 'lead_goal_limit_reached', leadId: lead.id, goalId: goal.id, turns: goal.turnsCompleted, maxTurns: goal.maxTurns });
-            } else if (goal.status === 'active') {
+            } else if (goal.status === 'active' && !hasPendingReach) {
               scheduleGoalId = goal.id;
             }
           } else {
@@ -4306,13 +4874,19 @@ function createOwnedServer(options, stateDir, owner) {
             }
           }
         } else if (goal.status === 'active') {
-          goal.status = 'paused';
-          goal.lastCheckNote = refused
-            ? 'Paused after provider refusal.'
-            : reason === 'time_limit'
-              ? 'Paused at turn time limit. Run /goal resume to continue.'
-              : 'Paused after turn error. Run /goal resume to retry.';
-          store.appendEvent({ type: 'lead_goal_paused', leadId: lead.id, goalId: goal.id, reason: reason || 'turn_failed' });
+          goal.consecutiveErrors = (goal.consecutiveErrors || 0) + 1;
+          if (!refused && reason !== 'time_limit' && goal.consecutiveErrors < 3 && !hasPendingReach) {
+            goal.lastCheckNote = `Retrying goal after transient turn error (${goal.consecutiveErrors}/3).`;
+            scheduleGoalId = goal.id;
+          } else {
+            goal.status = 'paused';
+            goal.lastCheckNote = refused
+              ? 'Paused after provider refusal.'
+              : reason === 'time_limit'
+                ? 'Paused at turn time limit. Run /goal resume to continue.'
+                : `Paused after ${goal.consecutiveErrors} consecutive turn errors. Run /goal resume to retry.`;
+            store.appendEvent({ type: 'lead_goal_paused', leadId: lead.id, goalId: goal.id, reason: reason || 'turn_failed' });
+          }
         }
       }
     }
@@ -4402,7 +4976,13 @@ function createOwnedServer(options, stateDir, owner) {
           }
           sched.consecutiveErrors = 0;
           sched.lastRunAt = now;
-          const parsed = parseSchedulerOutcome(assistantMsg.text || '', nowMs, { minWakeMs: minSchedulerWakeMs });
+          if (lead.goal?.status === 'paused' && /^Paused after (?:\d+ consecutive )?turn error/i.test(String(lead.goal.lastCheckNote || ''))) {
+            delete lead.goal;
+          }
+          const parsed = parseSchedulerOutcome(assistantMsg.text || '', nowMs, {
+            minWakeMs: minSchedulerWakeMs,
+            toolEvents: assistantMsg.toolEvents,
+          });
           if (parsed.cleanedText !== assistantMsg.text) assistantMsg.text = parsed.cleanedText;
 
           if (parsed.outcome === 'done') {
@@ -4564,8 +5144,11 @@ function createOwnedServer(options, stateDir, owner) {
       // Allow manual chat turns on an active scheduled lead to honor explicit markers or drain deferred wakes.
       const nowMs = Date.now();
       const now = new Date(nowMs).toISOString();
-      if (ok && assistantMsg.text) {
-        const parsed = parseSchedulerOutcome(assistantMsg.text, nowMs, { minWakeMs: minSchedulerWakeMs });
+      if (ok && (assistantMsg.text || (Array.isArray(assistantMsg.toolEvents) && assistantMsg.toolEvents.length))) {
+        const parsed = parseSchedulerOutcome(assistantMsg.text || '', nowMs, {
+          minWakeMs: minSchedulerWakeMs,
+          toolEvents: assistantMsg.toolEvents,
+        });
         if (parsed.cleanedText !== assistantMsg.text) assistantMsg.text = parsed.cleanedText;
         if (parsed.outcome === 'done') {
           activeSched.status = 'completed';
@@ -4780,7 +5363,7 @@ function createOwnedServer(options, stateDir, owner) {
       const isNativeSlash = goal.mode === 'provider' && goal.transport === 'slash-prompt';
       const isCodexRpc = goal.mode === 'provider' && goal.transport === 'codex-rpc';
       const promptOverride = isNativeSlash
-        ? (goal.providerStyle === 'grok' ? '/goal resume' : `/goal ${goal.objective}`)
+        ? (goal.providerStyle === 'grok' && (goal.turnsCompleted || 0) > 0 ? '/goal resume' : `/goal ${goal.objective}`)
         : isCodexRpc
           ? buildCodexGoalContinuationPrompt(goal, nextTurnNumber)
           : buildHarnessGoalPrompt(goal, nextTurnNumber, { isContinuation: goal.turnsCompleted > 0 });
@@ -5136,6 +5719,9 @@ function createOwnedServer(options, stateDir, owner) {
       isDemand,
       nowMs,
     });
+    if (isStart && lead.goal?.status === 'paused' && /^Paused after (?:\d+ consecutive )?turn error/i.test(String(lead.goal.lastCheckNote || ''))) {
+      delete lead.goal;
+    }
     const outcomes = submitLeadMessages([lead], displayText, {
       mode,
       model,
@@ -5576,10 +6162,11 @@ function createOwnedServer(options, stateDir, owner) {
   function expandLocalPath(rawPath) {
     if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
     const trimmed = rawPath.trim();
+    const home = effectiveUserHomeDir();
     const expanded = trimmed === '~'
-      ? os.homedir()
+      ? home
       : ((trimmed.startsWith('~/') || trimmed.startsWith('~\\'))
-          ? path.join(os.homedir(), trimmed.slice(2))
+          ? path.join(home, trimmed.slice(2))
           : trimmed);
     try {
       const real = resolveRealPathOrAncestor(expanded);
@@ -5760,6 +6347,9 @@ function createOwnedServer(options, stateDir, owner) {
     const liveOnly = state.execMode === 'live-cli';
     for (const key of Object.keys(instanceProviders)) {
       if (!state.providers[key]) state.providers[key] = structuredClone(instanceProviders[key]);
+      state.providers[key].name = instanceProviders[key].name;
+      state.providers[key].short = instanceProviders[key].short;
+      state.providers[key].note = instanceProviders[key].note;
       state.providers[key].models = structuredClone(instanceProviders[key].models);
       state.providers[key].model = instanceProviders[key].model;
       state.providers[key].connected = teloginsStore.isProviderEnabled(key);
@@ -6241,7 +6831,7 @@ function createOwnedServer(options, stateDir, owner) {
     for (const key of ['inputTokens', 'outputTokens', 'cachedTokens']) total[key] += usage[key] || 0;
   }
 
-  const teOrch = createLeadOrchestrator({
+  const teOrch = options.teOrch || createLeadOrchestrator({
     teloginsStore,
     resolveModel,
     installedVendors: (cid) => availableSubscriptionVendors(cid),
@@ -6381,7 +6971,7 @@ function createOwnedServer(options, stateDir, owner) {
       lead.modelLabel = resolved.label;
       lead.modelShort = resolved.short;
       lead.modelEfforts = [...(resolved.efforts || [])];
-      lead.effort = effectiveEffort(resolved, decision.route.effort);
+      lead.effort = effectiveEffort(resolved, decision.route.effort ?? resolved.inferredEffort);
       lead.te.last = {
         at: nowIso(),
         action: 'retune',
@@ -6651,6 +7241,10 @@ function createOwnedServer(options, stateDir, owner) {
     const allowedRoot = wsObj.fencedFolder || wsObj.path || cwd;
     if (!allowedRoot || !fs.existsSync(allowedRoot)) return undefined;
     const extraRoBinds = [ROOT_DIR];
+    const teloginsLocalFile = path.join(stateDir, 'telogins-local.json');
+    if (wsObj.teloginsMode !== 'isolated' && fs.existsSync(teloginsLocalFile)) {
+      extraRoBinds.push(teloginsLocalFile);
+    }
     const extraRwBinds = [];
     if (isolatedVaultDir && fs.existsSync(isolatedVaultDir)) extraRwBinds.push(isolatedVaultDir);
     if (knowledgeScope?.configFile && fs.existsSync(path.dirname(knowledgeScope.configFile))) {
@@ -6733,7 +7327,7 @@ function createOwnedServer(options, stateDir, owner) {
         workerOverrides: fleetHubBridge.getWorkerOverrides(),
       }, {
         fetchImpl: options.fetchImpl || fetch,
-        diskPath: options.defaultWorkspace || os.homedir(),
+        diskPath: options.defaultWorkspace || effectiveUserHomeDir(),
       });
       const body = {
         ...res.body,
@@ -7155,8 +7749,17 @@ function createOwnedServer(options, stateDir, owner) {
     void refreshRemoteComputers().catch(console.error);
     const startupRestartWorkerIds = [];
     for (const lead of state.leads || []) {
+      const queuedResumeMsgIds = new Set(
+        (lead.queue || []).map((item) => item?.resumeFromMessageId).filter((id) => typeof id === 'string' && id),
+      );
       for (const worker of lead.workers || []) {
         if (!worker?.id) continue;
+        if (worker.placement === 'connect' && worker.connectRoute?.kind === 'lead' && worker.status === 'interrupted') {
+          if (worker.reattachedBy || worker.connectRecoveredBy || worker.connectOrphanStoppedAt) continue;
+          const queuedForThisWorker = queuedResumeMsgIds.size > 0
+            && (lead.messages || []).some((m) => m && m.workerId === worker.id && queuedResumeMsgIds.has(m.id));
+          if (!worker.restartDispatch?.pending && lead.inflight?.workerId !== worker.id && !queuedForThisWorker) continue;
+        }
         if (worker.restartDispatch?.pending
           || (worker.placement === 'connect' && worker.contractId && (worker.status === 'running' || worker.status === 'interrupted'))) {
           startupRestartWorkerIds.push(worker.id);
@@ -7719,6 +8322,8 @@ function createOwnedServer(options, stateDir, owner) {
     const lostContactMs = Math.max(REMOTE_LEASE_MS + 5000, CONNECT_RUNTIME_RECOVERY_MS,
       resolveLaunchLimits(state, { workspaceId: lead.workspaceId, computerId: w.computerId }).remoteFallbackSec * 1000);
     let lastAnswerAt = Date.now();
+    let lastReattachMuxHealAt = 0;
+    const seenReattachToolIds = new Set();
     let lastRevision = Number.isSafeInteger(d?.revision) ? d.revision : 0;
 
     const finishReattached = (outcomeDoc) => {
@@ -7750,6 +8355,46 @@ function createOwnedServer(options, stateDir, owner) {
       if (entry.cancelled || closing) return;
       const curSt = String(cur?.status || '').toLowerCase();
       if (curSt) lastAnswerAt = Date.now();
+      if (cur?.execution?.progress && typeof cur.execution.progress === 'object' && !['completed', 'failed', 'cancelled', 'paused'].includes(curSt)) {
+        const rProg = cur.execution.progress;
+        let rProgChanged = false;
+        let runningToolName = null;
+        if (Array.isArray(rProg.toolEvents)) {
+          for (const tev of rProg.toolEvents) {
+            if (!tev || typeof tev !== 'object') continue;
+            const tid = String(tev.id || '').slice(0, 80);
+            const tName = scrubSecrets(String(tev.name || 'tool')).slice(0, 80);
+            if (tev.status === 'running') runningToolName = tName;
+            if (tid && !seenReattachToolIds.has(tid)) {
+              seenReattachToolIds.add(tid);
+              w.logs = [...(w.logs || []), `[tool] ${tName}`].slice(-80);
+              rProgChanged = true;
+            }
+          }
+        }
+        const nextLine = runningToolName
+          ? `Running ${runningToolName} on ${computerName} (${w.elapsedSec}s)…`
+          : `Working on ${computerName} (${w.elapsedSec}s)…`;
+        if (w.statusLine !== nextLine) {
+          w.statusLine = nextLine;
+          rProgChanged = true;
+        }
+        if (rProgChanged) broadcast('state');
+      }
+      if (canUseDirect && w.mcpRunId && curSt && !['completed', 'failed', 'cancelled', 'paused'].includes(curSt)
+        && typeof directTransport?.workerMcpMuxAlive === 'function'
+        && (Date.now() - lastReattachMuxHealAt) >= 15_000
+        && directTransport.workerMcpMuxAlive({ runId: w.mcpRunId, pid: w.mcpMuxPid }) === false) {
+        lastReattachMuxHealAt = Date.now();
+        const healed = await restoreConnectRunKnowledge({
+          lead, worker: w, transport: directTransport, pairId: directPairId, remoteName: computerName,
+          maxLifetimeMs: connectMuxLifetimeMs(workerTurnMs),
+        }).catch(() => ({ ok: false }));
+        if (healed?.ok && healed.how === 'reattached') {
+          w.mcpMuxPid = healed.pid ?? null;
+          saveState();
+        }
+      }
       if (['completed', 'failed', 'cancelled', 'paused'].includes(curSt)) {
         finishReattached(cur);
         return;
@@ -7935,6 +8580,8 @@ function createOwnedServer(options, stateDir, owner) {
     const deadlineBaseMs = Date.parse(w.connectAcceptedAt || '') || startedAtMs;
     const deadlineMs = Number.isFinite(workerTurnMs) ? deadlineBaseMs + Math.max(60_000, workerTurnMs) : Infinity;
     let lastAnswerAt = Date.now();
+    let lastReattachMuxHealAt = 0;
+    const seenReattachToolIds = new Set();
     let lastRevision = Number.isSafeInteger(d?.revision) ? d.revision : 0;
     const finishReattached = (outcomeDoc) => {
       activeConnectWorkers.delete(w.id);
@@ -7964,6 +8611,46 @@ function createOwnedServer(options, stateDir, owner) {
       if (entry.cancelled || closing) return;
       const curSt = String(cur?.status || '').toLowerCase();
       if (curSt) lastAnswerAt = Date.now();
+      if (cur?.execution?.progress && typeof cur.execution.progress === 'object' && !['completed', 'failed', 'cancelled', 'paused'].includes(curSt)) {
+        const rProg = cur.execution.progress;
+        let rProgChanged = false;
+        let runningToolName = null;
+        if (Array.isArray(rProg.toolEvents)) {
+          for (const tev of rProg.toolEvents) {
+            if (!tev || typeof tev !== 'object') continue;
+            const tid = String(tev.id || '').slice(0, 80);
+            const tName = scrubSecrets(String(tev.name || 'tool')).slice(0, 80);
+            if (tev.status === 'running') runningToolName = tName;
+            if (tid && !seenReattachToolIds.has(tid)) {
+              seenReattachToolIds.add(tid);
+              w.logs = [...(w.logs || []), `[tool] ${tName}`].slice(-80);
+              rProgChanged = true;
+            }
+          }
+        }
+        const nextLine = runningToolName
+          ? `Running ${runningToolName} on ${computerName} (${w.elapsedSec}s)…`
+          : `Working on ${computerName} (${w.elapsedSec}s)…`;
+        if (w.statusLine !== nextLine) {
+          w.statusLine = nextLine;
+          rProgChanged = true;
+        }
+        if (rProgChanged) broadcast('state');
+      }
+      if (usedDirect && w.mcpRunId && curSt && !['completed', 'failed', 'cancelled', 'paused'].includes(curSt)
+        && typeof directTransport?.workerMcpMuxAlive === 'function'
+        && (Date.now() - lastReattachMuxHealAt) >= 15_000
+        && directTransport.workerMcpMuxAlive({ runId: w.mcpRunId, pid: w.mcpMuxPid }) === false) {
+        lastReattachMuxHealAt = Date.now();
+        const healed = await restoreConnectRunKnowledge({
+          lead, worker: w, transport: directTransport, pairId: directPairId, remoteName: computerName,
+          maxLifetimeMs: connectMuxLifetimeMs(workerTurnMs),
+        }).catch(() => ({ ok: false }));
+        if (healed?.ok && healed.how === 'reattached') {
+          w.mcpMuxPid = healed.pid ?? null;
+          saveState();
+        }
+      }
       if (['completed', 'failed', 'cancelled', 'paused'].includes(curSt)) {
         finishReattached(cur);
         return;
@@ -8030,6 +8717,9 @@ function createOwnedServer(options, stateDir, owner) {
         : null;
       const redispatched = await dispatchConnectWorker(lead, connectComp, {
         ...(record.body || {}),
+        ...(worker.reach === true && record?.body?.reach === undefined ? { reach: true } : {}),
+        ...(worker.reachRouted === true && record?.body?.reachRouted === undefined ? { reachRouted: true, reachRound: Number(worker.reachRound) || 0 } : {}),
+        ...((worker.pinComputer === true || worker.reach === true || worker.reachRouted === true) && record?.body?.pinComputer === undefined ? { pinComputer: true } : {}),
         resumedFromWorkerId: worker.id,
         _restartAttempt: Number(record.nextAttempt ?? ((record.attempt || 0) + 1)) || 1,
       }, resumeDelegation);
@@ -8045,7 +8735,12 @@ function createOwnedServer(options, stateDir, owner) {
     }
     const recovery = worker.remoteRecovery;
     const computerId = record?.body?.computerId;
-    const draft = { ...record?.body };
+    const draft = {
+      ...record?.body,
+      ...(worker.reach === true && record?.body?.reach === undefined ? { reach: true } : {}),
+      ...(worker.reachRouted === true && record?.body?.reachRouted === undefined ? { reachRouted: true, reachRound: Number(worker.reachRound) || 0 } : {}),
+      ...((worker.pinComputer === true || worker.reach === true || worker.reachRouted === true) && record?.body?.pinComputer === undefined ? { pinComputer: true } : {}),
+    };
     if (worker.status === 'connection-lost' && Object.hasOwn(record || {}, 'requestedAccountId')) {
       draft.accountId = record.requestedAccountId;
     }
@@ -8080,8 +8775,12 @@ function createOwnedServer(options, stateDir, owner) {
     if (!leadIsAvailable(lead) || !record?.pending || worker.restartDispatch !== record) return;
     if (recovery?.sshTarget && computersStore.get(computerId)?.sshTarget !== recovery.sshTarget) return;
     const initialWait = worker.status === 'waiting-for-resources';
+    const pinnedWorker = draft.pinComputer === true || worker.pinComputer === true
+      || draft.reach === true || worker.reach === true
+      || draft.reachRouted === true || worker.reachRouted === true;
     const canSpillWaitingWorker = initialWait
-      && (record.autoPlaced || (state.automaticComputeManagement !== false && computerId === LOCAL_COMPUTER_ID && !draft.pinComputer))
+      && !pinnedWorker
+      && (record.autoPlaced || (state.automaticComputeManagement !== false && computerId === LOCAL_COMPUTER_ID))
       && record.execMode === state.execMode
       && !unresolvedCliRuns.has(worker.id)
       && !resources.check({ computerId, workspaceId: lead.workspaceId }).ok;
@@ -8111,6 +8810,7 @@ function createOwnedServer(options, stateDir, owner) {
             ...(alt.folder ? { folder: alt.folder, workspace: undefined } : {}),
             placementDecision: alt.decision,
             ...(spillIgnoreFleetOff ? { reach: true } : {}),
+            reachRouted: true,
           }, spillDelegation);
           if (spilled.ok) {
             record.pending = false;
@@ -8126,6 +8826,7 @@ function createOwnedServer(options, stateDir, owner) {
             computerId: alt.computerId,
             ...(alt.folder ? { folder: alt.folder, workspace: undefined } : {}),
             autoPlaced: true,
+            reachRouted: true,
           }, { previousWorker: worker });
           if (spilled.ok) return;
         }
@@ -8273,7 +8974,7 @@ function createOwnedServer(options, stateDir, owner) {
       if (stopReason) {
         const kept = new Set(next.map(({ id }) => id));
         const removed = lead.queue.filter((item) => !kept.has(item.id));
-        const notifications = removed.filter((item) => item.opts?.workerResult
+        const notifications = removed.filter((item) => isAutomationCompletionQueueItem(item)
           && !lead.messages.some((message) => message.id === item.userId)).map(workerResultMessage);
         if (notifications.length) lead.messages = [...lead.messages, ...notifications];
         const cancelled = removed.filter((item) => item.wait).map((item) => item.wait);
@@ -8336,7 +9037,7 @@ function createOwnedServer(options, stateDir, owner) {
       messages[index] = message;
     } else {
       if (!messages.some((message) => item.userId && message.id === item.userId)) {
-        messages.push(item.opts?.workerResult ? workerResultMessage(item)
+        messages.push(isAutomationCompletionQueueItem(item) ? workerResultMessage(item)
           : { id: `m_${crypto.randomUUID()}`, role: 'user', at: item.at, text: item.text, queueId: item.id });
       }
       messages.push({ id: `m_${crypto.randomUUID()}`, role: 'assistant', at: nowIso(), text,
@@ -8449,24 +9150,70 @@ function createOwnedServer(options, stateDir, owner) {
   // A lead on a ToolsEnabled Connect computer is only known once the Connect (FRA) catalog has loaded.
   // After a hub restart that catalog loads in the background, so the first queue drain can run before
   // the computer is known. That is not a permission change: look the computer up once and drain again.
+  const hubStartedAt = Date.now();
+  const CONNECT_STARTUP_GRACE_MS = Number.isFinite(Number(options.connectStartupGraceMs))
+    ? Math.max(0, Number(options.connectStartupGraceMs))
+    : 45_000;
   const connectCatalogLookups = new Map();
   const CONNECT_CATALOG_RECHECK_MS = 60_000;
+  const CONNECT_STARTUP_RETRY_MS = 2_000;
+  function inConnectStartupGrace() {
+    return Date.now() - hubStartedAt < CONNECT_STARTUP_GRACE_MS;
+  }
   function deferQueuedTurnForConnectCatalog(lead) {
     const cid = typeof lead.computerId === 'string' ? lead.computerId.trim() : '';
     if (!cid || cid === LOCAL_COMPUTER_ID || computersStore.exists(cid)) return false;
     if (!cid.startsWith('pair-') && !cid.startsWith('device-')) return false;
-    if (findConnectLeadComputerSync(cid)) return false;
+    const cc = findConnectLeadComputerSync(cid);
+    const awaitingStartupReconnect = inConnectStartupGrace() && (!cc || connectComputerAwaited(cid, cc));
+    if (cc && !awaitingStartupReconnect) return false;
     const prior = connectCatalogLookups.get(cid);
     if (prior?.pending) return true;
-    if (prior && Date.now() - prior.at < CONNECT_CATALOG_RECHECK_MS) return false;
-    const entry = { pending: true, at: Date.now() };
+    const retryMs = awaitingStartupReconnect ? CONNECT_STARTUP_RETRY_MS : CONNECT_CATALOG_RECHECK_MS;
+    if (prior && Date.now() - prior.at < retryMs) {
+      if (awaitingStartupReconnect) {
+        if (!prior.retryTimer && !closing) {
+          const waitMs = Math.max(50, retryMs - (Date.now() - prior.at));
+          prior.retryTimer = setTimeout(() => {
+            prior.retryTimer = null;
+            if (closing) return;
+            for (const other of state.leads) {
+              if ((other.computerId || '') === cid) scheduleLeadQueue(other);
+            }
+          }, waitMs);
+          prior.retryTimer.unref?.();
+        }
+        return true;
+      }
+      return false;
+    }
+    const entry = { pending: true, at: Date.now(), retryTimer: prior?.retryTimer || null };
+    if (entry.retryTimer) { clearTimeout(entry.retryTimer); entry.retryTimer = null; }
     connectCatalogLookups.set(cid, entry);
     resolveConnectWorkerComputer(cid).catch(() => null).finally(() => {
       entry.pending = false;
       entry.at = Date.now();
       if (closing) return;
-      for (const other of state.leads) {
-        if ((other.computerId || '') === cid) scheduleLeadQueue(other);
+      const resolved = findConnectLeadComputerSync(cid);
+      if (resolved && isConnectWorkComputerEligible(resolved)) {
+        for (const other of state.leads) {
+          if ((other.computerId || '') === cid) scheduleLeadQueue(other);
+        }
+      } else if (inConnectStartupGrace()) {
+        if (!entry.retryTimer) {
+          entry.retryTimer = setTimeout(() => {
+            entry.retryTimer = null;
+            if (closing) return;
+            for (const other of state.leads) {
+              if ((other.computerId || '') === cid) scheduleLeadQueue(other);
+            }
+          }, CONNECT_STARTUP_RETRY_MS);
+          entry.retryTimer.unref?.();
+        }
+      } else {
+        for (const other of state.leads) {
+          if ((other.computerId || '') === cid) scheduleLeadQueue(other);
+        }
       }
     });
     return true;
@@ -8480,7 +9227,7 @@ function createOwnedServer(options, stateDir, owner) {
       if (!isConnectWorkComputerEligible(comp)) {
         const name = comp.label || comp.name || displayComputerName(cid);
         const status = String(comp.status || '').toLowerCase();
-        return ['offline', 'paused', 'unavailable'].includes(status)
+        return isConnectStatusAwaited(status)
           ? `The saved request was preserved. ${name} is ${status}.`
           : `The saved request was preserved. ${name} is not accepting work (Viewer only).`;
       }
@@ -8489,7 +9236,7 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   function holdQueuedTurn(lead, item, statusLine) {
-    const resultUnread = item.opts?.workerResult && !lead.messages.some((message) => message.id === item.userId);
+    const resultUnread = isAutomationCompletionQueueItem(item) && !lead.messages.some((message) => message.id === item.userId);
     if (item.statusLine === statusLine && !resultUnread) return;
     const previous = item.statusLine;
     const messages = lead.messages;
@@ -8605,6 +9352,7 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   const signInBusy = new Set();
+  const signInInFlight = new Map();
   const SIGN_IN_STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'into', 'from', 'that', 'this', 'need', 'needs', 'get',
     'got', 'out', 'our', 'your', 'you', 'please', 'sign', 'log', 'login', 'logged', 'account', 'site', 'website', 'page',
     'now', 'again', 'can', 'want', 'make', 'sure', 'use', 'using', 'open', 'release', 'where', 'what', 'card', 'computer']);
@@ -8627,19 +9375,32 @@ function createOwnedServer(options, stateDir, owner) {
   const signInBrowser = options.signInBrowser || (async (...args) =>
     (await import('../tui/computer/browser-sign-in.mjs')).signInBrowser(...args));
   const browserProviders = new Set(['claude', 'codex', 'grok', 'antigravity']);
-  // Only a local lead whose CLI has the TEVault and browser tools can continue a
-  // request inside the signed-in site. Other leads (custom, BYO local) get the
-  // verified sign-in and a plain note instead of a turn they cannot carry out.
-  const canContinueWebsiteTask = lead => browserProviders.has(lead.provider) && (lead.computerId || 'local') === 'local';
+  // Remote Connect leads with reverse-MCP receive the hub-bridged `computer` MCP server,
+  // so they can continue signed-in browser and form tasks from any connected workstation.
+  function canUseRemoteComputerMcp(lead) {
+    if (!lead || !browserProviders.has(lead.provider)) return false;
+    const cid = lead.computerId || LOCAL_COMPUTER_ID;
+    if (cid === LOCAL_COMPUTER_ID || computersStore.exists(cid)) return false;
+    if (!getDirectConnectWorkTransport()) return false;
+    const cc = findConnectLeadComputerSync(cid);
+    if (cc) {
+      if (isConnectStatusAwaited(cc.status)) return false;
+      return knowledgeCapableOnConnect(lead.provider, cc.platform, {
+        reverseMcpCapabilities: connectReverseMcpCapabilities(cc),
+      }).ok;
+    }
+    return cid.startsWith('pair-') && browserProviders.has(lead.provider);
+  }
+  const canContinueWebsiteTask = lead => browserProviders.has(lead.provider)
+    && ((lead.computerId || 'local') === 'local' || canUseRemoteComputerMcp(lead));
   const NO_BROWSER_CONTINUATION = ' This lead has no browser tools, so it did not continue the request. ' +
     'Send the request to a Claude, Codex, Grok or Antigravity Work lead to continue it signed in.';
   const remoteSignInLead = lead => (lead.computerId || 'local') !== 'local';
   const noContinuationNote = lead => remoteSignInLead(lead)
-    ? ' This lead runs on ' + displayComputerName(lead.computerId) + ', which cannot use this hub browser session, so it did not continue the request there.'
+    ? ' This lead runs on ' + displayComputerName(lead.computerId) + ', whose current transport has no hub browser MCP bridge, so it did not continue the request there.'
     : NO_BROWSER_CONTINUATION;
-  // Where the card opens, said on the card when it is not the lead's own computer.
-  const hubCardNote = lead => 'Opens on this hub computer: ' + displayComputerName(lead.computerId) +
-    ' (where this lead runs) cannot show the browser card here.';
+  // Where the card is hosted when the lead runs on another computer (streamed inline to the user).
+  const hubCardNote = lead => 'Opens on this hub computer (streamed inline here for ' + displayComputerName(lead.computerId) + ').';
   // The hub runs the Computer card, TEVault fill and verification itself, so any
   // live local lead can use it, whatever its provider (TECI and custom included).
   function hubCardSignIn(lead) {
@@ -8663,11 +9424,17 @@ function createOwnedServer(options, stateDir, owner) {
 
   function markBrowserWaiting(message, flow, lead) {
     message.turnStatus = 'waiting-for-sign-in';
+    const activePasskeyWait = flow.browserReceipt?.reason === 'passkey_pending' && !flow.passkeyCardFallback;
     if (flow.browserReceipt?.reason === 'passkey_pending') {
       message.passkeyPending = true;
     } else {
       delete message.passkeyPending;
     }
+    // D352 Step 4: clear any initial signInCard on waiting fallback so UI renders ONLY:
+    // - active passkey_pending: clean /passkey touch cue (no premature cards)
+    // - Branch A (!hasLogin): BOTH TEVault Card (vaultLoginSite) + Computer Card ([TEHarness computer:])
+    // - Branch B (hasLogin): JUST Computer Card ([TEHarness computer:]) with zero TEVault card
+    if (activePasskeyWait || flow.cardId) delete message.signInCard;
     if (needsPrivateLogin(flow, flow.browserReceipt)) {
       Object.assign(message, { vaultLoginSite: flow.site, vaultLoginWorkspaceId: lead.workspaceId || null, signInId: flow.id });
     } else {
@@ -8680,13 +9447,15 @@ function createOwnedServer(options, stateDir, owner) {
   function enqueueSignedInTask(lead, flow, receipt) {
     if (!flow.originalTask) return true;
     if (!canContinueWebsiteTask(lead)) return false;
+    const remoteComputerMcp = remoteSignInLead(lead) && canUseRemoteComputerMcp(lead);
     const resumedPrompt = flow.formCompletion
       ? buildFormCompletionWorkflowPrompt(flow.originalTask, {
           signedIn: flow.site,
           signedInCardId: flow.cardId || null,
+          remoteComputerMcp,
         })
       : (flow.workflowPrompt
-        ? buildSignInWorkflowPrompt(flow.originalTask, { signedIn: flow.site })
+        ? buildSignInWorkflowPrompt(flow.originalTask, { signedIn: flow.site, signedInCardId: flow.cardId || null, remoteComputerMcp })
         : flow.originalTask);
     lead.queue = [...(lead.queue || []), {
       id: 'q_' + crypto.randomUUID(), at: nowIso(), text: flow.originalTask, execMode: state.execMode,
@@ -8704,7 +9473,15 @@ function createOwnedServer(options, stateDir, owner) {
     const scope = signInScope(lead);
     const current = () => !closing && lead.signInWorkflow === flow &&
       scope.workspaceId === flow.workspaceId && scope.vaultScope === flow.vaultScope && stillCurrent();
-    if (!current() || signInBusy.has(lead.id)) throw new Error('The browser request changed.');
+    if (!current()) {
+      throw Object.assign(new Error('The browser request changed.'), { code: 'sign_in_request_changed', status: 409 });
+    }
+    if (signInBusy.has(lead.id)) {
+      throw Object.assign(new Error('The browser sign-in request is busy. Retry shortly.'), { code: 'sign_in_busy', status: 409 });
+    }
+    let releaseInFlight;
+    const inFlight = new Promise((r) => { releaseInFlight = r; });
+    signInInFlight.set(lead.id, inFlight);
     signInBusy.add(lead.id);
     try {
       const checkOnly = observeOnly || flow.browserAttempted === true;
@@ -8730,7 +9507,11 @@ function createOwnedServer(options, stateDir, owner) {
       flow.browserReceipt = receipt;
       if (!store.saveSync(state)) { flow.browserReceipt = previous; throw new Error('Could not save browser verification.'); }
       return receipt;
-    } finally { signInBusy.delete(lead.id); }
+    } finally {
+      signInBusy.delete(lead.id);
+      if (signInInFlight.get(lead.id) === inFlight) signInInFlight.delete(lead.id);
+      releaseInFlight();
+    }
   }
 
   // Apply one card-bound receipt to its request message. The local sign-in run
@@ -8781,7 +9562,12 @@ function createOwnedServer(options, stateDir, owner) {
     msg.completedAt = nowIso();
     delete msg.passkeyPending;
     clearUnsavedWebsiteLogin(msg);
-    msg.browserSignIn = receipt;
+    const resolvedMethod = receipt.method
+      || (flow.passkeySeenOperation || flow.passkeyPendingAt ? 'passkey' : null)
+      || (flow.hasLogin ? (flow.preferredMethod || 'password') : (flow.hasSession ? 'session' : 'passkey'));
+    const stampedReceipt = { ...receipt, method: resolvedMethod };
+    try { recordSignInMethod({ site: flow.site, account: receipt.account, method: resolvedMethod }, signInScope(lead)); } catch {}
+    msg.browserSignIn = stampedReceipt;
     if (observedHumanStep) msg.completedBrowserStep = { workspaceId: flow.workspaceId, vaultScope: flow.vaultScope };
     msg.contract = { ...original.contract, ...local, status: 'verified', checks: [{ name: 'browser-account-verified', pass: true }] };
     msg.steps = msg.steps?.map((step, index) => index === 3 ? { ...step, status: 'done', detail: 'Browser account verified' } : step);
@@ -8822,6 +9608,7 @@ function createOwnedServer(options, stateDir, owner) {
       'If a person must act (passkey, MFA, CAPTCHA or a missing saved login), say exactly what to do and end with ' +
       '[TEHarness sign-in: ' + flow.site + '].' +
       (flow.originalTask ? ' After the account is confirmed, continue the original task.\n\n' + flow.originalTask : '');
+    if (closing || !leadIsAvailable(lead)) return false;
     const before = { text: msg.text, turnStatus: msg.turnStatus, contract: msg.contract };
     flow.frontierFallback = true;
     lead.signInWorkflow = null;
@@ -8959,6 +9746,487 @@ function createOwnedServer(options, stateDir, owner) {
       });
     }
     return run.browserToolPromise;
+  }
+
+  async function prepareOpenComputerForMessage(lead, msg, directive) {
+    if (!directive?.url || !state.leads.includes(lead) || state.execMode !== 'live-cli') return;
+    if ((lead.workspaceId || null) !== (msg.workspaceId ?? lead.workspaceId ?? null)) return;
+    try {
+      const prepared = await computerCardOps.prepareBrowserCard({
+        url: directive.url,
+        workspaceId: lead.workspaceId || 'local',
+      });
+      if (!prepared?.cardId || !state.leads.includes(lead) || !lead.messages.includes(msg)) return;
+      const tailLine = String(msg.text || '').trimEnd().split('\n').at(-1) || '';
+      if (/^\[TEHarness computer: [a-f0-9]{32}\][ \t]*$/.test(tailLine)) return;
+      msg.text = (String(msg.text || '').trimEnd() ? String(msg.text).trimEnd() + '\n' : '')
+        + `[TEHarness computer: ${prepared.cardId}]`;
+      if (store.saveSync(state)) broadcast('state');
+    } catch {
+      // Best-effort: leave reply text clean if host display tools are unavailable.
+    }
+  }
+
+  function findComputerCardCapability(supplied, leadId) {
+    if (typeof supplied !== 'string' || !RUN_TOKEN_PATTERN.test(supplied)) return null;
+    const suppliedBuf = Buffer.from(supplied);
+    for (const [token, entry] of activeComputerTokens) {
+      const tokenBuf = Buffer.from(token);
+      if (tokenBuf.length === suppliedBuf.length && crypto.timingSafeEqual(tokenBuf, suppliedBuf)) {
+        return entry.leadId === leadId ? entry : null;
+      }
+    }
+    return null;
+  }
+
+  async function handleComputerCardTool(req, res, leadId) {
+    if (req.method !== 'POST' || !isLoopbackAddress(req.socket.remoteAddress) || req.headers.origin !== undefined ||
+        req.headers.forwarded || req.headers['x-forwarded-for'] || req.headers['x-forwarded-host'] || req.headers['x-forwarded-proto']) {
+      return sendJson(res, 403, { ok: false, error: 'computer_card_forbidden', message: 'Computer card tool calls are loopback-only.' });
+    }
+    const cap = findComputerCardCapability(req.headers[RUN_TOKEN_HEADER], leadId);
+    const lead = state.leads.find((row) => row.id === leadId);
+    if (!cap || !lead || !leadIsAvailable(lead) || state.execMode !== 'live-cli' || cap.run?.cancelled) {
+      return sendJson(res, 403, { ok: false, error: 'computer_card_unauthorized', message: 'This turn is not authorized to launch or drive Computer cards.' });
+    }
+    let body = {};
+    try { body = await readJsonBody(req); } catch {
+      return sendJson(res, 400, { ok: false, error: 'invalid_json', message: 'Expected a JSON body.' });
+    }
+    const action = String(body?.action || '').trim().toLowerCase();
+    let ccToolEvent = null;
+    if (cap.run?.assistantMsg && action) {
+      const ccStartedAt = Date.now();
+      const ccToolId = `cc_${ccStartedAt.toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+      const ccToolName = `computer_${action}`;
+      const cardTarget = scrubSecrets(String(body?.site_or_url || body?.url || body?.card_id || '')).slice(0, 120);
+      ccToolEvent = {
+        id: ccToolId,
+        kind: 'tool',
+        name: ccToolName,
+        input: cardTarget,
+        output: '',
+        status: 'running',
+        startedAt: ccStartedAt,
+        durationMs: null,
+        seg: 0,
+      };
+      cap.run.lastActivityAt = ccStartedAt;
+      cap.run.assistantMsg.toolEvents ||= [];
+      pushBoundedToolEvent(cap.run.assistantMsg.toolEvents, ccToolEvent);
+      cap.run.assistantMsg.toolCallCount = (Number(cap.run.assistantMsg.toolCallCount) || 0) + 1;
+      if (cap.run.openTools instanceof Set) cap.run.openTools.add(ccToolId);
+      if (Array.isArray(cap.run.openToolNames)) cap.run.openToolNames.push(ccToolName);
+      if (Array.isArray(cap.run.workerObj?.logs)) {
+        cap.run.workerObj.logs.push(`[tool] ${ccToolName}${cardTarget ? ` (${cardTarget.slice(0, 64)})` : ''}`);
+        if (cap.run.workerObj.logs.length > 80) cap.run.workerObj.logs = cap.run.workerObj.logs.slice(-80);
+      }
+      cap.run.assistantMsg.statusLine = `Running ${ccToolName}${cardTarget ? ` (${cardTarget.slice(0, 48)})` : ''}…`;
+      broadcast('state');
+    }
+    let ccFinished = false;
+    const finishCardTool = (statusCode, payload) => {
+      if (!ccToolEvent || ccFinished) return;
+      ccFinished = true;
+      const nowMs = Date.now();
+      const succeeded = Number(statusCode) >= 200 && Number(statusCode) < 400 && payload?.ok !== false;
+      ccToolEvent.status = succeeded ? 'done' : 'error';
+      ccToolEvent.durationMs = Math.max(0, nowMs - ccToolEvent.startedAt);
+      const rawSummary = typeof payload?.message === 'string' && payload.message
+        ? payload.message
+        : (typeof payload?.state === 'string' && payload.state
+            ? `${payload.state}${payload.site ? ` (${payload.site})` : ''}`
+            : (typeof payload?.error === 'string' ? payload.error : ''));
+      if (rawSummary) ccToolEvent.output = scrubSecrets(rawSummary).slice(0, 600);
+      if (cap.run) {
+        cap.run.lastActivityAt = nowMs;
+        if (cap.run.openTools instanceof Set) cap.run.openTools.delete(ccToolEvent.id);
+        if (Array.isArray(cap.run.openToolNames) && Array.isArray(cap.run.assistantMsg?.toolEvents)) {
+          cap.run.openToolNames = cap.run.assistantMsg.toolEvents
+            .filter((e) => e && (e.status === 'running' || e.status === 'pending') && e.name)
+            .map((e) => e.name);
+        }
+        if (Array.isArray(cap.run.workerObj?.logs) && !succeeded) {
+          cap.run.workerObj.logs.push(`[tool] ${ccToolEvent.name} failed (${ccToolEvent.durationMs}ms)${rawSummary ? `: ${scrubSecrets(rawSummary).slice(0, 120)}` : ''}`);
+          if (cap.run.workerObj.logs.length > 80) cap.run.workerObj.logs = cap.run.workerObj.logs.slice(-80);
+        }
+      }
+      broadcast('state');
+    };
+    const replyCard = (statusCode, payload) => {
+      finishCardTool(statusCode, payload);
+      return sendJson(res, statusCode, payload);
+    };
+    const workspaceId = lead.workspaceId || 'local';
+    const isReadOnly = cap.mode === 'READ';
+    const trackCard = (card) => {
+      if (!card?.cardId) return;
+      cap.cards = [...cap.cards.filter((c) => c.cardId !== card.cardId), card];
+      if (cap.run) {
+        if (!Array.isArray(cap.run.launchedComputerCards)) cap.run.launchedComputerCards = [];
+        cap.run.launchedComputerCards = [...cap.run.launchedComputerCards.filter((c) => c.cardId !== card.cardId), card];
+      }
+    };
+
+    try {
+      const waitForLeadSignInIdle = async (flow = null, maxWaitMs = 10_000) => {
+        const deadline = Date.now() + maxWaitMs;
+        while (Date.now() < deadline) {
+          const pendingObs = browserObservations.get(flow || lead.signInWorkflow);
+          const pendingRun = signInInFlight.get(lead.id);
+          const waiter = pendingObs || pendingRun;
+          if (!waiter && !signInBusy.has(lead.id)) return;
+          const remaining = Math.max(20, deadline - Date.now());
+          if (waiter) {
+            let timer;
+            await Promise.race([
+              waiter.catch(() => {}),
+              new Promise((r) => { timer = setTimeout(r, remaining); timer.unref?.(); }),
+            ]);
+            clearTimeout(timer);
+          } else {
+            await new Promise((r) => setTimeout(r, Math.min(50, remaining)));
+          }
+        }
+      };
+
+      const handleSignInAction = async () => {
+        const rawTarget = String(body.site_or_url || body.url || '').trim();
+        const cleanUrl = normalizeComputerHttpsUrl(rawTarget);
+        if (!cleanUrl) {
+          return replyCard(400, { ok: false, error: 'invalid_url', message: 'Provide a valid HTTPS URL or website hostname for sign-in.' });
+        }
+        const scope = signInScope(lead);
+        const rawAccount = typeof body.account === 'string' ? body.account.trim() : '';
+        if (rawAccount && !accountName(rawAccount)) {
+          return replyCard(400, { ok: false, error: 'invalid_account', message: 'Provide a valid account label (username or email).' });
+        }
+        const account = rawAccount || null;
+        const requestedSite = new URL(cleanUrl).hostname.toLowerCase();
+        const matchesActiveFlow = (flow) => {
+          if (!flow?.assisted || !flow.cardId) return false;
+          if (flow.workspaceId !== scope.workspaceId || flow.vaultScope !== scope.vaultScope) return false;
+          const flowOrigin = flow.url || (flow.site ? `https://${flow.site}` : '');
+          if (!flowOrigin || !sameSiteOrigin(cleanUrl, flowOrigin)) return false;
+          if (account && flow.account !== account) return false;
+          return true;
+        };
+        if (body.check_only === true) {
+          const priorFlow = lead.signInWorkflow;
+          if (matchesActiveFlow(priorFlow)) {
+            await waitForLeadSignInIdle(priorFlow);
+            if (lead.signInWorkflow !== priorFlow && priorFlow.browserReceipt?.state === 'signed_in') {
+              return replyCard(200, {
+                ok: true,
+                state: 'signed_in',
+                reason: null,
+                site: priorFlow.site,
+                account: priorFlow.browserReceipt.account || priorFlow.account || null,
+                cardId: priorFlow.cardId,
+                directive: null,
+                needsUserAction: false,
+                host: remoteSignInLead(lead) ? 'hub' : 'lead',
+                message: browserSignInMessage(priorFlow, priorFlow.browserReceipt),
+              });
+            }
+          }
+          const flow = lead.signInWorkflow;
+          if (!matchesActiveFlow(flow)) {
+            return replyCard(200, {
+              ok: true,
+              state: 'not_started',
+              reason: 'no_active_card',
+              site: requestedSite,
+              account,
+              cardId: null,
+              directive: null,
+              needsUserAction: false,
+              host: remoteSignInLead(lead) ? 'hub' : 'lead',
+              message: `No active sign-in card for ${requestedSite}${account ? ' as ' + account : ''}. Call computer_sign_in without check_only to start sign-in.`,
+            });
+          }
+          if (signInBusy.has(lead.id)) await waitForLeadSignInIdle(flow);
+          if (signInBusy.has(lead.id)) {
+            return replyCard(409, { ok: false, error: 'sign_in_busy', message: 'Sign-in browser check is still in progress. Retry shortly.' });
+          }
+          const receipt = await inspectSignIn(lead, flow, { observeOnly: true });
+          const signedIn = receipt.state === 'signed_in';
+          if (signedIn) {
+            const resolvedMethod = receipt.method
+              || (flow.passkeySeenOperation || flow.passkeyPendingAt ? 'passkey' : null)
+              || (flow.hasLogin ? (flow.preferredMethod || 'password') : (flow.hasSession ? 'session' : 'passkey'));
+            try { recordSignInMethod({ site: flow.site, account: receipt.account, method: resolvedMethod }, scope); } catch {}
+            lead.signInWorkflow = null;
+          } else {
+            lead.signInWorkflow = { ...flow, phase: 'waiting', browserReceipt: receipt };
+          }
+          if (!signedIn) {
+            const signInCard = await buildSignInCard(lead, { flow });
+            trackCard({ cardId: flow.cardId, mode: 'sign-in', url: flow.url, site: flow.site, formReady: false });
+            if (cap.run) cap.run.launchedSignInCard = signInCard;
+          } else if (flow.cardId) {
+            cap.cards = [...cap.cards.filter((c) => c.cardId !== flow.cardId), { cardId: flow.cardId, mode: 'sign-in', url: flow.url, site: flow.site, formReady: false }];
+          }
+          store.saveSync(state);
+          broadcast('state');
+          return replyCard(200, {
+            ok: true,
+            state: receipt.state,
+            reason: receipt.reason || null,
+            site: flow.site,
+            account: receipt.account || flow.account || null,
+            cardId: flow.cardId,
+            directive: signedIn ? null : `[TEHarness computer: ${flow.cardId}]`,
+            needsUserAction: !signedIn,
+            host: remoteSignInLead(lead) ? 'hub' : 'lead',
+            message: browserSignInMessage(flow, receipt),
+          });
+        }
+        await waitForLeadSignInIdle();
+        const cmd = `/sign-in ${cleanUrl}${account ? ' as ' + account : ''}`;
+        const step = await prepareAssistedSignIn({
+          text: cmd,
+          prior: lead.signInWorkflow,
+          scope,
+          blockedTask: null,
+          contextText: '',
+          userContext: '',
+        });
+        if (step.need === 'account' && step.flow) {
+          const signInCard = await buildSignInCard(lead, { flow: step.flow, need: 'account' });
+          lead.signInWorkflow = step.flow;
+          if (cap.run) cap.run.launchedSignInCard = signInCard;
+          store.saveSync(state);
+          broadcast('state');
+          return replyCard(200, {
+            ok: true,
+            state: 'choose_account',
+            site: step.flow.site,
+            accounts: signInCard.accounts || [],
+            needsUserAction: true,
+            message: step.message,
+          });
+        }
+        if (step.dispatch && step.flow) {
+          await waitForLeadSignInIdle();
+          if (signInBusy.has(lead.id)) {
+            return replyCard(409, { ok: false, error: 'sign_in_busy', message: 'Sign-in browser check is still in progress. Retry shortly.' });
+          }
+          const flow = step.flow;
+          const prevWorkflow = lead.signInWorkflow;
+          lead.signInWorkflow = flow;
+          if (!store.saveSync(state)) {
+            lead.signInWorkflow = prevWorkflow;
+            throw new Error('Could not save the browser sign-in flow.');
+          }
+          let receipt;
+          try {
+            receipt = await inspectSignIn(lead, flow, { observeOnly: false });
+          } catch (err) {
+            if (lead.signInWorkflow === flow) {
+              lead.signInWorkflow = prevWorkflow;
+              store.saveSync(state);
+            }
+            throw err;
+          }
+          const signedIn = receipt.state === 'signed_in';
+          if (signedIn) {
+            const resolvedMethod = receipt.method
+              || (flow.passkeySeenOperation || flow.passkeyPendingAt ? 'passkey' : null)
+              || (flow.hasLogin ? (flow.preferredMethod || 'password') : (flow.hasSession ? 'session' : 'passkey'));
+            try { recordSignInMethod({ site: flow.site, account: receipt.account, method: resolvedMethod }, scope); } catch {}
+          }
+          const nextFlow = signedIn ? null : { ...flow, phase: 'waiting', browserReceipt: receipt };
+          lead.signInWorkflow = nextFlow;
+          if (!signedIn) {
+            const signInCard = await buildSignInCard(lead, { flow });
+            if (flow.cardId) {
+              trackCard({ cardId: flow.cardId, mode: 'sign-in', url: flow.url, site: flow.site, formReady: false });
+            }
+            if (cap.run) cap.run.launchedSignInCard = signInCard;
+          } else if (flow.cardId) {
+            cap.cards = [...cap.cards.filter((c) => c.cardId !== flow.cardId), { cardId: flow.cardId, mode: 'sign-in', url: flow.url, site: flow.site, formReady: false }];
+          }
+          store.saveSync(state);
+          broadcast('state');
+          return replyCard(200, {
+            ok: true,
+            state: receipt.state,
+            reason: receipt.reason || null,
+            site: flow.site,
+            account: receipt.account || flow.account || null,
+            cardId: flow.cardId || null,
+            directive: (!signedIn && flow.cardId) ? `[TEHarness computer: ${flow.cardId}]` : null,
+            needsUserAction: !signedIn,
+            host: remoteSignInLead(lead) ? 'hub' : 'lead',
+            message: browserSignInMessage(flow, receipt),
+          });
+        }
+        const fallbackCard = await buildSignInCard(lead, { flow: step.flow, need: step.need, hints: step.hints || [], requestText: cmd });
+        if (cap.run) cap.run.launchedSignInCard = fallbackCard;
+        if (step.flow?.cardId) trackCard({ cardId: step.flow.cardId, mode: 'sign-in', url: step.flow.url, site: step.flow.site, formReady: false });
+        return replyCard(200, {
+          ok: true,
+          state: step.verified ? 'signed_in' : 'waiting',
+          site: step.flow?.site || fallbackCard.site || null,
+          cardId: step.flow?.cardId || fallbackCard.cardId || null,
+          directive: (step.flow?.cardId || fallbackCard.cardId) ? `[TEHarness computer: ${step.flow?.cardId || fallbackCard.cardId}]` : null,
+          needsUserAction: !step.verified,
+          message: step.message || 'Sign-in card prepared.',
+        });
+      };
+
+      const wsForCard = state.workspaces?.find((w) => w.id === workspaceId) || null;
+      const wsCardPolicy = resolveWorkspacePolicy(wsForCard);
+
+      if (action === 'vault_login') {
+        if (wsCardPolicy.vaultScope === 'off') {
+          return replyCard(403, { ok: false, error: 'vault_disabled_in_workspace', message: 'TEVault is disabled in this workspace policy. Enable Shared or Workspace-only TEVault in Workspace Settings.' });
+        }
+        const site = String(body.site || '').trim().toLowerCase();
+        if (!validHost(site)) {
+          return replyCard(400, { ok: false, error: 'invalid_site', message: 'Provide a valid website hostname (for example github.com).' });
+        }
+        const reason = typeof body.reason === 'string' ? body.reason.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 160) : '';
+        if (cap.run) cap.run.launchedVaultLogin = { site, reason, workspaceId };
+        return replyCard(200, {
+          ok: true,
+          site,
+          workspaceId,
+          vaultScope: wsCardPolicy.vaultScope,
+          directive: `[TEVault login: ${site}]`,
+          host: remoteSignInLead(lead) ? 'hub' : 'lead',
+          message: `Queued inline opaque TEVault login card for ${site} (attached to your reply; credentials stay strictly in the workspace TEVault).`,
+        });
+      }
+
+      if (action === 'vault_card') {
+        if (wsCardPolicy.vaultScope === 'off') {
+          return replyCard(403, { ok: false, error: 'vault_disabled_in_workspace', message: 'TEVault is disabled in this workspace policy. Enable Shared or Workspace-only TEVault in Workspace Settings.' });
+        }
+        const rawFields = Array.isArray(body.fields) ? body.fields.slice(0, 8) : [];
+        const normalizedCard = normalizeVaultCard({
+          title: body.title,
+          site: body.site,
+          note: body.note,
+          kind: 'details',
+          fields: rawFields.map((f) => ({
+            key: f?.key,
+            label: f?.label,
+            type: f?.secret ? 'secret' : 'text',
+            required: f?.required !== false,
+            ...(typeof f?.placeholder === 'string' ? { placeholder: f.placeholder } : {}),
+          })),
+        });
+        if (!normalizedCard) {
+          return replyCard(400, { ok: false, error: 'invalid_vault_card', message: 'Provide a valid title and 1-8 fields for the TEVault capture card.' });
+        }
+        if (cap.run) cap.run.launchedVaultCard = { card: normalizedCard, workspaceId };
+        return replyCard(200, {
+          ok: true,
+          card: normalizedCard,
+          workspaceId,
+          vaultScope: wsCardPolicy.vaultScope,
+          host: remoteSignInLead(lead) ? 'hub' : 'lead',
+          message: `Queued inline opaque TEVault capture card "${normalizedCard.title}" (attached to your reply; entered secrets go straight to TEVault).`,
+        });
+      }
+
+      if (action === 'sign_in' || action === 'sign-in') return await handleSignInAction();
+
+      if (action === 'open') {
+        const openMode = String(body.mode || 'browser').trim().toLowerCase();
+        if (openMode === 'sign-in') return await handleSignInAction();
+        if (openMode === 'form') {
+          if (isReadOnly) {
+            return replyCard(403, { ok: false, error: 'read_only_turn', message: 'Form editing cards require Work (ACT) mode. Use mode="browser" in Ask mode.' });
+          }
+          const opened = await computerCardOps.openFormCard({
+            url: body.url,
+            workspaceId,
+            fromCard: body.from_card || null,
+            computerCardIsolation: wsCardPolicy.computerCardIsolation,
+            preferMicroVm: wsForCard?.isolationMode === 'microvm-luks2',
+          });
+          trackCard({ cardId: opened.cardId, mode: 'form', backend: opened.backend, url: opened.url, formReady: false });
+          return replyCard(200, {
+            ...opened,
+            host: remoteSignInLead(lead) ? 'hub' : 'lead',
+            viewerAvailable: true,
+            message: `Opened live form Computer card ${opened.cardId} (${opened.backend}) for ${opened.url} (streamed inline to the user).`,
+          });
+        }
+        const prepared = await computerCardOps.prepareBrowserCard({
+          url: body.url,
+          workspaceId,
+          computerCardIsolation: wsCardPolicy.computerCardIsolation,
+          preferMicroVm: wsForCard?.isolationMode === 'microvm-luks2',
+        });
+        trackCard({ cardId: prepared.cardId, mode: 'browser', backend: prepared.backend, url: prepared.url, formReady: false });
+        return replyCard(200, {
+          ...prepared,
+          host: remoteSignInLead(lead) ? 'hub' : 'lead',
+          viewerAvailable: true,
+          message: `Prepared inline Computer card ${prepared.cardId} (${prepared.backend}) for ${prepared.url} (will attach inline to your reply).`,
+        });
+      }
+
+      if (action === 'inspect') {
+        const result = await computerCardOps.inspectFormCard({ cardId: body.card_id, workspaceId });
+        return replyCard(200, result);
+      }
+
+      if (action === 'fill') {
+        if (isReadOnly) {
+          return replyCard(403, { ok: false, error: 'read_only_turn', message: 'Filling form fields is blocked in Read-only (Ask) mode.' });
+        }
+        const result = await computerCardOps.fillFormCard({ cardId: body.card_id, workspaceId, steps: body.steps });
+        if (result.ok) {
+          trackCard({ cardId: String(body.card_id), mode: 'form', formReady: true });
+        }
+        return replyCard(200, result);
+      }
+
+      if (action === 'navigate') {
+        if (isReadOnly) {
+          return replyCard(403, { ok: false, error: 'read_only_turn', message: 'Navigating an interactive form card is blocked in Read-only (Ask) mode.' });
+        }
+        const result = await computerCardOps.navigateFormCard({ cardId: body.card_id, workspaceId, url: body.url });
+        return replyCard(200, result);
+      }
+
+      if (action === 'screenshot') {
+        const result = await computerCardOps.screenshotFormCard({ cardId: body.card_id, workspaceId });
+        return replyCard(200, result);
+      }
+
+      if (action === 'status') {
+        const result = computerCardOps.cardStatus({
+          cardId: body.card_id || null,
+          workspaceId,
+          trackedCards: cap.run?.launchedComputerCards || cap.cards,
+        });
+        return replyCard(200, result);
+      }
+
+      if (action === 'close') {
+        const ownCard = cap.cards.some((c) => c.cardId === body.card_id)
+          || Boolean(cap.run?.launchedComputerCards?.some((c) => c.cardId === body.card_id));
+        if (isReadOnly && !ownCard) {
+          return replyCard(403, { ok: false, error: 'read_only_turn', message: "Cannot close another turn's Computer card in Ask mode." });
+        }
+        const result = await computerCardOps.closeCard({ cardId: body.card_id, workspaceId });
+        return replyCard(200, result);
+      }
+
+      return replyCard(400, { ok: false, error: 'invalid_action', message: `Unsupported computer-card action: ${action || '(empty)'}` });
+    } catch (err) {
+      return replyCard(err?.status || 500, {
+        ok: false,
+        error: err?.code || 'computer_card_error',
+        message: scrubSecrets(err?.message || 'Computer card operation failed.'),
+      });
+    }
   }
 
   async function handleBrowserTool(req, res, leadId) {
@@ -9218,38 +10486,12 @@ function createOwnedServer(options, stateDir, owner) {
     broadcast('state');
   }
 
-  // A request that names exactly one saved TEVault site by its own name ("check my
-  // mailforge campaigns" with app.mailforge.ai saved, "get the npm release out" with
-  // npmjs.com saved) resolves to that site. Generic host labels never count, and two
-  // different matches resolve nothing.
-  const WEAK_SITE_LABELS = new Set(['www', 'app', 'apps', 'mail', 'login', 'auth', 'accounts', 'account', 'dash',
-    'dashboard', 'my', 'web', 'api', 'm', 'secure', 'sso', 'id', 'signin', 'home', 'portal-login']);
-  async function savedSiteForRequest(lead, task) {
-    const words = new Set(String(task).toLowerCase().split(/[^a-z0-9-]+/).filter(word => word.length >= 3 && !SIGN_IN_STOP_WORDS.has(word)));
-    if (!words.size) return null;
-    const saved = await savedSitesFor(lead);
-    if (!Array.isArray(saved)) return null;
-    const hits = new Set();
-    for (const site of saved) {
-      const labels = site.split('.').slice(0, -1).filter(label => !WEAK_SITE_LABELS.has(label));
-      // The site's own name, or its common short form ('npm' for npmjs.com).
-      if (labels.some(label => words.has(label) || [...words].some(word => word.length >= 3 &&
-          label.startsWith(word) && label.length - word.length <= 2))) hits.add(site.replace(/^www\./, ''));
-    }
-    if (hits.size !== 1) return null;
-    const [host] = hits;
-    return saved.includes(host) ? host : 'www.' + host;
-  }
-
-  // Every user-entered /sign-in (and /reset-password) is answered by the hub with a card
-  // in the same response: never a model turn, never a refusal toast, never "enter /sign-in".
+  // Direct hub sign-in / password-recovery handler ONLY for explicit single-site commands,
+  // card actions, active sign-in follow-ups, structured subcommands, empty-history bare
+  // /sign-in, and /reset-password. Per D256/D261/D352, the hub NEVER parses /sign-in [USER PROMPT]
+  // for a site or intercepts user prompts with a kind:'site' website-picker card.
   async function hubSignIn(lead, text, request, opts = {}) {
     for (let i = 0; i < 20 && signInBusy.has(lead.id); i++) await new Promise(resolve => setTimeout(resolve, 150));
-    if (opts.originalTask && isWebsiteSignIn(text) && !signInSiteHints(opts.originalTask).length) {
-      const named = await savedSiteForRequest(lead, opts.originalTask);
-      const as = /\s+as\s+([\w.+@-]+)[.!]?$/i.exec(text)?.[1];
-      if (named) text = '/sign-in https://' + named + '/' + (as && accountName(as) ? ' as ' + as : '');
-    }
     const result = await handleWebsiteAccess(lead, text, request, opts);
     if (result.status < 300) return result;
     if (!state.leads.includes(lead) || !leadIsAvailable(lead) || !leadPlacementAllowed(lead) || result.status === 503) return result;
@@ -9334,10 +10576,11 @@ function createOwnedServer(options, stateDir, owner) {
           route: leadTurnRoute(lead), execMode: state.execMode,
           ...(grant ? { statusLine: grant.message } : remoteHold ? { statusLine: LEAD_REMOTE_STOP_HOLD } : {}),
         };
-        lead.queue = [...queue, item];
+        const nextQueue = insertLeadQueueItem(queue, item);
+        lead.queue = nextQueue;
         rollbacks.push(() => { lead.queue = queue; });
         if (remoteHold) scheduleLeadQueue(lead);
-        return { leadId: lead.id, queued: true, queueId: item.id, position: queue.length + 1,
+        return { leadId: lead.id, queued: true, queueId: item.id, position: nextQueue.indexOf(item) + 1,
           ...(item.statusLine ? { statusLine: item.statusLine } : {}) };
       }
       const result = { leadId: lead.id };
@@ -9572,8 +10815,8 @@ function createOwnedServer(options, stateDir, owner) {
             route: currentRoute,
             execMode: state.execMode,
           };
-          lead.queue = [...prevQueue, item];
-          const queuedOutcome = { ...routeReceipt, leadId: lead.id, queued: true, queueId: item.id, position: lead.queue.length };
+          lead.queue = insertLeadQueueItem(prevQueue, item);
+          const queuedOutcome = { ...routeReceipt, leadId: lead.id, queued: true, queueId: item.id, position: lead.queue.indexOf(item) + 1 };
           if (request.id) {
             state.messageReceipts = { ...prevReceipts, [request.id]: { signature: request.signature, accepted: queuedOutcome } };
           }
@@ -9733,10 +10976,6 @@ function createOwnedServer(options, stateDir, owner) {
       return sendJson(res, 403, {error: 'folder_not_attached'});
     if (primaryPath && !folders.some(folder => folder.computerId === computerId && folder.path === primaryPath))
       folders.push({computerId, path: primaryPath});
-    const rawKnowledgeMode = typeof body.knowledgeMode === 'string' ? body.knowledgeMode.trim().toLowerCase() : null;
-    if (rawKnowledgeMode !== null && !['isolated', 'host'].includes(rawKnowledgeMode)) {
-      return sendJson(res, 400, { ok: false, error: 'invalid_knowledge_mode', message: 'knowledgeMode must be "isolated" or "host".' });
-    }
     const rawIsolationMode = typeof body.isolationMode === 'string' ? body.isolationMode.trim().toLowerCase() : null;
     if (rawIsolationMode !== null && !ISOLATION_MODES.includes(rawIsolationMode)) {
       return sendJson(res, 400, { ok: false, error: 'invalid_isolation_mode', message: `isolationMode must be one of: ${ISOLATION_MODES.join(', ')}.` });
@@ -9747,39 +10986,59 @@ function createOwnedServer(options, stateDir, owner) {
     } catch (err) {
       return sendJson(res, err.status || 409, { ok: false, error: err.code || 'isolation_mode_refused', message: err.message });
     }
-    const nextFencedFolder = typeof body.fencedFolder === 'string' && body.fencedFolder.length <= 300 && !/[\r\n\0]/.test(body.fencedFolder)
-      ? body.fencedFolder : (existing?.fencedFolder || null);
+    const nextFencedFolder = (() => {
+      if (typeof body.fencedFolder !== 'string' || body.fencedFolder.length > 300 || /[\r\n\0]/.test(body.fencedFolder)) {
+        return existing?.fencedFolder || null;
+      }
+      const trimmed = body.fencedFolder.trim();
+      if (!trimmed) return existing?.fencedFolder || null;
+      if (path.isAbsolute(trimmed)) {
+        try {
+          const parentReal = fs.realpathSync(path.dirname(trimmed));
+          return path.join(parentReal, path.basename(trimmed));
+        } catch {}
+      }
+      return body.fencedFolder;
+    })();
     const nextIsolationMode = isolationBinding.mode;
     const isProtectedTier = nextIsolationMode === 'encrypted-folder' || nextIsolationMode === 'microvm-luks2';
-    // A fenced folder always keeps its own store. Otherwise an explicit operator choice wins; a protected tier only
-    // supplies the default (it used to force an EMPTY isolated store over an explicit host choice).
-    const nextKnowledgeMode = nextFencedFolder
-      ? 'isolated'
-      : (rawKnowledgeMode || existing?.knowledgeMode || (isProtectedTier ? 'isolated' : (existing ? workspaceKnowledgeMode(existing) : 'isolated')));
+    // Preserve existing legacy default for brand-new workspaces when neither preset nor knowledgeMode is provided:
+    // protected/fenced defaults to isolated, standard defaults to isolated unless operator chooses host/synced/preset.
+    const patchBody = { ...body };
+    if (!existing && patchBody.preset === undefined && patchBody.knowledgeMode === undefined && patchBody.policy?.knowledgeMode === undefined) {
+      patchBody.knowledgeMode = 'isolated';
+    }
+    let policyResult;
+    try {
+      policyResult = applyWorkspacePolicyPatch(existing, patchBody, {
+        fencedFolder: nextFencedFolder,
+        isolationMode: nextIsolationMode,
+      });
+    } catch (err) {
+      return sendJson(res, err.status || 400, { ok: false, error: err.code || 'invalid_workspace_policy', message: err.message });
+    }
     if (isProtectedTier) {
       registerProtectedWorkspace(stateDir, id, { mode: nextIsolationMode, label: name.trim().slice(0, 80) });
     }
-    const nextPasskeyPolicy = body.passkeySharing !== undefined
-      ? normalizeWorkspacePasskeyPolicy(body.passkeySharing)
-      : normalizeWorkspacePasskeyPolicy(existing?.passkeySharing);
+    const nextPasskeyPolicy = normalizeWorkspacePasskeyPolicy(policyResult.policy.passkeySharing);
     const entry = {
       ...existing,
       id,
       name: name.trim().slice(0, 80),
       path: primaryPath,
       folders,
-      ...(attachment && {folderScope: 'restricted'}),
+      folderScope: (attachment || policyResult.policy.folderAccess === 'workspace') ? 'restricted' : undefined,
       ...placement,
       defaultProvider,
       defaultModel,
       gitBranch,
       isGitRepo,
-      isolatedVault: typeof body.isolatedVault === 'boolean' ? body.isolatedVault : Boolean(existing?.isolatedVault),
+      ...policyResult.fields,
       passkeySharing: nextPasskeyPolicy,
       fencedFolder: nextFencedFolder,
-      knowledgeMode: nextKnowledgeMode,
       isolationMode: nextIsolationMode,
     };
+    if (entry.folderScope === undefined) delete entry.folderScope;
     return saveWorkspace(res, entry, id, { action: 'upsert', workspace: entry }, attachment);
   }
 
@@ -9992,8 +11251,15 @@ function createOwnedServer(options, stateDir, owner) {
     const { inflight, pendingTurns, parkedTurns, pendingWorkerResults, pendingGoalClear, pendingHandoffFrom, pendingRemoteStops, ...view } = lead;
     if (pendingRemoteStops?.some((stop) => !stop.stoppedAt)) view.remoteStopPending = true;
     const waits = (lead.queue || []).flatMap((item) => item.wait ? [item.wait] : []);
-    const workerResults = (lead.queue || []).flatMap((item) => item.opts?.workerResult
-      && !lead.messages.some((message) => message.id === item.userId) ? [item.opts.workerResult] : []);
+    const workerResults = (lead.queue || []).flatMap((item) => {
+      if (Array.isArray(item.opts?.workerResults) && item.opts.workerResults.length) {
+        return item.opts.workerResults.filter((wr) => wr?.workerId
+          && !lead.messages.some((message) => message.id === workerResultMessageId(wr.workerId)
+            || message.workerResultIds?.includes(wr.workerId)));
+      }
+      return item.opts?.workerResult && !lead.messages.some((message) => message.id === item.userId)
+        ? [item.opts.workerResult] : [];
+    });
     // Every busy turn supports steering: either natively in-place ('native') or by interrupting and launching immediately ('interrupt').
     const run = lead.status === 'working' ? activeRuns.get(lead.id) : null;
     const teciPol = currentTeciNodesPolicy(state);
@@ -10168,11 +11434,31 @@ function createOwnedServer(options, stateDir, owner) {
 
   // Knowledge for a turn that runs on a Connect computer: the lead's OWN workspace store, served on this hub through
   // the reverse-MCP mux. Returns transport call options; a resolution failure becomes a visible strict refusal.
-  function remoteTurnKnowledgeOptions(lead, remoteName) {
+  function remoteTurnKnowledgeOptions(lead, remoteName, { computerCardCapability = null } = {}) {
     const policy = remoteKnowledgePolicy(options.remoteKnowledgePolicy);
+    const wsObj = state.workspaces?.find((w) => w.id === lead?.workspaceId) || null;
+    const passkeyAllowed = passkeySharingManager.isWorkspacePasskeyAllowed(wsObj?.id || lead?.workspaceId || null);
+    let vaultScope = null;
+    try {
+      vaultScope = resolveWorkspaceVault({
+        stateDir,
+        workspaces: state.workspaces,
+        defaultWorkspaceId: state.defaultWorkspaceId,
+        workspaceId: lead?.workspaceId || null,
+        passkeyAllowed,
+      });
+    } catch {}
+    const vmStatus = wsObj ? microVmRuntime.getWorkspaceVmStatus(wsObj.id) : null;
+    const microVmPortalSocket = (vmStatus?.running && vmStatus.portalSocketPath) ? vmStatus.portalSocketPath : null;
     let built;
     try {
-      built = buildRemoteTurnMcpCatalog({ knowledgeScope: resolveLeadKnowledgeScope(lead), workspaceId: lead?.workspaceId || null });
+      built = buildRemoteTurnMcpCatalog({
+        knowledgeScope: resolveLeadKnowledgeScope(lead),
+        workspaceId: lead?.workspaceId || null,
+        computerCardCapability,
+        vaultScope,
+        microVmPortalSocket,
+      });
     } catch (err) {
       built = { ok: false, reason: `workspace_knowledge_failed:${String(err?.code || err?.message || err).slice(0, 80)}` };
     }
@@ -10221,9 +11507,18 @@ function createOwnedServer(options, stateDir, owner) {
     let workerPortalFence;
     if (localCli) {
       const wsObj = wsForWorker;
-      const isoDir = wsObj && (wsObj.isolatedVault || wsObj.fencedFolder || wsObj.isolationMode === 'encrypted-folder' || wsObj.isolationMode === 'microvm-luks2')
-        ? path.join(stateDir, 'vault', 'workspaces', wsObj.id)
-        : null;
+      const wsPolicy = resolveWorkspacePolicy(wsObj);
+      let workerVaultScope = { vaultDir: null, disabled: false };
+      try {
+        workerVaultScope = resolveWorkspaceVault({
+          stateDir,
+          workspaces: state.workspaces,
+          defaultWorkspaceId: state.defaultWorkspaceId,
+          workspaceId: wsObj?.id || lead?.workspaceId || null,
+          passkeyAllowed: workerPasskeyAllowed,
+        });
+      } catch {}
+      const isoDir = workerVaultScope.vaultDir || null;
       const vmStatus = wsObj ? microVmRuntime.getWorkspaceVmStatus(wsObj.id) : null;
       const vmSock = (vmStatus?.running && vmStatus.portalSocketPath)
         ? vmStatus.portalSocketPath
@@ -10243,17 +11538,22 @@ function createOwnedServer(options, stateDir, owner) {
       });
       if (attachLeadConnectors) {
         try {
+          const workerCompCap = mintComputerCardCapability({ lead, mode, workerId, actorKind: 'worker' });
           const cat = fleetHubBridge.ensureLeadMcpCatalog({
             leadId: `worker-${workerId}`,
             provider,
             cwd,
             mode: 'WORKER',
             isolatedVaultDir: isoDir,
+            vaultDisabled: Boolean(workerVaultScope.disabled),
             knowledgeScope,
             workspaceId: wsObj?.id || lead?.workspaceId || null,
             fencedFolder: wsObj?.fencedFolder || null,
             passkeyAllowed: workerPasskeyAllowed,
+            boardSharing: wsPolicy.boardSharing,
+            hostMcps: wsPolicy.hostMcps,
             microVmPortalSocket: vmSock,
+            computerCardCapability: workerCompCap,
           });
           env.TEHARNESS_MCP_CONFIG = cat.catalogPath;
         } catch {}
@@ -10314,9 +11614,18 @@ function createOwnedServer(options, stateDir, owner) {
     let leadPortalFence;
     if (localCli) {
       const wsObj = wsForLead;
-      const isoDir = wsObj && (wsObj.isolatedVault || wsObj.fencedFolder || wsObj.isolationMode === 'encrypted-folder' || wsObj.isolationMode === 'microvm-luks2')
-        ? path.join(stateDir, 'vault', 'workspaces', wsObj.id)
-        : null;
+      const wsLeadPolicy = resolveWorkspacePolicy(wsObj);
+      let leadVaultScope = { vaultDir: null, disabled: false };
+      try {
+        leadVaultScope = resolveWorkspaceVault({
+          stateDir,
+          workspaces: state.workspaces,
+          defaultWorkspaceId: state.defaultWorkspaceId,
+          workspaceId: wsObj?.id || lead.workspaceId || null,
+          passkeyAllowed: leadPasskeyAllowed,
+        });
+      } catch {}
+      const isoDir = leadVaultScope.vaultDir || null;
       const vmStatus = wsObj ? microVmRuntime.getWorkspaceVmStatus(wsObj.id) : null;
       const vmSock = (vmStatus?.running && vmStatus.portalSocketPath)
         ? vmStatus.portalSocketPath
@@ -10334,8 +11643,10 @@ function createOwnedServer(options, stateDir, owner) {
         knowledgeScope,
         microVmPortalSocket: vmSock,
       });
+      let leadComputerCardCap = null;
       if (attachLeadConnectors) {
         try {
+          leadComputerCardCap = mintComputerCardCapability({ lead, mode, run, actorKind: 'lead' });
           const teciMcpActive = Boolean(teciPol.apiActive && teciPol.effectiveNodes > 0);
           const cat = fleetHubBridge.ensureLeadMcpCatalog({
             leadId: lead.id,
@@ -10343,10 +11654,13 @@ function createOwnedServer(options, stateDir, owner) {
             cwd,
             mode,
             isolatedVaultDir: isoDir,
+            vaultDisabled: Boolean(leadVaultScope.disabled),
             knowledgeScope,
             workspaceId: wsObj?.id || lead.workspaceId || null,
             fencedFolder: wsObj?.fencedFolder || null,
             passkeyAllowed: leadPasskeyAllowed,
+            boardSharing: wsLeadPolicy.boardSharing,
+            hostMcps: wsLeadPolicy.hostMcps,
             teciApiEnabled: teciMcpActive && !privateWebsite,
             teciHubUrl: workerHubUrl,
             teciToken: teciMcpActive && !privateWebsite ? operatorGate.teciTokenFor(lead.id) : null,
@@ -10354,6 +11668,7 @@ function createOwnedServer(options, stateDir, owner) {
             activationPreset,
             fleetEnabled: fxSignal.fleetEnabled,
             microVmPortalSocket: vmSock,
+            computerCardCapability: leadComputerCardCap,
           });
           mcpEnv.TEHARNESS_MCP_CONFIG = cat.catalogPath;
         } catch {}
@@ -10377,7 +11692,20 @@ function createOwnedServer(options, stateDir, owner) {
       ? (armReach(lead, run, { here: reachHere, cwd, mode }) || {}) : {};
     const reachText = reachTextFor(lead, { here: reachHere, mode,
       placement: reachEnv.TEHARNESS_RUN_TOKEN ? 'local' : (reachHere === LOCAL_COMPUTER_ID ? 'marker' : 'ssh') });
-    const reachSuffix = reachText ? `\n\n${reachText}` : '';
+    const includeLocalCardGuide = state.execMode === 'live-cli' && !privateWebsite && (
+      reachHere !== LOCAL_COMPUTER_ID
+      || wsForLead?.isolationMode === 'microvm-luks2'
+      || (mode === 'ACT' && localCli && attachLeadConnectors && workerHubUrl && lead.provider !== 'custom' && leadParallelism !== 'off')
+    );
+    const cardGuide = includeLocalCardGuide
+      ? computerCardWorkflowGuidance({
+          hasMcp: Boolean(localCli && attachLeadConnectors && workerHubUrl),
+          remote: reachHere !== LOCAL_COMPUTER_ID,
+          mode,
+          microvm: Boolean(wsForLead?.isolationMode === 'microvm-luks2'),
+        })
+      : '';
+    const reachSuffix = [reachText, cardGuide].filter(Boolean).map((s) => `\n\n${s}`).join('');
     if (mode !== 'ACT') {
       const readEnv = { ...mcpEnv, ...reachEnv };
       return Object.keys(readEnv).length
@@ -10555,16 +11883,158 @@ function createOwnedServer(options, stateDir, owner) {
     return `worker_result_${workerId}`;
   }
 
+  function isAutomationCompletionQueueItem(item) {
+    return Boolean(item?.opts?.automationOrigin === 'worker-batch'
+      || item?.opts?.workerResult
+      || item?.opts?.fleetContractResult);
+  }
+
+  function isHumanPriorityQueueItem(item) {
+    const o = item?.opts || {};
+    return !item?.wait
+      && !isAutomationCompletionQueueItem(item)
+      && o.messageRole !== 'system'
+      && !o.schedulerRun
+      && !o.loopRun
+      && !o.goalTurn
+      && !o.reachRail;
+  }
+
+  function insertLeadQueueItem(queue, item) {
+    const list = Array.isArray(queue) ? queue : [];
+    if (!isHumanPriorityQueueItem(item)) return [...list, item];
+    const firstAutoIdx = list.findIndex((q) => isAutomationCompletionQueueItem(q));
+    if (firstAutoIdx < 0) return [...list, item];
+    return [...list.slice(0, firstAutoIdx), item, ...list.slice(firstAutoIdx)];
+  }
+
+  function isPureReachHandoffStub(text) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return false;
+    const lines = trimmed.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    return lines.length > 0 && lines.every((line) =>
+      /^\[TEHarness reach\]\s+Started on .+; its result follows as another worker result\.?$/i.test(line)
+    );
+  }
+
   function hasWorkerResult(lead, workerId) {
     const id = workerResultMessageId(workerId);
-    return lead.messages.some((message) => message.id === id)
-      || lead.queue.some((item) => item.userId === id);
+    if (Array.isArray(lead.suppressedWorkerResultIds) && lead.suppressedWorkerResultIds.includes(workerId)) return true;
+    if ((lead.messages || []).some((message) =>
+      message.id === id
+      || (Array.isArray(message.workerResultIds) && message.workerResultIds.includes(workerId))
+      || (Array.isArray(message.workerResults) && message.workerResults.some((w) => w?.workerId === workerId))
+    )) return true;
+    return (lead.queue || []).some((item) =>
+      item.userId === id
+      || (Array.isArray(item.opts?.workerResultIds) && item.opts.workerResultIds.includes(workerId))
+      || (Array.isArray(item.opts?.workerResults) && item.opts.workerResults.some((w) => w?.workerId === workerId))
+    );
+  }
+
+  function hasFleetContractResult(lead, contractId) {
+    const msgId = `fleet-contract-${contractId}`;
+    if ((lead.messages || []).some((m) =>
+      m.id === msgId
+      || (Array.isArray(m.fleetContractIds) && m.fleetContractIds.includes(contractId))
+      || (Array.isArray(m.fleetContractResults) && m.fleetContractResults.some((c) => c?.contractId === contractId))
+    )) return true;
+    return (lead.queue || []).some((q) =>
+      q.userId === msgId
+      || (Array.isArray(q.opts?.fleetContractIds) && q.opts.fleetContractIds.includes(contractId))
+      || (Array.isArray(q.opts?.fleetContractResults) && q.opts.fleetContractResults.some((c) => c?.contractId === contractId))
+    );
+  }
+
+  function formatAutomationBatchText(workerResults = [], fleetContractResults = []) {
+    const wList = Array.isArray(workerResults) ? workerResults : [];
+    const cList = Array.isArray(fleetContractResults) ? fleetContractResults : [];
+    const total = wList.length + cList.length;
+    if (total === 1 && wList.length === 1) {
+      const n = wList[0];
+      const verb = n.status === 'done' ? 'finished' : n.status;
+      const detail = n.summary || 'No output was recorded.';
+      return `Worker ${n.name} (${n.workerId}) ${verb}:\n\n<worker-result>\n${detail}\n</worker-result>\n\nFull output: ${n.resultCommand}${n.receiptId ? ` · receipt ${n.receiptId}` : ''}.`;
+    }
+    if (total === 1 && cList.length === 1) {
+      const c = cList[0];
+      const label = c.title ? ` "${scrubSecrets(c.title)}"` : '';
+      return `Fleet contract ${c.contractId}${label} ${c.status}:\n\n<fleet-contract-result>\n${c.summary}\n</fleet-contract-result>\n\nInspect full outcome via fleet_contract_inspect (contractId: ${c.contractId}).`;
+    }
+    const perItemCap = Math.min(WORKER_SUMMARY_LIMIT, Math.max(240, Math.floor(10_000 / Math.max(1, total))));
+    const headerParts = [];
+    if (wList.length) headerParts.push(`${wList.length} worker${wList.length === 1 ? '' : 's'}`);
+    if (cList.length) headerParts.push(`${cList.length} Fleet contract${cList.length === 1 ? '' : 's'}`);
+    const blocks = [];
+    const seenSummaries = new Map();
+    let idx = 0;
+    for (const n of wList) {
+      idx += 1;
+      const verb = n.status === 'done' ? 'finished' : n.status;
+      const rawDetail = n.summary || 'No output was recorded.';
+      const normKey = `w:${n.status}:${rawDetail.replace(/\s+/g, ' ').trim()}`;
+      const prevIdx = rawDetail !== 'No output was recorded.' ? seenSummaries.get(normKey) : undefined;
+      let detail;
+      if (prevIdx !== undefined) {
+        detail = `(Duplicate of [${prevIdx}/${total}]; inspect full output if needed.)`;
+      } else {
+        seenSummaries.set(normKey, idx);
+        detail = rawDetail.length > perItemCap ? `${rawDetail.slice(0, perItemCap - 1)}…` : rawDetail;
+      }
+      blocks.push(
+        `[${idx}/${total}] Worker ${n.name} (${n.workerId}) ${verb}:\n<worker-result>\n${detail}\n</worker-result>\nFull output: ${n.resultCommand}${n.receiptId ? ` · receipt ${n.receiptId}` : ''}.`
+      );
+    }
+    for (const c of cList) {
+      idx += 1;
+      const label = c.title ? ` "${scrubSecrets(c.title)}"` : '';
+      const rawDetail = c.summary || `Contract ${c.contractId} reached status ${c.status}.`;
+      const normKey = `c:${c.status}:${rawDetail.replace(/\s+/g, ' ').trim()}`;
+      const prevIdx = seenSummaries.get(normKey);
+      let detail;
+      if (prevIdx !== undefined) {
+        detail = `(Duplicate of [${prevIdx}/${total}]; inspect via fleet_contract_inspect if needed.)`;
+      } else {
+        seenSummaries.set(normKey, idx);
+        detail = rawDetail.length > perItemCap ? `${rawDetail.slice(0, perItemCap - 1)}…` : rawDetail;
+      }
+      blocks.push(
+        `[${idx}/${total}] Fleet contract ${c.contractId}${label} ${c.status}:\n<fleet-contract-result>\n${detail}\n</fleet-contract-result>\nInspect full outcome via fleet_contract_inspect (contractId: ${c.contractId}).`
+      );
+    }
+    return `Completed background batch (${headerParts.join(', ')}):\n\n${blocks.join('\n\n')}`;
+  }
+
+  function findCoalescableBatchItem(lead, route, execMode) {
+    const queue = lead.queue || [];
+    for (let i = queue.length - 1; i >= 0; i -= 1) {
+      const item = queue[i];
+      if (!isAutomationCompletionQueueItem(item) || item.wait) continue;
+      if (item.execMode && execMode && item.execMode !== execMode) continue;
+      if (route && item.route && routePlacementChanged(route, item.route)) continue;
+      return item;
+    }
+    return null;
   }
 
   function workerResultMessage(item) {
+    const opts = item.opts || {};
+    const kind = opts.workerResult ? 'worker-result' : (opts.fleetContractResult ? 'fleet-contract-result' : 'worker-result');
     return {
-      id: item.userId, role: 'system', kind: 'worker-result', workerResult: item.opts.workerResult,
-      text: item.text, at: item.at, queueId: item.id,
+      id: item.userId,
+      role: 'system',
+      kind,
+      automationOrigin: 'worker-batch',
+      ownerAuthority: false,
+      ...(opts.workerResult ? { workerResult: opts.workerResult } : {}),
+      ...(Array.isArray(opts.workerResults) ? { workerResults: opts.workerResults } : {}),
+      ...(Array.isArray(opts.workerResultIds) ? { workerResultIds: opts.workerResultIds } : {}),
+      ...(opts.fleetContractResult ? { fleetContractResult: opts.fleetContractResult } : {}),
+      ...(Array.isArray(opts.fleetContractResults) ? { fleetContractResults: opts.fleetContractResults } : {}),
+      ...(Array.isArray(opts.fleetContractIds) ? { fleetContractIds: opts.fleetContractIds } : {}),
+      text: item.text,
+      at: item.at,
+      queueId: item.id,
     };
   }
 
@@ -10572,7 +12042,50 @@ function createOwnedServer(options, stateDir, owner) {
     if (!lead || deletingLeads.has(lead.id) || !state.leads.includes(lead)) return;
     const status = workerStatus(lead, result).status;
     if (!result.dispatchSource || result.preview
-      || !isTerminalWorkerStatus(status) || hasWorkerResult(lead, result.id)) return;
+      || !isTerminalWorkerStatus(status)) return;
+
+    // Settle any mirrored Connect-lead toolEvent for this delegated worker before early returns.
+    const wkToolId = result?.id ? `wk_${result.id}` : null;
+    if (wkToolId) {
+      const activeRun = activeRuns.get(lead.id);
+      const targetMsgs = [];
+      if (activeRun?.assistantMsg) targetMsgs.push(activeRun.assistantMsg);
+      if (result.parentReplyId) {
+        const byId = (lead.messages || []).find((m) => m?.id === result.parentReplyId);
+        if (byId && !targetMsgs.includes(byId)) targetMsgs.push(byId);
+      }
+      let mirroredUpdated = false;
+      const wkSummary = scrubSecrets([result.error, result.output].filter(Boolean).join('\n').replace(/\s+/g, ' ').trim()).slice(0, 600);
+      for (const msg of targetMsgs) {
+        const ev = Array.isArray(msg?.toolEvents) ? msg.toolEvents.find((e) => e?.id === wkToolId) : null;
+        if (!ev || ev.status !== 'running') continue;
+        ev.status = status === 'done' ? 'done' : 'error';
+        ev.durationMs = Math.max(0, Date.now() - (Number(ev.startedAt) || Date.now()));
+        if (wkSummary) ev.output = wkSummary;
+        mirroredUpdated = true;
+      }
+      if (activeRun) {
+        if (activeRun.openTools instanceof Set && activeRun.openTools.delete(wkToolId)) {
+          mirroredUpdated = true;
+        }
+        if (Array.isArray(activeRun.openToolNames) && Array.isArray(activeRun.assistantMsg?.toolEvents)) {
+          activeRun.openToolNames = activeRun.assistantMsg.toolEvents
+            .filter((e) => e && (e.status === 'running' || e.status === 'pending') && e.name)
+            .map((e) => e.name);
+        }
+        if (mirroredUpdated && Array.isArray(activeRun.workerObj?.logs)) {
+          const elapsedTag = Number.isFinite(result.elapsedSec) ? ` (${result.elapsedSec}s)` : '';
+          activeRun.workerObj.logs.push(`[worker] ${result.id} ${status}${elapsedTag}`);
+          if (activeRun.workerObj.logs.length > 80) activeRun.workerObj.logs = activeRun.workerObj.logs.slice(-80);
+        }
+      }
+      if (mirroredUpdated) {
+        saveState();
+        broadcast('state');
+      }
+    }
+
+    if (hasWorkerResult(lead, result.id)) return;
 
     result.finishedAt ||= nowIso();
     const filename = workerResultFile(lead.id, result.id);
@@ -10586,7 +12099,33 @@ function createOwnedServer(options, stateDir, owner) {
       result.retainFullWorkerResult = true;
     }
 
-    const excerpt = scrubSecrets([result.error, workerReachRewrite(lead, result, result.output)].filter(Boolean).join('\n')).trim();
+    if (result.consumedInline && !legacyNotification) {
+      if (!Array.isArray(lead.suppressedWorkerResultIds)) lead.suppressedWorkerResultIds = [];
+      if (!lead.suppressedWorkerResultIds.includes(result.id)) {
+        lead.suppressedWorkerResultIds.push(result.id);
+        if (lead.suppressedWorkerResultIds.length > 200) {
+          lead.suppressedWorkerResultIds = lead.suppressedWorkerResultIds.slice(-200);
+        }
+      }
+      saveState();
+      return;
+    }
+
+    const reachRewrite = workerReachRewrite(lead, result, result.output);
+    const excerpt = scrubSecrets([result.error, reachRewrite.text].filter(Boolean).join('\n')).trim();
+    // SAB-FLT-01: Never queue or wake the lead for a pure reach handoff stub with no substantive evidence
+    // (when no active reach handoff fallback promise needs tracking).
+    if (!legacyNotification && !result.error && status === 'done' && reachRewrite.dispatches.length === 0 && isPureReachHandoffStub(excerpt)) {
+      if (!Array.isArray(lead.suppressedWorkerResultIds)) lead.suppressedWorkerResultIds = [];
+      if (!lead.suppressedWorkerResultIds.includes(result.id)) {
+        lead.suppressedWorkerResultIds.push(result.id);
+        if (lead.suppressedWorkerResultIds.length > 200) {
+          lead.suppressedWorkerResultIds = lead.suppressedWorkerResultIds.slice(-200);
+        }
+      }
+      saveState();
+      return;
+    }
     const summary = excerpt.length > WORKER_SUMMARY_LIMIT
       ? `${excerpt.slice(0, WORKER_SUMMARY_LIMIT - 1)}…` : excerpt;
     const notification = {
@@ -10598,48 +12137,188 @@ function createOwnedServer(options, stateDir, owner) {
       receiptId: result.receipt?.id || legacyNotification?.receiptId || null,
       finishedAt: result.finishedAt,
     };
-    const verb = status === 'done' ? 'finished' : status;
-    const detail = notification.summary || 'No output was recorded.';
-    const text = `Worker ${notification.name} (${result.id}) ${verb}:\n\n<worker-result>\n${detail}\n</worker-result>\n\nFull output: ${notification.resultCommand}${notification.receiptId ? ` · receipt ${notification.receiptId}` : ''}.`;
-    const id = workerResultMessageId(result.id);
-    lead.queue.push({
-      id, userId: id, text, at: nowIso(),
-      opts: { mode: lead.mode, model: lead.model, effort: lead.effort, savedSpeedTier: lead.speedTier, workerResult: notification,
-        ...(result.reachRouted ? { reachRail: Math.max(REACH_MAX_CONTINUATIONS, Number(result.reachRound) || 0) + 1 } : {}) },
-      route: result.parentRoute,
-      execMode: 'live-cli',
-    });
+    const nextReachRail = result.reachRouted ? Math.max(REACH_MAX_CONTINUATIONS, Number(result.reachRound) || 0) + 1 : null;
+    const reachGoalTurn = (result.reachRouted && lead.goal?.status === 'active' && lead.goal.mode === 'harness'
+      && !(lead.queue || []).some((item) => item.opts?.goalTurn?.goalId === lead.goal.id)
+      && lead.inflight?.opts?.goalTurn?.goalId !== lead.goal.id)
+      ? {
+          goalId: lead.goal.id,
+          mode: 'harness',
+          providerStyle: null,
+          transport: 'harness',
+          objective: lead.goal.objective,
+          turnNumber: (lead.goal.turnsCompleted || 0) + 1,
+          codexAction: null,
+          nativeSlash: false,
+        }
+      : null;
+    if (!legacyNotification && !result.error && reachRewrite.dispatches.length > 0) {
+      // Do not wake a full lead turn on an intermediate worker whose step was just handed off to
+      // another workstation; record it in history and let the routed worker's completion wake the lead.
+      // If every routed dispatch fails to start, fall back to waking the lead with the failure note.
+      const id = workerResultMessageId(result.id);
+      const handoffItem = {
+        id, userId: id, text: formatAutomationBatchText([notification], []), at: nowIso(),
+        opts: {
+          mode: lead.mode, model: lead.model, effort: lead.effort, savedSpeedTier: lead.speedTier,
+          automationOrigin: 'worker-batch',
+          ownerAuthority: false,
+          workerResult: notification,
+          workerResults: [notification],
+          workerResultIds: [result.id],
+          ...(nextReachRail !== null ? { reachRail: nextReachRail } : {}),
+          ...(reachGoalTurn ? { goalTurn: reachGoalTurn } : {}),
+        },
+        route: result.parentRoute,
+        execMode: 'live-cli',
+      };
+      lead.messages.push({ ...workerResultMessage(handoffItem), reachHandoffPending: true });
+      saveState();
+      broadcast('state');
+      Promise.allSettled(reachRewrite.dispatches.map((d) => d.promise)).then((settled) => {
+        if (closing || deletingLeads.has(lead.id) || !state.leads.includes(lead)) return;
+        const anyStarted = settled.some((entry) => entry.status === 'fulfilled' && entry.value?.out?.ok);
+        if (anyStarted) return;
+        const failLines = settled.map((entry) => {
+          const val = entry.status === 'fulfilled' ? entry.value : null;
+          const why = scrubSecrets(val?.out?.message || val?.out?.error || 'dispatch_failed');
+          return `[TEHarness reach] Could not start routed step on ${val?.targetName || 'target workstation'}: ${why}.`;
+        });
+        const failId = `${id}_reach_failed`;
+        if (lead.messages.some((m) => m.id === failId) || lead.queue.some((q) => q.userId === failId)) return;
+        const failNotification = { ...notification, summary: failLines.join('\n').slice(0, WORKER_SUMMARY_LIMIT) };
+        const failText = `Worker ${notification.name} (${result.id}) reach handoff failed:\n\n<worker-result>\n${failLines.join('\n')}\n</worker-result>\n\nFull output: ${notification.resultCommand}.`;
+        lead.queue.push({
+          id: failId, userId: failId, text: failText, at: nowIso(),
+          opts: {
+            mode: lead.mode, model: lead.model, effort: lead.effort, savedSpeedTier: lead.speedTier,
+            automationOrigin: 'worker-batch',
+            ownerAuthority: false,
+            workerResult: failNotification,
+            workerResults: [failNotification],
+            workerResultIds: [result.id],
+          },
+          route: result.parentRoute,
+          execMode: 'live-cli',
+        });
+        saveState();
+        scheduleLeadQueue(lead);
+      }).catch(() => {});
+      return;
+    }
+    const existing = findCoalescableBatchItem(lead, result.parentRoute, 'live-cli');
+    if (existing) {
+      const wList = Array.isArray(existing.opts?.workerResults)
+        ? existing.opts.workerResults
+        : (existing.opts?.workerResult ? [existing.opts.workerResult] : []);
+      const wIds = Array.isArray(existing.opts?.workerResultIds)
+        ? existing.opts.workerResultIds
+        : wList.map((w) => w?.workerId).filter(Boolean);
+      const cList = Array.isArray(existing.opts?.fleetContractResults)
+        ? existing.opts.fleetContractResults
+        : (existing.opts?.fleetContractResult ? [existing.opts.fleetContractResult] : []);
+      if (!wIds.includes(result.id)) {
+        wList.push(notification);
+        wIds.push(result.id);
+      }
+      existing.opts = {
+        ...existing.opts,
+        automationOrigin: 'worker-batch',
+        ownerAuthority: false,
+        workerResult: existing.opts?.workerResult || notification,
+        workerResults: wList,
+        workerResultIds: wIds,
+        ...(nextReachRail !== null ? { reachRail: Math.max(Number(existing.opts?.reachRail) || 0, nextReachRail) } : {}),
+        ...(reachGoalTurn && !existing.opts?.goalTurn ? { goalTurn: reachGoalTurn } : {}),
+      };
+      if (!existing.route && result.parentRoute) existing.route = result.parentRoute;
+      existing.text = formatAutomationBatchText(wList, cList);
+      existing.at = nowIso();
+    } else {
+      const id = workerResultMessageId(result.id);
+      const text = formatAutomationBatchText([notification], []);
+      lead.queue.push({
+        id, userId: id, text, at: nowIso(),
+        opts: {
+          mode: lead.mode, model: lead.model, effort: lead.effort, savedSpeedTier: lead.speedTier,
+          automationOrigin: 'worker-batch',
+          ownerAuthority: false,
+          workerResult: notification,
+          workerResults: [notification],
+          workerResultIds: [result.id],
+          ...(nextReachRail !== null ? { reachRail: nextReachRail } : {}),
+          ...(reachGoalTurn ? { goalTurn: reachGoalTurn } : {}),
+        },
+        route: result.parentRoute,
+        execMode: 'live-cli',
+      });
+    }
     saveState();
+    broadcast('state');
     scheduleLeadQueue(lead);
   }
 
-  // J2: Wake a lead between turns when a Fleet contract it submitted completes, using the same lead queue.
+  // J2 / SAB-FLT-01: Coalesce completed Fleet contracts into the same single pending automation batch wake.
   function deliverFleetContractCompletionToLead(ev) {
     if (!ev || !ev.leadId || !ev.contractId) return false;
     const lead = state.leads.find((l) => l.id === ev.leadId);
     if (!lead || deletingLeads.has(lead.id)) return false;
-    const msgId = `fleet-contract-${ev.contractId}`;
-    if (lead.messages.some((m) => m.id === msgId) || lead.queue.some((q) => q.userId === msgId)) return false;
+    if (hasFleetContractResult(lead, ev.contractId)) return false;
     const status = String(ev.status || 'completed');
     const detail = scrubSecrets(String(ev.summary || `Contract ${ev.contractId} reached status ${status}.`)).slice(0, WORKER_SUMMARY_LIMIT);
-    const label = ev.title ? ` "${scrubSecrets(ev.title)}"` : '';
-    const text = `Fleet contract ${ev.contractId}${label} ${status}:\n\n<fleet-contract-result>\n${detail}\n</fleet-contract-result>\n\nInspect full outcome via fleet_contract_inspect (contractId: ${ev.contractId}).`;
-    lead.queue.push({
-      id: msgId,
-      userId: msgId,
-      text,
-      at: nowIso(),
-      opts: {
-        mode: lead.mode,
-        model: lead.model,
-        effort: lead.effort,
-        savedSpeedTier: lead.speedTier,
-        fleetContractResult: { contractId: ev.contractId, status, summary: detail, title: ev.title || null },
-      },
-      ...(ev.parentRoute ? { route: ev.parentRoute } : {}),
-      execMode: state.execMode === 'preview' ? 'preview' : 'live-cli',
-    });
+    const entry = { contractId: ev.contractId, status, summary: detail, title: ev.title || null };
+    const execMode = state.execMode === 'preview' ? 'preview' : 'live-cli';
+    const existing = findCoalescableBatchItem(lead, ev.parentRoute || null, execMode);
+    if (existing) {
+      const wList = Array.isArray(existing.opts?.workerResults)
+        ? existing.opts.workerResults
+        : (existing.opts?.workerResult ? [existing.opts.workerResult] : []);
+      const cList = Array.isArray(existing.opts?.fleetContractResults)
+        ? existing.opts.fleetContractResults
+        : (existing.opts?.fleetContractResult ? [existing.opts.fleetContractResult] : []);
+      const cIds = Array.isArray(existing.opts?.fleetContractIds)
+        ? existing.opts.fleetContractIds
+        : cList.map((c) => c?.contractId).filter(Boolean);
+      if (!cIds.includes(ev.contractId)) {
+        cList.push(entry);
+        cIds.push(ev.contractId);
+      }
+      existing.opts = {
+        ...existing.opts,
+        automationOrigin: 'worker-batch',
+        ownerAuthority: false,
+        fleetContractResult: existing.opts?.fleetContractResult || entry,
+        fleetContractResults: cList,
+        fleetContractIds: cIds,
+      };
+      if (!existing.route && ev.parentRoute) existing.route = ev.parentRoute;
+      existing.text = formatAutomationBatchText(wList, cList);
+      existing.at = nowIso();
+    } else {
+      const msgId = `fleet-contract-${ev.contractId}`;
+      const text = formatAutomationBatchText([], [entry]);
+      lead.queue.push({
+        id: msgId,
+        userId: msgId,
+        text,
+        at: nowIso(),
+        opts: {
+          mode: lead.mode,
+          model: lead.model,
+          effort: lead.effort,
+          savedSpeedTier: lead.speedTier,
+          automationOrigin: 'worker-batch',
+          ownerAuthority: false,
+          fleetContractResult: entry,
+          fleetContractResults: [entry],
+          fleetContractIds: [ev.contractId],
+        },
+        ...(ev.parentRoute ? { route: ev.parentRoute } : {}),
+        execMode,
+      });
+    }
     saveState();
+    broadcast('state');
     scheduleLeadQueue(lead);
     return true;
   }
@@ -10725,11 +12404,17 @@ function createOwnedServer(options, stateDir, owner) {
     apiClient,
     instanceProviders,
     resolveModel,
+    inferProviderFromModel: (modelId) => inferProviderFromModel(modelId, instanceProviders),
     expandLocalPath,
     detectCliOnPath: detectCli,
     recordObservedMetrics,
     workerPromptSuffix: (lead, w) => {
-      const text = reachTextFor(lead, { placement: 'worker', here: w?.computerId || LOCAL_COMPUTER_ID, mode: w?.mode });
+      const text = reachTextFor(lead, {
+        placement: 'worker',
+        here: w?.computerId || LOCAL_COMPUTER_ID,
+        mode: w?.mode,
+        leafReach: w?.pinComputer === true && (w?.reachRouted === true || w?.reach === true),
+      });
       return text ? `\n\n${text}` : '';
     },
     recordRealOffloadOutcome,
@@ -10750,6 +12435,7 @@ function createOwnedServer(options, stateDir, owner) {
     approvalBroker,
     leadIsCurrent: (lead) => state.leads.includes(lead),
     isClosing: () => closing,
+    resolveCliCommand: (prov) => teloginsStore.getCliExecutableOverride?.(prov) || null,
     broadcast,
     fullSnapshot,
     store,
@@ -10760,9 +12446,10 @@ function createOwnedServer(options, stateDir, owner) {
     getTurnTimeoutSec: () => normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec),
     getSshCommand: () => options.sshCommand || 'ssh',
     availableSubscriptionVendors,
+    getWorkspaceAllowedAccountIds: allowedTeloginsIdsForWorkspace,
     buildHandoffContext,
     workerPlacementAllowed,
-    onWorkerTerminal: (lead, worker) => deliverWorkerResultToLead(state.leads.find((row) => row.id === lead.id), worker),
+    onWorkerTerminal: (lead, worker) => { revokeWorkerComputerCapabilities(worker?.id); deliverWorkerResultToLead(state.leads.find((row) => row.id === lead.id), worker); },
     getFleetPolicy: (targetLead) => targetLead ? getLeadFleetPolicy(targetLead) : fleetPolicy(state),
     getTeciNodesPolicy: () => currentTeciNodesPolicy(state),
     onTeciSlotReleased: () => { void runResourceSweep().catch(() => {}); },
@@ -10790,7 +12477,7 @@ function createOwnedServer(options, stateDir, owner) {
     discovery ??= await teloginsStore.discoverLocalClis();
     const byoLocalUrl = enabledByoUrl();
     const record = trackByoProbe(byoLocalUrl);
-    const probes = await probeAllDrivers({ discovery, localLlmUrl, byoLocalUrl, timeoutMs: 2500, signal: healthLifetime.signal });
+    const probes = await probeAllDrivers({ discovery, cliOverrides: teloginsStore.getCliOverrides?.(), localLlmUrl, byoLocalUrl, timeoutMs: 2500, signal: healthLifetime.signal });
     record(probes.ollama);
     return probes;
   }
@@ -10856,7 +12543,21 @@ function createOwnedServer(options, stateDir, owner) {
   const workerRestartVerifier = createWorkerRestartVerifier({
     getState: () => state,
     inspectLocalWorker: (id) => workerRunner.getActiveWorkerStatus(id),
-    inspectConnectWorker: (id) => activeConnectWorkers.get(id) || null,
+    inspectConnectWorker: (id) => {
+      const direct = activeConnectWorkers.get(id);
+      if (direct) return direct;
+      for (const run of activeRuns.values()) {
+        if (!run || run.cancelled) continue;
+        if (run.workerObj?.id === id && run.workerObj?.placement === 'connect') {
+          return {
+            cancelled: false,
+            contractId: run.workerObj.contractId || null,
+            kind: 'lead',
+          };
+        }
+      }
+      return null;
+    },
     retryWorker: async (lead, worker) => {
       if (closing || !leadIsAvailable(lead) || recoveriesRunning.has(worker.id) || workerRunner.isStoppingWorker(worker.id)) return;
       recoveriesRunning.add(worker.id);
@@ -10932,12 +12633,17 @@ function createOwnedServer(options, stateDir, owner) {
       }
       const grant = route.provider !== 'ollama' ? resources.admit({ computerId: LOCAL_COMPUTER_ID, kind: 'lead' }) : null;
       if (grant && !grant.ok) return { ok: false, error: grant.message };
-      const cwd = (state.leads || [])[0]?.workspace || process.cwd();
+      const cwd = resolveLocalProbeCwd((state.leads || [])[0]?.workspace || process.cwd());
+      const pickedDoc = teloginsStore.pickCliAccount?.(route.provider, null, LOCAL_COMPUTER_ID, { reserve: false }) || null;
+      const docProfileDir = pickedDoc?.account?.profileDir || null;
       const driver = createCliDriver(route.provider, {
+        ...(teloginsStore.getCliExecutableOverride?.(route.provider) ? { command: teloginsStore.getCliExecutableOverride(route.provider) } : {}),
         ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}),
         onSpawn: trackCli(`doctor:${crypto.randomUUID()}`),
         model: route.model,
         effort: route.effort || undefined,
+        configDir: route.provider === 'antigravity' ? undefined : (docProfileDir || undefined),
+        accountHome: route.provider === 'antigravity' ? (docProfileDir || undefined) : undefined,
         mode: 'READ',
         cwd,
       });
@@ -11018,15 +12724,21 @@ function createOwnedServer(options, stateDir, owner) {
     releaseCli,
     spillTarget = null,
   }) {
-    // Sign-in and scheduled/goal work never reaches the hosted TECI chat shortcut (goes to the real lead).
-    const allowTeciChat = !turn.opts.browserSignIn && !turn.opts.localWebsiteTask && !turn.opts.signInWorkflowPrompt &&
-      !turn.opts.schedulerRun && teciChatAllowed(lead, mode);
+    // Sign-in, Twin review, and synthetic/scheduled/goal turns never reach the hosted TECI chat shortcut (goes to the real lead).
+    const isSyntheticOrInternal = isInternalOrSyntheticLeadTurn(lead, turn.opts);
+    const effectiveRoutingPrompt = (typeof turn.opts.promptOverride === 'string' && turn.opts.promptOverride.trim())
+      ? turn.opts.promptOverride
+      : promptText;
+    const allowTeciChat = !isSyntheticOrInternal && !turn.opts.browserSignIn && !turn.opts.localWebsiteTask &&
+      !turn.opts.signInWorkflowPrompt && !turn.opts.schedulerRun && teciChatAllowed(lead, mode);
     // Strictly read-only, secret-scrubbed pre-turn workspace assist & post-turn verification:
     // keeps direct TECI chat answers strictly governed by allowTeciChat (D249: Ask-only, never 2 in a row),
     // while allowing non-intrusive quota-saver assist on Work (ACT) turns and eligible Ask turns.
-    const cleanPromptForAssistRisk = stripHubVaultGuidancePrefix(promptText);
+    const cleanPromptForAssistRisk = stripHubVaultGuidancePrefix(effectiveRoutingPrompt);
     const allowTeciAssist = Boolean(
-      !turn.opts.browserSignIn
+      !turn.opts.twinRun
+      && !lead?.twinOf
+      && !turn.opts.browserSignIn
       && !turn.opts.localWebsiteTask
       && !turn.opts.signInWorkflowPrompt
       && (mode === 'ACT' || allowTeciChat || Boolean(turn.opts.schedulerRun))
@@ -11113,6 +12825,7 @@ function createOwnedServer(options, stateDir, owner) {
     // Where a tool call falls among the responses the turn has written so far (clients draw the call there).
     const responseSegmentNow = () => splitResponseSegments(assistantMsg.text).length;
     const turnMessages = [assistantMsg];
+    let turnRunRef = null;
 
     const finalizeLive = ({
       ok,
@@ -11244,7 +12957,7 @@ function createOwnedServer(options, stateDir, owner) {
       const vaultCardRequest = !vaultRequest && ok && state.execMode === 'live-cli' ? takeVaultCard(replyText) : null;
       const signInBlocker = ok && !parked && !stoppedOnLimit && !refused && !vaultRequest && !vaultCardRequest &&
         state.execMode === 'live-cli' && lead.messages.some(m => m.id === userId && m.role === 'user') &&
-        ((turn.opts.formCompletionWorkflow && formSignInBlocker(replyText)) || takeVaultPrompt(replyText.trimEnd().replace(/(^|\n)\[TEHarness sign-in: ([a-z0-9.-]+)\][ \t]*$/i, '$1[TEVault login: $2]')));
+        (((turn.opts.formCompletionWorkflow || turn.opts.signInWorkflowPrompt) && formSignInBlocker(replyText)) || takeVaultPrompt(replyText.trimEnd().replace(/(^|\n)\[TEHarness sign-in: ([a-z0-9.-]+)\][ \t]*$/i, '$1[TEVault login: $2]')));
       const reachRail = ok && !parked && !stoppedOnLimit && !refused && !signInBlocker && !vaultRequest && !vaultCardRequest
         && !browserFlow && !turn.opts.browserSignIn && state.execMode === 'live-cli'
         ? planReachRail({ lead, turn, assistantMsg, workerObj, replyText, promptText, mode,
@@ -11304,12 +13017,16 @@ function createOwnedServer(options, stateDir, owner) {
           const usedEff = workerObj.effort || lead.effort || '';
           assistantMsg.routeBadge = `${TE_ORCH_LABEL} · ${assistantMsg.providerLabel || assistantMsg.provider}${assistantMsg.modelLabel ? ` · ${assistantMsg.modelLabel}` : ''}${usedEff ? ` · ${usedEff}` : ''}`;
         }
-        teOrch?.afterTurn(lead, {
-          promptChars: String(promptText || '').length,
-          replyChars: String(replyText || '').length,
-          inputTokens: Number(usage?.inputTokens || 0),
-          ok: Boolean(ok),
-        });
+        try {
+          teOrch?.afterTurn(lead, {
+            promptChars: String(promptText || '').length,
+            replyChars: String(replyText || '').length,
+            inputTokens: Number((cliUsage || assistantMsg.usage)?.inputTokens || 0),
+            ok: Boolean(ok),
+          });
+        } catch (err) {
+          console.error('[te-orch] afterTurn error:', err?.message || err);
+        }
       }
       if (reason === 'time_limit') assistantMsg.turnStatus = 'stopped: turn time limit';
       if (providerWaitTimeout) {
@@ -11347,6 +13064,7 @@ function createOwnedServer(options, stateDir, owner) {
           ? 'stopped: subscription limit reached'
           : (refused ? 'safety-refusal-halted' : (ok ? `fc_${workerId} · verified ✓` : `fc_${workerId} · failed`)),
       };
+      const activeTurnRun = activeRuns.get(lead.id) || turnRunRef || null;
       assistantMsg.text = withApprovalNotices(vaultRequest?.text ?? vaultCardRequest?.text ?? (reachRail ? reachRail.text : replyText), assistantMsg);
       if (vaultRequest) {
         assistantMsg.vaultLoginSite = vaultRequest.site;
@@ -11354,10 +13072,54 @@ function createOwnedServer(options, stateDir, owner) {
       } else if (vaultCardRequest) {
         assistantMsg.vaultCard = vaultCardRequest.card;
         assistantMsg.vaultCardWorkspaceId = executionLead.workspaceId || null;
+      } else if (activeTurnRun?.launchedVaultLogin?.site) {
+        assistantMsg.vaultLoginSite = activeTurnRun.launchedVaultLogin.site;
+        assistantMsg.vaultLoginWorkspaceId = activeTurnRun.launchedVaultLogin.workspaceId || executionLead.workspaceId || null;
+      } else if (activeTurnRun?.launchedVaultCard?.card) {
+        assistantMsg.vaultCard = activeTurnRun.launchedVaultCard.card;
+        assistantMsg.vaultCardWorkspaceId = activeTurnRun.launchedVaultCard.workspaceId || executionLead.workspaceId || null;
       }
+      // Post-turn scoped Knowledge sync for 'synced' workspaces so allowlisted project updates push back to Host Knowledge cleanly.
+      try {
+        const wsAfterTurn = state.workspaces?.find((w) => w.id === executionLead.workspaceId) || null;
+        if (wsAfterTurn && workspaceKnowledgeMode(wsAfterTurn) === 'synced') {
+          const kbDir = path.join(path.resolve(stateDir), 'knowledge', 'workspaces', wsAfterTurn.id);
+          const hostCfg = defaultHostKnowledgeConfig();
+          if (hostCfg && fs.existsSync(kbDir)) {
+            syncScopedWorkspaceKnowledge({
+              workspaceDir: kbDir,
+              hostConfigFile: hostCfg,
+              inheritGlobalRules: (wsAfterTurn.policy?.knowledgeInheritGlobalRules ?? wsAfterTurn.knowledgeInheritGlobalRules) !== false,
+              syncProjects: wsAfterTurn.policy?.knowledgeSyncProjects ?? wsAfterTurn.knowledgeSyncProjects ?? [],
+              workspaceName: wsAfterTurn.name || wsAfterTurn.id,
+            });
+          }
+        }
+      } catch {}
       // /sign-in [USER PROMPT]: the lead decided the website; the hub itself opens
       // the Computer card, fills the saved TEVault login and resumes the request.
       // A resumed turn falls back to the manual card so a repeated blocker cannot loop.
+      const openComputerDirective = (!signInBlocker && !vaultRequest && !vaultCardRequest && !parked && !stoppedOnLimit && !refused && ok)
+        ? takeComputerOpenDirective(assistantMsg.text)
+        : null;
+      if (openComputerDirective) {
+        assistantMsg.text = openComputerDirective.text;
+      }
+      const launchedCards = (!signInBlocker && !vaultRequest && !vaultCardRequest && !parked && !stoppedOnLimit && !refused && Array.isArray(activeTurnRun?.launchedComputerCards))
+        ? activeTurnRun.launchedComputerCards
+        : [];
+      if (launchedCards.length) {
+        const lastLaunched = launchedCards.at(-1);
+        const tailLine = String(assistantMsg.text || '').trimEnd().split('\n').at(-1) || '';
+        if (lastLaunched?.cardId && !/^\[TEHarness computer: [a-f0-9]{32}\][ \t]*$/.test(tailLine)) {
+          assistantMsg.text = (String(assistantMsg.text || '').trimEnd() ? String(assistantMsg.text).trimEnd() + '\n' : '')
+            + `[TEHarness computer: ${lastLaunched.cardId}]`;
+        }
+        if (lastLaunched?.formReady) assistantMsg.formCompletionReady = true;
+        if (activeTurnRun?.launchedSignInCard && !assistantMsg.signInCard) {
+          assistantMsg.signInCard = activeTurnRun.launchedSignInCard;
+        }
+      }
       const autoSignInCard = Boolean(signInBlocker && turn.opts.signInWorkflowPrompt && !turn.opts.browserSignIn && !turn.opts.localWebsiteTask &&
         hubCardSignIn(lead));
       if (turn.opts.formCompletionWorkflow && !signInBlocker && ok) {
@@ -11422,6 +13184,9 @@ function createOwnedServer(options, stateDir, owner) {
         }
       }
 
+      if (!waitingForSignIn && !parked && !stoppedOnLimit && lead.signInWorkflow?.phase === 'waiting' && !lead.signInWorkflow.messageId && !lead.signInWorkflow.cardId) {
+        lead.signInWorkflow = null;
+      }
       lead.status = waitingForSignIn ? 'waiting-for-sign-in' : 'ready';
       if (state.activeLeadId !== lead.id) {
         lead.unread = (lead.unread || 0) + 1;
@@ -11459,18 +13224,20 @@ function createOwnedServer(options, stateDir, owner) {
         lead.queue = [{ ...receipt, text: prompt, wait: parked }, ...lead.queue];
       }
       const goalLoopFollowup = settleLeadGoalAndLoop(lead, turn, assistantMsg, {
-        ok, parked, refused, reason, providerGoalStatus,
+        ok, parked, refused, reason, providerGoalStatus, hasPendingReach: Boolean(reachRail?.hasPendingReach),
       });
       finishLeadTurn(lead, { durable: true });
       goalLoopFollowup.afterFinish();
       reachRail?.afterFinish();
       if (autoSignInCard) openBlockerSignInCard(lead, assistantMsg, turn.opts.formCompletionSourceId || userId, { formCompletion: Boolean(turn.opts.formCompletionWorkflow) });
       else if (signInBlocker) void refineBlockerCard(lead, assistantMsg).catch(() => {});
+      else if (openComputerDirective) void prepareOpenComputerForMessage(lead, assistantMsg, openComputerDirective).catch(() => {});
     };
 
     if ((turn.opts.browserSignIn || turn.opts.localWebsiteTask) &&
-        (!browserProviders.has(lead.provider) || (lead.computerId || 'local') !== 'local' ||
-          (turn.opts.browserSignIn && lead.signInWorkflow?.id !== turn.opts.browserSignIn))) {
+        (!browserProviders.has(lead.provider)
+          || (turn.opts.browserSignIn ? (lead.computerId || 'local') !== 'local' : !canContinueWebsiteTask(lead))
+          || (turn.opts.browserSignIn && lead.signInWorkflow?.id !== turn.opts.browserSignIn))) {
       finalizeLive({ ok: false, text: 'Use the original local Work lead for this browser request.' });
       return;
     }
@@ -11536,7 +13303,8 @@ function createOwnedServer(options, stateDir, owner) {
           return interruptLead(lead, reason, { cause: 'stall' });
         },
       };
-      registerLeadRun(lead.id, runRecord);
+      turnRunRef = runRecord;
+    registerLeadRun(lead.id, runRecord);
 
       if (cp.kind === 'custom-cli') attachLeadHeartbeat(runRecord);
 
@@ -11680,9 +13448,7 @@ function createOwnedServer(options, stateDir, owner) {
         ? 'Form completion requests never go to the hosted TECI API. Send /form-completion to a Claude, Codex, Grok or Antigravity Work lead.'
         : turn.opts.signInWorkflowPrompt
         ? 'Sign-in requests never go to the hosted TECI API. Send /sign-in to a Claude, Codex, Grok or Antigravity Work lead.'
-        : mode === 'READ'
-        ? 'The previous reply used TECI. Select another provider for this turn.'
-        : 'TECI chat replies are available in Ask mode. Select a Work provider to continue.';
+        : 'This interactive workflow cannot run on the hosted TECI API. Select a Claude, Codex, Grok or Antigravity lead to continue.';
       finalizeLive({ ok: false, fallbackNote: detail, text: detail });
       return;
     }
@@ -11717,7 +13483,7 @@ function createOwnedServer(options, stateDir, owner) {
           if (teciRun.cancelled || closing) return;
           const teciEffort = normalizeTeciEffort(effort, resolvedModel?.defaultEffort || TECI_DEFAULT_EFFORT);
           const res = await apiClient.complete({
-            messages: [{ role: 'user', content: effectivePrompt }],
+            messages: [{ role: 'user', content: stripHubVaultGuidancePrefix(effectivePrompt) }],
             maxTokens: 4096,
             effort: teciEffort,
             mode,
@@ -11812,7 +13578,7 @@ function createOwnedServer(options, stateDir, owner) {
 
     if (isRemote && !remoteComputer) {
       // First-class direct lead execution on a ToolsEnabled Connect workstation.
-      if (lead.provider === 'ollama' || lead.provider === 'teci') {
+      if (lead.provider === 'ollama') {
         finalizeLive({
           ok: false,
           fallbackNote: 'BYO Local / Ollama runs only on This computer.',
@@ -11825,6 +13591,7 @@ function createOwnedServer(options, stateDir, owner) {
         driver: null,
         timers: new Set(),
         openTools: new Set(),
+        openToolNames: [],
         awaitingFirstOutput: true,
         providerWait: null,
         workerObj,
@@ -11841,11 +13608,6 @@ function createOwnedServer(options, stateDir, owner) {
           return interruptLead(lead, reason, { cause: 'stall' });
         },
       };
-      // The provider CLI runs on the Connect computer, so this hub cannot sample its process the way
-      // attachLeadHeartbeat samples a local CLI. The remote runtime keeps the contract in progress only
-      // while its worker for it is running and ends the contract when that worker exits, so a recent
-      // answer saying "still running" is this run's heartbeat. Contract revisions do not change while a
-      // CLI works, so revision changes alone made every turn longer than the stall threshold look silent.
       connectRun.refreshHeartbeat = async () => {
         if (connectRun.cancelled) return false;
         if (connectRun.remoteAliveAt && Date.now() - connectRun.remoteAliveAt <= CONNECT_REMOTE_ALIVE_WINDOW_MS) {
@@ -11856,6 +13618,7 @@ function createOwnedServer(options, stateDir, owner) {
       // Record connectRecoveryOf before any async lookup so a second hub restart still finds the original contract.
       const recoveredConnectWorker = savedConnectWorkerForMessage(lead, assistantMsg.resumedFromMessageId, { requireRestart: true, exclude: workerObj });
       if (recoveredConnectWorker) workerObj.connectRecoveryOf = recoveredConnectWorker.id;
+      turnRunRef = connectRun;
       registerLeadRun(lead.id, connectRun);
       (async () => {
         const connectComp = await resolveConnectWorkerComputer(computerId);
@@ -11934,20 +13697,67 @@ function createOwnedServer(options, stateDir, owner) {
         }
         const currentMsg = lead.messages.find((row) => row.id === (resume?.wait.userId || userId));
         const priorMsgs = currentMsg ? lead.messages.slice(0, lead.messages.indexOf(currentMsg)) : [];
-        const priorContext = priorMsgs.length > 0
-          ? buildHandoffContext({ ...lead, messages: priorMsgs }, remoteName, CONNECT_HANDOFF_OPTS)
-          : '';
+        let savedConnectThread = (!spillTarget
+          && lead.cliSession?.computerId === computerId
+          && lead.cliSession?.provider === lead.provider
+          && lead.cliSession?.cwd === folder
+          && typeof lead.cliSession?.threadId === 'string'
+          && lead.cliSession.threadId.trim())
+          ? lead.cliSession.threadId.trim()
+          : null;
+        let retriedCorruptedConnectSession = false;
         // A /form-completion (or other sign-in workflow) turn sends its workflow prompt, and a
         // hub follow-up (such as reach-rail) sends its promptOverride, not only the system label.
         const connectRequest = (turn.opts?.signInWorkflowPrompt || turn.opts?.formCompletionWorkflow) && effectivePrompt
           ? effectivePrompt
           : (typeof turn.opts.promptOverride === 'string' && turn.opts.promptOverride.trim() ? turn.opts.promptOverride : promptText);
-        const turnObjective = priorContext
-          ? `${priorContext}\n\nLatest user request:\n${connectRequest}`
-          : connectRequest;
-        const contractEffort = ['low', 'medium', 'high', 'xhigh'].includes(String(effort || '').toLowerCase())
-          ? String(effort).toLowerCase()
-          : 'high';
+        const connectLeadingSlash = Boolean(
+          turn.opts?.nativeSlash
+          || turn.opts?.goalTurn?.nativeSlash
+          || /^\/(?:swarm|goal|plan)\b/i.test(String(connectRequest || '').trim())
+        );
+        const connectNativeSlash = (!turn.opts?.goalTurn && !turn.opts?.signInWorkflowPrompt && !turn.opts?.formCompletionWorkflow && !spillTarget && !resume && (turn.opts?.nativeSlash || String(connectRequest || '').trim().startsWith('/')))
+          ? nativeCommands.resolveForProvider(lead.provider, String(connectRequest || '').trim())
+          : null;
+        if (lead.provider === 'antigravity' && connectNativeSlash && !connectNativeSlash.empty && connectNativeSlash.name.toLowerCase() === 'compact') {
+          clearLeadRun(lead.id, connectRun);
+          if (!savedConnectThread && priorMsgs.length === 0) {
+            finalizeLive({
+              ok: true,
+              routeBadge: `${remoteName} · ToolsEnabled Connect`,
+              text: 'No saved Antigravity conversation exists on this lead yet to compact.',
+            });
+            return;
+          }
+          const prevThread = savedConnectThread;
+          lead.cliSession = null;
+          lead.cliSessionId = null;
+          lead.threadId = null;
+          lead.agyCumulativeUsage = null;
+          finalizeLive({
+            ok: true,
+            routeBadge: `${remoteName} · ToolsEnabled Connect`,
+            text: prevThread
+              ? `Compacted Antigravity conversation \`${prevThread}\` on **${remoteName}** (reset remote session to bounded context summary for the next turn).`
+              : `Compacted Antigravity context on **${remoteName}** for the next turn.`,
+          });
+          return;
+        }
+        const buildConnectObjective = (thread) => {
+          const ctx = (!thread && priorMsgs.length > 0)
+            ? buildHandoffContext({ ...lead, messages: priorMsgs }, remoteName, CONNECT_HANDOFF_OPTS)
+            : '';
+          return ctx
+            ? (connectLeadingSlash
+              ? `${connectRequest}\n\n---\nPrior conversation context:\n${ctx}`
+              : `${ctx}\n\nLatest user request:\n${connectRequest}`)
+            : connectRequest;
+        };
+        let turnObjective = buildConnectObjective(savedConnectThread);
+        const rawLeadEffort = String(effort || '').trim().toLowerCase();
+        const contractEffort = ['low', 'medium', 'high', 'xhigh'].includes(rawLeadEffort)
+          ? rawLeadEffort
+          : (['max', 'ultra'].includes(rawLeadEffort) ? 'xhigh' : 'high');
         const launch = connectLaunchModel(lead.provider, resolvedModel.id, contractEffort);
         let contractId = null;
         const cancelActiveConnectTurnById = async (id, reason) => {
@@ -12040,8 +13850,12 @@ function createOwnedServer(options, stateDir, owner) {
             // The recovered turn runs elsewhere: the old contract must not keep working unobserved.
             void cancelOrphanedConnectTurn(lead, priorWorker, 'Recovered turn moved to another computer').catch(console.error);
             priorWorker.connectRecoveredBy = workerObj.id;
+            workerObj.resumedFromWorkerId = priorWorker.id;
+            workerObj.continuedFromWorkerId = priorWorker.id;
           } else if (priorContract) {
             priorWorker.connectRecoveredBy = workerObj.id;
+            workerObj.resumedFromWorkerId = priorWorker.id;
+            workerObj.continuedFromWorkerId = priorWorker.id;
             const saved = await inspectSavedConnectContract({
               useDirect: useDirectTransport,
               transport: directTransport,
@@ -12093,12 +13907,19 @@ function createOwnedServer(options, stateDir, owner) {
           }
 
           const knowledgeSkipNotes = [];
+          let connectModelOverride = null;
+          let retriedConnectModelCapacity = false;
+          let retriedTransientConnectError = false;
           for (let attemptIdx = 0; attemptIdx < connectProviderQueue.length; attemptIdx += 1) {
             if (connectRun.cancelled || closing) return;
             const activeProvider = connectProviderQueue[attemptIdx];
             const isFallback = activeProvider !== lead.provider;
-            const activeModel = isFallback ? resolveModel(activeProvider, null) : resolvedModel;
-            const activeLaunch = isFallback ? connectLaunchModel(activeProvider, activeModel.id, contractEffort) : launch;
+            const activeModel = isFallback
+              ? resolveModel(activeProvider, null)
+              : (connectModelOverride || resolvedModel);
+            const activeLaunch = (isFallback || connectModelOverride)
+              ? connectLaunchModel(activeProvider, activeModel.id, contractEffort)
+              : launch;
             const activeProvMeta = instanceProviders[activeProvider] || prov;
             let activeIdempotencyKey = `th-lead-${lead.id}-${assistantMsg.id}-${attemptIdx}-${Date.now()}`;
             if (isFallback) {
@@ -12114,6 +13935,7 @@ function createOwnedServer(options, stateDir, owner) {
             let cObj = {};
             let pendingMcpRun = null;
             let submitMcpRunId = null;
+            let resumeConnectThread = null;
             // A failed provider's Knowledge run is over; the next provider gets its own.
             if (workerObj.mcpRunId) {
               stopConnectRunKnowledge(workerObj);
@@ -12127,19 +13949,67 @@ function createOwnedServer(options, stateDir, owner) {
               workerObj.logs.push(`[connect] Reattached to ${cObj.contractId} on ${remoteName} after the hub restart (${reattach.unreachable ? 'not answering yet' : cObj.status || 'in_progress'}).${reattach.knowledgeNote || ''}`);
               reattach = null;
             } else if (useDirectTransport) {
+              let connectTurnObjective = turnObjective;
+              if (!turn.opts.browserSignIn && !turn.opts.signInHubCard) {
+                const connectKbScope = resolveLeadKnowledgeScope(lead);
+                const wsObjForConnectOverlay = state.workspaces.find((w) => w.id === lead.workspaceId) || null;
+                const connectOverlayContext = {
+                  leadId: lead.id,
+                  leadName: lead.name || lead.id,
+                  workspaceId: lead.workspaceId || null,
+                  workspaceName: wsObjForConnectOverlay?.name || null,
+                  cwd: folder,
+                  provider: activeProvider,
+                  model: activeLaunch.model || activeModel.id || lead.model || null,
+                  mode,
+                  effort: activeLaunch.effort || contractEffort || null,
+                  parallelism: getLeadFleetMode(lead),
+                  isolatedKnowledge: Boolean(connectKbScope?.isolated),
+                  isFirstTurn: priorMsgs.length === 0,
+                  isRecovery: Boolean(resume || isFallback),
+                  isRemote: true,
+                  spilled: Boolean(spillTarget),
+                  computerId,
+                  computerName: remoteName,
+                  promptText: connectRequest,
+                  hubUrl: null,
+                };
+                const connectOverlayStatic = prepareRuntimeOverlayStatic({
+                  stateDir,
+                  explicitPath: options.runtimeOverlayPath,
+                  context: connectOverlayContext,
+                  baseHooks: null,
+                  nodePath: process.execPath,
+                  accessPath,
+                });
+                if (connectOverlayStatic.active) {
+                  const connectOverlayTurn = await resolveRuntimeOverlayTurnAsync(connectOverlayStatic, connectOverlayContext, { stateDir, accessPath }).catch(() => null);
+                  if (connectRun.cancelled || closing) return;
+                  if (connectOverlayTurn) {
+                    connectTurnObjective = connectLeadingSlash
+                      ? [
+                          turnObjective,
+                          connectOverlayTurn.promptPrefix,
+                          connectOverlayTurn.promptSuffix,
+                        ].filter((part) => typeof part === 'string' && part.trim()).join('\n\n')
+                      : applyOverlayToPrompt(turnObjective, connectOverlayTurn);
+                  }
+                }
+              }
+              resumeConnectThread = (!isFallback && savedConnectThread) ? { threadId: savedConnectThread } : null;
               const directContract = buildConnectDirectLeadContract({
-                objective: turnObjective,
+                objective: connectTurnObjective,
                 computerId: connectComp.computerId,
                 provider: activeProvider,
                 model: activeLaunch.model,
                 effort: activeLaunch.effort,
                 mode,
                 folder,
+                session: resumeConnectThread,
               });
-              applyContractReach(directContract, reachTextFor(lead, { placement: 'connect', here: computerId, mode }));
-              // Knowledge: the lead's own workspace store over reverse-MCP. A Connect runtime that cannot carry MCP
-              // for this provider (Windows Gemini/Antigravity) is skipped visibly under strict policy, never run blind.
-              const knowledgeOpts = remoteTurnKnowledgeOptions(lead, remoteName);
+              // Knowledge + hub-bridged Computer Card + Workers + Workstations MCP over reverse-MCP (zero hub secrets cross to the peer).
+              const connectComputerCap = mintComputerCardCapability({ lead, mode, run: connectRun, actorKind: 'lead' });
+              const knowledgeOpts = remoteTurnKnowledgeOptions(lead, remoteName, { computerCardCapability: connectComputerCap });
               const reverseMcpCapabilities = connectReverseMcpCapabilities(connectComp);
               const capable = knowledgeCapableOnConnect(activeProvider, connectComp.platform, { reverseMcpCapabilities });
               if (!capable.ok) {
@@ -12152,6 +14022,66 @@ function createOwnedServer(options, stateDir, owner) {
                 delete knowledgeOpts.workerMcpCatalog;
                 delete knowledgeOpts.workerMcpScope;
               }
+              // Item 4: expose hub-side `teharness-workers` MCP over the same reverse-MCP mux for
+              // remote Connect ACT turns (when Fleet is not off), keeping TEHARNESS_HUB_URL /
+              // TEHARNESS_LEAD_ID / TEHARNESS_RUN_TOKEN strictly on the hub and clearing at turn end.
+              connectRun.workerRunToken = null;
+              let workersNote = '';
+              if (knowledgeOpts.workerMcpCatalog && workerHubUrl && state.execMode === 'live-cli'
+                && mode === 'ACT' && !turn.opts?.browserSignIn && getLeadFleetPolicy(lead).mode !== 'off') {
+                const mintedToken = `thrun_${crypto.randomBytes(32).toString('base64url')}`;
+                const resolvedLocalLeadDir = reachLocalCwd(lead);
+                const hubWorkerCwd = (resolvedLocalLeadDir && fs.existsSync(resolvedLocalLeadDir)) ? resolvedLocalLeadDir : ROOT_DIR;
+                const attached = attachRemoteWorkersToCatalog(knowledgeOpts.workerMcpCatalog, {
+                  hubUrl: workerHubUrl,
+                  leadId: lead.id,
+                  runToken: mintedToken,
+                });
+                if (attached.attached) {
+                  connectRun.workerRunToken = mintedToken;
+                  connectRun.workerScope = {
+                    cwd: hubWorkerCwd,
+                    workspaceId: lead.workspaceId,
+                    workspace: lead.workspace,
+                    computerId: lead.computerId,
+                    provider: lead.provider,
+                    readOnly: false,
+                  };
+                  connectRun.reachOnly = false;
+                  connectRun.reachFrom = computerId;
+                  knowledgeOpts.workerMcpCatalog = attached.catalog;
+                  workersNote = remoteWorkersPromptGuidance();
+                }
+              }
+              // Cross-workstation reach MCP (`workstations`): shares connectRun.workerRunToken when Item 4 minted one
+              // (without downgrading reachOnly), or mints a reach-only token for Fleet Off / READ turns.
+              const reachMcp = (REMOTE_REACH_MCP && knowledgeOpts.workerMcpCatalog)
+                ? reachMcpServer(lead, connectRun, computerId, mode)
+                : null;
+              if (reachMcp) {
+                knowledgeOpts.workerMcpCatalog = { ...knowledgeOpts.workerMcpCatalog, [REACH_MCP_SERVER]: reachMcp };
+              }
+              const connectReachText = reachTextFor(lead, { placement: 'connect', here: computerId, mode, mcp: Boolean(reachMcp) });
+              const connectCardGuide = computerCardWorkflowGuidance({
+                hasMcp: Boolean(knowledgeOpts.workerMcpCatalog?.computer),
+                remote: true,
+                mode,
+              });
+              const isPureConnectAgySwarm = Boolean(
+                lead.provider === 'antigravity'
+                && connectNativeSlash
+                && !connectNativeSlash.empty
+                && connectNativeSlash.name.toLowerCase() === 'swarm'
+                && !turn.opts?.goalTurn
+              );
+              const includeWorkersNote = workersNote
+                && !isPureConnectAgySwarm
+                && !String(directContract.objective || '').includes('`teharness-workers` MCP server');
+              applyContractReach(
+                directContract,
+                [connectReachText, connectCardGuide, includeWorkersNote ? workersNote : ''].filter(Boolean).join('\n\n'),
+                { preserveLeadingSlash: connectLeadingSlash },
+              );
               submitMcpRunId = (knowledgeOpts.workerMcpCatalog
                 && (typeof directTransport.attachWorkerMcpMux === 'function' || typeof directTransport.ensureWorkerMcpMux === 'function'))
                 ? `wrun_${crypto.randomBytes(10).toString('hex')}`
@@ -12256,10 +14186,28 @@ function createOwnedServer(options, stateDir, owner) {
             broadcast('state');
 
             let lastRevision = Number.isSafeInteger(cObj.revision) ? cObj.revision : 0;
-            let lastProgressSig = `${String(cObj.status || '').toLowerCase()}|${lastRevision}|${String(cObj.summary || '')}`;
+            let lastProgressSig = `${String(cObj.status || '').toLowerCase()}|${lastRevision}|${String(cObj.summary || cObj.checkedOutcome?.summary || '')}|${assistantMsg.text?.length || 0}|${assistantMsg.toolCallCount || 0}`;
             let consecutiveInspectErrors = 0;
             let retryNextProvider = false;
             let lastAnswerAt = Date.now();
+            let lastConnectBroadcastAt = Date.now();
+            let lastLeadMuxHealAt = 0;
+            const seenConnectToolIds = new Set((assistantMsg.toolEvents || []).map((e) => e?.id).filter(Boolean));
+            const persistConnectSession = (rawSid) => {
+              const sid = typeof rawSid === 'string' && rawSid.trim() && scrubSecrets(rawSid.trim()) === rawSid.trim()
+                ? rawSid.trim()
+                : null;
+              if (!sid || spillTarget || isFallback) return;
+              lead.cliSessionId = sid;
+              lead.threadId = sid;
+              lead.cliSession = {
+                computerId,
+                provider: activeProvider,
+                accountId: null,
+                cwd: folder,
+                threadId: sid,
+              };
+            };
             while (!connectRun.cancelled && !closing) {
               const elapsed = Number(Math.max(0.05, (Date.now() - startedAt) / 1000).toFixed(1));
               workerObj.elapsedSec = elapsed;
@@ -12289,18 +14237,114 @@ function createOwnedServer(options, stateDir, owner) {
                 }
               }
               if (connectRun.cancelled || closing) return;
+              let progressChanged = false;
               if (d) {
-                const progSig = `${String(d.status || '').toLowerCase()}|${Number.isSafeInteger(d.revision) ? d.revision : lastRevision}|${String(d.summary || d.checkedOutcome?.summary || '')}`;
+                const prog = d.execution?.progress && typeof d.execution.progress === 'object' ? d.execution.progress : null;
+                const liveSid = prog?.sessionId || d.execution?.sessionId || d.sessionId || null;
+                if (liveSid) persistConnectSession(liveSid);
+                if (prog) {
+                  if (typeof prog.textTail === 'string' && prog.textTail) {
+                    const cleanTail = scrubSecrets(prog.textTail);
+                    if (cleanTail !== assistantMsg.text) {
+                      assistantMsg.text = cleanTail;
+                      progressChanged = true;
+                    }
+                  }
+                  if (typeof prog.thinkingTail === 'string' && prog.thinkingTail) {
+                    const cleanThink = scrubSecrets(prog.thinkingTail);
+                    const thinkNowMs = Date.now();
+                    if (!assistantMsg.thinkingStartedAt) assistantMsg.thinkingStartedAt = thinkNowMs;
+                    const nextThinkingSec = priorThinkingSec + Math.max(1, Math.round((thinkNowMs - assistantMsg.thinkingStartedAt) / 1000));
+                    if (cleanThink !== assistantMsg.thinking) {
+                      assistantMsg.thinking = cleanThink;
+                      assistantMsg.thinkingSec = nextThinkingSec;
+                      progressChanged = true;
+                    } else if (nextThinkingSec !== assistantMsg.thinkingSec && !assistantMsg.text) {
+                      assistantMsg.thinkingSec = nextThinkingSec;
+                      progressChanged = true;
+                    }
+                  }
+                  if (Array.isArray(prog.toolEvents) && prog.toolEvents.length) {
+                    assistantMsg.toolEvents ||= [];
+                    for (const tev of prog.toolEvents) {
+                      if (!tev || typeof tev !== 'object') continue;
+                      const tid = String(tev.id || '').slice(0, 80);
+                      if (!tid) continue;
+                      if (seenConnectToolIds.has(tid)) {
+                        const cur = assistantMsg.toolEvents.find((e) => e?.id === tid);
+                        if (cur && tev.status && cur.status !== tev.status) {
+                          cur.status = tev.status === 'error' ? 'error' : (tev.status === 'done' ? 'done' : 'running');
+                          if (typeof tev.output === 'string' && tev.output) cur.output = scrubSecrets(tev.output).slice(0, 600);
+                          if (Number.isFinite(tev.durationMs)) cur.durationMs = tev.durationMs;
+                          progressChanged = true;
+                        }
+                      } else {
+                        seenConnectToolIds.add(tid);
+                        const cleanToolName = scrubSecrets(String(tev.name || 'tool')).slice(0, 120);
+                        pushBoundedToolEvent(assistantMsg.toolEvents, {
+                          id: tid,
+                          kind: /^(edit|write|patch|apply_patch|file_?change)/i.test(String(tev.name || '')) ? 'edit' : 'tool',
+                          name: cleanToolName,
+                          input: scrubSecrets(String(tev.input || '')).slice(0, 240),
+                          output: typeof tev.output === 'string' ? scrubSecrets(tev.output).slice(0, 600) : '',
+                          status: tev.status === 'error' ? 'error' : (tev.status === 'done' ? 'done' : 'running'),
+                          startedAt: Number(tev.startedAt) || Date.now(),
+                          durationMs: Number.isFinite(tev.durationMs) ? tev.durationMs : null,
+                          seg: 0,
+                        });
+                        assistantMsg.toolCallCount = Math.max((Number(assistantMsg.toolCallCount) || 0) + 1, seenConnectToolIds.size);
+                        workerObj.logs.push(`[tool] ${cleanToolName}`);
+                        if (workerObj.logs.length > 80) workerObj.logs = workerObj.logs.slice(-80);
+                        progressChanged = true;
+                      }
+                    }
+                    connectRun.openTools.clear();
+                    const openNames = [];
+                    for (const ev of assistantMsg.toolEvents) {
+                      if (ev && (ev.status === 'running' || ev.status === 'pending') && ev.id) {
+                        connectRun.openTools.add(ev.id);
+                        if (ev.name) openNames.push(ev.name);
+                      }
+                    }
+                    connectRun.openToolNames = openNames;
+                  }
+                }
+                const progSig = `${String(d.status || '').toLowerCase()}|${Number.isSafeInteger(d.revision) ? d.revision : lastRevision}|${String(d.summary || d.checkedOutcome?.summary || '')}|${assistantMsg.text?.length || 0}|${assistantMsg.toolCallCount || 0}`;
                 if (progSig !== lastProgressSig) {
                   lastProgressSig = progSig;
                   connectRun.lastActivityAt = Date.now();
+                  progressChanged = true;
+                } else if (progressChanged) {
+                  connectRun.lastActivityAt = Date.now();
                 }
-                if (connectContractStillRunning(d)) connectRun.remoteAliveAt = Date.now();
+                if (connectContractStillRunning(d)) {
+                  connectRun.remoteAliveAt = Date.now();
+                  if (useDirectTransport && workerObj.mcpRunId
+                    && typeof directTransport?.workerMcpMuxAlive === 'function'
+                    && (Date.now() - lastLeadMuxHealAt) >= 15_000
+                    && directTransport.workerMcpMuxAlive({ runId: workerObj.mcpRunId, pid: workerObj.mcpMuxPid }) === false) {
+                    lastLeadMuxHealAt = Date.now();
+                    const healed = await restoreConnectRunKnowledge({
+                      lead, worker: workerObj, transport: directTransport, pairId: directPairId, remoteName,
+                      maxLifetimeMs: connectMuxLifetimeMs(turnMs),
+                    }).catch(() => ({ ok: false }));
+                    if (healed?.ok && healed.how === 'reattached') {
+                      workerObj.mcpMuxPid = healed.pid ?? null;
+                      workerObj.logs.push(`[connect] Re-established reverse-MCP mux (pid ${healed.pid}) for ${contractId || workerObj.mcpRunId} on ${remoteName}.`);
+                      saveState();
+                      progressChanged = true;
+                    }
+                  }
+                }
                 if (d.status) lastAnswerAt = Date.now();
               }
               const st = String(d?.status || '').toLowerCase();
               if (['completed', 'failed', 'cancelled', 'paused'].includes(st)) {
+                connectRun.openTools.clear();
+                connectRun.openToolNames = [];
                 const ok = st === 'completed';
+                const finalSid = d?.execution?.sessionId || d?.execution?.progress?.sessionId || d?.sessionId || null;
+                if (ok && finalSid) persistConnectSession(finalSid);
                 const reportedText = Array.isArray(d?.reportedOutcome?.items)
                   ? d.reportedOutcome.items.map((it) => String(it?.text || '').trim()).filter(Boolean).join('\n\n')
                   : '';
@@ -12308,6 +14352,86 @@ function createOwnedServer(options, stateDir, owner) {
                 const outcomeStatus = d?.checkedOutcome?.status || st;
                 const errCodeRaw = `${d?.failure?.code || ''} ${d?.failure?.message || ''} ${d?.error?.code || ''} ${d?.checkedOutcome?.reason || ''}`;
                 const errDetail = ok ? null : scrubSecrets(d?.failure?.message || d?.error?.message || d?.checkedOutcome?.reason || d?.failure?.code || `Run ${st} on ${remoteName}.`);
+                const corruptedConnectSession = (!ok && st !== 'cancelled' && resumeConnectThread && !retriedCorruptedConnectSession)
+                  ? corruptedSessionFailure(activeProvider, { text: `${errCodeRaw} ${errDetail || ''}` })
+                  : null;
+                if (corruptedConnectSession) {
+                  retriedCorruptedConnectSession = true;
+                  savedConnectThread = null;
+                  lead.cliSession = null;
+                  lead.cliSessionId = null;
+                  lead.providerSessionId = null;
+                  lead.threadId = null;
+                  lead.agyCumulativeUsage = null;
+                  turnObjective = buildConnectObjective(null);
+                  workerObj.logs.push(`[connect] ${activeProvMeta.name} reported an unusable saved conversation (${corruptedConnectSession.reason}) on ${remoteName}; starting a fresh conversation with handoff context.`);
+                  store.appendEvent({
+                    type: 'lead_corrupted_session_reset',
+                    leadId: lead.id,
+                    turnId: assistantMsg.id,
+                    provider: activeProvider,
+                    computerId,
+                    reason: corruptedConnectSession.reason,
+                  });
+                  attemptIdx -= 1;
+                  retryNextProvider = true;
+                  break;
+                }
+                const connectCapacityFail = (!ok && st !== 'cancelled' && activeProvider === 'antigravity' && !retriedConnectModelCapacity)
+                  ? agyModelCapacityFailure({ text: `${errCodeRaw} ${errDetail || ''}` })
+                  : null;
+                if (connectCapacityFail) {
+                  const nextConnectModel = await nextSubscriptionModel(
+                    { provider: 'antigravity' },
+                    activeProvMeta.models,
+                    activeModel.id,
+                  );
+                  if (nextConnectModel && nextConnectModel.id !== activeModel.id) {
+                    retriedConnectModelCapacity = true;
+                    connectModelOverride = nextConnectModel;
+                    workerObj.model = nextConnectModel.id;
+                    workerObj.modelLabel = nextConnectModel.label;
+                    assistantMsg.modelFailover = {
+                      provider: activeProvider,
+                      fromModel: activeModel.id,
+                      toModel: nextConnectModel.id,
+                      reason: connectCapacityFail.reason,
+                    };
+                    workerObj.modelFailover = assistantMsg.modelFailover;
+                    assistantMsg.statusLine = `Retrying on ${remoteName} (${nextConnectModel.short || nextConnectModel.id}) after server capacity…`;
+                    workerObj.logs.push(`[connect] ${activeProvMeta.name} model ${activeModel.id} hit server capacity (${connectCapacityFail.reason}) on ${remoteName}; retrying on ${nextConnectModel.id}…`);
+                    store.appendEvent({
+                      type: 'lead_model_failover',
+                      leadId: lead.id,
+                      replyId: assistantMsg.id,
+                      ...assistantMsg.modelFailover,
+                    });
+                    saveState();
+                    broadcast('state');
+                    attemptIdx -= 1;
+                    retryNextProvider = true;
+                    break;
+                  }
+                }
+                const connectTransientFail = (!ok && st !== 'cancelled' && activeProvider === 'antigravity' && !retriedTransientConnectError)
+                  ? transientProviderFailure(activeProvider, { text: `${errCodeRaw} ${errDetail || ''}` })
+                  : null;
+                if (connectTransientFail) {
+                  retriedTransientConnectError = true;
+                  assistantMsg.statusLine = `Retrying ${activeProvMeta.name} on ${remoteName} after temporary backend error…`;
+                  workerObj.logs.push(`[connect] ${activeProvMeta.name} returned a temporary backend error (${connectTransientFail.reason}) on ${remoteName}; retrying once…`);
+                  store.appendEvent({
+                    type: 'lead_provider_error_resumed',
+                    leadId: lead.id,
+                    turnId: assistantMsg.id,
+                    provider: activeProvider,
+                  });
+                  saveState();
+                  broadcast('state');
+                  attemptIdx -= 1;
+                  retryNextProvider = true;
+                  break;
+                }
                 const retryableProviderFail = !ok && !summary && st !== 'cancelled'
                   && attemptIdx + 1 < connectProviderQueue.length
                   && /(EXIT|INCOMPLETE|LIMIT|QUOTA|AUTH|UNAVAILABLE|NOT_FOUND|RATE_LIMIT|ANTIGRAVITY_|CLAUDE_|CODEX_|GROK_)/i.test(errCodeRaw);
@@ -12371,7 +14495,18 @@ function createOwnedServer(options, stateDir, owner) {
                 });
                 return;
               }
-              assistantMsg.statusLine = `Working on ${remoteName} (${activeModel.short} · ${elapsed}s)…`;
+              const runningTool = Array.isArray(assistantMsg.toolEvents)
+                ? assistantMsg.toolEvents.findLast((e) => e?.status === 'running')
+                : null;
+              assistantMsg.statusLine = runningTool
+                ? `Running ${runningTool.name} on ${remoteName} (${elapsed}s)…`
+                : (assistantMsg.thinking && !assistantMsg.text
+                    ? `${lead.name || activeProvMeta.name} is thinking on ${remoteName} (${elapsed}s)…`
+                    : `Working on ${remoteName} (${activeModel.short} · ${elapsed}s)…`);
+              if (progressChanged || Date.now() - lastConnectBroadcastAt >= 1000) {
+                lastConnectBroadcastAt = Date.now();
+                broadcast('state');
+              }
               const pollDelayMs = useDirectTransport
                 ? (consecutiveInspectErrors > 0 ? Math.min(3000, 600 * consecutiveInspectErrors) : 150)
                 : 1200;
@@ -12392,6 +14527,7 @@ function createOwnedServer(options, stateDir, owner) {
             text: `**${remoteName} (${prov.name}) failed:** ${cleanErr}`,
           });
         } finally {
+          connectRun.workerRunToken = null;
           // Turn ended or was stopped: stop its mux cleanly. Hub shutdown leaves the mux alone for reattach.
           if (!closing) stopConnectRunKnowledge(workerObj);
         }
@@ -12407,7 +14543,7 @@ function createOwnedServer(options, stateDir, owner) {
       return;
     }
 
-    if (isRemote && (lead.provider === 'ollama' || lead.provider === 'teci')) {
+    if (isRemote && lead.provider === 'ollama') {
       finalizeLive({
         ok: false,
         fallbackNote: 'BYO Local / Ollama runs only on This computer.',
@@ -12458,10 +14594,12 @@ function createOwnedServer(options, stateDir, owner) {
     let replacedCodexThread = false;
     let completed = false;
     let restartSent = false;
+    const leadAllowedAccountIds = () => allowedTeloginsIdsForWorkspace(lead.workspaceId);
     const pickContinuation = () => teloginsStore.subscriptionContinuation(computerId, {
       provider: lead.provider,
       providers: availableSubscriptionVendors(computerId),
       excludeIds: [...triedAccountIds],
+      allowedAccountIds: leadAllowedAccountIds(),
     });
     const pickContinuationForLead = async () => {
       const next = pickContinuation();
@@ -12494,6 +14632,7 @@ function createOwnedServer(options, stateDir, owner) {
       lastActivityAt: startedAt,
       releaseCli,
     };
+    turnRunRef = runRecord;
     registerLeadRun(lead.id, runRecord);
     attachLeadHeartbeat(runRecord);
     let recoveryAttempted = Boolean(turn.stallRecoveryUsed);
@@ -12594,6 +14733,7 @@ function createOwnedServer(options, stateDir, owner) {
         workerId,
         provider: lead.provider,
         computerId,
+        workspaceId: lead.workspaceId || null,
         workspace: lead.workspace,
         mode,
         modelId: lead.provider === initialLeadProvider ? originalModelId : lead.model,
@@ -12631,6 +14771,17 @@ function createOwnedServer(options, stateDir, owner) {
       const cliModelId = provider === 'ollama'
         ? (teloginsStore.getByoLocalModel() || resolvedModel.id)
         : launchModelId(resolvedModel, eff);
+      if (provider === 'claude') {
+        const pin = recoveredSession?.accountId || (!from && lead.provider === provider ? lead.accountId : null);
+        const selection = teloginsStore.pickCliAccount(provider, pin, computerId, {
+          model: cliModelId, affinityId: picked.account?.id, excludeIds: [...triedAccountIds],
+          probeUnknown: Boolean(resume && from === resume.wait && Date.parse(from.retryAt) <= Date.now()),
+        });
+        if (selection.modelUnavailable || (selection.known && !selection.account) || (pin && !selection.account)) {
+          return finishOnce({ok:false, errorCode:'subscription_model_unavailable', text:'No enabled Claude subscription is available for this model.'});
+        }
+        picked = {...picked, account: selection.account};
+      }
       const cliEffort = resolvedModel.effortInModelId ? undefined : (eff || undefined);
       const cliSpeedTier = effectiveSpeedTier(resolvedModel, recoveredSession?.speedTier ?? (sameAsInitialProvider ? speedTier : lead.speedTier));
       const canResume = Boolean(DRIVER_SPECS[provider]?.bin);
@@ -12818,15 +14969,49 @@ function createOwnedServer(options, stateDir, owner) {
       const isPureNativePassThrough = isNativeSlash && !goalTurnMeta && !recovery && !from && !modelOverride && !replacementPrompt;
 
       // Antigravity's /compact is a CLI subcommand (`agy conversations compact --yes <id>`), not a print-mode prompt skill.
-      if (provider === 'antigravity' && isPureNativePassThrough && nativeInvocation.name.toLowerCase() === 'compact' && !isRemote) {
+      if (provider === 'antigravity' && isPureNativePassThrough && nativeInvocation.name.toLowerCase() === 'compact') {
         if (!priorThread) {
           finishOnce({ ok: true, text: 'No saved Antigravity conversation exists on this lead yet to compact.' });
           return;
         }
         const compactEnv = scrubEnvForSubscriptionCli(process.env);
         compactEnv.AGY_CLI_DISABLE_AUTO_UPDATE = '1';
-        if (profileDir) compactEnv.HOME = profileDir;
-        const agyBin = compactEnv.TEHARNESS_AGY_BIN || 'agy';
+        const realHomeForCompact = effectiveUserHomeDir(process.env);
+        if (!isRemote) {
+          if (realHomeForCompact) compactEnv.TEHARNESS_REAL_HOME = realHomeForCompact;
+          if (profileDir) {
+            compactEnv.HOME = profileDir;
+            const normProfileBase = String(profileDir).trim().replace(/[\\/]+$/, '');
+            for (const xdgKey of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME']) {
+              const val = typeof compactEnv[xdgKey] === 'string' ? compactEnv[xdgKey].trim() : '';
+              if (val && val !== normProfileBase && !val.startsWith(`${normProfileBase}/`) && !val.startsWith(`${normProfileBase}\\`)) {
+                delete compactEnv[xdgKey];
+              }
+            }
+            if (realHomeForCompact) {
+              const localBin = path.join(realHomeForCompact, '.local', 'bin');
+              const delim = process.platform === 'win32' ? ';' : ':';
+              try {
+                if (fs.existsSync(localBin) && !String(compactEnv.PATH || '').split(delim).includes(localBin)) {
+                  compactEnv.PATH = compactEnv.PATH ? `${compactEnv.PATH}${delim}${localBin}` : localBin;
+                }
+              } catch {}
+            }
+          } else {
+            if (realHomeForCompact && isIsolatedSeatPath(compactEnv.HOME)) {
+              compactEnv.HOME = realHomeForCompact;
+            }
+            const homeBase = String(compactEnv.HOME || '').trim().replace(/[\\/]+$/, '');
+            for (const xdgKey of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME']) {
+              const val = typeof compactEnv[xdgKey] === 'string' ? compactEnv[xdgKey].trim() : '';
+              if (val && isIsolatedSeatPath(val) && (!homeBase || (val !== homeBase && !val.startsWith(`${homeBase}/`) && !val.startsWith(`${homeBase}\\`)))) {
+                delete compactEnv[xdgKey];
+              }
+            }
+          }
+        }
+        const agyOverride = !isRemote ? teloginsStore.getCliExecutableOverride?.('antigravity') : null;
+        const agyBin = !isRemote ? (agyOverride || compactEnv.TEHARNESS_AGY_BIN || 'agy') : 'agy';
         const runner = options.runImpl || ((cmd, cmdArgs, cmdOpts = {}) => new Promise((resolve, reject) => {
           let stdout = '';
           let stderr = '';
@@ -12856,13 +15041,41 @@ function createOwnedServer(options, stateDir, owner) {
         }));
         void (async () => {
           try {
-            const res = await runner(agyBin, ['conversations', 'compact', '--yes', priorThread], {
-              cwd,
-              env: compactEnv,
-              timeoutMs: 60_000,
-            });
+            let res;
+            if (isRemote && remoteComputer?.sshTarget) {
+              const remoteCmd = profileDir
+                ? `cd -- ${remotePathWord(cwd)} && PATH="$PATH:/usr/local/bin:$HOME/.local/bin" env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME HOME=${remotePathWord(profileDir)} AGY_CLI_DISABLE_AUTO_UPDATE=1 agy conversations compact --yes ${shellQuote(priorThread)}`
+                : `cd -- ${remotePathWord(cwd)} && PATH="$PATH:/usr/local/bin:$HOME/.local/bin" AGY_CLI_DISABLE_AUTO_UPDATE=1 agy conversations compact --yes ${shellQuote(priorThread)}`;
+              res = await runner(options.sshCommand || 'ssh', sshArgv(remoteComputer.sshTarget, remoteCmd), {
+                cwd: ROOT_DIR,
+                env: compactEnv,
+                timeoutMs: 60_000,
+              });
+            } else {
+              res = await runner(agyBin, ['conversations', 'compact', '--yes', priorThread], {
+                cwd,
+                env: compactEnv,
+                timeoutMs: 60_000,
+              });
+            }
             const out = scrubSecrets(String(res?.stdout || res?.stderr || '').trim());
+            const missingConv = res?.exitCode !== 0 && /\bconversation\s+(?:"[^"]*"|'[^']*'|[0-9a-f-]{6,})\s+not\s+found\b/i.test(out);
+            if (missingConv) {
+              delete lead.cliSession;
+              lead.cliSessionId = null;
+              lead.providerSessionId = null;
+              lead.threadId = null;
+              lead.agyCumulativeUsage = null;
+              finishOnce({
+                ok: true,
+                text: `Saved Antigravity conversation \`${priorThread}\` is no longer on disk; reset session to bounded context summary for the next turn.`,
+              });
+              return;
+            }
             const ok = res?.exitCode === 0;
+            if (ok) {
+              lead.agyCumulativeUsage = null;
+            }
             finishOnce({
               ok,
               text: ok
@@ -12893,20 +15106,24 @@ function createOwnedServer(options, stateDir, owner) {
         isolatedKnowledge: Boolean(delegation.isolatedKnowledge),
         isFirstTurn: !priorThread,
         isRecovery: Boolean(recovery || from || modelOverride),
+        isRemote,
+        spilled: Boolean(spillTarget),
+        computerId,
+        computerName,
         promptText,
         hubUrl: workerHubUrl || null,
       };
-      const runtimeOverlay = !isRemote && !turn.opts.browserSignIn && !turn.opts.signInHubCard
+      const runtimeOverlay = !turn.opts.browserSignIn && !turn.opts.signInHubCard
         ? prepareRuntimeOverlayStatic({
           stateDir,
           explicitPath: options.runtimeOverlayPath,
           context: overlayTurnContext,
-          baseHooks: provider === 'claude' ? delegation.hooks : null,
+          baseHooks: (provider === 'claude' || provider === 'antigravity') ? delegation.hooks : null,
           nodePath: process.execPath,
           accessPath,
         })
         : { active: false, hooks: delegation.hooks || null, env: {}, staticPromptPrefix: '', staticPromptSuffix: '' };
-      const mergedDelegationEnv = runtimeOverlay.active && Object.keys(runtimeOverlay.env || {}).length > 0
+      const mergedDelegationEnv = !isRemote && runtimeOverlay.active && Object.keys(runtimeOverlay.env || {}).length > 0
         ? { ...(delegation.env || {}), ...runtimeOverlay.env }
         : delegation.env;
       const isNativeGoalSlash = Boolean(goalTurnMeta?.nativeSlash) && !recovery && !from && !modelOverride;
@@ -12925,6 +15142,7 @@ function createOwnedServer(options, stateDir, owner) {
       let observedProviderGoalStatus = null;
       const trackTurnCli = trackCli(turn.id);
       const driver = createCliDriver(provider, {
+        ...(!isRemote && teloginsStore.getCliExecutableOverride?.(provider) ? { command: teloginsStore.getCliExecutableOverride(provider) } : {}),
         onSpawn: (proc) => {
           trackTurnCli(proc);
           if (isRemote) {
@@ -12955,8 +15173,8 @@ function createOwnedServer(options, stateDir, owner) {
         cwd,
         delegationEnv: mergedDelegationEnv,
         disableSubagents: Boolean(delegation.disableSubagents),
-        claudeHooks: provider === 'claude' ? runtimeOverlay.hooks : undefined,
-        agyHooks: provider === 'antigravity' ? delegation.hooks : undefined,
+        claudeHooks: provider === 'claude' ? (isRemote ? delegation.hooks : runtimeOverlay.hooks) : undefined,
+        agyHooks: provider === 'antigravity' ? (isRemote ? delegation.hooks : runtimeOverlay.hooks) : undefined,
         isolatedKnowledge: Boolean(delegation.isolatedKnowledge),
         extraStripEnv: delegation.extraStripEnv,
         portalFence: delegation.portalFence,
@@ -12996,7 +15214,9 @@ function createOwnedServer(options, stateDir, owner) {
           });
         },
         turnTimeoutMs: timerSafeMs(turnMs),
-        printTimeoutSec: Number.isFinite(turnMs) ? Math.max(60, Math.ceil(turnMs / 1000)) : 0,
+        // Leave a 30s grace margin beyond TEHarness's own turn deadline so armTurnLimit() always wins
+        // cleanly (recording time_limit + automatic continuation) instead of agy self-exiting early.
+        printTimeoutSec: Number.isFinite(turnMs) ? Math.max(60, Math.ceil(turnMs / 1000) + 30) : 0,
         onTurnSent: () => {
           if (attemptFinished || completed || runRecord.cancelled || closing) return;
           if (recovery?.cause === 'time_limit') {
@@ -13259,7 +15479,7 @@ function createOwnedServer(options, stateDir, owner) {
               for (const k of [
                 'elapsedSec', 'turnFailed', 'errorCode', 'contract', 'failover', 'modelFailover',
                 'limitInfo', 'stoppedAt', 'providerWaitTimeout', 'vaultLoginSite', 'vaultLoginWorkspaceId',
-                'vaultCard', 'vaultCardWorkspaceId', 'goalOutcome', 'loopOutcome', 'waitingForApproval',
+                'vaultCard', 'vaultCardWorkspaceId', 'goalOutcome', 'loopOutcome', 'schedulerOutcome', 'schedulerWakeAt', 'waitingForApproval',
               ]) {
                 if (continuationMsg[k] !== undefined) prevMsg[k] = continuationMsg[k];
               }
@@ -13323,6 +15543,7 @@ function createOwnedServer(options, stateDir, owner) {
       const traceId = (id) => tracePrefix + scrubSecrets(String(id)).slice(0, 120);
       let lastEmitAt = 0;
       let lastCodexError = null;
+      let usedTool = false;
       let subscriptionRetry;
 
       function finishOnPendingLimit() {
@@ -13383,12 +15604,12 @@ function createOwnedServer(options, stateDir, owner) {
         }
         if (recoveryAttempted) {
           if (lead.te?.kind === TE_ORCH_CHOICE_ID && !turn.teFreshAttemptUsed && mode === 'READ' && teOrch?.enabled) {
-            const verdict = await teOrch.onStall(lead, {
+            const verdict = await Promise.resolve().then(() => teOrch.onStall(lead, {
               mode,
               nativeVerified: true,
               mutationReconciled: true,
               stallFreshUsed: false,
-            });
+            })).catch(() => 'inspect');
             if (verdict === 'fresh-attempt') {
               turn.teFreshAttemptUsed = true;
               runRecord.recovering = true;
@@ -13407,7 +15628,7 @@ function createOwnedServer(options, stateDir, owner) {
               lead.threadId = null;
               store.appendEvent({ type: 'lead_te_decision', leadId: lead.id, action: 'fresh-attempt', reason: 'rotated_stall_recovery' });
               const bound = teloginsStore.pickCliAccount(provider, cliAccount?.id ?? null, computerId, {
-                affinityId: cliAccount?.id, reserve: true,
+                affinityId: cliAccount?.id, reserve: true, allowedAccountIds: leadAllowedAccountIds(),
               });
               const nextPicked = bound?.account ? { ...bound, provider } : { provider, account: cliAccount || null };
               launchAttempt(nextPicked, {
@@ -13475,7 +15696,7 @@ function createOwnedServer(options, stateDir, owner) {
         }
         previousText = assistantMsg.text;
         const bound = teloginsStore.pickCliAccount(provider, cliAccount?.id ?? null, computerId, {
-          affinityId: cliAccount?.id, reserve: true,
+          affinityId: cliAccount?.id, reserve: true, allowedAccountIds: leadAllowedAccountIds(),
         });
         if (!matchesWatchdogAccount(bound, cliAccount?.id ?? null)) {
           return continueAfterLostSubscription(provider, bound, cause);
@@ -13506,6 +15727,24 @@ function createOwnedServer(options, stateDir, owner) {
 
       function retrySubscriptionLimit(event, authFailure = null) {
         if (!canResume || (!authFailure && event.status !== 'limit_reached' && !event.limitReached)) return false;
+        if (event.limitInfo?.rateLimitType === 'model_usage_credits') {
+          const info = event.limitInfo;
+          const matched = cliSpeedTier === 'standard' && cliAccount && creditNoticeMatchesModel(info, cliModelId);
+          if (matched) teloginsStore.markModelCreditRequired(cliAccount, cliModelId, computerId);
+          const stop = () => finishOnce({ok:false, errorCode:'subscription_model_unavailable', text:info.reason + ' on ' + signInLabel + '.'});
+          if (!matched || lead.accountId || usedTool || streamedText || steeredInAttempt) {
+            subscriptionRetry = stop();
+            return true;
+          }
+          triedAccountIds.add(cliAccount.id);
+          subscriptionRetry = prepareRetry().then(ready => {
+            if (!ready) return;
+            const next = teloginsStore.pickCliAccount(provider, null, computerId, {model:cliModelId, excludeIds:[...triedAccountIds]});
+            if (!next.account) return stop();
+            return launchAttempt({...next, provider}, null, modelOverride || (recoveredSession ? resolvedModel : null), null, replacementPrompt);
+          }).catch(err => finishOnce({ok:false, text:scrubSecrets(err.message)}));
+          return true;
+        }
         if (lead.cliSession?.provider === provider && lead.cliSession.accountId === (cliAccount?.id || null)) {
           delete lead.cliSession;
         }
@@ -13525,7 +15764,46 @@ function createOwnedServer(options, stateDir, owner) {
       // A temporary backend status ends the CLI's turn, but its saved conversation is intact. Continue that
       // same conversation once; a second failure is reported as the turn's result.
       function continueAfterProviderError(event) {
-        if (providerErrorContinued || !canResume || !acceptedThread || event.status === 'completed') return false;
+        if (providerErrorContinued || !canResume || event.status === 'completed') return false;
+        const corrupted = (priorThread || acceptedThread) ? corruptedSessionFailure(provider, event) : null;
+        if (corrupted) {
+          providerErrorContinued = turn.providerErrorRecoveryUsed = true;
+          runRecord.recovering = true;
+          attemptFinished = true;
+          const note = `${attemptProv.name} reported a corrupted tool-call conversation (${corrupted.reason}). Starting a fresh conversation with handoff context.`;
+          assistantMsg.text = [assistantMsg.text, note].filter(Boolean).join('\n\n');
+          workerObj.logs.push(`[live-cli] ${note}`);
+          store.appendEvent({
+            type: 'lead_corrupted_session_reset', leadId: lead.id, turnId: assistantMsg.id, provider, reason: corrupted.reason,
+          });
+          void (async () => {
+            try {
+              const ready = await prepareRetry().catch(() => false);
+              runRecord.recovering = false;
+              if (closing || completed || runRecord.cancelled || activeRuns.get(lead.id) !== runRecord) return;
+              if (!ready || state.execMode !== 'live-cli' || !state.leads.includes(lead) || !sameLeadRoute()) {
+                await finishRefusedContinuation('provider_error', !ready ? 'Could not confirm CLI shutdown' : 'The lead route changed');
+                return;
+              }
+              delete lead.cliSession;
+              lead.cliSessionId = null;
+              lead.providerSessionId = null;
+              lead.threadId = null;
+              delete turn.session;
+              const bound = teloginsStore.pickCliAccount(provider, cliAccount?.id ?? null, computerId, {
+                affinityId: cliAccount?.id, reserve: true, allowedAccountIds: leadAllowedAccountIds(),
+              });
+              const nextPicked = bound?.account ? { ...bound, provider } : { provider, account: cliAccount || null };
+              previousText = assistantMsg.text;
+              await launchAttempt(nextPicked, null, null, null, null, null, { fromLabel: attemptProv.name });
+            } catch (err) {
+              runRecord.recovering = false;
+              await finishRefusedContinuation('provider_error', scrubSecrets(err.message));
+            }
+          })();
+          return true;
+        }
+        if (!acceptedThread) return false;
         const failure = transientProviderFailure(provider, event);
         if (!failure) return false;
         providerErrorContinued = turn.providerErrorRecoveryUsed = true;
@@ -13634,7 +15912,7 @@ function createOwnedServer(options, stateDir, owner) {
               assistantMsg.text = [assistantMsg.text, note].filter(Boolean).join('\n\n');
               previousText = assistantMsg.text;
               const bound = teloginsStore.pickCliAccount(provider, cliAccount?.id ?? null, computerId, {
-                affinityId: cliAccount?.id, reserve: true,
+                affinityId: cliAccount?.id, reserve: true, allowedAccountIds: leadAllowedAccountIds(),
               });
               if (!matchesWatchdogAccount(bound, cliAccount?.id ?? null)) {
                 await continueAfterLostSubscription(provider, bound, 'connection_lost');
@@ -13655,8 +15933,10 @@ function createOwnedServer(options, stateDir, owner) {
       }
 
       function retryCodexFailure(event) {
-        if (provider !== 'codex' || event.status === 'completed') return false;
-        const failure = codexFailure(event) || codexFailure(lastCodexError);
+        if ((provider !== 'codex' && provider !== 'antigravity') || event.status === 'completed') return false;
+        const failure = provider === 'codex'
+          ? (codexFailure(event) || codexFailure(lastCodexError))
+          : agyModelCapacityFailure(event);
         if (!failure) return false;
         if (failure.kind === 'needs-sign-in') return retrySubscriptionLimit(event, failure);
         if (capacityRetried) return false;
@@ -13667,7 +15947,7 @@ function createOwnedServer(options, stateDir, owner) {
             finishOnce({ ok: false, text: failure.reason });
             return;
           }
-          const route = teloginsStore.pickCliAccount(provider, cliAccount?.id || null, computerId);
+          const route = teloginsStore.pickCliAccount(provider, cliAccount?.id || null, computerId, { allowedAccountIds: leadAllowedAccountIds() });
           if ((cliAccount && route.account?.id !== cliAccount.id) || (!cliAccount && route.known)) {
             finishOnce({ ok: false, text: failure.reason });
             return;
@@ -13697,6 +15977,7 @@ function createOwnedServer(options, stateDir, owner) {
       let stderrActivitySinceProgress = 0;
       driver.onEvent((ev) => {
         if (attemptFinished || completed || runRecord.cancelled || closing) return;
+        if (['tool_call','tool_result','approval_request'].includes(ev.type)) usedTool = true;
         const isHardNoise = ev.type === 'stderr' || (ev.type === 'notice' && ev.level === 'retry');
         const isStderrActivity = ev.type === 'activity' && ev.source === 'stderr';
         if (isStderrActivity) {
@@ -14156,7 +16437,7 @@ function createOwnedServer(options, stateDir, owner) {
             if (!sameLeadRoute() || state.execMode !== 'live-cli') {
               return finishRefusedContinuation(recovery.cause, 'The lead route changed');
             }
-            const bound = teloginsStore.pickCliAccount(provider, cliAccount?.id ?? null, computerId);
+            const bound = teloginsStore.pickCliAccount(provider, cliAccount?.id ?? null, computerId, { allowedAccountIds: leadAllowedAccountIds() });
             if (!matchesWatchdogAccount(bound, cliAccount?.id ?? null)) {
               attemptFinished = true;
               if (!await prepareRetry()) return false;
@@ -14170,12 +16451,31 @@ function createOwnedServer(options, stateDir, owner) {
             }
           }
           const vaultGuidance = vaultGuidanceForAttempt;
-          const basePrompt = isPureNativePassThrough
-            ? nativeInvocation.passThroughText
-            : (isNativeGoalSlash ? nextPrompt : (vaultGuidance + nextPrompt + (turn.opts.signInHubCard ? '' : delegation.promptSuffix)));
-          const finalPrompt = (!isPureNativePassThrough && !isNativeGoalSlash && overlayTurn)
-            ? applyOverlayToPrompt(basePrompt, overlayTurn)
-            : basePrompt;
+          const agySlashFirst = provider === 'antigravity'
+            && !isPureNativePassThrough
+            && !recovery
+            && (isNativeSlash || Boolean(goalTurnMeta?.nativeSlash));
+          let finalPrompt;
+          if (agySlashFirst) {
+            const slashLead = isNativeSlash
+              ? nativeInvocation.passThroughText
+              : (goalTurnMeta?.nativeSlash ? `/goal ${goalTurnMeta.objective}` : nextPrompt);
+            const trailingContext = [
+              nextPrompt !== slashLead ? nextPrompt : '',
+              overlayTurn?.promptPrefix || runtimeOverlay.staticPromptPrefix || '',
+              vaultGuidance.trim(),
+              turn.opts.signInHubCard ? '' : delegation.promptSuffix.trim(),
+              overlayTurn?.promptSuffix || runtimeOverlay.staticPromptSuffix || '',
+            ].filter((part) => typeof part === 'string' && part.trim()).join('\n\n');
+            finalPrompt = trailingContext ? `${slashLead}\n\n${trailingContext}` : slashLead;
+          } else {
+            const basePrompt = isPureNativePassThrough
+              ? nativeInvocation.passThroughText
+              : (isNativeGoalSlash ? nextPrompt : (vaultGuidance + nextPrompt + (turn.opts.signInHubCard ? '' : delegation.promptSuffix)));
+            finalPrompt = (!isPureNativePassThrough && !isNativeGoalSlash && overlayTurn)
+              ? applyOverlayToPrompt(basePrompt, overlayTurn)
+              : basePrompt;
+          }
           const sent = driver.sendTurn(finalPrompt, {
             model: cliModelId,
             ...(isPureNativePassThrough ? { nativeCommand: nativeInvocation } : {}),
@@ -14339,7 +16639,7 @@ function createOwnedServer(options, stateDir, owner) {
         return interruptLead(lead, 'Lead Doctor stopped this silent turn', { cause });
       }
       const route = teloginsStore.pickCliAccount(recoveredSession.provider, recoveredSession.accountId, computerId, {
-        affinityId: recoveredSession.accountId, reserve: true,
+        affinityId: recoveredSession.accountId, reserve: true, model: recoveredSession.modelId,
       });
       if (!matchesWatchdogAccount(route, recoveredSession.accountId)) {
         return continueAfterLostSubscription(recoveredSession.provider, route, cause);
@@ -14357,7 +16657,7 @@ function createOwnedServer(options, stateDir, owner) {
     );
     if (sessionMatchesCurrentLead) {
       const usable = teloginsStore.pickCliAccount(recoveredSession.provider, recoveredSession.accountId, computerId, {
-        affinityId: recoveredSession.accountId, reserve: true,
+        affinityId: recoveredSession.accountId, reserve: true, model: recoveredSession.modelId,
       });
       if ((usable.account?.id ?? null) === recoveredSession.accountId && (usable.account || !usable.known)) {
         launchAttempt({ ...usable, provider: recoveredSession.provider }, null, null, recoveredSession);
@@ -14372,9 +16672,12 @@ function createOwnedServer(options, stateDir, owner) {
       : null;
     const picked = driverSpec?.bin
       ? teloginsStore.pickCliAccount(lead.provider, lead.accountId || null, computerId, {
-          affinityId: leadAffinityAccountId(lead, computerId), reserve: true,
+          affinityId: leadAffinityAccountId(lead, computerId), reserve: true, model: requestedModel.id,
         })
       : { known: false, account: null };
+    if (picked.modelUnavailable || (lead.provider === 'claude' && lead.accountId && picked.pinnedUnavailable)) {
+      return finishOnce({ok:false, errorCode:'subscription_model_unavailable', text:'The selected Claude subscriptions do not include this model.'});
+    }
     if (picked.limitedAccount || picked.allLimited || picked.needsSignIn) {
       const limitInfo = describeUnavailableAccount(picked);
       if (!picked.needsSignIn) auditLimit(lead.provider, limitInfo);
@@ -14463,13 +16766,14 @@ function createOwnedServer(options, stateDir, owner) {
           if (offloadRun.cancelled || closing) return;
           const placeRes = await apiClient.placeWorker({
             contract: {
-              title: (routing.hostedPrompt || promptText).slice(0, 120),
-              objective: routing.hostedPrompt || promptText,
+              title: (routing.hostedPrompt || effectiveRoutingPrompt).slice(0, 120),
+              objective: routing.hostedPrompt || effectiveRoutingPrompt,
               mode,
               touchedFiles: routing.preflight?.touchedFiles || [],
               checks: routing.preflight?.checks || [],
             },
             mode: policyMode === 'teci-api' ? 'teci-api' : 'auto',
+            effort,
             includePreview: true,
             maxTokens: 4096,
             timeoutMs: Math.min(60000, turnMs),
@@ -14556,7 +16860,7 @@ function createOwnedServer(options, stateDir, owner) {
     );
     if (directSaverChatEligible) {
       const targetCwd = expandLocalPath(lead.workspace) || workspaceDir;
-      const directJob = buildDirectSaverWorkspaceOffload(promptText, targetCwd);
+      const directJob = buildDirectSaverWorkspaceOffload(effectiveRoutingPrompt, targetCwd);
       if (directJob) {
         (async () => {
           try {
@@ -14876,11 +17180,28 @@ function createOwnedServer(options, stateDir, owner) {
     continueLocalOrRemoteCliTurn();
   }
 
+  function isInternalOrSyntheticLeadTurn(lead, opts = {}) {
+    if (!opts || typeof opts !== 'object') return Boolean(lead?.twinOf);
+    return Boolean(
+      lead?.twinOf
+      || opts.twinRun
+      || opts.goalTurn
+      || opts.loopRun
+      || opts.schedulerRun
+      || opts.reachRail
+      || opts.workerResult
+      || opts.fleetContractResult
+      || opts.automationOrigin
+      || opts.messageRole === 'system'
+      || (typeof opts.promptOverride === 'string' && opts.promptOverride.trim())
+    );
+  }
+
   function teciChatAllowed(lead, mode) {
-    if (mode !== 'READ') return false;
-    // Explicit TECI lead: answer every Ask turn. Keep D249 never-two-in-a-row
-    // alternation strictly for automatic TECI chat offload on frontier leads.
+    // Explicit TECI 1 lead: allowed in both Work (ACT) and Ask (READ) modes.
+    // Keep D249 Ask-only & never-two-in-a-row strictly for automatic TECI chat offload on frontier leads.
     if (lead?.provider === 'teci') return true;
+    if (mode !== 'READ') return false;
     const previous = lead.messages.findLast(message =>
       message.role === 'assistant' && !message.streaming && message.text?.trim()
       && message.contract && !message.turnStatus && message.answerSource !== 'none');
@@ -14911,13 +17232,14 @@ function createOwnedServer(options, stateDir, owner) {
   function pickParkedSubscription(wait) {
     if (wait.computerId === LOCAL_COMPUTER_ID && wait.workspace && !expandLocalPath(wait.workspace)) return null;
     const providers = availableSubscriptionVendors(wait.computerId);
+    const wsAllowed = allowedTeloginsIdsForWorkspace(wait.workspaceId);
     const picked = teloginsStore.subscriptionContinuation(wait.computerId, {
-      provider: wait.provider, providers, probeUnknown: Date.parse(wait.retryAt) <= Date.now(),
+      provider: wait.provider, providers, probeUnknown: Date.parse(wait.retryAt) <= Date.now(), allowedAccountIds: wsAllowed,
     });
     if (picked.account) return picked;
     if (wait.allowDefault && providers.includes(wait.fromProvider)
       && Date.parse(wait.resetsAt || wait.retryAt) <= Date.now()
-      && !teloginsStore.pickCliAccount(wait.fromProvider, null, wait.computerId).known) {
+      && !teloginsStore.pickCliAccount(wait.fromProvider, null, wait.computerId, { allowedAccountIds: wsAllowed }).known) {
       return { provider: wait.fromProvider, account: null };
     }
     return null;
@@ -14957,7 +17279,7 @@ function createOwnedServer(options, stateDir, owner) {
       : resolveModel(lead.provider, opts.model || lead.model);
     const effort = lead.provider === 'custom'
       ? (opts.effort || lead.effort || 'high')
-      : effectiveEffort(resolvedModel, opts.effort ?? lead.effort);
+      : effectiveEffort(resolvedModel, opts.effort ?? resolvedModel.inferredEffort ?? lead.effort);
     const speedTier = lead.provider === 'custom' ? 'standard' : effectiveSpeedTier(resolvedModel, opts.savedSpeedTier || lead.speedTier);
     const stagedNative = (!opts.goalTurn && !opts.signInWorkflowPrompt && (opts.nativeSlash || promptText.startsWith('/')))
       ? nativeCommands.resolveForProvider(lead.provider, promptText)
@@ -14970,7 +17292,7 @@ function createOwnedServer(options, stateDir, owner) {
     const handoffContext = ((retainedTurn?.attempt && !restartPreSessionSwitch) || isStagedNativeSlash || opts.goalTurn?.nativeSlash)
       ? null
       : pendingHandoffFor(lead);
-    const unreadBoard = (!retainedTurn?.attempt && !isStagedNativeSlash && !opts.goalTurn?.nativeSlash && !opts.signInWorkflowPrompt && !opts.browserSignIn)
+    const unreadBoard = (!retainedTurn?.attempt && !isStagedNativeSlash && !opts.goalTurn?.nativeSlash && !opts.signInWorkflowPrompt && !opts.browserSignIn && lead.provider !== 'teci')
       ? collectUnreadBoardPosts(lead, state.board)
       : { entries: [], text: null, newestId: null, newestAt: null, count: 0 };
     const promptHeading = opts.workerResult ? 'Current worker result' : 'Current operator message';
@@ -14989,9 +17311,27 @@ function createOwnedServer(options, stateDir, owner) {
     const savedUser = retainedTurn && lead.messages.find((message) => message.id === retainedTurn.userId);
     const userMsg = savedUser ? { ...savedUser, text: promptText } : {
       id: retainedTurn?.userId || `m_${crypto.randomBytes(4).toString('hex')}`,
-      role: opts.messageRole || (opts.workerResult ? 'system' : 'user'),
+      role: opts.messageRole || ((opts.workerResult || opts.fleetContractResult || opts.automationOrigin === 'worker-batch') ? 'system' : 'user'),
       workspaceId: lead.workspaceId || null,
-      ...(opts.workerResult ? { kind: 'worker-result', workerResult: opts.workerResult } : (opts.messageKind ? { kind: opts.messageKind } : {})),
+      ...(opts.automationOrigin === 'worker-batch' ? { automationOrigin: 'worker-batch', ownerAuthority: false } : {}),
+      ...(opts.workerResult
+        ? {
+            kind: 'worker-result',
+            workerResult: opts.workerResult,
+            ...(Array.isArray(opts.workerResults) ? { workerResults: opts.workerResults } : {}),
+            ...(Array.isArray(opts.workerResultIds) ? { workerResultIds: opts.workerResultIds } : {}),
+            ...(opts.fleetContractResult ? { fleetContractResult: opts.fleetContractResult } : {}),
+            ...(Array.isArray(opts.fleetContractResults) ? { fleetContractResults: opts.fleetContractResults } : {}),
+            ...(Array.isArray(opts.fleetContractIds) ? { fleetContractIds: opts.fleetContractIds } : {}),
+          }
+        : opts.fleetContractResult
+          ? {
+              kind: 'fleet-contract-result',
+              fleetContractResult: opts.fleetContractResult,
+              ...(Array.isArray(opts.fleetContractResults) ? { fleetContractResults: opts.fleetContractResults } : {}),
+              ...(Array.isArray(opts.fleetContractIds) ? { fleetContractIds: opts.fleetContractIds } : {}),
+            }
+          : (opts.messageKind ? { kind: opts.messageKind } : {})),
       at: retainedTurn?.at || nowIso(),
       mode,
       effort: speedTier === 'standard' ? (effort || null) : `${effort || 'default'} · ${speedTier}`,
@@ -15051,10 +17391,14 @@ function createOwnedServer(options, stateDir, owner) {
 
     const apiStatus = apiClient.getApiStatus();
     const touchedFiles = Array.isArray(opts.touchedFiles) ? opts.touchedFiles : [];
-    // Sign-in and scheduled/goal work never reaches the hosted TECI chat shortcut (goes to the real lead).
-    const allowTeciChat = !turn.opts.browserSignIn && !turn.opts.localWebsiteTask && !turn.opts.signInWorkflowPrompt &&
-      !turn.opts.schedulerRun && teciChatAllowed(lead, mode);
-    const routing = leadTurnRouting(promptText, mode, apiStatus, touchedFiles, allowTeciChat);
+    // Sign-in, Twin review, and synthetic/scheduled/goal turns never reach the hosted TECI chat shortcut (goes to the real lead).
+    const isSyntheticOrInternal = isInternalOrSyntheticLeadTurn(lead, turn.opts);
+    const effectiveRoutingPrompt = (typeof turn.opts.promptOverride === 'string' && turn.opts.promptOverride.trim())
+      ? turn.opts.promptOverride
+      : promptText;
+    const allowTeciChat = !isSyntheticOrInternal && !turn.opts.browserSignIn && !turn.opts.localWebsiteTask &&
+      !turn.opts.signInWorkflowPrompt && !turn.opts.schedulerRun && teciChatAllowed(lead, mode);
+    const routing = leadTurnRouting(effectiveRoutingPrompt, mode, apiStatus, touchedFiles, allowTeciChat);
 
     const workerId = wait?.workerId || `w_${crypto.randomBytes(3).toString('hex')}`;
     const waitingWorker = wait && lead.workers.find((worker) => worker.id === workerId);
@@ -15423,10 +17767,38 @@ function createOwnedServer(options, stateDir, owner) {
       if (!workerId) {
         return sendJson(res, 200, { ok: true, workers: (lead.workers || []).filter((row) => row.dispatchSource).map((row) => workerStatus(lead, row)) });
       }
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
       const result = findWorkerResult(lead, workerId);
       if (!result) return sendJson(res, 404, { ok: false, error: 'worker_not_found', message: 'No worker with that ID belongs to this lead.' });
       if (fullResult && !isTerminalWorkerStatus(result.status)) {
         return sendJson(res, 409, { ok: false, error: 'worker_result_pending', message: 'Worker is still pending. Check worker status.' });
+      }
+      if (fullResult && reqUrl.searchParams.get('consumed') === '1') {
+        const liveRow = (lead.workers || []).find((w) => w.id === workerId && w.dispatchSource);
+        if (liveRow) liveRow.consumedInline = true;
+        if (!Array.isArray(lead.suppressedWorkerResultIds)) lead.suppressedWorkerResultIds = [];
+        if (!lead.suppressedWorkerResultIds.includes(workerId)) {
+          lead.suppressedWorkerResultIds.push(workerId);
+          if (lead.suppressedWorkerResultIds.length > 200) {
+            lead.suppressedWorkerResultIds = lead.suppressedWorkerResultIds.slice(-200);
+          }
+        }
+        if (Array.isArray(lead.queue) && lead.queue.length > 0) {
+          const msgId = workerResultMessageId(workerId);
+          lead.queue = lead.queue.filter((item) => {
+            if (item.userId === msgId) return false;
+            const ids = item.opts?.workerResultIds;
+            if (Array.isArray(ids) && ids.includes(workerId)) {
+              const remainingResults = (item.opts.workerResults || []).filter((r) => r?.workerId !== workerId);
+              const remainingFleet = item.opts.fleetContractResults || [];
+              if (remainingResults.length === 0 && remainingFleet.length === 0) return false;
+              item.opts.workerResults = remainingResults;
+              item.opts.workerResultIds = ids.filter((x) => x !== workerId);
+              item.text = formatAutomationBatchText(remainingResults, remainingFleet);
+            }
+            return true;
+          });
+        }
       }
       return sendJson(res, 200, { ok: true, worker: fullResult ? result : workerStatus(lead, result) });
     }
@@ -15444,10 +17816,16 @@ function createOwnedServer(options, stateDir, owner) {
     if (requestedKind && requestedKind !== 'teci-api') {
       return sendJson(res, 400, { ok: false, error: 'invalid_worker_kind', message: 'Only kind=teci-api is supported.' });
     }
-    const requestedProvider = body.provider?.trim();
+    const requestedProvider = body.provider ? normalizeVendorAlias(body.provider) : undefined;
     if (requestedProvider && !['auto', 'codex', 'claude', 'antigravity', 'grok', 'ollama'].includes(requestedProvider)) {
       return sendJson(res, 400, { ok: false, error: 'invalid_worker_provider', message: 'Choose auto, codex, claude, antigravity, grok or ollama.' });
     }
+    const inferredCmdProv = (!requestedProvider || requestedProvider === 'auto') && body.model
+      ? inferProviderFromModel(body.model, instanceProviders)
+      : null;
+    const effectiveRequestedProvider = (inferredCmdProv && instanceProviders[inferredCmdProv])
+      ? inferredCmdProv
+      : requestedProvider;
     const autoRequested = isAutoComputerSelection(body.computerId);
     let computerId = autoRequested ? LOCAL_COMPUTER_ID : body.computerId.trim();
     let autoPlacement = null;
@@ -15460,20 +17838,37 @@ function createOwnedServer(options, stateDir, owner) {
       return sendJson(res, 403, { ok: false, error: 'worker_capability_refused',
         message: 'In this turn the worker command reaches only the other designated workstations of this workspace.' });
     }
-    const localBlockedForDelegation = !reach && !autoRequested && computerId === LOCAL_COMPUTER_ID
-      && state.automaticComputeManagement !== false && body.pinComputer !== true
-      && !resources.check({ computerId: LOCAL_COMPUTER_ID, workspaceId: lead.workspaceId }).ok;
+    const pinnedByCaller = body.pinComputer === true || body.reachRouted === true || reach;
+    const sameHostCheck = !pinnedByCaller && !autoRequested && computerId === reachFrom
+      ? resources.check({ computerId, workspaceId: lead.workspaceId })
+      : null;
+    const sameHostResourceLimited = Boolean(
+      sameHostCheck && !sameHostCheck.ok
+      && ['cpu', 'load', 'memory', 'capacity', 'cpu_unverified', 'resources_unverified'].includes(sameHostCheck.code)
+    );
+    const localBlockedForDelegation = !pinnedByCaller && !autoRequested
+      && state.automaticComputeManagement !== false
+      && (
+        (computerId === LOCAL_COMPUTER_ID && !resources.check({ computerId: LOCAL_COMPUTER_ID, workspaceId: lead.workspaceId }).ok)
+        || sameHostResourceLimited
+      );
     const delegationSpillIgnoreFleetOff = Boolean(
       state.automaticComputeManagement !== false
-      && body.pinComputer !== true
+      && !pinnedByCaller
       && (localBlockedForDelegation
-        || (autoRequested && !resources.check({ computerId: LOCAL_COMPUTER_ID, workspaceId: lead.workspaceId }).ok))
+        || (autoRequested && (
+          !resources.check({ computerId: LOCAL_COMPUTER_ID, workspaceId: lead.workspaceId }).ok
+          || !resources.check({ computerId: reachFrom, workspaceId: lead.workspaceId }).ok
+        )))
     );
     if ((autoRequested || localBlockedForDelegation) && !requestedKind) {
       const leadWsNorm = typeof lead?.workspace === 'string' ? lead.workspace.trim() : '';
       const spillBody = (localBlockedForDelegation || delegationSpillIgnoreFleetOff)
-        && typeof body.folder === 'string' && body.folder.trim() === leadWsNorm
-        ? { ...body, folder: '' }
+        ? {
+            ...body,
+            ...(typeof body.folder === 'string' && body.folder.trim() === leadWsNorm ? { folder: '' } : {}),
+            ...(typeof body.workspace === 'string' && body.workspace.trim() === leadWsNorm ? { workspace: '' } : {}),
+          }
         : body;
       const resolved = await resolveAutoWorkerTarget({
         lead,
@@ -15505,14 +17900,48 @@ function createOwnedServer(options, stateDir, owner) {
         return () => { reply.delegatedWorkersStarted -= 1; };
       },
     };
+    const mirrorDelegatedWorkerStart = (worker) => {
+      if (!worker?.id || !run?.assistantMsg || run.workerObj?.placement !== 'connect') return;
+      const nowMs = Date.now();
+      const targetLabel = scrubSecrets(String(worker.computerName || worker.computerId || 'local')).slice(0, 48);
+      const taskSnippet = scrubSecrets(String(body.task || '')).replace(/\s+/g, ' ').trim().slice(0, 160);
+      const wkToolId = `wk_${worker.id}`;
+      const wkToolName = reach ? 'workstation_step' : 'worker_start';
+      run.lastActivityAt = nowMs;
+      run.assistantMsg.toolEvents ||= [];
+      if (!run.assistantMsg.toolEvents.some((e) => e?.id === wkToolId)) {
+        pushBoundedToolEvent(run.assistantMsg.toolEvents, {
+          id: wkToolId,
+          kind: 'tool',
+          name: wkToolName,
+          input: scrubSecrets(`${targetLabel}: ${taskSnippet}`).slice(0, 240),
+          output: '',
+          status: 'running',
+          startedAt: nowMs,
+          durationMs: null,
+          seg: 0,
+        });
+        run.assistantMsg.toolCallCount = (Number(run.assistantMsg.toolCallCount) || 0) + 1;
+      }
+      if (run.openTools instanceof Set) run.openTools.add(wkToolId);
+      if (Array.isArray(run.openToolNames) && !run.openToolNames.includes(wkToolName)) {
+        run.openToolNames.push(wkToolName);
+      }
+      if (Array.isArray(run.workerObj?.logs)) {
+        run.workerObj.logs.push(`[worker] Started ${worker.id} on ${targetLabel}: ${taskSnippet.slice(0, 96)}`);
+        if (run.workerObj.logs.length > 80) run.workerObj.logs = run.workerObj.logs.slice(-80);
+      }
+      run.assistantMsg.statusLine = `Running ${wkToolName} on ${targetLabel}…`;
+      broadcast('state');
+    };
     const requestedFolder = body.folder?.trim();
     const isSshTarget = !local && computersStore.exists(computerId);
     if (!local && !isSshTarget) {
       if (requestedKind) {
         return refuse({ status: 400, error: 'invalid_worker_kind', message: 'Hosted TECI workers require the local target.' });
       }
-      if (body.effort !== undefined && !['low', 'medium', 'high', 'xhigh'].includes(body.effort.trim().toLowerCase())) {
-        return refuse({ status: 400, error: 'invalid_worker_effort', message: 'Connect workers support low, medium, high or xhigh effort.' });
+      if (body.effort !== undefined && !['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(body.effort.trim().toLowerCase())) {
+        return refuse({ status: 400, error: 'invalid_worker_effort', message: 'Connect workers support auto, low, medium, high, xhigh, max or ultra effort.' });
       }
       const maxConnectTaskLen = getDirectConnectWorkTransport() ? 120_000 : 2000;
       if (body.task.trim().length > maxConnectTaskLen) {
@@ -15526,13 +17955,16 @@ function createOwnedServer(options, stateDir, owner) {
       }
       const spilloverBypassFleetOff = delegationSpillIgnoreFleetOff && Boolean(autoPlacement?.connectComp);
       const out = await dispatchConnectWorker(lead, connectComp, {
-        objective: body.task.trim(), mode: run.workerScope?.readOnly ? 'READ' : 'ACT', provider: requestedProvider, accountId: body.accountId,
+        objective: body.task.trim(), mode: run.workerScope?.readOnly ? 'READ' : 'ACT', provider: effectiveRequestedProvider, accountId: body.accountId,
         ...(reach || spilloverBypassFleetOff ? { reach: true } : {}),
+        ...(reach ? { pinComputer: true } : {}),
+        ...(spilloverBypassFleetOff || localBlockedForDelegation ? { reachRouted: true } : {}),
         model: body.model?.trim(), effort: body.effort,
         folder: (spilloverBypassFleetOff && autoPlacement?.folder) ? autoPlacement.folder : requestedFolder,
         ...(autoPlacement?.decision ? { placementDecision: autoPlacement.decision } : {}),
       }, delegation);
       if (!out.ok) return refuse(out);
+      mirrorDelegatedWorkerStart(out.worker);
       return sendJson(res, out.status, { ok: true, worker: workerStatus(lead, out.worker) });
     }
 
@@ -15543,19 +17975,20 @@ function createOwnedServer(options, stateDir, owner) {
       ? (requestedFolder || autoPlacement?.folder || (reach ? workstationRoster(lead).find((row) => row.id === computerId)?.folder : null)
         || computersStore.get(computerId)?.probe?.home || '~')
       : null;
-    const provider = reach ? reachProviderFor(lead, computerId, requestedProvider)
-      : (requestedProvider || (['custom', 'teci'].includes(lead.provider) ? 'auto' : lead.provider));
+    const provider = reach ? reachProviderFor(lead, computerId, effectiveRequestedProvider)
+      : (effectiveRequestedProvider || (['custom', 'teci'].includes(lead.provider) ? 'auto' : lead.provider));
+    const baseLocalCwd = reachLocalCwd(lead) || run.workerScope.cwd;
     const folder = isSshTarget
       ? sshFolder
       : (!requestedFolder || /^~(?:[/\\]|$)/.test(requestedFolder)
-        ? (requestedFolder || run.workerScope.cwd) : path.resolve(run.workerScope.cwd, requestedFolder));
+        ? (requestedFolder || baseLocalCwd) : path.resolve(baseLocalCwd, requestedFolder));
     if (!folder || !workerPlacementAllowed(lead, computerId, folder)) {
       return refuse({ status: 400, error: 'worker_computer_not_allowed', message: 'This workspace does not allow workers on this computer.' });
     }
     let lateRefusal;
     const out = await workerRunner.dispatchWorker(lead, {
       objective: body.task, provider, computerId, mode: requestedKind === 'teci-api' || run.workerScope?.readOnly ? 'READ' : 'ACT',
-      ...(reach ? { reach: true } : {}),
+      ...(reach ? { reach: true, pinComputer: true } : {}),
       ...(requestedKind ? { kind: requestedKind } : {}),
       folder, model: body.model?.trim(),
       autoPlaced: Boolean(autoPlacement),
@@ -15568,6 +18001,7 @@ function createOwnedServer(options, stateDir, owner) {
       },
     } });
     if (!out.ok) return refuse(lateRefusal || out);
+    mirrorDelegatedWorkerStart(out.worker);
     return sendJson(res, out.status, { ok: true, worker: workerStatus(lead, out.worker) });
   }
 
@@ -15594,10 +18028,16 @@ function createOwnedServer(options, stateDir, owner) {
       return res.end();
     }
 
+    if (pathname.startsWith('/computer/open/') || pathname.startsWith('/computer/v/')) {
+      if (computerCardViewer.handleHttp(req, res, pathname)) return;
+    }
+
     try {
       await startupRecovery;
       const browserTool = pathname.match(/^\/api\/leads\/([a-zA-Z0-9_-]+)\/browser-sign-in$/);
       if (browserTool) return await handleBrowserTool(req, res, browserTool[1]);
+      const computerCardTool = pathname.match(/^\/api\/leads\/([a-zA-Z0-9_-]+)\/computer-card$/);
+      if (computerCardTool) return await handleComputerCardTool(req, res, computerCardTool[1]);
       const command = pathname.match(WORKER_COMMAND_PATH);
       if (command) return await handleWorkerCommand(req, res, command);
       if (req.headers[RUN_TOKEN_HEADER] !== undefined
@@ -15927,6 +18367,51 @@ function createOwnedServer(options, stateDir, owner) {
         return res.end(`${body.slice(0, -1)}${tail}`);
       }
 
+      if (req.method === 'POST' && pathname === '/api/computer/viewer-ticket') {
+        if (!localOperatorRequest(req, host)) {
+          return sendJson(res, 403, { ok: false, message: 'Open computer cards from an operator window.' });
+        }
+        const body = await readJsonBody(req);
+        const ticket = computerCardViewer.mintTicket(body?.cardId, { workspaceId: body?.workspaceId || null });
+        if (!ticket.ok) {
+          return sendJson(res, ticket.status || 400, { ok: false, error: ticket.error, message: ticket.message });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          cardId: ticket.cardId,
+          openPath: ticket.openPath,
+          mount: ticket.mount,
+          expiresAt: ticket.expiresAt,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/computer/bridge/open') {
+        if (!localOperatorRequest(req, host)) {
+          return sendJson(res, 403, { ok: false, message: 'Open computer stream bridges from an operator window.' });
+        }
+        const body = await readJsonBody(req);
+        const opened = computerCardViewer.openBridge(body?.cardId);
+        return sendJson(res, opened.ok ? 200 : (opened.status || 400), opened);
+      }
+
+      const bridgeIoMatch = req.method === 'POST' ? pathname.match(/^\/api\/computer\/bridge\/([a-f0-9]{32})\/(io|close)$/) : null;
+      if (bridgeIoMatch) {
+        if (!localOperatorRequest(req, host)) {
+          return sendJson(res, 403, { ok: false, message: 'Use computer stream bridges from an operator window.' });
+        }
+        const [, bridgeId, bridgeOp] = bridgeIoMatch;
+        if (bridgeOp === 'close') {
+          computerCardViewer.closeBridge(bridgeId);
+          return sendJson(res, 200, { ok: true, bridgeId, closed: true });
+        }
+        const body = await readJsonBody(req);
+        const result = await computerCardViewer.ioBridge(bridgeId, {
+          writeB64: typeof body?.writeB64 === 'string' ? body.writeB64 : '',
+          waitMs: body?.waitMs,
+        });
+        return sendJson(res, result.ok ? 200 : (result.status || 400), result);
+      }
+
       if (req.method === 'POST' && pathname === '/api/computer/open') {
         if (!localOperatorRequest(req, host)) {
           return sendJson(res, 403, { ok: false, message: 'Open computer cards from the local operator window.' });
@@ -16159,6 +18644,129 @@ function createOwnedServer(options, stateDir, owner) {
         });
       }
 
+      if (req.method === 'GET' && pathname === '/api/telogins/discover-clis') {
+        const rawVendor = url.searchParams.get('vendor');
+        const normVendor = normalizeCliVendor(rawVendor);
+        if (!normVendor) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_vendor',
+            message: 'Unsupported vendor. Use codex, claude, gemini, grok, or all.',
+          });
+        }
+        const overrides = teloginsStore.getCliOverrides?.() || {};
+        const customPaths = (teloginsStore.getPublicCustomProviders?.() || [])
+          .filter((c) => c && c.kind === 'custom-cli' && typeof c.command === 'string')
+          .map((c) => c.command);
+        const existingPaths = [
+          ...Object.values(overrides).map((v) => v?.path).filter(Boolean),
+          ...customPaths,
+        ];
+        const discPlatform = options.cliDiscoveryPlatform || process.platform;
+        const discEnv = options.cliDiscoveryEnv || process.env;
+        const discExtra = options.cliDiscoveryOptions && typeof options.cliDiscoveryOptions === 'object'
+          ? options.cliDiscoveryOptions
+          : {};
+        const candidates = discoverVendorClis(rawVendor || 'all', {
+          ...discExtra,
+          env: discEnv,
+          platform: discPlatform,
+          existingPaths,
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          vendor: normVendor,
+          platform: discPlatform,
+          candidates,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/telogins/add-cli') {
+        const body = await readJsonBody(req);
+        const discPlatform = options.cliDiscoveryPlatform || process.platform;
+        const discEnv = options.cliDiscoveryEnv || process.env;
+        const discExtra = options.cliDiscoveryOptions && typeof options.cliDiscoveryOptions === 'object'
+          ? options.cliDiscoveryOptions
+          : {};
+        let targets = [];
+        if (body.addAll === true) {
+          const rawVendor = body.vendor || 'all';
+          const normVendor = normalizeCliVendor(rawVendor);
+          if (!normVendor) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_vendor',
+              message: 'Unsupported vendor. Use codex, claude, gemini, grok, or all.',
+            });
+          }
+          const found = discoverVendorClis(rawVendor, { ...discExtra, env: discEnv, platform: discPlatform });
+          const seenProv = new Set();
+          for (const item of found) {
+            if (seenProv.has(item.provider)) continue;
+            seenProv.add(item.provider);
+            targets.push(item);
+          }
+        } else if (Array.isArray(body.items) && body.items.length > 0) {
+          targets = body.items.slice(0, 16);
+        } else {
+          targets = [{
+            vendor: body.vendor,
+            provider: body.provider,
+            bin: body.bin,
+            path: body.path,
+            source: body.source || 'discovered',
+          }];
+        }
+
+        const added = [];
+        const errors = [];
+        for (const item of targets) {
+          const check = validateExecutablePath(item?.path, { platform: discPlatform });
+          if (!check.ok) {
+            errors.push({ path: item?.path || null, error: check.error, message: check.message });
+            continue;
+          }
+          const reg = teloginsStore.registerDiscoveredCli({
+            vendor: item?.vendor,
+            provider: item?.provider,
+            bin: item?.bin,
+            path: check.path,
+            source: item?.source || 'discovered',
+            platform: discPlatform,
+          });
+          if (!reg.ok) {
+            errors.push({ path: check.path, error: reg.error, message: reg.message });
+            continue;
+          }
+          added.push(reg);
+        }
+
+        if (body.addAll !== true && added.length === 0) {
+          const firstErr = errors[0] || { error: 'invalid_cli', message: 'Could not register CLI.' };
+          return sendJson(res, 400, { ok: false, error: firstErr.error, message: firstErr.message, errors });
+        }
+
+        if (added.length > 0) {
+          syncProvidersFromTelogins();
+          broadcast('state', fullSnapshot());
+        }
+        const apiDetail = apiClient.getStatusDetail();
+        const liveTeciReachable = apiDetail.teciApiReachable !== null ? apiDetail.teciApiReachable : teciApiProbe.reachable;
+        const snap = teloginsStore.getPublicSnapshot({
+          localLlmReachable: apiClient.telemetry.localLlmReachable,
+          byoLocalReachable: byoLocalReachable(),
+          teciApiReachable: liveTeciReachable,
+          teciApiAuthError: apiDetail.authError,
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          added,
+          errors,
+          telogins: snap,
+          state: fullSnapshot(),
+        });
+      }
+
       if (req.method === 'POST' && pathname === '/api/telogins') {
         const body = await readJsonBody(req);
         if (body.action === 'probe_sync') {
@@ -16192,19 +18800,32 @@ function createOwnedServer(options, stateDir, owner) {
           ]);
           probes = driverProbes;
         }
-        const isAddOrUpsert = action === 'add' || action === 'upsert';
+        const isIdempotentWrite = action === 'add' || action === 'upsert' || action === 'update';
         const isTeciApiTarget = body.provider === 'teci' || body.id === 'acc-teci-api';
         const hasSecretWrite = Object.prototype.hasOwnProperty.call(body, 'apiKey');
         const teloginsFingerprint = () => {
           const pub = teloginsStore.getPublicSnapshot({
             localLlmReachable: apiClient.telemetry.localLlmReachable,
           });
+          const fpNowMs = Date.now();
           const stripVolatile = (val) => {
             if (Array.isArray(val)) return val.map(stripVolatile);
             if (val && typeof val === 'object') {
               const out = {};
               for (const k of Object.keys(val).sort()) {
-                if (k === 'lastCheckedAt' || k === 'generatedAt' || k === 'probedAt' || k === 'updatedAt') continue;
+                if (k === 'lastCheckedAt' || k === 'checkedAt' || k === 'generatedAt' || k === 'probedAt' || k === 'updatedAt' || k === 'observedAt') continue;
+                if ((k === 'resetAt' || k === 'resetsAt') && val.remainingPct === 100) continue;
+                if ((k === 'resetAt' || k === 'resetsAt' || k === 'limitedUntil' || k === 'limitedResetText') && typeof val[k] === 'string') {
+                  const ts = Date.parse(val[k]);
+                  if (Number.isFinite(ts) && ts > fpNowMs + 600_000) {
+                    out[k] = `future_5m_${Math.round(ts / 300_000)}`;
+                    continue;
+                  }
+                  if (Number.isFinite(ts) && ts > fpNowMs + 120_000) {
+                    out[k] = `future_min_${Math.round(ts / 60_000)}`;
+                    continue;
+                  }
+                }
                 out[k] = stripVolatile(val[k]);
               }
               return out;
@@ -16221,7 +18842,7 @@ function createOwnedServer(options, stateDir, owner) {
             teciKeyHash: rawTeciKey ? crypto.createHash('sha256').update(rawTeciKey).digest('hex') : '',
           });
         };
-        const beforeFingerprint = isAddOrUpsert && !hasSecretWrite ? teloginsFingerprint() : null;
+        const beforeFingerprint = isIdempotentWrite && !hasSecretWrite ? teloginsFingerprint() : null;
         const previousByoUrl = enabledByoUrl();
         const mutation = teloginsStore.applyMutation(body, {
           probes,
@@ -16469,6 +19090,7 @@ function createOwnedServer(options, stateDir, owner) {
           objective: url.searchParams.get('objective') || 'Run independent verification task',
           effort: url.searchParams.get('effort') || '',
           provider: url.searchParams.get('provider') || '',
+          model: url.searchParams.get('model') || '',
           folder: url.searchParams.get('folder') || '',
         };
         const ignoreFleetOff = url.searchParams.get('preview') === '1' || url.searchParams.get('ignoreFleetOff') === '1';
@@ -16910,8 +19532,131 @@ function createOwnedServer(options, stateDir, owner) {
         try { registry = readIsolationRegistry(stateDir); } catch {}
         const runningVms = microVmRuntime.listRunningWorkspaceVms();
         // What each tier actually encrypts at rest today (docs/WORKSPACE-ISOLATION.md).
+        const computerCardHost = probeComputerMicroVmHost(process.env, stateDir, { verifyDigests: false });
         const atRestEncryption = { standard: 'host-disk', 'encrypted-folder': 'host-disk', 'microvm-luks2': 'luks2' };
-        return sendJson(res, 200, { ok: true, microVmMode: Boolean(state.microVmMode), host, registry, runningVms, atRestEncryption });
+        return sendJson(res, 200, { ok: true, microVmMode: Boolean(state.microVmMode), host, computerCardHost, registry, runningVms, atRestEncryption });
+      }
+
+      const wsKbSyncMatch = pathname.match(/^\/api\/workspaces\/([a-zA-Z0-9_-]+)\/knowledge\/sync$/);
+      if (wsKbSyncMatch && req.method === 'POST') {
+        const wsId = wsKbSyncMatch[1];
+        const wsObj = state.workspaces?.find((w) => w.id === wsId);
+        if (!wsObj) return sendJson(res, 404, { ok: false, error: 'workspace_not_found' });
+        const wsPolicy = resolveWorkspacePolicy(wsObj);
+        if (wsPolicy.fencedLocked || wsPolicy.knowledgeMode === 'isolated') {
+          return sendJson(res, 409, { ok: false, error: 'workspace_knowledge_isolated', message: 'This workspace is configured for strict isolated Knowledge (no host sync).' });
+        }
+        if (wsPolicy.knowledgeMode === 'host') {
+          const hostCfg = defaultHostKnowledgeConfig();
+          return sendJson(res, 200, { ok: true, mode: 'host', synced: true, hostConfig: hostCfg, message: 'Workspace uses shared canonical Host Knowledge directly.' });
+        }
+        const hostCfg = defaultHostKnowledgeConfig();
+        const kbDir = path.join(path.resolve(stateDir), 'knowledge', 'workspaces', wsObj.id);
+        const result = syncScopedWorkspaceKnowledge({
+          workspaceDir: kbDir,
+          hostConfigFile: hostCfg,
+          inheritGlobalRules: wsPolicy.knowledgeInheritGlobalRules,
+          syncProjects: wsPolicy.knowledgeSyncProjects,
+          workspaceName: wsObj.name || wsObj.id,
+        });
+        return sendJson(res, result.ok ? 200 : 503, { ...result, mode: 'synced', workspaceId: wsObj.id });
+      }
+
+      const wsIsolationMatch = pathname.match(/^\/api\/workspaces\/([a-zA-Z0-9_-]+)\/isolation$/);
+      if (wsIsolationMatch) {
+        const wsId = wsIsolationMatch[1];
+        const wsObj = state.workspaces?.find((w) => w.id === wsId);
+        if (!wsObj) return sendJson(res, 404, { ok: false, error: 'workspace_not_found', message: 'Workspace not found.' });
+
+        if (wsIsolationMatch && req.method === 'GET') {
+          const isolation = resolveWorkspaceIsolation(wsObj);
+          const allComputers = listAllComputers();
+          const computerNameMap = new Map(allComputers.map((c) => [c.id, c.name || c.id]));
+          const attachedIds = Array.isArray(wsObj.computers) && wsObj.computers.length > 0
+            ? wsObj.computers.map((c) => c?.computerId).filter(Boolean)
+            : [wsObj.computerId || LOCAL_COMPUTER_ID];
+          const computers = [...new Set(attachedIds)].map((cid) => ({
+            id: cid,
+            name: computerNameMap.get(cid) || (cid === LOCAL_COMPUTER_ID ? 'This computer' : cid),
+          }));
+          const availableAccounts = (teloginsStore.getPublicSnapshot().accounts || [])
+            .filter((acc) => acc.authKind === 'local-cli')
+            .map((acc) => ({
+              id: acc.id,
+              label: acc.label,
+              provider: acc.provider,
+              computerId: acc.computerId || LOCAL_COMPUTER_ID,
+              enabled: Boolean(acc.enabled),
+              health: acc.health || 'unknown',
+              allowed: isAccountAllowedInWorkspace(acc, wsObj),
+            }));
+          return sendJson(res, 200, {
+            ok: true,
+            workspaceId: wsId,
+            workspaceName: wsObj.name || wsId,
+            isolation,
+            computers,
+            availableAccounts,
+            atRestEncryption: { standard: 'host-disk', 'encrypted-folder': 'host-disk', 'microvm-luks2': 'luks2' },
+          });
+        }
+
+        if (wsIsolationMatch && req.method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const checked = validateWorkspaceIsolationPatch(body, wsObj, {
+            stateDir,
+            assertIsolationMode: assertWorkspaceIsolationMode,
+          });
+          if (!checked.ok) {
+            return sendJson(res, checked.status || 400, {
+              ok: false,
+              error: checked.error,
+              message: checked.message,
+            });
+          }
+          const nextEntry = { ...wsObj, ...checked.patch };
+          const nextWorkspaces = state.workspaces.map((w) => (w.id === wsId ? nextEntry : w));
+          const prevWorkspaces = state.workspaces;
+          if (!store.saveSync({ ...state, workspaces: nextWorkspaces })) {
+            state.workspaces = prevWorkspaces;
+            return sendJson(res, 503, {
+              ok: false,
+              error: 'workspace_not_saved',
+              message: 'Could not save workspace isolation settings. Check the state folder and try again.',
+            });
+          }
+          state.workspaces = nextWorkspaces;
+          const nextIso = resolveWorkspaceIsolation(nextEntry);
+          if (nextIso.encryptionMode === 'encrypted-folder' || nextIso.encryptionMode === 'microvm-luks2') {
+            registerProtectedWorkspace(stateDir, wsId, { mode: nextIso.encryptionMode, label: (nextEntry.name || wsId).slice(0, 80) });
+          }
+          void passkeySharingManager.reconcile({ refreshConnect: false });
+          if (nextIso.encryptionMode === 'microvm-luks2' && state.microVmMode) {
+            autoStartEnrolledMicroVms();
+          }
+          store.appendEvent({
+            type: 'workspace_isolation_updated',
+            workspaceId: wsId,
+            knowledgeMode: nextIso.knowledgeMode,
+            tevaultMode: nextIso.tevaultMode,
+            teloginsMode: nextIso.teloginsMode,
+            teloginsAccountsCount: nextIso.teloginsAccounts.length,
+            encryptionMode: nextIso.encryptionMode,
+            passkeySharing: nextIso.passkeySharing,
+          });
+          const snap = fullSnapshot();
+          broadcast('state', snap);
+          return sendJson(res, 200, {
+            ok: true,
+            workspaceId: wsId,
+            workspaceName: nextEntry.name || wsId,
+            isolation: nextIso,
+            workspace: nextEntry,
+            state: snap,
+          });
+        }
+
+        return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       }
 
       const wsRuntimeMatch = pathname.match(/^\/api\/workspaces\/([a-zA-Z0-9_-]+)\/runtime(?:\/(start|stop|exec))?$/);
@@ -16970,7 +19715,7 @@ function createOwnedServer(options, stateDir, owner) {
             if (wsObj.isolationMode !== 'microvm-luks2') {
               assertWorkspaceIsolationMode(stateDir, wsId, 'microvm-luks2');
               wsObj.isolationMode = 'microvm-luks2';
-              if (body.knowledgeMode === 'isolated' || body.knowledgeMode === 'host') {
+              if (body.knowledgeMode === 'isolated' || body.knowledgeMode === 'host' || body.knowledgeMode === 'synced') {
                 wsObj.knowledgeMode = body.knowledgeMode;
               } else if (!wsObj.knowledgeMode) {
                 wsObj.knowledgeMode = 'isolated';
@@ -17509,8 +20254,13 @@ function createOwnedServer(options, stateDir, owner) {
         let computerId = autoOrOmittedComp ? null : rawReqComp;
         let autoLeadSpilled = false;
         if (autoOrOmittedComp) {
-          const explicitProv = typeof body.provider === 'string' && body.provider.trim() && body.provider.trim().toLowerCase() !== 'auto'
-            ? body.provider.trim()
+          const normExplicitProv = typeof body.provider === 'string' && body.provider.trim()
+            ? normalizeVendorAlias(body.provider)
+            : (typeof body.model === 'string' && body.model.trim()
+                ? (inferProviderFromModel(body.model, instanceProviders) || '')
+                : '');
+          const explicitProv = normExplicitProv && normExplicitProv !== 'auto' && normExplicitProv !== 'te'
+            ? normExplicitProv
             : null;
           const rawCandidatesAll = [...new Set([linkedWorkspace.computerId, ...(linkedWorkspace.allowedWorkerComputers || [])].filter(Boolean))];
           const activeConnectNames = new Set();
@@ -17649,15 +20399,19 @@ function createOwnedServer(options, stateDir, owner) {
           ? (isFleetMode(parallelism) && Number.isSafeInteger(body.fleetCustomLimit) && body.fleetCustomLimit > 0 ? body.fleetCustomLimit : null)
           : (isFleetMode(parallelism) ? (state.fleetCustomLimit ?? null) : null);
         let initialTeState = null;
+        const inferredModelProv = (body.provider === undefined || body.provider === null || String(body.provider).trim() === '')
+          && typeof body.model === 'string' && body.model.trim()
+          ? inferProviderFromModel(body.model, instanceProviders)
+          : null;
         if (isCustom) {
           customProvider = customProvidersList.find((c) => c.id === requestedCustomId) || null;
           if (!customProvider) {
             return sendJson(res, 400, { ok: false, error: 'custom_provider_not_found', message: 'Selected custom provider was not found.' });
           }
           provider = 'custom';
-        } else if (String(body.provider || '').trim() === 'te') {
+        } else if (normalizeVendorAlias(body.provider) === 'te' || inferredModelProv === 'te') {
           const teChoice = String(body.model || TE_ORCH_CHOICE_ID).trim().toLowerCase();
-          if (teChoice === 'teci-preview' || teChoice === 'teci') {
+          if (['teci-preview', 'teci', 'teci-1', 'teci 1', 'teci1'].includes(teChoice)) {
             provider = 'teci';
             body.model = 'teci-preview';
           } else if (teChoice === TE_ORCH_CHOICE_ID || teChoice === 'te-orch') {
@@ -17688,15 +20442,17 @@ function createOwnedServer(options, stateDir, owner) {
             });
           }
         } else if (body.provider !== undefined && body.provider !== null && String(body.provider).trim() !== '') {
-          const reqProv = String(body.provider).trim();
+          const reqProv = normalizeVendorAlias(body.provider);
           if (!instanceProviders[reqProv]) {
             return sendJson(res, 400, {
               ok: false,
               error: 'unknown_provider',
-              message: `Unknown vendor "${reqProv}". Choose claude, codex, antigravity, grok, te, or ollama.`,
+              message: `Unknown vendor "${String(body.provider).trim()}". Choose claude, codex, antigravity, grok, te, or ollama.`,
             });
           }
           provider = reqProv;
+        } else if (inferredModelProv && instanceProviders[inferredModelProv]) {
+          provider = inferredModelProv;
         } else {
           // Zero-config default: pick the first vendor whose CLI exists on the chosen computer.
           if (connectComputer) {
@@ -17714,7 +20470,7 @@ function createOwnedServer(options, stateDir, owner) {
           }
         }
 
-        if (isRemote && (provider === 'ollama' || provider === 'teci')) {
+        if (isRemote && provider === 'ollama') {
           return sendJson(res, 400, {
             ok: false,
             error: 'remote_provider_unsupported',
@@ -17745,7 +20501,7 @@ function createOwnedServer(options, stateDir, owner) {
         }
         let accountId = null;
         if (provider !== 'custom') {
-          const accCheck = teloginsStore.validateCliAccount(provider, body.accountId, computerId);
+          const accCheck = teloginsStore.validateCliAccount(provider, body.accountId, computerId, { allowedAccountIds: allowedTeloginsIdsForWorkspace(workspaceId) });
           if (!accCheck.ok) {
             return sendJson(res, 400, { ok: false, error: accCheck.error, message: accCheck.message });
           }
@@ -17800,7 +20556,7 @@ function createOwnedServer(options, stateDir, owner) {
           effort = effCheck.effort;
         }
 
-        const accInfo = teloginsStore.describeLeadAccount(provider, accountId, computerId, computerName);
+        const accInfo = teloginsStore.describeLeadAccount(provider, accountId, computerId, computerName, { allowedAccountIds: allowedTeloginsIdsForWorkspace(workspaceId) });
 
         const newLead = {
           id,
@@ -18013,8 +20769,18 @@ function createOwnedServer(options, stateDir, owner) {
                   ? (isFleetMode(getLeadFleetMode(lead)) ? getLeadFleetMode(lead) : 'normal')
                   : getLeadFleetMode(lead)));
 
-          const wantsTeGroup = body.provider === 'te';
-          const wantsTeTeci = wantsTeGroup && ['teci-preview', 'teci'].includes(String(body.model || '').trim().toLowerCase());
+          let normPatchProv = typeof body.provider === 'string'
+            && !customProvidersList.some((c) => c.id === body.provider.trim())
+            ? normalizeVendorAlias(body.provider)
+            : (typeof body.provider === 'string' ? body.provider.trim() : '');
+          if (!normPatchProv && !body.customProviderId && lead.provider !== 'custom'
+            && typeof body.model === 'string' && body.model.trim()
+            && !providerHasModel(lead.provider, body.model, instanceProviders)) {
+            const inferredPatchProv = inferProviderFromModel(body.model, instanceProviders);
+            if (inferredPatchProv) normPatchProv = inferredPatchProv;
+          }
+          const wantsTeGroup = normPatchProv === 'te';
+          const wantsTeTeci = wantsTeGroup && ['teci-preview', 'teci', 'teci-1', 'teci 1', 'teci1'].includes(String(body.model || '').trim().toLowerCase());
           const wantsTeOrch = (wantsTeGroup && !wantsTeTeci) || body.te?.kind === TE_ORCH_CHOICE_ID;
           let tePatchEffort = null;
           let tePatchInitial = null;
@@ -18032,9 +20798,9 @@ function createOwnedServer(options, stateDir, owner) {
             tePatchEffort = effCheck.effort;
             const availNow = teOrch.available(leadComputerId);
             if (!availNow.length) {
-              return sendJson(res, 400, { ok: false, error: 'te_no_subscription', message: `Sign in to a CLI first before starting ${TE_ORCH_LABEL}.` });
+              return sendJson(res, 400, { ok: false, error: 'te_no_subscription', message: `Add a ToolsEnabled API key (/accounts) or sign in to a CLI before starting ${TE_ORCH_LABEL}.` });
             }
-            if (!TE_ORCH_VENDOR_SET.has(lead.provider) || !availNow.some((e) => e.provider === lead.provider)) {
+            if (!(TE_ORCH_VENDOR_SET.has(lead.provider) || lead.provider === 'teci') || !availNow.some((e) => e.provider === lead.provider)) {
               const started = await teOrch.start(leadComputerId, { mode: body.mode || lead.mode || 'ACT', effort: tePatchEffort, fleetMode: resolvedPatchFleetMode });
               if (!started.ok) return sendJson(res, 400, { ok: false, error: started.error || 'te_orch_start_failed', message: started.message });
               body.provider = started.route.provider;
@@ -18047,6 +20813,12 @@ function createOwnedServer(options, stateDir, owner) {
               delete body.effort;
             }
             body.accountId = null;
+          }
+          if (wantsTeTeci || wantsTeOrch) {
+            normPatchProv = typeof body.provider === 'string'
+              && !customProvidersList.some((c) => c.id === body.provider.trim())
+              ? normalizeVendorAlias(body.provider)
+              : (typeof body.provider === 'string' ? body.provider.trim() : '');
           }
           const wantsLeaveTeOrch = !wantsTeOrch && lead.te?.kind === TE_ORCH_CHOICE_ID && (
             body.te === null
@@ -18086,18 +20858,18 @@ function createOwnedServer(options, stateDir, owner) {
               providerChanged = true;
             }
             nextProvider = 'custom';
-          } else if (typeof body.provider === 'string' && instanceProviders[body.provider]) {
-            if (isRemoteLead && (body.provider === 'ollama' || body.provider === 'teci')) {
+          } else if (normPatchProv && instanceProviders[normPatchProv]) {
+            if (isRemoteLead && normPatchProv === 'ollama') {
               return sendJson(res, 400, {
                 ok: false,
                 error: 'remote_provider_unsupported',
                 message: 'BYO Local / Ollama runs only on This computer.',
               });
             }
-            if (body.provider !== lead.provider || lead.customProviderId) {
+            if (normPatchProv !== lead.provider || lead.customProviderId) {
               providerChanged = true;
             }
-            nextProvider = body.provider;
+            nextProvider = normPatchProv;
           }
 
           if ((moving || wantsCustom) && !leadPlacementAllowed({ ...lead, workspaceId, workspace: nextWorkspace || lead.workspace, computerId: leadComputerId, provider: nextProvider }))
@@ -18106,7 +20878,7 @@ function createOwnedServer(options, stateDir, owner) {
             if (nextProvider === 'custom') {
               lead.accountId = null;
             } else {
-              const accCheck = teloginsStore.validateCliAccount(nextProvider, body.accountId, leadComputerId);
+              const accCheck = teloginsStore.validateCliAccount(nextProvider, body.accountId, leadComputerId, { allowedAccountIds: allowedTeloginsIdsForWorkspace(workspaceId) });
               if (!accCheck.ok) {
                 return sendJson(res, 400, { ok: false, error: accCheck.error, message: accCheck.message });
               }
@@ -18162,12 +20934,14 @@ function createOwnedServer(options, stateDir, owner) {
                 lead.effort = body.effort;
               }
             } else {
+              let modelInferredEffort = null;
               if (typeof body.model === 'string' && body.model.trim()) {
                 const resolvedModel = resolveModel(lead.provider, body.model);
                 lead.model = resolvedModel.id;
                 lead.modelLabel = resolvedModel.label;
                 lead.modelShort = resolvedModel.short;
                 lead.modelEfforts = [...(resolvedModel.efforts || [])];
+                modelInferredEffort = resolvedModel.inferredEffort || null;
               } else if (providerChanged) {
                 const resolvedModel = resolveModel(lead.provider);
                 lead.model = resolvedModel.id;
@@ -18183,7 +20957,7 @@ function createOwnedServer(options, stateDir, owner) {
                 }
                 lead.effort = effCheck.effort;
               } else {
-                lead.effort = effectiveEffort(currentModel, lead.effort);
+                lead.effort = effectiveEffort(currentModel, modelInferredEffort || lead.effort);
               }
             }
           }
@@ -18453,20 +21227,26 @@ function createOwnedServer(options, stateDir, owner) {
             }
             targetProvider = 'custom';
           } else if (hasExplicitProvider) {
-            const reqProv = String(body.provider).trim();
+            const reqProv = normalizeVendorAlias(body.provider);
             if (!instanceProviders[reqProv]) {
               return sendJson(res, 400, {
                 ok: false,
                 error: 'unknown_provider',
-                message: `Unknown vendor "${reqProv}". Choose claude, codex, antigravity, grok, or ollama.`,
+                message: `Unknown vendor "${String(body.provider).trim()}". Choose claude, codex, antigravity, grok, or ollama.`,
               });
             }
             targetProvider = reqProv;
           } else {
-            targetProvider = instanceProviders[lead.provider] ? lead.provider : 'antigravity';
+            const inferredForkProv = typeof body.model === 'string' && body.model.trim()
+              && (!instanceProviders[lead.provider] || !providerHasModel(lead.provider, body.model, instanceProviders))
+              ? inferProviderFromModel(body.model, instanceProviders)
+              : null;
+            targetProvider = (inferredForkProv && instanceProviders[inferredForkProv])
+              ? inferredForkProv
+              : (instanceProviders[lead.provider] ? lead.provider : 'antigravity');
           }
 
-          if (isRemote && (targetProvider === 'ollama' || targetProvider === 'teci')) {
+          if (isRemote && targetProvider === 'ollama') {
             return sendJson(res, 400, {
               ok: false,
               error: 'remote_provider_unsupported',
@@ -18480,7 +21260,7 @@ function createOwnedServer(options, stateDir, owner) {
           let targetAccountId = null;
           if (targetProvider !== 'custom') {
             if (Object.prototype.hasOwnProperty.call(body, 'accountId')) {
-              const accCheck = teloginsStore.validateCliAccount(targetProvider, body.accountId, computerId);
+              const accCheck = teloginsStore.validateCliAccount(targetProvider, body.accountId, computerId, { allowedAccountIds: allowedTeloginsIdsForWorkspace(lead.workspaceId) });
               if (!accCheck.ok) {
                 return sendJson(res, 400, { ok: false, error: accCheck.error, message: accCheck.message });
               }
@@ -18521,7 +21301,7 @@ function createOwnedServer(options, stateDir, owner) {
               }
               targetEffort = effCheck.effort;
             } else {
-              targetEffort = effectiveEffort(resolvedModel, sameProvider ? lead.effort : null);
+              targetEffort = effectiveEffort(resolvedModel, resolvedModel.inferredEffort || (sameProvider ? lead.effort : null));
             }
           }
 
@@ -18598,7 +21378,7 @@ function createOwnedServer(options, stateDir, owner) {
           }
 
           const forkId = `lead-${crypto.randomBytes(3).toString('hex')}`;
-          const accInfo = teloginsStore.describeLeadAccount(targetProvider, targetAccountId, computerId, computerName);
+          const accInfo = teloginsStore.describeLeadAccount(targetProvider, targetAccountId, computerId, computerName, { allowedAccountIds: allowedTeloginsIdsForWorkspace(lead.workspaceId) });
 
           const forkLead = {
             id: forkId,
@@ -18771,7 +21551,15 @@ function createOwnedServer(options, stateDir, owner) {
         }
 
         if (req.method === 'GET' && sub === 'queue') {
-          return sendJson(res, 200, { ok: true, leadId, items: (lead.queue || []).map(({ id, text, opts, at, statusLine }) => ({ id, text, opts, at, ...(statusLine ? { statusLine } : {}) })) });
+          return sendJson(res, 200, {
+            ok: true,
+            leadId,
+            items: (lead.queue || []).map((item) => {
+              const { id, text, opts, at, statusLine } = item;
+              const displayLabel = queueItemDisplayLabel(item);
+              return { id, text, opts, at, ...(displayLabel ? { displayLabel } : {}), ...(statusLine ? { statusLine } : {}) };
+            }),
+          });
         }
 
         if (req.method === 'POST' && sub === 'queue/clear') {
@@ -18859,7 +21647,8 @@ function createOwnedServer(options, stateDir, owner) {
           if (!text) return sendJson(res, 400, { ok: false, error: 'empty_message', message: 'Message text cannot be empty.' });
           if (!leadIsAvailable(lead)) return sendJson(res, 409, { error: 'lead_unavailable' });
           if (!leadPlacementAllowed(lead)) return refuseLeadPlacement(res);
-          if (browserCompletionReply(text)) {
+          const isBareSignInCheck = isWebsiteSignIn(text) && (!text.replace(/^\/sign-in(?:\s+|$)/i, '').trim() || isBareLoginRequest(text.replace(/^\/sign-in(?:\s+|$)/i, '').trim()));
+          if (browserCompletionReply(text) || isBareSignInCheck) {
             const observing = browserObservations.get(lead.signInWorkflow);
             if (observing) {
               await observing.catch(() => {});
@@ -18904,19 +21693,93 @@ function createOwnedServer(options, stateDir, owner) {
               blockedTaskText: blockedTask?.text || '',
               passkey: { connected: Boolean(pkState?.connected), allowed: passkeyAllowed },
               savedSites: await savedSitesFor(lead),
+              remoteComputerMcp: remoteSignInLead(lead) && canUseRemoteComputerMcp(lead),
             });
           } else if (localCommand || isWebsiteSignIn(text) || isWebsitePasswordReset(text)) {
-            // Owner 2026-12-05: "/sign-in is owned by the hub, not the model". The hub answers
-            // every /sign-in with a TEVault or Computer card in this same response, on every
-            // provider, model and computer; the operator's own request runs once signed in.
+            // Owner rules teharness:D256 & D261: `/sign-in [USER PROMPT]` is raw user text.
+            // Never bypass the frontier lead or dump a static website-list card when the user
+            // entered a free-form prompt (with or without a site/URL). The frontier lead decides
+            // the target website from the raw prompt, conversation context, and saved TEVault
+            // hostnames, ends with `[TEHarness sign-in: <hostname>]`, and the hub then runs
+            // TEVault fill, /passkey alert first (D263), inline Computer card fallback, and
+            // resumes the raw prompt signed in — on every workstation computer (D324).
             const effectiveAccessText = localCommand || text;
-            const task = followup ? '' : signInTaskText(effectiveAccessText, lead.signInWorkflow);
-            const result = await hubSignIn(lead, effectiveAccessText, request,
-              { displayText: text, ...(task ? { originalTask: task, workflowPrompt: true } : {}) });
-            return sendJson(res, result.status, result.body);
+            if (!isWebsitePasswordReset(effectiveAccessText) && !followup && state.execMode === 'live-cli') {
+              const signInContext = currentWebsiteContext(lead.messages, lead.workspaceId || null);
+              const lastBlocker = signInContext.blocker || lead.messages.at(-1)?.signInBlocker;
+              const blockerOrigin = lastBlocker && lastBlocker.workspaceId === (lead.workspaceId || null)
+                && lead.messages.find(m => m.id === lastBlocker.userId && m.role === 'user');
+              const blockedTask = blockerOrigin ? { site: lastBlocker.site, text: blockerOrigin.text } : null;
+              const hasHistory = lead.messages.some(m => (m.workspaceId === undefined || m.workspaceId === (lead.workspaceId || null))
+                && m.role === 'user');
+              const classification = classifySignInMessage({
+                text: effectiveAccessText,
+                prior: lead.signInWorkflow,
+                blockedTask,
+                contextText: signInContext.text || '',
+                hasHistory,
+              });
+              if (classification?.kind === 'workflow_prompt') {
+                const pkState = passkeySharingManager.getPublicState();
+                const passkeyAllowed = passkeySharingManager.isWorkspacePasskeyAllowed(lead.workspaceId || state.defaultWorkspaceId);
+                const promptInput = classification.bare && !isWebsiteSignIn(text) ? text : classification.userPrompt;
+                signInHubCard = hubCardSignIn(lead);
+                signInWorkflowPrompt = buildSignInWorkflowPrompt(promptInput, {
+                  contextText: scrubSecrets(signInContext.text || '').slice(-8000),
+                  blockedSite: blockedTask?.site || null,
+                  blockedTaskText: blockedTask?.text || '',
+                  passkey: { connected: Boolean(pkState?.connected), allowed: passkeyAllowed },
+                  hubCard: signInHubCard,
+                  savedSites: signInHubCard ? await savedSitesFor(lead) : null,
+                  remoteComputerMcp: remoteSignInLead(lead) && canUseRemoteComputerMcp(lead),
+                });
+              }
+            }
+            if (!signInWorkflowPrompt) {
+              const task = followup ? '' : signInTaskText(effectiveAccessText, lead.signInWorkflow);
+              const result = await hubSignIn(lead, effectiveAccessText, request,
+                { displayText: text, ...(task ? { originalTask: task, workflowPrompt: true } : {}) });
+              return sendJson(res, result.status, result.body);
+            }
           }
+          const dispatchHubOwnerCapture = (capLead, capOpts = {}) => {
+            if (state.execMode !== 'live-cli' && !ownerMessageCaptureHook) return;
+            const kbScope = resolveLeadKnowledgeScope(capLead);
+            const allowCaptureDispatch = Boolean(ownerMessageCaptureHook)
+              || !process.env.NODE_TEST_CONTEXT
+              || allowHostOwnerCaptureInTests
+              || Boolean(kbScope?.isolated);
+            const eligibility = allowCaptureDispatch
+              ? classifyOwnerCaptureEligibility({
+                text,
+                authenticatedOperator: operatorVia === 'token' || operatorVia === 'session' || localOperatorRequest(req, host),
+                isWorker: Boolean(req.headers[RUN_TOKEN_HEADER]),
+                mode: capOpts.mode || capLead.mode || 'ACT',
+                synthetic: body.synthetic === true || body.origin === 'agent' || body.origin === 'automation',
+                twinRun: capOpts.twinRun || null,
+                signInWorkflowPrompt: Boolean(capOpts.signInWorkflowPrompt),
+                isSlashControl: isControlSlashCommand(text),
+                knowledgeMode: kbScope?.mode || 'isolated',
+              })
+              : { eligible: false, reason: 'test_host_knowledge_protected' };
+            const blockedTestSpool = !ownerMessageCaptureHook && !allowHostOwnerCaptureInTests && isEphemeralTestTargetingHostStore({ stateDir, configPath: kbScope?.configFile });
+            if (eligibility.eligible && kbScope?.configFile && !blockedTestSpool) {
+              const captureReq = buildOwnerCaptureRequest({
+                leadId: capLead.id,
+                requestId: request?.id || capOpts.userId,
+                text: eligibility.text,
+              });
+              const captureFn = ownerMessageCaptureHook
+                ? ownerMessageCaptureHook
+                : dispatchOwnerCapture;
+              Promise.resolve(captureFn({ configPath: kbScope.configFile, stateDir, request: captureReq, kbScope })).catch(() => {});
+            }
+          };
           if (isGoalSlashMessage(text)) {
             const goalRes = await handleLeadGoalCommand(lead, text, { mode: body.mode, model: body.model, effort: body.effort, request });
+            if (goalRes.status >= 200 && goalRes.status < 300) {
+              dispatchHubOwnerCapture(lead, { mode: body.mode, userId: goalRes.body?.userId });
+            }
             return sendJson(res, goalRes.status, goalRes.body);
           }
           if (isLoopSlashMessage(text)) {
@@ -18962,6 +21825,7 @@ function createOwnedServer(options, stateDir, owner) {
           const options = {
             mode: signInWorkflowPrompt ? (body.mode || 'ACT') : body.mode,
             model: body.model, effort: body.effort, ...(teEffortOpt !== undefined ? { teEffort: teEffortOpt } : {}), touchedFiles: body.touchedFiles,
+            parallelism: body.parallelism, speedTier: body.speedTier,
             nativeSlash: signInWorkflowPrompt ? false : (body.nativeSlash === true),
             autoRoutedFrom, autoRouteReason,
             ...(twinCycleId ? { twinRun: { cycleId: twinCycleId, leadId: targetLead.id, kind: 'request', round: 0 } } : {}),
@@ -18994,6 +21858,12 @@ function createOwnedServer(options, stateDir, owner) {
             saveState();
             broadcast('state');
           }
+          dispatchHubOwnerCapture(targetLead, {
+            mode: options.mode,
+            twinRun: options.twinRun || null,
+            signInWorkflowPrompt: Boolean(signInWorkflowPrompt),
+            userId: result.userId,
+          });
           return sendJson(res, result.queued ? 202 : 200, {
             ok: true,
             autoRouted,
@@ -19166,15 +22036,27 @@ function createOwnedServer(options, stateDir, owner) {
           const rawHostAllowedToRun = rawComputerId === LOCAL_COMPUTER_ID
             || (computersStore.exists(rawComputerId) && computersStore.get(rawComputerId)?.allowWorkers !== false)
             || isConnectWorkComputerEligible(findConnectLeadComputerSync(rawComputerId));
+          // Honor FLEET-V5 explicit remote computerId pinning: explicit cross-computer remote targets
+          // (neither local nor the lead's own default computer) stay pinned unless pinComputer: false is
+          // explicitly requested; keep D354 CPU spillover for auto, omitted, local, or unpinned lead-host defaults.
+          const explicitRemoteComputer = Boolean(
+            rawComputerId
+            && !explicitAuto
+            && rawComputerId !== LOCAL_COMPUTER_ID
+            && rawComputerId !== leadCompId
+          );
+          const opPinnedReach = body.pinComputer === true || body.reach === true || body.reachRouted === true;
+          const pinnedByCaller = opPinnedReach
+            || (explicitRemoteComputer && body.pinComputer !== false);
           const blockedHostSpill = Boolean(rawComputerId && !explicitAuto)
             && state.automaticComputeManagement !== false
-            && body.pinComputer !== true
+            && !pinnedByCaller
             && rawHostAllowedToRun
             && rawHostResourceLimited;
           const localHostResourceLimited = !resources.check({ computerId: LOCAL_COMPUTER_ID, workspaceId: lead.workspaceId }).ok;
           const workerSpillIgnoreFleetOff = Boolean(
             state.automaticComputeManagement !== false
-            && body.pinComputer !== true
+            && !pinnedByCaller
             && (blockedHostSpill || ((explicitAuto || implicitAuto) && localHostResourceLimited))
           );
           const isTeciKind = body.kind === 'teci' || body.kind === 'teci-api' || body.provider === 'teci';
@@ -19211,6 +22093,7 @@ function createOwnedServer(options, stateDir, owner) {
               const out = await dispatchConnectWorker(lead, connectComp, {
                 ...body,
                 reach: spilloverBypassFleetOff,
+                ...(spilloverBypassFleetOff || (blockedHostSpill && Boolean(autoPlacement?.connectComp)) ? { reachRouted: true } : {}),
                 ...(autoPlacement?.connectComp && autoPlacement?.folder ? { folder: autoPlacement.folder } : {}),
                 ...(autoPlacement?.decision ? { placementDecision: autoPlacement.decision } : {}),
               });
@@ -19432,7 +22315,8 @@ function createOwnedServer(options, stateDir, owner) {
       }
 
       if (req.method === 'GET' && pathname === '/api/native-commands') {
-        const provParam = String(url.searchParams.get('provider') || '').trim().toLowerCase() || null;
+        const rawProvParam = String(url.searchParams.get('provider') || '').trim().toLowerCase();
+        const provParam = rawProvParam ? normalizeVendorAlias(rawProvParam) : null;
         const cwdParam = String(url.searchParams.get('cwd') || '').trim() || null;
         const active = (state.leads || []).find((l) => l.id === state.activeLeadId) || state.leads?.[0] || null;
         const effectiveCwd = cwdParam || active?.workspace || options.defaultWorkspace || process.cwd();
@@ -19605,16 +22489,35 @@ function createOwnedServer(options, stateDir, owner) {
           const computerName = displayComputerName(targetComputerId);
 
           // Resolve provider, model, effort, speedTier, and optional pinned account.
-          let targetProvider = typeof body.provider === 'string' && body.provider.trim()
-            ? body.provider.trim()
-            : (record.provider || 'antigravity');
+          const hasExplicitResumeProv = typeof body.provider === 'string' && body.provider.trim() !== '';
+          const recordProvider = (record.provider === 'custom' || record.customProviderId)
+            ? 'custom'
+            : (normalizeVendorAlias(record.provider) || 'antigravity');
+          let targetProvider;
+          if (hasExplicitResumeProv) {
+            const rawReqProv = body.provider.trim();
+            targetProvider = customProvidersList.some((c) => c.id === rawReqProv) || rawReqProv === 'custom'
+              ? 'custom'
+              : normalizeVendorAlias(rawReqProv);
+          } else {
+            const inferredResumeProv = recordProvider !== 'custom'
+              && typeof body.model === 'string' && body.model.trim()
+              && (!instanceProviders[recordProvider] || !providerHasModel(recordProvider, body.model, instanceProviders))
+              ? inferProviderFromModel(body.model, instanceProviders)
+              : null;
+            targetProvider = (inferredResumeProv && instanceProviders[inferredResumeProv])
+              ? inferredResumeProv
+              : recordProvider;
+          }
           let targetCustomProvider = null;
           let providerFallback = false;
 
-          if (targetProvider === 'custom' || (record.customProviderId && !body.provider)) {
+          if (targetProvider === 'custom' || (record.customProviderId && !hasExplicitResumeProv)) {
             const customId = typeof body.customProviderId === 'string' && body.customProviderId.trim()
               ? body.customProviderId.trim()
-              : record.customProviderId;
+              : (hasExplicitResumeProv && customProvidersList.some((c) => c.id === body.provider.trim())
+                  ? body.provider.trim()
+                  : record.customProviderId);
             targetCustomProvider = customProvidersList.find((c) => c.id === customId) || null;
             if (targetCustomProvider) {
               targetProvider = 'custom';
@@ -19631,17 +22534,28 @@ function createOwnedServer(options, stateDir, owner) {
             fallbackNotes.push(`provider → ${instanceProviders[targetProvider]?.name || targetProvider}`);
           }
 
-          if (isRemote && (targetProvider === 'ollama' || targetProvider === 'teci')) {
+          if (isRemote && targetProvider === 'ollama') {
             const compEntry = listAllComputers().find((c) => c.id === targetComputerId);
             targetProvider = (compEntry?.vendors && compEntry.vendors[0]) || 'antigravity';
             providerFallback = true;
             fallbackNotes.push(`provider → ${instanceProviders[targetProvider]?.name || targetProvider}`);
           }
 
+          const sameResumeProvider = targetProvider === recordProvider
+            && ((targetCustomProvider ? targetCustomProvider.id : null) === (record.customProviderId || null));
+
           let targetAccountId = null;
-          if (targetProvider !== 'custom' && record.accountId && !providerFallback && targetProvider === record.provider) {
-            const accCheck = teloginsStore.validateCliAccount(targetProvider, record.accountId, targetComputerId);
-            if (accCheck.ok) targetAccountId = accCheck.accountId;
+          if (targetProvider !== 'custom') {
+            if (Object.prototype.hasOwnProperty.call(body, 'accountId')) {
+              const accCheck = teloginsStore.validateCliAccount(targetProvider, body.accountId, targetComputerId, { allowedAccountIds: allowedTeloginsIdsForWorkspace(targetWorkspaceId) });
+              if (!accCheck.ok) {
+                return sendJson(res, 400, { ok: false, error: accCheck.error, message: accCheck.message });
+              }
+              targetAccountId = accCheck.accountId;
+            } else if (record.accountId && !providerFallback && sameResumeProvider) {
+              const accCheck = teloginsStore.validateCliAccount(targetProvider, record.accountId, targetComputerId, { allowedAccountIds: allowedTeloginsIdsForWorkspace(targetWorkspaceId) });
+              if (accCheck.ok) targetAccountId = accCheck.accountId;
+            }
           }
 
           let provName;
@@ -19651,7 +22565,7 @@ function createOwnedServer(options, stateDir, owner) {
             provName = targetCustomProvider.label;
             const customModel = typeof body.model === 'string' && body.model.trim()
               ? body.model.trim().slice(0, 128)
-              : (record.model || targetCustomProvider.model);
+              : (sameResumeProvider && record.model ? record.model : targetCustomProvider.model);
             resolvedModel = {
               id: customModel,
               label: customModel,
@@ -19666,9 +22580,9 @@ function createOwnedServer(options, stateDir, owner) {
             provName = prov.name;
             const requestedModel = typeof body.model === 'string' && body.model.trim()
               ? body.model.trim()
-              : (providerFallback ? undefined : (record.model || undefined));
+              : (providerFallback || !sameResumeProvider ? undefined : (record.model || undefined));
             resolvedModel = resolveModel(targetProvider, requestedModel);
-            const rawEffort = body.effort !== undefined ? body.effort : record.effort;
+            const rawEffort = body.effort !== undefined ? body.effort : (resolvedModel.inferredEffort || (sameResumeProvider ? record.effort : null));
             targetEffort = effectiveEffort(resolvedModel, rawEffort);
           }
 
@@ -19701,7 +22615,8 @@ function createOwnedServer(options, stateDir, owner) {
             record.cliSession?.threadId
             && !placementChanged
             && !providerFallback
-            && targetProvider === record.cliSession.provider
+            && sameResumeProvider
+            && targetProvider === normalizeVendorAlias(record.cliSession.provider)
             && targetComputerId === (record.cliSession.computerId || LOCAL_COMPUTER_ID)
             && (!targetAccountId || !record.cliSession.accountId || targetAccountId === record.cliSession.accountId)
           );
@@ -19731,6 +22646,7 @@ function createOwnedServer(options, stateDir, owner) {
           };
 
           const accInfo = teloginsStore.describeLeadAccount(targetProvider, targetAccountId, targetComputerId, computerName, {
+            allowedAccountIds: allowedTeloginsIdsForWorkspace(targetWorkspaceId),
             affinityId: restoredCliSession?.accountId || null,
           });
 
@@ -19762,7 +22678,14 @@ function createOwnedServer(options, stateDir, owner) {
             status: 'ready',
             mode: record.mode === 'READ' ? 'READ' : 'ACT',
             effort: targetEffort,
-            parallelism: normalizeParallelism(record.parallelism),
+            parallelism: normalizeParallelism(body.fleetMode ?? body.parallelism ?? record.fleetMode ?? record.parallelism),
+            fleetMode: normalizeParallelism(body.fleetMode ?? body.parallelism ?? record.fleetMode ?? record.parallelism),
+            fleetModePinned: Boolean(record.fleetModePinned || Object.hasOwn(body, 'fleetMode') || Object.hasOwn(body, 'parallelism')),
+            fleetCustomLimit: isFleetMode(normalizeParallelism(body.fleetMode ?? body.parallelism ?? record.fleetMode ?? record.parallelism))
+              && Number.isSafeInteger(body.fleetCustomLimit ?? record.fleetCustomLimit)
+              && (body.fleetCustomLimit ?? record.fleetCustomLimit) > 0
+              ? (body.fleetCustomLimit ?? record.fleetCustomLimit)
+              : null,
             speedTier: targetSpeedTier,
             offloadMode: record.offloadMode ?? null,
             txPreset: record.txPreset ?? null,
@@ -19893,7 +22816,7 @@ function createOwnedServer(options, stateDir, owner) {
           }
         }
         const outcomes = submitLeadMessages(targetLeads, text, {
-          mode: body.mode, effort: body.effort,
+          mode: body.mode, effort: body.effort, speedTier: body.speedTier,
         }, { request, boardEntry });
         if (!outcomes) return queueSaveError(res);
         const queuedItems = outcomes.filter((outcome) => outcome.queued);
@@ -20137,6 +23060,12 @@ function createOwnedServer(options, stateDir, owner) {
     })
     .catch(() => {});
 
+  server.on('upgrade', (req, socket, head) => {
+    if (!computerCardViewer.handleUpgrade(req, socket, head)) {
+      try { socket.destroy(); } catch {}
+    }
+  });
+
   let bindPromise, closingPromise;
   const instance = {
     server,
@@ -20158,6 +23087,7 @@ function createOwnedServer(options, stateDir, owner) {
     getActiveChildPids,
     close() {
       closing = true;
+    for (const entry of connectCatalogLookups.values()) { if (entry?.retryTimer) { clearTimeout(entry.retryTimer); entry.retryTimer = null; } }
       gitProbeController.abort();
       closingPromise ??= finishClose();
       return closingPromise.finally(() => owner.release());
@@ -20218,7 +23148,14 @@ function createOwnedServer(options, stateDir, owner) {
     if (shutdownReconciled || !ownsRuntime) return;
     shutdownReconciled = true;
     beforeShutdownSnapshot = JSON.stringify(state);
-    for (const run of activeRuns.values()) run.captureUsage?.();
+    for (const run of activeRuns.values()) {
+      run.captureUsage?.();
+      if (!run.cancelled && run.workerObj?.placement === 'connect'
+          && run.workerObj?.connectRoute?.kind === 'lead'
+          && typeof run.workerObj?.contractId === 'string' && run.workerObj.contractId) {
+        run.workerObj.connectDetachedAt ||= nowIso();
+      }
+    }
     reconcileWorkspaceRestart(state.execMode);
     if (JSON.stringify(state) !== beforeShutdownSnapshot) {
       if (!store.saveSync(state)) saveState();
@@ -20321,6 +23258,8 @@ function createOwnedServer(options, stateDir, owner) {
       ]), shutdownStepTimeoutMs);
       activeDrivers.clear();
     }
+    computerCardViewer.closeAll();
+    activeComputerTokens.clear();
     for (const client of sseClients) {
       try { client.end(); } catch {}
     }

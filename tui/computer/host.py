@@ -1,15 +1,22 @@
 """Start and own a private Linux display for one interactive browser handoff."""
 import argparse
 from contextlib import nullcontext
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import json
 import os
 import re
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None
 import secrets
 import socket
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,8 +26,12 @@ from urllib.parse import urlsplit
 
 os.umask(0o077)
 if sys.platform.startswith('linux'):
-    if not os.environ.get('XDG_RUNTIME_DIR') or not (Path(os.environ['XDG_RUNTIME_DIR']) / 'bus').is_socket():
-        os.environ['XDG_RUNTIME_DIR'] = '/run/user/' + str(os.getuid())
+    strict_runtime = os.environ.get('TEHARNESS_STRICT_RUNTIME_DIR') == '1'
+    if not strict_runtime:
+        if not os.environ.get('XDG_RUNTIME_DIR') or not (Path(os.environ['XDG_RUNTIME_DIR']) / 'bus').is_socket():
+            os.environ['XDG_RUNTIME_DIR'] = '/run/user/' + str(os.getuid())
+    elif not os.environ.get('XDG_RUNTIME_DIR'):
+        raise RuntimeError('XDG_RUNTIME_DIR is required when TEHARNESS_STRICT_RUNTIME_DIR=1')
     if not os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
         os.environ['DBUS_SESSION_BUS_ADDRESS'] = 'unix:path=' + os.environ['XDG_RUNTIME_DIR'] + '/bus'
 else:
@@ -31,6 +42,17 @@ else:
         os.environ['XDG_RUNTIME_DIR'] = str(Path(tempfile.gettempdir()) / f'teharness-runtime-{suffix}')
 HERE = Path(__file__).resolve().parent
 BASE = Path(os.environ['XDG_RUNTIME_DIR']) / 'teharness-computer'
+
+
+def _lock_ex(lock_file):
+    if fcntl is not None:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        return
+    try:
+        import msvcrt
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+    except Exception:
+        pass
 
 
 FIREFOX_USER_JS_PREFS = (
@@ -158,7 +180,7 @@ def close_session(session):
     if not runtime.is_dir():
         return
     with (runtime / 'launch.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        _lock_ex(lock)
         (runtime / 'closed').touch(mode=0o600)
         for sock_name in ('sign-in.sock', 'form.sock'):
             if (runtime / sock_name).is_socket():
@@ -175,7 +197,29 @@ def close_session(session):
                         time.sleep(.05)
                 except OSError:
                     pass
-        if (runtime / 'rfb').is_socket():
+        pid_file = runtime / 'pid'
+        if pid_file.is_file():
+            try:
+                pgid = int(pid_file.read_text().strip())
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    try:
+                        os.killpg(pgid, 0)
+                        time.sleep(.05)
+                    except ProcessLookupError:
+                        break
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            except (OSError, ValueError):
+                pass
+            pid_file.unlink(missing_ok=True)
+        elif (runtime / 'rfb').is_socket() and (BASE.parent / 'bus').is_socket():
             unit = 'teharness-computer-' + session
             manager = dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(BASE.parent/'bus'))
             stopped = subprocess.run(['systemctl', '--user', 'stop', unit], capture_output=True, env=manager)
@@ -223,7 +267,7 @@ def start(session, url, profile, assisted=False, profile_dir=None, form=False, c
 
 def _start_with_auth(session, runtime, twin, auth, url, profile, assisted, profile_dir, form, chrome_profile_dir):
     with (BASE / 'display.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        _lock_ex(lock)
         number = next(n for n in range(101, 251) if not Path('/tmp/.X11-unix/X'+str(n)).exists() and not Path('/tmp/.X'+str(n)+'-lock').exists())
         display = ':' + str(number)
         subprocess.run(['xauth','-q','-f',str(auth)],input=f'add {display} . {secrets.token_hex(16)}\n',text=True,check=True)
@@ -278,7 +322,8 @@ def _start_with_auth(session, runtime, twin, auth, url, profile, assisted, profi
         write_firefox_user_js(path)
         selection = ['-profile',str(path)]
     # Confined Firefox can connect as its own Unix peer without exporting the X cookie.
-    subprocess.run(['xhost','+SI:localuser:'+pwd.getpwuid(os.getuid()).pw_name],env=env,check=True,stdout=subprocess.DEVNULL)
+    local_user = pwd.getpwuid(os.getuid()).pw_name if (pwd is not None and hasattr(os, 'getuid')) else (os.environ.get('USER') or os.environ.get('USERNAME') or 'user')
+    subprocess.run(['xhost','+SI:localuser:'+local_user],env=env,check=True,stdout=subprocess.DEVNULL)
     browser_env = firefox_browser_env(env, is_chrome=is_chrome)
     sock_name = 'form.sock' if form else 'sign-in.sock'
     pid_name = 'form.pid' if form else 'sign-in.pid'
@@ -318,7 +363,7 @@ def _start_with_auth(session, runtime, twin, auth, url, profile, assisted, profi
             shutil.rmtree(staged_profile, ignore_errors=True)
 
 
-def prepare(url, profile, profile_dir=None, form=False, from_card=None):
+def prepare(url, profile, profile_dir=None, form=False, from_card=None, backend='host-isolated', state_dir=None):
     parsed = urlsplit(url)
     if (parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None
             or parsed.password is not None or any(ord(char) < 32 for char in url)):
@@ -351,7 +396,7 @@ def prepare(url, profile, profile_dir=None, form=False, from_card=None):
         # Release any active managed Chromium card sharing this persistent profile so
         # cookies flush cleanly and Chromium does not collide on its profile lock.
         with (BASE / 'assisted-cards.lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            _lock_ex(lock)
             for candidate in BASE.glob('[0-9a-f]' * 32):
                 try:
                     if (candidate / 'closed').exists():
@@ -372,8 +417,11 @@ def prepare(url, profile, profile_dir=None, form=False, from_card=None):
                 'profile': None,
                 'workspace': workspace,
                 'form': True,
+                'backend': backend or 'host-isolated',
                 'chromeProfileDir': chrome_profile_dir,
             }
+            if state_dir:
+                request['stateDir'] = state_dir
             if from_card:
                 request['fromCardId'] = from_card
             with (runtime / 'request.json').open('x') as out:
@@ -395,7 +443,7 @@ def prepare(url, profile, profile_dir=None, form=False, from_card=None):
         raise ValueError('Sign-in requires an HTTPS destination without URL parameters')
     with ((BASE/'assisted-cards.lock').open('a') if assisted else nullcontext()) as lock:
         if assisted:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            _lock_ex(lock)
             # A form can inherit a site's profile and later navigate elsewhere.
             # Keep that live form open. A second Chromium on the same profile
             # would exit before the sign-in control socket can start.
@@ -430,7 +478,9 @@ def prepare(url, profile, profile_dir=None, form=False, from_card=None):
         session = secrets.token_hex(16)
         runtime = BASE / session
         runtime.mkdir(mode=0o700)
-        request = {'url': url, 'profile': profile, 'workspace': workspace}
+        request = {'url': url, 'profile': profile, 'workspace': workspace, 'backend': backend or 'host-isolated'}
+        if state_dir:
+            request['stateDir'] = state_dir
         if profile_dir:
             request['profileDir'] = profile_dir
         if assisted:
@@ -454,33 +504,81 @@ def ensure_open(session, assisted_only=False, form_only=False):
     if form_only and not request.get('form'):
         raise ValueError('This computer was not prepared for form completion')
     with (runtime / 'launch.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        _lock_ex(lock)
         if not (runtime / 'rfb').is_socket() or not (runtime / 'ready').exists():
             if (runtime / 'closed').exists() or (runtime / 'ready').exists():
                 raise ValueError('This computer has closed')
             request = json.loads((runtime / 'request.json').read_text())
-            unit = 'teharness-computer-' + session
-            cmd = ['systemd-run', '--user', '--quiet', '--collect', '--service-type=exec', '--unit='+unit,
-                   '--setenv=TEHARNESS_WORKSPACE_ID='+request['workspace']]
-            if request.get('assisted') or request.get('form'):
-                node = shutil.which('node')
-                if node:
-                    cmd.append('--setenv=TEHARNESS_COMPUTER_NODE=' + node)
-            if os.environ.get('XDG_DATA_HOME'):
-                cmd.append('--setenv=XDG_DATA_HOME=' + os.environ['XDG_DATA_HOME'])
-            if os.environ.get('TEHARNESS_XVNC'):
-                cmd.append('--setenv=TEHARNESS_XVNC=' + os.environ['TEHARNESS_XVNC'])
-            cmd += ['dbus-run-session', '--', sys.executable, stable_host_script(), 'run', session]
-            manager = dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(BASE.parent/'bus'))
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, env=manager)
-            until = time.monotonic() + 65
-            while not (runtime / 'ready').exists():
-                state = subprocess.run(['systemctl', '--user', 'is-active', unit], capture_output=True, text=True, env=manager)
-                if time.monotonic() >= until or state.stdout.strip() not in ('active', 'activating'):
-                    subprocess.run(['systemctl', '--user', 'stop', unit], capture_output=True, env=manager)
-                    browser_label = 'Chromium' if (request.get('assisted') or request.get('form')) else 'Firefox'
-                    raise RuntimeError(browser_label + ' could not open. Check the host display tools and browser profile.')
-                time.sleep(.2)
+            if request.get('backend') == 'microvm':
+                node = os.environ.get('TEHARNESS_COMPUTER_NODE') or shutil.which('node')
+                if not node:
+                    raise RuntimeError('Node.js is required to launch a MicroVM Computer card.')
+                microvm_script = HERE.parent.parent / 'server' / 'lib' / 'computer-card-microvm.mjs'
+                st_dir = request.get('stateDir') or os.environ.get('TEHARNESS_STATE_DIR') or ''
+                child_env = dict(os.environ, TEHARNESS_WORKSPACE_ID=request['workspace'], XDG_RUNTIME_DIR=str(BASE.parent))
+                if st_dir:
+                    child_env['TEHARNESS_STATE_DIR'] = st_dir
+                res = subprocess.run(
+                    [node, str(microvm_script), 'ensure-open', session, str(BASE), st_dir],
+                    capture_output=True, text=True, env=child_env, timeout=65
+                )
+                if res.returncode != 0 or not (runtime / 'ready').exists():
+                    detail = (res.stderr or res.stdout or '').strip()
+                    raise RuntimeError(detail or 'MicroVM Computer card could not open.')
+                if (runtime / 'closed').exists():
+                    raise ValueError('This computer has closed')
+                return runtime
+            has_user_bus = (BASE.parent / 'bus').is_socket() and bool(shutil.which('systemd-run'))
+            if has_user_bus:
+                unit = 'teharness-computer-' + session
+                cmd = ['systemd-run', '--user', '--quiet', '--collect', '--service-type=exec', '--unit='+unit,
+                       '--setenv=TEHARNESS_WORKSPACE_ID='+request['workspace']]
+                if request.get('assisted') or request.get('form'):
+                    node = shutil.which('node')
+                    if node:
+                        cmd.append('--setenv=TEHARNESS_COMPUTER_NODE=' + node)
+                if os.environ.get('XDG_DATA_HOME'):
+                    cmd.append('--setenv=XDG_DATA_HOME=' + os.environ['XDG_DATA_HOME'])
+                if os.environ.get('TEHARNESS_XVNC'):
+                    cmd.append('--setenv=TEHARNESS_XVNC=' + os.environ['TEHARNESS_XVNC'])
+                cmd += ['dbus-run-session', '--', sys.executable, stable_host_script(), 'run', session]
+                manager = dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(BASE.parent/'bus'))
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, env=manager)
+                until = time.monotonic() + 65
+                while not (runtime / 'ready').exists():
+                    state = subprocess.run(['systemctl', '--user', 'is-active', unit], capture_output=True, text=True, env=manager)
+                    if time.monotonic() >= until or state.stdout.strip() not in ('active', 'activating'):
+                        subprocess.run(['systemctl', '--user', 'stop', unit], capture_output=True, env=manager)
+                        browser_label = 'Chromium' if (request.get('assisted') or request.get('form')) else 'Firefox'
+                        raise RuntimeError(browser_label + ' could not open. Check the host display tools and browser profile.')
+                    time.sleep(.2)
+            else:
+                child_env = dict(os.environ, TEHARNESS_WORKSPACE_ID=request['workspace'], XDG_RUNTIME_DIR=str(BASE.parent))
+                if request.get('assisted') or request.get('form'):
+                    node = shutil.which('node')
+                    if node:
+                        child_env['TEHARNESS_COMPUTER_NODE'] = node
+                dbus_bin = shutil.which('dbus-run-session')
+                direct_cmd = ([dbus_bin, '--'] if dbus_bin else []) + [sys.executable, stable_host_script(), 'run', session]
+                proc = subprocess.Popen(
+                    direct_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=child_env,
+                    start_new_session=True,
+                )
+                (runtime / 'pid').write_text(str(proc.pid))
+                until = time.monotonic() + 65
+                while not (runtime / 'ready').exists():
+                    if time.monotonic() >= until or proc.poll() is not None:
+                        try:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        browser_label = 'Chromium' if (request.get('assisted') or request.get('form')) else 'Firefox'
+                        raise RuntimeError(browser_label + ' could not open. Check the host display tools and browser profile.')
+                    time.sleep(.2)
         if (runtime / 'closed').exists():
             raise ValueError('This computer has closed')
     return runtime
@@ -499,10 +597,12 @@ def main():
     parser.add_argument('--profile-dir')
     parser.add_argument('--form', action='store_true')
     parser.add_argument('--from-card')
+    parser.add_argument('--backend', choices=('host-isolated', 'microvm', 'auto'), default='host-isolated')
+    parser.add_argument('--state-dir')
     args = parser.parse_args()
     BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
     if args.action == 'prepare':
-        prepare(args.target, args.profile_name, args.profile_dir, form=args.form, from_card=args.from_card)
+        prepare(args.target, args.profile_name, args.profile_dir, form=args.form, from_card=args.from_card, backend=args.backend, state_dir=args.state_dir)
         return
     if not re.fullmatch('[a-f0-9]{32}', args.target):
         parser.error('Invalid handoff ID')

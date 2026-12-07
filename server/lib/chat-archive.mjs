@@ -119,6 +119,7 @@ export function filterArchivedChats(chats, query) {
       chat.title,
       chat.name,
       chat.provider,
+      chat.provider === 'antigravity' ? 'agy gemini google' : '',
       chat.providerLabel,
       chat.customProviderLabel,
       chat.model,
@@ -183,11 +184,23 @@ function inferProviderFromLabel(label, instanceProviders = {}) {
   }
   if (low.includes('claude')) return 'claude';
   if (low.includes('codex') || low.includes('openai')) return 'codex';
-  if (low.includes('antigravity') || low.includes('gemini')) return 'antigravity';
+  if (low === 'agy' || low.includes('antigravity') || low.includes('gemini')) return 'antigravity';
   if (low.includes('grok') || low.includes('xai')) return 'grok';
   if (low.includes('ollama')) return 'ollama';
   if (low.includes('teci')) return 'teci';
   return null;
+}
+
+function normalizeArchivedProvider(raw) {
+  if (typeof raw !== 'string') return 'antigravity';
+  const trimmed = raw.trim();
+  if (!trimmed) return 'antigravity';
+  const low = trimmed.toLowerCase();
+  if (low === 'agy' || low === 'gemini' || low === 'google') return 'antigravity';
+  if (low === 'openai') return 'codex';
+  if (low === 'anthropic') return 'claude';
+  if (low === 'xai') return 'grok';
+  return low;
 }
 
 export function buildArchivedRecord(lead, {
@@ -210,7 +223,7 @@ export function buildArchivedRecord(lead, {
     id: String(lead.id),
     title,
     name,
-    provider: typeof lead?.provider === 'string' && lead.provider.trim() ? lead.provider.trim() : 'antigravity',
+    provider: normalizeArchivedProvider(lead?.provider),
     providerLabel: cleanSnippet(providerLabel || lead?.customProviderLabel || lead?.provider || 'Antigravity', 64),
     customProviderId: typeof lead?.customProviderId === 'string' && lead.customProviderId.trim() ? lead.customProviderId.trim() : null,
     customProviderLabel: typeof lead?.customProviderLabel === 'string' && lead.customProviderLabel.trim() ? lead.customProviderLabel.trim() : null,
@@ -243,6 +256,9 @@ export function buildArchivedRecord(lead, {
     lastUserPreview: msgSummary.lastUserPreview,
     mode: lead?.mode === 'READ' ? 'READ' : 'ACT',
     parallelism: typeof lead?.parallelism === 'string' && lead.parallelism.trim() ? lead.parallelism.trim() : 'normal',
+    fleetMode: typeof lead?.fleetMode === 'string' && lead.fleetMode.trim() ? lead.fleetMode.trim() : null,
+    fleetModePinned: Boolean(lead?.fleetModePinned),
+    fleetCustomLimit: Number.isSafeInteger(lead?.fleetCustomLimit) && lead.fleetCustomLimit > 0 ? lead.fleetCustomLimit : null,
     agents: typeof lead?.agents === 'number' && Number.isFinite(lead.agents) ? Math.round(lead.agents) : 8,
     offloadMode: lead?.offloadMode ?? null,
     txPreset: lead?.txPreset ?? null,
@@ -388,6 +404,7 @@ export function createChatArchive({ stateDir, accessPath = (file) => file } = {}
       if (switchEv?.toProvider?.startsWith('custom:')) {
         customProviderId = switchEv.toProvider.slice('custom:'.length);
       }
+      provider = provider === 'custom' ? 'custom' : normalizeArchivedProvider(provider);
       if (provider !== 'custom' && !instanceProviders[provider]) {
         provider = 'antigravity';
       }

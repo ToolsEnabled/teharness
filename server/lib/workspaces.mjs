@@ -1,7 +1,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { effectiveUserHomeDir } from './state-migration.mjs';
 
 export function folderName(folder) {
   const base = String(folder || '').trim().replaceAll('\\', '/').replace(/\/+$/, '');
@@ -154,9 +154,9 @@ function localAbsolute(value) {
   if (typeof value !== 'string' || !value.trim() || /[\r\n\0]/.test(value) || value.length > 4096) return null;
   const clean = value.trim();
   if (clean.split(process.platform === 'win32' ? /[\\/]/ : '/').includes('..')) return null;
-  if (clean === '~') return os.homedir();
+  if (clean === '~') return effectiveUserHomeDir();
   if (clean.startsWith('~/') || (process.platform === 'win32' && clean.startsWith('~\\')))
-    return path.join(os.homedir(), clean.slice(2));
+    return path.join(effectiveUserHomeDir(), clean.slice(2));
   return path.isAbsolute(clean) ? path.normalize(clean) : null;
 }
 
@@ -174,14 +174,17 @@ export function workspaceFolderAllowed(ws, computerId, folder, fallbackFolder = 
       const target = normRemoteFolder(folder);
       return roots.some(row => row.path === folder || (target && normRemoteFolder(row.path) === target));
     }
-    if (typeof computerId === 'string' && computerId.startsWith('pair-') && fallbackFolder) {
+    if (typeof computerId === 'string' && (computerId.startsWith('pair-') || computerId.startsWith('device-')) && fallbackFolder) {
       return !folder || normRemoteFolder(folder) === normRemoteFolder(fallbackFolder);
     }
     return false;
   }
   const target = localAbsolute(folder);
   if (!target) return false;
-  return roots.some(row => {
+  const localRoots = typeof ws.fencedFolder === 'string' && ws.fencedFolder.trim()
+    ? [...roots, { computerId: 'local', path: ws.fencedFolder.trim() }]
+    : roots;
+  return localRoots.some(row => {
     const root = localAbsolute(row.path);
     if (!root) return false;
     try {

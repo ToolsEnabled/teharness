@@ -15,7 +15,7 @@ import { TECI_API_SIGNUP_URL } from '../api-client.mjs';
 export const DEFAULT_TE_ORCH_API_URL = 'https://toolsenabled.ai/api/v1/te-orch';
 export const DEFAULT_TE_ORCH_TIMEOUT_MS = 1500;
 
-const ALLOWED_PROVIDERS = new Set(['claude', 'codex', 'antigravity', 'grok']);
+const ALLOWED_PROVIDERS = new Set(['claude', 'codex', 'antigravity', 'grok', 'teci']);
 const ALLOWED_MODES = new Set(['ACT', 'READ']);
 const ALLOWED_OPERATIONS = new Set(['start', 'turn', 'limit', 'stall']);
 const ALLOWED_TE_EFFORTS = new Set(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);

@@ -130,7 +130,7 @@ function invalidCustody(custody, identity, auth, fallback) {
   refuse('FLEET_ACCOUNT_CUSTODY_INVALID', fallback, 'ATTESTATION_INVALID');
 }
 const PROVIDER_KEYS = Object.freeze({ codex: ['OPENAI_API_KEY', 'CODEX_API_KEY'], claude: ['ANTHROPIC_API_KEY'],
-  grok: ['XAI_API_KEY', 'GROK_API_KEY'], gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'] });
+  grok: ['XAI_API_KEY', 'GROK_API_KEY'], gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'], agy: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'], antigravity: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'] });
 // Providers whose account checks this runtime still performs itself. Every other
 // subscription provider is supported only when the configured account service
 // declares it in opaqueLaunch.providers: that service then owns credential custody,

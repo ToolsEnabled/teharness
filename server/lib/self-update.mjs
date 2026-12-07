@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { effectiveUserHomeDir } from './state-migration.mjs';
 
 export const DEFAULT_UPDATE_ORIGIN = 'https://toolsenabled.ai';
 export const STRICT_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -204,7 +205,7 @@ export function detectInstallKind({
     } else if (path.basename(bundleRoot) === 'teharness' && path.basename(parentOfBundle) === 'lib') {
       installPrefix = path.dirname(parentOfBundle);
     } else {
-      installPrefix = path.join(env?.HOME || os.homedir(), '.local');
+      installPrefix = path.join(effectiveUserHomeDir(env), '.local');
     }
     const realExec = execPath ? safeRealpath(execPath, fsImpl) : '';
     const runningFromLockedExe = platform === 'win32' && Boolean(realExec && isPathInside(realExec, bundleRoot, platform));

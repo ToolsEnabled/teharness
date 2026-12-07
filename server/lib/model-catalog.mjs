@@ -25,6 +25,11 @@ import path from 'node:path';
 export const KNOWN_EFFORTS = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 export const TECI_EFFORTS = Object.freeze(['low', 'medium', 'high']);
 export const TECI_DEFAULT_EFFORT = 'medium';
+export const TECI_EFFORT_NODE_BUDGET = Object.freeze({
+  low: 8,
+  medium: 32,
+  high: 256,
+});
 
 const TECI_EFFORT_CLAMP = Object.freeze({
   low: 'low',
@@ -70,6 +75,12 @@ export function normalizeTeciEffort(requested, fallback = TECI_DEFAULT_EFFORT) {
   if (!key) return safeFallback;
   return Object.hasOwn(TECI_EFFORT_CLAMP, key) ? TECI_EFFORT_CLAMP[key] : safeFallback;
 }
+
+/** Map TECI effort tier (low | medium | high) to its per-request reasoning node budget. */
+export function teciNodesForEffort(requested, fallback = TECI_DEFAULT_EFFORT) {
+  const norm = normalizeTeciEffort(requested, fallback);
+  return TECI_EFFORT_NODE_BUDGET[norm] ?? TECI_EFFORT_NODE_BUDGET[TECI_DEFAULT_EFFORT];
+}
 export const CATALOG_VENDORS = Object.freeze(['claude', 'codex', 'antigravity', 'grok', 'ollama']);
 export const SPEED_TIERS = Object.freeze(['standard', 'fast', 'ultrafast']);
 
@@ -105,6 +116,8 @@ const BUILTIN = {
     { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', short: 'Gem 4 Carbon', efforts: ['low', 'medium', 'high'], defaultEffort: 'high', effortInModelId: true },
     { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', short: 'Gem 4 Hydro', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', effortInModelId: true },
     { id: 'gemini-pro-orchestrator-neon', label: 'Gemini Orchestrator Neon', short: 'Gem Orch Neon', efforts: [], defaultEffort: null },
+    { id: 'gemini-pro-orchestrator', label: 'Gemini Orchestrator Carbon', short: 'Gem Orch Carbon', efforts: [], defaultEffort: null },
+    { id: 'gemini-pro-orchestrator-argon', label: 'Gemini Orchestrator Argon', short: 'Gem Orch Argon', efforts: [], defaultEffort: null },
   ],
   grok: [
     { id: 'grok-4.7', label: 'Grok 4.7', short: 'Grok 4.7', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },

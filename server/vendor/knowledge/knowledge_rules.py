@@ -29,7 +29,7 @@ _EVIDENCE = re.compile(
     r"(?:(?:/~|/)[\w.@+-]+(?:/[\w.@+-]+)+|(?:lead|projects|rules)/[\w./-]+"
     r"|(?<![\w.-])[\w-]+(?:\.[\w-]+)*\.(?:md|json|txt|py|jsonl|mjs|js|ts|sh|toml|yaml|yml|html|css|csv|tsv|log|diff|patch|pdf|tex|lean|ipynb|sql|service|timer)\b"
     r"|https?://[\w.-]+\.[A-Za-z]{2,}[^\s`\"'<>)\]]*"
-    r"|\b(?:global|[a-z0-9][a-z0-9-]{1,63}) D[1-9][0-9]*\b)"
+    r"|\b(?:global|[a-z0-9][a-z0-9-]{1,63})(?: |:)D[1-9][0-9]*\b)"
 )
 _CODE_SPAN = re.compile(r"`[^`\n]*`")
 _FENCE = re.compile(r"```.*?```", re.S)
@@ -409,14 +409,14 @@ def first_run_card():
         "Knowledge is current-work memory. The graveyard is deliberate long-term recollection. "
         "Both preserve granular source entries.\n\n"
         "1. Use project_list/project_find to orient, then project_brief (use view=\"orient\" or section=\"CURRENT\" for "
-        "single-call state + newest entries; default view=\"current\" gives every owner rule verbatim, state note and newest "
+        "single-call state + newest entries; default view=\"current\" gives every active owner rule, state note and newest "
         "entries; view=\"document\" is everything). For a specific current question use project_search then project_entry. "
         "scope_packet supplies every applicable owner rule.\n"
         "2. Declare your active briefs with knowledge_scope. TESI puts their rules, inherited parent rules "
         "and entries in your prompt. Workers receive their task's rules verbatim from their lead.\n"
         "3. Before storage, credential, publishing, payment, laptop or account-routing actions, call "
         "action_query with the intended action. A hold means change the action.\n"
-        "4. Rules are Knowledge entries (kind rule, verbatim owner words). File project rules in their project brief, "
+        "4. Rules are Knowledge entries (kind rule, citing owner capture/date/session provenance or a clean owner quote). File project rules in their project brief, "
         "reserving global for short permanent universal rules; move misplaced global rules with "
         "project_reorganize(op=move, slug=global, target=<project>). Curate briefs with set_state, supersede/retire "
         "(history is preserved), and reorganize (create, merge, split, move, archive). Review other leads' changes.\n"

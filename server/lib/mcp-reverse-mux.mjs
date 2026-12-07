@@ -25,6 +25,50 @@ export const MCP_MUX_ERROR_CODES = Object.freeze({
 
 const OWNER_ONLY_SERVERS = new Set();
 const FLEET_SERVER_NAMES = new Set(['fleet', 'fleet_owner', 'fleet_owner_p']);
+
+const ORPHAN_TOOL_SERVER_RULES = Object.freeze([
+  { re: /^(?:knowledge_|project_|memory_|graveyard_|action_query$|entry_check$|set_current$|scope_packet$|lead_record$)/, candidates: ['knowledge'] },
+  { re: /^(?:computer_|tevault_request_(?:login|card)$)/, candidates: ['computer'] },
+  { re: /^vault_/, candidates: ['tevault'] },
+  { re: /^microvm_/, candidates: ['microvm'] },
+  { re: /^worker_(?:start|status|result|wait|stop|list)$/, candidates: ['teharness-workers', 'workers'] },
+  { re: /^workstations?_(?:list|run|task|status|stop)$/, candidates: ['workstations', 'teharness-workstations'] },
+  { re: /^teci_/, candidates: ['teci'] },
+  { re: /^telogins_/, candidates: ['telogins'] },
+  { re: /^sign_in_browser$/, candidates: ['browser', 'teharness-browser'] },
+]);
+
+function inferOrphanChannelServer(frame, payload, allowedServers) {
+  const explicit = typeof frame?.serverName === 'string' && frame.serverName
+    ? frame.serverName
+    : (typeof frame?.server === 'string' ? frame.server : '');
+  if (explicit && allowedServers.has(explicit)) return explicit;
+  if (allowedServers.size === 1) return [...allowedServers][0];
+  if (allowedServers.size === 0 || typeof payload !== 'string' || !payload) return null;
+  const matched = new Set();
+  for (const raw of payload.split('\n')) {
+    const t = raw.trim();
+    if (!t.startsWith('{')) continue;
+    let parsed = null;
+    try { parsed = JSON.parse(t); } catch { parsed = null; }
+    if (!parsed || typeof parsed !== 'object') continue;
+    if (parsed.method === 'tools/call' && typeof parsed.params?.name === 'string') {
+      const toolName = parsed.params.name.trim();
+      for (const rule of ORPHAN_TOOL_SERVER_RULES) {
+        if (rule.re.test(toolName)) {
+          const hit = rule.candidates.find((c) => allowedServers.has(c));
+          if (hit) matched.add(hit);
+        }
+      }
+    } else if ((parsed.method === 'resources/read' || parsed.method === 'resources/list') && allowedServers.has('knowledge')) {
+      const uri = typeof parsed.params?.uri === 'string' ? parsed.params.uri : '';
+      if (parsed.method === 'resources/read' && uri.startsWith('knowledge:')) {
+        matched.add('knowledge');
+      }
+    }
+  }
+  return matched.size === 1 ? [...matched][0] : null;
+}
 const STDERR_TAIL_BYTES = 2048;
 const MAX_REJECTED_TOMBSTONES = 64;
 const MAX_IDLE_FLEET_BACKENDS = 4;
@@ -1324,20 +1368,19 @@ export function createReverseMcpMux({
   // A channel the remote CLI opened under this run's previous mux. Its MCP session is already
   // initialized on the CLI side, so the backend started for it here is initialized first (the same
   // warm bootstrap a crashed backend gets) and the CLI's next request then reaches it unchanged.
-  // The channel's server is known only when the run's catalog has exactly one server (the Knowledge
-  // catalog of a TEHarness remote turn). Otherwise the request fails at once, instead of the CLI
-  // waiting for an answer that would never come.
+  // Identifies the target server from an explicit frame serverName, a single-server catalog, or
+  // unambiguous tool-prefix routing across TEHarness's disjoint hub-bridged MCP servers.
   let adoptedCount = 0;
   let framesHandled = 0;
-  function adoptOrphanChannel(channelId, payload) {
+  function adoptOrphanChannel(channelId, payload, frame = null) {
     if (!adoptOrphanChannels || closedAll) return null;
-    const [onlyServer] = allowedServers.size === 1 ? [...allowedServers] : [];
-    const adopted = onlyServer ? tryAutoRespawnChannel(channelId, onlyServer, ADOPTED_CHANNEL_INIT_PARAMS) : null;
+    const targetServer = inferOrphanChannelServer(frame, payload, allowedServers);
+    const adopted = targetServer ? tryAutoRespawnChannel(channelId, targetServer, ADOPTED_CHANNEL_INIT_PARAMS) : null;
     if (adopted) {
       adoptedCount += 1;
       return adopted;
     }
-    recordTombstone(channelId, onlyServer || 'unknown', 'MCP_CHANNEL_NOT_RESTORED');
+    recordTombstone(channelId, targetServer || 'unknown', 'MCP_CHANNEL_NOT_RESTORED');
     const tombstone = rejectedChannels.get(channelId);
     if (tombstone) replyTombstoneError(channelId, tombstone, payload);
     void notifyClose(channelId, 'MCP_CHANNEL_NOT_RESTORED');
@@ -1397,7 +1440,7 @@ export function createReverseMcpMux({
           return;
         }
       } else {
-        ch = adoptOrphanChannel(channelId, payload);
+        ch = adoptOrphanChannel(channelId, payload, frame);
         if (!ch) return;
       }
     }

@@ -15,7 +15,7 @@ const PENDING_WAIT_STATUSES = new Set(['waiting-for-resources', 'waiting-for-res
 /**
  * Classify a worker's live post-restart health using both persisted state and live runtime handles.
  */
-export function isWorkerAliveState(worker, { activeLocalWorker = null, activeConnectWorker = null } = {}) {
+export function isWorkerAliveState(worker, { activeLocalWorker = null, activeConnectWorker = null, leadRecoveryPending = false } = {}) {
   if (!worker || typeof worker !== 'object') {
     return { alive: false, phase: 'missing', terminal: true, failed: false, pid: null, contractId: null, reason: 'worker_not_found' };
   }
@@ -48,7 +48,8 @@ export function isWorkerAliveState(worker, { activeLocalWorker = null, activeCon
     }
     return { alive: false, phase: 'unrecovered', terminal: false, failed: true, pid: null, contractId, reason: 'local_worker_handle_missing' };
   }
-  if (worker.restartDispatch?.pending || PENDING_WAIT_STATUSES.has(st)) {
+  if (worker.restartDispatch?.pending || PENDING_WAIT_STATUSES.has(st)
+      || (leadRecoveryPending && st === 'interrupted' && worker.placement === 'connect' && worker.connectRoute?.kind === 'lead')) {
     return { alive: false, phase: 'pending-recovery', terminal: false, failed: false, pid, contractId, reason: worker.statusLine || st || 'pending_restart_dispatch' };
   }
   return {
@@ -103,24 +104,42 @@ export function createWorkerRestartVerifier({
     });
   }
 
+  function leadHasPendingRecoveryForWorker(lead, worker) {
+    if (!lead || !worker?.id) return false;
+    if (lead.inflight?.workerId === worker.id) return true;
+    const queue = Array.isArray(lead.queue) ? lead.queue : [];
+    if (!queue.length) return false;
+    const msgIds = new Set(
+      (lead.messages || [])
+        .filter((m) => m && m.workerId === worker.id && typeof m.id === 'string')
+        .map((m) => m.id),
+    );
+    return queue.some((item) => item && item.resumeFromMessageId && msgIds.has(item.resumeFromMessageId));
+  }
+
   function findWorkerEntry(workerId) {
     const st = getState?.();
     let targetId = workerId;
     const seen = new Set();
     while (targetId && !seen.has(targetId)) {
       seen.add(targetId);
+      let current = null;
       let successor = null;
       for (const lead of st?.leads || []) {
         for (const worker of lead.workers || []) {
-          if (worker?.resumedFromWorkerId === targetId || worker?.continuedFromWorkerId === targetId) {
+          if (!current && worker?.id === targetId) current = { lead, worker };
+          if (!successor && (worker?.resumedFromWorkerId === targetId || worker?.continuedFromWorkerId === targetId)) {
             successor = { lead, worker };
-            break;
           }
         }
-        if (successor) break;
       }
       if (successor && successor.worker.id && successor.worker.id !== targetId) {
         targetId = successor.worker.id;
+        continue;
+      }
+      const nextId = current?.worker?.reattachedBy || current?.worker?.connectRecoveredBy || null;
+      if (typeof nextId === 'string' && nextId && nextId !== targetId) {
+        targetId = nextId;
         continue;
       }
       break;
@@ -143,6 +162,12 @@ export function createWorkerRestartVerifier({
         const isLivePlacement = ['local', 'remote', 'connect'].includes(String(worker.placement || ''));
         if (worker.preview || (!isLivePlacement && !worker.restartDispatch)) continue;
         if (st?.execMode === 'preview' && !worker.restartDispatch && worker.placement !== 'connect') continue;
+        if (worker.placement === 'connect' && worker.connectRoute?.kind === 'lead' && worker.status === 'interrupted') {
+          // Skip Connect lead rows that were already superseded, explicitly stopped as orphans,
+          // or are historical interrupted turns with no pending recovery on their lead.
+          if (worker.reattachedBy || worker.connectRecoveredBy || worker.connectOrphanStoppedAt) continue;
+          if (!worker.restartDispatch?.pending && !leadHasPendingRecoveryForWorker(lead, worker)) continue;
+        }
         if (worker.restartDispatch?.pending
           || (worker.placement === 'connect' && worker.contractId && (worker.status === 'running' || worker.status === 'interrupted'))
           || (worker.status === 'running' && isLivePlacement)
@@ -201,9 +226,15 @@ export function createWorkerRestartVerifier({
             continue;
           }
           const { lead, worker } = found;
+          if (worker.placement === 'connect' && worker.connectRoute?.kind === 'lead'
+              && worker.status === 'interrupted' && worker.connectOrphanStoppedAt) {
+            verifiedMap.set(wid, { workerId: worker.id, leadId: lead.id, phase: 'terminal-stopped', verifiedAt: new Date(now()).toISOString() });
+            continue;
+          }
           const activeLocalWorker = inspectLocalWorker(worker.id);
           const activeConnectWorker = inspectConnectWorker(worker.id);
-          const verdict = isWorkerAliveState(worker, { activeLocalWorker, activeConnectWorker });
+          const leadRecoveryPending = leadHasPendingRecoveryForWorker(lead, worker);
+          const verdict = isWorkerAliveState(worker, { activeLocalWorker, activeConnectWorker, leadRecoveryPending });
 
           if (verdict.alive) {
             verifiedMap.set(wid, {

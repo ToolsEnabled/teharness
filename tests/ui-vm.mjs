@@ -6,6 +6,7 @@ import { stripVTControlCharacters } from 'node:util';
 import * as workspaces from '../web/workspaces.js';
 import { parseFleetLimitValue, parseFleetSelection, resolveParallelismAlias, stepTeciNodesValue, parseTeciNodesSelection, parseTeciNodesValue, normalizeTeciNodes } from '../server/lib/parallelism.mjs';
 import { createSnapshotOrder } from '../web/state-stream.js';
+import { requestChangeConfirmation } from '../web/change-confirmation.js';
 import { needsAttention, needsDetails, needsLabel, needsApprovalEndpoint } from '../web/needs.js';
 import { messageSubscriptionWait, subscriptionWake, workerSubscriptionWait } from '../web/subscription-wait.js';
 import { createNeedsTerminal } from '../tui/lib/needs-terminal.mjs';
@@ -18,6 +19,7 @@ import { connectStateDir, readGrant } from '../server/lib/connect-pairing.mjs';
 import { candidateOperatorTokens, chooseOperatorToken, OPERATOR_TOKEN_ENV, saveHubCredential, tokenFingerprint, verifyHubHoldsToken } from '../server/lib/operator-auth.mjs';
 import { fetchRemoteOperatorToken } from '../server/lib/remote-tui.mjs';
 import { parseTurnTimeoutSec, parseMaxContinuations, formatDurationSec } from '../server/lib/turn-defaults.mjs';
+import { resolveWorkspaceIsolation, parseIsolationCommandArgs, formatWorkspaceIsolationSummary } from '../server/lib/workspace-isolation.mjs';
 
 export function readSource(file) {
   return readFileSync(new URL('../' + file, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -58,9 +60,10 @@ export function loadTui({ fetch, createAwayView = () => ({ banner: null, dismiss
     connectStateDir, readGrant,
     candidateOperatorTokens, chooseOperatorToken, OPERATOR_TOKEN_ENV, saveHubCredential, tokenFingerprint, verifyHubHoldsToken,
     fetchRemoteOperatorToken, parseTurnTimeoutSec, parseMaxContinuations, formatDurationSec,
+    resolveWorkspaceIsolation, parseIsolationCommandArgs, formatWorkspaceIsolationSummary, requestChangeConfirmation,
     setImmediate() {}, clearInterval() {}, ...globals,
   };
   return vm.runInNewContext(source.slice(0, end).replace(/^import .*;\n/gm, '')
     .replace('fileURLToPath(import.meta.url)', '"/fixture/teharness-tui.mjs"')
-    + '\nhubAuth.missUntil = Infinity;\n({ ui, away, buildFrame, cellLen, stripAnsi, handleKey, handleSlashCommand, applyHubState, installTerminalRestoration, cleanupAndExit, copyableRenderedLine, get memoKey() { return mainViewMemo.key; } })', context);
+    + '\nhubAuth.missUntil = Infinity;\n({ ui, away, buildFrame, cellLen, stripAnsi, handleKey, handleSlashCommand, applyHubState, getSpawnVendorsForComputer, installTerminalRestoration, cleanupAndExit, copyableRenderedLine, get memoKey() { return mainViewMemo.key; } })', context);
 }

@@ -23,6 +23,7 @@ import {
   scrubSecrets,
 } from './safety-guard.mjs';
 import { detectCliOnPath } from './telogins-local.mjs';
+import { effectiveUserHomeDir } from './state-migration.mjs';
 
 export const WORKTREE_PREFIX = '.teharness-wt-';
 export const WORKTREE_MARKER_FILE = '.teharness-worktree-owner.json';
@@ -74,9 +75,9 @@ function realpathNative(p) {
 
 function expandHomePath(p) {
   if (typeof p !== 'string' || !p.trim()) return '';
-  if (p === '~') return os.homedir();
+  if (p === '~') return effectiveUserHomeDir();
   if (p.startsWith('~/') || p.startsWith('~\\')) {
-    return path.join(os.homedir(), p.slice(2));
+    return path.join(effectiveUserHomeDir(), p.slice(2));
   }
   return p;
 }

@@ -61,7 +61,8 @@ export async function runAuthCommand(argv) {
     return 2;
   }
   const port = opts.port ?? Number(process.env.TEHARNESS_PORT || 45280);
-  const baseUrl = String(opts.url || formatHubUrl('127.0.0.1', port)).replace(/\/+$/, '');
+  const envUrl = opts.port === undefined ? (process.env.TEHARNESS_HUB_URL || process.env.TEHARNESS_URL || '') : '';
+  const baseUrl = String(opts.url || envUrl || formatHubUrl('127.0.0.1', port)).replace(/\/+$/, '');
   const hub = await health(baseUrl);
 
   if (opts.sub === 'token') {

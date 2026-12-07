@@ -308,21 +308,25 @@ test('TUI Shift+Left walks panes even with queued messages, bare Left/Right neve
   assert.deepEqual(slashPatch?.body, { text: 'Updated via slash' });
 });
 
-test('Global TECI n steps immediately (D239), shares one hub cap across leads, coalesces delayed saves, reverts on error, and shows 0n when TECI API is off', async () => {
+test('Composer omits raw n pill while Quota Saver / Offload exposes Fleet cap (f) and TECI scheduler cap (n) with coalesced saves, error revert, and 0n when off', async () => {
   const saves = [];
-  const { tui } = makeTuiFixture({}, {
+  const { tui, calls } = makeTuiFixture({}, {
     settingsHandler: (body) => new Promise(resolve => saves.push({ size: body.teciNodes, resolve })),
   });
   tui.ui.server.teciApiActive = true;
   tui.ui.server.teciApiEnabled = true;
   tui.ui.server.teciNodes = 8;
   tui.ui.server.teciNodesSaved = 8;
+  tui.ui.server.fleetMode = 'normal';
+  tui.ui.server.fleetCustomLimit = null;
   tui.ui.server.leads.forEach(l => { l.agents = 8; });
   tui.ui.server.telemetry = { localLlmReachable: true };
   const frame = () => tui.stripAnsi(tui.buildFrame(180, 40).join('\n'));
   const click = label => {
     frame();
-    tui.ui.hitBoxes.find(hit => hit.label === label).action();
+    const hit = tui.ui.hitBoxes.find(h => h.label === label);
+    assert.ok(hit, `expected hitbox ${label}`);
+    hit.action();
   };
   const step = () => tui.handleKey('s', { name: 's', meta: true });
   const savedState = structuredClone(tui.ui.server);
@@ -334,7 +338,22 @@ test('Global TECI n steps immediately (D239), shares one hub cap across leads, c
     resolve(Response.json({ ok: true, state: savedState }));
     await settle();
   };
+
+  // Non-Hero Leads composer must NOT show raw `- 8n +` or `TECI 0n` pill (TECI effort uses Low/Med/High)
+  tui.ui.view = 'leads';
+  const leadsFrame = frame();
+  assert.doesNotMatch(leadsFrame, /8n \+/);
+  assert.doesNotMatch(leadsFrame, /TECI 0n/);
+
+  // Quota Saver / Offload view exposes BOTH Fleet cap (f) and TECI scheduler cap (n)
+  tui.ui.view = 'offload';
+  assert.match(frame(), /f\(x\) \+/);
   assert.match(frame(), /8n \+/);
+  click('FleetCap+');
+  await settle();
+  const fleetCapCall = calls.find((c) => c.method === 'POST' && c.pathname === '/api/settings' && c.body?.fleetCustomLimit === 1);
+  assert.ok(fleetCapCall, 'Offload FleetCap+ writes hub fleetCustomLimit via /api/settings');
+
   click('Agents+');
   step();
   step();
@@ -363,6 +382,15 @@ test('Global TECI n steps immediately (D239), shares one hub cap across leads, c
   assert.match(frame(), /32n \+/);
   assert.match(tui.ui.toast.msg, /Save rejected/);
 
+  // Alt+O Quota Saver & Offload modal exposes TECI API, Quota Saver Mode, Fleet Cap (f), and TECI Cap (n)
+  tui.ui.modal = 'offload';
+  tui.ui.modalIdx = 0;
+  const modalFrame = frame();
+  assert.match(modalFrame, /QUOTA SAVER & OFFLOAD/);
+  assert.match(modalFrame, /Fleet Agent Cap \(f\)/);
+  assert.match(modalFrame, /TECI Scheduler Cap \(n\)/);
+  tui.ui.modal = null;
+
   // When TECI API is OFF, effective n is 0n globally and Alt+S does not write a live n change
   const offState = structuredClone(savedState);
   offState.teciApiActive = false;
@@ -371,7 +399,7 @@ test('Global TECI n steps immediately (D239), shares one hub cap across leads, c
   offState.teciNodesSaved = 32;
   offState.leads.forEach(l => { l.agents = 0; });
   tui.applyHubState(offState);
-  assert.match(frame(), /TECI 0n/);
+  assert.match(frame(), /0n \(off\)/);
   step();
   await settle();
   assert.equal(saves.length, 3, 'Alt+S while TECI API is OFF must not dispatch a live node write');

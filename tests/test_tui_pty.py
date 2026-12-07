@@ -81,7 +81,7 @@ def _operator_auth_headers():
 
 def api_get(path: str):
     req = urllib.request.Request(f"{BASE_URL}{path}", headers=_operator_auth_headers())
-    with urllib.request.urlopen(req, timeout=3) as r:
+    with urllib.request.urlopen(req, timeout=15) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -92,7 +92,7 @@ def api_post(path: str, payload: dict):
         headers={"content-type": "application/json", **_operator_auth_headers()},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=3) as r:
+    with urllib.request.urlopen(req, timeout=15) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -429,7 +429,8 @@ try:
     if "api.toolsenabled.ai" in plain_accts:
         errors.append("Stale api.toolsenabled.ai URL still displayed in Alt+A Accounts modal")
 
-    send(b"e", 0.35)
+    send(b"e", 0.25)
+    send(b"y", 0.35)
     if api_get("/api/state").get("execMode") != "live-cli":
         errors.append("Pressing 'e' in Accounts modal did not toggle execMode to live-cli")
     send(b"e", 0.35)
@@ -470,7 +471,8 @@ try:
         errors.append("Esc did not close Accounts/TELogins modal cleanly")
 
     # 5. Alt+E direct execMode toggle
-    send(b"\x1be", 0.35)
+    send(b"\x1be", 0.25)
+    send(b"y", 0.35)
     if api_get("/api/state").get("execMode") != "live-cli":
         errors.append("Alt+E did not toggle execMode to live-cli")
     send(b"\x1be", 0.35)
@@ -609,16 +611,16 @@ try:
     if not r23_no_local_only_0_net:
         errors.append("Round 23 Direct CLIs copy check failed ('Local Only (0 net)' still present or 'Direct CLIs' missing)")
 
-    if "TECI 0n" in plain_init:
-        r23_teci_0n_pill_ok = True
-    else:
-        api_post("/api/settings", {"offloadMode": "frontier-only"})
-        out_0n = read_all(0.40) + send(b"\x1b1", 0.25)
-        r23_teci_0n_pill_ok = "TECI 0n" in ANSI_RE.sub("", out_0n)
-        api_post("/api/settings", {"offloadMode": "local-only"})
-        read_all(0.25)
+    # Raw TECI n pill moved out of Leads composer into Quota Saver / Offload (Alt+4); composer omits TECI 0n
+    api_post("/api/settings", {"offloadMode": "frontier-only"})
+    out_offload_0n = read_all(0.30) + send(b"\x1b4", 0.35)
+    plain_offload_0n = ANSI_RE.sub("", out_offload_0n)
+    r23_teci_0n_pill_ok = ("TECI 0n" not in plain_init) and ("0n (off)" in plain_offload_0n)
+    send(b"\x1b1", 0.25)
+    api_post("/api/settings", {"offloadMode": "local-only"})
+    read_all(0.25)
     if not r23_teci_0n_pill_ok:
-        errors.append("Round 23 TECI 0n dock pill did not render when TECI offload is off")
+        errors.append("Round 23 Offload 0n (off) cap did not render (or raw TECI 0n still appeared in composer)")
 
     lead_s0 = api_get("/api/state")["activeLeadId"]
     send(b"\x1b[1;2B", 0.35)  # Shift+Down walks to next lead

@@ -1,10 +1,9 @@
 import { execFile } from 'node:child_process';
-import { constants, promises as fs } from 'node:fs';
+import { constants, promises as fs, realpathSync } from 'node:fs';
 import {installedStateDirectory} from '../server/lib/state-migration.mjs';
 import {hubAuthHeaders} from '../server/lib/operator-auth.mjs';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
@@ -70,7 +69,11 @@ export async function desktopHandle(origin) {
   return data.handle;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+const isDirectWorkspaceSessionEntry = process.argv[1] && (() => {
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url)); }
+})();
+if (isDirectWorkspaceSessionEntry) {
   try { process.stdout.write(await desktopHandle(process.argv[2])); }
   catch { process.exitCode = 1; }
 }

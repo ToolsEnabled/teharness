@@ -403,7 +403,7 @@ test('fresh preview state has no TEAA Contract Core and no $0.05/M or local GPU 
   const dagLead = state.leads.find((lead) => lead.id === 'lead-dag');
   assert.ok(dagLead, 'expected lead-dag in preview state');
   assert.equal(dagLead.name, 'Contract Core');
-  assert.equal(state.providers?.teci?.note, 'Optional hosted TECI research preview (off by default)');
+  assert.equal(state.providers?.teci?.note, 'Free hosted TECI 1 model (Work & Ask)');
 });
 
 test('web/ carries subtle topbar Beta badge, hides BYO Local card, omits Local Pool (teci-local), and README leads with TUI', () => {

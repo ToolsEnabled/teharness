@@ -157,6 +157,7 @@
           </dialog>
           <section id="chat-queue" class="chat-queue" aria-label="Queued messages" hidden></section>
         </div>
+        <section id="chat-computer-dock" class="chat-computer-dock" aria-label="Inline Computer Card" hidden></section>
 
         <!-- Unified Top-Lit Glass Composer Dock + Slash Command Popover -->
         <div class="composer-wrap">
@@ -221,16 +222,7 @@
                   <button type="button" id="btn-tier-next" class="stepper-arrow" aria-label="Next speed tier">›</button>
                 </div>
 
-                <div id="teci-nodes-ctrl" class="stepper-ctrl" role="group" aria-label="Global TECI Max Nodes">
-                  <span class="stepper-lbl">TECI</span>
-                  <button type="button" id="btn-teci-nodes-prev" class="stepper-arrow" aria-label="Halve global TECI max nodes">‹</button>
-                  <span class="stepper-choice">
-                    <span id="teci-nodes-display" class="stepper-val">0n</span>
-                  </span>
-                  <button type="button" id="btn-teci-nodes-next" class="stepper-arrow" aria-label="Double global TECI max nodes">›</button>
-                </div>
-
-                <button type="button" id="ctrl-offload-chip" class="quiet-ctrl-btn" title="Click to configure TECI Offload &amp; t(x) Activation">t(x): auto</button>
+                <button type="button" id="ctrl-offload-chip" class="quiet-ctrl-btn" title="Quota Saver, Fleet cap (f) &amp; TECI Offload settings">t(x): auto</button>
                 <button type="button" id="btn-busy-mode" class="quiet-ctrl-btn" aria-pressed="false" title="Enter steers active turns while busy (Alt+Q to switch to Queue)">Enter: Steer</button>
               </div>
               <div class="composer-submit-group">
@@ -717,28 +709,90 @@
           <select id="ws-default-model" class="field-input" aria-label="Default Model"></select>
         </label>
         <label class="field-label">
-          <span>Knowledge Scope</span>
-          <select id="ws-knowledge-mode" class="field-input" aria-label="Knowledge Scope">
-            <option value="isolated">Isolated per workspace (no cross-workspace bleed)</option>
-            <option value="host">Shared host Knowledge</option>
+          <span>Sharing &amp; Isolation Preset</span>
+          <select id="ws-policy-preset" class="field-input" aria-label="Workspace Sharing and Isolation Preset">
+            <option value="easy-access">Easy Access (Shared Knowledge, Shared TEVault, All Computers)</option>
+            <option value="balanced">Balanced (Synced Knowledge, Workspace Folders, Controlled Sharing)</option>
+            <option value="strict">Strict Isolation (Workspace-only Knowledge, Vault, Board, MicroVM Cards)</option>
+            <option value="custom">Custom (configure each control below)</option>
           </select>
         </label>
-        <label class="field-label">
-          <span>Isolation Tier</span>
-          <select id="ws-isolation-mode" class="field-input" aria-label="Workspace Isolation Tier">
-            <option value="standard">Standard (local folder · isolated Knowledge)</option>
-            <option value="encrypted-folder">Fenced Folder + workspace key (files not yet encrypted on disk · lightweight)</option>
-            <option value="microvm-luks2">MicroVM + LUKS2 (KVM hardware VM · opt-in)</option>
-          </select>
+        <div class="field-row">
+          <label class="field-label">
+            <span>Knowledge Scope</span>
+            <select id="ws-knowledge-mode" class="field-input" aria-describedby="ws-protected-scopes-hint">
+              <option value="host">Shared host Knowledge (live sync)</option>
+              <option value="synced">Synced workspace (global rules + selected projects)</option>
+              <option value="isolated">Workspace-only Knowledge (isolated)</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>TEVault Scope</span>
+            <select id="ws-vault-scope" class="field-input" aria-describedby="ws-protected-scopes-hint">
+              <option value="user">Shared user vault</option>
+              <option value="workspace">Workspace-only vault</option>
+              <option value="off">Off (no TEVault access)</option>
+            </select>
+          </label>
+        </div>
+        <label class="field-label hidden" id="ws-sync-projects-wrap">
+          <span>Synced Knowledge Projects (comma-separated slugs, plus global rules)</span>
+          <input id="ws-knowledge-sync-projects" class="field-input" type="text" placeholder="e.g. teharnes, windows-native, website" autocomplete="off">
         </label>
-        <label class="field-label">
-          <span>Passkey Sharing</span>
-          <select id="ws-passkey-sharing" class="field-input" aria-label="Workspace Passkey Sharing">
-            <option value="inherit">Follow hub passkey scope (default)</option>
-            <option value="on">Allowed in this workspace</option>
-            <option value="off">Blocked in this workspace (never use hardware passkey)</option>
-          </select>
-        </label>
+        <p id="ws-protected-scopes-hint" class="field-hint" hidden>Fenced customer/family workspaces lock Knowledge, TEVault, and sharing to strict workspace-only isolation.</p>
+        <div class="field-row">
+          <label class="field-label">
+            <span>Isolation Tier</span>
+            <select id="ws-isolation-mode" class="field-input" aria-label="Workspace Isolation Tier">
+              <option value="standard">Standard (local folder)</option>
+              <option value="encrypted-folder">Fenced Folder + workspace key (files not yet encrypted on disk · lightweight)</option>
+              <option value="microvm-luks2">MicroVM + LUKS2 (KVM hardware VM · opt-in)</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>Computer Cards</span>
+            <select id="ws-computer-card-isolation" class="field-input" aria-label="Computer Card Isolation">
+              <option value="auto">Auto (KVM MicroVM when ready, else isolated)</option>
+              <option value="microvm">MicroVM only (strict KVM hardware VM)</option>
+              <option value="host-isolated">Isolated host browser</option>
+              <option value="off">Disabled in this workspace</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field-label">
+            <span>Folder Access</span>
+            <select id="ws-folder-access" class="field-input" aria-label="Workspace Folder Access">
+              <option value="open">Easy access (allow other folders)</option>
+              <option value="workspace">Workspace folders only</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>Cross-Computer Access</span>
+            <select id="ws-cross-computer-access" class="field-input" aria-label="Cross-Computer Access">
+              <option value="shared">Shared (all online computers via Connect/FRA)</option>
+              <option value="workspace">Workspace-attached computers only</option>
+              <option value="local">This computer only</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field-label">
+            <span>Board &amp; Host MCPs</span>
+            <select id="ws-board-sharing" class="field-input" aria-label="Board and Host MCP Sharing">
+              <option value="shared">Shared (easy access to host board &amp; MCPs)</option>
+              <option value="workspace">Workspace-only (strip shared host board &amp; MCPs)</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>Passkey Sharing</span>
+            <select id="ws-passkey-sharing" class="field-input" aria-label="Workspace Passkey Sharing">
+              <option value="inherit">Follow hub passkey scope (default)</option>
+              <option value="on">Allowed in this workspace</option>
+              <option value="off">Blocked in this workspace (never use hardware passkey)</option>
+            </select>
+          </label>
+        </div>
         <div class="field-label">
           <span>Attached computers</span>
           <div id="ws-allowed-computers" class="ws-check-grid"></div>
@@ -753,6 +807,72 @@
             <button id="ws-cancel" class="btn-ghost" type="button">Cancel</button>
             <button id="btn-save-workspace" class="btn-primary" type="submit">Save Workspace</button>
           </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- WORKSPACE ISOLATION MODAL (/isolation — Knowledge, TEVault, TELogins & Local Encryption) -->
+  <div id="isolation-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="isolation-modal-title">
+    <div id="isolation-modal" class="modal-card">
+      <div class="modal-head">
+        <h2 id="isolation-modal-title">Workspace Isolation</h2>
+        <button id="isolation-close" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <form id="isolation-form" class="modal-body">
+        <label class="field-label">
+          <span>Workspace</span>
+          <select id="iso-workspace" class="field-input" aria-label="Target workspace"></select>
+        </label>
+        <p id="iso-systems-hint" class="field-hint"></p>
+        <div class="field-row">
+          <label class="field-label">
+            <span>Knowledge Scope</span>
+            <select id="iso-knowledge-mode" class="field-input" aria-label="Knowledge Scope">
+              <option value="host">Shared host Knowledge</option>
+              <option value="isolated">Isolated per workspace</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>TEVault Scope</span>
+            <select id="iso-tevault-mode" class="field-input" aria-label="TEVault Scope">
+              <option value="host">Shared host TEVault</option>
+              <option value="isolated">Isolated per workspace</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field-label">
+            <span>TELogins Accounts</span>
+            <select id="iso-telogins-mode" class="field-input" aria-label="TELogins Account Scope">
+              <option value="all">All accounts across paired computers</option>
+              <option value="workspace">Workspace allowlist only</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>Passkey Sharing</span>
+            <select id="iso-passkey-sharing" class="field-input" aria-label="Passkey Sharing">
+              <option value="inherit">Follow hub scope</option>
+              <option value="on">Allowed in workspace</option>
+              <option value="off">Blocked in workspace</option>
+            </select>
+          </label>
+        </div>
+        <label class="field-label">
+          <span>Local Encryption Tier</span>
+          <select id="iso-encryption-mode" class="field-input" aria-label="Local Encryption Tier">
+            <option value="standard">Standard (local folder · host disk)</option>
+            <option value="encrypted-folder">Fenced Folder + workspace key (local fence)</option>
+            <option value="microvm-luks2">MicroVM + LUKS2 (local hardware VM · encrypted at rest)</option>
+          </select>
+        </label>
+        <div id="iso-accounts-wrap" class="field-label hidden">
+          <span>Allowed TELogins Seats (for this workspace)</span>
+          <div id="iso-accounts-list" class="ws-check-grid"></div>
+        </div>
+        <div class="modal-foot">
+          <button id="iso-cancel" class="btn-ghost" type="button">Cancel</button>
+          <button id="btn-save-isolation" class="btn-primary" type="submit">Save Isolation</button>
         </div>
       </form>
     </div>
@@ -825,6 +945,20 @@
       </form>
     </div>
   </div>
+
+  <dialog id="change-confirmation" class="modal-card change-confirmation" role="alertdialog"
+    aria-labelledby="change-confirmation-title" aria-describedby="change-confirmation-warnings">
+    <div class="modal-head">
+      <h2 id="change-confirmation-title"></h2>
+    </div>
+    <form class="modal-body" method="dialog">
+      <ul id="change-confirmation-warnings"></ul>
+      <div class="modal-foot">
+        <button class="btn-ghost" value="cancel" autofocus>Cancel</button>
+        <button id="change-confirmation-apply" class="btn-primary" value="apply">Apply changes</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- SETTINGS & CONNECTED COMPUTERS MODAL (Alt+,) -->
   <div id="settings-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
@@ -901,9 +1035,18 @@
             </select>
           </label>
           <label class="field-label">
-            <span>Global TECI Max Nodes (n)</span>
-            <input id="set-teci-nodes" class="field-input mono-code" type="number" min="1" max="256" step="1" value="8" placeholder="1–256" aria-label="Global TECI max concurrent nodes">
-            <span id="set-teci-nodes-hint" class="field-hint">Hub-wide max concurrent TECI agents only (1–256; shows 0n while TECI API is off; never caps frontier agents).</span>
+            <span>TECI Scheduler Concurrency Cap (n)</span>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <div id="teci-nodes-ctrl" class="stepper-ctrl" role="group" aria-label="TECI Scheduler Concurrency Cap">
+                <button type="button" id="btn-teci-nodes-prev" class="stepper-arrow" aria-label="Halve TECI scheduler cap">‹</button>
+                <span class="stepper-choice">
+                  <span id="teci-nodes-display" class="stepper-val">0n</span>
+                </span>
+                <button type="button" id="btn-teci-nodes-next" class="stepper-arrow" aria-label="Double TECI scheduler cap">›</button>
+              </div>
+              <input id="set-teci-nodes" class="field-input mono-code" style="flex:1;min-width:96px" type="number" min="1" max="256" step="1" value="8" placeholder="1–256" aria-label="TECI scheduler max concurrent agents">
+            </div>
+            <span id="set-teci-nodes-hint" class="field-hint">Hub-wide max simultaneous TECI agents in Quota Saver (1–256; 0n while TECI API is off; never caps frontier agents). Per-request TECI effort is set by Low / Medium / High.</span>
           </label>
           <fieldset class="teci-key-card" aria-label="Fleet Max Concurrent Agents">
             <legend class="teci-key-title">Fleet Mode Caps (Optional)</legend>
@@ -1100,6 +1243,38 @@
         <div class="modal-foot resume-foot">
           <span id="resume-count" class="meta-quiet"></span>
           <button id="resume-done" class="btn-primary" type="button">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ADD CLI DISCOVERY MODAL (/add-cli [all|codex|claude|gemini|grok]) -->
+  <div id="add-cli-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="add-cli-modal-title">
+    <div id="add-cli-modal" class="modal-card resume-card">
+      <div class="modal-head">
+        <div class="modal-title-row">
+          <h2 id="add-cli-modal-title">Add Installed CLIs</h2>
+          <span id="add-cli-subtitle" class="privacy-note">PATH · Desktop Apps · Homebrew · nvm · Bun · Volta</span>
+        </div>
+        <button id="add-cli-close" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body resume-body">
+        <div class="resume-toolbar">
+          <select id="add-cli-vendor" class="field-input" aria-label="CLI Vendor Filter">
+            <option value="all">All vendors (Codex, Claude, Gemini/AGY, Grok)</option>
+            <option value="codex">Codex</option>
+            <option value="claude">Claude</option>
+            <option value="gemini">Gemini / Antigravity (agy)</option>
+            <option value="grok">Grok</option>
+          </select>
+          <button id="add-cli-refresh" class="btn-ghost" type="button">Rescan</button>
+          <button id="add-cli-add-all" class="btn-primary" type="button">Add All</button>
+        </div>
+        <p id="add-cli-status" class="field-hint"></p>
+        <div id="add-cli-list" class="resume-list" role="listbox" aria-label="Discovered vendor CLIs"></div>
+        <div class="modal-foot resume-foot">
+          <span id="add-cli-count" class="meta-quiet"></span>
+          <button id="add-cli-done" class="btn-ghost" type="button">Close</button>
         </div>
       </div>
     </div>

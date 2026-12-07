@@ -272,7 +272,7 @@ test('Connect workstation workspace & direct lead turns work with Antigravity, c
     assert.ok(submit1, 'Expected direct Connect submit call');
     assert.notEqual(submit1.args.contract.provider, 'gemini');
     assert.ok(!broker.calls.some((c) => c.method === 'submit' && c.args?.contract?.provider === 'gemini'), 'Gemini never submitted on Windows');
-    assert.deepEqual(submit1.mcpServers, ['knowledge'], 'remote lead turn carries Knowledge');
+    assert.deepEqual(submit1.mcpServers.filter((s) => s !== 'tevault'), ['knowledge', 'computer'], 'remote lead turn carries Knowledge and hub-bridged Computer Card MCP');
     assert.match(submit1.mcpRunId, /^wrun_/);
 
     // Switch lead to Claude and send a LONG (>4,000 char) follow-up prompt -> must NOT chop at 2,000 chars and must include prior turn!

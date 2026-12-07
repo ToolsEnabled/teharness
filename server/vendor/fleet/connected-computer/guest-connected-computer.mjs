@@ -4,7 +4,7 @@
 // No device credentials or identity selectors exist in the guest.
 import fs from 'node:fs';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath} from 'node:url';
 import {Writable} from 'node:stream';
 
 const MAX_FILE_BYTES = 131072, MAX_RESPONSE = 1048576, MAX_INPUT = 1048576;
@@ -184,7 +184,11 @@ export function serveGuestMcp(adapter, input = process.stdin, output = process.s
   return () => work;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+const isDirectGuestComputerEntry = process.argv[1] && (() => {
+  try { return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url)); }
+})();
+if (isDirectGuestComputerEntry) {
   const rawAllowed = process.env.TESI_ALLOWED_PAIR_IDS !== undefined
     ? process.env.TESI_ALLOWED_PAIR_IDS
     : process.env.TESI_WORKSPACE_PAIR_IDS;

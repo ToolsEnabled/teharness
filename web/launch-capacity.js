@@ -194,6 +194,14 @@ export function launchCapacity(state, scope, connected = []) {
   return {
     workspaces,
     computers: rows,
+    viewerOnlyComputers: viewerOnlyInScope.map((c) => ({
+      id: c.id,
+      name: c.name || c.id,
+      status: c.status || 'online',
+      platformLabel: c.platformLabel || '',
+      transportLabel: c.transportLabel || 'Connect',
+    })),
+    viewerOnlyNotice,
     workspace,
     computer: rows.find(row => row.id === selectedComputer?.id),
     scoped: Boolean(workspaceId || computerId),

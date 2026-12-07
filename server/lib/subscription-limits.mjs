@@ -45,15 +45,17 @@ export const CODEX_LIMIT_ERROR_KINDS = Object.freeze(new Set([
   'organizationSpendLimitExceeded',
 ]));
 
-const ACCOUNT_EXHAUSTION_RE = /\b(?:usage[ _-]limit[ _-](?:reached|exceeded)|(?:hit|reached|exceeded) (?:your |the |its )?(?:(?:usage|session|plan|weekly|daily|monthly|\d+[- ]hour) limit|(?:current |individual )?quota)|(?:individual |subscription |account )?quota (?:reached|exceeded|exhausted)|insufficient_quota|credit balance is too low|session budget exceeded)\b/i;
-const NEGATED_LIMIT_RE = /\b(?:not|never|haven't|hasn't|didn't) (?:yet )?(?:hit|reach(?:ed)?|exceed(?:ed)?)\b/i;
-const MODEL_LIMIT_RE = /\b(?:model[- ](?:specific[- ])?(?:usage )?(?:limit|quota)|(?:limit|quota).{0,35}\bfor (?:this |the )?model)\b/i;
+const ACCOUNT_EXHAUSTION_RE = /\b(?:usage[ _-]limit[ _-](?:reached|exceeded)|(?:hit|reached|exceeded) (?:your |the |its )?(?:(?:usage|session|plan|weekly|daily|monthly|\d+[- ](?:hour|day)(?: third[- ]party)?) (?:usage )?limit|(?:current |individual )?quota)|(?:exhausted|depleted) (?:your |the |its )?(?:(?:usage |individual |subscription |account )?quota)|(?:individual |subscription |account )?quota (?:reached|exceeded|exhausted)|(?:\d+[- ]hour(?: third[- ]party)?|weekly|daily|monthly) usage limit reached|prepaid balance is insufficient|prepaid (?:wallet|ai credits) (?:is|are) empty|has already been exhausted|insufficient_quota|credit balance is too low|session budget exceeded)\b/i;
+const NEGATED_LIMIT_RE = /\b(?:not|never|haven't|hasn't|didn't) (?:yet )?(?:hit|reach(?:ed)?|exceed(?:ed)?|exhaust(?:ed)?)\b/i;
+const MODEL_LIMIT_RE = /\b(?:model[- ](?:specific[- ])?(?:usage )?(?:limit|quota)|(?:limit|quota).{0,35}\b(?:for|on) (?:this |the )?model)\b/i;
+const AGY_MODEL_QUOTA_RE = /\b(?:exhausted your quota on this model|model quota (?:reached|exceeded|exhausted))\b/i;
+export const AGY_SERVER_CAPACITY_RE = /\b(?:MODEL_CAPACITY_EXHAUSTED|PREFILL_QUEUE_OVERLOADED|Overloaded prefill queue|no capacity available|experiencing high demand|(?:selected )?model is (?:currently )?(?:at capacity|overloaded)|(?:server|backend|service) is (?:currently )?overloaded|at capacity)\b/i;
 
 export function isAccountExhaustionText(text) {
   return typeof text === 'string' && !NEGATED_LIMIT_RE.test(text) && !MODEL_LIMIT_RE.test(text)
     && ACCOUNT_EXHAUSTION_RE.test(text);
 }
-const AGY_QUOTA_STANDALONE_RE = /^\s*(?:⚠️\s*)?Individual quota reached\b/i;
+const AGY_QUOTA_STANDALONE_RE = /^\s*(?:⚠️\s*)?(?:Individual quota reached|(?:\d+[- ]hour(?: third[- ]party)?|Weekly|Daily|Monthly) usage limit reached|You have exhausted your quota\b|Your organization's prepaid balance is insufficient\b|Organization prepaid wallet is empty\b)/i;
 
 function getTzParts(epochMs, timeZone) {
   const fmt = new Intl.DateTimeFormat('en-US', {
@@ -289,6 +291,25 @@ function isRejectedQuotaInfo(info) {
 export function detectClaudeLimit(obj, { nowMs = Date.now() } = {}) {
   if (!obj || typeof obj !== 'object') return null;
 
+  if (obj.stop_reason === 'refusal' || obj.message?.stop_reason === 'refusal') return null;
+
+  // An entitlement rejection only applies to the named model. Require a vendor error
+  // envelope so an answer discussing credits can never change the route.
+  let errorText = '';
+  if (obj.type === 'assistant' && (obj.isApiErrorMessage || obj.error || obj.message?.model === '<synthetic>')) {
+    errorText = [obj.apiErrorParams?.plan_limit_line, extractTextBlocks(obj.message?.content)].filter(v => typeof v === 'string').join('\n');
+  } else if (obj.type === 'result' && obj.is_error === true) {
+    errorText = [obj.result, ...(Array.isArray(obj.errors) ? obj.errors : [])].filter(v => typeof v === 'string').join('\n');
+  } else if (obj.type === 'rate_limit_event') {
+    const info = obj.rate_limit_info || obj.quotaLimits;
+    if (isRejectedQuotaInfo(info)) errorText = [obj.message, info.message].filter(v => typeof v === 'string').join('\n');
+  }
+  const credit = typeof errorText === 'string' && errorText.match(/\b(?:Claude[ -])?([a-z][a-z0-9-]*(?:[ -]\d+(?:[.-]\d+)*)?) requires usage credits\b/i);
+  if (credit) {
+    return { vendor: 'claude', rateLimitType: 'model_usage_credits', modelName: credit[1],
+      resetsAt: null, resetsAtText: null, reason: credit[0] };
+  }
+
   // 1. Dedicated stream event: { type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt, rateLimitType } }
   if (obj.type === 'rate_limit_event') {
     const info = obj.rate_limit_info || obj.quotaLimits || null;
@@ -422,17 +443,34 @@ export function detectAgyLimit(obj, { nowMs = Date.now() } = {}) {
   if (String(obj.event || '').toLowerCase() !== 'result' || !obj.result || typeof obj.result !== 'object') return null;
   const result = obj.result;
   const status = String(result.status || '').toUpperCase();
-  const errText = typeof result.error === 'string' ? result.error.trim() : '';
+  const errObj = result.error && typeof result.error === 'object' ? result.error : null;
+  const errText = [
+    typeof result.error === 'string' ? result.error : null,
+    errObj?.short_error,
+    errObj?.message,
+    errObj?.details,
+    result.short_error,
+    result.message,
+  ].filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim()).join(' — ');
   const respText = typeof result.response === 'string' ? result.response.trim() : '';
 
   if (status !== 'SUCCESS') {
-    const combined = [errText, result.finished_reason, result.error_code].filter(Boolean).join(' ');
-    if (isAccountExhaustionText(combined)) {
-      const reason = errText || 'Antigravity quota limit reached.';
+    const errStatus = String(errObj?.status || result.finished_reason || '').toUpperCase();
+    const codeNum = Number(result.error_code ?? result.code ?? errObj?.error_code ?? errObj?.code);
+    const candidateText = errText || respText;
+    const combined = [candidateText, status, errStatus, Number.isFinite(codeNum) ? String(codeNum) : ''].filter(Boolean).join(' ');
+    const modelScoped = !NEGATED_LIMIT_RE.test(combined) && AGY_MODEL_QUOTA_RE.test(combined);
+    const isServerCapacity = AGY_SERVER_CAPACITY_RE.test(combined);
+    const isResourceExhausted429 = (status === 'RESOURCE_EXHAUSTED' || errStatus === 'RESOURCE_EXHAUSTED' || codeNum === 429)
+      && !isServerCapacity
+      && (modelScoped || isAccountExhaustionText(combined) || AGY_QUOTA_STANDALONE_RE.test(respText) || !candidateText || /\b(?:quota|limit|exhausted)\b/i.test(candidateText));
+    if (!isServerCapacity && (modelScoped || isAccountExhaustionText(combined) || AGY_QUOTA_STANDALONE_RE.test(respText) || isResourceExhausted429)) {
+      const reason = candidateText || 'Antigravity quota limit reached (RESOURCE_EXHAUSTED 429).';
       const parsed = parseResetTime(reason, { nowMs });
       return {
         vendor: 'antigravity',
-        rateLimitType: 'individual_quota',
+        rateLimitType: modelScoped ? 'model_quota' : 'individual_quota',
+        ...(modelScoped ? { modelScoped: true } : {}),
         resetsAt: parsed.resetsAt,
         resetsAtText: parsed.resetsAtText,
         reason,
@@ -443,10 +481,12 @@ export function detectAgyLimit(obj, { nowMs = Date.now() } = {}) {
 
   // agy can exit with status: "SUCCESS" while returning only the standalone quota notice.
   if (AGY_QUOTA_STANDALONE_RE.test(respText)) {
+    const modelScoped = AGY_MODEL_QUOTA_RE.test(respText);
     const parsed = parseResetTime(respText, { nowMs });
     return {
       vendor: 'antigravity',
-      rateLimitType: 'individual_quota',
+      rateLimitType: modelScoped ? 'model_quota' : 'individual_quota',
+      ...(modelScoped ? { modelScoped: true } : {}),
       resetsAt: parsed.resetsAt,
       resetsAtText: parsed.resetsAtText,
       reason: respText,
@@ -455,13 +495,108 @@ export function detectAgyLimit(obj, { nowMs = Date.now() } = {}) {
   return null;
 }
 
+/**
+ * Parse `AGY_ERROR: {...}` or standalone quota diagnostics from Antigravity stderr when `agy`
+ * exits non-zero without emitting a stdout `{"event":"result"}` line.
+ */
+export function parseAgyStderrError(stderrText) {
+  if (typeof stderrText !== 'string' || !stderrText.trim()) return null;
+  const lines = stderrText.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    const m = /^AGY_ERROR:\s*(\{.*\})\s*$/.exec(line);
+    if (!m) continue;
+    try {
+      const parsed = JSON.parse(m[1]);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {}
+  }
+  return null;
+}
+
+export function detectAgyStderrLimit(stderrText, { nowMs = Date.now() } = {}) {
+  if (typeof stderrText !== 'string' || !stderrText.trim()) return null;
+  const structured = parseAgyStderrError(stderrText);
+  if (structured) {
+    const errText = [structured.short_error, structured.message, structured.error, structured.details]
+      .filter((v) => typeof v === 'string' && v.trim())
+      .join(' — ')
+      .trim();
+    const statusStr = String(structured.status || '').toUpperCase();
+    const codeNum = Number(structured.error_code ?? structured.code);
+    const combined = [errText, statusStr, Number.isFinite(codeNum) ? String(codeNum) : ''].filter(Boolean).join(' ');
+    const modelScoped = !NEGATED_LIMIT_RE.test(combined) && AGY_MODEL_QUOTA_RE.test(combined);
+    const isServerCapacity = AGY_SERVER_CAPACITY_RE.test(combined);
+    const isResourceExhausted429 = (statusStr === 'RESOURCE_EXHAUSTED' || codeNum === 429)
+      && !isServerCapacity
+      && (modelScoped || isAccountExhaustionText(combined) || !errText || /\b(?:quota|limit|exhausted)\b/i.test(errText));
+    if (!isServerCapacity && (modelScoped || isAccountExhaustionText(combined) || isResourceExhausted429)) {
+      const reason = errText || 'Antigravity quota limit reached (RESOURCE_EXHAUSTED 429).';
+      const parsed = parseResetTime(reason, { nowMs });
+      return {
+        vendor: 'antigravity',
+        rateLimitType: modelScoped ? 'model_quota' : 'individual_quota',
+        ...(modelScoped ? { modelScoped: true } : {}),
+        resetsAt: parsed.resetsAt,
+        resetsAtText: parsed.resetsAtText,
+        reason,
+      };
+    }
+  }
+  const clean = stderrText.trim();
+  const modelScoped = !NEGATED_LIMIT_RE.test(clean) && AGY_MODEL_QUOTA_RE.test(clean);
+  if (modelScoped || isAccountExhaustionText(clean) || AGY_QUOTA_STANDALONE_RE.test(clean)) {
+    const lastLine = clean.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-2).join(' · ') || clean;
+    const parsed = parseResetTime(clean, { nowMs });
+    return {
+      vendor: 'antigravity',
+      rateLimitType: modelScoped ? 'model_quota' : 'individual_quota',
+      ...(modelScoped ? { modelScoped: true } : {}),
+      resetsAt: parsed.resetsAt,
+      resetsAtText: parsed.resetsAtText,
+      reason: lastLine,
+    };
+  }
+  return null;
+}
+
+const GROK_ACP_RATE_LIMITED_RE = /^rate limited(?:\s*\(429\))?(?:[.!,;:]?\s+(?:try again|please retry|resets)\b.*|[.!])?$/i;
+const GROK_SUBSCRIPTION_EXHAUSTED_RE = /\b(?:subscription:free-usage-exhausted|free[- ]usage[- ]exhausted|used all (?:the )?(?:included )?free usage)\b/i;
+
+function extractGrokErrorDataText(data) {
+  if (typeof data === 'string') return data.trim();
+  if (!data || typeof data !== 'object') return '';
+  return [data.message, data.details, data.reason, typeof data.error === 'string' ? data.error : data.error?.message]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .join(' — ')
+    .trim();
+}
+
+function isGrokAcpLimitText(text, data = null) {
+  if (typeof text === 'string' && text.trim()) {
+    const clean = text.trim();
+    if (!NEGATED_LIMIT_RE.test(clean) && !MODEL_LIMIT_RE.test(clean)) {
+      if (isAccountExhaustionText(clean) || GROK_ACP_RATE_LIMITED_RE.test(clean) || GROK_SUBSCRIPTION_EXHAUSTED_RE.test(clean)) {
+        return true;
+      }
+    }
+  }
+  if (data && typeof data === 'object') {
+    const kind = String(data.error_type || data.kind || '').trim().toLowerCase();
+    if (kind === 'rate_limited' || kind === 'quota_exceeded' || kind === 'free_usage_exhausted') return true;
+  }
+  return false;
+}
+
 /** Detect a Grok ACP JSON-RPC subscription limit from a JSON-RPC message. */
 export function detectGrokLimit(msg, { nowMs = Date.now() } = {}) {
   if (!msg || typeof msg !== 'object') return null;
   if (msg.error && typeof msg.error === 'object') {
     const errMsg = typeof msg.error.message === 'string' ? msg.error.message.trim() : '';
-    if (isAccountExhaustionText(errMsg)) {
-      const parsed = parseResetTime(errMsg, {
+    const errDataText = extractGrokErrorDataText(msg.error.data);
+    if (isGrokAcpLimitText(errMsg, msg.error.data) || isGrokAcpLimitText(errDataText, null)) {
+      const parseSource = [errMsg, errDataText].filter(Boolean).join(' — ');
+      const parsed = parseResetTime(parseSource, {
         nowMs,
         epoch: typeof msg.error.data?.resetsAt === 'number' ? msg.error.data.resetsAt : null,
       });
@@ -470,14 +605,14 @@ export function detectGrokLimit(msg, { nowMs = Date.now() } = {}) {
         rateLimitType: 'rate_limit',
         resetsAt: parsed.resetsAt,
         resetsAtText: parsed.resetsAtText,
-        reason: errMsg || 'Grok subscription limit reached (429).',
+        reason: errMsg || errDataText || 'Grok subscription limit reached (429).',
       };
     }
   }
   if (msg.result && typeof msg.result.stopReason === 'string') {
     const stop = msg.result.stopReason.toLowerCase();
     if (stop === 'quota_exceeded' || stop === 'usage_limit'
-      || (stop === 'rate_limit' && isAccountExhaustionText(msg.result.message))) {
+      || (stop === 'rate_limit' && (isAccountExhaustionText(msg.result.message) || isGrokAcpLimitText(msg.result.message)))) {
       const errMsg = typeof msg.result.message === 'string' ? msg.result.message.trim() : 'Grok subscription limit reached.';
       const parsed = parseResetTime(errMsg, { nowMs });
       return {
@@ -522,6 +657,11 @@ export function createTurnLimitTracker(provider, { nowFn = () => Date.now() } = 
       else if (provider === 'grok') detected = detectGrokLimit(msg, { nowMs });
 
       if (detected) {
+        if (detected.rateLimitType === 'model_usage_credits') {
+          pendingLimit = detected;
+          return detected;
+        }
+        if (pendingLimit?.rateLimitType === 'model_usage_credits') return detected;
         // Merge with an earlier detection on the same turn so exact epoch/resetText are preserved.
         pendingLimit = {
           vendor: detected.vendor,
@@ -552,6 +692,14 @@ export function createTurnLimitTracker(provider, { nowFn = () => Date.now() } = 
       };
     },
   };
+}
+
+export function creditNoticeMatchesModel(info, model) {
+  if (info?.rateLimitType !== 'model_usage_credits' || typeof info.modelName !== 'string') return false;
+  const name = info.modelName.toLowerCase().replace(/[ .]/g, '-');
+  const id = String(model).toLowerCase().replace(/^claude-/, '');
+  return id === name || (!/\d/.test(name) && id.startsWith(name + '-'))
+    || (!/\d/.test(id) && name.startsWith(id + '-') && /^\d/.test(name.slice(id.length + 1)));
 }
 
 /** Format a plain, one-line actionable message when a turn stops due to a subscription limit. */

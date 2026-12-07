@@ -136,6 +136,8 @@ export function isPathInsideWorkspace(candidatePath, workspaceRoot) {
 // ---------------------------------------------------------------------------
 
 const WORKER_RUN_TOKEN_RE = /thrun_[A-Za-z0-9_-]{43}/g;
+const OPERATOR_TOKEN_RE = /\bthop_[A-Za-z0-9_-]{43}\b/g;
+const TECI_CAPABILITY_TOKEN_RE = /\bthteci_[A-Za-z0-9_-]{43}\b/g;
 export const SECRET_PATTERNS = Object.freeze([
   { name: 'private-key', regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g },
   { name: 'anthropic-key', regex: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g },
@@ -144,6 +146,8 @@ export const SECRET_PATTERNS = Object.freeze([
   { name: 'teci-key', regex: /\bteci_(?:live|test|free)_[A-Za-z0-9_-]{12,}\b/g },
   { name: 'github-token', regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g },
   { name: 'teharness-run-token', regex: WORKER_RUN_TOKEN_RE },
+  { name: 'teharness-operator-token', regex: OPERATOR_TOKEN_RE },
+  { name: 'teharness-teci-token', regex: TECI_CAPABILITY_TOKEN_RE },
   { name: 'github-pat', regex: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g },
   { name: 'google-api-key', regex: /\bAIza[0-9A-Za-z_-]{30,}\b/g },
   { name: 'aws-access-key', regex: /\bAKIA[0-9A-Z]{16}\b/g },
@@ -152,7 +156,10 @@ export const SECRET_PATTERNS = Object.freeze([
 ]);
 
 export function scrubWorkerRunTokens(text) {
-  return text.replace(WORKER_RUN_TOKEN_RE, '[REDACTED:teharness-run-token]');
+  return text
+    .replace(WORKER_RUN_TOKEN_RE, '[REDACTED:teharness-run-token]')
+    .replace(OPERATOR_TOKEN_RE, '[REDACTED:teharness-operator-token]')
+    .replace(TECI_CAPABILITY_TOKEN_RE, '[REDACTED:teharness-teci-token]');
 }
 
 export function scrubSecrets(input) {
@@ -198,10 +205,15 @@ export const DEFAULT_SENSITIVE_ENV_NAMES = Object.freeze([
   'OPENAI_API_KEY',
   'OPENAI_BASE_URL',
   'OPENAI_ORG_ID',
+  'CODEX_API_KEY',
   'XAI_API_KEY',
   'GROK_API_KEY',
+  'GROK_API_BASE_URL',
+  'GROK_CLI_CHAT_PROXY_BASE_URL',
+  'GROK_AUTH_TOKEN',
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
+  'GOOGLE_GENAI_USE_VERTEXAI',
   'GOOGLE_APPLICATION_CREDENTIALS',
   'AWS_ACCESS_KEY_ID',
   'AWS_SECRET_ACCESS_KEY',

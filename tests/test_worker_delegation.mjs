@@ -306,7 +306,7 @@ test('the worker CLI dispatches authorized Connect targets and reads both termin
   assert.match(first.payload.contract.scope.prompt, /Keep changes scoped/);
   // The direct submit carried the workspace's Knowledge over reverse-MCP; the Fleet-hub fallback could not and says so.
   assert.equal(f.directSubmits.length >= 1, true);
-  assert.deepEqual(f.directSubmits[0].mcpServers, ['knowledge']);
+  assert.deepEqual(f.directSubmits[0].mcpServers.filter((s) => s !== 'tevault'), ['knowledge', 'computer']);
   assert.match(f.directSubmits[0].mcpRunId, /^wrun_/);
   assert.equal(f.directSubmits[0].args.contract.objective.includes('KNOWLEDGE NOT ATTACHED'), false);
   assert.equal(first.payload.contract.objective, knowledgeMissNotice('fleet_hub_route_carries_no_knowledge') + 'Inspect the Connect fixture');
@@ -410,7 +410,7 @@ test('strict default: a Connect worker never falls back to the Knowledge-less Fl
   const terminal = await f.command(id, `/${failed.id}/result`, undefined, token);
   assert.match(terminal.data.worker.error, /KNOWLEDGE_UNAVAILABLE: .*fleet_hub_route_carries_no_knowledge/);
   // Knowledge was attached on the direct route; the refusal is only for the blind fallback.
-  assert.deepEqual(f.directSubmits[0]?.mcpServers, ['knowledge']);
+  assert.deepEqual(f.directSubmits[0]?.mcpServers?.filter((s) => s !== 'tevault'), ['knowledge', 'computer']);
   assert.equal(fleetSubmits.length, 0);
 });
 
@@ -641,7 +641,24 @@ test('failed, stopped and successful results survive restart, including an archi
   const stateFile = path.join(f.stateDir, 'harness-state.json');
   const disk = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
   const lead = disk.leads.find((row) => row.id === id);
-  lead.queue = lead.queue.filter((entry) => entry.opts?.workerResult?.workerId !== outputIds.done);
+  // Simulate crash where `done` archive was saved before harness-state.json recorded it in the coalesced batch.
+  lead.queue = lead.queue.flatMap((entry) => {
+    if (entry.opts?.workerResult?.workerId === outputIds.done && (!entry.opts?.workerResults || entry.opts.workerResults.length <= 1)) return [];
+    if (Array.isArray(entry.opts?.workerResults) && entry.opts.workerResults.some((w) => w?.workerId === outputIds.done)) {
+      const kept = entry.opts.workerResults.filter((w) => w?.workerId !== outputIds.done);
+      if (!kept.length) return [];
+      return [{
+        ...entry,
+        opts: {
+          ...entry.opts,
+          workerResult: kept[0],
+          workerResults: kept,
+          workerResultIds: kept.map((w) => w.workerId),
+        },
+      }];
+    }
+    return [entry];
+  });
   lead.workers.find((row) => row.id === outputIds.done).status = 'running';
   fs.writeFileSync(stateFile, JSON.stringify(disk));
 
@@ -649,18 +666,24 @@ test('failed, stopped and successful results survive restart, including an archi
   const retriedParent = await until(() => f.attempts.find((attempt) => attempt !== parent && attempt.prompt?.includes('Persist the busy parent')));
   assert.equal(results(await f.getLead(id)).length, 0);
   retriedParent.finish('Retried parent done');
+  // SAB-FLT-01: All 3 terminal results (failed, stopped, + archive-recovered done) coalesce into ONE batch wake turn.
+  const batchTurn = await f.attemptFor(`(${outputIds.done}) finished`);
   for (const [status, workerId] of Object.entries(outputIds)) {
-    const notification = await f.attemptFor(`(${workerId}) ${status === 'done' ? 'finished' : status}`);
+    assert.match(batchTurn.prompt, new RegExp(`\\(${workerId}\\) ${status === 'done' ? 'finished' : status}`));
     assert.equal((await f.request(`/api/leads/${id}/workers/${workerId}/result`)).data.worker.status, status);
-    assert.equal(results(await f.getLead(id)).filter((m) => m.workerResult.workerId === workerId).length, 1);
-    notification.finish();
   }
+  const delivered = results(await f.getLead(id));
+  assert.equal(delivered.length, 1);
+  for (const workerId of Object.values(outputIds)) {
+    assert.ok(delivered[0].workerResultIds?.includes(workerId), `coalesced batch message must track ${workerId}`);
+  }
+  batchTurn.finish();
   await until(async () => (await f.getLead(id)).status === 'ready');
   const before = f.attempts.length;
   await f.close();
   await f.start();
   const restored = await f.getLead(id);
-  assert.equal(results(restored).length, 3);
+  assert.equal(results(restored).length, 1);
   assert.equal(restored.pendingWorkerResults.length, 0);
   assert.equal(f.attempts.length, before);
 });

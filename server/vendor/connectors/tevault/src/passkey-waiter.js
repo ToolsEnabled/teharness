@@ -42,6 +42,8 @@ export async function waitForPasskeySession({
   persistSession = null,
   timeoutMs = 35000,
   pollIntervalMs = 250,
+  maxRetriggers = 3,
+  retriggerCooldownMs = 8000,
   onPending = null,
   decideConsent = null,
   onConsentConfirmed = null,
@@ -50,6 +52,8 @@ export async function waitForPasskeySession({
   const startedAt = Date.now();
   const boundedTimeout = Math.max(0, Math.min(Number(timeoutMs) || 0, 300000));
   const interval = Math.max(10, Math.min(Number(pollIntervalMs) || 250, 2000));
+  const maxRetries = Math.max(0, Math.min(Number.isFinite(Number(maxRetriggers)) ? Math.floor(Number(maxRetriggers)) : 3, 10));
+  const cooldownMs = Math.max(50, Math.min(Number.isFinite(Number(retriggerCooldownMs)) ? Number(retriggerCooldownMs) : 8000, 60000));
   const deadline = startedAt + boundedTimeout;
 
   const readRelay = () => {
@@ -69,10 +73,16 @@ export async function waitForPasskeySession({
 
   const firstRelay = readRelay();
   const initialCompletedOps = firstRelay.completedOperations;
+  let lastCompletedOps = initialCompletedOps;
   let latestRelay = firstRelay;
   let relayCompletedObserved = false;
   let staySignedInClicks = 0;
   let consentClicks = 0;
+  let retriggerCount = 0;
+  let lastTriggerAt = startedAt;
+  let lastOperationPendingAt = firstRelay.operationPending ? startedAt : 0;
+  let prevRelayConnected = firstRelay.connected;
+  let pendingReconnectRetrigger = !firstRelay.connected;
   let lastFacts = null;
   let lastClass = { state: 'passkey' };
 
@@ -94,8 +104,17 @@ export async function waitForPasskeySession({
 
   while (true) {
     latestRelay = readRelay();
-    if (latestRelay.completedOperations > initialCompletedOps) {
+    const pollNow = Date.now();
+    if (latestRelay.completedOperations > lastCompletedOps) {
+      lastCompletedOps = latestRelay.completedOperations;
       relayCompletedObserved = true;
+      lastOperationPendingAt = pollNow;
+    }
+    if (latestRelay.operationPending) {
+      lastOperationPendingAt = pollNow;
+    }
+    if (!latestRelay.connected) {
+      pendingReconnectRetrigger = true;
     }
 
     const f = await session.facts(marker, markerCheck).catch(() => null);
@@ -153,6 +172,7 @@ export async function waitForPasskeySession({
           c,
           relayCompletedObserved,
           staySignedInClicked: staySignedInClicks > 0,
+          retriggerCount,
           elapsedMs: Date.now() - startedAt,
         };
       }
@@ -172,6 +192,7 @@ export async function waitForPasskeySession({
           captured,
           relayCompletedObserved,
           staySignedInClicked: staySignedInClicks > 0,
+          retriggerCount,
           elapsedMs: Date.now() - startedAt,
         };
       }
@@ -185,10 +206,37 @@ export async function waitForPasskeySession({
           c,
           relayCompletedObserved,
           staySignedInClicked: staySignedInClicks > 0,
+          retriggerCount,
           elapsedMs: Date.now() - startedAt,
         };
       }
+
+      // Automatically re-trigger WebAuthn ceremony when the hardware relay recovers from a disconnect
+      // or when no FIDO operation is pending after the cooldown window, while strictly avoiding any
+      // duplicate click during an active ceremony (operationPending === true).
+      const stillOnPasskey = Boolean(f.passkey || c.state === 'passkey');
+      const relayJustReconnected = latestRelay.connected && (!prevRelayConnected || pendingReconnectRetrigger);
+      if (stillOnPasskey
+        && latestRelay.connected
+        && !latestRelay.operationPending
+        && retriggerCount < maxRetries
+        && typeof session.triggerPasskey === 'function') {
+        const cooldownElapsed = (pollNow - lastTriggerAt) >= cooldownMs
+          && (lastOperationPendingAt === 0 || (pollNow - lastOperationPendingAt) >= cooldownMs);
+        if (relayJustReconnected || cooldownElapsed) {
+          const trig = await session.triggerPasskey().catch(() => 'error');
+          lastTriggerAt = Date.now();
+          if (trig === 'clicked') {
+            retriggerCount += 1;
+            pendingReconnectRetrigger = false;
+          } else if (relayJustReconnected) {
+            pendingReconnectRetrigger = false;
+          }
+        }
+      }
     }
+
+    prevRelayConnected = latestRelay.connected;
 
     if (signal?.aborted || Date.now() >= deadline) break;
     const remaining = deadline - Date.now();
@@ -206,6 +254,7 @@ export async function waitForPasskeySession({
     c: lastClass,
     relayCompletedObserved,
     staySignedInClicked: staySignedInClicks > 0,
+    retriggerCount,
     elapsedMs: Date.now() - startedAt,
     passkey_pending: buildPasskeyPendingPayload({
       site,

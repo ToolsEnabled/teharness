@@ -27,7 +27,11 @@ try:
     child.send("\t\t\t")  # optional folder, then local computer
     child.send("w")       # retain local access
     child.send("\t w")   # attach paired computer, then turn its workers off
-    child.send("p\r")
+    child.send("p\t\t\t")
+    child.expect_exact("TEVault: Shared user vault")
+    child.send("\x1b[C")
+    child.expect_exact("TEVault: Workspace-only vault")
+    child.send("\r")
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         with urlopen(url + "/api/state", timeout=2) as response:
@@ -38,6 +42,7 @@ try:
         time.sleep(0.1)
     assert ws, "Terminal workspace was not saved"
     assert ws["path"] == "" and ws["computerId"] == "pair-test", ws
+    assert ws["isolatedVault"] is True and ws["knowledgeMode"] == "isolated", ws
     assert ws["computers"] == [
         {"computerId": "local", "allowWorkers": False},
         {"computerId": "pair-test", "allowWorkers": False},

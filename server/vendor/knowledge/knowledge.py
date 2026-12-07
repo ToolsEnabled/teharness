@@ -7,6 +7,7 @@ _here = _os.path.dirname(_os.path.abspath(__file__))
 if _here not in _sys.path:
     _sys.path.insert(0, _here)
 import memory_layer
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -14,28 +15,63 @@ try:
     import fcntl
 except ImportError:
     fcntl = None
-
 try:
     import msvcrt
 except ImportError:
     msvcrt = None
 
 
-def _lock_file(handle, non_blocking=False):
+def _acquire_file_lock(handle, lock_path=None, *, non_blocking=False, deadline=None):
+    """Cross-platform advisory exclusive file lock (fcntl on POSIX, msvcrt on win32, atomic lockfile fallback)."""
     if fcntl is not None:
         flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
         fcntl.flock(handle, flags)
-        return
+        return ('fcntl', None)
     if msvcrt is not None:
-        mode = msvcrt.LK_NBLCK if non_blocking else msvcrt.LK_LOCK
+        while True:
+            try:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                return ('msvcrt', None)
+            except OSError as exc:
+                if non_blocking or (deadline is not None and time.monotonic() >= deadline):
+                    raise BlockingIOError(str(exc)) from exc
+                time.sleep(0.02)
+    atomic_path = Path(str(lock_path or handle.name) + '.atomic')
+    while True:
+        try:
+            fd = os.open(atomic_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, f'{os.getpid()}\n'.encode('ascii'))
+            finally:
+                os.close(fd)
+            return ('atomic', atomic_path)
+        except FileExistsError as exc:
+            if non_blocking or (deadline is not None and time.monotonic() >= deadline):
+                raise BlockingIOError(str(exc)) from exc
+            time.sleep(0.02)
+
+
+def _release_file_lock(handle, token):
+    if not token:
+        return
+    kind, aux = token
+    if kind == 'fcntl' and fcntl is not None:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    elif kind == 'msvcrt' and msvcrt is not None:
         try:
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), mode, 1)
-        except OSError as exc:
-            if non_blocking:
-                raise BlockingIOError(str(exc)) from exc
-            raise
-
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    elif kind == 'atomic' and aux is not None:
+        try:
+            os.unlink(aux)
+        except OSError:
+            pass
 import hashlib
 import json
 import math
@@ -55,7 +91,7 @@ if str(_RULES_DIR) not in sys.path:
     sys.path.insert(0, str(_RULES_DIR))
 import knowledge_rules
 
-VERSION = '1.8.6'
+VERSION = '1.9.5'
 DEFAULT_STALE_AFTER = 900
 # Global rules are reserved for short, generally permanent universal rules injected every time; most rules belong in their project brief.
 GLOBAL_RULE_SOFT_LIMIT = 20
@@ -104,8 +140,9 @@ def now():
 
 
 def git(repo, *args, timeout=5, env_extra=None, data=None):
+    devnull = os.devnull
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
-    env.update(GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
+    env.update(GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=devnull,
                # Command-line options beat ~/.ssh/config: a host entry with StrictHostKeyChecking=no or
                # ForwardAgent=yes must not weaken the Knowledge sync connection.
                GIT_SSH_COMMAND=('ssh -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1'
@@ -114,18 +151,23 @@ def git(repo, *args, timeout=5, env_extra=None, data=None):
                # Fetch never adds refs/remotes/origin/HEAD (Git 2.48+ default), so refs change only when data changes.
                GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='remote.origin.followRemoteHEAD', GIT_CONFIG_VALUE_0='never')
     env.update(env_extra or {})
-    command = ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=',
+    command = ['git', '-c', f'core.hooksPath={devnull}', '-c', 'credential.helper=',
                '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false',
                '-c', 'maintenance.auto=false', '-c', 'gc.auto=0']
     if repo is not None:
         command += ['-C', str(repo)]
     command += list(args)
+    popen_kwargs = ({'creationflags': getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)}
+                    if os.name == 'nt' else {'start_new_session': True})
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=env, start_new_session=True)
+                            stderr=subprocess.PIPE, env=env, **popen_kwargs)
     try:
         out, _ = proc.communicate(data, timeout=timeout)
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
+        if os.name != 'nt' and hasattr(os, 'killpg'):
+            os.killpg(proc.pid, getattr(signal, 'SIGKILL', signal.SIGTERM))
+        else:
+            proc.kill()
         proc.communicate()
         raise KnowledgeError('GIT_TIMEOUT', 'Git operation exceeded configured timeout')
     if proc.returncode:
@@ -210,7 +252,7 @@ def render_entry(entry, history=False, anchor_prefix='', *, envelope=True):
     if not envelope:
         # Launcher delivery is readable guidance, without storage metadata or
         # links into HISTORY which is deliberately absent from that view.
-        return prefix+entry['text']+'\n\n'
+        return prefix+display_text(entry)+'\n\n'
     if 'id' in entry:
         anchor = anchor_prefix+('history-' if history else '')+entry['id'].lower()
         prefix += f'<a id="{anchor}"></a>\n'
@@ -372,7 +414,7 @@ def compact_ids(ids):
     return ', '.join(runs)
 
 
-REORGANIZE_OPS = ('create','merge','split','move','archive','restore','link')
+REORGANIZE_OPS = ('create','merge','split','move','archive','restore','link','age_out')
 
 # Brief tree (TESI): a child brief inherits every owner rule of its parent briefs, so work scoped to
 # migration-desktop gets the migration rules and the desktop rules and nothing else. Parent links live in
@@ -380,8 +422,112 @@ REORGANIZE_OPS = ('create','merge','split','move','archive','restore','link')
 TREE_FILE = 'TREE.json'
 TREE_MAX_DEPTH = 6
 ENTRY_KINDS = ('note', 'rule')
-# An owner rule carries the owner's own words in straight double quotes.
+# An owner rule cites verifiable owner provenance: a canonical timestamped spool capture filename,
+# structured provenance metadata, Owner + YYYY-MM-DD + session/source/entry reference, or a clean
+# straight double-quoted owner quote (>= 12 chars).
 RULE_QUOTE = re.compile(r'"([^"\n]{12,})"')
+RULE_CAPTURE_FILENAME = re.compile(
+    r'(?<![A-Za-z0-9._-])(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{1,6})?Z--[A-Za-z0-9._-]{4,160}\.json)(?![A-Za-z0-9._-])'
+)
+RULE_OWNER_ATTR = re.compile(r'(?i)\b(?:owner(?:-approved|-directed|-stated)?|user-approved)\b')
+RULE_ISO_DATE = re.compile(r'\b20\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b')
+RULE_PROVENANCE_ANCHOR = re.compile(
+    r'(?i)(?:\bsession\s*[:=#]?\s*`?[A-Za-z0-9][A-Za-z0-9._:-]{1,127}`?'
+    r'|\bledger\s+R(?:0\d|[1-9]\d{0,3})(?:\.[1-9]\d*)*\b'
+    r'|\b(?:global|[a-z0-9][a-z0-9-]{1,63})(?: |:)D[1-9][0-9]*\b)'
+)
+PROVENANCE_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}(?:[T ][0-9:.+-Z]+)?$')
+PROVENANCE_SESSION_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$')
+PROVENANCE_PRIOR_RE = re.compile(r'^(?:global|' + SLUG + r'):D[1-9][0-9]*$')
+PROVENANCE_KEYS = frozenset({'capture', 'captures', 'date', 'session', 'source', 'priorEntry'})
+
+
+def _valid_capture_name(name):
+    return (isinstance(name, str) and '..' not in name
+            and bool(memory_layer.SPOOL_RECORD_NAME_RE.fullmatch(name))
+            and bool(RULE_CAPTURE_FILENAME.fullmatch(name)))
+
+
+def normalize_rule_provenance(provenance):
+    """Validate and normalize structured rule provenance metadata."""
+    if provenance is None:
+        return None
+    if not isinstance(provenance, dict) or not provenance:
+        raise KnowledgeError('INVALID_ARGUMENT', 'provenance must be a non-empty object')
+    unknown = sorted(set(provenance) - PROVENANCE_KEYS)
+    if unknown:
+        raise KnowledgeError('INVALID_ARGUMENT', 'Unknown provenance field(s): ' + ', '.join(unknown))
+    out = {}
+    if 'capture' in provenance:
+        cap = provenance['capture']
+        if not _valid_capture_name(cap):
+            raise KnowledgeError('INVALID_ARGUMENT', 'provenance.capture must be a canonical timestamped spool capture .json filename')
+        out['capture'] = cap
+    if 'captures' in provenance:
+        caps = provenance['captures']
+        if (not isinstance(caps, list) or not 1 <= len(caps) <= 20
+                or not all(_valid_capture_name(c) for c in caps)):
+            raise KnowledgeError('INVALID_ARGUMENT', 'provenance.captures must be a list of 1..20 canonical timestamped spool capture .json filenames')
+        out['captures'] = list(dict.fromkeys(caps))
+    if 'date' in provenance:
+        val = provenance['date']
+        if not isinstance(val, str) or not PROVENANCE_DATE_RE.fullmatch(val.strip()):
+            raise KnowledgeError('INVALID_ARGUMENT', 'provenance.date must be an ISO date (YYYY-MM-DD or ISO-8601 timestamp)')
+        out['date'] = val.strip()
+    if 'session' in provenance:
+        val = provenance['session']
+        if not isinstance(val, str) or not PROVENANCE_SESSION_RE.fullmatch(val.strip()):
+            raise KnowledgeError('INVALID_ARGUMENT', 'provenance.session must be a valid session id')
+        out['session'] = val.strip()
+    if 'source' in provenance:
+        val = provenance['source']
+        if not isinstance(val, str) or not val.strip() or '\x00' in val or len(val) > 300:
+            raise KnowledgeError('INVALID_ARGUMENT', 'provenance.source must be non-empty text up to 300 chars')
+        out['source'] = ' '.join(val.split())
+    if 'priorEntry' in provenance:
+        val = provenance['priorEntry']
+        if not isinstance(val, str) or not PROVENANCE_PRIOR_RE.fullmatch(val.strip()):
+            raise KnowledgeError('INVALID_ARGUMENT', 'provenance.priorEntry must be <slug>:D<n> or global:D<n>')
+        out['priorEntry'] = val.strip()
+    has_anchor = (
+        'capture' in out or 'captures' in out or 'priorEntry' in out
+        or ('date' in out and ('session' in out or 'source' in out))
+    )
+    if not has_anchor:
+        raise KnowledgeError('INVALID_ARGUMENT',
+                             'provenance requires capture/captures, priorEntry, or date paired with session or source')
+    return out
+
+
+def extract_capture_names(text, provenance=None):
+    """Return deduplicated canonical spool capture .json filenames referenced in provenance or text."""
+    found = []
+    if isinstance(provenance, dict):
+        if isinstance(provenance.get('capture'), str) and _valid_capture_name(provenance['capture']):
+            found.append(provenance['capture'])
+        for c in provenance.get('captures') or ():
+            if isinstance(c, str) and _valid_capture_name(c):
+                found.append(c)
+    if isinstance(text, str):
+        for name in RULE_CAPTURE_FILENAME.findall(text):
+            if _valid_capture_name(name):
+                found.append(name)
+    return list(dict.fromkeys(found))
+
+
+def has_explicit_owner_provenance(text, provenance=None):
+    """True when a rule cites verifiable owner capture/date/session/source provenance without requiring a raw quote."""
+    if provenance:
+        return True
+    if not isinstance(text, str):
+        return False
+    if extract_capture_names(text):
+        return True
+    if RULE_OWNER_ATTR.search(text) and RULE_ISO_DATE.search(text) and (
+        RULE_PROVENANCE_ANCHOR.search(text) or knowledge_rules._EVIDENCE.search(text)
+    ):
+        return True
+    return False
 # The scoped brief's entries are delivered in full up to this size; above it the brief must be split.
 LEAF_MAX_BYTES = 48000
 # A lead whose changes other leads keep rejecting loses guardian duty until its record recovers.
@@ -509,23 +655,144 @@ def flip_index_state(index, slug, state):
 
 
 def moved_copy(entry, source, new_id, stamp):
-    """Verbatim text of a CURRENT entry for another brief, with a provenance line; the original stays in the source."""
-    origin = 'global rules' if source == 'global' else f'project {source}'
-    note = f'Moved from {origin} {entry["id"]} (dated {entry["date"]}) on {stamp}. Citations inside are {source} entries.'
+    """A CURRENT entry for another brief with its stored text unchanged byte for byte (1.9.1). Provenance lives in
+    metadata (movedFrom, movedAt, movedVersion); display_text adds the provenance line and neutralizes citations for
+    readers, so a moved owner rule keeps its exact words and a graveyard copy stays verbatim."""
+    copy = {'id':new_id,'date':entry['date'],'text':entry['text'],'movedFrom':f'{source}:{entry["id"]}','movedAt':stamp}
     if entry.get('kind') == 'state' and 'version' in entry:
-        note += f' This was {source}\'s state note v{entry["version"]}.'
-    # Source citations become [source: D12] so they can never be mistaken for this brief's entries.
-    text = _CITATION.sub(lambda m: f'[{source}: {m.group(1)}]', entry['text'])
-    copy = {'id':new_id,'date':entry['date'],'text':note+'\n\n'+text,'movedFrom':f'{source}:{entry["id"]}'}
+        copy['movedVersion'] = entry['version']
     if entry.get('kind') == 'rule':
         copy['kind'] = 'rule'
         if 'quoteVerified' in entry:
             copy['quoteVerified'] = entry['quoteVerified']
+        if 'captureVerified' in entry:
+            copy['captureVerified'] = entry['captureVerified']
         if entry.get('by'):
             copy['by'] = entry['by']
+    if entry.get('ownerApproved'):
+        copy['ownerApproved'] = True
+    if entry.get('provenance'):
+        copy['provenance'] = entry['provenance']
     if entry.get('status'):
         copy['status'] = entry['status']
     return copy
+
+
+def display_text(entry):
+    """What a reader sees for an entry. A 1.9.1+ moved copy (movedAt) gets its provenance line, and its source citations
+    become [source: D12] so they can never be mistaken for this brief's entries; the stored text is untouched."""
+    if not entry.get('movedAt') or not entry.get('movedFrom') or ':' not in entry['movedFrom']:
+        return entry['text']
+    source, _, old_id = entry['movedFrom'].rpartition(':')
+    origin = 'global rules' if source == 'global' else f'project {source}'
+    note = f'Moved from {origin} {old_id} (dated {entry["date"]}) on {entry["movedAt"]}. Citations inside are {source} entries.'
+    if entry.get('movedVersion'):
+        note += f' This was {source}\'s state note v{entry["movedVersion"]}.'
+    return note + '\n\n' + _CITATION.sub(lambda m: f'[{source}: {m.group(1)}]', entry['text'])
+
+
+# ---- Size budget (1.9.0) ----
+# The binding vendor limit is Claude Code's cap on one MCP tool result: 25,000 tokens by default (MAX_MCP_OUTPUT_TOKENS;
+# its Read tool refuses larger files at the same count). Claude's tokenizer measured on real brief text on 2026-12-05
+# gave 2.49-2.69 bytes per token (briefs are dense with paths, hashes and numbers), so 2.4 is a conservative estimate.
+# Restructuring is forced at half of the 25,000-token vendor tool-result limit (RESTRUCTURE_AT_TOKENS = 12,500).
+# A brief whose CURRENT would grow past RESTRUCTURE_AT_TOKENS refuses the write until the writer
+# restructures (age_out, split, move, supersede or retire); age_out stops at RESTRUCTURE_TARGET_TOKENS so there is room
+# to add again before the next restructure. Nothing is deleted: aged-out entries stay verbatim in a graveyard brief.
+VENDOR_TOOL_RESULT_TOKENS = 25000
+BYTES_PER_TOKEN = 2.4
+RESTRUCTURE_AT_TOKENS = VENDOR_TOOL_RESULT_TOKENS // 2
+RESTRUCTURE_WARN_TOKENS = RESTRUCTURE_AT_TOKENS * 4 // 5
+RESTRUCTURE_TARGET_TOKENS = 8000
+RESPONSE_MAX_TOKENS = VENDOR_TOOL_RESULT_TOKENS * 4 // 5
+RESPONSE_MAX_BYTES = int(RESPONSE_MAX_TOKENS * BYTES_PER_TOKEN)
+ENTRY_MAX_BYTES = 4000
+AGE_OUT_KEEP_NEWEST = 5
+AGE_OUT_SUFFIX = '-history'
+GRAVEYARD_CACHE_MAX = 4
+HISTORY_CACHE_MAX = 4
+VIEWS_CACHE_MAX = 8
+
+
+def estimate_tokens(value):
+    """Conservative Claude token estimate for text or UTF-8 byte count."""
+    size = value if isinstance(value, int) else len(value.encode('utf-8'))
+    return math.ceil(size / BYTES_PER_TOKEN)
+
+
+def budget_bytes(tokens):
+    return int(tokens * BYTES_PER_TOKEN)
+
+
+def current_bytes(document):
+    """Bytes of the agent-facing CURRENT text: what a reader must take in to know the whole brief."""
+    return len(render_current(document).encode('utf-8'))
+
+
+def entry_view_bytes(entry):
+    return len(render_entry(entry, envelope=False).encode('utf-8'))
+
+
+def rule_bytes(document):
+    """Bytes of protected standing owner-rule entries (kind='rule') in CURRENT."""
+    return sum(entry_view_bytes(x) for x in document['current'] if x.get('kind') == 'rule')
+
+
+def age_out_slug(slug):
+    return slug[:64-len(AGE_OUT_SUFFIX)].rstrip('-') + AGE_OUT_SUFFIX
+
+
+def stale_candidates(document, target_bytes, keep=()):
+    """Entries that go stale first, in order, until CURRENT fits target_bytes. Never chosen: owner rules (kind rule),
+    the newest state note, the newest AGE_OUT_KEEP_NEWEST substantive non-reorganize notes, recent reorganize pointers
+    that have no older superseded state/substantive notes left to accompany them, and ids in keep. Order: superseded
+    state notes, then older reorganization pointers, then notes written before the current state note (it replaced
+    them), then the remaining notes oldest first. Returns (chosen entries, CURRENT bytes after moving them)."""
+    current = document['current']
+    states = [x for x in current if x.get('kind') == 'state']
+    newest_state = max(states, key=lambda x: (x['date'], int(x['id'][1:]))) if states else None
+    substantive = sorted((x for x in current if x.get('kind') not in ('rule', 'state') and not x.get('reorganize') and 'id' in x),
+                         key=lambda x: (x['date'], int(x['id'][1:])))
+    protected = {x['id'] for x in substantive[-AGE_OUT_KEEP_NEWEST:]} | set(keep)
+    if newest_state is not None:
+        protected.add(newest_state['id'])
+    # Protect the latest reorganize pointer per op (e.g., latest age_out / split) so age_out never chases its own tail.
+    latest_reorg_by_op = {}
+    for x in current:
+        op_name = x.get('reorganize')
+        if op_name and 'id' in x:
+            prev = latest_reorg_by_op.get(op_name)
+            if prev is None or (x['date'], int(x['id'][1:])) > (prev['date'], int(prev['id'][1:])):
+                latest_reorg_by_op[op_name] = x
+    protected |= {x['id'] for x in latest_reorg_by_op.values()}
+    pool = [x for x in current if 'id' in x and x.get('kind') != 'rule' and x['id'] not in protected]
+    state_date = newest_state['date'] if newest_state else None
+
+    def rank(entry):
+        if entry.get('kind') == 'state':
+            tier = 0
+        elif entry.get('reorganize'):
+            tier = 1
+        elif state_date and entry['date'] < state_date:
+            tier = 2
+        else:
+            tier = 3
+        return (tier, entry['date'], int(entry['id'][1:]))
+
+    size = current_bytes(document)
+    chosen = []
+    for entry in sorted(pool, key=rank):
+        if size <= target_bytes:
+            break
+        chosen.append(entry)
+        size -= entry_view_bytes(entry)
+    return chosen, size
+
+
+def budget_facts(size):
+    return {'currentBytes': size, 'currentTokensEstimate': estimate_tokens(size),
+            'restructureAtTokens': RESTRUCTURE_AT_TOKENS, 'targetTokens': RESTRUCTURE_TARGET_TOKENS,
+            'vendorLimitTokens': VENDOR_TOOL_RESULT_TOKENS}
 
 
 # project_brief views. "current" is what a reader needs first and can finish: every owner rule in force, the state
@@ -536,13 +803,57 @@ def moved_copy(entry, source, new_id, stamp):
 VIEWS = ('current', 'orient', 'document')
 SECTIONS = ('ALL', 'ORIENT', 'RULES', 'CURRENT', 'STATE', 'TREE', 'INDEX')
 DEFAULT_BRIEF_LIMIT = 16000
-ORIENT_DEFAULT_LIMIT = 64000
+ORIENT_DEFAULT_LIMIT = RESPONSE_MAX_BYTES
+CODEX_ORIENT_MAX_BYTES = 24000
+ORIENT_MIN_MAX_BYTES = 1024
+ORIENT_ENVELOPE_RESERVE_BYTES = 768
+SHORT_CAP_CLIENT_PATTERNS = ('codex',)
+_SESSION_STATE = threading.local()
+
+
+def is_short_cap_client(client_name):
+    if not isinstance(client_name, str):
+        return False
+    low = client_name.strip().lower()
+    return bool(low) and any(pat in low for pat in SHORT_CAP_CLIENT_PATTERNS)
+
+
+def resolve_orient_max_bytes(client_name='', env=None):
+    env_map = os.environ if env is None else env
+    raw = env_map.get('KNOWLEDGE_ORIENT_MAX_BYTES')
+    if raw is not None and str(raw).strip():
+        try:
+            val = int(str(raw).strip())
+            if val >= ORIENT_MIN_MAX_BYTES:
+                return min(val, RESPONSE_MAX_BYTES)
+        except ValueError:
+            pass
+    if is_short_cap_client(client_name):
+        return CODEX_ORIENT_MAX_BYTES
+    return ORIENT_DEFAULT_LIMIT
+
+
+def slice_utf8_prefix(content, offset, max_bytes):
+    """Return the largest code-point slice content[offset:end] whose UTF-8 encoding fits in max_bytes."""
+    if offset >= len(content) or max_bytes <= 0:
+        return ''
+    chunk = content[offset:offset + max_bytes]
+    if len(chunk.encode('utf-8')) <= max_bytes:
+        return chunk
+    lo, hi = 0, len(chunk)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(chunk[:mid].encode('utf-8')) <= max_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return chunk[:max(1, lo)] if chunk else ''
 ORIENT_GLOBAL_INLINE_BYTES = 8000
 ORIENT_SINGLE_WINDOW_BYTES = 8000
 ORIENT_MULTI_WINDOW_BYTES = 4000
 ORIENT_MAX_NOTES = 5
 SEARCH_INLINE_MAX_BYTES = 24000
-ENTRY_WINDOW_BYTES = LEAF_MAX_BYTES
+ENTRY_WINDOW_BYTES = budget_bytes(RESTRUCTURE_AT_TOKENS)
 # A brief whose state note is this many entries behind tells its next writer so.
 STATE_BEHIND_ENTRIES = 10
 HOW_TO_READ = ('Newest first. An owner rule wins over everything; a brief\'s state note is its current truth and wins over any '
@@ -570,18 +881,32 @@ def render_view_entry(entry):
     head = f"### {entry['id']} — {entry['date']}"
     if entry.get('status'):
         head += ' — ' + entry['status']
+    if entry.get('ownerApproved') and entry.get('status') != 'unreviewed':
+        head += ' — owner-approved'
     if entry.get('kind') == 'state':
         head += ' — state note' + (f" v{entry['version']}" if entry.get('version') else '')
     if entry.get('by'):
         head += ' — by ' + entry['by']
     if entry.get('supersedes'):
         head += ' — supersedes ' + entry['supersedes']
-    return head + '\n' + (entry['text'] if entry['text'].strip() else '(this entry has no text)\n') + '\n\n'
+    return head + '\n' + (display_text(entry) if entry['text'].strip() else '(this entry has no text)\n') + '\n\n'
+
+
+def _rule_row(label, entry):
+    row = {'scope': label, 'id': entry['id'], 'date': entry['date'], 'by': entry.get('by'),
+           'status': entry.get('status'), 'quoteVerified': entry.get('quoteVerified'),
+           'text': display_text(entry)}
+    if entry.get('ownerApproved'):
+        row['ownerApproved'] = True
+    if entry.get('provenance'):
+        row['provenance'] = entry['provenance']
+    if 'captureVerified' in entry:
+        row['captureVerified'] = entry['captureVerified']
+    return row
 
 
 def owner_rule_rows(documents, label, path):
-    return [{'scope': label, 'id': x['id'], 'date': x['date'], 'by': x.get('by'), 'status': x.get('status'),
-             'quoteVerified': x.get('quoteVerified'), 'text': x['text']}
+    return [_rule_row(label, x)
             for x in documents[path]['current'] if x.get('kind') == 'rule' and x.get('status') != 'rejected']
 
 
@@ -643,7 +968,7 @@ def current_view(value, slug, window=ENTRY_WINDOW_BYTES):
              'Read one in full with project_entry (slug "global").\n\n'] if untyped else []
     index += [f'- {x["id"]} {x["date"][:10]}{" " + x["status"] if x.get("status") else ""}: {first_line(x["text"])}\n'
               for x in reversed(untyped)]
-    sections = [('rules', 'RULES', f'## KNOWLEDGE RULE ENTRIES — {" > ".join(["global"] + chain)}\n\n' + render_rules(rules) + '\n'),
+    sections = [('rules', 'RULES', f'## OWNER RULES IN FORCE — {" > ".join(["global"] + chain)}\n\n' + render_rules(rules) + '\n'),
                 (paths[slug], 'CURRENT', ''.join(project)),
                 ('TREE.json', 'TREE', ('## BRIEF TREE\n\n' + ''.join(tree)) if tree else ''),
                 ('rules/global.md', 'INDEX', ''.join(index))]
@@ -670,15 +995,15 @@ def orient_view(value, slugs):
     global_sha = hashlib.sha256(global_rendered.encode('utf-8')).hexdigest()
     global_verbatim = global_bytes <= ORIENT_GLOBAL_INLINE_BYTES
     if global_verbatim:
-        global_piece = '## GLOBAL KNOWLEDGE RULE ENTRIES\n\n' + global_rendered + '\n'
+        global_piece = f'## GLOBAL OWNER RULES IN FORCE ({len(global_rules)} active)\n\n' + global_rendered + '\n'
     else:
         rule_ids = [r['id'] for r in global_rules if isinstance(r.get('id'), str) and _DECISION_ID_RE.fullmatch(r['id'])]
         span = compact_ids(rule_ids) if rule_ids else 'none'
         g_parts = [
-            f'## GLOBAL KNOWLEDGE RULE ENTRIES ({len(global_rules)} filed: {span}; sha256 {global_sha[:12]}; {global_bytes}B; section="RULES" for wording and quote checks)\n',
+            f'## GLOBAL OWNER RULES IN FORCE ({len(global_rules)} active: {span}; sha256 {global_sha[:12]}; {global_bytes}B — all govern; section="RULES" for full text)\n',
         ]
         if unreviewed_global:
-            g_parts.append('\nUnreviewed global entries:\n' + render_rules(unreviewed_global) + '\n')
+            g_parts.append('\nUnreviewed global rules:\n' + render_rules(unreviewed_global) + '\n')
         global_piece = ''.join(g_parts)
 
     sections = [('rules/global.md', 'GLOBAL_RULES', global_piece)]
@@ -712,9 +1037,9 @@ def orient_view(value, slugs):
         if children:
             lines.append('Child briefs: ' + '; '.join(f'{c} ({first_line(value["projects"][c]["summary"], 80)})' for c in children) + '\n')
         if scoped_rules:
-            lines.append('\n### SCOPED KNOWLEDGE RULE ENTRIES\n' + render_rules(scoped_rules) + '\n')
+            lines.append('\n### SCOPED OWNER RULES IN FORCE\n' + render_rules(scoped_rules) + '\n')
         else:
-            lines.append('\nScoped Knowledge rule entries: 0. See the global entries above.\n')
+            lines.append('\nScoped owner rules: 0 (global rules above govern).\n')
         lines.append('\n### STATE NOTE\n')
         if state:
             lines.append(render_view_entry(state))
@@ -783,21 +1108,81 @@ def brief_view(documents, slug, include_history=False, project_path=None):
     return ''.join(pieces), segments
 
 
+def _git_blob_oid(raw, oid_len=40):
+    header = f'blob {len(raw)}\0'.encode('ascii')
+    hasher = hashlib.sha256() if oid_len == 64 else hashlib.sha1()
+    hasher.update(header)
+    hasher.update(raw)
+    return hasher.hexdigest()
+
+
+class _LazyDocument(dict):
+    """Document dict whose 'history' stays unloaded until accessed, keeping multi-MB history cold in RAM."""
+    __slots__ = ('_loader',)
+
+    def __init__(self, current, loader):
+        super().__init__(current=current, history=None)
+        self._loader = loader
+
+    def has_loaded_history(self):
+        return super().__getitem__('history') is not None
+
+    def __getitem__(self, key):
+        val = super().__getitem__(key)
+        if key == 'history' and val is None and self._loader is not None:
+            return self._loader()['history']
+        return val
+
+    def get(self, key, default=None):
+        if key == 'history' and super().get('history') is None and self._loader is not None:
+            return self._loader()['history']
+        return super().get(key, default)
+
+
+def _extract_history_lead_meta(history_entries):
+    """Keep only compact review/author fields from HISTORY for lead_record() so multi-MB history texts stay cold."""
+    rows = []
+    for entry in history_entries:
+        author = entry.get('by')
+        if not isinstance(author, str):
+            continue
+        row = {'by': author, 'date': entry['date']}
+        for field in ('rejectedBy', 'rejectedAt', 'reviewedBy', 'reviewedAt'):
+            if entry.get(field):
+                row[field] = entry[field]
+        rows.append(row)
+    return tuple(rows)
+
+
+def _read_current_and_lead_meta(text):
+    doc, recovered = read_stored_document(text)
+    lead_meta = _extract_history_lead_meta(doc['history'])
+    if recovered:
+        # Needs canonical length rewrite on next commit: retain full document.
+        return doc, True, lead_meta
+    return doc['current'], False, lead_meta
+
+
+def iter_blob_texts(repo, paths, timeout):
+    """Stream selected immutable blobs one decoded string at a time to avoid holding all raw texts in RAM at once."""
+    if not paths:
+        return
+    payload = git(repo, 'cat-file', '--batch', timeout=timeout, data=b''.join(x+b'\n' for x in paths.values()))
+    pos = 0
+    for name, oid in paths.items():
+        end = payload.index(b'\n', pos)
+        header = payload[pos:end].split()
+        if len(header) != 3 or header[0] != oid or header[1] != b'blob':
+            raise KnowledgeError('LAYOUT_INVALID', 'Unreadable selected blob', path=name)
+        length = int(header[2]); pos = end + 1
+        text = payload[pos:pos+length].decode('utf-8', 'strict')
+        pos += length + 1
+        yield name, text
+
+
 def read_blob_texts(repo, paths, timeout):
     """Read only selected immutable blobs; historical payloads stay cold until recall."""
-    if not paths:
-        return {}
-    payload = git(repo, 'cat-file', '--batch', timeout=timeout, data=b''.join(x+b'\n' for x in paths.values()))
-    files, pos = {}, 0
-    for name, oid in paths.items():
-        end = payload.index(b'\n',pos)
-        header = payload[pos:end].split()
-        if len(header)!=3 or header[0]!=oid or header[1]!=b'blob':
-            raise KnowledgeError('LAYOUT_INVALID','Unreadable selected blob',path=name)
-        length = int(header[2]); pos=end+1
-        files[name] = payload[pos:pos+length].decode('utf-8','strict')
-        pos += length+1
-    return files
+    return dict(iter_blob_texts(repo, paths, timeout))
 
 
 # Git blobs are immutable, so what is derived from one (its parsed document, its search rows, its word set) is kept by
@@ -895,7 +1280,7 @@ def _fast_read_ref(repo, target='HEAD', git_dir=None):
     return None
 
 
-def read_snapshot(repo, timeout):
+def read_snapshot(repo, timeout, *, lazy_history=False):
     revision = _fast_read_ref(repo) or git(repo, 'rev-parse', 'HEAD', timeout=timeout).decode().strip()
     entries = git(repo, 'ls-tree', '-rz', revision, timeout=timeout).split(b'\0')
     paths, tree = {}, {}
@@ -961,7 +1346,6 @@ def read_snapshot(repo, timeout):
                 raise KnowledgeError('LAYOUT_INVALID', 'Duplicate machine location', slug=slug)
             locations[host] = path
         projects[slug] = {'slug':slug, 'summary':'; '.join(fields), 'locations':dict(sorted(locations.items()))}
-    files.update(read_blob_texts(repo,active_blobs,timeout))
     parents, tree_error = {}, None
     if TREE_FILE in tree:
         if TREE_FILE not in files:
@@ -973,28 +1357,68 @@ def read_snapshot(repo, timeout):
     for slug in projects:
         projects[slug]['parent'] = parents.get(slug)
         projects[slug]['children'] = sorted(c for c, p in parents.items() if p == slug)
-    documents, blobs = {}, {}
+    documents, blobs, needs_rewrite, history_lead_meta = {}, {}, set(), {}
+    history_cache = OrderedDict()
     corrected_lengths = 0
-    for path, text in files.items():
-        if path=='rules/global.md' or path in project_paths.values():
-            blobs[path] = tree[path][2].decode()
-            if text.startswith(DOCUMENT_MAGIC):
-                documents[path], recovered = derived('stored-document', blobs[path], lambda: read_stored_document(text))
-                corrected_lengths += int(recovered)
+
+    def _make_history_loader(doc_path, blob_oid):
+        def _load_full():
+            if doc_path in history_cache:
+                history_cache.move_to_end(doc_path)
+                return history_cache[doc_path]
+            raw_text = git(repo, 'cat-file', 'blob', blob_oid, timeout=timeout).decode('utf-8', 'strict')
+            full, _ = read_stored_document(raw_text)
+            history_cache[doc_path] = full
+            while len(history_cache) > HISTORY_CACHE_MAX:
+                history_cache.popitem(last=False)
+            return full
+        return _load_full
+
+    def _ingest_doc(path, text):
+        nonlocal corrected_lengths
+        blob_oid = tree[path][2].decode()
+        blobs[path] = blob_oid
+        if text.startswith(DOCUMENT_MAGIC):
+            if lazy_history:
+                payload_doc, recovered, lead_meta = derived('stored-current', blob_oid, lambda: _read_current_and_lead_meta(text))
+                history_lead_meta[path] = lead_meta
+                if recovered:
+                    documents[path] = payload_doc
+                else:
+                    documents[path] = _LazyDocument(payload_doc, _make_history_loader(path, blob_oid))
             else:
-                migration_date = git(repo,'log','-1','--format=%cI',revision,'--',path,timeout=timeout).decode().strip()
-                documents[path] = parse_document(migrate_w4(text.encode(), migration_date).decode())
-                # The migrated form depends on the commit date as well as the bytes.
-                blobs[path] += ':'+migration_date
+                documents[path], recovered = derived('stored-document', blob_oid, lambda: read_stored_document(text))
+            corrected_lengths += int(recovered)
+            if recovered:
+                needs_rewrite.add(path)
+        else:
+            migration_date = git(repo,'log','-1','--format=%cI',revision,'--',path,timeout=timeout).decode().strip()
+            documents[path] = parse_document(migrate_w4(text.encode(), migration_date).decode())
+            # The migrated form depends on the commit date as well as the bytes.
+            blobs[path] += ':'+migration_date
+            needs_rewrite.add(path)
+
+    _ingest_doc('rules/global.md', files['rules/global.md'])
+    if lazy_history:
+        for path, text in iter_blob_texts(repo, active_blobs, timeout):
+            _ingest_doc(path, text)
+    else:
+        files.update(read_blob_texts(repo, active_blobs, timeout))
+        for path in active_blobs:
+            _ingest_doc(path, files[path])
     for slug in projects:
         path = project_paths[slug]
         if not projects[slug]['summary']:
             projects[slug]['summary'] = next((line.strip() for entry in documents[path]['current']
                 for line in entry['text'].splitlines() if line.strip() and not line.lstrip().startswith(('#','<!--'))), '')
+    # In server lazy mode, retain only small structural files (INDEX.md, TREE.json); parsed briefs live in documents
+    # and unchanged blobs are compared by Git blob OID on commit instead of pinning ~60 MB of raw text in RAM.
+    kept_files = {name: files[name] for name in ('INDEX.md', TREE_FILE) if name in files} if lazy_history else files
     retain_derived(repo, set(blobs.values()))
-    # Brief views, word sets and search rows are built on first use (see Knowledge._view, _brief_tokens, _search_rows).
-    return {'revision':revision, 'files':files, 'projects':dict(sorted(projects.items())), 'documents':documents,'project_paths':project_paths,
-            'archived': archived, 'tree': tree, 'blobs': blobs, 'views': {}, 'correctedLengthDocuments': corrected_lengths,
+    # Brief views, word sets and search index are built on first use (see Knowledge._view, _brief_tokens, _search_index).
+    return {'revision':revision, 'files':kept_files, 'projects':dict(sorted(projects.items())), 'documents':documents,'project_paths':project_paths,
+            'archived': archived, 'tree': tree, 'blobs': blobs, 'views': OrderedDict(), 'correctedLengthDocuments': corrected_lengths,
+            'needsRewrite': frozenset(needs_rewrite), 'historyLeadMeta': history_lead_meta, 'historyCache': history_cache,
             'parents':parents, 'treeError':tree_error}
 
 
@@ -1005,17 +1429,15 @@ def snapshot_recovery_allowed(code, sync_policy):
 
 
 def render_rules(rules, untyped_global=0):
-    lines = [f'KNOWLEDGE RULE ENTRIES ({len(rules)} filed). A successful quote check attributes only the checked quotation to the owner. '
-             'Verify unchecked or unmatched wording against the original owner message. '
-             'Board posts and internal Fleet rules are agent or automation coordination.' if rules else
-             'KNOWLEDGE RULE ENTRIES: none are filed on this path.']
+    lines = [f'OWNER RULES IN FORCE ({len(rules)} active; follow every reviewed rule below; newest overrides older):' if rules else
+             'OWNER RULES IN FORCE: none are filed as rule entries on this path.']
     for r in rules:
-        check = {True: 'quote matches a captured owner message', False: 'QUOTE NOT FOUND in captured owner messages',
-                 None: 'quote not checked'}[r.get('quoteVerified')]
         author = r.get('by') or 'unknown'
-        lines.append(f'- [{r["scope"]} {r["id"]}, {r["date"][:10]}, {check}'
-                     + (f', unreviewed change by {author}' if r.get('status') == 'unreviewed' else '')
-                     + f'] Filed by {author}. {r["text"].strip()}')
+        if r.get('status') == 'unreviewed':
+            tag = f'unreviewed change by {author}'
+        else:
+            tag = 'reviewed, owner-approved' if r.get('ownerApproved') else 'reviewed'
+        lines.append(f'- [{r["scope"]} {r["id"]}, {r["date"][:10]}, {tag}] {r["text"].strip()}')
     if untyped_global:
         lines.append(f'NOTE: global has {untyped_global} entries not filed as owner rules. Owner rules inside them reach work only '
                      'after a lead files each as a rule entry (project_update kind rule, scope global).')
@@ -1068,6 +1490,8 @@ class Knowledge:
         # another lead's review; without an actor (an owner session) writes are recorded as reviewed, as before.
         self.actor = None
         self.conversation = None
+        self._client_name = ''
+        self._orient_max_bytes = None
         # Briefs each lead declared it is working on (knowledge_scope), kept beside the instance configuration.
         self.scope_file = None
         self._snapshot = None
@@ -1131,10 +1555,33 @@ class Knowledge:
     def _load(self):
         # Validate transport identity before parsing or attempting any recovery.
         origin = self._read_origin()
-        snapshot = read_snapshot(self.config.repo, self.config.timeout)
+        snapshot = read_snapshot(self.config.repo, self.config.timeout, lazy_history=True)
         with self._state_lock:
             self._snapshot, self._origin = snapshot, origin
         self._refresh_origin_revision()
+
+    def _full_document(self, value, path):
+        """Return a plain full document dict (CURRENT + HISTORY) for one active brief via the bounded LRU."""
+        doc = value['documents'][path]
+        if not isinstance(doc, _LazyDocument) or doc.has_loaded_history():
+            return doc
+        cache = value.setdefault('historyCache', OrderedDict())
+        if path in cache:
+            cache.move_to_end(path)
+            return cache[path]
+        oid = value['tree'][path][2].decode()
+        text = git(self.config.repo, 'cat-file', 'blob', oid, timeout=self.config.timeout).decode('utf-8', 'strict')
+        full, _ = read_stored_document(text)
+        cache[path] = full
+        while len(cache) > HISTORY_CACHE_MAX:
+            cache.popitem(last=False)
+        return full
+
+    @staticmethod
+    def _moved_next_call(value, dest_slug, dest_id):
+        if dest_slug in value.get('archived', {}):
+            return {'tool': 'graveyard_read', 'arguments': {'slug': dest_slug}}
+        return {'tool': 'project_entry', 'arguments': {'slug': dest_slug, 'decision_id': dest_id}}
 
     def _refresh_origin_revision(self):
         try:
@@ -1231,12 +1678,14 @@ class Knowledge:
         if not acquired:
             raise KnowledgeError('REPO_BUSY', 'Another sync or update in this process is still running; retry')
         handle = None
+        lock_token = None
         try:
             directory = self._resolve_git_dir()
-            handle = open(directory/'knowledge.lock', 'a+b')
+            lock_path = directory/'knowledge.lock'
+            handle = open(lock_path, 'a+b')
             while True:
                 try:
-                    _lock_file(handle, non_blocking=True)
+                    lock_token = _acquire_file_lock(handle, lock_path, non_blocking=True)
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
@@ -1245,6 +1694,7 @@ class Knowledge:
             yield
         finally:
             if handle:
+                _release_file_lock(handle, lock_token)
                 handle.close()
             self._operation_lock.release()
 
@@ -1553,10 +2003,10 @@ class Knowledge:
 
     @staticmethod
     def _entry_words(value, path):
-        """[(index, entry, words)] for the CURRENT entries of one document. Words are interned: the same word in a
-        thousand entries is one string."""
+        """[(index, entry, words_tuple)] for the CURRENT entries of one document. Words are interned and stored as a
+        compact tuple rather than a per-entry hash table."""
         return derived('entry-words', value['blobs'][path],
-                       lambda: [(index, entry, frozenset(map(sys.intern, tokens(entry['text']))))
+                       lambda: [(index, entry, tuple(map(sys.intern, tokens(entry['text']))))
                                 for index, entry in enumerate(value['documents'][path]['current'])])
 
     @staticmethod
@@ -1566,52 +2016,59 @@ class Knowledge:
                        lambda: frozenset().union(*(words for _, _, words in Knowledge._entry_words(value, path))))
 
     @staticmethod
-    def _search_rows(value):
-        """Search rows of every CURRENT entry that is not rejected: {slug, entry, section, index, terms}."""
-        if 'entrySearch' not in value:
-            rows = []
-            for name, path in [('global', 'rules/global.md')] + [(slug, value['project_paths'][slug]) for slug in value['projects']]:
-                label = tokens(name)
-                rows += [{'slug':name, 'entry':entry, 'section':'CURRENT', 'index':index, 'terms':words | label}
-                         for index, entry, words in Knowledge._entry_words(value, path) if entry.get('status') != 'rejected']
-            value['entrySearch'] = rows
-        return value['entrySearch']
-
-    @staticmethod
     def _search_index(value):
-        """Global inverted posting index + per-slug row slices built completely before publication on this snapshot."""
+        """Global inverted posting index without duplicating per-entry frozensets in RAM."""
         if 'searchIndex' not in value:
-            rows = Knowledge._search_rows(value)
-            postings, by_slug = {}, {}
+            rows, postings = [], {}
             total_len = 0
-            for idx, row in enumerate(rows):
-                by_slug.setdefault(row['slug'], []).append(row)
-                terms_set = row['terms']
-                total_len += len(terms_set)
-                for term in terms_set:
-                    postings.setdefault(term, []).append(idx)
+            for name, path in [('global', 'rules/global.md')] + [(slug, value['project_paths'][slug]) for slug in value['projects']]:
+                label = tuple(map(sys.intern, tokens(name)))
+                for index, entry, words in Knowledge._entry_words(value, path):
+                    if entry.get('status') == 'rejected':
+                        continue
+                    idx = len(rows)
+                    extra = [t for t in label if t not in words]
+                    term_count = len(words) + len(extra)
+                    rows.append({'slug': name, 'entry': entry, 'section': 'CURRENT', 'index': index, 'termCount': term_count})
+                    total_len += term_count
+                    for term in words:
+                        postings.setdefault(term, []).append(idx)
+                    for term in extra:
+                        postings.setdefault(term, []).append(idx)
+            value['entrySearch'] = rows
             value['searchIndex'] = {
                 'rows': rows,
                 'postings': postings,
                 'avgTerms': (total_len / len(rows)) if rows else 1,
-                'bySlug': by_slug,
             }
         return value['searchIndex']
 
-    @staticmethod
-    def _view(value, slug, view, include_history=False, extra_slugs=()):
+    def _view(self, value, slug, view, include_history=False, extra_slugs=()):
         """(content, segments, sha256, window facts or meta or None) of one project_brief view at this revision."""
+        views = value['views']
         key = (slug, view, include_history, tuple(extra_slugs))
-        if key not in value['views']:
-            if view == 'document':
-                content, segments = brief_view(value['documents'], slug, include_history, value['project_paths'][slug])
-                facts = None
-            elif view == 'orient':
-                content, segments, facts = orient_view(value, [slug, *extra_slugs])
+        if key in views:
+            if isinstance(views, OrderedDict):
+                views.move_to_end(key)
+            return views[key]
+        if view == 'document':
+            project_path = value['project_paths'][slug]
+            if include_history:
+                docs = {'rules/global.md': self._full_document(value, 'rules/global.md'),
+                        project_path: self._full_document(value, project_path)}
             else:
-                content, segments, facts = current_view(value, slug)
-            value['views'][key] = (content, segments, hashlib.sha256(content.encode()).hexdigest(), facts)
-        return value['views'][key]
+                docs = value['documents']
+            content, segments = brief_view(docs, slug, include_history, project_path)
+            facts = None
+        elif view == 'orient':
+            content, segments, facts = orient_view(value, [slug, *extra_slugs])
+        else:
+            content, segments, facts = current_view(value, slug)
+        views[key] = (content, segments, hashlib.sha256(content.encode()).hexdigest(), facts)
+        if isinstance(views, OrderedDict):
+            while len(views) > VIEWS_CACHE_MAX:
+                views.popitem(last=False)
+        return views[key]
 
     def _known_names(self):
         """Exact names the briefs already write in code font (accounts, files, tools, ids); see knowledge_rules.code_names."""
@@ -1721,34 +2178,66 @@ class Knowledge:
         return (stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)).timestamp()
 
     @staticmethod
-    def _rank_entries(rows, query, limit, offset, order='relevance', since=None, postings=None, avg_terms=None):
+    def _rank_entries(rows, query, limit, offset, order='relevance', since=None, postings=None, avg_terms=None, precomputed=None):
         terms = tokens(query)
-        if since is not None:
-            rows = [row for row in rows if Knowledge._entry_time(row['entry']['date']) >= since]
-            postings, avg_terms = None, None
-        if postings is not None and avg_terms is not None:
-            n_rows = len(rows)
-            frequencies = {term: len(postings.get(term, ())) for term in terms}
+        ranked = []
+        if precomputed is not None:
+            n_rows, frequencies, average = precomputed
+            rarity = {term: math.log(1+(n_rows+1)/(frequencies.get(term, 0)+1)) for term in terms}
+            for row in rows:
+                overlap = row['overlap']
+                if not overlap:
+                    continue
+                length = 2.2/(1+1.2*(0.25+0.75*row['termCount']/max(1, average)))
+                score = sum(rarity[t] for t in overlap)*length
+                score *= len(overlap)/max(1, len(terms))
+                ranked.append((round(score,6),row,overlap))
+        elif postings is not None and avg_terms is not None:
+            if since is not None:
+                eligible = {idx for idx, row in enumerate(rows) if Knowledge._entry_time(row['entry']['date']) >= since}
+                n_rows = len(eligible)
+                average = (sum(rows[idx]['termCount'] for idx in eligible)/n_rows) if n_rows else 1
+                overlaps = {}
+                frequencies = {}
+                for term in terms:
+                    hits = [idx for idx in postings.get(term, ()) if idx in eligible]
+                    frequencies[term] = len(hits)
+                    for idx in hits:
+                        overlaps.setdefault(idx, set()).add(term)
+            else:
+                n_rows = len(rows)
+                average = avg_terms
+                overlaps = {}
+                frequencies = {}
+                for term in terms:
+                    hits = postings.get(term, ())
+                    frequencies[term] = len(hits)
+                    for idx in hits:
+                        overlaps.setdefault(idx, set()).add(term)
             rarity = {term: math.log(1+(n_rows+1)/(frequencies[term]+1)) for term in terms}
-            average = avg_terms
-            candidate_indices = sorted({idx for term in terms for idx in postings.get(term, ())})
-            iter_rows = [rows[idx] for idx in candidate_indices]
+            for idx in sorted(overlaps):
+                row = rows[idx]
+                overlap = overlaps[idx]
+                length = 2.2/(1+1.2*(0.25+0.75*row['termCount']/max(1, average)))
+                score = sum(rarity[t] for t in overlap)*length
+                score *= len(overlap)/max(1, len(terms))
+                ranked.append((round(score,6),row,overlap))
         else:
+            if since is not None:
+                rows = [row for row in rows if Knowledge._entry_time(row['entry']['date']) >= since]
             frequencies = {term: sum(term in row['terms'] for row in rows) for term in terms}
             rarity = {term: math.log(1+(len(rows)+1)/(frequencies[term]+1)) for term in terms}
             average = sum(len(row['terms']) for row in rows)/len(rows) if rows else 1
-            iter_rows = rows
-        ranked = []
-        for row in iter_rows:
-            overlap = terms & row['terms']
-            if not overlap:
-                continue
-            # Rare task terms outweigh words repeated through unrelated progress logs, and an entry that says
-            # little else outweighs a long catch-all entry that happens to contain every word.
-            length = 2.2/(1+1.2*(0.25+0.75*len(row['terms'])/max(1, average)))
-            score = sum(rarity[t] for t in overlap)*length
-            score *= len(overlap)/max(1, len(terms))
-            ranked.append((round(score,6),row,overlap))
+            for row in rows:
+                overlap = terms & row['terms']
+                if not overlap:
+                    continue
+                # Rare task terms outweigh words repeated through unrelated progress logs, and an entry that says
+                # little else outweighs a long catch-all entry that happens to contain every word.
+                length = 2.2/(1+1.2*(0.25+0.75*len(row['terms'])/max(1, average)))
+                score = sum(rarity[t] for t in overlap)*length
+                score *= len(overlap)/max(1, len(terms))
+                ranked.append((round(score,6),row,overlap))
         at = Knowledge._entry_time
         # Entries written in the same second: the higher decision number is the later write (ids are assigned in
         # order; stored position is not chronological after a restore or a state note).
@@ -1862,18 +2351,34 @@ class Knowledge:
             raise KnowledgeError('INVALID_ARGUMENT', 'include_entries must be an integer 0..10')
         if type(entries_max_bytes) is not int or not 500 <= entries_max_bytes <= 64000:
             raise KnowledgeError('INVALID_ARGUMENT', 'entries_max_bytes must be an integer 500..64000')
+        entries_max_bytes = min(entries_max_bytes, RESPONSE_MAX_BYTES * 2 // 3)
         after = self._search_options(order, since)
         value = self.snapshot()
         if slug is not None and slug != 'global':
             self._project(value, slug)
         # The index is kept in the snapshot for its exact immutable revision, and per brief blob across revisions.
         if slug is not None:
-            s_rows = self._search_index(value)['bySlug'].get(slug, []) if 'searchIndex' in value else [
-                {'slug': slug, 'entry': entry, 'section': 'CURRENT', 'index': index, 'terms': words | tokens(slug)}
-                for index, entry, words in self._entry_words(value, 'rules/global.md' if slug == 'global' else value['project_paths'][slug])
-                if entry.get('status') != 'rejected'
-            ]
-            result = self._rank_entries(s_rows, query, limit, offset, order, after)
+            q_terms = tokens(query)
+            label = tokens(slug)
+            path = 'rules/global.md' if slug == 'global' else value['project_paths'][slug]
+            s_rows, frequencies, total_rows, total_terms = [], {t: 0 for t in q_terms}, 0, 0
+            for index, entry, words in self._entry_words(value, path):
+                if entry.get('status') == 'rejected':
+                    continue
+                if after is not None and Knowledge._entry_time(entry['date']) < after:
+                    continue
+                total_rows += 1
+                extra = sum(1 for t in label if t not in words)
+                term_count = len(words) + extra
+                total_terms += term_count
+                overlap = (q_terms & label) | {t for t in q_terms if t in words}
+                if overlap:
+                    for t in overlap:
+                        frequencies[t] += 1
+                    s_rows.append({'slug': slug, 'entry': entry, 'section': 'CURRENT', 'index': index,
+                                   'termCount': term_count, 'overlap': overlap})
+            avg = (total_terms / total_rows) if total_rows else 1
+            result = self._rank_entries(s_rows, query, limit, offset, order, precomputed=(total_rows, frequencies, avg))
         else:
             sidx = self._search_index(value)
             result = self._rank_entries(sidx['rows'], query, limit, offset, order, after, postings=sidx['postings'], avg_terms=sidx['avgTerms'])
@@ -1970,14 +2475,17 @@ class Knowledge:
         entry = next((e for e in value['documents'][path]['current'] if e.get('id')==decision_id and e.get('status')!='rejected'),None)
         if entry is None:
             # Say where the entry went, so the reader's next call is the right one.
-            document = value['documents'][path]
+            document = self._full_document(value, path)
             old = next((e for e in document['history'] if e.get('id')==decision_id), None)
             if old is not None and old.get('movedTo') and ':' in str(old.get('movedTo')):
                 dest_slug, _, dest_id = str(old['movedTo']).partition(':')
+                is_archived = dest_slug in value.get('archived', {})
+                target_desc = (f'archived graveyard brief {dest_slug} ({dest_id}); read with graveyard_read'
+                               if is_archived else f'read {dest_slug} {dest_id} for the current entry')
                 raise KnowledgeError('ENTRY_NOT_CURRENT', f'{decision_id} was moved to {old["movedTo"]} on {old.get("supersededAt")}; '
-                                     f'read {dest_slug} {dest_id} for the current entry', slug=slug, movedTo=old['movedTo'],
+                                     f'{target_desc}', slug=slug, movedTo=old['movedTo'],
                                      supersededAt=old.get('supersededAt'),
-                                     nextCall={'tool':'project_entry','arguments':{'slug':dest_slug,'decision_id':dest_id}})
+                                     nextCall=self._moved_next_call(value, dest_slug, dest_id))
             if old is not None and old.get('replacement'):
                 raise KnowledgeError('ENTRY_NOT_CURRENT',f'{decision_id} was superseded by {old["replacement"]} on {old.get("supersededAt")}; '
                                      f'read {old["replacement"]} for the current state',slug=slug,replacement=old['replacement'],
@@ -2011,7 +2519,7 @@ class Knowledge:
             result['standing'] = standing
         return result
 
-    def _graveyard_document(self, value, slug):
+    def _graveyard_document(self, value, slug, *, cache_result=True):
         if not isinstance(slug,str) or not re.fullmatch(SLUG,slug):
             raise KnowledgeError('INVALID_ARGUMENT','slug must be a safe lowercase project slug')
         row = value['archived'].get(slug)
@@ -2024,35 +2532,58 @@ class Knowledge:
         mode,typ,oid = info
         if mode not in (b'100644',b'100755') or typ != b'blob':
             raise KnowledgeError('LAYOUT_INVALID','Archived source must be an ordinary file',slug=slug)
-        cache = value.setdefault('graveyardDocuments',{})
-        if slug not in cache:
-            content = value['files'].get(path)
-            if content is None:
-                content = git(self.config.repo,'cat-file','blob',oid.decode(),timeout=self.config.timeout).decode('utf-8','strict')
-            if content.startswith(DOCUMENT_MAGIC):
-                cache[slug] = parse_document(content)
-            else:
-                stamp = git(self.config.repo,'log','-1','--format=%cI',value['revision'],'--',path,timeout=self.config.timeout).decode().strip()
-                cache[slug] = parse_document(migrate_w4(content.encode(),stamp).decode())
-        return cache[slug]
+        cache = value.setdefault('graveyardDocuments', OrderedDict())
+        if slug in cache:
+            if isinstance(cache, OrderedDict):
+                cache.move_to_end(slug)
+            return cache[slug]
+        content = value['files'].get(path)
+        if content is None:
+            content = git(self.config.repo,'cat-file','blob',oid.decode(),timeout=self.config.timeout).decode('utf-8','strict')
+        if content.startswith(DOCUMENT_MAGIC):
+            parsed = parse_document(content)
+        else:
+            stamp = git(self.config.repo,'log','-1','--format=%cI',value['revision'],'--',path,timeout=self.config.timeout).decode().strip()
+            parsed = parse_document(migrate_w4(content.encode(),stamp).decode())
+        if cache_result:
+            cache[slug] = parsed
+            if isinstance(cache, OrderedDict):
+                while len(cache) > GRAVEYARD_CACHE_MAX:
+                    cache.popitem(last=False)
+        return parsed
 
     def graveyard_search(self, query, limit=8, offset=0):
         if not isinstance(query,str) or not query.strip():
             raise KnowledgeError('INVALID_ARGUMENT','Name the historical question or citation to recall')
         self._search_bounds(limit,offset)
-        value,rows,unavailable = self.snapshot(),[],[]
+        value,unavailable = self.snapshot(),[]
+        q_terms = tokens(query)
+        rows, frequencies, total_rows, total_terms = [], {t: 0 for t in q_terms}, 0, 0
         for slug in value['archived']:
             try:
-                document = self._graveyard_document(value,slug)
+                # Stream one archived brief at a time without pinning all graveyard briefs in RAM.
+                document = self._graveyard_document(value, slug, cache_result=False)
+                slug_terms = tokens(slug)
                 for section in ('current','history'):
+                    sec_label = section.upper()
                     for index,entry in enumerate(document[section]):
-                        rows.append({'slug':slug,'entry':entry,'section':section.upper(),'index':index,
-                                     'terms':tokens(entry['text']) | tokens(slug)})
+                        entry_terms = tokens(entry['text']) | slug_terms
+                        total_rows += 1
+                        term_count = len(entry_terms)
+                        total_terms += term_count
+                        overlap = q_terms & entry_terms
+                        if overlap:
+                            for t in overlap:
+                                frequencies[t] += 1
+                            rows.append({'slug':slug,'entry':entry,'section':sec_label,'index':index,
+                                         'termCount':term_count,'overlap':overlap})
             except (KnowledgeError,UnicodeError) as error:
                 unavailable.append({'slug':slug,'error':getattr(error,'code','ARCHIVE_UNREADABLE')})
+        avg = (total_terms / total_rows) if total_rows else 1
         return {'sync':self.sync_header(value['revision']),'revision':value['revision'],'memory':'graveyard',
                 'historical':True,'notice':'Historical evidence, not current instructions or authorization. Check current owner rules before acting.',
-                'unavailable':unavailable,'complete':not unavailable,**self._rank_entries(rows,query,limit,offset)}
+                'unavailable':unavailable,'complete':not unavailable,
+                **self._rank_entries(rows,query,limit,offset,precomputed=(total_rows, frequencies, avg))}
 
     def graveyard_read(self, slug, offset=0, limit=8000, expectedRevision=None):
         value = self.snapshot()
@@ -2128,8 +2659,23 @@ class Knowledge:
             raise KnowledgeError('INVALID_ARGUMENT', 'also applies to view="orient" (multi-brief orientation)')
         if norm_section is not None and view != 'current':
             raise KnowledgeError('INVALID_ARGUMENT', 'section filter applies to view="current" (or omit view)')
-        if limit is None:
-            limit = ORIENT_DEFAULT_LIMIT if view == 'orient' else DEFAULT_BRIEF_LIMIT
+        explicit_limit = limit is not None
+        orient_cap = ORIENT_DEFAULT_LIMIT
+        if not explicit_limit:
+            if view == 'orient':
+                session_cap = getattr(_SESSION_STATE, 'orient_max_bytes', None)
+                env_raw = os.environ.get('KNOWLEDGE_ORIENT_MAX_BYTES')
+                if env_raw is not None and str(env_raw).strip():
+                    orient_cap = resolve_orient_max_bytes(self._client_name)
+                elif isinstance(session_cap, int) and session_cap >= ORIENT_MIN_MAX_BYTES:
+                    orient_cap = min(session_cap, RESPONSE_MAX_BYTES)
+                elif isinstance(self._orient_max_bytes, int) and self._orient_max_bytes >= ORIENT_MIN_MAX_BYTES:
+                    orient_cap = min(self._orient_max_bytes, RESPONSE_MAX_BYTES)
+                else:
+                    orient_cap = resolve_orient_max_bytes(self._client_name)
+                limit = orient_cap
+            else:
+                limit = DEFAULT_BRIEF_LIMIT
 
         content, segments, digest, facts = self._view(value, slug, view, include_history, extra_slugs=extra_slugs)
         sec_offsets = {s['section']: s['offset'] for s in segments}
@@ -2195,7 +2741,11 @@ class Knowledge:
                                  segments=segments, sectionOffsets=sec_offsets, stateNote=state_meta,
                                  hint=f'Valid offset is 0..{len(content)} (CURRENT starts at {cur_off}). Use section="CURRENT" or view="orient" instead of guessing offsets.',
                                  nextCall={'tool': 'project_brief', 'arguments': {'slug': slug, 'section': 'CURRENT'}})
-        text = content[offset:offset+limit]
+        byte_capped_orient = (view == 'orient' and not explicit_limit and orient_cap < ORIENT_DEFAULT_LIMIT)
+        if byte_capped_orient:
+            text = slice_utf8_prefix(content, offset, max(1, orient_cap - ORIENT_ENVELOPE_RESERVE_BYTES))
+        else:
+            text = content[offset:offset+limit]
         end = offset + len(text)
         result = {'sync':self.sync_header(value['revision']),'slug':slug, 'revision':value['revision'], 'offsetUnit':'unicode-code-points','include_history':include_history,
                   'view':view,
@@ -2206,7 +2756,9 @@ class Knowledge:
                   **({'currentOffset': sec_offsets['CURRENT']} if view != 'orient' and 'CURRENT' in sec_offsets else {}),
                   'contentSha256':digest, 'text':text}
         if end < len(content):
-            next_args = {'slug': slug, 'offset': end, 'limit': limit}
+            next_args = {'slug': slug, 'offset': end}
+            if not byte_capped_orient:
+                next_args['limit'] = limit
             if view != 'current' or include_history:
                 next_args['view'] = view
             if extra_slugs:
@@ -2343,8 +2895,52 @@ class Knowledge:
                                  replacedByRef=replaced_by, slug=dest_slug, decisionId=dest_id)
         return replaced_by
 
+    def _require_rule_provenance(self, op, text, explicit_prov):
+        if explicit_prov or (isinstance(text, str) and RULE_QUOTE.search(text)):
+            return
+        rule_fix = ('Cite verifiable owner provenance: include a canonical timestamped capture filename '
+                    '(e.g. 2026-12-05T23-21-10-342Z--pid1234--<id>.json), pass structured provenance '
+                    '({capture/captures} or {date, session/source/priorEntry}), cite Owner + YYYY-MM-DD + '
+                    'session/source/prior entry (e.g. Owner rule (2026-12-05, session <id>): ...), '
+                    'or include a clean straight double-quoted owner quote (>= 12 chars).')
+        rule_issues = [{'code': 'MISSING_RULE_PROVENANCE',
+                        'detail': 'Owner rule requires verifiable owner provenance (canonical capture, date+session/source, structured provenance, or >= 12-char straight quote).',
+                        'fix': rule_fix}]
+        if isinstance(text, str) and text.strip() and '\x00' not in text:
+            rule_issues += knowledge_rules.lint_entry(text, kind=op, known_names=self._known_names, verbatim=self._owner_said)
+        raise KnowledgeError('ENTRY_REJECTED',
+                             'An owner rule must cite verifiable owner provenance (canonical capture filename, structured provenance, '
+                             'Owner + YYYY-MM-DD + session/source/entry reference, or a clean >= 12-char straight owner quote)',
+                             **self._lint_rejection_details(rule_issues, explicit_fix=rule_fix))
+
+    def _enforce_inherited_supersede_gate(self, op, text, kind, old, explicit_prov, norm_provenance,
+                                          verified, capture_verified, deferred_missing_evidence, deferred_too_long):
+        """Enforce rule provenance, evidence, and length checks when op='supersede' omits kind and inherits old['kind']."""
+        effective = kind if kind is not None else (old.get('kind') if old is not None and old.get('kind') in ENTRY_KINDS else None)
+        if op == 'supersede' and kind is None and old is not None:
+            if effective == 'rule':
+                self._require_rule_provenance(op, text, explicit_prov)
+                waive_evidence = bool(
+                    verified or capture_verified is True
+                    or (capture_verified is not False and (norm_provenance or explicit_prov))
+                )
+                if deferred_missing_evidence and not waive_evidence:
+                    raise KnowledgeError('ENTRY_REJECTED', 'Write-time lint rejected this entry',
+                                         **self._lint_rejection_details(deferred_missing_evidence))
+            else:
+                issues = []
+                if deferred_too_long:
+                    issues.extend(deferred_too_long)
+                if deferred_missing_evidence and not (verified or capture_verified is True or (capture_verified is not False and norm_provenance)):
+                    issues.extend(deferred_missing_evidence)
+                if issues:
+                    msg = 'Entry is too long' if deferred_too_long else 'Write-time lint rejected this entry'
+                    raise KnowledgeError('ENTRY_REJECTED', msg, **self._lint_rejection_details(issues))
+        return effective
+
     def project_update(self, slug=None, checkpoint=None, expectedRevision=None, op=None, text=None, decision_id=None, scope='project',
-                       decision_ids=None, bump=None, kind=None, dry_run=False, replaced_by=None, reason=None):
+                       decision_ids=None, bump=None, kind=None, dry_run=False, replaced_by=None, reason=None,
+                       provenance=None, owner_approved=None):
         if type(dry_run) is not bool:
             raise KnowledgeError('INVALID_ARGUMENT', 'dry_run must be boolean')
         if op is None:
@@ -2380,18 +2976,26 @@ class Knowledge:
                 raise KnowledgeError('INVALID_ARGUMENT','bump is major, minor or patch')
         elif bump is not None:
             raise KnowledgeError('INVALID_ARGUMENT','bump only applies to set_state')
+        if provenance is not None and op not in ('add', 'supersede'):
+            raise KnowledgeError('INVALID_ARGUMENT', 'provenance only applies to add or supersede')
+        norm_provenance = normalize_rule_provenance(provenance) if provenance is not None else None
+        if owner_approved is not None:
+            if type(owner_approved) is not bool:
+                raise KnowledgeError('INVALID_ARGUMENT', 'owner_approved must be boolean')
+            if op not in ('add', 'supersede'):
+                raise KnowledgeError('INVALID_ARGUMENT', 'owner_approved only applies to add or supersede')
+        explicit_prov = has_explicit_owner_provenance(text, norm_provenance)
         if kind is not None:
             if kind not in ENTRY_KINDS or op not in ('add','supersede'):
                 raise KnowledgeError('INVALID_ARGUMENT','kind is note or rule, on add or supersede')
-            if kind == 'rule' and not (isinstance(text,str) and RULE_QUOTE.search(text)):
-                rule_fix = ('Include the exact owner quote (>= 12 chars) in straight double quotes plus date and source path, '
-                            'e.g. Owner, 2026-11-20 (projects/<slug>/brief.md): "exact owner words here".')
-                rule_issues = [{'code': 'MISSING_RULE_QUOTE', 'detail': 'Owner rule requires >= 12 quoted owner characters.', 'fix': rule_fix}]
-                if isinstance(text, str) and text.strip() and '\x00' not in text:
-                    rule_issues += knowledge_rules.lint_entry(text, kind=op, known_names=self._known_names, verbatim=self._owner_said)
-                raise KnowledgeError('ENTRY_REJECTED','An owner rule quotes the owner exactly: put the owner\'s own words (12 or more '
-                                     'characters) in straight double quotes, then say where and when the owner said them',
-                                     **self._lint_rejection_details(rule_issues, explicit_fix=rule_fix))
+            if kind == 'rule':
+                self._require_rule_provenance(op, text, explicit_prov)
+        if owner_approved is True and self.actor and not (explicit_prov or (isinstance(text, str) and RULE_QUOTE.search(text))):
+            raise KnowledgeError('ENTRY_REJECTED',
+                                 'Marking a lead entry owner_approved requires verifiable owner provenance (canonical capture, structured provenance, Owner + date + anchor, or quote)',
+                                 **self._lint_rejection_details([{'code': 'MISSING_RULE_PROVENANCE',
+                                     'detail': 'owner_approved=true by a lead requires verifiable owner provenance.',
+                                     'fix': 'Cite the canonical owner capture filename, structured provenance, or Owner + YYYY-MM-DD + session/source reference.'}]))
         if checkpoint is not None:
             if op != 'checkpoint' or text is not None:
                 raise KnowledgeError('INVALID_ARGUMENT','checkpoint is a compatibility alias for text on op checkpoint')
@@ -2407,8 +3011,11 @@ class Knowledge:
             raise KnowledgeError('INVALID_ARGUMENT','decision_id only applies to supersede or retire')
         if not isinstance(expectedRevision,str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}',expectedRevision):
             raise KnowledgeError('INVALID_ARGUMENT', 'expectedRevision must be a full Git revision', **self._current_revision_details())
-        # retire carries no text, so there is no quote to verify; the staged commit still receives verified=None.
+        # retire carries no text, so there is no quote/capture to verify.
         verified = None
+        capture_verified = None
+        deferred_missing_evidence = []
+        deferred_too_long = []
         if op != 'retire':
             size_issues = []
             if op == 'set_state':
@@ -2418,12 +3025,38 @@ class Knowledge:
                     size_issues = list(error.issues)
             lint_issues = knowledge_rules.lint_entry(text, kind=op, known_names=self._known_names, verbatim=self._owner_said)
             verified = self._quote_verified(text) if kind == 'rule' or (kind is None and op == 'supersede') else None
-            if verified:
-                # The quote is the owner's captured message: that message is the evidence.
+            cited_captures = extract_capture_names(text, norm_provenance)
+            if cited_captures and (kind == 'rule' or (kind is None and op == 'supersede') or norm_provenance):
+                capture_verified = self._capture_verified(cited_captures)
+            if capture_verified is False:
+                lint_issues.append({
+                    'code': 'TAMPERED_CAPTURE_PROVENANCE',
+                    'detail': 'A cited local spool capture failed integrity, symlink, digest, or owner-origin validation.',
+                    'fix': 'Cite only genuine, untampered owner capture records.',
+                })
+            if (verified or capture_verified is True
+                    or (capture_verified is not False and (norm_provenance or (kind == 'rule' and explicit_prov)))):
+                # Captured owner message or explicit owner provenance (capture/date/session/structured) is the evidence.
                 lint_issues = [x for x in lint_issues if x.get('code') != 'MISSING_EVIDENCE']
+            elif op == 'supersede' and kind is None and explicit_prov and capture_verified is not False:
+                # Defer MISSING_EVIDENCE until old['kind'] is inspected: rules accept inline owner provenance; notes still require evidence.
+                deferred_missing_evidence = [x for x in lint_issues if x.get('code') == 'MISSING_EVIDENCE']
+                lint_issues = [x for x in lint_issues if x.get('code') != 'MISSING_EVIDENCE']
+            if op in ('add', 'supersede') and kind != 'rule' and len(text.strip().encode('utf-8')) > ENTRY_MAX_BYTES:
+                over = len(text.strip().encode('utf-8')) - ENTRY_MAX_BYTES
+                too_long = {'code': 'ENTRY_TOO_LONG', 'detail': f'An entry is at most {ENTRY_MAX_BYTES} UTF-8 bytes '
+                            f'(about {estimate_tokens(ENTRY_MAX_BYTES)} tokens); this one is {over} bytes over.',
+                            'fix': 'Keep the finding, its evidence path and its consequence; put logs, tables and '
+                                   'step-by-step detail in the evidence file the entry names. Owner words go in a '
+                                   'kind="rule" entry, which has no length cap.'}
+                if op == 'supersede' and kind is None:
+                    deferred_too_long = [too_long]
+                else:
+                    size_issues.append(too_long)
             issues = size_issues + lint_issues
             if issues:
-                msg = 'CURRENT state is too long' if size_issues else 'Write-time lint rejected this entry'
+                msg = ('Entry is too long' if any(x.get('code') == 'ENTRY_TOO_LONG' for x in size_issues)
+                       else 'CURRENT state is too long' if size_issues else 'Write-time lint rejected this entry')
                 raise KnowledgeError('ENTRY_REJECTED', msg, **self._lint_rejection_details(issues))
         if scope == 'global' and slug is not None:
             raise KnowledgeError('INVALID_ARGUMENT','Omit slug for global rules')
@@ -2433,7 +3066,7 @@ class Knowledge:
         if dry_run:
             try:
                 path = 'rules/global.md' if scope == 'global' else initial['project_paths'][slug]
-                doc = initial['documents'][path]
+                doc = self._full_document(initial, path)
                 applied = self._already_applied(doc, op, text, decision_id)
                 added = None
                 if not applied:
@@ -2449,7 +3082,7 @@ class Knowledge:
                             if moved_entry:
                                 dest_slug, _, dest_id = str(moved_entry['movedTo']).partition(':')
                                 details['movedTo'] = moved_entry['movedTo']
-                                details['nextCall'] = {'tool': 'project_entry', 'arguments': {'slug': dest_slug, 'decision_id': dest_id}}
+                                details['nextCall'] = self._moved_next_call(initial, dest_slug, dest_id)
                                 raise KnowledgeError('DECISION_NOT_CURRENT', f'Decision was moved to {moved_entry["movedTo"]}', decisionId=decision_id, **details)
                             if moved:
                                 details['replacement'] = moved['replacement']
@@ -2461,8 +3094,18 @@ class Knowledge:
                                 raise KnowledgeError('DECISION_NOT_CURRENT', f'Decision was retired in favor of {replaced_ref_entry["replacedByRef"]}', decisionId=decision_id, **details)
                             raise KnowledgeError('DECISION_NOT_CURRENT', 'Decision is absent or already superseded' +
                                                  (f'; it now lives in {moved["replacement"]}' if moved else ''), decisionId=decision_id, **details)
+                    if op == 'supersede':
+                        eff_kind = self._enforce_inherited_supersede_gate(
+                            op, text, kind, old, explicit_prov, norm_provenance,
+                            verified, capture_verified, deferred_missing_evidence, deferred_too_long,
+                        )
+                    else:
+                        eff_kind = kind
                     if op == 'retire' and replaced_by is not None:
                         self._resolve_replaced_by(initial, scope, slug, decision_id, replaced_by)
+                else:
+                    eff_kind = kind
+                budget = None if applied else self._budget_gate(initial, path, scope, slug, op, text, decision_id, eff_kind)
                 identities = [int(x['id'][1:]) for group in doc.values() for x in group if 'id' in x]
                 would_id = 'D' + str(max(identities, default=0) + 1) if op in ('add', 'supersede', 'set_state') else None
                 would_version = None
@@ -2489,10 +3132,20 @@ class Knowledge:
                     preview['version'] = would_version
                 if verified is not None:
                     preview['quoteVerified'] = verified
+                if capture_verified is not None:
+                    preview['captureVerified'] = capture_verified
+                if norm_provenance is not None:
+                    preview['provenance'] = norm_provenance
+                if owner_approved is True:
+                    preview['ownerApproved'] = True
                 if replaced_by is not None:
                     preview['replacedByRef'] = replaced_by
                 if reason is not None:
                     preview['retiredReason'] = reason
+                if budget:
+                    preview['sizeBudget'] = budget
+                    if budget.get('budgetNotice'):
+                        preview['budgetNotice'] = budget['budgetNotice']
                 if not applied and added and (added['added'] or added['removed']):
                     preview['addedSinceYourRead'] = added['added']
                     if added['removed']:
@@ -2500,13 +3153,15 @@ class Knowledge:
                 return preview
             except KnowledgeError as error:
                 if error.code == 'REVISION_CONFLICT' and 'revision' in error.details:
-                    self._attach_conflict_retry_details(error, scope, op, slug, text, kind, bump, decision_id)
+                    self._attach_conflict_retry_details(error, scope, op, slug, text, kind, bump, decision_id,
+                                                        provenance=norm_provenance, owner_approved=owner_approved)
                 raise
         def attempt(value):
             if scope == 'project':
                 self._project(value, slug)
             path = 'rules/global.md' if scope=='global' else value['project_paths'][slug]
-            applied = self._already_applied(value['documents'][path], op, text, decision_id)
+            doc_for_check = self._full_document(value, path) if op in ('supersede', 'retire', 'checkpoint') else value['documents'][path]
+            applied = self._already_applied(doc_for_check, op, text, decision_id)
             if applied and op == 'add':
                 # The same text is already CURRENT. Written by this writer, it is a retry whose first outcome was unknown;
                 # written by another lead, this writer's add did not happen and the result says whose entry it is.
@@ -2524,19 +3179,40 @@ class Knowledge:
             # An added entry replaces nothing, so entries other writers added to this brief meanwhile are no conflict:
             # the add lands and the result names them, instead of costing the writer a refused call and a retry.
             added = self._check_conflict(expectedRevision, value, path, appending=(op == 'add'))
+            if op == 'supersede':
+                old_live = next((x for x in doc_for_check['current'] if x.get('id') == decision_id), None)
+                eff_kind = self._enforce_inherited_supersede_gate(
+                    op, text, kind, old_live, explicit_prov, norm_provenance,
+                    verified, capture_verified, deferred_missing_evidence, deferred_too_long,
+                )
+            else:
+                eff_kind = kind
             if op == 'retire' and replaced_by is not None:
                 self._resolve_replaced_by(value, scope, slug, decision_id, replaced_by)
+            budget = self._budget_gate(value, path, scope, slug, op, text, decision_id, eff_kind)
             commit, stamp, new_id, version = self._stage_commit(value, path, scope, slug, op, text, decision_id, expectedRevision,
                                                                 bump=bump, kind=kind, verified=verified,
-                                                                replaced_by=replaced_by, reason=reason)
+                                                                replaced_by=replaced_by, reason=reason,
+                                                                provenance=norm_provenance, capture_verified=capture_verified,
+                                                                owner_approved=owner_approved)
             result = {'slug':slug,'scope':scope,'op':op,'decisionId':new_id,'previousRevision':expectedRevision,
                       'date':stamp,'pushed':True,'localApplied':True}
             if version:
                 result['version'] = version
+            if capture_verified is not None:
+                result['captureVerified'] = capture_verified
+            if norm_provenance is not None:
+                result['provenance'] = norm_provenance
+            if owner_approved is True:
+                result['ownerApproved'] = True
             if replaced_by is not None:
                 result['replacedByRef'] = replaced_by
             if reason is not None:
                 result['retiredReason'] = reason
+            if budget:
+                result['sizeBudget'] = budget
+                if budget.get('budgetNotice'):
+                    result['budgetNotice'] = budget['budgetNotice']
             if scope == 'global':
                 cur_global_rules = sum(1 for x in value['documents']['rules/global.md']['current']
                                        if x.get('kind') == 'rule' and x.get('status') != 'rejected')
@@ -2583,10 +3259,103 @@ class Knowledge:
             return self._transact(attempt)
         except KnowledgeError as error:
             if error.code == 'REVISION_CONFLICT' and 'revision' in error.details:
-                self._attach_conflict_retry_details(error, scope, op, slug, text, kind, bump, decision_id)
+                self._attach_conflict_retry_details(error, scope, op, slug, text, kind, bump, decision_id,
+                                                    provenance=norm_provenance, owner_approved=owner_approved)
             raise
 
-    def _attach_conflict_retry_details(self, error, scope, op, slug, text, kind, bump, decision_id):
+    def _budget_gate(self, value, path, scope, slug, op, text, decision_id, kind):
+        """Refuse a write that grows a brief's CURRENT past RESTRUCTURE_AT_TOKENS; owner rules and state notes always
+        land (owner words are never refused; a state note is how a brief gets shorter) but report the overrun. When
+        protected standing owner rules alone exceed RESTRUCTURE_AT_TOKENS and no stale candidates remain, enforce a
+        tighter non-rule cap (RESTRUCTURE_TARGET_TOKENS = 8,000) instead of deadlocking writes."""
+        document = value['documents'][path]
+        before = current_bytes(document)
+        rules_b = rule_bytes(document)
+        removed = 0
+        removed_rule = 0
+        if op in ('supersede', 'retire'):
+            old = next((x for x in document['current'] if x.get('id') == decision_id), None)
+            if old:
+                removed = entry_view_bytes(old)
+                if old.get('kind') == 'rule':
+                    removed_rule = removed
+        elif op == 'set_state':
+            states = [x for x in document['current'] if x.get('kind') == 'state']
+            removed = sum(entry_view_bytes(x) for x in states)
+        added = 0
+        added_rule = 0
+        if op in ('add', 'supersede', 'set_state') and isinstance(text, str):
+            added = entry_view_bytes({'id': 'D99999', 'date': now(), 'text': text, 'status': 'unreviewed'})
+            if kind == 'rule':
+                added_rule = added
+        after = before + added - removed
+        rules_after = max(0, rules_b + added_rule - removed_rule)
+        non_rule_after = max(0, after - rules_after)
+        rule_tokens = estimate_tokens(rules_after)
+        non_rule_tokens = estimate_tokens(non_rule_after)
+        facts = budget_facts(after)
+        over = estimate_tokens(after) > RESTRUCTURE_AT_TOKENS
+        if over and after > before and op in ('add', 'supersede') and kind != 'rule':
+            label = slug if scope == 'project' else 'global'
+            rules_heavy = rule_tokens > RESTRUCTURE_AT_TOKENS
+            non_rule_cap = RESTRUCTURE_TARGET_TOKENS if rules_heavy else RESTRUCTURE_AT_TOKENS
+            target_bytes = budget_bytes(RESTRUCTURE_TARGET_TOKENS)
+            chosen, left = stale_candidates(document, target_bytes)
+            if chosen or non_rule_tokens > non_rule_cap:
+                details = dict(facts, slug=label, currentTokensBefore=estimate_tokens(before),
+                               ruleTokensEstimate=rule_tokens, nonRuleTokensEstimate=non_rule_tokens,
+                               nonRuleCapTokens=non_rule_cap,
+                               staleCandidates=[{'id': x['id'], 'date': x['date'], 'kind': x.get('kind') or 'note',
+                                                 'bytes': entry_view_bytes(x), 'preview': ' '.join(x['text'].split())[:140]}
+                                                for x in chosen[:40]],
+                               staleCandidatesTotal=len(chosen), tokensAfterAgeOut=estimate_tokens(left))
+                if scope == 'project' and chosen:
+                    details['nextCall'] = {'tool': 'project_reorganize', 'arguments': {
+                        'op': 'age_out', 'slug': slug, 'expectedRevision': value['revision'],
+                        'reason': 'Brief reached the restructure threshold; moving stale entries to its graveyard brief before adding.'}}
+                if chosen:
+                    details['fix'] = ('Restructure, then retry this write: project_reorganize op="age_out" moves the stale entries listed '
+                                      'here (oldest first; owner rules, the state note and the newest entries stay) into the graveyard brief '
+                                      f'{age_out_slug(slug) if scope == "project" else "of the project"}, verbatim and searchable with graveyard_search. '
+                                      'Choose differently with decision_ids, or protect entries by superseding/merging them first; '
+                                      'split a second work direction into its own brief (op="split"); refresh the state note with op="set_state". '
+                                      'Do not drop the finding you were writing.')
+                else:
+                    details['fix'] = (f'No stale entries remain to age_out, and non-rule CURRENT ({non_rule_tokens} tokens) exceeds '
+                                      f'the {non_rule_cap}-token non-rule cap. Split a second work direction into a child brief '
+                                      '(project_reorganize op="split"), supersede long non-rule entries with shorter ones, or retire '
+                                      'obsolete non-rule entries before retrying.')
+                raise KnowledgeError('RESTRUCTURE_REQUIRED',
+                                     f'{label} CURRENT would be about {estimate_tokens(after)} tokens, over the restructure threshold of '
+                                     f'{RESTRUCTURE_AT_TOKENS} (half of the {VENDOR_TOOL_RESULT_TOKENS}-token vendor tool-result limit). '
+                                     'Restructure the brief instead of adding to it; nothing was written', **details)
+            # Protected standing owner rules alone exceed 12,500 tokens, no stale candidates remain, and non-rule
+            # CURRENT stays within non_rule_cap (8,000 tokens): allow the write with an explicit notice instead of deadlocking.
+            facts.update(
+                ruleTokensEstimate=rule_tokens,
+                nonRuleTokensEstimate=non_rule_tokens,
+                nonRuleCapTokens=non_rule_cap,
+                rulesExceedThreshold=True,
+                budgetNotice=(f'{label} has about {rule_tokens} tokens of protected standing owner rules (over the '
+                              f'{RESTRUCTURE_AT_TOKENS}-token threshold) and 0 stale candidates; non-rule CURRENT is '
+                              f'{non_rule_tokens}/{non_rule_cap} tokens so this write is allowed without altering owner rules. '
+                              'Consider splitting a sub-direction into a child brief (op="split") when appropriate.'),
+            )
+            return facts
+        if over:
+            facts['restructureRequired'] = True
+            facts['guidance'] = (f'This brief is over its restructure threshold. Run project_reorganize op="age_out" slug="{slug}" '
+                                 'now; further notes are refused until it is restructured.') if scope == 'project' else (
+                                 'Global is over its restructure threshold: move project-specific entries to their briefs.')
+            return facts
+        if estimate_tokens(after) > RESTRUCTURE_WARN_TOKENS:
+            facts['guidance'] = (f'This brief is at {estimate_tokens(after)} of {RESTRUCTURE_AT_TOKENS} tokens. Restructure soon '
+                                 '(op="age_out", split or supersede) rather than waiting to be refused.')
+            return facts
+        return None
+
+    def _attach_conflict_retry_details(self, error, scope, op, slug, text, kind, bump, decision_id,
+                                       provenance=None, owner_approved=None):
         latest_rev = error.details['revision']
         retry_args = {'scope': scope, 'op': op, 'expectedRevision': latest_rev}
         if slug is not None:
@@ -2597,6 +3366,10 @@ class Knowledge:
             retry_args['kind'] = kind
         if bump is not None and op == 'set_state':
             retry_args['bump'] = bump
+        if provenance is not None and op in ('add', 'supersede'):
+            retry_args['provenance'] = provenance
+        if owner_approved is not None and op in ('add', 'supersede'):
+            retry_args['owner_approved'] = owner_approved
         replaced_by = None
         if decision_id is not None:
             retry_args['decision_id'] = decision_id
@@ -2646,6 +3419,43 @@ class Knowledge:
             return None
         return all(any(q in m for m in messages) for q in quotes)
 
+    def _capture_verified(self, names):
+        """Verify cited spool capture filenames against the local spool trust boundary.
+        Returns True when every cited capture exists locally and passes validation, False when any
+        cited capture exists locally but fails integrity/symlink/digest/origin checks, or None
+        when a cited capture is not present on this host (e.g. captured on another machine)."""
+        if not names:
+            return None
+        try:
+            mem = self._memory()
+            verified_owner = {row.get('name') for row in mem._owner_messages() if isinstance(row.get('name'), str)}
+            indexed_names = {row.get('name') for row in mem._owner_index() if isinstance(row.get('name'), str)}
+            pending_dir = mem._pending_dir()
+            reconciled_dir = mem._reconciled_dir()
+        except Exception:
+            return None
+        verified_count = 0
+        for name in names:
+            if not _valid_capture_name(name):
+                return False
+            if name in verified_owner:
+                verified_count += 1
+                continue
+            local_paths = [d / name for d in (pending_dir, reconciled_dir)
+                           if not mem._has_symlink_component(d) and ((d / name).exists() or (d / name).is_symlink())]
+            if name in indexed_names:
+                # Present in local owner-messages.jsonl but excluded from verified_owner (tampered/symlink/non-owner).
+                return False
+            if local_paths:
+                # Present as a local pending/reconciled capture outside owner-messages.jsonl (e.g. memory_capture).
+                rec = mem._owner_record(name)
+                if rec is None or not mem._validate_spool_record(rec, require_owner_ingress_source=False):
+                    return False
+                verified_count += 1
+        if verified_count == len(names):
+            return True
+        return None
+
     def project_reorganize(self, op=None, expectedRevision=None, reason=None, slug=None, target=None, new_slug=None, summary=None,
                            text=None, decision_ids=None, parent=None):
         """Create, merge, split, move, archive, restore or link project briefs in one atomic, audited commit.
@@ -2660,8 +3470,9 @@ class Knowledge:
             raise KnowledgeError('INVALID_ARGUMENT','reason is required: why this reorganization is right (up to 4000 characters)')
         reason = ' '.join(reason.split())
         needs = {'create':{'slug','summary','text'}, 'merge':{'slug','target'}, 'split':{'slug','new_slug','summary','decision_ids'},
-                 'move':{'slug','target','decision_ids'}, 'archive':{'slug'}, 'restore':{'slug'}, 'link':{'slug'}}[op]
-        optional = {'create':{'parent'}, 'split':{'parent'}, 'link':{'target'}}.get(op, set())
+                 'move':{'slug','target','decision_ids'}, 'archive':{'slug'}, 'restore':{'slug'}, 'link':{'slug'},
+                 'age_out':{'slug'}}[op]
+        optional = {'create':{'parent'}, 'split':{'parent'}, 'link':{'target'}, 'age_out':{'decision_ids'}}.get(op, set())
         given = {name for name,value in (('slug',slug),('target',target),('new_slug',new_slug),('summary',summary),('text',text),
                                          ('decision_ids',decision_ids),('parent',parent)) if value is not None}
         if not needs <= given <= needs|optional:
@@ -2694,7 +3505,7 @@ class Knowledge:
             parents = dict(value['parents'])
             def fresh(path):
                 if path not in documents:
-                    documents[path] = json.loads(json.dumps(value['documents'][path]))
+                    documents[path] = json.loads(json.dumps(self._full_document(value, path)))
                 return documents[path]
             def next_id(document):
                 return 'D'+str(max((int(x['id'][1:]) for group in document.values() for x in group if 'id' in x), default=0)+1)
@@ -2829,6 +3640,72 @@ class Knowledge:
                                {x['id'] for x in chosen})
                 files['INDEX.md'] = set_index_row(index, new_slug, index_line(new_slug, 'active', summary))
                 result.update(slug=slug, newSlug=new_slug, sourcePointer=here, copiedIds=copied, parent=above)
+            elif op == 'age_out':
+                source_path = active(slug, 'source')
+                archive_slug = age_out_slug(slug)
+                if archive_slug in value['archived']:
+                    archive_path = value['archived'][archive_slug]['path']
+                    archive_doc = json.loads(json.dumps(self._graveyard_document(value, archive_slug)))
+                    strict([source_path, archive_path])
+                elif archive_slug in value['projects']:
+                    archive_path = value['project_paths'][archive_slug]
+                    strict([source_path, archive_path])
+                    archive_doc = fresh(archive_path)
+                else:
+                    unused(archive_slug)
+                    strict([source_path, 'INDEX.md'])
+                    archive_path = f'projects/{archive_slug}/brief.md'
+                    archive_doc = {'current':[self._authored({'id':'D1','date':stamp,'reorganize':'age_out',
+                                   'text':f'Graveyard of stale {slug} entries. Created {stamp} by age_out: entries move here '
+                                          f'verbatim when {slug} reaches its restructure threshold. Historical, not current '
+                                          f'instructions; read with graveyard_search or graveyard_read.'})],
+                                   'history':[]}
+                    summary_line = f'Stale entries aged out of {slug} (graveyard)'
+                    files['INDEX.md'] = flip_index_state(set_index_row(index, archive_slug, index_line(archive_slug, 'active', summary_line)),
+                                                         archive_slug, 'archive')
+                source = fresh(source_path)
+                before = current_bytes(source)
+                if decision_ids:
+                    chosen = [x for x in source['current'] if x['id'] in decision_ids]
+                    absent = sorted(set(decision_ids)-{x['id'] for x in chosen})
+                    if absent:
+                        raise KnowledgeError('DECISION_NOT_CURRENT','Some decisions are not CURRENT in the source', decisionIds=absent)
+                    rules = [x['id'] for x in chosen if x.get('kind') == 'rule']
+                    if rules:
+                        raise KnowledgeError('PROTECTED_ENTRY','Owner rules do not go stale by age_out; supersede, retire or move them '
+                                             'explicitly', decisionIds=rules)
+                else:
+                    chosen, _ = stale_candidates(source, budget_bytes(RESTRUCTURE_TARGET_TOKENS))
+                if not chosen:
+                    raise KnowledgeError('NOTHING_TO_AGE_OUT', 'No stale entries to move: what is left is owner rules, the state '
+                                         'note and the newest entries. Split a second work direction into its own brief, or supersede '
+                                         'long entries with shorter ones.', **budget_facts(before))
+                if len(chosen) == len(source['current']):
+                    raise KnowledgeError('INVALID_ARGUMENT','age_out must leave entries in the source')
+                copied = copy_into(archive_doc, chosen, slug)
+                documents[archive_path] = archive_doc
+                moved = {x['id'] for x in chosen}
+                source['current'] = [x for x in source['current'] if x['id'] not in moved]
+                for entry, identity in zip(chosen, copied):
+                    # The verbatim text now lives in the graveyard brief; HISTORY keeps a short stub so the brief file
+                    # stops growing and old citations still resolve (DECISION_NOT_CURRENT names movedTo).
+                    stub = {k: v for k, v in entry.items() if k != 'text'}
+                    stub.update(text=f'Aged out to {archive_slug}:{identity} on {stamp}.', supersededAt=stamp,
+                                movedTo=f'{archive_slug}:{identity}', movedReason=reason)
+                    source['history'].append(stub)
+                identity = next_id(source)
+                source['current'].append(self._authored({'id':identity,'date':stamp,'reorganize':'age_out','text':
+                    f'Aged out {compact_ids(sorted(moved))} ({len(chosen)} stale entries) to graveyard brief {archive_slug} as '
+                    f'{compact_ids(copied)} on {stamp}: {reason} Read them with graveyard_search or graveyard_read; undo with '
+                    f'project_reorganize restore + move.'}))
+                after = current_bytes(source)
+                result.update(slug=slug, target=archive_slug, sourcePointer=identity, copiedIds=copied,
+                              movedIds=sorted(moved, key=lambda x: int(x[1:])), currentTokensBefore=estimate_tokens(before),
+                              **budget_facts(after))
+                if estimate_tokens(after) > RESTRUCTURE_AT_TOKENS:
+                    result['stillOverThreshold'] = True
+                    result['guidance'] = ('Owner rules, the state note and the newest entries alone exceed the threshold: split a '
+                                          'work direction into a child brief or supersede long entries with shorter ones.')
             elif op == 'link':
                 path = active(slug, 'project')
                 strict([path])
@@ -2903,7 +3780,11 @@ class Knowledge:
         rows = {}
         for label, path in self._documents_by_scope(value):
             document = value['documents'][path]
-            for entry in document['current'] + document['history']:
+            if isinstance(document, _LazyDocument) and not document.has_loaded_history():
+                hist_entries = value.get('historyLeadMeta', {}).get(path, ())
+            else:
+                hist_entries = document['history']
+            for entry in list(document['current']) + list(hist_entries):
                 author = entry.get('by')
                 if not isinstance(author, str):
                     continue
@@ -2954,7 +3835,7 @@ class Knowledge:
             if scope == 'project':
                 self._project(value, slug)
             path = 'rules/global.md' if scope == 'global' else value['project_paths'][slug]
-            document = json.loads(json.dumps(value['documents'][path]))
+            document = json.loads(json.dumps(self._full_document(value, path)))
             entry = next((x for x in document['current'] if x.get('id') == decision_id), None)
             if entry is None:
                 raise KnowledgeError('DECISION_NOT_CURRENT', 'Only a CURRENT entry can be reviewed', decisionId=decision_id)
@@ -3021,14 +3902,18 @@ class Knowledge:
                 self._project(value, slug)
             path = Path(self.scope_file)
             path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path.with_suffix('.lock'), 'a') as lock:
-                _lock_file(lock, non_blocking=False)
-                data = self._declared()
-                scope_key = self._scope_key(self.actor)
-                data[scope_key] = {'slugs': slugs, 'at': now()}
-                temporary = path.with_name(path.name + f'.{os.getpid()}.tmp')
-                temporary.write_text(json.dumps(data, indent=1, sort_keys=True) + '\n', encoding='utf-8')
-                os.replace(temporary, path)
+            lock_file = path.with_suffix('.lock')
+            with open(lock_file, 'a+b') as lock:
+                token = _acquire_file_lock(lock, lock_file, non_blocking=False)
+                try:
+                    data = self._declared()
+                    scope_key = self._scope_key(self.actor)
+                    data[scope_key] = {'slugs': slugs, 'at': now()}
+                    temporary = path.with_name(path.name + f'.{os.getpid()}.tmp')
+                    temporary.write_text(json.dumps(data, indent=1, sort_keys=True) + '\n', encoding='utf-8')
+                    os.replace(temporary, path)
+                finally:
+                    _release_file_lock(lock, token)
         declared = self._declared().get(self._scope_key(self.actor)) or {'slugs': [], 'at': None}
         return {'lead': self.actor, 'slugs': [x for x in declared['slugs'] if x in value['projects']], 'declaredAt': declared['at'],
                 'note': 'TESI puts these briefs\' owner rules (and their parents\') and their entries into your prompt every turn.'}
@@ -3090,9 +3975,7 @@ class Knowledge:
         chain = ancestry(value['parents'], slug) if slug else []
         docs, paths = value['documents'], value['project_paths']
         def rule_rows(label, path):
-            return [{'scope': label, 'id': x['id'], 'date': x['date'], 'by': x.get('by'), 'status': x.get('status'),
-                     'quoteVerified': x.get('quoteVerified'), 'text': x['text']}
-                    for x in docs[path]['current'] if x.get('kind') == 'rule' and x.get('status') != 'rejected']
+            return owner_rule_rows(docs, label, path)
         rules = rule_rows('global', 'rules/global.md')
         for name in chain:
             rules += rule_rows(name, paths[name])
@@ -3235,7 +4118,8 @@ class Knowledge:
             return None
         if op == 'retire':
             old = next((x for x in document['history'] if x.get('id')==decision_id and x.get('supersededAt')), None)
-            return (None,) if old and not old.get('replacement') and not any(x['id']==decision_id for x in document['current']) else None
+            # A moved entry was not retired: it lives on in its destination brief, so the caller is told where (movedTo).
+            return (None,) if old and not old.get('replacement') and not old.get('movedTo') and not any(x['id']==decision_id for x in document['current']) else None
         if op == 'set_state':
             states = [x for x in document['current'] if x.get('kind') == 'state']
             if len(states) == 1 and states[0]['text'].strip() == wanted:
@@ -3292,11 +4176,11 @@ class Knowledge:
         return entry
 
     def _stage_commit(self, value, path, scope, slug, op, text, decision_id, expected, bump=None, kind=None, verified=None,
-                      replaced_by=None, reason=None):
+                      replaced_by=None, reason=None, provenance=None, capture_verified=None, owner_approved=None):
         """Build the update commit on top of the clone's HEAD with Git plumbing: no clone, no worktree or index change."""
         stamp = now()
         # Fresh detached data: mutating a staged document never mutates cached reads.
-        document = json.loads(json.dumps(value['documents'][path]))
+        document = json.loads(json.dumps(self._full_document(value, path)))
         old = None
         if op in ('supersede','retire'):
             old = next((x for x in document['current'] if x['id']==decision_id),None)
@@ -3309,7 +4193,7 @@ class Knowledge:
                 if moved_entry:
                     dest_slug, _, dest_id = str(moved_entry['movedTo']).partition(':')
                     details['movedTo'] = moved_entry['movedTo']
-                    details['nextCall'] = {'tool': 'project_entry', 'arguments': {'slug': dest_slug, 'decision_id': dest_id}}
+                    details['nextCall'] = self._moved_next_call(value, dest_slug, dest_id)
                     raise KnowledgeError('DECISION_NOT_CURRENT', f'Decision was moved to {moved_entry["movedTo"]}', decisionId=decision_id, **details)
                 if moved:
                     details['replacement'] = moved['replacement']
@@ -3350,6 +4234,12 @@ class Knowledge:
                     entry['kind'] = 'rule'
                     if verified is not None:
                         entry['quoteVerified'] = verified
+                    if capture_verified is not None:
+                        entry['captureVerified'] = capture_verified
+                if provenance is not None:
+                    entry['provenance'] = provenance
+                if owner_approved is True:
+                    entry['ownerApproved'] = True
                 if old is not None:
                     entry['supersedes'] = decision_id
                 document['current'].append(entry)
@@ -3380,16 +4270,21 @@ class Knowledge:
                 info, name = line.split(b'\t',1)
                 tree[name.decode('utf-8','strict')] = info.decode().split()
         rows = []
-        # First update converts every living document in the same transaction (W4 content stays
-        # verbatim as unreviewed D1); documents whose stored bytes are already canonical are unchanged.
-        changed = {**{name:render_document(documents.get(name, original)) for name, original in value['documents'].items()},
-                   **{name:render_document(document) for name, document in documents.items() if name not in value['documents']},
-                   **files}
+        oid_len = len(next(iter(tree.values()))[2]) if tree else 40
+        # First update converts every non-canonical living document (W4 migration or recovered byte length)
+        # in the same transaction; already-canonical documents not in `documents` are guaranteed unchanged.
+        docs_to_check = dict(documents)
+        for name in value.get('needsRewrite', ()):
+            if name not in docs_to_check and name in value['documents']:
+                docs_to_check[name] = self._full_document(value, name)
+        changed = {**{name: render_document(document) for name, document in docs_to_check.items()}, **files}
         for document_path, rendered in changed.items():
-            if rendered == value['files'].get(document_path):
+            raw = rendered.encode('utf-8')
+            existing_tree = tree.get(document_path)
+            if existing_tree and _git_blob_oid(raw, oid_len) == existing_tree[2]:
                 continue
-            mode = tree.get(document_path, ['100644'])[0]
-            blob = git(repo,'hash-object','-w','--stdin',timeout=timeout,data=rendered.encode()).decode().strip()
+            mode = existing_tree[0] if existing_tree else '100644'
+            blob = git(repo,'hash-object','-w','--stdin',timeout=timeout,data=raw).decode().strip()
             rows.append(f'{mode} {blob}\t{document_path}')
         # Preserve W4's extraction/conservation manifest byte-for-byte; append provenance to the audit file.
         audit = tree.get('CHECKPOINTS.jsonl')
@@ -3548,15 +4443,15 @@ TOOLS = [
     {'name':'graveyard_search','description':'Deliberate recall across archived briefs only when past history or an old citation is explicitly needed (not current authority).', 'inputSchema':schema({'query':TEXT,'limit':{'type':'integer','minimum':1,'maximum':50,'default':8},'offset':{'type':'integer','minimum':0,'default':0}},['query'])},
     {'name':'graveyard_read','description':'Read an archived brief with paging and SHA256; does not reactivate work or confer current authority.', 'inputSchema':schema({'slug':TEXT,'offset':{'type':'integer','minimum':0,'default':0},'limit':{'type':'integer','minimum':1,'maximum':100000,'default':8000},'expectedRevision':TEXT},['slug'])},
     {'name':'project_brief','description':'Read a project brief. Prefer view="orient" or section="ORIENT" (defaults limit=64000 so full rules+state+newest entries return in 1 call; optional `also` for up to 4 extra slugs, optional `action` for action_query): returns stateNote, verbatim scoped rules + global rule digest, newest entries. Or pass section="CURRENT"|"STATE"|"RULES"|"TREE"|"INDEX" (default limit=16000); view="document" reads stored file (+ HISTORY with include_history).', 'inputSchema':schema({'slug':{'type':'string','pattern':'^'+SLUG+'$'},'offset':{'type':'integer','minimum':0,'default':0},'limit':{'type':'integer','minimum':1},'view':{'type':'string','enum':list(VIEWS)},'section':{'type':'string','enum':['ALL','ORIENT','RULES','CURRENT','STATE','TREE','INDEX','all','orient','rules','current','state','tree','index']},'also':{'type':'array','maxItems':4,'uniqueItems':True,'items':{'type':'string','pattern':'^'+SLUG+'$'}},'action':TEXT,'action_types':{'type':'array','items':{'type':'string','enum':ACTION_TYPES}},'include_history':{'type':'boolean','default':False}}, ['slug'])},
-    {'name':'project_update','description':'Revision-checked brief write (or dry_run=true): add, supersede, retire (decision_id; optional replaced_by="<slug|global>:D<n>", reason), set_state (<4000B; bump major/minor/patch), or checkpoint. Keep global short/universal. Inline lint; retries return alreadyApplied; conflicts return retryArguments.', 'inputSchema':schema({'slug':{'type':'string','pattern':'^'+SLUG+'$'},'scope':{'type':'string','enum':['project','global'],'default':'project'},'op':{'type':'string','enum':['add','supersede','retire','checkpoint','set_state'],'default':'add'},'text':TEXT,'decision_id':{'type':'string','pattern':'^D[1-9][0-9]*$'},'kind':{'type':'string','enum':list(ENTRY_KINDS)},'bump':{'type':'string','enum':['major','minor','patch']},'checkpoint':TEXT,'replaced_by':{'type':'string','pattern':'^(?:global|'+SLUG+'):D[1-9][0-9]*$'},'reason':TEXT,'expectedRevision':{'type':'string','pattern':'^(?:[0-9a-f]{40}|[0-9a-f]{64})$'},'dry_run':{'type':'boolean','default':False}},['expectedRevision'])},
-    {'name':'project_reorganize','description':'Atomic, reversible brief-tree reorganization (create, merge, split, move, archive, restore, link) with reason. op="move" also moves kind="rule" between global and project briefs preserving rule kind and provenance.',
+    {'name':'project_update','description':'Revision-checked brief write (dry_run=true previews): add, supersede, retire (decision_id; replaced_by, reason), set_state (<4000B; bump), checkpoint. Rules (kind="rule") accept provenance/owner_approved or clean quote. Over 12.5k tokens: age_out. Inline lint; safe retries.', 'inputSchema':schema({'slug':{'type':'string','pattern':'^'+SLUG+'$'},'scope':{'type':'string','enum':['project','global'],'default':'project'},'op':{'type':'string','enum':['add','supersede','retire','checkpoint','set_state'],'default':'add'},'text':TEXT,'decision_id':{'type':'string','pattern':'^D[1-9][0-9]*$'},'kind':{'type':'string','enum':list(ENTRY_KINDS)},'bump':{'type':'string','enum':['major','minor','patch']},'checkpoint':TEXT,'replaced_by':{'type':'string','pattern':'^(?:global|'+SLUG+'):D[1-9][0-9]*$'},'reason':TEXT,'provenance':{'type':'object'},'owner_approved':{'type':'boolean'},'expectedRevision':{'type':'string','pattern':'^(?:[0-9a-f]{40}|[0-9a-f]{64})$'},'dry_run':{'type':'boolean','default':False}},['expectedRevision'])},
+    {'name':'project_reorganize','description':'Atomic, reversible brief-tree reorganization (create, merge, split, move, archive, restore, link) with reason. age_out moves stale to graveyard <slug>-history. op="move" also moves kind="rule" between global and project briefs preserving rule kind and provenance.',
      'inputSchema':schema({'op':{'type':'string','enum':list(REORGANIZE_OPS)},'expectedRevision':{'type':'string','pattern':'^(?:[0-9a-f]{40}|[0-9a-f]{64})$'},
                            'reason':TEXT,'slug':{'type':'string','pattern':'^'+SLUG+'$'},'target':{'type':'string','pattern':'^'+SLUG+'$'},
                            'new_slug':{'type':'string','pattern':'^'+SLUG+'$'},'summary':{'type':'string','minLength':1,'maxLength':200},'text':TEXT,
                            'decision_ids':{'type':'array','items':{'type':'string','pattern':'^D[1-9][0-9]*$'},'minItems':1,'uniqueItems':True},
                            'parent':{'type':'string','pattern':'^(?:'+SLUG+')?$'}},
                           ['op','expectedRevision','reason'])},
-    {'name':'scope_packet','description':'Read-only prompt packet for slug (omit for global): verbatim owner rules along global > parents > slug, bounded CURRENT entries, child briefs, and pending guardian reviews.',
+    {'name':'scope_packet','description':'Read-only prompt packet for slug (omit for global): active owner rules along global > parents > slug, bounded CURRENT entries, child briefs, and pending guardian reviews.',
      'inputSchema':schema({'slug':{'type':'string','pattern':'^'+SLUG+'$'},'reviewer':{'type':'string','pattern':'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'},
                            'leaf_max_bytes':{'type':'integer','minimum':1000}})},
     {'name':'knowledge_review','description':'Guardian review of another lead\'s unreviewed change (never self-review): approve or reject (restores superseded entries; rejected reorganizations name inverse undo).',
@@ -3630,12 +4525,17 @@ TEXT_VIEW_TOOLS = frozenset({'project_brief', 'project_entry', 'graveyard_read',
 
 def serve(knowledge, source=sys.stdin, sink=sys.stdout):
     lock = threading.Lock()
+    session_client_name = ''
     def send(value):
         with lock:
             sink.write(json.dumps(value,ensure_ascii=True,separators=(',',':'))+'\n')
             sink.flush()
     def tool_call(request):
-        tool_name = request.get('params',{}).get('name')
+        params = request.get('params',{})
+        tool_name = params.get('name')
+        raw_args = params.get('arguments',{})
+        explicit_limit = isinstance(raw_args, dict) and raw_args.get('limit') is not None
+        eff_orient_cap = resolve_orient_max_bytes(session_client_name)
         def result_body(result, failed=False):
             read = tool_name in ('project_brief','project_list','project_find','knowledge_status') or tool_name in MEMORY_READS or tool_name in USABILITY_READS
             if read and 'sync' not in result:
@@ -3672,6 +4572,33 @@ def serve(knowledge, source=sys.stdin, sink=sys.stdout):
                     meta['actionResolution'] = result['actionCheck']['resolution']
                 head = (json.dumps(meta, ensure_ascii=False, separators=(',', ':')) + '\n\n') if meta else ''
                 rendered = sync_prefix + head + result['text']
+                if (not failed and tool_name == 'project_brief' and result.get('view') == 'orient'
+                        and not explicit_limit and eff_orient_cap < ORIENT_DEFAULT_LIMIT
+                        and len(rendered.encode('utf-8')) > eff_orient_cap):
+                    for _ in range(3):
+                        over = len(rendered.encode('utf-8')) - eff_orient_cap
+                        if over <= 0:
+                            break
+                        cur_txt_bytes = len(result['text'].encode('utf-8'))
+                        target_txt = max(1, cur_txt_bytes - over - (64 if not result.get('hasMore') else 16))
+                        trimmed = slice_utf8_prefix(result['text'], 0, target_txt)
+                        if len(trimmed) >= len(result['text']):
+                            break
+                        result['text'] = trimmed
+                        end_pos = result.get('offset', 0) + len(trimmed)
+                        result['returnedLength'] = len(trimmed)
+                        result['nextOffset'] = end_pos
+                        result['hasMore'] = True
+                        next_args = {'slug': result['slug'], 'offset': end_pos, 'view': 'orient'}
+                        if isinstance(result.get('slugs'), list) and len(result['slugs']) > 1:
+                            next_args['also'] = result['slugs'][1:]
+                        result['nextCall'] = {'tool': 'project_brief', 'arguments': next_args}
+                        meta['hasMore'] = True
+                        for k_m in ('offset', 'returnedLength', 'nextOffset', 'nextCall'):
+                            if k_m in result:
+                                meta[k_m] = result[k_m]
+                        head = json.dumps(meta, ensure_ascii=False, separators=(',', ':')) + '\n\n'
+                        rendered = sync_prefix + head + result['text']
             else:
                 compact = {k: v for k, v in result.items() if k not in ('sync', 'scoring', 'howToRead')}
                 if tool_name == 'project_find' and isinstance(compact.get('matches'), list):
@@ -3685,8 +4612,15 @@ def serve(knowledge, source=sys.stdin, sink=sys.stdout):
             # completed unavailable reads on clients without failure hooks.
             return {'content':[{'type':'text','text':rendered}],'structuredContent':result,'isError':failed and not read}
         try:
-            params = request.get('params',{})
-            result = call(knowledge,params.get('name'),params.get('arguments',{}))
+            arguments = raw_args
+            if (tool_name in TEXT_VIEW_TOOLS and isinstance(arguments, dict) and type(arguments.get('limit')) is int
+                    and arguments['limit'] > RESPONSE_MAX_BYTES):
+                arguments = {**arguments, 'limit': RESPONSE_MAX_BYTES}
+            _SESSION_STATE.orient_max_bytes = eff_orient_cap
+            try:
+                result = call(knowledge, tool_name, arguments)
+            finally:
+                _SESSION_STATE.orient_max_bytes = None
             body = result_body(result)
         except KnowledgeError as error:
             body = result_body(error.result(), True)
@@ -3722,7 +4656,11 @@ def serve(knowledge, source=sys.stdin, sink=sys.stdout):
                 send(response)
                 continue
             if method=='initialize':
-                proposed = request.get('params',{}).get('protocolVersion')
+                init_params = request.get('params',{})
+                client_info = init_params.get('clientInfo')
+                if isinstance(client_info, dict) and isinstance(client_info.get('name'), str):
+                    session_client_name = client_info['name'].strip()
+                proposed = init_params.get('protocolVersion')
                 response['result']={'protocolVersion':proposed if proposed in PROTOCOLS else PROTOCOLS[0],
                                     'capabilities':{'tools':{'listChanged':False}},'serverInfo':{'name':'knowledge','version':VERSION},
                                     'instructions':'Locate briefs with project_find (or project_list), then orient in 1 call via project_brief(slug, view="orient", also=[...], action="...") — returns stateNote, verbatim scoped rules, newest entries, sectionOffsets, and optional actionCheck. Use section="CURRENT"|"STATE"|"RULES" for direct section reads, project_search + project_entry for granular facts (owner rules and stateNote govern over entries marked beforeStateNote/newerOnSubject), and entry_check + project_update (add or set_state) to record verified changes. Capture owner turns verbatim via memory_capture(..., include_packet=true) before acting; never rewrite captured words. Use graveyard_search/graveyard_read only for explicit historical recall.'}

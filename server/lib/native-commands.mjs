@@ -12,11 +12,52 @@
  *   - codex (`codex`):       `codex app-server` -> initialize + `skills/list` + native app-server RPC controls
  *   - grok (`grok`):         `grok --no-auto-update agent --no-leader stdio` -> ACP `available_commands_update`
  */
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createNdjsonLineSplitter } from './engine-drivers.mjs';
 import { scrubEnvForSubscriptionCli, killTree } from './safety-guard.mjs';
 import { spawnLocalCommand } from './local-command.mjs';
+import { effectiveUserHomeDir, isIsolatedSeatPath } from './state-migration.mjs';
+
+const SEAT_XDG_ENV_KEYS = Object.freeze([
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+]);
+
+function isInsideHomePrefix(candidatePath, homePath) {
+  if (typeof candidatePath !== 'string' || typeof homePath !== 'string') return false;
+  const cand = candidatePath.trim();
+  const base = homePath.trim().replace(/[\\/]+$/, '');
+  if (!cand || !base) return false;
+  return cand === base || cand.startsWith(`${base}/`) || cand.startsWith(`${base}\\`);
+}
+
+function normalizeNativeCliProvider(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'agy' || s === 'gemini') return 'antigravity';
+  return s;
+}
+
+function isExistingLocalDirectory(candidate) {
+  if (typeof candidate !== 'string' || !candidate.trim()) return false;
+  try {
+    return fs.statSync(candidate.trim()).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function resolveLocalProbeCwd(cwd) {
+  if (isExistingLocalDirectory(cwd)) return cwd.trim();
+  for (const fallback of [effectiveUserHomeDir(), os.homedir(), process.cwd(), os.tmpdir()]) {
+    if (isExistingLocalDirectory(fallback)) return fallback;
+  }
+  return process.cwd();
+}
 
 export const NATIVE_CLI_PROVIDERS = Object.freeze(['antigravity', 'claude', 'codex', 'grok']);
 
@@ -30,7 +71,7 @@ export const TEHARNESS_OWNED_COMMANDS = new Set([
   '/worker', '/files', '/workspace', '/workspaces', '/feedback', '/pin', '/unpin',
   '/copy', '/select', '/trace', '/board', '/away', '/needs', '/tx', '/mode', '/live',
   '/side', '/pr', '/hero', '/offload', '/fleet', '/doctor', '/diffs', '/workers',
-  '/routing', '/shortcuts', '/help', '/native', '/goal', '/loop',
+  '/routing', '/shortcuts', '/help', '/native', '/goal', '/loop', '/scheduler', '/sheduler',
 ]);
 
 // Commands that take a prompt/task argument by default when picked from autocomplete.
@@ -207,10 +248,35 @@ export function parseNativeSlashInvocation(rawText) {
 /**
  * Zero-token protocol probes to fetch live native commands from installed CLIs.
  */
-async function probeAgyCommands({ cwd, profileDir, timeoutMs = 8000, spawnImpl = spawn } = {}) {
-  const env = scrubEnvForSubscriptionCli(process.env);
+export async function probeAgyCommands({ cwd, profileDir, env: sourceEnv = process.env, timeoutMs = 8000, spawnImpl = spawn } = {}) {
+  const probeCwd = resolveLocalProbeCwd(cwd);
+  const env = scrubEnvForSubscriptionCli(sourceEnv);
   env.AGY_CLI_DISABLE_AUTO_UPDATE = '1';
-  if (profileDir) env.HOME = profileDir;
+  const realHome = effectiveUserHomeDir(sourceEnv);
+  if (realHome) env.TEHARNESS_REAL_HOME = realHome;
+  if (profileDir) {
+    env.HOME = profileDir;
+    for (const key of SEAT_XDG_ENV_KEYS) {
+      if (env[key] && !isInsideHomePrefix(env[key], profileDir)) delete env[key];
+    }
+    if (realHome) {
+      const localBin = path.join(realHome, '.local', 'bin');
+      const delim = process.platform === 'win32' ? ';' : ':';
+      try {
+        if (fs.existsSync(localBin)) {
+          const parts = String(env.PATH || '').split(delim).filter(Boolean);
+          if (!parts.includes(localBin)) env.PATH = [...parts, localBin].join(delim);
+        }
+      } catch {}
+    }
+  } else {
+    if (realHome && isIsolatedSeatPath(env.HOME)) env.HOME = realHome;
+    for (const key of SEAT_XDG_ENV_KEYS) {
+      if (env[key] && isIsolatedSeatPath(env[key]) && !isInsideHomePrefix(env[key], env.HOME || '')) {
+        delete env[key];
+      }
+    }
+  }
   const cmd = env.TEHARNESS_AGY_BIN || 'agy';
   return new Promise((resolve) => {
     let settled = false;
@@ -226,7 +292,7 @@ async function probeAgyCommands({ cwd, profileDir, timeoutMs = 8000, spawnImpl =
     timer = setTimeout(() => finish(null), timeoutMs);
     timer.unref?.();
     try {
-      proc = spawnLocalCommand(cmd, ['acp'], { cwd: cwd || os.homedir(), env, stdio: ['pipe', 'pipe', 'ignore'] }, spawnImpl);
+      proc = spawnLocalCommand(cmd, ['acp'], { cwd: probeCwd, env, stdio: ['pipe', 'pipe', 'ignore'] }, spawnImpl);
     } catch {
       return finish(null);
     }
@@ -236,7 +302,7 @@ async function probeAgyCommands({ cwd, profileDir, timeoutMs = 8000, spawnImpl =
         if (msg?.id === 1 && !sentSession) {
           sentSession = true;
           try {
-            proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: cwd || os.homedir(), mcpServers: [] } })}\n`);
+            proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: probeCwd, mcpServers: [] } })}\n`);
           } catch { finish(null); }
         } else if (msg?.method === 'session/update' && msg?.params?.update?.sessionUpdate === 'available_commands_update') {
           const raw = Array.isArray(msg.params.update.availableCommands) ? msg.params.update.availableCommands : [];
@@ -266,6 +332,7 @@ async function probeAgyCommands({ cwd, profileDir, timeoutMs = 8000, spawnImpl =
 }
 
 async function probeClaudeCommands({ cwd, profileDir, timeoutMs = 10000, spawnImpl = spawn } = {}) {
+  const probeCwd = resolveLocalProbeCwd(cwd);
   const env = scrubEnvForSubscriptionCli(process.env);
   if (profileDir) env.CLAUDE_CONFIG_DIR = profileDir;
   return new Promise((resolve) => {
@@ -290,7 +357,7 @@ async function probeClaudeCommands({ cwd, profileDir, timeoutMs = 10000, spawnIm
         '--strict-mcp-config',
         '--mcp-config', '{"mcpServers":{}}',
       ], {
-        cwd: cwd || os.homedir(), env, stdio: ['pipe', 'pipe', 'ignore'],
+        cwd: probeCwd, env, stdio: ['pipe', 'pipe', 'ignore'],
       }, spawnImpl);
     } catch {
       return finish(null);
@@ -327,6 +394,7 @@ async function probeClaudeCommands({ cwd, profileDir, timeoutMs = 10000, spawnIm
 }
 
 async function probeCodexCommands({ cwd, profileDir, timeoutMs = 8000, spawnImpl = spawn } = {}) {
+  const probeCwd = resolveLocalProbeCwd(cwd);
   const env = scrubEnvForSubscriptionCli(process.env);
   if (profileDir) env.CODEX_HOME = profileDir;
   const base = BASELINE_COMMANDS.codex.map((c) => normalizeEntry('codex', c, 'live')).filter(Boolean);
@@ -344,7 +412,7 @@ async function probeCodexCommands({ cwd, profileDir, timeoutMs = 8000, spawnImpl
     timer = setTimeout(() => finish(base), timeoutMs);
     timer.unref?.();
     try {
-      proc = spawnLocalCommand('codex', ['app-server'], { cwd: cwd || os.homedir(), env, stdio: ['pipe', 'pipe', 'ignore'] }, spawnImpl);
+      proc = spawnLocalCommand('codex', ['app-server'], { cwd: probeCwd, env, stdio: ['pipe', 'pipe', 'ignore'] }, spawnImpl);
     } catch {
       return finish(base);
     }
@@ -355,7 +423,7 @@ async function probeCodexCommands({ cwd, profileDir, timeoutMs = 8000, spawnImpl
           sentSkills = true;
           try {
             proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} })}\n`);
-            proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'skills/list', params: { cwds: [cwd || os.homedir()] } })}\n`);
+            proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'skills/list', params: { cwds: [probeCwd] } })}\n`);
           } catch { finish(base); }
         } else if (msg?.id === 2) {
           const out = [...base];
@@ -397,6 +465,7 @@ async function probeCodexCommands({ cwd, profileDir, timeoutMs = 8000, spawnImpl
 }
 
 async function probeGrokCommands({ cwd, profileDir, timeoutMs = 8000, spawnImpl = spawn } = {}) {
+  const probeCwd = resolveLocalProbeCwd(cwd);
   const env = scrubEnvForSubscriptionCli(process.env);
   if (profileDir) env.GROK_HOME = profileDir;
   return new Promise((resolve) => {
@@ -414,7 +483,7 @@ async function probeGrokCommands({ cwd, profileDir, timeoutMs = 8000, spawnImpl 
     timer.unref?.();
     try {
       proc = spawnLocalCommand('grok', ['--no-auto-update', 'agent', '--no-leader', 'stdio'], {
-        cwd: cwd || os.homedir(), env, stdio: ['pipe', 'pipe', 'ignore'],
+        cwd: probeCwd, env, stdio: ['pipe', 'pipe', 'ignore'],
       }, spawnImpl);
     } catch {
       return finish(null);
@@ -434,7 +503,7 @@ async function probeGrokCommands({ cwd, profileDir, timeoutMs = 8000, spawnImpl 
           const metaCmds = mapGrokCommands(msg?.result?._meta?.availableCommands);
           if (metaCmds.length) initCommands = metaCmds;
           try {
-            proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: cwd || os.homedir(), mcpServers: [] } })}\n`);
+            proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: probeCwd, mcpServers: [] } })}\n`);
           } catch { finish(initCommands); }
         } else if (msg?.method === 'session/update' && msg?.params?.update?.sessionUpdate === 'available_commands_update') {
           const full = mapGrokCommands(msg.params.update.availableCommands);
@@ -494,14 +563,15 @@ export function createNativeCommandsRegistry({
   }
 
   function getCommands(provider) {
-    return cache.get(provider)?.commands || [];
+    return cache.get(normalizeNativeCliProvider(provider))?.commands || [];
   }
 
   function getSnapshot(providerFilter = null) {
     const providers = {};
     const probedAt = {};
-    const list = providerFilter && NATIVE_CLI_PROVIDERS.includes(providerFilter)
-      ? [providerFilter]
+    const normFilter = providerFilter ? normalizeNativeCliProvider(providerFilter) : null;
+    const list = normFilter && NATIVE_CLI_PROVIDERS.includes(normFilter)
+      ? [normFilter]
       : NATIVE_CLI_PROVIDERS;
     for (const p of list) {
       const entry = cache.get(p);
@@ -511,7 +581,8 @@ export function createNativeCommandsRegistry({
     return { providers, probedAt };
   }
 
-  function recordPassiveCommands(provider, rawList) {
+  function recordPassiveCommands(rawProvider, rawList) {
+    const provider = normalizeNativeCliProvider(rawProvider);
     if (!NATIVE_CLI_PROVIDERS.includes(provider) || !Array.isArray(rawList) || !rawList.length) return;
     const normalized = rawList.map((item) => {
       if (typeof item === 'string') return normalizeEntry(provider, { name: item }, 'live');
@@ -535,14 +606,16 @@ export function createNativeCommandsRegistry({
     });
   }
 
-  async function refreshProvider(provider, { cwd = null, force = false } = {}) {
+  async function refreshProvider(rawProvider, { cwd = null, force = false } = {}) {
+    const provider = normalizeNativeCliProvider(rawProvider);
     if (!NATIVE_CLI_PROVIDERS.includes(provider)) return getCommands(provider);
     if (typeof isProviderInstalled === 'function' && !isProviderInstalled(provider)) {
       return getCommands(provider);
     }
+    const probeCwd = resolveLocalProbeCwd(cwd);
     const existing = cache.get(provider);
     if (!force && existing?.probedAt && (Date.now() - Date.parse(existing.probedAt)) < ttlMs
-      && (!cwd || !existing.cwd || existing.cwd === cwd)) {
+      && (!cwd || !existing.cwd || existing.cwd === probeCwd)) {
       return existing.commands;
     }
     if (inflight.has(provider)) return inflight.get(provider);
@@ -552,18 +625,22 @@ export function createNativeCommandsRegistry({
       try {
         let found = null;
         if (typeof probeOverride === 'function') {
-          found = await probeOverride(provider, { cwd, profileDir });
+          found = await probeOverride(provider, { cwd: probeCwd, requestedCwd: cwd, profileDir });
         } else if (provider === 'antigravity') {
-          found = await probeAgyCommands({ cwd, profileDir, spawnImpl });
+          found = await probeAgyCommands({ cwd: probeCwd, profileDir, spawnImpl });
         } else if (provider === 'claude') {
-          found = await probeClaudeCommands({ cwd, profileDir, spawnImpl });
+          found = await probeClaudeCommands({ cwd: probeCwd, profileDir, spawnImpl });
         } else if (provider === 'codex') {
-          found = await probeCodexCommands({ cwd, profileDir, spawnImpl });
+          found = await probeCodexCommands({ cwd: probeCwd, profileDir, spawnImpl });
         } else if (provider === 'grok') {
-          found = await probeGrokCommands({ cwd, profileDir, spawnImpl });
+          found = await probeGrokCommands({ cwd: probeCwd, profileDir, spawnImpl });
         }
-        const merged = mergeWithBaseline(provider, found);
-        cache.set(provider, { commands: merged, probedAt: new Date().toISOString(), cwd: cwd || null });
+        const hasFound = Array.isArray(found) && found.length > 0;
+        const hadLive = Array.isArray(existing?.commands) && existing.commands.some((c) => c.source === 'live');
+        const merged = (!hasFound && hadLive)
+          ? existing.commands
+          : mergeWithBaseline(provider, found);
+        cache.set(provider, { commands: merged, probedAt: new Date().toISOString(), cwd: probeCwd });
         return merged;
       } catch {
         return existing?.commands || mergeWithBaseline(provider, []);
@@ -576,13 +653,15 @@ export function createNativeCommandsRegistry({
   }
 
   function triggerBackgroundRefresh({ cwd = null, provider = null } = {}) {
-    const targets = provider && NATIVE_CLI_PROVIDERS.includes(provider) ? [provider] : NATIVE_CLI_PROVIDERS;
+    const normProv = provider ? normalizeNativeCliProvider(provider) : null;
+    const targets = normProv && NATIVE_CLI_PROVIDERS.includes(normProv) ? [normProv] : NATIVE_CLI_PROVIDERS;
     for (const p of targets) {
       void refreshProvider(p, { cwd, force: false });
     }
   }
 
-  function resolveForProvider(provider, rawText) {
+  function resolveForProvider(rawProvider, rawText) {
+    const provider = normalizeNativeCliProvider(rawProvider);
     const parsed = parseNativeSlashInvocation(rawText);
     if (!parsed || parsed.empty) return null;
     const cmds = getCommands(provider);

@@ -28,9 +28,9 @@ export const OUTPUT_KEYS = Object.freeze({
   vault_fill_card: ['ok', 'code', 'site', 'ref', 'field', 'filled', 'submitted', 'detail', 'next_action', 'labels', 'choices'],
   vault_card_inventory: ['ok','code','detail','providerId'],
   vault_list: ['cardInventory', 'cards', 'ok', 'code', 'readable', 'detail', 'sites', 'requested_site', 'labels', 'next_action'],
-  vault_login_status: ['ok', 'code', 'site', 'requested_site', 'candidate_sites', 'label', 'labels', 'choices', 'has', 'stored', 'probe', 'page_state', 'page_title', 'prompt_excerpt', 'recovery_options', 'results', 'next_action', 'detail'],
-  vault_sign_in: ['ok', 'code', 'site', 'requested_site', 'candidate_sites', 'label', 'labels', 'choices', 'state', 'via', 'auth_resolution', 'needs', 'window_opened', 'window_id', 'display', 'page', 'page_title', 'prompt_excerpt', 'recovery_options', 'passkey_pending', 'capture', 'login_captured', 'next_action', 'next_call', 'detail'],
-  vault_ensure_auth: ['ok', 'code', 'site', 'requested_site', 'candidate_sites', 'target_url', 'matched', 'probed', 'label', 'labels', 'choices', 'state', 'via', 'auth_resolution', 'needs', 'has', 'session_captured', 'consent_policy_active', 'steps', 'window_opened', 'window_id', 'display', 'page', 'page_title', 'prompt_excerpt', 'recovery_options', 'passkey_pending', 'person_capture', 'capture', 'login_captured', 'profile_dir', 'contains', 'next_action', 'next_call', 'detail'],
+  vault_login_status: ['ok', 'code', 'site', 'requested_site', 'candidate_sites', 'label', 'labels', 'choices', 'has', 'stored', 'preferred_method', 'last_successful_method', 'probe', 'page_state', 'page_title', 'prompt_excerpt', 'recovery_options', 'results', 'next_action', 'detail'],
+  vault_sign_in: ['ok', 'code', 'site', 'requested_site', 'candidate_sites', 'label', 'labels', 'choices', 'state', 'via', 'preferred_method', 'last_successful_method', 'auth_resolution', 'needs', 'window_opened', 'window_id', 'display', 'page', 'page_title', 'prompt_excerpt', 'recovery_options', 'passkey_pending', 'capture', 'login_captured', 'next_action', 'next_call', 'detail'],
+  vault_ensure_auth: ['ok', 'code', 'site', 'requested_site', 'candidate_sites', 'target_url', 'matched', 'probed', 'label', 'labels', 'choices', 'state', 'via', 'preferred_method', 'last_successful_method', 'auth_resolution', 'needs', 'has', 'session_captured', 'consent_policy_active', 'steps', 'window_opened', 'window_id', 'display', 'page', 'page_title', 'prompt_excerpt', 'recovery_options', 'passkey_pending', 'person_capture', 'capture', 'login_captured', 'profile_dir', 'contains', 'next_action', 'next_call', 'detail'],
   vault_fill: ['ok', 'code', 'site', 'requested_site', 'candidate_sites', 'label', 'labels', 'choices', 'field', 'filled', 'submitted', 'next_action', 'next_call', 'detail'],
   vault_export_profile: ['ok', 'code', 'site', 'requested_site', 'candidate_sites', 'label', 'labels', 'choices', 'state', 'auth_resolution', 'needs', 'window_opened', 'window_id', 'display', 'page_title', 'prompt_excerpt', 'recovery_options', 'passkey_pending', 'profile_dir', 'contains', 'next_action', 'detail'],
   vault_capture: ['ok', 'code', 'results', 'next_action', 'detail'],
@@ -173,6 +173,18 @@ export function shapeOk(tool, result) {
     const validRecovery = new Set(['passkey', 'password', 'totp', 'sms', 'email', 'push']);
     if (!Array.isArray(result.recovery_options) || result.recovery_options.some(v => typeof v !== 'string' || !validRecovery.has(v))) return false;
   }
+  const validAuthMethods = new Set(['session', 'passkey', 'password', 'sso']);
+  if (result.preferred_method !== undefined && (typeof result.preferred_method !== 'string' || !validAuthMethods.has(result.preferred_method))) return false;
+  if (result.last_successful_method !== undefined && (typeof result.last_successful_method !== 'string' || !validAuthMethods.has(result.last_successful_method))) return false;
+  if (Array.isArray(result.sites)) {
+    for (const s of result.sites) {
+      if (!Array.isArray(s?.accounts)) continue;
+      for (const a of s.accounts) {
+        if (a?.preferred_method !== undefined && (typeof a.preferred_method !== 'string' || !validAuthMethods.has(a.preferred_method))) return false;
+        if (a?.last_successful_method !== undefined && (typeof a.last_successful_method !== 'string' || !validAuthMethods.has(a.last_successful_method))) return false;
+      }
+    }
+  }
   if (result.passkey_pending !== undefined) {
     const p = result.passkey_pending;
     if (!p || typeof p !== 'object' || Array.isArray(p)
@@ -196,7 +208,7 @@ export function guardOutput(tool, result, secrets, labels = new Set()) {
 // The fixed-shape guard still executes first; planted values remain refused.
 export const findCardLeakKeysHardened = true;
 export function findCardLeak(result, secrets) {
-  const protocolKeys = new Set([...Object.values(OUTPUT_KEYS).flat(), 'accounts', 'in_scope', 'session_verified', 'kind', 'arguments', 'tool', 'account', 'device', 'relayConnected', 'inlineChatBanner', 'ref', 'has', 'label_from', 'status', 'matched']);
+  const protocolKeys = new Set([...Object.values(OUTPUT_KEYS).flat(), 'accounts', 'in_scope', 'session_verified', 'pending_login', 'preferred_method', 'last_successful_method', 'kind', 'arguments', 'tool', 'account', 'device', 'relayConnected', 'inlineChatBanner', 'ref', 'has', 'label_from', 'status', 'matched']);
   const prepared = [...secrets].filter(s => typeof s === 'string' && s.length >= 3).map(s => ({ raw: s.toLowerCase(), encoded: encodeURIComponent(s).toLowerCase(), isPan: /^[0-9]{12,19}$/.test(s) }));
   const panOnly = prepared.filter(s => s.isPan);
   const matchAny = (text, list) => list.some(s => text.includes(s.raw) || text.includes(s.encoded) || encodeURIComponent(text).includes(s.encoded));

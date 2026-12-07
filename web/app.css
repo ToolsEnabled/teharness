@@ -3676,6 +3676,20 @@ html[data-te-theme="light"] .modal-backdrop { background: rgba(12, 12, 14, 0.32)
   border-radius: 16px;
   box-shadow: var(--shadow-modal);
 }
+.change-confirmation {
+  width: min(460px, calc(100% - 32px));
+  padding: 0;
+  color: var(--text);
+}
+.change-confirmation::backdrop { background: rgba(5, 5, 6, 0.65); }
+.change-confirmation .modal-head h2 { overflow-wrap: anywhere; }
+#change-confirmation-warnings {
+  margin: 0;
+  padding-inline-start: 20px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+#change-confirmation-warnings li + li { margin-top: 8px; }
 .telogins-modal-card { width: min(620px, 100%); }
 .shortcuts-modal-card { width: min(480px, 100%); }
 .palette-card { width: min(520px, 100%); }
@@ -4590,6 +4604,57 @@ button.workspace-row { cursor: pointer; }
 .chat-computer-open-btn:hover {
   background: rgba(16, 185, 129, .24);
 }
+.chat-computer-dock {
+  margin: .45rem 1rem .25rem;
+  border: 1px solid rgba(16, 185, 129, .42);
+  border-radius: 12px;
+  background: rgba(12, 19, 30, .94);
+  overflow: hidden;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .28);
+  flex-shrink: 0;
+}
+.chat-computer-dock-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem;
+  padding: .42rem .72rem;
+  border-bottom: 1px solid rgba(148, 163, 184, .18);
+  background: rgba(16, 185, 129, .1);
+  font-size: .78rem;
+}
+.chat-computer-dock-title {
+  font-weight: 600;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
+}
+.chat-computer-dock-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+}
+.chat-computer-dock-btn {
+  padding: .24rem .6rem;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, .32);
+  background: rgba(15, 23, 42, .65);
+  color: var(--text);
+  font-size: .74rem;
+  cursor: pointer;
+}
+.chat-computer-dock-btn:hover {
+  border-color: rgba(16, 185, 129, .55);
+}
+.chat-computer-dock-frame {
+  display: block;
+  width: 100%;
+  height: min(46vh, 460px);
+  min-height: 280px;
+  border: 0;
+  background: #142230;
+}
 
 /* /accounts usage window toggle (7d default, 5h optional) */
 .tl-window-pills { margin-left: auto; }
@@ -4883,3 +4948,31 @@ button.workspace-row { cursor: pointer; }
 .chat-inline-cards { display: contents; }
 .chat-login-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: .75rem; align-items: start; }
 .chat-login-choices > * { min-width: 0; }
+
+/* Getting Started empty-chat walkthrough & /add-cli picker */
+.getting-started-card {
+  max-width: 560px;
+  text-align: left;
+}
+.getting-started-steps {
+  margin: 4px 0 12px 18px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.add-cli-item .resume-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.add-cli-item .resume-item-head button {
+  margin-left: auto;
+}
+.add-cli-path {
+  margin-top: 4px;
+  word-break: break-all;
+}

@@ -4,18 +4,21 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { probeMicroVmHost, readIsolationRegistry } from '../server/lib/workspace-microvm.mjs';
+import { probeComputerMicroVmHost } from '../server/lib/computer-card-microvm.mjs';
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
 import { hubAuthHeaders } from '../server/lib/operator-auth.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BUILDER_SCRIPT = path.resolve(__dirname, '../server/vendor/microvm/build-microvm-image.sh');
+const COMPUTER_BUILDER_SCRIPT = path.resolve(__dirname, '../server/vendor/microvm/build-computer-microvm-image.sh');
 
 function printUsage() {
   console.log(`Usage:
   teharness microvm status [--url <http-url>] [--state-dir <dir>] [--json]
   teharness microvm build-image [--out <dir>] [--kernel <vmlinuz>] [--initrd <initrd>]
+  teharness microvm build-computer-image [--out <dir>] [--kernel <vmlinuz>] [--browser <path>]
 
-Manage TEHarness Tier-3 (KVM + guest-side LUKS2) MicroVM guest images and check host readiness.`);
+Manage TEHarness KVM MicroVM guest images (workspace LUKS2 + Computer Card browser) and check host readiness.`);
 }
 
 export async function runMicroVmCommand(argv = []) {
@@ -37,7 +40,10 @@ export async function runMicroVmCommand(argv = []) {
     }
 
     let hubInfo = null;
-    const probeUrls = url ? [url] : [process.env.TEHARNESS_PORT ? `http://127.0.0.1:${process.env.TEHARNESS_PORT}` : 'http://127.0.0.1:45280'];
+    const envHubUrl = process.env.TEHARNESS_HUB_URL || process.env.TEHARNESS_URL || '';
+    const probeUrls = url
+      ? [url]
+      : [envHubUrl ? envHubUrl.replace(/\/+$/, '') : (process.env.TEHARNESS_PORT ? `http://127.0.0.1:${process.env.TEHARNESS_PORT}` : 'http://127.0.0.1:45280')];
     for (const candidate of probeUrls) {
       try {
         const res = await fetch(`${candidate.replace(/\/+$/, '')}/api/workspaces/isolation-host`, {
@@ -55,6 +61,7 @@ export async function runMicroVmCommand(argv = []) {
     }
 
     const host = hubInfo?.host || probeMicroVmHost(process.env, stateDir);
+    const computerCardHost = hubInfo?.computerCardHost || probeComputerMicroVmHost(process.env, stateDir, { verifyDigests: false });
     let registry = hubInfo?.registry || { version: 1, workspaces: {} };
     if (!hubInfo) {
       try { registry = readIsolationRegistry(stateDir); } catch {}
@@ -66,6 +73,7 @@ export async function runMicroVmCommand(argv = []) {
       microVmMode: hubInfo ? Boolean(hubInfo.microVmMode) : null,
       stateDir,
       host,
+      computerCardHost,
       registry,
       runningVms,
     };
@@ -83,6 +91,7 @@ export async function runMicroVmCommand(argv = []) {
     console.log(`  Hardware AES:  ${host.hardwareAes ? 'yes' : 'no'} | Confidential RAM (SEV-SNP/TDX): ${host.confidentialRamSupported ? 'yes' : 'no'}`);
     console.log(`  Guest image:   ${host.guestImageReady ? `ready (${host.guestImage.kernelVersion || 'verified'} @ ${host.guestImage.dir})` : 'not built (run: teharness microvm build-image)'}`);
     console.log(`  MicroVM ready: ${host.readyForMicroVmLuks2 ? 'YES' : 'NO'}`);
+    console.log(`  Computer Card MicroVM: ${computerCardHost.ready ? `YES (${computerCardHost.browser?.binary || 'browser'} + ${computerCardHost.vncServer || 'vnc'} @ ${computerCardHost.imageDir})` : 'NO (run: teharness microvm build-computer-image)'}`);
     if (hubInfo) {
       console.log(`  Live hub:      ${hubInfo.url} (microVmMode=${hubInfo.microVmMode ? 'on' : 'off'}, runningVms=${runningVms.length})`);
       for (const vm of runningVms) {
@@ -111,5 +120,24 @@ export async function runMicroVmCommand(argv = []) {
     return res.status ?? 1;
   }
 
-  throw new Error(`Unknown microvm subcommand "${sub}". Use "status" or "build-image".`);
+  if (sub === 'build-computer-image') {
+    if (!fs.existsSync(COMPUTER_BUILDER_SCRIPT)) {
+      throw new Error(`Bundled Computer Card MicroVM image builder not found: ${COMPUTER_BUILDER_SCRIPT}`);
+    }
+    const passArgs = argv.slice(1);
+    const hasOut = passArgs.some((a) => a === '--out') || (passArgs[0] && !passArgs[0].startsWith('-'));
+    const env = { ...process.env };
+    if (!hasOut && !env.TEHARNESS_MICROVM_IMAGE_DIR) {
+      env.TEHARNESS_MICROVM_IMAGE_DIR = path.join(resolveHarnessStateDir(), 'microvm-images');
+    }
+    const res = spawnSync('bash', [COMPUTER_BUILDER_SCRIPT, ...passArgs], {
+      stdio: 'inherit',
+      env,
+      windowsHide: true,
+    });
+    if (res.error) throw res.error;
+    return res.status ?? 1;
+  }
+
+  throw new Error(`Unknown microvm subcommand "${sub}". Use "status", "build-image", or "build-computer-image".`);
 }

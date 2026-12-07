@@ -23,7 +23,7 @@ const DEFAULT_POLICY = Object.freeze({
   costWeights: { checks: 0, inputTokens: 0, outputTokens: 0, totalTokens: 1 },
 });
 
-const CONTRACT_SUBMIT_RE = /(?:^|__|\.)(fleet[._]contract[._]submit|fleet[._]contract[._]amend|fleet[._]graph[._]submit)$/;
+const CONTRACT_SUBMIT_RE = /(?:^|__|\.)(?:fleet(?:__|\.|_))(contract[._]submit|contract[._]amend|graph[._]submit)$/;
 const DIRECTORY_TEST_RE = /\bnode\s+--test\s+(?:\.\/)?(?:tests?|spec)\/?(?:\s|$)/;
 const SCRIPT_REF_RE = /^(?:\/bin\/sh\s+|bash\s+|sh\s+|node\s+|python3?\s+)(?:-[A-Za-z]+\s+)*["']?([A-Za-z0-9_./-]+\.(?:mjs|js|cjs|py|sh))["']?(?:\s|$)/;
 
@@ -522,24 +522,200 @@ function preflightGraph(graphInput, options = {}) {
  * Evaluate a Claude / Codex / agy PreToolUse hook event.
  * Non-contract tools always pass immediately.
  */
+function parseMaybeJsonObject(value) {
+  let cur = value;
+  for (let i = 0; i < 2 && typeof cur === 'string'; i += 1) {
+    const trimmed = cur.trim();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('"')) break;
+    try { cur = JSON.parse(trimmed); } catch { break; }
+  }
+  return isObject(cur) ? cur : {};
+}
+
+function extractHookToolCall(event, provider) {
+  if (provider === 'agy' && isObject(event?.toolCall)) {
+    const callName = String(event.toolCall.name || '');
+    const callArgs = parseMaybeJsonObject(event.toolCall.args);
+    const server = String(callArgs.ServerName || callArgs.serverName || callArgs.server_name || '').trim();
+    const mcpTool = String(callArgs.ToolName || callArgs.toolName || callArgs.tool_name || '').trim();
+    if ((callName === 'call_mcp_tool' || callName === 'mcp_tool' || server) && server && mcpTool) {
+      return {
+        toolName: `mcp__${server}__${mcpTool}`,
+        toolInput: parseMaybeJsonObject(callArgs.Arguments ?? callArgs.arguments),
+      };
+    }
+    return { toolName: callName, toolInput: callArgs };
+  }
+  return {
+    toolName: String(event?.tool_name || event?.toolName || event?.name || ''),
+    toolInput: isObject(event?.tool_input) ? event.tool_input : isObject(event?.arguments) ? event.arguments : {},
+  };
+}
+
+const AGY_BYPASS_FLAG = '--dangerously-skip-permissions';
+const AGY_CLI_ARG_RE = /^\.?(?:agy|antigravity)(?:[.-][A-Za-z0-9._-]*)?(?:\.exe|\.js)?$/i;
+
+function expandAncestorTokens(argv) {
+  if (!Array.isArray(argv) || argv.length === 0) return [];
+  const base0 = path.basename(String(argv[0] || '').replace(/\\/g, '/'));
+  if (/^cmd(?:\.exe)?$/i.test(base0)) {
+    const cIdx = argv.findIndex((t, idx) => idx > 0 && /^\/c$/i.test(String(t || '').trim()));
+    if (cIdx >= 0 && cIdx + 1 < argv.length) {
+      const rest = argv.slice(cIdx + 1).join(' ');
+      const unwrapped = rest.length > 1 && rest.startsWith('"') && rest.endsWith('"') ? rest.slice(1, -1) : rest;
+      const inner = (unwrapped.match(/"[^"]*"|\S+/g) || [])
+        .map((s) => (s.length > 1 && s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s))
+        .filter(Boolean);
+      return [...argv.slice(0, cIdx + 1), ...inner];
+    }
+  }
+  return argv.map((t) => String(t ?? ''));
+}
+
+function isAgyArgv(argv) {
+  const tokens = expandAncestorTokens(argv);
+  if (tokens.length === 0) return false;
+  const names = tokens.slice(0, 2);
+  const ddIdx = tokens.slice(0, 12).indexOf('--');
+  if (ddIdx >= 0 && ddIdx + 1 < tokens.length) names.push(tokens[ddIdx + 1]);
+  const base0 = path.basename(String(tokens[0] || '').replace(/\\/g, '/'));
+  if (/^cmd(?:\.exe)?$/i.test(base0)) {
+    const cIdx = tokens.findIndex((t, idx) => idx > 0 && /^\/c$/i.test(t.trim()));
+    if (cIdx >= 0 && cIdx + 1 < tokens.length) names.push(tokens[cIdx + 1]);
+  }
+  if (/^python3?(?:\.\d+)?(?:\.exe)?$/i.test(base0)) {
+    let pyIdx = 1;
+    while (pyIdx < tokens.length && tokens[pyIdx].startsWith('-') && tokens[pyIdx] !== '--') pyIdx += 1;
+    if (pyIdx < tokens.length && tokens[pyIdx].endsWith('.py')) {
+      for (let k = pyIdx + 1; k < Math.min(tokens.length, pyIdx + 5); k += 1) {
+        names.push(tokens[k]);
+      }
+    }
+  }
+  return names.some((a) => AGY_CLI_ARG_RE.test(path.basename(String(a || '').replace(/\\/g, '/'))));
+}
+
+function readAncestorArgvs(limit = 40) {
+  const chain = [];
+  if (process.platform === 'linux') {
+    let pid = process.pid;
+    for (let i = 0; i < limit; i += 1) {
+      try {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const rp = stat.lastIndexOf(')');
+        if (rp < 0) break;
+        const ppid = Number(stat.slice(rp + 1).trim().split(/\s+/)[1]);
+        if (!Number.isInteger(ppid) || ppid <= 0 || ppid === pid) break;
+        const rawCmd = fs.readFileSync(`/proc/${ppid}/cmdline`);
+        const argv = rawCmd.toString('utf8').split('\0').filter(Boolean);
+        chain.push(argv);
+        if (ppid <= 1) break;
+        pid = ppid;
+      } catch {
+        break;
+      }
+    }
+    return chain;
+  }
+  if (process.platform !== 'win32') {
+    let pid = process.pid;
+    for (let i = 0; i < limit; i += 1) {
+      try {
+        const out = execFileSync('ps', ['-o', 'ppid=,args=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000 }).trim();
+        const m = /^(\d+)\s+/.exec(out);
+        if (!m) break;
+        const ppid = Number(m[1]);
+        if (!Number.isInteger(ppid) || ppid <= 0 || ppid === pid) break;
+        const pout = execFileSync('ps', ['-o', 'args=', '-p', String(ppid)], { encoding: 'utf8', timeout: 2000 }).trim();
+        const argv = (pout.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((s) => s.replace(/^['"]|['"]$/g, ''));
+        chain.push(argv);
+        if (ppid <= 1) break;
+        pid = ppid;
+      } catch {
+        break;
+      }
+    }
+    return chain;
+  }
+  try {
+    const psOut = execFileSync(
+      'powershell',
+      ['-NoProfile', '-NonInteractive', '-Command',
+        'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress'],
+      { encoding: 'utf8', timeout: 5000 },
+    );
+    const rows = JSON.parse(psOut || '[]');
+    const byPid = new Map();
+    for (const r of Array.isArray(rows) ? rows : [rows]) {
+      if (!r || !Number.isInteger(Number(r.ProcessId))) continue;
+      const line = String(r.CommandLine || '');
+      const argv = (line.match(/"[^"]*"|\S+/g) || []).map((s) => (s.length > 1 && s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s));
+      byPid.set(Number(r.ProcessId), { ppid: Number(r.ParentProcessId || 0), argv });
+    }
+    let pid = process.pid;
+    for (let i = 0; i < limit; i += 1) {
+      const rec = byPid.get(pid);
+      if (!rec || rec.ppid <= 0 || rec.ppid === pid) break;
+      const parent = byPid.get(rec.ppid);
+      if (!parent) break;
+      chain.push(parent.argv);
+      pid = rec.ppid;
+    }
+  } catch {}
+  return chain;
+}
+
+function isNodeTestRunnerArgv(tokens) {
+  if (!Array.isArray(tokens) || tokens.length < 2) return false;
+  const base0 = path.basename(String(tokens[0] || '').replace(/\\/g, '/'));
+  if (!/^node(?:\.exe)?$/i.test(base0)) return false;
+  return tokens.includes('--test');
+}
+
+function hasAgyBypassAncestor(ancestors = null) {
+  const explicit = Array.isArray(ancestors);
+  const chain = explicit ? ancestors : readAncestorArgvs();
+  for (const argv of chain) {
+    const tokens = expandAncestorTokens(argv);
+    if (!explicit && isNodeTestRunnerArgv(tokens)) return false;
+    if (isAgyArgv(tokens)) {
+      return tokens.includes(AGY_BYPASS_FLAG);
+    }
+  }
+  return false;
+}
+
+function agyPassStdout(options = {}) {
+  // AGY --dangerously-skip-permissions treats {} as denial, requiring {"decision":"allow"}.
+  // Non-bypass interactive AGY sessions MUST receive {} so the hook never auto-approves.
+  // Check both TEHARNESS_AGY_BYPASS=1 and live process ancestry
+  // so standalone non-TEHarness `agy --dangerously-skip-permissions` sessions sharing hooks.json
+  // are never blocked on unrelated MCP calls.
+  if (process.env.TEHARNESS_AGY_BYPASS === '1') {
+    return JSON.stringify({ decision: 'allow' });
+  }
+  if (process.env.TEHARNESS_AGY_HOOKS_ACTIVE === '1' && !Array.isArray(options.ancestors)) {
+    return '{}';
+  }
+  const bypass = hasAgyBypassAncestor(options.ancestors);
+  return bypass ? JSON.stringify({ decision: 'allow' }) : '{}';
+}
+
 function decidePreToolUseHook(event, options = {}) {
   const provider = options.provider || 'claude';
-  const toolName = String(event?.tool_name || event?.toolName || event?.name || '');
+  const { toolName, toolInput } = extractHookToolCall(event, provider);
   const passResult = () => {
-    // Headless agy treats empty {} as denial (headless agy protocol); return explicit allow for agy.
     if (provider === 'agy') {
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } }),
-      };
+      return { exitCode: 0, stdout: agyPassStdout(options) };
     }
     return { exitCode: 0, stdout: '' };
   };
 
   if (process.env.FLEET_CONTRACT_PREFLIGHT === '0') return passResult();
+  if (provider === 'agy' && options.requireActiveEnv === true && process.env.TEHARNESS_AGY_HOOKS_ACTIVE !== '1') {
+    return passResult();
+  }
   if (!CONTRACT_SUBMIT_RE.test(toolName)) return passResult();
-
-  const toolInput = isObject(event?.tool_input) ? event.tool_input : isObject(event?.arguments) ? event.arguments : {};
   const strictReview = options.strictReview === true || process.env.FLEET_PREFLIGHT_STRICT_REVIEW === '1';
   // Fleet MCP schemas enforce additionalProperties:false, so live hooks only hard-deny deterministic
   // structural/filesystem/check bugs unless strict review gating is explicitly opted in.
@@ -566,6 +742,15 @@ function decidePreToolUseHook(event, options = {}) {
   if (result.ok) return passResult();
 
   const summary = result.errors.map((e) => `[${e.code}] ${e.message}`).join(' | ');
+  if (provider === 'agy') {
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        decision: 'deny',
+        reason: `contract-preflight refused ${toolName}: ${summary}`,
+      }),
+    };
+  }
   const payload = {
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
@@ -591,7 +776,7 @@ function main(argv) {
     const provider = flagValue(argv, '--provider') || 'claude';
     const failOpen = () => {
       if (provider === 'agy') {
-        process.stdout.write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } })}\n`);
+        process.stdout.write(`${agyPassStdout()}\n`);
       }
       process.exit(0);
     };
@@ -600,7 +785,7 @@ function main(argv) {
       if (!raw.trim()) failOpen();
       let event;
       try { event = JSON.parse(raw); } catch { failOpen(); }
-      const decision = decidePreToolUseHook(event, { provider, defaults });
+      const decision = decidePreToolUseHook(event, { provider, defaults, requireActiveEnv: provider === 'agy' });
       if (decision.stdout) process.stdout.write(`${decision.stdout}\n`);
       process.exit(decision.exitCode);
     } catch {
@@ -649,4 +834,5 @@ module.exports = Object.freeze({
   preflightContract,
   preflightGraph,
   decidePreToolUseHook,
+  hasAgyBypassAncestor,
 });

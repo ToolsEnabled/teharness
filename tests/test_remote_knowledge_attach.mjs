@@ -219,3 +219,90 @@ test('local leads in a host-mode workspace get the host store when no operator K
   const cat2 = bridge.ensureLeadMcpCatalog({ leadId: 'lead-host2', provider: 'claude', cwd: dir, mode: 'ACT', knowledgeScope: scope, workspaceId: 'ws-personal' });
   assert.equal(JSON.parse(fs.readFileSync(cat2.catalogPath, 'utf8')).mcpServers.knowledge.command, 'owner-knowledge');
 });
+
+test('detached mux tolerates >2s startup under CPU load and retries once on transient first-attempt exit', async (t) => {
+  const dir = tmpdir(t);
+  const broker = await startBroker(t);
+  const built = isolatedCatalog(dir);
+
+  // 1. Slow startup (>2000ms, previously killed by hardcoded 2000ms timer!) now succeeds cleanly
+  const slowScript = path.join(dir, 'slow-mux.mjs');
+  fs.writeFileSync(slowScript, `
+setTimeout(() => {
+  process.stdout.write('{"ready":true}\\n');
+  setInterval(() => {}, 10000);
+}, 2200);
+`);
+  const trSlow = createGuestWorkTransport({
+    brokerUrl: broker.url,
+    tokenFile: tokenFile(dir),
+    script: slowScript,
+    muxReadyTimeoutMs: 5000,
+  });
+  const okSlow = await trSlow.ensureWorkerMcpMux(PAIR, {
+    runId: 'wrun_11111111111111111111',
+    workerMcpCatalog: built.catalog,
+    workerMcpScope: built.scope,
+    detachedWorkerMux: true,
+  });
+  assert.equal(okSlow.ok, true, JSON.stringify(okSlow));
+  trSlow.stopWorkerMcpMux({ runId: 'wrun_11111111111111111111', pid: okSlow.pid });
+
+  // 2. First attempt exits transiently (device_unavailable), second attempt succeeds via single bounded retry
+  const marker = path.join(dir, 'attempt-count.txt');
+  const flakyScript = path.join(dir, 'flaky-mux.mjs');
+  fs.writeFileSync(flakyScript, `
+import fs from 'node:fs';
+const f = ${JSON.stringify(marker)};
+const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) + 1 : 1;
+fs.writeFileSync(f, String(n));
+if (n === 1) {
+  process.stderr.write('device_reconnected\\n');
+  process.exit(1);
+}
+process.stdout.write('{"ready":true}\\n');
+setInterval(() => {}, 10000);
+`);
+  const trFlaky = createGuestWorkTransport({
+    brokerUrl: broker.url,
+    tokenFile: tokenFile(dir),
+    script: flakyScript,
+    muxReadyTimeoutMs: 4000,
+  });
+  const okFlaky = await trFlaky.ensureWorkerMcpMux(PAIR, {
+    runId: 'wrun_22222222222222222222',
+    workerMcpCatalog: built.catalog,
+    workerMcpScope: built.scope,
+    detachedWorkerMux: true,
+  });
+  assert.equal(okFlaky.ok, true, JSON.stringify(okFlaky));
+  assert.equal(fs.readFileSync(marker, 'utf8'), '2', 'should have succeeded on retry #2');
+  trFlaky.stopWorkerMcpMux({ runId: 'wrun_22222222222222222222', pid: okFlaky.pid });
+
+  // 3. Permanent non-retryable broker error fails fast on attempt #1
+  const permMarker = path.join(dir, 'perm-count.txt');
+  const permScript = path.join(dir, 'perm-mux.mjs');
+  fs.writeFileSync(permScript, `
+import fs from 'node:fs';
+const f = ${JSON.stringify(permMarker)};
+const n = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) + 1 : 1;
+fs.writeFileSync(f, String(n));
+process.stderr.write('device_revoked\\n');
+process.exit(1);
+`);
+  const trPerm = createGuestWorkTransport({
+    brokerUrl: broker.url,
+    tokenFile: tokenFile(dir),
+    script: permScript,
+    muxReadyTimeoutMs: 4000,
+  });
+  const failPerm = await trPerm.ensureWorkerMcpMux(PAIR, {
+    runId: 'wrun_33333333333333333333',
+    workerMcpCatalog: built.catalog,
+    workerMcpScope: built.scope,
+    detachedWorkerMux: true,
+  });
+  assert.equal(failPerm.ok, false);
+  assert.equal(failPerm.reason, 'mcp_mux_not_ready');
+  assert.equal(fs.readFileSync(permMarker, 'utf8'), '1', 'non-retryable error must not retry');
+});
