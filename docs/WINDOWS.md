@@ -2,11 +2,11 @@
 
 ## Install with npm
 
-Install the official Windows x64 LTS version of Node.js with npm. In PowerShell, open the folder containing your TEHarness release tarball and run the following commands. Use the filename for your release.
+Install Node.js 24 LTS for Windows x64 with npm. In PowerShell, run the following commands to install TEHarness 0.3.1 directly from GitHub Releases.
 
 ```powershell
 node --version
-npm.cmd install --global .\toolsenabled-teharness-0.1.0.tgz
+npm.cmd install --global https://github.com/ToolsEnabled/teharness/releases/download/v0.3.1/toolsenabled-teharness-0.3.1.tgz
 teharness.cmd --version
 teharness.cmd serve --live --host 127.0.0.1
 ```

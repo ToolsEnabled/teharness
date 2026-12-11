@@ -33,7 +33,7 @@ teharness
 brew install toolsenabled/tap/teharness
 
 # Or via npm (macOS, Linux & Windows)
-npm install -g @toolsenabled/teharness
+npm install -g https://github.com/ToolsEnabled/teharness/releases/download/v0.3.1/toolsenabled-teharness-0.3.1.tgz
 teharness
 
 # Try the safe preview sandbox first (seeded demo leads, zero CLI quota spend)
@@ -49,7 +49,7 @@ Direct standalone downloads (with `SHA256SUMS.txt`) are also available for **mac
 - **One-Shot Scripting:** `teharness run "Summarize uncommitted changes" --live` executes a single turn against a running or ephemeral hub (auto-spawning a lead if the hub has none) and prints the answer (supports `--url`, `--lead`, `--provider`, `--model`, `--mode`, `--effort`, `--live`, `--preview`, `--timeout`, `--json`).
 - **Windows x64:** Install the release tarball with `npm.cmd` and run `teharness.cmd`. See the [Windows install instructions](docs/WINDOWS.md).
 
-> **License & release status:** TEHarness (including bundled Fleet V6 runtime and TEVault) is source-available under [FSL-1.1-MIT](LICENSE) — free for individuals and companies to install, run, modify, and self-host, with a 2-year conversion to MIT; only competing commercial products or hosted services are restricted. Bundled ToolsEngine remains MIT. Staged locally (verified via `scripts/stage-release.sh` and `scripts/release-preflight.sh`) and ready for release.
+> **License & release status:** TEHarness (including bundled Fleet V6 runtime and TEVault) is source-available under [FSL-1.1-MIT](LICENSE) — free for individuals and companies to install, run, modify, and self-host, with a 2-year conversion to MIT; only competing commercial products or hosted services are restricted. Bundled ToolsEngine remains MIT. Find signed Windows launchers, standalone archives, and checksums in [GitHub Releases](https://github.com/ToolsEnabled/teharness/releases).
 
 ---
 
