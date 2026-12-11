@@ -1,0 +1,49 @@
+name: Windows standalone release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (leave empty to test the installer default against the public update feed)'
+        required: false
+        type: string
+permissions: {}
+jobs:
+  install:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Verify the installer, install the public archive and run the CLI
+        shell: powershell
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Assert-Publisher([string]$File) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $File
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'ToolsEnabled, Inc.') {
+              throw "Invalid publisher or signature for $File ($($sig.Status))"
+            }
+          }
+          $site = 'https://toolsenabled.ai'
+          $version = $env:REQUESTED_VERSION
+          $options = @{}
+          if ($version) {
+            $options.Version = $version
+          } else {
+            $version = (Invoke-RestMethod "$site/download/teharness/latest.json").version
+          }
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected a release version' }
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          $prefix = Join-Path $env:RUNNER_TEMP 'TEHarness Standalone'
+          Invoke-WebRequest -UseBasicParsing "$site/install.ps1" -OutFile $scriptPath
+          Assert-Publisher $scriptPath
+          & $scriptPath -NoModifyPath -Prefix $prefix @options
+          $exe = Join-Path $prefix 'TEHarness.exe'
+          Assert-Publisher $exe
+          $actual = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or "$actual".Trim() -ne $version) {
+            throw "Expected $version, got $actual"
+          }
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw 'CLI help failed' }
+          Write-Host "Verified TEHarness $version"
