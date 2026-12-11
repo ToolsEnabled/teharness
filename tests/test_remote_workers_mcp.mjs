@@ -550,7 +550,8 @@ test('E2E: remote Connect ACT lead turn spawns and reads a delegated worker via 
     for (const s of broker.workSubmits) broker.completeContract(s.cid, 'CLEANUP');
     await srv.close();
     await broker.close();
-    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    // A final mux exit report can arrive during traversal. Async retries rescan the directory.
+    await fs.promises.rm(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     fs.rmSync(localWorkDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

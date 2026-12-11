@@ -90,7 +90,8 @@ async function hubWith(t, spawn, extra = {}) {
   });
   t.after(async () => {
     await hub.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    // A final Knowledge write can arrive during traversal. Async retries rescan the directory.
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   const { url } = await hub.listen();
   return { url, dir };
