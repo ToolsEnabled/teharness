@@ -299,7 +299,7 @@ test('runSelfUpdate handles git-checkout, up-to-date, --check, --force, homebrew
   assert.equal(forced.forced, true);
   assert.equal(spawned.length, 1);
   assert.equal(spawned[0].cmd, 'npm');
-  assert.deepEqual(spawned[0].args, ['install', '-g', '@toolsenabled/teharness@latest']);
+  assert.deepEqual(spawned[0].args, ['install', '-g', '@toolsenabled/teharness@0.3.0']);
   assert.equal(spawned[0].opts.shell, false);
 
   // Homebrew spawns `brew upgrade toolsenabled/tap/teharness` with shell: false.
@@ -320,6 +320,24 @@ test('runSelfUpdate handles git-checkout, up-to-date, --check, --force, homebrew
   assert.equal(spawned[1].cmd, 'brew');
   assert.deepEqual(spawned[1].args, ['upgrade', 'toolsenabled/tap/teharness']);
   assert.equal(spawned[1].opts.shell, false);
+
+  // A lagging registry must fail instead of silently reinstalling a stale dist-tag.
+  for (const platform of ['linux', 'win32']) {
+    let received;
+    await assert.rejects(runSelfUpdate({
+      currentVersion: '0.2.4',
+      packageRoot: npmRoot,
+      baseUrl: srv.baseUrl,
+      env: { TEHARNESS_INSTALL_KIND: 'npm' },
+      platform,
+      execImpl(cmd, args, opts) {
+        received = [cmd, ...args];
+        assert.equal(opts.shell, false);
+        return { status: args.at(-1) === '@toolsenabled/teharness@0.3.0' ? 1 : 0 };
+      },
+    }), /failed with exit code 1/);
+    assert.deepEqual(received.slice(-3), ['install', '-g', '@toolsenabled/teharness@0.3.0']);
+  }
 });
 
 test('standalone POSIX Mode 1: verifies install.sh SHA-256 before executing bash and fails closed on mismatch', async (t) => {

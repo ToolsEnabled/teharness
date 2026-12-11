@@ -157,6 +157,13 @@ function isPathInside(childPath, parentPath, platform) {
   return child === parent || child.startsWith(`${parent}/`);
 }
 
+function npmInstallCommand(platform, version) {
+  const args = ['install', '-g', `@toolsenabled/teharness@${version}`];
+  return platform === 'win32'
+    ? ['cmd.exe', '/d', '/s', '/c', 'npm.cmd', ...args]
+    : ['npm', ...args];
+}
+
 function safeRealpath(targetPath, fsImpl) {
   try {
     return fsImpl.realpathSync(targetPath);
@@ -191,9 +198,7 @@ export function detectInstallKind({
   const buildNpm = () => ({
     kind: 'npm',
     packageRoot: realRoot,
-    command: platform === 'win32'
-      ? ['cmd.exe', '/d', '/s', '/c', 'npm.cmd', 'install', '-g', '@toolsenabled/teharness@latest']
-      : ['npm', 'install', '-g', '@toolsenabled/teharness@latest'],
+    command: npmInstallCommand(platform, 'latest'),
   });
   const buildStandalone = (bundleRoot) => {
     const parentOfBundle = path.dirname(bundleRoot);
@@ -715,7 +720,10 @@ export async function runSelfUpdate({
   }
 
   if (installInfo.kind === 'homebrew' || installInfo.kind === 'npm') {
-    const [cmd, ...args] = installInfo.command;
+    // The registry's latest tag can lag the validated release feed.
+    const [cmd, ...args] = installInfo.kind === 'npm'
+      ? npmInstallCommand(platform, release.version)
+      : installInfo.command;
     const res = execImpl(cmd, args, { shell: false, stdio: quiet ? 'pipe' : 'inherit', env });
     if (res?.error) throw res.error;
     if (res?.status !== 0) {
