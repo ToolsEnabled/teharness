@@ -16,11 +16,19 @@ The bundled Fleet V6 hub requires Node.js 22.19 or later.
 # macOS (Apple Silicon & Intel) & Linux — zero-prerequisite standalone install (bundles Node 24.22.1, verifies SHA-256)
 curl -fsSL https://toolsenabled.ai/install.sh | sh
 teharness
+```
 
-# Windows (x64, PowerShell — zero-prerequisite standalone install, verifies SHA-256)
-irm https://toolsenabled.ai/install.ps1 | iex
+On Windows x64, run these commands in PowerShell. The first check verifies the installer signature. The installer then checks the archive’s SHA-256 hash.
+
+```powershell
+$p = Join-Path $env:TEMP ([guid]::NewGuid().ToString() + ".ps1")
+Invoke-WebRequest -UseBasicParsing https://toolsenabled.ai/install.ps1 -OutFile $p
+if ((Get-AuthenticodeSignature $p).Status -ne "Valid") { throw "Invalid installer signature" }
+& $p -Version 0.3.1
 teharness
+```
 
+```bash
 # Or via Homebrew (macOS / Linux)
 brew install toolsenabled/tap/teharness
 
