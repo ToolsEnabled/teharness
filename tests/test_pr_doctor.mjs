@@ -259,3 +259,112 @@ test('buildNpmCommand uses cmd.exe wrapper on win32 (CVE-2024-27980) and optiona
   assert.equal(withDeny.ok, false);
   assert.ok(withDeny.violations.some((v) => /external denylist policy match/.test(v)));
 });
+
+test('classifySensitiveAreas and checkDiffHygiene handle clean docs-only diffs and .github/CODEOWNERS', (t) => {
+  const dir = makeTempGitRepo(t);
+  fs.mkdirSync(path.join(dir, 'docs'), { recursive: true });
+  const docFile = path.join(dir, 'docs', 'onboarding-guide.md');
+  fs.writeFileSync(docFile, '# Contributor Guide\n\nRun `npm run pr:doctor` locally.\n', { mode: 0o644 });
+
+  const docsDiff = collectDiffSummary(dir);
+  const docsHygiene = checkDiffHygiene(dir, docsDiff, { platform: 'linux' });
+  assert.equal(docsHygiene.ok, true, JSON.stringify(docsHygiene.violations));
+  assert.equal(docsHygiene.filesChanged, 1);
+  assert.deepEqual(docsHygiene.sensitiveAreas, []);
+  assert.equal(docsHygiene.depFlagged, false);
+  assert.deepEqual(docsHygiene.violations, []);
+
+  const docsReport = runPrDoctor({ repoDir: dir, skipPack: true, skipTests: true, platform: 'linux' });
+  assert.equal(docsReport.ok, true, JSON.stringify(docsReport, null, 2));
+  assert.equal(docsReport.READY_FOR_OWNER_GATE, true);
+  assert.deepEqual(docsReport.blastRadius.sensitiveAreas, []);
+
+  fs.mkdirSync(path.join(dir, '.github'), { recursive: true });
+  const codeownersFile = path.join(dir, '.github', 'CODEOWNERS');
+  fs.writeFileSync(codeownersFile, '* @ToolsEnabled-Inc\n', { mode: 0o644 });
+
+  const govDiff = collectDiffSummary(dir);
+  const govHygiene = checkDiffHygiene(dir, govDiff, { platform: 'linux' });
+  assert.equal(govHygiene.ok, true, JSON.stringify(govHygiene.violations));
+  assert.equal(govHygiene.filesChanged, 2);
+  assert.deepEqual(govHygiene.sensitiveAreas.map((s) => ({ id: s.id, files: s.files })), [
+    { id: 'workflows', files: ['.github/CODEOWNERS'] },
+  ]);
+
+  // Anchored rule check: all 8 sensitive categories match exact prefixes while non-sensitive/nested lookalikes do not.
+  const allAreas = classifySensitiveAreas([
+    'docs/onboarding-guide.md',
+    'notes/.github/CODEOWNERS',
+    'tui/theme.mjs',
+    'server/lib/te-orch/client.mjs',
+    'server/lib/api-client.mjs',
+    'package.json',
+    '.github/CODEOWNERS',
+    'packaging/install.sh',
+    'scripts/pr-doctor.mjs',
+    'LICENSE',
+  ]);
+  assert.deepEqual(allAreas.map((s) => s.id), [
+    'tui-hero',
+    'te-orch-boundary',
+    'network-auth-update',
+    'package-manifest',
+    'workflows',
+    'packaging',
+    'scripts',
+    'security-legal',
+  ]);
+  assert.deepEqual(allAreas.find((s) => s.id === 'workflows').files, ['.github/CODEOWNERS']);
+  assert.deepEqual(classifySensitiveAreas(['docs/guide.md', 'README.md', 'tests/helper.mjs']), []);
+});
+
+test('checkDiffHygiene enforces zero-dependency lock, forbidden paths/extensions, private flag, and POSIX permissions', (t) => {
+  const dir = makeTempGitRepo(t);
+  const pkgPath = path.join(dir, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  pkg.optionalDependencies = { 'synthetic-opt': '^1.0.0' };
+  pkg.peerDependencies = { 'synthetic-peer': '^1.0.0' };
+  pkg.private = true;
+  fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', { mode: 0o644 });
+
+  fs.mkdirSync(path.join(dir, 'node_modules', 'synthetic-pkg'), { recursive: true });
+  const nmFile = path.join(dir, 'node_modules', 'synthetic-pkg', 'index.js');
+  fs.writeFileSync(nmFile, 'export const v = 1;\n', { mode: 0o644 });
+
+  const envFile = path.join(dir, '.env.local');
+  fs.writeFileSync(envFile, 'EXAMPLE=1\n', { mode: 0o644 });
+
+  const lockFile = path.join(dir, 'package-lock.json');
+  fs.writeFileSync(lockFile, '{"name":"fixture","lockfileVersion":3}\n', { mode: 0o644 });
+  if (process.platform !== 'win32') fs.chmodSync(lockFile, 0o600);
+
+  const dbFile = path.join(dir, 'cache.sqlite');
+  fs.writeFileSync(dbFile, 'placeholder\n', { mode: 0o644 });
+
+  execFileSync('git', ['add', '-f', 'node_modules/synthetic-pkg/index.js', '.env.local'], { cwd: dir });
+  const diff = collectDiffSummary(dir);
+  const strictRes = checkDiffHygiene(dir, diff, { platform: 'linux' });
+  assert.equal(strictRes.ok, false);
+  assert.equal(strictRes.depFlagged, true);
+  assert.ok(strictRes.sensitiveAreas.some((s) => s.id === 'package-manifest'));
+  assert.ok(strictRes.violations.some((v) => /unapproved runtime optionalDependencies/.test(v)));
+  assert.ok(strictRes.violations.some((v) => /unapproved runtime peerDependencies/.test(v)));
+  assert.ok(strictRes.violations.some((v) => /private must not be true/.test(v)));
+  assert.ok(strictRes.violations.some((v) => /node_modules\/synthetic-pkg\/index\.js: forbidden runtime\/cache\/secret path/.test(v)));
+  assert.ok(strictRes.violations.some((v) => /\.env\.local: forbidden runtime\/cache\/secret path/.test(v)));
+  assert.ok(strictRes.violations.some((v) => /cache\.sqlite: forbidden binary\/artifact extension/.test(v)));
+  if (process.platform !== 'win32') assert.ok(strictRes.violations.some((v) => /package-lock\.json: file is not world-readable/.test(v)));
+
+  // allowDeps suppresses runtime dep violations (while keeping depFlagged true) and win32 skips POSIX mode checks.
+  const winAllowed = checkDiffHygiene(dir, { files: ['package.json', 'package-lock.json'], linesAdded: 4, linesRemoved: 0 }, { allowDeps: true, platform: 'win32' });
+  assert.equal(winAllowed.depFlagged, true);
+  assert.equal(winAllowed.violations.some((v) => /unapproved runtime/.test(v)), false);
+  assert.equal(winAllowed.violations.some((v) => /world-readable/.test(v)), false);
+  assert.ok(winAllowed.violations.some((v) => /private must not be true/.test(v)));
+
+  // Invalid package.json fails closed deterministically.
+  fs.writeFileSync(pkgPath, '{invalid json\n', { mode: 0o644 });
+  const badJson = checkDiffHygiene(dir, { files: ['package.json'], linesAdded: 1, linesRemoved: 0 }, { platform: 'linux' });
+  assert.equal(badJson.ok, false);
+  assert.ok(badJson.violations.some((v) => /package\.json: invalid JSON/.test(v)));
+});
