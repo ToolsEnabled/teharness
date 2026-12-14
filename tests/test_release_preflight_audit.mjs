@@ -10,7 +10,13 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const script = fs.readFileSync(path.join(ROOT, 'scripts', 'release-preflight.sh'), 'utf8');
-const audit = script.match(/<<'NODE_AUDIT'\n([\s\S]*?)\nNODE_AUDIT\n/)[1];
+function extractNodeAudit(source) {
+  const match = source.match(/<<'NODE_AUDIT'\r?\n([\s\S]*?)\r?\nNODE_AUDIT(?:\r?\n|$)/);
+  assert.ok(match, 'scripts/release-preflight.sh must contain a NODE_AUDIT heredoc');
+  return match[1];
+}
+
+const audit = extractNodeAudit(script);
 
 // Fixture text is assembled from pieces so this test file never trips the audit itself.
 const H = '/' + 'home/';
@@ -18,7 +24,7 @@ const W = 'C:\\' + 'Users\\';
 const Y = 'yah' + 'oo.com';
 const P = 'patent ' + 'application';
 
-function runAudit(files) {
+function runAudit(files, { simulateWin32Paths = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-audit-'));
   try {
     const all = { 'site-preview/index.html': '<p>preview</p>\n', ...files };
@@ -26,8 +32,16 @@ function runAudit(files) {
       fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
       fs.writeFileSync(path.join(dir, rel), text);
     }
-    const r = spawnSync(process.execPath, ['--input-type=commonjs', '-', dir], { input: audit, encoding: 'utf8' });
-    return r.stderr.split('\n').filter(line => line.includes('[VIOLATION]'));
+    const preamble = simulateWin32Paths
+      ? [
+          "const __path = require('node:path');",
+          'const __origRelative = __path.relative;',
+          "__path.sep = '\\\\';",
+          "__path.relative = (...args) => __origRelative(...args).replace(/\\//g, '\\\\');",
+        ].join('\n') + '\n'
+      : '';
+    const r = spawnSync(process.execPath, ['--input-type=commonjs', '-', dir], { input: preamble + audit, encoding: 'utf8' });
+    return r.stderr.split(/\r?\n/).filter(line => line.includes('[VIOLATION]'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -140,4 +154,23 @@ test('release-preflight.sh flags D330 banned public phrases across docs, code, a
   assert.ok(found.some(v => v.includes('site-preview/index.html:1:') && v.includes('D330 banned public phrase')), found.join('\n'));
   assert.ok(found.some(v => v.includes('server/bad.mjs:1:') && v.includes('D330 banned public phrase')), found.join('\n'));
   assert.ok(found.every(v => !v.includes('README.md')), found.join('\n'));
+});
+
+test('release-preflight.sh NODE_AUDIT extraction handles CRLF and normalizes Windows backslash paths to POSIX slashes', () => {
+  const crlfScript = script.replace(/\r?\n/g, '\r\n');
+  assert.equal(extractNodeAudit(crlfScript).replace(/\r\n/g, '\n'), audit.replace(/\r\n/g, '\n'));
+
+  const registry = 'server/vendor/connectors/tevault/src/names.js';
+  const guard = (lead) => `  if (/docusign|${lead}|${P}/i.test(text)) {\n`;
+  const found = runAudit({
+    [registry]: `const IDP = {\n  '${Y}': ['login.${Y}'],\n};\nconst note = 'write to me at ${Y}';\n`,
+    'server/vendor/connectors/tevault/src/provision.js': guard('under penalty of perjury') + `// ${P.toUpperCase()} draft\n`,
+    'docs/bad.md': ['Do not mention TECI', ' harness here.\n'].join(''),
+  }, { simulateWin32Paths: true });
+  assert.ok(found.some(v => v.includes(`${registry}:4:`)), found.join('\n'));
+  assert.ok(found.every(v => !v.includes(`${registry}:2:`)), found.join('\n'));
+  assert.ok(found.some(v => v.includes('server/vendor/connectors/tevault/src/provision.js:2:')), found.join('\n'));
+  assert.ok(found.every(v => !v.includes('server/vendor/connectors/tevault/src/provision.js:1:')), found.join('\n'));
+  assert.ok(found.some(v => v.includes('docs/bad.md:1:') && v.includes('D330 banned public phrase')), found.join('\n'));
+  assert.ok(found.every(v => !v.includes('\\')), `expected POSIX paths in violations: ${found.join('\n')}`);
 });

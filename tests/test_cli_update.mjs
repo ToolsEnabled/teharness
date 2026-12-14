@@ -440,9 +440,19 @@ test('standalone POSIX Mode 2: verifies archive tarball SHA-256 directly and ato
   fs.writeFileSync(path.join(buildRoot, stem, 'bin', 'teharness'), '#!/bin/sh\necho 0.3.0\n', { mode: 0o755 });
   fs.writeFileSync(path.join(buildRoot, stem, 'runtime', 'bin', 'node'), '#!/bin/sh\n', { mode: 0o755 });
 
-  const tarPath = path.join(tmp, `${stem}.tar.gz`);
-  execFileSync('tar', ['-czf', tarPath, '-C', buildRoot, stem]);
-  const tarBuf = fs.readFileSync(tarPath);
+  // On POSIX hosts, exercise the real host `tar` binary and symlink creation.
+  // On Windows hosts (e.g. Git Bash MSYS2 GNU tar treats `C:\...` as a remote host and symlinks
+  // require elevated privileges), inject a deterministic tar extractor and symlink recorder while
+  // still exercising real SHA-256 verification, atomic directory swaps, and cleanup.
+  const useHostPosixTar = process.platform !== 'win32';
+  let tarBuf;
+  if (useHostPosixTar) {
+    const tarPath = path.join(tmp, `${stem}.tar.gz`);
+    execFileSync('tar', ['-czf', tarPath, '-C', buildRoot, stem]);
+    tarBuf = fs.readFileSync(tarPath);
+  } else {
+    tarBuf = Buffer.from(`synthetic-${stem}-tarball\n`);
+  }
   const tarHash = sha256(tarBuf);
   let corruptTar = false;
 
@@ -460,6 +470,27 @@ test('standalone POSIX Mode 2: verifies archive tarball SHA-256 directly and ato
     },
   });
 
+  const tarCalls = [];
+  const recordedSymlinks = [];
+  const mode2HostOverrides = useHostPosixTar ? {} : {
+    execImpl: (cmd, args, opts) => {
+      tarCalls.push({ cmd, args, opts });
+      assert.equal(cmd, 'tar');
+      assert.equal(args[0], '-xzf');
+      assert.equal(args[2], '-C');
+      assert.equal(opts.shell, false);
+      assert.deepEqual(fs.readFileSync(args[1]), tarBuf);
+      fs.cpSync(path.join(buildRoot, stem), path.join(args[3], stem), { recursive: true });
+      return { status: 0, stdout: '', stderr: '' };
+    },
+    fsImpl: {
+      ...fs,
+      symlinkSync: (target, linkPath) => {
+        recordedSymlinks.push({ target, linkPath });
+      },
+    },
+  };
+
   // 1. Corrupted tarball fails closed and leaves v0.2.4 untouched.
   corruptTar = true;
   await assert.rejects(
@@ -470,10 +501,12 @@ test('standalone POSIX Mode 2: verifies archive tarball SHA-256 directly and ato
       env: { HOME: tmp },
       platform: 'linux',
       arch: 'x64',
+      ...mode2HostOverrides,
     }),
     (err) => err?.code === 'sha256_mismatch',
   );
   assert.equal(fs.readFileSync(path.join(existingDest, 'app', 'version.txt'), 'utf8').trim(), '0.2.4');
+  if (!useHostPosixTar) assert.equal(tarCalls.length, 0, 'tar must never run on SHA-256 mismatch');
 
   // 2. Authentic tarball verifies SHA-256 and swaps atomically to v0.3.0 + refreshes bin symlink.
   corruptTar = false;
@@ -484,13 +517,23 @@ test('standalone POSIX Mode 2: verifies archive tarball SHA-256 directly and ato
     env: { HOME: tmp },
     platform: 'linux',
     arch: 'x64',
+    ...mode2HostOverrides,
   });
   assert.equal(res.ok, true);
   assert.equal(res.action, 'updated');
   assert.equal(res.verifiedFile, `${stem}.tar.gz`);
   assert.equal(res.verifiedSha256, tarHash);
   assert.equal(fs.readFileSync(path.join(existingDest, 'app', 'version.txt'), 'utf8').trim(), '0.3.0');
-  assert.equal(fs.lstatSync(path.join(prefix, 'bin', 'teharness')).isSymbolicLink(), true);
+  if (useHostPosixTar) {
+    assert.equal(fs.lstatSync(path.join(prefix, 'bin', 'teharness')).isSymbolicLink(), true);
+  } else {
+    assert.equal(tarCalls.length, 1);
+    const realPrefix = fs.realpathSync(prefix);
+    assert.deepEqual(recordedSymlinks, [{
+      target: path.join(realPrefix, 'lib', 'teharness', 'bin', 'teharness'),
+      linkPath: path.join(realPrefix, 'bin', 'teharness'),
+    }]);
+  }
 });
 
 test('standalone Windows: verifies install.ps1 SHA-256, respects locked TEHarness.exe, and fails closed on mismatch', async (t) => {
