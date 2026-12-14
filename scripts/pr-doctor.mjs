@@ -8,12 +8,26 @@
  * Usage:
  *   node scripts/pr-doctor.mjs [--quick|--full] [--json|--markdown] [--base <git-ref>]
  *                              [--repo <dir>] [--skip-feature-lock] [--skip-pack] [--skip-tests]
- *                              [--all-files] [--allow-deps]
+ *                              [--allow-skipped-tests] [--all-files] [--allow-deps]
+ *                              [--pr-body <file> | --pr-body-env <VAR>] [--require-quality-pass]
+ *                              [--check-review <file>] [--author <name>] [--rubric-packet]
+ *                              [--contributor-type <owner|external>] [--pr-event <file>] [--owner-handles <csv>]
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  SHIPPED_CODE_PREFIXES,
+  checkCodeQualityGate,
+  checkQualityPassGate,
+  checkTestExecutionProof,
+  classifyContributorGatePolicy,
+  generateRubricPacket,
+  normRelPath,
+  renderRubricScoreboard,
+  validateRubricReviewFile,
+} from './lib/pr-quality-gates.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_DIR = path.resolve(SCRIPT_DIR, '..');
@@ -38,8 +52,6 @@ const FORBIDDEN_PATH_RES = [
   /(?:^|\/)shots\/.+/,
   /(?:^|\/)node_modules\/.+/,
 ];
-
-const SHIPPED_CODE_PREFIXES = ['bin/', 'server/', 'tui/', 'scripts/', 'desktop/'];
 
 export const SENSITIVE_AREA_RULES = Object.freeze([
   { id: 'tui-hero', label: 'Locked TUI Hero & theme surface', re: /^tui\// },
@@ -103,16 +115,13 @@ const SHELL_TRUE_RE = /\bshell\s*:\s*true\b/;
 
 const QUICK_GATE_TESTS = [
   'tests/test_pr_doctor.mjs',
+  'tests/test_pr_doctor_hard_gates.mjs',
   'tests/test_te_orch_thin_client.mjs',
   'tests/test_cli_update.mjs',
   'tests/test_rebrand_names.mjs',
   'tests/test_release_preflight_audit.mjs',
   'tests/test_tui_theme_lock.mjs',
 ];
-
-function normRelPath(rel) {
-  return String(rel || '').replace(/\\/g, '/').replace(/^\.\//, '');
-}
 
 function runCmd(cmd, args, { cwd, env, timeout = 120_000 } = {}) {
   const started = Date.now();
@@ -637,6 +646,16 @@ export function runPrDoctor({
   skipFeatureLock = false,
   skipPack = false,
   skipTests = false,
+  allowSkippedTests = false,
+  prBodyFile = null,
+  prBodyText = null,
+  requireQualityPass = false,
+  reviewFile = null,
+  authorIdentity = '',
+  contributorType = '',
+  prEventFile = null,
+  prEvent = null,
+  ownerHandles = [],
   platform = process.platform,
   nodeBin = process.execPath,
 } = {}) {
@@ -667,6 +686,19 @@ export function runPrDoctor({
     violations: sec.violations,
   });
 
+  // 2b. Code quality, cross-platform Windows/POSIX hazards & anti-regression hard gate
+  const codeQuality = checkCodeQualityGate(absRepo, diffSummary);
+  gates.push({
+    name: codeQuality.name,
+    ok: codeQuality.ok,
+    durationMs: 0,
+    detail: codeQuality.ok
+      ? `0 violations across ${codeQuality.filesScanned} code file(s)${codeQuality.warnings.length ? ` (${codeQuality.warnings.length} warning(s))` : ''}`
+      : codeQuality.violations.slice(0, 5).join('; '),
+    violations: codeQuality.violations,
+    warnings: codeQuality.warnings,
+  });
+
   // 3. Syntax check
   gates.push(checkSyntaxGate(absRepo, diffSummary, { nodeBin }));
 
@@ -677,6 +709,7 @@ export function runPrDoctor({
     TECI_API_URL: 'http://127.0.0.1:9',
     TECI_LOCAL_URL: 'http://127.0.0.1:9',
   };
+  delete sandboxEnv.NODE_TEST_CONTEXT;
 
   // 4. Hero lock
   const heroScript = path.join(absRepo, 'scripts', 'hero-lock.mjs');
@@ -725,7 +758,7 @@ export function runPrDoctor({
     gates.push(checkNpmPackGate(absRepo, { platform }));
   }
 
-  // 8. Test suite
+  // 8. Test suite (with deterministic test execution proof)
   if (skipTests) {
     gates.push({ name: 'tests', ok: true, skipped: true, durationMs: 0, detail: 'skipped by flag' });
   } else if (quick) {
@@ -733,35 +766,149 @@ export function runPrDoctor({
     if (quickFiles.length === 0) {
       gates.push({ name: 'tests', ok: true, skipped: true, durationMs: 0, detail: 'no quick test suites found' });
     } else {
-      const res = runCmd(nodeBin, ['--test', ...quickFiles], { cwd: absRepo, env: sandboxEnv, timeout: 180_000 });
-      const summaryLine = (res.stdout + '\n' + res.stderr).split(/\r?\n/).filter((l) => /^# (?:tests|pass|fail)\b/.test(l)).join(', ');
+      const changedTestFiles = (diffSummary.files || [])
+        .map(normRelPath)
+        .filter((f) => /^tests\/test_[^/]+\.mjs$/.test(f) && fs.existsSync(path.join(absRepo, f)));
+      const baselineOnly = quickFiles.filter((f) => !changedTestFiles.includes(f));
+      const violations = [];
+      const details = [];
+      let totalDuration = 0;
+      let allRunOk = true;
+
+      if (changedTestFiles.length > 0) {
+        const resChanged = runCmd(nodeBin, ['--test', '--test-reporter=tap', ...changedTestFiles], { cwd: absRepo, env: sandboxEnv, timeout: 180_000 });
+        totalDuration += resChanged.durationMs;
+        const outChanged = resChanged.stdout + '\n' + resChanged.stderr;
+        const proofChanged = checkTestExecutionProof(outChanged, {
+          allowSkipped: allowSkippedTests,
+          enforceZeroSkipped: true,
+        });
+        if (!resChanged.ok || !proofChanged.ok) {
+          allRunOk = false;
+          const failLines = outChanged.split(/\r?\n/).filter((l) => /^\s*not ok \d+ - /.test(l)).map((l) => l.trim()).slice(0, 5);
+          violations.push(...proofChanged.violations, ...failLines.map((l) => `changed: ${l}`));
+        }
+        const sLine = outChanged.split(/\r?\n/).filter((l) => /^# (?:tests|pass|fail|skipped|todo)\b/.test(l)).join(', ');
+        details.push(`changed ${changedTestFiles.length} suite(s) (${sLine || (resChanged.ok ? 'PASS' : 'FAIL')})`);
+      }
+
+      if (baselineOnly.length > 0) {
+        const resBase = runCmd(nodeBin, ['--test', '--test-reporter=tap', ...baselineOnly], { cwd: absRepo, env: sandboxEnv, timeout: 180_000 });
+        totalDuration += resBase.durationMs;
+        const outBase = resBase.stdout + '\n' + resBase.stderr;
+        const proofBase = checkTestExecutionProof(outBase, {
+          allowSkipped: true,
+          enforceZeroSkipped: false,
+        });
+        if (!resBase.ok || !proofBase.ok) {
+          allRunOk = false;
+          const failLines = outBase.split(/\r?\n/).filter((l) => /^\s*not ok \d+ - /.test(l)).map((l) => l.trim()).slice(0, 5);
+          violations.push(...proofBase.violations, ...failLines.map((l) => `baseline: ${l}`));
+        }
+        const sLine = outBase.split(/\r?\n/).filter((l) => /^# (?:tests|pass|fail|skipped|todo)\b/.test(l)).join(', ');
+        details.push(`baseline ${baselineOnly.length} suite(s) (${sLine || (resBase.ok ? 'PASS' : 'FAIL')})`);
+      }
+
       gates.push({
         name: 'tests',
-        ok: res.ok,
-        durationMs: res.durationMs,
-        detail: res.ok
-          ? `${quickFiles.length} suite(s) (${summaryLine || 'PASS'})`
-          : (summaryLine || res.stderr || res.stdout).trim().slice(0, 400),
+        ok: allRunOk,
+        durationMs: totalDuration,
+        detail: details.join(' | '),
+        violations,
       });
     }
   } else {
     const npmTestCmd = buildNpmCommand(['test'], { platform });
     const res = runCmd(npmTestCmd.cmd, npmTestCmd.args, { cwd: absRepo, env: sandboxEnv, timeout: 600_000 });
+    const combinedOut = res.stdout + '\n' + res.stderr;
+    const proof = checkTestExecutionProof(combinedOut, {
+      allowSkipped: true,
+      enforceZeroSkipped: false,
+    });
+    const testsOk = res.ok && proof.ok;
     gates.push({
       name: 'tests',
-      ok: res.ok,
+      ok: testsOk,
       durationMs: res.durationMs,
-      detail: (res.ok ? res.stdout : (res.stderr || res.stdout)).trim().split(/\r?\n/).slice(-3).join(' | ').slice(0, 400),
+      detail: testsOk
+        ? combinedOut.trim().split(/\r?\n/).slice(-3).join(' | ').slice(0, 400)
+        : (proof.violations.length > 0 ? proof.violations.join('; ') : combinedOut.trim().split(/\r?\n/).slice(-3).join(' | ').slice(0, 400)),
+      violations: proof.violations,
+    });
+  }
+
+  // 9. Optional PR Quality pass (Q1-Q5) gate when PR body is supplied or required
+  let resolvedPrBody = prBodyText;
+  let prBodyReadError = null;
+  if (resolvedPrBody === null && prBodyFile) {
+    try {
+      const st = fs.statSync(prBodyFile);
+      if (!st.isFile()) {
+        prBodyReadError = `PR body path is not a regular file: ${prBodyFile}`;
+      } else {
+        resolvedPrBody = fs.readFileSync(prBodyFile, 'utf8');
+      }
+    } catch {
+      prBodyReadError = `PR body file not found: ${prBodyFile}`;
+    }
+  }
+  if (prBodyReadError) {
+    gates.push({
+      name: 'quality-pass',
+      ok: false,
+      durationMs: 0,
+      detail: prBodyReadError,
+      violations: [prBodyReadError],
+    });
+  } else if (resolvedPrBody !== null || requireQualityPass) {
+    const qp = checkQualityPassGate(resolvedPrBody || '', diffSummary, codeQuality);
+    gates.push({
+      name: qp.name,
+      ok: qp.ok,
+      durationMs: 0,
+      detail: qp.ok ? `Q1-Q5 complete (${qp.checkedCount || 5}/5 verified)` : qp.violations.slice(0, 5).join('; '),
+      violations: qp.violations,
+    });
+  }
+
+  // 10. Optional independent 10-rubric adversarial review gate (--check-review)
+  let rubricScoreboard = null;
+  if (reviewFile) {
+    const rev = validateRubricReviewFile(reviewFile, { authorIdentity });
+    rubricScoreboard = rev.summary ? renderRubricScoreboard(rev.summary) : null;
+    gates.push({
+      name: rev.name,
+      ok: rev.ok,
+      durationMs: 0,
+      detail: rev.ok
+        ? `${rev.approvedCount}/${rev.totalRequired} rubrics green (${rev.summary?.reviewer || 'independent'})`
+        : rev.violations.slice(0, 5).join('; '),
+      violations: rev.violations,
     });
   }
 
   const failedGates = gates.filter((g) => !g.ok).map((g) => g.name);
   const ready = failedGates.length === 0;
+  const envOwners = String(process.env.PR_DOCTOR_OWNER_HANDLES || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const contributorPolicy = classifyContributorGatePolicy({
+    contributorType,
+    prEventFile,
+    prEvent,
+    repoDir: absRepo,
+    baseRef,
+    diffFiles: diffSummary.files,
+    ownerHandles: [...ownerHandles, ...envOwners],
+    gatesOk: ready,
+  });
 
   return {
     schema: 'teharness.pr-doctor.v1',
     ok: ready,
     READY_FOR_OWNER_GATE: ready,
+    contributorPolicy,
     repoDir: absRepo,
     diffMode: diffSummary.mode,
     blastRadius: {
@@ -772,6 +919,7 @@ export function runPrDoctor({
     },
     gates,
     failedGates,
+    rubricScoreboard,
     totalDurationMs: Date.now() - startedAll,
   };
 }
@@ -780,10 +928,15 @@ export function formatScorecard(report, { format = 'text' } = {}) {
   if (format === 'json') return JSON.stringify(report, null, 2);
 
   if (format === 'markdown') {
+    const policy = report.contributorPolicy;
+    const policyLine = policy
+      ? `- **Approval Policy:** \`${policy.approvalPolicy}\` (contributor: \`${policy.contributorType}\`, auto-approve eligible: \`${policy.autoApproveEligible}\`) — ${policy.reason}`
+      : null;
     const lines = [
       '## TEHarness PR Doctor Scorecard',
       '',
       `- **Verdict:** \`READY_FOR_OWNER_GATE: ${report.READY_FOR_OWNER_GATE}\``,
+      ...(policyLine ? [policyLine] : []),
       `- **Blast Radius:** ${report.blastRadius.filesChanged} file(s) changed (+${report.blastRadius.linesAdded} / -${report.blastRadius.linesRemoved})`,
       `- **Sensitive Areas:** ${report.blastRadius.sensitiveAreas.length > 0 ? report.blastRadius.sensitiveAreas.map((s) => `\`${s.id}\` (${s.files.length})`).join(', ') : 'none'}`,
       '',
@@ -798,6 +951,9 @@ export function formatScorecard(report, { format = 'text' } = {}) {
     const allViolations = report.gates.flatMap((g) => (g.violations || []).map((v) => `- [${g.name}] ${v}`));
     if (allViolations.length > 0) {
       lines.push('', '### Violations', '', ...allViolations);
+    }
+    if (report.rubricScoreboard) {
+      lines.push('', report.rubricScoreboard);
     }
     return lines.join('\n');
   }
@@ -816,6 +972,12 @@ export function formatScorecard(report, { format = 'text' } = {}) {
       for (const v of g.violations) out.push(`         - ${v}`);
     }
   }
+  if (report.rubricScoreboard) {
+    out.push('', report.rubricScoreboard);
+  }
+  if (report.contributorPolicy) {
+    out.push(`APPROVAL_POLICY: ${report.contributorPolicy.approvalPolicy} (contributor=${report.contributorPolicy.contributorType}, autoApproveEligible=${report.contributorPolicy.autoApproveEligible})`);
+  }
   out.push(`READY_FOR_OWNER_GATE: ${report.READY_FOR_OWNER_GATE}`);
   return out.join('\n');
 }
@@ -830,6 +992,16 @@ function parseCliArgs(argv) {
     skipFeatureLock: false,
     skipPack: false,
     skipTests: false,
+    allowSkippedTests: false,
+    prBodyFile: null,
+    prBodyText: null,
+    requireQualityPass: false,
+    reviewFile: null,
+    authorIdentity: '',
+    contributorType: '',
+    prEventFile: null,
+    ownerHandles: [],
+    rubricPacket: false,
     format: 'text',
     help: false,
   };
@@ -845,8 +1017,42 @@ function parseCliArgs(argv) {
     else if (arg === '--skip-feature-lock') opts.skipFeatureLock = true;
     else if (arg === '--skip-pack') opts.skipPack = true;
     else if (arg === '--skip-tests') opts.skipTests = true;
-    else if (arg === '--base' && i + 1 < argv.length) opts.baseRef = argv[++i];
-    else if (arg === '--repo' && i + 1 < argv.length) opts.repoDir = argv[++i];
+    else if (arg === '--allow-skipped-tests') opts.allowSkippedTests = true;
+    else if (arg === '--require-quality-pass') opts.requireQualityPass = true;
+    else if (arg === '--rubric-packet') opts.rubricPacket = true;
+    else if (
+      arg === '--pr-body'
+      || arg === '--pr-body-env'
+      || arg === '--check-review'
+      || arg === '--author'
+      || arg === '--contributor-type'
+      || arg === '--pr-event'
+      || arg === '--owner-handles'
+      || arg === '--base'
+      || arg === '--repo'
+    ) {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
+        throw new Error(`Missing value for option: ${arg}`);
+      }
+      const val = argv[++i];
+      if (arg === '--pr-body') opts.prBodyFile = val;
+      else if (arg === '--pr-body-env') opts.prBodyText = String(process.env[val] ?? '');
+      else if (arg === '--check-review') opts.reviewFile = val;
+      else if (arg === '--author') opts.authorIdentity = val;
+      else if (arg === '--contributor-type') {
+        const norm = val.trim().toLowerCase();
+        if (norm !== 'owner' && norm !== 'external') {
+          throw new Error(`Invalid --contributor-type: ${val} (must be owner or external)`);
+        }
+        opts.contributorType = norm;
+      }
+      else if (arg === '--pr-event') opts.prEventFile = val;
+      else if (arg === '--owner-handles') {
+        opts.ownerHandles.push(...val.split(',').map((s) => s.trim()).filter(Boolean));
+      }
+      else if (arg === '--base') opts.baseRef = val;
+      else if (arg === '--repo') opts.repoDir = val;
+    }
     else throw new Error(`Unknown option: ${arg}`);
   }
   return opts;
@@ -872,7 +1078,24 @@ if (isMain) {
         '  --skip-feature-lock  Skip feature-lock runtime check',
         '  --skip-pack          Skip npm pack --dry-run check',
         '  --skip-tests         Skip test execution (static/lock gates only)',
+        '  --allow-skipped-tests Allow documented skipped tests in changed suites',
+        '  --pr-body <file>     Validate Quality pass (Q1-Q5) block from PR body file',
+        '  --pr-body-env <VAR>  Validate Quality pass (Q1-Q5) from env var (fails closed if empty)',
+        '  --require-quality-pass Fail if Quality pass block is missing',
+        '  --check-review <f>   Validate independent 10-rubric adversarial review JSON',
+        '  --author <name>      Author identity to enforce non-author reviewer separation',
+        '  --contributor-type <t> Explicitly mark contributor type: owner or external (default external)',
+        '  --pr-event <file>    GitHub Actions pull_request event JSON for Owner-vs-External policy',
+        '  --owner-handles <csv> Additional owner GitHub handles (or PR_DOCTOR_OWNER_HANDLES env; base-ref CODEOWNERS only)',
+        '  --rubric-packet      Emit independent adversarial 10-rubric review packet',
       ].join('\n'));
+      process.exit(0);
+    }
+    if (opts.rubricPacket) {
+      const absRepo = path.resolve(opts.repoDir);
+      const diffSummary = collectDiffSummary(absRepo, { baseRef: opts.baseRef, allFiles: opts.allFiles });
+      const cq = checkCodeQualityGate(absRepo, diffSummary);
+      console.log(generateRubricPacket(diffSummary, cq));
       process.exit(0);
     }
     const report = runPrDoctor(opts);

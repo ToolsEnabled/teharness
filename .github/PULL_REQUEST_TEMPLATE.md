@@ -5,6 +5,21 @@
 - **Why:**
 - **Linked issue (if any):**
 
+## Quality pass
+
+<!--
+Before requesting review, run these five checks over every file and helper this PR adds or changes,
+then replace each `…` with `changed`, `checked`, `declined`, or `n/a`, a dash, and 1–2 concise
+sentences on what you checked or changed. Agents: `gh pr create --body` does not apply this template,
+so copy this block in yourself. See `.github/review-rubrics/` for the 10 review rubrics.
+-->
+Quality pass:
+- Q1 Reuse & duplication (checked `server/lib/`, `tui/`, `scripts/`, and open PRs; zero compat shims): …
+- Q2 API, placement & boundary (reusable helpers in canonical modules; zero closed-core or Hero edits): …
+- Q3 Inputs, preconditions & edge cases (every added/changed exported & internal function audited): …
+- Q4 Cross-platform & deterministic tests (0 silently skipped tests; Windows/macOS/Linux path, CRLF & POSIX-mode safe): …
+- Q5 Code complexity, docs & hygiene (functions concise/factored; accurate JSDoc; zero bare `catch {}` or `TODO`s): …
+
 ## Automated Gate Verification (`npm run pr:doctor`)
 
 Run `npm run pr:doctor` locally before opening or updating this PR and paste the scorecard summary below:
@@ -37,4 +52,4 @@ Check every sensitive area modified by this PR (if none, check the last box):
 - [ ] Zero secrets, personal emails/paths, private hostnames/IPs, binary blobs, or `.pyc` files included
 - [ ] Strictly respects the public repository boundary (no model weights, training code, or server-side orchestration internals)
 - [ ] Commits include a Developer Certificate of Origin sign-off (`git commit -s` -> `Signed-off-by: Name <email>`)
-- [ ] I agree that this contribution is licensed under [FSL-1.1-MIT](LICENSE) and requires final Owner approval before merge.
+- [ ] I agree that this contribution is licensed under [FSL-1.1-MIT](LICENSE) (outside contributor PRs wait on thorough Owner security review and Owner approval before merge).

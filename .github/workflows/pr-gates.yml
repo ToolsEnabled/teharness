@@ -3,6 +3,7 @@ name: PR Gates
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -37,14 +38,20 @@ jobs:
         shell: bash
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_DOCTOR_OWNER_HANDLES: ${{ vars.PR_DOCTOR_OWNER_HANDLES }}
         run: |
           set +e
           OUT_FILE="${RUNNER_TEMP}/pr-doctor-scorecard.md"
-          if [ -n "${PR_BASE_SHA:-}" ]; then
-            node scripts/pr-doctor.mjs --quick --base "$PR_BASE_SHA" --markdown > "$OUT_FILE"
-          else
-            node scripts/pr-doctor.mjs --quick --markdown > "$OUT_FILE"
+          PR_BODY_FILE="${RUNNER_TEMP}/pr-body.md"
+          node -e 'const fs = require("node:fs"); const ev = process.env.GITHUB_EVENT_PATH ? JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")) : {}; fs.writeFileSync(process.argv[1], String(ev?.pull_request?.body ?? ""), "utf8");' "$PR_BODY_FILE"
+          ARGS=(--quick --pr-body "$PR_BODY_FILE" --require-quality-pass --markdown)
+          if [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "${GITHUB_EVENT_PATH}" ]; then
+            ARGS+=(--pr-event "$GITHUB_EVENT_PATH")
           fi
+          if [ -n "${PR_BASE_SHA:-}" ]; then
+            ARGS+=(--base "$PR_BASE_SHA")
+          fi
+          node scripts/pr-doctor.mjs "${ARGS[@]}" > "$OUT_FILE"
           RC=$?
           cat "$OUT_FILE"
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then

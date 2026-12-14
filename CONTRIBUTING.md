@@ -79,8 +79,18 @@ Every contribution to **TEHarness** goes through a deterministic multi-gate subm
    node scripts/pr-doctor.mjs --quick --json
    ```
    Verify the scorecard ends with `READY_FOR_OWNER_GATE: true`.
+2b. **Complete the `Quality pass:` (`Q1`–`Q5`) & Independent 10-Rubric Review:**
+   - Fill out all five `Quality pass:` lines (`Q1`–`Q5`) in `.github/PULL_REQUEST_TEMPLATE.md` (`changed`, `checked`, `declined`, or `n/a` plus concrete evidence); CI checks this unconditionally and fails closed when missing.
+   - `pr-doctor` enforces deterministic hard gates for cross-platform safety (local Windows `win32` skip guards for strict POSIX mode checks, POSIX `/` `path.relative` normalization, CRLF `/\r?\n/` splits), zero unguarded skipped/todo/only tests plus execution-proof verification on changed suites, zero duplicated 8+ line code blocks, zero bare single-line or multiline empty `catch {}` / `debugger` / `TODO`s / redundant shims in code or comments, and factored function length (`<=100` lines).
+   - For non-trivial or agent-authored PRs, generate an independent adversarial review packet covering all 10 rubrics in `.github/review-rubrics/` and validate it before opening the PR:
+     ```bash
+     npm run pr:rubric-packet > review-packet.md
+     node scripts/pr-doctor.mjs --quick --pr-body pr-body.md --require-quality-pass --check-review review.json --author "<author-name>" --markdown
+     ```
 3. **Cross-Platform PR Gates CI:** Opening a pull request triggers `.github/workflows/pr-gates.yml` (read-only `pull_request` workflow) across Linux, macOS, and Windows plus `bash scripts/release-preflight.sh`. All required status checks must pass cleanly.
-4. **Final Owner Approval Gate (`.github/CODEOWNERS`):** Every file in this repository requires explicit review and approval from `@ToolsEnabled-Inc` before merge. High-sensitivity areas (`tui/`, `server/lib/te-orch/`, `packaging/`, `.github/`, `package.json`, `scripts/`, `SECURITY.md`) receive extra scrutiny and are automatically flagged in the PR Doctor blast-radius scorecard.
+4. **Final Owner Approval Gate (`.github/CODEOWNERS`):**
+   - **Outside contributors & external forks:** Every PR from an outside contributor or external fork MUST wait on thorough manual Owner review (`@ToolsEnabled-Inc`) for security, supply-chain/dependency, workflow, and boundary auditing before merge (never auto-approved).
+   - **Owner same-repo pushes/PRs:** Verified owner same-repo pushes/PRs (identified via GitHub `OWNER` association, global `*` handles in the trusted base-ref `.github/CODEOWNERS`, or repo-configured `PR_DOCTOR_OWNER_HANDLES` / `--owner-handles`, strictly on same-repo branches) are eligible for auto-approval and merge once all automated PR Doctor gates, cross-platform CI, and independent 10-rubric review pass green. High-sensitivity areas (`tui/`, `server/lib/te-orch/`, `packaging/`, `.github/`, `package.json`, `scripts/`, `SECURITY.md`) are automatically flagged in the PR Doctor blast-radius scorecard.
 
 ## Hard Repository Boundaries
 
