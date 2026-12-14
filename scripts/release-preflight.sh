@@ -328,7 +328,7 @@ let sitePreviewScanned = 0;
 function walk(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
-    const rel = path.relative(rootDir, full);
+    const rel = path.relative(rootDir, full).split(path.sep).join('/');
 
     if (entry.isDirectory()) {
       if (entry.name === '__pycache__') { violations.push(`${rel}: forbidden Python bytecode directory (__pycache__)`); continue; }
@@ -339,7 +339,7 @@ function walk(dir) {
 
     if (!entry.isFile()) continue;
     totalScanned += 1;
-    if (rel.startsWith('site-preview' + path.sep) || rel.startsWith('site-preview/')) {
+    if (rel.startsWith('site-preview/')) {
       sitePreviewScanned += 1;
     }
 
@@ -352,7 +352,7 @@ function walk(dir) {
     if (lowerName === 'telogins-local.json') {
       violations.push(`${rel}: local credentials file must live only in gitignored state/`);
     }
-    if (rel.split(path.sep).join('/') === enginePath) {
+    if (rel === enginePath) {
       const digest = require('node:crypto').createHash('sha256').update(fs.readFileSync(full)).digest('hex');
       if (digest !== engineSha256) violations.push(`${rel}: unexpected ToolsEngine distribution digest`);
       continue;
@@ -386,7 +386,6 @@ function walk(dir) {
         if (placeholderPath(m[0])) continue;
         violations.push(`${rel}:${lineNo}: local user path leaked ("${m[0]}")`);
       }
-      const relPosix = rel.split(path.sep).join('/');
       if (internalDeployLeakRe.test(line)) {
         violations.push(`${rel}:${lineNo}: internal deploy/runtime/device marker leaked ("${line.match(internalDeployLeakRe)[0]}")`);
       }
@@ -399,13 +398,13 @@ function walk(dir) {
       if (d330BannedPhraseRe.test(line)) {
         violations.push(`${rel}:${lineNo}: D330 banned public phrase leaked ("${line.match(d330BannedPhraseRe)[0]}")`);
       }
-      if (d330BannedSlugRe.test(line) && !(relPosix === 'scripts/hero-lock.state.json' && d330HeroLockWorkspaceRe.test(line))) {
+      if (d330BannedSlugRe.test(line) && !(rel === 'scripts/hero-lock.state.json' && d330HeroLockWorkspaceRe.test(line))) {
         violations.push(`${rel}:${lineNo}: D330 banned public slug leaked ("${line.match(d330BannedSlugRe)[0]}")`);
       }
-      if (SHIPPED_CODE_PREFIXES.some((p) => relPosix.startsWith(p)) && hardcodedOwnerPortRe.test(line)) {
+      if (SHIPPED_CODE_PREFIXES.some((p) => rel.startsWith(p)) && hardcodedOwnerPortRe.test(line)) {
         violations.push(`${rel}:${lineNo}: hardcoded internal/local-GPU port leaked ("${line.match(hardcodedOwnerPortRe)[0]}")`);
       }
-      if ((relPosix.startsWith('bin/') || relPosix.startsWith('server/lib/')) && unguardedLinuxRunUserRe.test(line) && !line.includes("typeof process.getuid === 'function'")) {
+      if ((rel.startsWith('bin/') || rel.startsWith('server/lib/')) && unguardedLinuxRunUserRe.test(line) && !line.includes("typeof process.getuid === 'function'")) {
         violations.push(`${rel}:${lineNo}: unguarded Linux-only '/run/user/' + process.getuid() path (crashes on Windows)`);
       }
       for (const m of line.matchAll(tailscaleIpRe)) {
@@ -417,8 +416,8 @@ function walk(dir) {
       for (const m of line.matchAll(privateHostRe)) {
         violations.push(`${rel}:${lineNo}: private host/SSH/overlay-DNS reference leaked ("${m[0]}")`);
       }
-      const providerHostLine = relPosix === providerRegistry && providerHostEntryRe.test(line);
-      const upstreamNoticeFile = UPSTREAM_ATTRIBUTION_FILES.has(relPosix);
+      const providerHostLine = rel === providerRegistry && providerHostEntryRe.test(line);
+      const upstreamNoticeFile = UPSTREAM_ATTRIBUTION_FILES.has(rel);
       for (const m of line.matchAll(personalDomainRe)) {
         if (providerHostLine || upstreamNoticeFile) continue;
         violations.push(`${rel}:${lineNo}: personal/institutional domain leaked ("${m[0]}")`);
@@ -443,7 +442,7 @@ function walk(dir) {
         }
       }
       // TEVault's browser consent guard matches legal forms so it can refuse to sign them.
-      const consentGuard = consentGuards.get(rel.split(path.sep).join('/'));
+      const consentGuard = consentGuards.get(rel);
       const draftText = consentGuard ? line.replace(consentGuard, '') : line;
       for (const pp of patentDraftPatterns) {
         if (pp.re.test(draftText)) {
