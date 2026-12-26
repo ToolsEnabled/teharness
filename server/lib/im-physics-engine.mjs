@@ -41,11 +41,10 @@ const P = SPEC.physicsConstants || {};
 const QWEN4_KV_SIDE_KIB_PER_TOK = P.qwen4KvSideKibPerTok || { f16: 10.0, f8_e4m3: 5.0, q8_0: 5.3125, q4_0: 2.8125 };
 const QWEN4_IDX_KIB_PER_TOK_CANON = P.qwen4IdxKibPerTok || { f16: 5.0, f8_e4m3: 5.0, q8_0: 2.65625, q4_0: 1.40625 };
 const QWEN4_STOCK_IDX_KIB_PER_TOK = P.qwen4StockIdxKibPerTok || { f16: 5.0, f8_e4m3: 2.5, q8_0: 2.65625, q4_0: 1.40625 };
-const TESOLO_V3_KV_KIB_PER_TOK = P.tesoloV3KvKibPerTok || { h_q4_0: 8.28125, q8_0: 13.28125, fp16: 22.65625 };
 const FLASH_NEXT_KV_KIB = P.flashNextKvKibPerTok || { f16: 24.0, f8_e4m3: 12.0, q8_0: 12.0, 'q8_0/q4_0': 9.0, q4_0: 6.0 };
 const DEEPSEEK41_KV_KIB = P.deepseek41KvKibPerTok || { f16: 36.0, f8_e4m3: 18.0, q8_0: 19.125, 'q8_0/q4_0': 14.625, q4_0: 10.125 };
-const KV_SCALE = P.kvScale || { auto: 1.0, f16: 1.0, fp16: 1.0, f8_e4m3: 0.50, q8_0: 0.53125, 'q8_0/q4_0': 0.40625, q4_0: 0.28125, h_q4_0: 0.28125 };
-const KV_QUALITY_DELTA = P.kvQualityDelta || { auto: 0.0, f16: 0.0, fp16: 0.0, f8_e4m3: -0.05, q8_0: -0.10, 'q8_0/q4_0': -0.15, q4_0: -0.80, h_q4_0: -0.80 };
+const KV_SCALE = P.kvScale || { auto: 1.0, f16: 1.0, fp16: 1.0, f8_e4m3: 0.50, q8_0: 0.53125, 'q8_0/q4_0': 0.40625, q4_0: 0.28125 };
+const KV_QUALITY_DELTA = P.kvQualityDelta || { auto: 0.0, f16: 0.0, fp16: 0.0, f8_e4m3: -0.05, q8_0: -0.10, 'q8_0/q4_0': -0.15, q4_0: -0.80 };
 const QWEN4_QUANTS = P.qwen4Quants || {};
 const DESKTOP_QWEN4_GGUF_MIB = P.desktopQwen4GgufMib || {};
 const FLASH_NEXT_QUANTS = P.flashNextQuants || {};
@@ -109,7 +108,6 @@ export function resolveCanonicalCard(cardId = null, { gpuLabel = '', vramGb = nu
           bw_gbs: rule.bw_gbs,
           arch: rule.arch,
           fp8_native: rule.fp8_native,
-          tesolo_v3_supported: rule.tesolo_v3_supported,
         };
         break;
       }
@@ -164,14 +162,13 @@ export function resolveCanonicalModel(modelId) {
 
 export function splitKvType(kvType) {
   const s = String(kvType || 'f8_e4m3').trim().toLowerCase();
-  if (s === 'h_q4_0') return ['q4_0', 'q4_0'];
   if (s === 'fp16') return ['f16', 'f16'];
   if (s.includes('/')) {
     const [p0, p1] = s.split('/', 2);
     let tk = p0.trim();
     let tv = p1.trim();
-    tk = tk === 'fp16' ? 'f16' : (tk === 'h_q4_0' ? 'q4_0' : tk);
-    tv = tv === 'fp16' ? 'f16' : (tv === 'h_q4_0' ? 'q4_0' : tv);
+    tk = tk === 'fp16' ? 'f16' : tk;
+    tv = tv === 'fp16' ? 'f16' : tv;
     if (Object.hasOwn(QWEN4_KV_SIDE_KIB_PER_TOK, tk) && Object.hasOwn(QWEN4_KV_SIDE_KIB_PER_TOK, tv)) {
       return [tk, tv];
     }
@@ -183,11 +180,10 @@ export function splitKvType(kvType) {
 export function stockLlamaKvType(kvType) {
   const s = String(kvType || 'q8_0').trim().toLowerCase();
   if (['auto', 'f8_e4m3', 'fp8', 'fp8_e4m3'].includes(s)) return 'q8_0';
-  if (s === 'h_q4_0') return 'q4_0';
   if (s === 'fp16') return 'f16';
   if (s.includes('/')) {
     const [p0, p1] = s.split('/', 2);
-    const norm = (x) => (['f8_e4m3', 'fp8', 'fp8_e4m3'].includes(x) ? 'q8_0' : (x === 'h_q4_0' ? 'q4_0' : (x === 'fp16' ? 'f16' : x)));
+    const norm = (x) => (['f8_e4m3', 'fp8', 'fp8_e4m3'].includes(x) ? 'q8_0' : (x === 'fp16' ? 'f16' : x));
     const tk = norm(p0.trim());
     const tv = norm(p1.trim());
     if (tk === tv) return ['f16', 'q8_0', 'q4_0'].includes(tk) ? tk : 'q8_0';
@@ -195,13 +191,6 @@ export function stockLlamaKvType(kvType) {
     return STOCK_LLAMA_KV_TYPES.has(combo) ? combo : 'q8_0/q4_0';
   }
   return STOCK_LLAMA_KV_TYPES.has(s) ? s : 'q8_0';
-}
-
-export function normalizeTesoloV3Kv(kvType) {
-  const s = String(kvType || 'h_q4_0').trim().toLowerCase();
-  if (['h_q4_0', 'q4_0', 'q8_0/q4_0', 'f8_e4m3', 'fp8', 'fp8_e4m3'].includes(s)) return 'h_q4_0';
-  if (s === 'fp16' || s === 'f16') return 'fp16';
-  return 'q8_0';
 }
 
 export function qwen4KvKibPerTok(kvType) {
@@ -307,71 +296,6 @@ function colabDynamicCacheRamGib(cardId, ramCapGib, slots, { isFlashNext = false
   const cap = bigCard ? 80.0 : 16.0;
   const floor = (bigCard && freeEst >= 24.0) ? 16.0 : ((slotsN > 1 && freeEst >= 8.0) ? 4.0 : 0.0);
   return pyRound(Math.max(floor, Math.min(cap, halfFree)), 2);
-}
-
-function tesoloV3MemoryPhysics(card, ctx, slots, kvType, { includeLoras = true, gpuHotKvMib = null } = {}) {
-  const tgt = String(card.id).trim().toLowerCase();
-  const vramCapGib = Number(card.usable_vram_gib);
-  const ramCapGib = Number(card.ram_gib);
-  const slotsN = Math.max(1, Math.trunc(Number(slots) || 1));
-  const ctxN = Math.max(1024, Math.trunc(Number(ctx) || 1024));
-  const v3Kv = normalizeTesoloV3Kv(kvType);
-  const kvKib = TESOLO_V3_KV_KIB_PER_TOK[v3Kv];
-  const totalKvGib = (ctxN * kvKib) / (1024.0 * 1024.0);
-
-  let slabGib; let deltanetGib; let overheadGib; let hotKvGib; let burstGib;
-  if (tgt === 'desktop' && vramCapGib <= 16.5) {
-    slabGib = includeLoras ? 14.16 : 13.90;
-    const gdnPerSlot = (slotsN >= 12 || includeLoras) ? 0.025 : 0.032;
-    deltanetGib = pyRound(gdnPerSlot * slotsN, 2);
-    overheadGib = includeLoras ? (slotsN >= 12 ? 0.34 : 0.44) : (slotsN >= 12 ? 0.50 : 0.62);
-    const fixedVramGib = slabGib + deltanetGib + overheadGib;
-    const defaultHotMib = (slotsN >= 12 || includeLoras) ? 64 : 96;
-    const effHotMib = (gpuHotKvMib && Number(gpuHotKvMib) > 0) ? Math.min(defaultHotMib, Math.trunc(Number(gpuHotKvMib))) : defaultHotMib;
-    hotKvGib = Math.min(totalKvGib, effHotMib / 1024.0);
-    burstGib = 0.08;
-    const coldKvGib = Math.max(0.0, totalKvGib - hotKvGib);
-    const hotRatio = totalKvGib <= 1e-6 ? 1.0 : Math.max(0.0, Math.min(1.0, hotKvGib / totalKvGib));
-    const steadyVramGib = pyRound(fixedVramGib + hotKvGib, 2);
-    const maxVramGib = pyRound(steadyVramGib + burstGib, 2);
-    const pleRamGib = 11.0;
-    const prefixCacheGib = ramCapGib <= 36.0 ? 1.0 : pyRound(Math.min(48.0, Math.max(2.0, (ramCapGib - 18.0 - coldKvGib) * 0.35)), 1);
-    const hostRamGib = pyRound(2.8 + pleRamGib + coldKvGib + prefixCacheGib, 1);
-    return {
-      kv_type: v3Kv, slab_gib: pyRound(slabGib, 2), deltanet_gib: deltanetGib, overhead_gib: overheadGib, burst_gib: burstGib,
-      total_kv_gib: pyRound(totalKvGib, 2), gpu_hot_kv_gib: pyRound(hotKvGib, 2), gpu_hot_kv_mib: Math.trunc(pyRound(hotKvGib * 1024.0, 0)),
-      cold_kv_gib: pyRound(coldKvGib, 2), hot_ratio: pyRound(hotRatio, 3), spills_to_cpu: coldKvGib > 0.05,
-      steady_vram_gib: steadyVramGib, max_vram_gib: maxVramGib, ple_ram_gib: pleRamGib, prefix_cache_gib: prefixCacheGib,
-      host_ram_gib: hostRamGib, arch_supported: Boolean(card.tesolo_v3_supported),
-    };
-  }
-  slabGib = includeLoras ? 14.65 : 14.38;
-  deltanetGib = pyRound(0.032 * slotsN, 2);
-  overheadGib = pyRound(0.10 + 0.005 * Math.min(slotsN, 32), 2);
-  const fixedVramGib = slabGib + deltanetGib + overheadGib;
-  if (gpuHotKvMib && Number(gpuHotKvMib) > 0) {
-    hotKvGib = Math.min(totalKvGib, Math.trunc(Number(gpuHotKvMib)) / 1024.0);
-  } else {
-    const availForKv = Math.max(0.11, vramCapGib - fixedVramGib - 1.50);
-    hotKvGib = Math.min(totalKvGib, availForKv);
-  }
-  burstGib = 0.35;
-  const coldKvGib = Math.max(0.0, totalKvGib - hotKvGib);
-  const hotRatio = totalKvGib <= 1e-6 ? 1.0 : Math.max(0.0, Math.min(1.0, hotKvGib / totalKvGib));
-  const steadyVramGib = pyRound(fixedVramGib + hotKvGib, 2);
-  const maxVramGib = pyRound(steadyVramGib + burstGib, 2);
-  const pleRamGib = 11.0;
-  const prefixCacheGib = (tgt === 'desktop' && ramCapGib <= 36.0)
-    ? 1.0
-    : pyRound(Math.min(48.0, Math.max(2.0, (ramCapGib - 18.0 - coldKvGib) * 0.35)), 1);
-  const hostRamGib = pyRound(2.8 + pleRamGib + coldKvGib + prefixCacheGib, 1);
-  return {
-    kv_type: v3Kv, slab_gib: pyRound(slabGib, 2), deltanet_gib: deltanetGib, overhead_gib: overheadGib, burst_gib: burstGib,
-    total_kv_gib: pyRound(totalKvGib, 2), gpu_hot_kv_gib: pyRound(hotKvGib, 2), gpu_hot_kv_mib: Math.trunc(pyRound(hotKvGib * 1024.0, 0)),
-    cold_kv_gib: pyRound(coldKvGib, 2), hot_ratio: pyRound(hotRatio, 3), spills_to_cpu: coldKvGib > 0.05,
-    steady_vram_gib: steadyVramGib, max_vram_gib: maxVramGib, ple_ram_gib: pleRamGib, prefix_cache_gib: prefixCacheGib,
-    host_ram_gib: hostRamGib, arch_supported: Boolean(card.tesolo_v3_supported),
-  };
 }
 
 function moeOffloadPlanDs41(quantId, vramCap, vramKv, vramOvh, engram = 'auto') {
@@ -487,41 +411,6 @@ function estimateStockLlamaThroughput(cardId, bwGbs, activeGb, {
   };
 }
 
-function estimateTesoloV3Throughput(cardId, bwGbs, { activeStreams, instSlots, hotRatio }) {
-  const tgt = String(cardId || '').trim().toLowerCase();
-  const streams = Math.max(1, Math.trunc(Number(activeStreams) || 1));
-  const instN = Math.max(1, Math.trunc(Number(instSlots) || 1));
-  const bwMap = {
-    desktop: 1.00, l4: 0.58, 'vast-l4': 0.58, g4: 2.55, 'rental-rtx6000': 2.55,
-    'vast-rtx4090': 1.65, 'local-24g': 1.65, 'vast-rtx5090': 2.55, 'local-32g': 2.55,
-    'rental-l40s': 1.45, 'local-48g': 1.45,
-  };
-  const bwScale = bwMap[tgt] ?? Math.max(0.45, Math.min(2.60, Number(bwGbs) / 448.0 * 0.70));
-  const gpuHotAgg = (n) => {
-    if (n <= 1) return 135.0 * bwScale;
-    if (n <= 4) return (135.0 + (380.0 - 135.0) * ((n - 1) / 3.0)) * bwScale;
-    if (n <= 8) return (380.0 + (620.0 - 380.0) * ((n - 4) / 4.0)) * bwScale;
-    if (n <= 16) return (620.0 + (830.0 - 620.0) * ((n - 8) / 8.0)) * bwScale;
-    return (830.0 + 20.0 * Math.min(n - 16, 16)) * bwScale;
-  };
-  let soloMult; let spillMult;
-  if (hotRatio >= 0.85) { soloMult = 1.0; spillMult = 1.0; }
-  else if (tgt === 'desktop') { soloMult = 1.0; spillMult = 0.72 + 0.28 * (Math.max(0.0, hotRatio) / 0.85); }
-  else if (hotRatio >= 0.35) {
-    soloMult = 0.85 + 0.15 * ((hotRatio - 0.35) / 0.50);
-    spillMult = 0.72 + 0.28 * ((hotRatio - 0.35) / 0.50);
-  } else { soloMult = 0.85; spillMult = 0.72; }
-  const soloTps = Math.max(10, Math.trunc(pyRound(gpuHotAgg(1) * soloMult, 0)));
-  const aggTps = Math.max(10, Math.trunc(pyRound(gpuHotAgg(streams) * (streams === 1 ? soloMult : spillMult), 0)));
-  const perAgentTps = Math.max(5, Math.trunc(pyRound(aggTps / streams, 0)));
-  const aggInstTps = Math.max(10, Math.trunc(pyRound(gpuHotAgg(instN) * (instN === 1 ? soloMult : spillMult), 0)));
-  const concurrentInstTps = Math.max(5, Math.trunc(pyRound(aggInstTps / instN, 0)));
-  return {
-    solo_tps: soloTps, agg_tps: aggTps, peak_agg_tps: aggTps, per_agent_tps: perAgentTps,
-    concurrent_inst_tps: concurrentInstTps, spills_to_cpu: hotRatio < 0.85, agg_drops_from_peak: false,
-  };
-}
-
 function estimateDesktopQwen4Vram(quant, engram, ctx, slots, kvType, {
   extraOt = '', idxKvType = null, mtpKvType = DESKTOP_DEFAULT_MTP_KV_TYPE,
   batch = 2048, ubatch = 512, tightRs = false, includeMtp = true,
@@ -585,7 +474,7 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
   const {
     vramGb = null, ramGb = null, bwGbs = null, gpuLabel = '', vendor = '',
     minutesVal = null, tier = 'on_demand', evict30dPct = -1.0,
-    fileBytes = null, missingFiles = null, presetId = null, _skipTeqAdvisory = false,
+    fileBytes = null, missingFiles = null, presetId = null,
   } = opts;
 
   let c = (card && typeof card === 'object')
@@ -630,7 +519,7 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
   let known; let engine; let wGib; let kvType; let effPool; let kvGib; let ovhGib; let steadyVram; let burstVram; let peakVram;
   let hostRam; let activeGb; let baseQ; let quantLbl; let sizeGb; let setupMin; let nativeCtx; let effEngram;
   let offloaded = 0; let totalLayers = 40; let qsaIdxGib = 0; let mtpVramGib = 0; let deltanetGib = 0; let cacheRamGib = 0;
-  let v3Phys = null; let offloadDs41 = null; let vramMinBoot = 0; let isQwen4 = false; let isFn = false; let isDs41 = false;
+  let offloadDs41 = null; let vramMinBoot = 0; let isQwen4 = false; let isFn = false; let isDs41 = false;
   let pleQualDelta = 0.0;
 
   if (!m) {
@@ -669,9 +558,8 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
     } else {
       engine = m.default_engine;
     }
-    const isV3 = false;
-    const rawKv = String(cfg.kv_type || cfg.kvType || (isV3 ? 'h_q4_0' : 'q8_0')).trim().toLowerCase();
-    kvType = isV3 ? normalizeTesoloV3Kv(rawKv) : (engine === 'gguf' ? stockLlamaKvType(rawKv) : rawKv);
+    const rawKv = String(cfg.kv_type || cfg.kvType || 'q8_0').trim().toLowerCase();
+    kvType = engine === 'gguf' ? stockLlamaKvType(rawKv) : rawKv;
     if (engine === 'ollama' || engine === 'vllm') {
       effPool = kvPool > 0 ? Math.max(slots * ctx, kvPool) : slots * ctx;
     } else {
@@ -691,8 +579,8 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
     if (isFn && !FLASH_NEXT_PLE_QUANTS[pleQuant]) pleQuant = 'iq4_nl';
     const pleInfo = isFn ? FLASH_NEXT_PLE_QUANTS[pleQuant] : null;
     pleQualDelta = pleInfo ? Number(pleInfo.quality_delta) : 0.0;
-    effEngram = (isFn || isDs41 || isV3) ? 'cpu' : (engramRaw === 'gpu' ? 'gpu' : 'cpu');
-    offloaded = (isV3 || engine === 'ollama' || engine === 'vllm') ? 0 : offloadedMoeLayerSet(extraOt, totalLayers).size;
+    effEngram = (isFn || isDs41) ? 'cpu' : (engramRaw === 'gpu' ? 'gpu' : 'cpu');
+    offloaded = (engine === 'ollama' || engine === 'vllm') ? 0 : offloadedMoeLayerSet(extraOt, totalLayers).size;
 
     if (engine === 'ollama' || engine === 'vllm') {
       const engramVram = (effEngram === 'gpu' && isQwen4) ? Number(q.engram_gib) : 0.0;
@@ -725,19 +613,6 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
       vramMinBoot = pyRound(wGib + singleKvGib + ovhGib, 2);
       hostRam = pyRound(2.8 + (isDs41 ? 16.0 : engramRam) + 0.08 * slots, 1);
       useMtp = false;
-    } else if (isV3) {
-      const rawHot = cfg.gpu_hot_kv_mib ?? cfg.v2_gpu_hot_kv_mib;
-      const hotOv = (rawHot != null && /^\d+$/.test(String(rawHot).trim())) ? Number(rawHot) : null;
-      v3Phys = tesoloV3MemoryPhysics(c, effPool, slots, kvType, { includeLoras: mid === 'qwen4-35b', gpuHotKvMib: hotOv });
-      wGib = v3Phys.slab_gib;
-      kvGib = v3Phys.gpu_hot_kv_gib;
-      deltanetGib = v3Phys.deltanet_gib;
-      ovhGib = v3Phys.overhead_gib;
-      burstVram = v3Phys.burst_gib;
-      steadyVram = v3Phys.steady_vram_gib;
-      peakVram = v3Phys.max_vram_gib;
-      hostRam = v3Phys.host_ram_gib;
-      vramMinBoot = steadyVram;
     } else if (isDs41) {
       const kvKib = DEEPSEEK41_KV_KIB[kvType] ?? DEEPSEEK41_KV_KIB.q8_0;
       kvGib = pyRound((effPool * kvKib) / (1024.0 * 1024.0), 2);
@@ -848,19 +723,7 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
       ? engramRaw
       : 'auto';
 
-    if (false) {
-      effPool = kvPool > 0 ? Math.max(ctx, kvPool) : ctx;
-      v3Phys = tesoloV3MemoryPhysics(c, effPool, slots, kvType, { includeLoras: false });
-      wGib = v3Phys.slab_gib;
-      kvGib = v3Phys.gpu_hot_kv_gib;
-      deltanetGib = v3Phys.deltanet_gib;
-      ovhGib = v3Phys.overhead_gib;
-      burstVram = v3Phys.burst_gib;
-      steadyVram = v3Phys.steady_vram_gib;
-      peakVram = v3Phys.max_vram_gib;
-      hostRam = v3Phys.host_ram_gib;
-      vramMinBoot = steadyVram;
-    } else {
+    {
       wGib = Number(m.weight_vram_gib);
       let ramBase = Number(m.host_ram_gib);
       const ovhBase = Number(m.overhead_gib);
@@ -913,9 +776,7 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
 
   const activeStreams = Math.max(1, instSlots * Math.max(1 + subagents, depthInt));
   let tp;
-  if (false && v3Phys) {
-    tp = estimateTesoloV3Throughput(cardId, bw, { activeStreams, instSlots, hotRatio: Number(v3Phys.hot_ratio) });
-  } else if (engine === 'gguf' || engine === 'llamacpp') {
+  if (engine === 'gguf' || engine === 'llamacpp') {
     tp = estimateStockLlamaThroughput(cardId, bw, activeGb, {
       engram: effEngram, offloadedLayers: offloaded, useMtp: useMtp && !isDs41,
       activeStreams, instSlots, isFlashNext: isFn, isDeepseek41: isDs41,
@@ -956,7 +817,7 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
   }
 
   let kvQDelta = KV_QUALITY_DELTA[kvType] ?? 0.0;
-  if ((kvType === 'q4_0' || kvType === 'h_q4_0') && quantLbl === 'UD-IQ2_XS') kvQDelta = -2.5;
+  if (kvType === 'q4_0' && quantLbl === 'UD-IQ2_XS') kvQDelta = -2.5;
   const qualityPct = pyRound(Math.max(65.0, Math.min(100.0, baseQ + pleQualDelta + kvQDelta)), 1);
 
   const warnings = [];
@@ -979,12 +840,6 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
   let engineBehavior = 'safe';
   const BLACKWELL_ARCHS = new Set(['sm_100', 'sm_120a', 'sm_120']);
   if (known) {
-    if (false && !c.tesolo_v3_supported) {
-      warn('TESOLO_V3_ARCH_UNSUPPORTED', 'danger',
-        `TESolo v3 requires Ada (sm_89) or Blackwell (sm_120a) silicon; ${c.name} (${c.arch}) is incompatible.`,
-        'Switch engine to llama.cpp (GGUF) or pick an L4/L40S/RTX 4090/5090/5060 Ti/G4/RTX PRO 6000 card.');
-      engineBehavior = 'likely_oom';
-    }
     if (m && m.quant_short === 'NVFP4' && !BLACKWELL_ARCHS.has(String(c.arch || '').toLowerCase())) {
       warn('NON_BLACKWELL_NVFP4', 'danger',
         `Native NVFP4 requires Blackwell (sm_100/sm_120a) Tensor Cores; ${c.name} (${c.arch}) lacks native FP4 hardware.`,
@@ -1016,12 +871,8 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
         engineBehavior = 'likely_oom';
       }
     } else {
-      const marginDanger = (false && vramCap <= 16.5)
-        ? 0.20
-        : (vramCap <= 16.5 ? 0.20 : pyRound(Math.max(0.25, Math.min(3.5, vramCap * 0.03)), 2));
-      const marginWarn = (false && vramCap <= 16.5)
-        ? 0.42
-        : pyRound(Math.max(0.45, Math.min(6.5, vramCap * 0.065)), 2);
+      const marginDanger = vramCap <= 16.5 ? 0.20 : pyRound(Math.max(0.25, Math.min(3.5, vramCap * 0.03)), 2);
+      const marginWarn = pyRound(Math.max(0.45, Math.min(6.5, vramCap * 0.065)), 2);
       if (vramFree < marginDanger) {
         warn('VRAM_TIGHT_CRITICAL', 'danger',
           `Extreme VRAM pressure: only ${vramFree.toFixed(2)} GiB free (${vramPct.toFixed(1)}% full) — prefill or CUDA graph spike may OOM.`,
@@ -1044,13 +895,6 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
     } else if (ramPct >= 88.0) {
       warn('HOST_RAM_HIGH', 'warn',
         `High host CPU RAM: ~${hostRam.toFixed(1)}/${ramCap.toFixed(1)} GiB (${Math.round(ramPct)}%) — swap/paging risk under load.`);
-    }
-
-    if (false && v3Phys && v3Phys.spills_to_cpu) {
-      const sev = v3Phys.hot_ratio < 0.35 ? 'warn' : 'info';
-      warn('TESOLO_V3_COLD_KV_SPILL', sev,
-        `TESolo v3 paged KV spans GPU (${v3Phys.gpu_hot_kv_gib.toFixed(2)}G hot) + CPU RAM (${v3Phys.cold_kv_gib.toFixed(2)}G cold, ${Math.trunc(pyRound(v3Phys.hot_ratio * 100, 0))}% GPU-hot).`);
-      if (engineBehavior === 'safe' && sev === 'warn') engineBehavior = 'cpu_spill';
     }
 
     if (tp.agg_drops_from_peak) {
@@ -1092,7 +936,7 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
         `Context ${fmtTok(ctx)} exceeds native ${fmtTok(nativeCtx)} (YaRN x${(ctx / nativeCtx).toFixed(2)}) — long-range recall may degrade.`);
     }
 
-    if ((kvType === 'q4_0' || kvType === 'h_q4_0') && quantLbl === 'UD-IQ2_XS') {
+    if (kvType === 'q4_0' && quantLbl === 'UD-IQ2_XS') {
       warn('DOUBLE_EXTREME_QUANT', 'warn',
         'Double extreme quantization (UD-IQ2_XS + Q4 KV) — elevated risk of tool-call JSON or reasoning errors.');
     }
@@ -1125,8 +969,6 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
   if (offloadDs41 || offloaded > 0) {
     adv('HYBRID_MOE_OFFLOAD', `Hybrid MoE offload active: ${offloaded}/${totalLayers} MoE layers in host RAM.`);
   }
-
-  const teqAdvisory = null;
 
   let fitLevel; let confirmWord;
   if (hardBlock) {
@@ -1189,9 +1031,9 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
       total_layers: totalLayers,
       n_cpu_moe: offloaded,
       moe_cache_mib: offloadDs41 ? offloadDs41.moe_cache_mib : 0,
-      spills_to_cpu: Boolean((v3Phys && v3Phys.spills_to_cpu) || engineBehavior === 'cpu_spill'),
-      gpu_hot_kv_gib: v3Phys ? v3Phys.gpu_hot_kv_gib : pyRound(kvGib, 2),
-      cold_kv_gib: v3Phys ? v3Phys.cold_kv_gib : 0.0,
+      spills_to_cpu: engineBehavior === 'cpu_spill',
+      gpu_hot_kv_gib: pyRound(kvGib, 2),
+      cold_kv_gib: 0.0,
     },
     speed: {
       solo_tps: tp.solo_tps,
@@ -1225,7 +1067,6 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
     },
     warnings,
     advisories,
-    teq_advisory: teqAdvisory,
     missing_files: Array.isArray(missingFiles) ? [...missingFiles] : [],
   };
 }

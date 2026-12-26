@@ -66,10 +66,13 @@ class PresetCatalogCoverageTests(unittest.TestCase):
                         self.assertFalse(p.get("hard_block", False), p["id"])
                 if c["usable_vram_gib"] >= m["recommended_min_vram_gib"]:
                     self.assertEqual(sum(1 for p in ps if p["recommended"]), 1, (cid, mid))
-                # P1: rental models strictly stay on their rental engine (no tesolo-v3 on qwen4:35b-a3b)
+                # P1: rental models strictly stay on their rental engine
                 if m["kind"] == "rental":
                     for p in ps:
                         self.assertEqual(p["settings"]["inference_engine"], m["default_engine"], p["id"])
+                # Public release exposes only real open/stock engines
+                for p in ps:
+                    self.assertIn(p["settings"]["inference_engine"], ("gguf", "llamacpp", "ollama", "vllm"), p["id"])
                 # P3: max-quality >= balanced quality on recommended cards
                 if c["usable_vram_gib"] >= m["recommended_min_vram_gib"]:
                     self.assertGreaterEqual(
@@ -146,9 +149,6 @@ class PhysicsAndWarningsTests(unittest.TestCase):
         self.assertAlmostEqual(tp.qwen4_qsa_idx_kib_per_tok("f8_e4m3", stock=True), 2.5, places=6)
         self.assertAlmostEqual(tp.qwen4_qsa_idx_kib_per_tok("q8_0"), 2.65625, places=6)
         self.assertAlmostEqual(tp.qwen4_qsa_idx_kib_per_tok("q4_0"), 1.40625, places=6)
-        self.assertAlmostEqual(tp.TESOLO_V3_KV_KIB_PER_TOK["h_q4_0"], 8.28125, places=6)
-        self.assertAlmostEqual(tp.TESOLO_V3_KV_KIB_PER_TOK["q8_0"], 13.28125, places=6)
-        self.assertAlmostEqual(tp.TESOLO_V3_KV_KIB_PER_TOK["fp16"], 22.65625, places=6)
 
         if (SURFACE_SVC / "im_prefill.py").is_file():
             sys.path.insert(0, str(SURFACE_SVC))
@@ -156,12 +156,6 @@ class PhysicsAndWarningsTests(unittest.TestCase):
             for kv in ("f16", "f8_e4m3", "q8_0", "q8_0/q4_0", "q4_0"):
                 self.assertAlmostEqual(tp.qwen4_kv_kib_per_tok(kv), cp.qwen4_kv_kib_per_tok(kv), places=6)
                 self.assertAlmostEqual(tp.qwen4_qsa_idx_kib_per_tok(kv), cp.qwen4_qsa_idx_kib_per_tok(kv), places=6)
-            for tgt in ("desktop", "l4", "g4"):
-                c = tp.CARD_BY_ID[tgt]
-                v3_tp = tp.tesolo_v3_memory_physics(c, 524288, 8, "h_q4_0", include_loras=False)
-                v3_cp = cp.tesolo_v3_memory_physics(tgt, c["usable_vram_gib"], c["ram_gib"], 524288, 8, "h_q4_0", include_loras=False)
-                self.assertAlmostEqual(v3_tp["max_vram_gib"], v3_cp["max_vram_gib"], delta=0.05)
-                self.assertAlmostEqual(v3_tp["host_ram_gib"], v3_cp["host_ram_gib"], delta=0.2)
 
     def test_engine_specific_behaviors_and_warnings(self):
         # 1. Ollama overflow -> CPU spill slowdown, NOT OOM crash
@@ -190,12 +184,13 @@ class PhysicsAndWarningsTests(unittest.TestCase):
         self.assertLess(ev_drop["speed"]["agg_tps"], ev_drop["speed"]["peak_agg_tps"])
         self.assertIn("AGG_TPS_DROP", {w["code"] for w in ev_drop["warnings"]})
 
-        # 4. GGUF -> TEQwenQuant advisory on Qwen4 when GGUF overflows on L4
+        # 4. L4 overflow on Qwen4 emits honest VRAM danger warning with zero private-engine advisories
         ev_adv = tp.evaluate_config("l4", "qwen4-35b", {
             "quant": "UD-Q5_K_XL", "engram": "cpu", "ctx": 262144, "slots": 8,
             "subagents": 6, "kv_type": "q8_0", "output_limit": 16384, "inference_engine": "gguf",
         })
-        self.assertIsNone(ev_adv["teq_advisory"])
+        self.assertEqual(ev_adv["fit_level"], "danger")
+        self.assertNotIn("teq_advisory", ev_adv)
         self.assertNotIn("GGUF_FITS_AS_TEQ", {a["code"] for a in ev_adv["advisories"]})
 
         # 5. Output limit >= context -> INVALID_TOKEN_LIMITS
@@ -269,7 +264,7 @@ class PresetCatalogSyncAndParityTests(unittest.TestCase):
             self.assertFalse(res.get("hard_block", False))
             self.assertEqual(p["idle_timeout"], 0 if p["target"] == "desktop" else 15)
             self.assertLess(p["output_limit"], p["per_instance_ctx"])
-            # Regression check for TARGETS.get crash bug on tesolo-v3 presets
+            # Regression check for TARGETS.get crash bug on catalog presets
             v = pc.estimate_manager_vram_gib(
                 p["quant"], p["engram"], p["ctx"], p["slots"], p["kv_type"],
                 model_family=p["model_family"], ple_quant=p.get("ple_quant", "iq4_nl"),
@@ -293,8 +288,12 @@ class SafetyPrivacyTests(unittest.TestCase):
             re.compile(r"personal\s+12\.", re.IGNORECASE),
         )
         qwen3_35b_re = re.compile(r"qwen3(?:\.5)?[-_: ]*35b", re.IGNORECASE)
+        private_engine_re = re.compile(
+            r"(?:tesolo[-_]v[3]|teqwen[q]uant|teq_[p]reset|h_q4_[0]|glimmer-[e]ngine|csrc_v[3]|\bteq[1]\b)",
+            re.IGNORECASE,
+        )
         targets = [ROOT / "cli" / "tegpu_presets.py", CATALOG_JSON]
-        for extra in (SURFACE_SVC / "im_prefill.py", SURFACE_SVC / "preset_catalog.py"):
+        for extra in (SURFACE_SVC / "im_prefill.py", SURFACE_SVC / "preset_catalog.py", ROOT / "cli" / "tegpu_rent.py"):
             if extra.is_file():
                 targets.append(extra)
         for path in targets:
@@ -302,6 +301,21 @@ class SafetyPrivacyTests(unittest.TestCase):
             for rx in structural_forbidden:
                 self.assertIsNone(rx.search(text), f"Personal path/IP leak {rx.pattern!r} in {path}")
             self.assertIsNone(qwen3_35b_re.search(text), f"Retired model reference in {path}")
+            self.assertIsNone(private_engine_re.search(text), f"Private engine token leaked in {path}")
+
+    def test_release_preflight_blocks_private_engine_tokens(self):
+        preflight = (Path(__file__).resolve().parents[2] / "scripts" / "release-preflight.sh").read_text(encoding="utf-8")
+        self.assertIn("privateEngineTokenRe", preflight)
+        m = re.search(r"const privateEngineTokenRe = (/[^;]+/[a-z]*);", preflight)
+        self.assertIsNotNone(m, "release-preflight.sh must define privateEngineTokenRe")
+        pat = m.group(1)
+        body = pat[1:pat.rfind("/")]
+        rx = re.compile(body, re.IGNORECASE)
+        # Preflight script itself must not self-trigger
+        self.assertIsNone(rx.search(preflight))
+        # Must catch all forbidden private-engine tokens
+        for bad in ("tesolo" + "-v3", "tesolo" + "_v3", "TESolo" + " v3", "TEQwen" + "Quant", "teq_" + "preset", "h_q4_" + "0"):
+            self.assertIsNotNone(rx.search(bad), f"privateEngineTokenRe failed to match {bad!r}")
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@ function writePrivateHpccConfig(dir, mode = 0o600) {
     default_tier: 'agent',
     models: {
       'muse-glimmer-1.5': { model_id: 'muse-glimmer-1.5', preset_model: 'muse-glimmer-1.5', engine: 'tesolo-glimmer', slots: 48, ctx: 110000, kv_pool: 1048576, base_port: 18299 },
-      'qwen4-35b-a3b': { model_id: 'qwen4-35b-a3b', preset_model: 'qwen4-35b-a3b', engine: 'tesolo-v3', slots: 16, ctx: 131072, kv_pool: 524288, base_port: 18300 },
+      'qwen4-35b-a3b': { model_id: 'qwen4-35b-a3b', preset_model: 'qwen4-35b-a3b', engine: 'llamacpp', slots: 16, ctx: 131072, kv_pool: 524288, base_port: 18300 },
     },
   }), { mode });
   fs.chmodSync(p, mode);
@@ -136,7 +136,7 @@ test('256-slot native Colab G4 running TE Orch reports 1 window cap (0 free, NEV
   fs.mkdirSync(workspace); fs.mkdirSync(stateDir);
 
   const mkServer = async (totalSlots) => {
-    const s = await modelServer('glimmer-engine');
+    const s = await modelServer('local-llamacpp');
     if (s.answers['/v1/models']?.body?.data) s.answers['/v1/models'].body.data = [{ id: 'muse-glimmer-1.5' }];
     if (s.answers['/v1/health']?.body) s.answers['/v1/health'].body.total_slots = totalSlots;
     cleanup(t, s.close);

@@ -48,8 +48,6 @@ def _sibling_source(name):
         return ""
 
 
-V3_BOOT_SOURCE = ""
-teq_source = None
 SETUP_B64 = ""
 ROOT = Path.home() / ".local" / "state" / "tegpu" / "rentals"
 # In recommendation order for ToolsEnabled workflows. No automatic selection.
@@ -383,20 +381,12 @@ def kv_options_for_model(model):
     return ("auto", "f16", "q8_0", "q4_0")
 
 
-# Engines a user may pick per model. TESolo v3 is ToolsEnabled's own paged-KV engine for Qwen 4
-# (sm_89 / sm_120a cards); its memory and speed come from the shared physics in tegpu_presets.
-ENGINE_LABELS = {"ollama": "Ollama", "llamacpp": "llama.cpp", "vllm": "vLLM", "tesolo-v3": "TESolo v3"}
-TESOLO_V3_MODELS = ("qwen4:35b-a3b",)
-
-
-def tesolo_v3_available():
-    """TESolo v3 rentals need the boot module and a linked Drive FastCache holding its files on this computer."""
-    return bool(V3_BOOT_SOURCE) and teq_source is not None and teq_source.ready()
+# Engines a user may pick per model: each rental runs its model's stock open runtime.
+ENGINE_LABELS = {"ollama": "Ollama", "llamacpp": "llama.cpp", "vllm": "vLLM"}
 
 
 def engine_options_for_model(model):
-    base = runner_for_model(model)
-    return (base, "tesolo-v3") if model in TESOLO_V3_MODELS and tesolo_v3_available() else (base,)
+    return (runner_for_model(model),)
 
 
 def engine_for(model, settings=None):
@@ -405,8 +395,8 @@ def engine_for(model, settings=None):
 
 
 def shared_pool(model, settings=None):
-    """True when one KV pool is shared by every slot (llama.cpp unified KV, TESolo v3 paged KV)."""
-    return engine_for(model, settings) in ("llamacpp", "tesolo-v3")
+    """True when one KV pool is shared by every slot (llama.cpp unified KV)."""
+    return engine_for(model, settings) == "llamacpp"
 
 
 def engram_options_for_model(model):
@@ -1382,14 +1372,11 @@ def _adapt_tp_settings(raw_s, model):
         idle_timeout=idle,
     )
     kv_raw = str(raw_s.get("kv_type") or "auto").strip().lower()
-    kv_norm = {"fp16": "f16", "h_q4_0": "q4_0"}.get(kv_raw, kv_raw)
+    kv_norm = {"fp16": "f16"}.get(kv_raw, kv_raw)
     if kv_norm in KV_TYPES and kv_norm != "auto":
         cand["kv_type"] = kv_norm
     kv_pool = int(raw_s.get("kv_pool") or 0)
-    eng_raw = str(raw_s.get("inference_engine") or raw_s.get("engine") or "").strip().lower()
-    if eng_raw == "tesolo-v3" and model in TESOLO_V3_MODELS:
-        cand["engine"] = "tesolo-v3"
-    if (runner_for_model(model) == "llamacpp" or cand.get("engine") == "tesolo-v3") and kv_pool > ctx:
+    if runner_for_model(model) == "llamacpp" and kv_pool > ctx:
         cand["kv_pool"] = kv_pool
     engram_raw = str(raw_s.get("engram") or "auto").strip().lower()
     if engram_raw in ENGRAM_MODES and engram_raw != "auto":
@@ -1442,7 +1429,6 @@ def _adapt_tp_preset(tp_item, model):
         "headline": tp_item.get("headline", ""),
         "warnings": list(tp_item.get("warnings") or []),
         "advisories": list(tp_item.get("advisories") or []),
-        "teq_advisory": tp_item.get("teq_advisory"),
         "settings": _adapt_tp_settings(tp_item.get("settings"), model),
     }
 
@@ -1479,10 +1465,6 @@ def evaluate_nebius_config(
         tp_settings = dict(cfg, ctx=cfg["context"], per_instance_ctx=cfg["context"])
         if engine:
             tp_settings["inference_engine"] = engine
-        if engine == "tesolo-v3":
-            # Paged KV: one cache pool shared by every slot; context is each agent's own window.
-            pool = int(cfg.get("kv_pool") or 0) or min(2097152, cfg["context"] * cfg["slots"])
-            tp_settings.update(ctx=max(pool, cfg["context"]), kv_pool=max(pool, cfg["context"]))
         ev_tp = tp.evaluate_config(
             card_id or None,
             model,
@@ -1545,7 +1527,6 @@ def evaluate_nebius_config(
             "possible_warnings": poss_w,
             "warnings_structured": warns_s,
             "advisories": list(ev_tp.get("advisories") or []),
-            "teq_advisory": ev_tp.get("teq_advisory"),
         }
     bw = gpu_bandwidth_gbs(eff_vram, gpu_label)
     if model in MODEL_PERF:
@@ -1712,7 +1693,7 @@ def nebius_presets_for(model, vram=None, ram=None, instance_slots=1, *, file_byt
                 raw_eng = str((item.get("settings") or {}).get("inference_engine") or "").strip().lower()
                 if raw_eng and raw_eng != runner and model in MODELS:
                     # Defense-in-depth: rental images run the model's exact rental engine (ollama/llamacpp/vllm),
-                    # never local/Colab-only engines such as tesolo-v3; refit safely onto `runner`.
+                    # never a different engine; refit safely onto `runner`.
                     safe_refit = _fit_preset(
                         entry["short_id"], entry["label"],
                         49152 if hi_vram else 24576, 8192, deep_kv,
@@ -1846,11 +1827,6 @@ def plan_for(row, duration, model, path, settings=None):
         plan["tier"] = "preemptible"
     if settings is not None:
         plan["settings"] = checked_settings(settings)
-        if plan["settings"].get("engine") == "tesolo-v3":
-            if path:
-                raise ValueError("TESolo v3 runs the listed Qwen 4 release only. Nothing was rented.")
-            tesolo_v3_gpu_check(row.label, row.vram)
-            tesolo_v3_spec(model_tag(model))
     if path:
         if model not in (None, PERSONAL_MODEL):
             raise ValueError("Choose a listed release or one local GGUF file.")
@@ -2439,8 +2415,6 @@ def subnet_choice(project, selected, headless=False):
 
 
 def runtime_spec(tag, upload=False, engine=None):
-    if engine == "tesolo-v3" and not upload:
-        return tesolo_v3_spec(tag)
     if tag in NATIVE_RELEASES and not upload:
         rel = NATIVE_RELEASES[tag]
         spec = dict(tag=tag, revision=rel["revision"], files=rel["files"], image=rel["image"], upload=False)
@@ -2481,58 +2455,10 @@ def init_vm(key, deadline, tag, upload=False, settings=None, *, vram=None):
     return vm_config(key, deadline, runtime_spec(tag, upload, engine), settings, vram=vram)
 
 
-TESOLO_V3_IMAGE = ""
-TESOLO_V3_PUBLIC = {}
-TESOLO_V3_UNAVAILABLE = (
-    "TESolo v3 rentals need its checkpoint from your Google Drive FastCache, and this computer "
-    "has none linked. Nothing was rented. Pick Ollama under Engine to rent now."
-)
-
-
-def tesolo_v3_gpu_check(gpu_label, vram=None):
-    tp = _presets_catalog()
-    card = tp.resolve_card(gpu_label=gpu_label or "", vram_gb=vram) if tp else {}
-    if not card.get("tesolo_v3_supported", False):
-        raise ValueError(f"TESolo v3 runs on RTX 40/50-series, L4, L40S and RTX PRO 6000 class GPUs, not "
-                         f"{gpu_label or 'this GPU'}. Nothing was rented. Pick Ollama under Engine for this GPU.")
-
-
-def tesolo_v3_spec(tag):
-    """The rental's file list. Drive URLs carry no access; the token is sent later over the tunnel."""
-    if tag not in TESOLO_V3_MODELS or not tesolo_v3_available():
-        raise ValueError(TESOLO_V3_UNAVAILABLE)
-    drive = teq_source.locate(teq_source.FILES)
-    files = [dict(role=role, url=drive["urls"][role], file=rel.rsplit("/", 1)[-1], sha256=digest, bytes=size)
-             for role, (rel, digest, size) in teq_source.FILES.items()]
-    files += [dict(role=role, url=url, file=url.rsplit("/", 1)[-1], sha256=digest, bytes=size)
-              for role, (url, digest, size) in TESOLO_V3_PUBLIC.items()]
-    return dict(tag=tag, runner="tesolo-v3", image=TESOLO_V3_IMAGE, files=files, upload=False)
-
-
-def tesolo_v3_settings(values, vram=None):
-    cfg = {"slots": values["slots"], "context": values["context"], "kv_pool": max(values.get("kv_pool", 0), values["context"])}
-    if values.get("kv_type") and values["kv_type"] != "auto":
-        cfg["kv_type"] = values["kv_type"]
-    if type(values.get("ram_kv_cache_gib")) is int and 0 <= values["ram_kv_cache_gib"] <= 512:
-        cfg["ram_kv_cache_gib"] = values["ram_kv_cache_gib"]
-    if vram:
-        cfg["vram_gib"] = int(vram)
-    return cfg
-
-
-def tesolo_v3_token():
-    """A short-lived Drive access token for the account holding the TESolo v3 files. Never printed."""
-    if not tesolo_v3_available():
-        raise ValueError(TESOLO_V3_UNAVAILABLE)
-    return teq_source.token(teq_source.locate(teq_source.FILES)["account"])
-
-
 def vm_config(key, deadline, spec, settings=None, *, vram=None):
     host_cfg = None
     if settings is not None:
         values = checked_settings(settings)
-        if (values.get("engine") == "tesolo-v3") != (spec.get("runner") == "tesolo-v3"):
-            raise ValueError("The engine changed. Review the setup again. Nothing was rented.")
         srv_ctx = (
             max(values["context"], values.get("kv_pool", 0))
             if spec.get("runner") == "llamacpp"
@@ -2550,8 +2476,6 @@ def vm_config(key, deadline, spec, settings=None, *, vram=None):
             host_cfg["n_cpu_moe"] = fit["n_cpu_moe"]
             if fit.get("moe_cache_mib", 0) > 0:
                 host_cfg["moe_cache_mib"] = fit["moe_cache_mib"]
-    if spec.get("runner") == "tesolo-v3":
-        host_cfg = tesolo_v3_settings(checked_settings(settings), vram)
     if host_cfg is not None:
         spec = dict(spec, settings=host_cfg)
 
@@ -2578,7 +2502,6 @@ def vm_config(key, deadline, spec, settings=None, *, vram=None):
             "write_files": [
                 payload("host.py", HOST_SOURCE),
                 payload("release.json", json.dumps(spec, separators=(",", ":"))),
-                *([payload("v3boot.py", V3_BOOT_SOURCE)] if spec.get("runner") == "tesolo-v3" else []),
             ],
             "runcmd": [
                 ["bash", "-ec", setup],
@@ -2768,42 +2691,16 @@ def install_model(port, plan, weights, *, retry=False):
     personal = personal_spec(plan, weights) if name == PERSONAL_MODEL else None
     if personal:
         name = personal["tag"]
-    v3 = (plan.get("settings") or {}).get("engine") == "tesolo-v3"
     stage = None
-    sent = 0.0
-    loading_since = None
     while True:
-        try:
-            state = call(port, "/v1/models", timeout=10)
-        except (ConnectionError, http.client.HTTPException):
-            if not (v3 and stage == "loading"):
-                raise
-            # The engine takes over port 11434 from the setup server while it loads.
-            loading_since = loading_since or time.monotonic()
-            if time.monotonic() - loading_since > 1200:
-                raise ValueError("TESolo v3 did not finish loading in 20 minutes. Stopping this rental.")
-            time.sleep(2)
-            continue
+        state = call(port, "/v1/models", timeout=10)
         if "stage" not in state:
             break
         if state["stage"] == "failed":
             raise ValueError("Model setup failed. Verification or model startup did not complete.")
-        if state["stage"] in ("boot", "credentials") and not v3:
+        if state["stage"] in ("boot", "credentials"):
             raise ValueError("Unexpected setup request.")
-        if state["stage"] in ("boot", "credentials") and time.monotonic() - sent < 10:
-            pass
-        elif state["stage"] == "boot":
-            if not plan.get("_v3_boot"):
-                raise ValueError("Unexpected setup request.")
-            post_setup(port, "/tegpu/boot", plan["_v3_boot"].encode(), "application/json")
-            sent = time.monotonic()
-        elif state["stage"] == "credentials":
-            if stage != "credentials":
-                print("  Giving the GPU a short-lived Drive access token over the encrypted tunnel…", flush=True)
-                stage = "credentials"
-            post_setup(port, "/tegpu/drive-token", tesolo_v3_token().encode(), "text/plain")
-            sent = time.monotonic()
-        elif state["stage"] == "upload":
+        if state["stage"] == "upload":
             if not weights:
                 raise ValueError("Unexpected upload request.")
             if personal and (state.get("sha256"), state.get("bytes")) != (personal["sha256"], personal["bytes"]):
@@ -2813,7 +2710,6 @@ def install_model(port, plan, weights, *, retry=False):
             stage = state["stage"]
             print("  " + {"weights": "Verifying the uploaded GGUF…" if personal else "Downloading and verifying weights on the GPU…",
                           "verifying": "Checking every downloaded file…",
-                          "unpacking": "Unpacking TESolo v3…",
                           "loading": "Loading the model…",
                           "importing": "Importing your GGUF…",
                           "runtime": "Preparing the model runtime…"}.get(stage, "Starting…"),
@@ -2821,7 +2717,7 @@ def install_model(port, plan, weights, *, retry=False):
         time.sleep(1)
     if retry and weights:
         print("  Your GPU already has this file. Resuming.", flush=True)
-    is_hf_pinned = name in NATIVE_RELEASES or name in GGUF_RELEASES or v3
+    is_hf_pinned = name in NATIVE_RELEASES or name in GGUF_RELEASES
     if is_hf_pinned:
         if not any(item.get("id") == name for item in state.get("data", [])):
             raise ValueError("Unexpected active model.")
@@ -2840,7 +2736,7 @@ def install_model(port, plan, weights, *, retry=False):
         if "_tools" not in plan:
             plan["_tools"] = personal_capabilities(port, name)
     elif is_hf_pinned or plan.get("check_tools"):
-        check_tools(port, name, thinking_off=v3)
+        check_tools(port, name)
     return name
 
 
@@ -3481,8 +3377,6 @@ def _host_runtime_flags(spec):
 
 def _apply_host_tuning(spec, settings, vram=None):
     host_cfg = None
-    if spec.get("runner") == "tesolo-v3":
-        return dict(spec, settings=tesolo_v3_settings(checked_settings(settings), vram))
     if settings is not None:
         values = checked_settings(settings)
         srv_ctx = (
@@ -3530,20 +3424,14 @@ def rent_vast(plan, row, weights, start_client=None):
     if not vast.is_vast(row) or vast.offer_id(row) is None:
         raise ValueError("Choose a listed Vast Secure Cloud offer. No GPU requested.")
     engine = (settings or {}).get("engine")
-    if engine == "tesolo-v3":
-        tesolo_v3_gpu_check(row.label, row.vram)
     spec = _apply_host_tuning(runtime_spec(plan["model"], engine=engine), settings, vram=row.vram)
     seconds = plan["minutes"] * 60
-    if spec.get("runner") == "tesolo-v3":
-        start = vast.onstart_for_spec(spec, deadline_seconds=seconds, boot_source=V3_BOOT_SOURCE)
-        plan = dict(plan, _v3_boot=vast.v3_payload(spec, V3_BOOT_SOURCE)[0].decode())
-    else:
-        start = vast.onstart_for_spec(
-            spec,
-            env=_host_env(spec) if "pin" in spec else None,
-            runtime_flags=_host_runtime_flags(spec) if ("pin" not in spec) else None,
-            deadline_seconds=seconds,
-        )
+    start = vast.onstart_for_spec(
+        spec,
+        env=_host_env(spec) if "pin" in spec else None,
+        runtime_flags=_host_runtime_flags(spec) if ("pin" not in spec) else None,
+        deadline_seconds=seconds,
+    )
     tag = secrets.token_hex(12)
     name = "tegpu-" + tag
     folder = ROOT / name

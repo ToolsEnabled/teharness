@@ -55,7 +55,7 @@ def _make_sample_cfg(tmp: Path) -> Path:
                 "model_id": "qwen4-35b-base",
                 "preset_model": "qwen4-35b-base",
                 "engine": "llama.cpp",
-                "bin": "/scratch/alice/bin/tesolo-glimmer-server",
+                "bin": "/scratch/alice/bin/llama-server",
                 "slab": "/scratch/alice/models/muse.tgl",
                 "tokenizer": "/scratch/alice/models/tokenizer.json",
                 "slots": 48,
@@ -65,10 +65,9 @@ def _make_sample_cfg(tmp: Path) -> Path:
             "qwen4-35b-a3b": {
                 "model_id": "qwen4-35b-base",
                 "preset_model": "qwen4-35b-base",
-                "engine": "tesolo-v3",
-                "bin": "/scratch/alice/bin/tesolo-v3-server",
-                "checkpoint": "/scratch/alice/models/qwen4.gguf",
-                "ple_file": "/scratch/alice/models/ple.gguf",
+                "engine": "llama.cpp",
+                "bin": "/scratch/alice/bin/llama-server",
+                "model_path": "/scratch/alice/models/qwen4.gguf",
                 "slots": 16,
                 "ctx": 131072,
                 "kv_pool": 65536,
@@ -387,7 +386,7 @@ class TestRamKvCacheFinetuneControl(unittest.TestCase):
         self.assertEqual(ev_oom["fit_level"], "danger")
         self.assertIn("HOST_RAM_OOM", [w.get("code") for w in ev_oom.get("warnings", [])])
 
-    def test_rent_picker_managed_hpcc_and_v3_boot_ram_kv_cache_wiring(self):
+    def test_rent_picker_managed_hpcc_ram_kv_cache_wiring(self):
         import argparse
         import tegpu_picker as picker
         import tegpu_rent as rental

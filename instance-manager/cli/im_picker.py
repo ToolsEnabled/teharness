@@ -134,14 +134,11 @@ from im_bindings import (
 )
 from im_prefill import (
     G4_VRAM_GIB,
-    TESOLO_V3_SUPPORTED_TARGETS,
     colab_dynamic_cache_ram_gib,
     estimate_stock_llama_throughput,
-    estimate_tesolo_v3_throughput,
     g4_draft_cache_gib,
     g4_draft_fits,
     long_context_workspace_gib,
-    normalize_tesolo_v3_kv,
     qwen4_colab_peak_burst_gib,
     qwen4_colab_steady_overhead_gib,
     qwen4_draft_vram_gib,
@@ -149,7 +146,6 @@ from im_prefill import (
     qwen4_qsa_idx_kib_per_tok,
     qwen4_tgt_n_seq,
     stock_llama_kv_type,
-    tesolo_v3_memory_physics,
 )
 LIVE_COLAB_STATE_ROOT = IM_STATE_ROOT / "state/colab-direct"
 
@@ -952,7 +948,6 @@ DEFAULT_MODEL_FAMILY = "qwen4-35b-base"
 DISABLED_LEGACY_MODEL_FAMILY = "__disabled_private_q__"
 QWEN4_BASE_MODEL_FAMILY = "qwen4-35b-base"
 PRIVATE_MODEL_DISABLED = "__disabled_private_g__"
-PRIVATE_ENGINE_DISABLED = "__disabled_engine__"
 QWEN4_FAMILIES: tuple[str, ...] = (QWEN4_BASE_MODEL_FAMILY,)
 QWEN4_ZERO_LORA_FAMILIES: tuple[str, ...] = (QWEN4_BASE_MODEL_FAMILY,)
 FLASH_NEXT_MODEL_FAMILY = "qwen3.8-flash-next"
@@ -1078,7 +1073,7 @@ MODEL_FAMILIES: dict[str, dict] = {
 # read, nothing offers or starts it.
 MODEL_FAMILY_ORDER: tuple[str, ...] = (QWEN4_BASE_MODEL_FAMILY, FLASH_NEXT_MODEL_FAMILY, DEEPSEEK41_MODEL_FAMILY)
 
-KV_KIB_PER_TOK = {"f16": 20.625, "fp16": 20.625, "f8_e4m3": 10.3125, "q8_0": 10.3125, "q8_0/q4_0": 8.125, "h_q4_0": 5.625, "q4_0": 5.15625}
+KV_KIB_PER_TOK = {"f16": 20.625, "fp16": 20.625, "f8_e4m3": 10.3125, "q8_0": 10.3125, "q8_0/q4_0": 8.125, "q4_0": 5.15625}
 FLASH_NEXT_KV_KIB_PER_TOK = {"f16": 24.0, "f8_e4m3": 12.0, "q8_0": 12.0, "q8_0/q4_0": 9.0, "q4_0": 6.0}
 DEEPSEEK41_KV_KIB_PER_TOK = {"f16": 36.0, "f8_e4m3": 18.0, "q8_0": 19.125, "q8_0/q4_0": 14.625, "q4_0": 10.125}
 
@@ -1272,7 +1267,7 @@ def normalize_model_family(val: str | None) -> str:
     ):
         return DEEPSEEK41_MODEL_FAMILY
     if s in (PRIVATE_MODEL_DISABLED, "__disabled_private_g1__", "__disabled_private_g3__", "__disabled_private_g4__", "__disabled_private_g5__",
-             "__disabled_private_g6__", PRIVATE_ENGINE_DISABLED):
+             "__disabled_private_g6__"):
         return PRIVATE_MODEL_DISABLED
     return DEFAULT_MODEL_FAMILY
 
@@ -1327,14 +1322,6 @@ def kv_kib_for_family(model_family: str | None) -> dict[str, float]:
 
 def kv_options_for_family(model_family: str | None, inference_engine: str = "gguf") -> list[tuple[str, str]]:
     eng = str(inference_engine or "gguf").strip().lower()
-    if normalize_model_family(model_family) == PRIVATE_MODEL_DISABLED:
-        return [("h_q4_0", "h_q4_0 (3.7 KiB/t · Paged Q4)")]
-    if eng == "tesolo-v3":
-        return [
-            ("h_q4_0", "h_q4_0 (8.3 KiB/t · Paged Q4)"),
-            ("q8_0", "q8_0 (13.3 KiB/t · Paged Q8)"),
-            ("fp16", "fp16 (22.7 KiB/t · Paged FP16)"),
-        ]
     mf = normalize_model_family(model_family)
     if mf == DEEPSEEK41_MODEL_FAMILY:
         return [
@@ -3402,7 +3389,6 @@ _PLACEMENTS = (512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384)
 
 _DEFAULT_ENGINE_CHOICES = {
     "gguf": "Stock llama.cpp",
-    "tesolo-v3": "TESolo v3 (Our Port)",
 }
 
 
@@ -3414,13 +3400,11 @@ def _engine_choices(p):
 
 
 def _engine_fields(p):
-    if str(p.get("inference_engine") or "").strip() == PRIVATE_ENGINE_DISABLED:
-        return dict(inference_engine=PRIVATE_ENGINE_DISABLED)
     if hasattr(_PRESET_CATALOG_MOD, "engine_fields"):
         return _PRESET_CATALOG_MOD.engine_fields(p)
     eng = str(p.get("inference_engine") or "gguf").strip()
-    if eng not in ("gguf", "tesolo-v3", "tesolo-v2", "transformers-packed", "transformers-mixed"):
-        raise ValueError("Choose Stock llama.cpp (gguf) or TESolo v3 (tesolo-v3).")
+    if eng not in ("gguf", "transformers-packed", "transformers-mixed"):
+        raise ValueError("Choose Stock llama.cpp (gguf).")
     return dict(inference_engine=eng)
 
 
@@ -3736,7 +3720,6 @@ def estimate_resources(
     ubatch: int | None = None,
     tight_rs: bool | None = None,
     inference_engine: str = "gguf",
-    v2_gpu_hot_kv_mib: int | str | None = None,
 ) -> dict:
     """Empirically calibrated VRAM, RAM, tok/s, quality, quant-size, and 2-tier crash-risk estimator."""
     mf = normalize_model_family(model_family)
@@ -3745,20 +3728,13 @@ def estimate_resources(
     mf_spec = MODEL_FAMILIES[mf]
     t = TARGET_BY_ID[target_id]
     eng = str(inference_engine or "gguf").strip().lower()
-    is_gl = mf == PRIVATE_MODEL_DISABLED
-    is_v3 = (eng == "tesolo-v3") or is_gl  # both keep the whole model on the GPU and use their own memory figures
-    raw_kv_type = str(kv_type or ("h_q4_0" if is_v3 else "q8_0")).strip().lower()
-    kv_type = (
-        normalize_tesolo_v3_kv(raw_kv_type)
-        if is_v3
-        else (stock_llama_kv_type(raw_kv_type) if eng == "gguf" else raw_kv_type)
-    )
+    is_gl = mf == PRIVATE_MODEL_DISABLED  # keeps the whole model on the GPU and uses its own memory figures
+    raw_kv_type = str(kv_type or "q8_0").strip().lower()
+    kv_type = stock_llama_kv_type(raw_kv_type) if eng == "gguf" else raw_kv_type
     q_tbl = quants_for_family(mf)
     if quant not in q_tbl:
         if is_gl:
             quant = next(iter(q_tbl))
-        elif is_v3 and "UD-IQ4_XS" in q_tbl:
-            quant = "UD-IQ4_XS"
         else:
             quant = "UD-IQ1_S" if is_ds41 else ("UD-Q4_K_XL" if is_fn else TARGET_BY_ID[target_id]["defaults"]["quant"])
     q = q_tbl[quant]
@@ -3770,53 +3746,43 @@ def estimate_resources(
     vram_cap = t["vram_gib"]
     ram_cap = t["ram_gib"]
     total_layers = 48 if is_fn else 40
-    v3_phys = None
+    gl_phys = None
     cache_ram_gib = 0.0
     gpu_hot_kv_gib = 0.0
     cold_kv_ram_gib = 0.0
     spills_to_cpu = False
 
-    if is_v3:
+    if is_gl:
         pq_info = None
         eff_engram = "cpu"
         eff_use_mtp = True if use_mtp is None else bool(use_mtp)
         eff_mmap_ple = False
-        _hot_ov = int(v2_gpu_hot_kv_mib) if (v2_gpu_hot_kv_mib is not None and str(v2_gpu_hot_kv_mib).strip().isdigit()) else None
-        v3_phys = _PRESET_CATALOG_MOD.stock_memory_physics(target_id, float(vram_cap), float(ram_cap), ctx, slots) if is_gl else tesolo_v3_memory_physics(
-            target_id,
-            float(vram_cap),
-            float(ram_cap),
-            ctx,
-            slots,
-            kv_type,
-            include_loras=(mf not in QWEN4_ZERO_LORA_FAMILIES),
-            gpu_hot_kv_mib=_hot_ov,
-        )
-        core_gib = v3_phys["slab_gib"]
-        core_vram_gib = v3_phys["slab_gib"]
+        gl_phys = _PRESET_CATALOG_MOD.stock_memory_physics(target_id, float(vram_cap), float(ram_cap), ctx, slots)
+        core_gib = gl_phys["slab_gib"]
+        core_vram_gib = gl_phys["slab_gib"]
         offloaded_layers = 0
         offload_ram_gib = 0.0
-        engram_total_gib = v3_phys["ple_ram_gib"]
+        engram_total_gib = gl_phys["ple_ram_gib"]
         quant_total_gib = round(core_gib + engram_total_gib, 2)
         engram_vram = 0.0
-        engram_ram = v3_phys["ple_ram_gib"]
+        engram_ram = gl_phys["ple_ram_gib"]
         engram_mmap_gib = 0.0
-        engram_ram_resident = v3_phys["ple_ram_gib"]
-        effective_pool = min(int(ctx), slots * 1048576) if is_gl else int(ctx)
-        kv_gib = v3_phys["gpu_hot_kv_gib"]
-        gpu_hot_kv_gib = v3_phys["gpu_hot_kv_gib"]
-        cold_kv_ram_gib = v3_phys["cold_kv_gib"]
-        spills_to_cpu = bool(v3_phys["spills_to_cpu"])
+        engram_ram_resident = gl_phys["ple_ram_gib"]
+        effective_pool = min(int(ctx), slots * 1048576)
+        kv_gib = gl_phys["gpu_hot_kv_gib"]
+        gpu_hot_kv_gib = gl_phys["gpu_hot_kv_gib"]
+        cold_kv_ram_gib = gl_phys["cold_kv_gib"]
+        spills_to_cpu = bool(gl_phys["spills_to_cpu"])
         qsa_indexer_gib = 0.0
         mtp_vram_gib = 0.0
-        deltanet_gib = v3_phys["deltanet_gib"]
-        overhead_gib = v3_phys["overhead_gib"]
-        peak_burst_gib = max(0.0, round(v3_phys["max_vram_gib"] - v3_phys["steady_vram_gib"], 2))
+        deltanet_gib = gl_phys["deltanet_gib"]
+        overhead_gib = gl_phys["overhead_gib"]
+        peak_burst_gib = max(0.0, round(gl_phys["max_vram_gib"] - gl_phys["steady_vram_gib"], 2))
         workspace_gib = 0.0
-        steady_vram = v3_phys["steady_vram_gib"]
-        max_vram = v3_phys["max_vram_gib"]
+        steady_vram = gl_phys["steady_vram_gib"]
+        max_vram = gl_phys["max_vram_gib"]
         g4_draft_off = False
-        host_ram_used = v3_phys["host_ram_gib"]
+        host_ram_used = gl_phys["host_ram_gib"]
         _desk_layout = None
     else:
         core_gib = q["core_gib"]
@@ -3999,15 +3965,15 @@ def estimate_resources(
     ctx_ok = worst_ctx_tokens <= effective_pool
     slots_ok = slots >= active_streams
 
-    if is_v3 and v3_phys is not None:
-        tp = (_PRESET_CATALOG_MOD.estimate_stock_throughput if is_gl else estimate_tesolo_v3_throughput)(
+    if is_gl and gl_phys is not None:
+        tp = _PRESET_CATALOG_MOD.estimate_stock_throughput(
             target_id,
             float(t["bw_gbs"]),
             active_streams=active_streams,
             inst_slots=inst_n,
-            hot_ratio=float(v3_phys["hot_ratio"]),
+            hot_ratio=float(gl_phys["hot_ratio"]),
             ctx=effective_pool,
-            **({"slots": slots} if is_gl else {}),
+            slots=slots,
         )
     else:
         tp = estimate_stock_llama_throughput(
@@ -4031,7 +3997,7 @@ def estimate_resources(
     kv_qual_delta = (
         -2.5 if (kv_type == "q4_0" and quant == "UD-IQ2_XS")
         else (
-            -0.8 if kv_type in ("q4_0", "h_q4_0")
+            -0.8 if kv_type == "q4_0"
             else (-0.15 if kv_type == "q8_0/q4_0" else (-0.1 if kv_type == "q8_0" else (-0.05 if kv_type == "f8_e4m3" else 0.0)))
         )
     )
@@ -4043,23 +4009,15 @@ def estimate_resources(
 
     if is_gl and int(ctx) > effective_pool:
         possible_warnings.append(f"Native context is 1M per slot, so {slots} slots use {effective_pool:,} of this pool. Add slots to use the rest.")
-    if is_v3:
-        if mf not in QWEN4_FAMILIES and not is_gl:
-            critical_warnings.append(
-                f"Native engine is not available for {mf_spec['short']} — use Stock llama.cpp, or press [f] to try anyway."
-            )
-        if v3_phys is not None and not v3_phys["arch_supported"] and not is_gl:
-            critical_warnings.append(
-                f"TESolo v3 requires Ada (sm_89: L4) or Blackwell (sm_120a: Desktop 16 GB Desktop GPU / Colab G4) — {format_target_short(target_id)} is not supported (use Stock llama.cpp, or press [f] to try anyway)."
-            )
-        if v3_phys is not None and v3_phys["spills_to_cpu"] and target_id != "desktop":
-            hot_pct = int(round(v3_phys["hot_ratio"] * 100.0))
+    if is_gl:
+        if gl_phys is not None and gl_phys["spills_to_cpu"] and target_id != "desktop":
+            hot_pct = int(round(gl_phys["hot_ratio"] * 100.0))
             possible_warnings.append(
-                f"Paged 1M KV ({v3_phys['gpu_hot_kv_mib']} MiB GPU hot KV / {v3_phys['total_kv_gib']:.2f} GiB total, {hot_pct}% hot) — cold KV streams from Host RAM (~{solo_tps} solo / ~{agg_tps} agg tok/s)."
+                f"Paged 1M KV ({gl_phys['gpu_hot_kv_mib']} MiB GPU hot KV / {gl_phys['total_kv_gib']:.2f} GiB total, {hot_pct}% hot) — cold KV streams from Host RAM (~{solo_tps} solo / ~{agg_tps} agg tok/s)."
             )
     elif agg_drops_from_peak:
         possible_warnings.append(
-            f"AGGREGATE FLATTENS/DROPS on Stock llama.cpp at {active_streams} concurrent streams (~{agg_tps} agg, ~{per_agent_tps}/agent). Fewer slots or TESolo v3 scales higher."
+            f"AGGREGATE FLATTENS/DROPS on Stock llama.cpp at {active_streams} concurrent streams (~{agg_tps} agg, ~{per_agent_tps}/agent). Use fewer slots."
         )
 
     if not target_compatible_with_family(target_id, mf):
@@ -4090,11 +4048,6 @@ def estimate_resources(
         # It fits, or the line above says so. The Desktop runs with 0.16 GiB left; a Colab card is started new.
         if target_id != "desktop" and 0 <= vram_free < 0.45:
             possible_warnings.append(f"TIGHT VRAM ({vram_free:.2f} GiB free). Reduce slots or KV pool.")
-    elif is_v3 and target_id == "desktop":
-        if vram_free < 0.10:
-            critical_warnings.append(f"CRITICAL OOM RISK: Only {vram_free:.2f} GiB usable VRAM free on Desktop TESolo v3. Reduce slots or GPU hot KV.")
-        elif vram_free < 0.25:
-            possible_warnings.append(f"TIGHT DESKTOP VRAM ({vram_free:.2f} GiB free) — fits the measured quantized setup.")
     elif vram_pct >= 98.0 and vram_free < 0.35:
         critical_warnings.append(f"CRITICAL OOM RISK: Only {vram_free:.2f} GiB VRAM free ({vram_pct:.0f}% full). Reduce pool or slots.")
     elif vram_pct >= 97.0 or vram_free < 0.45:
@@ -4128,7 +4081,7 @@ def estimate_resources(
             "UD-IQ2_XS with q4_0 KV may cause loops or invalid tool calls"
         )
 
-    if target_id == "desktop" and subagents >= 4 and not is_v3:
+    if target_id == "desktop" and subagents >= 4 and not is_gl:
         possible_warnings.append(
             f"Desktop with {subagents} concurrent workers · About {per_agent_tps} tok/s per agent"
         )
@@ -4209,7 +4162,7 @@ def estimate_resources(
         "possible_warnings": possible_warnings,
         "critical_warnings": critical_warnings,
         "status_note": status_note,
-        "hard_oom": max_vram > vram_cap * (1.03 if target_id == "desktop" else 1.0) or host_ram_used > ram_cap * 1.03 or (is_fn and not target_compatible_with_family(target_id, mf)) or (is_v3 and ((mf not in QWEN4_FAMILIES and not is_gl) or (v3_phys is not None and not v3_phys["arch_supported"]))),
+        "hard_oom": max_vram > vram_cap * (1.03 if target_id == "desktop" else 1.0) or host_ram_used > ram_cap * 1.03 or (is_fn and not target_compatible_with_family(target_id, mf)) or (is_gl and gl_phys is not None and not gl_phys["arch_supported"]),
     }
 
 
@@ -4244,7 +4197,6 @@ def evaluate_preset(preset: dict) -> dict:
         ubatch=preset.get("ubatch"),
         tight_rs=preset.get("tight_rs"),
         inference_engine=eng,
-        v2_gpu_hot_kv_mib=preset.get("v2_gpu_hot_kv_mib"),
     )
     return {
         **preset,
@@ -4293,7 +4245,7 @@ def format_card_speed(
         d = dict(t["defaults"])
         d["ple_quant"] = ""
     if params is not None and params.get("target") == target_id and normalize_model_family(params.get("model_family")) == mf:
-        for key in ("inference_engine", "quant", "engram", "ctx", "kv_type", "slots", "subagents", "parent_comp", "child_comp", "depth", "extra_ot", "ple_quant", "mmap_ple", "use_mtp", "v2_gpu_hot_kv_mib"):
+        for key in ("inference_engine", "quant", "engram", "ctx", "kv_type", "slots", "subagents", "parent_comp", "child_comp", "depth", "extra_ot", "ple_quant", "mmap_ple", "use_mtp"):
             if key in params and params[key] is not None:
                 d[key] = params[key]
     est = estimate_resources(
@@ -4313,7 +4265,6 @@ def format_card_speed(
         mmap_ple=d.get("mmap_ple"),
         use_mtp=d.get("use_mtp"),
         inference_engine=str(d.get("inference_engine") or "gguf"),
-        v2_gpu_hot_kv_mib=d.get("v2_gpu_hot_kv_mib"),
     )
     if not target_compatible_with_family(target_id, mf):
         return "Too small", est
@@ -4335,11 +4286,7 @@ def preset_params_dict(preset: dict, *, idle_timeout: int | None = None, colab_s
     ef = _engine_fields(preset)
     eng = str(ef.get("inference_engine") or "gguf").strip().lower()
     raw_kv = str(preset["kv_type"])
-    eff_kv = (
-        normalize_tesolo_v3_kv(raw_kv)
-        if eng == "tesolo-v3"
-        else (stock_llama_kv_type(raw_kv) if eng == "gguf" else raw_kv)
-    )
+    eff_kv = stock_llama_kv_type(raw_kv) if eng == "gguf" else raw_kv
     out = {
         **ef,
         "target": preset["target"],
@@ -4370,8 +4317,6 @@ def preset_params_dict(preset: dict, *, idle_timeout: int | None = None, colab_s
     }
     for _opt in (
         "idx_kv_type", "mtp_kv_type", "batch", "ubatch", "mtp_ubatch", "tight_rs", "llama_dir",
-        "teq_preset", "v2_gpu_hot_kv_mib", "v2_total_cache_tokens",
-        "v2_gdn_state_dtype", "v2_gdn_rollback_mode", "v2_max_batch_size", "v2_mtp_nmax",
     ):
         if preset.get(_opt) is not None:
             out[_opt] = preset[_opt]
@@ -4425,8 +4370,6 @@ def _auto_rebalance_extra_ot(target_id: str, params: dict) -> str:
     if _independent(params):
         return str(params.get("extra_ot") or "")
     eng = str(params.get("inference_engine") or "gguf").strip().lower()
-    if eng in ("tesolo-v3", "tesolo-v2", PRIVATE_ENGINE_DISABLED):
-        return ""
     mf = normalize_model_family(params.get("model_family"))
     is_fn = (mf == FLASH_NEXT_MODEL_FAMILY)
     total_layers = 48 if is_fn else 40
@@ -4482,7 +4425,6 @@ def _auto_rebalance_extra_ot(target_id: str, params: dict) -> str:
             ubatch=params.get("ubatch"),
             tight_rs=params.get("tight_rs"),
             inference_engine=eng,
-            v2_gpu_hot_kv_mib=params.get("v2_gpu_hot_kv_mib"),
         )
         margin = est["vram_cap_gib"] * 0.05 if target_id != "desktop" and int(params["ctx"]) > 1048576 else 0.50
         vram_ok = est["max_vram_gib"] <= est["vram_cap_gib"] - margin
@@ -5193,18 +5135,15 @@ except Exception:
     _invalid_engine("Could not read which model the Desktop's relay is set to. Nothing was changed.", "DESKTOP_MODEL_KEPT")
 if _relay and not _same_kind(_relay, model_family):
     _invalid_engine(f"The Desktop's relay is set to {_relay}, so another model cannot run behind it. Nothing was changed.", "DESKTOP_MODEL_KEPT")
-tesolo_v3 = inference_engine == "tesolo-v3"
-tesolo_v2 = inference_engine == "tesolo-v2"
-tesolo_native = tesolo_v3 or tesolo_v2
 packed = inference_engine in ("transformers-packed", "transformers-mixed")
 mixed = inference_engine == "transformers-mixed"
 device_budget_mib = req.get("device_budget_mib", 2048) if mixed else 2048
 cpu_experts = req.get("cpu_experts", False) if mixed else False
 if isinstance(device_budget_mib, str) and device_budget_mib.strip().isdecimal():
     device_budget_mib = int(device_budget_mib.strip())
-if inference_engine != "gguf" and not packed and not tesolo_native:
+if inference_engine != "gguf" and not packed:
     _invalid_engine("Unknown Desktop inference engine.")
-if (packed or tesolo_native) and model_family not in ("qwen4-35b", "__disabled_private_q__", "qwen4-35b-base"):
+if packed and model_family not in ("qwen4-35b", "__disabled_private_q__", "qwen4-35b-base"):
     _invalid_engine("This engine supports Qwen4-35B only.")
 if type(device_budget_mib) is not int or device_budget_mib <= 0:
     _invalid_engine("Enter a positive GPU placement budget in MiB.")
@@ -5220,18 +5159,8 @@ if inference_engine == "gguf":
     _kvl = kv_type.strip().lower()
     if _kvl in ("f8_e4m3", "fp8", "fp8_e4m3"):
         kv_type = "q8_0"
-    elif _kvl == "h_q4_0":
-        kv_type = "q4_0"
     elif _kvl == "fp16":
         kv_type = "f16"
-elif tesolo_v3:
-    _kvl = kv_type.strip().lower()
-    if _kvl in ("h_q4_0", "q4_0", "q8_0/q4_0"):
-        kv_type = "h_q4_0"
-    elif _kvl in ("fp16", "f16"):
-        kv_type = "fp16"
-    else:
-        kv_type = "q8_0"
 ctx = int(req["ctx"])
 slots = int(req["slots"])
 extra_ot = str(req.get("extra_ot") or "")
@@ -5245,27 +5174,6 @@ _remote_home = Path.home()
 _remote_root = Path(str(req.get("remote_root") or (_remote_home / ".local/share/te-instance-manager/local-server")))
 if inference_engine == "gguf" and not req_llama_dir:
     req_llama_dir = str(_remote_root / "runtime/b13358")
-teq_preset = str(req.get("teq_preset") or "").strip()
-v2_root_path = Path(str(req.get("v2_root") or (_remote_home / ".local/share/te-instance-manager/runtime")))
-v2_checkpoint_path = Path(str(req.get("v2_checkpoint") or (v2_root_path / "models" / "model-active.gguf")))
-_staged_v3 = _remote_root / "runtime/tesolo-v3/te-local-server"
-v3_bin_path = Path(str(req.get("v3_bin") or (_staged_v3 if _staged_v3.is_file() else (v2_root_path / "bin" / "llama-server"))))
-if not v3_bin_path.is_file():
-    _alt_v3 = v2_root_path / "bin" / "llama-server"
-    if _alt_v3.is_file():
-        v3_bin_path = _alt_v3
-v3_checkpoint_path = Path(str(req.get("v3_checkpoint") or (v2_root_path / "models" / "model-weights.gguf")))
-if not v3_checkpoint_path.is_file() and v2_checkpoint_path.is_file():
-    v3_checkpoint_path = v2_checkpoint_path
-v2_ple_file_path = Path(str(req.get("v2_ple_file") or (_remote_root / "models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")))
-v2_ple_table_path = Path(str(req.get("v2_ple_table_file") or (_remote_root / "models/ple_q8_0/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf")))
-v2_abtt_path = Path(str(req.get("v2_abtt_file") or (v2_root_path / "data" / "calibration.pt")))
-v2_gpu_hot_kv_mib = str(req.get("v2_gpu_hot_kv_mib") or "").strip()
-v2_total_cache_tokens = str(req.get("v2_total_cache_tokens") or "").strip()
-v2_gdn_state_dtype = str(req.get("v2_gdn_state_dtype") or "").strip()
-v2_gdn_rollback_mode = str(req.get("v2_gdn_rollback_mode") or "").strip()
-v2_max_batch_size = str(req.get("v2_max_batch_size") or "").strip()
-v2_mtp_nmax = str(req.get("v2_mtp_nmax") or "").strip()
 strict_kv = bool(req.get("strict_kv", True))
 shard_count = int(req.get("shard_count") or (3 if model_family == "qwen3.8-flash-next" else 2))
 
@@ -5324,13 +5232,9 @@ def _health_ok(selected=False) -> bool:
             if not selected or r.status != 200:
                 return r.status == 200
             runtime = json.loads(r.read(4096)).get("runtime", "")
-            if tesolo_v3:
-                return runtime in ("tesolo-v3", "tesolo-v3-cpp")
-            if tesolo_v2:
-                return runtime == "tesolo-v2"
             if packed:
                 return runtime == ("transformers-packed-mixed" if mixed else "transformers-packed-cpu")
-            return (not runtime.startswith("transformers")) and runtime not in ("tesolo-v2", "tesolo-v3", "tesolo-v3-cpp")
+            return not runtime.startswith("transformers")
     except Exception:
         return False
 
@@ -5390,51 +5294,17 @@ if packed:
 if mixed:
     engine_diff |= cur.get("QWEN4_DEVICE_BUDGET_MIB") != str(device_budget_mib)
     engine_diff |= cur.get("QWEN4_CPU_EXPERTS") != str(int(cpu_experts))
-if tesolo_v3:
-    _eff_v3_hot = v2_gpu_hot_kv_mib or ("64" if slots >= 12 else "112")
-    _eff_v3_gdn = v2_gdn_state_dtype or ("q8_0" if slots >= 12 else "fp16")
-    if cur.get("QWEN4_V3_CHECKPOINT", "") != str(v3_checkpoint_path):
-        engine_diff = True
-    if cur.get("QWEN4_V3_KV_TYPE", "h_q4_0") != kv_type:
-        engine_diff = True
-    if cur.get("QWEN4_V3_GPU_HOT_KV_MIB", "") != _eff_v3_hot:
-        engine_diff = True
-    if cur.get("QWEN4_V3_GDN_STATE_DTYPE", "") != _eff_v3_gdn:
-        engine_diff = True
-    _want_priv = "0" if model_family in ("qwen4-35b-base", "__disabled_private_q__") else "1"
-    if cur.get("QWEN4_V3_TECI_PRIVATE_ROUTE", "") != _want_priv:
-        engine_diff = True
-    if cur.get("QWEN4_V3_TECI_ALLOW_PERSONAL_ADAPTER", "") != _want_priv:
-        engine_diff = True
-if tesolo_v2:
-    _eff_teq_p = teq_preset or ("1m-16slot-h4" if slots >= 16 else ("stock-fast" if slots <= 2 else "1m-8slot-h4"))
-    _eff_gdn = v2_gdn_state_dtype or ("q8_0" if _eff_teq_p == "1m-16slot-h4" else "fp16")
-    _eff_nmax = v2_mtp_nmax or ("3" if _eff_teq_p == "1m-16slot-h4" else "5")
-    if cur.get("QWEN4_TEQ_PRESET", "") != _eff_teq_p:
-        engine_diff = True
-    if cur.get("QWEN4_V2_CHECKPOINT", "") != str(v2_checkpoint_path):
-        engine_diff = True
-    if v2_gpu_hot_kv_mib and cur.get("QWEN4_V2_GPU_HOT_KV_MIB", "") != v2_gpu_hot_kv_mib:
-        engine_diff = True
-    if cur.get("QWEN4_V2_GDN_STATE_DTYPE", "") != _eff_gdn:
-        engine_diff = True
-    if cur.get("QWEN4_V2_MTP_NMAX", "") != _eff_nmax:
-        engine_diff = True
-    if cur.get("TE_LOCAL_PRIVATE_ROUTE", "") != "1":
-        engine_diff = True
-    if cur.get("TE_LOCAL_CUSTOM_ADAPTER", "") != "1":
-        engine_diff = True
 if backend_live and not engine_diff:
     engine_diff = not _health_ok(selected=True)
-cache_label = ("TESolo v3 quantized" if tesolo_v3 else ("TESolo v2 quantized" if tesolo_v2 else ("native CPU cache" if packed else kv_type)))
-model_diff = False if tesolo_native else (cur_model != str(target_model) or cur_mf != model_family)
+cache_label = "native CPU cache" if packed else kv_type
+model_diff = cur_model != str(target_model) or cur_mf != model_family
 _req_set, _cur_set = _ot_layers(extra_ot), _ot_layers(cur_ot)
 # A live backend that already offloads every requested layer (an earlier auto-fit) is reused as is.
-ot_diff = False if tesolo_native else ((cur_ot != extra_ot) and not (
+ot_diff = (cur_ot != extra_ot) and not (
     backend_live and _req_set is not None and _cur_set is not None and _req_set <= _cur_set
-))
-kv_diff = False if tesolo_native else (cur_kv != kv_type)
-if not packed and not tesolo_native:
+)
+kv_diff = cur_kv != kv_type
+if not packed:
     if cur.get("QWEN4_IDX_KV_TYPE", "") != idx_kv_type:
         kv_diff = True
     if mtp_kv_type and cur.get("QWEN4_MTP_KV_TYPE", "") != mtp_kv_type:
@@ -5452,10 +5322,10 @@ if not packed and not tesolo_native:
         kv_diff = True
 ctx_diff = cur_ctx != eff_ctx
 slots_diff = cur_slots != slots
-engram_diff = False if tesolo_native else (cur.get("QWEN4_ENGRAM", "cpu") != engram)
+engram_diff = cur.get("QWEN4_ENGRAM", "cpu") != engram
 needs_switch = (req.get("reload") or not backend_live or model_diff or engine_diff
-                or ((packed or tesolo_native) and (ctx_diff or slots_diff))
-                or (not packed and not tesolo_native and (ot_diff or engram_diff or (strict_kv and (kv_diff or ctx_diff or slots_diff)))))
+                or (packed and (ctx_diff or slots_diff))
+                or (not packed and (ot_diff or engram_diff or (strict_kv and (kv_diff or ctx_diff or slots_diff)))))
 
 if not needs_switch:
     _ensure_proxy_up()
@@ -5524,7 +5394,7 @@ if backend_live and not req.get("reload") and req.get("person_chose_model") is n
         }))
         raise SystemExit(0)
 
-if not packed and not tesolo_native and "/" in kv_type:
+if not packed and "/" in kv_type:
     _rb = env_path.with_name("run_backend.sh")
     try:
         _rb_txt = _rb.read_text(encoding="utf-8") if _rb.is_file() else ""
@@ -5539,7 +5409,7 @@ if not packed and not tesolo_native and "/" in kv_type:
         }))
         raise SystemExit(0)
 
-if not packed and not tesolo_native and req_llama_dir and not (Path(req_llama_dir) / "llama-server").is_file():
+if not packed and req_llama_dir and not (Path(req_llama_dir) / "llama-server").is_file():
     print(json.dumps({
         "ok": False,
         "code": "DESKTOP_RUNTIME_MISSING",
@@ -5548,85 +5418,7 @@ if not packed and not tesolo_native and req_llama_dir and not (Path(req_llama_di
     }))
     raise SystemExit(0)
 
-if tesolo_v3:
-    _rb = env_path.with_name("run_backend.sh")
-    _v3_branch = env_path.with_name("tesolo_v3_branch.sh")
-    try:
-        _rb_txt = _rb.read_text(encoding="utf-8") if _rb.is_file() else ""
-    except OSError:
-        _rb_txt = ""
-    if not _v3_branch.is_file() or "tesolo_v3_branch.sh" not in _rb_txt:
-        _invalid_engine("Desktop TESolo v3 branch script is missing from run_backend.sh.", "DESKTOP_RUNTIME_MISSING")
-    if not v3_bin_path.is_file() or not os.access(v3_bin_path, os.X_OK):
-        _invalid_engine(f"Desktop TESolo v3 binary missing ({v3_bin_path}).", "DESKTOP_RUNTIME_MISSING")
-    if not v3_checkpoint_path.is_file() or v3_checkpoint_path.stat().st_size < 1_000_000_000:
-        _invalid_engine(f"Desktop TESolo v3 quantized checkpoint missing ({v3_checkpoint_path}).", "DESKTOP_MODEL_MISSING")
-    if not v2_ple_file_path.is_file() or v2_ple_file_path.stat().st_size < 1_000_000_000:
-        _invalid_engine(f"Desktop TESolo v3 PLE metadata shard missing ({v2_ple_file_path}).", "DESKTOP_SHARD2_MISSING")
-    if not v2_ple_table_path.is_file() or v2_ple_table_path.stat().st_size < 1_000_000_000:
-        _invalid_engine(f"Desktop TESolo v3 Q8_0 PLE table shard missing ({v2_ple_table_path}).", "DESKTOP_SHARD2_MISSING")
-    try:
-        _v3_ld = ":".join([
-            str(_remote_root / "runtime/tesolo-v3"),
-            str(v3_bin_path.parent),
-            str(v2_root_path / "bin"),
-            str(v2_root_path / "engine_v2" / "kernels" / "csrc" / "quant_moe" / "build"),
-            str(v2_root_path / "engine_v2" / "kernels" / "csrc" / "attn_gdn"),
-            str(_remote_home / ".local/share/te-instance-manager/cuda/lib64"),
-            str(_remote_home / ".local/share/te-instance-manager/cuda/lib"),
-            senv.get("LD_LIBRARY_PATH", ""),
-        ])
-        _chk = subprocess.run([str(v3_bin_path), "--help"], capture_output=True, text=True, timeout=15, env=dict(senv, LD_LIBRARY_PATH=_v3_ld))
-        if _chk.returncode not in (0, 1):
-            _invalid_engine("TESolo v3 server binary failed preflight --help check.", "DESKTOP_RUNTIME_INCOMPATIBLE")
-    except (OSError, subprocess.SubprocessError):
-        _invalid_engine("Unable to invoke Desktop te-local-server binary.", "DESKTOP_RUNTIME_CHECK_FAILED")
-elif tesolo_v2:
-    _rb = env_path.with_name("run_backend.sh")
-    _v2_branch = env_path.with_name("tesolo_v2_branch.sh")
-    _v2_py = Path.home() / ".local/share/te-instance-manager/venv/bin/python"
-    if not _v2_py.is_file() or not os.access(_v2_py, os.X_OK):
-        _v2_py = Path.home() / ".local/share/te-instance-manager/current/venv/bin/python"
-    try:
-        _rb_txt = _rb.read_text(encoding="utf-8") if _rb.is_file() else ""
-    except OSError:
-        _rb_txt = ""
-    if not _v2_branch.is_file() or "tesolo_v2_branch.sh" not in _rb_txt or not os.access(_v2_py, os.X_OK):
-        _invalid_engine("Desktop TESolo v2 runtime hook or isolated Python runtime is missing.", "DESKTOP_RUNTIME_MISSING")
-    if not (v2_root_path / "engine_v2" / "server" / "cli.py").is_file():
-        _invalid_engine(f"Desktop TESolo v2 package missing under {v2_root_path}.", "DESKTOP_RUNTIME_MISSING")
-    if not v2_checkpoint_path.is_file() or v2_checkpoint_path.stat().st_size < 1_000_000_000:
-        _invalid_engine(f"Desktop TESolo v2 quantized checkpoint missing ({v2_checkpoint_path}).", "DESKTOP_MODEL_MISSING")
-    if not v2_ple_file_path.is_file() or v2_ple_file_path.stat().st_size < 1_000_000_000:
-        _invalid_engine(f"Desktop TESolo v2 PLE metadata shard missing ({v2_ple_file_path}).", "DESKTOP_SHARD2_MISSING")
-    if not v2_ple_table_path.is_file() or v2_ple_table_path.stat().st_size < 1_000_000_000:
-        _invalid_engine(f"Desktop TESolo v2 Q8_0 PLE table shard missing ({v2_ple_table_path}).", "DESKTOP_SHARD2_MISSING")
-    try:
-        _chk_cmd = [
-            str(_v2_py), "-B", "-s", "-m", "engine_v2.server.cli",
-            "--checkpoint", str(v2_checkpoint_path),
-            "--ple-file", str(v2_ple_file_path),
-            "--ple-table-file", str(v2_ple_table_path),
-            "--model", "qwen-personal-1", "--device", "cuda", "--port", "(DESKTOP_PORT - 1)",
-            "--context", str(eff_ctx), "--slots", str(slots),
-            "--k-dtype", "h_q4_0", "--v-dtype", "h_q4_0", "--idx-dtype", "q8_row",
-            "--mtp-k-dtype", "q4_0", "--mtp-v-dtype", "q4_0", "--paged-kv",
-            "--total-cache-tokens", str(v2_total_cache_tokens or (262144 if teq_preset == "stock-fast" else 1048576)),
-            "--gpu-hot-kv-mib", str(v2_gpu_hot_kv_mib or ("360" if teq_preset == "stock-fast" else ("64" if teq_preset == "1m-16slot-h4" else "112"))),
-            "--gdn-state-dtype", str(v2_gdn_state_dtype or ("q8_0" if teq_preset == "1m-16slot-h4" else "fp16")),
-            "--gdn-rollback-mode", str(v2_gdn_rollback_mode or "readonly_base"),
-            "--max-batch-size", str(v2_max_batch_size or slots),
-            "--mtp-n-max", str(v2_mtp_nmax or (3 if teq_preset == "1m-16slot-h4" else 5)),
-            "--teci-private-route", "--teci-allow-personal-adapter",
-            "--check",
-        ]
-        _chk_env = dict(senv, CUDA_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(v2_root_path))
-        _chk = subprocess.run(_chk_cmd, capture_output=True, text=True, timeout=120, env=_chk_env)
-        if _chk.returncode or json.loads(_chk.stdout).get("status") != "files-present":
-            _invalid_engine("TESolo v2 preflight --check failed for this preset.", "DESKTOP_RUNTIME_INCOMPATIBLE")
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
-        _invalid_engine("Unable to verify TESolo v2 checkpoint and preset configuration.", "DESKTOP_RUNTIME_CHECK_FAILED")
-elif model_family == "qwen3.8-flash-next":
+if model_family == "qwen3.8-flash-next":
     for idx_s, spath in enumerate(shards, start=1):
         p_part = Path(str(spath) + ".part")
         min_bytes = 1_000_000 if idx_s == 1 else 500_000_000
@@ -5715,7 +5507,7 @@ def _write_env(ot_value: str) -> None:
         "QWEN4_SLOTS": str(slots),
         "QWEN4_EXTRA_OT": ot_fmt,
     }
-    if not packed and not tesolo_native:
+    if not packed:
         if idx_kv_type or cur.get("QWEN4_IDX_KV_TYPE"):
             updates["QWEN4_IDX_KV_TYPE"] = idx_kv_type
         if mtp_kv_type:
@@ -5725,65 +5517,11 @@ def _write_env(ot_value: str) -> None:
         updates["QWEN4_MTP_UBATCH"] = req_mtp_ubatch or "32"
         updates["QWEN4_LLAMA_DIR"] = req_llama_dir or str(_remote_root / "runtime/b13358")
     updates["QWEN4_ENGINE"] = inference_engine
-    if packed or tesolo_native or "QWEN4_PACKED_PROFILE" in cur:
+    if packed or "QWEN4_PACKED_PROFILE" in cur:
         updates["QWEN4_PACKED_PROFILE"] = str(int(packed))
     if packed:
         for key in ("QWEN4_EXTRA_OT", "QWEN4_KV_TYPE", "QWEN4_ENGRAM"):
             updates.pop(key)
-    if tesolo_v3:
-        for key in ("QWEN4_MODEL", "QWEN4_EXTRA_OT", "QWEN4_KV_TYPE", "QWEN4_ENGRAM"):
-            updates.pop(key, None)
-        updates["QWEN4_V3_BIN"] = str(v3_bin_path)
-        updates["QWEN4_V3_ROOT"] = str(v2_root_path)
-        updates["QWEN4_V3_CHECKPOINT"] = str(v3_checkpoint_path)
-        updates["QWEN4_V3_PLE_FILE"] = str(v2_ple_file_path)
-        updates["QWEN4_V3_PLE_TABLE_FILE"] = str(v2_ple_table_path)
-        updates["QWEN4_V3_CTX"] = str(eff_ctx)
-        updates["QWEN4_V3_SLOTS"] = str(slots)
-        updates["QWEN4_V3_KV_TYPE"] = kv_type
-        _v3_is_base = (model_family in ("qwen4-35b-base", "__disabled_private_q__"))
-        _eff_v3_hot = v2_gpu_hot_kv_mib or ("64" if (slots >= 12 or not _v3_is_base) else "96")
-        _eff_v3_gdn = v2_gdn_state_dtype or ("q8_0" if (slots >= 12 or not _v3_is_base) else "fp16")
-        updates["QWEN4_V3_TOTAL_CACHE_TOKENS"] = str(v2_total_cache_tokens or eff_ctx)
-        updates["QWEN4_V3_GPU_HOT_KV_MIB"] = str(_eff_v3_hot)
-        updates["QWEN4_V3_GDN_STATE_DTYPE"] = str(_eff_v3_gdn)
-        updates["QWEN4_V3_MTP_NMAX"] = str(v2_mtp_nmax or ("3" if slots >= 12 else "5"))
-        updates["QWEN4_V3_MTP_VOCAB_LIMIT"] = "32768"
-        updates["QWEN4_V3_COLD_SCRATCH_PAGES"] = "2112"
-        updates["QWEN4_V3_COLD_SCRATCH_BUFFERS"] = "1"
-        updates["QWEN4_V3_TECI_PRIVATE_ROUTE"] = "0" if _v3_is_base else "1"
-        updates["QWEN4_V3_TECI_ALLOW_PERSONAL_ADAPTER"] = "0" if _v3_is_base else "1"
-    if tesolo_v2:
-        # Preserve legacy GGUF QWEN4_MODEL for instant rollback; write clean QWEN4_TEQ_PRESET & QWEN4_V2_* keys!
-        for key in ("QWEN4_MODEL", "QWEN4_EXTRA_OT", "QWEN4_KV_TYPE", "QWEN4_ENGRAM"):
-            updates.pop(key, None)
-        updates["QWEN4_TEQ_PRESET"] = teq_preset or ("1m-16slot-h4" if slots >= 16 else ("stock-fast" if slots <= 2 else "1m-8slot-h4"))
-        updates["QWEN4_V2_ROOT"] = str(v2_root_path)
-        updates["QWEN4_V2_PYTHON"] = str(_v2_py)
-        updates["QWEN4_V2_CHECKPOINT"] = str(v2_checkpoint_path)
-        updates["QWEN4_V2_PLE_FILE"] = str(v2_ple_file_path)
-        updates["QWEN4_V2_PLE_TABLE_FILE"] = str(v2_ple_table_path)
-        updates["QWEN4_V2_DEVICE"] = "cuda"
-        updates["QWEN4_V2_CTX"] = str(eff_ctx)
-        updates["QWEN4_V2_SLOTS"] = str(slots)
-        updates["QWEN4_V2_NUM_SLOTS"] = str(slots)
-        if v2_gpu_hot_kv_mib:
-            updates["QWEN4_V2_GPU_HOT_KV_MIB"] = v2_gpu_hot_kv_mib
-        if v2_total_cache_tokens:
-            updates["QWEN4_V2_TOTAL_CACHE_TOKENS"] = v2_total_cache_tokens
-        if v2_gdn_state_dtype:
-            updates["QWEN4_V2_GDN_STATE_DTYPE"] = v2_gdn_state_dtype
-        if v2_gdn_rollback_mode:
-            updates["QWEN4_V2_GDN_ROLLBACK_MODE"] = v2_gdn_rollback_mode
-        if v2_max_batch_size:
-            updates["QWEN4_V2_MAX_BATCH_SIZE"] = v2_max_batch_size
-        if v2_mtp_nmax:
-            updates["QWEN4_V2_MTP_NMAX"] = v2_mtp_nmax
-        updates["TE_LOCAL_PRIVATE_ROUTE"] = "0" if model_family in ("qwen4-35b-base", "__disabled_private_q__") else "1"
-        updates["TE_LOCAL_CUSTOM_ADAPTER"] = "0" if model_family in ("qwen4-35b-base", "__disabled_private_q__") else "1"
-        if v2_abtt_path.is_file():
-            updates["TE_LOCAL_CALIBRATION"] = "1"
-            updates["TE_LOCAL_CALIBRATION_FILE"] = str(v2_abtt_path)
     if mixed:
         updates["QWEN4_DEVICE_BUDGET_MIB"] = str(device_budget_mib)
         updates["QWEN4_CPU_EXPERTS"] = str(int(cpu_experts))
@@ -6165,22 +5903,19 @@ def apply_desktop_backend_preset(
     all Wave 3 custom CUDA flags + R3 backup. 100% no-op in simulate mode (#444)."""
     mf = normalize_model_family(params.get("model_family"))
     inference_engine = str(params.get("inference_engine") or "gguf").strip()
-    if mf == PRIVATE_MODEL_DISABLED or inference_engine == PRIVATE_ENGINE_DISABLED:
+    if mf == PRIVATE_MODEL_DISABLED:
         return {"ok": False, "code": "DESKTOP_MODEL_KEPT", "restarted": False,
                 "error": f"{MODEL_FAMILIES[PRIVATE_MODEL_DISABLED]['short']} is set up on the Desktop itself. "
                          "Nothing was changed. To use it, attach to the Desktop."}
-    tesolo_v3 = inference_engine == "tesolo-v3"
-    tesolo_v2 = inference_engine == "tesolo-v2"
-    tesolo_native = tesolo_v3 or tesolo_v2
     packed = inference_engine in ("transformers-packed", "transformers-mixed")
     mixed = inference_engine == "transformers-mixed"
     device_budget_mib = params.get("device_budget_mib", 2048) if mixed else 2048
     cpu_experts = params.get("cpu_experts", False) if mixed else False
     if isinstance(device_budget_mib, str) and device_budget_mib.strip().isdecimal():
         device_budget_mib = int(device_budget_mib.strip())
-    if inference_engine != "gguf" and not packed and not tesolo_native:
+    if inference_engine != "gguf" and not packed:
         return {"ok": False, "code": "INVALID_INFERENCE_ENGINE", "error": "Unknown Desktop inference engine."}
-    if (packed or tesolo_native) and mf not in QWEN4_FAMILIES:
+    if packed and mf not in QWEN4_FAMILIES:
         return {"ok": False, "code": "INVALID_INFERENCE_ENGINE", "error": "This engine supports Qwen4-35B only."}
     if type(device_budget_mib) is not int or device_budget_mib <= 0:
         return {"ok": False, "code": "INVALID_INFERENCE_ENGINE", "error": "Enter a positive GPU placement budget in MiB."}
@@ -6190,9 +5925,9 @@ def apply_desktop_backend_preset(
     if mixed:
         engine_options.update(device_budget_mib=device_budget_mib, cpu_experts=cpu_experts)
     q_tbl = quants_for_family(mf)
-    quant = str(params.get("quant") or ("UD-IQ4_XS" if tesolo_native else ("UD-IQ1_S" if mf == FLASH_NEXT_MODEL_FAMILY else "UD-IQ2_XS"))).strip()
-    raw_kv = str(params.get("kv_type") or ("h_q4_0" if tesolo_native else "q8_0")).strip()
-    kv_type = normalize_tesolo_v3_kv(raw_kv) if tesolo_v3 else (stock_llama_kv_type(raw_kv) if inference_engine == "gguf" else raw_kv)
+    quant = str(params.get("quant") or ("UD-IQ1_S" if mf == FLASH_NEXT_MODEL_FAMILY else "UD-IQ2_XS")).strip()
+    raw_kv = str(params.get("kv_type") or "q8_0").strip()
+    kv_type = stock_llama_kv_type(raw_kv) if inference_engine == "gguf" else raw_kv
     ctx = int(params.get("ctx") or (32768 if mf == FLASH_NEXT_MODEL_FAMILY else 65536))
     slots = max(1, int(params.get("slots") or 1))
     engram = "gpu" if params.get("engram") == "gpu" and mf != FLASH_NEXT_MODEL_FAMILY else "cpu"
@@ -6241,8 +5976,6 @@ def apply_desktop_backend_preset(
     }
     for _opt in (
         "idx_kv_type", "mtp_kv_type", "batch", "ubatch", "mtp_ubatch", "llama_dir",
-        "teq_preset", "v2_gpu_hot_kv_mib", "v2_total_cache_tokens",
-        "v2_gdn_state_dtype", "v2_gdn_rollback_mode", "v2_max_batch_size", "v2_mtp_nmax",
     ):
         if params.get(_opt) is not None:
             payload_dict[_opt] = params[_opt]
@@ -6254,7 +5987,7 @@ def apply_desktop_backend_preset(
         cmd,
         label="Desktop backend switch",
         stdin_text=payload,
-        timeout=735 if mixed else (345 if (packed or inference_engine in ("tesolo-v2", "tesolo-v3")) else 270),
+        timeout=735 if mixed else (345 if packed else 270),
         on_progress=on_progress,
         on_proc=on_proc,
         cancel_event=cancel_event,
@@ -6458,8 +6191,8 @@ def _served_desktop_config(said: dict, *saved) -> dict:
     workers = habits.get("subagents", max(1, min(4, slots - 1)))
     out = {
         "preset_id": (("desktop-stock-1m-8slot" if windows == 8 else f"desktop-stock-i{windows}") if stock else "desktop-as-served"),
-        "target": "desktop", "inference_engine": PRIVATE_ENGINE_DISABLED if stock else "gguf", "ple_quant": "", "extra_ot": "",
-        "quant": "as served", "engram": "none", "kv_type": "h_q4_0" if stock else "as served",
+        "target": "desktop", "inference_engine": "gguf", "ple_quant": "", "extra_ot": "",
+        "quant": "as served", "engram": "none", "kv_type": "as served",
         "output_limit": 16384 if per_window >= 65536 else 8192, "idle_timeout": 0, "subagents": workers,
         "subagents_per_instance": workers, "spawn_depth": habits.get("spawn_depth", 1 if workers else 0),
         "depth": str(habits.get("depth") or "1"), "child_comp": int(habits.get("child_comp") or 0), "mmap_ple": False, "use_mtp": True,
@@ -9003,13 +8736,12 @@ def execute_in_place_preset_reload(
         _wpid_now, _wtok_now = _resolve_window_pid_and_token()
         _wid_arg = _wtok_now or (sanitize_session_id(session_id) if session_id else "") or (f"win-{_wpid_now}" if _wpid_now else "")
         _eff_eng_swap = str(params.get("inference_engine") or "gguf").strip().lower()
-        _eff_chan_swap = "tesolo-v3" if _eff_eng_swap == "tesolo-v3" else "stock"
         mgr_args = [
             "launch",
             "--target", active_target,
             "--model-family", mf,
             "--inference-engine", _eff_eng_swap,
-            "--binary-channel", _eff_chan_swap,
+            "--binary-channel", "stock",
             "--quant", params["quant"],
             "--engram", params["engram"],
             "--ctx", str(int(params["ctx"])),
@@ -10460,13 +10192,12 @@ def execute_winner_bootstrap(
     _wpid_now, _wtok_now = _resolve_window_pid_and_token()
     _wid_arg = _wtok_now or (sanitize_session_id(session_id) if session_id else "") or (f"win-{_wpid_now}" if _wpid_now else "")
     _eff_eng_win = str(params.get("inference_engine") or "gguf").strip().lower()
-    _eff_chan_win = "tesolo-v3" if _eff_eng_win == "tesolo-v3" else "stock"
     mgr_args = [
         "launch",
         "--target", win_target,
         "--model-family", mf,
         "--inference-engine", _eff_eng_win,
-        "--binary-channel", _eff_chan_win,
+        "--binary-channel", "stock",
         "--quant", params["quant"],
         "--engram", params["engram"],
         "--ctx", str(int(params["ctx"])),
@@ -10671,7 +10402,6 @@ def execute_launch_flow(
     locked_cfg["custom_modified"] = not match_preset_id(params)
 
     _eff_eng_launch = str(params.get("inference_engine") or "gguf").strip().lower()
-    _eff_chan_launch = "tesolo-v3" if _eff_eng_launch == "tesolo-v3" else "stock"
     mgr_args = [
         "launch",
         "--target",
@@ -10681,7 +10411,7 @@ def execute_launch_flow(
         "--inference-engine",
         _eff_eng_launch,
         "--binary-channel",
-        _eff_chan_launch,
+        "stock",
         "--quant",
         params["quant"],
         "--engram",
@@ -11100,24 +10830,7 @@ def _step_control(p: dict, key: str, delta):
         index = engines.index(cur_eng) if cur_eng in engines else 0
         nxt_eng = engines[(index + delta) % len(engines)]
         p["inference_engine"] = nxt_eng
-        if nxt_eng == "tesolo-v3":
-            if p.get("quant") and p.get("quant") != "UD-IQ4_XS":
-                p["_prev_gguf_quant"] = p["quant"]
-            if mf in QWEN4_FAMILIES:
-                p["quant"] = "UD-IQ4_XS"
-            p["engram"] = "cpu"
-            p["kv_type"] = normalize_tesolo_v3_kv(p.get("kv_type", "h_q4_0"))
-            p["extra_ot"] = ""
-        else:
-            if p.get("quant") == "UD-IQ4_XS":
-                prev_q = p.pop("_prev_gguf_quant", None)
-                q_ord = quant_order_for_family(mf)
-                p["quant"] = (
-                    prev_q
-                    if (prev_q in q_ord and prev_q != "UD-IQ4_XS")
-                    else TARGET_BY_ID[p["target"]]["defaults"]["quant"]
-                )
-            p["kv_type"] = stock_llama_kv_type(p.get("kv_type", "q8_0"))
+        p["kv_type"] = stock_llama_kv_type(p.get("kv_type", "q8_0"))
         if p["inference_engine"] != "transformers-mixed":
             p.pop("device_budget_mib", None)
             p.pop("cpu_experts", None)
@@ -11131,16 +10844,12 @@ def _step_control(p: dict, key: str, delta):
         if delta % 2:
             p["cpu_experts"] = not p.get("cpu_experts", False)
     elif key == "ctrl:quant":
-        if p.get("inference_engine") == "tesolo-v3":
-            return "Switch Engine to Stock llama.cpp to choose GGUF quantizations."
         if mf in QWEN4_FAMILIES and t["lock_quant"]:
             return f"{t['id'].upper()} locks quant to {t['lock_quant']}"
         q_ord = quant_order_for_family(mf)
         idx = q_ord.index(p["quant"]) if p["quant"] in q_ord else 0
         p["quant"] = q_ord[(idx + delta) % len(q_ord)]
     elif key == "ctrl:engram":
-        if p.get("inference_engine") == "tesolo-v3":
-            return "TESolo v3 streams Q8_0 PLE from Host RAM."
         if mf == DEEPSEEK41_MODEL_FAMILY:
             return "DeepSeek V4.1 streams Engram lazily via SSD mmap."
         if is_fn:
@@ -11350,15 +11059,11 @@ def _open_values(design, state, field, params, display):
         values = list(_engine_choices(params).items())
     elif name == "cpu_experts":
         values = [(False,"Auto · use GPU space when available"), (True,"CPU only")]
-    elif name == "quant" and params.get("inference_engine") == "tesolo-v3":
-        values = [("UD-IQ4_XS", "UD-IQ4_XS (14.2G)")]
     elif name == "quant" and (family in (FLASH_NEXT_MODEL_FAMILY, DEEPSEEK41_MODEL_FAMILY) or not card["lock_quant"]):
         table = quants_for_family(family)
         values = [(k,table[k]["short"]) for k in quant_order_for_family(family)]
     elif name == "engram":
-        if params.get("inference_engine") == "tesolo-v3":
-            values = [("cpu", "Host RAM (Q8_0 PLE · TESolo v3)")]
-        elif family == DEEPSEEK41_MODEL_FAMILY:
+        if family == DEEPSEEK41_MODEL_FAMILY:
             values = [("cpu", "SSD mmap [locked]")]
         elif flash:
             title = "PLE precision"
@@ -11480,81 +11185,10 @@ def _paint_menu(design, state, lock, render):
     return True
 
 
-_SSD_SNAPSHOT_READER = r"""
-import json, os, re, subprocess, sys
-from pathlib import Path
-
-def count_states(folder):
-    if not folder.is_absolute() or not re.fullmatch(r"fp-[0-9a-f]{32}", folder.name):
-        return None
-    with os.scandir(folder / "states") as entries:
-        return sum(1 for e in entries if re.fullmatch(r"[0-9a-f]{64}\.st", e.name)
-                   and e.is_file(follow_symlinks=False) and e.stat(follow_symlinks=False).st_size > 96)
-
-def snapshot_count(unit):
-    def started():
-        return int(subprocess.check_output(["systemctl","--user","show",unit,
-            "-p","ExecMainStartTimestampMonotonic","--value"], timeout=1))
-    start = started()
-    if not start:
-        return None
-    line = subprocess.check_output(["journalctl","--user","-b","-u",unit,
-        "--no-pager","-n","1","-g","prefix ssd ","-o","json","--output-fields=MESSAGE"],timeout=2)
-    record = json.loads(line)
-    if int(record["__MONOTONIC_TIMESTAMP"]) < start:
-        return None
-    match = re.fullmatch(r"\[tesolo-v3\] prefix ssd (.+) states=\d+ pages=\d+ bytes=\d+", record["MESSAGE"])
-    if not match:
-        return None
-    count = count_states(Path(match[1]))
-    return count if start == started() else None
-
-if __name__ == "__main__":
-    print(json.dumps(snapshot_count(sys.argv[1])))
-"""
-
-
-def _desktop_ssd_snapshots():
-    import shlex
-    unit = _LOCAL_CTRL.get("backend_unit")
-    if not unit or not DESKTOP_SSH_TARGET or is_simulate_mode():
-        return None
-    cmd = _desktop_ssh_base() + [shlex.join(["python3","-c",_SSD_SNAPSHOT_READER,unit])]
-    try:
-        value = json.loads(subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=6))
-        if type(value) is int and value >= 0:
-            return value
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return None
-
-
-def _shared_ssd_reading(display_path, force):
-    if not display_path:
-        return _desktop_ssd_snapshots()
-    identity = json.dumps([DESKTOP_SSH_TARGET, _LOCAL_CTRL.get("backend_unit")])
-    path = display_path.with_name("ssd-"+hashlib.sha256(identity.encode()).hexdigest()[:20]+".json")
-    with path.with_suffix(".lock").open("a") as writer:
-        (fcntl.flock if fcntl else (lambda *a, **k: None))(writer,getattr(fcntl, 'LOCK_EX', 2))
-        try:
-            data = json.loads(path.read_text())
-            if not force and 0 <= time.time()-data["at"] < 12:
-                return data["count"]
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-        count = _desktop_ssd_snapshots()
-        with tempfile.NamedTemporaryFile(mode="w",dir=path.parent,delete=False) as tmp:
-            json.dump(dict(at=time.time(),count=count),tmp)
-        os.replace(tmp.name,path)
-        return count
-
-
-def _desktop_cache_label(pool, snapshots):
+def _desktop_cache_label(pool):
     agents = (pool or {}).get("cachedSessionCount")
     if type(agents) is int and agents >= 0:
         return f"{agents} cached"
-    if type(snapshots) is int and snapshots >= 0:
-        return f"{snapshots} SSD snapshot" + ("" if snapshots == 1 else "s")
     return ""
 
 
@@ -12494,14 +12128,10 @@ def run_tui_popup(
         is_fn = mf == FLASH_NEXT_MODEL_FAMILY
         t = TARGET_BY_ID[p["target"]]
         if key == "ctrl:quant":
-            if p.get("inference_engine") == "tesolo-v3":
-                return "UD-IQ4_XS (14.2G)"
             q_tbl = quants_for_family(mf)
             s = q_tbl.get(p["quant"], next(iter(q_tbl.values())))["short"]
             return f"{s} [locked]" if (mf in QWEN4_FAMILIES and t["lock_quant"]) else s
         if key == "ctrl:engram":
-            if p.get("inference_engine") == "tesolo-v3":
-                return "Host RAM (Q8_0 PLE)"
             if mf == DEEPSEEK41_MODEL_FAMILY:
                 return "SSD mmap [locked]"
             if is_fn:
@@ -12599,22 +12229,6 @@ def run_tui_popup(
         display_path = None
     ui_file = Path(__file__).resolve()
     ui_version = ui_file.stat().st_mtime_ns
-
-    def _refresh_ssd(force=False):
-        if not DESKTOP_SSH_TARGET or state.get("ssd_loading") or (not force and time.monotonic() < state.get("next_ssd",0)):
-            return
-        state["ssd_loading"] = True
-        def read_ssd():
-            count = None
-            try:
-                count = _shared_ssd_reading(display_path,force)
-            except OSError:
-                count = _desktop_ssd_snapshots()
-            finally:
-                with lock:
-                    state.update(ssd_snapshots=count, ssd_loading=False, dirty=True,
-                                 next_ssd=time.monotonic()+(5 if display_path else 15))
-        threading.Thread(target=read_ssd,daemon=True).start()
 
     def _refresh_pool(force=False):
         if not harness_cli or state["done"]:
@@ -14929,7 +14543,7 @@ def run_tui_popup(
                     if not n:
                         used = pool.get("boundCount") if pool else x.get("bound_window_count")
                         capacity = x.get("max_slots") or x.get("instance_slots") or "—"
-                        cached = _desktop_cache_label(pool, state.get("ssd_snapshots"))
+                        cached = _desktop_cache_label(pool)
                         return f"{used if used is not None else '—'}/{capacity} attached" + ("   ·   "+cached if cached else "")
                     if pool and not x.get("healthy") and pool.get("boundCount"):
                         return f"{pool['boundCount']} attached   ·   " + ("Endpoint unavailable" if x.get("active") else "On demand")
@@ -15161,7 +14775,6 @@ def run_tui_popup(
             if auto_close_ms <= 0 and not is_simulate_mode():
                 if state["mode"] == "gpu_select" and not state.get("slot_picker"):
                     _refresh_pool()
-                    _refresh_ssd()
                     if (harness_cli and time.monotonic() >= state.get("next_ui_check",0)
                             and not acquire_on_start and not initial_target and not initial_targets
                             and not state.get("newly_allocated_winner") and not state.get("race_winner")
@@ -15355,7 +14968,6 @@ def run_tui_popup(
                             continue
                         if key in ("p","P"):
                             _refresh_pool(force=True)
-                            _refresh_ssd(force=True)
                         if key in ("0","1","2","3","4","5","6","7","8"):
                             target_key = "local" if key == "0" else f"slot:{key}"
                             if target_key in ids:
@@ -16040,14 +15652,10 @@ def run_model_presets_modal(
         mf = normalize_model_family(ep.get("model_family"))
         is_fn = mf == FLASH_NEXT_MODEL_FAMILY
         if key == "ctrl:quant":
-            if ep.get("inference_engine") == "tesolo-v3":
-                return "UD-IQ4_XS (14.2G)"
             q_tbl = quants_for_family(mf)
             s = q_tbl.get(ep["quant"], next(iter(q_tbl.values())))["short"]
             return f"{s} [locked]" if (not is_fn and t_cur["lock_quant"]) else s
         if key == "ctrl:engram":
-            if ep.get("inference_engine") == "tesolo-v3":
-                return "Host RAM (Q8_0 PLE)"
             if is_fn:
                 pq = normalize_ple_quant(ep.get("ple_quant"), mf)
                 pq_lbl = FLASH_NEXT_PLE_QUANTS[pq]["short"]
@@ -17377,10 +16985,6 @@ def run_self_test() -> dict:
                         _desktop_qwen4_measured(_cp)
                         and _cest["max_vram_gib"] <= _cest["vram_cap_gib"] - DESKTOP_QWEN4_CATALOG_MIN_FREE_GIB
                     )
-                    or (
-                        _cp.get("inference_engine") == "tesolo-v2"
-                        and _cest["max_vram_gib"] <= _cest["vram_cap_gib"] - 0.195
-                    )
                 )
             ):
                 catalog_safe += 1
@@ -17396,9 +17000,6 @@ def run_self_test() -> dict:
     _e95 = evaluate_preset(_p95)["estimate"] if _p95 else {}
     _p95_llama = resolve_preset("desktop-base-balanced-llamacpp")
     _e95_llama = evaluate_preset(_p95_llama)["estimate"] if _p95_llama else {}
-    _p16 = resolve_preset("desktop-quantized-16slot")
-    _p8 = resolve_preset("desktop-base-balanced")
-    _p8_base = resolve_preset("desktop-base-balanced")
     _piq2m = resolve_preset("desktop-iq2m-allgpu")
     _base_all = [p for p in PRESET_BY_ID.values() if p.get("model_family") == QWEN4_BASE_MODEL_FAMILY]
     _base_pure_stock = bool(_base_all) and all(
@@ -17410,15 +17011,6 @@ def run_self_test() -> dict:
         and _p95.get("inference_engine", "gguf") == "gguf"
         and _p95.get("quant") == "UD-IQ4_XS"
         and _e95.get("qsa_indexer_gib", 0) > 0
-        and _p8 is not None
-        and _p8.get("id") == "desktop-base-balanced"
-        and _p8.get("inference_engine") == "tesolo-v3"
-        and _p8.get("quant") == "UD-IQ4_XS"
-        and _p8.get("teq_preset") == "1m-8slot-h4"
-        and evaluate_preset(_p8)["estimate"].get("risk_tier") == "ok"
-        and _p8_base is not None
-        and _p8_base.get("inference_engine") == "tesolo-v3"
-        and evaluate_preset(_p8_base)["estimate"].get("risk_tier") == "ok"
         and _base_pure_stock
         and default_preset_id_for("desktop", DEFAULT_MODEL_FAMILY, 1) == "desktop-base-balanced"
         and default_preset_id_for("desktop", DISABLED_LEGACY_MODEL_FAMILY, 1) == "desktop-base-balanced"
@@ -17429,7 +17021,6 @@ def run_self_test() -> dict:
         and _piq2m is not None
         and evaluate_preset(_piq2m)["estimate"].get("offloaded_layers") == 0
         and evaluate_preset(_piq2m)["estimate"].get("risk_tier") == "ok"
-        and resolve_preset("desktop-quantized")["id"] == "desktop-base-balanced"
         and _e95.get("offloaded_layers") == 0
         and _e95.get("risk_tier") == "ok"
         and _e95.get("vram_cap_gib") == DESKTOP_VRAM_CAP_GIB
@@ -17446,10 +17037,6 @@ def run_self_test() -> dict:
         and "cpu_experts" not in _p95
         and "device_budget_mib" not in PRESET_BY_ID["desktop-balanced"]
         and "cpu_experts" not in PRESET_BY_ID["desktop-balanced"]
-        and _p16 is not None
-        and _p16.get("inference_engine") == "tesolo-v3"
-        and _p16.get("teq_preset") == "1m-16slot-h4"
-        and evaluate_preset(_p16)["estimate"].get("risk_tier") == "ok"
     )
     legacy_alias_compat_ok = all(resolve_preset(_p["id"]) is not None for _p in ALL_PRESETS)
     _primary_catalogs = {str((Path(__file__).resolve().parent / "preset_catalog.py").resolve())}
@@ -17733,13 +17320,12 @@ def main() -> None:
 
     limits = {}
     if args.inference_engine is not None:
-        engines = {"gguf":"gguf", "default":"gguf", "tesolo-v2":"tesolo-v2", "v2":"tesolo-v2",
-                   "__disabled_private_q4__":"tesolo-v2", "cpu":"transformers-packed",
+        engines = {"gguf":"gguf", "default":"gguf", "cpu":"transformers-packed",
                    "mixed":"transformers-mixed", "transformers-packed":"transformers-packed",
                    "transformers-mixed":"transformers-mixed"}
         engine = engines.get(args.inference_engine.lower())
         if not engine:
-            invalid("Choose --engine gguf, tesolo-v2, cpu or mixed.")
+            invalid("Choose --engine gguf, cpu or mixed.")
         limits["inference_engine"] = engine
     if args.experts is not None:
         if args.experts.lower() not in ("auto","cpu"):

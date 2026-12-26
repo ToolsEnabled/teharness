@@ -174,8 +174,7 @@ export function createInstanceRoutes({
       const cfg = normalizeInstanceState(p.config);
       const c = launchCheckFor(cfg);
       if (c) out[launchCheckKey(cfg)] = { verdict: c.verdict, est_vram_gib: c.estVramGib, cap_gib: c.capGib,
-        headroom_gib: c.headroomGib, min_headroom_gib: c.minHeadroomGib, note: c.note,
-        ...(c.teq ? { teq: { verdict: c.teq.verdict, est_vram_gib: c.teq.estVramGib, cap_gib: c.teq.capGib } } : {}) };
+        headroom_gib: c.headroomGib, min_headroom_gib: c.minHeadroomGib, note: c.note };
     }
     return out;
   }
@@ -353,8 +352,8 @@ export function createInstanceRoutes({
     if (nextCfg.presetId) {
       rArgs.push('--preset-id', nextCfg.presetId);
     }
-    const reqChannel = String(body?.binaryChannel || (nextCfg.inferenceEngine === 'tesolo-v3' ? 'tesolo-v3' : '')).trim().toLowerCase();
-    if (reqChannel && reqChannel !== 'auto' && ['tesolo-v3', 'custom-5arch', 'custom-sm80', 'custom-fast', 'multiarch', 'stock'].includes(reqChannel)) {
+    const reqChannel = String(body?.binaryChannel || '').trim().toLowerCase();
+    if (reqChannel && reqChannel !== 'auto' && ['custom-5arch', 'custom-sm80', 'custom-fast', 'multiarch', 'stock'].includes(reqChannel)) {
       rArgs.push('--binary-channel', reqChannel);
     }
     const lockedCfg = presetToLockedConfig({ id: nextCfg.presetId || null, config: nextCfg });
@@ -946,7 +945,7 @@ export function createInstanceRoutes({
           models: Object.values(catalog.modelFamilies || MODEL_FAMILIES),
           modelFamilies: catalog.modelFamilies || MODEL_FAMILIES,
           cards: catalog.cards || catalog.targets,
-          engines: catalog.engines || ['gguf', 'llamacpp', 'tesolo-v3', 'vllm', 'ollama'],
+          engines: catalog.engines || ['gguf', 'llamacpp', 'vllm', 'ollama'],
           ...(isCompact ? {} : { presetsByCardModel: checkedLists.presetsByCardModel || {} }),
           customLadders: {
             ...choices,

@@ -721,10 +721,6 @@ def build_sbatch_script(
         if ram_kv_cache_mib is not None and "--ram-kv-cache-mib" not in extra_args:
             srv_cmd += ["--ram-kv-cache-mib", str(max(0, int(ram_kv_cache_mib)))]
         srv_cmd += extra_args
-    elif engine == "tesolo-v3":
-        srv_cmd = [bin_path, "--checkpoint", str(mcfg["checkpoint"]), "--ple-file", str(mcfg["ple_file"]),
-                   "--host", "127.0.0.1", "--port", "$PORT", "--slots", str(slots), "--context", str(ctx), "--serve"]
-        srv_cmd += extra_args
     elif engine in ("llamacpp", "llama.cpp", "llama-server", "gguf"):
         srv_cmd = [bin_path, "-m", str(mcfg.get("model_path") or mcfg.get("slab") or model_id),
                    "--host", "127.0.0.1", "--port", "$PORT", "-np", str(slots), "-c", str(ctx)]

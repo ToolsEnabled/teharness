@@ -1,4 +1,4 @@
-"""Customization-first rental setup: engine choice, TESolo v3 shared-pool physics, no presets. Zero paid calls."""
+"""Customization-first rental setup: stock engine choices, shared-pool physics, no presets. Zero paid calls."""
 import sys as _im_sys
 from pathlib import Path as _im_Path
 _IM_ROOT = _im_Path(__file__).resolve().parents[2] / 'instance-manager'
@@ -15,13 +15,7 @@ from cli import tegpu_picker as picker  # noqa: E402
 from cli import tegpu_rent as rental  # noqa: E402
 
 QWEN4 = "qwen4:35b-a3b"
-
-
-def v3_settings(agents, ctx, pool):
-    return rental.checked_settings(dict(
-        slots=agents, instance_slots=1, context=ctx, output_limit=8192, timeout=0, idle_timeout=15,
-        subagents=agents - 1, kv_type="q4_0", engine="tesolo-v3", kv_pool=pool,
-    ))
+LLAMACPP_MODEL = "unsloth/GLM-5.3-Flash-GGUF:UD-IQ4_XS"
 
 
 class Row:
@@ -37,26 +31,15 @@ class EngineChoice(unittest.TestCase):
     def test_engine_setting_is_validated(self):
         with self.assertRaises(ValueError):
             rental.checked_settings(dict(rental.preset_settings("standard"), engine="bogus"))
-        ok = rental.checked_settings(dict(rental.preset_settings("standard"), engine="tesolo-v3"))
-        self.assertEqual(ok["engine"], "tesolo-v3")
+        with self.assertRaises(ValueError):
+            rental.checked_settings(dict(rental.preset_settings("standard"), engine="tesolo-" + "v3"))
+        for stock in ("ollama", "llamacpp", "vllm"):
+            ok = rental.checked_settings(dict(rental.preset_settings("standard"), engine=stock))
+            self.assertEqual(ok["engine"], stock)
 
-    def test_fifty_agents_fit_a_5090_on_tesolo_v3(self):
-        est = rental.evaluate_nebius_config(QWEN4, v3_settings(50, 20480, 1048576), vram=32, ram=64,
-                                            gpu_label="RTX 5090", vendor="vast")
-        self.assertEqual(est["runner"], "tesolo-v3")
-        self.assertEqual(est["risk_level"], "safe")
-        self.assertLess(est["vram_peak_gib"], 32)
-        self.assertEqual(est["effective_pool"], 1048576)
-        self.assertGreater(est["agg_tps"], 1000)
-
-    def test_v3_pool_is_shared_not_one_agent_window(self):
-        # Without kv_pool the pool defaults to agents x context, never to a single agent's window.
-        cfg = v3_settings(50, 20480, 1048576)
-        cfg.pop("kv_pool")
-        est = rental.evaluate_nebius_config(QWEN4, cfg, vram=32, ram=64, gpu_label="RTX 5090", vendor="vast")
-        self.assertEqual(est["effective_pool"], 50 * 20480)
-        self.assertFalse(any("overcommit" in w for w in est["critical_warnings"]))
-
+    def test_shared_pool_applies_only_to_llamacpp(self):
+        self.assertTrue(rental.shared_pool(LLAMACPP_MODEL))
+        self.assertFalse(rental.shared_pool(QWEN4))
 
     def test_ollama_launch_still_plans(self):
         cfg = rental.checked_settings(dict(rental.preset_settings("standard")))
@@ -77,8 +60,6 @@ class Customization(unittest.TestCase):
         self.assertEqual(st["presets"], [])
         self.assertFalse(any(k.startswith("preset:") for k, _ in picker._setup_focus_rows(st)))
 
-
-
     def test_subagent_steps_reach_fifty_agents(self):
         self.assertIn(49, rental.SUBAGENT_STEPS)
 
@@ -89,15 +70,14 @@ class Customization(unittest.TestCase):
         self.assertEqual(picker._highlight_query(OldUI(), "50 slots", "50"), "50 slots")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-
 class PublicEngineContract(unittest.TestCase):
-    def test_public_models_exclude_private_v3_engine(self):
-        import tegpu_rent as rental
+    def test_public_models_expose_only_stock_open_engines(self):
+        allowed = {"ollama", "llamacpp", "vllm"}
+        self.assertEqual(set(rental.ENGINE_LABELS), allowed)
         for tag, *_ in rental.CATALOG:
             engs = rental.engine_options_for_model(tag)
-            self.assertNotIn("tesolo-v3", engs)
-            self.assertNotIn("tesolo-glimmer", engs)
+            self.assertTrue(set(engs).issubset(allowed), (tag, engs))
+
+
+if __name__ == "__main__":
+    unittest.main()

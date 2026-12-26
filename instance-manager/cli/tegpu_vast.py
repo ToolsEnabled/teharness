@@ -485,67 +485,10 @@ def _validate_runtime_flags(flags) -> list[str]:
     return out
 
 
-# TESolo v3: the start script stays tiny (the Vast API limits onstart to 4,048 characters).
-# Its first stage serves {"stage":"boot"} on loopback and accepts one POST /tegpu/boot over the
-# SSH tunnel: the boot module plus its release spec, admitted only if the payload's SHA-256
-# equals the digest written into this script. The boot module then runs the whole rental.
-V3_STAGE0 = (
-    "import hashlib,http.server,sys\n"
-    "W=sys.argv[1]\n"
-    "class H(http.server.BaseHTTPRequestHandler):\n"
-    " def log_message(s,*a):pass\n"
-    " def do_GET(s):\n"
-    "  if s.path!='/v1/models':return s.send_error(404)\n"
-    "  b=b'{\"stage\":\"boot\"}';s.send_response(200);s.send_header('Content-Type','application/json')\n"
-    "  s.send_header('Content-Length',str(len(b)));s.end_headers();s.wfile.write(b)\n"
-    " def do_POST(s):\n"
-    "  n=s.headers.get_all('Content-Length') or ['0']\n"
-    "  if s.path!='/tegpu/boot' or len(n)!=1 or not n[0].isdigit() or not 0<int(n[0])<1<<20:return s.send_error(400)\n"
-    "  d=s.rfile.read(int(n[0]))\n"
-    "  if hashlib.sha256(d).hexdigest()!=W:return s.send_error(400)\n"
-    "  open('/opt/tegpu/boot.json','wb').write(d);s.send_response(204);s.end_headers();s.server.done=1\n"
-    "S=http.server.HTTPServer(('127.0.0.1',11434),H);S.done=0\n"
-    "while not S.done:S.handle_request()\n"
-    "S.server_close()\n"
-)
-V3_UNPACK = (
-    "import json;d=json.load(open('/opt/tegpu/boot.json'))\n"
-    "open('/opt/tegpu/v3boot.py','w').write(d['boot']);json.dump(d['spec'],open('/opt/tegpu/release.json','w'))\n"
-)
-
-
-def v3_payload(spec, boot_source):
-    """The exact bytes the renter's computer sends to the GPU, and their SHA-256."""
-    if not isinstance(boot_source, str) or not boot_source.strip():
-        raise VastError("TESolo v3 boot module missing. No GPU requested.")
-    raw = json.dumps({"boot": boot_source, "spec": spec}, sort_keys=True, separators=(",", ":")).encode()
-    return raw, hashlib.sha256(raw).hexdigest()
-
-
-def onstart_v3(spec, boot_source, *, deadline_seconds=None):
-    if not PINNED_IMAGE.fullmatch(str(spec.get("image") or "")) or spec.get("runner") != "tesolo-v3":
-        raise VastError("TESolo v3 launch requires a digest-pinned image. No GPU requested.")
-    _, digest = v3_payload(spec, boot_source)
-    script = "\n".join([
-        "set -e",
-        *_deadline_trap(deadline_seconds),
-        "mkdir -p /opt/tegpu /weights",
-        "cat <<'TEGPU_STAGE0' >/opt/tegpu/stage0.py",
-        V3_STAGE0.rstrip("\n"),
-        "TEGPU_STAGE0",
-        f"python3 -I /opt/tegpu/stage0.py {digest}",
-        f"python3 -I -c {shlex.quote(V3_UNPACK)}",
-        "exec python3 -I /opt/tegpu/v3boot.py serve /opt/tegpu/release.json /weights",
-    ])
-    return _pack_onstart(script, limit=4048)
-
-
-def onstart_for_spec(spec, *, env=None, runtime_flags=None, deadline_seconds=None, boot_source=None):
+def onstart_for_spec(spec, *, env=None, runtime_flags=None, deadline_seconds=None):
     """Build a verified Vast Secure Cloud start script for Ollama, llama.cpp GGUF, or vLLM native models."""
     if not isinstance(spec, dict):
         raise VastError("Invalid model runtime specification. No GPU requested.")
-    if spec.get("runner") == "tesolo-v3":
-        return onstart_v3(spec, boot_source, deadline_seconds=deadline_seconds)
     image = str(spec.get("image") or "")
     tag = str(spec.get("tag") or "")
     if not PINNED_IMAGE.fullmatch(image) or not MODEL_TAG.fullmatch(tag):

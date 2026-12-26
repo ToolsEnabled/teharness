@@ -26,7 +26,7 @@ async function desktopGpu(t, { windows = 4 } = {}) {
   const workspace = path.join(dir, 'work');
   const stateDir = path.join(dir, 'state');
   for (const folder of [workspace, stateDir]) fs.mkdirSync(folder);
-  const server = await modelServer('glimmer-engine');
+  const server = await modelServer('local-llamacpp');
   cleanup(t, server.close);
   const report = path.join(dir, 'report.json');
   fs.writeFileSync(report, JSON.stringify({ ok: true, desktop: { active: true, healthy: true, instance_slots: windows }, slots: {} }));

@@ -108,7 +108,7 @@ SAMPLE_POOL = {
                 "boundLeads": [{"id": "lead-b601f3", "name": "HPCC-Ada6000-Worker-TEOrch", "status": "working"}],
                 "models": [
                     {"key": "qwen4-35b-base", "modelId": "qwen4-35b-base", "engine": "llama.cpp", "slots": 48, "ctx": 110000},
-                    {"key": "qwen4-35b-a3b", "modelId": "qwen4-35b-a3b", "engine": "tesolo-v3", "slots": 16, "ctx": 131072},
+                    {"key": "qwen4-35b-a3b", "modelId": "qwen4-35b-a3b", "engine": "llama.cpp", "slots": 16, "ctx": 131072},
                 ],
             },
             {
@@ -123,7 +123,7 @@ SAMPLE_POOL = {
                 "boundLeads": [],
                 "models": [
                     {"key": "qwen4-35b-base", "modelId": "qwen4-35b-base", "engine": "llama.cpp", "slots": 48, "ctx": 110000},
-                    {"key": "qwen4-35b-a3b", "modelId": "qwen4-35b-a3b", "engine": "tesolo-v3", "slots": 16, "ctx": 131072},
+                    {"key": "qwen4-35b-a3b", "modelId": "qwen4-35b-a3b", "engine": "llama.cpp", "slots": 16, "ctx": 131072},
                 ],
             },
         ],

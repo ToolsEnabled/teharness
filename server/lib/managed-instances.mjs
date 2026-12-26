@@ -43,9 +43,9 @@ const PRESET_SLUG = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const QUANT_SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const UNIT = /^tegpu-rent-[0-9a-f]{16}$/;
 const RENT_MINUTES = [5, 7 * 24 * 60];
-const VALID_KV_TYPES = new Set(['auto', 'f16', 'fp16', 'f8_e4m3', 'q8_0', 'q8_0/q4_0', 'q4_0', 'h_q4_0']);
+const VALID_KV_TYPES = new Set(['auto', 'f16', 'fp16', 'f8_e4m3', 'q8_0', 'q8_0/q4_0', 'q4_0']);
 const VALID_ENGRAM = new Set(['auto', 'cpu', 'gpu']);
-const VALID_ENGINES = new Set(['auto', 'llama.cpp', 'ollama', 'vllm', 'tesolo-v3']);
+const VALID_ENGINES = new Set(['auto', 'llama.cpp', 'ollama', 'vllm']);
 
 // Keys that must NEVER be accepted anywhere on rental offer/quote/rent payloads.
 const FORBIDDEN_INSECURE_KEYS = new Set([
@@ -1067,7 +1067,7 @@ export function rentalRequestError(body, { quote = false } = {}) {
   // Validate optional preset & custom fine-tune settings (syntactic safety only — zero arbitrary hardware blockers).
   const cfg = extractRentalSettings(body);
   if (cfg.presetId !== undefined && !PRESET_SLUG.test(cfg.presetId)) return 'Invalid preset ID.';
-  if (cfg.engine !== undefined && !VALID_ENGINES.has(cfg.engine)) return 'Choose a supported engine (auto, llama.cpp, ollama, vllm, tesolo-v3).';
+  if (cfg.engine !== undefined && !VALID_ENGINES.has(cfg.engine)) return 'Choose a supported engine (auto, llama.cpp, ollama, vllm).';
   if (cfg.quant !== undefined && !QUANT_SLUG.test(cfg.quant)) return 'Invalid quantization ID.';
   if (cfg.ctx !== undefined && parseTokenInt(cfg.ctx) == null) return 'Context must be a positive token count (e.g. 64K or 131072).';
   if (cfg.kvPool !== undefined && parseTokenInt(cfg.kvPool) == null) return 'KV pool must be a positive token count.';
@@ -1080,7 +1080,7 @@ export function rentalRequestError(body, { quote = false } = {}) {
     if (idle > body.minutes) return 'Idle auto-stop must not exceed the rental hard stop (minutes).';
   }
   if (cfg.timeout !== undefined && parseCountInt(cfg.timeout, 0, 86400) == null) return 'Turn timeout must be 0 or whole seconds.';
-  if (cfg.kvType !== undefined && !VALID_KV_TYPES.has(cfg.kvType)) return 'Choose a valid KV precision (auto, f16, f8_e4m3, q8_0, q8_0/q4_0, q4_0, h_q4_0).';
+  if (cfg.kvType !== undefined && !VALID_KV_TYPES.has(cfg.kvType)) return 'Choose a valid KV precision (auto, f16, f8_e4m3, q8_0, q8_0/q4_0, q4_0).';
   if (cfg.engram !== undefined && !VALID_ENGRAM.has(cfg.engram)) return 'Choose engram placement: auto, cpu, or gpu.';
   if (cfg.subagents !== undefined && parseCountInt(cfg.subagents, 0, 64) == null) return 'Subagents must be a whole number (0..64).';
   if (cfg.depth !== undefined) {
@@ -1126,7 +1126,7 @@ export function rentalArgs(body) {
   pushInt('--idle-timeout', effectiveRentalIdleTimeout(body));
   if (cfg.timeout !== undefined) pushInt('--timeout', parseCountInt(cfg.timeout, 0, 86400));
   if (cfg.kvPool !== undefined) pushInt('--kv-pool', parseTokenInt(cfg.kvPool));
-  if (cfg.kvType && VALID_KV_TYPES.has(cfg.kvType) && cfg.kvType !== 'h_q4_0') args.push('--kv-type', cfg.kvType);
+  if (cfg.kvType && VALID_KV_TYPES.has(cfg.kvType)) args.push('--kv-type', cfg.kvType);
   if (cfg.engram && VALID_ENGRAM.has(cfg.engram)) args.push('--engram', cfg.engram);
   if (cfg.subagents !== undefined) pushInt('--subagents', parseCountInt(cfg.subagents, 0, 64));
   if (cfg.depth !== undefined) {
@@ -1210,7 +1210,6 @@ export async function quoteRental(body) {
     ...(posInt(data.disk_gib) ? { diskGib: data.disk_gib } : {}),
     warnings,
     advisories: Array.isArray(data.advisories) ? data.advisories : [],
-    ...(data.teq_advisory && typeof data.teq_advisory === 'object' ? { teqAdvisory: data.teq_advisory } : {}),
     missingFiles,
     effectiveSettings: data.effective_settings && typeof data.effective_settings === 'object' ? data.effective_settings : extractRentalSettings(body),
     ...(data.memory && typeof data.memory === 'object' ? { memory: data.memory } : {}),

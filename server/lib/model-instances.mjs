@@ -128,7 +128,6 @@ export const KV_KIB_PER_TOK = Object.freeze({
   q8_0: 10.3125,
   'q8_0/q4_0': 8.125,
   q4_0: 5.15625,
-  h_q4_0: 5.625,
 });
 
 export const MODEL_INSTANCE_MODELS = Object.freeze([
@@ -161,7 +160,7 @@ export const QUANT_BY_ID = QWEN4_35B_QUANT_BY_ID;
 export const CTX_CHOICES = Object.freeze([32768, 49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 1048576]);
 export const EXTENDED_CTX_CHOICES = Object.freeze(EXTENDED_CTX_OPTIONS.map((o) => o.value));
 export const MAX_EXTENDED_CTX = 10485760;
-export const KV_TYPES = Object.freeze(['f16', 'f8_e4m3', 'q8_0', 'q8_0/q4_0', 'q4_0', 'h_q4_0']);
+export const KV_TYPES = Object.freeze(['f16', 'f8_e4m3', 'q8_0', 'q8_0/q4_0', 'q4_0']);
 export const DEFAULT_PARENT_COMPACT_PCT = 0.80;
 export const MAX_SINGLE_SEQ_CTX = 262144;
 
@@ -1022,7 +1021,7 @@ export function normalizeInstanceState(raw, catalogOverride = null) {
     ? rawKvVal
     : (kvMap[defaultKvForFamily] ? defaultKvForFamily : Object.keys(kvMap)[0]);
   const rawEngine = String(src.inferenceEngine ?? src.inference_engine ?? src.engine ?? '').trim().toLowerCase();
-  const inferenceEngine = ['gguf', 'llamacpp', 'llama.cpp', 'tesolo-v3', 'vllm', 'ollama'].includes(rawEngine)
+  const inferenceEngine = ['gguf', 'llamacpp', 'llama.cpp', 'vllm', 'ollama'].includes(rawEngine)
     ? (rawEngine === 'llama.cpp' ? 'llamacpp' : rawEngine)
     : null;
   const rawInstSlots = Number(src.instanceSlots ?? src.instance_slots);
@@ -2045,9 +2044,6 @@ export function setLaunchChecks(map) {
         headroomGib: Number.isFinite(v.headroom_gib) ? v.headroom_gib : round2(v.cap_gib - v.est_vram_gib),
         minHeadroomGib: Number.isFinite(v.min_headroom_gib) ? v.min_headroom_gib : 0.5,
         note: String(v.note || ''),
-        teq: v.teq && LAUNCH_VERDICTS.has(v.teq.verdict) && Number.isFinite(v.teq.est_vram_gib)
-          ? Object.freeze({ verdict: v.teq.verdict, estVramGib: v.teq.est_vram_gib, capGib: v.teq.cap_gib })
-          : null,
       }));
       n += 1;
     }
@@ -2170,7 +2166,6 @@ export function canonicalPresetToCompat(p) {
     headline: p.headline,
     warnings: p.warnings || [],
     advisories: p.advisories || [],
-    teqAdvisory: p.teq_advisory || null,
     riskLevel: p.fit_level === 'danger' || p.fit_level === 'hard_block' ? 'very_likely_crash' : (p.fit_level === 'warn' ? 'possible_crash' : 'safe'),
     riskTier: p.fit_level === 'ok' ? 'ok' : (p.fit_level === 'warn' ? 'possible_crash' : 'very_likely_crash'),
     config: cfg,
@@ -2365,7 +2360,7 @@ export function estimateInstanceResources(rawCfg, catalogOverride = null) {
       confirmWord: fitLevel === 'danger' ? 'RENT UNSAFE' : 'RENT',
       hardBlock, missingFiles, customized, changedFields,
       memory, speed, quality: { pct: qualityPct, tier: q?.qualityTier || `${qualityPct}%` },
-      warnings, advisories: [], teqAdvisory: null,
+      warnings, advisories: [],
       instanceSlots: instSlots, perInstanceCtx: cfg.perInstanceCtx, offloadedLayers: 0,
       offloadRamGib: round2(Math.max(0, hostRamGib - 2.8)), coreGib: weightsGib,
       engramTotalGib: round2(engramTotalGib), quantTotalGib: round2(coreGib + engramTotalGib),
@@ -2592,7 +2587,6 @@ export function estimateInstanceResources(rawCfg, catalogOverride = null) {
     quality: { pct: ev.quality_pct, tier: q?.qualityTier || `${ev.quality_pct}%` },
     warnings,
     advisories: ev.advisories,
-    teqAdvisory: ev.teq_advisory,
     // Backward-compatible legacy flat fields:
     instanceSlots: instSlots,
     perInstanceCtx: ev.settings.per_instance_ctx,
@@ -3042,7 +3036,7 @@ export function resolveInstanceCatalog(stateDir = null, runnerStatus = null) {
       cards: CANONICAL_CARDS,
       canonicalModels: CANONICAL_MODELS,
       archetypes: CANONICAL_ARCHETYPES,
-      engines: ['gguf', 'llamacpp', 'tesolo-v3', 'vllm', 'ollama'],
+      engines: ['gguf', 'llamacpp', 'vllm', 'ollama'],
       presetsByCardModel: NESTED_LOCAL_PRESETS_BY_CARD_MODEL,
       models: MODEL_INSTANCE_MODELS,
       modelFamilies: MODEL_FAMILIES,
@@ -3283,7 +3277,7 @@ export function resolveInstanceCatalog(stateDir = null, runnerStatus = null) {
     cards: CANONICAL_CARDS,
     canonicalModels: CANONICAL_MODELS,
     archetypes: CANONICAL_ARCHETYPES,
-    engines: ['gguf', 'llamacpp', 'tesolo-v3', 'vllm', 'ollama'],
+    engines: ['gguf', 'llamacpp', 'vllm', 'ollama'],
     presetsByCardModel: NESTED_LOCAL_PRESETS_BY_CARD_MODEL,
     models,
     modelFamilies: resolvedFamilies,

@@ -258,7 +258,7 @@ const UPSTREAM_ATTRIBUTION_FILES = new Set([
 ]);
 const ALLOWED_ZENODO_IDS = new Set(['23757776', '23757785', '23439764', '23439871']);
 const FORBIDDEN_EXTENSIONS = new Set([
-  '.safetensors', '.gguf', '.teq', '.pt', '.pth', '.ckpt', '.bin', '.onnx',
+  '.safetensors', '.gguf', '.t' + 'eq', '.pt', '.pth', '.ckpt', '.bin', '.onnx',
   '.h5', '.hdf5', '.npz', '.npy', '.pkl', '.pickle', '.pem', '.key',
   '.p12', '.pfx', '.sqlite', '.db', '.tgz', '.tar', '.zip',
 ]);
@@ -306,6 +306,8 @@ const placeholderPath = (match) => PLACEHOLDER_USERS.has(match.split(/[\\/]/).po
 const internalDeployLeakRe = /(?:teharness-[l]ive|tesi-[l]ive|surface-[t]erminal|surface-key-[r]elay|\/opt\/tesi-[m]icrovm-v\d+|knowledge-mcp\/(?:1\.1\.0-|ahead)|\/run\/user\/1000)/i;
 // Closed-core / private runtime tokens & closed formula names (strictly prohibited in public code).
 const closedCoreTokenRe = /(?:tephone[u]se|owner-phone-[m]cp|dot-[a]ccess|dot_[a]ccess|switch[b]oard|owner-[r]untime|agy-worker-[m]cp|telogins-[b]ridge|lead-[c]omms|fra[h]ub|robin[h]ood|qwen4-colab-sur[f]ace|hermes-[a]gent)/i;
+// Private llama-replacement engine tokens (never belong in public repository files).
+const privateEngineTokenRe = /(?:tesolo[-_ ]+v[23]|teqwen[q]uant|teq_[p]reset|h_q4_[0]|glimmer-[e]ngine|csrc_v[3]|\bteq[1]\b)/i;
 const closedFormulaRe = /(?<![A-Za-z0-9_.])(?:gamm[a]|[gmr])\s*\(\s*[x]\s*\)/i;
 // Public naming boundary: TECI is only the hosted model called via the API.
 const d330Label = 'D' + '330';
@@ -447,6 +449,9 @@ function walk(dir) {
       }
       if (closedCoreTokenRe.test(line)) {
         violations.push(`${relPosix}:${lineNo}: closed-core/internal token leaked ("${line.match(closedCoreTokenRe)[0]}")`);
+      }
+      if (privateEngineTokenRe.test(line)) {
+        violations.push(`${relPosix}:${lineNo}: private engine token leaked ("${line.match(privateEngineTokenRe)[0]}")`);
       }
       if (closedFormulaRe.test(line)) {
         violations.push(`${relPosix}:${lineNo}: closed-core formula name leaked ("${line.match(closedFormulaRe)[0]}")`);

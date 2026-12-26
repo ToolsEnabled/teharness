@@ -3091,7 +3091,6 @@ def headless_rental(a, picker, explicit_minutes):
             "headline": ev.get("headline") or fit.get("headline") or "",
             "warnings": ev.get("warnings_structured") or list(fit.get("reasons") or []),
             "advisories": ev.get("advisories") or [],
-            "teq_advisory": ev.get("teq_advisory"),
             "missing_files": [],
             "effective_settings": plan["settings"],
             "memory": {

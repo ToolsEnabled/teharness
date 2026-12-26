@@ -1541,8 +1541,6 @@ def join_notes(status):
 
 def engine_label(record):
     engine = record.get("inference_engine")
-    if engine == "tesolo-v2":
-        return "TESolo llama.cpp"
     if engine == "transformers-mixed":
         budget = record.get("device_budget_mib",2048)
         placement = "CPU experts" if record.get("cpu_experts") else "auto experts"
@@ -1601,7 +1599,7 @@ def model_list(data):
     rows.append("Edit with /preset or preview a change with /preset --slots 4 --dry-run")
     rows.append("/limit changes just this chat. /limit auto follows the preset again.")
     if current.get("inference_engine"):
-        rows.append("Desktop · /preset --engine gguf, tesolo-v2, cpu or mixed · mixed takes --device-budget-mib and --experts auto|cpu")
+        rows.append("Desktop · /preset --engine gguf, cpu or mixed · mixed takes --device-budget-mib and --experts auto|cpu")
     choices = []
     for preset in data.get("presets") or []:
         if not isinstance(preset,dict):
@@ -3176,28 +3174,28 @@ class Manager(Surface):
                 _tiers = (
                     {
                         "muse-glimmer-1.5": "Muse Glimmer 1.5",
-                        "qwen4-35b-fast": "Qwen4 TEQ1",
+                        "qwen4-35b-fast": "Qwen4 Fast",
                         "qwen4-35b-base": "Qwen4 Base",
                         "qwen3.8-flash-next": "Qwen3.8 Flash-Next",
                         "deepseek-v4.1-flash": "DeepSeek 4.1",
                     },
                     {
                         "muse-glimmer-1.5": "Muse 1.5",
-                        "qwen4-35b-fast": "Qwen4 TEQ1",
+                        "qwen4-35b-fast": "Qwen4 Fast",
                         "qwen4-35b-base": "Qwen4 Base",
                         "qwen3.8-flash-next": "Flash-Next",
                         "deepseek-v4.1-flash": "DeepSeek 4.1",
                     },
                     {
                         "muse-glimmer-1.5": "Muse 1.5",
-                        "qwen4-35b-fast": "TEQ1",
+                        "qwen4-35b-fast": "Q4 Fast",
                         "qwen4-35b-base": "Qwen4 Base",
                         "qwen3.8-flash-next": "Flash-Next",
                         "deepseek-v4.1-flash": "DS 4.1",
                     },
                     {
                         "muse-glimmer-1.5": "Muse",
-                        "qwen4-35b-fast": "TEQ1",
+                        "qwen4-35b-fast": "Fast",
                         "qwen4-35b-base": "Base GGUF",
                         "qwen3.8-flash-next": "Flash",
                         "deepseek-v4.1-flash": "DS4.1",

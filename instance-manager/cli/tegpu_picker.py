@@ -69,7 +69,7 @@ CONTROL_NOTES = {
     "ctrl:idle_timeout": "Auto-release the rented GPU after this many idle minutes. 0 keeps it running until rental limit.",
     "ctrl:output_limit": "Maximum reply tokens per model call (thinking + tool arguments + answer). Change anytime with /limit.",
     "ctrl:instance_slots": "Shared windows or TEHarness leads attached to this GPU at once. Press I or F5 to customize.",
-    "ctrl:engine": "Inference engine. TESolo v3 is our own engine for Qwen 4: one paged KV pool shared by every agent, so dozens of agents fit on one 24–32 GB card.",
+    "ctrl:engine": "Inference engine. Each rental runs its model's stock open runtime (Ollama, llama.cpp or vLLM).",
     "ctrl:quant": "Weight quantization variant. Lower bit-width frees VRAM for larger KV context and faster tok/s.",
     "ctrl:engram": "Engram / PLE placement on llama.cpp: CPU RAM uses lazy mmap; GPU VRAM preloads weights into device memory.",
     "ctrl:ctx": "Total unified KV cache token pool on the server (-c). Shared across windows on llama.cpp.",
@@ -597,8 +597,6 @@ def _control_display(ctrl_key, state):
         lbl = rental.ENGINE_LABELS.get(rental.engine_for(model, cfg), "")
         return lbl if len(opts) > 1 else f"{lbl} [only option]"
     if name == "quant":
-        if rental.engine_for(model, cfg) == "tesolo-v3":
-            return "v3"
         variants = rental.model_variants_for(model)
         q = rental.model_quant_short(model)
         return q if len(variants) > 1 else f"{q} [locked]"
@@ -787,17 +785,13 @@ def _step_choice(seq, current, delta):
 
 
 def _apply_engine(cfg, model, eng):
-    """Switch engine and keep the pool meaning right: TESolo v3 shares one pool across all agents."""
+    """Switch engine; only llama.cpp keeps one shared KV pool across all agents."""
     if eng == rental.runner_for_model(model):
         cfg.pop("engine", None)
         if rental.runner_for_model(model) != "llamacpp":
             cfg.pop("kv_pool", None)
         return
     cfg["engine"] = eng
-    if eng == "tesolo-v3":
-        cfg["kv_pool"] = max(cfg["context"], min(1048576, cfg["context"] * cfg["slots"]))
-        if cfg.get("kv_type") not in ("q4_0", "q8_0", "f16"):
-            cfg["kv_type"] = "q4_0"
 
 
 def _adjust_control(state, ctrl_key, delta):
@@ -1015,7 +1009,7 @@ def _open_value_chooser(state, field):
         opts = rental.engine_options_for_model(model)
         cur_val = rental.engine_for(model, cfg)
         values = [
-            (f"{rental.ENGINE_LABELS[k]}   ·   " + ("our paged-KV engine · many agents per GPU" if k == "tesolo-v3" else "stock runtime"), k)
+            (f"{rental.ENGINE_LABELS[k]}   ·   stock runtime", k)
             for k in opts
         ]
     elif field == "ctrl:engram":
