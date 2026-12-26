@@ -31,7 +31,10 @@ except Exception:
 import argparse
 import base64
 import errno
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import glob
 import json
 import math
@@ -763,9 +766,10 @@ def maybe_spawn_touch_overlay():
         lp = rdir / lock_name
         if lp.exists():
             try:
-                with lp.open('r+') as f:
-                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(f, fcntl.LOCK_UN)
+                if fcntl is not None:
+                    with lp.open('r+') as f:
+                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(f, fcntl.LOCK_UN)
             except BlockingIOError:
                 return
             except OSError:
@@ -1557,7 +1561,8 @@ def run_touch_overlay():
     lock_file = runtime_dir() / f'teharness-touch-cue-{disp_name}.lock'
     try:
         lf = lock_file.open('w')
-        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if fcntl is not None:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return 0
 

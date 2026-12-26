@@ -1753,7 +1753,7 @@ const MCP_SERVER_HINTS = Object.freeze({
   workstations: 'workstations(workstation_run)',
   toolsengine: 'toolsengine(workspace_read_file/web_fetch)',
   telogins: 'telogins(telogins_accounts_health)',
-  'lead-comms': 'lead-comms(board.read/post)',
+  'shared-board': 'shared-board(board.read/post)',
   teci: 'teci(digest/verify)',
 });
 
@@ -1763,7 +1763,7 @@ const BARE_MCP_SERVER_PATTERNS = Object.freeze([
   ['computer', /^(?:computer_|tevault_request_)/i],
   ['workstations', /^workstation_/i],
   ['telogins', /^telogins_/i],
-  ['lead-comms', /^board[._]/i],
+  ['shared-board', /^board[._]/i],
   ['teci', /^teci_/i],
   ['microvm', /^microvm_/i],
   ['toolsengine', /^(?:workspace[._]|web_(?:fetch|extract)$|system_status$|capability_find$)/i],

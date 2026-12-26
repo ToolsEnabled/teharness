@@ -20,16 +20,8 @@ export function isExcludedOperatorServer(name, env = process.env) {
   return denied.has(String(name || '').toLowerCase());
 }
 
-// Owner-private safeguard: Dot Access is never exposed to agent profiles, even without TEHARNESS_EXCLUDED_MCPS.
-export function isDotRegistration(name, entry) {
-  if (/^dot[-_]access$/i.test(name)) return true;
-  const argv = [entry?.command, ...(Array.isArray(entry?.args) ? entry.args : [])];
-  return argv.some(arg => typeof arg === 'string' &&
-    /^(?:dot-access(?:-call|-for-dot|[.]mjs)?)(?:[.]exe|[.]cmd)?$/i.test(path.win32.basename(arg)));
-}
-
 export function agentServers(servers, env = process.env) {
-  return Object.fromEntries(Object.entries(servers).filter(([name, row]) => !isDotRegistration(name, row) && !isExcludedOperatorServer(name, env)));
+  return Object.fromEntries(Object.entries(servers).filter(([name]) => !isExcludedOperatorServer(name, env)));
 }
 
 function filteredFile(source, config) {
@@ -373,7 +365,7 @@ export function provisionAgyHooks(hooks, env = process.env, entryName = 'teharne
     const nextStr = JSON.stringify(hooks);
     const prevStr = JSON.stringify(doc[entryName] || '');
     if (/[/\\]Work[/\\]teharness-[^"'\\/]+[/\\]/.test(nextStr)
-      && prevStr.includes('teharness-live') && !/[/\\]Work[/\\]teharness-/.test(prevStr)) {
+      && /[/\\]releases[/\\]/.test(prevStr) && !/[/\\]Work[/\\]teharness-/.test(prevStr)) {
       return;
     }
 

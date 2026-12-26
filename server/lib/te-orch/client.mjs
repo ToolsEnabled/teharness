@@ -1,7 +1,7 @@
 /**
  * client.mjs — Thin metadata-only HTTP client for hosted TE Orch (`POST /api/v1/te-orch/decide`).
  *
- * Privacy & Open-Core Boundary (D340):
+ * Privacy & Open-Core Boundary:
  *   - Sends strictly non-sensitive metadata ONLY (available providers/models/efforts, mode,
  *     textLength, fleetMode, session turn/char/token/error counters, blocker flags).
  *   - NEVER transmits raw prompt text, message content, source code, diffs, file paths,

@@ -1711,13 +1711,13 @@ export function createFleetHubBridge({
       delete servers.workstations;
     }
     if (boardSharing === 'workspace' || fencedFolder) {
-      const boardStrip = ['lead-comms', 'board', 'lead-board', 'shared-board',
+      const boardStrip = ['board', 'lead-board', 'shared-board',
         ...String(process.env.TEHARNESS_ISOLATED_STRIP_MCPS || '').split(',').map((x) => x.trim()).filter(Boolean)];
       for (const boardName of boardStrip) delete servers[boardName];
     }
     if (knowledgeScope?.isolated) {
       delete servers.knowledge;
-      delete servers['lead-comms'];
+      for (const b of ['board', 'lead-board', 'shared-board']) delete servers[b];
       const extraStrip = String(process.env.TEHARNESS_ISOLATED_STRIP_MCPS || '')
         .split(',').map((s) => s.trim()).filter(Boolean);
       for (const name of extraStrip) delete servers[name];

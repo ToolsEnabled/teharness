@@ -739,7 +739,7 @@ export function isProviderGoalLimitRejection(text) {
 }
 
 /**
- * teharness:D414 — Antigravity native /goal must not carry an overlay, a handoff,
+ * Antigravity native /goal must not carry an overlay, a handoff,
  * or a condition longer than Antigravity's own parser accepts. Those turns use the
  * harness goal prompt, which does not start with /goal.
  */
@@ -1418,7 +1418,7 @@ export function buildSchedulerTurnPrompt(scheduler, turnNumber, { isWake = false
       'REQUIRED ACTION BEFORE YOU STOP:',
       '- Either continue working now AND end your reply with an explicit wake-up directive on its own line:',
       `  ${SCHEDULER_WAKE_FORMAT}`,
-      '  (Examples: `<!-- SCHEDULER_WAKE: 20m | check HPCC job 32712368 -->` or `<!-- SCHEDULER_WAKE: 2026-12-04T19:00:00Z | harvest eval -->`)',
+      '  (Examples: `<!-- SCHEDULER_WAKE: 20m | check build job 4012 -->` or `<!-- SCHEDULER_WAKE: 2026-12-04T19:00:00Z | harvest eval -->`)',
       `- OR if the entire objective is verified complete, end with ${SCHEDULER_DONE_MARKER}`,
       '- OR if genuinely blocked on the operator, end with `<!-- SCHEDULER_BLOCKED: brief reason -->`',
       'Do NOT stop without one of those markers; TEHarness reliably wakes this thread at your scheduled time even across hub restarts.',
@@ -2204,7 +2204,7 @@ export function formatHillclimbStatusText(hillclimb, nowMs = Date.now(), { expec
   return `Hillclimb **${hillclimb.status}** (${parts.join(' · ')}): ${hillclimb.objective}${note}`;
 }
 
-// Deterministic owner stop/pause/cancel/answer-only directive detector (global:D126 / ISSUES #10).
+// Deterministic user stop/pause/cancel/answer-only directive detector.
 // Matches explicit commands asking the lead to halt an active /goal, /loop, /delay, /scheduler, or /hillclimb
 // without relying on the model emitting a hidden HTML comment marker.
 const OWNER_STOP_DIRECTIVE_RE = /(?:^|[\s,.;:!?])(?:(?:please\s+)?(?:stop|pause|cancel|halt|abort)\s+(?:the\s+|this\s+)?(?:goal|loop|delay|scheduler|hillclimb|monitor|continuing|continuation|now|here|for\s+now)|(?:stop|pause|cancel|halt)\s*,\s*(?:pause|cancel|stop|answer\s+only|just\s+answer)|(?:answer\s+only|only\s+answer|just\s+answer(?:\s+this)?|do\s+not\s+continue|don't\s+continue|no\s+more\s+turns))\b/i;

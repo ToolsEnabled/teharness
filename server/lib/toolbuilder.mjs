@@ -3,7 +3,7 @@
  * (~/.config/toolsenabled/toolsets/), resolution engine, and /toolsengine command
  * handler shared with TESolo per ToolBuilder Shared Contract v1.
  *
- * Strictly D165-public-clean and D129-clean.
+ * Strictly public-clean with zero personal data.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';

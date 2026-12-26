@@ -275,7 +275,7 @@ function siteRowAccounts(meta, site) {
   });
 }
 
-// Persist the winning auth method per login in TEVault (D352 Step 2). Synchronous atomic
+// Persist the winning auth method per login in TEVault. Synchronous atomic
 // store transaction so subsequent reads immediately see the recorded preferred/last method.
 export function recordSignInMethod({ site, account, method, preferred = false } = {}, scope = {}) {
   if (process.env.TEHARNESS_TEVAULT_BIN) return { ok: false, skipped: true };

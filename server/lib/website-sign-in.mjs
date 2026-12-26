@@ -823,10 +823,10 @@ export function formSignInBlocker(text) {
   return blocker && { ...blocker, url: url.href };
 }
 
-// D352 Step 4 exact 2-branch fallback:
+// Exact 2-branch sign-in fallback:
 // - Branch A (!hasLogin): launch BOTH TEVault Card + Computer Card when website/passkey probe did not sign in.
 // - Branch B (hasLogin): NEVER launch TEVault Card — return JUST Computer Card for human-only verification.
-// During active pre-timeout passkey_pending, omit both cards so the host /passkey touch cue runs cleanly (D263).
+// During active pre-timeout passkey_pending, omit both cards so the host /passkey touch cue runs cleanly.
 export function needsPrivateLogin(flow, receipt) {
   if (flow.fillAllowed !== true || flow.hasLogin !== false || receipt?.state !== 'waiting') return false;
   if (receipt.reason === 'passkey_pending' && !flow.passkeyCardFallback && !flow.formCompletion) return false;

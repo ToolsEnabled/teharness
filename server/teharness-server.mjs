@@ -162,7 +162,7 @@ import {
   normalizeTeOrchModelPolicy,
   validateTeOrchModelPolicy,
 } from './lib/te-orch/index.mjs';
-import { createTeOrchSwitchboardHost } from './lib/te-orch/switchboard-host.mjs';
+import { createTeOrchExternalAdapter } from './lib/te-orch/external-adapter.mjs';
 import { attachLocalFolder, scopedWorkspace, workspaceFolderAllowed, folderName, membership, migrateWorkspaces, newWorkspaceId } from './lib/workspaces.mjs';
 import { allowsDeviceInventory, getConnectedComputers, measureLocalCpuBusyPercent, probeConnectedComputerResources, sanitizeSeatKey } from './lib/connected-computers.mjs';
 import { createConnectHub } from './lib/connect-hub.mjs';
@@ -3217,7 +3217,7 @@ function createOwnedServer(options, stateDir, owner) {
     getCustomProviders: () => teloginsStore.getPublicCustomProviders(),
     getDesktopBaseUrl: () => {
       const r = loadInstanceRunnerConfig(stateDir);
-      return r?.desktopBaseUrl || 'http://127.0.0.1:18100/v1';
+      return r?.desktopBaseUrl || DEFAULT_DESKTOP_URL;
     },
     fetchImpl: options.fetchImpl || fetch,
     intervalMs: options.desktopLeaseIntervalMs ?? 20_000,
@@ -4170,7 +4170,7 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   // The reach block goes just before the latest request, so the request stays the last thing the agent reads.
-  // Per teharness:D414, convert leading native Antigravity (`gemini`/`agy`) `/goal` turns with reach context via agyGoalDelivery.
+  // Convert leading native Antigravity (`gemini`/`agy`) `/goal` turns with reach context via agyGoalDelivery.
   function applyContractReach(contract, text, { preserveLeadingSlash = false } = {}) {
     if (!text || !contract) return contract;
     const prov = String(contract.provider || '').trim().toLowerCase();
@@ -9850,7 +9850,7 @@ function createOwnedServer(options, stateDir, owner) {
     }
   }
 
-  // r(x): a question to the person that stays open too long wakes its agent once, for the work that does not need the answer.
+  // Runtime Policy: a question to the person that stays open too long wakes its agent once, for the work that does not need the answer.
   function superviseOpenAsks(nowMs) {
     if (!runtimeBuilder.policyOn('asks')) return;
     const since = Date.parse(runtimeBuilder.settings().policy.since || '') || 0;
@@ -12987,9 +12987,9 @@ function createOwnedServer(options, stateDir, owner) {
     timer.unref?.();
   }
 
-  const teOrchSwitchboardHost = createTeOrchSwitchboardHost({
+  const teOrchExternalAdapter = createTeOrchExternalAdapter({
     stateDir,
-    productDir: options.switchboardProductDir || null,
+    adapterDir: options.orchAdapterDir || null,
     getFleetCli: () => fleetHubBridge?.getActiveFleetCli?.() || null,
     fleetRoot: fleetHubBridge?.stateRoot || null,
     askWake: !process.env.NODE_TEST_CONTEXT,
@@ -15937,7 +15937,7 @@ function createOwnedServer(options, stateDir, owner) {
     } else {
       delete message.passkeyPending;
     }
-    // D352 Step 4: clear any initial signInCard on waiting fallback so UI renders ONLY:
+    // Clear any initial signInCard on waiting fallback so UI renders ONLY:
     // - active passkey_pending: clean /passkey touch cue (no premature cards)
     // - Branch A (!hasLogin): BOTH TEVault Card (vaultLoginSite) + Computer Card ([TEHarness computer:])
     // - Branch B (hasLogin): JUST Computer Card ([TEHarness computer:]) with zero TEVault card
@@ -17474,7 +17474,7 @@ function createOwnedServer(options, stateDir, owner) {
 
   // Direct hub sign-in / password-recovery handler ONLY for explicit single-site commands,
   // card actions, active sign-in follow-ups, structured subcommands, empty-history bare
-  // /sign-in, and /reset-password. Per D256/D261/D352, the hub NEVER parses /sign-in [USER PROMPT]
+  // /sign-in, and /reset-password. The hub NEVER parses /sign-in [USER PROMPT]
   // for a site or intercepts user prompts with a kind:'site' website-picker card.
   async function hubSignIn(lead, text, request, opts = {}) {
     for (let i = 0; i < 20 && signInBusy.has(lead.id); i++) await new Promise(resolve => setTimeout(resolve, 150));
@@ -20457,7 +20457,7 @@ function createOwnedServer(options, stateDir, owner) {
     const allowTeciChat = !microVmContainedLead && !isSyntheticOrInternal && !turn.opts.browserSignIn && !turn.opts.localWebsiteTask &&
       !turn.opts.signInWorkflowPrompt && !turn.opts.schedulerRun && !turn.opts.hillclimbRun && !turn.opts.ownerPlanRun && teciChatAllowed(lead, mode);
     // Strictly read-only, secret-scrubbed pre-turn workspace assist & post-turn verification:
-    // keeps direct TECI chat answers strictly governed by allowTeciChat (D249: Ask-only, never 2 in a row),
+    // keeps direct TECI chat answers strictly governed by allowTeciChat (Ask-only, never 2 in a row),
     // while allowing non-intrusive quota-saver assist on Work (ACT) turns and eligible Ask turns (disabled in MicroVM containment).
     const cleanPromptForAssistRisk = stripHubVaultGuidancePrefix(effectiveRoutingPrompt);
     const allowTeciAssist = Boolean(
@@ -21822,9 +21822,9 @@ function createOwnedServer(options, stateDir, owner) {
             inApiTurnLoop = true;
             let res;
             try {
-              if (lead.te?.kind === TE_ORCH_CHOICE_ID && teOrchSwitchboardHost.enabled) {
+              if (lead.te?.kind === TE_ORCH_CHOICE_ID && teOrchExternalAdapter.enabled) {
                 const kbScope = resolveLeadKnowledgeScope(lead);
-                const sbRes = await teOrchSwitchboardHost.runTurn({
+                const sbRes = await teOrchExternalAdapter.runTurn({
                   lead,
                   prompt: customEffectivePrompt,
                   mode,
@@ -26186,7 +26186,7 @@ function createOwnedServer(options, stateDir, owner) {
 
     // Saver-Mode Direct Zero-Frontier Local-Assisted Offload (git diff summary, single-file AST
     // syntax/lint/symbol inspection, local config lint, pure repo location): strictly Ask-only &
-    // never 2 messages in a row (`allowTeciChat`, D249); transparently falls through to frontier if declined.
+    // never 2 messages in a row (`allowTeciChat`); transparently falls through to frontier if declined.
     const isLocalLeadComputer = (lead.computerId || LOCAL_COMPUTER_ID) === LOCAL_COMPUTER_ID;
     const preAssistAllowedByTx = txActiveForTurn && !teciRecentlyOffline && (isSaverPreset || autoTeciTier === 'full');
     const directSaverChatEligible = Boolean(
@@ -26595,7 +26595,7 @@ function createOwnedServer(options, stateDir, owner) {
               } catch { /* fail-open cleanly */ }
             });
           }
-          // Enforce D275 global TECI node concurrency cap AND hard total wall-clock budget across all pre-turn assist calls.
+          // Enforce global TECI node concurrency cap AND hard total wall-clock budget across all pre-turn assist calls.
           let nextJobIdx = 0;
           const workerCount = Math.min(preAssistConcurrency, jobFns.length);
           let budgetTimer = null;
@@ -26681,7 +26681,7 @@ function createOwnedServer(options, stateDir, owner) {
     const wsObj = state.workspaces.find((w) => w.id === lead?.workspaceId) || null;
     if (isMicroVmWorkspace(wsObj)) return false;
     // Explicit TECI 1 lead: allowed in both Work (ACT) and Ask (READ) modes.
-    // Keep D249 Ask-only & never-two-in-a-row strictly for automatic TECI chat offload on frontier leads.
+    // Keep Ask-only & never-two-in-a-row strictly for automatic TECI chat offload on frontier leads.
     if (lead?.provider === 'teci') return true;
     if (mode !== 'READ') return false;
     const previous = lead.messages.findLast(message =>
@@ -33527,7 +33527,7 @@ function createOwnedServer(options, stateDir, owner) {
 
           // 3. Release ONLY this lead's Colab slot (if sole owner, or if --force) — NEVER touch Desktop or sibling slot!
           const runner = loadInstanceRunnerConfig(stateDir);
-          const desktopUrl = runner.configured ? runner.desktopBaseUrl : 'http://127.0.0.1:18100/v1';
+          const desktopUrl = runner.configured ? runner.desktopBaseUrl : DEFAULT_DESKTOP_URL;
           const curInst = normalizeLeadModelInstance(lead.modelInstance);
           let colabOutcome = { action: 'none', slot: null, sharedWith: [] };
           if (colabBinding(curInst)) {
@@ -33707,7 +33707,7 @@ function createOwnedServer(options, stateDir, owner) {
               for (const [k, v] of recentMessageSends) if (v.atMs < cutoff) recentMessageSends.delete(k);
             }
           }
-          // Deterministic owner stop/pause/cancel/answer-only compliance (global:D126 / P1-5):
+          // Deterministic user stop/pause/cancel/answer-only compliance:
           // halt active /goal, /loop, /scheduler, or /hillclimb immediately without relying on a model marker.
           if (isOwnerStopDirective(text)) {
             const nowStop = nowIso();
@@ -33803,13 +33803,13 @@ function createOwnedServer(options, stateDir, owner) {
               remoteComputerMcp: remoteSignInLead(lead) && canUseRemoteComputerMcp(lead),
             });
           } else if (localCommand || isWebsiteSignIn(text) || isWebsitePasswordReset(text)) {
-            // Owner rules teharness:D256 & D261: `/sign-in [USER PROMPT]` is raw user text.
+            // `/sign-in [USER PROMPT]` is raw user text.
             // Never bypass the frontier lead or dump a static website-list card when the user
             // entered a free-form prompt (with or without a site/URL). The frontier lead decides
             // the target website from the raw prompt, conversation context, and saved TEVault
             // hostnames, ends with `[TEHarness sign-in: <hostname>]`, and the hub then runs
-            // TEVault fill, /passkey alert first (D263), inline Computer card fallback, and
-            // resumes the raw prompt signed in — on every workstation computer (D324).
+            // TEVault fill, /passkey alert first, inline Computer card fallback, and
+            // resumes the raw prompt signed in — on every workstation computer.
             const effectiveAccessText = localCommand || text;
             if (!isWebsitePasswordReset(effectiveAccessText) && !followup && state.execMode === 'live-cli') {
               const signInContext = currentWebsiteContext(lead.messages, lead.workspaceId || null);
@@ -34251,7 +34251,7 @@ function createOwnedServer(options, stateDir, owner) {
             || isConnectWorkComputerEligible(findConnectLeadComputerSync(rawComputerId));
           // Honor FLEET-V5 explicit remote computerId pinning: explicit cross-computer remote targets
           // (neither local nor the lead's own default computer) stay pinned unless pinComputer: false is
-          // explicitly requested; keep D354 CPU spillover for auto, omitted, local, or unpinned lead-host defaults.
+          // explicitly requested; keep CPU spillover for auto, omitted, local, or unpinned lead-host defaults.
           const explicitRemoteComputer = Boolean(
             rawComputerId
             && !explicitAuto

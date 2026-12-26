@@ -2,7 +2,7 @@
  * mcp-tool-client.mjs — Zero-dependency Node ESM stdio JSON-RPC 2.0 MCP client for TEHarness.
  *
  * Consumes `operatorMcp({ mcpConfigFile, env })` directly (automatically honoring
- * `isDotRegistration` and `TEHARNESS_EXCLUDED_MCPS`), lazily starts configured stdio
+ * `isExcludedOperatorServer` and `TEHARNESS_EXCLUDED_MCPS`), lazily starts configured stdio
  * MCP servers on demand (`initialize` + `notifications/initialized` + `tools/list`),
  * caches tool descriptors, enforces bounded per-call timeouts and AbortSignal, and
  * cleanly tears down all spawned child process trees on `close()`.

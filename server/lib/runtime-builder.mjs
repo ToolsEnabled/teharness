@@ -2,9 +2,9 @@
  * runtime-builder.mjs — settings and list behind the RuntimeBuilder page.
  *
  * It joins what already exists: the saved hooks and workflows (agent-hooks-workflows.mjs), a private runtime layer
- * (runtime-overlay.mjs), the finish check (finish-check.mjs) and a runtime policy, r(x).
+ * (runtime-overlay.mjs), the finish check (finish-check.mjs) and an optional Runtime Policy module.
  *
- * The runtime policy itself is not part of TEHarness. A module that exports `r(input)` can be put in
+ * The Runtime Policy itself is not part of TEHarness. A module exporting `evaluate(input)` (or `r(input)`) can be put in
  * `<stateDir>/runtime-policy/runtime-policy.mjs`; without it, the runtime control section says so and nothing changes.
  */
 import crypto from 'node:crypto';
@@ -103,8 +103,9 @@ export function createRuntimeBuilder({ stateDir = null, accessPath = (p) => p, h
     const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
     try {
       const mod = await import(`${pathToFileURL(policyFile).href}?v=${sha256.slice(0, 16)}`);
-      if (typeof mod.r !== 'function') throw new Error('The file exports no function r.');
-      policy = { r: mod.r, sha256, error: null };
+      const fn = typeof mod.evaluate === 'function' ? mod.evaluate : (typeof mod.r === 'function' ? mod.r : null);
+      if (!fn) throw new Error('The Runtime Policy file exports no evaluate function.');
+      policy = { r: fn, sha256, error: null };
       // Questions from before the runtime control was there stay as they are.
       if (!settings().policy.since) save({ ...settings(), policy: { ...settings().policy, since: new Date().toISOString() } });
     } catch (err) {
@@ -114,7 +115,7 @@ export function createRuntimeBuilder({ stateDir = null, accessPath = (p) => p, h
 
   const policyOn = (part) => Boolean(policy.r && settings().policy.enabled && (!part || settings().policy[part]));
 
-  /** One decision of r(x), or null when it is not installed, switched off, or fails. */
+  /** One Runtime Policy decision, or null when not installed, switched off, or failing. */
   function decide(part, input, { lead = null } = {}) {
     if (!policyOn(part)) return null;
     let decision;
