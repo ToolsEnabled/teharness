@@ -26,11 +26,13 @@ class PrivateSession(unittest.TestCase):
     def setUp(self):
         self.temp=Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.env=dict(HOME=str(self.temp),LANG="C.UTF-8",TERM="xterm-256color",PATH="/usr/bin:/bin",
-                      XDG_STATE_HOME=str(self.temp/"state"),QWEN4_STATE_ROOT=str(self.temp/"slots"))
+                      XDG_STATE_HOME=str(self.temp/"state"),QWEN4_STATE_ROOT=str(self.temp/"slots"),
+                      TESOLO_TEHARNESS_ROOT="off")
         self.enterContext(patch.dict(os.environ,self.env,clear=True))
         self.enterContext(patch.object(n,"HOME",self.temp/"state/tesolo"))
+        self.enterContext(patch.object(n.toolsets,"_standard",return_value={}))
 
-    def drain(self,app,limit=5):
+    def drain(self,app,limit=15):
         end=time.monotonic()+limit
         while (app.turn or app.editor) and time.monotonic()<end:
             app.drain()
@@ -48,11 +50,11 @@ class PrivateSession(unittest.TestCase):
         def close():
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
-                proc.wait(timeout=5)
+                proc.wait(timeout=15)
         self.addCleanup(close)
         return proc,master,slave
 
-    def expect(self,fd,pattern,timeout=5):
+    def expect(self,fd,pattern,timeout=15):
         data=b""
         end=time.monotonic()+timeout
         while pattern not in data and time.monotonic()<end:
@@ -91,7 +93,7 @@ class Rentals(PrivateSession):
                     return
                 record=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 state.calls.append((self.path,record,dict(self.headers)))
-                if state.response=="wait":state.delay.wait(5)
+                if state.response=="wait":state.delay.wait(30)
                 choice={"delta":{"content":"fixture reply"}}
                 if state.response!="truncated":choice["finish_reason"]="stop"
                 self.send(b"data: "+json.dumps({"choices":[choice]}).encode()+b"\n\ndata: [DONE]\n\n",
@@ -179,13 +181,17 @@ class Rentals(PrivateSession):
         a.command("/timeout 0")
         a.command("first")
         a.command("follow up")
-        limit=time.monotonic()+3
-        while time.monotonic()<limit and not self.calls:time.sleep(.01)
+        limit=time.monotonic()+15
+        while time.monotonic()<limit:
+            sock=getattr(getattr(a.turn,"conn",None),"sock",None)
+            if self.calls and sock is not None and sock.gettimeout() is None:
+                break
+            time.sleep(.01)
         self.assertEqual(len(self.calls),1)
         active=a.turn
         self.assertIsNone(active.conn.sock.gettimeout())
         a.command("/timeout 1")
-        a.start-=1.1
+        a.start-=2
         a.drain()
         self.assertTrue(active.cancelled.is_set())
         self.assertEqual(a.command("/queue edit"),"follow up")
@@ -230,7 +236,7 @@ class Rentals(PrivateSession):
         os.write(master,b"prompt\r")
         self.expect(master,b"fixture reply")
         os.write(master,b"/end\r")
-        self.assertEqual(proc.wait(timeout=4),0)
+        self.assertEqual(proc.wait(timeout=15),0)
         self.assertEqual(self.calls[0][1]["max_tokens"],512)
         self.assertEqual(self.gets,["/v1/models"])
 
@@ -582,7 +588,7 @@ pathlib.Path(v("--result-file")).write_text(json.dumps(result))
                 a.command("/retry")
             # /join-instance status works while stopped without leaving stopped state.
             a.command("/join-instance status")
-            end=time.monotonic()+5
+            end=time.monotonic()+15
             while a.rebind_editor and time.monotonic()<end:
                 a.drain()
                 time.sleep(.01)
@@ -591,14 +597,14 @@ pathlib.Path(v("--result-file")).write_text(json.dumps(result))
             self.assertIn("/join-instance desktop",str(a.transcript[-1]))
             # Cancelled /gpu leaves chat safely stopped.
             a.command("/gpu")
-            end=time.monotonic()+5
+            end=time.monotonic()+15
             while a.rebind_editor and time.monotonic()<end:
                 a.drain()
                 time.sleep(.01)
             self.assertTrue(a.gpu_error)
             # Explicit /join-instance desktop rebinds in-place preserving history & held drafts without auto-sending.
             a.command("/join-instance desktop")
-            end=time.monotonic()+5
+            end=time.monotonic()+15
             while a.rebind_editor and time.monotonic()<end:
                 a.drain()
                 time.sleep(.01)

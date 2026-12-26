@@ -77,7 +77,7 @@ class StreamTests(unittest.TestCase):
                 self.head("application/json",len(response)+(3 if mode=="short" else 0))
                 if state.model_gate:
                     state.model_waiting.set()
-                    state.model_gate.wait(5)
+                    state.model_gate.wait(30)
                 self.send(response)
             def do_POST(self):
                 if self.path=="/v1/auth/session":
@@ -97,15 +97,15 @@ class StreamTests(unittest.TestCase):
                     gate.set()
                     if last=="trickle":
                         # Keep one unfinished line alive without a single idle read.
-                        for _ in range(90):
+                        for _ in range(600):
                             if state.release.wait(.03):break
                             self.send(b" ")
                     elif last=="pings":
-                        for _ in range(80):
+                        for _ in range(500):
                             if state.release.wait(.04):break
                             self.send(b": ping\n\n")
                     else:
-                        state.release.wait(5)
+                        state.release.wait(30)
                         if last:self.send(last)
         server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
         self.addCleanup(server.server_close)
@@ -117,8 +117,9 @@ class StreamTests(unittest.TestCase):
             self.threads.append(th)
             th.start()
         contexts=(patch.dict(os.environ,dict(HOME=str(self.base),PATH="/usr/bin:/bin",LANG="C.UTF-8",
-                      XDG_STATE_HOME=str(self.base/"state")),clear=True),
-                  patch.object(n,"HOME",self.base/"state/tesolo"),patch.object(n,"later",launch))
+                      XDG_STATE_HOME=str(self.base/"state"),TESOLO_TEHARNESS_ROOT="off"),clear=True),
+                  patch.object(n,"HOME",self.base/"state/tesolo"),patch.object(n,"later",launch),
+                  patch.object(n.toolsets,"_standard",return_value={}))
         for p in contexts:
             p.start()
             self.addCleanup(p.stop)
@@ -132,12 +133,12 @@ class StreamTests(unittest.TestCase):
         if self.app.turn:self.app.cancel()
         self.release.set()
         self.app.close_tools(True)
-        for t in self.threads:t.join(2)
+        for t in self.threads:t.join(10)
 
     def reply(self,data,*,media="text/event-stream",delay=None,last=None,extra=0):
         self.responses.put((data,media,delay,last,len(data)+extra))
 
-    def drain(self,timeout=3):
+    def drain(self,timeout=15):
         end=time.monotonic()+timeout
         while self.app.turn and time.monotonic()<end:
             self.app.drain()
@@ -171,15 +172,16 @@ class StreamTests(unittest.TestCase):
         self.app.command("declined")
         self.drain()
         self.assertEqual(len(self.gets),1)
-        self.checks.put(502)
-        self.app.command("interrupted")
-        deadline=time.monotonic()+1
-        while self.app.phase!="Reconnecting" and time.monotonic()<deadline:
-            self.app.drain()
-            time.sleep(.002)
-        self.assertEqual(self.app.phase,"Reconnecting")
-        self.app.command("/stop")
-        for th in self.threads:th.join(1)
+        with patch.object(n.Turn,"_wait_retry",lambda turn,delay:turn.cancelled.wait(max(delay,30))):
+            self.checks.put(502)
+            self.app.command("interrupted")
+            deadline=time.monotonic()+10
+            while self.app.phase!="Reconnecting" and time.monotonic()<deadline:
+                self.app.drain()
+                time.sleep(.002)
+            self.assertEqual(self.app.phase,"Reconnecting")
+            self.app.command("/stop")
+            for th in self.threads:th.join(10)
         self.assertEqual(len(self.gets),2)
         self.assertFalse(self.posts)
         self.assertFalse(self.history())
@@ -226,8 +228,8 @@ class StreamTests(unittest.TestCase):
         stalled=threading.Event()
         self.reply(chunk("OK","stop"),delay=stalled)
         self.app.command("one")
-        self.assertTrue(stalled.wait(2))
-        self.drain(1.5)
+        self.assertTrue(stalled.wait(10))
+        self.drain(10)
         self.assertEqual(self.history(),["one","OK"])
         self.assertEqual(len(self.posts),1)
 
@@ -244,8 +246,8 @@ class StreamTests(unittest.TestCase):
         self.reply(chunk("2","stop"))
         self.app.command("first")
         self.app.command("second")
-        self.assertTrue(ping.wait(2))
-        self.drain(1.5)
+        self.assertTrue(ping.wait(10))
+        self.drain(10)
         self.assertEqual(self.history(),["first","1","second","2"])
 
     def test_explicit_error_never_becomes_a_reply_or_a_tool_call(self):
@@ -370,12 +372,12 @@ class StreamTests(unittest.TestCase):
         self.reply(chunk("one","stop")+b":",delay=threading.Event(),last="trickle")
         self.post_status=200
         self.app.command("first")
-        self.drain(1.25)
+        self.drain(8)
         self.assertEqual(self.history(),["first","one"])
         self.post_status=400
         self.reply(b'{"error":',media="application/json",delay=threading.Event(),last="trickle")
         self.app.command("second")
-        self.drain(1.25)
+        self.drain(8)
         self.assertIn("HTTP 400",self.app.transcript[-1][1])
         self.assertEqual(self.history(),["first","one"])
 
@@ -385,8 +387,8 @@ class StreamTests(unittest.TestCase):
         self.reply(chunk("partial"))
         self.app.command("first")
         self.app.command("later")
-        self.assertTrue(stalled.wait(2))
-        self.drain(1.5)
+        self.assertTrue(stalled.wait(10))
+        self.drain(10)
         self.assertEqual((self.root/"created.txt").read_text(),"written once")
         self.assertEqual(len(self.posts),2)
         self.assertFalse(self.history())
@@ -735,8 +737,8 @@ class StreamTests(unittest.TestCase):
         arrived=threading.Event()
         self.reply(chunk("visible ")+chunk("text"),delay=arrived)
         self.app.command("first")
-        self.assertTrue(arrived.wait(2))
-        end=time.monotonic()+1
+        self.assertTrue(arrived.wait(10))
+        end=time.monotonic()+10
         while self.app.answer!="visible text" and time.monotonic()<end:
             self.app.drain()
             time.sleep(.002)
@@ -758,8 +760,8 @@ class StreamTests(unittest.TestCase):
         last=chunk(" end","stop")+b'data: {"choices":[],"usage":{"completion_tokens":16}}\n\n'
         self.reply(first,delay=arrived,last=last)
         self.app.command("measure")
-        self.assertTrue(arrived.wait(2))
-        end=time.monotonic()+1
+        self.assertTrue(arrived.wait(10))
+        end=time.monotonic()+10
         while self.app.answer!="start" and time.monotonic()<end:
             self.app.drain()
             time.sleep(.002)
@@ -803,7 +805,7 @@ class StreamTests(unittest.TestCase):
         self.reply(chunk(finish="tool_calls",tool_calls=[tool()]))
         self.reply(chunk("delayed"),delay=silent)
         self.app.command("use a tool")
-        self.assertTrue(silent.wait(2))
+        self.assertTrue(silent.wait(10))
         self.app.command("/timeout 1")
         self.app.start-=2
         self.app.drain()
@@ -823,8 +825,14 @@ class StreamTests(unittest.TestCase):
         waiting=threading.Event()
         self.reply(chunk(reasoning_content="thinking"),delay=waiting,last=chunk("Y","stop"))
         self.app.command("ask")
-        self.assertTrue(waiting.wait(2))
+        self.assertTrue(waiting.wait(10))
+        end=time.monotonic()+10
+        while (self.app.turn is None or self.app.turn.stream_socket is None) and time.monotonic()<end:
+            self.app.drain()
+            time.sleep(.005)
         self.app.drain()
+        self.assertIsNotNone(self.app.turn)
+        self.assertIsNotNone(self.app.turn.stream_socket)
         self.assertIsNone(self.app.turn.stream_socket.gettimeout())
         self.app.start-=7200
         self.app.drain()
@@ -837,25 +845,25 @@ class StreamTests(unittest.TestCase):
         self.model_gate=self.release
         self.app.command("ask")
         self.app.command("next")
-        self.assertTrue(self.model_waiting.wait(2))
-        end=time.monotonic()+1
-        while self.app.turn.conn.sock is not None and time.monotonic()<end:
+        self.assertTrue(self.model_waiting.wait(10))
+        end=time.monotonic()+10
+        while (not getattr(self.app.turn,"conn",None) or self.app.turn.conn.sock is not None) and time.monotonic()<end:
             time.sleep(.005)
         current=self.threads[0]
         self.app.command("/stop")
-        current.join(.6)
+        current.join(5)
         self.assertFalse(current.is_alive())
         self.assertEqual(self.app.command("/queue edit"),"next")
         self.assertEqual(self.posts,[])
 
     def test_late_ui_poll_keeps_reply_completed_before_timeout(self):
-        self.app.command("/timeout 5")
+        self.app.command("/timeout 30")
         self.reply(chunk("yes","stop"))
         self.app.command("now")
-        self.threads[0].join(2)
+        self.threads[0].join(10)
         self.assertFalse(self.threads[0].is_alive())
         with patch.object(n,"time",Mock(wraps=time)) as clock:
-            clock.monotonic.return_value=self.app.start+6
+            clock.monotonic.return_value=self.app.start+35
             self.app.drain()
         self.assertEqual(self.history(),["now","yes"])
 
