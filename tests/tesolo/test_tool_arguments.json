@@ -1,0 +1,34 @@
+{
+  "note": "Tool arguments as a model server wrote them, and as the tool has to get them. TEHarness (server/lib/tool-arguments.mjs) and TESolo (tesolo_context.py) are checked against this table.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "line": { "type": "integer" }, "ratio": { "type": "number" }, "all": { "type": "boolean" }, "text": { "type": "string" },
+      "either": { "type": ["string", "integer"] }, "maybe": { "anyOf": [{ "type": "integer" }, { "type": "null" }] },
+      "id": { "anyOf": [{ "type": "string" }, { "type": "integer" }] }, "free": { "description": "says no type" },
+      "lines": { "type": "array", "items": { "type": "integer" } },
+      "place": { "type": "object", "properties": { "row": { "type": "integer" }, "name": { "type": "string" } } }
+    }
+  },
+  "cases": [
+    { "from": { "line": "3" }, "to": { "line": 3 } },
+    { "from": { "line": " -12 " }, "to": { "line": -12 } },
+    { "from": { "line": 3, "ratio": 0.5, "all": false }, "to": { "line": 3, "ratio": 0.5, "all": false } },
+    { "from": { "ratio": "0.25" }, "to": { "ratio": 0.25 } },
+    { "from": { "ratio": "4" }, "to": { "ratio": 4 } },
+    { "from": { "all": "true" }, "to": { "all": true } },
+    { "from": { "text": "3", "either": "3", "id": "3", "free": "3", "unknown": "3" }, "to": { "text": "3", "either": "3", "id": "3", "free": "3", "unknown": "3" } },
+    { "from": { "maybe": "7" }, "to": { "maybe": 7 } },
+    { "from": { "maybe": "null" }, "to": { "maybe": null } },
+    { "from": { "lines": ["1", 2] }, "to": { "lines": [1, 2] } },
+    { "from": { "lines": "[1, \"2\"]" }, "to": { "lines": [1, 2] } },
+    { "from": { "place": { "row": "9", "name": "9" } }, "to": { "place": { "row": 9, "name": "9" } } },
+    { "from": { "place": "{\"row\":\"9\"}" }, "to": { "place": { "row": 9 } } },
+    { "from": { "line": "three" }, "to": { "line": "three" } },
+    { "from": { "line": "" }, "to": { "line": "" } },
+    { "from": { "line": "3.5" }, "to": { "line": "3.5" } },
+    { "from": { "line": "007" }, "to": { "line": "007" } },
+    { "from": { "line": "99999999999999999999" }, "to": { "line": "99999999999999999999" } },
+    { "from": { "all": "yes", "lines": "1, 2" }, "to": { "all": "yes", "lines": "1, 2" } }
+  ]
+}
