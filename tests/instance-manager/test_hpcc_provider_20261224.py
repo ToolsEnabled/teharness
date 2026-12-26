@@ -67,7 +67,7 @@ def _make_sample_cfg(tmp: Path) -> Path:
                 "preset_model": "qwen4-35b-base",
                 "engine": "tesolo-v3",
                 "bin": "/scratch/alice/bin/tesolo-v3-server",
-                "checkpoint": "/scratch/alice/models/qwen4.teq",
+                "checkpoint": "/scratch/alice/models/qwen4.gguf",
                 "ple_file": "/scratch/alice/models/ple.gguf",
                 "slots": 16,
                 "ctx": 131072,
@@ -346,7 +346,7 @@ class TestHpccProviderCompliance(unittest.TestCase):
         for path in targets:
             txt = path.read_text(encoding="utf-8")
             self.assertIsNone(abs_home_rx.search(txt), f"Hardcoded user home path in {path}")
-            self.assertIsNone(cgnat_ip_rx.search(txt), f"Hardcoded CGNAT/tailnet IP in {path}")
+            self.assertIsNone(cgnat_ip_rx.search(txt), f"Hardcoded CGNAT/overlay IP in {path}")
             self.assertIsNone(rfc1918_ip_rx.search(txt), f"Hardcoded RFC1918 IP in {path}")
 
         # Verify tegpu_hpcc.py never hardcodes SLURM account/partition/node literals or wildcard host binds

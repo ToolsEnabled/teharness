@@ -438,7 +438,7 @@ QUANTS: dict[str, dict[str, Any]] = {
     "UD-Q6_K_XL": {"bpw": "~6.5 bpw", "core_gib": 28.36, "engram_gib": 20.27, "active_gb": 2.65, "quality_pct": 99.5},
     "Q8_0":       {"bpw": "8.0 bpw",  "core_gib": 35.61, "engram_gib": 20.27, "active_gb": 3.25, "quality_pct": 99.9},
     "UD-Q8_K_XL": {"bpw": "~8.5 bpw", "core_gib": 37.75, "engram_gib": 20.27, "active_gb": 3.45, "quality_pct": 99.95},
-    # Full-size unquantized weights (2026-12-10, owner asked for the 100% model): 66.91 GiB core + 38.15 GiB
+    # Full-size unquantized weights (full precision weights): 66.91 GiB core + 38.15 GiB
     # BF16 engram. Only the 80-96 GB cards hold the core; the engram always stays in CPU RAM.
     "BF16":       {"bpw": "16 bpw",   "core_gib": 66.91, "engram_gib": 38.15, "active_gb": 6.50, "quality_pct": 100.0},
 }
@@ -562,14 +562,14 @@ VALID_INSTANCE_SLOTS: dict[tuple[str, str], tuple[int, ...]] = {
     ("l4", "__disabled_stock__"): (1, 2, 3, 4, 8),
     ("g4", "__disabled_stock__"): (1, 2, 3, 4, 6, 8),
     ("desktop", DEFAULT_MODEL_FAMILY): (1, 2, 3, 4, 8),
-    ("desktop", "__disabled_quantized__"): (1, 2, 3, 4, 8),
+    ("desktop", "__disabled_legacy__"): (1, 2, 3, 4, 8),
     ("desktop", QWEN4_BASE_MODEL_FAMILY): (1, 2, 3),
     ("desktop", FLASH_NEXT_MODEL_FAMILY): (1,),
     ("t4", DEFAULT_MODEL_FAMILY): (1, 2),
     ("t4", QWEN4_BASE_MODEL_FAMILY): (1, 2),
     ("t4", FLASH_NEXT_MODEL_FAMILY): (1,),
     ("l4", DEFAULT_MODEL_FAMILY): (1, 2, 3, 4),
-    ("l4", "__disabled_quantized__"): (1,),
+    ("l4", "__disabled_legacy__"): (1,),
     ("l4", QWEN4_BASE_MODEL_FAMILY): (1, 2, 3, 4),
     ("l4", FLASH_NEXT_MODEL_FAMILY): (1, 2),
     ("a100-40", DEFAULT_MODEL_FAMILY): (1, 2, 3, 4),
@@ -580,7 +580,7 @@ VALID_INSTANCE_SLOTS: dict[tuple[str, str], tuple[int, ...]] = {
     ("a100", FLASH_NEXT_MODEL_FAMILY): (1, 2, 3, 4),
     ("a100", DEEPSEEK41_MODEL_FAMILY): (1, 2),
     ("g4", DEFAULT_MODEL_FAMILY): (1, 2, 3, 4, 6, 8),
-    ("g4", "__disabled_quantized__"): (1,),
+    ("g4", "__disabled_legacy__"): (1,),
     ("g4", QWEN4_BASE_MODEL_FAMILY): (1, 2, 3, 4, 6, 8),
     ("g4", FLASH_NEXT_MODEL_FAMILY): (1, 2, 3, 4),
     ("g4", DEEPSEEK41_MODEL_FAMILY): (1, 2),
@@ -674,7 +674,7 @@ def default_output_limit(window: int, parent_comp: int) -> int:
 
 INFERENCE_ENGINES = {
     "gguf": "Stock llama.cpp",
-    "tesolo-v3": "TESolo v3 (Our Port)",
+    "tesolo-v3": "TESolo v3 (Multi-Slot)",
 }
 DESKTOP_ENGINES = dict(INFERENCE_ENGINES)
 _ALL_KNOWN_ENGINES = {
@@ -690,7 +690,7 @@ def engine_fields(preset: dict[str, Any]) -> dict[str, Any]:
     """Serialize inference engine options across Desktop and Colab (warnings only, zero hard blocks)."""
     engine = str(preset.get("inference_engine") or "gguf").strip()
     if engine not in _ALL_KNOWN_ENGINES:
-        raise ValueError("Choose gguf (Stock llama.cpp) or tesolo-v3 (TESolo v3 Our Port).")
+        raise ValueError("Choose gguf (Stock llama.cpp) or tesolo-v3 (TESolo v3 Multi-Slot).")
     if engine != "transformers-mixed":
         return dict(inference_engine=engine)
     budget = preset.get("device_budget_mib", 2048)
@@ -858,12 +858,12 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
 
     # =========================================================================
     # DESKTOP · 16 GB Desktop GPU (15.48 GiB usable VRAM / 31.0 GiB RAM / 448 GB/s / 0 CU)
-    # Valid instance_slots: (1, 2, 3, 4, 8) · TESolo v3 quantized-v7 1M default + Stock b13358
+    # Valid instance_slots: (1, 2, 3, 4, 8) · TESolo v3 4-bit 1M default + Stock b13358
     # =========================================================================
     # --- Desktop · Qwen4 · 1 Instance ---
     P.extend([
         _preset(
-            id="desktop-quantized-1m-8slot", target="desktop", model_family=mf, instance_slots=1,
+            id="desktop-legacy-1m-8slot", target="desktop", model_family=mf, instance_slots=1,
             label="TESolo v3 · quantized 1M (8×128K · v7 · CUDA Graphs + 4-Way)", badge="Default · TESolo v3", tier="balanced",
             default=True, quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
             kv_type="h_q4_0", subagents=7, slots=8, parent_comp=108000, child_comp=24000, output_limit=16384,
@@ -902,7 +902,7 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
         ),
         _preset(
             id="desktop-quantized-16slot", target="desktop", model_family=mf, instance_slots=1,
-            label="TESolo v3 · 16-Slot (quantized v7 · 16×128K · 1M Squad)", badge="TESolo v3 · 16-Slot", tier="squad",
+            label="TESolo v3 · 16-Slot (4-bit · 16×128K · 1M Squad)", badge="TESolo v3 · 16-Slot", tier="squad",
             quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
             kv_type="h_q4_0", subagents=15, slots=16, parent_comp=108000, child_comp=24000, output_limit=16384,
             inference_engine="tesolo-v3",
@@ -947,7 +947,7 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
     P.extend([
         _preset(
             id="desktop-q4-i2-quantized", target="desktop", model_family=mf, instance_slots=2,
-            label="2× TESolo v3 · 1M (quantized v7 · 128K/win · +3 Sub/win)", badge="Default · TESolo v3", tier="balanced",
+            label="2× TESolo v3 · 1M (4-bit · 128K/win · +3 Sub/win)", badge="Default · TESolo v3", tier="balanced",
             default=True, quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
             kv_type="h_q4_0", subagents=3, slots=8, parent_comp=108000, child_comp=24000, output_limit=16384,
             inference_engine="tesolo-v3",
@@ -982,7 +982,7 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
     P.extend([
         _preset(
             id="desktop-q4-i3-quantized", target="desktop", model_family=mf, instance_slots=3,
-            label="3× TESolo v3 · 1M (quantized v7 · 128K/win · +1 Sub/win)", badge="Default · TESolo v3", tier="balanced",
+            label="3× TESolo v3 · 1M (4-bit · 128K/win · +1 Sub/win)", badge="Default · TESolo v3", tier="balanced",
             default=True, quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
             kv_type="h_q4_0", subagents=1, slots=8, parent_comp=108000, child_comp=24000, output_limit=16384,
             inference_engine="tesolo-v3",
@@ -1017,7 +1017,7 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
     P.extend([
         _preset(
             id="desktop-q4-i4-quantized", target="desktop", model_family=mf, instance_slots=4,
-            label="4× TESolo v3 · 1M (quantized v7 · 128K/win · +1 Sub/win)", badge="Default · TESolo v3", tier="balanced",
+            label="4× TESolo v3 · 1M (4-bit · 128K/win · +1 Sub/win)", badge="Default · TESolo v3", tier="balanced",
             default=True, quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
             kv_type="h_q4_0", subagents=1, slots=8, parent_comp=108000, child_comp=24000, output_limit=16384,
             inference_engine="tesolo-v3",
@@ -1031,7 +1031,7 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
         ),
         _preset(
             id="desktop-q4-i4-quantized-squad", target="desktop", model_family=mf, instance_slots=4,
-            label="4× TESolo v3 Squad (quantized v7 · 16-Slot · +3 Sub/win)", badge="4× Squad · 16-Slot", tier="squad",
+            label="4× TESolo v3 Squad (4-bit · 16-Slot · +3 Sub/win)", badge="4× Squad · 16-Slot", tier="squad",
             quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
             kv_type="h_q4_0", subagents=3, slots=16, parent_comp=108000, child_comp=24000, output_limit=16384,
             inference_engine="tesolo-v3",
@@ -1048,7 +1048,7 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
     P.extend([
         _preset(
             id="desktop-q4-i8-quantized", target="desktop", model_family=mf, instance_slots=8,
-            label="8× TESolo v3 · 1M (quantized v7 · 128K/win · 8 Concurrent)", badge="Default · 8× 128K", tier="balanced",
+            label="8× TESolo v3 · 1M (4-bit · 128K/win · 8 Concurrent)", badge="Default · 8× 128K", tier="balanced",
             default=True, quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
             kv_type="h_q4_0", subagents=0, slots=8, parent_comp=108000, output_limit=16384,
             inference_engine="tesolo-v3",
@@ -1062,7 +1062,7 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
         ),
         _preset(
             id="desktop-q4-i8-quantized-team", target="desktop", model_family=mf, instance_slots=8,
-            label="8× TESolo v3 Team (quantized v7 · 16-Slot · +1 Sub/win)", badge="8× Team · 16-Slot", tier="squad",
+            label="8× TESolo v3 Team (4-bit · 16-Slot · +1 Sub/win)", badge="8× Team · 16-Slot", tier="squad",
             quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
             kv_type="h_q4_0", subagents=1, slots=16, parent_comp=108000, child_comp=24000, output_limit=16384,
             inference_engine="tesolo-v3",
@@ -1164,7 +1164,7 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
         ),
         _preset(
             id="l4-tesolo-v3-8slot", target="l4", model_family=mf, instance_slots=1,
-            label="TESolo v3 quantized Swarm (8-Slot · 512K h_q4 · Our Port)", badge="TESolo v3 · GPU-Hot", tier="team",
+            label="TESolo v3 quantized Swarm (8-Slot · 512K h_q4 · Multi-Slot)", badge="TESolo v3 · GPU-Hot", tier="team",
             quant="UD-IQ4_XS", engram="cpu", ctx=524288, per_instance_ctx=131072,
             kv_type="h_q4_0", subagents=7, slots=8, parent_comp=108000, child_comp=24000,
             inference_engine="tesolo-v3",
@@ -1508,7 +1508,7 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
         ),
         _preset(
             id="g4-tesolo-v3-16slot", target="g4", model_family=mf, instance_slots=1,
-            label="TESolo v3 quantized Big Swarm (16 Agents · 1M h_q4 · Our Port)", badge="TESolo v3 · Turbo", tier="turbo",
+            label="TESolo v3 quantized Big Swarm (16 Agents · 1M h_q4 · Multi-Slot)", badge="TESolo v3 · Turbo", tier="turbo",
             quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=262144,
             kv_type="h_q4_0", subagents=16, slots=18, parent_comp=208000, child_comp=42000,
             inference_engine="tesolo-v3",
@@ -2543,16 +2543,16 @@ def _top_up_seven_presets(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]
     for tid in ("desktop", "l4", "g4"):
         is_dt = tid == "desktop"
         is_g4 = tid == "g4"
-        _add(tid, "__disabled_quantized__", [
+        _add(tid, "__disabled_legacy__", [
             _preset(
-                id=f"{tid}-quantizedm-solo-turbo", target=tid, model_family="__disabled_quantized__", instance_slots=1,
+                id=f"{tid}-legacy-solo-turbo", target=tid, model_family="__disabled_legacy__", instance_slots=1,
                 label="TESolo v3 · Solo Turbo (256K h_q4_0 · 1-Slot)", badge="Fastest Solo", tier="speed",
                 quant="UD-IQ4_XS", engram="cpu", ctx=262144 if not is_dt else 131072, per_instance_ctx=262144 if not is_dt else 131072,
                 kv_type="h_q4_0", subagents=0, slots=1, parent_comp=204000 if not is_dt else 104000, output_limit=24576,
                 inference_engine="tesolo-v3", teq_preset="stock-quantized",
             ),
             _preset(
-                id=f"{tid}-quantizedm-max-quality-fp16", target=tid, model_family="__disabled_quantized__", instance_slots=1,
+                id=f"{tid}-legacy-max-quality-fp16", target=tid, model_family="__disabled_legacy__", instance_slots=1,
                 label="TESolo v3 · Max Quality (FP16 KV · Lossless)", badge="Best Quality", tier="precision",
                 quant="UD-IQ4_XS", engram="cpu", ctx=262144 if is_g4 else (131072 if not is_dt else 65536),
                 per_instance_ctx=262144 if is_g4 else (131072 if not is_dt else 65536),
@@ -2560,7 +2560,7 @@ def _top_up_seven_presets(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]
                 output_limit=24576 if not is_dt else 12288, inference_engine="tesolo-v3",
             ),
             _preset(
-                id=f"{tid}-quantizedm-deep-q8", target=tid, model_family="__disabled_quantized__", instance_slots=1,
+                id=f"{tid}-legacy-deep-q8", target=tid, model_family="__disabled_legacy__", instance_slots=1,
                 label="TESolo v3 · Deep Context (Q8_0 KV · 4-Slot)", badge="Deep Context", tier="context",
                 quant="UD-IQ4_XS", engram="cpu", ctx=524288 if not is_dt else 262144,
                 per_instance_ctx=262144 if not is_dt else 131072,
@@ -2568,14 +2568,14 @@ def _top_up_seven_presets(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]
                 output_limit=32768 if not is_dt else 16384, inference_engine="tesolo-v3",
             ),
             _preset(
-                id=f"{tid}-quantizedm-ultra-1m-solo", target=tid, model_family="__disabled_quantized__", instance_slots=1,
+                id=f"{tid}-legacy-ultra-1m-solo", target=tid, model_family="__disabled_legacy__", instance_slots=1,
                 label="TESolo v3 · Ultra 1M Solo (1M h_q4_0 · 2-Slot)", badge="Max Window", tier="context",
                 quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=1048576,
                 kv_type="h_q4_0", subagents=0, slots=2, parent_comp=786432, output_limit=32768,
                 inference_engine="tesolo-v3",
             ),
             _preset(
-                id=f"{tid}-quantizedm-compact-4slot", target=tid, model_family="__disabled_quantized__", instance_slots=1,
+                id=f"{tid}-legacy-compact-4slot", target=tid, model_family="__disabled_legacy__", instance_slots=1,
                 label="TESolo v3 · Compact 4-Slot (Q8_0 KV · Low RAM)", badge="Compact", tier="balanced",
                 quant="UD-IQ4_XS", engram="cpu", ctx=131072 if not is_dt else 98304,
                 per_instance_ctx=98304 if not is_dt else 65536,
@@ -2583,14 +2583,14 @@ def _top_up_seven_presets(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]
                 output_limit=16384 if not is_dt else 12288, inference_engine="tesolo-v3",
             ),
             _preset(
-                id=f"{tid}-quantizedm-squad-8slot", target=tid, model_family="__disabled_quantized__", instance_slots=1,
+                id=f"{tid}-legacy-squad-8slot", target=tid, model_family="__disabled_legacy__", instance_slots=1,
                 label="TESolo v3 · Balanced 8-Slot (1M h_q4_0)", badge="8-Slot", tier="balanced",
                 quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
                 kv_type="h_q4_0", subagents=7, slots=8, parent_comp=108000, child_comp=24000,
                 output_limit=16384, inference_engine="tesolo-v3",
             ),
             _preset(
-                id=f"{tid}-quantizedm-swarm-16slot", target=tid, model_family="__disabled_quantized__", instance_slots=1,
+                id=f"{tid}-legacy-swarm-16slot", target=tid, model_family="__disabled_legacy__", instance_slots=1,
                 label="TESolo v3 · 16-Slot Swarm (1M h_q4_0)", badge="Swarm", tier="squad",
                 quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
                 kv_type="h_q4_0", subagents=15, slots=16, parent_comp=108000, child_comp=24000,
@@ -3063,7 +3063,7 @@ def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
     """Comprehensive VRAM (Manager + TUI peak), Host RAM, KV pool, slot & tok/s estimator."""
     settings = engine_fields(preset)
     if settings.get("inference_engine", "gguf") == "tesolo-v2":
-        # Measured Blackwell sm_120a TESolo v2 quantized telemetry (0L CPU MoE, <=150.00 W, all 7 LoRAs + Q8_0 PLE)
+        # Estimated high-VRAM local configuration
         ctx = int(preset["ctx"])
         windows = max(1, int(preset.get("instance_slots") or 1))
         slots = int(preset["slots"])
@@ -3126,7 +3126,7 @@ def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
             host_ram_gib=host_ram_gib,
             ram_cap_gib=ram_cap,
             ram_pct=ram_pct,
-            engram_mmap_gib=float(DESKTOP_quantized_CONFIG["engram_gib"]),
+            engram_mmap_gib=float(DESKTOP_NATIVE_CONFIG["engram_gib"]),
             worst_parent_ctx=int(preset.get("parent_comp") or 108000),
             worst_dynamic_ctx=per_inst_ctx,
             solo_tps=solo_tps,
@@ -3134,7 +3134,7 @@ def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
             per_agent_tps=per_agent_tps,
             concurrent_inst_tps=agg_tps,
             agg_tps=agg_tps,
-            quality_pct=float(DESKTOP_quantized_CONFIG["quality_pct"]),
+            quality_pct=float(DESKTOP_NATIVE_CONFIG["quality_pct"]),
             cu_low=0.0,
             cu_high=0.0,
             cu_per_instance_low=0.0,
@@ -3456,7 +3456,7 @@ def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
         teq_p = tesolo_v3_memory_physics(tid, vram_cap, ram_cap, min(ctx, 1048576), max(slots, 8), "h_q4_0", include_loras=(mf == DEFAULT_MODEL_FAMILY))
         if teq_p["max_vram_gib"] <= vram_cap and teq_p["host_ram_gib"] <= ram_cap:
             teq_advisory = {
-                "recommended_model": "__disabled_quantized__",
+                "recommended_model": "__disabled_legacy__",
                 "engine": "tesolo-v3",
                 "vram_peak_gib": teq_p["max_vram_gib"],
                 "vram_cap_gib": vram_cap,

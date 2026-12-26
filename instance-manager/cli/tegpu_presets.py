@@ -78,8 +78,8 @@ TESOLO_V3_KV_KIB_PER_TOK: dict[str, float] = {
     "q8_0": 10.625 + 2.65625,    # 13.28125 KiB/tok
     "fp16": 20.0 + 2.65625,      # 22.65625 KiB/tok
 }
-# The shipped tesolo-v3-server clamps --slots and --max-batch-size to 16 (csrc_v3/v3_types.h
-# V3_MAX_SLOTS / V3_MAX_BATCH). Requests beyond 16 wait in its FIFO queue.
+# The native server clamps --slots and --max-batch-size to 16.
+# Requests beyond 16 wait in its FIFO queue.
 TESOLO_V3_MAX_BATCH = 16
 
 DESKTOP_QWEN4_FIXED_BASE_MIB = 340.0

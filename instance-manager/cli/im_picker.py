@@ -862,7 +862,7 @@ COLAB_SLOT_NUMS: tuple[int, ...] = tuple(range(1, COLAB_SLOT_COUNT + 1))
 COLAB_SLOT_STRS: tuple[str, ...] = tuple(str(n) for n in COLAB_SLOT_NUMS)
 COLAB_SLOT_PORTS: dict[int, int] = {n: (COLAB_PORT - 1) + n for n in COLAB_SLOT_NUMS}
 COLAB_SLOT_SERVICES: dict[int, str] = {
-    n: "qwen-owner-colab-tunnel.service" if n == 1 else f"qwen-owner-colab-tunnel-{n}.service"
+    n: "te-colab-tunnel.service" if n == 1 else f"te-colab-tunnel-{n}.service"
     for n in COLAB_SLOT_NUMS
 }
 COLAB_SLOT_OPTIONS: list[tuple[str, str]] = [
@@ -949,7 +949,7 @@ _PERSONAL_OVERLAY_DIRS: tuple[Path, ...] = tuple(
 )
 
 DEFAULT_MODEL_FAMILY = "qwen4-35b-base"
-QWEN4_quantized_MODEL_FAMILY = "__disabled_private_q__"
+DISABLED_LEGACY_MODEL_FAMILY = "__disabled_private_q__"
 QWEN4_BASE_MODEL_FAMILY = "qwen4-35b-base"
 PRIVATE_MODEL_DISABLED = "__disabled_private_g__"
 PRIVATE_ENGINE_DISABLED = "__disabled_engine__"
@@ -1261,7 +1261,7 @@ def _make_fn_ot(start_layer: int, end_layer: int = 47) -> str:
 def normalize_model_family(val: str | None) -> str:
     s = str(val or "").strip().lower()
     if s in ("__disabled_private_q__", "__disabled_private_q1__", "__disabled_private_q4__", "__disabled_private_q2__", "__disabled_private_q3__"):
-        return QWEN4_quantized_MODEL_FAMILY
+        return DISABLED_LEGACY_MODEL_FAMILY
     if s in ("qwen4-35b-base", "qwen4-base", "base-qwen4", "qwen4_35b_base", "qwen4-35b-unadapted"):
         return QWEN4_BASE_MODEL_FAMILY
     if s in ("qwen3.8-flash-next", "flash-next", "flash_next", "qwen38-flash-next", "fn", "125b"):
@@ -4046,7 +4046,7 @@ def estimate_resources(
     if is_v3:
         if mf not in QWEN4_FAMILIES and not is_gl:
             critical_warnings.append(
-                f"TESolo v3 supports Qwen4-35B (.teq) only — {mf_spec['short']} is not ported yet (use Stock llama.cpp, or press [f] to try anyway)."
+                f"Native engine is not available for {mf_spec['short']} — use Stock llama.cpp, or press [f] to try anyway."
             )
         if v3_phys is not None and not v3_phys["arch_supported"] and not is_gl:
             critical_warnings.append(
@@ -4282,7 +4282,7 @@ def format_card_speed(
             fallback_pid = "g4-ds41-balanced" if mf == DEEPSEEK41_MODEL_FAMILY else "g4-fn-solo-max"
             d = dict(PRESET_BY_ID.get(fallback_pid) or PRESET_BY_ID["g4-fn-solo-max"])
             d["target"] = target_id
-    elif target_id == "desktop" or mf in (PRIVATE_MODEL_DISABLED, QWEN4_quantized_MODEL_FAMILY):
+    elif target_id == "desktop" or mf in (PRIVATE_MODEL_DISABLED, DISABLED_LEGACY_MODEL_FAMILY):
         def_pid = default_preset_id_for(target_id, mf)
         if def_pid and def_pid in PRESET_BY_ID:
             d = dict(PRESET_BY_ID[def_pid])
@@ -5138,7 +5138,7 @@ _DESKTOP_RELAY_PY = r"""
 def _relay_model():
     import os, shlex, subprocess
     env = dict(os.environ, XDG_RUNTIME_DIR=os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}" if hasattr(os, "getuid") else ""))
-    said = subprocess.run(["systemctl", "--user", "show", "-p", "Environment", "--value", "qwen-owner-local-proxy.service"],
+    said = subprocess.run(["systemctl", "--user", "show", "-p", "Environment", "--value", "te-local-proxy.service"],
                           env=env, capture_output=True, text=True, timeout=10).stdout
     for word in shlex.split(said):
         if word.startswith("QWEN_OWNER_MODEL_FAMILY="):
@@ -5168,7 +5168,7 @@ def _keep_present_model():
     # person chose that change; a join, a reload or a default never does it.
     present = {}
     try:
-        lines = (Path(str(req.get("remote_root") or (Path.home() / "Work/qwen-owner-local"))) / "service/backend.env").read_text(encoding="utf-8").splitlines()
+        lines = (Path(str(req.get("remote_root") or (Path.home() / ".local/share/te-instance-manager/local-server"))) / "service/backend.env").read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return
     for line in lines:
@@ -5242,24 +5242,24 @@ req_ubatch = str(req.get("ubatch") or "").strip()
 req_mtp_ubatch = str(req.get("mtp_ubatch") or "").strip()
 req_llama_dir = str(req.get("llama_dir") or "").strip()
 _remote_home = Path.home()
-_remote_root = Path(str(req.get("remote_root") or (_remote_home / "Work/qwen-owner-local")))
+_remote_root = Path(str(req.get("remote_root") or (_remote_home / ".local/share/te-instance-manager/local-server")))
 if inference_engine == "gguf" and not req_llama_dir:
     req_llama_dir = str(_remote_root / "runtime/b13358")
 teq_preset = str(req.get("teq_preset") or "").strip()
-v2_root_path = Path(str(req.get("v2_root") or (_remote_home / "Work/tesolo-inference-v2-20261212")))
-v2_checkpoint_path = Path(str(req.get("v2_checkpoint") or (v2_root_path / "models" / "Qwen4-35B-A3B-quantized-active.teq")))
-_staged_v3 = _remote_root / "runtime/tesolo-v3/tesolo-v3-server"
-v3_bin_path = Path(str(req.get("v3_bin") or (_staged_v3 if _staged_v3.is_file() else (v2_root_path / "csrc_v3" / "build" / "tesolo-v3-server"))))
+v2_root_path = Path(str(req.get("v2_root") or (_remote_home / ".local/share/te-instance-manager/runtime")))
+v2_checkpoint_path = Path(str(req.get("v2_checkpoint") or (v2_root_path / "models" / "model-active.gguf")))
+_staged_v3 = _remote_root / "runtime/tesolo-v3/te-local-server"
+v3_bin_path = Path(str(req.get("v3_bin") or (_staged_v3 if _staged_v3.is_file() else (v2_root_path / "bin" / "llama-server"))))
 if not v3_bin_path.is_file():
-    _alt_v3 = v2_root_path / "csrc_v3" / "build" / "tesolo-v3-server"
+    _alt_v3 = v2_root_path / "bin" / "llama-server"
     if _alt_v3.is_file():
         v3_bin_path = _alt_v3
-v3_checkpoint_path = Path(str(req.get("v3_checkpoint") or (v2_root_path / "models" / "Qwen4-35B-A3B-quantized-1M-8slot-v7-distill.teq")))
+v3_checkpoint_path = Path(str(req.get("v3_checkpoint") or (v2_root_path / "models" / "model-weights.gguf")))
 if not v3_checkpoint_path.is_file() and v2_checkpoint_path.is_file():
     v3_checkpoint_path = v2_checkpoint_path
 v2_ple_file_path = Path(str(req.get("v2_ple_file") or (_remote_root / "models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")))
 v2_ple_table_path = Path(str(req.get("v2_ple_table_file") or (_remote_root / "models/ple_q8_0/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf")))
-v2_abtt_path = Path(str(req.get("v2_abtt_file") or (v2_root_path / "data" / "teci_ro_abtt_k1_v5_distill_1m.pt")))
+v2_abtt_path = Path(str(req.get("v2_abtt_file") or (v2_root_path / "data" / "calibration.pt")))
 v2_gpu_hot_kv_mib = str(req.get("v2_gpu_hot_kv_mib") or "").strip()
 v2_total_cache_tokens = str(req.get("v2_total_cache_tokens") or "").strip()
 v2_gdn_state_dtype = str(req.get("v2_gdn_state_dtype") or "").strip()
@@ -5345,7 +5345,7 @@ def _ensure_proxy_up() -> bool:
     if _proxy_health_ok():
         return True
     subprocess.run(
-        ["systemctl", "--user", "start", "qwen-owner-local-proxy.service"],
+        ["systemctl", "--user", "start", "te-local-proxy.service"],
         env=senv, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     for _ in range(20):
@@ -5420,9 +5420,9 @@ if tesolo_v2:
         engine_diff = True
     if cur.get("QWEN4_V2_MTP_NMAX", "") != _eff_nmax:
         engine_diff = True
-    if cur.get("QWEN4_V2_TECI_PRIVATE_ROUTE", "") != "1":
+    if cur.get("TE_LOCAL_PRIVATE_ROUTE", "") != "1":
         engine_diff = True
-    if cur.get("QWEN4_V2_TECI_ALLOW_PERSONAL_ADAPTER", "") != "1":
+    if cur.get("TE_LOCAL_CUSTOM_ADAPTER", "") != "1":
         engine_diff = True
 if backend_live and not engine_diff:
     engine_diff = not _health_ok(selected=True)
@@ -5569,24 +5569,24 @@ if tesolo_v3:
         _v3_ld = ":".join([
             str(_remote_root / "runtime/tesolo-v3"),
             str(v3_bin_path.parent),
-            str(v2_root_path / "csrc_v3" / "build"),
+            str(v2_root_path / "bin"),
             str(v2_root_path / "engine_v2" / "kernels" / "csrc" / "quant_moe" / "build"),
             str(v2_root_path / "engine_v2" / "kernels" / "csrc" / "attn_gdn"),
-            str(_remote_home / "Work/qwen4-community-kernels/cuda-12.8/lib64"),
-            str(_remote_home / "Work/qwen4-community-kernels/cuda-12.8/lib"),
+            str(_remote_home / ".local/share/te-instance-manager/cuda/lib64"),
+            str(_remote_home / ".local/share/te-instance-manager/cuda/lib"),
             senv.get("LD_LIBRARY_PATH", ""),
         ])
         _chk = subprocess.run([str(v3_bin_path), "--help"], capture_output=True, text=True, timeout=15, env=dict(senv, LD_LIBRARY_PATH=_v3_ld))
         if _chk.returncode not in (0, 1):
             _invalid_engine("TESolo v3 server binary failed preflight --help check.", "DESKTOP_RUNTIME_INCOMPATIBLE")
     except (OSError, subprocess.SubprocessError):
-        _invalid_engine("Unable to invoke Desktop tesolo-v3-server binary.", "DESKTOP_RUNTIME_CHECK_FAILED")
+        _invalid_engine("Unable to invoke Desktop te-local-server binary.", "DESKTOP_RUNTIME_CHECK_FAILED")
 elif tesolo_v2:
     _rb = env_path.with_name("run_backend.sh")
     _v2_branch = env_path.with_name("tesolo_v2_branch.sh")
-    _v2_py = Path.home() / ".local/share/tesolo-inference/releases/0.2.0a1-45f6432f98f1/venv/bin/python"
+    _v2_py = Path.home() / ".local/share/te-instance-manager/venv/bin/python"
     if not _v2_py.is_file() or not os.access(_v2_py, os.X_OK):
-        _v2_py = Path.home() / ".local/share/tesolo-inference/current/venv/bin/python"
+        _v2_py = Path.home() / ".local/share/te-instance-manager/current/venv/bin/python"
     try:
         _rb_txt = _rb.read_text(encoding="utf-8") if _rb.is_file() else ""
     except OSError:
@@ -5667,7 +5667,7 @@ if packed:
     # headers do not match. Only inspect local metadata before any service change.
     import hashlib
     selector = env_path.with_name("transformers_branch.sh")
-    runtime_root = Path.home() / ".local/share/tesolo-inference"
+    runtime_root = Path.home() / ".local/share/te-instance-manager"
     python = runtime_root / "releases/0.2.0a1-45f6432f98f1/venv/bin/python"
     runner = runtime_root / "accelerators/0.2.0a1-triton-91d64ade88f3/device"
     if (not selector.is_file() or hashlib.sha256(selector.read_bytes()).hexdigest() != "244d1d7e2c82deb9c91bacfbda10b7f05c30a90f1806167e7a9d9a250e09b2ab"
@@ -5779,11 +5779,11 @@ def _write_env(ot_value: str) -> None:
             updates["QWEN4_V2_MAX_BATCH_SIZE"] = v2_max_batch_size
         if v2_mtp_nmax:
             updates["QWEN4_V2_MTP_NMAX"] = v2_mtp_nmax
-        updates["QWEN4_V2_TECI_PRIVATE_ROUTE"] = "0" if model_family in ("qwen4-35b-base", "__disabled_private_q__") else "1"
-        updates["QWEN4_V2_TECI_ALLOW_PERSONAL_ADAPTER"] = "0" if model_family in ("qwen4-35b-base", "__disabled_private_q__") else "1"
+        updates["TE_LOCAL_PRIVATE_ROUTE"] = "0" if model_family in ("qwen4-35b-base", "__disabled_private_q__") else "1"
+        updates["TE_LOCAL_CUSTOM_ADAPTER"] = "0" if model_family in ("qwen4-35b-base", "__disabled_private_q__") else "1"
         if v2_abtt_path.is_file():
-            updates["QWEN4_V2_TECI_RO_ABTT_K1"] = "1"
-            updates["QWEN4_V2_TECI_ABTT_FILE"] = str(v2_abtt_path)
+            updates["TE_LOCAL_CALIBRATION"] = "1"
+            updates["TE_LOCAL_CALIBRATION_FILE"] = str(v2_abtt_path)
     if mixed:
         updates["QWEN4_DEVICE_BUDGET_MIB"] = str(device_budget_mib)
         updates["QWEN4_CPU_EXPERTS"] = str(int(cpu_experts))
@@ -5828,7 +5828,7 @@ def _recover():
         shutil.copy2(backup, env_path)
     try:
         action = "restart" if restored and backend_live else "stop"
-        result = subprocess.run(["systemctl", "--user", action, "qwen-owner-local-backend.service"],
+        result = subprocess.run(["systemctl", "--user", action, "te-local-backend.service"],
                                 env=senv, timeout=35, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return restored and result.returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -5837,15 +5837,15 @@ def _recover():
 try:
     # Stop first so strictly 1 set of weights is ever resident in Desktop VRAM/RAM at a time.
     subprocess.run(
-        ["systemctl", "--user", "stop", "qwen-owner-local-backend.service"],
+        ["systemctl", "--user", "stop", "te-local-backend.service"],
         env=senv, check=True, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     subprocess.run(
-        ["systemctl", "--user", "start", "qwen-owner-local-backend.service"],
+        ["systemctl", "--user", "start", "te-local-backend.service"],
         env=senv, check=True, timeout=45, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     subprocess.run(
-        ["systemctl", "--user", "start", "qwen-owner-local-proxy.service"],
+        ["systemctl", "--user", "start", "te-local-proxy.service"],
         env=senv, check=True, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 except (OSError, subprocess.SubprocessError):
@@ -5856,7 +5856,7 @@ except (OSError, subprocess.SubprocessError):
 def _journal_since(ts: float) -> str:
     try:
         return subprocess.run(
-            ["journalctl", "--user", "-u", "qwen-owner-local-backend.service", "--since", f"@{int(ts)}", "--no-pager", "-o", "cat"],
+            ["journalctl", "--user", "-u", "te-local-backend.service", "--since", f"@{int(ts)}", "--no-pager", "-o", "cat"],
             env=senv, capture_output=True, text=True, timeout=10,
         ).stdout or ""
     except Exception:
@@ -5865,7 +5865,7 @@ def _journal_since(ts: float) -> str:
 def _n_restarts() -> int:
     try:
         out = subprocess.run(
-            ["systemctl", "--user", "show", "-p", "NRestarts", "--value", "qwen-owner-local-backend.service"],
+            ["systemctl", "--user", "show", "-p", "NRestarts", "--value", "te-local-backend.service"],
             env=senv, capture_output=True, text=True, timeout=10,
         ).stdout.strip()
         return int(out or 0)
@@ -5927,11 +5927,11 @@ while time.monotonic() < deadline:
             auto_fit_steps += 1
             sys.stderr.write("PROGRESS: " + json.dumps({"stage": "starting_server", "pct": min(90, 40 + 6 * auto_fit_steps), "message": f"{quant} ran out of GPU memory with {len(cur_set)} expert layers on CPU; retrying with {len(new_set)}..."}) + "\n")
             sys.stderr.flush()
-            subprocess.run(["systemctl", "--user", "stop", "qwen-owner-local-backend.service"], env=senv, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["systemctl", "--user", "stop", "te-local-backend.service"], env=senv, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             _write_env(applied_ot)
             attempt_wall = time.time() - 1
-            subprocess.run(["systemctl", "--user", "reset-failed", "qwen-owner-local-backend.service"], env=senv, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["systemctl", "--user", "start", "qwen-owner-local-backend.service"], env=senv, timeout=45, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["systemctl", "--user", "reset-failed", "te-local-backend.service"], env=senv, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["systemctl", "--user", "start", "te-local-backend.service"], env=senv, timeout=45, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             attempt_restarts = _n_restarts()
             deadline = max(deadline, time.monotonic() + 90.0)
             continue
@@ -6074,7 +6074,7 @@ if respect_leases and was_running:
         raise SystemExit(0)
 
 subprocess.run(
-    ["systemctl", "--user", "stop", "qwen-owner-local-proxy.service", "qwen-owner-local-backend.service"],
+    ["systemctl", "--user", "stop", "te-local-proxy.service", "te-local-backend.service"],
     env=senv, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
 )
 for _ in range(25):
@@ -6083,13 +6083,13 @@ for _ in range(25):
     time.sleep(0.2)
 
 if _health_ok((DESKTOP_PORT - 1)):
-    subprocess.run(["pkill", "-f", "(llama-server|tesolo-v3-server).*--port (DESKTOP_PORT - 1)"], timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-f", "(llama-server|te-local-server).*--port (DESKTOP_PORT - 1)"], timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(0.4)
 
 # Keep the active model's clean file pages in reclaimable Linux page cache (MemAvailable) so warm re-open
 # wakes in ~3s instead of 76s SATA reads, while evicting all OTHER inactive .gguf quantizations (strictly 1 weight set).
 keep_inodes = set()
-_stop_root = Path.home() / "Work/qwen-owner-local"
+_stop_root = Path.home() / ".local/share/te-instance-manager/local-server"
 benv = _stop_root / "service/backend.env"
 if benv.is_file():
     for ln in benv.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -6125,8 +6125,8 @@ def _inactive(unit):
     p = subprocess.run(["systemctl","--user","show",unit,"-p","ActiveState","--value"],
                        env=senv, timeout=5, capture_output=True, text=True)
     return p.returncode == 0 and p.stdout.strip() in ("inactive","failed")
-backend_down = backend_down and _inactive("qwen-owner-local-backend.service")
-proxy_down = proxy_down and _inactive("qwen-owner-local-proxy.service")
+backend_down = backend_down and _inactive("te-local-backend.service")
+proxy_down = proxy_down and _inactive("te-local-proxy.service")
 print(json.dumps({
     "ok": backend_down and proxy_down,
     "stopped": backend_down and proxy_down,
@@ -6289,8 +6289,8 @@ req = json.loads(sys.stdin.read() or "{}")
 limit = float(req.get("wait_s") or 300)
 grace = float(req.get("grace_s") or 12)
 pause = float(req.get("poll_s") or 2)
-root = Path(str(req.get("remote_root") or (Path.home() / "Work/qwen-owner-local")))
-BACKEND, PROXY = "qwen-owner-local-backend.service", "qwen-owner-local-proxy.service"
+root = Path(str(req.get("remote_root") or (Path.home() / ".local/share/te-instance-manager/local-server")))
+BACKEND, PROXY = "te-local-backend.service", "te-local-proxy.service"
 env = dict(os.environ)
 env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{os.getuid()}/bus")
@@ -6892,7 +6892,7 @@ def stop_surface_desktop_tunnel() -> None:
     env = _systemctl_env()
     try:
         subprocess.run(
-            ["systemctl", "--user", "stop", "qwen-owner-local-tunnel.service"],
+            ["systemctl", "--user", "stop", "te-local-tunnel.service"],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -7085,7 +7085,7 @@ def ensure_surface_tunnel(target_id: str, *, slot: int = 1) -> tuple[bool, int, 
             if not _desktop_port_open():
                 try:
                     subprocess.run(
-                        ["systemctl", "--user", "start", "qwen-owner-local-tunnel.service"],
+                        ["systemctl", "--user", "start", "te-local-tunnel.service"],
                         env=env,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
@@ -11132,7 +11132,7 @@ def _step_control(p: dict, key: str, delta):
             p["cpu_experts"] = not p.get("cpu_experts", False)
     elif key == "ctrl:quant":
         if p.get("inference_engine") == "tesolo-v3":
-            return "TESolo v3 uses our quantized v7 (.teq) weights — switch Engine to Stock llama.cpp for GGUF quants."
+            return "Switch Engine to Stock llama.cpp to choose GGUF quantizations."
         if mf in QWEN4_FAMILIES and t["lock_quant"]:
             return f"{t['id'].upper()} locks quant to {t['lock_quant']}"
         q_ord = quant_order_for_family(mf)
@@ -11351,7 +11351,7 @@ def _open_values(design, state, field, params, display):
     elif name == "cpu_experts":
         values = [(False,"Auto · use GPU space when available"), (True,"CPU only")]
     elif name == "quant" and params.get("inference_engine") == "tesolo-v3":
-        values = [("UD-IQ4_XS", "quantized v7 (.teq · 14.2G · TESolo v3)")]
+        values = [("UD-IQ4_XS", "UD-IQ4_XS (14.2G)")]
     elif name == "quant" and (family in (FLASH_NEXT_MODEL_FAMILY, DEEPSEEK41_MODEL_FAMILY) or not card["lock_quant"]):
         table = quants_for_family(family)
         values = [(k,table[k]["short"]) for k in quant_order_for_family(family)]
@@ -12354,7 +12354,7 @@ def run_tui_popup(
             state["toast"] = f"Model -> DeepSeek-V4.1-Flash-1214 ({format_target_short(cur_tid)} · {eff_inst} inst)"
         elif mf_norm == FLASH_NEXT_MODEL_FAMILY:
             state["toast"] = f"Model -> Qwen3.8-Flash-Next (125B · {format_target_short(cur_tid)} · {eff_inst} inst)"
-        elif mf_norm == QWEN4_quantized_MODEL_FAMILY:
+        elif mf_norm == DISABLED_LEGACY_MODEL_FAMILY:
             state["toast"] = f"Model -> Qwen4 quantized ({format_target_short(cur_tid)} · {eff_inst} inst)"
         elif mf_norm == QWEN4_BASE_MODEL_FAMILY:
             state["toast"] = f"Model -> Qwen4 Base · Stock GGUF ({format_target_short(cur_tid)} · {eff_inst} inst)"
@@ -12495,7 +12495,7 @@ def run_tui_popup(
         t = TARGET_BY_ID[p["target"]]
         if key == "ctrl:quant":
             if p.get("inference_engine") == "tesolo-v3":
-                return "quantized v7 (.teq · 14.2G)"
+                return "UD-IQ4_XS (14.2G)"
             q_tbl = quants_for_family(mf)
             s = q_tbl.get(p["quant"], next(iter(q_tbl.values())))["short"]
             return f"{s} [locked]" if (mf in QWEN4_FAMILIES and t["lock_quant"]) else s
@@ -16041,7 +16041,7 @@ def run_model_presets_modal(
         is_fn = mf == FLASH_NEXT_MODEL_FAMILY
         if key == "ctrl:quant":
             if ep.get("inference_engine") == "tesolo-v3":
-                return "quantized v7 (.teq · 14.2G)"
+                return "UD-IQ4_XS (14.2G)"
             q_tbl = quants_for_family(mf)
             s = q_tbl.get(ep["quant"], next(iter(q_tbl.values())))["short"]
             return f"{s} [locked]" if (not is_fn and t_cur["lock_quant"]) else s
@@ -17398,7 +17398,7 @@ def run_self_test() -> dict:
     _e95_llama = evaluate_preset(_p95_llama)["estimate"] if _p95_llama else {}
     _p16 = resolve_preset("desktop-quantized-16slot")
     _p8 = resolve_preset("desktop-base-balanced")
-    _p8_quantized = resolve_preset("desktop-quantizedm-quantized-1m-8slot")
+    _p8_base = resolve_preset("desktop-base-balanced")
     _piq2m = resolve_preset("desktop-iq2m-allgpu")
     _base_all = [p for p in PRESET_BY_ID.values() if p.get("model_family") == QWEN4_BASE_MODEL_FAMILY]
     _base_pure_stock = bool(_base_all) and all(
@@ -17416,15 +17416,15 @@ def run_self_test() -> dict:
         and _p8.get("quant") == "UD-IQ4_XS"
         and _p8.get("teq_preset") == "1m-8slot-h4"
         and evaluate_preset(_p8)["estimate"].get("risk_tier") == "ok"
-        and _p8_quantized is not None
-        and _p8_quantized.get("inference_engine") == "tesolo-v3"
-        and evaluate_preset(_p8_quantized)["estimate"].get("risk_tier") == "ok"
+        and _p8_base is not None
+        and _p8_base.get("inference_engine") == "tesolo-v3"
+        and evaluate_preset(_p8_base)["estimate"].get("risk_tier") == "ok"
         and _base_pure_stock
         and default_preset_id_for("desktop", DEFAULT_MODEL_FAMILY, 1) == "desktop-base-balanced"
-        and default_preset_id_for("desktop", QWEN4_quantized_MODEL_FAMILY, 1) == "desktop-quantizedm-quantized-1m-8slot"
+        and default_preset_id_for("desktop", DISABLED_LEGACY_MODEL_FAMILY, 1) == "desktop-base-balanced"
         and default_preset_id_for("desktop", QWEN4_BASE_MODEL_FAMILY, 1) == "desktop-base-iq2m-allgpu"
         and valid_instance_slots("desktop", DEFAULT_MODEL_FAMILY) == (1, 2, 3, 4, 8)
-        and valid_instance_slots("desktop", QWEN4_quantized_MODEL_FAMILY) == (1, 2, 3, 4, 8)
+        and valid_instance_slots("desktop", DISABLED_LEGACY_MODEL_FAMILY) == (1, 2, 3, 4, 8)
         and valid_instance_slots("desktop", QWEN4_BASE_MODEL_FAMILY) == (1, 2, 3)
         and _piq2m is not None
         and evaluate_preset(_piq2m)["estimate"].get("offloaded_layers") == 0

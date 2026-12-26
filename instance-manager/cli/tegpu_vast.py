@@ -374,7 +374,7 @@ SAFE_ARG_RE = re.compile(r"[A-Za-z0-9_.:/=-]{1,128}")
 
 def _pack_onstart(script: str, *, limit: int = 8192) -> str:
     packed = base64.b64encode(gzip.compress(script.encode("utf-8"), mtime=0)).decode("ascii")
-    out = f"echo {packed} | base64 -d | gunzip > /root/tegpu-start.sh; nohup bash /root/tegpu-start.sh >/var/log/tegpu-start.log 2>&1 &"
+    out = f"echo {packed} | base64 -d | gunzip > /tmp/tegpu-start.sh; nohup bash /tmp/tegpu-start.sh >/var/log/tegpu-start.log 2>&1 &"
     if len(out) > limit:
         raise VastError("Start script too long.")
     return out

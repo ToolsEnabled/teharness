@@ -94,7 +94,7 @@ class SingleManagerTest(unittest.TestCase):
         self.addCleanup(self.env.stop)
         os.environ.pop("TEGPU_COLAB_MANAGER", None)
         self.remote_ctrl = {
-            "mode": "ssh-manager", "ssh_target": "user@controller.invalid",
+            "mode": "ssh-manager", "ssh_target": "user@example.com",
             "ssh_key": str(self.tmp / "key"), "known_hosts": str(self.tmp / "known"),
             "remote_manager": "/nonexistent/remote/qwen4_colab_manager.py",
             "remote_wrapper": "/nonexistent/remote/colab_manager_remote.py",
@@ -115,9 +115,9 @@ class SingleManagerTest(unittest.TestCase):
             self.assertIn(flag, argv)
         self.assertEqual(argv[argv.index("-i") + 1], str(self.tmp / "key"))
         self.assertIn("-n", argv)
-        self.assertEqual(argv[-2], "user@controller.invalid")
+        self.assertEqual(argv[-2], "user@example.com")
         self.assertEqual(argv[-1], "python3 /nonexistent/remote/colab_manager_remote.py -- status")
-        self.assertIn("controller.invalid", vendor.manager_location)
+        self.assertIn("example.com", vendor.manager_location)
 
     def test_server_accounts_lists_every_account_without_secrets(self):
         write_overlay(self.tmp, self.remote_ctrl)

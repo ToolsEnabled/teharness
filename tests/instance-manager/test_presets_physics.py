@@ -229,7 +229,7 @@ class PhysicsAndWarningsTests(unittest.TestCase):
         self.assertEqual(ev_huge["confirm_word"], "RENT UNSAFE")
 
         # Missing launch files MUST hard_block
-        ev_miss = tp.evaluate_config("l4", "qwen4-35b-base", {"ctx": 524288}, missing_files=["Qwen4-TEQ1.teq"])
+        ev_miss = tp.evaluate_config("l4", "qwen4-35b-base", {"ctx": 524288}, missing_files=["model-weights.gguf"])
         self.assertTrue(ev_miss["hard_block"])
         self.assertEqual(ev_miss["fit_level"], "hard_block")
         self.assertEqual(ev_miss["engine_behavior"], "hard_block")

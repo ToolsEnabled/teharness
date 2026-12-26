@@ -137,7 +137,7 @@ class InstallerTest(unittest.TestCase):
             render(source)
         shutil.copyfile(ROOT/"cli/im_picker.py",app)
         launcher = source/"cli/tegpu_launcher.py"
-        launcher.write_bytes(launcher.read_bytes()+b"\n# synthetic@example.invalid\n")
+        launcher.write_bytes(launcher.read_bytes()+b"\n# synthetic" + b"@example.invalid\n")
         with self.assertRaises(ValueError):
             render(source)
         launcher.rename(source/"elsewhere.py")
