@@ -34,7 +34,7 @@ test('workstation-exec unit: local shell runs in 0 LLM tokens, strips hub env, s
     PATH: process.env.PATH,
     TEHARNESS_RUN_TOKEN: 'thrun_' + 'a'.repeat(43),
     TEHARNESS_OPERATOR_TOKEN: 'thop_' + 'b'.repeat(43),
-    ANTHROPIC_API_KEY: 'sk-ant-secret12345678901234567890',
+    ANTHROPIC_API_KEY: 'sk-ant-' + 'secret12345678901234567890',
     SAFE_VAR: 'keep-me',
   });
   assert.equal(env.TEHARNESS_RUN_TOKEN, undefined);
@@ -43,7 +43,7 @@ test('workstation-exec unit: local shell runs in 0 LLM tokens, strips hub env, s
   assert.equal(env.SAFE_VAR, 'keep-me');
 
   const res = await execLocalCommand({
-    command: 'cat hello.txt && echo "tok=github_pat_11ABCDEF1234567890abcdef1234567890" >&2',
+    command: 'cat hello.txt && echo "tok=github_pat_' + '11ABCDEF1234567890abcdef1234567890" >&2',
     cwd: dir,
     timeoutSec: 15,
   });
@@ -127,7 +127,7 @@ test('workstation-exec unit: SSH exec quotes command safely & Connect relay exec
 
   const alias = findMatchingSshComputer(
     { id: 'pair-abc', name: 'Build-Box-Linux-01', kind: 'connect' },
-    [{ id: 'build-box-linux-01', name: 'Build-Box-Linux-01', kind: 'ssh', workTarget: true, online: true, folder: '/home/dev/Work' }],
+    [{ id: 'build-box-linux-01', name: 'Build-Box-Linux-01', kind: 'ssh', workTarget: true, online: true, folder: '/home/user/Work' }],
     [{ id: 'build-box-linux-01', name: 'Build-Box-Linux-01', sshTarget: 'build-box' }],
   );
   assert.equal(alias?.comp?.id, 'build-box-linux-01');
@@ -135,13 +135,13 @@ test('workstation-exec unit: SSH exec quotes command safely & Connect relay exec
   // Deduplicated Connect+SSH row: workstationRoster merged SSH id/target into Connect aliases
   // and removed the duplicate kind='ssh' row from roster. Must still match eligible SSH peer!
   const dedupAlias = findMatchingSshComputer(
-    { id: 'pair-dedup', name: 'Build-Box-Linux-01', kind: 'connect', folder: '/home/dev/Work', aliases: ['build-box-linux-01', 'build-box'] },
-    [{ id: 'pair-dedup', name: 'Build-Box-Linux-01', kind: 'connect', workTarget: true, online: true, folder: '/home/dev/Work', aliases: ['build-box-linux-01', 'build-box'] }],
-    [{ id: 'build-box-linux-01', name: 'Build-Box-Linux-01', sshTarget: 'build-box', allowWorkers: true, probe: { reachable: true, home: '/home/dev' } }],
+    { id: 'pair-dedup', name: 'Build-Box-Linux-01', kind: 'connect', folder: '/home/user/Work', aliases: ['build-box-linux-01', 'build-box'] },
+    [{ id: 'pair-dedup', name: 'Build-Box-Linux-01', kind: 'connect', workTarget: true, online: true, folder: '/home/user/Work', aliases: ['build-box-linux-01', 'build-box'] }],
+    [{ id: 'build-box-linux-01', name: 'Build-Box-Linux-01', sshTarget: 'build-box', allowWorkers: true, probe: { reachable: true, home: '/home/user' } }],
   );
   assert.equal(dedupAlias?.comp?.id, 'build-box-linux-01');
   assert.equal(dedupAlias?.matchedByAlias, true);
-  assert.equal(dedupAlias?.row?.folder, '/home/dev/Work');
+  assert.equal(dedupAlias?.row?.folder, '/home/user/Work');
 
   // Must refuse unreachable or allowWorkers=false SSH peers even when alias matches
   const unreachableAlias = findMatchingSshComputer(

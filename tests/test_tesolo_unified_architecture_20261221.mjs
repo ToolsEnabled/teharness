@@ -230,7 +230,7 @@ test('2A. ToolsEnabled 1.0.50 API-only launch specs for codex, claude (mock/spec
   fs.writeFileSync(baseMcpCatalog, JSON.stringify({
     mcpServers: {
       knowledge: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
-      'lead-comms': { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+      'shared-board': { command: process.execPath, args: ['-e', 'process.exit(0)'] },
       tevault: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
       telogins: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
     },
@@ -271,7 +271,7 @@ test('2A. ToolsEnabled 1.0.50 API-only launch specs for codex, claude (mock/spec
     { sandbox: 'read-only', approvalPolicy: 'never' },
   );
 
-  // 2) Claude API-only spec (pure launch-spec unit assertion — NEVER invokes live claude binary per global:D173!)
+  // 2) Claude API-only spec (pure launch-spec unit assertion — NEVER invokes live claude binary offline unit assertion!)
   const claudeHooks = { PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: 'true' }] }] };
   const claudeSpec = buildDriverLaunchSpec('claude', {
     apiOnly: true,
@@ -557,7 +557,7 @@ test('3A. Canonicalized loop guard blocks ./sample.txt vs ././sample.txt on 4th 
 
   const res = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
     model: 'fixture-qwen',
     prompt: 'Inspect sample.txt',
     cwd: wsDir,
@@ -615,7 +615,7 @@ test('3A. Canonicalized loop guard blocks ./sample.txt vs ././sample.txt on 4th 
 
   const mutRes = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
     model: 'fixture-qwen',
     prompt: 'Update sample.txt',
     cwd: wsDir,
@@ -744,7 +744,7 @@ if (cmd === 'attach') {
   fs.writeFileSync(path.join(stateDir, 'instance-runner.json'), JSON.stringify({
     command: mockRunnerScript,
     hermesHome,
-    desktopBaseUrl: 'http://127.0.0.1:18100/v1',
+    desktopBaseUrl: 'http://127.0.0.1:19100/v1',
   }), { mode: 0o600 });
 
   const srv = createHarnessServer({
@@ -853,7 +853,7 @@ if (cmd === 'attach') {
   assert.equal(winRec.slot, 3);
   assert.equal(winRec.allocation_id, 'alloc-slot-3');
   assert.ok(!String(popGpu.json.launchCommand || '').includes('TESOLO_WINDOW_PID=$$'), 'Popout launchCommand must NOT set TESOLO_WINDOW_PID=$$ (would bypass adoption)');
-  assert.ok(String(popGpu.json.launchCommand || '').includes('unset TESOLO_WINDOW_PID HERMES_WINDOW_PID'), 'Popout launchCommand must clear inherited window PIDs before adoption');
+  assert.ok(String(popGpu.json.launchCommand || '').includes('unset TESOLO_WINDOW_PID'), 'Popout launchCommand must clear inherited window PIDs before adoption');
   assert.notEqual(winRec.model, 'qwen-personal-1', 'Must not hardcode personal model fallback');
 
   // Verify resolveTesoloExecutable checks current/tesolo_native.py before legacy tesolo_native.py
@@ -1011,7 +1011,7 @@ if (cmd === 'attach') {
   const tui = loadTui({
     createAwayView: () => ({ banner: null, dismiss() {}, saveExit() {}, scroll() { return false; } }),
     fetch: async (reqUrl, init) => {
-      const p = new URL(String(reqUrl), 'http://127.0.0.1:45281').pathname;
+      const p = new URL(String(reqUrl), 'http://127.0.0.1:46281').pathname;
       const method = init?.method || 'GET';
       tuiCalls.push({ method, path: p, body: init?.body ? JSON.parse(init.body) : null });
       if (p === '/api/tesolo/sessions') {
@@ -1086,7 +1086,7 @@ test('5. Desktop /internal/leases publisher schema, heartbeat, sibling preservat
 
   // Unit check: legacy payload normalization upgrades to canonical { owner, leases: [...], ttl_s }
   const upgraded = await publishDesktopInternalLease(
-    'http://127.0.0.1:18100/v1',
+    'http://127.0.0.1:19100/v1',
     { lease_id: 'lead-legacy', owner: 'teharness@unit', ttl_sec: 120, slot: 0 },
     { fetchImpl: fakeFetch },
   );
@@ -1100,15 +1100,15 @@ test('5. Desktop /internal/leases publisher schema, heartbeat, sibling preservat
   // Unit check: collectDesktopLeaseEntries excludes non-custom, detached, managed, and archived leads
   const entries = collectDesktopLeaseEntries({
     leads: [
-      { id: 'lead-desk-1', name: 'Desk One', provider: 'custom', customProviderId: 'qwen-personal-1', status: 'ready', modelInstance: { target: 'desktop', slot: null, detached: false, presetId: 'desktop-q4-i8-teq1' } },
+      { id: 'lead-desk-1', name: 'Desk One', provider: 'custom', customProviderId: 'qwen-personal-1', status: 'ready', modelInstance: { target: 'desktop', slot: null, detached: false, presetId: 'desktop-qwen4-35b-balanced' } },
       { id: 'lead-desk-2', name: 'Desk Two', provider: 'custom', customProviderId: 'qwen-personal-1', status: 'ready' },
       { id: 'lead-detached', name: 'Detached', provider: 'custom', customProviderId: 'qwen-personal-1', modelInstance: { target: 'desktop', slot: null, detached: true } },
       { id: 'lead-noncustom', name: 'Frontier', provider: 'codex', customProviderId: null, modelInstance: { target: 'desktop', slot: null, detached: false } },
       { id: 'lead-managed', name: 'Rental', provider: 'custom', customProviderId: 'tools-enabled-managed', modelInstance: { target: 'h100', managedId: 'rent-1', detached: false } },
     ],
     activeRuns: new Set(['lead-desk-1']),
-    customProviders: [{ id: 'qwen-personal-1', baseUrl: 'http://127.0.0.1:18100/v1' }],
-    desktopEndpointUrl: 'http://127.0.0.1:18100/v1',
+    customProviders: [{ id: 'qwen-personal-1', baseUrl: 'http://127.0.0.1:19100/v1' }],
+    desktopEndpointUrl: 'http://127.0.0.1:19100/v1',
     pid: 4242,
   });
   assert.deepEqual(entries.map((e) => e.id).sort(), ['lead-desk-1', 'lead-desk-2']);
@@ -1116,7 +1116,7 @@ test('5. Desktop /internal/leases publisher schema, heartbeat, sibling preservat
   assert.equal(e1.kind, 'teharness');
   assert.equal(e1.pid, '4242');
   assert.equal(e1.status, 'working');
-  assert.equal(e1.preset_id, 'desktop-q4-i8-teq1');
+  assert.equal(e1.preset_id, 'desktop-qwen4-35b-balanced');
 
   // Direct publisher heartbeat + withdrawal lifecycle
   let liveLeads = [{
@@ -1125,13 +1125,13 @@ test('5. Desktop /internal/leases publisher schema, heartbeat, sibling preservat
     provider: 'custom',
     customProviderId: 'qwen-personal-1',
     status: 'ready',
-    modelInstance: { target: 'desktop', slot: null, detached: false, presetId: 'desktop-q4-i8-teq1' },
+    modelInstance: { target: 'desktop', slot: null, detached: false, presetId: 'desktop-qwen4-35b-balanced' },
   }];
   postedLeases.length = 0;
   const pub = createDesktopLeasePublisher({
     getState: () => ({ leads: liveLeads }),
-    getCustomProviders: () => [{ id: 'qwen-personal-1', baseUrl: 'http://127.0.0.1:18100/v1' }],
-    getDesktopBaseUrl: () => 'http://127.0.0.1:18100/v1',
+    getCustomProviders: () => [{ id: 'qwen-personal-1', baseUrl: 'http://127.0.0.1:19100/v1' }],
+    getDesktopBaseUrl: () => 'http://127.0.0.1:19100/v1',
     fetchImpl: fakeFetch,
     intervalMs: 250,
     ttlSeconds: 90,
@@ -1268,7 +1268,7 @@ test('6. tesolo-agent.mjs recovers from UND_ERR_SOCKET by forcing connection: cl
 
   const turn = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
     apiKey: '',
     model: 'qwen-personal-1',
     prompt: 'ping',
@@ -1345,8 +1345,8 @@ test('7. Loop guard breaks lead-d5ff5a period-6 read-only run_command cycle and 
 
   const cycleRes = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
-    model: 'qwen4-35b-teq1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
+    model: 'qwen4-35b',
     prompt: 'Inspect codexRequest',
     systemPrompt: 'Be concise.',
     cwd: wsDir,
@@ -1383,8 +1383,8 @@ test('7. Loop guard breaks lead-d5ff5a period-6 read-only run_command cycle and 
 
   const proseRes = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
-    model: 'qwen4-35b-teq1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
+    model: 'qwen4-35b',
     prompt: 'Check logs',
     systemPrompt: 'Be concise.',
     cwd: wsDir,
@@ -1415,7 +1415,7 @@ test('8. Local retry budget keeps full 93s LOCAL_TRANSPORT_RETRY_DELAYS_MS and u
   // 8C. Verify Doctor probes custom local endpoint /health and falls back along its list to an enabled healthy CLI (skipping disabled claude)
   const state = { leads: [], execMode: 'live-cli' };
   const customProviders = [
-    { id: 'qwen-personal-1', label: 'Qwen Personal 1', protocol: 'openai', baseUrl: 'http://127.0.0.1:18100/v1', model: 'qwen4-35b-teq1', enabled: true },
+    { id: 'qwen-personal-1', label: 'Qwen Personal 1', protocol: 'openai', baseUrl: 'http://127.0.0.1:19100/v1', model: 'qwen4-35b', enabled: true },
   ];
   let desktopUp = false;
   const escalationCalls = [];
@@ -1443,7 +1443,7 @@ test('8. Local retry budget keeps full 93s LOCAL_TRANSPORT_RETRY_DELAYS_MS and u
     apiClient: { telemetry: { localLlmReachable: false } },
     probeCustomEndpoints: true,
     fetchImpl: async (u) => {
-      if (String(u).includes('127.0.0.1:18100')) {
+      if (String(u).includes('127.0.0.1:19100')) {
         if (!desktopUp) throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('ECONNREFUSED'), { code: 'ECONNREFUSED' }) });
         return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
       }
@@ -1456,17 +1456,17 @@ test('8. Local retry budget keeps full 93s LOCAL_TRANSPORT_RETRY_DELAYS_MS and u
   });
 
   // Only the fallback list of the doctor menu decides who stands in (rule of 2026-12-22).
-  docEngine.updatePolicy({ targetId: 'custom:qwen-personal-1:qwen4-35b-teq1', fallbackTargets: ['claude', 'codex'], autoEscalate: true });
+  docEngine.updatePolicy({ targetId: 'custom:qwen-personal-1:qwen4-35b', fallbackTargets: ['claude', 'codex'], autoEscalate: true });
   const wakeDown = await docEngine.wake({ reason: 'Desktop unreachable fallback test', escalate: true, role: 'lead-doctor' });
   assert.equal(wakeDown.ok, true);
   assert.equal(escalationCalls.length, 1);
-  assert.equal(escalationCalls[0].provider, 'codex', 'must fall back to enabled healthy codex (and never disabled claude) when :18100 is down');
+  assert.equal(escalationCalls[0].provider, 'codex', 'must fall back to enabled healthy codex (and never disabled claude) when :19100 is down');
   const snapDown = docEngine.getSnapshot();
   const customRowDown = snapDown.failoverChain.find((r) => r.provider === 'custom');
   assert.equal(customRowDown.ready, false);
   assert.equal(customRowDown.reason, 'custom-endpoint-unreachable');
 
-  // Now bring Desktop :18100 up (advance TTL via direct fresh engine) and verify Doctor uses custom:qwen-personal-1 again!
+  // Now bring Desktop :19100 up (advance TTL via direct fresh engine) and verify Doctor uses custom:qwen-personal-1 again!
   desktopUp = true;
   const stateUp = { leads: [], execMode: 'live-cli' };
   const docEngineUp = createDoctorEngine({
@@ -1494,7 +1494,7 @@ test('8. Local retry budget keeps full 93s LOCAL_TRANSPORT_RETRY_DELAYS_MS and u
       return { ok: true, mode: 'custom-full', text: 'Repaired via local Qwen.' };
     },
   });
-  docEngineUp.updatePolicy({ targetId: 'custom:qwen-personal-1:qwen4-35b-teq1', autoEscalate: true });
+  docEngineUp.updatePolicy({ targetId: 'custom:qwen-personal-1:qwen4-35b', autoEscalate: true });
   await docEngineUp.wake({ reason: 'Desktop online test', escalate: true, role: 'lead-doctor' });
   assert.equal(escalationCalls.at(-1).provider, 'custom');
   assert.equal(escalationCalls.at(-1).customProviderId, 'qwen-personal-1');
@@ -1530,8 +1530,8 @@ test('9. Qwen mid-turn steering injects queued operator steer between tool steps
 
   const turn = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
-    model: 'qwen4-35b-teq1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
+    model: 'qwen4-35b',
     prompt: 'Inspect note.txt',
     systemPrompt: 'Be concise.',
     cwd: wsDir,

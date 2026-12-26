@@ -130,13 +130,13 @@ test('TE choices include instance-manager and direct POST/PATCH guides caller to
   }
 });
 
-test('Instance Manager spawn honors Alt+N intent (name, folder, mode, effort, pinToSide) and runs TESolo with direct Knowledge/TEVault/Lead-Comms MCP calls', async (t) => {
+test('Instance Manager spawn honors Alt+N intent (name, folder, mode, effort, pinToSide) and runs TESolo with direct Knowledge/TEVault/Shared-Board MCP calls', async (t) => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-e2e-state-'));
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-e2e-work-'));
   const subFolder = path.join(workDir, 'subproj');
   fs.mkdirSync(subFolder, { recursive: true });
 
-  // Mock OpenAI-compatible GPU model endpoint that invokes Knowledge, TEVault, and Lead-Comms MCP tools.
+  // Mock OpenAI-compatible GPU model endpoint that invokes Knowledge, TEVault, and Shared-Board MCP tools.
   let modelCalls = 0;
   let capturedSystem = '';
   const mockLlm = http.createServer((req, res) => {
@@ -209,7 +209,7 @@ test('Instance Manager spawn honors Alt+N intent (name, folder, mode, effort, pi
     mcpServers: {
       knowledge: { command: process.execPath, args: [mockKnowledge] },
       tevault: { command: process.execPath, args: [mockVault] },
-      'lead-comms': { command: process.execPath, args: [mockBoard] },
+      'shared-board': { command: process.execPath, args: [mockBoard] },
     },
   }, null, 2));
 
@@ -261,7 +261,7 @@ test('Instance Manager spawn honors Alt+N intent (name, folder, mode, effort, pi
   assert.match(launched.lead.messages[0].text, /Knowledge/);
   assert.match(launched.lead.messages[0].text, /TEVault/);
 
-  // Run an actual turn on the spawned TESolo lead verifying direct Knowledge, TEVault, and Lead-Comms MCP calls
+  // Run an actual turn on the spawned TESolo lead verifying direct Knowledge, TEVault, and Shared-Board MCP calls
   const msgRes = await fetch(`${base}/api/leads/${launched.lead.id}/message`, {
     method: 'POST',
     headers,
@@ -287,10 +287,10 @@ test('Instance Manager spawn honors Alt+N intent (name, folder, mode, effort, pi
   assert.match(reply, /"called":"vault_list"/);
   assert.match(reply, /"called":"board\.read"/);
   assert.match(reply, /"limit":3/);
-  assert.match(capturedSystem, /Available MCP servers: knowledge, tevault, lead-comms\./);
+  assert.match(capturedSystem, /Available MCP servers: knowledge, tevault, shared-board\./);
   assert.match(capturedSystem, /knowledge\(project_list\/brief\/update\)/);
   assert.match(capturedSystem, /tevault\(vault_list\/sign_in\/capture\)/);
-  assert.match(capturedSystem, /lead-comms\(board\.read\/post\)/);
+  assert.match(capturedSystem, /shared-board\(board\.read\/post\)/);
 });
 
 test('resolveMcpToolRoute and READ-mode mutation guards behave safely and preserve Unknown tool fallback', async (t) => {

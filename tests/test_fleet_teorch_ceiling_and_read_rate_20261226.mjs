@@ -110,11 +110,11 @@ test('model-server computes promptTokPerSec (read/s) delta and formatGpuJobStatu
     return { status: 200, body: [Buffer.from(JSON.stringify(body))] };
   };
   const servers = createModelServers({ now: () => clock, fetchImpl });
-  await servers.read('http://127.0.0.1:18299', { maxAgeMs: 0 });
+  await servers.read('http://127.0.0.1:19299', { maxAgeMs: 0 });
   clock += 2000;
   genTot = 1200;
   prTot = 12_800;
-  const r2 = await servers.read('http://127.0.0.1:18299', { maxAgeMs: 0 });
+  const r2 = await servers.read('http://127.0.0.1:19299', { maxAgeMs: 0 });
   assert.equal(r2.aggregateTokPerSec, 100);
   assert.equal(r2.promptTokPerSec, 1400);
 });

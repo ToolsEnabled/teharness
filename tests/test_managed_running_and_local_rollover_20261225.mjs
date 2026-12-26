@@ -32,13 +32,13 @@ test('runningGpus deduplicates managed rental with endpointUrl and marks TE Orch
     id: 'lead-hpcc',
     archived: false,
     twinOf: null,
-    te: { kind: 'orch', modelPolicy: 'local', gpu: { endpointUrl: 'http://127.0.0.1:18299/v1' } },
-    modelInstance: { target: 'managed', managedId: 'tegpu-000000000000000033625318', endpointUrl: 'http://127.0.0.1:18299/v1', detached: false },
+    te: { kind: 'orch', modelPolicy: 'local', gpu: { endpointUrl: 'http://127.0.0.1:19299/v1' } },
+    modelInstance: { target: 'managed', managedId: 'tegpu-000000000000000033625318', endpointUrl: 'http://127.0.0.1:19299/v1', detached: false },
   }];
   const rg = createRunningGpus({
     servers,
     leads: () => leads,
-    entries: () => [{ id: 'hpcc-ada6000-glimmer', baseUrl: 'http://127.0.0.1:18299', label: 'HPCC Ada6000' }],
+    entries: () => [{ id: 'hpcc-ada6000-glimmer', baseUrl: 'http://127.0.0.1:19299', label: 'HPCC Ada6000' }],
     ports: [],
   });
   const rows = await rg.list({
@@ -47,7 +47,7 @@ test('runningGpus deduplicates managed rental with endpointUrl and marks TE Orch
       id: 'tegpu-000000000000000033625318',
       status: 'running',
       ready: true,
-      endpointUrl: 'http://127.0.0.1:18299/v1',
+      endpointUrl: 'http://127.0.0.1:19299/v1',
       provider: 'hpcc',
       vendor: 'hpcc',
       vendorLabel: 'HPCC',
@@ -79,7 +79,7 @@ test('te-orch beforeTurn returns hosted local rollover with local GPU model ID',
     localModels: (_cid, { pin } = {}) => [{
       model: 'muse-glimmer-1.5',
       label: 'Muse-Glimmer-1.5',
-      baseUrl: pin || 'http://127.0.0.1:18299/v1',
+      baseUrl: pin || 'http://127.0.0.1:19299/v1',
       efforts: ['high'],
       maxContextTokens: 110000,
       freeSlots: 47,
@@ -113,7 +113,7 @@ test('te-orch beforeTurn returns hosted local rollover with local GPU model ID',
       kind: 'orch',
       effort: 'high',
       modelPolicy: 'local',
-      gpu: { endpointUrl: 'http://127.0.0.1:18299/v1' },
+      gpu: { endpointUrl: 'http://127.0.0.1:19299/v1' },
       session: { turns: 1, lastInputTokens: 550000 },
     },
   };

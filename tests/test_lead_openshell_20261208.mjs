@@ -51,7 +51,7 @@ test('probeOpenShell detects connected 0.1.2 gateway, disconnected state, and SS
 
   const remoteSeen = [];
   const resRemote = await probeOpenShell({
-    sshTarget: 'user@remote-host.example',
+    sshTarget: 'user@example.com',
     execImpl: async (cmd, args) => {
       remoteSeen.push({ cmd, args });
       if (args.at(-1).includes('--version')) return { ok: true, exitCode: 0, stdout: 'openshell 0.1.2', stderr: '' };
@@ -186,7 +186,7 @@ test('runTesoloTurn routes run_command into openshell sandbox exec ONLY when lea
     // Lead A WITH openShell enabled -> MUST wrap run_command in openshell sandbox exec
     const resA = await runTesoloTurn({
       protocol: 'openai',
-      baseUrl: 'http://127.0.0.1:18100/v1',
+      baseUrl: 'http://127.0.0.1:19100/v1',
       model: 'qwen4-35b-community',
       prompt: 'Check uid',
       cwd: tmpDir,
@@ -206,7 +206,7 @@ test('runTesoloTurn routes run_command into openshell sandbox exec ONLY when lea
     spawns.length = 0;
     const resB = await runTesoloTurn({
       protocol: 'openai',
-      baseUrl: 'http://127.0.0.1:18100/v1',
+      baseUrl: 'http://127.0.0.1:19100/v1',
       model: 'qwen4-35b-community',
       prompt: 'Check uid',
       cwd: tmpDir,

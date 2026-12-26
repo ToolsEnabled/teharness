@@ -5,10 +5,10 @@
  * peer deduplication (`pair-` / `device-` / `dev-`), provider parity (`antigravity` /
  * `claude` / `codex` / `grok` / custom CLIs + provider hold failover), cross-platform
  * folder rebasing (Linux <-> macOS <-> Windows), probe clock-skew & cache freshness,
- * in-place queue CPU spillover (`teharness:D354`), viewer-only exclusion (`allowWorkers: false`),
- * remote Connect worker `workstations` MCP reach + idempotent bridge retry (`teharness:D359`),
- * `workstationRoster` SSH+Connect deduplication, `teharness:D405` MicroVM containment,
- * and `teharness:D414` unrestricted `/goal` + zero overlay inside native `agy` `/goal`.
+ * in-place queue CPU spillover, viewer-only exclusion (`allowWorkers: false`),
+ * remote Connect worker `workstations` MCP reach + idempotent bridge retry,
+ * `workstationRoster` SSH+Connect deduplication, MicroVM containment,
+ * and unrestricted `/goal` + zero overlay inside native `agy` `/goal`.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -40,8 +40,8 @@ const DEV_LIN = 'dev-7777888899990000aaaabbbb';
 const PAIR_VIEWER = 'pair-99998888777766665555444433332222';
 const DEV_VIEWER = 'device-000099998888777766665555';
 
-const WIN_DIR = 'C:\\Users\\alice\\Work';
-const MAC_DIR = '/Users/alice/Work';
+const WIN_DIR = 'C:\\Users\\user\\Work';
+const MAC_DIR = '/Users/user/Work';
 const LIN_DIR = '/srv/alice/Work';
 
 function rmSafe(dir) {
@@ -236,7 +236,7 @@ test('3. Unit: symmetric cross-OS rebasing (Windows <-> macOS <-> Linux), provid
     resourcesById: {},
   };
 
-  // (a) Windows lead mentioning C:\Users\alice\Work\src\main.ts can place on macOS when grok is held on Windows!
+  // (a) Windows lead mentioning C:\Users\user\Work\src\main.ts can place on macOS when grok is held on Windows!
   const heldOnWin = selectAutoWorkerComputer({
     lead: { id: 'lead-win', workspaceId: 'ws-cross', workspace: WIN_DIR },
     objective: `Refactor ${WIN_DIR}\\src\\main.ts and run portable node checks`,
@@ -254,7 +254,7 @@ test('3. Unit: symmetric cross-OS rebasing (Windows <-> macOS <-> Linux), provid
   assert.equal(heldOnWin.folder, MAC_DIR);
   assert.equal(heldOnWin.candidates.find((c) => c.computerId === PAIR_WIN)?.reason, 'PROVIDER_ON_HOLD');
 
-  // (b) macOS lead mentioning /Users/alice/Work/app/index.js places onto idle Windows peer when unheld!
+  // (b) macOS lead mentioning /Users/user/Work/app/index.js places onto idle Windows peer when unheld!
   const macToWin = selectAutoWorkerComputer({
     lead: { id: 'lead-mac', workspaceId: 'ws-cross', workspace: MAC_DIR },
     objective: `Inspect ${MAC_DIR}/app/index.js and verify exports`,

@@ -353,7 +353,7 @@ test('RuntimeBuilder page: switches, limits, leaving, clicks, and every action t
   }
 });
 
-test('r(x) wakes an agent once for a question that stays open, and never for questions from before', async (t) => {
+test('Runtime Policy wakes an agent once for a question that stays open, and never for questions from before', async (t) => {
   const h = await hub(t, { sweepMs: 40 });
   await h.say('Build it');
   await h.until(() => h.prompts.length === 1, 'first turn');
@@ -384,7 +384,7 @@ test('r(x) wakes an agent once for a question that stays open, and never for que
     return prompts;
   };
   const ask = { id: 'ask-1', title: 'Which colour?', createdAt: minutesAgo(30) };
-  assert.equal((await restart([ask], minutesAgo(10))).length, 0, 'asked before r(x) was switched on');
+  assert.equal((await restart([ask], minutesAgo(10))).length, 0, 'asked before Runtime Policy was switched on');
   const woken = await restart([ask], minutesAgo(60));
   assert.equal(woken.length, 1, 'once');
   assert.match(woken[0], /"Which colour\?"\) has been open for 1 minutes[\s\S]*No answer is not a yes/);

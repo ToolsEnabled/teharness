@@ -130,7 +130,6 @@ test('TUI renders Tokyo Night exact #1A1B26/#1F2233/#C0CAF5 palette across views
 
   // Verify embedded Instance Manager receives TEHarness's exact theme env (matching IM to TEHarness theme)
   const tuiSrc = fs.readFileSync(TUI, 'utf8');
-  assert.match(tuiSrc, /HERMES_TUI_THEME:\s*themeMode\b/);
   assert.match(tuiSrc, /TEHARNESS_THEME:\s*themeMode\b/);
   assert.match(tuiSrc, /TE_FORCE_TEHARNESS_THEME:\s*'1'/);
 

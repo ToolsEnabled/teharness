@@ -42,12 +42,12 @@ if (cmd === 'status') {
     desktop: {
       active: true,
       healthy: true,
-      port: 18100,
+      port: 19100,
       target: 'desktop',
-      model: 'qwen4-35b-teq1',
-      model_family: 'qwen4-35b-teq1',
-      preset_id: 'desktop-q4-i8-teq1',
-      quant: 'TEQ1-ACTIVE',
+      model: 'qwen4-35b',
+      model_family: 'qwen4-35b',
+      preset_id: 'desktop-qwen4-35b-balanced',
+      quant: 'UD-Q4_K_XL',
       ctx: 1048576,
       instance_slots: ${desktopSlots},
       bound_windows: [],
@@ -59,11 +59,11 @@ if (cmd === 'status') {
         healthy: true,
         target: 'g4',
         slot: 1,
-        port: 18110,
-        endpoint_url: 'http://127.0.0.1:18110/v1',
+        port: 19110,
+        endpoint_url: 'http://127.0.0.1:19110/v1',
         allocation_id: 'alloc-colab-1',
-        model: 'qwen4-35b-teq1',
-        model_family: 'qwen4-35b-teq1',
+        model: 'qwen4-35b',
+        model_family: 'qwen4-35b',
         preset_id: 'g4-q4-i2',
         instance_slots: ${colabSlots},
         bound_windows: [],
@@ -94,36 +94,36 @@ if (cmd === 'status') {
   fs.writeFileSync(path.join(stateDir, 'instance-runner.json'), JSON.stringify({
     command: process.execPath,
     argsPrefix: [runnerPath],
-    desktopBaseUrl: 'http://127.0.0.1:18100/v1',
-    colabSlot1BaseUrl: 'http://127.0.0.1:18110/v1',
+    desktopBaseUrl: 'http://127.0.0.1:19100/v1',
+    colabSlot1BaseUrl: 'http://127.0.0.1:19110/v1',
     colabSlot2BaseUrl: 'http://127.0.0.1:18111/v1',
   }, null, 2));
   return { runnerPath, logPath };
 }
 
 test('mergeBoundLeadsIntoPool counts legacy/direct Desktop custom leads without modelInstance while ignoring detached and unrelated URLs', () => {
-  assert.equal(normalizeInstanceEndpointUrl('http://localhost:18100/v1/'), 'http://127.0.0.1:18100/v1');
-  assert.equal(normalizeInstanceEndpointUrl('http://[::1]:18100/v1'), 'http://127.0.0.1:18100/v1');
+  assert.equal(normalizeInstanceEndpointUrl('http://localhost:19100/v1/'), 'http://127.0.0.1:19100/v1');
+  assert.equal(normalizeInstanceEndpointUrl('http://[::1]:19100/v1'), 'http://127.0.0.1:19100/v1');
 
   const runnerStatus = {
     ok: true,
     desktop: {
       active: true,
       healthy: true,
-      port: 18100,
+      port: 19100,
       target: 'desktop',
-      model: 'qwen4-35b-teq1',
-      model_family: 'qwen4-35b-teq1',
-      preset_id: 'desktop-q4-i8-teq1',
+      model: 'qwen4-35b',
+      model_family: 'qwen4-35b',
+      preset_id: 'desktop-qwen4-35b-balanced',
       instance_slots: 8,
       bound_windows: [],
       bound_window_count: 0,
     },
     slots: {},
   };
-  const pool = normalizeRunnerSlots(runnerStatus, { desktopBaseUrl: 'http://127.0.0.1:18100/v1' });
+  const pool = normalizeRunnerSlots(runnerStatus, { desktopBaseUrl: 'http://127.0.0.1:19100/v1' });
   const customProviders = [
-    { id: 'qwen-personal-1', kind: 'api-key', baseUrl: 'http://127.0.0.1:18100/v1', model: 'qwen4-35b-teq1' },
+    { id: 'qwen-personal-1', kind: 'api-key', baseUrl: 'http://127.0.0.1:19100/v1', model: 'qwen4-35b' },
     { id: 'ollama-other', kind: 'api-key', baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3' },
   ];
   const leads = [
@@ -132,16 +132,16 @@ test('mergeBoundLeadsIntoPool counts legacy/direct Desktop custom leads without 
       name: 'Math4',
       provider: 'custom',
       customProviderId: 'qwen-personal-1',
-      model: 'qwen4-35b-teq1',
+      model: 'qwen4-35b',
       status: 'working',
-      modelInstance: { target: 'desktop', slot: null, endpointUrl: 'http://127.0.0.1:18100/v1', model: 'qwen4-35b-teq1', instanceSlots: 8 },
+      modelInstance: { target: 'desktop', slot: null, endpointUrl: 'http://127.0.0.1:19100/v1', model: 'qwen4-35b', instanceSlots: 8 },
     },
     {
       id: 'lead-legacy-fork',
       name: 'Math4 (fork)',
       provider: 'custom',
       customProviderId: 'qwen-personal-1',
-      model: 'qwen4-35b-teq1',
+      model: 'qwen4-35b',
       status: 'working',
       // No modelInstance (pre-fix fork or direct custom switch)
     },
@@ -150,9 +150,9 @@ test('mergeBoundLeadsIntoPool counts legacy/direct Desktop custom leads without 
       name: 'Detached Qwen',
       provider: 'custom',
       customProviderId: 'qwen-personal-1',
-      model: 'qwen4-35b-teq1',
+      model: 'qwen4-35b',
       status: 'ready',
-      modelInstance: { target: 'desktop', slot: null, detached: true, endpointUrl: 'http://127.0.0.1:18100/v1' },
+      modelInstance: { target: 'desktop', slot: null, detached: true, endpointUrl: 'http://127.0.0.1:19100/v1' },
     },
     {
       id: 'lead-unrelated-local',
@@ -169,11 +169,11 @@ test('mergeBoundLeadsIntoPool counts legacy/direct Desktop custom leads without 
       customProviderId: null,
       model: 'gemini-4-neon',
       status: 'working',
-      modelInstance: { target: 'desktop', slot: null, endpointUrl: 'http://127.0.0.1:18100/v1' },
+      modelInstance: { target: 'desktop', slot: null, endpointUrl: 'http://127.0.0.1:19100/v1' },
     },
   ];
 
-  mergeBoundLeadsIntoPool(pool, leads, { customProviders, desktopEndpointUrl: 'http://127.0.0.1:18100/v1' });
+  mergeBoundLeadsIntoPool(pool, leads, { customProviders, desktopEndpointUrl: 'http://127.0.0.1:19100/v1' });
   assert.deepEqual(pool.desktop.boundLeads.map((b) => b.id), ['lead-bound', 'lead-legacy-fork']);
   assert.equal(pool.desktop.boundCount, 2);
   assert.equal(pool.desktop.freeInstanceSlots, 6);
@@ -340,9 +340,9 @@ test('Forking a Managed Rental lead resolves tools-enabled-managed, inherits mod
     provider: 'custom',
     customProviderId: 'tools-enabled-managed',
     customProviderLabel: 'ToolsEnabled GPU · Nebius',
-    model: 'qwen4-35b-teq1',
-    modelLabel: 'qwen4-35b-teq1',
-    modelShort: 'qwen4-35b-teq1',
+    model: 'qwen4-35b',
+    modelLabel: 'qwen4-35b',
+    modelShort: 'qwen4-35b',
     status: 'ready',
     mode: 'ACT',
     effort: 'high',
@@ -353,7 +353,7 @@ test('Forking a Managed Rental lead resolves tools-enabled-managed, inherits mod
       target: 'managed',
       slot: null,
       endpointUrl: 'https://rental.example.invalid/v1',
-      model: 'qwen4-35b-teq1',
+      model: 'qwen4-35b',
       instanceSlots: 2,
       tools: true,
     },

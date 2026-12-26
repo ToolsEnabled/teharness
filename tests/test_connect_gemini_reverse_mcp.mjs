@@ -223,7 +223,7 @@ test('failed cold probe on Windows Antigravity never infers reverseMcpCapabiliti
     api = await openHub(stateDir, broker, transport);
     await setupWinWorkspace(api, { refreshResources: false });
     const submit = await runAntigravityTurn(api, transport, 'Unreachable probe Win Antigravity');
-    // Under teharness-fleet-routing:D13 & D341 neutral alphabetical fallback (when Alt+A has no accounts),
+    // Under neutral alphabetical fallback (when Alt+A has no accounts),
     // failed probe fails over to 'claude' (first non-antigravity in ['antigravity', 'claude', 'codex', 'grok']).
     assert.equal(submit.provider, 'claude', JSON.stringify(submit));
     assert.equal(submit.knowledge, true);

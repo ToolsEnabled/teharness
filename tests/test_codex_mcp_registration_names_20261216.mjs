@@ -30,9 +30,9 @@ function registrations(args) {
 
 test('catalog servers register under bare Codex names and stay enabled', () => {
   const home = tempHome();
-  const regs = registrations(codexMcpArgs(stdio('computer', 'lead-comms', 'knowledge', 'tevault'), { CODEX_HOME: home }));
+  const regs = registrations(codexMcpArgs(stdio('computer', 'shared-board', 'knowledge', 'tevault'), { CODEX_HOME: home }));
   assert.deepEqual(Object.keys(regs), [
-    'mcp_servers.computer', 'mcp_servers.lead-comms', 'mcp_servers.knowledge', 'mcp_servers.tevault',
+    'mcp_servers.computer', 'mcp_servers.shared-board', 'mcp_servers.knowledge', 'mcp_servers.tevault',
   ]);
   for (const [key, value] of Object.entries(regs)) {
     assert.ok(!key.includes('"'), key + ' must not quote the server name');
@@ -40,7 +40,7 @@ test('catalog servers register under bare Codex names and stay enabled', () => {
     assert.match(value, /"env_vars" = \["TEHARNESS_MCP_CONFIG"\]/);
   }
   // The launcher still resolves the original catalog name.
-  assert.match(regs['mcp_servers.lead-comms'], /"lead-comms"\]/);
+  assert.match(regs['mcp_servers.shared-board'], /"shared-board"\]/);
 });
 
 test('names Codex cannot address are sanitized; duplicates are dropped', () => {
@@ -72,8 +72,8 @@ test('a same-named HTTP server in the user profile gets a distinct registration'
 });
 
 test('root dotted keys and quoted headers are recognised', () => {
-  const home = tempHome('mcp_servers.toolsengine.url = "http://x"\n[mcp_servers."lead-comms"]\nurl = "http://y"\n');
-  assert.deepEqual([...codexProfileHttpServers({ CODEX_HOME: home })].sort(), ['lead-comms', 'toolsengine']);
+  const home = tempHome('mcp_servers.toolsengine.url = "http://x"\n[mcp_servers."shared-board"]\nurl = "http://y"\n');
+  assert.deepEqual([...codexProfileHttpServers({ CODEX_HOME: home })].sort(), ['shared-board', 'toolsengine']);
   assert.deepEqual([...codexProfileHttpServers({ CODEX_HOME: path.join(home, 'missing') })], []);
 });
 
@@ -100,14 +100,14 @@ test('the real Codex CLI registers the servers under their bare names', { skip: 
   // The HTTP clash uses a name no local Codex launcher frontend injects on its own, so the check measures
   // Codex itself rather than whatever wrapper happens to be first on PATH.
   const home = tempHome('[mcp_servers.tevault]\ncommand = "/bin/false"\nenabled = false\n\n[mcp_servers.notes]\nurl = "http://127.0.0.1:9/mcp"\n');
-  const args = codexMcpArgs(stdio('computer', 'lead-comms', 'tevault', 'notes'), { CODEX_HOME: home });
+  const args = codexMcpArgs(stdio('computer', 'shared-board', 'tevault', 'notes'), { CODEX_HOME: home });
   const res = spawnSync('codex', [...args, 'mcp', 'list', '--json'], {
     encoding: 'utf8', timeout: 60000, env: { ...process.env, CODEX_HOME: home, TEHARNESS_MCP_CONFIG: path.join(home, 'none.json') },
   });
   assert.equal(res.status, 0, res.stderr);
   const listed = JSON.parse(res.stdout);
   const byName = Object.fromEntries(listed.map((s) => [s.name, s]));
-  for (const name of ['computer', 'lead-comms', 'tevault', 'notes_teharness']) {
+  for (const name of ['computer', 'shared-board', 'tevault', 'notes_teharness']) {
     assert.ok(byName[name], name + ' missing from ' + Object.keys(byName).join(','));
     assert.equal(byName[name].enabled, true, name + ' must be enabled');
   }

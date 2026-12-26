@@ -77,7 +77,7 @@ function liveFixtureState() {
     ...base,
     execMode: 'live-cli',
     teciApiEnabled: false,
-    byoLocal: { enabled: true, url: 'http://127.0.0.1:18100/v1', model: 'local-qwen' },
+    byoLocal: { enabled: true, url: 'http://127.0.0.1:19100/v1', model: 'local-qwen' },
     telemetry: { ...(base.telemetry || {}), byoLocalReachable: true },
     savings: { cliTokensIn: 800_000, cliTokensOut: 400_000 },
     providers: {
@@ -133,7 +133,7 @@ function liveFixtureState() {
     ],
     activeLeadId: 'lead-custom-1',
     customProviders: [
-      { id: 'cp-local', label: 'Local Endpoint', model: 'local-model-1', baseUrl: 'http://127.0.0.1:18100/v1', protocol: 'openai' },
+      { id: 'cp-local', label: 'Local Endpoint', model: 'local-model-1', baseUrl: 'http://127.0.0.1:19100/v1', protocol: 'openai' },
     ],
   };
 }

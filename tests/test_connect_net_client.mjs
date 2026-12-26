@@ -67,11 +67,11 @@ test('two Connect identities never share a service, socket or state', () => {
 });
 
 test('services run the client in userspace mode and quote awkward paths', () => {
-  const layout = { ...netLayout({ stateDir: state(), env, pins }), bin: '/home/a b/$x%y/teharness-net' };
+  const layout = { ...netLayout({ stateDir: state(), env, pins }), bin: '/home/user/a b/$x%y/teharness-net' };
   assert.ok(daemonArgs(layout).includes('--tun=userspace-networking'));
   assert.ok(systemdUnitText(layout).includes(systemdQuote(layout.bin)));
   assert.equal(systemdQuote('a$b%c'), '"a$$b%%c"');
-  assert.match(launchdPlistText({ ...layout, bin: '/Users/a&b/teharness-net' }), /a&amp;b/);
+  assert.match(launchdPlistText({ ...layout, bin: '/Users/user/a&b/teharness-net' }), /a&amp;b/);
   assert.equal(windowsQuote('C:\\a b\\'), '"C:\\a b\\\\"');
   assert.match(windowsTaskScript('install'), /-RunLevel Limited/);
 });

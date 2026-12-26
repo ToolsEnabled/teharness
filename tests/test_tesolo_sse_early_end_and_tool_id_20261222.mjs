@@ -45,7 +45,7 @@ test('premature SSE EOF before output retries in-turn and finishes cleanly', asy
   try {
     const res = await runTesoloTurn({
       protocol: 'openai',
-      baseUrl: 'http://127.0.0.1:18100/v1',
+      baseUrl: 'http://127.0.0.1:19100/v1',
       model: 'test-model',
       prompt: 'Say recovered',
       cwd: tmp,
@@ -69,7 +69,7 @@ test('premature SSE EOF after partial text fails visibly instead of silently suc
   try {
     const res = await runTesoloTurn({
       protocol: 'openai',
-      baseUrl: 'http://127.0.0.1:18100/v1',
+      baseUrl: 'http://127.0.0.1:19100/v1',
       model: 'test-model',
       prompt: 'Write full sentence',
       cwd: tmp,
@@ -102,7 +102,7 @@ test('finish_reason=error retries when pre-output instead of silently finishing'
   try {
     const res = await runTesoloTurn({
       protocol: 'openai',
-      baseUrl: 'http://127.0.0.1:18100/v1',
+      baseUrl: 'http://127.0.0.1:19100/v1',
       model: 'test-model',
       prompt: 'Test error finish_reason',
       cwd: tmp,
@@ -146,7 +146,7 @@ test('empty post-tool reply after prior narration triggers emptyReplyRetries ins
   try {
     const res = await runTesoloTurn({
       protocol: 'openai',
-      baseUrl: 'http://127.0.0.1:18100/v1',
+      baseUrl: 'http://127.0.0.1:19100/v1',
       model: 'test-model',
       prompt: 'Read note.txt',
       cwd: tmp,
@@ -184,7 +184,7 @@ test('parallel tool calls with duplicate server id across distinct index values 
   try {
     const res = await runTesoloTurn({
       protocol: 'openai',
-      baseUrl: 'http://127.0.0.1:18100/v1',
+      baseUrl: 'http://127.0.0.1:19100/v1',
       model: 'test-model',
       prompt: 'Read both files',
       cwd: tmp,

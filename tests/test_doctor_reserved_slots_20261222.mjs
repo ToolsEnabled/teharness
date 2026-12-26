@@ -279,7 +279,7 @@ test('a server that is away is named as that, and a server elsewhere is never as
   let asked = 0;
   const fetchImpl = async () => { asked += 1; return Response.json(answer()); };
   assert.deepEqual(await readDoctorSlots('https://models.example/v1', { fetchImpl }), { state: 'none' });
-  assert.equal((await reserveDoctorSlots('http://10.0.0.5:8000/v1', 1, { fetchImpl })).ok, false);
+  assert.equal((await reserveDoctorSlots('http://198.51.100.5:8000/v1', 1, { fetchImpl })).ok, false);
   assert.equal(asked, 0);
 });
 

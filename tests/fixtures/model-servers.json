@@ -36,7 +36,7 @@
       "title": "our engine behind its proxy with a name of the owner's, and older names of the same model",
       "answers": {
         "/health": { "status": 200, "body": { "ok": true, "model_family": "qwen4-35b", "canonical_model": "house-model-1", "scheduler": { "active_count": 0, "context_length": 131072, "queued_interactive": 0, "queued_bulk": 0, "max_interactive_slots": 8 } } },
-        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "house-model-1", "object": "model", "owned_by": "owner-local", "display_name": "House Model 12.20", "model_family": "qwen4-35b", "context_length": 131072 }, { "id": "qwen4-35b-teq1", "object": "model", "owned_by": "owner-local" }, { "id": "qwen4-35b-community", "object": "model", "owned_by": "owner-local" }] } }
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "house-model-1", "object": "model", "owned_by": "owner-local", "display_name": "House Model 12.20", "model_family": "qwen4-35b", "context_length": 131072 }, { "id": "qwen4-35b-base", "object": "model", "owned_by": "owner-local" }, { "id": "qwen4-35b-community", "object": "model", "owned_by": "owner-local" }] } }
       },
       "reads": { "choice": false, "native": true, "model": "house-model-1", "name": "House Model 12.20", "family": "qwen4-35b", "contextLength": 131072, "slots": 8, "busy": 0 },
       "line": "0/8 slots"
@@ -54,15 +54,15 @@
       "line": "1/4 slots · 3 cached"
     },
     {
-      "id": "teq1-engine",
-      "title": "our engine for TEQ1 quants, started by hand",
+      "id": "tesolo-v3-engine",
+      "title": "our native engine, started by hand",
       "answers": {
         "/health": { "status": 200, "body": { "status": "ok", "runtime": "tesolo-v3", "abi_version": 3 } },
-        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "qwen4-35b-teq1", "object": "model" }] } },
-        "/props": { "status": 200, "body": { "runtime": "tesolo-v3", "model_alias": "qwen4-35b-teq1", "total_slots": 2, "paged_kv": true, "default_generation_settings": { "n_ctx": 131072 } } },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "qwen4-35b-community", "object": "model" }] } },
+        "/props": { "status": 200, "body": { "runtime": "tesolo-v3", "model_alias": "qwen4-35b-community", "total_slots": 2, "paged_kv": true, "default_generation_settings": { "n_ctx": 131072 } } },
         "/slots": { "status": 200, "body": [{ "id": 0, "is_processing": false, "n_ctx": 131072, "cached_tokens": 0 }, { "id": 1, "is_processing": false, "n_ctx": 131072, "cached_tokens": 0 }] }
       },
-      "reads": { "engine": "tesolo", "native": true, "model": "qwen4-35b-teq1", "name": "Qwen4-35B-TEQ1", "contextLength": 131072, "slots": 2, "busy": 0, "cached": 0 },
+      "reads": { "engine": "tesolo", "native": true, "model": "qwen4-35b-community", "name": "Qwen4-35B-Community", "contextLength": 131072, "slots": 2, "busy": 0, "cached": 0 },
       "line": "0/2 slots"
     },
     {

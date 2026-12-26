@@ -1,7 +1,7 @@
 // End-to-end verification suite for TEHarness Unified Instance Manager (2026-12-19):
-// Covers G1 (Unified IM & D165 privacy), G2 (ToolsEnabled GPU Rentals: Nebius + Vast.ai),
+// Covers G1 (Unified IM & privacy boundary), G2 (ToolsEnabled GPU Rentals: Nebius + Vast.ai),
 // G3 (Adversarial Vast.ai Secure Cloud hosting_type===1 && secure_cloud===true gate),
-// G4 (~7 presets/model/card + 1,617-preset Python<->JS physics parity),
+// G4 (~7 presets/model/card + 1,540-preset Python<->JS physics parity),
 // G5 (Easy customization & zero unauthorized hard blockers), G6 (Accurate warnings & live-only pricing),
 // and G8 (Zero paid spend, zero Qwen3/3.5 35B, zero profanity).
 import assert from 'node:assert/strict';
@@ -20,6 +20,7 @@ import {
   CANONICAL_CARDS,
   CANONICAL_MODELS,
   CANONICAL_PRESETS,
+  MODEL_FAMILY_ORDER,
   NESTED_LOCAL_PRESETS_BY_CARD_MODEL,
   evaluateCanonicalConfig,
   estimateInstanceResources,
@@ -40,7 +41,7 @@ import {
 import { createHarnessServer } from '../server/teharness-server.mjs';
 import { readOperatorToken } from '../server/lib/operator-auth.mjs';
 
-test('G1 & G8: public TEHarness IM files contain zero personal data (D165) and zero Qwen3/3.5 35B (D7)', () => {
+test('G1 & G8: public TEHarness IM files contain zero personal data and zero Qwen3/3.5 35B', () => {
   const files = [
     'server/lib/im-physics-engine.mjs',
     'server/lib/im-presets-physics.v1.json',
@@ -50,13 +51,9 @@ test('G1 & G8: public TEHarness IM files contain zero personal data (D165) and z
     'bin/instance-manager-command.mjs',
   ];
   const forbidden = [
-    /\/home\/josh\b/i,
-    /\/home\/j\b/i,
-    /josh-desktop/i,
-    /100\.123\.109\.93/,
-    /te-laptop/i,
-    /JoshMobile/i,
-    /jpinckard/i,
+    /(?:\/home|\/Users)\/(?!user\b|YOU\b)[A-Za-z0-9._-]+/,
+    /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/,
+    /\.ts\.net\b/i,
     /qwen\s*3(?:\.5)?[-\s_:]*35b/i,
   ];
   for (const rel of files) {
@@ -67,10 +64,10 @@ test('G1 & G8: public TEHarness IM files contain zero personal data (D165) and z
   }
 });
 
-test('G4: canonical catalog has 20 cards, 15 models, 1,617 globally unique presets with 100% Py<->JS parity', () => {
+test('G4: canonical catalog has 20 cards, 14 models, 1,540 globally unique presets with 100% Py<->JS parity', () => {
   assert.equal(CANONICAL_CARDS.length, 20);
-  assert.equal(CANONICAL_MODELS.length, 15);
-  assert.equal(CANONICAL_PRESETS.length, 1617);
+  assert.equal(CANONICAL_MODELS.length, 14);
+  assert.equal(CANONICAL_PRESETS.length, 1540);
   const seen = new Set();
   let maxVramDiff = 0;
   let maxRamDiff = 0;
@@ -79,9 +76,9 @@ test('G4: canonical catalog has 20 cards, 15 models, 1,617 globally unique prese
   for (const p of CANONICAL_PRESETS) {
     assert.ok(!seen.has(p.id), `duplicate preset id: ${p.id}`);
     seen.add(p.id);
-    assert.ok(p.settings.output_limit > 0 && p.settings.output_limit < p.settings.ctx, `D74 output_limit on ${p.id}`);
+    assert.ok(p.settings.output_limit > 0 && p.settings.output_limit < p.settings.ctx, `output_limit on ${p.id}`);
     const card = resolveCanonicalCard(p.card_id);
-    assert.equal(p.default_idle_min, card.is_cloud ? 15 : 0, `D41 default idle on ${p.id}`);
+    assert.equal(p.default_idle_min, card.is_cloud ? 15 : 0, `default idle on ${p.id}`);
     const ev = evaluateCanonicalConfig(p.card_id, p.model_id, p.settings, { presetId: p.id });
     maxVramDiff = Math.max(maxVramDiff, Math.abs(ev.memory.vram_peak_gib - p.metrics.vram_peak_gib));
     maxRamDiff = Math.max(maxRamDiff, Math.abs(ev.memory.ram_gib - p.metrics.ram_gib));
@@ -98,7 +95,7 @@ test('G4: canonical catalog has 20 cards, 15 models, 1,617 globally unique prese
 
   // Verify nested 7-preset structure for Local + Colab cards and rental cards
   assert.equal(NESTED_LOCAL_PRESETS_BY_CARD_MODEL.desktop['qwen4-35b'].length, 7);
-  assert.equal(NESTED_LOCAL_PRESETS_BY_CARD_MODEL.desktop['qwen4-35b-teq1'].length, 7);
+  assert.equal(NESTED_LOCAL_PRESETS_BY_CARD_MODEL.desktop['qwen4-35b-base'].length, 7);
   assert.equal(getCanonicalPresetsForCardModel('rental-h100', 'qwen4:35b-a3b').length, 7);
   assert.equal(getCanonicalPresetsForCardModel('vast-rtx5090', 'qwen3.8:27b').length, 7);
   assert.ok(resolveAnyPreset('desktop-qwen4-35b-balanced'), 'canonical preset resolves via resolveAnyPreset');
@@ -335,7 +332,7 @@ process.stderr.write('unexpected ' + JSON.stringify(a)); process.exit(2);
   fs.writeFileSync(mockRunner, `#!${process.execPath}
 const a = process.argv.slice(2);
 if (a[0] === 'status') {
-  console.log(JSON.stringify({ ok: true, desktop: { active: true, healthy: true, port: 18100 }, slots: {} }));
+  console.log(JSON.stringify({ ok: true, desktop: { active: true, healthy: true, port: 19100 }, slots: {} }));
   process.exit(0);
 }
 if (a[0] === 'preflight') {
@@ -343,7 +340,7 @@ if (a[0] === 'preflight') {
   process.exit(0);
 }
 if (a[0] === 'launch') {
-  console.log(JSON.stringify({ ok: true, slot: null, target: 'desktop', endpointUrl: 'http://127.0.0.1:18100/v1', receivedForce: a.includes('--force'), receivedOutputLimit: a.includes('--output-limit') ? a[a.indexOf('--output-limit') + 1] : null }));
+  console.log(JSON.stringify({ ok: true, slot: null, target: 'desktop', endpointUrl: 'http://127.0.0.1:19100/v1', receivedForce: a.includes('--force'), receivedOutputLimit: a.includes('--output-limit') ? a[a.indexOf('--output-limit') + 1] : null }));
   process.exit(0);
 }
 console.log(JSON.stringify({ ok: true }));
@@ -351,7 +348,7 @@ console.log(JSON.stringify({ ok: true }));
   fs.writeFileSync(path.join(stateDir, 'instance-runner.json'), JSON.stringify({
     command: process.execPath,
     argsPrefix: [mockRunner],
-    desktopBaseUrl: 'http://127.0.0.1:18100/v1',
+    desktopBaseUrl: 'http://127.0.0.1:19100/v1',
   }));
 
   const prevMgr = process.env.TEHARNESS_MANAGED_RUNNER;
@@ -445,7 +442,7 @@ console.log(JSON.stringify({ ok: true }));
     });
     assert.equal(badQuote.status, 400);
 
-    // 8. POST /api/instances/launch NEVER returns HARD_OOM_BLOCKED (D158/D5) — warns & launches with --force + --output-limit
+    // 8. POST /api/instances/launch NEVER returns HARD_OOM_BLOCKED — warns & launches with --force + --output-limit
     const launchRes = await (await fetch(`${base}/api/instances/launch`, {
       method: 'POST', headers,
       body: JSON.stringify({
@@ -476,8 +473,8 @@ console.log(JSON.stringify({ ok: true }));
     const { stdout: cliStatTxt } = await execFileAsync(process.execPath, [
       path.join(ROOT, 'bin/teharness.mjs'), 'im', 'status', '--url', base, '--token', tok,
     ]);
-    assert.match(cliStatTxt, /1,617 canonical presets/);
-    assert.match(cliStatTxt, /5 model families/);
+    assert.match(cliStatTxt, /1,540 canonical presets/);
+    assert.match(cliStatTxt, new RegExp(`${MODEL_FAMILY_ORDER.length} model families`));
     assert.doesNotMatch(cliStatTxt, /286 Pareto presets/);
 
     const { stdout: cliPresTxt } = await execFileAsync(process.execPath, [

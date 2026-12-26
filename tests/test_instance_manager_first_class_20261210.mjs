@@ -51,9 +51,9 @@ if (cmd === 'status') {
   const st = readState();
   console.log(JSON.stringify({
     ok: true,
-    desktop: { healthy: true, port: 18100, quant: 'UD-IQ2_XS', preset_id: 'desktop-solo-fp8kv', instance_slots: 1 },
+    desktop: { healthy: true, port: 19100, quant: 'UD-IQ2_XS', preset_id: 'desktop-solo-fp8kv', instance_slots: 1 },
     slots: {
-      '1': st.slots['1'] || { slot: 1, port: 18110, active: false },
+      '1': st.slots['1'] || { slot: 1, port: 19110, active: false },
       '2': st.slots['2'] || { slot: 2, port: 18111, active: false },
     },
     colab_pricing: {
@@ -99,7 +99,7 @@ if (cmd === 'status') {
   if (slotNum) {
     st.slots[String(slotNum)] = {
       slot: slotNum,
-      port: 18109 + slotNum,
+      port: 19109 + slotNum,
       active: true,
       healthy: true,
       target,
@@ -108,7 +108,7 @@ if (cmd === 'status') {
       preset_id: presetId,
       quant,
       ctx,
-      endpoint_url: 'http://127.0.0.1:' + (18109 + slotNum) + '/v1',
+      endpoint_url: 'http://127.0.0.1:' + (19109 + slotNum) + '/v1',
     };
     writeState(st);
   }
@@ -118,7 +118,7 @@ if (cmd === 'status') {
     slot: slotNum,
     modelFamily: mf,
     modelId: mf === 'qwen3.8-flash-next' ? 'qwen3.8-flash-next' : 'qwen4-35b-community',
-    endpointUrl: slotNum ? ('http://127.0.0.1:' + (18109 + slotNum) + '/v1') : 'http://127.0.0.1:18100/v1',
+    endpointUrl: slotNum ? ('http://127.0.0.1:' + (19109 + slotNum) + '/v1') : 'http://127.0.0.1:19100/v1',
     colab_slots: st.slots,
   }));
 } else if (cmd === 'race') {
@@ -126,7 +126,7 @@ if (cmd === 'status') {
   const targets = (argVal('--targets', 'g4,a100,h100') || 'g4').split(',');
   const winner = targets[0] || 'g4';
   const slotNum = argVal('--slot', 'auto') === '2' ? 2 : 1;
-  st.slots[String(slotNum)] = { slot: slotNum, port: 18109 + slotNum, active: true, allocated_only: true, target: winner };
+  st.slots[String(slotNum)] = { slot: slotNum, port: 19109 + slotNum, active: true, allocated_only: true, target: winner };
   writeState(st);
   console.log(JSON.stringify({
     ok: true,
@@ -134,12 +134,12 @@ if (cmd === 'status') {
     target: winner,
     slot: slotNum,
     allocated_only: true,
-    endpointUrl: 'http://127.0.0.1:' + (18109 + slotNum) + '/v1',
+    endpointUrl: 'http://127.0.0.1:' + (19109 + slotNum) + '/v1',
     slots: st.slots,
   }));
 } else if (cmd === 'attach') {
   const slotNum = Number(argVal('--slot', '1')) || 1;
-  console.log(JSON.stringify({ ok: true, attached: true, slot: slotNum, endpointUrl: 'http://127.0.0.1:' + (18109 + slotNum) + '/v1' }));
+  console.log(JSON.stringify({ ok: true, attached: true, slot: slotNum, endpointUrl: 'http://127.0.0.1:' + (19109 + slotNum) + '/v1' }));
 } else if (cmd === 'detach') {
   const slotNum = Number(argVal('--slot', '1')) || 1;
   console.log(JSON.stringify({ ok: true, detached: true, slot: slotNum }));
@@ -209,8 +209,8 @@ test('First-class REST API: /catalog (286 presets), /pricing, /launch (spawn/bin
     command: process.execPath,
     argsPrefix: [scriptPath],
     accountLabel: 'test-cloud',
-    desktopBaseUrl: 'http://127.0.0.1:18100/v1',
-    colabBaseUrl: 'http://127.0.0.1:18110/v1',
+    desktopBaseUrl: 'http://127.0.0.1:19100/v1',
+    colabBaseUrl: 'http://127.0.0.1:19110/v1',
     colabBaseUrl2: 'http://127.0.0.1:18111/v1',
   }));
   const srv = createHarnessServer({ stateDir, port: 0, host: '127.0.0.1', execMode: 'preview', probeVersionsOnStart: false, attachConnectors: false, quiet: true });

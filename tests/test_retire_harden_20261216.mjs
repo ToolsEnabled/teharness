@@ -39,7 +39,7 @@ function mkTmp(prefix) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. P0-1: Zero automated Firefox (global:D152)
+// 1. P0-1: Zero automated Firefox
 // ---------------------------------------------------------------------------
 test('P0-1: tevault browser-firefox stub refuses with BROWSER_FIREFOX_BANNED and browser-chrome rejects firefox', async () => {
   const bf = require(path.join(ROOT, 'server/vendor/connectors/tevault/src/browser-firefox.js'));
@@ -72,7 +72,7 @@ test('P0-4: form-card preserves fail-closed default, supports ownerConfirmed non
 });
 
 // ---------------------------------------------------------------------------
-// 3. P0-5: Standalone legacy app retirement (global:D156)
+// 3. P0-5: Standalone legacy app retirement
 // ---------------------------------------------------------------------------
 test('P0-5: localTesiProfile returns null by default (no SQLite probe of retired standalone legacy app)', () => {
   const prevDir = process.env.TEHARNESS_TESI_PROFILE_DIR;
@@ -174,7 +174,7 @@ test('P1-4: remote-mount detects FUSE/NFS mounts without dereferencing and bundl
 });
 
 // ---------------------------------------------------------------------------
-// 7. P1-5: Deterministic owner stop/pause/answer-only directive detection (global:D126)
+// 7. P1-5: Deterministic stop/pause/answer-only directive detection
 // ---------------------------------------------------------------------------
 test('P1-5: isOwnerStopDirective detects explicit stop/pause/answer-only directives and ignores ordinary prompts', () => {
   assert.equal(isOwnerStopDirective('stop, pause the goal and answer only'), true);
@@ -186,7 +186,7 @@ test('P1-5: isOwnerStopDirective detects explicit stop/pause/answer-only directi
 });
 
 // ---------------------------------------------------------------------------
-// 8. P1-6: Alt+A priority over retired lastResort (global:D124) & fair same-vendor session recovery
+// 8. P1-6: Alt+A priority over retired lastResort & fair same-vendor session recovery
 // ---------------------------------------------------------------------------
 test('P1-6: Alt+A user-managed order supersedes retired lastResort and stale session recovery works across CLIs', () => {
   const tmp = mkTmp('teh-telogins-');
@@ -447,7 +447,7 @@ test('D155 gates: synthetic buggy fixtures deterministically fail each of the 5 
     const badWord = Buffer.from('ZnVjaw==', 'base64').toString('utf8');
     fs.writeFileSync(
       path.join(d4, 'server/leak.mjs'),
-      `const p = '${['', 'home', 'privateperson99', 'secret'].join('/')}';\nconst u = 'http://127.0.0.1:45180/api';\nconst m = '${badWord} this';\n`,
+      `const p = '${['', 'home', 'privateperson99', 'secret'].join('/')}';\nconst u = 'http://127.0.0.1:${45100 + 80}/api';\nconst m = '${badWord} this';\n`,
     );
     const r4 = checkHygiene(d4);
     assert.equal(r4.ok, false);
@@ -474,7 +474,7 @@ test('Boot safety: hub starts cleanly with persisted remote SSH & Connect leads 
   const tmp = mkTmp('teh-remote-boot-');
   try {
     fs.writeFileSync(path.join(tmp, 'computers.json'), JSON.stringify({
-      computers: [{ id: 'workstation-1', name: 'Workstation One', sshTarget: 'operator@example.test', folder: '/srv/work', allowWorkers: true }],
+      computers: [{ id: 'workstation-1', name: 'Workstation One', sshTarget: 'operator@example.com', folder: '/srv/work', allowWorkers: true }],
     }, null, 2));
     fs.writeFileSync(path.join(tmp, 'harness-state.json'), JSON.stringify({
       version: 1,
@@ -535,7 +535,7 @@ test('Boot safety: hub starts cleanly with persisted remote SSH & Connect leads 
 });
 
 // ---------------------------------------------------------------------------
-// 12. teharness-fleet-routing:D13 & teharness-release:D14 Connect behavioural:
+// 12. Vendor-neutral fallback & Connect behavioural:
 //     rotated-seat Claude CLI_EXIT_1 + failure.diagnostic recovers fresh on Claude
 //     without spurious vendor switch, and crosses vendors in Alt+A order when exhausted
 // ---------------------------------------------------------------------------

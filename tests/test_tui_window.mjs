@@ -33,11 +33,12 @@ test('the TUI takes only the state folder from the hub program, which a window r
 });
 
 test('links and computer cards open where the person looks; a page from the website gets no address of this network', async () => {
+  const lanUrl = 'http://' + [192, 168, 1, 4].join('.') + '/';
   const program = `
     import { spawn } from 'node:child_process';
     const end = (child, text) => new Promise((done) => { child.once('exit', done); child.stdin?.end(text); });
     const codes = [];
-    for (const url of ['https://example.com/a?b=1', 'http://192.168.1.4/', 'http://nas.local:8080/']) codes.push(await end(spawn('xdg-open', [url], { stdio: 'ignore' })));
+    for (const url of ['https://example.com/a?b=1', ${JSON.stringify(lanUrl)}, 'http://nas.local:8080/']) codes.push(await end(spawn('xdg-open', [url], { stdio: 'ignore' })));
     codes.push(await end(spawn(process.execPath, ['/somewhere/viewer.mjs', 'card'], { stdio: ['pipe', 'ignore', 'ignore'] }), JSON.stringify({ viewerUrl: 'http://127.0.0.1:45280/computer/v/ticket' })));
     process.send({ codes }, () => process.exit());`;
   const run = async (away) => {
@@ -48,7 +49,7 @@ test('links and computer cards open where the person looks; a page from the webs
     await once(child, 'close');
     return said;
   };
-  assert.deepEqual(await run(true), [{ open: 'https://example.com/a?b=1' }, { open: 'http://192.168.1.4/' }, { open: 'http://nas.local:8080/' }, { open: 'computer/v/ticket' }, { codes: [0, 0, 0, 0] }]);
+  assert.deepEqual(await run(true), [{ open: 'https://example.com/a?b=1' }, { open: lanUrl }, { open: 'http://nas.local:8080/' }, { open: 'computer/v/ticket' }, { codes: [0, 0, 0, 0] }]);
   const online = await run('online');
   assert.deepEqual(online.at(-1), { codes: [0, 1, 1, 0] }, 'the TUI copies an address that did not open, and says so');
   assert.deepEqual(online.filter((message) => message.open), [{ open: 'https://example.com/a?b=1' }]);

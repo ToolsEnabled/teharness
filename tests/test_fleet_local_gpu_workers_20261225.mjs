@@ -49,7 +49,7 @@ test('1. ensureLocalGpuFleetConnection seals loopback, reuses existing match, re
   const refused = ensureLocalGpuFleetConnection({
     fleetStateRoot: tmp,
     fleetCliPath: FLEET_CLI,
-    endpointUrl: 'http://192.168.1.50:18299/v1',
+    endpointUrl: 'http://198.51.100.50:19299/v1',
     model: 'muse-glimmer-1.5',
   });
   assert.equal(refused, null);
@@ -58,13 +58,13 @@ test('1. ensureLocalGpuFleetConnection seals loopback, reuses existing match, re
   const created = ensureLocalGpuFleetConnection({
     fleetStateRoot: tmp,
     fleetCliPath: FLEET_CLI,
-    endpointUrl: 'http://127.0.0.1:18299/v1',
+    endpointUrl: 'http://127.0.0.1:19299/v1',
     model: 'muse-glimmer-1.5',
   });
   assert.ok(created);
-  assert.equal(created.name, 'local-gpu-18299');
+  assert.equal(created.name, 'local-gpu-19299');
   assert.equal(created.reused, false);
-  assert.equal(created.endpoint, 'http://127.0.0.1:18299/v1/chat/completions');
+  assert.equal(created.endpoint, 'http://127.0.0.1:19299/v1/chat/completions');
 
   // Verify operator seal passes assertHostConnectionAuthority
   const rows = connMod.readConnections({ stateRoot: capRoot });
@@ -75,10 +75,10 @@ test('1. ensureLocalGpuFleetConnection seals loopback, reuses existing match, re
   const reused = ensureLocalGpuFleetConnection({
     fleetStateRoot: tmp,
     fleetCliPath: FLEET_CLI,
-    endpointUrl: 'http://127.0.0.1:18299/v1',
+    endpointUrl: 'http://127.0.0.1:19299/v1',
     model: 'muse-glimmer-1.5',
   });
-  assert.equal(reused.name, 'local-gpu-18299');
+  assert.equal(reused.name, 'local-gpu-19299');
   assert.equal(reused.reused, true);
 });
 
@@ -89,7 +89,7 @@ test('2. applyAttachModelPolicy stamps local GPU & blocks frontier escalation; l
   connMod.connectionCommand([
     'add', 'hpcc-ada6000-glimmer',
     '--transport', 'openai-chat',
-    '--endpoint', 'http://127.0.0.1:18299/v1/chat/completions',
+    '--endpoint', 'http://127.0.0.1:19299/v1/chat/completions',
     '--model', 'muse-glimmer-1.5',
     '--source', 'local',
     '--auth', 'none',
@@ -119,7 +119,7 @@ test('2. applyAttachModelPolicy stamps local GPU & blocks frontier escalation; l
   const line = `${JSON.stringify(req)}\n`;
   const localOut = hubMod.applyAttachModelPolicy(line, structuredClone(req), tmp, {
     TEHARNESS_MODEL_POLICY: 'local',
-    TEHARNESS_LOCAL_GPU_ENDPOINT: 'http://127.0.0.1:18299/v1',
+    TEHARNESS_LOCAL_GPU_ENDPOINT: 'http://127.0.0.1:19299/v1',
     TEHARNESS_LOCAL_GPU_MODEL: 'muse-glimmer-1.5',
   });
   assert.equal(localOut.parsed.params.arguments.contract.modelPolicy, 'local');
@@ -152,7 +152,7 @@ test('3. fleet-v5-computers + selector enforce strict local-only selection and p
   };
 
   const makeSnapshots = (includeLocal) => async () => [{
-    id: 'telaptop',
+    id: 'workstation-1',
     runtimeRevision: 'fleet@6.0.0',
     choices: {
       codex: {
@@ -185,12 +185,12 @@ test('3. fleet-v5-computers + selector enforce strict local-only selection and p
             },
           },
         },
-        'local-gpu-18100': {
+        'local-gpu-19100': {
           state: 'listed',
           reason: null,
           rows: {
-            'local-gpu-18100/qwen4-35b': {
-              provider: 'local-gpu-18100',
+            'local-gpu-19100/qwen4-35b': {
+              provider: 'local-gpu-19100',
               model: 'qwen4-35b',
               listed: true,
               adapter: 'model-api',
@@ -217,7 +217,7 @@ test('3. fleet-v5-computers + selector enforce strict local-only selection and p
   const resolver = computersMod.createFleetV5ComputerResolver({
     env: baseEnv,
     host: stubHost,
-    computerId: 'telaptop',
+    computerId: 'workstation-1',
     runtimeRevision: 'fleet@6.0.0',
     discoverSnapshots: makeSnapshots(true),
     automaticModelSelection: true,
@@ -249,7 +249,7 @@ test('3. fleet-v5-computers + selector enforce strict local-only selection and p
   // resolveComputerRequest builds tier=model-<provider> with no effort
   const catalog = computersMod.buildComputerCatalog(await makeSnapshots(true)());
   const resolved = computersMod.resolveComputerRequest(catalog, {
-    computerId: 'telaptop',
+    computerId: 'workstation-1',
     provider: 'hpcc-ada6000-glimmer',
     model: 'muse-glimmer-1.5',
   });
@@ -262,7 +262,7 @@ test('3. fleet-v5-computers + selector enforce strict local-only selection and p
   const noLocalResolver = computersMod.createFleetV5ComputerResolver({
     env: baseEnv,
     host: stubHost,
-    computerId: 'telaptop',
+    computerId: 'workstation-1',
     runtimeRevision: 'fleet@6.0.0',
     discoverSnapshots: makeSnapshots(false),
     automaticModelSelection: true,

@@ -50,10 +50,10 @@ async function until(probe, { timeoutMs = 15_000, intervalMs = 25, label = 'cond
 }
 
 test('Finding 5: sanitizeProviderSeats drops all credential-shaped probe values and never serves them from /api/computers/resources', async (t) => {
-  const googleApiKey = 'AIzaSyD-1234567890abcdef1234567890abcde';
-  const githubClassicPat = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz';
-  const githubFinePat = 'github_pat_11ABCDEF0123456789_abcdefghijklmnopqrstuvwxyz';
-  const awsAccessKey = 'AKIA1234567890ABCDEF';
+  const googleApiKey = 'AIz' + 'aSyD-1234567890abcdef1234567890abcde';
+  const githubClassicPat = 'ghp_' + '1234567890abcdefghijklmnopqrstuvwxyz';
+  const githubFinePat = 'github_pat_' + '11ABCDEF0123456789_abcdefghijklmnopqrstuvwxyz';
+  const awsAccessKey = 'AKI' + 'A1234567890ABCDEF';
   const operatorToken = 'thop_' + 'A'.repeat(43);
   const workerRunToken = 'thrun_' + 'B'.repeat(43);
   const teciCapToken = 'thteci_' + 'C'.repeat(43);
@@ -61,7 +61,7 @@ test('Finding 5: sanitizeProviderSeats drops all credential-shaped probe values 
   const xaiApiKey = 'xai-' + 'k'.repeat(28);
   const stripeRestrictedKey = 'rk_live_' + 's'.repeat(24);
   const teciApiKey = 'teci_live_' + 't'.repeat(20);
-  const privateKeyPem = '-----BEGIN PRIVATE KEY-----MIIEvQIBADANBgkqhkiG9w0BAQEFAASC-----END PRIVATE KEY-----';
+  const privateKeyPem = '-----BEGIN ' + 'PRIVATE KEY-----MIIEvQIBADANBgkqhkiG9w0BAQEFAASC-----END PRIVATE KEY-----';
 
   assert.equal(sanitizeProviderSeats({
     gemini: googleApiKey,

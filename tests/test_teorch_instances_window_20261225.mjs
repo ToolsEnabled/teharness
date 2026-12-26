@@ -74,8 +74,8 @@ test('TE Orch joins no GPU that other leads use', async (t) => {
 test('a TE Orch lead set up on one GPU asks TE Orch only about that GPU', async () => {
   const asked = [];
   const rows = [
-    { model: 'glimmer-on-a', baseUrl: 'http://127.0.0.1:18110/v1', efforts: ['high'], maxContextTokens: 65536, freeSlots: 8 },
-    { model: 'glimmer-on-b', baseUrl: 'http://127.0.0.1:18299', efforts: ['high'], maxContextTokens: 65536, freeSlots: 40 },
+    { model: 'glimmer-on-a', baseUrl: 'http://127.0.0.1:19110/v1', efforts: ['high'], maxContextTokens: 65536, freeSlots: 8 },
+    { model: 'glimmer-on-b', baseUrl: 'http://127.0.0.1:19299', efforts: ['high'], maxContextTokens: 65536, freeSlots: 40 },
   ];
   const orch = createLeadOrchestrator({
     teloginsStore: { getApiKey: () => null, getApiUrl: () => '', isTeciApiEnabled: () => false, pickCliAccount: () => ({ known: false }) },
@@ -87,11 +87,11 @@ test('a TE Orch lead set up on one GPU asks TE Orch only about that GPU', async 
   assert.equal(orch.available('local', { modelPolicy: 'local' }).length, 2);
   const lead = {
     computerId: 'local', provider: 'custom', model: 'glimmer-on-a', effort: 'high',
-    te: { v: 1, kind: 'orch', effort: 'high', modelPolicy: 'local', session: {}, gpu: { endpointUrl: 'http://127.0.0.1:18110/v1' } },
+    te: { v: 1, kind: 'orch', effort: 'high', modelPolicy: 'local', session: {}, gpu: { endpointUrl: 'http://127.0.0.1:19110/v1' } },
   };
   const d = await orch.beforeTurn(lead, { text: 'Read the brief', mode: 'READ', effort: 'high' });
-  assert.ok(asked.some((o) => o.pin === 'http://127.0.0.1:18110/v1' && !o.room), JSON.stringify(asked));
-  assert.ok(asked.some((o) => o.room && o.pin === 'http://127.0.0.1:18110/v1'), JSON.stringify(asked));
+  assert.ok(asked.some((o) => o.pin === 'http://127.0.0.1:19110/v1' && !o.room), JSON.stringify(asked));
+  assert.ok(asked.some((o) => o.room && o.pin === 'http://127.0.0.1:19110/v1'), JSON.stringify(asked));
   assert.notEqual(d.action, 'move', JSON.stringify(d));
 });
 

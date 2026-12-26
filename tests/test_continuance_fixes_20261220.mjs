@@ -378,7 +378,7 @@ test('4. runTesoloTurn nudges local model instead of exiting empty after tool ca
   };
 
   const res = await runTesoloTurn({
-    baseUrl: 'http://127.0.0.1:18099/v1',
+    baseUrl: 'http://127.0.0.1:19099/v1',
     protocol: 'openai',
     model: 'qwen-personal-1',
     prompt: 'List files in the workspace and report.',

@@ -184,7 +184,7 @@ test('runTesoloTurn cleanly omits/disables spawn_subagent when maxConcurrentSuba
   };
   const res = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
     model: 'qwen4-35b-community',
     prompt: 'Hello solo',
     cwd: process.cwd(),
@@ -465,8 +465,8 @@ if (sub === 'launch') {
     JSON.stringify({
       command: fakeRunner,
       accountLabel: 'test-account',
-      desktopBaseUrl: 'http://127.0.0.1:18100/v1',
-      colabBaseUrl: 'http://127.0.0.1:18110/v1',
+      desktopBaseUrl: 'http://127.0.0.1:19100/v1',
+      colabBaseUrl: 'http://127.0.0.1:19110/v1',
     }),
     { mode: 0o600 },
   );
@@ -548,7 +548,7 @@ test('Per-Lead GPU binding + 8-slot Colab pool (slot n on :18109+n) + same-GPU r
   const pool = normalizeRunnerSlots({
     desktop: { healthy: true },
     slots: {
-      1: { active: true, healthy: true, target: 'g4', gpu: 'RTX PRO 6000', quant: 'UD-Q6_K_XL', port: 18110 },
+      1: { active: true, healthy: true, target: 'g4', gpu: 'RTX PRO 6000', quant: 'UD-Q6_K_XL', port: 19110 },
       2: { active: true, healthy: true, target: 'l4', gpu: 'L4', quant: 'UD-IQ4_XS', port: 18111 },
     },
     community: { version: 'qwen4-community-v2.1+test', adapter_count: 6, quant_agnostic_verified: true },
@@ -622,7 +622,7 @@ if (sub === 'status') {
     colab_auth: { authenticated: true, balance_cu: 800 },
     community: { version: 'qwen4-community-v2.1+fake', adapter_count: 6, quant_agnostic_verified: true },
     slots: {
-      1: st[1] ? { active: true, healthy: true, ...st[1], port: 18110, endpoint_url: urls[1] } : { active: false, healthy: false, port: 18110 },
+      1: st[1] ? { active: true, healthy: true, ...st[1], port: 19110, endpoint_url: urls[1] } : { active: false, healthy: false, port: 19110 },
       2: st[2] ? { active: true, healthy: true, ...st[2], port: 18111, endpoint_url: urls[2] } : { active: false, healthy: false, port: 18111 },
     },
   }));
@@ -717,7 +717,7 @@ console.log(JSON.stringify({ ok: true }));
     const leadB = await mkLead('Lead B L4');
     const leadC = await mkLead('Lead C Desktop');
 
-    // Launch Lead A on G4 -> Slot 1 (:18110)
+    // Launch Lead A on G4 -> Slot 1 (:19110)
     const rA1 = await (await localFetch(`${base}/api/instances/launch`, {
       method: 'POST', headers,
       body: JSON.stringify({ leadId: leadA.id, presetId: 'g4-squad-4', slot: 'auto' }),
@@ -728,7 +728,7 @@ console.log(JSON.stringify({ ok: true }));
     assert.equal(rA1.endpointUrl, mockSlot1.url);
     assert.equal(rA1.leadInstance.slot, 1);
 
-    // Launch Lead B on L4 -> auto picks Slot 2 (:18111), leaving Lead A on Slot 1!
+    // Launch Lead B on L4 -> auto picks Slot 2 (:19111), leaving Lead A on Slot 1!
     const rB1 = await (await localFetch(`${base}/api/instances/launch`, {
       method: 'POST', headers,
       body: JSON.stringify({ leadId: leadB.id, presetId: 'l4-balanced-4bit', slot: 'auto' }),
@@ -836,7 +836,7 @@ test('Never-stall Qwen4 no-think compaction sends verified #128 payload, accepts
   const convStop = makeBigConv();
   const resStop = await compactConversationWithNeverStallSummary(convStop, {
     protocol: 'openai',
-    endpoint: 'http://127.0.0.1:18100/v1/chat/completions',
+    endpoint: 'http://127.0.0.1:19100/v1/chat/completions',
     model: 'qwen4-35b-community',
     thresholdChars: 4000,
     keepRecent: 2,
@@ -865,7 +865,7 @@ test('Never-stall Qwen4 no-think compaction sends verified #128 payload, accepts
   const partialSummary = 'Goal: ship Qwen4 compaction hardening. Completed edits in server/lib/openai-agent-harness.mjs and verified all unit tests pass cleanly with zero regressions across Desktop 64K and Colab 256K.';
   const resPartial = await compactConversationWithNeverStallSummary(convPartial, {
     protocol: 'openai',
-    endpoint: 'http://127.0.0.1:18100/v1/chat/completions',
+    endpoint: 'http://127.0.0.1:19100/v1/chat/completions',
     model: 'qwen4-35b-community',
     thresholdChars: 4000,
     keepRecent: 2,
@@ -884,7 +884,7 @@ test('Never-stall Qwen4 no-think compaction sends verified #128 payload, accepts
   const convErr = makeBigConv();
   const resErr = await compactConversationWithNeverStallSummary(convErr, {
     protocol: 'openai',
-    endpoint: 'http://127.0.0.1:18100/v1/chat/completions',
+    endpoint: 'http://127.0.0.1:19100/v1/chat/completions',
     model: 'qwen4-35b-community',
     thresholdChars: 4000,
     keepRecent: 2,
@@ -904,7 +904,7 @@ test('Never-stall Qwen4 no-think compaction sends verified #128 payload, accepts
   const seenBodies = [];
   const turnRes = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
     model: 'qwen4-35b-community',
     prompt: 'Continue work',
     historyMessages: [
@@ -963,7 +963,7 @@ const getFlag = (n, d = null) => { const i = args.indexOf(n); return i >= 0 && i
 if (sub === 'launch') {
   const target = getFlag('--target', 'desktop');
   const slot = target === 'desktop' ? null : (getFlag('--slot', '1') === '2' ? 2 : 1);
-  console.log(JSON.stringify({ ok: true, target, slot, endpoint_url: slot === 2 ? 'http://127.0.0.1:18111/v1' : (slot === 1 ? 'http://127.0.0.1:18110/v1' : 'http://127.0.0.1:18100/v1') }));
+  console.log(JSON.stringify({ ok: true, target, slot, endpoint_url: slot === 2 ? 'http://127.0.0.1:19111/v1' : (slot === 1 ? 'http://127.0.0.1:19110/v1' : 'http://127.0.0.1:19100/v1') }));
   process.exit(0);
 }
 if (sub === 'detach') {
@@ -983,9 +983,9 @@ console.log(JSON.stringify({ ok: true }));
     JSON.stringify({
       command: fakeRunner,
       accountLabel: 'end-test',
-      desktopBaseUrl: 'http://127.0.0.1:18100/v1',
-      colabBaseUrl: 'http://127.0.0.1:18110/v1',
-      colabBaseUrl2: 'http://127.0.0.1:18111/v1',
+      desktopBaseUrl: 'http://127.0.0.1:19100/v1',
+      colabBaseUrl: 'http://127.0.0.1:19110/v1',
+      colabBaseUrl2: 'http://127.0.0.1:19111/v1',
     }),
     { mode: 0o600 },
   );
@@ -1183,7 +1183,7 @@ test('HTTP 400 context_length_exceeded triggers emergency recent-tail shrink + c
   let summaryCalls = 0;
   const turnRes = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
     model: 'qwen4-35b-community',
     prompt: `Recent giant user paste: ${'A'.repeat(18_000)} END_PASTE`,
     historyMessages: [
@@ -1382,13 +1382,13 @@ test('Generic /colab-account REST API, bridge forwarding, arg parsing, validatio
     mode: 'auto',
     effective_profile: 'acct-b',
     accounts: [
-      { key: 'acct-a', account: 'user-a@example.test', authenticated: true, balance_cu: 500.5, active_assignments: 2, max_assignments: 2, sessions: ['s1', 's2'] },
-      { key: 'acct-b', account: 'user-b@example.test', authenticated: true, balance_cu: 120.0, active_assignments: 0, max_assignments: 2, sessions: [] },
+      { key: 'acct-a', account: 'user-a@example.com', authenticated: true, balance_cu: 500.5, active_assignments: 2, max_assignments: 2, sessions: ['s1', 's2'] },
+      { key: 'acct-b', account: 'user-b@example.com', authenticated: true, balance_cu: 120.0, active_assignments: 0, max_assignments: 2, sessions: [] },
     ],
   });
   assert.match(summaryTxt, /mode=auto → acct-b/);
-  assert.match(summaryTxt, /\*acct-b \(user-b@example\.test\): 120\.0 CU, 0\/2 GPUs on/);
-  assert.match(summaryTxt, /acct-a \(user-a@example\.test\): 500\.5 CU, 2\/2 GPUs on \[s1, s2\]/);
+  assert.match(summaryTxt, /\*acct-b \(user-b@example\.com\): 120\.0 CU, 0\/2 GPUs on/);
+  assert.match(summaryTxt, /acct-a \(user-a@example\.com\): 500\.5 CU, 2\/2 GPUs on \[s1, s2\]/);
 
   // 2. Unconfigured bridge returns graceful configured:false on GET and 400 RUNNER_UNCONFIGURED on POST
   const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-acct-unconf-'));
@@ -1456,8 +1456,8 @@ function makeStatus(extra = {}) {
     mode: st.mode,
     effective_profile: eff,
     accounts: [
-      { key: 'acct-a', account: 'user-a@example.test', authenticated: true, balance_cu: 400.0, active_assignments: st.sessionsA.length, max_assignments: 2, sessions: st.sessionsA },
-      { key: 'acct-b', account: 'user-b@example.test', authenticated: true, balance_cu: 150.0, active_assignments: 0, max_assignments: 2, sessions: [] },
+      { key: 'acct-a', account: 'user-a@example.com', authenticated: true, balance_cu: 400.0, active_assignments: st.sessionsA.length, max_assignments: 2, sessions: st.sessionsA },
+      { key: 'acct-b', account: 'user-b@example.com', authenticated: true, balance_cu: 150.0, active_assignments: 0, max_assignments: 2, sessions: [] },
     ],
     ...extra,
   };
@@ -1542,7 +1542,7 @@ if (cmd === 'account-status') {
   const sumFree = extractCloudAccountSummary({
     profile_mode: 'acct-b',
     profile: 'acct-b',
-    account: 'user-b@example.test',
+    account: 'user-b@example.com',
     authenticated: true,
     balance_cu: 368.54,
     active_assignments: 0,
