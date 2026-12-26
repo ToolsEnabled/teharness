@@ -856,14 +856,19 @@ if (cmd === 'attach') {
   assert.ok(String(popGpu.json.launchCommand || '').includes('unset TESOLO_WINDOW_PID'), 'Popout launchCommand must clear inherited window PIDs before adoption');
   assert.notEqual(winRec.model, 'qwen-personal-1', 'Must not hardcode personal model fallback');
 
-  // Verify resolveTesoloExecutable checks current/tesolo_native.py before legacy tesolo_native.py
+  // Verify resolveTesoloExecutable prefers bundled bin/tesolo.mjs by default, and checks
+  // current/tesolo_native.py before legacy tesolo_native.py when TEHARNESS_USE_EXTERNAL_TESOLO=1
   const fakeHome = makeTempDir(t, 'tesolo-exe-home-');
   const curPy = path.join(fakeHome, '.local', 'share', 'tesolo', 'current', 'tesolo_native.py');
   const legPy = path.join(fakeHome, '.local', 'share', 'tesolo', 'tesolo_native.py');
   fs.mkdirSync(path.dirname(curPy), { recursive: true });
   fs.writeFileSync(curPy, '# current\n');
   fs.writeFileSync(legPy, '# legacy\n');
-  const resolvedExe = resolveTesoloExecutable({ HOME: fakeHome, PATH: '' });
+  const bundledTesoloBin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'tesolo.mjs');
+  const bundledExe = resolveTesoloExecutable({ HOME: fakeHome, PATH: '' });
+  assert.equal(bundledExe.command, process.execPath);
+  assert.deepEqual(bundledExe.prefixArgs, [bundledTesoloBin]);
+  const resolvedExe = resolveTesoloExecutable({ HOME: fakeHome, PATH: '', TEHARNESS_USE_EXTERNAL_TESOLO: '1' });
   assert.match(resolvedExe.command, /(?:^|[\\/])python3?(?:\.exe)?$/i);
   assert.deepEqual(resolvedExe.prefixArgs, ['-EsB', curPy]);
 
