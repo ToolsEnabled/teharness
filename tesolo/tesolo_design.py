@@ -1869,6 +1869,105 @@ def pane_width(cols, most):
     return max(12, cols if in_host() else min(cols - 2, most))
 
 
+EXT_THEMES = {
+    "dark": dict(
+        edge="#2A3248", track="#364059", key_bg="#1C2130", key_sel_bg="#273D66",
+        pill_good="#0D2E25", pill_warn="#332512", pill_bad="#381620",
+        pill_blue="#142544", pill_teal="#0E2C30", pill_pink="#32182A",
+        pill_purple="#221C3A", pill_dim="#181C27",
+        match_bg="#193764", match_fg="#8CC4FF",
+        scroll_track="#2D354A", scroll_thumb="#70ACFF",
+        grad_cobalt=((92, 162, 255), (87, 222, 200), (72, 224, 158)),
+        grad_thermal=((92, 162, 255), (255, 192, 99), (255, 114, 135)),
+        grad_ram=((183, 160, 255), (255, 192, 99), (255, 114, 135)),
+        grad_evict=((72, 224, 158), (255, 192, 99), (255, 114, 135)),
+        grad_warn=((255, 192, 99), (255, 154, 86), (255, 114, 135)),
+        grad_bad=((255, 128, 146), (255, 92, 116), (242, 68, 96)),
+    ),
+    "light": dict(
+        edge="#B7C6DA", track="#C4D0E1", key_bg="#DCE5F2", key_sel_bg="#C3DAFC",
+        pill_good="#D4F4E7", pill_warn="#FEEFCE", pill_bad="#FDE0E7",
+        pill_blue="#DCEAFF", pill_teal="#D4F0ED", pill_pink="#FCE0EF",
+        pill_purple="#EAE1FD", pill_dim="#E7EEF6",
+        match_bg="#C6DFFF", match_fg="#1248A8",
+        scroll_track="#C6D2E3", scroll_thumb="#1854BB",
+        grad_cobalt=((24, 84, 187), (0, 109, 104), (16, 101, 64)),
+        grad_thermal=((24, 84, 187), (178, 92, 8), (180, 31, 63)),
+        grad_ram=((101, 64, 177), (178, 92, 8), (180, 31, 63)),
+        grad_evict=((16, 101, 64), (178, 92, 8), (180, 31, 63)),
+        grad_warn=((164, 92, 10), (178, 72, 18), (180, 31, 63)),
+        grad_bad=((180, 31, 63), (164, 24, 52), (146, 18, 44)),
+    ),
+}
+METER_SUB = (" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█")
+SPARK_L = (0x40, 0x04, 0x02, 0x01)
+SPARK_R = (0x80, 0x20, 0x10, 0x08)
+SPARK_INV_L = (0x01, 0x02, 0x04, 0x40)
+SPARK_INV_R = (0x08, 0x10, 0x20, 0x80)
+
+
+def _lerp_rgb(a, b, t):
+    k = max(0.0, min(1.0, float(t)))
+    return (
+        int(round(a[0] + (b[0] - a[0]) * k)),
+        int(round(a[1] + (b[1] - a[1]) * k)),
+        int(round(a[2] + (b[2] - a[2]) * k)),
+    )
+
+
+def _sample_grad3(stops, t):
+    k = max(0.0, min(1.0, float(t)))
+    if k < 0.55:
+        return _lerp_rgb(stops[0], stops[1], k / 0.55)
+    return _lerp_rgb(stops[1], stops[2], (k - 0.55) / 0.45)
+
+
+def _fg_rgb(rgb):
+    return f"\033[38;2;{rgb[0]};{rgb[1]};{rgb[2]}m"
+
+
+class FramePainter:
+    """Line-diff terminal writer: full clear only on first paint, resize, theme change, or force_full."""
+
+    def __init__(self):
+        self.prev_lines = []
+        self.prev_size = None
+
+    def reset(self):
+        self.prev_lines = []
+        self.prev_size = None
+
+    def render_patch(self, frame, size=None, *, force_full=False):
+        body = frame or ""
+        if body.startswith("\033[2J\033[H"):
+            body = body[len("\033[2J\033[H"):]
+        raw_rows = body.replace("\r\n", "\n").split("\n")
+        full = force_full or not self.prev_lines or (size is not None and size != self.prev_size)
+        if full:
+            self.prev_lines = raw_rows
+            self.prev_size = size
+            return "\033[?2026h\033[2J\033[H" + "\r\n".join(raw_rows) + "\033[?2026l"
+        max_len = max(len(raw_rows), len(self.prev_lines))
+        chunks = []
+        for idx in range(max_len):
+            new_row = raw_rows[idx] if idx < len(raw_rows) else ""
+            old_row = self.prev_lines[idx] if idx < len(self.prev_lines) else None
+            if new_row != old_row:
+                chunks.append(f"\033[{idx + 1};1H{new_row}\033[0m\033[K")
+        self.prev_lines = raw_rows
+        self.prev_size = size
+        if not chunks:
+            return ""
+        return "\033[?2026h" + "".join(chunks) + "\033[?2026l"
+
+    def write(self, frame, size=None, *, force_full=False):
+        patch = self.render_patch(frame, size=size, force_full=force_full)
+        if not patch:
+            return False
+        print(patch, end="", flush=True)
+        return True
+
+
 class Surface:
     def __init__(self, width, mode="auto", light=None):
         canonical = normalize_mode(mode) or "auto"
@@ -1878,8 +1977,11 @@ class Surface:
         if self.theme == "light" and host_theme():
             # Shown inside TEHarness, the canvas is TEHarness's own, so the pane has no visible edge.
             self.colors = {**self.colors, "base": HOST_LIGHT_BASE}
+        self.ext = EXT_THEMES["light" if self.light else "dark"]
         self.fg = {k: _rgb(38, v) for k, v in self.colors.items()}
         self.bg = {k: _rgb(48, v) for k, v in self.colors.items()}
+        self.xfg = {k: _rgb(38, v) for k, v in self.ext.items() if isinstance(v, str)}
+        self.xbg = {k: _rgb(48, v) for k, v in self.ext.items() if isinstance(v, str)}
         if in_host():
             # The pane is one card there: what lies on the canvas elsewhere lies on the card. The extra code tells the two apart in frame().
             self.bg["base"] = self.bg["panel"] + "\033[22m"
@@ -1904,6 +2006,215 @@ class Surface:
     def paint(self, text, tone="body", bold=False):
         return self.fg[tone] + ("\033[1m" if bold else "\033[22m") + clean(text)
 
+    def pill(self, text, tone="teal", *, fill=None, back="panel", bold=True, pad=False):
+        label = f" {clean(text)} " if pad else clean(text)
+        fill_bg = self.xbg[fill] if fill in self.xbg else self.bg.get(fill or "raised", self.bg["raised"])
+        return fill_bg + self.fg[tone] + ("\033[1m" if bold else "\033[22m") + label + self.bg[back] + "\033[22m"
+
+    def keycap(self, key, *, active=False, back="panel", tone="blue"):
+        kbg = self.xbg["key_sel_bg" if active else "key_bg"]
+        return kbg + self.fg[tone] + "\033[1m" + clean(key) + self.bg[back] + "\033[22m"
+
+    def styled_shortcuts(self, text, *, back="raised", base_tone="body"):
+        """Elevate keyboard shortcut tokens into tactile pills with 0 plain-text delta."""
+        if not text:
+            return ""
+        parts = re.split(r"( {3,})", text)
+        out = []
+        bg_back = self.bg[back]
+        for seg in parts:
+            if not seg or seg.isspace():
+                out.append(bg_back + seg)
+                continue
+            if "  " in seg:
+                key, rest = seg.split("  ", 1)
+                if key and len(key) <= 16:
+                    out.append(self.keycap(key, back=back, tone="blue") + bg_back + self.paint("  " + rest, base_tone))
+                    continue
+            out.append(bg_back + self.paint(seg, base_tone))
+        return "".join(out)
+
+    def quorum(self, active, total=2, *, tone="good", shade="raised"):
+        total = max(1, int(total or 1))
+        ratio = max(0.0, min(1.0, float(active or 0) / total))
+        glyph = "⣀" if ratio <= 0 else "⣤" if ratio < 0.5 else "⣶" if ratio < 1.0 else "⣿"
+        return self.bg[shade] + self.paint(glyph, tone if ratio > 0 else "dim", ratio > 0)
+
+    def grad_meter(self, value, length, *, tone="cobalt", shade="panel", tick=None):
+        w = max(1, int(length))
+        clamped = max(0.0, min(100.0, float(value or 0.0))) / 100.0
+        grad_key = {
+            "cobalt": "grad_cobalt", "teal": "grad_cobalt", "blue": "grad_cobalt", "good": "grad_cobalt",
+            "thermal": "grad_thermal", "ram": "grad_ram", "purple": "grad_ram",
+            "evict": "grad_evict", "warn": "grad_warn", "bad": "grad_bad",
+        }.get(tone, "grad_cobalt")
+        stops = self.ext[grad_key]
+        units = int(round(clamped * w * 8))
+        full, rem = divmod(units, 8)
+        tick_i = -1
+        if tick is not None and 0 < tick < 100:
+            tick_i = max(0, min(w - 1, int(round((tick / 100.0) * (w - 1)))))
+        bg_s = self.bg[shade]
+        track_fg = self.xfg["track"]
+        out = [bg_s]
+        for i in range(w):
+            t = 1.0 if w <= 1 else i / (w - 1)
+            if i == tick_i:
+                out.append(self.fg["warn"] + "\033[1m┃\033[22m")
+            elif i < full:
+                out.append(_fg_rgb(_sample_grad3(stops, t)) + "█")
+            elif i == full and rem > 0:
+                out.append(_fg_rgb(_sample_grad3(stops, t)) + METER_SUB[rem])
+            else:
+                out.append(track_fg + "─")
+        return "".join(out) + "\033[22m" + bg_s
+
+    def braille_spark(self, values, cols=8, *, lo=0.0, hi=None, tone="cobalt", shade="panel", fill=True):
+        w = max(2, int(cols))
+        bg_s = self.bg[shade]
+        src = [float(v) for v in (values or ()) if v is not None]
+        if not src:
+            return bg_s + self.xfg["track"] + ("⣀" * w) + bg_s
+        samples = [src[min(len(src) - 1, (i * len(src)) // (w * 2))] for i in range(w * 2)]
+        v_lo = min(samples) if lo is None else float(lo)
+        v_hi = max(samples) if hi is None else float(hi)
+        span = (v_hi - v_lo) if v_hi > v_lo else 1.0
+        stops = self.ext.get("grad_" + tone, self.ext["grad_cobalt"])
+
+        def _lv(val):
+            n = max(0.0, min(1.0, (val - v_lo) / span))
+            return -1 if n <= 0.02 else min(3, int(n * 3.999))
+
+        out = [bg_s]
+        for c in range(w):
+            lv_l, lv_r = _lv(samples[c * 2]), _lv(samples[c * 2 + 1])
+            mask = 0
+            if lv_l >= 0:
+                for r in (range(lv_l + 1) if fill else (lv_l,)):
+                    mask |= SPARK_L[r]
+            if lv_r >= 0:
+                for r in (range(lv_r + 1) if fill else (lv_r,)):
+                    mask |= SPARK_R[r]
+            if mask == 0:
+                out.append(self.xfg["track"] + "⣀")
+            else:
+                peak = max(0.0, (samples[c * 2] - v_lo) / span, (samples[c * 2 + 1] - v_lo) / span)
+                out.append(_fg_rgb(_sample_grad3(stops, min(1.0, peak))) + chr(0x2800 + mask))
+        return "".join(out) + bg_s
+
+    def dual_braille(self, top_vals, bot_vals, cols=14, *, top_max=None, bot_max=None,
+                     top_tone="cobalt", bot_tone="thermal", shade="panel"):
+        """btop++-style 2-row mirrored Braille chart (upper grows up, lower mirrors down)."""
+        w = max(4, int(cols))
+        bg_s = self.bg[shade]
+        tr_fg = self.xfg["track"]
+        top_stops = self.ext.get("grad_" + top_tone, self.ext["grad_cobalt"])
+        bot_stops = self.ext.get("grad_" + bot_tone, self.ext["grad_thermal"])
+
+        def _resample(arr):
+            src = [float(v) for v in (arr or ()) if v is not None] or [0.0]
+            return [src[min(len(src) - 1, (i * len(src)) // (w * 2))] for i in range(w * 2)]
+
+        s_top, s_bot = _resample(top_vals), _resample(bot_vals)
+        hi_t = float(top_max) if (top_max is not None and top_max > 0) else max(1e-9, max(s_top))
+        hi_b = float(bot_max) if (bot_max is not None and bot_max > 0) else max(1e-9, max(s_bot))
+        row_t, row_b = [bg_s], [bg_s]
+        for c in range(w):
+            tl = max(0.0, min(1.0, s_top[c * 2] / hi_t))
+            tr = max(0.0, min(1.0, s_top[c * 2 + 1] / hi_t))
+            lv_tl = -1 if tl <= 0.02 else min(3, int(tl * 3.999))
+            lv_tr = -1 if tr <= 0.02 else min(3, int(tr * 3.999))
+            mt = 0
+            for r in range(lv_tl + 1):
+                mt |= SPARK_L[r]
+            for r in range(lv_tr + 1):
+                mt |= SPARK_R[r]
+            if not mt:
+                row_t.append(tr_fg + "⣀")
+            else:
+                row_t.append(_fg_rgb(_sample_grad3(top_stops, max(tl, tr))) + chr(0x2800 + mt))
+
+            bl = max(0.0, min(1.0, s_bot[c * 2] / hi_b))
+            br = max(0.0, min(1.0, s_bot[c * 2 + 1] / hi_b))
+            lv_bl = -1 if bl <= 0.02 else min(3, int(bl * 3.999))
+            lv_br = -1 if br <= 0.02 else min(3, int(br * 3.999))
+            mb = 0
+            for r in range(lv_bl + 1):
+                mb |= SPARK_INV_L[r]
+            for r in range(lv_br + 1):
+                mb |= SPARK_INV_R[r]
+            if not mb:
+                row_b.append(tr_fg + "⠉")
+            else:
+                row_b.append(_fg_rgb(_sample_grad3(bot_stops, max(bl, br))) + chr(0x2800 + mb))
+        return "".join(row_t) + bg_s, "".join(row_b) + bg_s
+
+    def gpu_efficiency_gauge(self, tok_s, price_hr, max_eff, *, unit="$", width=6, shade="panel", is_local=False):
+        """Price-performance efficiency meter (tok/s per $ or CU/h, or $0 Local badge)."""
+        bg_s = self.bg[shade]
+        if is_local:
+            return self.pill("$0 Local", "good", fill="pill_good", back=shade, bold=True)
+        try:
+            tps, price = float(tok_s or 0), float(price_hr or 0)
+        except (TypeError, ValueError):
+            tps, price = 0.0, 0.0
+        if tps <= 0 or price <= 0:
+            return bg_s + self.xfg["track"] + ("─" * max(2, width)) + self.paint("  —", "dim")
+        eff = tps / price
+        pct = max(6.0, min(100.0, 100.0 * eff / max(1.0, float(max_eff or eff))))
+        lbl = f"{round(eff):>3}" if eff >= 100 else f"{eff:4.1f}"
+        return self.grad_meter(pct, width, tone="cobalt", shade=shade) + bg_s + " " + self.paint(lbl, "good", True) + self.paint(f"/{unit}", "dim")
+
+    def grad_rule(self, active_cells, total_cells, *, shade="raised", marker=True):
+        total = max(1, int(total_cells))
+        lit = max(0, min(total, int(active_cells)))
+        stops = self.ext["grad_cobalt"]
+        bg_s = self.bg[shade]
+        out = [bg_s]
+        for i in range(lit):
+            t = 1.0 if lit <= 1 else i / (lit - 1)
+            ch = "◆" if (marker and i == lit - 1 and lit < total) else "━"
+            out.append(_fg_rgb(_sample_grad3(stops, t)) + "\033[1m" + ch)
+        if lit < total:
+            out.append("\033[22m" + self.xfg["edge"] + ("─" * (total - lit)))
+        return "".join(out) + "\033[22m" + bg_s
+
+    def scroll_rail(self, start_row, count, total, top, visible):
+        if self.inset < 2 or total <= visible or count <= 0:
+            return
+        total_half = count * 2
+        thumb_half = max(2, min(total_half, int(round((visible / max(1, total)) * total_half))))
+        max_top = max(1, total - visible)
+        ratio = max(0.0, min(1.0, top / max_top))
+        start_h = int(round(ratio * (total_half - thumb_half)))
+        end_h = start_h + thumb_half
+        t_fg, tr_fg = self.xfg["scroll_thumb"], self.xfg["scroll_track"]
+        for r in range(count):
+            idx = start_row + r
+            if idx >= len(self.lines):
+                break
+            line = self.lines[idx]
+            if not line.endswith(RESET) or len(line) < len(RESET) + 2:
+                continue
+            top_in = start_h <= r * 2 < end_h
+            bot_in = start_h <= r * 2 + 1 < end_h
+            glyph = "┃" if (top_in and bot_in) else "╹" if top_in else "╻" if bot_in else "│"
+            color = (t_fg + "\033[1m") if (top_in or bot_in) else (tr_fg + "\033[22m")
+            prefix = line[:-len(RESET)]
+            if prefix.endswith("│"):
+                self.lines[idx] = prefix[:-1] + color + glyph + RESET
+
+    def breadcrumb(self, text, shade="raised", leaf_tone="ink"):
+        """Dim ancestors › bold active leaf breadcrumb path."""
+        p = self.paint
+        parts = [seg.strip() for seg in str(text or "").split("›") if seg.strip()]
+        if len(parts) <= 1:
+            return p(str(text or ""), leaf_tone, True)
+        sep = self.bg[shade] + p(" › ", "dim")
+        styled = [self.bg[shade] + p(seg, "dim") for seg in parts[:-1]]
+        styled.append(self.bg[shade] + p(parts[-1], leaf_tone, True))
+        return sep.join(styled)
+
     def row(self, body="", shade="panel", edge=None):
         # A final width guard protects the footer even on a resize during a frame.
         if cells(body) > self.room:
@@ -1923,8 +2234,8 @@ class Surface:
     def gap(self):
         self.row("", "base")
 
-    def rule(self):
-        self.row(self.paint("─" * self.room, "rule"))
+    def rule(self, shade="panel"):
+        self.row(self.paint("─" * self.room, "rule"), shade or "panel")
 
     def badge(self, label, shade="focus", tone="blue", back="panel"):
         return self.bg[shade] + self.paint(f" {label} ", tone, True) + self.bg[back]
