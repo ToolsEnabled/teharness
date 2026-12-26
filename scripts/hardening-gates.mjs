@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// hardening-gates.mjs — Run all generic deterministic hardening check gates (global:D155).
+// hardening-gates.mjs — Run all generic deterministic hardening check gates.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

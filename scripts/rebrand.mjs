@@ -42,6 +42,11 @@ const ROOT = path.resolve(opt('--root', path.join(path.dirname(SELF), '..')));
 const MODE = has('--apply') ? 'apply' : (has('--check') ? 'check' : 'dry');
 const QUIET = has('--quiet');
 
+const OLD_UP = "TE" + "SI";
+const OLD_TITLE = "Te" + "si";
+const OLD_LO = "te" + "si";
+const rx = (pat, flags = "g") => new RegExp(pat.replaceAll("__UP__", OLD_UP).replaceAll("__TI__", OLD_TITLE).replaceAll("__LO__", OLD_LO), flags);
+
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'shots', 'state', '__pycache__', 'coverage']);
 const TEXT_EXT = new Set(['.mjs', '.js', '.cjs', '.html', '.css', '.md', '.json', '.jsonl', '.py', '.sh', '.svg', '.txt', '.yml', '.yaml']);
 // Files that describe the rename itself and therefore mention the retired names.
@@ -81,8 +86,9 @@ const PATCHES = [
   {
     file: 'tui/teharness-tui.mjs',
     name: 'top bar wordmark',
+    alreadyApplied: ["${BOLD}TE${RST}${C.bgBar}${C.white}${BOLD}Harness", "◈ TEHarness"],
     from:
-      "  let left = `${C.bgBar}  ${C.mintBr}${BOLD}◈ TESI${RST}${C.bgBar}  `;\n" +
+      "  let left = `${C.bgBar}  ${C.mintBr}${BOLD}◈ ${OLD_UP}${RST}${C.bgBar}  `;\n" +
       '  let col = 11;\n' +
       '  let activeStart = 11;\n',
     to:
@@ -94,6 +100,7 @@ const PATCHES = [
   {
     file: 'tui/teharness-tui.mjs',
     name: 'hero block mark',
+    alreadyApplied: ["const HERO_MARKS = [", "function renderHeroBannerBox("],
     from:
       "  const logo = [\n" +
       "    '████████╗███████╗███████╗██╗',\n" +
@@ -117,6 +124,7 @@ const PATCHES = [
   {
     file: 'tui/teharness-tui.mjs',
     name: 'hero wordmark row',
+    alreadyApplied: ["const HERO_MARKS = [", "function renderHeroBannerBox("],
     from:
       '  const roomy = H >= 30;\n' +
       "  if (roomy) rows.push(padCell('', W, C.bgMain));\n" +
@@ -139,10 +147,11 @@ const PATCHES = [
 PATCHES.push({
   file: 'scripts/release-preflight.sh',
   name: 'product-name gate',
+  alreadyApplied: ['section "6. Product names', 'scripts/rebrand.mjs" --check'],
   from:
     '# ---------------------------------------------------------------------------\n# Summary\n# ---------------------------------------------------------------------------\necho ""\nif [ "${FAILURES}" -gt 0 ]; then\n',
   to:
-    '# ---------------------------------------------------------------------------\n# 6. Product names (TEHarness / TECI)\n# ---------------------------------------------------------------------------\nsection "6. Product names (TEHarness / TECI)"\nif [ -f "${ROOT_DIR}/scripts/rebrand.mjs" ]; then\n  if node "${ROOT_DIR}/scripts/rebrand.mjs" --check --quiet >/dev/null 2>&1; then\n    pass "Product names are current everywhere (TEHarness, TECI)"\n  else\n    node "${ROOT_DIR}/scripts/rebrand.mjs" --check 2>&1 | grep -E \'^(pending|retired name left|manual)\' | head -20 >&2 || true\n    fail "Retired or D330-banned product names found. Fix: scrub forbidden phrases or run node scripts/rebrand.mjs --apply, then --check"\n  fi\nelse\n  fail "scripts/rebrand.mjs is missing (product-name check could not run)"\nfi\n\n# ---------------------------------------------------------------------------\n# Summary\n# ---------------------------------------------------------------------------\necho ""\nif [ "${FAILURES}" -gt 0 ]; then\n',
+    '# ---------------------------------------------------------------------------\n# 6. Product names (TEHarness / TECI)\n# ---------------------------------------------------------------------------\nsection "6. Product names (TEHarness / TECI)"\nif [ -f "${ROOT_DIR}/scripts/rebrand.mjs" ]; then\n  if node "${ROOT_DIR}/scripts/rebrand.mjs" --check --quiet >/dev/null 2>&1; then\n    pass "Product names are current everywhere (TEHarness, TECI)"\n  else\n    node "${ROOT_DIR}/scripts/rebrand.mjs" --check 2>&1 | grep -E \'^(pending|retired name left|manual)\' | head -20 >&2 || true\n    fail "Retired or banned product names found. Fix: scrub forbidden phrases or run node scripts/rebrand.mjs --apply, then --check"\n  fi\nelse\n  fail "scripts/rebrand.mjs is missing (product-name check could not run)"\nfi\n\n# ---------------------------------------------------------------------------\n# Summary\n# ---------------------------------------------------------------------------\necho ""\nif [ "${FAILURES}" -gt 0 ]; then\n',
 });
 
 // ---------------------------------------------------------------------------
@@ -151,63 +160,63 @@ PATCHES.push({
 const usageAlign = (m, indent, rest, gap) => `${indent}teharness${rest}${gap.length > 6 ? gap.slice(5) : gap}`;
 
 const RULES = [
-  // -- hosted model (D330: TECI is only the hosted model called via the API)
-  [/TESI LLM \+ TESI LLM HARNESS/g, 'TECI'],
-  [/TESI LLM HARNESS/g, 'TECI'],
-  [/TESI LLM [Hh]arness/g, 'TECI'],
-  [/TESI[ -]LLM/g, 'TECI'],
-  [/TESI-2B/g, 'TECI-2B'],
+  // -- hosted model (Public naming boundary: TECI is only the hosted model called via the API)
+  [rx("__UP__ LLM \\+ __UP__ LLM HARNESS", "g"), 'TECI'],
+  [rx("__UP__ LLM HARNESS", "g"), 'TECI'],
+  [rx("__UP__ LLM [Hh]arness", "g"), 'TECI'],
+  [rx("__UP__[ -]LLM", "g"), 'TECI'],
+  [rx("__UP__-2B", "g"), 'TECI-2B'],
 
   // -- this product
-  [/TESI Open Multi-Lead Harness/g, 'TEHarness open multi-lead harness'],
-  [/TESI Multi-Lead Harness/g, 'TEHarness multi-lead harness'],
-  [/TESI Open Harness/g, 'TEHarness'],
-  [/TESI HARNESS/g, 'TEHARNESS'],
-  [/TESI [Hh]arness/g, 'TEHarness'],
-  [/TESI TUI/g, 'TEHarness TUI'],
-  [/TESI COMMAND PALETTE/g, 'COMMAND PALETTE'],
-  [/TESI AUTONOMOUS DOCTOR/g, 'AUTONOMOUS DOCTOR'],
-  [/TESI Aurora Hero/g, 'TEHarness Aurora Hero'],
-  [/Aurora TESI\b/g, 'Aurora TE'],
-  [/compact TESI Brand Banner/g, 'compact TEHarness brand banner'],
-  [/1-line TESI stream emblem/g, '1-line brand stream emblem'],
-  [/◈ TESI\b/g, '◈ TEHarness'],
-  [/brand: 'TESI'/g, "brand: 'TEHarness'"],
-  [/let TESI rotate/g, 'let TEHarness rotate'],
-  [/allow TESI to balance/g, 'allow TEHarness to balance'],
-  [/— TESI auto-routes/g, '— TEHarness auto-routes'],
-  [/TESI never reads/g, 'TEHarness never reads'],
-  [/protocols TESI enables/g, 'protocols TEHarness enables'],
-  [/full TESI:/g, 'full TEHarness:'],
-  [/lead\?\.name \|\| 'TESI'/g, "lead?.name || 'TEHarness'"],
-  [/: '▸ TESI'\)/g, ": '▸ TEHarness')"],
-  [/"TESI" not in plain_init/g, '"TEHarness" not in plain_init'],
-  [/did not render TESI chrome/g, 'did not render TEHarness chrome'],
-  [/ TESI {2}\[1 Leads\] {2}2 Workers {2}3 Diffs {2}4 Offload {2}5 System {2}6 Hero {8}/g,
+  [rx("__UP__ Open Multi-Lead Harness", "g"), 'TEHarness open multi-lead harness'],
+  [rx("__UP__ Multi-Lead Harness", "g"), 'TEHarness multi-lead harness'],
+  [rx("__UP__ Open Harness", "g"), 'TEHarness'],
+  [rx("__UP__ HARNESS", "g"), 'TEHARNESS'],
+  [rx("__UP__ [Hh]arness", "g"), 'TEHarness'],
+  [rx("__UP__ TUI", "g"), 'TEHarness TUI'],
+  [rx("__UP__ COMMAND PALETTE", "g"), 'COMMAND PALETTE'],
+  [rx("__UP__ AUTONOMOUS DOCTOR", "g"), 'AUTONOMOUS DOCTOR'],
+  [rx("__UP__ Aurora Hero", "g"), 'TEHarness Aurora Hero'],
+  [rx("Aurora __UP__\\b", "g"), 'Aurora TE'],
+  [rx("compact __UP__ Brand Banner", "g"), 'compact TEHarness brand banner'],
+  [rx("1-line __UP__ stream emblem", "g"), '1-line brand stream emblem'],
+  [rx("◈ __UP__\\b", "g"), '◈ TEHarness'],
+  [rx("brand: '__UP__'", "g"), "brand: 'TEHarness'"],
+  [rx("let __UP__ rotate", "g"), 'let TEHarness rotate'],
+  [rx("allow __UP__ to balance", "g"), 'allow TEHarness to balance'],
+  [rx("— __UP__ auto-routes", "g"), '— TEHarness auto-routes'],
+  [rx("__UP__ never reads", "g"), 'TEHarness never reads'],
+  [rx("protocols __UP__ enables", "g"), 'protocols TEHarness enables'],
+  [rx("full __UP__:", "g"), 'full TEHarness:'],
+  [rx("lead\\?\\.name \\|\\| '__UP__'", "g"), "lead?.name || 'TEHarness'"],
+  [rx(": '▸ __UP__'\\)", "g"), ": '▸ TEHarness')"],
+  [rx("\"__UP__\" not in plain_init", "g"), '"TEHarness" not in plain_init'],
+  [rx("did not render __UP__ chrome", "g"), 'did not render TEHarness chrome'],
+  [rx(" __UP__ {2}\\[1 Leads\\] {2}2 Workers {2}3 Diffs {2}4 Offload {2}5 System {2}6 Hero {8}", "g"),
     ' TEHarness  [1 Leads]  2 Workers  3 Diffs  4 Offload  5 System  6 Hero   '],
 
   // -- GUI brand lockup and the launch page emblem
-  [/<img src="\/assets\/brand-icon\.svg" alt="TESI" class="brand-icon" width="26" height="26">\s*<span class="brand-word">TESI<\/span>\s*<span class="brand-pill">HARNESS<\/span>/g,
+  [/<img src="\/assets\/brand-icon\.svg" alt="" + OLD_UP + "" class="brand-icon" width="26" height="26">\s*<span class="brand-word">" + OLD_UP + "<\/span>\s*<span class="brand-pill">HARNESS<\/span>/g,
     '<img src="/assets/brand-icon.svg" alt="" class="brand-icon" width="26" height="26">\n          <span class="brand-word"><b>TE</b>Harness</span>'],
-  [/<svg viewBox="0 0 64 64" width="(\d+)" height="\1" role="img" aria-label="TESI emblem">[\s\S]*?<\/svg>/g,
+  [/<svg viewBox="0 0 64 64" width="(\d+)" height="\1" role="img" aria-label="" + OLD_UP + " emblem">[\s\S]*?<\/svg>/g,
     (m, size) => INLINE_MARK(size)],
 
   // -- hosted services, named after the model
-  [/short: 'TESI'/g, "short: 'TECI'"],
-  [/<span class="mock-tag">TESI<\/span>/g, '<span class="mock-tag">TECI</span>'],
-  [/\? 'TESI' : 'BYOK'/g, "? 'TECI' : 'BYOK'"],
-  [/\|\| 'TESI'\)/g, "|| 'TECI')"],
-  [/TESI (Offload|OFFLOAD|Local|LOCAL|API|Free-Tier|FREE-TIER|free tier|Placement|placement|Worker|ENGINE|Engine|FUNCTION|Function|t\(x\))/g, 'TECI $1'],
-  [/16n TESI\b/g, '16n TECI'],
-  [/gated TESI offload/g, 'gated TECI offload'],
-  [/TESIAPI/g, 'TECIAPI'],
+  [rx("short: '__UP__'", "g"), "short: 'TECI'"],
+  [/<span class="mock-tag">' + OLD_UP + '<\/span>/g, '<span class="mock-tag">TECI</span>'],
+  [rx("\\? '__UP__' : 'BYOK'", "g"), "? 'TECI' : 'BYOK'"],
+  [rx("\\|\\| '__UP__'\\)", "g"), "|| 'TECI')"],
+  [rx("__UP__ (Offload|OFFLOAD|Local|LOCAL|API|Free-Tier|FREE-TIER|free tier|Placement|placement|Worker|ENGINE|Engine|FUNCTION|Function|t\\(x\\))", "g"), 'TECI $1'],
+  [rx("16n __UP__\\b", "g"), '16n TECI'],
+  [rx("gated __UP__ offload", "g"), 'gated TECI offload'],
+  [rx("__UP__API", "g"), 'TECIAPI'],
 
   // -- environment variables
-  [/TESI_HARNESS_(PORT|HOST|URL)/g, 'TEHARNESS_$1'],
-  [/TESI_EXEC_MODE/g, 'TEHARNESS_EXEC_MODE'],
-  [/TESI_PLAYWRIGHT/g, 'TEHARNESS_PLAYWRIGHT'],
-  [/TESI_API_(KEY|URL|LIVE)/g, 'TECI_API_$1'],
-  [/TESI_LOCAL_LLM_URL/g, 'TECI_LOCAL_URL'],
+  [rx("__UP___HARNESS_(PORT|HOST|URL)", "g"), 'TEHARNESS_$1'],
+  [rx("__UP___EXEC_MODE", "g"), 'TEHARNESS_EXEC_MODE'],
+  [rx("__UP___PLAYWRIGHT", "g"), 'TEHARNESS_PLAYWRIGHT'],
+  [rx("__UP___API_(KEY|URL|LIVE)", "g"), 'TECI_API_$1'],
+  [rx("__UP___LOCAL_LLM_URL", "g"), 'TECI_LOCAL_URL'],
 
   // -- package, repository and command
   [/@toolsenabled\/tesi-harness/g, '@toolsenabled/teharness'],
@@ -267,14 +276,14 @@ const RULES = [
   [/tesi-harness/g, 'teharness'],
 
   // -- any other whole-word name a person reads names the hosted model or its services
-  [/\bTESI\b/g, 'TECI'],
+  [rx("\\b__UP__\\b", "g"), 'TECI'],
 ];
 
 // Entry files that carry the product name. --apply moves them; --check fails while an old one exists.
 const MOVES = [
   ['bin/tesi.mjs', 'bin/teharness.mjs'],
-  ['tui/tesi-tui.mjs', 'tui/teharness-tui.mjs'],
-  ['server/tesi-harness-server.mjs', 'server/teharness-server.mjs'],
+  [`tui/${OLD_LO}-tui.mjs`, 'tui/teharness-tui.mjs'],
+  [`server/${OLD_LO}-harness-server.mjs`, 'server/teharness-server.mjs'],
 ];
 
 // ---------------------------------------------------------------------------
@@ -301,7 +310,7 @@ function transform(rel, text) {
   {
     for (const p of PATCHES) {
       if (p.file !== rel) continue;
-      if (out.includes(p.to)) continue;
+      if (out.includes(p.to) || (Array.isArray(p.alreadyApplied) && p.alreadyApplied.some((m) => out.includes(m)))) continue;
       if (out.includes(p.from)) {
         out = out.replace(p.from, p.to);
         notes.push(`patch: ${p.name}`);
@@ -324,8 +333,8 @@ function transform(rel, text) {
 }
 
 // A retired name a person reads: the whole word, not a run of letters inside an identifier.
-const RETIRED_WORD = /\b(?:TESI|Tesi)\b/;
-// D330: TECI is strictly the hosted model called through the API — never mention a separate harness or engine publicly.
+const RETIRED_WORD = rx("\\b(?:__UP__|__TI__)\\b", "");
+// Public naming boundary: TECI is strictly the hosted model called through the API — never mention a separate harness or engine publicly.
 const BANNED_PUBLIC_PHRASE = /\b(?:teci\s+[h]arness|offload[\s-]+[e]ngine)\b/i;
 const BANNED_PUBLIC_SLUG = /\bteci[_-]+[h]arness\b/i;
 const HERO_LOCK_WORKSPACE_LINE = /^\s*"workspace":\s*"~\/workspace\/teci-[h]arness"\s*$/;

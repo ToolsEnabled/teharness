@@ -26,14 +26,19 @@ function code(source) {
 
 function routePattern(pattern, parameters) {
   let index = 0;
-  return pattern.replaceAll('\\/', '/').replaceAll('([a-zA-Z0-9_-]+)', () => `:${parameters[index++] || 'id'}`);
+  return pattern.replaceAll('\\/', '/').replace(/\(\[a-zA-Z0-9\.?_-]\+\)/g, () => `:${parameters[index++] || 'id'}`);
 }
 
 export function routesFrom(source) {
   source = code(source);
   const routes = [];
-  for (const [, method, route] of source.matchAll(/req\.method\s*===\s*'([A-Z]+)'\s*&&\s*pathname\s*===\s*'(\/[^']+)'/g)) {
+  for (const [, method, route] of source.matchAll(/req\.method\s*===\s*'([A-Z]+)'\s*&&\s*(?:pathname|p)\s*===\s*'(\/[^']+)'/g)) {
     routes.push(`${method} ${route}`);
+  }
+  for (const [, method, group] of source.matchAll(/req\.method\s*===\s*'([A-Z]+)'\s*&&\s*\(([^\n)]+)\)/g)) {
+    for (const [, route] of group.matchAll(/(?:pathname|p)\s*===\s*'(\/[^']+)'/g)) {
+      routes.push(`${method} ${route}`);
+    }
   }
   for (const [, match, pattern] of source.matchAll(/const (\w+) = pathname\.match\(\/\^(.*?)\$\/\);/g)) {
     const singleRoute = new RegExp(`\\b${match} && req\\.method === '([A-Z]+)'`, 'g');
@@ -112,8 +117,10 @@ function keyBindings(keys) {
   const inputComparison = /\b(?:name|str|key\.sequence) === '(?:\\.|[^'\\])*'/;
   const bindings = [];
   for (const [, condition] of keys.matchAll(/\b(?:if|(?:const|let) \w+ = )\s*([^\n{}]+)/g)) {
-    if (!inputComparison.test(condition) && !condition.includes('.includes(name || str)')) continue;
-    const inputs = matches(condition, /\b(?:name|str|key\.sequence) === '(?:\\.|[^'\\])*'|!?\bkey\.(?:ctrl|meta|shift)\b|\['1'[^\]]*\]\.includes\(name \|\| str\)/g, 0);
+    const tabRangeMatch = /\/\^\[1-[6-9]\]\$\/\.test\(name \|\| str\)/.test(condition);
+    if (!inputComparison.test(condition) && !condition.includes('.includes(name || str)') && !tabRangeMatch) continue;
+    const inputs = matches(condition, /\b(?:name|str|key\.sequence) === '(?:\\.|[^'\\])*'|!?\bkey\.(?:ctrl|meta|shift)\b|\['1'[^\]]*\]\.includes\(name \|\| str\)|\/\^\[1-[6-9]\]\$\/\.test\(name \|\| str\)/g, 0)
+      .map((tok) => (/^\/\^\[1-[6-9]\]\$\/\.test\(name \|\| str\)$/.test(tok) ? "['1', '2', '3', '4', '5', '6'].includes(name || str)" : tok));
     if (inputs.length) bindings.push([...new Set(inputs)].join(', '));
   }
   return unique(bindings);
@@ -148,7 +155,9 @@ export function inspectSources(root, help) {
   const terminal = tuiInventory(tui);
   const instanceRoutes = server.includes("from './lib/instance-routes.mjs'") && server.includes('instanceRoutes.handle(req, res, url)')
     ? code(read('server/lib/instance-routes.mjs')) : '';
-  const routes = routesFrom(server + '\n' + instanceRoutes);
+  const tesoloDockRoutes = server.includes("from './lib/tesolo-dock.mjs'") && server.includes('tesoloDockRoutes.handle(req, res, url)')
+    ? code(read('server/lib/tesolo-dock.mjs')) : '';
+  const routes = routesFrom(server + '\n' + instanceRoutes + '\n' + tesoloDockRoutes);
   const routeKey = route => route.replace(/:\w+/g, ':id');
   const known = new Set(routes.map(routeKey));
   const errors = [];
@@ -158,8 +167,9 @@ export function inspectSources(root, help) {
       if (!known.has(routeKey(route))) errors.push(`${client} requests missing server route ${route}`);
     }
   }
+  const dispatchLower = new Set(terminal.tuiSlashDispatch.map((c) => c.toLowerCase()));
   for (const cmd of terminal.tuiSlashCommands) {
-    if (!terminal.tuiSlashDispatch.includes(cmd)) errors.push(`TUI command ${cmd} has no dispatch branch`);
+    if (!dispatchLower.has(cmd.toLowerCase())) errors.push(`TUI command ${cmd} has no dispatch branch`);
   }
   const envReaders = [bin, server, tui, ...lib.map(file => code(read(`server/lib/${file}`)))].join('\n');
   for (const name of cli.cliHelpEnv) {

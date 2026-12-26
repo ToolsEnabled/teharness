@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * refresh-site-shots.mjs — Automated, zero-spend, D74-clean website screenshot
+ * refresh-site-shots.mjs — Automated, zero-spend, privacy-clean website screenshot
  * capture and manifest verification for TEHarness.
  *
  * Captures 5 real screenshots from the current TEHarness build on an isolated
@@ -406,7 +406,7 @@ function seedShowcaseState(stateDir) {
     };
   }
 
-  // Keep shared board crisp, honest, and D74-clean.
+  // Keep shared board crisp, honest, and privacy-clean.
   state.board = [
     {
       id: 'b-101',
@@ -480,7 +480,7 @@ function seedShowcaseState(stateDir) {
         routeBadge: 'Direct CLI · Local Worktree',
         thinkingSec: 3,
         thinking:
-          'Inspect server/lib/state-diff.mjs first to ensure toolEvents and thinking fields diff incrementally without resending full transcripts. Then update web/app.js trace dropdown rows and verify the suite with npm test.',
+          'Inspect server/lib/state-diff.mjs first to ensure toolEvents and thinking fields diff incrementally without resending full transcripts. Then update web/window.js trace dropdown rows and verify the suite with npm test.',
         toolEvents: [
           {
             id: 'te_1',
@@ -496,7 +496,7 @@ function seedShowcaseState(stateDir) {
             kind: 'edit',
             name: 'Edit',
             status: 'done',
-            input: 'web/app.js (+42 / -6 lines)',
+            input: 'web/window.js (+42 / -6 lines)',
             output: 'Wired collapsible tool-call dropdown with per-call Input/Output Copy buttons',
             durationMs: 320,
           },
@@ -649,7 +649,7 @@ function seedShowcaseState(stateDir) {
     ];
   }
 
-  // Ensure any other demo leads also have clean, accurate, D74-clean text without stale figures.
+  // Ensure any other demo leads also have clean, accurate, privacy-clean text without stale figures.
   if (Array.isArray(state.leads)) {
     for (const lead of state.leads) {
       if (lead.id === 'lead-api' || lead.id === 'lead-dag') continue;
@@ -815,7 +815,7 @@ export async function refreshSiteShots({ out = DEFAULT_OUT_DIR, also = [] } = {}
 
   let server = null;
   try {
-    // 1. Bootstrap clean demo state inside isolated tmpStateDir, then seed D74-clean showcase traces.
+    // 1. Bootstrap clean demo state inside isolated tmpStateDir, then seed privacy-clean showcase traces.
     const bootstrap = await startIsolatedServer({ stateDir: tmpStateDir });
     registerHubToken(bootstrap.url, tmpStateDir);
     try {

@@ -10,8 +10,8 @@ Use this step-by-step playbook before making `@toolsenabled/teharness` public on
   ```bash
   npm run check
   ```
-  Confirm every `.mjs`/`.js` file passes `node --check`, `scripts/hero-lock.mjs` reports `unchanged`, and `scripts/feature-lock.mjs` passes.
-- [ ] **Run the full Node unit test suite (27+ suites)** (must exit `0`, `0` fail):
+  Confirm every `.mjs`/`.js` file passes `node --check`, every shipped `.py` file passes `py_compile` (`-B`), `scripts/hero-lock.mjs` reports `unchanged`, and `scripts/feature-lock.mjs` passes.
+- [ ] **Run the full Node unit test suite (365+ JS suites + Python TESolo/Instance Manager suites)** (must exit `0`, `0` fail):
   ```bash
   npm test
   ```
@@ -28,7 +28,7 @@ Use this step-by-step playbook before making `@toolsenabled/teharness` public on
   ```
   Confirm all sections pass:
   - Node.js `>= 20` and npm toolchain present.
-  - Required release files (`README.md`, `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `.gitignore`, `docs/ARCHITECTURE.md`, `docs/COMPUTERS.md`, `docs/MACOS.md`, `docs/WINDOWS.md`, `docs/ROLLOUT-CHECKLIST.md`, `package.json`, `bin/teharness.mjs`, `desktop/teharness-window.js`, `server/teharness-server.mjs`, `tui/teharness-tui.mjs`, `web/collective-field.js`, `scripts/refresh-site-shots.mjs`, `scripts/stage-release.sh`, and `site-preview/{index.html,styles.css,app.js,robots.txt,sitemap.xml}`) present and valid.
+  - Required release files (`README.md`, `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `.gitignore`, `docs/ARCHITECTURE.md`, `docs/COMPUTERS.md`, `docs/MACOS.md`, `docs/WINDOWS.md`, `docs/ROLLOUT-CHECKLIST.md`, `package.json`, `bin/{teharness,tesolo,instance-manager}.mjs`, `desktop/teharness-window.js`, `server/teharness-server.mjs`, `tui/teharness-tui.mjs`, `web/collective-field.js`, `scripts/refresh-site-shots.mjs`, `scripts/stage-release.sh`, and `site-preview/{index.html,styles.css,app.js,robots.txt,sitemap.xml}`) present and valid.
   - Zero retired product names (`retiredNamesLeft=0`).
   - Zero personal strings, local user paths, private/Tailscale IPs, non-allowlisted emails, secrets, model weights, or non-allowlisted Zenodo IDs across the entire repository (including `site-preview/`).
   - `npm pack --dry-run` succeeds cleanly and excludes `site-preview/`, `state/`, `shots/`, `.env`, logs, and credentials.
@@ -56,7 +56,7 @@ Use this step-by-step playbook before making `@toolsenabled/teharness` public on
 
 ## 2. Source-Available IP & Licensing Boundary Check
 
-- [ ] **Verify license & proprietary separation:** Confirm the repository contains ONLY the source-available `FSL-1.1-MIT` harness (Desktop launcher, TUI and its window, local server, bundled Fleet V6 runtime, TEVault 0.3.5, MIT ToolsEngine, local TELogins router with `Direct CLIs (Hosted TECI Off)` default, `TEAA`/`f(x)` contract client, multi-computer SSH & guarded git-worktree helpers, local CLI drivers, Autonomous Doctor, and clean opt-in offload API hooks) — zero model weights, zero training recipes, and zero proprietary hosted routing or model internals.
+- [ ] **Verify license & proprietary separation:** Confirm the repository contains ONLY the source-available `FSL-1.1-MIT` harness (Desktop launcher, TUI and its window, local server, bundled TESolo, unified Instance Manager, Fleet V6 runtime, TEVault, Screen Control, MIT ToolsEngine/Knowledge/FRA core, local TELogins router with `Direct CLIs` zero-phone-home default, `TEAA`/`f(x)` contract client, multi-computer SSH & guarded git-worktree helpers, local CLI drivers, Autonomous Doctor, and clean opt-in offload API hooks) — zero model weights, zero training recipes, and zero proprietary hosted routing or model internals.
 - [ ] **Verify published preprint citations:** Confirm all Zenodo references are strictly within the published set:
   - `TEAA` (`Zenodo 23757776`)
   - `f(x)` (`Zenodo 23757785`)
@@ -68,16 +68,16 @@ Use this step-by-step playbook before making `@toolsenabled/teharness` public on
 
 ## 3. Offline Clean-Room Release Pack & Smoke Install
 
-- [ ] **Inspect manifest (`package.json`):** Confirm `"name": "@toolsenabled/teharness"`, `"version": "0.1.0"`, `"private": false`, `"license": "FSL-1.1-MIT"`, `"dependencies": {}`, and `"files"` whitelist includes `desktop/` and excludes `site-preview/`, `state/`, `shots/`, and `tests/`.
+- [ ] **Inspect manifest (`package.json`):** Confirm `"name": "@toolsenabled/teharness"`, `"version": "0.4.0"`, `"private": false`, `"license": "FSL-1.1-MIT"`, `"dependencies": {}`, and `"files"` whitelist includes `desktop/`, `tesolo/`, and `instance-manager/` and excludes `site-preview/`, `state/`, `shots/`, `tests/`, `server/vendor/screen-control/tests/`, and `__pycache__/`.
 - [ ] **Run the automated offline clean-room release packager (`scripts/stage-release.sh`):**
   ```bash
   bash scripts/stage-release.sh --out /tmp/teharness-release-stage
   ```
   Confirm every stage exits `0`:
   - Re-runs `npm run check`, `node scripts/rebrand.mjs --check`, and `bash scripts/release-preflight.sh` (refuses to pack if any gate fails).
-  - Writes `toolsenabled-teharness-0.1.0.tgz`, `SHA256SUMS.txt`, and `RELEASE-MANIFEST.json` (`version`, tarball bytes, file count, SHA-256, `shots-manifest.json` `uiBuildId`, tree stamp).
-  - Performs an offline global install (`npm install -g --prefix <tmp>`) into a throwaway prefix and verifies `teharness --version`, `--help`, `doctor --json`, ephemeral `serve --port 0` (`/health`, `/`, `/api/state` with `measured: true` & `$0.00 / 0% / 0`, `/api/leads/:id`, `/api/board`), and `teharness run --timeout 20 "Smoke check"`, tearing down all temp artifacts on exit.
-- [ ] **Owner sign-off before npm publish:** Hold the staged tarball locally until explicit owner approval, then run `npm publish ./toolsenabled-teharness-0.1.0.tgz --access public`.
+  - Writes `toolsenabled-teharness-0.4.0.tgz`, `SHA256SUMS.txt`, and `RELEASE-MANIFEST.json` (`version`, tarball bytes, file count, SHA-256, `shots-manifest.json` `uiBuildId`, tree stamp).
+  - Performs an offline global install (`npm install -g --prefix <tmp>`) into a throwaway prefix and verifies `teharness --version`, `--help`, `tesolo --help`, `instance-manager --help`, `te-instance-manager --help`, `doctor --json`, ephemeral `serve --port 0` (`/health`, `/`, `/api/state` with `measured: true` & `$0.00 / 0% / 0`, `/api/leads/:id`, `/api/board`), and `teharness run --timeout 20 "Smoke check"`, tearing down all temp artifacts on exit.
+- [ ] **Owner sign-off before npm publish:** Hold the staged tarball locally until explicit owner approval, then run `npm publish ./toolsenabled-teharness-0.4.0.tgz --access public`.
 
 ---
 
@@ -85,7 +85,7 @@ Use this step-by-step playbook before making `@toolsenabled/teharness` public on
 
 - [ ] **Audit full Git history (all reachable commits & tags):** Confirm zero personal strings, credentials, OAuth tokens, local paths, or private hostnames exist in commit history or commit messages.
 - [ ] **Verify `LICENSE` (`FSL-1.1-MIT`), `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `README.md`, and `docs/*.md`** render cleanly on GitHub (including Mermaid diagrams and quickstart snippets).
-- [ ] **Owner sign-off for public visibility / push:** Push `main` and tag `v0.1.0`, create the GitHub Release from `CHANGELOG.md` (with optional Windows x64 portable ZIP + checksums), and flip repository visibility to public only after explicit owner approval.
+- [ ] **Owner sign-off for public visibility / push:** Push `main` and tag `v0.4.0`, create the GitHub Release from `CHANGELOG.md` (with optional Windows x64 portable ZIP + checksums), and flip repository visibility to public only after explicit owner approval.
 
 ---
 
@@ -104,11 +104,11 @@ Use this step-by-step playbook before making `@toolsenabled/teharness` public on
 
 - [ ] **Verify npm install from public registry:**
   ```bash
-  npx @toolsenabled/teharness@0.1.0 --version
-  npx @toolsenabled/teharness@0.1.0 doctor
+  npx @toolsenabled/teharness@0.4.0 --version
+  npx @toolsenabled/teharness@0.4.0 doctor
   ```
 - [ ] **Verify `toolsenabled.ai` production site:**
   - HTTP `200`, valid TLS certificate, Collective Dark (`#050506`) & Light (`#fbfbfc`) toggle working, zero 404 assets.
   - Submit one end-to-end test note through the Feedback modal and verify delivery to `support@toolsenabled.ai`.
-- [ ] **Verify opt-in hosted TECI API health:** Confirm `https://toolsenabled.ai/api/v1/teci/health` responds `200` (`live_backend_available: true`, `$0` Free Research Preview with free ToolsEnabled account API key) and enabling Hosted TECI in TELogins transitions cleanly from `Direct CLIs` to `free-tier` with real measured savings accounting starting from `$0.00`.
+- [ ] **Verify opt-in hosted TE Orch API health:** Confirm `https://toolsenabled.ai/api/v1/te-orch/health` responds `200` and enabling **TE Orch** in TELogins transitions cleanly from local `Direct CLIs` with automatic fail-open local fallback when offline.
 - [ ] **Monitor channels:** Watch `security@toolsenabled.ai`, `support@toolsenabled.ai`, and GitHub Issues for first-24h onboarding friction or regressions.

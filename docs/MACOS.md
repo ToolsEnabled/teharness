@@ -4,10 +4,10 @@ TEHarness ships first-class builds for **Apple Silicon (M1–M4, `arm64`)** and 
 
 ## Option 1: One-Line Standalone Installer (Recommended — Zero Prerequisites)
 
-Bundles the official Apple-notarized OpenJS Foundation Node.js `24.22.1` runtime (so bundled Fleet V6 works out of the box with no separate Node.js or Homebrew install required), verifies SHA-256 against `SHA256SUMS.txt`, and installs into `~/.local` without `sudo`:
+Bundles the official Apple-notarized OpenJS Foundation Node.js `24.22.1` runtime (so bundled Fleet V6 works out of the box with no separate Node.js or Homebrew install required), verifies SHA-256 against `SHA256SUMS.txt`, and installs `teharness`, `tesolo`, `instance-manager`, and `te-instance-manager` into `~/.local` without `sudo` (bundled `tesolo` and `instance-manager` auto-detect Python 3.10+ and skip macOS Xcode command-line stubs):
 
 ```sh
-curl -fsSL https://toolsenabled.ai/download/teharness/install.sh | sh
+curl -fsSL https://toolsenabled.ai/install.sh | sh
 ```
 
 Then start the 24-bit Terminal UI in live CLI mode:
@@ -27,13 +27,13 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Download the matching standalone `.tar.gz` from `https://toolsenabled.ai/download/` (or GitHub Releases) and verify its SHA-256 checksum:
 
-- **Apple Silicon (`arm64`):** `TEHarness-0.1.0-macos-arm64.tar.gz`
-- **Intel (`x64`):** `TEHarness-0.1.0-macos-x64.tar.gz`
+- **Apple Silicon (`arm64`):** `TEHarness-0.4.0-macos-arm64.tar.gz`
+- **Intel (`x64`):** `TEHarness-0.4.0-macos-x64.tar.gz`
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-tar -xzf TEHarness-0.1.0-macos-arm64.tar.gz
-./TEHarness-0.1.0-macos-arm64/bin/teharness
+tar -xzf TEHarness-0.4.0-macos-arm64.tar.gz
+./TEHarness-0.4.0-macos-arm64/bin/teharness
 ```
 
 You can also open `TEHarness.command` inside the extracted folder to launch the Terminal UI directly.
@@ -41,10 +41,10 @@ You can also open `TEHarness.command` inside the extracted folder to launch the 
 ## Option 3: Homebrew or npm
 
 ```sh
-# Homebrew tap (bundles Node 24.22.1)
+# Homebrew tap (installs Node 24 + Python 3.13 automatically; exposes teharness, tesolo, instance-manager)
 brew install toolsenabled/tap/teharness
 
-# Or via npm (requires Node.js 20+; Node.js 22.19+ for the bundled Fleet V6 hub)
+# Or via npm (requires Node.js 20+; Node.js 22.19+ for Fleet V6; Python 3.10+ for tesolo & instance-manager)
 npm install -g @toolsenabled/teharness
 teharness
 ```
@@ -72,7 +72,7 @@ If another application uses port 45280, run `teharness serve --port 0` and use i
 
 ## macOS Feature Scope
 
-Everything core runs natively on macOS (Apple Silicon & Intel): the 24-bit Terminal UI, REST+SSE Hub, direct CLIs (`claude`, `codex`, `agy`, `grok`, custom CLIs, BYOK keys), bundled Fleet V6, TEVault, TELogins, Autonomous Doctor, optional TECI API calls, Safari/Chromium app launcher, LaunchAgent Connect worker, and multi-computer SSH/Connect workspaces.
+Everything core runs natively on macOS (Apple Silicon & Intel): the 24-bit Terminal UI, matching modern 1:1 app window (`teharness app`), REST+SSE Hub, bundled **TESolo** (`tesolo`), bundled **Instance Manager** (`instance-manager` / `te-instance-manager`, managing remote/cloud GPUs, Colab, and HPC targets), direct CLIs (`claude`, `codex`, `agy`, `grok`, custom CLIs, BYOK keys), bundled Fleet V6, TEVault (login Keychain custody), TELogins, Autonomous Doctor, optional **TE Orch** routing, Safari/Chromium app launcher, LaunchAgent Connect worker, and multi-computer SSH/Connect workspaces.
 
 Two Linux-kernel-specific features (`/computer` isolated Xvfb/TigerVNC cards and `/passkey` virtual `/dev/uhid` target relays) require a Linux host; on macOS, TEHarness opens your native browser locally or attaches seamlessly to remote Linux hosts over SSH / Connect.
 
@@ -85,7 +85,7 @@ State is stored per user in `~/.local/state/teharness` (or `$XDG_STATE_HOME/teha
 If upgrading from a legacy npm install that stored a `state` folder *inside* the npm package directory, migrate it first before replacing the package:
 
 ```sh
-archive="$PWD/toolsenabled-teharness-0.1.0.tgz"
+archive="$PWD/toolsenabled-teharness-0.4.0.tgz"
 prefix="$HOME/.local"
 old="$(npm root --global --prefix "$prefix")/@toolsenabled/teharness/state"
 

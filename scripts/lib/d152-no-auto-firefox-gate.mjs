@@ -1,5 +1,5 @@
 // d152-no-auto-firefox-gate.mjs — Generic deterministic gate enforcing zero automated Firefox
-// in runnable TEHarness product code (global:D152 / teharness-sign-in:D14/D15).
+// in runnable TEHarness product code.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -28,25 +28,25 @@ const RULES = [
     id: 'launchFirefox-usage',
     re: /\blaunchFirefox\b/g,
     skipPathRe: /server\/vendor\/connectors\/tevault\/src\/firefox\/launch\.js$/,
-    msg: 'automated Firefox launcher reference (launchFirefox) is banned (global:D152)',
+    msg: 'automated Firefox launcher reference (launchFirefox) is banned',
   },
   {
     id: 'geckodriver-marionette',
     re: /\bgeckodriver\b|--marionette\b/gi,
     skipPathRe: /server\/vendor\/connectors\/tevault\/src\/firefox\//,
-    msg: 'automated Firefox WebDriver/Marionette automation is banned (global:D152)',
+    msg: 'automated Firefox WebDriver/Marionette automation is banned',
   },
   {
     id: 'firefox-headless-or-noremote',
     re: /(?:firefox(?:-esr)?\s+--(?:headless|no-remote|remote-debugging-port)|\[\s*['"]firefox(?:-esr)?['"]\s*,\s*['"]--(?:headless|no-remote)['"])/gi,
     skipPathRe: /server\/vendor\/connectors\/tevault\/src\/firefox\//,
-    msg: 'automated headless/no-remote Firefox spawn is banned (global:D152)',
+    msg: 'automated headless/no-remote Firefox spawn is banned',
   },
   {
     id: 'firefox-primary-driver',
     re: /(?<!function\s)\bcreateFirefoxDriver\s*\(|primary\s*[:=]\s*['"]firefox['"]/g,
     skipPathRe: null,
-    msg: 'Firefox browser driver selection is banned; use Chromium/CDP Computer Card only (global:D152)',
+    msg: 'Firefox browser driver selection is banned; use Chromium/CDP Computer Card only',
   },
 ];
 

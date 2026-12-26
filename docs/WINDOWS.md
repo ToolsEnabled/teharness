@@ -1,13 +1,29 @@
 # TEHarness for Windows x64
 
+## Recommended: Authenticode-Verified Standalone Installer
+
+In PowerShell, verify the ToolsEnabled, Inc. Authenticode signature on `install.ps1` and install TEHarness `0.4.0` (bundles Node.js `24.22.1` and registers `teharness`, `tesolo`, `instance-manager`, and `te-instance-manager`):
+
+```powershell
+$p = Join-Path $env:TEMP ([guid]::NewGuid().ToString() + ".ps1")
+Invoke-WebRequest -UseBasicParsing https://toolsenabled.ai/install.ps1 -OutFile $p
+if ((Get-AuthenticodeSignature $p).Status -ne "Valid") { throw "Invalid installer signature" }
+& $p -Version 0.4.0
+teharness
+```
+
+Bundled `tesolo` and `instance-manager` use Python 3.10+ (`bin/lib/resolve-python.mjs` probes `py -3`, `python`, and standard install paths while automatically skipping Microsoft Store app-execution-alias stubs).
+
 ## Install with npm
 
-Install Node.js 24 LTS for Windows x64 with npm. In PowerShell, run the following commands to install TEHarness 0.3.1 directly from GitHub Releases.
+Install Node.js 24 LTS for Windows x64 with npm (plus Python 3.10+ if you use bundled `tesolo` or `instance-manager`). In PowerShell, install TEHarness `0.4.0` directly from GitHub Releases:
 
 ```powershell
 node --version
-npm.cmd install --global https://github.com/ToolsEnabled/teharness/releases/download/v0.3.1/toolsenabled-teharness-0.3.1.tgz
+npm.cmd install --global https://github.com/ToolsEnabled/teharness/releases/download/v0.4.0/toolsenabled-teharness-0.4.0.tgz
 teharness.cmd --version
+tesolo.cmd --help
+instance-manager.cmd --help
 teharness.cmd serve --live --host 127.0.0.1
 ```
 
@@ -15,13 +31,14 @@ Open the localhost URL printed by the server. Keep that terminal open while usin
 
 ## Optional portable build
 
-Extract the entire ZIP, then open **TEHarness.exe**. It starts TEHarness on loopback and opens its GUI in its desktop window. Keep the console open while using the server. Press Ctrl+C there to finish and save. Opening the launcher again uses the running GUI.
+Extract the entire ZIP, then open **TEHarness.exe** (Authenticode-signed by ToolsEnabled, Inc.). It starts TEHarness on loopback and opens the modern 1:1 app window (`teharness app`). Keep the console open while using the server. Press Ctrl+C there to finish and save. Opening the launcher again uses the running GUI.
 
 From PowerShell in the extracted folder:
 
 ```powershell
 .\TEHarness.exe serve
 .\TEHarness.exe tui
+.\TEHarness.exe app
 .\TEHarness.exe doctor --json
 .\TEHarness.exe --version
 ```
@@ -32,7 +49,7 @@ New Windows installations store state in `%LOCALAPPDATA%\teharness`, independent
 
 ## Build and verify
 
-From the source tree, use Node 20 or newer with npm, Python 3.9 or newer, and Go 1.20 or newer. The build downloads the pinned official Windows Node distribution and verifies its SHA-256. Supply `--node-zip <file>` for an offline build. Output belongs outside the source tree.
+From the source tree, use Node 20 or newer with npm, Python 3.10 or newer, and Go 1.20 or newer. The build downloads the pinned official Windows Node distribution and verifies its SHA-256. Supply `--node-zip <file>` for an offline build. Output belongs outside the source tree.
 
 ```powershell
 npm.cmd run check
