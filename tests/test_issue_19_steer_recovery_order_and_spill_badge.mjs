@@ -165,7 +165,7 @@ test('Issue 19: steering a post-restart queued lead drops superseded recovery tu
     resourceCheckIntervalMs: 40,
     detectCliOnPath: (bin) => ({ bin, installed: bin === 'claude', healthy: true }),
     readResources: () => ({
-      availableBytes: 24 * GiB,
+      availableBytes: localCpu > 60 ? GiB : 24 * GiB,
       totalBytes: 48 * GiB,
       load1m: localCpu > 60 ? 30.0 : 0.8,
       cores: 16,

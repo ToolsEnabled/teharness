@@ -307,7 +307,7 @@ test('Finding 2: editing a handoff-carrying queued turn into a control slash com
     resourceCheckIntervalMs: 40,
     localLlmUrl: 'http://127.0.0.1:1',
     detectCliOnPath: (bin) => ({ bin, installed: ['agy', 'claude', 'codex'].includes(bin), healthy: true }),
-    readResources: () => ({ availableBytes: 24 * GiB, totalBytes: 48 * GiB, load1m: 0.4, cores: 16, cpuBusyPercent: cpuBusy }),
+    readResources: () => ({ availableBytes: cpuBusy > 60 ? GiB : 24 * GiB, totalBytes: 48 * GiB, load1m: 0.4, cores: 16, cpuBusyPercent: cpuBusy }),
     spawnImpl: (bin, args = []) => {
       const proc = makeFakeProc();
       if (bin === 'agy') {

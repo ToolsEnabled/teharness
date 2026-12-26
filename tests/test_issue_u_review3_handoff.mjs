@@ -823,7 +823,7 @@ test('Finding 2 Trigger 2B: PATCH /api/leads/:id/queue/:queueId editing a recove
     resourceCheckIntervalMs: 40,
     localLlmUrl: 'http://127.0.0.1:1',
     detectCliOnPath: (bin) => ({ bin, installed: bin === 'agy', healthy: true }),
-    readResources: () => ({ availableBytes: 24 * GiB, totalBytes: 48 * GiB, load1m: 0.4, cores: 16, cpuBusyPercent: cpuBusy }),
+    readResources: () => ({ availableBytes: cpuBusy > 60 ? GiB : 24 * GiB, totalBytes: 48 * GiB, load1m: 0.4, cores: 16, cpuBusyPercent: cpuBusy }),
     spawnImpl: (_bin, args = []) => {
       const proc = makeFakeProc();
       let stdinBuf = '';
@@ -937,7 +937,7 @@ test('Finding 5 Trigger 5A: handleLeadGoalCommand rollback restores subscription
     resourceCheckIntervalMs: 60_000,
     localLlmUrl: 'http://127.0.0.1:1',
     detectCliOnPath: (bin) => ({ bin, installed: bin === 'claude', healthy: true }),
-    readResources: () => ({ availableBytes: 24 * GiB, totalBytes: 48 * GiB, load1m: 0.4, cores: 16, cpuBusyPercent: cpuBusy }),
+    readResources: () => ({ availableBytes: cpuBusy > 60 ? GiB : 24 * GiB, totalBytes: 48 * GiB, load1m: 0.4, cores: 16, cpuBusyPercent: cpuBusy }),
     spawnImpl: () => {
       const proc = makeFakeProc();
       let rawIn = '';

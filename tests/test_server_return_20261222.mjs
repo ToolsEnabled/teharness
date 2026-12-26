@@ -225,7 +225,7 @@ test('/pause ends the wait, and /unpause goes on with it', async (t) => {
   server.reply = breaksOff(server, 'I start.');
   await send(hub, lead, 'Go on.');
   await waiting(hub, lead);
-  await hub.api(`/api/leads/${lead.id}/message`, { text: '/pause' });
+  await hub.api(`/api/leads/${lead.id}/message`, { text: '/pause' }, { headers: { 'x-teharness-client': 'terminal' } });
   await until(async () => (await row(hub, lead)).paused && !(await row(hub, lead)).paused.stopping, 'paused');
   server.reply = (res) => finish(res, 'Done.');
   await server.start();
@@ -233,7 +233,7 @@ test('/pause ends the wait, and /unpause goes on with it', async (t) => {
   await sleep(WAIT_MS);
   assert.equal(server.requests.length, 1);
   assert.equal(server.asked.length, asked, 'a paused lead does not ask the server either');
-  await hub.api(`/api/leads/${lead.id}/message`, { text: '/unpause' });
+  await hub.api(`/api/leads/${lead.id}/message`, { text: '/unpause' }, { headers: { 'x-teharness-client': 'terminal' } });
   await replied(hub, lead, 'Done.');
 });
 

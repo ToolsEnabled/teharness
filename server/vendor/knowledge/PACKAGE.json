@@ -5,9 +5,9 @@
   "source": "https://github.com/ToolsEnabled/knowledge",
   "sourceCommit": "68cdc6ee5ac7dee4c8e7021c54ed054b7390dda9",
   "sha256": {
-    "knowledge.py": "65adde7f5be4517b23f00acba620004abf968ec8c2b6e27c4716ff5a2570a583",
-    "knowledge_rules.py": "3f747e9d33e4ea81c1306b59bccc87e39d183c50cb1d6713e876b184a63078c6",
-    "memory_layer.py": "af1318c73848c2271df859c205c5e00193d22936f9ecc0b4ffb11357bdcee90b",
+    "knowledge.py": "161f945a0c1849529986afe28178efc41026a4a70042fcc2dc8fed2cbf827fd0",
+    "knowledge_rules.py": "7f69fd761078d8acdbc0c221edabf4e9bd838b8a0aaeaa4263d22045366eb7ee",
+    "memory_layer.py": "2ae8699772bc48c2f340cd2836a90726b9d2acca4e199d73edd34e52fb432527",
     "rules.json": "3854f5a392ab0914e14d2f37ab1a3906cc2b74ad61f3577f904df9016c216d97"
   },
   "changes": [
