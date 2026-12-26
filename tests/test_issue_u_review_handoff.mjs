@@ -745,7 +745,7 @@ test('Finding 2 Trigger 2B: Local/SSH allowlist runs /advisor off, //model, /nat
     localLlmUrl: 'http://127.0.0.1:1',
     detectCliOnPath: (bin) => ({ bin, installed: ['claude', 'codex'].includes(bin), healthy: true }),
     readResources: () => ({
-      availableBytes: 24 * GiB,
+      availableBytes: localCpu > 60 ? GiB : 24 * GiB,
       totalBytes: 48 * GiB,
       load1m: localCpu > 60 ? 30.0 : 0.5,
       cores: 16,

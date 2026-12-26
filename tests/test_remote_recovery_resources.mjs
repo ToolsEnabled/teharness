@@ -18,7 +18,7 @@ import { matchesStateFile } from './fixture-state-path.mjs';
 
 const GiB = 1024 ** 3;
 const healthy = { availableBytes: 8 * GiB, totalBytes: 16 * GiB, cores: 8, load1m: 1 };
-const leadPrefix = 'If website sign-in blocks this request, end with [TEHarness sign-in: actual.hostname]. Use a private tevault-card for sensitive answers.\n\n';
+const leadPrefix = '';
 const critical = { ...healthy, availableBytes: 100 * 1024 ** 2 };
 const identity = { token: 'a'.repeat(32), pid: 87123, startTime: '400', bootId, command: '/usr/bin/bash' };
 const success = (stdout) => ({ outcome: RUN_OUTCOME.SUCCESS, exitCode: 0, stdout });

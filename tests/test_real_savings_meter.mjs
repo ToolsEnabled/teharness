@@ -772,6 +772,7 @@ test('live-cli missing CLI binary and non-zero CLI exit return plain-English err
       stateDir: dir,
       execMode: 'live-cli',
       readResources: healthyResources,
+      detectCliOnPath: (bin) => ({ bin, installed: bin !== 'agy' }),
       teciApiEnabled: false,
       localLlmUrl: 'http://127.0.0.1:9',
       probeVersionsOnStart: false,

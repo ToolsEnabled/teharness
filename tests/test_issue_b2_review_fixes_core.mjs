@@ -1627,7 +1627,7 @@ test('Finding 15a: steering after 2+ collapsed empty hub restarts rewrites "Queu
     localLlmUrl: 'http://127.0.0.1:1',
     detectCliOnPath: (bin) => ({ bin, installed: bin === 'claude', healthy: true }),
     readResources: () => ({
-      availableBytes: 16 * GiB,
+      availableBytes: localCpu > 60 ? GiB : 16 * GiB,
       totalBytes: 32 * GiB,
       load1m: localCpu > 60 ? 28.0 : 0.4,
       cores: 8,
