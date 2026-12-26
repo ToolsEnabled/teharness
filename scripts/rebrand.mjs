@@ -57,21 +57,17 @@ SKIP_FILES.add('server/lib/connected-computers.mjs');
 const BUNDLED_PROGRAMS = new Set(['server/vendor/connectors/tevault', 'server/vendor/fleet', 'server/vendor/knowledge']);
 
 // ---------------------------------------------------------------------------
-// Brand mark: the ToolsEnabled "TE" monogram on a carbon tile (white T, mint E).
+// Brand mark: the current ToolsEnabled "TE" mark (toolsenabled.ai/assets/mark.svg), white on a carbon tile.
 // ---------------------------------------------------------------------------
 const MONOGRAM =
-  '<g transform="translate(50 50) scale(0.82) translate(-50 -50) translate(10 26.2778) scale(0.0895) translate(-69.4684 -30) translate(65 0) skewX(-14)">' +
-  '<g fill="#FAFAFA"><rect x="35" y="30" width="425" height="110" rx="20"/><rect x="180" y="120" width="140" height="440" rx="22"/></g>' +
-  '<g fill="#6EE7B7"><rect x="480" y="30" width="140" height="530" rx="22"/><rect x="480" y="30" width="430" height="110" rx="20"/>' +
-  '<rect x="540" y="225" width="330" height="100" rx="18"/><rect x="540" y="450" width="330" height="110" rx="20"/></g></g>';
-const TILE =
-  '<rect width="100" height="100" rx="22" fill="#0B0B0D"/>' +
-  '<rect x="0.75" y="0.75" width="98.5" height="98.5" rx="21.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1.5"/>';
+  '<g fill="#fbfbfc" transform="translate(16 32)"><path d="M0 26Q0 6 20 6H65L50 26H42V68Q42 90 20 90V26Z"/>' +
+  '<path d="M77 6H128Q128 26 108 26H82Q76 26 76 32V38H117Q117 57 98 57H76V62Q76 70 84 70H128Q128 90 108 90H78Q54 90 54 66V36.667Z"/></g>';
+const TILE = '<rect width="160" height="160" rx="38" fill="#0c0c0e"/>';
 const MARK_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="64" height="64" role="img" aria-label="TEHarness">' +
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="64" height="64" role="img" aria-label="TEHarness">' +
   '<title>TEHarness</title>' + TILE + MONOGRAM + '</svg>\n';
 const INLINE_MARK = (size) =>
-  `<svg viewBox="0 0 100 100" width="${size}" height="${size}" role="img" aria-label="TEHarness emblem">${TILE}${MONOGRAM}</svg>`;
+  `<svg viewBox="0 0 160 160" width="${size}" height="${size}" role="img" aria-label="TEHarness emblem">${TILE}${MONOGRAM}</svg>`;
 
 /** Whole files this script owns. */
 const ASSETS = [
