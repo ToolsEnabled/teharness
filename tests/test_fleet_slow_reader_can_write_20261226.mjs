@@ -34,7 +34,9 @@ const disk = {
 };
 
 function setup(t) {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.cache', 'fleet-slow-reader-')));
+  const cacheRoot = path.join(os.homedir(), '.cache');
+  fs.mkdirSync(cacheRoot, { recursive: true });
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(cacheRoot, 'fleet-slow-reader-')));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   let clock = 1_800_000_000_000;
   // The same options as the host tools of a Fleet worker, with a clock the test can move.

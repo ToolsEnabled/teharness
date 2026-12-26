@@ -1341,7 +1341,10 @@ test('engineProgram shares host connectors cache under isolated Antigravity HOME
       TEHARNESS_REAL_HOME: fakeRealHome,
       XDG_CACHE_HOME: '',
     });
-    assert.ok(unpackedEntry.startsWith(path.join(fakeRealHome, '.cache', 'teharness', 'connectors')), `Expected shared real-home cache, got: ${unpackedEntry}`);
+    const expectedRealCache = process.platform === 'darwin'
+      ? path.join(fakeRealHome, 'Library', 'Caches', 'teharness', 'connectors')
+      : path.join(fakeRealHome, '.cache', 'teharness', 'connectors');
+    assert.ok(unpackedEntry.startsWith(expectedRealCache), `Expected shared real-home cache, got: ${unpackedEntry}`);
     assert.equal(fs.existsSync(unpackedEntry), true);
     assert.equal(fs.existsSync(path.join(seatHome, '.cache')), false, 'must not duplicate toolsengine cache inside isolated seat HOME');
 
@@ -1817,7 +1820,10 @@ test('nonSeatXdgDir unwraps isolated Antigravity seat XDG_*_HOME vars across sta
     assert.equal(userStateDirectory(seatEnv), path.join(realHome, '.local', 'state', 'teharness'));
 
     const unpacked = engineProgram(seatEnv);
-    assert.ok(unpacked.startsWith(path.join(realHome, '.cache', 'teharness', 'connectors')), `Expected realHome/.cache, got: ${unpacked}`);
+    const expectedRealHomeCache = process.platform === 'darwin'
+      ? path.join(realHome, 'Library', 'Caches', 'teharness', 'connectors')
+      : path.join(realHome, '.cache', 'teharness', 'connectors');
+    assert.ok(unpacked.startsWith(expectedRealHomeCache), `Expected shared realHome cache, got: ${unpacked}`);
     assert.equal(fs.existsSync(path.join(seatHome, '.cache')), false, 'Seat XDG_CACHE_HOME must not receive duplicate toolsengine copy');
 
     // Even if an outdated seat-local knowledge-mcp exists in seat XDG_DATA_HOME, host install in realHome wins
@@ -2926,7 +2932,8 @@ test('Wave 32: Fleet-Off Antigravity reach worker passes disableSubagents (--set
       disableExternalPasskeyRelay: true,
       tesiProfile: null,
       readResources: healthyResources,
-    sampleResources: () => healthyResources(),
+      sampleResources: () => healthyResources(),
+      detectCliOnPath: (bin) => ({ bin, installed: bin === 'agy', healthy: true }),
       spawnImpl: (cmd, args, opts) => {
         spawnedSpecs.push({ cmd, args: [...args], env: { ...(opts?.env || {}) } });
         const child = new EventEmitter();

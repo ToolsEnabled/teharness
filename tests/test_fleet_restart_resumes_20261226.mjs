@@ -20,7 +20,7 @@ const FLEET_CLI = path.join(ROOT, 'server/vendor/fleet/runtime/bin/fleetV6.js');
 const MODEL = 'muse-glimmer-1.5';
 
 test('a Fleet restart resumes the worker it interrupted, on its own conversation', { timeout: 150_000 }, async t => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-restart-'));
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-restart-')));
   fs.chmodSync(tmp, 0o700);
   const workspaceDir = path.join(tmp, 'ws'), stateDir = path.join(tmp, 'state');
   for (const d of [workspaceDir, stateDir]) fs.mkdirSync(d, { mode: 0o700 });

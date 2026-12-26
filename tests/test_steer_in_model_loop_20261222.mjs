@@ -254,7 +254,16 @@ test('a server that is not local is stopped even before its first word', async (
 
 test('a command ends at its time limit even when a process that left its group keeps the output open', async (t) => {
   const turn = startTurn(t);
-  (await turn.call(0)).uses('run_command', { command: 'setsid sleep 20 & echo $! > left.txt; echo started', timeout_sec: 1 });
+  const detachedSleep = process.platform === 'linux'
+    ? 'setsid sleep 20 & echo $! > left.txt; echo started'
+    : 'python3 -c "import os,time; os.setsid(); time.sleep(20)" & echo $! > left.txt; echo started';
+  t.after(() => {
+    try {
+      const leftPid = Number(fs.readFileSync(path.join(turn.workspace, 'left.txt'), 'utf8').trim());
+      if (leftPid > 0) process.kill(leftPid, 'SIGKILL');
+    } catch {}
+  });
+  (await turn.call(0)).uses('run_command', { command: detachedSleep, timeout_sec: 1 });
   const began = performance.now();
   const second = await turn.call(1);
   assert.ok(performance.now() - began < 6_000);

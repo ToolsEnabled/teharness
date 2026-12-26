@@ -63,20 +63,22 @@ function fakeAgy(args, script, nextConvId) {
 test('1. REMOTE_LEASE_WRAPPER captures real CLI exit status and engine-drivers reports it over shutdown kill code', async () => {
   assert.match(REMOTE_LEASE_WRAPPER, /wait "\$cli"\nrc=\$\?\nreport 'TEHARNESS_REMOTE_EXIT=%s\\t%s\\n' "\$token" "\$rc"/);
 
-  // Verify real bash execution emits TEHARNESS_REMOTE_EXIT=<token>\t<rc>
-  const token = 'a'.repeat(32);
-  let stderr = '';
-  try {
-    execFileSync('setsid', ['bash', '-lc', REMOTE_LEASE_WRAPPER, 'teharness-lease', token, 'bash', '-lc', 'exit 42'], {
-      input: 'TEHARNESS_HEARTBEAT\n',
-      encoding: 'utf8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      timeout: 5000,
-    });
-  } catch (err) {
-    stderr = String(err.stderr || '');
+  // Verify real bash + setsid + /proc/sys/kernel/random/boot_id execution on Linux emits TEHARNESS_REMOTE_EXIT=<token>\t<rc>
+  if (process.platform === 'linux') {
+    const token = 'a'.repeat(32);
+    let stderr = '';
+    try {
+      execFileSync('setsid', ['bash', '-lc', REMOTE_LEASE_WRAPPER, 'teharness-lease', token, 'bash', '-lc', 'exit 42'], {
+        input: 'TEHARNESS_HEARTBEAT\n',
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        timeout: 5000,
+      });
+    } catch (err) {
+      stderr = String(err.stderr || '');
+    }
+    assert.match(stderr, new RegExp(`TEHARNESS_REMOTE_EXIT=${token}\\t42`));
   }
-  assert.match(stderr, new RegExp(`TEHARNESS_REMOTE_EXIT=${token}\\t42`));
 
   // Verify engine-drivers parses real exitStatus even when SSH process closes with 137 (from shutdown kill -KILL)
   let spawnedProc = null;

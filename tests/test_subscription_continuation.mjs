@@ -149,6 +149,7 @@ async function boot(stateDir, script) {
     execMode: 'live-cli',
     readResources: healthyResources,
     subscriptionResumeIntervalMs: 25,
+    nativeCommandsProbe: async () => [],
     spawnImpl: fakeNativeCli(script),
     detectCliOnPath: (bin) => ({ bin, installed: CLI_VENDORS.includes(bin) || bin === 'agy' }),
   });

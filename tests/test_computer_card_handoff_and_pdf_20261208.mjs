@@ -19,7 +19,11 @@ const HOST_PY = path.join(ROOT_DIR, 'tui', 'computer', 'host.py');
 const CLI_JS = path.join(ROOT_DIR, 'bin', 'computer-command.mjs');
 
 function makeTmp(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  // macOS os.tmpdir() (/var/folders/...) is ~49 bytes, leaving <55 bytes before the 104-byte AF_UNIX sun_path limit.
+  const shortUnix = process.platform !== 'win32' && (process.platform === 'darwin' || os.tmpdir().length > 24) && fs.existsSync('/tmp');
+  const base = shortUnix ? '/tmp' : os.tmpdir();
+  const shortPrefix = shortUnix ? 'th-cc-' : prefix;
+  return fs.mkdtempSync(path.join(base, shortPrefix));
 }
 
 function makeFakePdfBuffer() {
@@ -96,7 +100,7 @@ test('host.py prepare --form --from-card promotes a live host-isolated sign-in c
 
   // Mock live RFB socket and sign-in.sock that simulates sign-in-card.mjs promote_form
   const rfbSrv = net.createServer();
-  await new Promise((resolve) => rfbSrv.listen(path.join(cardDir, 'rfb'), resolve));
+  await new Promise((resolve, reject) => rfbSrv.once('error', reject).listen(path.join(cardDir, 'rfb'), resolve));
   t.after(() => rfbSrv.close());
 
   let sawPromoteFile = false;
@@ -117,14 +121,14 @@ test('host.py prepare --form --from-card promotes a live host-isolated sign-in c
           promotedUrl = JSON.parse(fs.readFileSync(pf, 'utf8')).url;
         }
         formSrv = net.createServer();
-        await new Promise((resolve) => formSrv.listen(path.join(cardDir, 'form.sock'), resolve));
+        await new Promise((resolve, reject) => formSrv.once('error', reject).listen(path.join(cardDir, 'form.sock'), resolve));
         conn.end(JSON.stringify({ state: 'promoted', url: promotedUrl }) + '\n');
       } else {
         conn.end(JSON.stringify({ state: 'unverified' }) + '\n');
       }
     });
   });
-  await new Promise((resolve) => signInSrv.listen(path.join(cardDir, 'sign-in.sock'), resolve));
+  await new Promise((resolve, reject) => signInSrv.once('error', reject).listen(path.join(cardDir, 'sign-in.sock'), resolve));
   t.after(() => {
     signInSrv.close();
     formSrv?.close();

@@ -1585,7 +1585,7 @@ export function createLocalTeloginsStore({
         updatedAt: store.teciApiKeyUpdatedAt,
         apiUrl: getApiUrl(),
         enabled: isTeciApiEnabled(),
-        tierLabel: '$0 Free Research Preview (Opt-In, Hosted TECI at toolsenabled.ai/api/v1/teci)',
+        tierLabel: '$0 Free Research Preview (Opt-In, Hosted TECI at toolsenabled.ai)',
       },
       byoLocal: {
         ...byo,

@@ -152,8 +152,10 @@ test('ephemeral /tmp test hubs are blocked from writing to non-temp host Knowled
   assert.equal(opTokClass.reason, 'internal_token_forbidden');
 
   // 2. Ephemeral stateDir in tmpdir targeting a non-tmp host config MUST be blocked
+  // Use an explicit non-tmp synthetic host root so cleanroom runs with HOME inside os.tmpdir() still test non-tmp host paths.
+  const nonTmpHostRoot = process.platform === 'win32' ? 'C:\\ProgramData\\teharness-host' : '/srv/teharness-host';
   const fakeTmpState = path.join(os.tmpdir(), 'teharness-ephemeral-test-123');
-  const fakeHostConfig = path.join(os.homedir(), '.local', 'share', 'knowledge-mcp', 'server.json');
+  const fakeHostConfig = path.join(nonTmpHostRoot, '.local', 'share', 'knowledge-mcp', 'server.json');
   assert.equal(isEphemeralTestTargetingHostStore({ stateDir: fakeTmpState, configPath: fakeHostConfig, env: {} }), true);
 
   // 3. Ephemeral stateDir in tmpdir targeting an isolated tmp config IS allowed
@@ -161,7 +163,7 @@ test('ephemeral /tmp test hubs are blocked from writing to non-temp host Knowled
   assert.equal(isEphemeralTestTargetingHostStore({ stateDir: fakeTmpState, configPath: fakeTmpConfig, env: {} }), false);
 
   // 4. Production non-tmp stateDir targeting host config (outside node --test) IS allowed
-  const fakeProdState = path.join(os.homedir(), '.local', 'state', 'teharness-prod');
+  const fakeProdState = path.join(nonTmpHostRoot, '.local', 'state', 'teharness-prod');
   assert.equal(isEphemeralTestTargetingHostStore({ stateDir: fakeProdState, configPath: fakeHostConfig, env: {} }), false);
 
   // 5. Running under NODE_TEST_CONTEXT targeting a non-tmp host config MUST be blocked even with non-tmp stateDir

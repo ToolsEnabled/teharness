@@ -11,7 +11,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
@@ -23,7 +23,7 @@ const FLEET_CLI = path.join(ROOT, 'server/vendor/fleet/runtime/bin/fleetV6.js');
 const MODEL = 'muse-glimmer-1.5';
 
 async function fleet(t, { idleMs }) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-places-'));
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-places-')));
   fs.chmodSync(tmp, 0o700);
   const workspace = path.join(tmp, 'ws'), stateRoot = path.join(tmp, 'fleet'), ledger = path.join(tmp, 'ledger'); // never this computer's own count
   fs.mkdirSync(workspace, { mode: 0o700 });
@@ -84,9 +84,19 @@ async function fleet(t, { idleMs }) {
     while (Date.now() < end) { last = await check(); if (last) return last; await new Promise(r => setTimeout(r, 300)); }
     assert.fail(`${what}: not within ${ms} ms; workers ${JSON.stringify(await workers()).slice(0, 1500)}`);
   };
-  const children = pid => fs.readdirSync('/proc').filter(name => /^\d+$/.test(name)).filter(name => {
-    try { return fs.readFileSync(`/proc/${name}/stat`, 'utf8').split(') ').pop().split(' ')[1] === String(pid); } catch { return false; }
-  }).length;
+  const children = (pid) => {
+    if (process.platform === 'linux') {
+      return fs.readdirSync('/proc').filter(name => /^\d+$/.test(name)).filter(name => {
+        try { return fs.readFileSync(`/proc/${name}/stat`, 'utf8').split(') ').pop().split(' ')[1] === String(pid); } catch { return false; }
+      }).length;
+    }
+    try {
+      const out = execFileSync('ps', ['-eo', 'pid=,ppid='], { encoding: 'utf8' });
+      return out.split(/\r?\n/).filter((line) => line.trim().split(/\s+/)[1] === String(pid)).length;
+    } catch {
+      return 0;
+    }
+  };
   const hubPid = JSON.parse(fs.readFileSync(path.join(stateRoot, 'workers/openshell-tree/e2e/hub.json'), 'utf8')).pid;
   return { gpu, call, submit, workers, until, toolServers: () => children(hubPid) };
 }

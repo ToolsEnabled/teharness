@@ -258,11 +258,9 @@ test('viewer.mjs opens single-use hub ticket via stdin without SSH or Firefox-on
   t.after(() => rmDirResilient(temp));
 
   // No firefox on PATH — only google-chrome stub to prove cross-browser fallback works
-  fs.writeFileSync(
-    path.join(temp, 'google-chrome'),
-    '#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/launched.txt"\n',
-    { mode: 0o700 },
-  );
+  const launcherStub = '#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/launched.txt"\n';
+  fs.writeFileSync(path.join(temp, 'google-chrome'), launcherStub, { mode: 0o700 });
+  fs.writeFileSync(path.join(temp, 'open'), launcherStub, { mode: 0o700 });
   const cardId = 'f'.repeat(32);
   const ticketUrl = `http://127.0.0.1:46281/computer/open/${'9'.repeat(64)}`;
   const child = spawn(process.execPath, [path.join(ROOT, 'tui', 'computer', 'viewer.mjs'), cardId], {
