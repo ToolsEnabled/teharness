@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { availableParallelism, tmpdir } from 'node:os';
+import { availableParallelism, tmpdir, totalmem } from 'node:os';
 import path from 'node:path';
 
 // Hubs that tests start through the CLI list themselves in the per-user hub registry under
@@ -30,7 +30,8 @@ const fileTimeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0
 
 const files = process.argv.slice(2);
 const parsedConc = Number(process.env.TEHARNESS_SUITE_CONCURRENCY);
-const maxConc = Number.isFinite(parsedConc) && parsedConc > 0 ? Math.floor(parsedConc) : 3;
+const defaultMaxConc = (availableParallelism() <= 3 || totalmem() <= 8.5 * 1024 ** 3) ? 2 : 3;
+const maxConc = Number.isFinite(parsedConc) && parsedConc > 0 ? Math.floor(parsedConc) : defaultMaxConc;
 const concurrency = Math.max(1, Math.min(availableParallelism(), maxConc, files.length || 1));
 const activeChildren = new Set();
 

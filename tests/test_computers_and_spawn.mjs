@@ -845,6 +845,9 @@ test('named workspace pair grants use operator broker scopes and survive an unav
   const {workspaces} = await fetch(url + '/api/workspaces').then(r => r.json());
   assert.deepEqual(workspaces.find(row => row.id === team.id), revoked);
   assert.deepEqual(workspaces.find(row => row.id === notes.id), notes);
+  // Background resource probes must also forward the configured workspaceId as spaceId (never undefined).
+  const { probeConnectedComputerResources } = await import('../server/lib/connected-computers.mjs');
+  await probeConnectedComputerResources(config.connectConfig);
   assert.deepEqual(new Set(scopes), new Set(['owner-scope','team-scope']));
   const ssh = await fetch(url + '/api/computers').then(r => r.json());
   assert.deepEqual(ssh.computers.map(row => row.id), ['local']);

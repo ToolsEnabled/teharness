@@ -457,7 +457,8 @@ export async function probeConnectedComputerResources(config = {}, {
     const origin = new URL(brokerUrl);
     if (origin.protocol !== 'http:' || !loopbackHosts.has(origin.hostname) || origin.username ||
         origin.password || origin.pathname !== '/' || origin.search || origin.hash ||
-        typeof tokenFile !== 'string' || !path.isAbsolute(tokenFile)) {
+        typeof tokenFile !== 'string' || !path.isAbsolute(tokenFile) ||
+        (workspaceId !== undefined && (typeof workspaceId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(workspaceId)))) {
       throw new Error('Invalid Connect broker configuration');
     }
     const token = (await fs.readFile(tokenFile, 'utf8')).trim();
@@ -465,7 +466,7 @@ export async function probeConnectedComputerResources(config = {}, {
     const statusRes = await fetchImpl(new URL('/v1/device/call', origin), {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(4500),
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-      body: JSON.stringify({ op: 'status' }),
+      body: JSON.stringify({ op: 'status', ...(workspaceId === undefined ? {} : { spaceId: workspaceId }) }),
     });
     if (!statusRes.ok) {
       await statusRes.body?.cancel();

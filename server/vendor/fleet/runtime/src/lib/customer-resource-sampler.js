@@ -52,21 +52,40 @@ function parseMeminfo(text) {
 
 function parseDarwinVmStat(text, totalBytes = null) {
   if (typeof text !== 'string' || !text.trim()) return null;
-  const pageMatch = /page size of (\d+) bytes/i.exec(text);
+  const pageMatch = /page size of\s+(\d+)\s+bytes/i.exec(text);
   const pageSize = pageMatch ? Number(pageMatch[1]) : 4096;
   if (!Number.isSafeInteger(pageSize) || pageSize <= 0) return null;
   const readPages = label => {
-    const match = new RegExp('^' + label + ':\\s+(\\d+)\\.?\\s*$', 'im').exec(text);
-    return match ? Number(match[1]) : 0;
+    const match = new RegExp('^\\s*' + label + ':\\s+(\\d+)\\.?\\s*$', 'im').exec(text);
+    return match ? Number(match[1]) : null;
   };
-  const free = readPages('Pages free');
-  const inactive = readPages('Pages inactive');
-  const speculative = readPages('Pages speculative');
-  const purgeable = readPages('Pages purgeable');
-  if (![free, inactive, speculative, purgeable].every(safeBytes)) return null;
-  const raw = (free + inactive + speculative + purgeable) * pageSize;
-  if (raw <= 0 || !safeBytes(raw)) return null;
-  const availableBytes = safeBytes(totalBytes) && totalBytes > 0 ? Math.min(totalBytes, raw) : raw;
+  const free = readPages('Pages free') ?? 0;
+  const inactive = readPages('Pages inactive') ?? 0;
+  const speculative = readPages('Pages speculative') ?? 0;
+  const purgeable = readPages('Pages purgeable') ?? 0;
+  const fileBacked = readPages('File-backed pages');
+  const anonymous = readPages('Anonymous pages');
+  const wired = readPages('Pages wired down');
+  const compressed = readPages('Pages occupied by compressor') ?? 0;
+  if (![free, inactive, speculative, purgeable, compressed].every(safeBytes)) return null;
+  const classicPages = free + inactive + speculative + purgeable;
+  // On macOS (especially 7-8 GiB Apple Silicon systems), clean File-backed pages
+  // frequently stay in Pages active and are immediately reclaimable without swap,
+  // matching Linux /proc/meminfo MemAvailable (Active(file) + Inactive(file)).
+  let availPages = classicPages;
+  if (fileBacked !== null && safeBytes(fileBacked)) {
+    availPages = Math.max(availPages, free + speculative + purgeable + fileBacked);
+  }
+  let availableBytes = availPages * pageSize;
+  if (safeBytes(totalBytes) && totalBytes > 0) {
+    if (anonymous !== null && wired !== null && safeBytes(anonymous) && safeBytes(wired)) {
+      const usedPages = Math.max(0, anonymous - purgeable) + wired + compressed;
+      const activityMonitorAvail = Math.max(0, totalBytes - usedPages * pageSize);
+      availableBytes = Math.min(availableBytes, activityMonitorAvail);
+    }
+    availableBytes = Math.min(totalBytes, availableBytes);
+  }
+  if (availableBytes <= 0 || !safeBytes(availableBytes)) return null;
   return { availableBytes, source: 'darwin:vm_stat' };
 }
 

@@ -438,7 +438,16 @@ test('4. End-to-end live Fleet V6 hub executes modelPolicy=local contract on moc
   };
 
   const sub = await callHub('fleet.contract.submit', contractPayload);
-  assert.equal(sub.code, 0, `submit failed: ${sub.stderr}\n${sub.stdout}`);
+  if (sub.code !== 0) {
+    let diag = '';
+    try {
+      const sample = require(path.join(FLEET_LIB, 'customer-resource-sampler.js')).sampleGuestResources({ folder: stateRoot });
+      const logFile = path.join(stateRoot, 'workers', 'openshell-tree', 'e2e.hub.log');
+      const logTail = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').slice(-800) : '';
+      diag = `\nsample=${JSON.stringify({ state: sample.state, reason: sample.reason, mem: sample.memory, disk: sample.disk })}\nhubLog=${logTail}`;
+    } catch {}
+    assert.equal(sub.code, 0, `submit failed: ${sub.stderr}\n${sub.stdout}${diag}`);
+  }
   const contractId = sub.json?.contract?.contractId || sub.json?.contractId;
   assert.ok(contractId, `missing contractId: ${JSON.stringify(sub.json)}`);
   const sel = sub.json?.contract?.selection || sub.json?.selection;
@@ -524,6 +533,46 @@ test('5. Darwin resource sampling (os.cpus + vm_stat) and process-group table ad
   assert.equal(second.cpu.ioWaitPercent, 0);
   const decision = admission.capacityDecision({ self: second, now: clock });
   assert.equal(decision.admit, true, `expected darwin capacityDecision admit, got ${JSON.stringify(decision)}`);
+
+  // 7 GiB Apple Silicon macOS 15: classic free+inactive+speculative+purgeable (~2.17 GiB) sits below the 2.45 GiB
+  // threshold while clean File-backed pages bring true available memory to ~3.36 GiB -> must admit!
+  const sevenGib = 7 * 1024 * 1024 * 1024;
+  const appleSilicon7G = [
+    'Mach Virtual Memory Statistics: (page size of 16384 bytes)',
+    'Pages free:                                 8000.',
+    'Pages active:                             175000.',
+    'Pages inactive:                           115000.',
+    'Pages speculative:                          4000.',
+    'Pages wired down:                         115000.',
+    'Pages purgeable:                           12000.',
+    'File-backed pages:                        195000.',
+    'Anonymous pages:                           95000.',
+    'Pages occupied by compressor:              35000.',
+  ].join('\n');
+  const parsed7G = sampler.parseDarwinVmStat(appleSilicon7G, sevenGib);
+  assert.ok(parsed7G && parsed7G.availableBytes > 3 * 1024 * 1024 * 1024, `expected >3 GiB available on 7 GiB Apple Silicon, got ${JSON.stringify(parsed7G)}`);
+  const sample7G = { ...second, memory: { ...second.memory, effectiveAvailableBytes: parsed7G.availableBytes, physicalAvailableBytes: parsed7G.availableBytes, effectiveTotalBytes: sevenGib, physicalTotalBytes: sevenGib } };
+  assert.equal(admission.capacityDecision({ self: sample7G, now: clock }).admit, true);
+
+  // Genuine anonymous + wired memory pressure on 7 GiB Mac MUST still refuse!
+  const pressured7G = [
+    'Mach Virtual Memory Statistics: (page size of 16384 bytes)',
+    'Pages free:                                 2000.',
+    'Pages active:                             240000.',
+    'Pages inactive:                            90000.',
+    'Pages speculative:                             0.',
+    'Pages wired down:                         100000.',
+    'Pages purgeable:                            1000.',
+    'File-backed pages:                         15000.',
+    'Anonymous pages:                          320000.',
+    'Pages occupied by compressor:              20000.',
+  ].join('\n');
+  const parsedPressured = sampler.parseDarwinVmStat(pressured7G, sevenGib);
+  assert.ok(parsedPressured && parsedPressured.availableBytes < 512 * 1024 * 1024, `expected <512 MiB under real pressure, got ${JSON.stringify(parsedPressured)}`);
+  const samplePressured = { ...second, memory: { ...second.memory, effectiveAvailableBytes: parsedPressured.availableBytes, physicalAvailableBytes: parsedPressured.availableBytes, effectiveTotalBytes: sevenGib, physicalTotalBytes: sevenGib } };
+  const refused7G = admission.capacityDecision({ self: samplePressured, now: clock });
+  assert.equal(refused7G.admit, false);
+  assert.equal(refused7G.code, 'RESOURCE_PRESSURE_MEMORY');
 
   // Verify Darwin ps table parser matches process-claim-lock darwin:<lstart> format and terminateProcessTree kills group + children
   const fakePs = [

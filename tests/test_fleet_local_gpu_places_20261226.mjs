@@ -71,7 +71,15 @@ async function fleet(t, { idleMs }) {
     const sub = await call('fleet.contract.submit', { idempotencyKey: key, contract: { objective,
       scope: { mode: 'folder', access: 'read-only', folder: workspace, prompt: 'Read only.' },
       modelPolicy: 'local', provider: connection.name, model: MODEL, productEffort: 'high', outputs: [{ id: 'answer', description: 'The answer in the reply.' }] } });
-    assert.equal(sub.code, 0, `submit failed: ${sub.stderr} ${JSON.stringify(sub.json)}`);
+    if (sub.code !== 0) {
+      let diag = '';
+      try {
+        const logFile = path.join(stateRoot, 'workers', 'openshell-tree', 'e2e.hub.log');
+        const logTail = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').slice(-800) : '';
+        diag = ` workers=${JSON.stringify(await workers()).slice(0, 600)} hubLog=${logTail}`;
+      } catch {}
+      assert.equal(sub.code, 0, `submit failed: ${sub.stderr} ${JSON.stringify(sub.json)}${diag}`);
+    }
     return sub.json?.contract?.contractId || sub.json?.contractId;
   };
   const workers = async () => {

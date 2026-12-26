@@ -141,7 +141,16 @@ test('a local GPU saved after the hub started runs workers without a hub restart
         outputs: [{ id: 'answer', description: 'The answer in the reply.' }],
       },
     });
-    assert.equal(sub.code, 0, `submit failed: ${sub.stderr}\n${sub.stdout}`);
+    if (sub.code !== 0) {
+      let diag = '';
+      try {
+        const sample = require(path.join(FLEET_LIB, 'customer-resource-sampler.js')).sampleGuestResources({ folder: stateRoot });
+        const logFile = path.join(stateRoot, 'workers', 'openshell-tree', 'e2e.hub.log');
+        const logTail = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').slice(-800) : '';
+        diag = `\nsample=${JSON.stringify({ state: sample.state, reason: sample.reason, mem: sample.memory, disk: sample.disk })}\nhubLog=${logTail}`;
+      } catch {}
+      assert.equal(sub.code, 0, `submit failed: ${sub.stderr}\n${sub.stdout}${diag}`);
+    }
     const contractId = sub.json?.contract?.contractId || sub.json?.contractId;
     const deadline = Date.now() + 75_000;
     let last = null;
