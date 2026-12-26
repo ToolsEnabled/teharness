@@ -852,12 +852,12 @@ test('8. connectRun exposes cancel to Doctor and stops silently stalled remote C
   const dir = mkTempDir('teharness-connect-doctor-');
   defer(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
-  let fakeNow = Date.now();
-  const dateMock = t.mock.method(Date, 'now', () => fakeNow);
+  let clockOffsetMs = 0;
+  const dateMock = t.mock.method(Date, 'now', () => realNow() + clockOffsetMs);
 
   const winPair = 'pair-55555555555555555555555555555555';
   const cancelledIds = [];
-  let remoteAnswering = true;
+  let inspectCount = 0;
   const broker = await startFakeConnectBroker({
     devices: {
       [winPair]: {
@@ -880,7 +880,8 @@ test('8. connectRun exposes cancel to Doctor and stops silently stalled remote C
       return true;
     },
     onInspect(params, { respond }) {
-      if (!remoteAnswering) {
+      inspectCount += 1;
+      if (inspectCount > 1) {
         respond(504, { ok: false, error: 'peer_unreachable' });
         return true;
       }
@@ -932,14 +933,16 @@ test('8. connectRun exposes cancel to Doctor and stops silently stalled remote C
     method: 'POST', headers: originHeaders,
     body: JSON.stringify({ text: 'Run stalled remote turn' }),
   });
-  await poll(() => broker.calls.some((c) => c.method === 'inspect'), { label: 'connect turn accepted and polling' });
+  await poll(() => inspectCount >= 1, { label: 'connect turn accepted and polling' });
+  await new Promise((r) => setTimeout(r, 50));
 
   await fetch(`${url}/api/doctor/policy`, {
     method: 'POST', headers: originHeaders,
-    body: JSON.stringify({ autoHeal: false }),
+    body: JSON.stringify({ autoHeal: false, stallThresholdSec: 300 }),
   });
-  remoteAnswering = false;
-  fakeNow += 910_000;
+  // Advance past Doctor stallThresholdSec (300s) & remoteAliveAt window (60s), while below remoteFallbackSec (600s)
+  // so Doctor — not the Connect fallback timeout — detects and cancels the stalled remote turn.
+  clockOffsetMs += 400_000;
   const diagDetect = await fetch(`${url}/api/doctor/diagnose`, { method: 'POST', headers: originHeaders, body: '{}' }).then((r) => r.json());
   assert.ok(diagDetect.doctor.checks.stalledLeads.includes(leadId), 'Doctor must detect stalled connectRun');
   await fetch(`${url}/api/doctor/policy`, {
