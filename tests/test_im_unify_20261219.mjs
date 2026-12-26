@@ -196,7 +196,7 @@ test('G3: adversarial Vast.ai Secure Cloud gate rejects every non-Secure-Cloud /
   assert.ok(!zeroKvArgv.includes('--kv-pool'), 'kvPool: 0 must omit --kv-pool from argv');
 });
 
-test('G6: accurate physics warnings — Ollama CPU-spill vs vLLM/llama.cpp OOM, AGG_TPS_DROP, GGUF->TEQ advisory, missingFiles hardBlock', () => {
+test('G6: accurate physics warnings — Ollama CPU-spill vs vLLM/llama.cpp OOM, AGG_TPS_DROP, missingFiles hardBlock', () => {
   // 1. Ollama VRAM overflow -> OLLAMA_CPU_SPILL (not OOM crash!)
   const ollSpill = estimateInstanceResources({
     cardId: 'vast-rtx4090', vramGb: 24, ramGb: 64, vendor: 'vast',
@@ -205,7 +205,6 @@ test('G6: accurate physics warnings — Ollama CPU-spill vs vLLM/llama.cpp OOM, 
   assert.equal(ollSpill.engineBehavior, 'cpu_spill');
   assert.equal(ollSpill.hardBlock, false);
   assert.ok(ollSpill.warnings.some((w) => w.code === 'OLLAMA_CPU_SPILL'));
-  assert.ok(ollSpill.teqAdvisory, 'GGUF/Ollama on sm_89 4090 emits TEQwenQuant advisory');
 
   // 2. vLLM startup OOM -> VRAM_OOM_CRASH (0.88 cap), hardBlock still false (warning + override)
   const vllmOom = estimateInstanceResources({
@@ -374,7 +373,7 @@ console.log(JSON.stringify({ ok: true }));
     assert.equal(vastActive.outputLimit, 16384);
     assert.equal(pool.catalog.presetsByCardModel.desktop['qwen4-35b'].length, 7);
     assert.ok(pool.catalog.models.some((m) => m.id === 'deepseek-v4.1-flash'), 'pool.catalog.models exposes deepseek-v4.1-flash');
-    assert.equal(pool.catalog.models.length, 5);
+    assert.equal(pool.catalog.models.length, 4);
 
     // 2. /api/instances/presets on-demand for ANY rental card
     const h100Presets = await (await fetch(`${base}/api/instances/presets?cardId=rental-h100&model=qwen4:35b-a3b`, { headers })).json();

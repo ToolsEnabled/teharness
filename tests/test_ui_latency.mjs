@@ -18,10 +18,86 @@ function makeTempDir(t, prefix = 'teharness-ui-latency-') {
   return dir;
 }
 
+function seedMultiLeadState(stateDir, leadCount = 6, msgCount = 24) {
+  const hd = path.join(stateDir, 'lead-history');
+  fs.mkdirSync(hd, { recursive: true });
+  const leads = [];
+  for (let i = 0; i < leadCount; i++) {
+    const id = `lead-lat-${i}`;
+    const msgs = [];
+    for (let m = 0; m < msgCount; m++) {
+      msgs.push(m % 2 === 0
+        ? { id: `m_${i}_${m}`, role: 'user', at: new Date(Date.now() - (msgCount - m) * 60000).toISOString(), text: `Prompt ${i}-${m}` }
+        : {
+          id: `m_${i}_${m}`,
+          role: 'assistant',
+          at: new Date(Date.now() - (msgCount - m) * 55000).toISOString(),
+          provider: 'antigravity',
+          providerLabel: 'Antigravity',
+          model: 'gemini-4-neon',
+          modelLabel: 'Gemini 4 Neon',
+          modelShort: 'Gem 4 Neon',
+          thinking: `Checking render cache ${i}.${m}`,
+          toolEvents: [{ id: `t_${i}_${m}`, kind: 'tool', name: 'read_file', input: 'web/app.js', output: 'ok', status: 'done', durationMs: 11 }],
+          text: `### Turn ${i}.${m}\n\nVerified **cache** and \`fast path\`.\n\n\`\`\`js\nconst n = ${m};\n\`\`\``,
+        });
+    }
+    fs.writeFileSync(path.join(hd, `${id}.json`), JSON.stringify({ historyFormat: 'split-v1', leadId: id, messages: msgs }));
+    leads.push({
+      id,
+      name: `Latency Lead ${i}`,
+      computerId: 'local',
+      computerName: 'This computer',
+      provider: 'antigravity',
+      model: 'gemini-4-neon',
+      modelLabel: 'Gemini 4 Neon',
+      modelShort: 'Gem 4 Neon',
+      workspaceId: 'ws-lat',
+      workspace: ROOT,
+      branch: `feat/lat-${i}`,
+      status: 'ready',
+      mode: 'ACT',
+      effort: 'high',
+      parallelism: 'normal',
+      fleetModePinned: true,
+      speedTier: 'standard',
+      unread: 0,
+      asks: [],
+      workers: [],
+      diffs: [],
+      queue: [],
+    });
+  }
+  Object.assign(leads[1], { provider: 'codex', model: 'gpt-6.2-sol', modelLabel: 'GPT-6.2 Sol', modelShort: 'GPT-6.2 Sol' });
+  Object.assign(leads[2], { provider: 'codex', model: 'gpt-6.2-astra', modelLabel: 'GPT-6.2 Astra', modelShort: 'GPT-6.2 Astra' });
+  fs.writeFileSync(path.join(stateDir, 'harness-state.json'), JSON.stringify({
+    version: 3,
+    historyFormat: 'split-v1',
+    execMode: 'preview',
+    fleetMode: 'normal',
+    uiTheme: 'dark',
+    activeLeadId: leads[0].id,
+    sideLeadIds: [leads[1].id],
+    sideChatsExplicit: true,
+    defaultWorkspaceId: 'ws-lat',
+    workspaces: [{
+      id: 'ws-lat',
+      name: 'Latency WS',
+      path: ROOT,
+      computerId: 'local',
+      folders: [{ computerId: 'local', path: ROOT, name: 'teharness' }],
+      computers: [{ computerId: 'local', allowWorkers: true }],
+    }],
+    leads,
+    board: [],
+  }));
+}
+
 test('TUI PTY cache coherence across typing, PageUp/PageDown from cold bottom-up render, lead switching, and Escape', {
   skip: process.platform === 'win32',
 }, async (t) => {
   const dir = makeTempDir(t);
+  seedMultiLeadState(dir);
   const srv = createHarnessServer({
     host: '127.0.0.1',
     port: 0,

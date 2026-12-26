@@ -20,23 +20,22 @@ test('preflight item carries the settings launch sends', () => {
   for (const k of ['target', 'quant', 'ctx', 'slots', 'kvType', 'instanceSlots']) assert.ok(item[k] !== undefined, k);
 });
 
-test('a setup that only fails as GGUF is shown as fitting with TEQwenQuant, not blocked', () => {
+test('a refused launch check propagates hardOom and attaches the verdict to listed presets', () => {
   const p = byId('l4-swarm-2bit');
   const cfg = normalizeInstanceState(p.config);
-  setLaunchChecks({ [launchCheckKey(cfg)]: check('refuse', 29.11, 22.5, { teq: { verdict: 'ok', est_vram_gib: 19.54, cap_gib: 22.5 } }) });
+  setLaunchChecks({ [launchCheckKey(cfg)]: check('refuse', 29.11, 22.5) });
   const est = estimateInstanceResources(p.config);
-  assert.equal(est.hardOom, false);
-  assert.equal(est.riskLevel, 'possible_crash');
-  assert.match(est.headline, /FITS AS TEQWENQUANT/);
-  assert.match(est.possibleWarnings[0], /TEQwenQuant/);
+  assert.equal(est.hardOom, true);
+  assert.equal(est.riskLevel, 'very_likely_crash');
+  assert.match(est.criticalWarnings[0], /DOES NOT FIT THIS GPU/);
   const listed = getInstanceManagerPresets(p.target, p.modelFamily, p.instanceSlots).find((x) => x.id === p.id);
-  assert.equal(listed.launchCheck.teq.verdict, 'ok');
+  assert.equal(listed.launchCheck.verdict, 'refuse');
 });
 
 test('a setup no engine can fit is flagged, with the usual force override', () => {
   const p = byId('l4-q4-i4-team');
   const cfg = normalizeInstanceState(p.config);
-  setLaunchChecks({ [launchCheckKey(cfg)]: check('refuse', 30.13, 22.5, { teq: { verdict: 'refuse', est_vram_gib: 23.0, cap_gib: 22.5 } }) });
+  setLaunchChecks({ [launchCheckKey(cfg)]: check('refuse', 30.13, 22.5) });
   const est = estimateInstanceResources(p.config);
   assert.equal(est.hardOom, true);
   assert.equal(est.riskLevel, 'very_likely_crash');

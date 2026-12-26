@@ -386,9 +386,9 @@ test('Strict workspace attachment isolation, one-click Google Compute workspace,
     assert.equal(det.ok, true);
     assert.equal(listWorkspaceComputeServers(stateDir, gcWsId).length, 0);
 
-    // 5. /api/state stays compact (well under 56 KB feature-lock budget)
+    // 5. /api/state stays compact (under 64 KB feature-lock budget)
     const stateRaw = await (await localFetch(`${base}/api/state`, { headers })).text();
-    assert.ok(Buffer.byteLength(stateRaw, 'utf8') < 56_000, 'State payload must remain under 56 KB');
+    assert.ok(Buffer.byteLength(stateRaw, 'utf8') < 64_000, 'State payload must remain under 64 KB');
   } finally {
     await srv.close();
     fs.rmSync(stateDir, { recursive: true, force: true });

@@ -159,16 +159,16 @@ if (cmd === 'status') {
   return { scriptPath, logFile };
 }
 
-test('286-preset catalog, 4 model families (Qwen4 + TEQwenQuant + Qwen4 Base + Flash-Next 125B PLE/-ot), legacy aliases & YaRN 10M physics', () => {
-  assert.equal(INSTANCE_MANAGER_PRESETS.length, 286, 'expected exact 286 hand-crafted Pareto presets');
+test('276-preset catalog, 4 public model families (Qwen4 + Qwen4 Base + Flash-Next 125B PLE/-ot + DeepSeek), legacy aliases & YaRN 10M physics', () => {
+  assert.equal(INSTANCE_MANAGER_PRESETS.length, 276, 'expected exact 276 hand-crafted public Pareto presets');
   assert.equal(QUICK_PRESETS.length, 39, 'backward-compatible 39 quick presets must remain intact');
-  assert.equal(Object.keys(MODEL_FAMILIES).length, 5);
+  assert.equal(Object.keys(MODEL_FAMILIES).length, 4);
   assert.ok(QWEN4_35B_QUANTS.some((q) => q.id === 'BF16'), 'Qwen4-35B includes BF16');
   assert.equal(QWEN4_35B_QUANTS.length, 11);
   assert.equal(FLASH_NEXT_QUANTS.length, 9);
   assert.equal(FLASH_NEXT_PLE_QUANTS.length, 3);
   assert.equal(EXTENDED_CTX_OPTIONS.length, 19);
-  assert.equal(Object.keys(LEGACY_PRESET_ALIASES).length, 43);
+  assert.equal(Object.keys(LEGACY_PRESET_ALIASES).length, 24);
 
   // Legacy preset resolution stays backward-compatible while v2 IDs & aliases resolve cleanly
   assert.equal(resolveAnyPreset('desktop-solo')?.id, 'desktop-solo');
@@ -201,7 +201,7 @@ test('286-preset catalog, 4 model families (Qwen4 + TEQwenQuant + Qwen4 Base + F
   assert.equal(oomYarn.hardOom, true, '10M YaRN on 15G T4 must hard-block OOM');
 });
 
-test('First-class REST API: /catalog (286 presets), /pricing, /launch (spawn/bind/warm), /attach, /detach, /hot-swap shrink guard, /race, /stop, and single-agent custom parity', async () => {
+test('First-class REST API: /catalog (276 presets), /pricing, /launch (spawn/bind/warm), /attach, /detach, /hot-swap shrink guard, /race, /stop, and single-agent custom parity', async () => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-v2-'));
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-work-'));
   const { scriptPath } = writeMockRunnerScript(stateDir);
@@ -218,12 +218,12 @@ test('First-class REST API: /catalog (286 presets), /pricing, /launch (spawn/bin
   const opToken = readOperatorToken(stateDir);
   const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${opToken}` };
   try {
-    // 1. Catalog exposes 286 presets + 4 model families + pricing while keeping 39 legacy presets
+    // 1. Catalog exposes 276 public presets + 4 model families + pricing while keeping 39 legacy presets
     const cat = await (await fetch(`${base}/api/instances/catalog`, { headers })).json();
     assert.equal(cat.ok, true);
     assert.equal(cat.presets.length, 39);
-    assert.equal(cat.catalogPresets.length, 286);
-    assert.equal(Object.keys(cat.modelFamilies).length, 5);
+    assert.equal(cat.catalogPresets.length, 276);
+    assert.equal(Object.keys(cat.modelFamilies).length, 4);
     assert.ok(cat.pricing && cat.pricing.targets.g4.cuPerHour === 12.35);
 
     // 2. Live Pricing endpoint
@@ -346,7 +346,7 @@ test('First-class REST API: /catalog (286 presets), /pricing, /launch (spawn/bin
     ]);
     const cliStatusObj = JSON.parse(cliStatus);
     assert.equal(cliStatusObj.ok, true);
-    assert.equal(cliStatusObj.catalogPresets.length, 286);
+    assert.equal(cliStatusObj.catalogPresets.length, 276);
 
     const { stdout: cliPricing } = await execFileAsync(process.execPath, [
       path.join(ROOT, 'bin/teharness.mjs'), 'im', 'pricing', '--url', base, '--token', opToken, '--json',
@@ -358,7 +358,7 @@ test('First-class REST API: /catalog (286 presets), /pricing, /launch (spawn/bin
     const { stdout: cliStatusText } = await execFileAsync(process.execPath, [
       path.join(ROOT, 'bin/teharness.mjs'), 'im', 'status', '--url', base, '--token', opToken,
     ]);
-    assert.match(cliStatusText, /1,617 canonical presets.*5 model families/);
+    assert.match(cliStatusText, /1,540 canonical presets.*4 model families/);
     assert.doesNotMatch(cliStatusText, /undefined/i);
     assert.doesNotMatch(cliStatusText, /hermes|☤/i);
 
@@ -368,7 +368,7 @@ test('First-class REST API: /catalog (286 presets), /pricing, /launch (spawn/bin
     ], { env: { ...process.env, TEHARNESS_OPERATOR_TOKEN: opToken } });
     const plain = tuiFrame.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
     assert.match(plain, /GPU INSTANCE MANAGER/);
-    assert.match(plain, /YOUR GPUS|GPU Rentals|286 Presets/);
+    assert.match(plain, /YOUR GPUS|GPU Rentals|276 Presets/);
     assert.match(plain, /Instances/);
     assert.doesNotMatch(plain, /hermes|caduceus|☤/i, 'TUI Instances view must contain zero Hermes logos or branding');
     const lines = plain.split('\n').filter(Boolean);

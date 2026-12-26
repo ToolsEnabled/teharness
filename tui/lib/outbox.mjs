@@ -105,9 +105,26 @@ export function createOutbox({ folder = null, send, delivered = () => {}, refuse
     retryNow() {
       for (const [address, lane] of lanes) if (lane.timer) void pump(address);
     },
-    /** Takes over what a closed window left. Returns how many. */
-    adopt() {
+    /** Transfers ownership of persisted in-flight messages to a live supervisor PID during a hot reload. */
+    handover(targetPid) {
+      const nextOwner = Number(targetPid);
+      if (!folder || !Number.isInteger(nextOwner) || nextOwner <= 0 || nextOwner === pid) return 0;
+      let moved = 0;
+      for (const entry of entries) {
+        if (!entry.kept) continue;
+        const from = fileOf(entry), to = path.join(folder, `${entry.name}.${nextOwner}.json`);
+        try {
+          fs.renameSync(from, to);
+          entry.kept = false;
+          moved += 1;
+        } catch { /* already delivered or removed */ }
+      }
+      return moved;
+    },
+    /** Takes over what a closed window (or this launcher across hot reload) left. Returns how many. */
+    adopt({ ownPids = [] } = {}) {
       let names, taken = 0;
+      const reclaim = new Set((Array.isArray(ownPids) ? ownPids : []).map(Number).filter((n) => Number.isInteger(n) && n > 0));
       try { names = folder ? fs.readdirSync(folder).sort() : []; } catch { return 0; }
       for (const file of names) {
         const [, name, owner] = NAME.exec(file) ?? [];
@@ -115,7 +132,7 @@ export function createOutbox({ folder = null, send, delivered = () => {}, refuse
         const from = path.join(folder, file), mine = path.join(folder, `${name}.${pid}.json`);
         try {
           // A process number from before the computer started says nothing about now.
-          if (Number(owner) !== pid && fs.statSync(from).mtimeMs > startedAt && alive(Number(owner))) continue;
+          if (Number(owner) !== pid && !reclaim.has(Number(owner)) && fs.statSync(from).mtimeMs > startedAt && alive(Number(owner))) continue;
           if (from !== mine) fs.renameSync(from, mine);
           const saved = JSON.parse(fs.readFileSync(mine, 'utf8'));
           if (typeof saved?.endpoint !== 'string' || !saved.endpoint.startsWith('/api/') || typeof saved.body?.requestId !== 'string') throw new SyntaxError('not a message');

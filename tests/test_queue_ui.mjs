@@ -88,7 +88,7 @@ test('TUI slash dispatch lists, removes by queue ID and clears the composer targ
   ]);
 });
 
-test('terminal Enter steers by default and Alt+Q toggles Enter to queue, retaining the draft and ticket after a lost HTTP receipt', async () => {
+test('terminal Enter steers by default and Alt+Q toggles Enter to queue, retrying via durable outbox after a lost HTTP receipt', async () => {
   const calls = [];
   let respond, reject;
   const tui = terminal((_url, options) => {
@@ -103,11 +103,12 @@ test('terminal Enter steers by default and Alt+Q toggles Enter to queue, retaini
   press('return');
   assert.equal(calls[0].busyAction, 'steer');
   assert.equal(calls[0].expectedReplyId, 'active-reply');
-  assert.equal(tui.ui.draft, calls[0].text);
+  // Durable outbox clears the composer immediately once accepted into the local outbox
+  assert.equal(tui.ui.draft, '');
   reject(new Error('connection lost'));
-  await settle();
-  assert.equal(tui.ui.draft, calls[0].text);
-  press('return');
+  const deadline = Date.now() + 3000;
+  while (calls.length < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(calls.length, 2, 'Durable outbox must automatically retry after transient network failure');
   assert.deepEqual(calls[1], calls[0]);
   respond(Response.json({ ok: true, replayed: true, delivery: 'steered' }));
   await settle();

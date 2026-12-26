@@ -280,7 +280,7 @@ test('TUI System view allows typing /doctor clear without letter l hijacking int
     'os.write(m, b"/doctor clear\\r")',
     'o_clear = rd_until(r"cooldown|cleared", timeout=5.0, min_wait=0.2)',
     'os.write(m, b"w")',
-    'o_wake = rd_until(r"doctor wake", timeout=5.0, min_wait=0.2)',
+    'o_wake = rd_until(r"running doctor|doctor .*completed|doctor .*at work|doctor wake", timeout=5.0, min_wait=0.2)',
     'p.terminate()',
     'p.wait(timeout=5)',
     'print(json.dumps({"clear": o_clear, "wake": o_wake}))',
@@ -290,15 +290,16 @@ test('TUI System view allows typing /doctor clear without letter l hijacking int
     const parsed = JSON.parse(stdout.trim().split('\n').pop());
     assert.match(parsed.clear.toLowerCase(), /cooldown|cleared/, '/doctor clear on System view should clear cooldowns');
     assert.doesNotMatch(parsed.clear, /LAUNCH LIMITS|CLI LIMITS/, 'letter l in /doctor clear must not open CLI Limits modal');
-    assert.match(parsed.wake.toLowerCase(), /doctor wake/, 'empty-draft w hotkey on System view should still trigger Doctor wake');
+    assert.match(parsed.wake.toLowerCase(), /running doctor|doctor .*completed|doctor .*at work|doctor wake/, 'empty-draft w hotkey on System view should still trigger Doctor run/wake');
   } finally {
     await srv.close();
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
 
-test('tui/teharness-tui.mjs contains required reliability guards and preserves D171 Hero byte parity', () => {
+test('tui/teharness-tui.mjs contains required reliability guards and preserves Hero bar lock parity', () => {
   const tuiSrc = fs.readFileSync(path.join(ROOT, 'tui/teharness-tui.mjs'), 'utf8');
+  const heroLock = JSON.parse(fs.readFileSync(path.join(ROOT, 'scripts/hero-lock.json'), 'utf8'));
 
   assert.match(tuiSrc, /SSE_CONNECT_TIMEOUT_MS/);
   assert.match(tuiSrc, /SSE_INACTIVITY_TIMEOUT_MS/);
@@ -306,20 +307,20 @@ test('tui/teharness-tui.mjs contains required reliability guards and preserves D
   assert.match(tuiSrc, /sinceInstance/);
   assert.match(tuiSrc, /DEFAULT_API_TIMEOUT_MS/);
 
-  // Hero banner animation-box regions stay strictly locked (amended 2026-12-20: Hero page outside the animation box is unlocked)
+  // Hero banner bar source regions stay strictly locked against scripts/hero-lock.json
   const regions = [
-    ['quorum glyph', /^\/\/ 4x4 Quorum Glyph/, /^function quorumGlyph\(/, 'c7ddd8e9bbed96dc5704f134802abb48ad2445bdbc40602ae5953795954733d8'],
-    ['collective field', /^\/\/ Braille Collective Wave-Interference Field/, /^function renderBrailleCollectiveField\(/, '43fd86eba8a0506f6c35e2d2559ebc914dcf13da714038d43f43e01ebfaad9d7'],
-    ['hero banner box', /^function renderHeroNarrowMark\(/, /^function renderHeroBannerBox\(/, 'e6a6ebdedf5f87c2fb7290c14c3094803bdf57a09fe6bb117d5c35c10c32e556'],
-    ['hero animation', /^let heroAnimTimer = null;/, /^function syncHeroTimer\(/, 'db6cbd05a5cdd1c79b21327187370e1e4401fef318470c9e28a7daa04e7d82b5'],
+    ['quorum glyph', /^\/\/ 4x4 Quorum Glyph/, /^function quorumGlyph\(/],
+    ['hero banner box', /^const HERO_MARKS = \[/, /^function renderHeroBannerBox\(/],
   ];
   const lines = tuiSrc.split('\n');
-  for (const [name, fromRe, endRe, expectedSha] of regions) {
+  for (const [name, fromRe, endRe] of regions) {
+    const expectedSha = heroLock?.source?.[name]?.sha256;
+    assert.ok(expectedSha, `hero-lock.json missing expected sha256 for ${name}`);
     const s = lines.findIndex((l) => fromRe.test(l));
     const fn = lines.findIndex((l, i) => i >= s && endRe.test(l));
     const e = lines.findIndex((l, i) => i > fn && l === '}');
     assert.ok(s >= 0 && fn >= 0 && e >= 0, `Hero region ${name} missing`);
     const actualSha = crypto.createHash('sha256').update(lines.slice(s, e + 1).join('\n'), 'utf8').digest('hex');
-    assert.equal(actualSha, expectedSha, `D171 Hero region "${name}" changed!`);
+    assert.equal(actualSha, expectedSha, `Hero lock region "${name}" changed!`);
   }
 });

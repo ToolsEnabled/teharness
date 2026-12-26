@@ -47,7 +47,7 @@ else if (args[0] === 'nebius' && args.includes('--live')) print({ ok: true, sour
   gpus: [{ name: 'L40S', platform: 'gpu-l40s-d', preset: '1gpu-16vcpu-96gb', region: 'eu-north1', tier: 'on_demand',
     vram: 48, available: 3, total_usd_hr: 1.8269 },
     { name: 'RTX 5090', provider: 'vast', platform: 'vast', preset: '1gpu-8vcpu-30gb', region: 'Vast \\u00b7 KR', tier: 'on_demand',
-      vram: 32, available: 2, total_usd_hr: 0.61 }] });
+      vram: 32, available: 2, total_usd_hr: 0.61, hosting_type: 1, secure_cloud: true }] });
 else if (args[0] === 'nebius' && args.includes('--quote')) print({ ok: true, source: 'live', checked_at: '2026-12-19T09:00:00Z',
   gpu: 'L40S', region: value('--region'), tier: 'on_demand', model: value('--model'), minutes: Number(value('--minutes')),
   rate_usd_hr: 1.8269, estimate_usd: Number((1.8269 * Number(value('--minutes')) / 60).toFixed(4)), fit: 'ok', confirm_word: 'RENT' });
@@ -114,7 +114,7 @@ async function terminal(hub, width, height, events, expected) {
   const python = findPython.call(null) || '/usr/bin/python3';
   const res = await exec(python, ['-c', terminalProbe, String(width), String(height), JSON.stringify([events, expected]),
     process.execPath, cli, 'tui', '--url', hub.url, '--view', 'instances'],
-  { env: { ...process.env, PATH: hub.bin, TEHARNESS_OPERATOR_TOKEN: hub.token, TERM: 'xterm-256color' }, timeout: 240000 });
+  { env: { ...process.env, PATH: hub.bin, TEHARNESS_OPERATOR_TOKEN: hub.token, TEHARNESS_INSTANCE_MANAGER: 'builtin', TERM: 'xterm-256color' }, timeout: 240000 });
   return res.stdout.trim().split('\n').map((s) => JSON.parse(s));
 }
 
@@ -133,13 +133,13 @@ test('TUI rents a live Nebius GPU only after a live quote and the typed confirma
   if (!python) return t.skip('python3 is required for the terminal probe');
   const hub = await rentFixture(t);
   const frames = await terminal({ ...hub, python }, 140, 44,
-    ['n', 'r', '\x1b', 'r', '+', '\r', 'REN', '\r', 'T', '\r', 's', 'y'],
-    ['GPU INSTANCE MANAGER', 'L40S', 'RENT A TOOLSENABLED GPU', 'LIVE GPU PRICING', 'Qwen 4 35B everyday agents', '75 min',
-      'Live $1.8269/h', 'REN▏', 'Type RENT to confirm.', 'RENT▏', 'Renting L40S at up to $1.8269/h', 'Stop L40S now?', 'Releasing L40S.']);
-  assert.match(frames[1], /r \/ Enter Rent the selected GPU/);
+    ['n', 'r', '\x1b', 'r', '+', '\r', 'REN', '\r', 'T', '\r', 's', '\x1b[D\r'],
+    ['GPU INSTANCE MANAGER', 'L40S', 'TOOLSENABLED GPU RENTALS · NEBIUS', 'TOOLSENABLED GPU RENTALS', 'Qwen 4 35B everyday agents', '30 min',
+      'Live $1.8269/h', 'REN▏', 'Type RENT to confirm.', 'RENT▏', 'Renting Nebius L40S at up to $1.8269/h', 'Turn this GPU off?', 'Releasing L40S.']);
+  assert.match(frames[1], /Enter\s*\/\s*r Configure & Rent|r\/Enter Configure & Rent/);
   assert.match(frames[2], /Loading models|Qwen 4 35B/);
-  assert.match(frames[4], /Flash-Next 125B · Choose H200/);
-  assert.match(frames[6], /about \$2\.28 for 75 min · fit ok/);
+  assert.match(frames[4], /Flash-Next 125B.*Choose H200/);
+  assert.match(frames[6], /(?:about |~)\$0\.91 for 30 min · fit ok/);
   assert.match(frames[10], /Attached \d+\/\d+ · 1 TESolo window · auto-stop in 25m · \$1\.83\/h/);
   assert.match(frames[10], /s Stop GPU/);
   assert.doesNotMatch(frames.join(' '), /undefined|NaN/);
@@ -149,7 +149,7 @@ test('TUI rents a live Nebius GPU only after a live quote and the typed confirma
   const value = (k) => rent[rent.indexOf(k) + 1];
   assert.equal(value('--confirm'), 'RENT');
   assert.equal(value('--max-usd-hr'), '1.8269');
-  assert.equal(value('--minutes'), '75');
+  assert.equal(value('--minutes'), '30');
   assert.equal(value('--model'), 'qwen4:35b-a3b');
   assert.equal(value('--gpu'), 'gpu-l40s-d');
   assert.equal(value('--host-preset'), '1gpu-16vcpu-96gb');
@@ -161,15 +161,15 @@ test('TUI rents a live Nebius GPU only after a live quote and the typed confirma
   assert.ok(hub.calls().some((a) => a[0] === 'managed' && a[1] === 'stop' && a[2] === RENTAL_ID));
 });
 
-test('TUI rent sheet refuses an out-of-range auto-stop and a model that does not fit, without a quote', async (t) => {
+test('TUI rent sheet refuses an out-of-range auto-stop and warns clearly on a tight model without quoting early', async (t) => {
   const python = findPython();
   if (!python) return t.skip('python3 is required for the terminal probe');
   const hub = await rentFixture(t);
   const frames = await terminal({ ...hub, python }, 140, 44,
-    ['n', 'r', 'e', '2\r', '\x7f90\r', '\x1b[B', '\r'],
-    ['GPU INSTANCE MANAGER', 'L40S', 'Qwen 4 35B everyday agents', 'Auto-stop minutes', 'Invalid', '90 min', '› Flash-Next 125B', 'Choose H200']);
+    ['n', 'r', 'e', '2\r', '\x7f90\r', '\x1b[B', '\x1b'],
+    ['GPU INSTANCE MANAGER', 'L40S', 'Qwen 4 35B everyday agents', 'Auto-stop minutes', 'Invalid', '90 min', '› Flash-Next 125B', 'TOOLSENABLED GPU RENTALS']);
   assert.match(frames[5], /Auto-stop minutes · 90/);
-  assert.match(frames[7], /Choose H200/);
+  assert.match(frames[6], /Choose H200/);
   assert.equal(hub.calls().filter((a) => a[0] === 'nebius' && (a.includes('--quote') || a.includes('--confirm'))).length, 0);
 });
 
@@ -186,16 +186,16 @@ test('teharness im managed quote/rent/rentals/stop rent only with a confirmed ra
   };
   const target = ['--gpu', 'gpu-l40s-d', '--host-preset', '1gpu-16vcpu-96gb', '--region', 'eu-north1', '--model', 'qwen4:35b-a3b', '--minutes', '30'];
   const offers = await im('nebius', '--on-demand');
-  assert.match(offers.out, /rent: --gpu gpu-l40s-d --host-preset 1gpu-16vcpu-96gb --region eu-north1/);
+  assert.match(offers.out, /rent: (?:--vendor nebius )?--gpu gpu-l40s-d --host-preset 1gpu-16vcpu-96gb --region eu-north1/);
   assert.match(offers.out, /RTX 5090/);
   assert.doesNotMatch(offers.out, /rent: --gpu vast/);
-  assert.match(offers.out, /Vast rows: Secure Cloud datacenter hosts/);
+  assert.match(offers.out, /Vast(?:\.ai)? rows: Secure Cloud datacenter hosts/);
   const models = JSON.parse((await im('managed', 'models', '--vram', '48', '--json')).out);
   assert.deepEqual(models.models.map((m) => m.fits), [true, false]);
   const quote = await im('managed', 'quote', ...target);
   assert.equal(quote.code, 0);
   assert.match(quote.out, /Live \$1\.8269\/h · about \$0\.91 for 30 min · fit ok/);
-  assert.match(quote.out, /--confirm RENT --max-usd-hr 1\.8269/);
+  assert.match(quote.out, /--confirm "?RENT"? --max-usd-hr 1\.8269/);
   // Refused before reaching Instance Manager: no confirmation, no rate cap, wrong word.
   assert.match((await im('managed', 'rent', ...target)).out, /--confirm RENT --max-usd-hr/);
   assert.match((await im('managed', 'rent', ...target, '--confirm', 'RENT')).out, /--max-usd-hr/);
@@ -209,19 +209,20 @@ test('teharness im managed quote/rent/rentals/stop rent only with a confirmed ra
   const rentals = JSON.parse((await im('managed', 'rentals', '--json')).out);
   assert.equal(rentals.rentals[0].unit, rent.unit);
   const list = await im('managed', 'list');
-  assert.match(list.out, /L40S · running · \d+\/\d+ attached \(1 TESolo\) · auto-stop 25 min · \$1\.83\/h/);
-  assert.match(list.out, /stop: teharness im managed stop tegpu-a1a1/);
-  assert.equal((await im('managed', 'stop', RENTAL_ID)).code, 0);
+  assert.match(list.out, /L40S · running · \d+\/\d+ attached \(1 TESolo\) · auto-stop 25 min ·[\s│]+\$1\.83\/h/);
+  assert.match(list.out, /stop: teharness im (?:managed|rentals) stop tegpu-a1a1/);
+  assert.notEqual((await im('managed', 'stop', RENTAL_ID)).code, 0);
+  assert.equal((await im('managed', 'stop', RENTAL_ID, '--delete-files')).code, 0);
   assert.ok(hub.calls().some((a) => a[0] === 'managed' && a[1] === 'stop' && a[2] === RENTAL_ID));
   assert.notEqual((await im('managed', 'stop', 'not-a-rental')).code, 0);
 });
 
-test('TUI refuses to rent a compare-only Vast row', async (t) => {
+test('TUI refuses to rent a compare-only Vast row without an offer ID', async (t) => {
   const python = findPython();
   if (!python) return t.skip('python3 is required for the terminal probe');
   const hub = await rentFixture(t);
   const frames = await terminal({ ...hub, python }, 140, 44, ['n', '\x1b[B', 'r'],
-    ['GPU INSTANCE MANAGER', 'RTX 5090', '(2/2)', 'Vast rows are shown to compare prices']);
-  assert.doesNotMatch(frames[3], /RENT A TOOLSENABLED GPU/);
+    ['GPU INSTANCE MANAGER', 'RTX 5090', '(2/2)', 'This offer cannot be rented right now']);
+  assert.doesNotMatch(frames[3], /TOOLSENABLED GPU RENTALS · VAST/);
   assert.equal(hub.calls().filter((a) => a[0] === 'managed' && a[1] === 'models').length, 0);
 });

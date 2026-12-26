@@ -864,7 +864,7 @@ if (cmd === 'attach') {
   fs.writeFileSync(curPy, '# current\n');
   fs.writeFileSync(legPy, '# legacy\n');
   const resolvedExe = resolveTesoloExecutable({ HOME: fakeHome, PATH: '' });
-  assert.equal(resolvedExe.command, 'python3');
+  assert.match(resolvedExe.command, /(?:^|[\\/])python3?(?:\.exe)?$/i);
   assert.deepEqual(resolvedExe.prefixArgs, ['-EsB', curPy]);
 
   // Verify runner call order: attach adoptToken BEFORE detach gpuLeadId, and NEVER --stop-if-last!
