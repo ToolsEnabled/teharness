@@ -21534,10 +21534,16 @@ function createOwnedServer(options, stateDir, owner) {
                 ].filter((part) => typeof part === 'string' && part.trim()).join('\n\n');
             const customEffectivePrompt = customUnifiedCtx ? customUnifiedCtx.prompt : effectivePrompt;
 
+            const wsForCustom = state.workspaces?.find((w) => w.id === lead.workspaceId) || null;
+            const explicitWsIsolation = Boolean(
+              microVmContainedLead
+              || wsForCustom?.knowledgeMode === 'isolated'
+              || wsForCustom?.hostMcps === 'off'
+            );
             const apiMcpConfigFile = delegation.env?.TEHARNESS_MCP_CONFIG
-              || (delegation.isolatedKnowledge
-                ? null
-                : (options.mcpConfigFile || (attachLeadConnectors ? process.env.TEHARNESS_MCP_CONFIG : null) || null));
+              || (!delegation.isolatedKnowledge
+                ? (options.mcpConfigFile || (attachLeadConnectors ? process.env.TEHARNESS_MCP_CONFIG : null) || null)
+                : (!attachLeadConnectors && !explicitWsIsolation ? (options.mcpConfigFile || null) : null));
             const apiEnv = { ...process.env, ...(delegation.env || {}), ...(runtimeOverlay.env || {}) };
             if (!apiMcpConfigFile) {
               delete apiEnv.TEHARNESS_MCP_CONFIG;

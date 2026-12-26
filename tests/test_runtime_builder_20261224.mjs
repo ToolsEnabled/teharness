@@ -366,7 +366,7 @@ test('Runtime Policy wakes an agent once for a question that stays open, and nev
   await h.srv.close();
 
   const minutesAgo = (n) => new Date(Date.now() - n * 60_000).toISOString();
-  const restart = async (asks, policySince) => {
+  const restart = async (asks, policySince, { expectWake = false } = {}) => {
     const stateFile = path.join(stateDir, 'harness-state.json');
     const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     saved.leads.find((row) => row.id === h.lead.id).asks = asks;
@@ -379,13 +379,19 @@ test('Runtime Policy wakes an agent once for a question that stays open, and nev
       attachLeadConnectors: false, detectCliOnPath: () => ({ installed: true }), schedulerSweepIntervalMs: 40, runtimeBuilderHome: h.dir,
       spawnImpl: () => fakeClaude((text) => { prompts.push(text); return 'Did what I could.'; }) });
     await srv.listen();
-    await sleep(700);
+    if (expectWake) {
+      const deadline = Date.now() + 5000;
+      while (prompts.length === 0 && Date.now() < deadline) await sleep(40);
+      await sleep(300);
+    } else {
+      await sleep(700);
+    }
     await srv.close();
     return prompts;
   };
   const ask = { id: 'ask-1', title: 'Which colour?', createdAt: minutesAgo(30) };
   assert.equal((await restart([ask], minutesAgo(10))).length, 0, 'asked before Runtime Policy was switched on');
-  const woken = await restart([ask], minutesAgo(60));
+  const woken = await restart([ask], minutesAgo(60), { expectWake: true });
   assert.equal(woken.length, 1, 'once');
   assert.match(woken[0], /"Which colour\?"\) has been open for 1 minutes[\s\S]*No answer is not a yes/);
 });

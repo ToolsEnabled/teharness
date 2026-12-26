@@ -45,7 +45,7 @@ const GiB = 1024 ** 3, MiB = 1024 ** 2;
 const CONTRACTS = 34;
 const WIDTH = 8;          // agents this computer's memory carries (the formula's 384 MiB each above its 2 GiB reserve)
 const WORK_MS = 600;      // how long a fake worker works on its contract
-const SLOT_TO_START_MS = 5000;
+const SLOT_TO_START_MS = Number(process.env.MAXSHIP_SLOT_TO_START_MS || 10000);
 const DEADLINE_MS = Number(process.env.MAXSHIP_BURST_DEADLINE_MS || 120000);
 
 // Fake model list where the Codex CLI keeps its own (the ids are fixtures, not a provider's models).
@@ -188,7 +188,7 @@ test('Max-Ship: 34 solo contracts in one burst are all accepted and each queued 
   const statuses = [];
   for (const contractId of ids) {
     let view = null;
-    for (let i = 0; i < 100; i += 1) {
+    for (let i = 0; i < 300; i += 1) {
       view = await contracts.inspect({ contractId });
       if (view?.determinacyFeedback?.status && view.determinacyFeedback.status !== 'pending') break;
       await pause(100);

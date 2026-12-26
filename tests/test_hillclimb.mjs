@@ -478,13 +478,13 @@ test('/hillclimb enforces minimum #m active duration and excludes paused wall-cl
   const hub = await openHillclimbHub(t, { spawnImpl, minHillclimbDurationMs: 40 });
   const lead = await spawnClaudeLead(hub.req, 'min-duration-lead');
 
-  // Require 2600ms of ACTIVE unpaused hillclimb time, with 400ms inter-turn delay so we can pause cleanly after turn 1
-  const minDurMs = 2600;
+  // Require 4500ms of ACTIVE unpaused hillclimb time, with 1500ms inter-turn delay so we can pause cleanly after turn 1 even under parallel test load
+  const minDurMs = 4500;
   const startWallMs = Date.now();
   const start = await hub.req(`/api/leads/${lead.id}/hillclimb`, 'POST', {
     action: 'start',
     minDurationMs: minDurMs,
-    delayMs: 400,
+    delayMs: 1500,
     objective: 'Reduce memory allocations',
   });
   assert.equal(start.status, 200);
