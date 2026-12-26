@@ -685,7 +685,8 @@ test('Codex: a message is taken between the end of an answer with tools and thei
 forEachProgram('a message still lands when the vendor changes the effort levels of the model during the turn', async (t, kind) => {
   let tell;
   const list = new Promise((resolve) => { tell = resolve; });
-  const modelLists = { program: (vendor) => (vendor === kind ? kind : null), discover: () => list, timing: { delay: 0 } };
+  const emptyHome = tempDir(t, 'ml-empty-home');
+  const modelLists = { program: (vendor) => (vendor === kind ? kind : null), discover: () => list, timing: { delay: 0 }, env: { HOME: emptyHome } };
   const ctx = await busyCliLead(t, kind, { options: { modelLists } });
   const { hub, program, lead, second } = ctx;
   const { model, effort } = inMemory(ctx);

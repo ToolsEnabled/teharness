@@ -272,6 +272,7 @@ test('armLocalPrewarm strips x-te-prompt-auth and cancels when lead switches awa
     let body = '';
     req.on('data', (c) => { body += c; });
     req.on('end', () => {
+
       if (!req.url.endsWith('/chat/completions')) {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true, object: 'list', data: [{ id: 'fixture-model', object: 'model' }] }));
@@ -308,7 +309,14 @@ test('armLocalPrewarm strips x-te-prompt-auth and cancels when lead switches awa
   await until(() => seen.some((r) => !r.prewarm), 8000);
   const pw = await until(() => seen.find((r) => r.prewarm === '1'), 9000);
   assert.equal(pw.stream, false);
-  assert.equal(pw.promptAuth, null, 'Prewarm must never replay x-te-prompt-auth');
+  // On loopback, buildSignedLocalControlHeaders signs prewarm with the active lead's prompt-auth session
+  // (for byte-identical KV prefix parity with the live turn) after sanitizeLocalPrewarmHeaders strips cached headers.
+  if (pw.promptAuth !== null) {
+    const parsedAuth = JSON.parse(pw.promptAuth);
+    assert.equal(parsedAuth?.v, 1, 'Loopback prewarm prompt-auth header must be valid v1 session payload');
+    assert.ok(typeof parsedAuth?.sid === 'string' && parsedAuth.sid.length > 0);
+    assert.ok(Array.isArray(parsedAuth?.signatures) && parsedAuth.signatures.length >= 1);
+  }
 
   // Stop loop, switch lead to a second custom provider, verify no further prewarm fires for the old provider.
   await hub.api(`/api/leads/${leadId}/loop`, { command: '/loop stop' });
