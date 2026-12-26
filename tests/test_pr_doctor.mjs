@@ -241,9 +241,20 @@ test('buildNpmCommand uses cmd.exe wrapper on win32 (CVE-2024-27980) and optiona
   assert.equal(winPack.cmd, 'cmd.exe');
   assert.deepEqual(winPack.args, ['/d', '/s', '/c', 'npm.cmd', 'pack', '--dry-run', '--json', '--offline']);
 
-  const posixPack = buildNpmCommand(['pack', '--dry-run', '--json', '--offline'], { platform: 'linux', env: { NPM_BIN: '/usr/bin/npm' } });
-  assert.equal(posixPack.cmd, '/usr/bin/npm');
+  const fakeBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-npm-bin-'));
+  t.after(() => fs.rmSync(fakeBinDir, { recursive: true, force: true }));
+  const fakeNpm = path.join(fakeBinDir, 'npm');
+  const fakeNode = path.join(fakeBinDir, 'node');
+  fs.writeFileSync(fakeNpm, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.writeFileSync(fakeNode, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+  const posixPack = buildNpmCommand(['pack', '--dry-run', '--json', '--offline'], { platform: 'linux', env: { NPM_BIN: fakeNpm } });
+  assert.equal(posixPack.cmd, fakeNpm);
   assert.deepEqual(posixPack.args, ['pack', '--dry-run', '--json', '--offline']);
+
+  const darwinPack = buildNpmCommand(['pack', '--dry-run', '--json', '--offline'], { platform: 'darwin', env: {}, execPath: fakeNode });
+  assert.equal(darwinPack.cmd, fakeNpm);
+  assert.deepEqual(darwinPack.args, ['pack', '--dry-run', '--json', '--offline']);
 
   // External PR_DOCTOR_DENYLIST_FILE adds private patterns without embedding them in public code.
   const dir = makeTempGitRepo(t);
