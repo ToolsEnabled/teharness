@@ -16,7 +16,7 @@ test('isStubPythonPath skips macOS Xcode CLT stub and Windows Store alias stub',
   assert.equal(isStubPythonPath('/usr/bin/python', 'darwin'), true);
   assert.equal(isStubPythonPath('/opt/homebrew/bin/python3', 'darwin'), false);
   assert.equal(isStubPythonPath('/usr/bin/python3', 'linux'), false);
-  assert.equal(isStubPythonPath('C:\\Users\\demo\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe', 'win32'), true);
+  assert.equal(isStubPythonPath('C:\\Users\\user\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe', 'win32'), true);
   assert.equal(isStubPythonPath('C:\\Python312\\python.exe', 'win32'), false);
 });
 
