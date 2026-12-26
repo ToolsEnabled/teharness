@@ -112,7 +112,7 @@ def run_pty_qualification(exit_mode):
                 interrupt_seen.set()
                 self.send_json({"interrupted": True, "lead": {"id": "main", "status": "ready"}})
             elif self.path.endswith("/message"):
-                self.send_json({"delivery": "steered", "forced": False, "leadId": "main"})
+                self.send_json({"ok": True, "delivery": "steered", "forced": False, "leadId": "main"})
             else:
                 self.send_json({"ok": True})
 
@@ -279,12 +279,13 @@ def run_pty_qualification(exit_mode):
                 drain(0.3)
 
                 # Ctrl+Shift+V (encoded) also pastes cleanly into the composer without submitting.
+                clipboard_source.write_text("Shift-V fixture one\nShift-V fixture two", encoding="utf-8")
                 before = len(message_requests())
                 send(b"\x1b[27;6;86~")
-                wait_for(lambda: position("Clipboard fixture two"), "Ctrl+Shift+V pasted second line")
+                wait_for(lambda: position("Shift-V fixture two"), "Ctrl+Shift+V pasted second line")
                 assert_equal(len(message_requests()), before, "Ctrl+Shift+V accidental send count")
                 send(b"\x15")
-                drain(0.2)
+                wait_for(lambda: not screen_has("Shift-V fixture two"), "clear Ctrl+Shift+V draft")
 
                 # Bracketed paste (e.g. GNOME Terminal Ctrl+Shift+V) preserves CRLF/newline/tab and never submits.
                 before = len(message_requests())
