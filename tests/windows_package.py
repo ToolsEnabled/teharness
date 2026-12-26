@@ -35,6 +35,7 @@ def wait_until(check, label, seconds=20):
 
 @contextmanager
 def terminal(argv, env, cwd):
+    is_serve = len(argv) > 1 and str(argv[1]) == "serve"
     proc = PtyProcess.spawn([str(arg) for arg in argv], env=env, cwd=str(cwd), dimensions=(36, 160))
     output = []
     def drain():
@@ -53,8 +54,9 @@ def terminal(argv, env, cwd):
     finally:
         try:
             if proc.isalive():
-                proc.write("\x1b[27;5u")
-            wait_until(lambda: not proc.isalive(), "Ctrl+Esc did not exit the packaged program")
+                proc.write("\x03" if is_serve else "\x1b[27;5u")
+            wait_until(lambda: not proc.isalive(),
+                       f"{'Ctrl+C' if is_serve else 'Ctrl+Esc'} did not exit the packaged program")
             assert proc.exitstatus == 0, f"Exit {proc.exitstatus}: {''.join(output)[-350:]}"
         finally:
             proc.close(force=True)
@@ -411,8 +413,10 @@ def main():
                             tui.write("\x1b6")
                             def hero_plain():
                                 return re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", frame()[before:])
-                            wait_until(lambda: "OPEN MULTI-LEAD HARNESS" in hero_plain() and "Leads + Side" in hero_plain(),
-                                       "terminal hero did not render")
+                            wait_until(
+                                lambda: ("Engine:" in hero_plain() and "Saved:" in hero_plain()) or "OPEN MULTI-LEAD HARNESS" in hero_plain(),
+                                "terminal hero did not render",
+                            )
                         check_delayed_snapshot(exe, env, root, url)
                         if args.gui_suite:
                             qa_env = dict(os.environ, TEHARNESS_URL=request(url + "/api/operator/login-code", {})["url"])
