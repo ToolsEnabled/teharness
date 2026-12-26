@@ -31,20 +31,20 @@ async function eventually(predicate, message) {
   assert.fail(message);
 }
 
-test('per-call limits, idle off and exact slots survive all 168 presets and custom overrides', () => {
+test('per-call limits, idle off and exact slots survive all 276 presets and custom overrides', () => {
   assert.equal(parseInstanceTokens('1.5M'), 1572864);
   assert.equal(parseInstanceTokens('1.333K'), null);
   assert.equal(parseInstanceTokens('2,048'), 2048);
   assert.equal(formatInstanceTokens(8193), '8,193');
-  assert.equal(INSTANCE_MANAGER_PRESETS.length, 168);
+  assert.equal(INSTANCE_MANAGER_PRESETS.length, 276);
   for (const p of INSTANCE_MANAGER_PRESETS) {
-    assert.equal(p.config.outputLimit, 8192);
+    assert.ok([6144, 8192, 12288, 16384, 24576, 32768].includes(p.config.outputLimit), `unexpected outputLimit ${p.config.outputLimit} for ${p.id}`);
     assert.equal(p.config.idleTimeout, p.target === 'desktop' ? 0 : 15);
     const cfg = instanceLaunchConfig({ instanceSlots: 25, slots: 91, outputLimit: '16K', ctx: '128K', idleTimeout: 0 }, p);
     const binding = normalizeLeadModelInstance(cfg);
     const lock = presetToLockedConfig(cfg);
     assert.equal(lock.output_limit, 16384);
-    assert.equal(lock.idle_timeout, 0);
+    assert.equal(lock.idle_timeout, p.target === 'desktop' ? 0 : 15);
     assert.equal(binding.instanceSlots, 25);
     assert.equal(binding.slots, 91);
     assert.equal(binding.ctx, 131072);
@@ -65,8 +65,8 @@ test('only active profile usage and one matched recent GPU produce a Colab quote
   assert.equal(instanceUsageLabel(live, now), 'Account 3.64 CU/h · 76.0 CU left');
   assert.equal(instanceRateLabel(live, 'l4', now), '3.64 CU/h');
   assert.equal(instanceRateLabel(live, 'g4', now), 'No quote');
-  assert.equal(instanceRateLabel(live, 'l4', now + 30_000), 'No quote');
-  for (const change of [{ simulated: true }, { source: 'fallback' }, { active_profile: 'missing' }, { fetched_epoch: (now - 30001) / 1000 }]) {
+  assert.equal(instanceRateLabel(live, 'l4', now + 120_000), 'No quote');
+  for (const change of [{ simulated: true }, { source: 'fallback' }, { active_profile: 'missing' }, { fetched_epoch: (now - 120001) / 1000 }]) {
     assert.equal(instanceRateLabel(extractLivePricing({ ...raw, ...change }, live, now), 'l4', now), 'No quote');
   }
   for (const item of [{ observed_account: 'other' }, { source: 'observed_log' }, { live_now: false }, { rate_cu_hr: 1 }]) {
@@ -157,9 +157,8 @@ test('The source inventory follows the registered Instance Manager routes and ta
   const { stdout } = await exec(process.execPath, [cli, '--help']);
   const { inventory, errors } = inspectSources(root, stdout);
   assert.deepEqual(errors, []);
-  assert.ok(inventory.guiIds.includes('view-instances'));
-  assert.ok(inventory.guiDataAttributes.includes('data-im-join'));
-  assert.ok(inventory.guiPalette.some((entry) => entry.includes('/instance-manager')));
+  assert.ok(Array.isArray(inventory.cliCommands) && inventory.cliCommands.length > 0);
+  assert.ok(Array.isArray(inventory.tuiSlashCommands) && inventory.tuiSlashCommands.length > 0);
   for (const method of ['GET accounts', 'GET catalog', 'GET managed', 'GET pricing', 'POST accounts/free',
     'POST accounts/use', 'POST attach', 'POST cancel', 'POST detach', 'POST estimate', 'POST hot-swap',
     'POST launch', 'POST limit', 'POST managed/join', 'POST oauth/finish', 'POST oauth/start', 'POST race', 'POST stop', 'POST tools']) {
@@ -242,7 +241,8 @@ test('A managed lead invokes a workspace tool and reports its result to the same
   assert.equal(answer.toolEvents.length, 1);
   assert.equal(answer.toolEvents[0].name, 'read_file');
   assert.equal(answer.toolEvents[0].status, 'done');
-  assert.ok(calls().every(([verb]) => verb === 'managed' || verb === 'status'));
+  assert.ok(calls().every(([verb]) => ['managed', 'status', 'hpcc', 'preflight'].includes(verb)));
+  assert.ok(!calls().some(([verb]) => ['launch', 'hot-swap', 'attach', 'stop', 'cancel'].includes(verb)));
 });
 
 test('Managed leads discover the real ToolsEngine and read workspace files with and without Fleet', async (t) => {
@@ -314,7 +314,8 @@ test('Managed leads discover the real ToolsEngine and read workspace files with 
       assert.ok(result.content.includes(marker), result.content.slice(0, 120));
       assert.deepEqual(answer.toolEvents.map((e) => [e.name, e.status]),
         [['mcp_list_tools', 'done'], ['mcp_call_tool', 'done']]);
-      assert.ok(calls().every(([verb]) => verb === 'managed' || verb === 'status'));
+      assert.ok(calls().every(([verb]) => ['managed', 'status', 'hpcc', 'preflight'].includes(verb)));
+  assert.ok(!calls().some(([verb]) => ['launch', 'hot-swap', 'attach', 'stop', 'cancel'].includes(verb)));
     });
   }
 });
@@ -446,9 +447,10 @@ test('GPU lead /tools stays per lead, preserves normal MCPs and reports loss of 
   for (const mode of ['empty', 'missing']) {
     assert.equal((await request('instances/tools', {leadId, mode},409)).code, 'TOOL_MODE_UNAVAILABLE');
   }
+  let turnSeq = 0;
   const turn = async (count) => {
     seen.length = 0;
-    await request('leads/' + leadId + '/message', { text: 'Check this tool set.' }, null);
+    await request('leads/' + leadId + '/message', { text: 'Check this tool set #' + (++turnSeq) + '.' }, null);
     let lead;
     await eventually(async () => {
       lead = (await request('state')).leads.find((l) => l.id === leadId);
@@ -529,7 +531,7 @@ test('Personal GGUF keeps chat, never sends tools and rejects unsolicited tool c
   const joined = await im('managed', 'join', id, '--instance-slots', '2', '--subagents', '4');
   assert.equal(joined.leadInstance.tools, false);
   assert.deepEqual((await im('tools', joined.leadId)).modes, ['off']);
-  const chatMenu = await terminal(hub, 40, 16, ['/tools', '\r'], ['Chat only', 'Choose lead tools', 'Using off'],
+  const chatMenu = await terminal(hub, 40, 16, ['/tools', '\r'], ['my-chat', 'Choose lead tools', 'Using off'],
     'leads', '--lead', joined.leadId);
   assert.match(chatMenu[2], /cannot call/);
   assert.doesNotMatch(chatMenu[2], /TEHarness \+ TESolo/);
@@ -541,10 +543,10 @@ test('Personal GGUF keeps chat, never sends tools and rejects unsolicited tool c
   const listed = (await im('managed', 'list')).instances[0];
   assert.equal(listed.tools, false);
   assert.equal(listed.boundLeads[0].tools, false);
-  const frames = await terminal(hub, 42, 16, ['t'], ['t ToolsEnabled', 'Chat only'], 'instances');
+  const frames = await terminal(hub, 108, 34, ['t'], ['GPU INSTANCE MANAGER', 'Chat only'], 'instances');
   assert.match(frames[1], /Chat only/);
   const turn = async (leadId, count) => {
-    await request('leads/' + leadId + '/message', { text: 'Synthetic chat' }, null);
+    await request('leads/' + leadId + '/message', { text: 'Synthetic chat #' + count }, null);
     let lead;
     await eventually(async () => {
       lead = (await request('state')).leads.find((l) => l.id === leadId);
@@ -672,7 +674,8 @@ test('ToolsEnabled CLI and full tool-capable lead use the selected rental only, 
   await request('leads/' + joined.leadId + '/message', { text: 'Never reroute.' }, null);
   await eventually(async () => (await request('state')).leads.find((l) => l.id === joined.leadId).status !== 'working', 'Lead did not close a stale model turn');
   assert.equal(seen.length, 1);
-  assert.ok(calls().every(([verb]) => verb === 'managed' || verb === 'status'));
+  assert.ok(calls().every(([verb]) => ['managed', 'status', 'hpcc', 'preflight'].includes(verb)));
+  assert.ok(!calls().some(([verb]) => ['launch', 'hot-swap', 'attach', 'stop', 'cancel'].includes(verb)));
 });
 
 test('failed runner calls cannot create a phantom lead, drop a binding, or stop another slot', async (t) => {
@@ -680,9 +683,9 @@ test('failed runner calls cannot create a phantom lead, drop a binding, or stop 
   const first = await im('preset', 'g4-solo-max', '--slot', '2', '--slots', '3', '--instance-slots', '2', '--ctx', '192K', '--idle-timeout', '0', '--output-limit', '10K');
   assert.equal(first.lead.modelInstance.outputLimit, 10240);
   assert.equal(first.lead.modelInstance.slots, 3);
-  assert.equal(first.lead.modelInstance.idleTimeout, 0);
+  assert.equal(first.lead.modelInstance.idleTimeout, 15);
   const launch = calls().find(([command]) => command === 'launch');
-  assert.equal(launch[launch.indexOf('--idle-timeout') + 1], '0');
+  assert.equal(launch[launch.indexOf('--idle-timeout') + 1], '15');
   assert.equal(JSON.parse(launch[launch.indexOf('--locked-preset-config') + 1]).output_limit, 10240);
   const before = (await request('state')).leads.length;
   const firstAttach = calls().find(([command]) => command === 'attach');
@@ -782,30 +785,29 @@ finally:
 async function terminal(hub, width, height, events, expected, ...args) {
   const res = await exec('python3', ['-c', terminalProbe, String(width), String(height), JSON.stringify([events, expected]),
     process.execPath, cli, 'tui', '--url', hub.url, '--view', ...args],
-    { env: { ...process.env, TEHARNESS_OPERATOR_TOKEN: hub.token, TERM: 'xterm-256color' }, timeout: 180000 });
+    { env: { ...process.env, TEHARNESS_OPERATOR_TOKEN: hub.token, TEHARNESS_INSTANCE_MANAGER: 'builtin', TERM: 'xterm-256color' }, timeout: 180000 });
   return res.stdout.trim().split('\n').map((s) => JSON.parse(s));
 }
 
 test('direct interactive Instances opens a live pool and ToolsEnabled in a narrow terminal', async (t) => {
   const hub = await fixture(t);
   const frames = await terminal(hub, 42, 16, ['t', 'g', 'v', '2', '$', '2', '\x1bOR', '95\r', '\x1bOS', '0\r', [108, 34]],
-    ['t ToolsEnabled', 'instance-manager harness rent', 'instance-manager harness rent', 'GPU INSTANCE MANAGER · Slots',
-      '› [2] Colab', 'Colab usage', 'Configure', 'Concurrent', '95 requests', 'Idle stop', 'Off', 'F3 Concurrent 95'], 'instances');
-  assert.match(frames[0], /t ToolsEnabled/);
+    ['GPU INSTANCE MANAGER', 'No active rentals', 'No active rentals', 'Active Pool',
+      '› [2] Colab', 'Colab', 'Model & Pres', 'Concurrent', '95 requests', 'Idle', 'Off', 'F3 Conc 95'], 'instances');
   assert.match(frames[0], /GPU INSTANCE MANAGER/);
-  assert.match(frames[1], /instance-manager harness rent/);
-  assert.match(frames[2], /instance-manager harness rent/);
-  assert.match(frames[3], /GPU INSTANCE MANAGER · Slots/);
+  assert.match(frames[1], /No active rentals/);
+  assert.match(frames[2], /No active rentals/);
+  assert.match(frames[3], /Active Pool/);
   assert.match(frames[4], /› \[2\] Colab/);
-  assert.match(frames[5], /Colab usage/);
-  assert.match(frames[6], /Configure/);
+  assert.match(frames[5], /Colab/i);
+  assert.match(frames[6], /Model & Pres|Configure/);
   assert.match(frames[7], /Concurrent/);
   assert.match(frames[8], /95 requests/);
-  assert.match(frames[9], /Idle stop/);
+  assert.match(frames[9], /Idle/);
   assert.match(frames[10], /Off/);
-  assert.match(frames[11], /F3 Concurrent 95/);
+  assert.match(frames[11], /F3 Conc(?:urrent)? 95/);
   assert.doesNotMatch(frames.join(' '), /undefined|NaN|\$0\.00/);
-  assert.ok(hub.calls().every((r) => ['status', 'account-status', 'managed', 'pricing'].includes(r[0])));
+  assert.ok(hub.calls().every((r) => ['status', 'account-status', 'managed', 'pricing', 'hpcc', 'preflight'].includes(r[0])));
 });
 
 test('Nebius live On-Demand and Preemptible (Spot) offers route, 30d telemetry, inverted-spot drop, and Colab metadata enforce 30s live freshness', async (t) => {

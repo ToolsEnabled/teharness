@@ -6471,7 +6471,7 @@ async function setThemeAction(req = null, delta = 1) {
     setToast(`Theme → ${label} (local)`, 'white', 2400);
   }
   mainViewMemo.key = '';
-  scheduleRender(true);
+  scheduleRender();
 }
 
 async function fetchInitialState() {
@@ -8530,7 +8530,7 @@ function activateInstanceLeadResult(iv, res, toastText = '') {
     ui.sideScrollOffset = 0;
     ui.sideHasNewOutput = false;
     mainViewMemo.key = '';
-    scheduleRender(true);
+    scheduleRender();
   } else {
     void selectLead(lead.id);
   }
@@ -8821,7 +8821,7 @@ async function openNebiusRent(iv) {
     tier: offer.tier === 'preemptible' ? 'preemptible' : 'on_demand',
     vram: Number(offer.vramGb) || 0, ram: Number(offer.ramGb) || 64,
     label: offer.label, tableRate: Number(offer.totalUsdHr) || 0,
-    minutes: 15, // D41 default 15-min idle auto-stop
+    minutes: 15, // Default 15-min idle auto-stop
     models: null, modelIdx: 0,
     presets: [], presetIdx: 0, presetId: null, basePresetName: '', customized: false,
     customizeOpen: false, tuneIdx: 0,
@@ -11815,9 +11815,18 @@ function getExecMode() {
 }
 
 async function toggleExecMode(explicitMode = null) {
-  const seq = ++optimisticPatchSeq;
   const prevMode = getExecMode();
   const next = explicitMode || (prevMode === 'live-cli' ? 'preview' : 'live-cli');
+  try {
+    const confirmation = requestChangeConfirmation('/api/settings', 'POST', { execMode: next }, () => ui.server, confirmHighImpactChange);
+    if (confirmation) await confirmation;
+  } catch (e) {
+    if (e?.code === 'CHANGE_CONFIRMATION_CANCELLED' || /cancel/i.test(String(e?.message || ''))) return;
+    setToast(e?.message || 'Change cancelled', 'rose');
+    scheduleRender();
+    return;
+  }
+  const seq = ++optimisticPatchSeq;
   const applyExec = (srv) => { if (srv) srv.execMode = next; };
   pendingServerPatches.set('execMode', { apply: applyExec, seq, minSeq: Infinity, expiresAt: Date.now() + 15000 });
   if (ui.server) {
@@ -11833,7 +11842,7 @@ async function toggleExecMode(explicitMode = null) {
   );
   scheduleRender();
   try {
-    const res = await apiCall('/api/settings', 'POST', { execMode: next });
+    const res = await apiCall('/api/settings', 'POST', { execMode: next }, {}, { skipConfirm: true });
     const minSeq = Number(res?.minSnapshotSequence ?? res?.state?.snapshotVersion?.sequence);
     settlePendingServerPatch('execMode', seq, Number.isFinite(minSeq) ? minSeq : NaN);
   } catch (e) {
@@ -12576,7 +12585,7 @@ function messageDelivered(entry, receipt) {
   else if (receipt.delivery === 'refused') setToast('Message saved · provider declined delivery', 'rose', 6500);
   else if (endpoint === '/api/board') setToast('Posted to shared board ✓', 'mint', 2400);
   else if (receipt.queued) {
-    const to = ui.server?.leads?.find((item) => item.id === receipt.leadId);
+    const to = ui.server?.leads?.find((item) => item.id === (receipt.leadId || leadId));
     const recipient = to?.name || receipt.leadId || leadId;
     // A retry returns the original disposition, even if this turn has since run.
     const message = receipt.replayed ? `Already accepted by ${recipient}`
@@ -12610,7 +12619,8 @@ function messageRefused(entry, e) {
 /** Sends what windows that are closed now could not. */
 function adoptMessages() {
   const before = new Set(outbox.entries);
-  if (!outbox.adopt()) return;
+  const ownPids = reloadedSession?.outboxOwner ? [reloadedSession.outboxOwner] : [];
+  if (!outbox.adopt({ ownPids })) return;
   for (const entry of outbox.entries) if (!before.has(entry)) { entry.kept = 'before'; trackSend(entry); }
 }
 const reloadChannel = hasFlag('--hot-reload') && process.env.TEHARNESS_TUI_RELOAD_IPC === '1' && typeof process.send === 'function';
@@ -12625,7 +12635,7 @@ function captureReloadSession() {
     }
   }
   return { version: 1, target: ui.composerTarget, current: draftLeadId, sideOpen: ui.showSideChats,
-    drafts: [...drafts], attempts, away: away.capture(),
+    drafts: [...drafts], attempts, away: away.capture(), outboxOwner: process.ppid,
     queue: ui.modal === 'queue' && queueDialog ? { leadId: queueDialog.leadId, index: ui.modalIdx } : null };
 }
 
@@ -13801,7 +13811,7 @@ async function handleSlashCommand(raw) {
     const out = voiceClient.handleCommand(arg);
     if (voiceClient.state.active) seedVoiceSpokenIds(ui.server);
     setToast(out?.message || 'Voice updated', out?.ok === false ? 'rose' : 'mint', 5200);
-    scheduleRender(true);
+    scheduleRender();
   } else if (cmd === '/rentals' || cmd === '/gpu-rentals' || cmd === '/nebius' || cmd === '/vast') {
     const tokens = arg.trim().split(/\s+/).filter(Boolean).map((t) => t.toLowerCase());
     let rentalVendor = cmd === '/nebius' ? 'nebius' : (cmd === '/vast' ? 'vast' : 'all');
@@ -24329,6 +24339,7 @@ function cleanupAndExit(code = 0) {
   try { process.stdin.setRawMode?.(false); } catch {}
   process.stdout.write(terminalSuspended ? needsTerminal.restore() : terminalRestoreSequence(), () => {
     if (reloading && process.connected) {
+      outbox.handover(process.ppid);
       process.send({ type: 'tui:reload', session: captureReloadSession() }, () => process.exit(code));
     } else process.exit(code);
   });
@@ -24367,7 +24378,7 @@ const voiceClient = createLocalVoiceClient({
       seedVoiceSpokenIds(ui.server);
       const lbl = evt.mode === 'dictate' ? 'dictate (input→draft)' : 'duplex (input+output)';
       setToast(`Voice ready · ${lbl} · Whisper ${evt.stt_model || 'tiny.en'} + ${evt.tts_engine || 'piper'} (CPU)`, 'mint', 4800);
-      scheduleRender(true);
+      scheduleRender();
     } else if (evt.event === 'transcript') {
       const spoken = String(evt.text || '').trim();
       if (!spoken) return;
@@ -24380,7 +24391,7 @@ const voiceClient = createLocalVoiceClient({
         ui.draft = before + ins + after;
         ui.cursor = before.length + ins.length;
         setToast(`Dictated (${evt.stt_ms || 0}ms) · review & press Enter`, 'cyan', 3800);
-        scheduleRender(true);
+        scheduleRender();
       } else {
         voiceClient.cancelSpeech();
         void sendPrompt(spoken, ui.enterBusyMode || 'steer', { asTyped: true });
@@ -24394,10 +24405,10 @@ const voiceClient = createLocalVoiceClient({
       scheduleRender();
     } else if (evt.event === 'setup_done') {
       setToast(evt.ready ? 'Local CPU voice setup complete (Whisper + Piper/Kokoro).' : 'Voice setup finished (check status).', evt.ready ? 'mint' : 'amber', 5000);
-      scheduleRender(true);
+      scheduleRender();
     } else if (evt.event === 'error' || evt.event === 'setup_failed' || evt.event === 'worker_exit') {
       setToast(String(evt.message || 'Voice error'), 'rose', 5200);
-      scheduleRender(true);
+      scheduleRender();
     }
   },
 });
