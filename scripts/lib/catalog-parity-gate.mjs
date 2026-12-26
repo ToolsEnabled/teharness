@@ -1,4 +1,4 @@
-// catalog-parity-gate.mjs — No model of a vendor is written into the code (teharness:D341).
+// catalog-parity-gate.mjs — No model of a vendor is written into the code.
 //
 // The hub asks the vendors' own programs which models there are (server/lib/model-lists.mjs), and everything else
 // reads that one list. A name in the code would go out of date with the vendor's next release and would favour the

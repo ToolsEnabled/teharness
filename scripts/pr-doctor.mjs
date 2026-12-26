@@ -55,7 +55,7 @@ const FORBIDDEN_PATH_RES = [
   /(?:^|\/)__pycache__(?:\/|$)/,
   /(?:^|\/)\.env(?:\.[^/]+)?$/,
   /(?:^|\/)state\/.+/,
-  /(?:^|\/)shots\/.+/,
+  /^(?!site-preview\/assets\/shots\/)(?:.*\/)?shots\/.+/,
   /(?:^|\/)node_modules\/.+/,
 ];
 
@@ -74,6 +74,7 @@ const ALLOWED_EMAILS = new Set([
   'security@toolsenabled.ai',
   'support@toolsenabled.ai',
   'noreply@toolsenabled.ai',
+  'git@github.com',
 ]);
 const ALLOWED_EMAIL_DOMAINS = new Set(['example.com', 'example.org', 'example.net']);
 const PLACEHOLDER_USERS = new Set(['user', 'YOU', '...']);
@@ -719,7 +720,7 @@ export function runPrDoctor({
     violations: comp.violations,
   });
 
-  // 3c. Generic deterministic hardening gates (global:D155)
+  // 3c. Generic deterministic hardening gates
   for (const runGate of [checkNoAutoFirefox, checkNoVendorOverride, checkEsmSymlinkEntrypoints, checkHygiene, checkCatalogParity]) {
     const gStart = Date.now();
     const res = runGate(absRepo);

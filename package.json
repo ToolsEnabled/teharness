@@ -1,7 +1,7 @@
 {
   "name": "@toolsenabled/teharness",
-  "version": "0.3.1",
-  "description": "Source-available multi-lead terminal agent harness with native 24-bit TUI, local TELogins BYO-CLI router, bundled Fleet V6 runtime, TEVault, ToolsEngine, f(x) contract checks, and opt-in TECI offload API hooks.",
+  "version": "0.4.0",
+  "description": "Source-available multi-lead terminal and desktop agent harness with bundled TESolo single-agent harness, unified Instance Manager, native 24-bit TUI and 1:1 app window, local TELogins BYO-CLI router, bundled Fleet V6 runtime, TEVault, ToolsEngine, f(x) contract checks, and opt-in TE Orchestrator API hooks.",
   "license": "FSL-1.1-MIT",
   "private": false,
   "type": "module",
@@ -16,7 +16,10 @@
   },
   "bin": {
     "teharness": "./bin/teharness.mjs",
-    "teharness-view": "./tui/computer/viewer.mjs"
+    "teharness-view": "./tui/computer/viewer.mjs",
+    "tesolo": "./bin/tesolo.mjs",
+    "instance-manager": "./bin/instance-manager.mjs",
+    "te-instance-manager": "./bin/instance-manager.mjs"
   },
   "main": "./server/teharness-server.mjs",
   "files": [
@@ -26,6 +29,8 @@
     "tui/",
     "desktop/",
     "docs/",
+    "tesolo/",
+    "instance-manager/",
     "README.md",
     "LICENSE",
     "SECURITY.md",
@@ -35,6 +40,9 @@
     "server/vendor/fleet/runtime/docs/LEAD-MANUAL.md",
     "server/vendor/fleet/runtime/docs/WORKER-MANUAL.md",
     "!server/vendor/fleet/runtime/RELEASE-NOTES-*.md",
+    "!server/vendor/screen-control/tests/**",
+    "!tesolo/tests/**",
+    "!instance-manager/test/**",
     "!**/__pycache__/**",
     "!**/*.pyc"
   ],
@@ -59,10 +67,14 @@
   },
   "keywords": [
     "teharness",
+    "tesolo",
+    "instance-manager",
+    "te-orch",
     "teci",
     "ai-agents",
     "multi-lead",
     "agent-harness",
+    "gpu",
     "tui",
     "cli",
     "toolsenabled"

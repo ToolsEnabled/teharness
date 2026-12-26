@@ -1,6 +1,6 @@
 // no-vendor-override-gate.mjs — Generic deterministic gate enforcing anti-spurious-switch
-// failover integrity, neutral/Alt+A provider ordering, and absence of retracted D483 fallback
-// blockers (teharness-fleet-routing:D13, teharness-release:D14, teharness:D341).
+// failover integrity, neutral/Alt+A provider ordering, and absence of retracted vendor-lock fallback
+// blockers and fair multi-vendor session recovery.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -17,7 +17,7 @@ export function checkNoVendorOverride(repoDir) {
   const violations = [];
   let scannedFiles = 0;
 
-  // 1. Check server/teharness-server.mjs Connect submit loop, D13 anti-spurious-switch, and zero retracted D483 blocks
+  // 1. Check server/teharness-server.mjs Connect submit loop, anti-spurious-switch, and zero retracted vendor-lock blocks
   const srvPath = path.join(absRoot, 'server/teharness-server.mjs');
   if (fs.existsSync(srvPath)) {
     scannedFiles += 1;
@@ -33,7 +33,7 @@ export function checkNoVendorOverride(repoDir) {
     for (const [re, desc] of retractedPatterns) {
       let m;
       while ((m = re.exec(srv)) !== null) {
-        violations.push(`server/teharness-server.mjs:${lineOf(srv, m.index)}: [retracted-d483-fallback-block] ${desc} (teharness-release:D14)`);
+        violations.push(`server/teharness-server.mjs:${lineOf(srv, m.index)}: [retracted-d483-fallback-block] ${desc}`);
       }
     }
 
@@ -52,15 +52,15 @@ export function checkNoVendorOverride(repoDir) {
         violations.push(`server/teharness-server.mjs:${lineOf(srv, queueIdx)}: [connect-error-attribution] Connect dispatch loop must track lastAttemptProvMeta & lastAttemptModel to prevent outer-provider mislabeling`);
       }
       if (!slice.includes('d?.failure?.diagnostic')) {
-        violations.push(`server/teharness-server.mjs:${lineOf(srv, queueIdx)}: [connect-d13-diagnostic] Connect failure errCodeRaw must include d?.failure?.diagnostic for same-vendor rotated-seat session recovery (teharness-fleet-routing:D13)`);
+        violations.push(`server/teharness-server.mjs:${lineOf(srv, queueIdx)}: [connect-d13-diagnostic] Connect failure errCodeRaw must include d?.failure?.diagnostic for same-vendor rotated-seat session recovery`);
       }
       if (!preSlice.includes('vendorPriorityOrder()')) {
-        violations.push(`server/teharness-server.mjs:${lineOf(srv, queueIdx)}: [connect-d13-priority] Connect fallbackPool must read live vendorPriorityOrder() (Alt+A priority) per teharness-fleet-routing:D13`);
+        violations.push(`server/teharness-server.mjs:${lineOf(srv, queueIdx)}: [connect-d13-priority] Connect fallbackPool must read live vendorPriorityOrder() (Alt+A priority)`);
       }
       const agyOnlyTransientRe = /activeProvider\s*===\s*['"]antigravity['"][^\n]*retriedTransientConnectError/;
       const agyMatch = agyOnlyTransientRe.exec(slice);
       if (agyMatch) {
-        violations.push(`server/teharness-server.mjs:${lineOf(srv, queueIdx + agyMatch.index)}: [fair-session-recovery] connectTransientFail must not restrict transientProviderFailure to Antigravity only (teharness-fleet-routing:D13)`);
+        violations.push(`server/teharness-server.mjs:${lineOf(srv, queueIdx + agyMatch.index)}: [fair-session-recovery] connectTransientFail must not restrict transientProviderFailure to Antigravity only`);
       }
     }
   }
@@ -76,12 +76,12 @@ export function checkNoVendorOverride(repoDir) {
       const src = fs.readFileSync(full, 'utf8');
       let m;
       while ((m = biasedRe.exec(src)) !== null) {
-        violations.push(`server/lib/${ent.name}:${lineOf(src, m.index)}: [vendor-order-bias] hardcoded non-neutral vendor priority array found (teharness:D341)`);
+        violations.push(`server/lib/${ent.name}:${lineOf(src, m.index)}: [vendor-order-bias] hardcoded non-neutral vendor priority array found`);
       }
     }
   }
 
-  // 3. Check fair same-vendor session & transient recovery across all 4 CLI vendors (teharness-fleet-routing:D13 & teharness:D341)
+  // 3. Check fair same-vendor session & transient recovery across all 4 CLI vendors
   const subContPath = path.join(absRoot, 'server/lib/subscription-continuation.mjs');
   if (fs.existsSync(subContPath)) {
     const subSrc = fs.readFileSync(subContPath, 'utf8');
@@ -92,7 +92,7 @@ export function checkNoVendorOverride(repoDir) {
         const requiredVendors = ['antigravity', 'claude', 'codex', 'grok'];
         const missingVendors = requiredVendors.filter((v) => !new RegExp(`['"]${v}['"]`).test(fnSlice));
         if (missingVendors.length > 0) {
-          violations.push(`server/lib/subscription-continuation.mjs:${lineOf(subSrc, fnIdx)}: [fair-session-recovery] ${fnName} must support all 4 CLI vendors fairly (missing: ${missingVendors.join(', ')}) per teharness-fleet-routing:D13 & teharness:D341`);
+          violations.push(`server/lib/subscription-continuation.mjs:${lineOf(subSrc, fnIdx)}: [fair-session-recovery] ${fnName} must support all 4 CLI vendors fairly (missing: ${missingVendors.join(', ')})`);
         }
       }
     }
@@ -104,7 +104,7 @@ export function checkNoVendorOverride(repoDir) {
     if (retryIdx >= 0) {
       const retrySlice = wrkSrc.slice(retryIdx, retryIdx + 320);
       if (/provider\s*!==\s*['"]antigravity['"]/.test(retrySlice)) {
-        violations.push(`server/lib/worker-runner.mjs:${lineOf(wrkSrc, retryIdx)}: [fair-session-recovery] retryWorkerProviderError must not restrict session/transient recovery to Antigravity only (teharness-fleet-routing:D13)`);
+        violations.push(`server/lib/worker-runner.mjs:${lineOf(wrkSrc, retryIdx)}: [fair-session-recovery] retryWorkerProviderError must not restrict session/transient recovery to Antigravity only`);
       }
     }
   }

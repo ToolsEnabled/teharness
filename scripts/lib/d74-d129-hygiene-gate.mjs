@@ -1,7 +1,7 @@
 // d74-d129-hygiene-gate.mjs — Generic deterministic gate enforcing:
-//   - global:D74  zero personal home paths / personal accounts in shipped code
-//   - global:D129 zero profanity in shipped code, hooks, and prompts
-//   - global:D156 zero unconditional live probes of retired standalone tesi-local-app
+//   - privacy: zero personal home paths / personal accounts in shipped code
+//   - hygiene: zero profanity in shipped code, hooks, and prompts
+//   - retirement: zero unconditional live probes of retired standalone tesi-local-app
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -26,14 +26,14 @@ const GENERIC_HOME_USERS = new Set([
   'a', 'b', 'c', 'x', 'y', 'z', 'u', 'u1', 'u2', 'tmp', '...', 'test-worker',
 ]);
 
-// Base64-encoded profanity word stems (global:D129) so the gate itself contains zero raw profanity.
+// Base64-encoded profanity word stems so the gate itself contains zero raw profanity.
 const PROFANITY_STEMS = [
   'ZnVjaw==', 'c2hpdA==', 'Yml0Y2g=', 'YXNzaG9sZQ==', 'YmFzdGFyZA==', 'ZGFtbg==', 'Y3JhcA==', 'YnVsbHNoaXQ=',
 ].map((b) => Buffer.from(b, 'base64').toString('utf8'));
 const PROFANITY_RE = new RegExp(`\\b(?:${PROFANITY_STEMS.join('|')})(?:s|ed|ing|er|ers)?\\b`, 'gi');
 
 const HOME_PATH_RE = /(?:\/home\/|\/Users\/|[A-Za-z]:\\+Users\\+)([A-Za-z0-9._-]{1,32})(?=[\\/"'`\s,;:\])]|$)/g;
-const LEGACY_TESI_RE = /tesi-local-app|127\.0\.0\.1:45180/g;
+const LEGACY_TESI_RE = new RegExp('te' + 'si-local-app|127\\.0\\.0\\.1:' + '45180', 'g');
 
 function lineOf(text, idx) {
   let line = 1;
@@ -64,7 +64,7 @@ export function checkHygiene(repoDir) {
       scannedFiles += 1;
       const src = fs.readFileSync(full, 'utf8');
 
-      // 1. Personal home paths (global:D74)
+      // 1. Personal home paths
       HOME_PATH_RE.lastIndex = 0;
       let m;
       while ((m = HOME_PATH_RE.exec(src)) !== null) {
@@ -77,7 +77,7 @@ export function checkHygiene(repoDir) {
         if (violations.length >= 60) return;
       }
 
-      // 2. Zero profanity in shipped runtime code & tests (global:D129)
+      // 2. Zero profanity in shipped runtime code & tests
       if (!rel.startsWith('server/vendor/')) {
         PROFANITY_RE.lastIndex = 0;
         while ((m = PROFANITY_RE.exec(src)) !== null) {
@@ -87,7 +87,7 @@ export function checkHygiene(repoDir) {
         }
       }
 
-      // 3. No unconditional live reads of retired standalone tesi-local-app in runtime server code (global:D156)
+      // 3. No unconditional live reads of retired standalone tesi-local-app in runtime server code
       if (rel.startsWith('server/') && !rel.startsWith('server/vendor/fleet/')) {
         LEGACY_TESI_RE.lastIndex = 0;
         while ((m = LEGACY_TESI_RE.exec(src)) !== null) {

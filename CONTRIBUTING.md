@@ -4,24 +4,26 @@ Thank you for contributing to **TEHarness**!
 
 ## Repository Scope
 
-This repository contains the source-available (`FSL-1.1-MIT`, converts to MIT after 2 years) local harness, including the bundled Fleet V6 runtime and TEVault (bundled ToolsEngine remains MIT):
+This repository contains the source-available (`FSL-1.1-MIT`, converts to MIT after 2 years) local harness, including bundled **TESolo**, **Instance Manager**, **Fleet V6** runtime, **TEVault**, and **Screen Control** (bundled ToolsEngine, Knowledge, and FRA core remain MIT):
 
-- **CLI, Desktop Launcher & Local Server:** `bin/teharness.mjs`, `desktop/teharness-window.js`, `server/teharness-server.mjs`, `server/lib/app-launcher.mjs`
+- **CLI, Bundled Launchers, Desktop Window & Local Server:** `bin/teharness.mjs`, `bin/tesolo.mjs`, `bin/instance-manager.mjs`, `bin/lib/resolve-python.mjs`, `desktop/teharness-window.js`, `server/teharness-server.mjs`, `server/lib/app-launcher.mjs`
+- **Bundled TESolo & Unified Instance Manager:** `tesolo/` (single-folder agent harness) and `instance-manager/` (local GPU, Colab, cloud rental, and optional HPC manager)
 - **Crash-Safe Store & 3-Role Autonomous Doctor:** `server/lib/store.mjs`, `server/lib/doctor-engine.mjs`
 - **Local TELogins, Model Catalog, Parallelism & CLI Drivers:** `server/lib/telogins-local.mjs`, `server/lib/model-catalog.mjs`, `server/lib/parallelism.mjs`, `server/lib/subscription-limits.mjs`, `server/lib/engine-drivers.mjs`, `server/lib/safety-guard.mjs`, `server/lib/worker-runner.mjs`
 - **Unified Multi-Computer SSH & Guarded Git Worktrees:** `server/lib/computers.mjs`, `server/lib/connected-computers.mjs`, `server/lib/remote-shell.mjs`, `server/lib/git-worktree.mjs` (`docs/COMPUTERS.md`)
-- **Checked Contract Client & Offload API Hooks:** `server/lib/fx-contract.mjs`, `server/lib/api-client.mjs` (opt-in hooks for `https://toolsenabled.ai/api/v1/teci` and optional local endpoints)
+- **Checked Contract Client & Thin TE Orch Client:** `server/lib/fx-contract.mjs`, `server/lib/te-orch/`, `server/lib/api-client.mjs` (opt-in thin metadata-only hooks for `https://toolsenabled.ai/api/v1/te-orch` and optional local endpoints)
 - **TEHarness GUI (the TUI in a window):** `web/index.html`, `web/window.js`, `tui/lib/vt-screen.mjs` (the page), `server/lib/tui-window.mjs` (one TUI per window), `tui/lib/window-terminal.mjs` (the terminal that TUI finds), `server/lib/window-host.mjs` (the window of a hub on another computer)
 - **TEHarness TUI:** `tui/teharness-tui.mjs`, `tui/lib/terminal-input.mjs` (locked Obsidian Dark & Porcelain Light themes, Unicode Braille Collective Field Hero, SGR mouse support, OSC-52 clipboard, real-time SSE sync)
 - **Packaging, Verification & Preflight:** `tests/`, `scripts/release-preflight.sh`, `scripts/rebrand.mjs`, `scripts/hero-lock.mjs`, `docs/WINDOWS.md`
 
-Hosted model weights, training pipelines, and proprietary placement solver internals live behind the `https://toolsenabled.ai/api/v1/teci` service boundary and are outside this repository.
+Hosted orchestration internals, model weights, and training pipelines live behind the `https://toolsenabled.ai/api/v1/te-orch` service boundary and are outside this repository.
 
 ## Development Setup
 
 ### Prerequisites
 
-- **Node.js >= 20** (ESM native; zero external runtime npm dependencies)
+- **Node.js >= 20** (Node.js >= 22.19 for the bundled Fleet V6 hub; ESM native; zero external runtime npm dependencies)
+- **Python >= 3.10** (for bundled `tesolo/`, `instance-manager/`, and PTY/packaging tests)
 - Optional for running verification suites:
   - Python 3 (for PTY TUI verification in `tests/test_tui_pty.py`)
   - Playwright + Chromium (for the TEHarness window in a real browser, `tests/verify_window.mjs`)

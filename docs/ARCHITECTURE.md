@@ -6,22 +6,24 @@ For the complete multi-computer, dynamic `models.json` catalog, per-computer sub
 
 ## 1. Source-Available Boundary
 
-TEHarness is intentionally structured around a clean boundary between the **source-available (`FSL-1.1-MIT`) local developer harness** and the **optional hosted TECI model API (`https://toolsenabled.ai/api/v1/teci`)**:
+TEHarness is intentionally structured around a clean boundary between the **source-available (`FSL-1.1-MIT`) local developer harness** (including bundled **TESolo** and **Instance Manager**) and the **optional hosted TE Orchestrator (`TE Orch`) API (`https://toolsenabled.ai/api/v1/te-orch`)**:
 
 | Layer | License / Location | Components | Responsibilities |
 | --- | --- | --- | --- |
-| **TEHarness (Local)** | `FSL-1.1-MIT` (converts to MIT after 2 years; bundled ToolsEngine remains MIT) | `bin/teharness.mjs`, `desktop/teharness-window.js`, `server/teharness-server.mjs`, `server/lib/*`, `server/vendor/fleet/*`, `server/vendor/connectors/*`, `web/` (incl. `web/collective-field.js`, `web/state-stream.js`), `tui/teharness-tui.mjs` | **TEHarness TUI**, in a terminal or in a window (`teharness app`, a browser tab), with the Collective Intelligence theme and rich Markdown tables/links, ONE full-height Side Chat, deduplicated live CLI tool-call & thinking traces, real conversation forking, real measured savings accounting (`$0.00 / 0% / 1.00×` baseline), Team Size (`Off \| Auto \| Extra \| Max \| Native`), bundled Fleet V6 Hub + FRA bridge, TEVault & ToolsEngine connectors, crash-safe atomic store, 3-Role Autonomous Doctor supervisor, local-only TELogins (priority drag-reorder, load balancing, Custom CLI & BYOK API keys, `Direct CLIs` zero-phone-home default), unified multi-computer SSH workspaces, guarded git worktrees & live diffs, `TEAA`/`f(x)` checked contract client, and pluggable offload API hooks. |
-| **Optional Hosted Model API** | Proprietary Service (`https://toolsenabled.ai/api/v1/teci`) | `TECI` (ToolsEnabled Collective Intelligence) hosted model API | Opt-in model API (`/complete`, `/place-worker`, `/health`) accessed with a free ToolsEnabled account API key (`https://toolsenabled.ai/account/#teci-api`) so developers can measure real frontier quota savings without exposing model weights or server-side internals. |
+| **TEHarness + TESolo + Instance Manager (Local)** | `FSL-1.1-MIT` (converts to MIT after 2 years; bundled ToolsEngine, Knowledge, and FRA core remain MIT) | `bin/{teharness,tesolo,instance-manager}.mjs`, `tesolo/`, `instance-manager/`, `desktop/teharness-window.js`, `server/teharness-server.mjs`, `server/lib/*`, `server/vendor/*`, `web/` (incl. `web/window.js`, `web/collective-field.js`, `web/state-stream.js`), `tui/teharness-tui.mjs` | **TEHarness 24-bit TUI** and matching **modern 1:1 app window** (`teharness app`), bundled **TESolo** single-folder agent harness, unified **Instance Manager** (local NVIDIA GPUs, Colab, Nebius & Vast.ai Secure Cloud rentals, optional HPC), ONE full-height Side Chat, deduplicated live CLI tool-call & thinking traces, mid-turn steering & queue landing, `/pause`/`/unpause`, `/delay`, real conversation forking, Fleet V6 (`Off \| Native \| Twin \| Standard \| Efficient-Fast \| Max-Ship`), bundled Fleet V6 Hub + FRA bridge, TEVault & ToolsEngine connectors, crash-safe atomic store, 3-Role Autonomous Doctor supervisor, local-only TELogins (`Direct CLIs` zero-phone-home default), unified multi-computer SSH/Connect workspaces, guarded git worktrees & live diffs, `TEAA`/`f(x)` checked contract client, and opt-in thin `TE Orch` client. |
+| **Optional Hosted TE Orchestrator (`TE Orch`)** | Proprietary Service (`https://toolsenabled.ai/api/v1/te-orch`) | `TE Orch` hosted metadata-only routing API | Opt-in routing API (`/decide`, `/health`) accessed with a ToolsEnabled account API key (`https://toolsenabled.ai/account/`) sending strictly non-sensitive turn metadata (available providers, models, efforts, mode, prompt length — zero prompt text, code, file paths, or account IDs) with a 1.5s bounded timeout and fail-open local fallback. |
 
-> Proprietary model weights, training recipes, and internal placement/activation solver implementations remain behind the `https://toolsenabled.ai/api/v1/teci` service boundary. The local harness defaults to **`Direct CLIs (Hosted TECI Off)`** (zero ToolsEnabled phone-home) and communicates with the hosted TECI API strictly when opted in via documented REST hooks.
+> Proprietary model weights, training recipes, and server-side orchestration internals remain behind the `https://toolsenabled.ai/api/v1/te-orch` service boundary. The local harness defaults to **`Direct CLIs`** (zero ToolsEnabled phone-home) and communicates with hosted `TE Orch` strictly when opted in.
 
 ## 2. System Topology
 
 ```mermaid
 flowchart LR
     subgraph Local["Developer Machine (TEHarness · FSL-1.1-MIT)"]
-        CLI["CLI & One-Shot Runner (bin/teharness.mjs)"]
-        APP["Native Desktop Window (desktop/teharness-window.js)"]
+        CLI["CLI & Bundled Launchers (bin/{teharness,tesolo,instance-manager}.mjs)"]
+        SOLO["Bundled TESolo Harness (tesolo/)"]
+        IM["Bundled Instance Manager (instance-manager/)"]
+        APP["Modern 1:1 Desktop Window (desktop/teharness-window.js)"]
         WEB["Window page: draws the TUI (web/window.js)"]
         TUI["TEHarness TUI (tui/teharness-tui.mjs)"]
 
@@ -44,12 +46,16 @@ flowchart LR
     end
 
     subgraph Hosted["Optional Hosted Service Boundary"]
-        TECIAPI["TECI Model API (https://toolsenabled.ai/api/v1/teci)"]
+        TEORCH["TE Orchestrator API (https://toolsenabled.ai/api/v1/te-orch)"]
     end
 
     CLI --> API
     CLI --> APP
     CLI --> TUI
+    CLI --> SOLO
+    CLI --> IM
+    SOLO <--> API
+    IM <--> API
     APP --> WEB
     WEB <-->|"screen and keys (/api/window)"| TUI
     TUI <-->|"REST + SSE (/api/events)"| API
@@ -66,7 +72,7 @@ flowchart LR
     COMP -->|"ssh -T -o BatchMode=yes -o ForwardAgent=no"| BYO
     WT -->|".env/secret fenced diffs & PR staging"| REPO
     CLIENT -->|"Optional local /health probe"| LOCALLM
-    CLIENT -->|"Opt-In HTTPS API Key (/complete · /place-worker · /health)"| TECIAPI
+    CLIENT -->|"Opt-In Metadata-Only HTTPS API Key (/decide · /health)"| TEORCH
 ```
 
 ## 3. Core Subsystems
@@ -90,7 +96,7 @@ flowchart LR
 
 ### 3.3 Local-Only TELogins (`Direct CLIs`), Real CLI Drivers & Multi-Computer SSH
 
-- **`Direct CLIs (Hosted TECI Off)` Default:** Out of the box, TEHarness makes zero ToolsEnabled phone-home calls — local CLIs talk directly to their own providers. Opt in to hosted TECI offload anytime via TELogins or `--teci-api`.
+- **`Direct CLIs` Default (Zero Phone-Home):** Out of the box, TEHarness makes zero ToolsEnabled phone-home calls — local CLIs and local/rented GPUs talk directly under your own sessions. Opt in to hosted `TE Orch` routing anytime via TELogins.
 - **Local TELogins (`server/lib/telogins-local.mjs`, `server/lib/subscription-limits.mjs`):** Detects local CLIs via `PATH` + read-only `--version` without inspecting vendor OAuth token stores; supports reordering by priority (`[` and `]`), load balancing, Any OpenAI/Anthropic API Key, and Any Custom CLI. Persists locally in `state/telogins-local.json` (`0600` POSIX / user ACL Windows) with strict read masking.
 - **Execution Modes (`execMode`):** Safe `"preview"` default vs. `"live-cli"` (`--live`, `TEHARNESS_EXEC_MODE=live`, `Alt+E`). In `live-cli` mode, `server/lib/engine-drivers.mjs` + `server/lib/safety-guard.mjs` launch CLIs with `shell: false`, scrubbed environment, workspace checks, provider safety refusal detection, and secret scrubbing.
 - **Unified Multi-Computer Workspaces (`server/lib/computers.mjs`, `server/lib/connected-computers.mjs`, `server/lib/remote-shell.mjs`):** Connects remote machines via `ssh -T -o BatchMode=yes -o ForwardAgent=no` with strict `shellQuote` escaping and zero credential copying (full contract in [docs/COMPUTERS.md](COMPUTERS.md)).
@@ -104,7 +110,7 @@ flowchart LR
 ### 3.5 `TEAA` / `f(x)` Contract Client, Autonomous Doctor, Store & Offload API
 
 - **`server/lib/fx-contract.mjs`:** Grounded in published preprints (`TEAA`, Zenodo `23757776`; `f(x)`, Zenodo `23757785`). Runs preflight validation, enforces fail-closed high-stakes markers (deployments, authentication, billing, secrets/credentials, wide multi-file refactors), and emits structured `teaa.fx.receipt.v1` receipts.
-- **`server/lib/api-client.mjs` & Real Measured Savings Accounting:** Opt-in client targeting `TECI_API_URL` (default **`https://toolsenabled.ai/api/v1/teci`** with `/complete`, `/place-worker`, `/health`) authenticated with a free ToolsEnabled account `TECI_API_KEY` (Free Research Preview), plus optional local GPU / Ollama `/health` probing when explicitly configured via `TECI_LOCAL_URL` / `--llm-url` (off by default). `offloadPolicy.metrics` starts honestly at zero (`measured: true`, `$0.00 / 0% / 1.00× / 0 tok`, migrating any legacy unmeasured state on load with UTC `dayKey` rollover) and records savings strictly from real live `/api/v1/teci` responses and real frontier CLI token usage — simulated preview turns and fallbacks never inflate savings.
+- **`server/lib/te-orch/` & `server/lib/api-client.mjs`:** Opt-in thin metadata-only client targeting `TE_ORCH_URL` (default **`https://toolsenabled.ai/api/v1/te-orch`** with `/decide` and `/health`) authenticated with a ToolsEnabled account API key (`https://toolsenabled.ai/account/`), enforcing a 1.5s timeout and fail-open local fallback. Also supports optional local GPU / OpenAI-compatible `/health` probing when explicitly configured via `TECI_LOCAL_URL` / `--llm-url` (off by default). `offloadPolicy.metrics` starts honestly at zero (`measured: true`, `$0.00 / 0% / 1.00× / 0 tok`, UTC `dayKey` rollover) and records strictly measured live usage.
 - **`server/lib/doctor-engine.mjs`:** Always-on 3-role Autonomous Doctor (`lead-doctor`, `route-doctor`, `host-doctor`) with no-false-kill progress inactivity checks (`lastActivityAt`), strong current-gen tier enforcement (the newest leading model that each vendor offers), zero silent downgrades, limit-aware cooldown failover, and persisted journal.
 - **`server/lib/store.mjs`:** Serialized atomic-write queue (`tmp -> fsync -> 0600 -> rename`), automatic corrupt-JSON recovery backups, and secret-scrubbed bounded `state/events.jsonl` audit log.
 - A running hub holds a claim in `.teharness-writers/` inside its state directory. Exclude this runtime directory when making a portable backup. A same-machine copy can distinguish its own physical directory from the source. A hub that finds a foreign-machine claim on a shared filesystem preserves that claim.
@@ -127,7 +133,7 @@ sequenceDiagram
     participant User as Developer (TUI or teharness run)
     participant Server as Local Harness Server
     participant FX as TEAA / f(x) Contract Client
-    participant API as Opt-In TECI API (toolsenabled.ai/api/v1/teci)
+    participant API as Opt-In TE Orch API (toolsenabled.ai/api/v1/te-orch)
     participant Lead as Direct Local / SSH CLI or BYOK Key
 
     User->>Server: POST /api/leads/:id/message
@@ -137,10 +143,10 @@ sequenceDiagram
         FX-->>Server: Fail-closed -> Direct Frontier Lead
         Server->>Lead: Route via engine-drivers (local or SSH)
         Lead-->>Server: Live tool traces + answer + live git diffs
-    else Hosted TECI opted-in & checkable micro-task
-        FX-->>Server: Preflight green -> Placement check
-        Server->>API: POST /place-worker or /complete
-        API-->>Server: Placement decision + checked worker output
+    else Hosted TE Orch opted-in (Frontier / Local / Mixed)
+        FX-->>Server: Preflight green -> Metadata-only routing request
+        Server->>API: POST /decide (providers, models, efforts, mode, prompt length)
+        API-->>Server: Routing decision (or 1.5s fail-open local fallback)
     end
     Server-->>User: HTTP 200 + SSE update (receipt + completed trace)
 ```
@@ -155,7 +161,9 @@ All local endpoints are served from `http://127.0.0.1:45280` by default.
 | `GET` | `/api/state` | Complete harness state snapshot (`execMode`, `leads`, `sideLeadIds`, `computers`, `workspaces`, `telogins` masked summary, `doctor`, `apiStatus`, `board`). |
 | `GET` | `/api/events` | Real-time SSE stream emitting `event: state` / incremental `delta` JSON payloads and 15s `: ping` keepalives. |
 | `GET` / `POST` | `/api/telogins` | Read masked local TELogins status or mutate accounts (`toggle`, `reorder`, `add`, `update`, `remove`, `test`, `set_api_key`, `clear_api_key`, load-balancing / custom CLI / BYOK keys). |
-| `POST` | `/api/teci-api/health` | Probe opt-in hosted TECI API (`https://toolsenabled.ai/api/v1/teci/health`). |
+| `GET` / `POST` | `/api/tesolo/sessions` & `/api/tesolo/dock` | List live bundled TESolo sessions or dock/detach them inside TEHarness. |
+| `GET` / `POST` | `/api/instances/*` | Embedded Instance Manager routes for local GPUs, Colab, cloud rentals, and optional HPC targets. |
+| `POST` | `/api/teci-api/health` | Probe configured opt-in hosted routing endpoint health. |
 | `POST` | `/api/byo-local/health` | Probe optional local GPU / Ollama OpenAI-compatible endpoint. |
 | `GET` / `POST` | `/api/computers` | List, add, probe, or update local & remote SSH computers ([docs/COMPUTERS.md](COMPUTERS.md)). |
 | `GET` / `POST` / `DELETE` | `/api/workspaces` & `/api/workspaces/:id` | List, register, browse, or remove workspace folders across computers. |
@@ -197,8 +205,8 @@ The Board keeps user notes and records from earlier versions. It keeps the 60 mo
 | `TEHARNESS_TURN_TIMEOUT_SEC` | `180` | Turn timeout in seconds until saved in Settings. |
 | `TEHARNESS_ACT_PERMISSION` | `accept-edits` | Default act permission (`ask` \| `accept-edits` \| `full`) until saved in Settings. |
 | `TEHARNESS_APP` | *(auto)* | Window backend for `teharness app` (`chromium` \| `webkit` \| `browser`). |
-| `TECI_API_URL` | `https://toolsenabled.ai/api/v1/teci` | Opt-in hosted TECI API base URL (`--api-url` overrides). |
-| `TECI_API_KEY` | *(unset)* | ToolsEnabled account API key for the opt-in hosted TECI API (`$0` Free Research Preview at `toolsenabled.ai`; never leaked in `/api/state`). |
+| `TE_ORCH_URL` | `https://toolsenabled.ai/api/v1/te-orch` | Opt-in hosted TE Orchestrator (`TE Orch`) base URL. |
+| `TECI_API_KEY` | *(unset)* | ToolsEnabled account API key for opt-in hosted TE Orch (`https://toolsenabled.ai/account/`; never leaked in `/api/state`). |
 | `TECI_LOCAL_URL` | *(unset / off)* | Optional local GPU / Ollama inference endpoint probed for `/health` only when explicitly set (`--llm-url` overrides). |
 
 ## 7. Published Research References
