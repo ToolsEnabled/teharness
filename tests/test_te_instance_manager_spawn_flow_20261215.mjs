@@ -77,8 +77,8 @@ rl.on('line', (line) => {
 }
 
 test('TE choices include instance-manager and direct POST/PATCH guides caller to GPU selection', async (t) => {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teh-te-im-state-'));
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teh-te-im-work-'));
+  const stateDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teh-te-im-state-')));
+  const workDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teh-te-im-work-')));
   const srv = createHarnessServer({
     stateDir,
     workspaceDir: workDir,
@@ -131,8 +131,8 @@ test('TE choices include instance-manager and direct POST/PATCH guides caller to
 });
 
 test('Instance Manager spawn honors Alt+N intent (name, folder, mode, effort, pinToSide) and runs TESolo with direct Knowledge/TEVault/Shared-Board MCP calls', async (t) => {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-e2e-state-'));
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-e2e-work-'));
+  const stateDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-e2e-state-')));
+  const workDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-e2e-work-')));
   const subFolder = path.join(workDir, 'subproj');
   fs.mkdirSync(subFolder, { recursive: true });
 
@@ -470,8 +470,8 @@ test('the TUI exposes the TE -> instance-manager spawn flow cleanly with zero ov
   assert.match(tuiSrc, /openInstancesView\(\{\s*step: 1,\s*spawnIntent:/);
   assert.match(tuiSrc, /item\.provider === 'te' && item\.modelId === 'instance-manager'/);
 
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-tui-state-'));
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-tui-work-'));
+  const stateDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-tui-state-')));
+  const workDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-tui-work-')));
   const srv = createHarnessServer({
     stateDir,
     workspaceDir: workDir,
