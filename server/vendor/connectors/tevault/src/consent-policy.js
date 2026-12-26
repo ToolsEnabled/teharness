@@ -7,7 +7,7 @@
 // that only says "Continue", "Allow", "Stay signed in" or picks the stored account is not
 // a decision for the person: the login is already stored in the vault, and storing it is
 // the owner's authorization (owner rule, 2026-11-28). An instance that never had a policy
-// file written for it (a family or customer TESI) must sign in exactly like the owner's own.
+// file written for it (a family or customer TEHarness) must sign in exactly like the owner's own.
 // A malformed, loose-mode or symlinked policy file still fails closed: a file that is there
 // but cannot be trusted is a different thing from no file at all.
 import fs from 'node:fs';

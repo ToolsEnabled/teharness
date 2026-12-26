@@ -6,7 +6,10 @@ authority. Pending records are never discarded on PID/liveness guesses.
 """
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import json
 import os
 import secrets
@@ -111,7 +114,7 @@ def _open_namespace(root):
     # Production root is an immediate child of root-owned sticky /tmp. An
     # explicit root is an in-process test seam, never a CLI/environment option.
     parent, name = os.path.split(root)
-    pfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    pfd = os.open(parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW)
     try:
         ps = os.fstat(pfd)
         if not (ps.st_uid == 0 and stat.S_IMODE(ps.st_mode) == 0o1777 or ps.st_uid == os.getuid() and stat.S_IMODE(ps.st_mode) == 0o700):
@@ -120,7 +123,7 @@ def _open_namespace(root):
             os.mkdir(name, 0o700, dir_fd=pfd)
         except FileExistsError:
             pass
-        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
+        fd = os.open(name, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW, dir_fd=pfd)
         if not _private(os.fstat(fd), True):
             os.close(fd)
             raise LockError('SCOPE_UNSAFE: lifecycle namespace is not private')

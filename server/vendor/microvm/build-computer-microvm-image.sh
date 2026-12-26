@@ -85,8 +85,6 @@ if [ -z "$KERNEL_SRC" ]; then
     "$DEFAULT_STATE_HOME/teharness/microvm-images/computer-vmlinuz" \
     "$REAL_STATE_HOME/teharness/microvm-images/vmlinuz" \
     "$REAL_STATE_HOME/teharness/microvm-images/computer-vmlinuz" \
-    "$REAL_STATE_HOME/teharness-live/microvm-images/vmlinuz" \
-    "$REAL_STATE_HOME/teharness-live/microvm-images/computer-vmlinuz" \
     "/boot/vmlinuz-$(uname -r)" \
     "/boot/vmlinuz"; do
     if [ -n "$cand" ] && [ -r "$cand" ] && [ -f "$cand" ]; then
@@ -552,7 +550,7 @@ CRYPTO_INITRD="${TEHARNESS_COMPUTER_CRYPTO_INITRD:-}"
 KERNEL_SHA="$(sha256sum "$KERNEL_SRC" | cut -d' ' -f1)"
 if [ -z "$CRYPTO_INITRD" ]; then
   for dir in "$(dirname "$KERNEL_SRC")" "$OUT_DIR" "${TEHARNESS_STATE_DIR:+$TEHARNESS_STATE_DIR/microvm-images}" \
-      "$DEFAULT_STATE_HOME/teharness/microvm-images" "$REAL_STATE_HOME/teharness/microvm-images" "$REAL_STATE_HOME/teharness-live/microvm-images"; do
+      "$DEFAULT_STATE_HOME/teharness/microvm-images" "$REAL_STATE_HOME/teharness/microvm-images"; do
     [ -n "$dir" ] || continue
     if [ -r "$dir/initramfs-microvm.cpio.gz" ] && [ -r "$dir/vmlinuz" ] && [ "$(sha256sum "$dir/vmlinuz" | cut -d' ' -f1)" = "$KERNEL_SHA" ]; then
       CRYPTO_INITRD="$dir/initramfs-microvm.cpio.gz"

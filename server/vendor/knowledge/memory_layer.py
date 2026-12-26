@@ -81,7 +81,7 @@ DECISIONS_CANDIDATE_CAP = 12
 STOPWORDS = frozenset('a an the please work on in at my our to for of and i me you this it is be or as'.split())
 KEY_RE = re.compile(r'sk-[A-Za-z0-9_-]{8,}')
 
-# Newest owner words. Every owner message the TESI adapter receives is
+# Newest owner words. Every owner message the TEHarness adapter receives is
 # captured verbatim with this source before routing, and indexed so any lead,
 # in any conversation, can read the newest owner words on a subject before it
 # acts, whether or not the capture was ever filed.

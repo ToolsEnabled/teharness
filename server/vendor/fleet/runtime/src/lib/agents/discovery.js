@@ -98,7 +98,7 @@ function isContainedInRoot(realTarget, realRoot, platform) {
   return t.startsWith(pref);
 }
 
-const ISOLATED_SEAT_HOME_RE = /[\\/](?:\.local[\\/]share[\\/]surface-terminal[\\/]homes|\.telogins[\\/]seats)[\\/]/;
+const ISOLATED_SEAT_HOME_RE = /[\\/](?:\.local[\\/]share[\\/](?:telogins|teharness)[\\/]homes|\.telogins[\\/]seats)[\\/]/;
 
 /** Cross-platform consumer app-bundle & user-tool CLI fallback candidates (strictly AFTER PATH misses, bare-PATH hermetic). */
 function isFencedSandboxPath(env, homeDir) {

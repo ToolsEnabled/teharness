@@ -1057,7 +1057,7 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
   // ROUTED CONTRACT EVENTS (lead-fleet QA 2026-11-19). A routed contract runs, asks, completes,
   // is held or fails on its DESTINATION computer, and those transitions are written to that
   // computer's own contract event log. `events` above stays local, so the lead-side wakers that
-  // long-poll this hub's log (TESI ask-wake `contracts wait`) never saw a remote Ask, result,
+  // long-poll this hub's log (TEHarness ask-wake `contracts wait`) never saw a remote Ask, result,
   // hold or worker failure: measured in production, remote peer contracts produced
   // remote events (ask, completed, held, worker-failed) and 0 local ones; the Ask stayed
   // unanswered and the verified result unpublished until a lead polled.

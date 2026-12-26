@@ -1438,7 +1438,7 @@ function computeWorkspaceRebaseRoots(workspaceRoot, activeScope = null) {
   pushRoot(workspaceRoot, 'workspace');
   if (typeof workspaceRoot === 'string' && workspaceRoot.trim().startsWith('/')) {
     const resolvedWs = path.posix.resolve(workspaceRoot.trim());
-    const workMatch = /^(\/(?:home|Users)\/[A-Za-z0-9._-]+\/(?:[Ww]ork|[Ww]orkspace|TESI\/[Ww]orkspaces?))(?:\/|$)/.exec(resolvedWs);
+    const workMatch = /^(\/(?:home|Users)\/[A-Za-z0-9._-]+\/(?:[Ww]ork|[Ww]orkspace|TEHarness\/[Ww]orkspaces?))(?:\/|$)/.exec(resolvedWs);
     if (workMatch && workMatch[1] !== resolvedWs) {
       pushRoot(workMatch[1], 'projects-parent');
     }

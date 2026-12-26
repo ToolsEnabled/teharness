@@ -347,7 +347,7 @@ function startHostAgentMode({ config, actor, treeKey = null, allowNamedTree = fa
     const configuredFootprint = config.customerResourceFootprint || config.resourceFootprint;
     const ownedFootprint = fleetV2 ? {
       ...(configuredFootprint && typeof configuredFootprint === 'object' ? configuredFootprint : {}),
-      // The host-mode process is the verified TESI service root.  The sampler
+      // The host-mode process is the verified TEHarness service root.  The sampler
       // follows only this PID's bounded descendants when an explicit cgroup
       // scope is unavailable; it never scans or falls through to root cgroups.
       mainPid: configuredFootprint?.mainPid ?? process.pid,
@@ -511,7 +511,7 @@ function startHostAgentMode({ config, actor, treeKey = null, allowNamedTree = fa
     let physical;
     try { physical = fs.realpathSync(target); } catch { return null; }
     if (physical !== path.resolve(target)) return null;
-    // A registered TESI release, or any folder inside one, is never a worker workspace (also in ambient mode).
+    // A registered TEHarness release, or any folder inside one, is never a worker workspace (also in ambient mode).
     if (require('./sealed-release-guard').insideSealedRelease(physical, { stateRoot: config.stateRoot, env: clean })) return null;
     if (ambient) return fs.statSync(physical).isDirectory() ? physical : null;
     let scope;

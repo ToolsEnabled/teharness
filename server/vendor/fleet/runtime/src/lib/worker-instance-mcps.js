@@ -1,10 +1,10 @@
 'use strict';
 
-// Shared worker MCP resolver for TESI instances across ALL 5 Fleet worker runtimes
+// Shared worker MCP resolver for TEHarness instances across ALL 5 Fleet worker runtimes
 // (host Claude/Codex, OpenShell, Pi, ACP/Grok, and remote connected-computer workers).
 //
 // Resolves BOTH `knowledge` (1.8.1) and `tevault` (0.3.2) from the sealed product tree
-// and the active TESI instance root, strictly honoring workspace isolation:
+// and the active TEHarness instance root, strictly honoring workspace isolation:
 //   - Owner Business/Desktop (`ownerKnowledgeAllowed !== false`):
 //       knowledge -> `<instanceRoot>/knowledge/config.json`
 //       tevault   -> `<instanceRoot>/vault/vault.config.json` (`mode: "external"`) or `<instanceRoot>/vault`
@@ -14,7 +14,7 @@
 //   - Isolated Family / Fenced Personal workspaces (`ownerKnowledgeAllowed === false` or `fencedFolder`):
 //       knowledge -> `<instanceRoot>/knowledge/workspaces/<spaceId>/config.json` (when `ownerKnowledgeAllowed === false`)
 //       tevault   -> `<instanceRoot>/vault/workspaces/<spaceId>/` (always outside `fencedFolder`!)
-//   - Standalone Fleet outside a TESI instance (no `instanceRoot` with knowledge/vault):
+//   - Standalone Fleet outside a TEHarness instance (no `instanceRoot` with knowledge/vault):
 //       returns empty `{ knowledge: null, tevault: null, vaultEnv: {}, mcpServers: {} }`.
 
 const crypto = require('node:crypto');

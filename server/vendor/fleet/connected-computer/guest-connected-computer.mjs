@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Native TESI MCP adapter for connected-computer file tools.
+// Native TEHarness MCP adapter for connected-computer file tools.
 // Supports workspace spaceId scoping and optional light folder fencing (fencedSubpath).
 // No device credentials or identity selectors exist in the guest.
 import fs from 'node:fs';

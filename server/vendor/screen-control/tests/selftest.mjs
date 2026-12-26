@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createScreenHost } from '../lib/host.mjs';
 import { createScreenPermissions } from '../lib/permissions.mjs';
 import { windowPolicy } from '../lib/protected-window.mjs';
@@ -130,6 +131,13 @@ export async function runSelfTest({ stateDir } = {}) {
   return { ok, dir, passed: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+const isMain = Boolean(process.argv[1]) && (() => {
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(path.resolve(process.argv[1]));
+  } catch {
+    return false;
+  }
+})();
+if (isMain) {
   runSelfTest().then((r) => { console.log(JSON.stringify(r, null, 2)); process.exitCode = r.ok ? 0 : 1; });
 }

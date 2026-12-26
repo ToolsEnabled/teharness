@@ -1,4 +1,4 @@
-// TESI enforces this on workspace-bound vaults and on its shared launcher.
+// TEHarness enforces this on workspace-bound vaults and on its shared launcher.
 export function browserCredentialsBlocked(env = process.env) {
   return Boolean(env.TESI_PRODUCT_TREE || env.TESI_LEAD_NAME || env.TESI_WORKSPACE_ID)
     || env.TEVAULT_BROWSER_CREDENTIALS === 'disabled';
@@ -20,5 +20,5 @@ export function vaultStorageOnly(name) {
 export const BROWSER_CREDENTIALS_DISABLED = Object.freeze({
   ok: false,
   code: 'TESI_BROWSER_CREDENTIALS_DISABLED',
-  detail: 'Browser credentials are disabled in TESI. Open the site in the existing regular Firefox and hand off sign-in to its owner.',
+  detail: 'Browser credentials are disabled in TEHarness. Open the site in the existing regular Firefox and hand off sign-in to its owner.',
 });

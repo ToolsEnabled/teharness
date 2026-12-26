@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Account-bound & workspace-scoped native placement + remote-lead + reverse-MCP transport.
-// Device credentials never enter the TESI engine or guest; all calls authenticate via the local broker (:4470).
+// Device credentials never enter the TEHarness engine or guest; all calls authenticate via the local broker (:4470).
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -91,7 +91,7 @@ function resolveLocalSibling(relFromTree) {
     path.resolve(MODULE_DIR, '..', '..', '..', '..', relFromTree),
     path.resolve(MODULE_DIR, '..', 'tree', relFromTree),
   );
-  // Customer VM bootstrap fallback: /opt/tesi/bootstrap/guest-connected-work.mjs resolves the active product tree.
+  // Customer VM bootstrap fallback: the guest bootstrap script resolves the active product tree.
   const productsRoot = path.resolve(MODULE_DIR, '..', 'products');
   if (fs.existsSync(productsRoot)) {
     const currentTree = path.join(productsRoot, 'current', 'tree', relFromTree);
@@ -117,7 +117,7 @@ function resolveLocalSibling(relFromTree) {
 }
 
 // ---- Knowledge attach (TEHarness, 2026-12-05) ----
-// TEHarness ships this transport at server/vendor/fleet/connected-computer/ with its helpers in server/lib/. The TESI
+// TEHarness ships this transport at server/vendor/fleet/connected-computer/ with its helpers in server/lib/. The TEHarness
 // product-tree paths below never exist in a TEHarness build, which is why every remote turn ran without Knowledge
 // from 2026-12-02 to 2026-12-05 and nothing said so. Helpers are now found in both layouts, every miss carries a
 // reason, a submit that cannot attach Knowledge is refused by default, and knowledgeAttachSelfCheck() is a release
@@ -151,7 +151,7 @@ async function loadWorkerMcpSupport() {
     workerMcpLoadError = 'reverse_mcp_mux_unloadable';
     return null;
   }
-  // TESI layout only: instance-root resolver. TEHarness resolves catalogs per workspace in the hub instead.
+  // TEHarness layout only: instance-root resolver. TEHarness resolves catalogs per workspace in the hub instead.
   let resolveWorkerInstanceMcps = null;
   const resolverPath = resolveLocalSibling(path.join('vendor', 'fleet', 'runtime', 'src', 'lib', 'worker-instance-mcps.js'));
   if (resolverPath && !resolverPath.startsWith(path.resolve(MODULE_DIR, '..') + path.sep + 'runtime' + path.sep)) {

@@ -1,6 +1,6 @@
 'use strict';
 
-// A sealed TESI release is named by the hash of its bytes (MANIFEST.sha256). A worker that edits one in place makes
+// A sealed TEHarness release is named by the hash of its bytes (MANIFEST.sha256). A worker that edits one in place makes
 // the release id lie and puts unqualified code into the running product, so no worker workspace may be a registered
 // release or a folder inside one. The registered releases of an instance are the entries of <instance>/releases; an
 // entry is usually a link to a release kept elsewhere, so each entry's physical location is protected as well.
@@ -12,8 +12,8 @@ function inside(root, candidate) {
   return relative === '' || relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-// The instance that owns a Fleet state root: TESI keeps Fleet's state in <instance>/fleet and tells its services the
-// instance root in TEAA_INSTANCE_ROOT. Neither present means this Fleet does not serve a TESI instance.
+// The instance that owns a Fleet state root: TEHarness keeps Fleet's state in <instance>/fleet and tells its services the
+// instance root in TEAA_INSTANCE_ROOT. Neither present means this Fleet does not serve a TEHarness instance.
 function releaseFolders({ stateRoot, env = {} } = {}) {
   const folders = new Set();
   const add = instance => {

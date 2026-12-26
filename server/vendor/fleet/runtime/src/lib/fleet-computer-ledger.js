@@ -3,7 +3,7 @@
 //
 // Every hub on a computer keeps one small row in a shared per-user folder: how many agents it holds now and when
 // it admitted each recent one. A hub adds the rows of the others to its own count, so the number the capacity
-// formula sees is for the computer, not for one job tree or one TESI, and a burst of admissions does not all see
+// formula sees is for the computer, not for one job tree or one TEHarness, and a burst of admissions does not all see
 // the same free figures. A row is counted only while its hub is alive and has refreshed it within a minute; a hub
 // that died or hung takes no room from the others.
 //

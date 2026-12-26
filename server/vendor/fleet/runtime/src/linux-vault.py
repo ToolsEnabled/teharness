@@ -7,13 +7,19 @@ application file contains individually authenticated encrypted records.
 """
 
 import base64
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import errno
 import json
 import os
 import re
-import resource
+try:
+    import resource
+except ImportError:
+    resource = None
 import secrets
 import stat
 import sys
