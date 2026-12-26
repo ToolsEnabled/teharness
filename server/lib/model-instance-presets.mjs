@@ -32,7 +32,6 @@ export const QWEN4_IDX_KIB_PER_TOK = Object.freeze({
   q8_0: 2.65625,
   'q8_0/q4_0': 2.65625,
   q4_0: 1.40625,
-  h_q4_0: 1.40625,
 });
 
 export const FLASH_NEXT_KV_KIB_PER_TOK = Object.freeze({

@@ -7846,7 +7846,7 @@ function buildInstancesViewState() {
   };
 }
 
-const IM_ENGINES = ['llama.cpp', 'tesolo-v3', 'vllm', 'ollama'];
+const IM_ENGINES = ['llama.cpp', 'vllm', 'ollama'];
 
 function ensureInstancesView() {
   if (!ui.instancesView) ui.instancesView = buildInstancesViewState();
@@ -7890,7 +7890,6 @@ function normalizeTuiEngine(raw, _fam = null) {
   const e = String(raw || '').trim().toLowerCase();
   if (!e) return 'llama.cpp';
   if (e === 'gguf' || e === 'llamacpp' || e === 'llama_cpp' || e === 'llama.cpp') return 'llama.cpp';
-  if (e === 'tesolo-v3') return 'tesolo-v3';
   return e;
 }
 
@@ -8993,7 +8992,7 @@ function rentSheetKey(iv, str, rawName) {
       else if (rent.tuneIdx === 1) s.ctx = step([32768, 65536, 131072, 262144, 524288, 1048576], s.ctx);
       else if (rent.tuneIdx === 2) s.instanceSlots = Math.max(1, Math.min(16, (s.instanceSlots || 1) + dir));
       else if (rent.tuneIdx === 3) s.slots = step([1, 2, 3, 4, 6, 8, 12, 16, 24, 32], s.slots);
-      else if (rent.tuneIdx === 4) s.kvType = step(['f8_e4m3', 'q8_0', 'q8_0/q4_0', 'q4_0', 'f16', 'h_q4_0'], s.kvType);
+      else if (rent.tuneIdx === 4) s.kvType = step(['f8_e4m3', 'q8_0', 'q8_0/q4_0', 'q4_0', 'f16'], s.kvType);
       else if (rent.tuneIdx === 5) s.outputLimit = step([2048, 4096, 8192, 16384, 32768, 65536], s.outputLimit);
       else if (rent.tuneIdx === 6) rent.minutes = Math.max(RENT_MINUTES_MIN, Math.min(RENT_MINUTES_MAX, (Number(rent.minutes) || 15) + dir * 15));
       if (rent.tuneIdx !== 6) { rent.customized = true; rent.presetId = null; }
@@ -10113,7 +10112,7 @@ function instancesViewKey(str, key) {
   } else if (iv.tuneIdx === 14) {
     iv.outputLimit = step([1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072], iv.outputLimit);
   } else if (iv.tuneIdx === 15) {
-    iv.engine = step(['llama.cpp', 'tesolo-v3', 'vllm', 'ollama'], iv.engine || 'llama.cpp');
+    iv.engine = step(IM_ENGINES, iv.engine || 'llama.cpp');
     iv.presetId = null; iv.customized = true;
   }
   scheduleRender();

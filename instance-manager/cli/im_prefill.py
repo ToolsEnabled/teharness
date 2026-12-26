@@ -37,8 +37,6 @@ QWEN4_STOCK_IDX_KIB_PER_TOK: dict[str, float] = {
 
 def _split_kv(kv_type: str) -> tuple[str, str]:
     s = str(kv_type or "f8_e4m3").strip().lower()
-    if s == "h_q4_0":
-        return "q4_0", "q4_0"
     if "/" in s:
         tk, tv = (part.strip() for part in s.split("/", 1))
         if tk in QWEN4_KV_SIDE_KIB_PER_TOK and tv in QWEN4_KV_SIDE_KIB_PER_TOK:
@@ -172,18 +170,9 @@ def g4_draft_fits(base_vram: float, ctx: int, slots: int = 18) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Engine-aware physics: Stock llama.cpp ("gguf") vs TESolo v3 ("tesolo-v3")
+# Engine-aware physics: stock llama.cpp ("gguf")
 # ---------------------------------------------------------------------------
-TESOLO_V3_SUPPORTED_TARGETS = ("desktop", "l4", "g4")
-TESOLO_V3_KV_TYPES = ("h_q4_0", "q8_0", "fp16")
 STOCK_LLAMA_KV_TYPES = ("f16", "q8_0", "q8_0/q4_0", "q4_0")
-
-# TESolo v3 per-token paged KV + q8_row QSA indexer sizes (10 QSA + 10 indexer layers).
-TESOLO_V3_KV_KIB_PER_TOK: dict[str, float] = {
-    "h_q4_0": 5.625 + 2.65625,   # 8.28125 KiB/tok
-    "q8_0": 10.625 + 2.65625,    # 13.28125 KiB/tok
-    "fp16": 20.0 + 2.65625,      # 22.65625 KiB/tok
-}
 
 
 def stock_llama_kv_type(kv_type: str) -> str:
@@ -191,29 +180,17 @@ def stock_llama_kv_type(kv_type: str) -> str:
     s = str(kv_type or "q8_0").strip().lower()
     if s in ("f8_e4m3", "fp8", "fp8_e4m3"):
         return "q8_0"
-    if s in ("h_q4_0",):
-        return "q4_0"
     if s == "fp16":
         return "f16"
     if "/" in s:
         tk, tv = (part.strip() for part in s.split("/", 1))
-        tk = "q8_0" if tk in ("f8_e4m3", "fp8", "fp8_e4m3") else ("q4_0" if tk == "h_q4_0" else ("f16" if tk == "fp16" else tk))
-        tv = "q8_0" if tv in ("f8_e4m3", "fp8", "fp8_e4m3") else ("q4_0" if tv == "h_q4_0" else ("f16" if tv == "fp16" else tv))
+        tk = "q8_0" if tk in ("f8_e4m3", "fp8", "fp8_e4m3") else ("f16" if tk == "fp16" else tk)
+        tv = "q8_0" if tv in ("f8_e4m3", "fp8", "fp8_e4m3") else ("f16" if tv == "fp16" else tv)
         if tk == tv:
             return tk if tk in ("f16", "q8_0", "q4_0") else "q8_0"
         combo = f"{tk}/{tv}"
         return combo if combo in STOCK_LLAMA_KV_TYPES else "q8_0/q4_0"
     return s if s in STOCK_LLAMA_KV_TYPES else "q8_0"
-
-
-def normalize_tesolo_v3_kv(kv_type: str) -> str:
-    """Map KV dtype onto TESolo v3 paged-KV dtypes (h_q4_0, q8_0, fp16)."""
-    s = str(kv_type or "h_q4_0").strip().lower()
-    if s in ("h_q4_0", "q4_0", "q8_0/q4_0", "f8_e4m3", "fp8", "fp8_e4m3"):
-        return "h_q4_0"
-    if s in ("fp16", "f16"):
-        return "fp16"
-    return "q8_0"
 
 
 def colab_dynamic_cache_ram_gib(
@@ -242,90 +219,6 @@ def colab_dynamic_cache_ram_gib(
     cap = 80.0 if tgt in ("a100", "h100", "g4") else 16.0
     floor = 16.0 if (tgt in ("a100", "h100", "g4") and free_est >= 24.0) else (4.0 if slots_n > 1 and free_est >= 8.0 else 0.0)
     return round(max(floor, min(cap, half_free)), 2)
-
-
-def tesolo_v3_memory_physics(
-    target: str,
-    vram_cap_gib: float,
-    ram_cap_gib: float,
-    ctx: int,
-    slots: int,
-    kv_type: str,
-    *,
-    include_loras: bool = True,
-    gpu_hot_kv_mib: int | None = None,
-) -> dict:
-    """Exact VRAM / Host-RAM / CPU-spill physics for multi-slot KV pool memory physics."""
-    tgt = str(target or "").strip().lower()
-    slots_n = max(1, int(slots))
-    ctx_n = max(1024, int(ctx))
-    v3_kv = normalize_tesolo_v3_kv(kv_type)
-    kv_kib = TESOLO_V3_KV_KIB_PER_TOK[v3_kv]
-
-    # Measured sm_120a silicon footprint (2026-12-17 tesolo-v3 --check-vram on 16 GB Desktop GPU 16G):
-    
-    #   Verify/MTP/GDN CUDA graphs + arena + 4-way TinyLFU GPU row cache auto-sized in tesolo_v3_branch.sh:
-    #     Base 8-slot (4way32k, hot=96, fp16 GDN): 15.05 GiB (436 MiB free)
-    #     Multi-LoRA 8-slot (4way8k, hot=64, q8_0 GDN): 15.03 GiB (454 MiB free)
-    #     Base 16-slot (4way16k, hot=64, q8_0 GDN): 15.04 GiB (451 MiB free)
-    #     Multi-LoRA 16-slot (4way4k, hot=64, q8_0 GDN): 14.93 GiB (559 MiB free)
-    if tgt == "desktop":
-        slab_gib = 14.16 if include_loras else 13.90
-        gdn_per_slot = 0.025 if (slots_n >= 12 or include_loras) else 0.032
-        deltanet_gib = round(gdn_per_slot * slots_n, 2)
-        if include_loras:
-            overhead_gib = 0.34 if slots_n >= 12 else 0.44
-        else:
-            overhead_gib = 0.50 if slots_n >= 12 else 0.62
-        fixed_vram_gib = slab_gib + deltanet_gib + overhead_gib
-        total_kv_gib = (ctx_n * kv_kib) / (1024.0 * 1024.0)
-        default_hot_mib = 64 if (slots_n >= 12 or include_loras) else 96
-        eff_hot_mib = min(default_hot_mib, int(gpu_hot_kv_mib)) if (gpu_hot_kv_mib is not None and int(gpu_hot_kv_mib) > 0) else default_hot_mib
-        hot_kv_gib = min(total_kv_gib, eff_hot_mib / 1024.0)
-    else:
-        slab_gib = 14.65 if include_loras else 14.38
-        gdn_per_slot = 0.032
-        deltanet_gib = round(gdn_per_slot * slots_n, 2)
-        overhead_gib = round(0.10 + 0.005 * min(slots_n, 32), 2)
-        fixed_vram_gib = slab_gib + deltanet_gib + overhead_gib
-        total_kv_gib = (ctx_n * kv_kib) / (1024.0 * 1024.0)
-        if gpu_hot_kv_mib is not None and int(gpu_hot_kv_mib) > 0:
-            hot_kv_gib = min(total_kv_gib, int(gpu_hot_kv_mib) / 1024.0)
-        else:
-            avail_for_kv = max(0.11, float(vram_cap_gib) - fixed_vram_gib - 1.50)
-            hot_kv_gib = min(total_kv_gib, avail_for_kv)
-
-    cold_kv_gib = max(0.0, total_kv_gib - hot_kv_gib)
-    hot_ratio = 1.0 if total_kv_gib <= 1e-6 else max(0.0, min(1.0, hot_kv_gib / total_kv_gib))
-    spills_to_cpu = cold_kv_gib > 0.05
-
-    steady_vram_gib = round(fixed_vram_gib + hot_kv_gib, 2)
-    max_vram_gib = round(steady_vram_gib + (0.08 if tgt == "desktop" else 0.35), 2)
-
-    # Host RAM: OS (2.8) + Q8_0 PLE shard mmap/pinned (~10.5 GiB resident active subset; 11.5 GiB peak)
-    # + cold paged KV in pinned/host RAM + prefix cache.
-    ple_ram_gib = 11.0
-    prefix_cache_gib = 1.0 if tgt == "desktop" else round(min(48.0, max(2.0, (float(ram_cap_gib) - 18.0 - cold_kv_gib) * 0.35)), 1)
-    host_ram_gib = round(2.8 + ple_ram_gib + cold_kv_gib + prefix_cache_gib, 1)
-
-    return {
-        "kv_type": v3_kv,
-        "slab_gib": round(slab_gib, 2),
-        "deltanet_gib": deltanet_gib,
-        "overhead_gib": overhead_gib,
-        "total_kv_gib": round(total_kv_gib, 2),
-        "gpu_hot_kv_gib": round(hot_kv_gib, 2),
-        "gpu_hot_kv_mib": int(round(hot_kv_gib * 1024.0)),
-        "cold_kv_gib": round(cold_kv_gib, 2),
-        "hot_ratio": round(hot_ratio, 3),
-        "spills_to_cpu": spills_to_cpu,
-        "steady_vram_gib": steady_vram_gib,
-        "max_vram_gib": max_vram_gib,
-        "ple_ram_gib": ple_ram_gib,
-        "prefix_cache_gib": prefix_cache_gib,
-        "host_ram_gib": host_ram_gib,
-        "arch_supported": tgt in TESOLO_V3_SUPPORTED_TARGETS,
-    }
 
 
 def estimate_stock_llama_throughput(
@@ -415,73 +308,3 @@ def estimate_stock_llama_throughput(
         "concurrent_inst_tps": concurrent_inst_tps,
         "agg_drops_from_peak": bool(streams > 8 and agg_tps < peak_agg_tps),
     }
-
-
-def estimate_tesolo_v3_throughput(
-    target: str,
-    bw_gbs: float,
-    *,
-    active_streams: int,
-    inst_slots: int,
-    hot_ratio: float,
-    ctx: int,
-) -> dict:
-    """Empirically calibrated solo & multi-slot tok/s for TESolo v3 (sm120_v7_tesolo_v3_silicon_proof + 1M proof)."""
-    tgt = str(target or "").strip().lower()
-    streams = max(1, int(active_streams))
-    inst_n = max(1, int(inst_slots))
-
-    # Measured 16 GB Desktop GPU (180 W, 448 GB/s, 2026-12-17 tesolo-v3: 4-way TinyLFU GPU row cache,
-    # verify/MTP/GDN CUDA graphs, fused MTP LM-head, paired MoE expert-r2, --mtp-vocab-limit 32768):
-    #   fair-h2h01: B=1 131-154 tok/s (beats stock b13358 by 12-18%), B=8 ~428 (near-full 1M) to ~664 (cached), B=16 ~831 warmed.
-    bw_scale = {
-        "desktop": 1.00,
-        "l4": 0.58,      # 300 GB/s Ada sm_89
-        "g4": 2.55,      # 1800 GB/s Blackwell sm_120a (conservative vs 4x peak BW)
-    }.get(tgt, max(0.45, min(2.60, float(bw_gbs) / 448.0 * 0.70)))
-
-    def _gpu_hot_agg(n: int) -> float:
-        if n <= 1:
-            return 135.0 * bw_scale
-        if n <= 4:
-            # 135 -> 380 across B=1..4
-            return (135.0 + (380.0 - 135.0) * ((n - 1) / 3.0)) * bw_scale
-        if n <= 8:
-            # 380 -> 620 across B=4..8
-            return (380.0 + (620.0 - 380.0) * ((n - 4) / 4.0)) * bw_scale
-        if n <= 16:
-            # 620 -> 830 across B=8..16
-            return (620.0 + (830.0 - 620.0) * ((n - 8) / 8.0)) * bw_scale
-        return (830.0 + 20.0 * min(n - 16, 16)) * bw_scale
-
-    # With 4-way TinyLFU GPU row cache + zero-copy mapped cold KV (TESOLO_MAPPED_KV=3),
-    # active solo prompts stay GPU-cached (~135 tok/s) and near-full 1M 8-slot edits sustain ~428-620 agg tok/s.
-    if hot_ratio >= 0.85:
-        solo_mult = 1.0
-        spill_mult = 1.0
-    elif tgt == "desktop":
-        solo_mult = 1.0
-        spill_mult = 0.72 + 0.28 * (max(0.0, hot_ratio) / 0.85)
-    elif hot_ratio >= 0.35:
-        solo_mult = 0.85 + 0.15 * ((hot_ratio - 0.35) / 0.50)
-        spill_mult = 0.72 + 0.28 * ((hot_ratio - 0.35) / 0.50)
-    else:
-        solo_mult = 0.85
-        spill_mult = 0.72
-
-    solo_tps = max(10, int(round(_gpu_hot_agg(1) * solo_mult)))
-    agg_tps = max(10, int(round(_gpu_hot_agg(streams) * (solo_mult if streams == 1 else spill_mult))))
-    per_agent_tps = max(5, int(round(agg_tps / streams)))
-    agg_inst_tps = max(10, int(round(_gpu_hot_agg(inst_n) * (solo_mult if inst_n == 1 else spill_mult))))
-    concurrent_inst_tps = max(5, int(round(agg_inst_tps / inst_n)))
-    return {
-        "solo_tps": solo_tps,
-        "agg_tps": agg_tps,
-        "per_agent_tps": per_agent_tps,
-        "concurrent_inst_tps": concurrent_inst_tps,
-        "spills_to_cpu": hot_ratio < 0.85,
-        "agg_drops_from_peak": False,
-    }
-
-
-# ---------------------------------------------------------------------------

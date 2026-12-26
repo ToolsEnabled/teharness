@@ -31,7 +31,7 @@ STATUS_TIMEOUT = 5
 STATUS_ATTEMPTS = 3
 SETTINGS = ("slots", "instance_slots", "context", "output_limit", "timeout", "idle_timeout")
 INT_FINETUNE = ("kv_pool", "subagents", "depth", "spawn_depth", "parent_comp", "child_comp")
-KV_TYPES = ("auto", "f16", "f8_e4m3", "q8_0", "q8_0/q4_0", "q4_0", "h_q4_0")
+KV_TYPES = ("auto", "f16", "f8_e4m3", "q8_0", "q8_0/q4_0", "q4_0")
 ENGRAM_MODES = ("auto", "cpu", "gpu")
 PROVIDERS = ("nebius", "vast", "hpcc")
 ENGINES = ("auto", "ollama", "llamacpp", "vllm")
@@ -900,9 +900,11 @@ def load_local_gpu_overlay() -> dict:
     path = local_gpus_config_path()
     try:
         info = path.lstat()
-    except FileNotFoundError:
+    except OSError:
         return {}
-    if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if stat.S_ISLNK(info.st_mode):
+        return {}
+    if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o077):
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -911,8 +913,401 @@ def load_local_gpu_overlay() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+# Local GPU detection: NVIDIA (CUDA), AMD (ROCm or Vulkan) and Apple Silicon (Metal).
+# Every probe is bounded by a short timeout and never raises; a missing tool simply
+# contributes nothing. Linux-only and macOS-only probes are skipped elsewhere.
+GPU_PROBE_TIMEOUT = 4.0
+APPLE_PROFILER_TIMEOUT = 3.0
+APPLE_DEFAULT_GPU_SHARE = 0.75
+AMD_PCI_VENDOR = "0x1002"
+SYS_DRM_ROOT = Path("/sys/class/drm")
+
+
+def _find_tool(name: str, *fallbacks: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    for cand in fallbacks:
+        try:
+            if Path(cand).is_file():
+                return cand
+        except OSError:
+            pass
+    return name
+
+
+def _gpu_probe(argv, timeout=GPU_PROBE_TIMEOUT):
+    """Run a read-only GPU probe; return stdout on success, else None (never raises or hangs)."""
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = subprocess.run(
+            [str(a) for a in argv], stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, timeout=timeout, **kwargs,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout or ""
+
+
+def _parse_json_output(text: str):
+    """Parse JSON from CLI stdout, tolerating leading non-JSON warning lines."""
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    for idx, ch in enumerate(text):
+        if ch in "{[":
+            try:
+                return json.loads(text[idx:])
+            except ValueError:
+                continue
+    return None
+
+
+def _gib(value_bytes) -> float:
+    try:
+        return round(max(0.0, float(value_bytes)) / (1024.0 ** 3), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _size_to_bytes(value, default_unit="MB"):
+    """Parse sizes such as 16368, "16368 MB", {"value": 16, "unit": "GB"} into bytes."""
+    if isinstance(value, dict):
+        return _size_to_bytes(value.get("value"), str(value.get("unit") or default_unit))
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number, unit = float(value), default_unit
+    else:
+        m = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)\s*$", str(value))
+        if not m:
+            return None
+        number, unit = float(m.group(1)), (m.group(2) or default_unit)
+    scale = {
+        "B": 1, "KB": 1024, "KIB": 1024, "MB": 1024 ** 2, "MIB": 1024 ** 2,
+        "GB": 1024 ** 3, "GIB": 1024 ** 3, "TB": 1024 ** 4, "TIB": 1024 ** 4,
+    }.get(unit.strip().upper())
+    return None if scale is None else number * scale
+
+
+def _detected_gpu(gid, name, vram_gib, slot, source, vendor, backend, **extra) -> dict:
+    row = {
+        "id": gid,
+        "label": name,
+        "gpu_name": name,
+        "vram_gib": float(vram_gib or 0.0),
+        "ram_gib": 0.0,
+        "slot": slot,
+        "source": source,
+        "vendor": vendor,
+        "backend": backend,
+        "unified_memory": False,
+    }
+    row.update(extra)
+    return row
+
+
+def _detect_nvidia_gpus() -> list[dict]:
+    nvsmi = shutil.which("nvidia-smi")
+    if not nvsmi:
+        return []
+    out = _gpu_probe([nvsmi, "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"])
+    rows = []
+    for line in (out or "").splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 3 and parts[0].isdigit():
+            try:
+                vram_gib = round(float(parts[2]) / 1024.0, 2)
+            except ValueError:
+                vram_gib = 0.0
+            idx = int(parts[0])
+            rows.append(_detected_gpu(f"local-{idx}", parts[1], vram_gib, idx, "nvidia-smi", "nvidia", "cuda"))
+    return rows
+
+
+def _amd_row(idx, name, vram_bytes, source, backend="rocm") -> dict:
+    name = str(name or "").strip() or "AMD Radeon GPU"
+    return _detected_gpu(f"local-amd-{idx}", name, _gib(vram_bytes or 0), idx, source, "amd", backend)
+
+
+def _read_sys(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def _sysfs_amd_info_by_bdf(root: Path | None = None) -> dict[str, tuple[str, int]]:
+    """Map lowercase PCI slot BDF -> (product_name, vram_bytes) on Linux."""
+    if not sys.platform.startswith("linux"):
+        return {}
+    root = SYS_DRM_ROOT if root is None else root
+    try:
+        cards = sorted(
+            (p for p in root.iterdir() if re.match(r"^card\d+$", p.name)),
+            key=lambda p: int(p.name[4:]),
+        )
+    except OSError:
+        return {}
+    info: dict[str, tuple[str, int]] = {}
+    for card in cards:
+        dev = card / "device"
+        if _read_sys(dev / "vendor").lower() != AMD_PCI_VENDOR:
+            continue
+        bdf = ""
+        for line in _read_sys(dev / "uevent").splitlines():
+            if line.startswith("PCI_SLOT_NAME="):
+                bdf = line.split("=", 1)[1].strip().lower()
+                break
+        if not bdf:
+            continue
+        vram = _read_sys(dev / "mem_info_vram_total")
+        vram_bytes = int(vram) if vram.isdigit() else 0
+        info[bdf] = (_read_sys(dev / "product_name"), vram_bytes)
+    return info
+
+
+def _parse_amd_smi_list_text(text: str) -> list[dict]:
+    """Parse plain-text `amd-smi list` blocks (`GPU: 0` / `BDF: ...` / `NAME: ...`)."""
+    entries: list[dict] = []
+    cur: dict | None = None
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or ":" not in line:
+            continue
+        key, val = [s.strip() for s in line.split(":", 1)]
+        low = key.lower()
+        if low == "gpu" and val.isdigit():
+            cur = {"gpu": int(val)}
+            entries.append(cur)
+        elif cur is not None:
+            if low == "bdf":
+                cur["bdf"] = val
+            elif low in ("name", "market_name", "market name", "product_name", "product name", "card_model", "model"):
+                cur["market_name"] = val
+    return entries
+
+
+def _detect_amd_smi() -> list[dict]:
+    exe = shutil.which("amd-smi")
+    if not exe:
+        return []
+    data = None
+    for argv in (
+        [exe, "static", "--asic", "--vram", "--json"],
+        [exe, "static", "--json"],
+        [exe, "list", "--json"],
+    ):
+        out = _gpu_probe(argv)
+        parsed = _parse_json_output(out)
+        if parsed is not None:
+            data = parsed
+            break
+    if isinstance(data, dict):
+        if isinstance(data.get("gpu_data"), list):
+            data = data["gpu_data"]
+        elif isinstance(data.get("gpus"), list):
+            data = data["gpus"]
+        elif any(k in data for k in ("gpu", "asic", "vram", "bdf")):
+            data = [data]
+        else:
+            data = None
+    if not isinstance(data, list) or not data:
+        text = _gpu_probe([exe, "list"])
+        data = _parse_amd_smi_list_text(text or "")
+    if not data:
+        return []
+    sysfs_by_bdf = None
+    rows = []
+    for pos, entry in enumerate(data):
+        if not isinstance(entry, dict):
+            continue
+        asic = entry.get("asic") if isinstance(entry.get("asic"), dict) else {}
+        vram = entry.get("vram") if isinstance(entry.get("vram"), dict) else {}
+        if not vram:
+            for alt in ("mem", "memory"):
+                if isinstance(entry.get(alt), dict):
+                    vram = entry[alt]
+                    break
+        idx = entry.get("gpu", pos)
+        idx = int(idx) if str(idx).isdigit() else pos
+        name = (
+            asic.get("market_name") or asic.get("product_name")
+            or entry.get("market_name") or entry.get("product_name")
+            or entry.get("name") or entry.get("card_model") or ""
+        )
+        size = None
+        for key in ("size", "vram_size", "vram_size_mb", "total"):
+            if key in vram:
+                size = _size_to_bytes(vram.get(key), "MB")
+                if size is not None:
+                    break
+        bdf = str(entry.get("bdf") or asic.get("bdf") or "").strip()
+        if (not name or size is None) and bdf:
+            if sysfs_by_bdf is None:
+                sysfs_by_bdf = _sysfs_amd_info_by_bdf()
+            s_name, s_vram = sysfs_by_bdf.get(bdf.lower(), ("", 0))
+            if not name and s_name:
+                name = s_name
+            if size is None and s_vram > 0:
+                size = s_vram
+        if not name and bdf:
+            name = f"AMD Radeon GPU ({bdf})"
+        rows.append(_amd_row(idx, name, size, "amd-smi"))
+    return rows
+
+
+def _rocm_name(fields: dict) -> str:
+    for key in ("Marketing Name", "Card Series", "Card series", "Product Name", "Card SKU", "Card model", "Card Model"):
+        val = str(fields.get(key) or "").strip()
+        if val and val.lower() not in ("n/a", "unknown"):
+            return val
+    return ""
+
+
+def _rocm_vram(fields: dict):
+    for key, val in fields.items():
+        low = str(key).lower()
+        if "vram total memory" in low and "used" not in low:
+            return _size_to_bytes(val, "B")
+    return None
+
+
+def _detect_rocm_smi() -> list[dict]:
+    exe = shutil.which("rocm-smi")
+    if not exe:
+        return []
+    cards: dict[int, dict] = {}
+    out = _gpu_probe([exe, "--showproductname", "--showmeminfo", "vram", "--json"])
+    data = _parse_json_output(out)
+    if isinstance(data, dict):
+        for key, fields in data.items():
+            m = re.match(r"^card(\d+)$", str(key))
+            if m and isinstance(fields, dict):
+                cards[int(m.group(1))] = dict(fields)
+    else:
+        text = _gpu_probe([exe, "--showproductname", "--showmeminfo", "vram"])
+        for line in (text or "").splitlines():
+            m = re.match(r"^\s*GPU\[(\d+)\]\s*:\s*(.+?)\s*:\s*(.*?)\s*$", line)
+            if m:
+                cards.setdefault(int(m.group(1)), {})[m.group(2).strip()] = m.group(3).strip()
+    return [_amd_row(idx, _rocm_name(f), _rocm_vram(f), "rocm-smi") for idx, f in sorted(cards.items())]
+
+
+def _detect_amd_sysfs(root: Path | None = None) -> list[dict]:
+    """AMD GPUs from the amdgpu kernel driver; works without ROCm (llama.cpp Vulkan builds)."""
+    if not sys.platform.startswith("linux"):
+        return []
+    root = SYS_DRM_ROOT if root is None else root
+    try:
+        cards = sorted(
+            (p for p in root.iterdir() if re.match(r"^card\d+$", p.name)),
+            key=lambda p: int(p.name[4:]),
+        )
+    except OSError:
+        return []
+    rows, seen = [], set()
+    for card in cards:
+        dev = card / "device"
+        if _read_sys(dev / "vendor").lower() != AMD_PCI_VENDOR:
+            continue
+        try:
+            key = str(dev.resolve())
+        except (OSError, RuntimeError):
+            key = str(dev)
+        if key in seen:
+            continue
+        seen.add(key)
+        vram = _read_sys(dev / "mem_info_vram_total")
+        name = _read_sys(dev / "product_name")
+        if not name:
+            pci_id = ""
+            for line in _read_sys(dev / "uevent").splitlines():
+                if line.startswith("PCI_ID="):
+                    pci_id = line.split("=", 1)[1].strip()
+            name = f"AMD Radeon GPU ({pci_id})" if pci_id else "AMD Radeon GPU"
+        vram_bytes = int(vram) if vram.isdigit() else 0
+        rows.append(_amd_row(len(rows), name, vram_bytes, "sysfs", backend="vulkan"))
+    return rows
+
+
+def _detect_amd_gpus() -> list[dict]:
+    for probe in (_detect_amd_smi, _detect_rocm_smi, _detect_amd_sysfs):
+        rows = probe()
+        if rows:
+            return rows
+    return []
+
+
+def _is_apple_silicon() -> bool:
+    if sys.platform != "darwin":
+        return False
+    import platform as _platform
+    if _platform.machine().lower() in ("arm64", "aarch64"):
+        return True
+    # A Python running under Rosetta reports x86_64 on Apple Silicon hardware.
+    sysctl = _find_tool("sysctl", "/usr/sbin/sysctl")
+    return (_gpu_probe([sysctl, "-n", "hw.optional.arm64"], timeout=2) or "").strip() == "1"
+
+
+def _detect_apple_gpu() -> list[dict]:
+    if not _is_apple_silicon():
+        return []
+    sysctl = _find_tool("sysctl", "/usr/sbin/sysctl")
+    profiler = _find_tool("system_profiler", "/usr/sbin/system_profiler")
+    brand = (_gpu_probe([sysctl, "-n", "machdep.cpu.brand_string"], timeout=2) or "").strip()
+    mem = (_gpu_probe([sysctl, "-n", "hw.memsize"], timeout=2) or "").strip()
+    ram_bytes = int(mem) if mem.isdigit() else 0
+    wired = (_gpu_probe([sysctl, "-n", "iogpu.wired_limit_mb"], timeout=2) or "").strip()
+    wired_mb = int(wired) if wired.isdigit() else 0
+    name, cores = brand, None
+    prof = _gpu_probe([profiler, "SPDisplaysDataType", "-json"], timeout=APPLE_PROFILER_TIMEOUT)
+    parsed_prof = _parse_json_output(prof)
+    displays = parsed_prof.get("SPDisplaysDataType") if isinstance(parsed_prof, dict) else []
+    for disp in displays if isinstance(displays, list) else []:
+        if not isinstance(disp, dict):
+            continue
+        model = str(disp.get("sppci_model") or disp.get("_name") or "").strip()
+        vendor = str(disp.get("spdisplays_vendor") or "").lower()
+        if model.lower().startswith("apple") or "apple" in vendor:
+            if model:
+                name = model
+            raw_cores = str(disp.get("sppci_cores") or "").strip()
+            cores = int(raw_cores) if raw_cores.isdigit() else None
+            break
+    name = name or "Apple Silicon GPU"
+    if wired_mb > 0:
+        wired_bytes = wired_mb * 1024 ** 2
+        usable_bytes = min(wired_bytes, ram_bytes) if ram_bytes > 0 else wired_bytes
+        limit_source = "iogpu.wired_limit_mb"
+    else:
+        usable_bytes = ram_bytes * APPLE_DEFAULT_GPU_SHARE
+        limit_source = "default"
+    label = f"{name} ({cores}-core GPU)" if cores else name
+    row = _detected_gpu(
+        "local-apple-0", name, _gib(usable_bytes), 0, "sysctl", "apple", "metal",
+        unified_memory=True, gpu_memory_limit=limit_source,
+    )
+    row["label"] = label
+    row["ram_gib"] = _gib(ram_bytes)
+    if cores:
+        row["gpu_cores"] = cores
+    return [row]
+
+
 def detect_local_gpus() -> list[dict]:
-    """Return customer local GPUs from private overlay if configured, plus generic nvidia-smi detection."""
+    """Return local GPUs: the private overlay first, then auto-detected NVIDIA, AMD and Apple GPUs.
+
+    Overlay entries (~/.config/tegpu/local-gpus.json) win over a detected GPU with the same id.
+    Detected rows carry `vendor` (nvidia/amd/apple) and `backend` (cuda/rocm/vulkan/metal).
+    """
     overlay = load_local_gpu_overlay()
     configured = overlay.get("local_gpus")
     out = []
@@ -922,47 +1317,49 @@ def detect_local_gpus() -> list[dict]:
             if isinstance(entry, dict) and entry.get("id"):
                 gid = str(entry["id"])
                 seen_ids.add(gid)
-                out.append({
+                raw_vram = entry.get("vram_gib") if entry.get("vram_gib") is not None else entry.get("vram_gb")
+                row = {
                     "id": gid,
                     "label": str(entry.get("label") or entry.get("gpu_name") or gid),
                     "gpu_name": str(entry.get("gpu_name") or entry.get("label") or gid),
-                    "vram_gib": float(entry.get("vram_gib") or 0),
+                    "vram_gib": float(raw_vram or 0),
                     "ram_gib": float(entry.get("ram_gib") or 0),
                     "slot": entry.get("slot", 0),
                     "port": entry.get("port"),
                     "endpoint_url": entry.get("endpoint_url"),
                     "source": "overlay",
-                })
-    nvsmi = shutil.which("nvidia-smi")
-    if nvsmi:
+                }
+                for key in ("vendor", "backend", "unified_memory"):
+                    if key in entry:
+                        row[key] = entry[key]
+                out.append(row)
+    for probe in (_detect_nvidia_gpus, _detect_amd_gpus, _detect_apple_gpu):
         try:
-            res = subprocess.run(
-                [nvsmi, "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4,
-            )
-            if res.returncode == 0:
-                for line in (res.stdout or "").splitlines():
-                    parts = [p.strip() for p in line.split(",")]
-                    if len(parts) >= 3 and parts[0].isdigit():
-                        gid = f"local-{parts[0]}"
-                        if gid in seen_ids:
-                            continue
-                        try:
-                            vram_gib = round(float(parts[2]) / 1024.0, 2)
-                        except ValueError:
-                            vram_gib = 0.0
-                        out.append({
-                            "id": gid,
-                            "label": parts[1],
-                            "gpu_name": parts[1],
-                            "vram_gib": vram_gib,
-                            "ram_gib": 0.0,
-                            "slot": int(parts[0]),
-                            "source": "nvidia-smi",
-                        })
-        except (OSError, subprocess.SubprocessError):
-            pass
+            rows = probe()
+        except Exception:
+            rows = []
+        for row in rows:
+            if row["id"] in seen_ids:
+                continue
+            seen_ids.add(row["id"])
+            out.append(row)
     return out
+
+
+def describe_local_gpu(row: dict) -> str:
+    """One display line for a local GPU row, e.g. 'Apple M3 Max · 36.0 GiB unified · Metal'."""
+    name = str(row.get("label") or row.get("gpu_name") or row.get("id") or "Local GPU")
+    vram = float(row.get("vram_gib") or 0.0)
+    kind = "unified" if row.get("unified_memory") else "VRAM"
+    backend = {"cuda": "CUDA", "rocm": "ROCm", "vulkan": "Vulkan", "metal": "Metal"}.get(
+        str(row.get("backend") or "").lower(), str(row.get("backend") or "")
+    )
+    parts = [name]
+    if vram > 0:
+        parts.append(f"{vram:.1f} GiB {kind}")
+    if backend:
+        parts.append(backend)
+    return " · ".join(parts)
 
 
 def _hpcc_snapshot_summary() -> dict:
@@ -1348,6 +1745,8 @@ def main(argv):
             print(json.dumps(snap, indent=2))
         else:
             print(f"ToolsEnabled Instance Manager · {len(snap['local_gpus'])} local GPU(s) · {len(snap['rentals']['active'])} active rental(s)")
+            for gpu in snap["local_gpus"]:
+                print(f"  {gpu.get('id')}  {describe_local_gpu(gpu)}")
         return 0
     if args.action == "hub-list":
         items = hub_list()

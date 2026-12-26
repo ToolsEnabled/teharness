@@ -26,7 +26,7 @@ assert.ok(mi.validInstanceSlotsFor('g4', 'qwen4-35b').length > 0);
 const basePresets = mi.INSTANCE_MANAGER_PRESETS.filter((p) => p.modelFamily === 'qwen4-35b-base');
 assert.equal(basePresets.length, 108, `expected 108 Qwen4 Base presets, got ${basePresets.length}`);
 for (const p of basePresets) {
-  assert.notEqual(p.config.inferenceEngine, 'tesolo-v3');
+  assert.ok(['gguf', 'llamacpp', 'vllm', 'ollama'].includes(p.config.inferenceEngine), `stock engine expected, got ${p.config.inferenceEngine}`);
 }
 
 // 3. Qwen4 QSA indexer memory math (5.0 KiB/tok F16/FP8, 2.65625 Q8_0, 1.40625 Q4_0)

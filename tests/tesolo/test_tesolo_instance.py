@@ -334,7 +334,7 @@ pathlib.Path(v("--result-file")).write_text(json.dumps(result))
         desktop=n.App(args)
         self.addCleanup(desktop.lens.close)
         desktop.text="/preset --engine "
-        self.assertEqual(desktop.menu_items(),["/preset --engine gguf","/preset --engine tesolo-v2","/preset --engine cpu","/preset --engine mixed"])
+        self.assertEqual(desktop.menu_items(),["/preset --engine gguf","/preset --engine cpu","/preset --engine mixed"])
         flags="--engine mixed --device-budget-mib 4096 --experts cpu --dry-run"
         self.assertEqual(n._design["model_options"](flags),flags.split())
 

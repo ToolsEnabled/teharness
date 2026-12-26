@@ -42,28 +42,16 @@
       "line": "0/8 slots"
     },
     {
-      "id": "glimmer-engine",
-      "title": "our engine for Muse-Glimmer, started by hand without a proxy",
+      "id": "local-llamacpp",
+      "title": "llama.cpp serving Muse-Glimmer, started by hand without a proxy",
       "answers": {
-        "/health": { "status": 200, "body": { "status": "ok", "model": "muse-glimmer-1.5-30b", "slots": 4, "ctx_per_slot": 65536, "drafter_v3": false } },
-        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "muse-glimmer-1.5-30b", "object": "model", "owned_by": "teglimmer-quantv1" }] } },
-        "/props": { "status": 200, "body": { "total_slots": 4, "total_cache_tokens": 262144, "paged_kv": true, "model_path": "muse-glimmer-1.5-30b", "runtime": "tesolo-glimmer", "default_generation_settings": { "n_ctx": 65536 } } },
-        "/slots": { "status": 200, "body": [{ "id": 0, "is_processing": true, "n_ctx": 65536, "n_past": 900, "cached_tokens": 800 }, { "id": 1, "is_processing": false, "n_ctx": 65536, "n_past": 70, "cached_tokens": 70 }, { "id": 2, "is_processing": false, "n_ctx": 65536, "n_past": 50, "cached_tokens": 50 }, { "id": 3, "is_processing": false, "n_ctx": 65536, "n_past": 0, "cached_tokens": 0 }] }
+        "/health": { "status": 200, "body": { "status": "ok" } },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "muse-glimmer-1.5-30b", "object": "model", "owned_by": "llamacpp" }] } },
+        "/props": { "status": 200, "body": { "total_slots": 4, "model_path": "muse-glimmer-1.5-30b", "build_info": "b9120-aaaaaaa", "default_generation_settings": { "n_ctx": 65536 } } },
+        "/slots": { "status": 200, "body": [{ "id": 0, "is_processing": true, "n_ctx": 65536, "n_past": 900 }, { "id": 1, "is_processing": false, "n_ctx": 65536, "n_past": 70 }, { "id": 2, "is_processing": false, "n_ctx": 65536, "n_past": 50 }, { "id": 3, "is_processing": false, "n_ctx": 65536, "n_past": 0 }] }
       },
-      "reads": { "answers": true, "loading": false, "engine": "tesolo", "native": true, "model": "muse-glimmer-1.5-30b", "name": "Muse-Glimmer-1.5-30B", "family": null, "contextLength": 65536, "slots": 4, "busy": 1, "waiting": null, "cached": 3 },
-      "line": "1/4 slots · 3 cached"
-    },
-    {
-      "id": "tesolo-v3-engine",
-      "title": "our native engine, started by hand",
-      "answers": {
-        "/health": { "status": 200, "body": { "status": "ok", "runtime": "tesolo-v3", "abi_version": 3 } },
-        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "qwen4-35b-community", "object": "model" }] } },
-        "/props": { "status": 200, "body": { "runtime": "tesolo-v3", "model_alias": "qwen4-35b-community", "total_slots": 2, "paged_kv": true, "default_generation_settings": { "n_ctx": 131072 } } },
-        "/slots": { "status": 200, "body": [{ "id": 0, "is_processing": false, "n_ctx": 131072, "cached_tokens": 0 }, { "id": 1, "is_processing": false, "n_ctx": 131072, "cached_tokens": 0 }] }
-      },
-      "reads": { "engine": "tesolo", "native": true, "model": "qwen4-35b-community", "name": "Qwen4-35B-Community", "contextLength": 131072, "slots": 2, "busy": 0, "cached": 0 },
-      "line": "0/2 slots"
+      "reads": { "choice": false, "answers": true, "loading": false, "engine": "llama.cpp", "native": false, "model": "muse-glimmer-1.5-30b", "name": "muse-glimmer-1.5-30b", "family": null, "contextLength": 65536, "slots": 4, "busy": 1, "waiting": null, "cached": null },
+      "line": "1/4 slots"
     },
     {
       "id": "llamacpp",

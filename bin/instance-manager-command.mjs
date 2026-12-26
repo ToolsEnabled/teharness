@@ -93,11 +93,11 @@ Aliases:
 Fine-Tune & Connection Options:
   --vendor <all|nebius|vast>  Filter or select ToolsEnabled GPU Rentals vendor (Vast is Secure Cloud only)
   --preset <id>               Starting preset ID (freely customizable with any flag below)
-  --engine <name>             Runtime backend (auto, llama.cpp, tesolo-v3, vllm, ollama)
+  --engine <name>             Runtime backend (auto, llama.cpp, vllm, ollama)
   --quant <q>                 Model quantization (e.g. UD-IQ4_XS, UD-Q6_K_XL)
   --engram <auto|cpu|gpu>     Engram / PLE weight placement
   --ctx <tokens>              Context length / unified pool (accepts 128K, 1M, or exact token count)
-  --kv-type <type>            KV cache precision (auto, f16, f8_e4m3, q8_0, q8_0/q4_0, q4_0, h_q4_0)
+  --kv-type <type>            KV cache precision (auto, f16, f8_e4m3, q8_0, q8_0/q4_0, q4_0)
   --kv-pool <tokens>          Unified KV cache token pool (for rentals)
   --slots <n>                 Concurrent inference requests at the model server
   --instance-slots <n>        Concurrent TEHarness leads sharing the GPU
@@ -499,9 +499,8 @@ export async function runInstanceManagerCommand(args, { env = process.env, openT
     const fitText = (p) => {
       const lc = p.launchCheck;
       if (lc) {
-        const teq = '';
-        if (lc.verdict === 'refuse') return teq ? `GGUF OOM${teq}` : `OOM ${lc.estVramGib}/${lc.capGib}G`;
-        if (lc.verdict === 'tight') return `TIGHT ${lc.headroomGib}G free${teq}`;
+        if (lc.verdict === 'refuse') return `OOM ${lc.estVramGib}/${lc.capGib}G`;
+        if (lc.verdict === 'tight') return `TIGHT ${lc.headroomGib}G free`;
         return `OK · ${lc.headroomGib}G free`;
       }
       const fl = String(p.fitLevel || p.riskTier || 'ok').toLowerCase();

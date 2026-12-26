@@ -44,6 +44,20 @@ routes are visible in its Instances view. Closing the rental's workspace
 window releases that rental. Detaching a lead in another window does not
 cancel billing while the rental process is still running.
 
+## Local GPUs
+
+Instance Manager lists the GPUs in this computer next to Colab and rentals.
+It finds NVIDIA GPUs with `nvidia-smi` (CUDA); AMD GPUs with `amd-smi` or
+`rocm-smi` (ROCm), or on Linux without ROCm from the `amdgpu` driver for
+Vulkan builds of llama.cpp; and Apple Silicon GPUs on macOS (Metal). An Apple
+GPU shares the computer's memory, so the usable amount is the
+`iogpu.wired_limit_mb` setting when it is set and otherwise about three
+quarters of the memory. A private `~/.config/tegpu/local-gpus.json` (mode
+0600) names or adds GPUs and takes precedence over what is found.
+`python3 cli/tegpu_managed.py snapshot` prints the list (`--json` for all
+fields). Each check has a short time limit, and a missing tool is
+skipped.
+
 ## Rent a GPU
 
 Start in [Instance Manager](https://toolsenabled.ai/tegpu/) or run

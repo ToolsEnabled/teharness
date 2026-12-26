@@ -17,9 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 
 ROOT = Path("/var/lib/tegpu-weights")
-BOOT = Path("/opt/tegpu/v3boot.py")
 RELEASE = Path("/opt/tegpu/release.json")
-PINNED_IMAGE = r"(?:[a-z0-9.-]+/)?[a-z0-9._-]+/[a-z0-9._-]+@sha256:[0-9a-f]{64}"
 ADDRESS = ("127.0.0.1", 11434)
 REGISTRY = "https://registry.ollama.ai/v2/library/"
 HUB = "https://huggingface.co/"
@@ -253,14 +251,6 @@ def command(spec):
         # names of the weight file are read-only, including its blob-store path.
         models = "/models"
         args.extend(["--mount", f"type=bind,src={blob},dst={models}/blobs/{blob.name},readonly"])
-    if spec.get("runner") == "tesolo-v3":
-        if not re.fullmatch(PINNED_IMAGE, spec.get("image", "")):
-            raise ValueError("Invalid TESolo v3 runtime request")
-        return args + [
-            "--mount", f"type=bind,src={BOOT},dst=/opt/tegpu/v3boot.py,readonly",
-            "--mount", f"type=bind,src={RELEASE},dst=/opt/tegpu/release.json,readonly",
-            spec["image"], "python3", "-I", "/opt/tegpu/v3boot.py", "run", "/opt/tegpu/release.json", "/weights",
-        ]
     if spec.get("runner") == "llamacpp":
         entry = spec.get("entry", "")
         files = spec.get("files")
@@ -318,17 +308,12 @@ def command(spec):
     ]
 
 
-def v3boot():
-    raise RuntimeError("Private v3 runtime is not included in this public release.")
-
-
-
 def output(*args):
     return subprocess.check_output(args, text=True, timeout=15).strip()
 
 
 def server_ready(spec):
-    if spec.get("runner") in ("llamacpp", "tesolo-v3"):
+    if spec.get("runner") == "llamacpp":
         conn = http.client.HTTPConnection(*ADDRESS, timeout=2)
         try:
             conn.request("GET", "/health")
@@ -356,8 +341,6 @@ def start(spec, state):
             verify(blob.stat().st_mode & 0o222, 0)
         elif spec.get("runner") == "llamacpp":
             prepare_gguf(spec)
-        elif spec.get("runner") == "tesolo-v3":
-            v3boot().fetch(spec, ROOT, state["tokens"], state)
         elif "revision" in spec:
             prepare_native(spec)
         else:
@@ -412,8 +395,6 @@ class Setup(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_POST(self):
-        if self.server.spec.get("runner") == "tesolo-v3":
-            return self.server.state["tokens"].accept(self)
         if self.server.state["stage"] != "upload":
             return self.send_error(409)
         spec = self.server.spec
@@ -471,10 +452,6 @@ def main(spec):
         server.timeout = 0.25
         server.spec = spec
         server.state = state = {"stage": "upload" if spec["upload"] else "starting"}
-        if spec.get("runner") == "tesolo-v3":
-            boot = v3boot()
-            state["tokens"] = boot.Tokens(state)
-            state["tokens"].accept = lambda handler: boot.accept_token(handler, state, state["tokens"])
         # Keep the status endpoint responsive on invalid settings. Never ask
         # the user to upload a model for a configuration we cannot start.
         try:

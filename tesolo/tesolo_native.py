@@ -201,7 +201,7 @@ HELP=(
 
 PRESET_COMMANDS=("/preset","/preset list","/preset --slots ","/preset --context ","/preset --windows ",
                  "/preset --idle-timeout ","/preset --output-limit ","/preset --kv-pool ")
-ENGINE_COMMANDS=("/preset --engine ","/preset --engine gguf","/preset --engine tesolo-v2","/preset --engine cpu",
+ENGINE_COMMANDS=("/preset --engine ","/preset --engine gguf","/preset --engine cpu",
                  "/preset --engine mixed","/preset --device-budget-mib ","/preset --experts ")
 PROVIDER_COMMANDS=("/settings","/account","/accounts","/clear","/compact","/native ","/use",*("/use "+cli for cli in PROVIDERS),
                    "/model","/model list","/effort ","/fast","/fast on","/fast off","/ultrafast","/ultrafast on","/ultrafast off",
@@ -3877,10 +3877,10 @@ class App:
             if self.window:
                 topics.append(("GPU preset","/preset opens the settings of this GPU. /preset list shows its presets. Try /preset --slots 4 --idle-timeout 0 --dry-run to preview changes."))
                 if self.window.target=="desktop":
-                    topics.append(("Desktop engine","/preset --engine tesolo-v2 selects TESolo's independent llama.cpp engine. "
+                    topics.append(("Desktop engine","/preset --engine gguf selects stock llama.cpp. "
                         "/preset --engine cpu --dry-run previews the CPU engine. "
                         "For CPU + GPU, try /preset --engine mixed --device-budget-mib 2048 --experts auto --dry-run. "
-                        "Applying a change reloads the model for all windows. /preset --engine gguf restores the standard engine."))
+                        "Applying a change reloads the model for all windows."))
             for topic,body in (PROVIDER_HELP if self.provider else HELP):
                 if self.chat_only and topic=="Agent":
                     topics.append(("Chat only","This model did not pass the tool check. /retry reruns the latest prompt."))

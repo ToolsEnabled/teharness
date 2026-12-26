@@ -72,16 +72,6 @@ QWEN4_STOCK_IDX_KIB_PER_TOK: dict[str, float] = {
     "q8_0": 2.65625,
     "q4_0": 1.40625,
 }
-# TESolo v3 paged KV + q8_row QSA indexer (10 QSA + 10 indexer layers)
-TESOLO_V3_KV_KIB_PER_TOK: dict[str, float] = {
-    "h_q4_0": 5.625 + 2.65625,   # 8.28125 KiB/tok
-    "q8_0": 10.625 + 2.65625,    # 13.28125 KiB/tok
-    "fp16": 20.0 + 2.65625,      # 22.65625 KiB/tok
-}
-# The native server clamps --slots and --max-batch-size to 16.
-# Requests beyond 16 wait in its FIFO queue.
-TESOLO_V3_MAX_BATCH = 16
-
 DESKTOP_QWEN4_FIXED_BASE_MIB = 340.0
 DESKTOP_QWEN4_COMPUTE_PER_TOK_MIB = 0.00620
 DESKTOP_QWEN4_PER_SLOT_MIB = 136.0
@@ -89,10 +79,6 @@ DESKTOP_QWEN4_PEAK_BURST_BASE_MIB = 100.0
 DESKTOP_QWEN4_PEAK_BURST_PER_SLOT_MIB = 39.0
 DESKTOP_DEFAULT_MTP_KV_TYPE = "q4_0"
 
-TESOLO_V3_SUPPORTED_ARCHS = frozenset({"sm_89", "sm_120a"})
-TESOLO_V3_SUPPORTED_TARGETS = ("desktop", "l4", "g4", "local-24g", "local-32g", "local-48g",
-                               "vast-rtx4090", "vast-rtx5090", "vast-l4", "rental-l40s", "rental-rtx6000")
-TESOLO_V3_KV_TYPES = ("h_q4_0", "q8_0", "fp16")
 STOCK_LLAMA_KV_TYPES = ("f16", "q8_0", "q8_0/q4_0", "q4_0")
 
 CTX_STEPS: tuple[int, ...] = (
@@ -118,7 +104,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 448.0,
         "arch": "sm_120a",
         "fp8_native": True,
-        "tesolo_v3_supported": True,
         "default_idle_min": DEFAULT_LOCAL_IDLE_TIMEOUT_MIN,
         "is_cloud": False,
     },
@@ -133,7 +118,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 1008.0,
         "arch": "sm_89",
         "fp8_native": True,
-        "tesolo_v3_supported": True,
         "default_idle_min": DEFAULT_LOCAL_IDLE_TIMEOUT_MIN,
         "is_cloud": False,
     },
@@ -148,7 +132,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 1792.0,
         "arch": "sm_120a",
         "fp8_native": True,
-        "tesolo_v3_supported": True,
         "default_idle_min": DEFAULT_LOCAL_IDLE_TIMEOUT_MIN,
         "is_cloud": False,
     },
@@ -163,7 +146,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 864.0,
         "arch": "sm_89",
         "fp8_native": True,
-        "tesolo_v3_supported": True,
         "default_idle_min": DEFAULT_LOCAL_IDLE_TIMEOUT_MIN,
         "is_cloud": False,
     },
@@ -179,7 +161,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 320.0,
         "arch": "sm_75",
         "fp8_native": False,
-        "tesolo_v3_supported": False,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -194,7 +175,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 300.0,
         "arch": "sm_89",
         "fp8_native": True,
-        "tesolo_v3_supported": True,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -209,7 +189,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 1555.0,
         "arch": "sm_80",
         "fp8_native": False,
-        "tesolo_v3_supported": False,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -224,7 +203,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 2039.0,
         "arch": "sm_80",
         "fp8_native": False,
-        "tesolo_v3_supported": False,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -239,7 +217,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 1800.0,
         "arch": "sm_120a",
         "fp8_native": True,
-        "tesolo_v3_supported": True,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -254,7 +231,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 3350.0,
         "arch": "sm_90",
         "fp8_native": True,
-        "tesolo_v3_supported": False,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -270,7 +246,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 300.0,
         "arch": "sm_89",
         "fp8_native": True,
-        "tesolo_v3_supported": True,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -285,7 +260,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 1008.0,
         "arch": "sm_89",
         "fp8_native": True,
-        "tesolo_v3_supported": True,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -300,7 +274,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 1792.0,
         "arch": "sm_120a",
         "fp8_native": True,
-        "tesolo_v3_supported": True,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -315,7 +288,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 696.0,
         "arch": "sm_86",
         "fp8_native": False,
-        "tesolo_v3_supported": False,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -330,7 +302,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 864.0,
         "arch": "sm_89",
         "fp8_native": True,
-        "tesolo_v3_supported": True,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -345,7 +316,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 3350.0,
         "arch": "sm_90",
         "fp8_native": True,
-        "tesolo_v3_supported": False,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -360,7 +330,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 1792.0,
         "arch": "sm_120a",
         "fp8_native": True,
-        "tesolo_v3_supported": True,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -375,7 +344,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 4800.0,
         "arch": "sm_90",
         "fp8_native": True,
-        "tesolo_v3_supported": False,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -390,7 +358,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 8000.0,
         "arch": "sm_100",
         "fp8_native": True,
-        "tesolo_v3_supported": False,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -405,7 +372,6 @@ CARDS: tuple[dict[str, Any], ...] = (
         "bw_gbs": 8000.0,
         "arch": "sm_100",
         "fp8_native": True,
-        "tesolo_v3_supported": False,
         "default_idle_min": DEFAULT_CLOUD_IDLE_TIMEOUT_MIN,
         "is_cloud": True,
     },
@@ -414,28 +380,28 @@ CARD_BY_ID: dict[str, dict[str, Any]] = {c["id"]: c for c in CARDS}
 
 # Deterministic lookup rules for dynamic GPU names (Vast.ai Secure Cloud, Nebius, local nvidia-smi)
 BANDWIDTH_RULES: tuple[dict[str, Any], ...] = (
-    {"match": "b300", "min_vram": 250, "bw_gbs": 8000.0, "arch": "sm_100", "fp8_native": True, "tesolo_v3_supported": False, "card_id": "rental-b300"},
-    {"match": "b200", "min_vram": 170, "bw_gbs": 8000.0, "arch": "sm_100", "fp8_native": True, "tesolo_v3_supported": False, "card_id": "rental-b200"},
-    {"match": "h200", "min_vram": 135, "bw_gbs": 4800.0, "arch": "sm_90", "fp8_native": True, "tesolo_v3_supported": False, "card_id": "rental-h200"},
-    {"match": "h100", "min_vram": 75, "bw_gbs": 3350.0, "arch": "sm_90", "fp8_native": True, "tesolo_v3_supported": False, "card_id": "rental-h100"},
-    {"match": "pro 6000", "min_vram": 90, "bw_gbs": 1792.0, "arch": "sm_120a", "fp8_native": True, "tesolo_v3_supported": True, "card_id": "rental-rtx6000"},
-    {"match": "rtx6000", "min_vram": 90, "bw_gbs": 1792.0, "arch": "sm_120a", "fp8_native": True, "tesolo_v3_supported": True, "card_id": "rental-rtx6000"},
-    {"match": "a100", "min_vram": 72, "bw_gbs": 2039.0, "arch": "sm_80", "fp8_native": False, "tesolo_v3_supported": False, "card_id": "a100"},
-    {"match": "a100", "min_vram": 36, "bw_gbs": 1555.0, "arch": "sm_80", "fp8_native": False, "tesolo_v3_supported": False, "card_id": "a100-40"},
-    {"match": "5090", "min_vram": 28, "bw_gbs": 1792.0, "arch": "sm_120a", "fp8_native": True, "tesolo_v3_supported": True, "card_id": "vast-rtx5090"},
-    {"match": "5080", "min_vram": 15, "bw_gbs": 960.0, "arch": "sm_120a", "fp8_native": True, "tesolo_v3_supported": True, "card_id": "desktop"},
-    {"match": "5070 ti", "min_vram": 15, "bw_gbs": 896.0, "arch": "sm_120a", "fp8_native": True, "tesolo_v3_supported": True, "card_id": "desktop"},
-    {"match": "5060", "min_vram": 15, "bw_gbs": 448.0, "arch": "sm_120a", "fp8_native": True, "tesolo_v3_supported": True, "card_id": "desktop"},
-    {"match": "4090", "min_vram": 22, "bw_gbs": 1008.0, "arch": "sm_89", "fp8_native": True, "tesolo_v3_supported": True, "card_id": "vast-rtx4090"},
-    {"match": "4080", "min_vram": 15, "bw_gbs": 717.0, "arch": "sm_89", "fp8_native": True, "tesolo_v3_supported": True, "card_id": "desktop"},
-    {"match": "6000 ada", "min_vram": 44, "bw_gbs": 960.0, "arch": "sm_89", "fp8_native": True, "tesolo_v3_supported": True, "card_id": "rental-l40s"},
-    {"match": "l40s", "min_vram": 44, "bw_gbs": 864.0, "arch": "sm_89", "fp8_native": True, "tesolo_v3_supported": True, "card_id": "rental-l40s"},
-    {"match": "l40", "min_vram": 44, "bw_gbs": 864.0, "arch": "sm_89", "fp8_native": True, "tesolo_v3_supported": True, "card_id": "rental-l40s"},
-    {"match": "a6000", "min_vram": 44, "bw_gbs": 768.0, "arch": "sm_86", "fp8_native": False, "tesolo_v3_supported": False, "card_id": "vast-a40"},
-    {"match": "a40", "min_vram": 44, "bw_gbs": 696.0, "arch": "sm_86", "fp8_native": False, "tesolo_v3_supported": False, "card_id": "vast-a40"},
-    {"match": "3090", "min_vram": 22, "bw_gbs": 936.0, "arch": "sm_86", "fp8_native": False, "tesolo_v3_supported": False, "card_id": "local-24g"},
-    {"match": "l4", "min_vram": 20, "bw_gbs": 300.0, "arch": "sm_89", "fp8_native": True, "tesolo_v3_supported": True, "card_id": "vast-l4"},
-    {"match": "t4", "min_vram": 14, "bw_gbs": 320.0, "arch": "sm_75", "fp8_native": False, "tesolo_v3_supported": False, "card_id": "t4"},
+    {"match": "b300", "min_vram": 250, "bw_gbs": 8000.0, "arch": "sm_100", "fp8_native": True, "card_id": "rental-b300"},
+    {"match": "b200", "min_vram": 170, "bw_gbs": 8000.0, "arch": "sm_100", "fp8_native": True, "card_id": "rental-b200"},
+    {"match": "h200", "min_vram": 135, "bw_gbs": 4800.0, "arch": "sm_90", "fp8_native": True, "card_id": "rental-h200"},
+    {"match": "h100", "min_vram": 75, "bw_gbs": 3350.0, "arch": "sm_90", "fp8_native": True, "card_id": "rental-h100"},
+    {"match": "pro 6000", "min_vram": 90, "bw_gbs": 1792.0, "arch": "sm_120a", "fp8_native": True, "card_id": "rental-rtx6000"},
+    {"match": "rtx6000", "min_vram": 90, "bw_gbs": 1792.0, "arch": "sm_120a", "fp8_native": True, "card_id": "rental-rtx6000"},
+    {"match": "a100", "min_vram": 72, "bw_gbs": 2039.0, "arch": "sm_80", "fp8_native": False, "card_id": "a100"},
+    {"match": "a100", "min_vram": 36, "bw_gbs": 1555.0, "arch": "sm_80", "fp8_native": False, "card_id": "a100-40"},
+    {"match": "5090", "min_vram": 28, "bw_gbs": 1792.0, "arch": "sm_120a", "fp8_native": True, "card_id": "vast-rtx5090"},
+    {"match": "5080", "min_vram": 15, "bw_gbs": 960.0, "arch": "sm_120a", "fp8_native": True, "card_id": "desktop"},
+    {"match": "5070 ti", "min_vram": 15, "bw_gbs": 896.0, "arch": "sm_120a", "fp8_native": True, "card_id": "desktop"},
+    {"match": "5060", "min_vram": 15, "bw_gbs": 448.0, "arch": "sm_120a", "fp8_native": True, "card_id": "desktop"},
+    {"match": "4090", "min_vram": 22, "bw_gbs": 1008.0, "arch": "sm_89", "fp8_native": True, "card_id": "vast-rtx4090"},
+    {"match": "4080", "min_vram": 15, "bw_gbs": 717.0, "arch": "sm_89", "fp8_native": True, "card_id": "desktop"},
+    {"match": "6000 ada", "min_vram": 44, "bw_gbs": 960.0, "arch": "sm_89", "fp8_native": True, "card_id": "rental-l40s"},
+    {"match": "l40s", "min_vram": 44, "bw_gbs": 864.0, "arch": "sm_89", "fp8_native": True, "card_id": "rental-l40s"},
+    {"match": "l40", "min_vram": 44, "bw_gbs": 864.0, "arch": "sm_89", "fp8_native": True, "card_id": "rental-l40s"},
+    {"match": "a6000", "min_vram": 44, "bw_gbs": 768.0, "arch": "sm_86", "fp8_native": False, "card_id": "vast-a40"},
+    {"match": "a40", "min_vram": 44, "bw_gbs": 696.0, "arch": "sm_86", "fp8_native": False, "card_id": "vast-a40"},
+    {"match": "3090", "min_vram": 22, "bw_gbs": 936.0, "arch": "sm_86", "fp8_native": False, "card_id": "local-24g"},
+    {"match": "l4", "min_vram": 20, "bw_gbs": 300.0, "arch": "sm_89", "fp8_native": True, "card_id": "vast-l4"},
+    {"match": "t4", "min_vram": 14, "bw_gbs": 320.0, "arch": "sm_75", "fp8_native": False, "card_id": "t4"},
 )
 
 
@@ -460,7 +426,6 @@ def resolve_card(
                 base["bw_gbs"] = rule["bw_gbs"]
                 base["arch"] = rule["arch"]
                 base["fp8_native"] = rule["fp8_native"]
-                base["tesolo_v3_supported"] = rule["tesolo_v3_supported"]
                 break
         if base is None:
             if v_hint >= 250:
@@ -546,7 +511,6 @@ KV_SCALE: dict[str, float] = {
     "q8_0": 0.53125,
     "q8_0/q4_0": 0.40625,
     "q4_0": 0.28125,
-    "h_q4_0": 0.28125,
 }
 
 KV_QUALITY_DELTA: dict[str, float] = {
@@ -557,7 +521,6 @@ KV_QUALITY_DELTA: dict[str, float] = {
     "q8_0": -0.10,
     "q8_0/q4_0": -0.15,
     "q4_0": -0.80,
-    "h_q4_0": -0.80,
 }
 
 
@@ -621,7 +584,7 @@ MODELS: tuple[dict[str, Any], ...] = (
         "name": "Qwen4-35B-A3B",
         "short_name": "Qwen4 35B",
         "badge": "Fast · LoRAs · 1M",
-        "engines": ("gguf", "tesolo-v3"),
+        "engines": ("gguf",),
         "default_engine": "gguf",
         "native_ctx": 1048576,
         "n_layers": 40,
@@ -956,14 +919,12 @@ def resolve_model(model_id: str) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 def split_kv_type(kv_type: str) -> tuple[str, str]:
     s = str(kv_type or "f8_e4m3").strip().lower()
-    if s in ("h_q4_0",):
-        return "q4_0", "q4_0"
     if s == "fp16":
         return "f16", "f16"
     if "/" in s:
         tk, tv = (part.strip() for part in s.split("/", 1))
-        tk = "f16" if tk == "fp16" else ("q4_0" if tk == "h_q4_0" else tk)
-        tv = "f16" if tv == "fp16" else ("q4_0" if tv == "h_q4_0" else tv)
+        tk = "f16" if tk == "fp16" else tk
+        tv = "f16" if tv == "fp16" else tv
         if tk in QWEN4_KV_SIDE_KIB_PER_TOK and tv in QWEN4_KV_SIDE_KIB_PER_TOK:
             return tk, tv
     base = s if s in QWEN4_KV_SIDE_KIB_PER_TOK else "f8_e4m3"
@@ -975,28 +936,17 @@ def stock_llama_kv_type(kv_type: str) -> str:
     s = str(kv_type or "q8_0").strip().lower()
     if s in ("auto", "f8_e4m3", "fp8", "fp8_e4m3"):
         return "q8_0"
-    if s == "h_q4_0":
-        return "q4_0"
     if s == "fp16":
         return "f16"
     if "/" in s:
         tk, tv = (part.strip() for part in s.split("/", 1))
-        tk = "q8_0" if tk in ("f8_e4m3", "fp8", "fp8_e4m3") else ("q4_0" if tk == "h_q4_0" else ("f16" if tk == "fp16" else tk))
-        tv = "q8_0" if tv in ("f8_e4m3", "fp8", "fp8_e4m3") else ("q4_0" if tv == "h_q4_0" else ("f16" if tv == "fp16" else tv))
+        tk = "q8_0" if tk in ("f8_e4m3", "fp8", "fp8_e4m3") else ("f16" if tk == "fp16" else tk)
+        tv = "q8_0" if tv in ("f8_e4m3", "fp8", "fp8_e4m3") else ("f16" if tv == "fp16" else tv)
         if tk == tv:
             return tk if tk in ("f16", "q8_0", "q4_0") else "q8_0"
         combo = f"{tk}/{tv}"
         return combo if combo in STOCK_LLAMA_KV_TYPES else "q8_0/q4_0"
     return s if s in STOCK_LLAMA_KV_TYPES else "q8_0"
-
-
-def normalize_tesolo_v3_kv(kv_type: str) -> str:
-    s = str(kv_type or "h_q4_0").strip().lower()
-    if s in ("h_q4_0", "q4_0", "q8_0/q4_0", "f8_e4m3", "fp8", "fp8_e4m3"):
-        return "h_q4_0"
-    if s in ("fp16", "f16"):
-        return "fp16"
-    return "q8_0"
 
 
 def qwen4_kv_kib_per_tok(kv_type: str) -> float:
@@ -1137,80 +1087,6 @@ def colab_dynamic_cache_ram_gib(
     cap = 80.0 if big_card else 16.0
     floor = 16.0 if (big_card and free_est >= 24.0) else (4.0 if slots_n > 1 and free_est >= 8.0 else 0.0)
     return round(max(floor, min(cap, half_free)), 2)
-
-
-def tesolo_v3_memory_physics(
-    card: dict[str, Any],
-    ctx: int,
-    slots: int,
-    kv_type: str,
-    *,
-    include_loras: bool = True,
-    gpu_hot_kv_mib: int | None = None,
-) -> dict[str, Any]:
-    """Exact VRAM / Host-RAM / cold-KV spill physics for TESolo v3 (quantized slab)."""
-    tgt = str(card["id"]).strip().lower()
-    vram_cap_gib = float(card["usable_vram_gib"])
-    ram_cap_gib = float(card["ram_gib"])
-    slots_n = max(1, min(TESOLO_V3_MAX_BATCH, int(slots)))
-    ctx_n = max(1024, int(ctx))
-    v3_kv = normalize_tesolo_v3_kv(kv_type)
-    kv_kib = TESOLO_V3_KV_KIB_PER_TOK[v3_kv]
-    total_kv_gib = (ctx_n * kv_kib) / (1024.0 * 1024.0)
-
-    if tgt == "desktop" and vram_cap_gib <= 16.5:
-        slab_gib = 14.16 if include_loras else 13.90
-        gdn_per_slot = 0.025 if (slots_n >= 12 or include_loras) else 0.032
-        deltanet_gib = round(gdn_per_slot * slots_n, 2)
-        overhead_gib = (0.34 if slots_n >= 12 else 0.44) if include_loras else (0.50 if slots_n >= 12 else 0.62)
-        fixed_vram_gib = slab_gib + deltanet_gib + overhead_gib
-        default_hot_mib = 64 if (slots_n >= 12 or include_loras) else 96
-        eff_hot_mib = min(default_hot_mib, int(gpu_hot_kv_mib)) if (gpu_hot_kv_mib and int(gpu_hot_kv_mib) > 0) else default_hot_mib
-        hot_kv_gib = min(total_kv_gib, eff_hot_mib / 1024.0)
-        burst_gib = 0.08
-    else:
-        slab_gib = 14.65 if include_loras else 14.38
-        deltanet_gib = round(0.032 * slots_n, 2)
-        overhead_gib = round(0.10 + 0.005 * min(slots_n, 32), 2)
-        fixed_vram_gib = slab_gib + deltanet_gib + overhead_gib
-        if gpu_hot_kv_mib and int(gpu_hot_kv_mib) > 0:
-            hot_kv_gib = min(total_kv_gib, int(gpu_hot_kv_mib) / 1024.0)
-        else:
-            avail_for_kv = max(0.11, vram_cap_gib - fixed_vram_gib - 1.50)
-            hot_kv_gib = min(total_kv_gib, avail_for_kv)
-        burst_gib = 0.35
-
-    cold_kv_gib = max(0.0, total_kv_gib - hot_kv_gib)
-    hot_ratio = 1.0 if total_kv_gib <= 1e-6 else max(0.0, min(1.0, hot_kv_gib / total_kv_gib))
-    spills_to_cpu = cold_kv_gib > 0.05
-    steady_vram_gib = round(fixed_vram_gib + hot_kv_gib, 2)
-    max_vram_gib = round(steady_vram_gib + burst_gib, 2)
-
-    ple_ram_gib = 11.0
-    prefix_cache_gib = 1.0 if (tgt == "desktop" and ram_cap_gib <= 36.0) else round(
-        min(48.0, max(2.0, (ram_cap_gib - 18.0 - cold_kv_gib) * 0.35)), 1
-    )
-    host_ram_gib = round(2.8 + ple_ram_gib + cold_kv_gib + prefix_cache_gib, 1)
-
-    return {
-        "kv_type": v3_kv,
-        "slab_gib": round(slab_gib, 2),
-        "deltanet_gib": deltanet_gib,
-        "overhead_gib": overhead_gib,
-        "burst_gib": burst_gib,
-        "total_kv_gib": round(total_kv_gib, 2),
-        "gpu_hot_kv_gib": round(hot_kv_gib, 2),
-        "gpu_hot_kv_mib": int(round(hot_kv_gib * 1024.0)),
-        "cold_kv_gib": round(cold_kv_gib, 2),
-        "hot_ratio": round(hot_ratio, 3),
-        "spills_to_cpu": spills_to_cpu,
-        "steady_vram_gib": steady_vram_gib,
-        "max_vram_gib": max_vram_gib,
-        "ple_ram_gib": ple_ram_gib,
-        "prefix_cache_gib": prefix_cache_gib,
-        "host_ram_gib": host_ram_gib,
-        "arch_supported": bool(card.get("tesolo_v3_supported", False)),
-    }
 
 
 def resolve_ram_kv_cache_gib(
@@ -1385,76 +1261,6 @@ def estimate_stock_llama_throughput(
     }
 
 
-def estimate_tesolo_v3_throughput(
-    card_id: str,
-    bw_gbs: float,
-    *,
-    active_streams: int,
-    inst_slots: int,
-    hot_ratio: float,
-) -> dict[str, Any]:
-    """Empirically calibrated solo & multi-slot tok/s for TESolo v3 (quantized)."""
-    tgt = str(card_id or "").strip().lower()
-    requested = max(1, int(active_streams))
-    # Only TESOLO_V3_MAX_BATCH sequences decode at once; the rest wait their turn.
-    streams = min(requested, TESOLO_V3_MAX_BATCH)
-    inst_n = max(1, min(TESOLO_V3_MAX_BATCH, int(inst_slots)))
-    bw_scale = {
-        "desktop": 1.00,
-        "l4": 0.58,
-        "vast-l4": 0.58,
-        "g4": 2.55,
-        "rental-rtx6000": 2.55,
-        "vast-rtx4090": 1.65,
-        "local-24g": 1.65,
-        "vast-rtx5090": 2.55,
-        "local-32g": 2.55,
-        "rental-l40s": 1.45,
-        "local-48g": 1.45,
-    }.get(tgt, max(0.45, min(2.60, float(bw_gbs) / 448.0 * 0.70)))
-
-    def _gpu_hot_agg(n: int) -> float:
-        if n <= 1:
-            return 135.0 * bw_scale
-        if n <= 4:
-            return (135.0 + (380.0 - 135.0) * ((n - 1) / 3.0)) * bw_scale
-        if n <= 8:
-            return (380.0 + (620.0 - 380.0) * ((n - 4) / 4.0)) * bw_scale
-        if n <= 16:
-            return (620.0 + (830.0 - 620.0) * ((n - 8) / 8.0)) * bw_scale
-        return (830.0 + 20.0 * min(n - 16, 16)) * bw_scale
-
-    if hot_ratio >= 0.85:
-        solo_mult = 1.0
-        spill_mult = 1.0
-    elif tgt == "desktop":
-        solo_mult = 1.0
-        spill_mult = 0.72 + 0.28 * (max(0.0, hot_ratio) / 0.85)
-    elif hot_ratio >= 0.35:
-        solo_mult = 0.85 + 0.15 * ((hot_ratio - 0.35) / 0.50)
-        spill_mult = 0.72 + 0.28 * ((hot_ratio - 0.35) / 0.50)
-    else:
-        solo_mult = 0.85
-        spill_mult = 0.72
-
-    solo_tps = max(10, int(round(_gpu_hot_agg(1) * solo_mult)))
-    agg_tps = max(10, int(round(_gpu_hot_agg(streams) * (solo_mult if streams == 1 else spill_mult))))
-    per_agent_tps = max(5, int(round(agg_tps / streams)))
-    agg_inst_tps = max(10, int(round(_gpu_hot_agg(inst_n) * (solo_mult if inst_n == 1 else spill_mult))))
-    concurrent_inst_tps = max(5, int(round(agg_inst_tps / inst_n)))
-    return {
-        "solo_tps": solo_tps,
-        "agg_tps": agg_tps,
-        "peak_agg_tps": agg_tps,
-        "per_agent_tps": per_agent_tps,
-        "concurrent_inst_tps": concurrent_inst_tps,
-        "spills_to_cpu": hot_ratio < 0.85,
-        "agg_drops_from_peak": False,
-        "active_cap": TESOLO_V3_MAX_BATCH,
-        "queued_streams": max(0, requested - streams),
-    }
-
-
 def _estimate_desktop_qwen4_vram(
     quant: str,
     engram: str,
@@ -1558,7 +1364,6 @@ def evaluate_config(
     file_bytes: int | None = None,
     missing_files: list[str] | tuple[str, ...] | None = None,
     preset_id: str | None = None,
-    _skip_teq_advisory: bool = False,
 ) -> dict[str, Any]:
     """Evaluate exact VRAM (steady+burst), Host RAM, QSA indexer, throughput & accurate warnings.
 
@@ -1632,7 +1437,6 @@ def evaluate_config(
         mtp_vram_gib = 0.0
         deltanet_gib = 0.0
         cache_ram_gib = 0.0
-        v3_phys = None
         offload_ds41 = None
         vram_min_boot = round(w_gib + (ctx * kv_kib) / (1024.0 * 1024.0) + ovh_gib, 2) if known else 0.0
         is_qwen4 = False
@@ -1652,17 +1456,14 @@ def evaluate_config(
         raw_eng = str(cfg.get("inference_engine") or cfg.get("engine") or "").strip().lower()
         if raw_eng in ("llama.cpp", "llama-cpp"):
             raw_eng = "gguf"
-        elif raw_eng == "v3":
-            raw_eng = "tesolo-v3"
         elif raw_eng in ("llamacpp",):
             raw_eng = "llamacpp"
         if raw_eng in ("gguf", "llamacpp", "ollama", "vllm"):
             engine = raw_eng
         else:
             engine = m["default_engine"]
-        is_v3 = engine == "tesolo-v3"
-        raw_kv = str(cfg.get("kv_type") or cfg.get("kvType") or ("h_q4_0" if is_v3 else "q8_0")).strip().lower()
-        kv_type = normalize_tesolo_v3_kv(raw_kv) if is_v3 else (stock_llama_kv_type(raw_kv) if engine == "gguf" else raw_kv)
+        raw_kv = str(cfg.get("kv_type") or cfg.get("kvType") or "q8_0").strip().lower()
+        kv_type = stock_llama_kv_type(raw_kv) if engine == "gguf" else raw_kv
         if engine in ("ollama", "vllm"):
             eff_pool = max(slots * ctx, kv_pool) if kv_pool > 0 else slots * ctx
         else:
@@ -1683,9 +1484,8 @@ def evaluate_config(
             ple_quant = "iq4_nl"
         ple_info = FLASH_NEXT_PLE_QUANTS[ple_quant] if is_fn else None
         ple_qual_delta = float(ple_info["quality_delta"]) if ple_info else 0.0
-        eff_engram = "cpu" if (is_fn or is_ds41 or is_v3) else ("gpu" if engram_raw == "gpu" else "cpu")
-        offloaded = 0 if (is_v3 or engine in ("ollama", "vllm")) else len(offloaded_moe_layer_set(extra_ot, n_layers=total_layers))
-        v3_phys = None
+        eff_engram = "cpu" if (is_fn or is_ds41) else ("gpu" if engram_raw == "gpu" else "cpu")
+        offloaded = 0 if engine in ("ollama", "vllm") else len(offloaded_moe_layer_set(extra_ot, n_layers=total_layers))
         offload_ds41 = None
         cache_ram_gib = 0.0
 
@@ -1718,25 +1518,6 @@ def evaluate_config(
             vram_min_boot = round(w_gib + single_kv_gib + ovh_gib, 2)
             host_ram = round(2.8 + (16.0 if is_ds41 else engram_ram) + 0.08 * slots, 1)
             use_mtp = False
-        elif is_v3:
-            _raw_hot = cfg.get("gpu_hot_kv_mib", cfg.get("v2_gpu_hot_kv_mib"))
-            _hot_ov = int(_raw_hot) if (_raw_hot is not None and str(_raw_hot).strip().isdigit()) else None
-            v3_phys = tesolo_v3_memory_physics(
-                c, eff_pool, slots, kv_type,
-                include_loras=(mid == "qwen4-35b"),
-                gpu_hot_kv_mib=_hot_ov,
-            )
-            w_gib = v3_phys["slab_gib"]
-            kv_gib = v3_phys["gpu_hot_kv_gib"]
-            qsa_idx_gib = 0.0
-            mtp_vram_gib = 0.0
-            deltanet_gib = v3_phys["deltanet_gib"]
-            ovh_gib = v3_phys["overhead_gib"]
-            burst_vram = v3_phys["burst_gib"]
-            steady_vram = v3_phys["steady_vram_gib"]
-            peak_vram = v3_phys["max_vram_gib"]
-            host_ram = v3_phys["host_ram_gib"]
-            vram_min_boot = steady_vram
         elif is_ds41:
             kv_kib = DEEPSEEK41_KV_KIB_PER_TOK.get(kv_type, DEEPSEEK41_KV_KIB_PER_TOK["q8_0"])
             kv_gib = round((eff_pool * kv_kib) / (1024.0 * 1024.0), 2)
@@ -1838,25 +1619,20 @@ def evaluate_config(
         raw_eng = str(cfg.get("inference_engine") or cfg.get("engine") or "").strip().lower()
         if raw_eng in ("gguf", "llama.cpp", "llama-cpp"):
             raw_eng = "llamacpp"
-        elif raw_eng == "v3":
-            raw_eng = "tesolo-v3"
-        if raw_eng in ("ollama", "llamacpp", "vllm") or (raw_eng == "tesolo-v3" and is_qwen4):
+        if raw_eng in ("ollama", "llamacpp", "vllm"):
             engine = raw_eng
         else:
             engine = m["default_engine"]
-        raw_kv = str(cfg.get("kv_type") or cfg.get("kvType") or ("h_q4_0" if engine == "tesolo-v3" else "auto")).strip().lower()
-        kv_type = normalize_tesolo_v3_kv(raw_kv) if engine == "tesolo-v3" else (
-            raw_kv if raw_kv in KV_SCALE else "auto"
-        )
+        raw_kv = str(cfg.get("kv_type") or cfg.get("kvType") or "auto").strip().lower()
+        kv_type = raw_kv if raw_kv in KV_SCALE else "auto"
         quant_lbl = str(m["quant_short"])
-        active_gb = 1.35 if engine == "tesolo-v3" else float(m["active_gb"])
-        base_q = 94.8 if engine == "tesolo-v3" else float(m["quality_pct"])
+        active_gb = float(m["active_gb"])
+        base_q = float(m["quality_pct"])
         size_gb = float(m["size_gb"])
         setup_min = int(m["est_setup_min"])
         ple_qual_delta = 0.0
-        eff_engram = engram_raw if (engine == "llamacpp" and engram_raw in ("cpu", "gpu")) else ("cpu" if engine == "tesolo-v3" else "auto")
+        eff_engram = engram_raw if (engine == "llamacpp" and engram_raw in ("cpu", "gpu")) else "auto"
         offloaded = 0
-        v3_phys = None
         offload_ds41 = None
         cache_ram_gib = 0.0
         qsa_idx_gib = 0.0
@@ -1864,60 +1640,47 @@ def evaluate_config(
         deltanet_gib = 0.0
         swa_ring_gib = 0.0
 
-        if engine == "tesolo-v3" and is_qwen4:
+        w_gib = float(m["weight_vram_gib"])
+        ram_base = float(m["host_ram_gib"])
+        ovh_base = float(m["overhead_gib"])
+        if engine == "llamacpp" and eff_engram == "gpu":
+            engram_preload = max(0.0, ram_base - 16.0)
+            w_gib += engram_preload
+            ram_base = min(ram_base, 16.0)
+        if engine == "llamacpp":
             eff_pool = max(ctx, kv_pool) if kv_pool > 0 else ctx
-            v3_phys = tesolo_v3_memory_physics(c, eff_pool, slots, kv_type, include_loras=False)
-            w_gib = v3_phys["slab_gib"]
-            kv_gib = v3_phys["gpu_hot_kv_gib"]
-            deltanet_gib = v3_phys["deltanet_gib"]
-            ovh_gib = v3_phys["overhead_gib"]
-            burst_vram = v3_phys["burst_gib"]
-            steady_vram = v3_phys["steady_vram_gib"]
-            peak_vram = v3_phys["max_vram_gib"]
-            host_ram = v3_phys["host_ram_gib"]
-            vram_min_boot = steady_vram
+            kv_tokens = eff_pool
         else:
-            w_gib = float(m["weight_vram_gib"])
-            ram_base = float(m["host_ram_gib"])
-            ovh_base = float(m["overhead_gib"])
-            if engine == "llamacpp" and eff_engram == "gpu":
-                engram_preload = max(0.0, ram_base - 16.0)
-                w_gib += engram_preload
-                ram_base = min(ram_base, 16.0)
-            if engine == "llamacpp":
-                eff_pool = max(ctx, kv_pool) if kv_pool > 0 else ctx
-                kv_tokens = eff_pool
-            else:
-                eff_pool = max(slots * ctx, kv_pool) if kv_pool > 0 else slots * ctx
-                kv_tokens = eff_pool
+            eff_pool = max(slots * ctx, kv_pool) if kv_pool > 0 else slots * ctx
+            kv_tokens = eff_pool
 
-            if is_qwen4:
-                eff_kv_key = "f16" if kv_type == "auto" else kv_type
-                kv_gib = round((kv_tokens * qwen4_kv_kib_per_tok(eff_kv_key)) / (1024.0 * 1024.0), 2)
-                qsa_idx_gib = round((kv_tokens * qwen4_qsa_idx_kib_per_tok(eff_kv_key)) / (1024.0 * 1024.0), 2)
-                single_kv_gib = round((ctx * (qwen4_kv_kib_per_tok(eff_kv_key) + qwen4_qsa_idx_kib_per_tok(eff_kv_key))) / (1024.0 * 1024.0), 2)
-            elif m.get("default_kv_fp8"):
-                eff_kv_kib = 64.0 if kv_type == "f16" else 32.0
-                kv_gib = round((kv_tokens * eff_kv_kib) / (1024.0 * 1024.0), 2)
-                single_kv_gib = round((ctx * eff_kv_kib) / (1024.0 * 1024.0), 2)
-            else:
-                eff_kv_kib = float(m["base_kv_kib_f16"]) * KV_SCALE.get(kv_type, 1.0)
-                kv_gib = round((kv_tokens * eff_kv_kib) / (1024.0 * 1024.0), 2)
-                single_kv_gib = round((ctx * eff_kv_kib) / (1024.0 * 1024.0), 2)
+        if is_qwen4:
+            eff_kv_key = "f16" if kv_type == "auto" else kv_type
+            kv_gib = round((kv_tokens * qwen4_kv_kib_per_tok(eff_kv_key)) / (1024.0 * 1024.0), 2)
+            qsa_idx_gib = round((kv_tokens * qwen4_qsa_idx_kib_per_tok(eff_kv_key)) / (1024.0 * 1024.0), 2)
+            single_kv_gib = round((ctx * (qwen4_kv_kib_per_tok(eff_kv_key) + qwen4_qsa_idx_kib_per_tok(eff_kv_key))) / (1024.0 * 1024.0), 2)
+        elif m.get("default_kv_fp8"):
+            eff_kv_kib = 64.0 if kv_type == "f16" else 32.0
+            kv_gib = round((kv_tokens * eff_kv_kib) / (1024.0 * 1024.0), 2)
+            single_kv_gib = round((ctx * eff_kv_kib) / (1024.0 * 1024.0), 2)
+        else:
+            eff_kv_kib = float(m["base_kv_kib_f16"]) * KV_SCALE.get(kv_type, 1.0)
+            kv_gib = round((kv_tokens * eff_kv_kib) / (1024.0 * 1024.0), 2)
+            single_kv_gib = round((ctx * eff_kv_kib) / (1024.0 * 1024.0), 2)
 
-            slot_scratch = max(0, slots - 1) * (1.2 if engine == "llamacpp" else 0.35)
-            ovh_gib = round(ovh_base + slot_scratch, 2)
-            if is_ds41:
-                offload_ds41 = _moe_offload_plan_ds41(str(m["ds41_quant"]), vram_cap, kv_gib, ovh_gib, eff_engram)
-                if offload_ds41:
-                    offloaded = int(offload_ds41["n_cpu_moe"])
-                    w_gib = float(offload_ds41["vram_weights"])
-                    ram_base = float(offload_ds41["ram_used"])
-            steady_vram = round(w_gib + kv_gib + qsa_idx_gib + ovh_gib, 2)
-            burst_vram = 0.35 if engine == "vllm" else (0.20 if slots <= 8 else 0.35)
-            peak_vram = round(steady_vram + burst_vram, 2)
-            vram_min_boot = round(w_gib + single_kv_gib + ovh_gib, 2)
-            host_ram = round(ram_base, 1)
+        slot_scratch = max(0, slots - 1) * (1.2 if engine == "llamacpp" else 0.35)
+        ovh_gib = round(ovh_base + slot_scratch, 2)
+        if is_ds41:
+            offload_ds41 = _moe_offload_plan_ds41(str(m["ds41_quant"]), vram_cap, kv_gib, ovh_gib, eff_engram)
+            if offload_ds41:
+                offloaded = int(offload_ds41["n_cpu_moe"])
+                w_gib = float(offload_ds41["vram_weights"])
+                ram_base = float(offload_ds41["ram_used"])
+        steady_vram = round(w_gib + kv_gib + qsa_idx_gib + ovh_gib, 2)
+        burst_vram = 0.35 if engine == "vllm" else (0.20 if slots <= 8 else 0.35)
+        peak_vram = round(steady_vram + burst_vram, 2)
+        vram_min_boot = round(w_gib + single_kv_gib + ovh_gib, 2)
+        host_ram = round(ram_base, 1)
 
     eff_cap = round(vram_cap * 0.88, 2) if engine == "vllm" else round(vram_cap, 2)
     vram_free = round(eff_cap - peak_vram, 2) if known else round(eff_cap, 2)
@@ -1931,11 +1694,7 @@ def evaluate_config(
 
     # --- Engine-Calibrated Throughput (Solo + Aggregate + Saturation Drop) ---
     active_streams = max(1, inst_slots * max(1 + subagents, depth_int))
-    if engine == "tesolo-v3" and v3_phys is not None:
-        tp = estimate_tesolo_v3_throughput(
-            card_id, bw, active_streams=active_streams, inst_slots=inst_slots, hot_ratio=float(v3_phys["hot_ratio"])
-        )
-    elif engine in ("gguf", "llamacpp"):
+    if engine in ("gguf", "llamacpp"):
         tp = estimate_stock_llama_throughput(
             card_id, bw, active_gb,
             engram=eff_engram,
@@ -1987,7 +1746,7 @@ def evaluate_config(
 
     # --- Quality Estimate ---
     kv_q_delta = KV_QUALITY_DELTA.get(kv_type, 0.0)
-    if kv_type in ("q4_0", "h_q4_0") and quant_lbl == "UD-IQ2_XS":
+    if kv_type == "q4_0" and quant_lbl == "UD-IQ2_XS":
         kv_q_delta = -2.5
     quality_pct = round(max(65.0, min(100.0, base_q + ple_qual_delta + kv_q_delta)), 1)
 
@@ -2016,14 +1775,6 @@ def evaluate_config(
 
     engine_behavior = "safe"
     if known:
-        if engine == "tesolo-v3" and not c.get("tesolo_v3_supported", False):
-            _warn(
-                "TESOLO_V3_ARCH_UNSUPPORTED",
-                "danger",
-                f"TESolo v3 requires Ada (sm_89) or Blackwell (sm_120a) silicon; {c['name']} ({c.get('arch')}) is incompatible.",
-                "Switch engine to llama.cpp (GGUF) or pick an L4/L40S/RTX 4090/5090/16 GB Desktop GPU/G4/RTX PRO 6000 card.",
-            )
-            engine_behavior = "likely_oom"
         if m and m.get("quant_short") == "NVFP4" and str(c.get("arch") or "").lower() not in BLACKWELL_ARCHS:
             _warn(
                 "NON_BLACKWELL_NVFP4",
@@ -2069,13 +1820,8 @@ def evaluate_config(
                 )
                 engine_behavior = "likely_oom"
         else:
-            if engine == "tesolo-v3" and vram_cap <= 16.5:
-                # Static slab + pre-captured CUDA graphs on 16G Blackwell (verified silicon >=0.43 GiB free)
-                margin_danger = 0.20
-                margin_warn = 0.42
-            else:
-                margin_danger = 0.20 if vram_cap <= 16.5 else round(max(0.25, min(3.5, vram_cap * 0.03)), 2)
-                margin_warn = round(max(0.45, min(6.5, vram_cap * 0.065)), 2)
+            margin_danger = 0.20 if vram_cap <= 16.5 else round(max(0.25, min(3.5, vram_cap * 0.03)), 2)
+            margin_warn = round(max(0.45, min(6.5, vram_cap * 0.065)), 2)
             if vram_free < margin_danger:
                 _warn(
                     "VRAM_TIGHT_CRITICAL",
@@ -2108,24 +1854,6 @@ def evaluate_config(
                 "HOST_RAM_HIGH",
                 "warn",
                 f"High host CPU RAM: ~{host_ram:.1f}/{ram_cap:.1f} GiB ({ram_pct:.0f}%) — swap/paging risk under load.",
-            )
-
-        if engine == "tesolo-v3" and v3_phys and v3_phys["spills_to_cpu"]:
-            sev = "warn" if v3_phys["hot_ratio"] < 0.35 else "info"
-            _warn(
-                "TESOLO_V3_COLD_KV_SPILL",
-                sev,
-                f"TESolo v3 paged KV spans GPU ({v3_phys['gpu_hot_kv_gib']:.2f}G hot) + CPU RAM ({v3_phys['cold_kv_gib']:.2f}G cold, {int(round(v3_phys['hot_ratio'] * 100))}% GPU-hot).",
-            )
-            if engine_behavior == "safe" and sev == "warn":
-                engine_behavior = "cpu_spill"
-
-        if engine == "tesolo-v3" and tp.get("queued_streams"):
-            _warn(
-                "TESOLO_V3_QUEUE",
-                "info",
-                f"TESolo v3 runs {tp['active_cap']} agents at a time; the other {tp['queued_streams']} wait in its queue "
-                f"(~{tp['per_agent_tps']} tok/s each while running).",
             )
 
         if tp.get("agg_drops_from_peak"):
@@ -2183,7 +1911,7 @@ def evaluate_config(
                 f"Context {_fmt_tok(ctx)} exceeds native {_fmt_tok(native_ctx)} (YaRN x{ctx / native_ctx:.2f}) — long-range recall may degrade.",
             )
 
-        if kv_type in ("q4_0", "h_q4_0") and quant_lbl == "UD-IQ2_XS":
+        if kv_type == "q4_0" and quant_lbl == "UD-IQ2_XS":
             _warn(
                 "DOUBLE_EXTREME_QUANT",
                 "warn",
@@ -2223,8 +1951,6 @@ def evaluate_config(
         _adv("IDLE_AUTO_STOP_OFF", "Idle auto-stop is OFF (default is 15 min) — GPU continues billing until stopped manually.")
     if offload_ds41 or offloaded > 0:
         _adv("HYBRID_MOE_OFFLOAD", f"Hybrid MoE offload active: {offloaded}/{total_layers} MoE layers in host RAM.")
-
-    teq_advisory: dict[str, Any] | None = None
 
     if hard_block:
         fit_level = "hard_block"
@@ -2292,9 +2018,9 @@ def evaluate_config(
             "total_layers": total_layers,
             "n_cpu_moe": offloaded,
             "moe_cache_mib": int(offload_ds41["moe_cache_mib"]) if offload_ds41 else 0,
-            "spills_to_cpu": bool((v3_phys and v3_phys["spills_to_cpu"]) or engine_behavior == "cpu_spill"),
-            "gpu_hot_kv_gib": v3_phys["gpu_hot_kv_gib"] if v3_phys else round(kv_gib, 2),
-            "cold_kv_gib": v3_phys["cold_kv_gib"] if v3_phys else 0.0,
+            "spills_to_cpu": bool(engine_behavior == "cpu_spill"),
+            "gpu_hot_kv_gib": round(kv_gib, 2),
+            "cold_kv_gib": 0.0,
         },
         "speed": {
             "solo_tps": int(tp["solo_tps"]),
@@ -2330,7 +2056,6 @@ def evaluate_config(
         },
         "warnings": warnings,
         "advisories": advisories,
-        "teq_advisory": teq_advisory,
         "missing_files": list(missing_files or ()),
     }
 
@@ -2433,13 +2158,10 @@ def _budget_compaction(ctx: int, inst: int, sub: int, out: int) -> tuple[int, in
 def _qwen4_family_candidates(card: dict[str, Any], model_id: str, arch_id: str, inst: int) -> list[dict[str, Any]]:
     v = float(card["usable_vram_gib"])
     idle = int(card["default_idle_min"])
-    allow_v3 = False
-    only_v3 = False
 
     def _s(quant: str, eng: str, kv: str, ctx: int, sub: int, out: int, *, engram: str = "cpu", ot: str = "", slots_ov: int | None = None) -> dict[str, Any]:
         s_n = slots_ov if slots_ov is not None else (
-            max(inst, inst * (1 + sub)) if eng == "tesolo-v3"
-            else (1 if (card["id"] == "desktop" and inst == 1 and sub == 0) else max(2, inst * (1 + sub) + 1))
+            1 if (card["id"] == "desktop" and inst == 1 and sub == 0) else max(2, inst * (1 + sub) + 1)
         )
         per_ctx, p_comp, c_comp, rep = _budget_compaction(ctx, inst, sub, out)
         return {
@@ -2450,27 +2172,7 @@ def _qwen4_family_candidates(card: dict[str, Any], model_id: str, arch_id: str, 
             "idle_timeout": idle, "engram": engram, "extra_ot": ot, "use_mtp": True,
         }
 
-    if only_v3:
-        # 7 differentiated TESolo v3 presets with strict balanced <= deep-context <= ultra-context hierarchy
-        plans: dict[str, list[dict[str, Any]]] = {
-            "balanced": [
-            ],
-            "solo-speed": [
-            ],
-            "max-quality": [
-            ],
-            "deep-context": [
-            ],
-            "ultra-context": [
-            ],
-            "multi-slot-swarm": [
-            ],
-            "low-vram-fast": [
-            ],
-        }
-        return plans[arch_id]
-
-    # Stock GGUF + optional TESolo v3 fast lane on supported cards
+    # Stock GGUF presets
     if v >= 90:      # G4 / RTX PRO 6000 96G / H200 / B200 / B300
         tier_map = {
             "balanced": [
@@ -2780,9 +2482,9 @@ def _rental_model_candidates(card: dict[str, Any], m: dict[str, Any], arch_id: s
                     else:
                         pool_trials = [ctx_v]
                     for pool_v in pool_trials:
-                        eff_pool_for_budget = pool_v if use_engine in ("llamacpp", "tesolo-v3") else ctx_v * s_n
+                        eff_pool_for_budget = pool_v if use_engine == "llamacpp" else ctx_v * s_n
                         per_ctx, p_comp, c_comp, rep = _budget_compaction(eff_pool_for_budget, inst, sub, want_rep)
-                        if use_engine not in ("llamacpp", "tesolo-v3") and per_ctx > ctx_v:
+                        if use_engine != "llamacpp" and per_ctx > ctx_v:
                             per_ctx = ctx_v
                         # P7: always keep output_limit <= 50% of window context
                         rep = _pick_reply(min(ctx_v, per_ctx), want_rep)
@@ -2896,10 +2598,9 @@ def presets_for_card_model(
             balanced_qual = float(ev["quality_pct"])
         elif aid == "deep-context":
             deep_ctx = int(ev["settings"]["ctx"])
-        is_v3_lane = aid == "low-vram-fast" and ev["engine"] == "tesolo-v3"
-        short_label = "Compact Fast" if is_v3_lane else arch["short_label"]
+        short_label = arch["short_label"]
         badge = arch["badge"]
-        short_goal = "1M paged KV · max multi-slot speed" if is_v3_lane else arch["short_goal"]
+        short_goal = arch["short_goal"]
         pid = f"{card_slug}-{model_slug}-w{inst}-{aid}" if inst > 1 else f"{card_slug}-{model_slug}-{aid}"
         is_recommended = bool(arch["recommended"] and ev["fit_level"] != "danger" and not ev["hard_block"])
 
@@ -2941,7 +2642,6 @@ def presets_for_card_model(
             "headline": ev["headline"],
             "warnings": ev["warnings"],
             "advisories": ev["advisories"],
-            "teq_advisory": ev["teq_advisory"],
         })
     return presets
 
@@ -2954,8 +2654,6 @@ def _compact_exported_preset(p: dict[str, Any]) -> dict[str, Any]:
     out = dict(p)
     out["warnings"] = [{"code": w["code"], "severity": w["severity"]} for w in (p.get("warnings") or [])]
     out["advisories"] = [{"code": a["code"]} for a in (p.get("advisories") or [])]
-    if out.get("teq_advisory") is None:
-        out.pop("teq_advisory", None)
     return out
 
 
@@ -2990,7 +2688,6 @@ def export_canonical_spec() -> dict[str, Any]:
             "qwen4KvSideKibPerTok": QWEN4_KV_SIDE_KIB_PER_TOK,
             "qwen4IdxKibPerTok": QWEN4_IDX_KIB_PER_TOK,
             "qwen4StockIdxKibPerTok": QWEN4_STOCK_IDX_KIB_PER_TOK,
-            "tesoloV3KvKibPerTok": TESOLO_V3_KV_KIB_PER_TOK,
             "flashNextKvKibPerTok": FLASH_NEXT_KV_KIB_PER_TOK,
             "deepseek41KvKibPerTok": DEEPSEEK41_KV_KIB_PER_TOK,
             "kvScale": KV_SCALE,

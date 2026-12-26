@@ -162,7 +162,7 @@ test('End-to-end hub SLURM job restart reconciles TE Orch lead from dead managed
   fs.mkdirSync(stateDir, { recursive: true });
   const cfgPath = writePrivateHpccConfig(dir);
 
-  const srv = await modelServer('glimmer-engine');
+  const srv = await modelServer('local-llamacpp');
   if (srv.answers['/v1/models']?.body?.data) srv.answers['/v1/models'].body.data = [{ id: 'muse-glimmer-1.5' }];
   if (srv.answers['/v1/health']?.body) {
     srv.answers['/v1/health'].body.total_slots = 48;

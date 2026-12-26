@@ -485,13 +485,13 @@ class TestTesoloUiCraft(unittest.TestCase):
         preset = {
             "id": "desktop-base-fast-1m-8slot",
             "target": "desktop",
-            "label": "TESolo v3 · Fast-v7 1M (8x128K)",
+            "label": "Qwen4 Base · Stock GGUF (8x128K)",
             "ctx": 1048576,
             "per_instance_ctx": 131072,
             "subagents": 7,
             "output_limit": 16384,
-            "quant": "FAST-ACTIVE",
-            "kv_type": "h_q4_0",
+            "quant": "UD-IQ4_XS",
+            "kv_type": "q4_0",
             "instance_slots": 1,
             "model_family": "qwen4-35b-base",
         }
@@ -553,7 +553,7 @@ class TestTesoloUiCraft(unittest.TestCase):
             self.assertIn("Qwen4 Base" if cols >= 100 else "Qwen4", plain)
             self.assertIn("Qwen4 Base", plain)
             self.assertIn("Flash-Next", plain)
-            self.assertIn("TEQ1", plain)
+            self.assertIn("Fast", plain)
             if cols >= 100:
                 self.assertIn("Stock GGUF · Vanilla", plain)
             # Active button styling must highlight Qwen4 Base, not Personal 1

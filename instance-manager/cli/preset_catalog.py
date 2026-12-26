@@ -16,7 +16,7 @@ Key separation of concerns:
   - `per_instance_ctx`, `parent_comp`, `child_comp`: per-window context ceiling and compaction thresholds.
   - `output_limit`: reply tokens per model call, including thinking, text and tool arguments.
   - `idle_timeout`: idle auto-stop minutes (15m default on cloud/Colab, 0 on local GPU).
-  - `inference_engine`: Stock `gguf` (llama.cpp) or `tesolo-v3` (TEQwenQuant).
+  - `inference_engine`: stock `gguf` (llama.cpp).
 
 Pure Python 3 standard library module — strictly generic (zero hardcoded personal data/paths;
 optional private local overlay loaded from `~/.config/tegpu/local-gpus.json` when present).
@@ -38,21 +38,17 @@ from im_prefill import (
     QWEN4_IDX_KIB_PER_TOK,
     QWEN4_KV_SIDE_KIB_PER_TOK,
     QWEN4_STOCK_IDX_KIB_PER_TOK,
-    TESOLO_V3_SUPPORTED_TARGETS,
     colab_dynamic_cache_ram_gib,
     estimate_stock_llama_throughput,
-    estimate_tesolo_v3_throughput,
     g4_draft_cache_gib,
     g4_draft_fits,
     g4_qwen4_overhead_gib,
     long_context_workspace_gib,
-    normalize_tesolo_v3_kv,
     qwen4_draft_vram_gib,
     qwen4_kv_kib_per_tok,
     qwen4_qsa_idx_kib_per_tok,
     qwen4_tgt_n_seq,
     stock_llama_kv_type,
-    tesolo_v3_memory_physics,
 )
 
 # ---------------------------------------------------------------------------
@@ -264,7 +260,6 @@ KV_KIB_PER_TOK: dict[str, float] = {
     "f8_e4m3": 10.3125,
     "q8_0": 10.3125,
     "q8_0/q4_0": 8.125,
-    "h_q4_0": 5.625,
     "q4_0": 5.15625,
 }
 FLASH_NEXT_KV_KIB_PER_TOK: dict[str, float] = {
@@ -289,8 +284,6 @@ DEEPSEEK41_KV_KIB_PER_TOK: dict[str, float] = {
 def split_kv_type(kv_type: str) -> tuple[str, str]:
     """Split symmetric ('q8_0') or asymmetric ('q8_0/q4_0') KV spec into (type_k, type_v)."""
     s = str(kv_type or "f8_e4m3").strip().lower()
-    if s == "h_q4_0":
-        return "q4_0", "q4_0"
     if "/" in s:
         tk, tv = s.split("/", 1)
         tk, tv = tk.strip(), tv.strip()
@@ -561,7 +554,7 @@ VALID_INSTANCE_SLOTS: dict[tuple[str, str], tuple[int, ...]] = {
     ("desktop", "__disabled_stock__"): (1, 2, 3, 4, 8),
     ("l4", "__disabled_stock__"): (1, 2, 3, 4, 8),
     ("g4", "__disabled_stock__"): (1, 2, 3, 4, 6, 8),
-    ("desktop", DEFAULT_MODEL_FAMILY): (1, 2, 3, 4, 8),
+    ("desktop", DEFAULT_MODEL_FAMILY): (1, 2, 3),
     ("desktop", "__disabled_legacy__"): (1, 2, 3, 4, 8),
     ("desktop", QWEN4_BASE_MODEL_FAMILY): (1, 2, 3),
     ("desktop", FLASH_NEXT_MODEL_FAMILY): (1,),
@@ -674,12 +667,10 @@ def default_output_limit(window: int, parent_comp: int) -> int:
 
 INFERENCE_ENGINES = {
     "gguf": "Stock llama.cpp",
-    "tesolo-v3": "TESolo v3 (Multi-Slot)",
 }
 DESKTOP_ENGINES = dict(INFERENCE_ENGINES)
 _ALL_KNOWN_ENGINES = {
     **INFERENCE_ENGINES,
-    "tesolo-v2": "TESolo v2 (Legacy)",
     "gguf": "TESolo Stock",
     "transformers-packed": "CPU preview",
     "transformers-mixed": "CPU + GPU preview",
@@ -690,7 +681,7 @@ def engine_fields(preset: dict[str, Any]) -> dict[str, Any]:
     """Serialize inference engine options across Desktop and Colab (warnings only, zero hard blocks)."""
     engine = str(preset.get("inference_engine") or "gguf").strip()
     if engine not in _ALL_KNOWN_ENGINES:
-        raise ValueError("Choose gguf (Stock llama.cpp) or tesolo-v3 (TESolo v3 Multi-Slot).")
+        raise ValueError("Choose gguf (Stock llama.cpp).")
     if engine != "transformers-mixed":
         return dict(inference_engine=engine)
     budget = preset.get("device_budget_mib", 2048)
@@ -738,13 +729,6 @@ def _preset(
     mtp_ubatch: int | None = None,
     tight_rs: bool | None = None,
     llama_dir: str | None = None,
-    teq_preset: str | None = None,
-    v2_gpu_hot_kv_mib: str | None = None,
-    v2_total_cache_tokens: int | None = None,
-    v2_gdn_state_dtype: str | None = None,
-    v2_gdn_rollback_mode: str | None = None,
-    v2_max_batch_size: int | None = None,
-    v2_mtp_nmax: int | None = None,
     aliases: list[str] | None = None,
 ) -> dict[str, Any]:
     mf = normalize_model_family(model_family)
@@ -781,9 +765,6 @@ def _preset(
             .replace("FP8-KV", "Q8-KV")
             .replace("FP8 KV", "Q8 KV")
         )
-    elif eff_eng == "tesolo-v3":
-        eff_kv = normalize_tesolo_v3_kv(kv_type)
-        eff_label = str(label)
     else:
         eff_kv = kv_type
         eff_label = str(label)
@@ -832,20 +813,6 @@ def _preset(
         out["tight_rs"] = bool(tight_rs)
     if llama_dir is not None:
         out["llama_dir"] = str(llama_dir)
-    if teq_preset is not None:
-        out["teq_preset"] = str(teq_preset)
-    if v2_gpu_hot_kv_mib is not None:
-        out["v2_gpu_hot_kv_mib"] = str(v2_gpu_hot_kv_mib)
-    if v2_total_cache_tokens is not None:
-        out["v2_total_cache_tokens"] = int(v2_total_cache_tokens)
-    if v2_gdn_state_dtype is not None:
-        out["v2_gdn_state_dtype"] = str(v2_gdn_state_dtype)
-    if v2_gdn_rollback_mode is not None:
-        out["v2_gdn_rollback_mode"] = str(v2_gdn_rollback_mode)
-    if v2_max_batch_size is not None:
-        out["v2_max_batch_size"] = int(v2_max_batch_size)
-    if v2_mtp_nmax is not None:
-        out["v2_mtp_nmax"] = int(v2_mtp_nmax)
     return out
 
 
@@ -858,25 +825,10 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
 
     # =========================================================================
     # DESKTOP · 16 GB Desktop GPU (15.48 GiB usable VRAM / 31.0 GiB RAM / 448 GB/s / 0 CU)
-    # Valid instance_slots: (1, 2, 3, 4, 8) · TESolo v3 4-bit 1M default + Stock b13358
+    # Valid instance_slots: (1, 2, 3) · Stock b13358
     # =========================================================================
     # --- Desktop · Qwen4 · 1 Instance ---
     P.extend([
-        _preset(
-            id="desktop-legacy-1m-8slot", target="desktop", model_family=mf, instance_slots=1,
-            label="TESolo v3 · quantized 1M (8×128K · v7 · CUDA Graphs + 4-Way)", badge="Default · TESolo v3", tier="balanced",
-            default=True, quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
-            kv_type="h_q4_0", subagents=7, slots=8, parent_comp=108000, child_comp=24000, output_limit=16384,
-            inference_engine="tesolo-v3",
-            teq_preset="1m-8slot-h4",
-            v2_gpu_hot_kv_mib="",
-            v2_total_cache_tokens=1048576,
-            v2_gdn_state_dtype="",
-            v2_gdn_rollback_mode="readonly_base",
-            v2_max_batch_size=8,
-            v2_mtp_nmax=5,
-            aliases=["desktop-stock-quantized", "desktop-1m-8slot", "desktop-quantized", "desktop-tesolo-v3-8slot"],
-        ),
         _preset(
             id="desktop-iq2m-allgpu", target="desktop", model_family=mf, instance_slots=1,
             label="UD-IQ2_M All-GPU (Community · 32K K8/V4 · Stock b13358)",
@@ -899,21 +851,6 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
             mtp_ubatch=8,
             tight_rs=True,
             llama_dir=str(""),
-        ),
-        _preset(
-            id="desktop-quantized-16slot", target="desktop", model_family=mf, instance_slots=1,
-            label="TESolo v3 · 16-Slot (4-bit · 16×128K · 1M Squad)", badge="TESolo v3 · 16-Slot", tier="squad",
-            quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
-            kv_type="h_q4_0", subagents=15, slots=16, parent_comp=108000, child_comp=24000, output_limit=16384,
-            inference_engine="tesolo-v3",
-            teq_preset="1m-16slot-h4",
-            v2_gpu_hot_kv_mib="64",
-            v2_total_cache_tokens=1048576,
-            v2_gdn_state_dtype="q8_0",
-            v2_gdn_rollback_mode="readonly_base",
-            v2_max_batch_size=16,
-            v2_mtp_nmax=3,
-            aliases=["desktop-1m-16slot", "desktop-quantized-squad", "desktop-tesolo-v3-16slot"],
         ),
         _preset(
             id="desktop-balanced", target="desktop", model_family=mf, instance_slots=1,
@@ -946,20 +883,6 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
     # --- Desktop · Qwen4 · 2 Instances ---
     P.extend([
         _preset(
-            id="desktop-q4-i2-quantized", target="desktop", model_family=mf, instance_slots=2,
-            label="2× TESolo v3 · 1M (4-bit · 128K/win · +3 Sub/win)", badge="Default · TESolo v3", tier="balanced",
-            default=True, quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
-            kv_type="h_q4_0", subagents=3, slots=8, parent_comp=108000, child_comp=24000, output_limit=16384,
-            inference_engine="tesolo-v3",
-            teq_preset="1m-8slot-h4",
-            v2_gpu_hot_kv_mib="",
-            v2_total_cache_tokens=1048576,
-            v2_gdn_state_dtype="",
-            v2_gdn_rollback_mode="readonly_base",
-            v2_max_batch_size=8,
-            v2_mtp_nmax=5,
-        ),
-        _preset(
             id="desktop-q4-i2-solo", target="desktop", model_family=mf, instance_slots=2,
             label="2× Legacy IQ2_XS Fast (100% GPU · 48K/win)", badge="2× Legacy", tier="balanced",
             quant="UD-IQ2_XS", engram="cpu", ctx=98304, per_instance_ctx=49152,
@@ -981,20 +904,6 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
     # --- Desktop · Qwen4 · 3 Instances ---
     P.extend([
         _preset(
-            id="desktop-q4-i3-quantized", target="desktop", model_family=mf, instance_slots=3,
-            label="3× TESolo v3 · 1M (4-bit · 128K/win · +1 Sub/win)", badge="Default · TESolo v3", tier="balanced",
-            default=True, quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
-            kv_type="h_q4_0", subagents=1, slots=8, parent_comp=108000, child_comp=24000, output_limit=16384,
-            inference_engine="tesolo-v3",
-            teq_preset="1m-8slot-h4",
-            v2_gpu_hot_kv_mib="",
-            v2_total_cache_tokens=1048576,
-            v2_gdn_state_dtype="",
-            v2_gdn_rollback_mode="readonly_base",
-            v2_max_batch_size=8,
-            v2_mtp_nmax=5,
-        ),
-        _preset(
             id="desktop-q4-i3-solo", target="desktop", model_family=mf, instance_slots=3,
             label="3× Legacy IQ2_XS Fast (100% GPU · 32K/win)", badge="3× Legacy", tier="balanced",
             quant="UD-IQ2_XS", engram="cpu", ctx=98304, per_instance_ctx=32768,
@@ -1011,68 +920,6 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
             label="3× Legacy IQ2_M Hybrid (9L RAM · 48K/win)", badge="3× Hybrid", tier="precision",
             quant="UD-IQ2_M", engram="cpu", ctx=131072, per_instance_ctx=49152,
             kv_type="f8_e4m3", subagents=0, parent_comp=36000, extra_ot=_make_q4_ot(9),
-        ),
-    ])
-    # --- Desktop · Qwen4 · 4 Instances ---
-    P.extend([
-        _preset(
-            id="desktop-q4-i4-quantized", target="desktop", model_family=mf, instance_slots=4,
-            label="4× TESolo v3 · 1M (4-bit · 128K/win · +1 Sub/win)", badge="Default · TESolo v3", tier="balanced",
-            default=True, quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
-            kv_type="h_q4_0", subagents=1, slots=8, parent_comp=108000, child_comp=24000, output_limit=16384,
-            inference_engine="tesolo-v3",
-            teq_preset="1m-8slot-h4",
-            v2_gpu_hot_kv_mib="",
-            v2_total_cache_tokens=1048576,
-            v2_gdn_state_dtype="",
-            v2_gdn_rollback_mode="readonly_base",
-            v2_max_batch_size=8,
-            v2_mtp_nmax=5,
-        ),
-        _preset(
-            id="desktop-q4-i4-quantized-squad", target="desktop", model_family=mf, instance_slots=4,
-            label="4× TESolo v3 Squad (4-bit · 16-Slot · +3 Sub/win)", badge="4× Squad · 16-Slot", tier="squad",
-            quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
-            kv_type="h_q4_0", subagents=3, slots=16, parent_comp=108000, child_comp=24000, output_limit=16384,
-            inference_engine="tesolo-v3",
-            teq_preset="1m-16slot-h4",
-            v2_gpu_hot_kv_mib="64",
-            v2_total_cache_tokens=1048576,
-            v2_gdn_state_dtype="q8_0",
-            v2_gdn_rollback_mode="readonly_base",
-            v2_max_batch_size=16,
-            v2_mtp_nmax=3,
-        ),
-    ])
-    # --- Desktop · Qwen4 · 8 Instances ---
-    P.extend([
-        _preset(
-            id="desktop-q4-i8-quantized", target="desktop", model_family=mf, instance_slots=8,
-            label="8× TESolo v3 · 1M (4-bit · 128K/win · 8 Concurrent)", badge="Default · 8× 128K", tier="balanced",
-            default=True, quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
-            kv_type="h_q4_0", subagents=0, slots=8, parent_comp=108000, output_limit=16384,
-            inference_engine="tesolo-v3",
-            teq_preset="1m-8slot-h4",
-            v2_gpu_hot_kv_mib="",
-            v2_total_cache_tokens=1048576,
-            v2_gdn_state_dtype="",
-            v2_gdn_rollback_mode="readonly_base",
-            v2_max_batch_size=8,
-            v2_mtp_nmax=5,
-        ),
-        _preset(
-            id="desktop-q4-i8-quantized-team", target="desktop", model_family=mf, instance_slots=8,
-            label="8× TESolo v3 Team (4-bit · 16-Slot · +1 Sub/win)", badge="8× Team · 16-Slot", tier="squad",
-            quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
-            kv_type="h_q4_0", subagents=1, slots=16, parent_comp=108000, child_comp=24000, output_limit=16384,
-            inference_engine="tesolo-v3",
-            teq_preset="1m-16slot-h4",
-            v2_gpu_hot_kv_mib="64",
-            v2_total_cache_tokens=1048576,
-            v2_gdn_state_dtype="q8_0",
-            v2_gdn_rollback_mode="readonly_base",
-            v2_max_batch_size=16,
-            v2_mtp_nmax=3,
         ),
     ])
 
@@ -1161,13 +1008,6 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
             label="6-Agent Swarm (2-Bit · 192K q8)", badge="6-Agent 192K", tier="turbo",
             quant="UD-IQ2_XS", engram="cpu", ctx=196608, per_instance_ctx=196608,
             kv_type="q8_0", subagents=6, parent_comp=140000, child_comp=18000,
-        ),
-        _preset(
-            id="l4-tesolo-v3-8slot", target="l4", model_family=mf, instance_slots=1,
-            label="TESolo v3 quantized Swarm (8-Slot · 512K h_q4 · Multi-Slot)", badge="TESolo v3 · GPU-Hot", tier="team",
-            quant="UD-IQ4_XS", engram="cpu", ctx=524288, per_instance_ctx=131072,
-            kv_type="h_q4_0", subagents=7, slots=8, parent_comp=108000, child_comp=24000,
-            inference_engine="tesolo-v3",
         ),
     ])
     # --- L4 · Qwen4 · 2 Instances ---
@@ -1505,14 +1345,6 @@ def _build_qwen4_presets() -> list[dict[str, Any]]:
             quant="UD-Q5_K_XL", engram="gpu", ctx=1048576, per_instance_ctx=262144,
             kv_type="q8_0", subagents=16, parent_comp=208000, child_comp=42000,
             aliases=["g4-swarm-8"],
-        ),
-        _preset(
-            id="g4-tesolo-v3-16slot", target="g4", model_family=mf, instance_slots=1,
-            label="TESolo v3 quantized Big Swarm (16 Agents · 1M h_q4 · Multi-Slot)", badge="TESolo v3 · Turbo", tier="turbo",
-            quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=262144,
-            kv_type="h_q4_0", subagents=16, slots=18, parent_comp=208000, child_comp=42000,
-            inference_engine="tesolo-v3",
-            aliases=["g4-tesolo-v3", "g4-quantized-16slot"],
         ),
         _preset(
             id="g4-full-bf16", target="g4", model_family=mf, instance_slots=1,
@@ -2504,7 +2336,7 @@ def _top_up_seven_presets(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]
     """Ensure every compatible (target, model_family, instance_slots=1) cell has >= 7 distinct presets.
 
     Preserves 100% of existing curated presets, defaults, and aliases; adds tuned distinct
-    archetype presets (e.g. TEQwenQuant on desktop/L4/G4, ultra-context, solo-speed, low-VRAM)
+    archetype presets (e.g. ultra-context, solo-speed, low-VRAM)
     where a cell previously had fewer than 7 quick-start options.
     """
     out = list(catalog)
@@ -2539,66 +2371,7 @@ def _top_up_seven_presets(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]
             cell.append(p)
             out.append(p)
 
-    # 1. TEQwenQuant (qwen4-35b-base): top up desktop (2->7), l4 (1->7), g4 (1->7)
-    for tid in ("desktop", "l4", "g4"):
-        is_dt = tid == "desktop"
-        is_g4 = tid == "g4"
-        _add(tid, "__disabled_legacy__", [
-            _preset(
-                id=f"{tid}-legacy-solo-turbo", target=tid, model_family="__disabled_legacy__", instance_slots=1,
-                label="TESolo v3 · Solo Turbo (256K h_q4_0 · 1-Slot)", badge="Fastest Solo", tier="speed",
-                quant="UD-IQ4_XS", engram="cpu", ctx=262144 if not is_dt else 131072, per_instance_ctx=262144 if not is_dt else 131072,
-                kv_type="h_q4_0", subagents=0, slots=1, parent_comp=204000 if not is_dt else 104000, output_limit=24576,
-                inference_engine="tesolo-v3", teq_preset="stock-quantized",
-            ),
-            _preset(
-                id=f"{tid}-legacy-max-quality-fp16", target=tid, model_family="__disabled_legacy__", instance_slots=1,
-                label="TESolo v3 · Max Quality (FP16 KV · Lossless)", badge="Best Quality", tier="precision",
-                quant="UD-IQ4_XS", engram="cpu", ctx=262144 if is_g4 else (131072 if not is_dt else 65536),
-                per_instance_ctx=262144 if is_g4 else (131072 if not is_dt else 65536),
-                kv_type="fp16", subagents=0, slots=2, parent_comp=204000 if is_g4 else (104000 if not is_dt else 52000),
-                output_limit=24576 if not is_dt else 12288, inference_engine="tesolo-v3",
-            ),
-            _preset(
-                id=f"{tid}-legacy-deep-q8", target=tid, model_family="__disabled_legacy__", instance_slots=1,
-                label="TESolo v3 · Deep Context (Q8_0 KV · 4-Slot)", badge="Deep Context", tier="context",
-                quant="UD-IQ4_XS", engram="cpu", ctx=524288 if not is_dt else 262144,
-                per_instance_ctx=262144 if not is_dt else 131072,
-                kv_type="q8_0", subagents=1, slots=4, parent_comp=192000 if not is_dt else 104000, child_comp=48000 if not is_dt else 24000,
-                output_limit=32768 if not is_dt else 16384, inference_engine="tesolo-v3",
-            ),
-            _preset(
-                id=f"{tid}-legacy-ultra-1m-solo", target=tid, model_family="__disabled_legacy__", instance_slots=1,
-                label="TESolo v3 · Ultra 1M Solo (1M h_q4_0 · 2-Slot)", badge="Max Window", tier="context",
-                quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=1048576,
-                kv_type="h_q4_0", subagents=0, slots=2, parent_comp=786432, output_limit=32768,
-                inference_engine="tesolo-v3",
-            ),
-            _preset(
-                id=f"{tid}-legacy-compact-4slot", target=tid, model_family="__disabled_legacy__", instance_slots=1,
-                label="TESolo v3 · Compact 4-Slot (Q8_0 KV · Low RAM)", badge="Compact", tier="balanced",
-                quant="UD-IQ4_XS", engram="cpu", ctx=131072 if not is_dt else 98304,
-                per_instance_ctx=98304 if not is_dt else 65536,
-                kv_type="q8_0", subagents=3, slots=4, parent_comp=48000, child_comp=16000,
-                output_limit=16384 if not is_dt else 12288, inference_engine="tesolo-v3",
-            ),
-            _preset(
-                id=f"{tid}-legacy-squad-8slot", target=tid, model_family="__disabled_legacy__", instance_slots=1,
-                label="TESolo v3 · Balanced 8-Slot (1M h_q4_0)", badge="8-Slot", tier="balanced",
-                quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
-                kv_type="h_q4_0", subagents=7, slots=8, parent_comp=108000, child_comp=24000,
-                output_limit=16384, inference_engine="tesolo-v3",
-            ),
-            _preset(
-                id=f"{tid}-legacy-swarm-16slot", target=tid, model_family="__disabled_legacy__", instance_slots=1,
-                label="TESolo v3 · 16-Slot Swarm (1M h_q4_0)", badge="Swarm", tier="squad",
-                quant="UD-IQ4_XS", engram="cpu", ctx=1048576, per_instance_ctx=131072,
-                kv_type="h_q4_0", subagents=15, slots=16, parent_comp=108000, child_comp=24000,
-                output_limit=16384, inference_engine="tesolo-v3",
-            ),
-        ])
-
-    # 2. Qwen4 (qwen4-35b & qwen4-35b-base) stock GGUF top-ups per card
+    # 1. Qwen4 (qwen4-35b & qwen4-35b-base) stock GGUF top-ups per card
     q4_extras: dict[str, list[dict[str, Any]]] = {
         "desktop": [
             {"s": "ultra-192k", "label": "Ultra Context 192K (UD-IQ2_XS · Q4_0 KV)", "badge": "Max Window", "tier": "context", "quant": "UD-IQ2_XS", "engram": "cpu", "ctx": 196608, "pctx": 196608, "kv": "q4_0", "sub": 0, "slots": 1, "pc": 156000, "out": 24576},
@@ -2610,6 +2383,8 @@ def _top_up_seven_presets(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]
             {"s": "compact-lowvram", "label": "Compact Low-VRAM (UD-IQ2_XS · 64K Q4_0 · 6L RAM)", "badge": "Compact", "tier": "speed", "quant": "UD-IQ2_XS", "engram": "cpu", "ctx": 65536, "pctx": 49152, "kv": "q4_0", "sub": 1, "slots": 3, "pc": 36000, "cc": 12000, "out": 12288, "ot": _make_q4_ot(6)},
         ],
         "l4": [
+            {"s": "solo-q3-gpu", "label": "Solo 3-Bit XL (100% GPU · 64K Q8_0)", "badge": "Fastest Solo", "tier": "speed", "quant": "UD-Q3_K_XL", "engram": "cpu", "ctx": 65536, "pctx": 65536, "kv": "q8_0", "sub": 0, "slots": 2, "pc": 52000, "out": 16384},
+            {"s": "team-q2kxl", "label": "3-Agent Balanced (UD-Q2_K_XL · 128K Q8_0)", "badge": "Balanced", "tier": "balanced", "quant": "UD-Q2_K_XL", "engram": "cpu", "ctx": 131072, "pctx": 131072, "kv": "q8_0", "sub": 2, "slots": 4, "pc": 96000, "cc": 24000, "out": 24576},
             {"s": "deep-128k", "label": "Deep Context 128K (UD-Q3_K_XL · Q8_0 · 4L RAM)", "badge": "Deep Context", "tier": "context", "quant": "UD-Q3_K_XL", "engram": "cpu", "ctx": 131072, "pctx": 131072, "kv": "q8_0", "sub": 1, "slots": 3, "pc": 96000, "cc": 24000, "out": 24576, "ot": _make_q4_ot(4)},
             {"s": "ultra-384k", "label": "Ultra Context 384K (UD-IQ2_XS · Q4_0 KV)", "badge": "Max Window", "tier": "context", "quant": "UD-IQ2_XS", "engram": "cpu", "ctx": 393216, "pctx": 393216, "kv": "q4_0", "sub": 0, "slots": 2, "pc": 312000, "out": 32768},
             {"s": "max-q4kxl", "label": "Max Quality Hybrid (UD-Q4_K_XL · 32K · 8L RAM)", "badge": "Best Quality", "tier": "precision", "quant": "UD-Q4_K_XL", "engram": "cpu", "ctx": 32768, "pctx": 32768, "kv": "q8_0", "sub": 0, "slots": 2, "pc": 24000, "out": 8192, "ot": _make_q4_ot(8)},
@@ -2852,8 +2627,6 @@ def preset_to_locked_config(preset: dict[str, Any]) -> dict[str, Any]:
     }
     for _opt in (
         "idx_kv_type", "mtp_kv_type", "batch", "ubatch", "mtp_ubatch", "tight_rs", "llama_dir",
-        "teq_preset", "v2_gpu_hot_kv_mib", "v2_total_cache_tokens",
-        "v2_gdn_state_dtype", "v2_gdn_rollback_mode", "v2_max_batch_size", "v2_mtp_nmax",
     ):
         if preset.get(_opt) is not None:
             out[_opt] = preset[_opt]
@@ -2985,22 +2758,10 @@ def estimate_manager_vram_gib(
     tight_rs: bool = False,
     inference_engine: str = "gguf",
 ) -> float:
-    """Exact match to Instance Manager estimate_vram_gib() and unified Desktop/TESolo v3 physics."""
+    """Exact match to Instance Manager estimate_vram_gib() and unified Desktop physics."""
     mf = normalize_model_family(model_family)
     tgt_lc = str(target or "").strip().lower()
     eng = str(inference_engine or "gguf").strip().lower()
-    if eng == "tesolo-v3":
-        t_cap = float(TARGET_BY_ID.get(tgt_lc, {}).get("vram_gib", 15.48))
-        r_cap = float(TARGET_BY_ID.get(tgt_lc, {}).get("ram_gib", 31.0))
-        phys = tesolo_v3_memory_physics(
-            tgt_lc or "desktop",
-            t_cap,
-            r_cap,
-            ctx,
-            slots,
-            kv_type=kv_type,
-        )
-        return float(phys["max_vram_gib"])
     if eng == "gguf":
         kv_type = stock_llama_kv_type(kv_type)
     if tgt_lc == "desktop" and mf in QWEN4_FAMILIES:
@@ -3062,90 +2823,6 @@ def estimate_manager_vram_gib(
 def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
     """Comprehensive VRAM (Manager + TUI peak), Host RAM, KV pool, slot & tok/s estimator."""
     settings = engine_fields(preset)
-    if settings.get("inference_engine", "gguf") == "tesolo-v2":
-        # Estimated high-VRAM local configuration
-        ctx = int(preset["ctx"])
-        windows = max(1, int(preset.get("instance_slots") or 1))
-        slots = int(preset["slots"])
-        depth = str(preset.get("depth", "1"))
-        workers = int(preset.get("subagents") or 0)
-        streams = windows * max(1 + workers, int(depth) if depth.isdigit() else 1)
-        teq_p = str(
-            preset.get("teq_preset")
-            or ("1m-16slot-h4" if slots >= 16 else ("stock-quantized" if slots <= 2 else "1m-8slot-h4"))
-        ).strip().lower()
-        if teq_p == "stock-quantized":
-            vram_mib, hot_mib, solo_tps, agg_tps, deltanet_g, cold_ram_g = 15427.44, 360.0, 74, 105, 0.08, 1.44
-        elif teq_p == "1m-16slot-h4":
-            vram_mib, hot_mib, solo_tps, agg_tps, deltanet_g, cold_ram_g = 15638.32, 64.0, 74, 309, 0.29, 5.63
-        else:
-            vram_mib, hot_mib, solo_tps, agg_tps, deltanet_g, cold_ram_g = 15631.59, 112.0, 74, 222, 0.26, 5.63
-        vram_cap = DESKTOP_VRAM_CAP_GIB
-        max_vram_gib = round(vram_mib / 1024.0, 2)
-        vram_free = round(max(0.0, vram_cap - max_vram_gib), 2)
-        vram_pct = round(100.0 * max_vram_gib / vram_cap, 1)
-        ram_cap = 31.0
-        proc_ram_gib = round(1.8 + cold_ram_g, 2)
-        host_ram_gib = round(proc_ram_gib + 12.0, 2)
-        ram_pct = round(100.0 * host_ram_gib / ram_cap, 1)
-        per_inst_ctx = min(ctx, int(preset.get("per_instance_ctx") or ctx))
-        per_agent_tps = max(5, int(round(agg_tps / max(1, streams))))
-        return dict(
-            **settings,
-            independent=True,
-            target="desktop",
-            model_family=DEFAULT_MODEL_FAMILY,
-            context_scope="slot",
-            ctx_pool=ctx,
-            effective_pool=ctx,
-            per_instance_ctx=per_inst_ctx,
-            instance_slots=windows,
-            backend_slots=slots,
-            min_backend_slots=streams,
-            slots=slots,
-            subagents=workers,
-            active_streams=streams,
-            slots_ok=slots >= streams,
-            ctx_ok=True,
-            offloaded_layers=0,
-            total_layers=40,
-            offload_ram_gib=0.0,
-            kv_gib=round(hot_mib / 1024.0, 2),
-            qsa_indexer_gib=0.32,
-            mtp_vram_gib=0.02,
-            deltanet_gib=deltanet_g,
-            manager_vram_gib=max_vram_gib,
-            manager_vram_pct=vram_pct,
-            tui_max_vram_gib=max_vram_gib,
-            tui_vram_pct=vram_pct,
-            max_vram_gib=max_vram_gib,
-            vram_cap_gib=vram_cap,
-            vram_pct=vram_pct,
-            vram_free_gib=vram_free,
-            proc_ram_gib=proc_ram_gib,
-            host_ram_gib=host_ram_gib,
-            ram_cap_gib=ram_cap,
-            ram_pct=ram_pct,
-            engram_mmap_gib=float(DESKTOP_NATIVE_CONFIG["engram_gib"]),
-            worst_parent_ctx=int(preset.get("parent_comp") or 108000),
-            worst_dynamic_ctx=per_inst_ctx,
-            solo_tps=solo_tps,
-            per_instance_tps=solo_tps,
-            per_agent_tps=per_agent_tps,
-            concurrent_inst_tps=agg_tps,
-            agg_tps=agg_tps,
-            quality_pct=float(DESKTOP_NATIVE_CONFIG["quality_pct"]),
-            cu_low=0.0,
-            cu_high=0.0,
-            cu_per_instance_low=0.0,
-            cu_per_instance_high=0.0,
-            risk_tier="ok",
-            risk_level="safe",
-            hard_oom=False,
-            headline=f"TESolo v2 quantized ({teq_p} · 0L CPU · <=150W)",
-            possible_warnings=[],
-            critical_warnings=[],
-        )
     if settings.get("inference_engine", "gguf") in ("transformers-packed", "transformers-mixed"):
         # No measurements exist for these kernels on the complete Desktop model.
         # Never apply the legacy graph cap, attention cache or throughput projections.
@@ -3184,9 +2861,8 @@ def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
     ctx = int(preset["ctx"])
     per_inst_ctx = int(preset.get("per_instance_ctx") or ctx)
     inference_engine = str(preset.get("inference_engine") or "gguf").strip().lower()
-    is_v3 = (inference_engine == "tesolo-v3")
     raw_kv_type = str(preset["kv_type"])
-    kv_type = normalize_tesolo_v3_kv(raw_kv_type) if is_v3 else (stock_llama_kv_type(raw_kv_type) if inference_engine == "gguf" else raw_kv_type)
+    kv_type = stock_llama_kv_type(raw_kv_type) if inference_engine == "gguf" else raw_kv_type
     inst_slots = max(1, int(preset.get("instance_slots", 1)))
     subagents = max(0, int(preset.get("subagents", 0)))
     depth_str = str(preset.get("depth", "1"))
@@ -3198,154 +2874,127 @@ def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
 
     vram_cap = float(t["vram_gib"])
     ram_cap = float(t["ram_gib"])
-    v3_phys = None
     cache_ram_gib = 0.0
 
     total_layers = 48 if is_fn else 40
-    offloaded = 0 if is_v3 else count_offloaded_moe_layers(extra_ot, n_layers=total_layers)
+    offloaded = count_offloaded_moe_layers(extra_ot, n_layers=total_layers)
     core_gib = float(q["core_gib"])
-    if is_v3:
+    if is_ds41:
         pq_info = None
+        engram_total_gib = float(q["engram_gib"])
+        dense_gib = float(q["dense_gib"])
+        moe_gib = float(q["moe_gib"])
+        offload_ram_gib = round(moe_gib * (offloaded / 40.0), 2) if offloaded > 0 else 0.0
+        eff_use_mtp = False
+        eff_mmap_ple = True
+    elif is_fn:
+        pq_info = FLASH_NEXT_PLE_QUANTS[pq_key]
+        engram_total_gib = float(pq_info["ram_gib"])
+        offload_ram_gib = round(core_gib * (offloaded / 48.0) * 0.91, 2) if offloaded > 0 else 0.0
+        eff_use_mtp = bool(preset.get("use_mtp", tid not in FLASH_NEXT_TIGHT_MTP_SKIP_TARGETS))
+        eff_mmap_ple = bool(preset.get("mmap_ple", tid in FLASH_NEXT_MMAP_PLE_TARGETS))
+    else:
+        pq_info = None
+        engram_total_gib = float(q["engram_gib"])
+        if tid == "desktop":
+            tail_mult = 1.12 if quant.startswith("UD-") else 0.90
+            offload_ram_gib = round(core_gib * (offloaded / 40.0) * tail_mult, 2) if offloaded > 0 else 0.0
+        else:
+            offload_ram_gib = round(core_gib * 0.88 * (offloaded / 40.0), 2) if offloaded > 0 else 0.0
         eff_use_mtp = bool(preset.get("use_mtp", True))
         eff_mmap_ple = False
-        _raw_hot = preset.get("v2_gpu_hot_kv_mib")
-        _hot_override = int(_raw_hot) if (_raw_hot is not None and str(_raw_hot).strip().isdigit()) else None
-        v3_phys = tesolo_v3_memory_physics(
-            tid, vram_cap, ram_cap, ctx, slots, kv_type,
-            include_loras=(mf not in QWEN4_ZERO_LORA_FAMILIES),
-            gpu_hot_kv_mib=_hot_override,
+
+    core_vram_tui = (
+        round(float(q["dense_gib"]) + float(q["moe_gib"]) * (max(0, 40 - offloaded) / 40.0) + (2.0 if offloaded > 0 else 0.0), 2)
+        if is_ds41
+        else max(0.0, core_gib - offload_ram_gib)
+    )
+    engram_vram = engram_total_gib if eff_engram == "gpu" else 0.0
+    engram_ram = engram_total_gib if eff_engram == "cpu" else 0.0
+
+    kv_kib = (
+        DEEPSEEK41_KV_KIB_PER_TOK.get(kv_type, DEEPSEEK41_KV_KIB_PER_TOK["q8_0"]) if is_ds41
+        else (FLASH_NEXT_KV_KIB_PER_TOK[kv_type] if is_fn else qwen4_kv_kib_per_tok(kv_type))
+    )
+    kv_gib = (ctx * kv_kib) / (1024.0 * 1024.0)
+    qsa_indexer_gib = (
+        0.0 if is_ds41
+        else (
+            0.75 * (ctx / 262144.0)
+            if is_fn
+            else (ctx * qwen4_qsa_idx_kib_per_tok(kv_type)) / (1024.0 * 1024.0)
         )
-        engram_total_gib = v3_phys["ple_ram_gib"]
-        offload_ram_gib = 0.0
-        core_vram_tui = v3_phys["slab_gib"]
-        engram_vram = 0.0
-        engram_ram = v3_phys["ple_ram_gib"]
-        kv_gib = v3_phys["gpu_hot_kv_gib"]
-        qsa_indexer_gib = 0.0
-        mtp_vram_gib = 0.0
-        mgr_vram = v3_phys["max_vram_gib"]
-        tui_max_vram = v3_phys["max_vram_gib"]
-        engram_mmap_gib = 0.0
-        engram_ram_resident = v3_phys["ple_ram_gib"]
-        proc_ram_gib = round(v3_phys["host_ram_gib"] - 2.8, 2)
-        host_ram_used = v3_phys["host_ram_gib"]
+    )
+    mtp_vram_gib = 2.60 if (is_fn and eff_use_mtp) else 0.0
+
+    if tid == "desktop" and not is_fn and not is_ds41:
+        _db = estimate_desktop_qwen4_vram(
+            quant,
+            eff_engram,
+            ctx,
+            slots,
+            kv_type,
+            extra_ot=extra_ot,
+            idx_kv_type=preset.get("idx_kv_type"),
+            mtp_kv_type=str(preset.get("mtp_kv_type") or DESKTOP_DEFAULT_MTP_KV_TYPE),
+            batch=int(preset.get("batch") or 2048),
+            ubatch=int(preset.get("ubatch") or 512),
+            tight_rs=bool(preset.get("tight_rs", False)),
+            include_mtp=eff_use_mtp,
+        )
+        offload_ram_gib = _db["offload_ram_gib"]
+        core_vram_tui = _db["core_vram_gib"]
+        kv_gib = _db["kv_gib"]
+        qsa_indexer_gib = _db["qsa_indexer_gib"]
+        mtp_vram_gib = _db["mtp_vram_gib"]
+        mgr_vram = _db["max_vram_gib"]
+        tui_max_vram = _db["max_vram_gib"]
+    elif is_ds41:
+        mgr_vram = estimate_manager_vram_gib(
+            quant, eff_engram, ctx, slots, kv_type,
+            model_family=mf, ple_quant="", extra_ot=extra_ot, target=tid, include_mtp=False,
+        )
+        tui_max_vram = round(core_vram_tui + kv_gib + 3.2 + 0.35 * max(0, slots - 1), 2)
     else:
-        if is_ds41:
-            pq_info = None
-            engram_total_gib = float(q["engram_gib"])
-            dense_gib = float(q["dense_gib"])
-            moe_gib = float(q["moe_gib"])
-            offload_ram_gib = round(moe_gib * (offloaded / 40.0), 2) if offloaded > 0 else 0.0
-            eff_use_mtp = False
-            eff_mmap_ple = True
-        elif is_fn:
-            pq_info = FLASH_NEXT_PLE_QUANTS[pq_key]
-            engram_total_gib = float(pq_info["ram_gib"])
-            offload_ram_gib = round(core_gib * (offloaded / 48.0) * 0.91, 2) if offloaded > 0 else 0.0
-            eff_use_mtp = bool(preset.get("use_mtp", tid not in FLASH_NEXT_TIGHT_MTP_SKIP_TARGETS))
-            eff_mmap_ple = bool(preset.get("mmap_ple", tid in FLASH_NEXT_MMAP_PLE_TARGETS))
-        else:
-            pq_info = None
-            engram_total_gib = float(q["engram_gib"])
-            if tid == "desktop":
-                tail_mult = 1.12 if quant.startswith("UD-") else 0.90
-                offload_ram_gib = round(core_gib * (offloaded / 40.0) * tail_mult, 2) if offloaded > 0 else 0.0
+        if not is_fn:
+            offload_ram_gib = core_gib * 0.88 * offloaded / 40.0
+            core_vram_tui = core_gib - offload_ram_gib
+            mtp_vram_gib = qwen4_draft_vram_gib(ctx, slots) if eff_use_mtp else 0.0
+
+        # Manager VRAM (#16 exact)
+        mgr_vram = estimate_manager_vram_gib(
+            quant, eff_engram, ctx, slots, kv_type,
+            model_family=mf, ple_quant=pq_key, extra_ot=extra_ot, target=tid, include_mtp=eff_use_mtp,
+        )
+
+        # TUI peak-burst VRAM (exact match to instance-manager estimate_resources)
+        if is_fn:
+            deltanet_tui = slots * 0.090
+            if tid == "desktop" and slots == 1 and kv_type == "q8_0":
+                ov_tui = 0.36 + 0.035 * slots + 0.08
             else:
-                offload_ram_gib = round(core_gib * 0.88 * (offloaded / 40.0), 2) if offloaded > 0 else 0.0
-            eff_use_mtp = bool(preset.get("use_mtp", True))
-            eff_mmap_ple = False
-
-        core_vram_tui = (
-            round(float(q["dense_gib"]) + float(q["moe_gib"]) * (max(0, 40 - offloaded) / 40.0) + (2.0 if offloaded > 0 else 0.0), 2)
-            if is_ds41
-            else max(0.0, core_gib - offload_ram_gib)
-        )
-        engram_vram = engram_total_gib if eff_engram == "gpu" else 0.0
-        engram_ram = engram_total_gib if eff_engram == "cpu" else 0.0
-
-        kv_kib = (
-            DEEPSEEK41_KV_KIB_PER_TOK.get(kv_type, DEEPSEEK41_KV_KIB_PER_TOK["q8_0"]) if is_ds41
-            else (FLASH_NEXT_KV_KIB_PER_TOK[kv_type] if is_fn else qwen4_kv_kib_per_tok(kv_type))
-        )
-        kv_gib = (ctx * kv_kib) / (1024.0 * 1024.0)
-        qsa_indexer_gib = (
-            0.0 if is_ds41
-            else (
-                0.75 * (ctx / 262144.0)
-                if is_fn
-                else (ctx * qwen4_qsa_idx_kib_per_tok(kv_type)) / (1024.0 * 1024.0)
-            )
-        )
-        mtp_vram_gib = 2.60 if (is_fn and eff_use_mtp) else 0.0
-
-        if tid == "desktop" and not is_fn and not is_ds41:
-            _db = estimate_desktop_qwen4_vram(
-                quant,
-                eff_engram,
-                ctx,
-                slots,
-                kv_type,
-                extra_ot=extra_ot,
-                idx_kv_type=preset.get("idx_kv_type"),
-                mtp_kv_type=str(preset.get("mtp_kv_type") or DESKTOP_DEFAULT_MTP_KV_TYPE),
-                batch=int(preset.get("batch") or 2048),
-                ubatch=int(preset.get("ubatch") or 512),
-                tight_rs=bool(preset.get("tight_rs", False)),
-                include_mtp=eff_use_mtp,
-            )
-            offload_ram_gib = _db["offload_ram_gib"]
-            core_vram_tui = _db["core_vram_gib"]
-            kv_gib = _db["kv_gib"]
-            qsa_indexer_gib = _db["qsa_indexer_gib"]
-            mtp_vram_gib = _db["mtp_vram_gib"]
-            mgr_vram = _db["max_vram_gib"]
-            tui_max_vram = _db["max_vram_gib"]
-        elif is_ds41:
-            mgr_vram = estimate_manager_vram_gib(
-                quant, eff_engram, ctx, slots, kv_type,
-                model_family=mf, ple_quant="", extra_ot=extra_ot, target=tid, include_mtp=False,
-            )
-            tui_max_vram = round(core_vram_tui + kv_gib + 3.2 + 0.35 * max(0, slots - 1), 2)
+                ov_tui = 1.15 + 0.040 * min(slots, 32) + (0.25 if slots <= 8 else 0.45)
+            ws_tui = long_context_workspace_gib(tid, ctx, slots, is_flash_next=True)
+            tui_max_vram = round(core_vram_tui + engram_vram + mtp_vram_gib + kv_gib + qsa_indexer_gib + deltanet_tui + ov_tui + ws_tui, 2)
         else:
-            if not is_fn:
-                offload_ram_gib = core_gib * 0.88 * offloaded / 40.0
-                core_vram_tui = core_gib - offload_ram_gib
-                mtp_vram_gib = qwen4_draft_vram_gib(ctx, slots) if eff_use_mtp else 0.0
+            n_seq_tgt = qwen4_tgt_n_seq(tid, slots, include_mtp=eff_use_mtp)
+            deltanet_tui = n_seq_tgt * 0.060
+            ov_tui = g4_qwen4_overhead_gib(slots)
+            ws_tui = long_context_workspace_gib(tid, ctx, slots, include_mtp=eff_use_mtp)
+            tui_max_vram = round(core_vram_tui + engram_vram + mtp_vram_gib + kv_gib + qsa_indexer_gib + deltanet_tui + ov_tui + ws_tui, 2)
 
-            # Manager VRAM (#16 exact)
-            mgr_vram = estimate_manager_vram_gib(
-                quant, eff_engram, ctx, slots, kv_type,
-                model_family=mf, ple_quant=pq_key, extra_ot=extra_ot, target=tid, include_mtp=eff_use_mtp,
-            )
-
-            # TUI peak-burst VRAM (exact match to instance-manager estimate_resources)
-            if is_fn:
-                deltanet_tui = slots * 0.090
-                if tid == "desktop" and slots == 1 and kv_type == "q8_0":
-                    ov_tui = 0.36 + 0.035 * slots + 0.08
-                else:
-                    ov_tui = 1.15 + 0.040 * min(slots, 32) + (0.25 if slots <= 8 else 0.45)
-                ws_tui = long_context_workspace_gib(tid, ctx, slots, is_flash_next=True)
-                tui_max_vram = round(core_vram_tui + engram_vram + mtp_vram_gib + kv_gib + qsa_indexer_gib + deltanet_tui + ov_tui + ws_tui, 2)
-            else:
-                n_seq_tgt = qwen4_tgt_n_seq(tid, slots, include_mtp=eff_use_mtp)
-                deltanet_tui = n_seq_tgt * 0.060
-                ov_tui = g4_qwen4_overhead_gib(slots)
-                ws_tui = long_context_workspace_gib(tid, ctx, slots, include_mtp=eff_use_mtp)
-                tui_max_vram = round(core_vram_tui + engram_vram + mtp_vram_gib + kv_gib + qsa_indexer_gib + deltanet_tui + ov_tui + ws_tui, 2)
-
-        # Host RAM (includes dynamic --cache-ram on multi-slot Stock llama.cpp)
-        engram_mmap_gib = engram_ram if eff_mmap_ple else 0.0
-        engram_ram_resident = 16.0 if is_ds41 else (0.50 if eff_mmap_ple else engram_ram)
-        base_ram = engram_ram_resident + offload_ram_gib + ((0.12 if is_ds41 else (0.10 if is_fn else 0.08)) * slots)
-        cache_ram_gib = (
-            0.0 if is_ds41
-            else colab_dynamic_cache_ram_gib(
-                tid, ram_cap, slots, is_flash_next=is_fn, ple_quant=pq_key, base_ram_gib=base_ram + 2.8,
-            )
+    # Host RAM (includes dynamic --cache-ram on multi-slot Stock llama.cpp)
+    engram_mmap_gib = engram_ram if eff_mmap_ple else 0.0
+    engram_ram_resident = 16.0 if is_ds41 else (0.50 if eff_mmap_ple else engram_ram)
+    base_ram = engram_ram_resident + offload_ram_gib + ((0.12 if is_ds41 else (0.10 if is_fn else 0.08)) * slots)
+    cache_ram_gib = (
+        0.0 if is_ds41
+        else colab_dynamic_cache_ram_gib(
+            tid, ram_cap, slots, is_flash_next=is_fn, ple_quant=pq_key, base_ram_gib=base_ram + 2.8,
         )
-        proc_ram_gib = round(base_ram + cache_ram_gib, 2)
-        host_ram_used = round(2.8 + proc_ram_gib, 1)
+    )
+    proc_ram_gib = round(base_ram + cache_ram_gib, 2)
+    host_ram_used = round(2.8 + proc_ram_gib, 1)
 
     mgr_vram_pct = round((mgr_vram / vram_cap) * 100.0, 1)
     tui_vram_pct = round((tui_max_vram / vram_cap) * 100.0, 1)
@@ -3357,11 +3006,8 @@ def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
     # Slot & KV pool invariant math
     streams_per_inst = max(1 + subagents, depth_int)
     min_backend_slots = (
-        inst_slots * streams_per_inst if is_v3
-        else (
-            1 if (tid == "desktop" and inst_slots == 1 and subagents == 0 and depth_int == 1)
-            else inst_slots * streams_per_inst + 1
-        )
+        1 if (tid == "desktop" and inst_slots == 1 and subagents == 0 and depth_int == 1)
+        else inst_slots * streams_per_inst + 1
     )
     slots_ok = slots >= min_backend_slots
     total_active_streams = inst_slots * (1 + subagents)
@@ -3373,29 +3019,19 @@ def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
     )
     ctx_ok = (per_inst_ctx <= ctx) and (parent_comp <= per_inst_ctx) and (worst_parent_ctx <= ctx) and (worst_dynamic_ctx <= ctx)
 
-    # Engine-calibrated honest throughput (Stock llama.cpp vs TESolo v3)
-    if is_v3 and v3_phys is not None:
-        tp = estimate_tesolo_v3_throughput(
-            tid,
-            float(t["bw_gbs"]),
-            active_streams=total_active_streams,
-            inst_slots=inst_slots,
-            hot_ratio=float(v3_phys["hot_ratio"]),
-            ctx=ctx,
-        )
-    else:
-        tp = estimate_stock_llama_throughput(
-            tid,
-            float(t["bw_gbs"]),
-            float(q["active_gb"]),
-            engram=eff_engram,
-            offloaded_layers=offloaded,
-            use_mtp=eff_use_mtp,
-            active_streams=total_active_streams,
-            inst_slots=inst_slots,
-            is_flash_next=is_fn,
-            is_deepseek41=is_ds41,
-        )
+    # Engine-calibrated honest throughput (stock llama.cpp)
+    tp = estimate_stock_llama_throughput(
+        tid,
+        float(t["bw_gbs"]),
+        float(q["active_gb"]),
+        engram=eff_engram,
+        offloaded_layers=offloaded,
+        use_mtp=eff_use_mtp,
+        active_streams=total_active_streams,
+        inst_slots=inst_slots,
+        is_flash_next=is_fn,
+        is_deepseek41=is_ds41,
+    )
     solo_tps = tp["solo_tps"]
     agg_tps = tp["agg_tps"]
     peak_agg_tps = int(tp.get("peak_agg_tps", agg_tps))
@@ -3403,7 +3039,7 @@ def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
     per_instance_tps = tp["concurrent_inst_tps"]
 
     kv_qual_delta = (
-        -0.8 if kv_type in ("q4_0", "h_q4_0")
+        -0.8 if kv_type == "q4_0"
         else (-0.15 if kv_type == "q8_0/q4_0" else (-0.1 if kv_type == "q8_0" else (-0.05 if kv_type == "f8_e4m3" else 0.0)))
     )
     ple_qual_delta = float(pq_info["quality_delta"]) if pq_info is not None else 0.0
@@ -3418,10 +3054,7 @@ def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
     warnings: list[dict[str, Any]] = []
     advisories: list[dict[str, Any]] = []
     engine_behavior = "safe"
-    if is_v3 and tid not in TESOLO_V3_SUPPORTED_TARGETS:
-        warnings.append({"code": "TESOLO_V3_ARCH_UNSUPPORTED", "severity": "danger", "message": f"TESolo v3 requires Ada/Blackwell (Desktop, L4, G4); {tid} is incompatible."})
-        engine_behavior = "likely_oom"
-    elif worst_vram > vram_cap:
+    if worst_vram > vram_cap:
         warnings.append({"code": "VRAM_OOM_CRASH", "severity": "danger", "message": f"CUDA OOM crash likely ({inference_engine}): ~{worst_vram:.2f}/{vram_cap:.2f} GiB VRAM (+{worst_vram - vram_cap:.2f} GiB over)."})
         engine_behavior = "likely_oom"
     else:
@@ -3441,28 +3074,12 @@ def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
     elif ram_pct >= 88.0:
         warnings.append({"code": "HOST_RAM_HIGH", "severity": "warn", "message": f"High host CPU RAM: ~{host_ram_used:.1f}/{ram_cap:.1f} GiB ({ram_pct:.0f}%)."})
 
-    if is_v3 and v3_phys is not None and v3_phys["spills_to_cpu"]:
-        sev = "warn" if v3_phys["hot_ratio"] < 0.35 else "info"
-        warnings.append({"code": "TESOLO_V3_COLD_KV_SPILL", "severity": sev, "message": f"TESolo v3 paged KV spans GPU ({v3_phys['gpu_hot_kv_gib']:.2f}G hot) + CPU RAM ({v3_phys['cold_kv_gib']:.2f}G cold)."})
     if tp.get("agg_drops_from_peak"):
         warnings.append({"code": "AGG_TPS_DROP", "severity": "warn", "message": f"Aggregate throughput drops at {total_active_streams} streams (~{agg_tps} vs ~{peak_agg_tps} tok/s peak)."})
     if output_limit >= per_inst_ctx:
         warnings.append({"code": "INVALID_TOKEN_LIMITS", "severity": "danger", "message": f"Reply limit ({output_limit}) >= window context ({per_inst_ctx})."})
     if tid != "desktop" and idle_timeout == 0:
         advisories.append({"code": "IDLE_AUTO_STOP_OFF", "message": "Idle auto-stop is OFF (default is 15 min on Colab/cloud)."})
-
-    teq_advisory: dict[str, Any] | None = None
-    if not is_v3 and mf in QWEN4_FAMILIES and tid in TESOLO_V3_SUPPORTED_TARGETS and engine_behavior in ("likely_oom", "tight"):
-        teq_p = tesolo_v3_memory_physics(tid, vram_cap, ram_cap, min(ctx, 1048576), max(slots, 8), "h_q4_0", include_loras=(mf == DEFAULT_MODEL_FAMILY))
-        if teq_p["max_vram_gib"] <= vram_cap and teq_p["host_ram_gib"] <= ram_cap:
-            teq_advisory = {
-                "recommended_model": "__disabled_legacy__",
-                "engine": "tesolo-v3",
-                "vram_peak_gib": teq_p["max_vram_gib"],
-                "vram_cap_gib": vram_cap,
-                "message": f"Fits as TEQwenQuant (TESolo v3): ~{teq_p['max_vram_gib']:.2f}/{vram_cap:.2f} GiB VRAM.",
-            }
-            advisories.append({"code": "GGUF_FITS_AS_TEQ", "message": teq_advisory["message"], "teq": teq_advisory})
 
     fit_level = "danger" if any(w["severity"] == "danger" for w in warnings) else ("warn" if any(w["severity"] == "warn" for w in warnings) else "ok")
     confirm_word = ("RENT UNSAFE" if tid != "desktop" else "CONFIRM OVERRIDE") if fit_level == "danger" else "LAUNCH"
@@ -3483,11 +3100,11 @@ def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
         "kv_gib": round(kv_gib, 2),
         "qsa_indexer_gib": round(qsa_indexer_gib, 2),
         "mtp_vram_gib": round(mtp_vram_gib, 2),
-        "deltanet_gib": v3_phys["deltanet_gib"] if v3_phys is not None else (0.0 if is_ds41 else round(slots * (0.12 if is_fn else 0.06), 2)),
+        "deltanet_gib": 0.0 if is_ds41 else round(slots * (0.12 if is_fn else 0.06), 2),
         "cache_ram_gib": round(cache_ram_gib, 2),
-        "gpu_hot_kv_gib": v3_phys["gpu_hot_kv_gib"] if v3_phys is not None else round(kv_gib, 2),
-        "cold_kv_gib": v3_phys["cold_kv_gib"] if v3_phys is not None else 0.0,
-        "spills_to_cpu": bool(v3_phys["spills_to_cpu"]) if v3_phys is not None else False,
+        "gpu_hot_kv_gib": round(kv_gib, 2),
+        "cold_kv_gib": 0.0,
+        "spills_to_cpu": False,
         "manager_vram_gib": mgr_vram,
         "manager_vram_pct": mgr_vram_pct,
         "tui_max_vram_gib": tui_max_vram,
@@ -3525,7 +3142,6 @@ def estimate_preset_resources(preset: dict[str, Any]) -> dict[str, Any]:
         "confirm_word": confirm_word,
         "warnings": warnings,
         "advisories": advisories,
-        "teq_advisory": teq_advisory,
     }
 
 
