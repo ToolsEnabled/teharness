@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { operatorMcp, disabledDotArgs, codexMcpArgs, acpMcpServers, provisionAgyMcp, provisionAgyHooks } from './operator-mcp.mjs';
+import { operatorMcp, disabledExcludedMcpArgs, codexMcpArgs, acpMcpServers, provisionAgyMcp, provisionAgyHooks } from './operator-mcp.mjs';
 import {
   AGY_SCHEDULE_HOOK_ENTRY_NAME,
   buildAgyScheduleHooksObject,
@@ -405,7 +405,7 @@ function buildLocalLaunchSpec(provider, opts = {}) {
 
   if (provider === 'codex') {
     const env = { ...baseEnv };
-    const dotDisabledArgs = disabledDotArgs(env);
+    const excludedMcpArgs = disabledExcludedMcpArgs(env);
     const apiOnlyArgs = apiOnly
       ? [
           '-c', 'project_doc_max_bytes=0',
@@ -429,7 +429,7 @@ function buildLocalLaunchSpec(provider, opts = {}) {
       protocol: 'json-rpc',
       apiOnly,
       command: resolveDriverCommand('codex', opts, env),
-      args: [...dotDisabledArgs, ...apiOnlyArgs, ...(connectors ? codexMcpArgs(connectors, env, {
+      args: [...excludedMcpArgs, ...apiOnlyArgs, ...(connectors ? codexMcpArgs(connectors, env, {
         // Read keeps to the TESolo server, which refuses edits and commands itself in Read.
         approveTools: apiOnly ? (name) => (mode === 'READ' ? name === 'tesolo' : opts.actPermission === 'full') : null,
       }) : []), ...subagentArgs, ...(Array.isArray(opts.args) ? opts.args : ['app-server'])],
@@ -2882,6 +2882,9 @@ export function createCliDriver(provider, opts = {}) {
       let exited = true;
       if (child) {
         const proc = child;
+        const hasExited = () => Number.isInteger(proc.exitCode)
+          || (typeof proc.signalCode === 'string' && proc.signalCode.length > 0);
+        let settleExit = null;
         const wait = waitForExit
           ? new Promise((resolve) => {
               let exitSeenTimer = null;
@@ -2902,8 +2905,7 @@ export function createCliDriver(provider, opts = {}) {
                 }, 800);
                 exitSeenTimer.unref?.();
               };
-              const hasExited = () => Number.isInteger(proc.exitCode)
-                || (typeof proc.signalCode === 'string' && proc.signalCode.length > 0);
+              settleExit = onExit;
               const timer = setTimeout(() => done(hasExited()), 2500);
               if (hasExited()) {
                 onExit();
@@ -2915,6 +2917,7 @@ export function createCliDriver(provider, opts = {}) {
           : null;
         try { child.stdin?.end(); } catch {}
         killTree(child, { graceMs: 1500 });
+        if (settleExit && hasExited()) settleExit();
         child = null;
         if (wait) exited = await wait;
       }

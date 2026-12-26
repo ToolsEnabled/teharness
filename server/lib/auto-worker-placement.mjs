@@ -6,7 +6,7 @@
  * so workers automatically offload to idle connected workstations (e.g. Windows `win32`,
  * macOS `darwin`, or Linux peers with `allowWorkers: true`) instead of hard-pinning to
  * `local`, while strictly excluding viewer-only devices (`allowWorkers: false`),
- * `microvm-luks2` confined workspaces (`teharness:D405`), offline peers, disallowed
+ * `microvm-luks2` confined workspaces, offline peers, disallowed
  * workspaces/folders, and incompatible providers or platforms.
  */
 import fleetPlacementModule from '../vendor/fleet/runtime/src/lib/fleet-placement.js';
@@ -170,7 +170,7 @@ export function classifyTaskLocality({
   const hasSpecificRepoSubfolder = Boolean(
     cleanFolder
     && (
-      // Explicit subfolder deeper than a generic root (/home/user/Work/<repo> or C:\Users\u\Work\<repo>)
+      // Explicit subfolder deeper than a generic root (/home/user/Work/<repo> or C:\Users\user\Work\<repo>)
       /^\/(?:home|Users)\/[^/]+\/[^/]+\/[^/]+/.test(cleanFolder.replace(/\\/g, '/'))
       || /^[A-Za-z]:\/Users\/[^/]+\/[^/]+\/[^/]+/i.test(cleanFolder.replace(/\\/g, '/'))
       || /^\/(?:opt|srv|var)\/[^/]+/.test(cleanFolder.replace(/\\/g, '/'))
@@ -1385,7 +1385,7 @@ export function selectAutoWorkerComputer({
  * Selects the best workspace computer for a new direct lead, honoring Launch Capacity
  * limits (`maxCpuPercent`, `maxLoadPerCore`, `maxConcurrentClis`, memory) even when Fleet is Off,
  * incorporating repo/OS locality, mirror warmth, Linux Runtime VM readiness, and boomerang
- * remote-to-hub backpressure, while strictly confining `microvm-luks2` workspaces to `local` (`teharness:D405`).
+ * remote-to-hub backpressure, while strictly confining `microvm-luks2` workspaces to `local`.
  */
 export function selectAutoLeadComputer({
   candidates = [],

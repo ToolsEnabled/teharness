@@ -4,7 +4,7 @@
  * Strictly enforces:
  *   1. Real measured savings only accrue from confirmed live TECI API responses in `live-cli` mode.
  *      Preview / simulated turns NEVER inflate real dollars, token counts, or offload ratios.
- *   2. Global `n` (`teciNodes`) is strictly 0n whenever TECI API is off (D275).
+ *   2. Global `n` (`teciNodes`) is strictly 0n whenever TECI API is off.
  *   3. Context-digest savings are valued strictly at avoided frontier INPUT tokens
  *      (`max(0, originalTokens - compressedTokens)`), never double-counted.
  *   4. Fallbacks and escalations record $0.00 saved and 0 frontier tokens saved.

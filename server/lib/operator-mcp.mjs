@@ -20,16 +20,8 @@ export function isExcludedOperatorServer(name, env = process.env) {
   return denied.has(String(name || '').toLowerCase());
 }
 
-// Owner-private safeguard: Dot Access is never exposed to agent profiles, even without TEHARNESS_EXCLUDED_MCPS.
-export function isDotRegistration(name, entry) {
-  if (/^dot[-_]access$/i.test(name)) return true;
-  const argv = [entry?.command, ...(Array.isArray(entry?.args) ? entry.args : [])];
-  return argv.some(arg => typeof arg === 'string' &&
-    /^(?:dot-access(?:-call|-for-dot|[.]mjs)?)(?:[.]exe|[.]cmd)?$/i.test(path.win32.basename(arg)));
-}
-
 export function agentServers(servers, env = process.env) {
-  return Object.fromEntries(Object.entries(servers).filter(([name, row]) => !isDotRegistration(name, row) && !isExcludedOperatorServer(name, env)));
+  return Object.fromEntries(Object.entries(servers).filter(([name]) => !isExcludedOperatorServer(name, env)));
 }
 
 function filteredFile(source, config) {
@@ -132,7 +124,7 @@ export function operatorMcp(opts = {}) {
 
 // Only override registrations already present in the native profile. A partial
 // override on an absent server creates an invalid transport in Codex.
-export function disabledDotArgs(env) {
+export function disabledExcludedMcpArgs(env) {
   const profile = env.CODEX_HOME || path.join(env.HOME || os.homedir(), '.codex');
   let text;
   try {
@@ -142,9 +134,6 @@ export function disabledDotArgs(env) {
     throw error;
   }
   const registrations = new Set();
-  for (const match of text.matchAll(/^\s*\[\s*mcp_servers\s*\.\s*(?:"(dot[-_]access)"|'(dot[-_]access)'|(dot[-_]access))\s*(?:\.|\])/gmi)) {
-    registrations.add(match[1] || match[2] || match[3]);
-  }
   for (const match of text.matchAll(/^\s*\[\s*mcp_servers\s*\.\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([A-Za-z0-9_-]+))\s*(?:\.|\])/gm)) {
     const candidate = match[1] || match[2] || match[3];
     if (candidate && isExcludedOperatorServer(candidate, env)) {
@@ -373,7 +362,7 @@ export function provisionAgyHooks(hooks, env = process.env, entryName = 'teharne
     const nextStr = JSON.stringify(hooks);
     const prevStr = JSON.stringify(doc[entryName] || '');
     if (/[/\\]Work[/\\]teharness-[^"'\\/]+[/\\]/.test(nextStr)
-      && prevStr.includes('teharness-live') && !/[/\\]Work[/\\]teharness-/.test(prevStr)) {
+      && /[/\\]releases[/\\]/.test(prevStr) && !/[/\\]Work[/\\]teharness-/.test(prevStr)) {
       return;
     }
 

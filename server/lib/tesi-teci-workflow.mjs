@@ -3,7 +3,7 @@
  * for the open-core TE orchestrator (`tesi-orchestrator.mjs`) + Hosted TECI API.
  *
  * Strictly public open-core HTTP API client orchestration (`https://toolsenabled.ai/api/v1/teci`):
- *   1. Enforces D275 (`0n` — zero TECI API calls) whenever TECI API is disabled or `teciNodes <= 0`.
+ *   1. Enforces `0n` (zero TECI API calls) whenever TECI API is disabled or `teciNodes <= 0`.
  *   2. Reserves the user's frontier subscription tokens strictly for high-leverage planning,
  *      subtle multi-file reasoning, and final integration while routing bounded read/search/
  *      inspect/lint/digest/draft/verify sub-tasks across up to `n` concurrent TECI nodes.
@@ -1185,7 +1185,7 @@ export async function executeTesiTeciWorkflow({
 
 /**
  * Create the standardized hook bundle for `tesi-orchestrator.mjs`'s `registerTesiTeciHooks(hooks)`.
- * Every hook strictly respects D275 (0n no-op when TECI API is off) and fails closed cleanly.
+ * Every hook strictly respects `0n` no-op when TECI API is off and fails closed cleanly.
  */
 export function createTesiTeciHooks(defaults = {}) {
   return {

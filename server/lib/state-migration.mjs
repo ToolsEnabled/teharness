@@ -6,7 +6,7 @@ import { claimStateDirectory } from './state-directory-owner.mjs';
 import { resolveRealPathOrAncestor } from './safety-guard.mjs';
 
 const receiptName = '.teharness-state-migration.json';
-const ISOLATED_SEAT_HOME_RE = /[\\/](?:\.local[\\/]share[\\/](?:surface-terminal|telogins|teharness)[\\/]homes|\.telogins[\\/](?:accounts|seats))(?:[\\/]|$)/;
+const ISOLATED_SEAT_HOME_RE = /[\\/](?:\.local[\\/]share[\\/](?:telogins|teharness)[\\/]homes|\.telogins[\\/](?:accounts|seats))(?:[\\/]|$)/;
 
 export function isIsolatedSeatPath(rawPath) {
   return typeof rawPath === 'string' && ISOLATED_SEAT_HOME_RE.test(rawPath.trim());

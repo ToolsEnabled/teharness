@@ -1,10 +1,9 @@
 /**
- * switchboard-host.mjs — Thin host bridge between TEHarness TE Orch windows and an
- * existing private Switchboard product tree (`src/turn-adapter.mjs` + `vendor/switchboard/`).
+ * external-adapter.mjs — Optional host bridge between TEHarness TE Orch windows and an
+ * externally installed orchestrator adapter (`src/turn-adapter.mjs`).
  *
- * Strictly NO g(x), m(x), r(x), or pool logic lives here (per global:D182, tegpu-business:D148,
- * and teharness:D340 / te-releases:D83). If no private Switchboard tree is configured on the
- * host, this bridge fails open cleanly (`enabled: false`).
+ * Strictly zero closed orchestration logic lives here. When no external adapter directory
+ * is configured on the host, this bridge fails open cleanly (`enabled: false`).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -33,29 +32,28 @@ function writeJsonAtomic(filePath, value, mode = 0o600) {
   fs.renameSync(tmp, filePath);
 }
 
-export function resolveSwitchboardProductDir({ productDir = null, stateDir = null, env = process.env } = {}) {
+export function resolveExternalOrchAdapterDir({ adapterDir = null, stateDir = null, env = process.env } = {}) {
   const candidates = [
-    productDir,
-    env?.TEHARNESS_SWITCHBOARD_PRODUCT_DIR,
-    stateDir ? path.join(stateDir, 'te-orch-switchboard') : null,
+    adapterDir,
+    env?.TEHARNESS_ORCH_ADAPTER_DIR,
+    stateDir ? path.join(stateDir, 'te-orch-adapter') : null,
   ].filter((p) => typeof p === 'string' && p.trim());
   for (const cand of candidates) {
     const abs = path.resolve(cand.trim());
     const turnAdapter = path.join(abs, 'src', 'turn-adapter.mjs');
-    const poolMod = path.join(abs, 'vendor', 'switchboard', 'lib', 'pool.mjs');
-    if (fs.existsSync(turnAdapter) && fs.existsSync(poolMod)) {
+    if (fs.existsSync(turnAdapter)) {
       return abs;
     }
   }
   return null;
 }
 
-export function readRealPoolSnapshot(poolRoot, conversationId) {
+export function readExternalPoolSnapshot(poolRoot, conversationId) {
   if (!poolRoot || !conversationId) return null;
-  const convDir = path.join(poolRoot, 'switchboard-state', conversationId);
+  const convDir = path.join(poolRoot, 'adapter-state', conversationId);
   const poolJson = readJsonSafe(path.join(convDir, 'pool.json'));
-  const magicJson = readJsonSafe(path.join(convDir, 'magic-box.json'));
-  if (!poolJson && !magicJson) return null;
+  const intakeJson = readJsonSafe(path.join(convDir, 'magic-box.json'));
+  if (!poolJson && !intakeJson) return null;
   const rawLeads = Array.isArray(poolJson?.leads)
     ? poolJson.leads
     : (poolJson?.leads && typeof poolJson.leads === 'object'
@@ -72,20 +70,20 @@ export function readRealPoolSnapshot(poolRoot, conversationId) {
       turns: Number(l.turns || 0),
     }))
     .filter((l) => l.name);
-  const magicEntries = Array.isArray(magicJson?.entries) ? magicJson.entries : [];
+  const entries = Array.isArray(intakeJson?.entries) ? intakeJson.entries : [];
   return {
-    source: 'switchboard-pool',
-    updatedAt: magicJson?.updatedAt || poolJson?.updatedAt || new Date().toISOString(),
+    source: 'external-orch-pool',
+    updatedAt: intakeJson?.updatedAt || poolJson?.updatedAt || new Date().toISOString(),
     activeLeads,
     activeCount: activeLeads.length,
     busyCount: activeLeads.filter((l) => l.busy).length,
-    magicEntries: magicEntries.length,
+    magicEntries: entries.length,
   };
 }
 
-export function createTeOrchSwitchboardHost({
+export function createTeOrchExternalAdapter({
   stateDir,
-  productDir = null,
+  adapterDir = null,
   fleetCli = null,
   getFleetCli = null,
   fleetRoot = null,
@@ -95,18 +93,22 @@ export function createTeOrchSwitchboardHost({
   startupResume = true,
   env = process.env,
 } = {}) {
-  const resolvedProductDir = resolveSwitchboardProductDir({ productDir, stateDir, env });
+  const resolvedAdapterDir = resolveExternalOrchAdapterDir({ adapterDir, stateDir, env });
   const adapters = new Map();
   let modulesPromise = null;
 
-  async function loadProductModules() {
-    if (!resolvedProductDir) return null;
+  async function loadAdapterModules() {
+    if (!resolvedAdapterDir) return null;
     if (!modulesPromise) {
       modulesPromise = (async () => {
-        const turnMod = await import(pathToFileURL(path.join(resolvedProductDir, 'src', 'turn-adapter.mjs')).href);
-        const chatMod = await import(pathToFileURL(path.join(resolvedProductDir, 'src', 'chat.mjs')).href);
+        const turnMod = await import(pathToFileURL(path.join(resolvedAdapterDir, 'src', 'turn-adapter.mjs')).href);
+        let chatMod = {};
+        const chatPath = path.join(resolvedAdapterDir, 'src', 'chat.mjs');
+        if (fs.existsSync(chatPath)) {
+          chatMod = await import(pathToFileURL(chatPath).href);
+        }
         if (typeof turnMod.createAdapter !== 'function') {
-          throw new Error('Switchboard turn-adapter.mjs does not export createAdapter');
+          throw new Error('External orchestrator turn-adapter.mjs does not export createAdapter');
         }
         return {
           createAdapter: turnMod.createAdapter,
@@ -156,11 +158,11 @@ export function createTeOrchSwitchboardHost({
     return ensureIsolatedWorkspaceKnowledge(kbDir, { workspaceName: 'TE Orch Pool', sync: 'off', interior: 'allow' });
   }
 
-  function ensureSwitchboardConfig(lead, { poolRoot, workspace, knowledgeConfig = null }) {
-    const sbStateDir = path.join(poolRoot, 'switchboard-state');
+  function ensureAdapterConfig(lead, { poolRoot, workspace, knowledgeConfig = null }) {
+    const adapterStateDir = path.join(poolRoot, 'adapter-state');
     const notesDir = path.join(poolRoot, 'leads');
-    const configPath = path.join(poolRoot, 'switchboard.json');
-    for (const d of [poolRoot, sbStateDir, notesDir, path.join(poolRoot, 'histories')]) {
+    const configPath = path.join(poolRoot, 'adapter.json');
+    for (const d of [poolRoot, adapterStateDir, notesDir, path.join(poolRoot, 'histories')]) {
       fs.mkdirSync(d, { recursive: true, mode: 0o700 });
     }
     const routerNotes = path.join(notesDir, 'router.md');
@@ -174,7 +176,7 @@ export function createTeOrchSwitchboardHost({
     const dynamicFleetCli = typeof getFleetCli === 'function' ? getFleetCli() : (typeof fleetCli === 'function' ? fleetCli() : fleetCli);
     const resolvedFleetCli = dynamicFleetCli && fs.existsSync(dynamicFleetCli)
       ? dynamicFleetCli
-      : path.join(resolvedProductDir, 'vendor', 'fleet', 'runtime', 'bin', 'fleetV6.js');
+      : path.join(resolvedAdapterDir, 'vendor', 'fleet', 'runtime', 'bin', 'fleetV6.js');
     let effectiveFleetRoot = null;
     if (fleetRoot) {
       const targetRoot = path.resolve(fleetRoot);
@@ -182,11 +184,9 @@ export function createTeOrchSwitchboardHost({
       if (localFleetPath !== targetRoot) {
         try {
           const st = fs.lstatSync(localFleetPath);
-          if (st.isSymbolicLink()) {
-            if (fs.readlinkSync(localFleetPath) !== targetRoot) {
-              fs.unlinkSync(localFleetPath);
-              fs.symlinkSync(targetRoot, localFleetPath);
-            }
+          if (st.isSymbolicLink() && fs.readlinkSync(localFleetPath) !== targetRoot) {
+            fs.unlinkSync(localFleetPath);
+            fs.symlinkSync(targetRoot, localFleetPath);
           }
         } catch {
           try { fs.symlinkSync(targetRoot, localFleetPath); } catch {}
@@ -203,7 +203,7 @@ export function createTeOrchSwitchboardHost({
       accounts: 'executor',
       decisions: { enabled: false },
       fleetCli: resolvedFleetCli,
-      stateDir: sbStateDir,
+      stateDir: adapterStateDir,
       pool: {
         minLeads: 1,
         idleRetireSeconds: 1800,
@@ -257,29 +257,29 @@ export function createTeOrchSwitchboardHost({
     };
     writeJsonAtomic(configPath, cfg);
     ensurePoolKnowledgeConfig(poolRoot, { knowledgeConfig });
-    return { configPath, sbStateDir };
+    return { configPath, adapterStateDir };
   }
 
   async function ensureAdapter(lead, { workspace, knowledgeConfig = null, liveModel = null, readAvailableModels, executePoolLead }) {
-    const mods = await loadProductModules();
+    const mods = await loadAdapterModules();
     if (!mods) return null;
     const key = String(lead.id);
     const existing = adapters.get(key);
     if (existing) {
-      ensureSwitchboardConfig(lead, { poolRoot: existing.poolRoot, workspace, knowledgeConfig });
+      ensureAdapterConfig(lead, { poolRoot: existing.poolRoot, workspace, knowledgeConfig });
       existing.liveModel = liveModel || existing.liveModel || null;
       existing.readAvailableModels = readAvailableModels;
       existing.executePoolLead = executePoolLead;
       return existing;
     }
     const poolRoot = poolDirForLead(key);
-    const { configPath, sbStateDir } = ensureSwitchboardConfig(lead, { poolRoot, workspace, knowledgeConfig });
+    const { configPath, adapterStateDir } = ensureAdapterConfig(lead, { poolRoot, workspace, knowledgeConfig });
     const prevRoot = process.env.TEAA_INSTANCE_ROOT;
     process.env.TEAA_INSTANCE_ROOT = poolRoot;
     const holder = {
       poolRoot,
       configPath,
-      sbStateDir,
+      adapterStateDir,
       ACK_TEXT: mods.ACK_TEXT,
       liveModel: liveModel || null,
       readAvailableModels,
@@ -289,8 +289,8 @@ export function createTeOrchSwitchboardHost({
     try {
       holder.adapter = await mods.createAdapter({
         kind: 'v3',
-        switchboardConfig: configPath,
-        stateDir: sbStateDir,
+        configPath,
+        stateDir: adapterStateDir,
         askWake: Boolean(askWake && fleetRoot),
         startupResume: Boolean(startupResume),
       }, {
@@ -357,9 +357,9 @@ export function createTeOrchSwitchboardHost({
     onProgress = null,
     onPoolUpdate = null,
   }) {
-    if (!resolvedProductDir) return { ok: false, skipped: true, reason: 'switchboard_not_installed' };
+    if (!resolvedAdapterDir) return { ok: false, skipped: true, reason: 'external_adapter_not_installed' };
     const holder = await ensureAdapter(lead, { workspace, knowledgeConfig, liveModel, readAvailableModels, executePoolLead });
-    if (!holder?.adapter) return { ok: false, skipped: true, reason: 'switchboard_unavailable' };
+    if (!holder?.adapter) return { ok: false, skipped: true, reason: 'external_adapter_unavailable' };
     const turnMode = String(mode || '').toLowerCase() === 'read' ? 'READ' : 'ACT';
     const ackText = holder.ACK_TEXT[turnMode] || holder.ACK_TEXT.ACT;
     try { onAck?.(ackText); } catch {}
@@ -371,7 +371,7 @@ export function createTeOrchSwitchboardHost({
         events.push(ev);
         try { onProgress?.(ev); } catch {}
         if (ev?.type === 'progress' && /^(?:route |spawn |working |retire |replace )/.test(String(ev.text || ''))) {
-          const snap = readRealPoolSnapshot(holder.poolRoot, String(lead.id));
+          const snap = readExternalPoolSnapshot(holder.poolRoot, String(lead.id));
           if (snap) {
             try { onPoolUpdate?.(snap); } catch {}
           }
@@ -380,7 +380,7 @@ export function createTeOrchSwitchboardHost({
       turnMode,
       {},
     );
-    const snap = readRealPoolSnapshot(holder.poolRoot, String(lead.id));
+    const snap = readExternalPoolSnapshot(holder.poolRoot, String(lead.id));
     if (snap) {
       try { onPoolUpdate?.(snap); } catch {}
     }
@@ -395,13 +395,13 @@ export function createTeOrchSwitchboardHost({
   }
 
   function snapshotForLead(leadId) {
-    if (!resolvedProductDir || !leadId) return null;
-    return readRealPoolSnapshot(poolDirForLead(leadId), String(leadId));
+    if (!resolvedAdapterDir || !leadId) return null;
+    return readExternalPoolSnapshot(poolDirForLead(leadId), String(leadId));
   }
 
   return {
-    enabled: Boolean(resolvedProductDir),
-    productDir: resolvedProductDir,
+    enabled: Boolean(resolvedAdapterDir),
+    adapterDir: resolvedAdapterDir,
     runTurn,
     snapshotForLead,
   };

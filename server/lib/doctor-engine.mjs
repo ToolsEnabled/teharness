@@ -1582,10 +1582,14 @@ export function createDoctorEngine({
             failedWorkers.push(`${lead.id}/${w.id}`);
           }
         }
+        const leadWs = Array.isArray(st?.workspaces)
+          ? st.workspaces.find((w) => w && w.id === lead.workspaceId)
+          : null;
         const failedInfo = findUnrecoveredFailedLead(lead, {
           hasLiveRun: Boolean(run),
           nowMs,
           failedLeadWindowSec: policy.failedLeadWindowSec,
+          microVmContained: leadWs?.isolationMode === 'microvm-luks2',
         });
         if (failedInfo) {
           failedLeads.push({
@@ -1956,6 +1960,7 @@ export function createDoctorEngine({
         //      after deterministic healing could not recover it.
         //   2. Also launches for any other unresolved new alert when autoEscalate is explicitly enabled.
         const unhealedLeadFailures = [...(scan.failedLeadMap?.values() || [])].filter((info) => {
+          if (info.permanent || info.exhaustedProviderRetry) return false;
           const incKey = `${info.leadId}:${info.messageId}`;
           return !ds.escalatedIncidents[incKey];
         });

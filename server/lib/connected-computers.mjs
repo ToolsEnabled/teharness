@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { effectiveUserHomeDir } from './state-migration.mjs';
+import { connectStateDir } from './connect-pairing.mjs';
 import { scrubSecrets } from './safety-guard.mjs';
 
 const enrollmentUrl = 'https://toolsenabled.ai/connect/';
@@ -144,14 +144,7 @@ function displayDevice(row, workerOverrides = null) {
 const publicOrigin = new URL(enrollmentUrl).origin;
 
 function connectorStateDir(env = process.env) {
-  const configuredDir = env?.TEHARNESS_CONNECT_STATE_DIR || env?.TESI_CONNECT_STATE_DIR;
-  if (configuredDir) return configuredDir;
-  const home = effectiveUserHomeDir(env);
-  if (process.platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'TESI', 'Connect');
-  if (process.platform === 'win32') {
-    return path.join(env?.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'TESI', 'Connect', 'state');
-  }
-  return path.join(home, '.local', 'share', 'tesi-connect');
+  return connectStateDir(env);
 }
 
 // The installer's device credential authorizes only this computer's own status.

@@ -1731,7 +1731,7 @@ export function createLocalTeloginsStore({
       }
     }
     return [...byModel].map(([model, seats]) => {
-      // Owner Alt+A accountPriority (global:D124) supersedes retired lastResort/fallbackOnly demotions.
+      // User Alt+A accountPriority supersedes retired lastResort/fallbackOnly demotions.
       const hasUserManaged = seats.some(a => a.priorityUserManaged === true);
       const primarySeats = hasUserManaged
         ? seats.filter(a => a.priorityUserManaged === true || (!a.fallbackOnly && !a.lastResort))
@@ -2881,7 +2881,7 @@ export function createLocalTeloginsStore({
     return best;
   }
 
-  // Live Alt+A accountPriority controls ordering (global:D124): never let retired lastResort
+  // Live Alt+A accountPriority controls ordering: never let retired lastResort
   // overrides demote accounts that the user explicitly prioritized via Alt+A (priorityUserManaged).
   function preferredPool(usable) {
     const accountPriorityManaged = usable.some((a) => a.priorityUserManaged === true);

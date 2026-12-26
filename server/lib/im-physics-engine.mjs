@@ -1,7 +1,7 @@
 // im-physics-engine.mjs — Single-Source-of-Truth Canonical Preset Catalog (~7 presets/model/card)
 // & Physics/Warnings Evaluator mirrored 1:1 from TEGPUBusiness/cli/tegpu_presets.py.
 // Loads all cards, models, physics constants, bandwidth rules, and tuned presets from
-// ./im-presets-physics.v1.json (zero duplicated hardcoded tables; zero personal data per D165).
+// ./im-presets-physics.v1.json (zero duplicated hardcoded tables; zero personal data).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,10 +65,6 @@ const MODEL_ALIASES = Object.freeze({
   'qwen4-35b': 'qwen4-35b',
   'qwen-personal-1': 'qwen4-35b',
   'qwen4-35b-community': 'qwen4-35b',
-  'qwen4-35b-teq1': 'qwen4-35b-teq1',
-  'qwen4-teq1': 'qwen4-35b-teq1',
-  teq1: 'qwen4-35b-teq1',
-  teqwenquant: 'qwen4-35b-teq1',
   'qwen4-35b-base': 'qwen4-35b-base',
   'qwen4-base': 'qwen4-35b-base',
   'qwen3.8-flash-next': 'qwen3.8-flash-next',
@@ -668,13 +664,12 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
     totalLayers = Math.trunc(Number(m.n_layers));
     let rawEng = String(cfg.inference_engine || cfg.engine || '').trim().toLowerCase();
     if (rawEng === 'llama.cpp' || rawEng === 'llama-cpp') rawEng = 'gguf';
-    else if (rawEng === 'v3') rawEng = 'tesolo-v3';
-    if (['gguf', 'llamacpp', 'tesolo-v3', 'ollama', 'vllm'].includes(rawEng)) {
+    if (['gguf', 'llamacpp', 'ollama', 'vllm'].includes(rawEng)) {
       engine = rawEng;
     } else {
       engine = m.default_engine;
     }
-    const isV3 = engine === 'tesolo-v3';
+    const isV3 = false;
     const rawKv = String(cfg.kv_type || cfg.kvType || (isV3 ? 'h_q4_0' : 'q8_0')).trim().toLowerCase();
     kvType = isV3 ? normalizeTesoloV3Kv(rawKv) : (engine === 'gguf' ? stockLlamaKvType(rawKv) : rawKv);
     if (engine === 'ollama' || engine === 'vllm') {
@@ -684,7 +679,7 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
     }
 
     const qTbl = isDs41 ? DEEPSEEK41_QUANTS : (isFn ? FLASH_NEXT_QUANTS : QWEN4_QUANTS);
-    const defaultQ = isV3 ? 'TEQ1-ACTIVE' : (isDs41 ? 'UD-IQ1_S' : 'UD-IQ4_XS');
+    const defaultQ = isDs41 ? 'UD-IQ1_S' : 'UD-IQ4_XS';
     quantLbl = String(cfg.quant || defaultQ);
     if (!qTbl[quantLbl]) quantLbl = defaultQ;
     const q = qTbl[quantLbl];
@@ -837,24 +832,23 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
     totalLayers = Math.trunc(Number(m.n_layers));
     let rawEng = String(cfg.inference_engine || cfg.engine || '').trim().toLowerCase();
     if (rawEng === 'gguf' || rawEng === 'llama.cpp' || rawEng === 'llama-cpp') rawEng = 'llamacpp';
-    else if (rawEng === 'v3') rawEng = 'tesolo-v3';
-    if (['ollama', 'llamacpp', 'vllm'].includes(rawEng) || (rawEng === 'tesolo-v3' && isQwen4)) {
+    if (['ollama', 'llamacpp', 'vllm'].includes(rawEng)) {
       engine = rawEng;
     } else {
       engine = m.default_engine;
     }
-    const rawKv = String(cfg.kv_type || cfg.kvType || (engine === 'tesolo-v3' ? 'h_q4_0' : 'auto')).trim().toLowerCase();
-    kvType = engine === 'tesolo-v3' ? normalizeTesoloV3Kv(rawKv) : (Object.hasOwn(KV_SCALE, rawKv) ? rawKv : 'auto');
-    quantLbl = engine === 'tesolo-v3' ? 'TEQ1-ACTIVE' : String(m.quant_short);
-    activeGb = engine === 'tesolo-v3' ? 1.35 : Number(m.active_gb);
-    baseQ = engine === 'tesolo-v3' ? 94.8 : Number(m.quality_pct);
+    const rawKv = String(cfg.kv_type || cfg.kvType || 'auto').trim().toLowerCase();
+    kvType = Object.hasOwn(KV_SCALE, rawKv) ? rawKv : 'auto';
+    quantLbl = String(m.quant_short);
+    activeGb = Number(m.active_gb);
+    baseQ = Number(m.quality_pct);
     sizeGb = Number(m.size_gb);
     setupMin = Math.trunc(Number(m.est_setup_min));
     effEngram = (engine === 'llamacpp' && (engramRaw === 'cpu' || engramRaw === 'gpu'))
       ? engramRaw
-      : (engine === 'tesolo-v3' ? 'cpu' : 'auto');
+      : 'auto';
 
-    if (engine === 'tesolo-v3' && isQwen4) {
+    if (false) {
       effPool = kvPool > 0 ? Math.max(ctx, kvPool) : ctx;
       v3Phys = tesoloV3MemoryPhysics(c, effPool, slots, kvType, { includeLoras: false });
       wGib = v3Phys.slab_gib;
@@ -919,7 +913,7 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
 
   const activeStreams = Math.max(1, instSlots * Math.max(1 + subagents, depthInt));
   let tp;
-  if (engine === 'tesolo-v3' && v3Phys) {
+  if (false && v3Phys) {
     tp = estimateTesoloV3Throughput(cardId, bw, { activeStreams, instSlots, hotRatio: Number(v3Phys.hot_ratio) });
   } else if (engine === 'gguf' || engine === 'llamacpp') {
     tp = estimateStockLlamaThroughput(cardId, bw, activeGb, {
@@ -985,7 +979,7 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
   let engineBehavior = 'safe';
   const BLACKWELL_ARCHS = new Set(['sm_100', 'sm_120a', 'sm_120']);
   if (known) {
-    if (engine === 'tesolo-v3' && !c.tesolo_v3_supported) {
+    if (false && !c.tesolo_v3_supported) {
       warn('TESOLO_V3_ARCH_UNSUPPORTED', 'danger',
         `TESolo v3 requires Ada (sm_89) or Blackwell (sm_120a) silicon; ${c.name} (${c.arch}) is incompatible.`,
         'Switch engine to llama.cpp (GGUF) or pick an L4/L40S/RTX 4090/5090/5060 Ti/G4/RTX PRO 6000 card.');
@@ -1022,10 +1016,10 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
         engineBehavior = 'likely_oom';
       }
     } else {
-      const marginDanger = (engine === 'tesolo-v3' && vramCap <= 16.5)
+      const marginDanger = (false && vramCap <= 16.5)
         ? 0.20
         : (vramCap <= 16.5 ? 0.20 : pyRound(Math.max(0.25, Math.min(3.5, vramCap * 0.03)), 2));
-      const marginWarn = (engine === 'tesolo-v3' && vramCap <= 16.5)
+      const marginWarn = (false && vramCap <= 16.5)
         ? 0.42
         : pyRound(Math.max(0.45, Math.min(6.5, vramCap * 0.065)), 2);
       if (vramFree < marginDanger) {
@@ -1052,7 +1046,7 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
         `High host CPU RAM: ~${hostRam.toFixed(1)}/${ramCap.toFixed(1)} GiB (${Math.round(ramPct)}%) — swap/paging risk under load.`);
     }
 
-    if (engine === 'tesolo-v3' && v3Phys && v3Phys.spills_to_cpu) {
+    if (false && v3Phys && v3Phys.spills_to_cpu) {
       const sev = v3Phys.hot_ratio < 0.35 ? 'warn' : 'info';
       warn('TESOLO_V3_COLD_KV_SPILL', sev,
         `TESolo v3 paged KV spans GPU (${v3Phys.gpu_hot_kv_gib.toFixed(2)}G hot) + CPU RAM (${v3Phys.cold_kv_gib.toFixed(2)}G cold, ${Math.trunc(pyRound(v3Phys.hot_ratio * 100, 0))}% GPU-hot).`);
@@ -1062,7 +1056,7 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
     if (tp.agg_drops_from_peak) {
       warn('AGG_TPS_DROP', 'warn',
         `Aggregate throughput drops at ${activeStreams} concurrent streams (~${tp.agg_tps} tok/s vs ~${tp.peak_agg_tps} peak at 6–8 streams) due to MoE fanout contention on stock llama.cpp.`,
-        'Lower concurrent slots or switch to TESolo v3 (TEQwenQuant) for linear high-slot scaling.');
+        'Lower concurrent slots for steadier per-slot throughput.');
     }
 
     if ((engine === 'gguf' || engine === 'llamacpp') && slots > 1 && Math.floor(effPool / slots) < 16384) {
@@ -1132,34 +1126,7 @@ export function evaluateCanonicalConfig(card, model, settings = {}, opts = {}) {
     adv('HYBRID_MOE_OFFLOAD', `Hybrid MoE offload active: ${offloaded}/${totalLayers} MoE layers in host RAM.`);
   }
 
-  let teqAdvisory = null;
-  if (!_skipTeqAdvisory && isQwen4 && engine !== 'tesolo-v3' && c.tesolo_v3_supported) {
-    const teqCtx = Math.min(ctx, 1048576);
-    const teqEval = evaluateCanonicalConfig(c, 'qwen4-35b-teq1', {
-      ctx: teqCtx,
-      slots: Math.max(slots, activeStreams >= 4 ? 8 : slots),
-      instance_slots: instSlots,
-      subagents,
-      kv_type: 'h_q4_0',
-      output_limit: Math.min(outputLimit, Math.max(4096, Math.floor(teqCtx / 2))),
-      idle_timeout: idleTimeout,
-      inference_engine: 'tesolo-v3',
-    }, { _skipTeqAdvisory: true });
-    const teqFits = (teqEval.fit_level === 'ok' || teqEval.fit_level === 'warn') && !teqEval.hard_block;
-    if (teqFits && (['likely_oom', 'cpu_spill', 'tight'].includes(engineBehavior) || teqEval.speed.agg_tps > tp.agg_tps * 1.4)) {
-      teqAdvisory = {
-        recommended_model: 'qwen4-35b-teq1',
-        engine: 'tesolo-v3',
-        vram_peak_gib: teqEval.memory.vram_peak_gib,
-        vram_cap_gib: teqEval.memory.vram_cap_gib,
-        solo_tps: teqEval.speed.solo_tps,
-        agg_tps: teqEval.speed.agg_tps,
-        fit_level: teqEval.fit_level,
-        message: `Fits better as TEQwenQuant (TESolo v3): ~${teqEval.memory.vram_peak_gib.toFixed(1)}/${teqEval.memory.vram_cap_gib.toFixed(1)} GiB VRAM, ~${teqEval.speed.solo_tps} solo / ${teqEval.speed.agg_tps} agg tok/s.`,
-      };
-      adv('GGUF_FITS_AS_TEQ', teqAdvisory.message, { teq: teqAdvisory });
-    }
-  }
+  const teqAdvisory = null;
 
   let fitLevel; let confirmWord;
   if (hardBlock) {

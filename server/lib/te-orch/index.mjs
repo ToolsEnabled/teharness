@@ -1,5 +1,5 @@
 /**
- * index.mjs — Public thin metadata-only TE Orch lead orchestrator (D316 / D340).
+ * index.mjs — Public thin metadata-only TE Orch lead orchestrator.
  *
  * Exposes `TE > TE Orch` (TE Orchestrator) in the picker and delegates routing/rollover
  * decisions to the hosted `POST /api/v1/te-orch/decide` metadata-only endpoint using the

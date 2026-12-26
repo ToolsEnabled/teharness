@@ -23,7 +23,11 @@ export const MCP_MUX_ERROR_CODES = Object.freeze({
   SERVER_ISOLATION_FAILED: 'SERVER_ISOLATION_FAILED',
 });
 
-const OWNER_ONLY_SERVERS = new Set(['owner-phone-mcp', 'tephoneuse', 'robinhood']);
+function isolatedBlockedServers(env = process.env) {
+  const raw = String(env?.TEHARNESS_LOCAL_ONLY_MCPS || env?.TEHARNESS_EXCLUDED_MCPS || '').trim();
+  if (!raw) return new Set();
+  return new Set(raw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
+}
 const FLEET_SERVER_NAMES = new Set(['fleet', 'fleet_owner', 'fleet_owner_p']);
 
 const ORPHAN_TOOL_SERVER_RULES = Object.freeze([
@@ -753,7 +757,7 @@ export function createReverseMcpMux({
     }
     const wt = workspaceTargets || lead?.workspaceTargets || null;
     const isolatedWorkspace = ownerKnowledgeAllowed === false || wt?.ownerKnowledgeAllowed === false;
-    if (isolatedWorkspace && OWNER_ONLY_SERVERS.has(serverName)) {
+    if (isolatedWorkspace && isolatedBlockedServers().has(String(serverName || '').toLowerCase())) {
       return { ok: false, reason: `MCP_OWNER_SERVER_NOT_AUTHORIZED:${serverName}` };
     }
     const spec = catalog[serverName];

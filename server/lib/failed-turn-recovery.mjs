@@ -16,19 +16,35 @@ export const MAX_DOCTOR_FAILED_LEAD_RECOVERIES = 2;
 export const DEFAULT_FAILED_LEAD_WINDOW_SEC = 7_200;
 export const ACTIVE_AUTOMATION_FAILED_LEAD_WINDOW_SEC = 86_400;
 
+export const MICROVM_CONTAINMENT_ERROR_CODES = new Set([
+  'microvm_containment_required',
+  'microvm_remote_spawn_blocked',
+  'microvm_mode_off',
+  'microvm_not_running',
+  'microvm_fence_required',
+  'MICROVM_CONTAINMENT_BLOCKED',
+  'MICROVM_CONTAINMENT_ERROR',
+]);
+
 const PERMANENT_ERROR_CODES = new Set([
   'instance_detached',
   'workspace_unavailable',
-  'MICROVM_CONTAINMENT_BLOCKED',
-  'MICROVM_CONTAINMENT_ERROR',
+  ...MICROVM_CONTAINMENT_ERROR_CODES,
   'permission_denied',
+  'policy_refusal',
+  'continuation_refused',
+  'cli_not_found',
   'invalid_api_key',
   'api_key_required',
   'auth_failed',
   'safety_refusal',
 ]);
 
-const PERMANENT_FAILURE_TEXT_RE = /\b(?:http\s*(?:400|401|403|404|422)|invalid[_ -]?api[_ -]?key|unauthorized|forbidden|authentication failed|not logged in|please login|expired token|provider\b.*\b(?:removed|disabled|not found)|model\b.*\bnot found|permission guard blocked|workspace folder is no longer available|gpu is disconnected)\b/i;
+const PERMANENT_FAILURE_TEXT_RE = /(?:\(\s*code\s*(?:400|401|403|422)\s*\)|\b(?:http\s*(?:400|401|403|404|422)|invalid_argument|permission_denied|invalid[_ -]?api[_ -]?key|unauthorized|forbidden|authentication failed|not logged in|please login|expired token|provider\b.*\b(?:removed|disabled|not found)|model\b.*\bnot found|permission guard blocked|workspace folder is no longer available|gpu is disconnected)\b)/i;
+
+export function isMicroVmContainmentErrorCode(code) {
+  return typeof code === 'string' && MICROVM_CONTAINMENT_ERROR_CODES.has(code.trim());
+}
 
 const TRANSIENT_FAILURE_TEXT_RE = /\b(?:fetch failed|econnrefused|econnreset|etimedout|epipe|enetunreach|ehostunreach|eai_again|enotfound|econnaborted|und_err_[a-z_]+|socket hang up|terminated|network error|connection refused|connection reset|connection closed|stream disconnected|premature close|other side closed|http\s*(?:408|429|502|503|504)|bad gateway|service unavailable|gateway timeout|temporarily unavailable|upstream\b.*\b(?:unavailable|timeout|timed out|saturated|overloaded|error)|temporarily busy|offline|shutting down|(?:server|engine|backend) (?:is )?(?:still )?(?:stopping|restarting|starting|loading)|loading model|model is (?:still )?loading)\b/i;
 
@@ -183,8 +199,10 @@ export function findUnrecoveredFailedLead(lead, {
   failedLeadWindowSec = DEFAULT_FAILED_LEAD_WINDOW_SEC,
   activeAutomationWindowSec = ACTIVE_AUTOMATION_FAILED_LEAD_WINDOW_SEC,
   maxDoctorRecoveries = MAX_DOCTOR_FAILED_LEAD_RECOVERIES,
+  microVmContained = false,
 } = {}) {
   if (!lead || typeof lead !== 'object') return null;
+  if (microVmContained) return null;
   if (hasLiveRun) return null;
   if (Array.isArray(lead.queue) && lead.queue.length > 0) return null;
   const messages = Array.isArray(lead.messages) ? lead.messages : [];
@@ -197,6 +215,7 @@ export function findUnrecoveredFailedLead(lead, {
     return null;
   }
   if (lastMsg.refused === true) return null;
+  if (isMicroVmContainmentErrorCode(lastMsg.errorCode) || lastMsg.errorCode === 'policy_refusal') return null;
 
   const failedAtIso = lastMsg.completedAt || lastMsg.at || null;
   const failedAtMs = Date.parse(failedAtIso || '');
@@ -210,6 +229,12 @@ export function findUnrecoveredFailedLead(lead, {
 
   const errorCode = sanitizeAlertToken(lastMsg.errorCode || 'turn_failed', 'turn_failed');
   const errorSummary = String(lastMsg.text || lastMsg.errorCode || 'turn failed').replace(/\s+/g, ' ').trim().slice(0, 200);
+  const permanent = isPermanentTurnFailure({
+    errorCode: lastMsg.errorCode,
+    fallbackNote: lastMsg.errorNote,
+    text: lastMsg.text,
+    refused: Boolean(lastMsg.refused),
+  });
   const transient = isTransientTurnFailure({
     errorCode: lastMsg.errorCode,
     fallbackNote: lastMsg.errorNote,
@@ -236,6 +261,8 @@ export function findUnrecoveredFailedLead(lead, {
     errorSummary,
     failedAt: failedAtIso,
     ageSec,
+    permanent,
+    exhaustedProviderRetry: Boolean(lastMsg.exhaustedProviderRetry),
     transient,
     resumedFromMessageId: lastMsg.resumedFromMessageId || null,
     hasActiveAutomation: hasActiveAuto,
