@@ -516,14 +516,23 @@ try:
         errors.append("Stale api.toolsenabled.ai URL still displayed in Alt+A Accounts modal")
 
     out_exec_confirm = send(b"e", 0.30)
+    ec_deadline = time.time() + 2.0
+    while "LIVE CLI" not in ANSI_RE.sub("", out_exec_confirm).upper() and time.time() < ec_deadline:
+        out_exec_confirm += read_all(0.15)
     if api_get("/api/state").get("execMode") != "preview":
         errors.append("Pressing 'e' in Accounts modal skipped change confirmation before live-cli")
     if "LIVE CLI" not in ANSI_RE.sub("", out_exec_confirm).upper():
         errors.append("Pressing 'e' in Accounts modal did not show Live CLI confirmation modal")
-    send(b"y", 0.45)
+    send(b"y", 0.35)
+    em_deadline = time.time() + 2.0
+    while api_get("/api/state").get("execMode") != "live-cli" and time.time() < em_deadline:
+        read_all(0.15)
     if api_get("/api/state").get("execMode") != "live-cli":
         errors.append("Confirming 'e' in Accounts modal did not toggle execMode to live-cli")
     send(b"e", 0.35)
+    em_deadline = time.time() + 2.0
+    while api_get("/api/state").get("execMode") != "preview" and time.time() < em_deadline:
+        read_all(0.15)
     if api_get("/api/state").get("execMode") != "preview":
         errors.append("Pressing 'e' again in Accounts modal did not restore execMode to preview")
 
@@ -562,14 +571,23 @@ try:
 
     # 5. Alt+E direct execMode toggle (Preview -> Live CLI requires confirmation)
     out_alte_confirm = send(b"\x1be", 0.30)
+    ac_deadline = time.time() + 2.0
+    while "LIVE CLI" not in ANSI_RE.sub("", out_alte_confirm).upper() and time.time() < ac_deadline:
+        out_alte_confirm += read_all(0.15)
     if api_get("/api/state").get("execMode") != "preview":
         errors.append("Alt+E skipped change confirmation before live-cli")
     if "LIVE CLI" not in ANSI_RE.sub("", out_alte_confirm).upper():
         errors.append("Alt+E did not show Live CLI confirmation modal")
-    send(b"y", 0.45)
+    send(b"y", 0.35)
+    em_deadline = time.time() + 2.0
+    while api_get("/api/state").get("execMode") != "live-cli" and time.time() < em_deadline:
+        read_all(0.15)
     if api_get("/api/state").get("execMode") != "live-cli":
         errors.append("Confirming Alt+E did not toggle execMode to live-cli")
     send(b"\x1be", 0.35)
+    em_deadline = time.time() + 2.0
+    while api_get("/api/state").get("execMode") != "preview" and time.time() < em_deadline:
+        read_all(0.15)
     if api_get("/api/state").get("execMode") != "preview":
         errors.append("Alt+E did not restore execMode to preview")
 
@@ -896,8 +914,16 @@ try:
         errors.append("/settings did not open Settings modal")
     send(b"\x1b", 0.25)
 
-    out_fb = send(b"/feedback Round 18 anonymous TUI verification check\r", 0.45)
-    if "support@toolsenabled.ai" not in ANSI_RE.sub("", out_fb).lower() and "feedback" not in ANSI_RE.sub("", out_fb).lower():
+    out_fb = send(b"/feedback Round 18 anonymous TUI verification check\r", 0.35)
+    fb_deadline = time.time() + 3.0
+    while (
+        "support@toolsenabled.ai" not in ANSI_RE.sub("", out_fb).lower()
+        and "feedback" not in ANSI_RE.sub("", out_fb).lower()
+        and time.time() < fb_deadline
+    ):
+        out_fb += read_all(0.20)
+    plain_fb = ANSI_RE.sub("", out_fb).lower()
+    if "support@toolsenabled.ai" not in plain_fb and "feedback" not in plain_fb:
         errors.append("/feedback did not show local save confirmation toast")
 
     st_w0 = api_get("/api/state")
