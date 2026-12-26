@@ -87,6 +87,7 @@ def unpack(archive, root):
     allowed = {vault / filename for filename in ("LICENSE", "NOTICE", "package.json")}
     allowed.update((vault / "src").rglob("*.js"))
     allowed.update((vault / "bin").glob("*.js"))
+    allowed.update((vault / "skills").rglob("SKILL.md"))
     allowed.update([vendor / engine["archive"], vendor / "manifest.json"])
     assert {p for p in vendor.rglob("*") if p.is_file()} == allowed
     return vendor, manifest
@@ -109,6 +110,8 @@ def test_package(archive, require_browser):
         home = root / "home"
         workspace = root / "work space"
         home.mkdir()
+        (home / "data").mkdir()
+        (home / "cache").mkdir()
         workspace.mkdir()
         (workspace / "marker.txt").write_text("packaged workspace")
         (root / "outside.txt").write_text("outside marker")
@@ -119,7 +122,7 @@ def test_package(archive, require_browser):
                    TMPDIR=str(root), TEMP=str(root), TMP=str(root), TEVAULT_GROUPS="use")
         output = subprocess.check_output(["node", cli, "connectors", workspace], cwd=root, env=env, timeout=30)
         specs = json.loads(output)["mcpServers"]
-        assert set(specs) == {"toolsengine", "tevault"}
+        assert set(specs) == {"toolsengine", "tevault", "telogins"}
         for name, spec in specs.items():
             assert Path(spec["command"]).is_absolute()
             assert spec["args"] == [str(cli), "connector", name] + ([str(workspace)] if name == "toolsengine" else [])
@@ -194,7 +197,18 @@ def test_package(archive, require_browser):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", type=Path)
+    parser.add_argument("archive", nargs="?", type=Path, default=None)
     parser.add_argument("--require-browser", action="store_true")
     args = parser.parse_args()
-    test_package(args.archive, args.require_browser)
+    if args.archive is not None:
+        test_package(args.archive, args.require_browser)
+    else:
+        repo_root = Path(__file__).resolve().parents[1]
+        npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
+        with tempfile.TemporaryDirectory(prefix="teharness-pack-test-") as pack_dir:
+            pack = subprocess.run(
+                [npm_cmd, "pack", "--silent", "--pack-destination", pack_dir],
+                cwd=repo_root, capture_output=True, text=True, check=True, timeout=120,
+            )
+            tgz_name = [ln.strip() for ln in pack.stdout.splitlines() if ln.strip()][-1]
+            test_package(Path(pack_dir) / tgz_name, args.require_browser)

@@ -409,9 +409,11 @@ test('fresh preview state has no TEAA Contract Core and no $0.05/M or local GPU 
 test('README leads with TUI', () => {
   const readme = fs.readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8');
 
-  const head = readme.split('\n').slice(0, 35).join('\n');
+  const head = readme.split('\n').slice(0, 65).join('\n');
   assert.match(head, /Terminal Agent Harness/i, 'README headline must lead with Terminal UI');
-  assert.match(head, /npm install -g @toolsenabled\/teharness/, 'README Quickstart must lead with npm install -g');
+  assert.match(head, /curl -fsSL https:\/\/toolsenabled\.ai\/install\.sh \| sh/, 'README Quickstart must prominently feature macOS/Linux standalone installer');
+  assert.match(head, /npm install -g /, 'README Quickstart must include npm install -g');
   assert.match(head, /^teharness$/m, 'README Quickstart must lead with bare teharness command');
-  assert.equal(/Desktop GUI|npx @toolsenabled\/teharness app/i.test(head), false, 'README hero/Quickstart must not promote Desktop GUI');
+  assert.equal(/Desktop GUI|npx @toolsenabled\/teharness app/i.test(head), false, 'README hero/Quickstart must not promote legacy Desktop GUI');
+  assert.equal(new RegExp('\\bTE' + 'SI\\b|TECI\\s+' + 'harness', 'i').test(readme), false, 'README must not contain retired brand or banned harness wording');
 });

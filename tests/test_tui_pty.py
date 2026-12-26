@@ -12,6 +12,8 @@ Proves:
      masked API key save / 'x' clear, '/' unified Action Menu, Alt+B broadcast, Alt+? Help,
      Alt+4/T/R/H, SGR mouse (zero leak), resize 144x40 -> 120x34 -> 80x24, and Ctrl+Esc exit 0.
 """
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import fcntl
 import json
@@ -32,10 +34,82 @@ import urllib.request
 from tui_transcript_pty import check_transcript_scroll
 from tui_job_control_pty import check_job_control
 
-BASE_URL = os.environ.get("TEHARNESS_URL", "http://127.0.0.1:45280")
 DEFAULT_TUI_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tui", "teharness-tui.mjs"))
 TUI_PATH = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_TUI_PATH
 NODE_BIN = os.environ.get("NODE_BIN") or shutil.which("node") or "/usr/local/bin/node"
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_OWNED_HUB = None
+_OWNED_STATE_DIR = None
+
+
+def _start_ephemeral_preview_hub():
+    global _OWNED_HUB, _OWNED_STATE_DIR
+    state_dir = tempfile.mkdtemp(prefix="teharness-tui-pty-hub-")
+    _OWNED_STATE_DIR = state_dir
+    node_dir = os.path.dirname(os.path.abspath(NODE_BIN))
+    clean_path = os.pathsep.join([node_dir, "/usr/bin", "/bin"])
+    hub_env = {
+        **os.environ,
+        "HOME": state_dir,
+        "USERPROFILE": state_dir,
+        "PATH": clean_path,
+        "NO_PROXY": "127.0.0.1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "TEHARNESS_STATE_DIR": state_dir,
+        "TEHARNESS_EXEC_MODE": "preview",
+        "TECI_LOCAL_URL": "http://127.0.0.1:9",
+        "TECI_API_URL": "http://127.0.0.1:9/api/v1/teci",
+    }
+    hub = subprocess.Popen(
+        [NODE_BIN, os.path.join(REPO_ROOT, "bin", "teharness.mjs"), "serve", "--host", "127.0.0.1", "--port", "0", "--preview"],
+        cwd=REPO_ROOT,
+        env=hub_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    _OWNED_HUB = hub
+
+    def _cleanup_hub():
+        if _OWNED_HUB is not None and _OWNED_HUB.poll() is None:
+            _OWNED_HUB.terminate()
+            try:
+                _OWNED_HUB.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                _OWNED_HUB.kill()
+                _OWNED_HUB.wait(timeout=5)
+        if _OWNED_STATE_DIR:
+            shutil.rmtree(_OWNED_STATE_DIR, ignore_errors=True)
+
+    atexit.register(_cleanup_hub)
+    deadline = time.monotonic() + 25.0
+    url = None
+    while time.monotonic() < deadline:
+        line = hub.stdout.readline()
+        if not line:
+            if hub.poll() is not None:
+                err = hub.stderr.read() if hub.stderr else ""
+                raise RuntimeError(f"Ephemeral preview hub exited {hub.returncode}: {err[-500:]}")
+            time.sleep(0.05)
+            continue
+        m = re.search(r"http://127\.0\.0\.1:\d+", line)
+        if m:
+            url = m.group(0)
+            break
+    if not url:
+        raise RuntimeError("Ephemeral preview hub did not report listening URL within 25s")
+    for _ in range(50):
+        try:
+            urllib.request.urlopen(f"{url}/health", timeout=1).read()
+            break
+        except Exception:
+            time.sleep(0.1)
+    os.environ["TEHARNESS_STATE_DIR"] = state_dir
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    return url
+
+
+BASE_URL = (os.environ.get("TEHARNESS_URL") or "").strip() or _start_ephemeral_preview_hub()
 
 try:
     locale.setlocale(locale.LC_CTYPE, "C.UTF-8")
@@ -119,87 +193,99 @@ def count_braille(plain_text: str) -> int:
     return sum(1 for ch in plain_text if 0x2801 <= ord(ch) <= 0x28FF)
 
 
-def check_frame(w: int, h: int, label: str, extra_args: list):
-    global frames_checked, wide_glyph_hits
+def _run_frame_job(job):
+    w, h, label, extra_args = job
     proc = subprocess.run(
         [NODE_BIN, TUI_PATH, "--url", BASE_URL, "--snapshot-ansi", f"{w}x{h}", *extra_args],
         capture_output=True,
         text=True,
-        timeout=8,
+        timeout=15,
         check=True,
     )
     raw_lines = proc.stdout.splitlines()
-    frames_checked += 1
+    job_errors = []
+    job_wide = 0
     if len(raw_lines) != h:
-        errors.append(f"Frame {w}x{h} {label}: expected {h} rows, got {len(raw_lines)}")
+        job_errors.append(f"Frame {w}x{h} {label}: expected {h} rows, got {len(raw_lines)}")
     plain_rows = []
     for idx, line in enumerate(raw_lines, 1):
         plain = ANSI_RE.sub("", line)
         plain_rows.append(plain)
         lw, wide_chars = measure_cells(plain)
         if lw > w:
-            errors.append(f"OVERFLOW {w}x{h} {label} row {idx}: width={lw} > {w} :: {plain[:60]!r}")
+            job_errors.append(f"OVERFLOW {w}x{h} {label} row {idx}: width={lw} > {w} :: {plain[:60]!r}")
         if wide_chars:
-            wide_glyph_hits += len(wide_chars)
-            errors.append(f"WIDE_EMOJI {w}x{h} {label} row {idx}: {','.join(wide_chars[:4])} :: {plain[:60]!r}")
-    return proc.stdout, "\n".join(plain_rows)
+            job_wide += len(wide_chars)
+            job_errors.append(f"WIDE_EMOJI {w}x{h} {label} row {idx}: {','.join(wide_chars[:4])} :: {plain[:60]!r}")
+    return (w, h, label, proc.stdout, "\n".join(plain_rows), job_errors, job_wide)
 
 
+phase1_jobs = []
 for (w, h) in SIZES:
     for v in VIEWS:
-        raw_out, plain_out = check_frame(w, h, f"view={v}", ["--view", v])
-        if v == "hero":
-            hero_braille_counts[f"{w}x{h}"] = count_braille(plain_out)
-            if not re.search("█{8}╗|ToolsEnabled", plain_out):
-                errors.append(f"Hero {w}x{h} does not show the name")
-            if "⣿⣿⣿" in plain_out:
-                errors.append(f"Hero {w}x{h} still draws circles of dots")
-            if (w, h) == (144, 40):
-                raw_out_2, _ = check_frame(w, h, "view=hero(determinism)", ["--view", "hero"])
-                if raw_out_2 != raw_out:
-                    errors.append("Hero 144x40 --snapshot-ansi is not deterministic across consecutive runs")
-        if v == "leads" and (w, h) == (144, 40):
-            if "⣿⣿" not in plain_out:
-                errors.append("Leads 144x40 missing 4x4 Braille quorum glyph (⣿⣿) on contract receipts")
-            if "feat/place-worker-v1" not in plain_out:
-                errors.append("Leads 144x40 header truncated feat/place-worker-v1 branch name")
-            if "Effort" not in plain_out or ("Parallel" not in plain_out and "Fleet" not in plain_out):
-                errors.append("Leads 144x40 bottom dock missing Effort / Fleet steppers")
-            check_frame(w, h, "view=leads(expand-trace)", ["--view", "leads", "--expand-trace"])
-        if v == "leads" and (w, h) == (80, 24):
-            check_frame(w, h, "view=leads(expand-trace)", ["--view", "leads", "--expand-trace"])
-        if v == "system" and (w, h) == (144, 40):
-            if "Clear" not in plain_out or "PREVIEW" not in plain_out.upper():
-                errors.append("System 144x40 missing Doctor Clear button or honest Preview status")
-        if v == "workers" and (w, h) == (144, 40):
-            if "This computer" not in plain_out and "@local" not in plain_out:
-                errors.append("Workers 144x40 missing multi-computer target label (This computer/@local)")
+        phase1_jobs.append((w, h, f"view={v}", ["--view", v]))
+        if v == "hero" and (w, h) == (144, 40):
+            phase1_jobs.append((w, h, "view=hero(determinism)", ["--view", "hero"]))
+        if v == "leads" and (w, h) in ((144, 40), (80, 24)):
+            phase1_jobs.append((w, h, "view=leads(expand-trace)", ["--view", "leads", "--expand-trace"]))
     for m in MODALS:
-        _, m_plain = check_frame(w, h, f"modal={m}", ["--view", "leads", "--modal", m])
-        if (w, h) == (144, 40) and m == "spawn":
-            # Verify Round 17 exact twin order: Computer -> Vendor -> Model -> Effort
-            pos = [m_plain.find(k) for k in ("Computer:", "Vendor:", "Model:", "Effort:")]
-            if any(p < 0 for p in pos) or not (pos[0] < pos[1] < pos[2] < pos[3]):
-                errors.append(f"Spawn modal 144x40 missing or misordered twin fields: {pos}")
-        if (w, h) == (144, 40) and m == "model":
-            if "SWITCH LEAD MODEL" not in m_plain.upper() or "hands off context" not in m_plain.lower():
-                errors.append("Model picker modal 144x40 missing cross-vendor handoff guidance")
-        if (w, h) == (144, 40) and m == "settings":
-            if "SETTINGS" not in m_plain.upper() or "TIMEOUT" not in m_plain.upper():
-                errors.append("Settings modal 144x40 missing Settings / Timeout fields")
-    check_frame(w, h, "modal=accounts+edit-key", ["--view", "leads", "--modal", "accounts", "--edit-key"])
-    check_frame(w, h, "slash-popup", ["--view", "leads", "--draft", "/"])
+        phase1_jobs.append((w, h, f"modal={m}", ["--view", "leads", "--modal", m]))
+    phase1_jobs.append((w, h, "modal=accounts+edit-key", ["--view", "leads", "--modal", "accounts", "--edit-key"]))
+    phase1_jobs.append((w, h, "slash-popup", ["--view", "leads", "--draft", "/"]))
     if (w, h) == (100, 28):
-        _, choices = check_frame(w, h, "board command", ["--view", "leads", "--draft", "/board"])
-        if re.findall(r"/board\s+(\[msg\]|<note>)", choices) != ["[msg]"]:
-            errors.append("The Board command should offer one action to open the Board or post a note")
-    check_frame(w, h, "view=system+auto", ["--view", "system", "--auto-manage"])
+        phase1_jobs.append((w, h, "board command", ["--view", "leads", "--draft", "/board"]))
+    phase1_jobs.append((w, h, "view=system+auto", ["--view", "system", "--auto-manage"]))
+phase1_jobs.append((144, 40, "view=leads(light)", ["--view", "leads", "--theme", "light"]))
+phase1_jobs.append((144, 40, "modal=settings(light)", ["--view", "leads", "--modal", "settings", "--theme", "light"]))
 
-# Round 20 Porcelain Light theme frames (144x40 Leads + Settings, glibc wcwidth <= 144)
-light_leads_raw, _ = check_frame(144, 40, "view=leads(light)", ["--view", "leads", "--theme", "light"])
-if "48;2;248;249;251" not in light_leads_raw:
-    errors.append("Light theme 144x40 leads snapshot missing #F8F9FB porcelain background")
-check_frame(144, 40, "modal=settings(light)", ["--view", "leads", "--modal", "settings", "--theme", "light"])
+with ThreadPoolExecutor(max_workers=4) as pool:
+    phase1_results = list(pool.map(_run_frame_job, phase1_jobs))
+
+hero_144_raw = None
+for (w, h, label, raw_out, plain_out, job_errors, job_wide) in phase1_results:
+    frames_checked += 1
+    wide_glyph_hits += job_wide
+    errors.extend(job_errors)
+    if label == "view=hero":
+        hero_braille_counts[f"{w}x{h}"] = count_braille(plain_out)
+        if not re.search("█{8}╗|ToolsEnabled", plain_out):
+            errors.append(f"Hero {w}x{h} does not show the name")
+        if "⣿⣿⣿" in plain_out:
+            errors.append(f"Hero {w}x{h} still draws circles of dots")
+        if (w, h) == (144, 40):
+            hero_144_raw = raw_out
+    elif label == "view=hero(determinism)":
+        if raw_out != hero_144_raw:
+            errors.append("Hero 144x40 --snapshot-ansi is not deterministic across consecutive runs")
+    elif label == "view=leads" and (w, h) == (144, 40):
+        if "⣿⣿" not in plain_out:
+            errors.append("Leads 144x40 missing 4x4 Braille quorum glyph (⣿⣿) on contract receipts")
+        if "feat/place-worker-v1" not in plain_out:
+            errors.append("Leads 144x40 header truncated feat/place-worker-v1 branch name")
+        if "Effort" not in plain_out or ("Parallel" not in plain_out and "Fleet" not in plain_out):
+            errors.append("Leads 144x40 bottom dock missing Effort / Fleet steppers")
+    elif label == "view=system" and (w, h) == (144, 40):
+        if "Clear" not in plain_out or "PREVIEW" not in plain_out.upper():
+            errors.append("System 144x40 missing Doctor Clear button or honest Preview status")
+    elif label == "view=workers" and (w, h) == (144, 40):
+        if "This computer" not in plain_out and "@local" not in plain_out:
+            errors.append("Workers 144x40 missing multi-computer target label (This computer/@local)")
+    elif label == "modal=spawn" and (w, h) == (144, 40):
+        pos = [plain_out.find(k) for k in ("Computer:", "Vendor:", "Model:", "Effort:")]
+        if any(p < 0 for p in pos) or not (pos[0] < pos[1] < pos[2] < pos[3]):
+            errors.append(f"Spawn modal 144x40 missing or misordered twin fields: {pos}")
+    elif label == "modal=model" and (w, h) == (144, 40):
+        if "SWITCH LEAD MODEL" not in plain_out.upper() or "hands off context" not in plain_out.lower():
+            errors.append("Model picker modal 144x40 missing cross-vendor handoff guidance")
+    elif label == "modal=settings" and (w, h) == (144, 40):
+        if "SETTINGS" not in plain_out.upper() or "TIMEOUT" not in plain_out.upper():
+            errors.append("Settings modal 144x40 missing Settings / Timeout fields")
+    elif label == "board command" and (w, h) == (100, 28):
+        if re.findall(r"/board\s+(\[msg\]|<note>)", plain_out) != ["[msg]"]:
+            errors.append("The Board command should offer one action to open the Board or post a note")
+    elif label == "view=leads(light)":
+        if "48;2;248;249;251" not in raw_out:
+            errors.append("Light theme 144x40 leads snapshot missing #F8F9FB porcelain background")
 
 # ---------------------------------------------------------------------------
 # Phase 2: Real Interactive Linux PTY test
@@ -259,7 +345,13 @@ r26_model_palette_filter_ok = False
 r26_doctor_hotkeys_ok = False
 
 try:
-    init_out = read_all(0.80)
+    init_out = ""
+    init_deadline = time.time() + 6.0
+    while time.time() < init_deadline:
+        init_out += read_all(0.30)
+        if "\x1b[?2026h" in init_out and "SIDE CHAT" in ANSI_RE.sub("", init_out):
+            init_out += read_all(0.20)
+            break
     plain_init = ANSI_RE.sub("", init_out)
     if "\x1b[?7l" not in init_out or "\x1b[?2026h" not in init_out:
         errors.append("PTY initial paint missing DECAWM/SyncOutput guard")

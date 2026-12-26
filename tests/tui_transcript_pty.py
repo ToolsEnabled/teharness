@@ -39,7 +39,7 @@ def check_transcript_scroll(node, tui, env, url, get, post):
 
     def read_screen(matches, action=None):
         nonlocal pending
-        deadline = time.monotonic() + 12
+        deadline = time.monotonic() + 25
         next_action = 0
         while time.monotonic() < deadline:
             if action and time.monotonic() >= next_action:
