@@ -1,6 +1,9 @@
 """The /model list, its window and its sources. Invented names and servers on this computer only."""
 from dataclasses import replace
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import gzip
 import hashlib
 import hmac
@@ -492,6 +495,7 @@ json.dump(dict(ok=True, desktop=dict(active=True, healthy=True, model="big-1", i
         with self.assertRaisesRegex(sources.Missing, "does not answer"):
             sources.read_gpus()
 
+    @unittest.skipIf(fcntl is None, "POSIX fcntl.flock required")
     def test_a_rental_counts_while_its_connection_is_held(self):
         name, lock = self.rental()
         self.assertEqual(list(sources.rentals()), [])

@@ -1,5 +1,8 @@
 """A chat goes on with another model: fake agents, a fake endpoint and a fake Instance Manager on this computer."""
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import json
 import os
 import threading
@@ -687,6 +690,7 @@ class GpuTests(Chats):
         self.assertEqual(app.models.window.message, 'No agent/model matching "four-slots" — pick here or use /preset')
 
 
+    @unittest.skipIf(fcntl is None, "POSIX fcntl.flock required")
     def test_a_rented_gpu_stays_on_until_the_window_closes(self):
         name, lock = self.rental(self.endpoint())
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -717,6 +721,7 @@ class GpuTests(Chats):
         self.assertEqual(app.provider, "claude")
         self.assertTrue(app.transcript[-1][1].endswith("When its time runs out, this window closes too."))
 
+    @unittest.skipIf(fcntl is None, "POSIX fcntl.flock required")
     def test_hotload_hands_a_rented_gpu_on(self):
         self.manager()
         name, lock = self.rental(self.endpoint())

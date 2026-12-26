@@ -7,7 +7,10 @@ import signal
 import subprocess
 import sys
 import tempfile
-import termios
+try:
+    import termios
+except ImportError:
+    termios = None
 import threading
 import time
 import unittest
@@ -213,6 +216,7 @@ class Rentals(PrivateSession):
         self.assertEqual(a.text,"draft line")
         self.assertEqual(self.calls,[])
 
+    @unittest.skipIf(termios is None or not hasattr(os, "openpty"), "POSIX PTY required")
     def test_terminal_resize_prompt_and_exit(self):
         proc,master,slave=self.launch([*self.options,"--ephemeral"])
         self.expect(master,b"on ToolsEnabled")

@@ -9,7 +9,10 @@ import signal
 import subprocess
 import sys
 import tempfile
-import termios
+try:
+    import termios
+except ImportError:
+    termios = None
 import time
 import unittest
 from unittest.mock import patch
@@ -906,6 +909,7 @@ for line in sys.stdin:
             self.assertEqual(app.text,"/timeout ")
         self.assertFalse(self.records())
 
+    @unittest.skipIf(termios is None or not hasattr(os, "openpty"), "POSIX PTY required")
     def test_pty_start_send_resize_close(self):
         def observe(fd, expected):
             data = b""
