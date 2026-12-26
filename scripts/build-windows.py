@@ -1,4 +1,9 @@
-"""Build the portable Windows x64 ZIP from npm's actual release payload."""
+"""Build the portable Windows x64 ZIP from npm's actual release payload.
+
+Preserves packaging/windows/launcher.go unchanged so the pre-signed ToolsEnabled, Inc.
+Authenticode TEHarness.exe launcher can be embedded directly via --signed-launcher while
+adding thin .cmd shims for tesolo, instance-manager, and te-instance-manager in the ZIP root.
+"""
 import argparse
 import hashlib
 import json
@@ -15,19 +20,43 @@ ROOT = Path(__file__).resolve().parents[1]
 NODE = "24.22.1"
 NODE_DIST = f"node-v{NODE}-win-x64"
 NODE_ZIP_SHA256 = "d2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5"
+PINNED_SIGNED_LAUNCHER_SHA256 = "338c7f765b9fd2c1046175b59a71cfc145cfd8509a315ce93450fea4c831f7a2"
+
+REQUIRED_APP_PATHS = (
+    "bin/teharness.mjs",
+    "bin/tesolo.mjs",
+    "bin/instance-manager.mjs",
+    "tesolo/tesolo_native.py",
+    "instance-manager/cli/te-instance-manager",
+)
+
+CMD_SHIMS = (
+    ("tesolo.cmd", "app\\bin\\tesolo.mjs"),
+    ("instance-manager.cmd", "app\\bin\\instance-manager.mjs"),
+    ("te-instance-manager.cmd", "app\\bin\\instance-manager.mjs"),
+)
 
 
-def sha(data):
+def make_cmd_shim(entry_rel: str) -> bytes:
+    body = (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        "set \"TEHARNESS_BUNDLE_ROOT=%~dp0\"\r\n"
+        f"\"%~dp0runtime\\node.exe\" \"%~dp0{entry_rel}\" %*\r\n"
+    )
+    return body.encode("ascii")
+
+
+def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def pack_app(scratch):
-    # npm injects its own CLI path when invoked with npm run. Calling the JS
-    # entry directly avoids batch-file argument interpolation on Windows.
+def pack_app(scratch: Path):
     npm = os.environ.get("npm_execpath")
-    if not npm:
-        raise SystemExit("Run npm run package:windows -- --out <release-folder>")
-    node = os.environ["npm_node_execpath"]
+    node = os.environ.get("npm_node_execpath") or shutil.which("node")
+    if not node:
+        raise SystemExit("node executable is required to run npm pack")
+    cmd = [node, npm] if npm else [shutil.which("npm") or "npm"]
     pack_env = dict(
         os.environ,
         npm_config_logs_max="0",
@@ -36,7 +65,7 @@ def pack_app(scratch):
         npm_config_fund="false",
     )
     result = subprocess.check_output(
-        [node, npm, "pack", "--ignore-scripts", "--json", "--pack-destination", str(scratch)],
+        [*cmd, "pack", "--ignore-scripts", "--json", "--pack-destination", str(scratch)],
         cwd=ROOT, env=pack_env, text=True,
     )
     meta, = json.loads(result)
@@ -52,6 +81,9 @@ def pack_app(scratch):
             files["app/" + name] = tar.extractfile(member).read()
     if {f["path"] for f in meta["files"]} != {n[4:] for n in files}:
         raise ValueError("npm inventory differs from packed files")
+    missing = [req for req in REQUIRED_APP_PATHS if ("app/" + req) not in files]
+    if missing:
+        raise ValueError(f"npm payload missing required bundled entrypoints: {missing}")
     return files, meta["version"]
 
 
@@ -60,6 +92,9 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--node-zip", type=Path, help="Offline copy of the pinned Node distribution")
     parser.add_argument("--go", default="go", help="Go compiler for the Windows launcher")
+    parser.add_argument("--signed-launcher", type=Path, help="Pre-signed Authenticode TEHarness.exe matching unchanged launcher.go")
+    parser.add_argument("--signed-launcher-sha256", default=PINNED_SIGNED_LAUNCHER_SHA256,
+                        help="Expected SHA-256 of --signed-launcher")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="teharness-build-") as tmp:
@@ -80,11 +115,27 @@ def main():
         with zipfile.ZipFile(node_zip) as archive:
             for name in ("node.exe", "LICENSE"):
                 files["runtime/" + name] = archive.read(NODE_DIST + "/" + name)
-        launcher = scratch / "TEHarness.exe"
+
         env = dict(os.environ, GOOS="windows", GOARCH="amd64", CGO_ENABLED="0", GOTOOLCHAIN="local")
-        subprocess.run([args.go, "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -buildid=",
-                        "-o", str(launcher), str(ROOT / "packaging/windows/launcher.go")], env=env, check=True)
-        files["TEHarness.exe"] = launcher.read_bytes()
+        if args.signed_launcher:
+            launcher_bytes = args.signed_launcher.read_bytes()
+            actual_launcher_sha = sha(launcher_bytes)
+            if args.signed_launcher_sha256 and actual_launcher_sha != args.signed_launcher_sha256.lower():
+                raise ValueError(
+                    f"Signed launcher failed SHA-256 check: expected {args.signed_launcher_sha256}, got {actual_launcher_sha}"
+                )
+            files["TEHarness.exe"] = launcher_bytes
+            launcher_signed = True
+        else:
+            launcher = scratch / "TEHarness.exe"
+            subprocess.run([args.go, "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -buildid=",
+                            "-o", str(launcher), str(ROOT / "packaging/windows/launcher.go")], env=env, check=True)
+            files["TEHarness.exe"] = launcher.read_bytes()
+            launcher_signed = False
+
+        for shim_name, entry_rel in CMD_SHIMS:
+            files[shim_name] = make_cmd_shim(entry_rel)
+
         goroot = subprocess.check_output([args.go, "env", "GOROOT"], env=env, text=True).strip()
         go_license_candidates = [
             Path(goroot) / "LICENSE",
@@ -97,13 +148,16 @@ def main():
         files["licenses/Go-LICENSE"] = go_license.read_bytes()
         files["WINDOWS.md"] = (ROOT / "docs/WINDOWS.md").read_bytes()
         manifest = {
-            "product": "TEHarness", "version": version, "platform": "win32-x64", "node": NODE,
+            "product": "TEHarness",
+            "version": version,
+            "platform": "win32-x64",
+            "node": NODE,
             "go": subprocess.check_output([args.go, "env", "GOVERSION"], env=env, text=True).strip(),
+            "signedLauncher": launcher_signed,
             "files": {name: sha(data) for name, data in sorted(files.items())},
         }
         files["release-manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
         stem = f"TEHarness-{version}-windows-x64"
-        # Fixed metadata and stable order make repeat builds byte-identical.
         with tempfile.NamedTemporaryFile(dir=args.out, suffix=".partial", delete=False) as partial:
             staged = Path(partial.name)
         try:

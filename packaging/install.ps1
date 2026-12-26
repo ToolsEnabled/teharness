@@ -1,5 +1,5 @@
 # TEHarness standalone installer for Windows (x64).
-# Downloads the pinned standalone bundle (includes Node 24.22.1 + TEHarness.exe),
+# Downloads the pinned standalone bundle (includes Node 24.22.1 + TEHarness.exe + TESolo + Instance Manager),
 # verifies SHA-256 against SHA256SUMS.txt, and installs into %LOCALAPPDATA%\Programs\TEHarness
 # without Administrator privileges or pre-installed Node.js.
 #
@@ -11,16 +11,17 @@
 #
 # Usage:
 #   irm https://toolsenabled.ai/install.ps1 | iex
-#   .\install.ps1 [-Version 0.3.1] [-Prefix "$env:LOCALAPPDATA\Programs\TEHarness"] [-NoModifyPath]
+#   .\install.ps1 [-Version 0.4.0] [-Prefix "$env:LOCALAPPDATA\Programs\TEHarness"] [-NoModifyPath]
 #
 # Environment: TEHARNESS_VERSION, TEHARNESS_PREFIX, TEHARNESS_DOWNLOAD_BASE, and
 #   TEHARNESS_NO_MODIFY_PATH=1 to leave your PATH unchanged (same as -NoModifyPath).
 
 param(
-  [string]$Version = $(if ($env:TEHARNESS_VERSION) { $env:TEHARNESS_VERSION } else { "0.3.1" }),
+  [string]$Version = $(if ($env:TEHARNESS_VERSION) { $env:TEHARNESS_VERSION } else { "0.4.0" }),
   [string]$Prefix = $(if ($env:TEHARNESS_PREFIX) { $env:TEHARNESS_PREFIX } else { "" }),
   [string]$DownloadBase = $(if ($env:TEHARNESS_DOWNLOAD_BASE) { $env:TEHARNESS_DOWNLOAD_BASE } else { "" }),
-  [switch]$NoModifyPath
+  [switch]$NoModifyPath,
+  [switch]$SkipPythonBootstrap
 )
 
 Set-StrictMode -Version Latest
@@ -418,6 +419,56 @@ try {
     }
   }
   Write-Host "Installed $installedVer to $installedExe"
+  $bundledShims = @("tesolo.cmd", "instance-manager.cmd", "te-instance-manager.cmd") | Where-Object { Test-Path -LiteralPath (Join-Path $Prefix $_) -PathType Leaf }
+  if ($bundledShims.Count -gt 0) {
+    Write-Host "Included commands: teharness, tesolo, instance-manager, te-instance-manager"
+  }
+
+  # Optional zero-prerequisite private Python 3.14.11 (stored in sibling TEHarness-Python folder so $Prefix remains 100% manifest-pure on upgrades).
+  $skipPy = [bool]$SkipPythonBootstrap
+  if ($env:TEHARNESS_SKIP_PYTHON_BOOTSTRAP -and (@("1", "true", "yes") -contains $env:TEHARNESS_SKIP_PYTHON_BOOTSTRAP.Trim().ToLowerInvariant())) {
+    $skipPy = $true
+  }
+  if (-not $skipPy) {
+    $pyVersion = "3.14.11"
+    $pyExpected = "516a66eb4ac3e0ae7d3ec16ae637f7857b4e7e50bfd7655a66a3c483cfbc8c47"
+    $pyBase = if ($env:TEHARNESS_PYTHON_URL) { $env:TEHARNESS_PYTHON_URL.TrimEnd("/") } else { "https://www.python.org/ftp/python" }
+    $hasPy = $false
+    $pyCandidates = @()
+    if ($env:TEHARNESS_PYTHON) { $pyCandidates += $env:TEHARNESS_PYTHON }
+    $pySibling = Join-Path (Split-Path -Parent $Prefix) "TEHarness-Python\python-$pyVersion-embed-amd64\python.exe"
+    $pyCandidates += $pySibling
+    $pyCandidates += @(Get-Command python.exe, python3.exe -CommandType Application -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+    foreach ($cand in ($pyCandidates | Where-Object { $_ } | Select-Object -Unique)) {
+      if ($cand -like "*\Microsoft\WindowsApps\*") { continue }
+      if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) { continue }
+      try {
+        & $cand -ISB -c "import sys, json, ssl, urllib.request; sys.exit(0 if (sys.version_info >= (3, 10) and sys.maxsize >= 2**32) else 1)" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { $hasPy = $true; break }
+      } catch { }
+    }
+    if (-not $hasPy -and ($pyBase -match "^https://[^@]+$" -or $pyBase -match "^http://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?(?:/.*)?$")) {
+      try {
+        Write-Host "No 64-bit Python 3.10+ found; downloading private Python $pyVersion for TESolo & Instance Manager..."
+        $pyZip = Join-Path $tmpRoot "python-$pyVersion-embed-amd64.zip"
+        Invoke-WebRequest -UseBasicParsing -Uri "$pyBase/$pyVersion/python-$pyVersion-embed-amd64.zip" -OutFile $pyZip
+        $pyHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $pyZip).Hash.ToLowerInvariant()
+        if ($pyHash -ne $pyExpected) {
+          throw "SHA-256 mismatch for private Python runtime (expected $pyExpected, got $pyHash)"
+        }
+        $pyDestDir = Split-Path -Parent $pySibling
+        $pyStage = Join-Path $tmpRoot "py-stage"
+        Expand-Archive -LiteralPath $pyZip -DestinationPath $pyStage -Force
+        $pyParent = Split-Path -Parent $pyDestDir
+        if (-not (Test-Path -LiteralPath $pyParent)) { New-Item -ItemType Directory -Path $pyParent -Force | Out-Null }
+        if (Test-Path -LiteralPath $pyDestDir) { Remove-Item -LiteralPath $pyDestDir -Recurse -Force }
+        Move-Item -LiteralPath $pyStage -Destination $pyDestDir
+        Write-Host "Verified private Python $pyVersion (SHA-256: $pyHash)"
+      } catch {
+        Write-Warning "Could not provision private Python runtime: $($_.Exception.Message) Install 64-bit Python 3.10+ from python.org to use TESolo and Instance Manager."
+      }
+    }
+  }
 
   try {
     Remove-TEHarnessLegacyProgram $stateDir

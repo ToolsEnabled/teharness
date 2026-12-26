@@ -89,6 +89,7 @@ def main():
                 "TEHARNESS_DOWNLOAD_BASE": f"http://127.0.0.1:{port}",
                 "TEHARNESS_PREFIX": str(prefix),
                 "TEHARNESS_NO_LIVE_BRIDGE": "1",
+                "TEHARNESS_SKIP_PYTHON_BOOTSTRAP": "1",
                 "TEHARNESS_DISABLE_REMOTE_PROBES": "1",
                 "TECI_API_URL": "http://127.0.0.1:9",
                 "TECI_LOCAL_URL": "http://127.0.0.1:9",
@@ -119,6 +120,17 @@ def main():
         ver_out = subprocess.check_output([str(teharness_bin), "--version"], env=clean_env, text=True).strip()
         expected_version = json.loads((Path(__file__).resolve().parents[1] / "package.json").read_text(encoding="utf-8"))["version"]
         assert expected_version in ver_out, f"Unexpected version output: {ver_out} (expected {expected_version})"
+
+        # Verify bundled TESolo & Instance Manager standalone symlinks and --help
+        py_env = dict(clean_env)
+        for brew_dir in ("/opt/homebrew/bin", "/usr/local/bin"):
+            if Path(brew_dir).is_dir() and brew_dir not in py_env["PATH"].split(":"):
+                py_env["PATH"] = f"{brew_dir}:{py_env['PATH']}"
+        for extra_name in ("tesolo", "instance-manager", "te-instance-manager"):
+            extra_bin = prefix / "bin" / extra_name
+            assert extra_bin.is_symlink(), f"Missing standalone symlink: {extra_bin}"
+            extra_help = subprocess.check_output([str(extra_bin), "--help"], env=py_env, text=True)
+            assert extra_help.strip(), f"Empty --help output from standalone {extra_name}"
 
         doc_out = subprocess.check_output([str(teharness_bin), "doctor", "--json"], env=clean_env, text=True)
         doc_json = json.loads(doc_out)

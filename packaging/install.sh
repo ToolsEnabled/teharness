@@ -1,13 +1,22 @@
 #!/bin/sh
 # TEHarness standalone installer for macOS (Apple Silicon & Intel) and Linux (x86-64).
-# Downloads the pinned standalone bundle (includes Node 24.22.1), verifies SHA-256 against
-# SHA256SUMS.txt, and installs into ~/.local without sudo or pre-installed Node.js.
+# Downloads the pinned standalone bundle (includes Node 24.22.1 + TESolo + Instance Manager),
+# verifies SHA-256 against SHA256SUMS.txt, provisions a SHA-256-verified private Python 3.14
+# runtime only if the host lacks a suitable non-stub Python 3.10+, and installs into ~/.local
+# without sudo or pre-installed Node.js.
 set -eu
 
-VERSION="${TEHARNESS_VERSION:-0.3.1}"
+VERSION="${TEHARNESS_VERSION:-0.4.0}"
 BASE_URL="${TEHARNESS_DOWNLOAD_BASE:-https://toolsenabled.ai/download/teharness/${VERSION}}"
 PREFIX="${TEHARNESS_PREFIX:-$HOME/.local}"
 NO_MODIFY_PATH="${TEHARNESS_NO_MODIFY_PATH:-0}"
+SKIP_PYTHON_BOOTSTRAP="${TEHARNESS_SKIP_PYTHON_BOOTSTRAP:-0}"
+
+# Pinned private Python fallback (from astral-sh/python-build-standalone), used only when the
+# machine has no non-stub Python 3.10+ with required stdlib modules (e.g. clean macOS without CLT).
+PYTHON_VERSION="3.14.11"
+PYTHON_RELEASE="20261215"
+PYTHON_BASE_URL="${TEHARNESS_PYTHON_URL:-https://github.com/astral-sh/python-build-standalone/releases/download}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -24,8 +33,12 @@ while [ $# -gt 0 ]; do
       NO_MODIFY_PATH="1"
       shift 1
       ;;
+    --skip-python-bootstrap)
+      SKIP_PYTHON_BOOTSTRAP="1"
+      shift 1
+      ;;
     -h|--help)
-      echo "Usage: install.sh [--prefix DIR] [--version VER] [--no-modify-path]"
+      echo "Usage: install.sh [--prefix DIR] [--version VER] [--no-modify-path] [--skip-python-bootstrap]"
       exit 0
       ;;
     *)
@@ -45,8 +58,8 @@ case "$OS" in
       ARCH="arm64"
     fi
     case "$ARCH" in
-      arm64|aarch64) TARGET="macos-arm64" ;;
-      x86_64)        TARGET="macos-x64" ;;
+      arm64|aarch64) TARGET="macos-arm64"; PY_KIND="aarch64-apple-darwin" ;;
+      x86_64)        TARGET="macos-x64";   PY_KIND="x86_64-apple-darwin" ;;
       *)
         echo "Unsupported macOS architecture: $ARCH. Try: npm install -g @toolsenabled/teharness" >&2
         exit 1
@@ -55,7 +68,14 @@ case "$OS" in
     ;;
   Linux)
     case "$ARCH" in
-      x86_64|amd64) TARGET="linux-x64" ;;
+      x86_64|amd64)
+        TARGET="linux-x64"
+        if [ ! -e "/lib64/ld-linux-x86-64.so.2" ] && [ -e "/lib/ld-musl-x86_64.so.1" ]; then
+          PY_KIND="x86_64-unknown-linux-musl"
+        else
+          PY_KIND="x86_64-unknown-linux-gnu"
+        fi
+        ;;
       *)
         echo "No standalone binary for Linux $ARCH yet. Install via npm (Node 22.19+): npm install -g @toolsenabled/teharness" >&2
         exit 1
@@ -71,17 +91,22 @@ esac
 ARCHIVE="TEHarness-${VERSION}-${TARGET}.tar.gz"
 STEM="TEHarness-${VERSION}-${TARGET}"
 BASE_URL="${BASE_URL%/}"
+PYTHON_BASE_URL="${PYTHON_BASE_URL%/}"
+
+curl_proto_for() {
+  case "$1" in
+    *@*) printf '' ;;
+    https://*) printf '=https' ;;
+    http://127.0.0.1|http://127.0.0.1:[0-9]*|http://127.0.0.1/*) printf '=http' ;;
+    http://localhost|http://localhost:[0-9]*|http://localhost/*) printf '=http' ;;
+    http://\[::1\]|http://\[::1\]:[0-9]*|http://\[::1\]/*) printf '=http' ;;
+    *) printf '' ;;
+  esac
+}
 
 # HTTPS only. Plain HTTP is accepted solely for a loopback test server (the native qualification serves the bundle
 # on 127.0.0.1); redirects may only go to HTTPS, so a download can never be downgraded on the way.
-case "$BASE_URL" in
-  *@*) CURL_PROTO="" ;;
-  https://*) CURL_PROTO="=https" ;;
-  http://127.0.0.1|http://127.0.0.1:[0-9]*|http://127.0.0.1/*) CURL_PROTO="=http" ;;
-  http://localhost|http://localhost:[0-9]*|http://localhost/*) CURL_PROTO="=http" ;;
-  http://\[::1\]|http://\[::1\]:[0-9]*|http://\[::1\]/*) CURL_PROTO="=http" ;;
-  *) CURL_PROTO="" ;;
-esac
+CURL_PROTO=$(curl_proto_for "$BASE_URL")
 if [ -z "$CURL_PROTO" ]; then
   echo "Refusing to download from ${BASE_URL}: an https:// URL is required (plain http only for a loopback test server)." >&2
   exit 1
@@ -101,6 +126,84 @@ sha256_of() {
     echo "Neither shasum nor sha256sum was found; cannot verify download integrity." >&2
     exit 1
   fi
+}
+
+python_sha256_for() {
+  case "$1" in
+    aarch64-apple-darwin)       echo "31560ea435133f1f81691492e56a84471e618ce242a835eb87e24c79c57c993c" ;;
+    x86_64-apple-darwin)        echo "9e108fdb39f20ebcd1e618c3ece8d34e9b98731429e5f81729c867e94604b191" ;;
+    x86_64-unknown-linux-gnu)   echo "af8720bd1e0d71d84f3da6cbf0d8ac93fc1bc381e868f173c880a3f134bd0b19" ;;
+    aarch64-unknown-linux-gnu)  echo "0d5e1d3b73331d78d11d2d8653f20fb6efb1ac2fac62845cd7fdd87dc2da2758" ;;
+    x86_64-unknown-linux-musl)  echo "9e78ba6b59e5d13fc9055d96908a6c15611e414d89ef9513debc6e5e7159f8f4" ;;
+    aarch64-unknown-linux-musl) echo "a9c3edce9dbf8ebebabec2f3c4cae02953f2f4d85bb6d9ae1962bf614720a56e" ;;
+    *) echo "" ;;
+  esac
+}
+
+suitable_python() {
+  [ -x "$1" ] || return 1
+  "$1" -ISB -c '
+import sys
+if sys.version_info < (3, 10):
+    sys.exit(1)
+import asyncio, dataclasses, fcntl, hashlib, http.client, json, pathlib, pwd, sqlite3, ssl, subprocess, tarfile, tempfile, termios, threading, tty, urllib.request, zipfile
+' >/dev/null 2>&1 </dev/null
+}
+
+ensure_python_runtime() {
+  dest_dir="$1"
+  py_store="$PREFIX/lib/teharness-python"
+  py_home="$py_store/cpython-${PYTHON_VERSION}-${PYTHON_RELEASE}-${PY_KIND}"
+
+  if [ -n "${TEHARNESS_PYTHON:-}" ] && suitable_python "$TEHARNESS_PYTHON"; then
+    return 0
+  fi
+  if suitable_python "$py_home/bin/python3"; then
+    ln -sfn "$py_home" "$dest_dir/runtime/python"
+    return 0
+  fi
+
+  for name in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3 python3.14 python3.13 python3.12 python3.11 python3.10; do
+    found=$(command -v "$name" 2>/dev/null) || continue
+    # On macOS, /usr/bin/python3 can be an Xcode Command Line Tools stub that pops a GUI prompt.
+    [ "${OS}:${found}" != "Darwin:/usr/bin/python3" ] || continue
+    if suitable_python "$found"; then
+      return 0
+    fi
+  done
+
+  if [ "$SKIP_PYTHON_BOOTSTRAP" = "1" ] || [ "$SKIP_PYTHON_BOOTSTRAP" = "true" ]; then
+    return 0
+  fi
+
+  py_expected=$(python_sha256_for "$PY_KIND")
+  py_proto=$(curl_proto_for "$PYTHON_BASE_URL")
+  if [ -z "$py_expected" ] || [ -z "$py_proto" ]; then
+    echo "Warning: No suitable Python 3.10+ found; install Python 3.10+ to use TESolo and Instance Manager." >&2
+    return 0
+  fi
+
+  py_url="${PYTHON_BASE_URL}/${PYTHON_RELEASE}/cpython-${PYTHON_VERSION}%2B${PYTHON_RELEASE}-${PY_KIND}-install_only_stripped.tar.gz"
+  echo "No Python 3.10+ detected; downloading private Python ${PYTHON_VERSION} runtime for TESolo & Instance Manager..."
+  if ! curl -fsSL --proto "$py_proto" --proto-redir '=https' -o "$TMP/python.tar.gz" "$py_url"; then
+    echo "Warning: Could not download private Python runtime. Install Python 3.10+ to use TESolo and Instance Manager." >&2
+    return 0
+  fi
+  py_actual=$(sha256_of "$TMP/python.tar.gz")
+  if [ "$py_actual" != "$py_expected" ]; then
+    echo "Refusing private Python download: SHA-256 mismatch (expected ${py_expected}, got ${py_actual})." >&2
+    exit 1
+  fi
+  mkdir -p "$TMP/py-stage" "$py_store"
+  tar -xzf "$TMP/python.tar.gz" -C "$TMP/py-stage"
+  if ! suitable_python "$TMP/py-stage/python/bin/python3"; then
+    echo "Warning: Extracted private Python failed verification; install Python 3.10+ manually." >&2
+    return 0
+  fi
+  rm -rf "$py_home"
+  mv "$TMP/py-stage/python" "$py_home"
+  ln -sfn "$py_home" "$dest_dir/runtime/python"
+  echo "Verified private Python ${PYTHON_VERSION} (SHA-256: ${py_actual})"
 }
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/teharness-install.XXXXXX")
@@ -150,8 +253,19 @@ fi
 rm -rf "$BACKUP" "$STAGE"
 
 ln -sf "$DEST/bin/teharness" "$PREFIX/bin/teharness"
+for extra_cmd in tesolo instance-manager te-instance-manager; do
+  if [ -x "$DEST/bin/$extra_cmd" ]; then
+    ln -sf "$DEST/bin/$extra_cmd" "$PREFIX/bin/$extra_cmd"
+  fi
+done
+
+ensure_python_runtime "$DEST"
+
 INSTALLED_VER=$("$PREFIX/bin/teharness" --version)
 echo "Installed ${INSTALLED_VER} to ${PREFIX}/bin/teharness"
+if [ -x "$PREFIX/bin/tesolo" ] && [ -x "$PREFIX/bin/instance-manager" ]; then
+  echo "Included commands: teharness, tesolo, instance-manager, te-instance-manager"
+fi
 
 PREFIX="${PREFIX%/}"
 [ -z "$PREFIX" ] && PREFIX="/"
