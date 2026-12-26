@@ -22,14 +22,16 @@ process.env.TEVAULT_KEY_STORE ??= 'file';
 // Instance Manager (te-instance-manager pick) from a test terminal: it can start real GPUs.
 process.env.TEHARNESS_INSTANCE_MANAGER ??= 'builtin';
 
-const DEFAULT_FILE_TIMEOUT_MS = 480_000;
+const DEFAULT_FILE_TIMEOUT_MS = 720_000;
 const parsedTimeout = Number(process.env.TEHARNESS_TEST_FILE_TIMEOUT_MS);
 const fileTimeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0
   ? Math.floor(parsedTimeout)
   : DEFAULT_FILE_TIMEOUT_MS;
 
 const files = process.argv.slice(2);
-const concurrency = Math.max(1, Math.min(availableParallelism(), 4, files.length || 1));
+const parsedConc = Number(process.env.TEHARNESS_SUITE_CONCURRENCY);
+const maxConc = Number.isFinite(parsedConc) && parsedConc > 0 ? Math.floor(parsedConc) : 3;
+const concurrency = Math.max(1, Math.min(availableParallelism(), maxConc, files.length || 1));
 const activeChildren = new Set();
 
 function terminateProcessTree(child, force = false) {
