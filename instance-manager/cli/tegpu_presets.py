@@ -2133,7 +2133,7 @@ def evaluate_config(
                 "AGG_TPS_DROP",
                 "warn",
                 f"Aggregate throughput drops at {active_streams} concurrent streams (~{tp['agg_tps']} tok/s vs ~{tp['peak_agg_tps']} peak at 6–8 streams) due to MoE fanout contention on stock llama.cpp.",
-                "Lower concurrent slots or switch to TESolo v3 (TEQwenQuant) for linear high-slot scaling.",
+                "Lower concurrent slots for higher per-slot throughput.",
             )
 
         if engine in ("gguf", "llamacpp") and slots > 1 and (eff_pool // slots) < 16384:
@@ -2224,45 +2224,7 @@ def evaluate_config(
     if offload_ds41 or offloaded > 0:
         _adv("HYBRID_MOE_OFFLOAD", f"Hybrid MoE offload active: {offloaded}/{total_layers} MoE layers in host RAM.")
 
-    # GGUF/Ollama -> TEQwenQuant (TESolo v3) advisory on compatible cards
     teq_advisory: dict[str, Any] | None = None
-    if (
-        not _skip_teq_advisory
-        and is_qwen4
-        and engine != "tesolo-v3"
-        and c.get("tesolo_v3_supported", False)
-    ):
-        teq_ctx = min(1048576, max(ctx, 524288 if subagents >= 2 else ctx))
-        teq_eval = evaluate_config(
-            c, "qwen4-35b-base",
-            {
-                "ctx": teq_ctx,
-                "slots": max(slots, 8 if active_streams >= 4 else slots),
-                "instance_slots": inst_slots,
-                "subagents": subagents,
-                "kv_type": "h_q4_0",
-                "output_limit": min(output_limit, max(4096, teq_ctx // 2)),
-                "idle_timeout": idle_timeout,
-                "inference_engine": "tesolo-v3",
-            },
-            _skip_teq_advisory=True,
-        )
-        teq_fits = teq_eval["fit_level"] in ("ok", "warn") and not teq_eval["hard_block"]
-        if teq_fits and (engine_behavior in ("likely_oom", "cpu_spill", "tight") or teq_eval["speed"]["agg_tps"] > tp["agg_tps"] * 1.4):
-            teq_advisory = {
-                "recommended_model": "qwen4-35b-base",
-                "engine": "tesolo-v3",
-                "vram_peak_gib": teq_eval["memory"]["vram_peak_gib"],
-                "vram_cap_gib": teq_eval["memory"]["vram_cap_gib"],
-                "solo_tps": teq_eval["speed"]["solo_tps"],
-                "agg_tps": teq_eval["speed"]["agg_tps"],
-                "fit_level": teq_eval["fit_level"],
-                "message": (
-                    f"Fits better as TEQwenQuant (TESolo v3): ~{teq_eval['memory']['vram_peak_gib']:.1f}/{teq_eval['memory']['vram_cap_gib']:.1f} GiB VRAM, "
-                    f"~{teq_eval['speed']['solo_tps']} solo / {teq_eval['speed']['agg_tps']} agg tok/s."
-                ),
-            }
-            _adv("GGUF_FITS_AS_TEQ", teq_advisory["message"], teq=teq_advisory)
 
     if hard_block:
         fit_level = "hard_block"
@@ -2383,7 +2345,7 @@ ARCHETYPES: tuple[dict[str, Any], ...] = (
     {"short_id": "deep-context",    "short_label": "Deep Context",      "short_goal": "Long working window & large replies",     "badge": "Deep Context", "recommended": False, "best_for": "Large repos & multi-file edits"},
     {"short_id": "ultra-context",   "short_label": "Ultra Context",     "short_goal": "Stretch context to card ceiling (up to 1M)", "badge": "Max Window", "recommended": False, "best_for": "Whole-codebase & long docs"},
     {"short_id": "multi-slot-swarm","short_label": "Multi-Slot Swarm",  "short_goal": "Parallel leads & subagent workers",       "badge": "Swarm",        "recommended": False, "best_for": "Concurrent subagents & teams"},
-    {"short_id": "low-vram-fast",   "short_label": "Low-VRAM / Fast",   "short_goal": "Compact footprint or TEQwenQuant v3",     "badge": "Compact/Fast", "recommended": False, "best_for": "Maximum headroom & throughput"},
+    {"short_id": "low-vram-fast",   "short_label": "Low-VRAM / Fast",   "short_goal": "Compact footprint & fast start",     "badge": "Compact/Fast", "recommended": False, "best_for": "Maximum headroom & throughput"},
 )
 
 
@@ -2935,9 +2897,9 @@ def presets_for_card_model(
         elif aid == "deep-context":
             deep_ctx = int(ev["settings"]["ctx"])
         is_v3_lane = aid == "low-vram-fast" and ev["engine"] == "tesolo-v3"
-        short_label = "TEQwenQuant Fast" if is_v3_lane else arch["short_label"]
+        short_label = "Compact Fast" if is_v3_lane else arch["short_label"]
         badge = arch["badge"]
-        short_goal = "TESolo v3 1M paged KV · max multi-slot speed" if is_v3_lane else arch["short_goal"]
+        short_goal = "1M paged KV · max multi-slot speed" if is_v3_lane else arch["short_goal"]
         pid = f"{card_slug}-{model_slug}-w{inst}-{aid}" if inst > 1 else f"{card_slug}-{model_slug}-{aid}"
         is_recommended = bool(arch["recommended"] and ev["fit_level"] != "danger" and not ev["hard_block"])
 
@@ -2987,6 +2949,16 @@ def presets_for_card_model(
 # ---------------------------------------------------------------------------
 # Canonical JSON Export for TEHarness JS & Cross-Language Parity
 # ---------------------------------------------------------------------------
+def _compact_exported_preset(p: dict[str, Any]) -> dict[str, Any]:
+    """Keep canonical exported JSON under 2 MiB by storing concise warning/advisory codes (prose computed live)."""
+    out = dict(p)
+    out["warnings"] = [{"code": w["code"], "severity": w["severity"]} for w in (p.get("warnings") or [])]
+    out["advisories"] = [{"code": a["code"]} for a in (p.get("advisories") or [])]
+    if out.get("teq_advisory") is None:
+        out.pop("teq_advisory", None)
+    return out
+
+
 def export_canonical_spec() -> dict[str, Any]:
     """Build the complete canonical JSON specification consumed by TEHarness JS & CLI."""
     all_presets: list[dict[str, Any]] = []
@@ -3040,7 +3012,7 @@ def export_canonical_spec() -> dict[str, Any]:
         "bandwidthRules": list(BANDWIDTH_RULES),
         "models": list(MODELS),
         "archetypes": list(ARCHETYPES),
-        "presets": all_presets,
+        "presets": [_compact_exported_preset(p) for p in all_presets],
     }
 
 
