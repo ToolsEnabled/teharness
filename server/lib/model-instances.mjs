@@ -3472,8 +3472,10 @@ export async function invokeInstanceRunner(
       }
     });
     if (stdinText !== null && child.stdin) {
-      child.stdin.write(stdinText);
-      child.stdin.end();
+      child.stdin.on('error', () => {});
+      try {
+        child.stdin.end(stdinText);
+      } catch {}
     }
   });
 }

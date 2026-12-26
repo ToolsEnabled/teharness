@@ -22,7 +22,7 @@ import {
   repairGpuLead,
 } from '../server/lib/running-gpus.mjs';
 import { describeModelServer } from '../server/lib/model-server.mjs';
-import { normalizeLeadModelInstance } from '../server/lib/model-instances.mjs';
+import { invokeInstanceRunner, normalizeLeadModelInstance } from '../server/lib/model-instances.mjs';
 
 process.env.TEHARNESS_MANAGED_RUNNER = '/nonexistent/te-instance-manager';
 process.env.TEHARNESS_LOCAL_MODEL_PORTS = 'off';
@@ -613,4 +613,16 @@ test('the list asks usual ports, and shows only what is a model server', async (
   assert.ok(offered.length > 1);
   assert.deepEqual(offered.map((row) => [row.model, row.attached]).find(([model]) => model === 'gpt-oss:20b'), ['gpt-oss:20b', 1]);
   assert.equal(rows.length, 1 + offered.length);
+});
+
+test('invokeInstanceRunner swallows stdin EPIPE when a runner exits before reading large stdin payloads', async (t) => {
+  const dir = tempDir(t, 'runner-epipe');
+  const stateDir = path.join(dir, 'state');
+  fs.mkdirSync(stateDir);
+  const runner = path.join(dir, 'fast-exit-runner.mjs');
+  fs.writeFileSync(runner, `#!${process.execPath}\nconsole.log('{"ok":true}');\n`, { mode: 0o700 });
+  fs.writeFileSync(path.join(stateDir, 'instance-runner.json'), JSON.stringify({ command: runner }));
+  const hugePayload = JSON.stringify({ items: Array.from({ length: 400 }, (_, i) => ({ id: i, pad: 'x'.repeat(700) })) });
+  const res = await invokeInstanceRunner(stateDir, ['preflight'], { stdinText: hugePayload, timeoutMs: 15_000 });
+  assert.equal(res.ok, true, JSON.stringify(res));
 });

@@ -515,9 +515,14 @@ try:
     if "api.toolsenabled.ai" in plain_accts:
         errors.append("Stale api.toolsenabled.ai URL still displayed in Alt+A Accounts modal")
 
-    send(b"e", 0.35)
+    out_exec_confirm = send(b"e", 0.30)
+    if api_get("/api/state").get("execMode") != "preview":
+        errors.append("Pressing 'e' in Accounts modal skipped change confirmation before live-cli")
+    if "LIVE CLI" not in ANSI_RE.sub("", out_exec_confirm).upper():
+        errors.append("Pressing 'e' in Accounts modal did not show Live CLI confirmation modal")
+    send(b"y", 0.45)
     if api_get("/api/state").get("execMode") != "live-cli":
-        errors.append("Pressing 'e' in Accounts modal did not toggle execMode to live-cli")
+        errors.append("Confirming 'e' in Accounts modal did not toggle execMode to live-cli")
     send(b"e", 0.35)
     if api_get("/api/state").get("execMode") != "preview":
         errors.append("Pressing 'e' again in Accounts modal did not restore execMode to preview")
@@ -555,10 +560,15 @@ try:
     if len(last_accounts_esc.strip()) < 40 or "zero vendor OAuth token reads" in last_accounts_esc:
         errors.append("Esc did not close Accounts/TELogins modal cleanly")
 
-    # 5. Alt+E direct execMode toggle
-    send(b"\x1be", 0.35)
+    # 5. Alt+E direct execMode toggle (Preview -> Live CLI requires confirmation)
+    out_alte_confirm = send(b"\x1be", 0.30)
+    if api_get("/api/state").get("execMode") != "preview":
+        errors.append("Alt+E skipped change confirmation before live-cli")
+    if "LIVE CLI" not in ANSI_RE.sub("", out_alte_confirm).upper():
+        errors.append("Alt+E did not show Live CLI confirmation modal")
+    send(b"y", 0.45)
     if api_get("/api/state").get("execMode") != "live-cli":
-        errors.append("Alt+E did not toggle execMode to live-cli")
+        errors.append("Confirming Alt+E did not toggle execMode to live-cli")
     send(b"\x1be", 0.35)
     if api_get("/api/state").get("execMode") != "preview":
         errors.append("Alt+E did not restore execMode to preview")
