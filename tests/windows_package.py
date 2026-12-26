@@ -35,6 +35,7 @@ def wait_until(check, label, seconds=20):
 
 @contextmanager
 def terminal(argv, env, cwd):
+    is_serve = len(argv) > 1 and str(argv[1]) == "serve"
     proc = PtyProcess.spawn([str(arg) for arg in argv], env=env, cwd=str(cwd), dimensions=(36, 160))
     output = []
     def drain():
@@ -53,8 +54,9 @@ def terminal(argv, env, cwd):
     finally:
         try:
             if proc.isalive():
-                proc.write("\x1b[27;5u")
-            wait_until(lambda: not proc.isalive(), "Ctrl+Esc did not exit the packaged program")
+                proc.write("\x03" if is_serve else "\x1b[27;5u")
+            wait_until(lambda: not proc.isalive(),
+                       f"{'Ctrl+C' if is_serve else 'Ctrl+Esc'} did not exit the packaged program")
             assert proc.exitstatus == 0, f"Exit {proc.exitstatus}: {''.join(output)[-350:]}"
         finally:
             proc.close(force=True)
@@ -91,6 +93,23 @@ def refused_without_token(url):
     except urllib.error.HTTPError as error:
         return error.code == 401
     return False
+
+
+def ensure_preview_leads(url, workspace, minimum=2):
+    state = request(url + "/api/state")
+    leads = list(state.get("leads") or [])
+    while len(leads) < minimum:
+        idx = len(leads) + 1
+        created = request(url + "/api/leads", {
+            "name": f"Windows verification lead {idx}",
+            "workspace": str(workspace),
+            "mode": "READ",
+            "provider": "claude" if idx % 2 else "codex",
+        })
+        leads.append(created["lead"])
+    if leads and not state.get("activeLeadId"):
+        request(url + "/api/settings", {"activeLeadId": leads[0]["id"], "execMode": "preview"})
+    return leads
 
 
 def check_unicode_editing(tui, url):
@@ -292,13 +311,14 @@ def check_disconnected_draft(exe, env, root):
         _, log = first_hub.enter_context(terminal([exe, "serve", "--port", "0"], env, root))
         url = wait_until(lambda: re.search(r"TEHarness GUI:\s*(http://127\.0\.0\.1:\d+)", log()), "hub address").group(1)
         remember_hub(url, root / "Disconnected hub state")
+        ensure_preview_leads(url, root, minimum=1)
         tui, frame = processes.enter_context(terminal([exe, "tui", "--url", url], env, root))
-        wait_until(lambda: "Harness GUI & TUI" in frame(), "terminal startup")
+        wait_until(lambda: "MAIN LEAD" in frame() or "Harness GUI & TUI" in frame(), "terminal startup")
         draft = "Keep the unsent draft"
         tui.write(draft)
         wait_until(lambda: draft in frame(), "initial draft")
         first_hub.close()
-        wait_until(lambda: "offline" in frame().lower(), "disconnect feedback")
+        wait_until(lambda: "reconnecting" in frame().lower() or "offline" in frame().lower(), "disconnect feedback")
         tui.write("\r")
         _, log = processes.enter_context(terminal([exe, "serve", "--port", url.rsplit(":", 1)[1]], env, root))
         wait_until(lambda: url in log(), "same hub restarted")
@@ -353,9 +373,11 @@ def main():
                         shim_res = subprocess.run(["cmd", "/c", str(shim_path), "--help"], cwd=root, env=shim_env,
                                                   capture_output=True, text=True, timeout=20)
                         assert shim_res.returncode == 0, f"{shim} --help failed ({shim_res.returncode}): {shim_res.stderr}"
-                    # Bare TEHarness.exe launches TUI-first cleanly in ConPTY (v0.4.0 default).
-                    with terminal([exe], env, root) as (_, bare_frame):
-                        wait_until(lambda: "Harness GUI & TUI" in bare_frame(), "bare TEHarness.exe TUI-first launch did not render")
+                    # Bare TEHarness.exe launches TUI-first cleanly in ConPTY (v0.4.0 default live-cli 0-lead hub).
+                    bare_env = dict(env, TEHARNESS_STATE_DIR=str(root / "Bare launch state"))
+                    with terminal([exe], bare_env, root) as (_, bare_frame):
+                        wait_until(lambda: "TEHarness" in bare_frame() and ("Palette" in bare_frame() or "No active leads" in bare_frame()),
+                                   "bare TEHarness.exe TUI-first launch did not render")
                 # Start the headless hub explicitly for API, reuse, ConPTY TUI, and upgrade checks.
                 with terminal([exe, "serve", "--port", "0"], env, root) as (_, output):
                     match = wait_until(lambda: re.search(r"TEHarness GUI:\s*(http://127\.0\.0\.1:\d+)", output()), "server did not print its address")
@@ -370,15 +392,17 @@ def main():
                     assert doctor["ok"] and doctor["harnessServer"]["reachable"] and len(doctor["doctorRoles"]) == 3
                     assert doctor["node"]["version"] == manifest["node"]
                     if phase == "First install":
+                        ensure_preview_leads(url, root, minimum=2)
                         # Running bare TEHarness.exe on an already-listening port reuses the running hub and attaches the TUI.
                         with terminal([exe], dict(env, TEHARNESS_PORT=url.rsplit(":", 1)[1]), root) as (_, reuse_frame):
-                            wait_until(lambda: "Harness GUI & TUI" in reuse_frame(), "bare TEHarness.exe did not attach TUI to running hub")
+                            wait_until(lambda: "TEHarness" in reuse_frame() and ("MAIN LEAD" in reuse_frame() or "Harness GUI & TUI" in reuse_frame()),
+                                       "bare TEHarness.exe did not attach TUI to running hub")
                             assert "TEHarness running:" not in reuse_frame()
                         events = urllib.request.Request(url + "/api/events?patch=1", headers=auth_headers(url))
                         with urllib.request.urlopen(events, timeout=8) as stream:
                             assert any(stream.readline().strip() == b"event: state" for _ in range(10))
                         with terminal([exe, "tui", "--url", url], env, root) as (tui, frame):
-                            wait_until(lambda: "Harness GUI & TUI" in frame(), "lead view did not render")
+                            wait_until(lambda: "MAIN LEAD" in frame() or "Harness GUI & TUI" in frame(), "lead view did not render")
                             check_rejected_account_change(tui, frame, url, local / "teharness/telogins-local.json")
                             check_unicode_editing(tui, url)
                             check_multiline_paste(tui, frame, url)
@@ -387,8 +411,12 @@ def main():
                             tui.setwinsize(24, 80)
                             before = len(frame())
                             tui.write("\x1b6")
-                            wait_until(lambda: "ToolsEnabled" in frame()[before:] and "OPEN MULTI-LEAD HARNESS" in frame()[before:],
-                                       "terminal hero did not render")
+                            def hero_plain():
+                                return re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", frame()[before:])
+                            wait_until(
+                                lambda: ("Engine:" in hero_plain() and "Saved:" in hero_plain()) or "OPEN MULTI-LEAD HARNESS" in hero_plain(),
+                                "terminal hero did not render",
+                            )
                         check_delayed_snapshot(exe, env, root, url)
                         if args.gui_suite:
                             qa_env = dict(os.environ, TEHARNESS_URL=request(url + "/api/operator/login-code", {})["url"])

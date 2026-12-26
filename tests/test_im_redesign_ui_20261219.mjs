@@ -23,7 +23,7 @@ function findPython() {
 }
 
 async function createUiFixture(t) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'im-ui-redesign-'));
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'im-ui-redesign-')));
   const log = path.join(home, 'calls.ndjson');
   const mockManaged = path.join(home, 'mock-managed');
   fs.writeFileSync(mockManaged, `#!/usr/bin/env node
@@ -93,29 +93,34 @@ if (a[0] === 'managed' && a[1] === 'list') {
 }
 
 const ptyProbe = String.raw`
-import sys, os, subprocess, pty, fcntl, select, struct, termios, re, json, time, signal
+import codecs, sys, os, subprocess, pty, fcntl, select, struct, termios, re, json, time, signal
 width, height = map(int, sys.argv[1:3])
 events, expected = json.loads(sys.argv[3])
 master, slave = pty.openpty()
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', height, width, 0, 0))
 proc = subprocess.Popen(sys.argv[4:], stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
 os.close(slave)
+dec = codecs.getincrementaldecoder('utf-8')('replace')
 def read_until(needle, timeout=12):
     buf = ''
     end = time.time() + timeout
+    matched = False
     while time.time() < end:
-        r, _, _ = select.select([master], [], [], 0.05)
+        wait = 0.04 if matched else 0.05
+        r, _, _ = select.select([master], [], [], wait)
         if r:
             try:
-                chunk = os.read(master, 65536).decode('utf-8', 'replace')
+                raw = os.read(master, 65536)
             except OSError:
                 break
-            if not chunk:
+            if not raw:
                 break
-            buf += chunk
+            buf += dec.decode(raw)
             plain = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', buf)
             if needle in plain:
-                return plain
+                matched = True
+        elif matched and buf.rfind('\x1b[?2026h') <= buf.rfind('\x1b[?2026l'):
+            return re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', buf)
     return re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', buf)
 frames = []
 try:

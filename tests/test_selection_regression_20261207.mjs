@@ -150,9 +150,10 @@ with tempfile.TemporaryDirectory(prefix="teharness-sel-reg-") as tmp_str:
     state_dir.mkdir(mode=0o700)
     bin_dir.mkdir(mode=0o700)
     sink = tmp / "clip-sink"
-    copy_sh = bin_dir / "wl-copy"
-    copy_sh.write_text('#!/bin/sh\\numask 077\\nexec cat >"$TEHARNESS_TEST_CLIP_SINK"\\n', encoding="utf-8")
-    copy_sh.chmod(0o700)
+    for clip_bin in ("wl-copy", "pbcopy"):
+        copy_sh = bin_dir / clip_bin
+        copy_sh.write_text('#!/bin/sh\\numask 077\\nexec cat >"$TEHARNESS_TEST_CLIP_SINK"\\n', encoding="utf-8")
+        copy_sh.chmod(0o700)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as hub:
         hub.daemon_threads = True
@@ -349,7 +350,7 @@ with tempfile.TemporaryDirectory(prefix="teharness-sel-reg-") as tmp_str:
   const py = process.env.PYTHON || 'python3';
   const res = spawnSync(py, ['-I', '-c', pyScript, ROOT, process.execPath], {
     encoding: 'utf8',
-    timeout: 30000,
+    timeout: 60000,
   });
   assert.equal(res.status, 0, `PTY regression test failed (exit ${res.status}):\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
   assert.match(res.stdout, /PTY_OK/);

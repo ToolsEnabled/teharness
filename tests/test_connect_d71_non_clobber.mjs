@@ -11,7 +11,7 @@ import {
   resolveConnectRemoteStateDir,
   runConnectCommand,
 } from '../bin/connect-command.mjs';
-import { ensureIdentity } from '../server/lib/connect-pairing.mjs';
+import { connectStateDir, ensureIdentity } from '../server/lib/connect-pairing.mjs';
 import { readRemoteHubConfig } from '../server/lib/remote-tui.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
 
@@ -53,7 +53,7 @@ test('resolveConnectRemoteStateDir keeps remote-hub.json under TEHARNESS_CONNECT
 });
 
 test('teharness connect --pair-only on a computer with local hub state NEVER writes remote-hub.json', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-d71-hubstate-'));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-d71-hubstate-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const hubState = path.join(root, 'hub-state');
   const connectDir = path.join(root, 'connect-state');
@@ -83,7 +83,7 @@ test('teharness connect --pair-only on a computer with local hub state NEVER wri
 });
 
 test('teharness connect --pair-only while a local hub is actively listening NEVER writes remote-hub.json', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-d71-livehub-'));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-d71-livehub-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const liveHubDir = path.join(root, 'live-hub');
   const emptyHarnessDir = path.join(root, 'empty-harness-state');
@@ -92,7 +92,7 @@ test('teharness connect --pair-only while a local hub is actively listening NEVE
   fs.mkdirSync(emptyHarnessDir, { recursive: true });
   seedGrant(connectDir);
 
-  const hub = createHarnessServer({ host: '127.0.0.1', port: 0, stateDir: liveHubDir, execMode: 'preview' });
+  const hub = createHarnessServer({ host: '127.0.0.1', port: 0, stateDir: liveHubDir, execMode: 'preview', enableFleetHub: false, attachConnectors: false, probeVersionsOnStart: false, quiet: true });
   const bound = await hub.listen();
   t.after(() => hub.close());
 
@@ -123,7 +123,7 @@ test('teharness connect --pair-only while a local hub is actively listening NEVE
 });
 
 test('TEHARNESS_CONNECT_STATE_DIR isolates remote-hub.json away from harness state dir on a client computer', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-d71-isolated-'));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-d71-isolated-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const harnessState = path.join(root, 'harness-state');
   const connectDir = path.join(root, 'connect-state');
@@ -153,13 +153,19 @@ test('TEHARNESS_CONNECT_STATE_DIR isolates remote-hub.json away from harness sta
 });
 
 test('clean client computer without local hub auto-configures remote-hub.json and CLI hub host never flips to remote mode', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-d71-e2e-'));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-d71-e2e-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
   // Part A: clean client auto-configures remote-hub.json in harness state dir
   const clientHome = path.join(root, 'client-home');
   const clientHarnessState = path.join(root, 'client-harness-state');
-  const clientConnectDefault = path.join(clientHome, '.local', 'share', 'tesi-connect');
+  const clientEnv = {
+    HOME: clientHome,
+    LOCALAPPDATA: path.join(clientHome, 'AppData', 'Local'),
+    PATH: process.env.PATH,
+    TEHARNESS_STATE_DIR: clientHarnessState,
+  };
+  const clientConnectDefault = connectStateDir(clientEnv);
   fs.mkdirSync(clientHarnessState, { recursive: true });
   seedGrant(clientConnectDefault);
 
@@ -172,7 +178,6 @@ test('clean client computer without local hub auto-configures remote-hub.json an
 
   const out = makeStream();
   const err = makeStream();
-  const clientEnv = { HOME: clientHome, PATH: process.env.PATH, TEHARNESS_STATE_DIR: clientHarnessState };
   const code = await runConnectCommand(['--pair-only'], {
     stdout: out,
     stderr: err,
