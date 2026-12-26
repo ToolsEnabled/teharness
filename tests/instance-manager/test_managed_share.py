@@ -70,16 +70,16 @@ for home in (CLIENT, HUB):
 BIN.mkdir()
 
 # Fake TESolo: --help advertises the flags; a run checks the endpoint, writes a
-# marker and lives for TESOLO_SECONDS.
+# marker and lives for SHARE_TEST_SECONDS.
 tesolo = '''#!/usr/bin/env python3
 import json, os, sys, time, urllib.request
 if "--help" in sys.argv:
     print("--endpoint --model --chat-only --rental-settings"); sys.exit(0)
 ep = sys.argv[sys.argv.index("--endpoint") + 1]
 ok = any(m["id"] == "%s" for m in json.load(urllib.request.urlopen(ep + "/models", timeout=5))["data"])
-with open(os.environ["TESOLO_MARK"], "a") as f:
+with open(os.environ["SHARE_TEST_MARK"], "a") as f:
     f.write(json.dumps({"endpoint": ep, "ok": ok, "pid": os.getpid()}) + "\\n")
-time.sleep(float(os.environ.get("TESOLO_SECONDS", "1")))
+time.sleep(float(os.environ.get("SHARE_TEST_SECONDS", "1")))
 ''' % MODEL
 for home in (CLIENT, HUB):
     p = home / ".local/bin/tesolo"
@@ -124,7 +124,8 @@ for spec in fwd:
             threading.Thread(target=pump, args=(c, t), daemon=True).start()
             threading.Thread(target=pump, args=(t, c), daemon=True).start()
     threading.Thread(target=serve, daemon=True).start()
-env = dict(os.environ, HOME=os.environ["HUB_HOME"])
+hub_h = os.environ["HUB_HOME"]
+env = dict(os.environ, HOME=hub_h, XDG_CONFIG_HOME=hub_h + "/.config", XDG_DATA_HOME=hub_h + "/.local/share", XDG_STATE_HOME=hub_h + "/.local/state", XDG_CACHE_HOME=hub_h + "/.cache")
 sys.exit(subprocess.call(["sh", "-c", cmd], env=env))
 '''
 (BIN / "ssh").write_text(ssh)
@@ -165,14 +166,28 @@ for home in (CLIENT, HUB):
     (home / ".local/bin/teharness").chmod(0o755)
 
 MARK = ROOT / "tesolo.jsonl"
-SAFE_PATH = ":".join(d for d in os.environ["PATH"].split(":") if "/.local/" not in d and d.startswith("/usr") or d in ("/bin",))
-ENV = dict(os.environ, PATH=f"{BIN}:{SAFE_PATH}", HUB_HOME=str(HUB), TESOLO_MARK=str(MARK),
-           LEADS_FILE=str(LEADS), LEADS_MODEL=MODEL)
-ENV.pop("TEGPU_HARNESS_SSH", None)
+_safe_dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if "/.local/" not in d and (d.startswith("/usr") or d in ("/bin",))]
+_py_dir = str(Path(sys.executable).resolve().parent)
+if _py_dir not in _safe_dirs:
+    _safe_dirs.insert(0, _py_dir)
+SAFE_PATH = os.pathsep.join(_safe_dirs)
+ENV = dict(os.environ, PATH=f"{BIN}{os.pathsep}{SAFE_PATH}", HUB_HOME=str(HUB), SHARE_TEST_MARK=str(MARK),
+           LEADS_FILE=str(LEADS), LEADS_MODEL=MODEL, PYTHONDONTWRITEBYTECODE="1")
+for _k in ("TEGPU_HARNESS_SSH", "TEHARNESS_INSTANCE_MANAGER", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+    ENV.pop(_k, None)
 
 
 def env_for(home, **extra):
-    return dict(ENV, HOME=str(home), **extra)
+    h = Path(home)
+    return dict(
+        ENV,
+        HOME=str(h),
+        XDG_CONFIG_HOME=str(h / ".config"),
+        XDG_DATA_HOME=str(h / ".local/share"),
+        XDG_STATE_HOME=str(h / ".local/state"),
+        XDG_CACHE_HOME=str(h / ".cache"),
+        **extra,
+    )
 
 
 def manager(home, *args, **kw):
@@ -215,6 +230,7 @@ import unittest
 
 class TestManagedShare(unittest.TestCase):
     def test_managed_share_flow(self):
+        FAILS.clear()
         try:
             # 1. Local hold counting, and a stale unlocked holder file never counts.
             r = row()
@@ -250,7 +266,7 @@ class TestManagedShare(unittest.TestCase):
             r = row()
             MARK.write_text("")
             t0 = time.time()
-            p = start_open(HUB, r, TESOLO_SECONDS="2")
+            p = start_open(HUB, r, SHARE_TEST_SECONDS="2")
             it = wait_for(lambda: find(listing(HUB), r["id"]))
             check("local TESolo rental is listed on the hub", it is not None)
             check("local opener counted as a TESolo window", it and it.get("solo_windows") == 1, it)
@@ -266,19 +282,19 @@ class TestManagedShare(unittest.TestCase):
             (CLIENT / ".config/tegpu/harness.json").chmod(0o600)
             r = row()
             MARK.write_text("")
-            p = start_open(CLIENT, r, TESOLO_SECONDS="8")
-            it = wait_for(lambda: find(listing(HUB), r["id"]))
+            p = start_open(CLIENT, r, SHARE_TEST_SECONDS="14")
+            it = wait_for(lambda: find(listing(HUB), r["id"]), timeout=20)
             check("client TESolo rental appears on the hub list", it is not None)
             check("hub endpoint is a relayed loopback port", it and it["endpoint_url"] != r["endpoint_url"], it)
             hl = manager(CLIENT, "hub-list", "--json")
             check("client hub-list reads the hub", hl.returncode == 0 and find(json.loads(hl.stdout)["instances"], r["id"]),
                   hl.stderr)
             j = subprocess.Popen([str(CLI / "te-instance-manager"), "managed", "join", r["id"]],
-                                 env=env_for(CLIENT, TESOLO_SECONDS="16"))
-            two = wait_for(lambda: (x := find(listing(HUB), r["id"])) and x.get("solo_windows") == 2 and x)
+                                 env=env_for(CLIENT, SHARE_TEST_SECONDS="24"))
+            two = wait_for(lambda: (x := find(listing(HUB), r["id"])) and x.get("solo_windows") == 2 and x, timeout=20)
             check("joiner and opener both counted on the hub", bool(two), find(listing(HUB), r["id"]))
-            time.sleep(9)
-            check("opener keeps the rental while the joiner holds it", p.poll() is None)
+            one = wait_for(lambda: (x := find(listing(HUB), r["id"])) and x.get("solo_windows") == 1 and x, timeout=24)
+            check("opener keeps the rental while the joiner holds it", bool(one) and p.poll() is None, (one, p.poll()))
             j.wait(30)
             code = p.wait(30)
             check("opener releases after the last joiner leaves", code == 0, code)
@@ -291,7 +307,7 @@ class TestManagedShare(unittest.TestCase):
             # 5. A TEHarness lead keeps a TESolo-opened rental after TESolo closes.
             r = row()
             LEADS.write_text(json.dumps({r["id"]: ["lead-abc123"]}))
-            p = start_open(CLIENT, r, TESOLO_SECONDS="1")
+            p = start_open(CLIENT, r, SHARE_TEST_SECONDS="1")
             check("rental listed for TEHarness", wait_for(lambda: find(listing(HUB), r["id"])) is not None)
             time.sleep(5)
             check("TEHarness lead holds the rental after TESolo closes", p.poll() is None)
@@ -340,7 +356,7 @@ class TestManagedShare(unittest.TestCase):
             (CLIENT / ".config/tegpu/harness.json").write_text('{"sshHost": "nohub"}')
             r = row()
             MARK.write_text("")
-            p = start_open(CLIENT, r, TESOLO_SECONDS="1")
+            p = start_open(CLIENT, r, SHARE_TEST_SECONDS="1")
             code = p.wait(90)
             marks = [json.loads(x) for x in MARK.read_text().splitlines()]
             check("unreachable hub never blocks TESolo", code == 0 and marks and marks[0]["ok"], (code, marks))

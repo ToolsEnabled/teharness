@@ -1250,8 +1250,8 @@ def menu_design():
     td = os.environ.get("TEGPU_TESOLO_DIR", "").strip()
     candidates = [
         Path(td) / "tesolo_design.py" if td else None,
-        Path(__file__).resolve().parents[2] / "tesolo" / "tesolo_design.py",
         Path(__file__).resolve().with_name("tegpu_terminal.py"),
+        Path(__file__).resolve().parents[2] / "tesolo" / "tesolo_design.py",
         Path.home() / ".local/share/tesolo/current/tesolo_design.py",
     ]
     path = next((c for c in candidates if c and c.is_file()), Path(__file__).resolve().with_name("tegpu_terminal.py"))
