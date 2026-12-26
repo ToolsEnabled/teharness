@@ -115,21 +115,21 @@ export function createRuntimeBuilderPage({ C, RD, BOLD, RST, padCell, truncPlain
     }
     out.push({ id: 'new-flow', name: '+ New workflow', open: () => openWorkflow(null) });
 
-    title('Runtime control', d.policy.installed ? 'r(x)' : '');
+    title('Runtime control', d.policy.installed ? 'Runtime Policy' : '');
     out.push({ id: 'finish', on: finishCheck.enabled, name: 'Finish check', when: 'An agent finishes a turn', detail: 'Built but not in use goes back to the agent',
       toggle: () => settings({ finishCheck: { enabled: !finishCheck.enabled } }, `Finish check is ${state(!finishCheck.enabled)}`) });
     if (d.policy.installed) {
-      out.push({ id: 'policy', on: policy.enabled, name: 'r(x)', when: 'Decides how work goes on', detail: `${d.policy.sha256?.slice(0, 12) || ''}`,
-        toggle: () => settings({ policy: { enabled: !policy.enabled } }, `r(x) is ${state(!policy.enabled)}`), open: showDecisions });
+      out.push({ id: 'policy', on: policy.enabled, name: 'Runtime Policy', when: 'Decides how work goes on', detail: `${d.policy.sha256?.slice(0, 12) || ''}`,
+        toggle: () => settings({ policy: { enabled: !policy.enabled } }, `Runtime Policy is ${state(!policy.enabled)}`), open: showDecisions });
       const part = (key, name, detail) => out.push({ id: `policy:${key}`, on: policy.enabled && policy[key], dim: !policy.enabled, indent: true, name, when: detail,
-        toggle: () => (policy.enabled ? settings({ policy: { [key]: !policy[key] } }, `${name}: ${state(!policy[key])}`) : setToast('Switch r(x) on first', 'amber')) });
+        toggle: () => (policy.enabled ? settings({ policy: { [key]: !policy[key] } }, `${name}: ${state(!policy[key])}`) : setToast('Switch Runtime Policy on first', 'amber')) });
       part('resume', 'Continue stopped work', 'After a failure or the turn time limit');
       part('unfinished', 'Check before sending back', 'Only when no worker still runs');
       part('asks', 'Wake on an open question', 'Works on what needs no answer');
       out.push({ id: 'minutes', indent: true, dim: !policy.enabled || !policy.asks, value: `${policy.askMinutes} min`, name: 'Question open for',
         step: (by) => settings({ policy: { askMinutes: next(ASK_MINUTES, policy.askMinutes, by) } }) });
     } else {
-      out.push({ id: 'policy', name: 'r(x)', note: true, when: d.policy.error ? 'Could not be loaded' : 'Not installed on this computer', detail: d.policy.error || '' });
+      out.push({ id: 'policy', name: 'Runtime Policy', note: true, when: d.policy.error ? 'Could not be loaded' : 'Not installed on this computer', detail: d.policy.error || '' });
     }
     out.push({ id: 'limit', name: 'Extra turns', value: `${limit} per request`, step: (by) => settings({ limit: next(LIMITS, limit, by) }) });
 
@@ -167,7 +167,7 @@ export function createRuntimeBuilderPage({ C, RD, BOLD, RST, padCell, truncPlain
 
   function showDecisions() {
     const list = st.data?.policy?.decisions || [];
-    showText('r(x)', `sha256 ${st.data?.policy?.sha256 || ''}`, list.length
+    showText('Runtime Policy', `sha256 ${st.data?.policy?.sha256 || ''}`, list.length
       ? list.map((row) => `${new Date(row.at).toLocaleTimeString()}  ${row.lead || ''}  ${row.action}  (${row.reason})`).join('\n')
       : 'No decisions since the hub started.');
   }

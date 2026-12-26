@@ -3,7 +3,8 @@
 // the Instances tab pane so TEHarness never leaves its terminal or tab chrome.
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { VTScreen } from './vt-screen.mjs';
 
@@ -64,17 +65,92 @@ export function encodeMouseToPty(button, col, row, phase = 'down') {
   return `\x1b[<${b};${c};${r}${phase === 'up' ? 'm' : 'M'}`;
 }
 
-export function findPython3(env = process.env, fsMod = fs, pathMod = path) {
+const PKG_ROOT = path.resolve(__dirname, '..', '..');
+
+function isStubPython(cand, platform = process.platform) {
+  if (!cand || typeof cand !== 'string') return true;
+  if (platform === 'darwin') {
+    const norm = cand.replace(/\/+/g, '/');
+    if (norm === '/usr/bin/python3' || norm === '/usr/bin/python') return true;
+  }
+  if (platform === 'win32') {
+    if (cand.replace(/\//g, '\\').toLowerCase().includes('\\microsoft\\windowsapps\\')) return true;
+  }
+  return false;
+}
+
+function pythonVersionOk(cand, spawnSyncFn = spawnSync) {
+  try {
+    const res = spawnSyncFn(cand, ['-ISB', '-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'], {
+      stdio: 'ignore',
+      timeout: 3000,
+      windowsHide: true,
+    });
+    return Boolean(res && res.status === 0 && !res.error);
+  } catch {
+    return false;
+  }
+}
+
+export function findPython3(envOrOpts = process.env, fsModArg = fs, pathModArg = path, optsArg = {}) {
+  const isOpts = Boolean(
+    envOrOpts && typeof envOrOpts === 'object'
+    && (Object.hasOwn(envOrOpts, 'env') || Object.hasOwn(envOrOpts, 'platform') || Object.hasOwn(envOrOpts, 'fsMod') || Object.hasOwn(envOrOpts, 'pathMod'))
+    && fsModArg === fs && pathModArg === path && Object.keys(optsArg || {}).length === 0
+  );
+  const env = isOpts ? (envOrOpts.env ?? process.env) : envOrOpts;
+  const fsMod = isOpts ? (envOrOpts.fsMod ?? fs) : fsModArg;
+  const pathMod = isOpts ? (envOrOpts.pathMod ?? path) : pathModArg;
+  const platform = isOpts ? (envOrOpts.platform ?? process.platform) : (optsArg?.platform ?? process.platform);
+  const spawnSyncFn = isOpts ? (envOrOpts.spawnSyncFn ?? spawnSync) : (optsArg?.spawnSyncFn ?? spawnSync);
   const candidates = [];
-  if (env?.PYTHON3 && pathMod.isAbsolute(env.PYTHON3)) candidates.push(env.PYTHON3);
-  candidates.push('/usr/bin/python3', '/usr/local/bin/python3');
+  const add = (p) => { if (p && !candidates.includes(p)) candidates.push(p); };
+
+  // 1. Explicit env overrides
+  if (env?.TEHARNESS_PYTHON && pathMod.isAbsolute(env.TEHARNESS_PYTHON)) add(env.TEHARNESS_PYTHON);
+  if (env?.PYTHON3 && pathMod.isAbsolute(env.PYTHON3)) add(env.PYTHON3);
+
+  // 2. Bundled / standalone private Python runtime
+  const bundleRoots = [env?.TEHARNESS_BUNDLE_ROOT, PKG_ROOT, pathMod.dirname(PKG_ROOT)].filter(Boolean);
+  for (const root of bundleRoots) {
+    add(pathMod.join(root, 'runtime', 'python', 'bin', 'python3'));
+  }
+  const home = env?.HOME || os.homedir?.() || '';
+  if (home) {
+    for (const parent of [
+      pathMod.join(home, '.local', 'lib', 'teharness-python'),
+      pathMod.join(home, '.local', 'share', 'teharness', 'runtime', 'pythons'),
+      pathMod.join(home, '.local', 'share', 'tegpu', 'pythons'),
+    ]) {
+      try {
+        for (const entry of fsMod.readdirSync(parent).sort().reverse()) {
+          add(pathMod.join(parent, entry, 'bin', 'python3'));
+        }
+      } catch {}
+    }
+  }
+
+  // 3. macOS Homebrew / standard local installs (before PATH; skips macOS /usr/bin/python3 Xcode stub)
+  add('/opt/homebrew/bin/python3');
+  add('/usr/local/bin/python3');
+
+  // 4. PATH entries
   for (const dir of String(env?.PATH || '').split(pathMod.delimiter || ':')) {
     if (!dir || !pathMod.isAbsolute(dir)) continue;
-    candidates.push(pathMod.join(dir, 'python3'));
+    for (const name of ['python3', 'python3.14', 'python3.13', 'python3.12', 'python3.11', 'python3.10']) {
+      add(pathMod.join(dir, name));
+    }
   }
+
+  // 5. Non-macOS system python3 fallback
+  if (platform !== 'darwin') add('/usr/bin/python3');
+
+  const verifyVersion = fsMod === fs && typeof spawnSyncFn === 'function';
   for (const cand of candidates) {
+    if (isStubPython(cand, platform)) continue;
     try {
       fsMod.accessSync(cand, fsMod.constants.X_OK);
+      if (verifyVersion && !pythonVersionOk(cand, spawnSyncFn)) continue;
       return cand;
     } catch {}
   }
@@ -90,7 +166,7 @@ export function embeddedPtyAvailable({
 } = {}) {
   if (platform === 'win32') return false;
   try { fsMod.accessSync(ptyHostPath, fsMod.constants.R_OK); } catch { return false; }
-  return Boolean(findPython3(env, fsMod, pathMod));
+  return Boolean(findPython3(env, fsMod, pathMod, { platform }));
 }
 
 function safeReadJson(fsMod, file) {
@@ -126,10 +202,13 @@ export function createEmbeddedInstanceManager({
   const screen = new VTScreen(width, height);
   const py = pythonExe || findPython3(env, fsMod, pathMod);
   const usePtyHost = Boolean(py && ptyHostPath);
-  const spawnCmd = usePtyHost ? py : exe;
+  const exeParts = typeof exe === 'string' && /\.(?:mjs|cjs|js)$/i.test(exe)
+    ? [process.execPath, exe]
+    : [exe];
+  const spawnCmd = usePtyHost ? py : exeParts[0];
   const spawnArgs = usePtyHost
-    ? ['-I', '-B', ptyHostPath, String(width), String(height), '--', exe, ...args]
-    : args;
+    ? ['-I', '-B', ptyHostPath, String(width), String(height), '--', ...exeParts, ...args]
+    : [...exeParts.slice(1), ...args];
 
   let closed = false;
   let exited = false;

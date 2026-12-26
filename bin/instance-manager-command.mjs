@@ -4,7 +4,7 @@
 // live preflight/warnings, 1-click Join/Attach, parallel GPU racing, and in-place hot-swap.
 
 import {
-  DEFAULT_MODEL_FAMILY,
+  CATALOG_DEFAULT_MODEL_FAMILY,
   formatInstanceTokens, parseInstanceTokens, parseInstanceCount, instanceRateLabel, instanceUsageLabel,
   formatSlotModelPreset,
   FLASH_NEXT_MODEL_FAMILY,
@@ -94,7 +94,7 @@ Fine-Tune & Connection Options:
   --vendor <all|nebius|vast>  Filter or select ToolsEnabled GPU Rentals vendor (Vast is Secure Cloud only)
   --preset <id>               Starting preset ID (freely customizable with any flag below)
   --engine <name>             Runtime backend (auto, llama.cpp, tesolo-v3, vllm, ollama)
-  --quant <q>                 Model quantization (e.g. UD-IQ4_XS, UD-Q6_K_XL, TEQ1-ACTIVE)
+  --quant <q>                 Model quantization (e.g. UD-IQ4_XS, UD-Q6_K_XL)
   --engram <auto|cpu|gpu>     Engram / PLE weight placement
   --ctx <tokens>              Context length / unified pool (accepts 128K, 1M, or exact token count)
   --kv-type <type>            KV cache precision (auto, f16, f8_e4m3, q8_0, q8_0/q4_0, q4_0, h_q4_0)
@@ -110,7 +110,6 @@ Fine-Tune & Connection Options:
   --child-comp <tokens>       Subagent context compaction threshold
   --extra-ot <expr>           Custom llama.cpp tensor offload expression
   --no-mtp                    Disable Multi-Token Prediction (MTP)
-  --apply-desktop-backend     Apply new settings and restart the local GPU server
   --url <http-url>            Hub URL (defaults to TEHARNESS_URL or http://127.0.0.1:45280)
   --port <port>               Local hub port override
   --token <token>             Operator token override (auto-loaded from TEHarness state dir)
@@ -357,12 +356,12 @@ function printStatusCard(cat, rented = [], pending = []) {
     return `${p?.boundCount ?? bl.length}/${cap} slots`;
   };
   const lines = [
-    `Slot 0 · Local GPU :${desk.port || 18100}  ${desk.healthy || desk.active ? '● LIVE' : '○ OFF '}  ${formatSlotModelPreset(desk) || desk.quant || desk.presetId || ''}  (${fmtLeads(desk)})`,
+    `Slot 0 · Local GPU${desk.port ? ` :${desk.port}` : ''}  ${desk.healthy || desk.active ? '● LIVE' : '○ OFF '}  ${formatSlotModelPreset(desk) || desk.quant || desk.presetId || ''}  (${fmtLeads(desk)})`,
   ];
   if (cat?.runner?.configured || s1.active || s2.active) {
     lines.push(
-      `Slot 1 · Colab GPU :${s1.port || 18110}  ${s1.active ? `● LIVE ${String(s1.target || '').toUpperCase()}` : '○ IDLE'}  ${formatSlotModelPreset(s1) || s1.quant || s1.presetId || ''}  (${fmtLeads(s1)})`,
-      `Slot 2 · Colab GPU :${s2.port || 18111}  ${s2.active ? `● LIVE ${String(s2.target || '').toUpperCase()}` : '○ IDLE'}  ${formatSlotModelPreset(s2) || s2.quant || s2.presetId || ''}  (${fmtLeads(s2)})`,
+      `Slot 1 · Colab GPU${s1.port ? ` :${s1.port}` : ''}  ${s1.active ? `● LIVE ${String(s1.target || '').toUpperCase()}` : '○ IDLE'}  ${formatSlotModelPreset(s1) || s1.quant || s1.presetId || ''}  (${fmtLeads(s1)})`,
+      `Slot 2 · Colab GPU${s2.port ? ` :${s2.port}` : ''}  ${s2.active ? `● LIVE ${String(s2.target || '').toUpperCase()}` : '○ IDLE'}  ${formatSlotModelPreset(s2) || s2.quant || s2.presetId || ''}  (${fmtLeads(s2)})`,
     );
   }
   // Rented Nebius and Vast.ai Secure Cloud GPUs under ToolsEnabled GPU Rentals.
@@ -500,7 +499,7 @@ export async function runInstanceManagerCommand(args, { env = process.env, openT
     const fitText = (p) => {
       const lc = p.launchCheck;
       if (lc) {
-        const teq = lc.teq && lc.teq.verdict !== 'refuse' ? ` · TEQ1 fits (${lc.teq.estVramGib}/${lc.teq.capGib}G)` : '';
+        const teq = '';
         if (lc.verdict === 'refuse') return teq ? `GGUF OOM${teq}` : `OOM ${lc.estVramGib}/${lc.capGib}G`;
         if (lc.verdict === 'tight') return `TIGHT ${lc.headroomGib}G free${teq}`;
         return `OK · ${lc.headroomGib}G free`;
@@ -870,7 +869,7 @@ export async function runInstanceManagerCommand(args, { env = process.env, openT
       targets,
       ...tuning,
       slot: parseSlotFlag(flags.slot) ?? 'auto',
-      modelFamily: flags.modelFamily ? normalizeModelFamily(flags.modelFamily) : DEFAULT_MODEL_FAMILY,
+      modelFamily: flags.modelFamily ? normalizeModelFamily(flags.modelFamily) : CATALOG_DEFAULT_MODEL_FAMILY,
       instanceSlots: flags.instanceSlots || 1,
       leadAction,
       ...(flags.force ? { force: true } : {}),
@@ -939,7 +938,7 @@ export async function runInstanceManagerCommand(args, { env = process.env, openT
       ...tuning,
       ...(presetArg ? { presetId: presetArg } : {}),
       ...(!isPreset ? { target: sub } : {}),
-      ...(flags.applyDesktopBackend ? { applyDesktopBackend: true } : {}),
+      ...(flags.applyDesktopBackend && process.env?.TEHARNESS_DESKTOP_BACKEND_CONTROL === '1' ? { applyDesktopBackend: true } : {}),
       ...(flags.modelFamily ? { modelFamily: normalizeModelFamily(flags.modelFamily) } : {}),
       ...(flags.instanceSlots ? { instanceSlots: flags.instanceSlots } : {}),
       ...(flags.quant ? { quant: flags.quant } : {}),

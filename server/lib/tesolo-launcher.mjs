@@ -8,8 +8,14 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DEFAULT_LOCAL_GPU_PORT, colabSlotPort } from './model-instances.mjs';
+import { findPython3 } from '../../tui/lib/embedded-im.mjs';
+
 import { desktopProcessEnv } from './app-launcher.mjs';
 import { effectiveUserHomeDir } from './state-migration.mjs';
+
+const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export function mapTeharnessProviderToTesolo(rawProvider) {
   const p = String(rawProvider || '').trim().toLowerCase();
@@ -36,22 +42,47 @@ export function shellQuotePosix(raw) {
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
 
-function findExecutableOnPath(name, env = process.env) {
+function isUsableExecutable(candidate, platform = process.platform) {
+  try {
+    const st = fs.statSync(candidate);
+    if (!st.isFile()) return false;
+    if (platform === 'win32' || /\.(?:mjs|cjs|js|cmd|bat|exe)$/i.test(candidate)) return true;
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findExecutableOnPath(name, env = process.env, platform = process.platform) {
   const pathVar = String(env?.PATH || '');
+  const names = platform === 'win32' && !/\.(?:exe|cmd|bat)$/i.test(name)
+    ? [`${name}.cmd`, `${name}.exe`, name]
+    : [name];
   for (const dir of pathVar.split(path.delimiter)) {
     if (!dir) continue;
-    const candidate = path.join(dir, name);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile()) return candidate;
-    } catch {}
+    for (const nm of names) {
+      const candidate = path.join(dir, nm);
+      if (isUsableExecutable(candidate, platform)) return candidate;
+    }
   }
   return null;
 }
 
 export function resolveTesoloExecutable(env = process.env) {
   const explicit = typeof env?.TESOLO_BIN === 'string' ? env.TESOLO_BIN.trim() : '';
-  if (explicit) return { command: explicit, prefixArgs: [] };
+  if (explicit) {
+    if (/\.(?:mjs|cjs|js)$/i.test(explicit)) return { command: process.execPath, prefixArgs: [explicit] };
+    return { command: explicit, prefixArgs: [] };
+  }
+  if (env?.TEHARNESS_USE_EXTERNAL_TESOLO !== '1') {
+    const bundled = path.join(PKG_ROOT, 'bin', 'tesolo.mjs');
+    try {
+      if (fs.statSync(bundled).isFile()) {
+        return { command: process.execPath, prefixArgs: [bundled] };
+      }
+    } catch {}
+  }
 
   const home = effectiveUserHomeDir(env) || os.homedir();
   const candidates = [
@@ -60,10 +91,7 @@ export function resolveTesoloExecutable(env = process.env) {
     path.join(home, '.local', 'bin', 'tesolo-native'),
   ];
   for (const cand of candidates) {
-    try {
-      fs.accessSync(cand, fs.constants.X_OK);
-      if (fs.statSync(cand).isFile()) return { command: cand, prefixArgs: [] };
-    } catch {}
+    if (isUsableExecutable(cand)) return { command: cand, prefixArgs: [] };
   }
   const onPath = findExecutableOnPath('tesolo', env) || findExecutableOnPath('tesolo-native', env);
   if (onPath) return { command: onPath, prefixArgs: [] };
@@ -75,7 +103,8 @@ export function resolveTesoloExecutable(env = process.env) {
   for (const pyScript of pyCandidates) {
     try {
       if (fs.statSync(pyScript).isFile()) {
-        return { command: 'python3', prefixArgs: ['-EsB', pyScript] };
+        const py = findPython3(env, fs, path, { platform: process.platform });
+        if (py) return { command: py, prefixArgs: ['-EsB', pyScript] };
       }
     } catch {}
   }
@@ -85,8 +114,8 @@ export function resolveTesoloExecutable(env = process.env) {
 
 export function slotPortForNumber(slotNum) {
   const n = Number(slotNum);
-  if (n === 0) return 18100;
-  if (Number.isInteger(n) && n >= 1 && n <= 8) return 18109 + n;
+  if (n === 0) return DEFAULT_LOCAL_GPU_PORT;
+  if (Number.isInteger(n) && n >= 1 && n <= 8) return colabSlotPort(n);
   return null;
 }
 
@@ -112,7 +141,7 @@ export function buildTesoloPopoutLaunch({
   }
 
   if (windowBinding && Number.isInteger(windowBinding.slot)) {
-    const port = windowBinding.port || slotPortForNumber(windowBinding.slot) || 18100;
+    const port = windowBinding.port || slotPortForNumber(windowBinding.slot) || DEFAULT_LOCAL_GPU_PORT;
     const token = String(windowBinding.adoptToken || windowBinding.windowToken || '');
     args.push('--port', String(port));
     if (windowBinding.model || model) {
@@ -121,36 +150,28 @@ export function buildTesoloPopoutLaunch({
     if (token) {
       launchEnv.TESOLO_ADOPT_TOKEN = token;
       launchEnv.TESOLO_WINDOW_TOKEN = token;
-      launchEnv.HERMES_WINDOW_TOKEN = token;
       launchEnv.TE_WINDOW_TAG = token;
     }
     launchEnv.TESOLO_INSTANCE_SLOT = String(windowBinding.slot);
-    launchEnv.HERMES_INSTANCE_SLOT = String(windowBinding.slot);
     if (windowBinding.target) {
       launchEnv.TESOLO_INSTANCE_TARGET = String(windowBinding.target);
-      launchEnv.HERMES_INSTANCE_TARGET = String(windowBinding.target);
     }
     if (windowBinding.origin) {
       launchEnv.TESOLO_INSTANCE_ORIGIN = String(windowBinding.origin);
-      launchEnv.HERMES_INSTANCE_ORIGIN = String(windowBinding.origin);
     }
     if (windowBinding.model || model) {
       launchEnv.TESOLO_INSTANCE_MODEL = String(windowBinding.model || model);
-      launchEnv.HERMES_INSTANCE_MODEL = String(windowBinding.model || model);
     }
     const ep = windowBinding.endpointUrl || endpointUrl || `http://127.0.0.1:${port}/v1`;
     launchEnv.TESOLO_INSTANCE_ENDPOINT = ep;
-    launchEnv.HERMES_INSTANCE_ENDPOINT = ep;
     if (windowBinding.allocationId) {
       launchEnv.TESOLO_ALLOCATION_ID = String(windowBinding.allocationId);
     }
     if (windowBinding.outputLimit && Number(windowBinding.outputLimit) > 0) {
       launchEnv.TESOLO_INSTANCE_OUTPUT_LIMIT = String(windowBinding.outputLimit);
-      launchEnv.HERMES_INSTANCE_OUTPUT_LIMIT = String(windowBinding.outputLimit);
     }
     if (windowBinding.hermesHome) {
       launchEnv.TESOLO_HOME = String(windowBinding.hermesHome);
-      launchEnv.HERMES_HOME = String(windowBinding.hermesHome);
     }
   } else if (mapped.tesoloProvider) {
     args.push('--provider', mapped.tesoloProvider);
@@ -173,9 +194,9 @@ export function buildTesoloPopoutLaunch({
 
   const envAssigns = Object.entries(launchEnv).map(([k, v]) => `${k}=${shellQuotePosix(v)}`);
   const cmdParts = [exe.command, ...args].map(shellQuotePosix);
-  // Omit TESOLO_WINDOW_PID / HERMES_WINDOW_PID when adoptToken is set so the spawned
+  // Omit TESOLO_WINDOW_PID when adoptToken is set so the spawned
   // TESolo process performs atomic win-<token>.json adoption (window_pid: 0 -> os.getpid()).
-  const unsetPrefix = windowBinding?.adoptToken ? 'unset TESOLO_WINDOW_PID HERMES_WINDOW_PID && ' : '';
+  const unsetPrefix = windowBinding?.adoptToken ? 'unset TESOLO_WINDOW_PID && ' : '';
   const shellScript = [
     `cd ${shellQuotePosix(resolvedCwd)}`,
     `${unsetPrefix}${[...envAssigns, 'exec', ...cmdParts].join(' ')}`,
@@ -299,7 +320,6 @@ export async function launchTesoloTerminalWindow(launchInfo, {
   };
   if (launchInfo?.launchEnv?.TESOLO_ADOPT_TOKEN) {
     delete cleanEnv.TESOLO_WINDOW_PID;
-    delete cleanEnv.HERMES_WINDOW_PID;
   }
   const choice = chooseTerminalLauncher({
     shellScript: launchInfo?.shellScript || launchInfo?.launchCommand || '',

@@ -10,16 +10,15 @@
  *   - 19-Step Context Ladder (`32K..10M` with YaRN extrapolation labels) & Exact Long-Context Workspace Math
  */
 
-export const DEFAULT_MODEL_FAMILY = 'qwen4-35b';
-export const QWEN4_TEQ1_MODEL_FAMILY = 'qwen4-35b-teq1';
+export const UNKNOWN_MODEL_LABEL = 'Unknown model';
+export const DEFAULT_MODEL_FAMILY = null;
+export const QWEN4_MODEL_FAMILY = 'qwen4-35b';
+export const CATALOG_DEFAULT_MODEL_FAMILY = QWEN4_MODEL_FAMILY;
 export const QWEN4_BASE_MODEL_FAMILY = 'qwen4-35b-base';
 export const FLASH_NEXT_MODEL_FAMILY = 'qwen3.8-flash-next';
 export const DEEPSEEK41_MODEL_FAMILY = 'deepseek-v4.1-flash';
-export const MUSE_GLIMMER15_MODEL_FAMILY = 'muse-glimmer-1.5';
 export const MODEL_FAMILY_ORDER = Object.freeze([
-  MUSE_GLIMMER15_MODEL_FAMILY,
-  DEFAULT_MODEL_FAMILY,
-  QWEN4_TEQ1_MODEL_FAMILY,
+  QWEN4_MODEL_FAMILY,
   QWEN4_BASE_MODEL_FAMILY,
   FLASH_NEXT_MODEL_FAMILY,
   DEEPSEEK41_MODEL_FAMILY,
@@ -52,32 +51,10 @@ export const DEEPSEEK41_KV_KIB_PER_TOK = Object.freeze({
 });
 
 export const MODEL_FAMILIES = Object.freeze({
-  [MUSE_GLIMMER15_MODEL_FAMILY]: Object.freeze({
-    id: MUSE_GLIMMER15_MODEL_FAMILY,
-    modelId: 'muse-glimmer-1.5-30b',
-    short: 'Muse-Glimmer-1.5-30B',
-    title: 'Muse-Glimmer-1.5-30B · Fisher 2.91b · 1M · Zero-LoRA',
-    compactTitle: 'Muse-Glimmer-1.5 (30B)',
-    badge: 'Fisher 2.91b · 1M · GPU-Resident',
-    hfRepo: 'Muse-Glimmer-1.5-30B',
-    compatibleTargets: Object.freeze(['desktop', 'l4', 'g4', 'a100', 'h100']),
-    defaultTarget: 'desktop',
-    bestColabTarget: 'g4',
-    supportsLora: false,
-    supportsGpuEngram: false,
-    inferenceEngine: 'tesolo-glimmer',
-    nativeCtx: 1048576,
-    maxCtx: 1048576,
-    totalLayers: 52,
-    pleLabel: 'Dense 30B (Zero-PLE)',
-    kvKibPerTok: Object.freeze({ h_q4_0: 3.65625, q4_0: 3.65625, f16: 14.625, fp16: 14.625 }),
-    mtpVramGib: 0.0,
-    notes: 'Dense 30B Fisher Stage-2 Distilled 2.91 bpw slab on TESolo Glimmer engine · 100% GPU-resident 8x131K = 1M KV.',
-  }),
-  [DEFAULT_MODEL_FAMILY]: Object.freeze({
-    id: DEFAULT_MODEL_FAMILY,
+  [QWEN4_MODEL_FAMILY]: Object.freeze({
+    id: QWEN4_MODEL_FAMILY,
     modelId: 'qwen4-35b-community',
-    short: 'Qwen4-35B-A3B',
+    short: 'Qwen4-35B (A3B)',
     title: 'Qwen4-35B-A3B · Fast · LoRAs · 1M',
     compactTitle: 'Qwen4-35B (A3B)',
     badge: 'Fast · LoRAs · 1M',
@@ -94,28 +71,6 @@ export const MODEL_FAMILIES = Object.freeze({
     kvKibPerTok: Object.freeze({ f16: 20.625, f8_e4m3: 10.3125, q8_0: 10.3125, 'q8_0/q4_0': 8.125, q4_0: 5.15625 }),
     mtpVramGib: 0.0,
     notes: 'Native 1M context · Optional GPU Engram on >=40G · Multi-LoRA collective.',
-  }),
-  [QWEN4_TEQ1_MODEL_FAMILY]: Object.freeze({
-    id: QWEN4_TEQ1_MODEL_FAMILY,
-    modelId: 'qwen4-35b-teq1',
-    short: 'TEQwenQuant',
-    title: 'TEQwenQuant (Qwen4-35B-A3B · TEQ1 · 1M · Zero-LoRA)',
-    compactTitle: 'TEQwenQuant (A3B)',
-    badge: 'TEQ1 · 1M · Zero-LoRA',
-    hfRepo: 'unsloth/Qwen4-35B-A3B-GGUF',
-    compatibleTargets: Object.freeze(['desktop', 'l4', 'g4']),
-    defaultTarget: 'desktop',
-    bestColabTarget: 'g4',
-    supportsLora: false,
-    supportsGpuEngram: true,
-    inferenceEngine: 'tesolo-v3',
-    nativeCtx: 1048576,
-    maxCtx: 10485760,
-    totalLayers: 40,
-    pleLabel: 'Engram (20.5B PLE)',
-    kvKibPerTok: Object.freeze({ f16: 20.625, fp16: 20.625, h_q4_0: 5.625 }),
-    mtpVramGib: 0.0,
-    notes: 'TEQ1 checkpoint on TESolo v3 with zero LoRAs · Native 1M ctx · Desktop, L4, and G4.',
   }),
   [QWEN4_BASE_MODEL_FAMILY]: Object.freeze({
     id: QWEN4_BASE_MODEL_FAMILY,
@@ -469,38 +424,6 @@ export const FLASH_NEXT_PLE_QUANTS = Object.freeze([
   }
 ].map((q) => Object.freeze(q)));
 
-export const MUSE_GLIMMER15_QUANTS = Object.freeze([
-  {
-    "id": "TEGLIMMER-FISHER-2.91B",
-    "label": "TEGLIMMER-FISHER-2.91B (~2.91 bpw · 10.90G · 1M 16GB GPU)",
-    "short": "Fisher 2.91b (10.9G)",
-    "bpw": "~2.91 bpw",
-    "coreGib": 10.90,
-    "engramGib": 0.0,
-    "totalGib": 10.90,
-    "shards": 1,
-    "activeGb": 10.90,
-    "qualityPct": 98.5,
-    "qualityTier": "Fisher Stage-2 Distilled (100% GPU-resident 1M cache in 16 GB)"
-  }
-].map((q) => Object.freeze(q)));
-
-export const QWEN4_TEQ1_QUANTS = Object.freeze([
-  {
-    "id": "TEQ1-ACTIVE",
-    "label": "TEQ1-ACTIVE (~3.0 bpw \u00b7 13.9G+20.3G \u00b7 ~94.8% qual)",
-    "short": "TEQ1-ACTIVE (3.0b\u00b713.9G)",
-    "bpw": "~3.0 bpw",
-    "coreGib": 13.9,
-    "engramGib": 20.27,
-    "totalGib": 34.17,
-    "shards": 1,
-    "activeGb": 1.35,
-    "qualityPct": 94.8,
-    "qualityTier": "TEQ1 Native (~94.8% of full; 1M context on 16-96 GB GPUs)"
-  }
-].map((q) => Object.freeze(q)));
-
 export const DEEPSEEK41_QUANTS = Object.freeze([
   {
     "id": "UD-IQ1_S",
@@ -557,8 +480,6 @@ export const DEEPSEEK41_QUANTS = Object.freeze([
 ].map((q) => Object.freeze(q)));
 
 export const QWEN4_35B_QUANT_BY_ID = Object.freeze(Object.fromEntries(QWEN4_35B_QUANTS.map((q) => [q.id, q])));
-export const MUSE_GLIMMER15_QUANT_BY_ID = Object.freeze(Object.fromEntries(MUSE_GLIMMER15_QUANTS.map((q) => [q.id, q])));
-export const QWEN4_TEQ1_QUANT_BY_ID = Object.freeze(Object.fromEntries(QWEN4_TEQ1_QUANTS.map((q) => [q.id, q])));
 export const FLASH_NEXT_QUANT_BY_ID = Object.freeze(Object.fromEntries(FLASH_NEXT_QUANTS.map((q) => [q.id, q])));
 export const FLASH_NEXT_PLE_BY_ID = Object.freeze(Object.fromEntries(FLASH_NEXT_PLE_QUANTS.map((q) => [q.id, q])));
 export const DEEPSEEK41_QUANT_BY_ID = Object.freeze(Object.fromEntries(DEEPSEEK41_QUANTS.map((q) => [q.id, q])));
@@ -643,22 +564,10 @@ export const EXTENDED_CTX_OPTIONS = Object.freeze([
 ].map((o) => Object.freeze(o)));
 
 export const VALID_INSTANCE_SLOTS = Object.freeze({
-  "desktop:muse-glimmer-1.5": [1, 2, 4, 8],
-  "l4:muse-glimmer-1.5": [1, 2, 4, 8],
-  "g4:muse-glimmer-1.5": [1, 2, 4, 8],
-  "a100:muse-glimmer-1.5": [1, 2, 4, 8],
-  "h100:muse-glimmer-1.5": [1, 2, 4, 8],
   "desktop:qwen4-35b": [
     1,
     2,
     3
-  ],
-  "desktop:qwen4-35b-teq1": [
-    1,
-    2,
-    3,
-    4,
-    8
   ],
   "desktop:qwen4-35b-base": [
     1,
@@ -684,9 +593,6 @@ export const VALID_INSTANCE_SLOTS = Object.freeze({
     2,
     3,
     4
-  ],
-  "l4:qwen4-35b-teq1": [
-    1
   ],
   "l4:qwen4-35b-base": [
     1,
@@ -741,9 +647,6 @@ export const VALID_INSTANCE_SLOTS = Object.freeze({
     4,
     6,
     8
-  ],
-  "g4:qwen4-35b-teq1": [
-    1
   ],
   "g4:qwen4-35b-base": [
     1,
@@ -829,26 +732,7 @@ export const LEGACY_PRESET_ALIASES = Object.freeze({
   "h100-turbo-fp8kv": "h100-solo-beast",
   "h100-swarm-8": "h100-big-swarm-12",
   "h100-bf16": "h100-full-bf16",
-  "a100-40-fn-iq1m-gpu": "a100-40-fn-iq1s-gpu",
-  "desktop-teq1-1m-8slot": "desktop-teq1m-teq1-1m-8slot",
-  "desktop-95gpu-teq1": "desktop-teq1m-teq1-1m-8slot",
-  "desktop-1m-8slot": "desktop-teq1m-teq1-1m-8slot",
-  "desktop-teq1": "desktop-teq1m-teq1-1m-8slot",
-  "desktop-tesolo-v3-8slot": "desktop-teq1m-teq1-1m-8slot",
-  "desktop-teq1-16slot": "desktop-teq1m-teq1-16slot",
-  "desktop-1m-16slot": "desktop-teq1m-teq1-16slot",
-  "desktop-teq1-squad": "desktop-teq1m-teq1-16slot",
-  "desktop-tesolo-v3-16slot": "desktop-teq1m-teq1-16slot",
-  "desktop-q4-i2-teq1": "desktop-teq1m-q4-i2-teq1",
-  "desktop-q4-i3-teq1": "desktop-teq1m-q4-i3-teq1",
-  "desktop-q4-i4-teq1": "desktop-teq1m-q4-i4-teq1",
-  "desktop-q4-i4-teq1-squad": "desktop-teq1m-q4-i4-teq1-squad",
-  "desktop-q4-i8-teq1": "desktop-teq1m-q4-i8-teq1",
-  "desktop-q4-i8-teq1-team": "desktop-teq1m-q4-i8-teq1-team",
-  "l4-tesolo-v3-8slot": "l4-teq1m-tesolo-v3-8slot",
-  "g4-tesolo-v3-16slot": "g4-teq1m-tesolo-v3-16slot",
-  "g4-tesolo-v3": "g4-teq1m-tesolo-v3-16slot",
-  "g4-teq1-16slot": "g4-teq1m-tesolo-v3-16slot"
+  "a100-40-fn-iq1m-gpu": "a100-40-fn-iq1s-gpu"
 });
 
 export const RAW_INSTANCE_MANAGER_PRESETS = Object.freeze([
@@ -6104,336 +5988,6 @@ export const RAW_INSTANCE_MANAGER_PRESETS = Object.freeze([
     }
   },
   {
-    "id": "desktop-teq1m-teq1-1m-8slot",
-    "aliases": [],
-    "target": "desktop",
-    "modelFamily": "qwen4-35b-teq1",
-    "instanceSlots": 1,
-    "name": "TESolo v3 \u00b7 TEQ1 1M (8\u00d7128K \u00b7 v7 \u00b7 CUDA Graphs + 4-Way)",
-    "badge": "Default \u00b7 TESolo v3",
-    "tier": "balanced",
-    "isDefault": true,
-    "config": {
-      "target": "desktop",
-      "modelFamily": "qwen4-35b-teq1",
-      "instanceSlots": 1,
-      "quant": "TEQ1-ACTIVE",
-      "engram": "cpu",
-      "pleQuant": "",
-      "ctx": 1048576,
-      "perInstanceCtx": 131072,
-      "kvType": "h_q4_0",
-      "slots": 8,
-      "subagents": 7,
-      "spawnDepth": 2,
-      "depth": "1",
-      "parentComp": 108000,
-      "childComp": 24000,
-      "extraOt": "",
-      "mmapPle": false,
-      "useMtp": true,
-      "outputLimit": 16384,
-      "inferenceEngine": "tesolo-v3"
-    }
-  },
-  {
-    "id": "desktop-teq1m-teq1-16slot",
-    "aliases": [],
-    "target": "desktop",
-    "modelFamily": "qwen4-35b-teq1",
-    "instanceSlots": 1,
-    "name": "TESolo v3 \u00b7 16-Slot (TEQ1-v7 \u00b7 16\u00d7128K \u00b7 1M Squad)",
-    "badge": "TESolo v3 \u00b7 16-Slot",
-    "tier": "squad",
-    "isDefault": false,
-    "config": {
-      "target": "desktop",
-      "modelFamily": "qwen4-35b-teq1",
-      "instanceSlots": 1,
-      "quant": "TEQ1-ACTIVE",
-      "engram": "cpu",
-      "pleQuant": "",
-      "ctx": 1048576,
-      "perInstanceCtx": 131072,
-      "kvType": "h_q4_0",
-      "slots": 16,
-      "subagents": 15,
-      "spawnDepth": 2,
-      "depth": "1",
-      "parentComp": 108000,
-      "childComp": 24000,
-      "extraOt": "",
-      "mmapPle": false,
-      "useMtp": true,
-      "outputLimit": 16384,
-      "inferenceEngine": "tesolo-v3"
-    }
-  },
-  {
-    "id": "desktop-teq1m-q4-i2-teq1",
-    "aliases": [],
-    "target": "desktop",
-    "modelFamily": "qwen4-35b-teq1",
-    "instanceSlots": 2,
-    "name": "2\u00d7 TESolo v3 \u00b7 1M (TEQ1-v7 \u00b7 128K/win \u00b7 +3 Sub/win)",
-    "badge": "Default \u00b7 TESolo v3",
-    "tier": "balanced",
-    "isDefault": true,
-    "config": {
-      "target": "desktop",
-      "modelFamily": "qwen4-35b-teq1",
-      "instanceSlots": 2,
-      "quant": "TEQ1-ACTIVE",
-      "engram": "cpu",
-      "pleQuant": "",
-      "ctx": 1048576,
-      "perInstanceCtx": 131072,
-      "kvType": "h_q4_0",
-      "slots": 8,
-      "subagents": 3,
-      "spawnDepth": 1,
-      "depth": "1",
-      "parentComp": 108000,
-      "childComp": 24000,
-      "extraOt": "",
-      "mmapPle": false,
-      "useMtp": true,
-      "outputLimit": 16384,
-      "inferenceEngine": "tesolo-v3"
-    }
-  },
-  {
-    "id": "desktop-teq1m-q4-i3-teq1",
-    "aliases": [],
-    "target": "desktop",
-    "modelFamily": "qwen4-35b-teq1",
-    "instanceSlots": 3,
-    "name": "3\u00d7 TESolo v3 \u00b7 1M (TEQ1-v7 \u00b7 128K/win \u00b7 +1 Sub/win)",
-    "badge": "Default \u00b7 TESolo v3",
-    "tier": "balanced",
-    "isDefault": true,
-    "config": {
-      "target": "desktop",
-      "modelFamily": "qwen4-35b-teq1",
-      "instanceSlots": 3,
-      "quant": "TEQ1-ACTIVE",
-      "engram": "cpu",
-      "pleQuant": "",
-      "ctx": 1048576,
-      "perInstanceCtx": 131072,
-      "kvType": "h_q4_0",
-      "slots": 8,
-      "subagents": 1,
-      "spawnDepth": 1,
-      "depth": "1",
-      "parentComp": 108000,
-      "childComp": 24000,
-      "extraOt": "",
-      "mmapPle": false,
-      "useMtp": true,
-      "outputLimit": 16384,
-      "inferenceEngine": "tesolo-v3"
-    }
-  },
-  {
-    "id": "desktop-teq1m-q4-i4-teq1",
-    "aliases": [],
-    "target": "desktop",
-    "modelFamily": "qwen4-35b-teq1",
-    "instanceSlots": 4,
-    "name": "4\u00d7 TESolo v3 \u00b7 1M (TEQ1-v7 \u00b7 128K/win \u00b7 +1 Sub/win)",
-    "badge": "Default \u00b7 TESolo v3",
-    "tier": "balanced",
-    "isDefault": true,
-    "config": {
-      "target": "desktop",
-      "modelFamily": "qwen4-35b-teq1",
-      "instanceSlots": 4,
-      "quant": "TEQ1-ACTIVE",
-      "engram": "cpu",
-      "pleQuant": "",
-      "ctx": 1048576,
-      "perInstanceCtx": 131072,
-      "kvType": "h_q4_0",
-      "slots": 8,
-      "subagents": 1,
-      "spawnDepth": 1,
-      "depth": "1",
-      "parentComp": 108000,
-      "childComp": 24000,
-      "extraOt": "",
-      "mmapPle": false,
-      "useMtp": true,
-      "outputLimit": 16384,
-      "inferenceEngine": "tesolo-v3"
-    }
-  },
-  {
-    "id": "desktop-teq1m-q4-i4-teq1-squad",
-    "aliases": [],
-    "target": "desktop",
-    "modelFamily": "qwen4-35b-teq1",
-    "instanceSlots": 4,
-    "name": "4\u00d7 TESolo v3 Squad (TEQ1-v7 \u00b7 16-Slot \u00b7 +3 Sub/win)",
-    "badge": "4\u00d7 Squad \u00b7 16-Slot",
-    "tier": "squad",
-    "isDefault": false,
-    "config": {
-      "target": "desktop",
-      "modelFamily": "qwen4-35b-teq1",
-      "instanceSlots": 4,
-      "quant": "TEQ1-ACTIVE",
-      "engram": "cpu",
-      "pleQuant": "",
-      "ctx": 1048576,
-      "perInstanceCtx": 131072,
-      "kvType": "h_q4_0",
-      "slots": 16,
-      "subagents": 3,
-      "spawnDepth": 1,
-      "depth": "1",
-      "parentComp": 108000,
-      "childComp": 24000,
-      "extraOt": "",
-      "mmapPle": false,
-      "useMtp": true,
-      "outputLimit": 16384,
-      "inferenceEngine": "tesolo-v3"
-    }
-  },
-  {
-    "id": "desktop-teq1m-q4-i8-teq1",
-    "aliases": [],
-    "target": "desktop",
-    "modelFamily": "qwen4-35b-teq1",
-    "instanceSlots": 8,
-    "name": "8\u00d7 TESolo v3 \u00b7 1M (TEQ1-v7 \u00b7 128K/win \u00b7 8 Concurrent)",
-    "badge": "Default \u00b7 8\u00d7 128K",
-    "tier": "balanced",
-    "isDefault": true,
-    "config": {
-      "target": "desktop",
-      "modelFamily": "qwen4-35b-teq1",
-      "instanceSlots": 8,
-      "quant": "TEQ1-ACTIVE",
-      "engram": "cpu",
-      "pleQuant": "",
-      "ctx": 1048576,
-      "perInstanceCtx": 131072,
-      "kvType": "h_q4_0",
-      "slots": 8,
-      "subagents": 0,
-      "spawnDepth": 0,
-      "depth": "1",
-      "parentComp": 108000,
-      "childComp": 0,
-      "extraOt": "",
-      "mmapPle": false,
-      "useMtp": true,
-      "outputLimit": 16384,
-      "inferenceEngine": "tesolo-v3"
-    }
-  },
-  {
-    "id": "desktop-teq1m-q4-i8-teq1-team",
-    "aliases": [],
-    "target": "desktop",
-    "modelFamily": "qwen4-35b-teq1",
-    "instanceSlots": 8,
-    "name": "8\u00d7 TESolo v3 Team (TEQ1-v7 \u00b7 16-Slot \u00b7 +1 Sub/win)",
-    "badge": "8\u00d7 Team \u00b7 16-Slot",
-    "tier": "squad",
-    "isDefault": false,
-    "config": {
-      "target": "desktop",
-      "modelFamily": "qwen4-35b-teq1",
-      "instanceSlots": 8,
-      "quant": "TEQ1-ACTIVE",
-      "engram": "cpu",
-      "pleQuant": "",
-      "ctx": 1048576,
-      "perInstanceCtx": 131072,
-      "kvType": "h_q4_0",
-      "slots": 16,
-      "subagents": 1,
-      "spawnDepth": 1,
-      "depth": "1",
-      "parentComp": 108000,
-      "childComp": 24000,
-      "extraOt": "",
-      "mmapPle": false,
-      "useMtp": true,
-      "outputLimit": 16384,
-      "inferenceEngine": "tesolo-v3"
-    }
-  },
-  {
-    "id": "l4-teq1m-tesolo-v3-8slot",
-    "aliases": [],
-    "target": "l4",
-    "modelFamily": "qwen4-35b-teq1",
-    "instanceSlots": 1,
-    "name": "TESolo v3 TEQ1 Swarm (8-Slot \u00b7 512K h_q4 \u00b7 TEQ1)",
-    "badge": "TESolo v3 \u00b7 GPU-Hot",
-    "tier": "team",
-    "isDefault": true,
-    "config": {
-      "target": "l4",
-      "modelFamily": "qwen4-35b-teq1",
-      "instanceSlots": 1,
-      "quant": "TEQ1-ACTIVE",
-      "engram": "cpu",
-      "pleQuant": "",
-      "ctx": 524288,
-      "perInstanceCtx": 131072,
-      "kvType": "h_q4_0",
-      "slots": 8,
-      "subagents": 7,
-      "spawnDepth": 2,
-      "depth": "1",
-      "parentComp": 108000,
-      "childComp": 24000,
-      "extraOt": "",
-      "mmapPle": false,
-      "useMtp": true,
-      "outputLimit": 16384,
-      "inferenceEngine": "tesolo-v3"
-    }
-  },
-  {
-    "id": "g4-teq1m-tesolo-v3-16slot",
-    "aliases": [],
-    "target": "g4",
-    "modelFamily": "qwen4-35b-teq1",
-    "instanceSlots": 1,
-    "name": "TESolo v3 TEQ1 Big Swarm (16 Agents \u00b7 1M h_q4 \u00b7 TEQ1)",
-    "badge": "TESolo v3 \u00b7 Turbo",
-    "tier": "turbo",
-    "isDefault": true,
-    "config": {
-      "target": "g4",
-      "modelFamily": "qwen4-35b-teq1",
-      "instanceSlots": 1,
-      "quant": "TEQ1-ACTIVE",
-      "engram": "cpu",
-      "pleQuant": "",
-      "ctx": 1048576,
-      "perInstanceCtx": 262144,
-      "kvType": "h_q4_0",
-      "slots": 18,
-      "subagents": 16,
-      "spawnDepth": 2,
-      "depth": "1",
-      "parentComp": 208000,
-      "childComp": 42000,
-      "extraOt": "",
-      "mmapPle": false,
-      "useMtp": true,
-      "outputLimit": 32768,
-      "inferenceEngine": "tesolo-v3"
-    }
-  },
-  {
     "id": "desktop-base-iq2m-allgpu",
     "aliases": [],
     "target": "desktop",
@@ -9894,31 +9448,26 @@ export const RAW_INSTANCE_MANAGER_PRESETS = Object.freeze([
 /** The family of a name that says one, else null. What runs somewhere is never guessed. */
 export function knownModelFamily(val) {
   const s = String(val || '').trim().toLowerCase();
-  if (s === 'muse-glimmer-1.5' || s === 'muse-glimmer-1.5-30b' || s === 'glimmer-1.5' || s === 'glimmer15' || s === 'muse_glimmer_1_5' || s === 'teglimmer-quantv1-30b' || s === 'tesolo-glimmer') {
-    return MUSE_GLIMMER15_MODEL_FAMILY;
-  }
-  if (s === 'qwen4-35b-teq1' || s === 'qwen4-teq1' || s === 'teq1' || s === 'teq1-qwen4' || s === 'qwen4_35b_teq1' || s === 'teqwenquant') {
-    return QWEN4_TEQ1_MODEL_FAMILY;
-  }
-  if (s === 'qwen4-35b-base' || s === 'qwen4-base' || s === 'base-qwen4' || s === 'qwen4_35b_base' || s === 'qwen4-35b-unadapted') {
+  if (!s) return null;
+  if (s === 'qwen4-35b-base' || s === 'qwen4-base' || s === 'base' || s === 'qwen4_35b_base' || s === 'qwen4-35b-stock') {
     return QWEN4_BASE_MODEL_FAMILY;
   }
-  if (s === 'qwen3.8-flash-next' || s === 'flash-next' || s === 'flash_next' || s === 'qwen38-flash-next' || s === 'fn' || s === '125b') {
+  if (s === 'qwen3.8-flash-next' || s === 'flash-next' || s === 'flash_next' || s === 'qwen38-flash-next' || s === '125b' || s === 'qwen3.8') {
     return FLASH_NEXT_MODEL_FAMILY;
   }
-  if (s === 'deepseek-v4.1-flash' || s === 'deepseek-v4.1' || s === 'deepseek41' || s === 'deepseek_v4.1_flash' || s === 'ds41' || s.startsWith('unsloth/deepseek-v4.1-flash')) {
+  if (s === 'deepseek-v4.1-flash' || s === 'deepseek-4.1-flash' || s === 'deepseek41' || s === 'deepseek_v4_1_flash' || s === 'ds41' || s === '1214') {
     return DEEPSEEK41_MODEL_FAMILY;
   }
-  if (/^qwen4-35b(?:-|$)/.test(s)) return DEFAULT_MODEL_FAMILY;
+  if (s === 'qwen4-35b' || s === 'qwen4-35b-community' || s === 'qwen4-35b-a3b') return QWEN4_MODEL_FAMILY;
   return null;
 }
 
-/** The family to set a GPU up with. */
+/** The catalog family used when building a launch form; never inferred for an unknown running server. */
 export function normalizeModelFamily(val) {
-  return knownModelFamily(val) || DEFAULT_MODEL_FAMILY;
+  return knownModelFamily(val) || CATALOG_DEFAULT_MODEL_FAMILY;
 }
 
-export function normalizePleQuant(val, modelFamily = DEFAULT_MODEL_FAMILY) {
+export function normalizePleQuant(val, modelFamily = CATALOG_DEFAULT_MODEL_FAMILY) {
   if (normalizeModelFamily(modelFamily) !== FLASH_NEXT_MODEL_FAMILY) return '';
   const s = String(val || '').trim().toLowerCase();
   if (s === 'q8_0' || s === 'q8') return 'q8_0';
@@ -9926,35 +9475,31 @@ export function normalizePleQuant(val, modelFamily = DEFAULT_MODEL_FAMILY) {
   return 'iq4_nl';
 }
 
-export function quantsForFamily(modelFamily = DEFAULT_MODEL_FAMILY) {
+export function quantsForFamily(modelFamily = CATALOG_DEFAULT_MODEL_FAMILY) {
   const mf = normalizeModelFamily(modelFamily);
-  if (mf === MUSE_GLIMMER15_MODEL_FAMILY) return MUSE_GLIMMER15_QUANTS;
   if (mf === FLASH_NEXT_MODEL_FAMILY) return FLASH_NEXT_QUANTS;
-  if (mf === QWEN4_TEQ1_MODEL_FAMILY) return QWEN4_TEQ1_QUANTS;
   if (mf === DEEPSEEK41_MODEL_FAMILY) return DEEPSEEK41_QUANTS;
   return QWEN4_35B_QUANTS;
 }
 
-export function quantByIdForFamily(modelFamily = DEFAULT_MODEL_FAMILY) {
+export function quantByIdForFamily(modelFamily = CATALOG_DEFAULT_MODEL_FAMILY) {
   const mf = normalizeModelFamily(modelFamily);
-  if (mf === MUSE_GLIMMER15_MODEL_FAMILY) return MUSE_GLIMMER15_QUANT_BY_ID;
   if (mf === FLASH_NEXT_MODEL_FAMILY) return FLASH_NEXT_QUANT_BY_ID;
-  if (mf === QWEN4_TEQ1_MODEL_FAMILY) return QWEN4_TEQ1_QUANT_BY_ID;
   if (mf === DEEPSEEK41_MODEL_FAMILY) return DEEPSEEK41_QUANT_BY_ID;
   return QWEN4_35B_QUANT_BY_ID;
 }
 
-export function kvKibForFamily(modelFamily = DEFAULT_MODEL_FAMILY) {
+export function kvKibForFamily(modelFamily = CATALOG_DEFAULT_MODEL_FAMILY) {
   return MODEL_FAMILIES[normalizeModelFamily(modelFamily)].kvKibPerTok;
 }
 
-export function validInstanceSlotsFor(targetId, modelFamily = DEFAULT_MODEL_FAMILY) {
+export function validInstanceSlotsFor(targetId, modelFamily = CATALOG_DEFAULT_MODEL_FAMILY) {
   const tid = String(targetId || 'desktop').trim().toLowerCase();
   const mf = normalizeModelFamily(modelFamily);
   return VALID_INSTANCE_SLOTS[`${tid}:${mf}`] || [1];
 }
 
-export function ctxOptionsForFamily(modelFamily = DEFAULT_MODEL_FAMILY) {
+export function ctxOptionsForFamily(modelFamily = CATALOG_DEFAULT_MODEL_FAMILY) {
   const mf = normalizeModelFamily(modelFamily);
   const nativeCtx = MODEL_FAMILIES[mf].nativeCtx || 262144;
   return EXTENDED_CTX_OPTIONS.map(({ value, label }) => ({

@@ -9,7 +9,7 @@ export const GPU_PROVIDER = Object.freeze({ id: 'te-instance-manager', label: 'T
 export const GPU_EFFORTS = Object.freeze(['off', 'low', 'medium', 'high', 'xhigh']);
 
 // Where our own engines, llama.cpp, Ollama, LM Studio and vLLM listen unless they are told otherwise.
-const USUAL_PORTS = Object.freeze([18100, 18299, 8080, 11434, 1234, 8000]);
+const USUAL_PORTS = Object.freeze([8080, 11434, 1234, 8000]);
 const ENGINE_NAMES = { tesolo: 'TESolo', 'llama.cpp': 'llama.cpp', vllm: 'vLLM', ollama: 'Ollama', lmstudio: 'LM Studio' };
 
 /** The ports to look at on this computer. `TEHARNESS_LOCAL_MODEL_PORTS=off` looks at none, a list looks at others. */
@@ -26,7 +26,8 @@ const isLead = (lead) => lead && !lead.twinOf && !lead.archived;
 /** A model server of the person's own: an entry marked local, or one with an address on this computer. */
 export function isLocalEntry(entry) {
   return Boolean(entry && entry.kind !== 'custom-cli'
-    && (String(entry.preset || '').trim().toLowerCase() === 'local' || isLoopback(serverAddress(entry.baseUrl))));
+    && (String(entry.preset || '').trim().toLowerCase() === 'local'
+      || (String(entry.protocol || '').trim().toLowerCase() !== 'anthropic' && isLoopback(serverAddress(entry.baseUrl)))));
 }
 
 /**

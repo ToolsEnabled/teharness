@@ -14,7 +14,10 @@ import {
   startRental, stopManagedRental, withoutALead,
 } from './managed-instances.mjs';
 import {
-  DEFAULT_MODEL_FAMILY,
+  UNKNOWN_MODEL_LABEL,
+  QWEN4_MODEL_FAMILY,
+  CATALOG_DEFAULT_MODEL_FAMILY,
+  DEFAULT_DESKTOP_URL,
   FLASH_NEXT_MODEL_FAMILY,
   knownModelFamily,
   DEEPSEEK41_MODEL_FAMILY,
@@ -23,11 +26,7 @@ import {
   VALID_INSTANCE_SLOTS,
   EXTENDED_CTX_OPTIONS,
   MODEL_INSTANCE_QUANTS,
-  MUSE_GLIMMER15_MODEL_FAMILY,
-  QWEN4_TEQ1_MODEL_FAMILY,
   QWEN4_BASE_MODEL_FAMILY,
-  MUSE_GLIMMER15_QUANTS,
-  QWEN4_TEQ1_QUANTS,
   FLASH_NEXT_QUANTS,
   DEEPSEEK41_QUANTS,
   INSTANCE_MANAGER_PRESETS,
@@ -328,7 +327,7 @@ export function createInstanceRoutes({
     const rArgs = [
       hotSwap ? 'hot-swap' : 'launch',
       '--target', nextCfg.target,
-      '--model-family', nextCfg.modelFamily || DEFAULT_MODEL_FAMILY,
+      ...(nextCfg.modelFamily ? ['--model-family', nextCfg.modelFamily] : []),
       '--quant', nextCfg.quant,
       '--engram', nextCfg.engram,
       '--ctx', String(nextCfg.ctx),
@@ -363,7 +362,8 @@ export function createInstanceRoutes({
     if (nextCfg.target === 'desktop') {
       if (hotSwap) rArgs.push('--slot', '0');
       if (!hotSwap && body?.stopColab === true) rArgs.push('--stop-colab');
-      if (body?.applyDesktopBackend === true || hotSwap) rArgs.push('--apply-desktop-backend');
+      const desktopControlEnabled = process.env?.TEHARNESS_DESKTOP_BACKEND_CONTROL === '1';
+      if (desktopControlEnabled && (body?.applyDesktopBackend === true || hotSwap)) rArgs.push('--apply-desktop-backend');
     } else {
       rArgs.push('--slot', String(requestedSlot || 'auto'));
       if (COLAB_SLOT_NUMS.includes(requestedSlot)) {
@@ -799,7 +799,7 @@ export function createInstanceRoutes({
 
     if (req.method === 'GET' && pathname === '/api/instances/presets') {
       const cardId = String(url.searchParams.get('cardId') || url.searchParams.get('card') || 'desktop').trim().toLowerCase();
-      const modelId = String(url.searchParams.get('model') || url.searchParams.get('modelFamily') || DEFAULT_MODEL_FAMILY).trim();
+      const modelId = String(url.searchParams.get('model') || url.searchParams.get('modelFamily') || CATALOG_DEFAULT_MODEL_FAMILY).trim();
       const vram = Number(url.searchParams.get('vram'));
       const ram = Number(url.searchParams.get('ram'));
       const vendor = String(url.searchParams.get('vendor') || '').trim().toLowerCase();
@@ -946,7 +946,7 @@ export function createInstanceRoutes({
           models: Object.values(catalog.modelFamilies || MODEL_FAMILIES),
           modelFamilies: catalog.modelFamilies || MODEL_FAMILIES,
           cards: catalog.cards || catalog.targets,
-          engines: catalog.engines || ['gguf', 'llamacpp', 'tesolo-glimmer', 'tesolo-v3', 'vllm', 'ollama'],
+          engines: catalog.engines || ['gguf', 'llamacpp', 'tesolo-v3', 'vllm', 'ollama'],
           ...(isCompact ? {} : { presetsByCardModel: checkedLists.presetsByCardModel || {} }),
           customLadders: {
             ...choices,
@@ -960,9 +960,7 @@ export function createInstanceRoutes({
         modelFamilies: catalog.modelFamilies || MODEL_FAMILIES,
         pleQuants: catalog.pleQuants || FLASH_NEXT_PLE_QUANTS,
         quantsByFamily: catalog.quantsByFamily || {
-          [DEFAULT_MODEL_FAMILY]: MODEL_INSTANCE_QUANTS,
-          [MUSE_GLIMMER15_MODEL_FAMILY]: MUSE_GLIMMER15_QUANTS,
-          [QWEN4_TEQ1_MODEL_FAMILY]: QWEN4_TEQ1_QUANTS,
+          [QWEN4_MODEL_FAMILY]: MODEL_INSTANCE_QUANTS,
           [QWEN4_BASE_MODEL_FAMILY]: MODEL_INSTANCE_QUANTS,
           [FLASH_NEXT_MODEL_FAMILY]: FLASH_NEXT_QUANTS,
           [DEEPSEEK41_MODEL_FAMILY]: DEEPSEEK41_QUANTS,
@@ -1306,7 +1304,7 @@ export function createInstanceRoutes({
           estimate: est,
         });
       } else {
-        resolvedBaseUrl = resolvedBaseUrl || 'http://127.0.0.1:18100/v1';
+        resolvedBaseUrl = resolvedBaseUrl || DEFAULT_DESKTOP_URL;
       }
       nextCfg.baseUrl = resolvedBaseUrl || null;
       if (nextCfg.target !== 'desktop') nextCfg.slot = resolvedSlot;
@@ -1672,7 +1670,7 @@ export function createInstanceRoutes({
       // What runs there and how it was set up comes from the server and the runner. Nothing here takes a model for granted.
       const mf = knownModelFamily(slotInfo.modelFamily) || knownModelFamily(lockedCfg?.model_family) || knownModelFamily(lockedPreset?.modelFamily);
       const resolvedModelId = slotInfo.model || (mf ? resolveModelIdForFamily(mf, catalog) : null);
-      const resolvedEndpoint = slotInfo.endpointUrl || (chosenSlot === 0 ? (runner.desktopBaseUrl || 'http://127.0.0.1:18100/v1') : colabSlotUrl(runner, chosenSlot));
+      const resolvedEndpoint = slotInfo.endpointUrl || (chosenSlot === 0 ? (runner.desktopBaseUrl || DEFAULT_DESKTOP_URL) : colabSlotUrl(runner, chosenSlot));
       const instSlots = Math.max(1, Number(slotInfo.instanceSlots || lockedCfg?.instance_slots || lockedPreset?.instanceSlots || 1));
       const ctx = Number(slotInfo.ctx || lockedCfg?.ctx || lockedPreset?.config?.ctx || (chosenSlot === 0 ? 98304 : 262144));
       const perInstanceCtx = Number(slotInfo.perInstanceCtx || lockedCfg?.per_instance_ctx || lockedPreset?.config?.perInstanceCtx || Math.floor(ctx / instSlots));
@@ -1684,8 +1682,9 @@ export function createInstanceRoutes({
         target: chosenSlot === 0 ? 'desktop' : (slotInfo.target || 'g4'),
         slot: chosenSlot === 0 ? null : chosenSlot,
         endpointUrl: resolvedEndpoint,
-        modelFamily: mf,
+        modelFamily: mf || null,
         model: resolvedModelId,
+        ...(!resolvedModelId ? { modelLabel: slotInfo.modelLabel || UNKNOWN_MODEL_LABEL } : {}),
         pleQuant: slotInfo.pleQuant || lockedCfg?.ple_quant || '',
         instanceSlots: instSlots,
         slots: slotInfo.nSlots ?? lockedCfg?.slots,
@@ -1739,7 +1738,7 @@ export function createInstanceRoutes({
       }
       const curInst = normalizeLeadModelInstance(targetLead.modelInstance);
       const runner = loadInstanceRunnerConfig(stateDir);
-      const desktopUrl = runner.configured ? runner.desktopBaseUrl : 'http://127.0.0.1:18100/v1';
+      const desktopUrl = runner.configured ? runner.desktopBaseUrl : DEFAULT_DESKTOP_URL;
       let detachRes = { ok: true, detached: true, slot: curInst?.slot ?? 0 };
       if (!curInst || curInst.detached) return instanceBindingError(res, { code: 'INSTANCE_DETACHED' }, 'This lead has no active GPU connection.');
       if (activeRuns.has(targetLead.id) || changingBindings.has(targetLead.id)) return instanceBindingError(res, { code: 'INSTANCE_BUSY' }, 'This lead is busy. Finish its turn before disconnecting.');
@@ -1851,7 +1850,7 @@ export function createInstanceRoutes({
         }
       }
       const resolvedBaseUrl = slot === 0
-        ? (runner.desktopBaseUrl || 'http://127.0.0.1:18100/v1')
+        ? (runner.desktopBaseUrl || DEFAULT_DESKTOP_URL)
         : colabSlotUrl(runner, slot);
       nextCfg.baseUrl = resolvedBaseUrl;
       if (slot !== 0) nextCfg.slot = slot;
@@ -1966,7 +1965,7 @@ export function createInstanceRoutes({
           return instanceBindingError(res, stopRes, 'GPU stop was not verified. Usage may continue.');
         }
       }
-      const desktopUrl = runner.configured ? runner.desktopBaseUrl : 'http://127.0.0.1:18100/v1';
+      const desktopUrl = runner.configured ? runner.desktopBaseUrl : DEFAULT_DESKTOP_URL;
       const now = nowIso();
       // Reset ONLY leads bound to the stopped Colab slot — never touch sibling Colab slot!
       if (stopSlot !== 0) {

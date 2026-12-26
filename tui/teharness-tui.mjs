@@ -48,7 +48,7 @@ import { createViewPasskeyClientBridge, readViewPasskeyConfig, writeViewPasskeyC
 import { connectStateDir, readGrant } from '../server/lib/connect-pairing.mjs';
 import { resolveWorkspaceIsolation, parseIsolationCommandArgs, formatWorkspaceIsolationSummary } from '../server/lib/workspace-isolation.mjs';
 import { MIRROR_PAT_SETUP_URL, formatMirrorRepoSummary, parseMirrorRepoCommandArgs, resolveWorkspaceMirrorRepo } from '../server/lib/workspace-mirror-repo.mjs';
-import { getCanonicalPresetsForCardModel, canonicalPresetToCompat, INSTANCE_OUTPUT_LIMIT, formatInstanceTokens, parseInstanceTokens, parseInstanceCount, instanceUsageLabel, instanceRateLabel, instanceRateLive, instancePricingFresh, MODEL_INSTANCE_TARGETS, MODEL_INSTANCE_QUANTS, INSTANCE_MANAGER_PRESETS, QUICK_PRESETS, PRESET_BY_ID, CARD_PRESETS_BY_TARGET, getPresetsForTarget, TARGET_BY_ID, CTX_CHOICES, KV_TYPES, COMP_CHOICES, DEPTH_CHOICES, IDLE_CHOICES, COLAB_SLOTS, DEFAULT_MODEL_FAMILY, QWEN4_TEQ1_MODEL_FAMILY, QWEN4_BASE_MODEL_FAMILY, FLASH_NEXT_MODEL_FAMILY, MODEL_FAMILY_ORDER, MODEL_FAMILIES, FLASH_NEXT_PLE_QUANTS, VALID_INSTANCE_SLOTS, EXTENDED_CTX_OPTIONS, normalizeModelFamily, normalizePleQuant, quantsForFamily, kvKibForFamily, validInstanceSlotsFor, ctxOptionsForFamily, getInstanceManagerPresets, defaultInstancePresetFor, resolveAnyPreset, normalizeColabSlot, findReusableSlotForTarget, normalizeRunnerSlots, normalizeInstanceState, estimateInstanceResources, formatSlotModelPreset, parseRunInstanceArgs, formatInstanceSummary, parseColabAccountArgs, formatCloudAccountsSummary, extractCloudAccountSummary, formatCloudAccountCorner, colabAccountRows, colabAccountShortStatus, formatLeadInstanceBadge, formatAggregateTokPerSec, setLaunchChecks, vendorDisplayLabel } from '../server/lib/model-instances.mjs';
+import { getCanonicalPresetsForCardModel, canonicalPresetToCompat, INSTANCE_OUTPUT_LIMIT, formatInstanceTokens, parseInstanceTokens, parseInstanceCount, instanceUsageLabel, instanceRateLabel, instanceRateLive, instancePricingFresh, MODEL_INSTANCE_TARGETS, MODEL_INSTANCE_QUANTS, INSTANCE_MANAGER_PRESETS, QUICK_PRESETS, PRESET_BY_ID, CARD_PRESETS_BY_TARGET, getPresetsForTarget, TARGET_BY_ID, CTX_CHOICES, KV_TYPES, COMP_CHOICES, DEPTH_CHOICES, IDLE_CHOICES, COLAB_SLOTS, DEFAULT_MODEL_FAMILY, QWEN4_BASE_MODEL_FAMILY, FLASH_NEXT_MODEL_FAMILY, MODEL_FAMILY_ORDER, MODEL_FAMILIES, FLASH_NEXT_PLE_QUANTS, VALID_INSTANCE_SLOTS, EXTENDED_CTX_OPTIONS, normalizeModelFamily, normalizePleQuant, quantsForFamily, kvKibForFamily, validInstanceSlotsFor, ctxOptionsForFamily, getInstanceManagerPresets, defaultInstancePresetFor, resolveAnyPreset, normalizeColabSlot, findReusableSlotForTarget, normalizeRunnerSlots, normalizeInstanceState, estimateInstanceResources, formatSlotModelPreset, parseRunInstanceArgs, formatInstanceSummary, parseColabAccountArgs, formatCloudAccountsSummary, extractCloudAccountSummary, formatCloudAccountCorner, colabAccountRows, colabAccountShortStatus, formatLeadInstanceBadge, formatAggregateTokPerSec, setLaunchChecks, vendorDisplayLabel } from '../server/lib/model-instances.mjs';
 
 // The hub sends the GPU manager's launch verdicts with the catalog; local estimates then use them.
 function absorbLaunchChecks(cat) {
@@ -7798,7 +7798,7 @@ function buildInstancesViewState() {
     targetIdx,
     target: merged.target,
     modelFamily: normalizeModelFamily(merged.modelFamily),
-    engine: merged.engine || (fam === QWEN4_TEQ1_MODEL_FAMILY ? 'tesolo-v3' : 'llama.cpp'),
+    engine: merged.engine || 'llama.cpp',
     instanceSlots: Math.max(1, Number(merged.instanceSlots || 1) || 1),
     presetId: merged.presetId || (defPreset ? defPreset.id : null),
     basePresetId: merged.presetId || (defPreset ? defPreset.id : null),
@@ -7886,11 +7886,11 @@ function startInstancesViewPoller(iv) {
   iv.pollTimer.unref?.();
 }
 
-function normalizeTuiEngine(raw, fam = null) {
+function normalizeTuiEngine(raw, _fam = null) {
   const e = String(raw || '').trim().toLowerCase();
-  if (!e) return fam === QWEN4_TEQ1_MODEL_FAMILY ? 'tesolo-v3' : 'llama.cpp';
+  if (!e) return 'llama.cpp';
   if (e === 'gguf' || e === 'llamacpp' || e === 'llama_cpp' || e === 'llama.cpp') return 'llama.cpp';
-  if (e === 'tesolo-v3' || e === 'teq1' || e === 'teqwenquant') return 'tesolo-v3';
+  if (e === 'tesolo-v3') return 'tesolo-v3';
   return e;
 }
 
@@ -8080,8 +8080,20 @@ async function refreshInstancesView({ quick = false, refreshPricing = false, bac
 function sharedInstanceManagerProgram() {
   const explicit = process.env?.TEHARNESS_INSTANCE_MANAGER;
   if (explicit === 'builtin') return null;
-  if (explicit && path.isAbsolute(explicit)) {
-    try { fs.accessSync(explicit, fs.constants.X_OK); return explicit; } catch {}
+  const envBin = explicit || process.env?.TE_INSTANCE_MANAGER_BIN || process.env?.TEGPU_BIN;
+  if (envBin && path.isAbsolute(envBin)) {
+    try {
+      const st = fs.statSync(envBin);
+      if (st.isFile()) {
+        if (/\.(?:mjs|cjs|js)$/i.test(envBin) || process.platform === 'win32') return envBin;
+        fs.accessSync(envBin, fs.constants.X_OK);
+        return envBin;
+      }
+    } catch {}
+  }
+  if (process.env?.TEHARNESS_USE_EXTERNAL_IM !== '1') {
+    const bundled = path.resolve(__dirname, '..', 'bin', 'instance-manager.mjs');
+    try { if (fs.statSync(bundled).isFile()) return bundled; } catch {}
   }
   const home = process.env?.HOME || '';
   const local = home && path.join(home, '.local/bin/te-instance-manager');
@@ -8214,8 +8226,6 @@ function openSharedInstanceManager({ spawnIntent = undefined, rentals = false, r
   const themeFileReady = writeEmbeddedImThemeFile(themeFile, themeMode);
   const childEnv = {
     ...process.env,
-    HERMES_TUI_THEME: themeMode,
-    HERMES_TUI_LIGHT: themeMode === 'light' ? '1' : '0',
     TEHARNESS_THEME: themeMode,
     TE_FORCE_TEHARNESS_THEME: '1',
   };
@@ -10098,7 +10108,7 @@ function instancesViewKey(str, key) {
     iv.childComp = step([...COMP_CHOICES], iv.childComp);
     iv.presetId = null; iv.customized = true;
   } else if (iv.tuneIdx === 13) {
-    if (iv.target === 'desktop') iv.applyDesktopBackend = !iv.applyDesktopBackend;
+    if (iv.target === 'desktop' && (process.env?.TEHARNESS_DESKTOP_BACKEND_CONTROL === '1' || iv.desktopPool?.backendControlEnabled)) iv.applyDesktopBackend = !iv.applyDesktopBackend;
     else iv.idleTimeout = step([...IDLE_CHOICES], iv.idleTimeout);
   } else if (iv.tuneIdx === 14) {
     iv.outputLimit = step([1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072], iv.outputLimit);
@@ -10253,7 +10263,7 @@ function runInstanceModalKey(str, key) {
     d.childComp = step([...COMP_CHOICES], d.childComp);
     d.presetId = null;
   } else if (d.index === 12) {
-    if (d.target === 'desktop') d.applyDesktopBackend = !d.applyDesktopBackend;
+    if (d.target === 'desktop' && (process.env?.TEHARNESS_DESKTOP_BACKEND_CONTROL === '1' || d.desktopPool?.backendControlEnabled)) d.applyDesktopBackend = !d.applyDesktopBackend;
     else d.idleTimeout = step([...IDLE_CHOICES], d.idleTimeout);
   }
   scheduleRender();
@@ -19026,7 +19036,10 @@ function renderInstancesView(W, H, startRow = 3, colOffset = 0) {
       ['Depth', iv.depth],
       ['Parent compact', fmtCtxShort(iv.parentComp)],
       ['Child compact', iv.childComp ? fmtCtxShort(iv.childComp) : 'Off'],
-      iv.target === 'desktop' ? ['Backend', iv.applyDesktopBackend ? 'Apply changes' : 'Keep running settings']
+      iv.target === 'desktop'
+        ? (process.env?.TEHARNESS_DESKTOP_BACKEND_CONTROL === '1' || iv.desktopPool?.backendControlEnabled
+            ? ['Backend', iv.applyDesktopBackend ? 'Apply changes' : 'Keep running settings']
+            : ['Backend', 'Local GPU'])
         : ['Idle stop', (iv.idleTimeout ? iv.idleTimeout + ' min' : 'Off') + '  (F4)'],
       ['Reply tokens', fmtCtxShort(iv.outputLimit) + ' per call  (F6)'],
       ['Engine', iv.engine || 'llama.cpp'],
@@ -20422,7 +20435,7 @@ function overlayModal(frameRows, W, H) {
     const d = ui.doctorSetupDraft;
     pushTitle(d.isEdit ? `Edit Doctor: ${d.name || d.id}` : 'Setup New Autonomous Doctor', d.busy ? 'Saving…' : '', `${C.white}${BOLD}`);
     const fields = [
-      { idx: 0, label: 'Name', val: d.name, ro: d.builtIn, ph: 'e.g. Robinhood Arm' },
+      { idx: 0, label: 'Name', val: d.name, ro: d.builtIn, ph: 'e.g. Ops Team' },
       { idx: 1, label: 'Check cmd', val: d.checkCommand, ro: d.builtIn, ph: 'optional shell command (exit 0 = healthy)' },
       { idx: 2, label: 'Folder', val: d.cwd, ro: d.builtIn, ph: 'working directory for check & repair' },
       { idx: 3, label: 'Interval s', val: d.intervalSec, ro: d.builtIn, ph: '600' },
@@ -20838,7 +20851,7 @@ function overlayModal(frameRows, W, H) {
     const cardPresets = getPresetsForTarget(d.target);
     const activePreset = cardPresets.find((p) => p.id === d.presetId) || null;
     const reuseMatch = findReusableSlotForTarget(d.slotsPool, d.target, d.slot);
-    const colabSlotLabel = d.slot === 1 ? 'Slot 1 (:18110)' : (d.slot === 2 ? 'Slot 2 (:18111)' : 'Auto (reuse same GPU / free slot)');
+    const colabSlotLabel = d.slot === 1 ? 'Slot 1' : (d.slot === 2 ? 'Slot 2' : 'Auto (reuse same GPU / free slot)');
     const items = [
       `Hardware (7): ${spec.title} · ~${est.soloTps} tok/s (←/→ or 1-7)`,
       `Card Preset:  ${activePreset ? `${activePreset.name} [${activePreset.badge}]` : 'Custom (manual override)'} (←/→ or p)`,
@@ -20853,7 +20866,9 @@ function overlayModal(frameRows, W, H) {
       `Parent Comp:   ${Math.round(d.parentComp / 1000)}K tokens (←/→)`,
       `Subagent Comp: ${d.subagents === 0 ? '0 (Solo — 100% KV to lead)' : `${Math.round(d.childComp / 1000)}K tokens`} (←/→)`,
       d.target === 'desktop'
-        ? `Desktop :18099: ${d.applyDesktopBackend ? 'Update & restart backend' : 'Keep live backend untouched'} (←/→)`
+        ? (process.env?.TEHARNESS_DESKTOP_BACKEND_CONTROL === '1' || d.desktopPool?.backendControlEnabled
+            ? `Local Backend: ${d.applyDesktopBackend ? 'Update & restart backend' : 'Keep live backend untouched'} (←/→)`
+            : 'Local GPU:     Managed via local endpoint settings')
         : `Idle AutoStop: ${d.idleTimeout > 0 ? `${d.idleTimeout} min` : 'Off (manual stop)'} (←/→)`,
     ];
     const sel = Math.max(0, Math.min(items.length - 1, d.index));
@@ -20862,9 +20877,10 @@ function overlayModal(frameRows, W, H) {
     const s1 = d.slotsPool?.[1] || d.slotsPool?.['1'];
     const s2 = d.slotsPool?.[2] || d.slotsPool?.['2'];
     const fmtSlotChip = (n, s) => s?.active
-      ? `${RD.text}Slot ${n} :${s.port || (18109 + n)} [${String(s.target || 'LIVE').toUpperCase()}${s.target === d.target ? ' ⚡Reuse' : ''}]${RST}`
-      : `${RD.muted}Slot ${n} :${18109 + n} [IDLE]${RST}`;
-    const deskChip = d.desktopPool?.healthy ? `${RD.text}Desktop :18100 [OK]${RST}` : `${RD.sub}Desktop :18100${RST}`;
+      ? `${RD.text}Slot ${n}${s.port ? ` :${s.port}` : ''} [${String(s.target || 'LIVE').toUpperCase()}${s.target === d.target ? ' ⚡Reuse' : ''}]${RST}`
+      : `${RD.muted}Slot ${n} [IDLE]${RST}`;
+    const deskPortTag = d.desktopPool?.port ? ` :${d.desktopPool.port}` : '';
+    const deskChip = d.desktopPool?.healthy ? `${RD.text}Local GPU${deskPortTag} [OK]${RST}` : `${RD.sub}Local GPU${deskPortTag}${RST}`;
     const commTag = d.community?.version ? `  ${RD.sub}· ${d.community.version}${RST}` : '';
     lines.push(`  ${RD.sub}Pool:${RST} ${deskChip} ${RD.muted}|${RST} ${fmtSlotChip(1, s1)} ${RD.muted}|${RST} ${fmtSlotChip(2, s2)}${commTag}`);
     if (reuseMatch) {
@@ -21013,7 +21029,7 @@ function overlayModal(frameRows, W, H) {
         : `${RD.text}will release Colab Slot ${d.colabSlot} (${String(d.colabTarget || 'GPU').toUpperCase()}) & stop CU billing${RST}`;
       lines.push(`  ${RD.sub}Colab Slot:${RST}   ${shareTxt}`);
     } else {
-      lines.push(`  ${RD.sub}GPU Target:${RST}   ${RD.muted}Desktop :18100 (left running untouched)${RST}`);
+      lines.push(`  ${RD.sub}GPU Target:${RST}   ${RD.muted}Local GPU (left running untouched)${RST}`);
     }
     if (d.openShellSandbox) {
       lines.push(`  ${RD.sub}OpenShell:${RST}    ${C.white}${d.openShellSandbox}${RST} ${RD.muted}(${d.keepSandbox ? 'keep container' : 'stop & delete'} · press k to toggle)${RST}`);
