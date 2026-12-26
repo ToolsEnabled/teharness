@@ -1,0 +1,94 @@
+name: Windows standalone local qualification
+on:
+  push:
+    branches: [qual-windows-local]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-standalone:
+    name: Windows standalone (windows-2022)
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      TEHARNESS_NO_LIVE_BRIDGE: '1'
+      TEHARNESS_DISABLE_REMOTE_PROBES: '1'
+      TECI_API_URL: http://127.0.0.1:9
+      TECI_LOCAL_URL: http://127.0.0.1:9
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 1f9fa231c3f0e4aefafd84994a80a177d8c62076
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.x
+      - uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5
+        with:
+          go-version: '1.22'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact checked-out release HEAD SHA
+        shell: pwsh
+        run: |
+          $sha = (git rev-parse HEAD).Trim()
+          if ($sha -ne '1f9fa231c3f0e4aefafd84994a80a177d8c62076') { throw "Unexpected SHA $sha" }
+          Write-Host "Verified immutable HEAD: $sha"
+      - name: Build Windows standalone ZIP on native windows-2022
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP 'win-stage'
+          python scripts/build-windows.py --out $outDir
+          $zip = Join-Path $outDir 'TEHarness-0.4.0-windows-x64.zip'
+          if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { throw "Missing $zip" }
+          Write-Host "Built $zip ($( (Get-Item $zip).Length ) bytes)"
+      - name: Verify bundled CLI shims (TEHarness.exe, tesolo.cmd, instance-manager.cmd, te-instance-manager.cmd)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'win-stage\TEHarness-0.4.0-windows-x64.zip'
+          $ext = Join-Path $env:RUNNER_TEMP 'win-extract'
+          Expand-Archive -LiteralPath $zip -DestinationPath $ext -Force
+          $dir = Join-Path $ext 'TEHarness-0.4.0-windows-x64'
+          $cleanHome = Join-Path $env:RUNNER_TEMP 'win-clean-home'
+          New-Item -ItemType Directory -Force -Path $cleanHome | Out-Null
+          $env:USERPROFILE = $cleanHome
+          $env:HOME = $cleanHome
+          $env:LOCALAPPDATA = Join-Path $cleanHome 'AppData\Local'
+          $ver = (& (Join-Path $dir 'TEHarness.exe') --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $ver -ne '0.4.0') { throw "TEHarness.exe --version failed: $ver" }
+          & (Join-Path $dir 'TEHarness.exe') --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "TEHarness.exe --help failed" }
+          foreach ($shim in @('tesolo.cmd', 'instance-manager.cmd', 'te-instance-manager.cmd')) {
+            $shimPath = Join-Path $dir $shim
+            if (-not (Test-Path -LiteralPath $shimPath -PathType Leaf)) { throw "Missing $shimPath" }
+            & cmd.exe /d /c "`"$shimPath`" --help" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "$shim --help failed (exit $LASTEXITCODE)" }
+            Write-Host "PASS: $shim --help"
+          }
+      - name: Run install.ps1 hardening and Python resolver tests natively on Windows
+        shell: pwsh
+        run: |
+          node --test tests/test_install_ps1_hardening.mjs tests/test_resolve_python_20261226.mjs
+      - name: Verify live signed Option-A install.ps1 Authenticode signature and SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ps1 = Join-Path $env:RUNNER_TEMP 'install-0.3.0.ps1'
+          Invoke-WebRequest -UseBasicParsing 'https://toolsenabled.ai/download/teharness/0.3.0/install.ps1' -OutFile $ps1
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ps1).Hash.ToLowerInvariant()
+          if ($hash -ne 'e57bee851dcc46f00596468d444198dcee3b385ca816f837a4f96d52d6955898') {
+            throw "Option-A install.ps1 SHA mismatch: $hash"
+          }
+          $sig = Get-AuthenticodeSignature -LiteralPath $ps1
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'ToolsEnabled, Inc.') {
+            throw "Invalid Authenticode signature: $($sig.Status)"
+          }
+          Write-Host "PASS: Option-A install.ps1 Valid signature (ToolsEnabled, Inc.) & SHA-256 $hash"
+      - name: Run full native Windows ConPTY standalone package suite (tests/windows_package.py)
+        shell: pwsh
+        run: |
+          python -m pip install --quiet pywinpty
+          $zip = Join-Path $env:RUNNER_TEMP 'win-stage\TEHarness-0.4.0-windows-x64.zip'
+          python tests/windows_package.py $zip
