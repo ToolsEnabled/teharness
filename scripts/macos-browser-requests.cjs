@@ -1,10 +1,20 @@
 // Observe only the disposable hub's normal window request paths, the coarse browser family, and the TUI the hub starts for it.
 const { subscribe } = require('node:diagnostics_channel');
 const { appendFileSync } = require('node:fs');
+const http = require('node:http');
 const { basename } = require('node:path');
 const paths = new Set(['/', '/window.js', '/vt-screen.mjs']);
 const receipts = new Set();
+const liveTuis = new Set();
 let newest = null;
+let windowUpgradedBy = null;
+
+function browserFromAgent(agent) {
+  const ua = String(agent || '');
+  if (!ua.startsWith('Mozilla/')) return null;
+  return ua.includes('Edg/') ? 'Edge' : ua.includes('Chrome/') ? 'Chromium'
+    : ua.includes('Firefox/') ? 'Firefox' : ua.includes('Safari/') ? 'Safari' : null;
+}
 
 function receipt(browser, path) {
   if (!process.env.TEHARNESS_BROWSER_RECEIPT || !browser || receipts.has(browser + path)) return;
@@ -32,14 +42,32 @@ if (process.env.TEHARNESS_LAUNCH_RECEIPT) {
 
 subscribe('http.server.request.start', ({ request }) => {
   const path = request.url?.split('?')[0];
-  const agent = request.headers['user-agent'] || '';
-  if (request.method !== 'GET' || !paths.has(path) || !agent.startsWith('Mozilla/')) return;
-  const browser = agent.includes('Edg/') ? 'Edge' : agent.includes('Chrome/') ? 'Chromium'
-    : agent.includes('Firefox/') ? 'Firefox' : agent.includes('Safari/') ? 'Safari' : null;
+  if (request.method !== 'GET' || !paths.has(path)) return;
+  const browser = browserFromAgent(request.headers['user-agent']);
+  if (!browser) return;
   receipt(newest = browser, path);
 });
 
-// The page's connection for its window makes the hub start one TUI. The page is the only browser on this hub.
+// The hub may pre-warm window-terminal.mjs during login-code minting before the browser opens, or spawn it lazily on
+// /api/window WebSocket upgrade. Record 'the TUI' once both a live window-terminal.mjs exists and a browser has upgraded.
+const origServerEmit = http.Server.prototype.emit;
+http.Server.prototype.emit = function observedServerEmit(event, req, socket, ...rest) {
+  const result = origServerEmit.call(this, event, req, socket, ...rest);
+  if (event === 'upgrade' && req && /^\/api\/window(\?|$)/.test(req.url || '') && socket && !socket.destroyed) {
+    const browser = browserFromAgent(req.headers?.['user-agent']) || newest;
+    if (browser) {
+      windowUpgradedBy = browser;
+      if (liveTuis.size > 0) receipt(windowUpgradedBy, 'the TUI');
+    }
+  }
+  return result;
+};
+
 subscribe('child_process', ({ process: child }) => {
-  child.once('spawn', () => { if (child.spawnargs.some(arg => arg.endsWith('/window-terminal.mjs'))) receipt(newest, 'the TUI'); });
+  child.once('spawn', () => {
+    if (!child.spawnargs.some(arg => arg.endsWith('/window-terminal.mjs'))) return;
+    liveTuis.add(child);
+    child.once('exit', () => liveTuis.delete(child));
+    if (windowUpgradedBy) receipt(windowUpgradedBy, 'the TUI');
+  });
 });

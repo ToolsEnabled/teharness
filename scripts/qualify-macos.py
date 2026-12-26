@@ -81,7 +81,7 @@ def service(argv, env, cwd, log):
             if process.poll() is None:
                 process.terminate()
                 try:
-                    process.wait(timeout=7)
+                    process.wait(timeout=12)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
@@ -179,11 +179,13 @@ def _run_safari_session(url, workspace, artifacts, endpoint, info):
             wait_for(posted, "the message on the hub")
             if posted() != 1:
                 raise RuntimeError("Safari submission did not produce exactly one matching user message")
-            x, y = script(rows + """ const box = document.querySelector('canvas').getBoundingClientRect(), r = rows.findIndex(row => row.includes('Workers'));
+            x, y = script(rows + """ const box = document.querySelector('canvas').getBoundingClientRect();
+                let r = rows.findIndex((row, idx) => idx < 3 && row.includes('Workers'));
+                if (r < 0) r = rows.findIndex(row => row.includes('Workers'));
                 return [box.left + (rows[r].indexOf('Workers') + 2) * box.width / rows[r].length, box.top + (r + 0.5) * box.height / rows.length].map(Math.round)""")
             call("/actions", "POST", {"actions": [{"type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"}, "actions": [
                 {"type": "pointerMove", "duration": 0, "x": x, "y": y}, {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}]}]})
-            wait_for(lambda: not shows("MAIN LEAD"), "Workers tab in Safari")
+            wait_for(lambda: shows("WORKER DAG") or shows("WORKER INSPECTOR"), "Workers tab in Safari")
             result.update(leadSelected=True, messagePostedOnce=True, workersTabOpened=True)
             (artifacts / "safari.json").write_text(json.dumps(result, indent=2) + "\n")
         except Exception:
@@ -314,9 +316,27 @@ def main():
     if any(artifacts.iterdir()):
         parser.error("choose an empty artifacts directory")
     report = {"component": args.component, "stages": {}, "ok": False}
+    @contextmanager
+    def work_directory(prefix):
+        tmp = Path(tempfile.mkdtemp(prefix=prefix))
+        try:
+            yield tmp
+        finally:
+            for attempt in range(8):
+                try:
+                    shutil.rmtree(tmp)
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    if attempt == 7:
+                        shutil.rmtree(tmp, ignore_errors=True)
+                        break
+                    time.sleep(0.25)
+
     try:
-        with tempfile.TemporaryDirectory(prefix="teharness qualification ") as tmp:
-            qualify(args, artifacts, report, Path(tmp))
+        with work_directory("teharness qualification ") as tmp:
+            qualify(args, artifacts, report, tmp)
         report["ok"] = True
     except Exception as error:
         report["error"] = str(error)

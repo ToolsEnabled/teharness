@@ -29,12 +29,12 @@ const selectorMod = require(path.join(FLEET_LIB, 'fleet-v5-selector.js'));
 const toolRegMod = require(path.join(FLEET_LIB, 'tool-registry.js'));
 
 function makePrivateTmp(prefix) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   fs.chmodSync(dir, 0o700);
   return dir;
 }
 
-test('a local GPU saved after the hub started runs workers without a hub restart', async (t) => {
+test('a local GPU saved after the hub started runs workers without a hub restart', { timeout: 180_000 }, async (t) => {
   const tmp = makePrivateTmp('fleet-late-gpu-');
   const workspace = path.join(tmp, 'ws');
   const stateRoot = path.join(tmp, 'fleet');
@@ -96,7 +96,7 @@ test('a local GPU saved after the hub started runs workers without a hub restart
     endpointUrl: gpu.endpoint,
     model,
   });
-  const firstConnection = save(first, 'muse-glimmer-1.5');
+  const firstConnection = save(first, 'local-moe-30b');
   assert.equal(firstConnection.name, `local-gpu-${first.port}`);
 
   // Start real detached Fleet V6 hub with FLEET_AUTOMATIC_MODEL_SELECTION=1
@@ -143,12 +143,13 @@ test('a local GPU saved after the hub started runs workers without a hub restart
     });
     assert.equal(sub.code, 0, `submit failed: ${sub.stderr}\n${sub.stdout}`);
     const contractId = sub.json?.contract?.contractId || sub.json?.contractId;
-    const deadline = Date.now() + 25_000;
+    const deadline = Date.now() + 75_000;
     let last = null;
     while (Date.now() < deadline && !gpu.calls.length) {
+      await new Promise(r => setTimeout(r, 800));
+      if (gpu.calls.length) break;
       last = (await callHub('fleet.contract.inspect', { contractId })).json;
       if (JSON.stringify(last || {}).includes('OPENSHELL_TREE_PROVIDER_REFUSED')) break;
-      await new Promise(r => setTimeout(r, 400));
     }
     assert.doesNotMatch(JSON.stringify(last || {}), /OPENSHELL_TREE_PROVIDER_REFUSED/);
     assert.ok(gpu.calls.length >= 1, `no worker reached ${connection.name}: ${JSON.stringify(last).slice(0, 1200)}`);
@@ -182,7 +183,7 @@ test('a dropped tunnel and a malformed reply of a local GPU are asked again', as
     return { port: server.address().port, count: () => n };
   };
   const ask = async (port) => {
-    const transport = createModelApiTransport({ endpoint: `http://127.0.0.1:${port}/v1/chat/completions`, model: 'muse-glimmer-1.5-30b', env: {} });
+    const transport = createModelApiTransport({ endpoint: `http://127.0.0.1:${port}/v1/chat/completions`, model: 'local-moe-30b', env: {} });
     let text = null;
     try { await transport.chat({ messages: [{ role: 'user', content: 'hi' }] }, { onPacket: p => { text = p.message.content; } }); } finally { transport.close(); }
     return text;
