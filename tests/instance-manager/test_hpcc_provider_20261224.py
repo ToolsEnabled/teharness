@@ -1,0 +1,393 @@
+"""Unit, policy-compliance, and dry-run SLURM tests for tegpu_hpcc + Muse-Glimmer-1.5."""
+from __future__ import annotations
+import sys as _im_sys
+from pathlib import Path as _im_Path
+_IM_ROOT = _im_Path(__file__).resolve().parents[2] / 'instance-manager'
+for _p in (str(_IM_ROOT), str(_IM_ROOT / 'cli'), str(_im_Path(__file__).resolve().parent)):
+    if _p not in _im_sys.path:
+        _im_sys.path.insert(0, _p)
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = (Path(__file__).resolve().parents[2] / "instance-manager")
+sys.path.insert(0, str(ROOT / "cli"))
+import tegpu_guard as guard  # noqa: E402
+import tegpu_hpcc as hpcc  # noqa: E402
+import tegpu_managed as managed  # noqa: E402
+import tegpu_presets as presets  # noqa: E402
+
+
+def _make_sample_cfg(tmp: Path) -> Path:
+    cfg_path = tmp / "hpcc.json"
+    cfg = {
+        "version": 1,
+        "cluster_name": "test-cluster",
+        "ssh_alias": "cluster-login",
+        "user": "alice",
+        "account": "research",
+        "gpu_partition": "gpu_part",
+        "cpu_partition": "cpu_part",
+        "gres": "gpu:ada6000:1",
+        "gpu_label": "RTX 6000 Ada (HPCC)",
+        "gpu_type": "ada6000",
+        "gpu_vram_gb": 48,
+        "max_gpus": 2,
+        "cpus_per_gpu": 16,
+        "mem_gb": 140,
+        "remote_root": "/scratch/alice/work",
+        "remote_state_dir": "/scratch/alice/work/state",
+        "tunnel_mode": "proxyjump",
+        "default_nice": 15000,
+        "default_hours": 4,
+        "idle_minutes": 20,
+        "yield_on_reasons": ["AssocGrpGRES", "AssocGrpCpu", "AssocGrpMem"],
+        "default_model": "qwen4-35b-base",
+        "models": {
+            "qwen4-35b-base": {
+                "model_id": "qwen4-35b-base",
+                "preset_model": "qwen4-35b-base",
+                "engine": "llama.cpp",
+                "bin": "/scratch/alice/bin/tesolo-glimmer-server",
+                "slab": "/scratch/alice/models/muse.tgl",
+                "tokenizer": "/scratch/alice/models/tokenizer.json",
+                "slots": 48,
+                "ctx": 110000,
+                "kv_pool": 65536,
+            },
+            "qwen4-35b-a3b": {
+                "model_id": "qwen4-35b-base",
+                "preset_model": "qwen4-35b-base",
+                "engine": "tesolo-v3",
+                "bin": "/scratch/alice/bin/tesolo-v3-server",
+                "checkpoint": "/scratch/alice/models/qwen4.teq",
+                "ple_file": "/scratch/alice/models/ple.gguf",
+                "slots": 16,
+                "ctx": 131072,
+                "kv_pool": 65536,
+            },
+        },
+    }
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    return cfg_path
+
+
+def _bundle(
+    sinfo="node01|gpu_part|up|gpu:ada6000:4|64|512000",
+    user_sq="",
+    part_sq="",
+    sacct="research|alice|cpu=32,gres/gpu=2,mem=300G|",
+    scontrol="NodeName=node01 CPUAlloc=16 CPUEfctv=64 RealMemory=512000 AllocMem=65536 State=MIXED CfgTRES=cpu=64,gres/gpu=4 AllocTRES=cpu=16,gres/gpu=1",
+):
+    return (
+        "===TEGPU_SEC:SINFO===\n" + sinfo + "\n"
+        "===TEGPU_SEC:USER_SQUEUE===\n" + user_sq + "\n"
+        "===TEGPU_SEC:PART_SQUEUE===\n" + part_sq + "\n"
+        "===TEGPU_SEC:SACCTMGR===\n" + sacct + "\n"
+        "===TEGPU_SEC:SCONTROL===\n" + scontrol + "\n"
+        "===TEGPU_SEC:END===\n"
+    )
+
+
+class TestHpccProviderCompliance(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.td.name)
+        self.cfg_path = _make_sample_cfg(self.tmp)
+        self.state_path = self.tmp / "state"
+        self.guard_dir = self.tmp / "guard"
+        self._env_backup = {k: os.environ.get(k) for k in ("TEGPU_HPCC_CONFIG", "TEGPU_HPCC_STATE", "TEGPU_GUARD_DIR")}
+        os.environ["TEGPU_HPCC_CONFIG"] = str(self.cfg_path)
+        os.environ["TEGPU_HPCC_STATE"] = str(self.state_path)
+        os.environ["TEGPU_GUARD_DIR"] = str(self.guard_dir)
+
+    def tearDown(self):
+        for k, v in self._env_backup.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.td.cleanup()
+
+    def test_private_config_permissions_single_gpu_and_d181_tier_ranges(self):
+        os.chmod(self.cfg_path, 0o644)
+        with self.assertRaises(hpcc.HpccError):
+            hpcc.load_config()
+        os.chmod(self.cfg_path, 0o600)
+        cfg = hpcc.load_config()
+        self.assertEqual(cfg["default_nice"], 15000)
+
+        # Multi-GPU GRES (both numeric and comma-separated) MUST be rejected
+        for bad_gres in ("gpu:ada6000:2", "gpu:ada6000:1,gpu:a100:1"):
+            bad = json.loads(self.cfg_path.read_text())
+            bad["gres"] = bad_gres
+            self.cfg_path.write_text(json.dumps(bad))
+            os.chmod(self.cfg_path, 0o600)
+            with self.assertRaises(hpcc.HpccError):
+                hpcc.load_config()
+
+        # Priority tier bounds: P1 = 0..200 (default 100), P2 = 500..2000 (default 1000), P3/agent = 15000+
+        self.assertEqual(hpcc.resolve_tier_nice("priority1"), ("priority1", 100))
+        self.assertEqual(hpcc.resolve_tier_nice("p1", 200), ("priority1", 200))
+        self.assertEqual(hpcc.resolve_tier_nice("priority2"), ("priority2", 1000))
+        self.assertEqual(hpcc.resolve_tier_nice("bench", 500), ("priority2", 500))
+        self.assertEqual(hpcc.resolve_tier_nice("quant", 2000), ("priority2", 2000))
+        self.assertEqual(hpcc.resolve_tier_nice("agent"), ("agent", 15000))
+
+        # Out-of-range nice values MUST be rejected
+        for bad_tier, bad_nice in (("priority1", 201), ("priority1", 500), ("priority2", 200), ("priority2", 2001), ("agent", 2000)):
+            with self.assertRaises(hpcc.HpccError):
+                hpcc.resolve_tier_nice(bad_tier, bad_nice)
+
+        # Tier rank boundaries: nice=500 MUST be rank 2 (never rank 1!)
+        self.assertEqual(hpcc._tier_rank(0), 1)
+        self.assertEqual(hpcc._tier_rank(200), 1)
+        self.assertEqual(hpcc._tier_rank(500), 2)
+        self.assertEqual(hpcc._tier_rank(1000), 2)
+        self.assertEqual(hpcc._tier_rank(2000), 2)
+        self.assertEqual(hpcc._tier_rank(15000), 3)
+
+    def test_sbatch_script_and_loopback_tunnel_invariants(self):
+        cfg = hpcc.load_config()
+        for model_key in ("qwen4-35b-base", "qwen4-35b-a3b"):
+            dry = hpcc.start_instance(cfg, model=model_key, dry_run=True, skip_remote=True)
+            self.assertTrue(dry["ok"])
+            self.assertEqual(dry["tier"], "agent")
+            self.assertEqual(dry["nice"], 15000)
+            script = dry["sbatch_script"]
+            self.assertIn("#SBATCH --gres=gpu:ada6000:1", script)
+            self.assertIn("#SBATCH --nice=15000", script)
+            self.assertIn("#SBATCH --signal=B:TERM@120", script)
+            self.assertIn("--host 127.0.0.1", script)
+            self.assertNotIn("0.0.0.0", script)
+            chk = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+            self.assertEqual(chk.returncode, 0, f"bash -n failed for {model_key}: {chk.stderr}")
+            tun = dry["tunnel_cmd_template"]
+            self.assertIn("-J", tun)
+            self.assertIn("127.0.0.1:24100:127.0.0.1:8080", tun)
+            self.assertNotIn("-R", tun)
+
+    def test_preflight_blocks_missing_artifacts_zero_gpus_and_higher_prio_pending(self):
+        cfg = hpcc.load_config()
+
+        def runner_missing(_c, cmd, **_kw):
+            if "TEGPU_SEC:SINFO" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, _bundle(), "")
+            return subprocess.CompletedProcess(cmd, 0, "MISSING:/scratch/alice/models/muse.tgl\nARTIFACT_CHECK_DONE\n", "")
+
+        with self.assertRaisesRegex(hpcc.HpccError, "Missing remote artifacts"):
+            hpcc.preflight(cfg, runner=runner_missing)
+
+        def runner_full(_c, cmd, **_kw):
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                _bundle(scontrol="NodeName=node01 CPUAlloc=64 CPUEfctv=64 RealMemory=512000 AllocMem=512000 State=ALLOCATED CfgTRES=cpu=64,gres/gpu=4 AllocTRES=cpu=64,gres/gpu=4"),
+                "",
+            )
+
+        with self.assertRaisesRegex(hpcc.HpccError, "No HPCC GPU available"):
+            hpcc.preflight(cfg, runner=runner_full)
+
+        def runner_pending_p1(_c, cmd, **_kw):
+            p1_line = "99001|gpu_part|p1-job|PENDING|0:00|4:00:00|gres/gpu:ada6000:1|8|64G|(AssocGrpGRES)|alice|120000000|100"
+            return subprocess.CompletedProcess(cmd, 0, _bundle(user_sq=p1_line), "")
+
+        with self.assertRaisesRegex(hpcc.HpccError, "Higher-priority HPCC job pending"):
+            hpcc.preflight(cfg, tier="agent", runner=runner_pending_p1)
+
+    def test_assocgrpgres_yield_confirmed_scancel_and_guard_sweep(self):
+        cfg = hpcc.load_config()
+        rid = "tegpu-cccccccccccccccccccccccc"
+        hpcc._atomic_write_json(self.state_path / f"{rid}.json", {
+            "id": rid,
+            "provider": "hpcc",
+            "slurm_job_id": "55501",
+            "job_name": "tegpu-hpcc-cccccccc",
+            "tier": "agent",
+            "nice": 15000,
+            "expires": time.time() + 3600,
+            "state": "running",
+        })
+        cancelled_jobs: list[str] = []
+        poll_counts: dict[str, int] = {}
+
+        def fake_runner(_c, cmd, **_kw):
+            if "TEGPU_SEC:SINFO" in cmd:
+                user_sq = "\n".join([
+                    "55501|gpu_part|tegpu-hpcc-cccccccc|RUNNING|0:10:00|4:00:00|gres/gpu:ada6000:1|16|140G|node01|alice|119985000|15000",
+                    "55502|gpu_part|other-user-job|RUNNING|1:00:00|4:00:00|gres/gpu:ada6000:1|8|64G|node01|alice|119985000|15000",
+                    "55599|gpu_part|p1-run|PENDING|0:00|6:00:00|gres/gpu:ada6000:1|8|96G|(AssocGrpGRES)|alice|120000000|100",
+                    "55503|gpu_part|tegpu-hpcc-deadbeef|RUNNING|0:05:00|4:00:00|gres/gpu:ada6000:1|16|140G|node01|alice|119985000|15000",
+                ])
+                return subprocess.CompletedProcess(cmd, 0, _bundle(user_sq=user_sq), "")
+            if cmd.startswith("scancel "):
+                jid = cmd.split()[-1].strip("'\"")
+                cancelled_jobs.append(jid)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd.startswith("squeue -h -j "):
+                jid = cmd.split()[3].strip("'\"")
+                poll_counts[jid] = poll_counts.get(jid, 0) + 1
+                return subprocess.CompletedProcess(cmd, 0, "COMPLETING\n" if poll_counts[jid] == 1 else "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        actions = guard.sweep_hpcc(runner=fake_runner)
+        by_id = {a["id"]: a for a in actions}
+        self.assertIn("55501", by_id)
+        self.assertEqual(by_id["55501"]["action"], "hpcc_yielded")
+        self.assertIn("55503", by_id)
+        self.assertEqual(by_id["55503"]["action"], "hpcc_cancelled")
+        self.assertEqual(by_id["55503"]["why"], "orphan_no_lease")
+        self.assertNotIn("55502", by_id)
+        self.assertNotIn("55599", by_id)
+        self.assertEqual(set(cancelled_jobs), {"55501", "55503"})
+        self.assertGreaterEqual(poll_counts["55501"], 2)
+
+        rec_after = hpcc._read_private_json(self.state_path / f"{rid}.json")
+        self.assertEqual(rec_after["state"], "yielded")
+        self.assertEqual(rec_after["stop_reason"], "priority_yield")
+        self.assertTrue(rec_after["confirmed_off"])
+
+    def test_d181_tier_hierarchy_and_dependency_not_false_yield(self):
+        cfg = hpcc.load_config()
+        # 1. Dependency pending does NOT trigger false yield
+        probe_dep = hpcc.parse_probe_bundle(cfg, _bundle(user_sq="\n".join([
+            "55501|gpu_part|tegpu-hpcc-11111111|RUNNING|0:10:00|4:00:00|gres/gpu:ada6000:1|16|140G|node01|alice|119985000|15000",
+            "55588|gpu_part|p1-after|PENDING|0:00|6:00:00|gres/gpu:ada6000:1|8|96G|(Dependency)|alice|120000000|0",
+        ])))
+        self.assertFalse(hpcc.evaluate_yield(cfg, probe_dep)["should_yield"])
+
+        # 2. Priority #1 (nice=100) NEVER yields to peer Priority #1 (nice=0) or Priority #2 (nice=500)
+        probe_p1 = hpcc.parse_probe_bundle(cfg, _bundle(user_sq="\n".join([
+            "55510|gpu_part|tegpu-hpcc-22222222|RUNNING|0:10:00|4:00:00|gres/gpu:ada6000:1|16|140G|node01|alice|119999900|100",
+            "55511|gpu_part|p1-peer|PENDING|0:00|6:00:00|gres/gpu:ada6000:1|8|96G|(AssocGrpGRES)|alice|120000000|0",
+            "55512|gpu_part|p2-wait|PENDING|0:00|6:00:00|gres/gpu:ada6000:1|8|96G|(AssocGrpGRES)|alice|119999500|500",
+        ])))
+        self.assertFalse(hpcc.evaluate_yield(cfg, probe_p1)["should_yield"])
+
+        # 3. Priority #2 at boundary nice=500 yields to Priority #1 (nice=100) on AssocGrpGRES (proves nice=500 is NOT rank 1!)
+        probe_p2_500 = hpcc.parse_probe_bundle(cfg, _bundle(user_sq="\n".join([
+            "55520|gpu_part|tegpu-hpcc-33333333|RUNNING|0:10:00|4:00:00|gres/gpu:ada6000:1|16|140G|node01|alice|119999500|500",
+            "55521|gpu_part|p1-job|PENDING|0:00|6:00:00|gres/gpu:ada6000:1|8|96G|(AssocGrpGRES)|alice|119999900|100",
+        ])))
+        yld_p2 = hpcc.evaluate_yield(cfg, probe_p2_500)
+        self.assertTrue(yld_p2["should_yield"])
+        self.assertEqual(yld_p2["victims"][0]["job_id"], "55520")
+
+        # 4. Priority #2 (nice=1000) does NOT yield to peer Priority #2 (nice=500)
+        probe_p2_peer = hpcc.parse_probe_bundle(cfg, _bundle(user_sq="\n".join([
+            "55530|gpu_part|tegpu-hpcc-44444444|RUNNING|0:10:00|4:00:00|gres/gpu:ada6000:1|16|140G|node01|alice|119999000|1000",
+            "55531|gpu_part|p2-peer|PENDING|0:00|6:00:00|gres/gpu:ada6000:1|8|96G|(AssocGrpGRES)|alice|119999500|500",
+        ])))
+        self.assertFalse(hpcc.evaluate_yield(cfg, probe_p2_peer)["should_yield"])
+
+
+    def test_thin_client_controller_ssh_forwarding_and_sweep_noop(self):
+        ctrl_cfg = self.tmp / "hpcc-client.json"
+        ctrl_cfg.write_text(json.dumps({
+            "version": 1,
+            "cluster_name": "test-cluster",
+            "controller_ssh": "controller-box",
+            "controller_bin": "/opt/bin/instance-manager",
+        }), encoding="utf-8")
+        os.chmod(ctrl_cfg, 0o600)
+        os.environ["TEGPU_HPCC_CONFIG"] = str(ctrl_cfg)
+
+        cfg = hpcc.load_config()
+        self.assertTrue(cfg["remote_controller"])
+        self.assertEqual(cfg["controller_ssh"], "controller-box")
+        self.assertEqual(hpcc.sweep(), [])
+        self.assertEqual(managed._hpcc_snapshot_summary(), {"configured": True, "cluster": "test-cluster"})
+
+        seen: list[list[str]] = []
+        rc = hpcc._forward_to_controller(cfg, ["status", "--json"], runner=lambda cmd: (seen.append(cmd) or 0))
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("controller-box", seen[0])
+        self.assertEqual(seen[0][-1], "/opt/bin/instance-manager hpcc status --json")
+
+        # Invalid controller_ssh rejected
+        ctrl_cfg.write_text(json.dumps({"controller_ssh": "bad host;rm -rf /"}), encoding="utf-8")
+        os.chmod(ctrl_cfg, 0o600)
+        with self.assertRaises(hpcc.HpccError):
+            hpcc.load_config()
+
+    def test_snapshot_includes_hpcc_configured_summary(self):
+        snap = managed._hpcc_snapshot_summary()
+        self.assertEqual(snap, {"configured": True, "cluster": "test-cluster"})
+        os.environ["TEGPU_HPCC_CONFIG"] = str(self.tmp / "nonexistent.json")
+        self.assertEqual(managed._hpcc_snapshot_summary(), {"configured": False, "cluster": None})
+        self.assertEqual(guard.sweep_hpcc(force=True), [])
+
+    def test_public_files_structural_privacy_and_generic_slurm_checks(self):
+        # Structural privacy checks without embedding personal identifiers in public test source
+        abs_home_rx = re.compile(r"(?:/home/[a-z0-9_-]+/|/Users/[A-Za-z0-9_-]+/)")
+        cgnat_ip_rx = re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")
+        rfc1918_ip_rx = re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
+        targets = [
+            ROOT / "cli" / "tegpu_hpcc.py",
+            ROOT / "cli" / "tegpu_managed.py",
+            ROOT / "cli" / "tegpu_guard.py",
+            ROOT / "cli" / "tegpu_presets.py",
+            ROOT / "cli" / "tegpu_rent.py",
+            ROOT / "cli" / "tegpu_picker.py",
+            ROOT / "cli" / 
+            ROOT / "cli" / "te-instance-manager",
+            presets.physics_catalog_path(),
+            Path(__file__).resolve(),
+        ]
+        for path in targets:
+            txt = path.read_text(encoding="utf-8")
+            self.assertIsNone(abs_home_rx.search(txt), f"Hardcoded user home path in {path}")
+            self.assertIsNone(cgnat_ip_rx.search(txt), f"Hardcoded CGNAT/tailnet IP in {path}")
+            self.assertIsNone(rfc1918_ip_rx.search(txt), f"Hardcoded RFC1918 IP in {path}")
+
+        # Verify tegpu_hpcc.py never hardcodes SLURM account/partition/node literals or wildcard host binds
+        hpcc_txt = (ROOT / "cli" / "tegpu_hpcc.py").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"#SBATCH --(?:account|partition|gres)=[^{]", hpcc_txt))
+        self.assertNotIn("0.0.0.0", hpcc_txt)
+
+
+
+class TestRamKvCacheFinetuneControl(unittest.TestCase):
+    def test_presets_ram_kv_cache_auto_off_explicit_and_host_ram_oom(self):
+        # Auto default on 31 GiB card: 4.0 GiB (min(4.0, 20% of RAM))
+        ev_auto = presets.evaluate_config("desktop", "qwen4-35b-base", {"slots": 2, "ctx": 131072, "kv_pool": 786432})
+        self.assertEqual(ev_auto["settings"]["ram_kv_cache_gib"], "auto")
+        self.assertAlmostEqual(ev_auto["memory"]["cache_ram_gib"], 4.0, places=2)
+        self.assertEqual(ev_auto["memory"]["ram_kv_cache_mib"], 4096)
+
+        # Auto honors smaller host RAM cap (e.g. 12 GiB host -> 20% = 2.4 GiB < 4.0)
+        ev_small = presets.evaluate_config(None, "qwen4-35b-base", {"slots": 4, "ctx": 65536, "kv_pool": 262144}, vram_gb=24, ram_gb=12)
+        self.assertLessEqual(ev_small["memory"]["cache_ram_gib"], 2.4)
+
+        # Explicit 0 GiB (Off) disables host RAM KV cache and saves 4.0 GiB host RAM
+        ev_off = presets.evaluate_config("desktop", "qwen4-35b-base", {"slots": 2, "ctx": 131072, "kv_pool": 786432, "ram_kv_cache_gib": 0})
+        self.assertEqual(ev_off["settings"]["ram_kv_cache_gib"], 0)
+        self.assertEqual(ev_off["memory"]["cache_ram_gib"], 0.0)
+        self.assertEqual(ev_off["memory"]["ram_kv_cache_mib"], 0)
+        self.assertAlmostEqual(ev_auto["memory"]["ram_gib"] - ev_off["memory"]["ram_gib"], 4.0, delta=0.11)
+
+        # Explicit 12 GiB increases host RAM monotonically and sets exact MiB
+        ev_12 = presets.evaluate_config("desktop", "qwen4-35b-base", {"slots": 2, "ctx": 131072, "kv_pool": 786432, "ram_kv_cache_gib": 12})
+        self.assertEqual(ev_12["settings"]["ram_kv_cache_gib"], 12)
+        self.assertAlmostEqual(ev_12["memory"]["cache_ram_gib"], 12.0, places=2)
+        self.assertEqual(ev_12["memory"]["ram_kv_cache_mib"], 12288)
+        self.assertGreater(ev_12["memory"]["ram_gib"], ev_auto["memory"]["ram_gib"])
+
+        # Oversized explicit 32 GiB on 31 GiB host triggers honest HOST_RAM_OOM danger
+        ev_oom = presets.evaluate_config("desktop", "qwen4-35b-base", {"slots": 2, "ctx": 131072, "kv_pool": 786432, "ram_kv_cache_gib": 32})
+        self.assertEqual(ev_oom["fit_level"], "danger")
+        self.assertIn("HOST_RAM_OOM", [w.get("code") for w in ev_oom.get("warnings", [])])
+
+    def test_rent_picker_managed_hpcc_and_v3_boot_ram_kv_cache_wiring(self):
+        import argparse
+        import tegpu_picker as picker
+        import tegpu_rent as rental
