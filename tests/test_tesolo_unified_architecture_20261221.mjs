@@ -1149,7 +1149,7 @@ test('5. Desktop /internal/leases publisher schema, heartbeat, sibling preservat
   pub.stop();
   assert.ok(postedLeases.length >= 2, `expected startup + periodic heartbeat posts, got ${postedLeases.length}`);
   for (const call of postedLeases) {
-    assert.equal(call.body.owner, defaultDesktopLeaseOwner());
+    assert.equal(call.body.owner, defaultDesktopLeaseOwner().slice(0, 64));
     assert.equal(call.body.ttl_s, 90);
     assert.deepEqual(call.body.leases.map((x) => x.id), ['lead-hb-1']);
   }
