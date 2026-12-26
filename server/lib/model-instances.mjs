@@ -29,26 +29,23 @@ import {
   evaluateCanonicalConfig,
 } from './im-physics-engine.mjs';
 import {
+  UNKNOWN_MODEL_LABEL,
   DEFAULT_MODEL_FAMILY,
-  QWEN4_TEQ1_MODEL_FAMILY,
+  QWEN4_MODEL_FAMILY,
+  CATALOG_DEFAULT_MODEL_FAMILY,
   QWEN4_BASE_MODEL_FAMILY,
   FLASH_NEXT_MODEL_FAMILY,
   DEEPSEEK41_MODEL_FAMILY,
-  MUSE_GLIMMER15_MODEL_FAMILY,
   MODEL_FAMILY_ORDER,
   QWEN4_IDX_KIB_PER_TOK,
   FLASH_NEXT_KV_KIB_PER_TOK,
   DEEPSEEK41_KV_KIB_PER_TOK,
   MODEL_FAMILIES,
   QWEN4_35B_QUANTS,
-  MUSE_GLIMMER15_QUANTS,
-  QWEN4_TEQ1_QUANTS,
   FLASH_NEXT_QUANTS,
   FLASH_NEXT_PLE_QUANTS,
   DEEPSEEK41_QUANTS,
   QWEN4_35B_QUANT_BY_ID,
-  MUSE_GLIMMER15_QUANT_BY_ID,
-  QWEN4_TEQ1_QUANT_BY_ID,
   FLASH_NEXT_QUANT_BY_ID,
   FLASH_NEXT_PLE_BY_ID,
   DEEPSEEK41_QUANT_BY_ID,
@@ -86,26 +83,23 @@ export {
   resolveCanonicalPreset,
   getCanonicalPresetsForCardModel,
   evaluateCanonicalConfig,
+  UNKNOWN_MODEL_LABEL,
   DEFAULT_MODEL_FAMILY,
-  QWEN4_TEQ1_MODEL_FAMILY,
+  QWEN4_MODEL_FAMILY,
+  CATALOG_DEFAULT_MODEL_FAMILY,
   QWEN4_BASE_MODEL_FAMILY,
   FLASH_NEXT_MODEL_FAMILY,
   DEEPSEEK41_MODEL_FAMILY,
-  MUSE_GLIMMER15_MODEL_FAMILY,
   MODEL_FAMILY_ORDER,
   QWEN4_IDX_KIB_PER_TOK,
   FLASH_NEXT_KV_KIB_PER_TOK,
   DEEPSEEK41_KV_KIB_PER_TOK,
   MODEL_FAMILIES,
   QWEN4_35B_QUANTS,
-  MUSE_GLIMMER15_QUANTS,
-  QWEN4_TEQ1_QUANTS,
   FLASH_NEXT_QUANTS,
   FLASH_NEXT_PLE_QUANTS,
   DEEPSEEK41_QUANTS,
   QWEN4_35B_QUANT_BY_ID,
-  MUSE_GLIMMER15_QUANT_BY_ID,
-  QWEN4_TEQ1_QUANT_BY_ID,
   FLASH_NEXT_QUANT_BY_ID,
   FLASH_NEXT_PLE_BY_ID,
   DEEPSEEK41_QUANT_BY_ID,
@@ -139,19 +133,9 @@ export const KV_KIB_PER_TOK = Object.freeze({
 
 export const MODEL_INSTANCE_MODELS = Object.freeze([
   Object.freeze({
-    id: 'muse-glimmer-1.5-30b',
-    label: 'Muse-Glimmer-1.5-30B · Fisher 2.91b · 1M · Zero-LoRA',
-    family: MUSE_GLIMMER15_MODEL_FAMILY,
-  }),
-  Object.freeze({
     id: 'qwen4-35b-community',
-    label: 'Qwen4-35B-A3B · Fast · LoRAs · 1M',
-    family: DEFAULT_MODEL_FAMILY,
-  }),
-  Object.freeze({
-    id: 'qwen4-35b-teq1',
-    label: 'TEQwenQuant · TEQ1 · 1M · Zero-LoRA',
-    family: QWEN4_TEQ1_MODEL_FAMILY,
+    label: 'Qwen4-35B (A3B) · Fast · LoRAs · 1M',
+    family: QWEN4_MODEL_FAMILY,
   }),
   Object.freeze({
     id: 'qwen4-35b-base',
@@ -200,12 +184,21 @@ export const COMP_CHOICES = Object.freeze([
 ]);
 export const DEPTH_CHOICES = Object.freeze(['auto', '1', '2', '3', '4', '8', '16']);
 export const IDLE_CHOICES = Object.freeze([0, 1, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240]);
-// The shared Instance Manager runtime has 8 Colab slots; slot n is served on 127.0.0.1:(18109+n).
+// The shared Instance Manager runtime has 8 Colab slots; local & slot ports are configurable via env.
+export const DEFAULT_LOCAL_GPU_PORT = (() => {
+  const n = Number(process.env?.TEGPU_LOCAL_PORT || process.env?.TEHARNESS_LOCAL_GPU_PORT || 19100);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 19100;
+})();
+export const DEFAULT_COLAB_PORT_BASE = (() => {
+  const n = Number(process.env?.TEGPU_COLAB_PORT_BASE || process.env?.TEHARNESS_COLAB_PORT_BASE || 19110);
+  return Number.isInteger(n) && n >= 1 && n <= 65500 ? n : 19110;
+})();
 export const COLAB_SLOT_COUNT = 8;
 export const COLAB_SLOT_NUMS = Object.freeze(Array.from({ length: COLAB_SLOT_COUNT }, (_, i) => i + 1));
 export const COLAB_SLOTS = Object.freeze(['auto', ...COLAB_SLOT_NUMS]);
 export const ALL_GPU_SLOTS = Object.freeze([0, ...COLAB_SLOT_NUMS]);
-export function colabSlotDefaultUrl(n) { return `http://127.0.0.1:${18109 + Number(n)}/v1`; }
+export function colabSlotPort(n) { return DEFAULT_COLAB_PORT_BASE + Math.max(0, Number(n) - 1); }
+export function colabSlotDefaultUrl(n) { return `http://127.0.0.1:${colabSlotPort(n)}/v1`; }
 export function colabSlotUrl(runnerCfg, n) {
   const num = Number(n);
   const mapped = runnerCfg?.colabSlotUrls?.[num] ?? runnerCfg?.colabSlotUrls?.[String(num)];
@@ -230,9 +223,9 @@ function colabSlotUrlMap(parsed) {
   }
   return out;
 }
-export const DEFAULT_DESKTOP_URL = 'http://127.0.0.1:18100/v1';
-export const DEFAULT_COLAB_SLOT1_URL = 'http://127.0.0.1:18110/v1';
-export const DEFAULT_COLAB_SLOT2_URL = 'http://127.0.0.1:18111/v1';
+export const DEFAULT_DESKTOP_URL = String(process.env?.TEHARNESS_DESKTOP_LLM_URL || `http://127.0.0.1:${DEFAULT_LOCAL_GPU_PORT}/v1`).trim();
+export const DEFAULT_COLAB_SLOT1_URL = colabSlotDefaultUrl(1);
+export const DEFAULT_COLAB_SLOT2_URL = colabSlotDefaultUrl(2);
 
 export function normalizeColabSlot(raw, { allowAll = false, allowDesktop = false } = {}) {
   if (allowDesktop && (raw === 0 || raw === '0' || String(raw ?? '').trim().toLowerCase() === 'desktop' || String(raw ?? '').trim().toLowerCase() === 'slot0' || String(raw ?? '').trim().toLowerCase() === 'slot-0')) {
@@ -959,34 +952,30 @@ function sanitizeExtraOt(raw) {
   return s && SAFE_EXTRA_OT_RE.test(s) ? s : '';
 }
 
-function resolveCatalogMaps(catalogOverride = null, modelFamily = DEFAULT_MODEL_FAMILY) {
+function resolveCatalogMaps(catalogOverride = null, modelFamily = CATALOG_DEFAULT_MODEL_FAMILY) {
   const mf = normalizeModelFamily(modelFamily);
   const targetsById = catalogOverride?.targetsById || RAW_TARGET_BY_ID;
   const quantsById = catalogOverride?.quantsByFamily?.[mf]
     ? Object.fromEntries(catalogOverride.quantsByFamily[mf].map((q) => [q.id, q]))
-    : (mf === MUSE_GLIMMER15_MODEL_FAMILY
-        ? MUSE_GLIMMER15_QUANT_BY_ID
-        : (mf === FLASH_NEXT_MODEL_FAMILY
-            ? FLASH_NEXT_QUANT_BY_ID
-            : (mf === QWEN4_TEQ1_MODEL_FAMILY
-                ? QWEN4_TEQ1_QUANT_BY_ID
-                : (mf === DEEPSEEK41_MODEL_FAMILY
-                    ? DEEPSEEK41_QUANT_BY_ID
-                    : (catalogOverride?.quantsById || QUANT_BY_ID)))));
+    : (mf === FLASH_NEXT_MODEL_FAMILY
+        ? FLASH_NEXT_QUANT_BY_ID
+        : (mf === DEEPSEEK41_MODEL_FAMILY
+            ? DEEPSEEK41_QUANT_BY_ID
+            : (catalogOverride?.quantsById || QUANT_BY_ID)));
   const fallbackTargetId = targetsById.desktop ? 'desktop' : Object.keys(targetsById)[0];
   const modelsList = Array.isArray(catalogOverride?.models) && catalogOverride.models.length
     ? catalogOverride.models
     : MODEL_INSTANCE_MODELS;
   const familyModel = modelsList.find((m) => normalizeModelFamily(m?.family || m?.id) === mf)
-    || (mf === DEFAULT_MODEL_FAMILY
-        ? modelsList.find((m) => normalizeModelFamily(m?.family || m?.id) === DEFAULT_MODEL_FAMILY)
+    || (mf === QWEN4_MODEL_FAMILY
+        ? modelsList.find((m) => normalizeModelFamily(m?.family || m?.id) === QWEN4_MODEL_FAMILY)
         : null)
     || null;
   const defaultModelId = familyModel?.id || MODEL_FAMILIES[mf].modelId || modelsList[0].id;
   return { targetsById, quantsById, fallbackTargetId, defaultModelId, modelFamily: mf };
 }
 
-export function resolveModelIdForFamily(modelFamily = DEFAULT_MODEL_FAMILY, catalogOverride = null) {
+export function resolveModelIdForFamily(modelFamily = CATALOG_DEFAULT_MODEL_FAMILY, catalogOverride = null) {
   return resolveCatalogMaps(catalogOverride, modelFamily).defaultModelId;
 }
 
@@ -996,56 +985,46 @@ export function normalizeInstanceState(raw, catalogOverride = null) {
   const isDs41Raw = rawFamilyInput === DEEPSEEK41_MODEL_FAMILY || rawFamilyInput === 'ds41'
     || (typeof src.model === 'string' && /deepseek[-_.]?v?4\.?1/i.test(src.model));
   const rawFamily = src.modelFamily ?? src.model_family ?? (
-    typeof src.model === 'string' && /glimmer[-_.]?1\.?5|teglimmer/i.test(src.model)
-      ? MUSE_GLIMMER15_MODEL_FAMILY
-      : (typeof src.model === 'string' && /flash-next|flash_next|125b/i.test(src.model)
-          ? FLASH_NEXT_MODEL_FAMILY
-          : (typeof src.model === 'string' && /teq1|teqwenquant/i.test(src.model)
-              ? QWEN4_TEQ1_MODEL_FAMILY
-              : (typeof src.model === 'string' && /qwen4-35b-base|qwen4-base/i.test(src.model)
-                  ? QWEN4_BASE_MODEL_FAMILY
-                  : (isDs41Raw ? DEEPSEEK41_MODEL_FAMILY : DEFAULT_MODEL_FAMILY))))
+    typeof src.model === 'string' && /flash-next|flash_next|125b/i.test(src.model)
+      ? FLASH_NEXT_MODEL_FAMILY
+      : (typeof src.model === 'string' && /qwen4-35b-base|qwen4-base/i.test(src.model)
+          ? QWEN4_BASE_MODEL_FAMILY
+          : (isDs41Raw ? DEEPSEEK41_MODEL_FAMILY : CATALOG_DEFAULT_MODEL_FAMILY))
   );
   const modelFamily = isDs41Raw ? DEEPSEEK41_MODEL_FAMILY : normalizeModelFamily(rawFamily);
   const isFn = modelFamily === FLASH_NEXT_MODEL_FAMILY;
-  const isTeq1 = modelFamily === QWEN4_TEQ1_MODEL_FAMILY;
-  const isGlimmer = modelFamily === MUSE_GLIMMER15_MODEL_FAMILY;
   const isDs41 = modelFamily === DEEPSEEK41_MODEL_FAMILY;
   const { targetsById, quantsById, fallbackTargetId, defaultModelId } = resolveCatalogMaps(catalogOverride, modelFamily);
   const rawTargetKey = String(src.target || '').toLowerCase();
   const target = targetsById[rawTargetKey] ? rawTargetKey : fallbackTargetId;
   const spec = targetsById[target];
   const d = spec.defaults;
-  const firstQuantId = isGlimmer ? 'TEGLIMMER-FISHER-2.91B' : (isFn ? 'UD-IQ4_XS' : (isTeq1 ? 'TEQ1-ACTIVE' : (isDs41 ? 'UD-IQ1_S' : Object.keys(quantsById)[0])));
-  const fallbackQuant = isGlimmer ? 'TEGLIMMER-FISHER-2.91B' : (isTeq1
-    ? 'TEQ1-ACTIVE'
-    : (isDs41
-        ? 'UD-IQ1_S'
-        : (isFn
-            ? (target === 'desktop' ? 'UD-IQ1_S' : (target === 't4' ? 'UD-IQ1_M' : (target === 'l4' || target === 'a100-40' ? 'UD-IQ2_XS' : (target === 'g4' ? 'UD-Q4_K_XL' : 'UD-IQ4_XS'))))
-            : (quantsById[d.quant] ? d.quant : firstQuantId))));
+  const firstQuantId = isFn ? 'UD-IQ4_XS' : (isDs41 ? 'UD-IQ1_S' : Object.keys(quantsById)[0]);
+  const fallbackQuant = isDs41
+    ? 'UD-IQ1_S'
+    : (isFn
+        ? (target === 'desktop' ? 'UD-IQ1_S' : (target === 't4' ? 'UD-IQ1_M' : (target === 'l4' || target === 'a100-40' ? 'UD-IQ2_XS' : (target === 'g4' ? 'UD-Q4_K_XL' : 'UD-IQ4_XS'))))
+        : (quantsById[d.quant] ? d.quant : firstQuantId));
   const quant = isDs41
     ? (typeof src.quant === 'string' && src.quant.trim() ? src.quant.trim() : 'UD-IQ1_S')
     : (quantsById[src.quant] ? src.quant : (quantsById[fallbackQuant] ? fallbackQuant : Object.keys(quantsById)[0]));
-  // D158/D5: never lock engram placement — honor explicit user override with transparent warnings.
+  // Never lock engram placement — honor explicit user override with transparent warnings.
   const engram = (src.engram === 'gpu' || src.engram === 'cpu')
     ? src.engram
-    : ((isFn || isTeq1 || isDs41) ? 'cpu' : d.engram);
-  const pleQuant = normalizePleQuant(src.pleQuant ?? src.ple_quant, isDs41 ? DEFAULT_MODEL_FAMILY : modelFamily);
+    : ((isFn || isDs41) ? 'cpu' : d.engram);
+  const pleQuant = normalizePleQuant(src.pleQuant ?? src.ple_quant, isDs41 ? CATALOG_DEFAULT_MODEL_FAMILY : modelFamily);
   const extraOt = sanitizeExtraOt(src.extraOt ?? src.extra_ot ?? '');
-  const ctx = parseInstanceTokens(src.ctx) ?? (isTeq1 ? (target === 'l4' ? 524288 : 1048576) : (isFn ? 65536 : d.ctx));
-  const kvMap = kvKibForFamily(isDs41 ? DEFAULT_MODEL_FAMILY : modelFamily);
-  const defaultKvForFamily = isTeq1 ? 'h_q4_0' : d.kvType;
+  const ctx = parseInstanceTokens(src.ctx) ?? (isFn ? 65536 : d.ctx);
+  const kvMap = kvKibForFamily(isDs41 ? CATALOG_DEFAULT_MODEL_FAMILY : modelFamily);
+  const defaultKvForFamily = d.kvType;
   const rawKvVal = String(src.kvType ?? src.kv_type ?? '').trim().toLowerCase();
   const kvType = (rawKvVal && (kvMap[rawKvVal] || KV_TYPES.includes(rawKvVal) || rawKvVal === 'fp16' || rawKvVal === 'auto'))
     ? rawKvVal
     : (kvMap[defaultKvForFamily] ? defaultKvForFamily : Object.keys(kvMap)[0]);
   const rawEngine = String(src.inferenceEngine ?? src.inference_engine ?? src.engine ?? '').trim().toLowerCase();
-  const inferenceEngine = isTeq1
-    ? 'tesolo-v3'
-    : (['gguf', 'llamacpp', 'llama.cpp', 'tesolo-v3', 'vllm', 'ollama'].includes(rawEngine)
-        ? (rawEngine === 'llama.cpp' ? 'llamacpp' : rawEngine)
-        : null);
+  const inferenceEngine = ['gguf', 'llamacpp', 'llama.cpp', 'tesolo-v3', 'vllm', 'ollama'].includes(rawEngine)
+    ? (rawEngine === 'llama.cpp' ? 'llamacpp' : rawEngine)
+    : null;
   const rawInstSlots = Number(src.instanceSlots ?? src.instance_slots);
   const instanceSlots = parseInstanceCount(rawInstSlots) ?? 1;
   const rawPerInstCtx = Number(src.perInstanceCtx ?? src.per_instance_ctx);
@@ -1090,13 +1069,11 @@ export function normalizeInstanceState(raw, catalogOverride = null) {
   const explicitModel = typeof src.model === 'string' && src.model.trim() ? src.model.trim() : '';
   const model = isFn
     ? (explicitModel && /flash-next/i.test(explicitModel) ? explicitModel : defaultModelId)
-    : (isTeq1
-        ? (explicitModel && /teq1/i.test(explicitModel) ? explicitModel : defaultModelId)
-        : (isDs41
-            ? (explicitModel || DEEPSEEK41_MODEL_FAMILY)
-            : (modelFamily === QWEN4_BASE_MODEL_FAMILY
-                ? (explicitModel && /base/i.test(explicitModel) ? explicitModel : defaultModelId)
-                : (explicitModel && !/flash-next|teq1|qwen4-35b-base/i.test(explicitModel) ? explicitModel : defaultModelId))));
+    : (isDs41
+        ? (explicitModel || DEEPSEEK41_MODEL_FAMILY)
+        : (modelFamily === QWEN4_BASE_MODEL_FAMILY
+            ? (explicitModel && /base/i.test(explicitModel) ? explicitModel : defaultModelId)
+            : (explicitModel && !/flash-next|qwen4-35b-base/i.test(explicitModel) ? explicitModel : defaultModelId)));
   const baseUrl = typeof src.baseUrl === 'string' && src.baseUrl.trim()
     ? src.baseUrl.trim()
     : (typeof src.base_url === 'string' && src.base_url.trim() ? src.base_url.trim() : null);
@@ -1225,12 +1202,10 @@ export function normalizeLeadModelInstance(raw, catalogOverride = null) {
   }
   const saidFamily = raw.modelFamily ?? raw.model_family;
   const runningFamily = knownModelFamily(saidFamily) || knownModelFamily(raw.model) || (
-    typeof raw.model === 'string' && /glimmer[-_.]?1\.?5|teglimmer/i.test(raw.model)
-      ? MUSE_GLIMMER15_MODEL_FAMILY
-      : (typeof raw.model === 'string' && /flash-next|flash_next|125b/i.test(raw.model) ? FLASH_NEXT_MODEL_FAMILY : null)
+    typeof raw.model === 'string' && /flash-next|flash_next|125b/i.test(raw.model) ? FLASH_NEXT_MODEL_FAMILY : null
   );
-  // The catalog of settings needs a family. The binding itself only keeps the one that is known.
-  const modelFamily = runningFamily || DEFAULT_MODEL_FAMILY;
+  // The catalog of settings needs a family. The binding itself only keeps the one that is known (never guesses Qwen4).
+  const modelFamily = runningFamily || CATALOG_DEFAULT_MODEL_FAMILY;
   const isFn = modelFamily === FLASH_NEXT_MODEL_FAMILY;
   const { targetsById, quantsById, fallbackTargetId, defaultModelId } = resolveCatalogMaps(catalogOverride, modelFamily);
   const rawTargetKey = String(raw.target || '').toLowerCase();
@@ -1293,13 +1268,18 @@ export function normalizeLeadModelInstance(raw, catalogOverride = null) {
   const model = typeof raw.model === 'string' && raw.model.trim()
     ? raw.model.trim()
     : (runningFamily ? (isFn ? 'qwen3.8-flash-next' : defaultModelId) : null);
+  const rawModelLabel = typeof (raw.modelLabel ?? raw.model_label) === 'string' && String(raw.modelLabel ?? raw.model_label).trim()
+    ? String(raw.modelLabel ?? raw.model_label).trim()
+    : null;
+  const modelLabel = rawModelLabel || (!model && raw.attached ? UNKNOWN_MODEL_LABEL : null);
   return {
     toolsMode,
     target,
     slot,
     endpointUrl,
-    modelFamily: runningFamily,
+    modelFamily: runningFamily || null,
     model,
+    ...(modelLabel ? { modelLabel } : {}),
     ...(pleQuant ? { pleQuant } : {}),
     instanceSlots,
     ...(instanceSlots > 1 ? { perInstanceCtx } : {}),
@@ -1365,7 +1345,7 @@ export function resolveEffectiveLeadInstance(lead, globalModelInstance) {
     slot: g.target === 'desktop' ? null : (colabSlotNumber(g.slot) || null),
     endpointUrl: g.baseUrl,
     baseUrl: g.baseUrl,
-    modelFamily: g.modelFamily || DEFAULT_MODEL_FAMILY,
+    modelFamily: g.modelFamily || null,
     model: g.model || null,
     pleQuant: g.pleQuant || '',
     instanceSlots: g.instanceSlots || 1,
@@ -1480,10 +1460,22 @@ export function normalizeRunnerSlots(runnerStatus, runnerCfg = null) {
     };
   };
 
+  const portFromUrl = (rawUrl, fallbackPort) => {
+    try {
+      const p = Number(new URL(String(rawUrl || '')).port);
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) return p;
+    } catch {}
+    return fallbackPort;
+  };
   const slots = {};
   for (const n of COLAB_SLOT_NUMS) {
-    slots[n] = buildSlot(n, 18109 + n, n === 1 && runnerCfg?.colabBaseUrl && !runnerCfg?.colabSlot1BaseUrl
-      ? runnerCfg.colabBaseUrl : colabSlotUrl(runnerCfg, n));
+    const slotUrl = n === 1 && runnerCfg?.colabBaseUrl && !runnerCfg?.colabSlot1BaseUrl
+      ? runnerCfg.colabBaseUrl
+      : colabSlotUrl(runnerCfg, n);
+    slots[n] = buildSlot(n, portFromUrl(slotUrl, colabSlotPort(n)), slotUrl);
+    if ((slots[n].active || slots[n].healthy) && !slots[n].model && !slots[n].modelLabel) {
+      slots[n].modelLabel = UNKNOWN_MODEL_LABEL;
+    }
   }
   const rawDesk = runnerStatus?.desktop && typeof runnerStatus.desktop === 'object' ? runnerStatus.desktop : {};
   const deskHealthy = Boolean(rawDesk.healthy);
@@ -1500,25 +1492,20 @@ export function normalizeRunnerSlots(runnerStatus, runnerCfg = null) {
   const deskModelStr = String(deskEnv?.QWEN4_MODEL || rawDesk.model || '').trim();
   const deskModelFamily = rawDesk.modelFamily ?? rawDesk.model_family
     ? knownModelFamily(rawDesk.modelFamily ?? rawDesk.model_family)
-    : (deskEngine === 'tesolo-glimmer' || /glimmer[-_.]?1\.?5|teglimmer/i.test(deskModelStr)
-        ? MUSE_GLIMMER15_MODEL_FAMILY
-        : (deskEngine === 'tesolo-v3' || deskEngine === 'tesolo-v2'
-            ? QWEN4_TEQ1_MODEL_FAMILY
-            : (/flash-next/i.test(deskModelStr) ? FLASH_NEXT_MODEL_FAMILY : null)));
+    : (knownModelFamily(deskModelStr) || (/flash-next/i.test(deskModelStr) ? FLASH_NEXT_MODEL_FAMILY : null));
+  const deskExplicitModel = typeof rawDesk.model === 'string' && rawDesk.model.trim() ? rawDesk.model.trim() : null;
   const deskModelLabel = typeof (rawDesk.modelLabel ?? rawDesk.model_label) === 'string' && String(rawDesk.modelLabel ?? rawDesk.model_label).trim()
     ? String(rawDesk.modelLabel ?? rawDesk.model_label).trim()
-    : (MODEL_FAMILIES[deskModelFamily]?.short || null);
+    : (MODEL_FAMILIES[deskModelFamily]?.short || (deskExplicitModel ? null : ((deskActive || deskHealthy) ? UNKNOWN_MODEL_LABEL : null)));
   const deskQuant = typeof rawDesk.quant === 'string' && rawDesk.quant.trim()
     ? rawDesk.quant.trim()
-    : (deskModelFamily === MUSE_GLIMMER15_MODEL_FAMILY
-        ? 'TEGLIMMER-FISHER-2.91B'
-        : (deskModelFamily === QWEN4_TEQ1_MODEL_FAMILY ? 'TEQ1-ACTIVE' : null));
+    : null;
   const desktop = {
     slot: 0,
     active: deskActive,
     healthy: deskHealthy,
     endpointUrl: desktopUrl,
-    port: 18100,
+    port: Number.isInteger(Number(rawDesk.port)) && Number(rawDesk.port) > 0 ? Number(rawDesk.port) : portFromUrl(desktopUrl, DEFAULT_LOCAL_GPU_PORT),
     target: 'desktop',
     gpu: rawDesk.gpu && typeof rawDesk.gpu === 'object' ? rawDesk.gpu : null,
     gpuLive: typeof rawDesk.gpu?.name === 'string' ? rawDesk.gpu.name : (typeof rawDesk.gpu_name === 'string' ? rawDesk.gpu_name : null),
@@ -2040,7 +2027,7 @@ const LAUNCH_VERDICTS = new Set(['ok', 'tight', 'refuse']);
 
 export function launchCheckKey(cfg) {
   const c = cfg || {};
-  const fam = c.modelFamily || DEFAULT_MODEL_FAMILY;
+  const fam = c.modelFamily || CATALOG_DEFAULT_MODEL_FAMILY;
   return [
     c.target, fam, c.quant, c.engram || 'cpu', c.ctx, c.slots, c.kvType, c.instanceSlots || 1,
     fam === FLASH_NEXT_MODEL_FAMILY ? (c.pleQuant || '') : '', c.extraOt || '', c.useMtp === false ? 'no-mtp' : 'mtp',
@@ -2074,7 +2061,7 @@ export function launchCheckFor(cfg) {
 
 // The runner `preflight` item for a normalized config: the same fields launch sends.
 export function preflightItem(cfg, id = launchCheckKey(cfg)) {
-  const fam = cfg.modelFamily || DEFAULT_MODEL_FAMILY;
+  const fam = cfg.modelFamily || CATALOG_DEFAULT_MODEL_FAMILY;
   return {
     id, target: cfg.target, modelFamily: fam, quant: cfg.quant, engram: cfg.engram || 'cpu',
     ctx: cfg.ctx, slots: cfg.slots, kvType: cfg.kvType, instanceSlots: cfg.instanceSlots || 1,
@@ -2192,8 +2179,7 @@ export function canonicalPresetToCompat(p) {
 
 const LOCAL_AND_COLAB_CARD_IDS = Object.freeze(['desktop', 't4', 'l4', 'a100-40', 'a100', 'g4', 'h100']);
 const FAMILY_MODEL_IDS = Object.freeze([
-  DEFAULT_MODEL_FAMILY,
-  QWEN4_TEQ1_MODEL_FAMILY,
+  QWEN4_MODEL_FAMILY,
   QWEN4_BASE_MODEL_FAMILY,
   FLASH_NEXT_MODEL_FAMILY,
   DEEPSEEK41_MODEL_FAMILY,
@@ -2249,20 +2235,18 @@ export function estimateInstanceResources(rawCfg, catalogOverride = null) {
   );
 
   const cfg = normalizeInstanceState(src, catalogOverride);
-  const mf = cfg.modelFamily || DEFAULT_MODEL_FAMILY;
+  const mf = cfg.modelFamily || CATALOG_DEFAULT_MODEL_FAMILY;
   const isFn = mf === FLASH_NEXT_MODEL_FAMILY;
-  const isTeq1 = mf === QWEN4_TEQ1_MODEL_FAMILY;
   const { targetsById, quantsById } = resolveCatalogMaps(catalogOverride, mf);
   const t = targetsById[cfg.target] || RAW_TARGET_BY_ID.desktop;
   const q = quantsById[cfg.quant] || Object.values(quantsById)[0];
 
   // Custom user-defined instance-runner.json overlay (custom target, quant, or model absent from built-in catalog):
-  // evaluate directly from the customer's catalog specs instead of coercing to canonical Qwen4 defaults.
+  // evaluate directly from the customer's catalog specs instead of coercing to canonical defaults.
   const isCustomTarget = Boolean(catalogOverride?.targetsById?.[cfg.target] && !RAW_TARGET_BY_ID[cfg.target]);
   const isCustomQuant = Boolean(
     quantsById[cfg.quant]
     && !QWEN4_35B_QUANT_BY_ID[cfg.quant]
-    && !QWEN4_TEQ1_QUANT_BY_ID[cfg.quant]
     && !FLASH_NEXT_QUANT_BY_ID[cfg.quant]
     && !DEEPSEEK41_QUANT_BY_ID[cfg.quant],
   );
@@ -2406,11 +2390,9 @@ export function estimateInstanceResources(rawCfg, catalogOverride = null) {
   const explicitEngine = String(src.engine ?? src.inferenceEngine ?? src.inference_engine ?? '').trim().toLowerCase();
   const effEngineArg = explicitEngine
     ? (explicitEngine === 'llama.cpp' ? 'llamacpp' : explicitEngine)
-    : (isTeq1
-        ? 'tesolo-v3'
-        : (!isRentalModel && (mf === DEFAULT_MODEL_FAMILY || mf === QWEN4_BASE_MODEL_FAMILY) && cfg.kvType === 'f8_e4m3'
-            ? 'llamacpp'
-            : undefined));
+    : (!isRentalModel && (mf === QWEN4_MODEL_FAMILY || mf === QWEN4_BASE_MODEL_FAMILY) && cfg.kvType === 'f8_e4m3'
+        ? 'llamacpp'
+        : undefined);
 
   const canonicalSettings = {
     quant: src.quant ?? cfg.quant,
@@ -2449,9 +2431,6 @@ export function estimateInstanceResources(rawCfg, catalogOverride = null) {
   });
 
   const launchCheck = (!isNonLegacyCard && LAUNCH_CHECKS.size) ? launchCheckFor(cfg) : null;
-  const teqFromCheck = isTeq1 ? null : (launchCheck?.teq || null);
-  const teqCheckFits = Boolean(teqFromCheck && teqFromCheck.verdict !== 'refuse');
-  const teqText = teqFromCheck ? `TEQwenQuant (TEQ1) needs ~${teqFromCheck.estVramGib} of ${teqFromCheck.capGib} GiB${teqFromCheck.verdict === 'tight' ? ' (tight)' : ''}.` : '';
 
   const maxVramGib = launchCheck ? launchCheck.estVramGib : ev.memory.vram_peak_gib;
   const vramCapGib = launchCheck ? launchCheck.capGib : ev.memory.vram_effective_cap_gib;
@@ -2468,14 +2447,11 @@ export function estimateInstanceResources(rawCfg, catalogOverride = null) {
   if (launchCheck) {
     // Drop local VRAM warnings in favor of the live runner's preflight verdict.
     warnings = warnings.filter((w) => !['VRAM_OOM_CRASH', 'VRAM_TIGHT_CRITICAL', 'VRAM_TIGHT', 'OLLAMA_CPU_SPILL', 'VLLM_KV_QUEUE_PRESSURE'].includes(w.code));
-    if (launchCheck.verdict === 'refuse' && teqCheckFits) {
-      const msg = `Won't fit as GGUF (~${launchCheck.estVramGib} of ${launchCheck.capGib} GiB). Fits as TEQwenQuant: ${teqText}`;
-      warnings.unshift({ code: 'GGUF_FITS_AS_TEQ', severity: 'warn', message: msg, detail: msg });
-    } else if (launchCheck.verdict === 'refuse') {
-      const msg = `DOES NOT FIT THIS GPU — ${isTeq1 ? 'TEQwenQuant' : 'GGUF'} needs ~${launchCheck.estVramGib} of ${launchCheck.capGib} GiB. ${teqText}`.trim();
+    if (launchCheck.verdict === 'refuse') {
+      const msg = `DOES NOT FIT THIS GPU — needs ~${launchCheck.estVramGib} of ${launchCheck.capGib} GiB.`;
       warnings.unshift({ code: 'VRAM_OOM_CRASH', severity: 'danger', message: msg, detail: msg });
     } else if (launchCheck.verdict === 'tight') {
-      const msg = `Tight GPU memory — ${launchCheck.note}${teqCheckFits && teqFromCheck.verdict === 'ok' ? ` Fits as TEQwenQuant: ${teqText}` : ''}`;
+      const msg = `Tight GPU memory — ${launchCheck.note}`;
       warnings.unshift({ code: 'VRAM_TIGHT', severity: 'warn', message: msg, detail: msg });
     }
   }
@@ -2500,8 +2476,8 @@ export function estimateInstanceResources(rawCfg, catalogOverride = null) {
     riskLevel = 'very_likely_crash';
     severity = (maxVramGib > vramCapGib || hostRamGib > ramCapGib) ? 'oom' : 'tight';
     fitLevel = 'danger';
-    if (launchCheck?.verdict === 'refuse' && !teqCheckFits) {
-      headline = isTeq1 ? 'DOES NOT FIT THIS GPU (TEQwenQuant)' : 'DOES NOT FIT THIS GPU (GGUF or TEQwenQuant)';
+    if (launchCheck?.verdict === 'refuse') {
+      headline = 'DOES NOT FIT THIS GPU';
     } else {
       headline = criticalWarnings[0] || 'EXTRA WARNING — VERY LIKELY TO CRASH / OOM';
     }
@@ -2509,9 +2485,7 @@ export function estimateInstanceResources(rawCfg, catalogOverride = null) {
     riskLevel = 'possible_crash';
     severity = 'warn';
     fitLevel = 'warn';
-    if (launchCheck?.verdict === 'refuse' && teqCheckFits) {
-      headline = 'FITS AS TEQWENQUANT — PICK TEQWENQUANT MODEL';
-    } else if (launchCheck?.verdict === 'tight') {
+    if (launchCheck?.verdict === 'tight') {
       severity = 'tight';
       headline = `TIGHT — under ${launchCheck.minHeadroomGib} GiB GPU memory left`;
     } else {
@@ -2525,7 +2499,7 @@ export function estimateInstanceResources(rawCfg, catalogOverride = null) {
   const riskTier = riskLevel === 'safe' ? 'ok' : riskLevel;
 
   // Informative OOM indicator (never used to hard-block launch in instance-routes.mjs; only hardBlock / missingFiles blocks!).
-  const hardOom = (launchCheck ? (launchCheck.verdict === 'refuse' && !teqCheckFits) : maxVramGib > vramCapGib * 1.03)
+  const hardOom = (launchCheck ? launchCheck.verdict === 'refuse' : maxVramGib > vramCapGib * 1.03)
     || hostRamGib > ramCapGib * 1.03;
 
   const instSlots = ev.settings.instance_slots;
@@ -2630,8 +2604,8 @@ export function estimateInstanceResources(rawCfg, catalogOverride = null) {
     quantBpw: q?.bpw || 'custom',
     qualityPct: ev.quality_pct,
     qualityTier: q?.qualityTier || `${ev.quality_pct}%`,
-    engramVramGib: (!isFn && !isTeq1 && ev.engram === 'gpu') ? round2(q?.engramGib ?? 0) : 0,
-    engramRamGib: (!isFn && !isTeq1 && ev.engram === 'gpu') ? 0 : round2(q?.engramGib ?? 0),
+    engramVramGib: (!isFn && ev.engram === 'gpu') ? round2(q?.engramGib ?? 0) : 0,
+    engramRamGib: (!isFn && ev.engram === 'gpu') ? 0 : round2(q?.engramGib ?? 0),
     kvGib: ev.memory.kv_gib,
     qsaIndexerGib: ev.memory.qsa_indexer_gib,
     mtpVramGib: ev.memory.mtp_vram_gib,
@@ -2762,7 +2736,7 @@ export const INSTANCE_MANAGER_PRESETS_BY_KEY = Object.freeze(
   Object.fromEntries(Object.entries(_imByKey).map(([k, v]) => [k, Object.freeze(v)])),
 );
 
-export function getInstanceManagerPresets(targetId, modelFamily = DEFAULT_MODEL_FAMILY, instanceSlots = null) {
+export function getInstanceManagerPresets(targetId, modelFamily = CATALOG_DEFAULT_MODEL_FAMILY, instanceSlots = null) {
   const tid = String(targetId || 'desktop').trim().toLowerCase();
   const mf = normalizeModelFamily(modelFamily);
   if (instanceSlots !== null && instanceSlots !== undefined && Number(instanceSlots) > 0) {
@@ -2772,7 +2746,7 @@ export function getInstanceManagerPresets(targetId, modelFamily = DEFAULT_MODEL_
   return INSTANCE_MANAGER_PRESETS.filter((p) => p.target === tid && p.modelFamily === mf).map(withLaunchCheck);
 }
 
-export function defaultInstancePresetFor(targetId, modelFamily = DEFAULT_MODEL_FAMILY, instanceSlots = 1) {
+export function defaultInstancePresetFor(targetId, modelFamily = CATALOG_DEFAULT_MODEL_FAMILY, instanceSlots = 1) {
   const list = getInstanceManagerPresets(targetId, modelFamily, instanceSlots);
   if (list.length) return list.find((p) => p.isDefault) || list[0];
   const anyForFam = getInstanceManagerPresets(targetId, modelFamily, null);
@@ -3074,9 +3048,7 @@ export function resolveInstanceCatalog(stateDir = null, runnerStatus = null) {
       modelFamilies: MODEL_FAMILIES,
       pleQuants: FLASH_NEXT_PLE_QUANTS,
       quantsByFamily: {
-        [DEFAULT_MODEL_FAMILY]: QWEN4_35B_QUANTS,
-        [MUSE_GLIMMER15_MODEL_FAMILY]: MUSE_GLIMMER15_QUANTS,
-    [QWEN4_TEQ1_MODEL_FAMILY]: QWEN4_TEQ1_QUANTS,
+        [QWEN4_MODEL_FAMILY]: QWEN4_35B_QUANTS,
         [QWEN4_BASE_MODEL_FAMILY]: QWEN4_35B_QUANTS,
         [FLASH_NEXT_MODEL_FAMILY]: FLASH_NEXT_QUANTS,
         [DEEPSEEK41_MODEL_FAMILY]: DEEPSEEK41_QUANTS,
@@ -3317,9 +3289,7 @@ export function resolveInstanceCatalog(stateDir = null, runnerStatus = null) {
     modelFamilies: resolvedFamilies,
     pleQuants: FLASH_NEXT_PLE_QUANTS,
     quantsByFamily: {
-      [DEFAULT_MODEL_FAMILY]: quants,
-      [MUSE_GLIMMER15_MODEL_FAMILY]: MUSE_GLIMMER15_QUANTS,
-    [QWEN4_TEQ1_MODEL_FAMILY]: QWEN4_TEQ1_QUANTS,
+      [QWEN4_MODEL_FAMILY]: quants,
       [QWEN4_BASE_MODEL_FAMILY]: quants,
       [FLASH_NEXT_MODEL_FAMILY]: FLASH_NEXT_QUANTS,
       [DEEPSEEK41_MODEL_FAMILY]: DEEPSEEK41_QUANTS,
@@ -3516,11 +3486,9 @@ export function formatInstanceSummary(inst, est = null, catalogOverride = null) 
   const isFn = n.modelFamily === FLASH_NEXT_MODEL_FAMILY;
   const famTag = isFn
     ? 'Flash-Next 125B · '
-    : (n.modelFamily === QWEN4_TEQ1_MODEL_FAMILY
-        ? 'TEQwenQuant · '
-        : (n.modelFamily === QWEN4_BASE_MODEL_FAMILY
-            ? 'Qwen4 Base · '
-            : (n.modelFamily === DEEPSEEK41_MODEL_FAMILY ? 'DeepSeek V4.1 · ' : '')));
+    : (n.modelFamily === QWEN4_BASE_MODEL_FAMILY
+        ? 'Qwen4 Base · '
+        : (n.modelFamily === DEEPSEEK41_MODEL_FAMILY ? 'DeepSeek V4.1 · ' : ''));
   const sharedTag = n.instanceSlots > 1 ? ` · ${n.instanceSlots} shared leads` : '';
   const agentTag = n.subagents === 0 ? 'Solo (0 subagents)' : `${n.subagents} subagents`;
   const speedTag = (n.subagents === 0 && n.instanceSlots <= 1)

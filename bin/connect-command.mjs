@@ -10,6 +10,8 @@
  * Nothing runs on this computer for the hub unless you pass --allow-work with a folder.
  */
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   DEFAULT_CONNECT_ORIGIN, connectStateDir, startClaim, waitForApproval, readGrant, deviceStatus, forgetLocalGrant,
   normalizeOrigin,
@@ -18,7 +20,7 @@ import { relaySocketUrl } from '../server/lib/connect-hub.mjs';
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
 import {
   clearRemoteHubConfig, createConnectHubProxy, openSshHubTunnel, parseSshTarget,
-  readRemoteHubConfig, validatePortNumber, writeRemoteHubConfig,
+  probeUrlHealth, readRemoteHubConfig, validatePortNumber, writeRemoteHubConfig,
 } from '../server/lib/remote-tui.mjs';
 import {
   readViewPasskeyConfig,
@@ -129,8 +131,47 @@ function safeStreamWrite(stream, text) {
   }
 }
 
+
+export function resolveConnectRemoteStateDir(connectDir, harnessStateDir, env = process.env) {
+  const custom = (typeof env?.TEHARNESS_CONNECT_STATE_DIR === 'string' && env.TEHARNESS_CONNECT_STATE_DIR.trim())
+    || (typeof env?.TESI_CONNECT_STATE_DIR === 'string' && env.TESI_CONNECT_STATE_DIR.trim());
+  return custom ? connectDir : harnessStateDir;
+}
+
+export async function detectLocalHubHost({
+  harnessStateDir,
+  env = process.env,
+  probeHealth = probeUrlHealth,
+} = {}) {
+  if (harnessStateDir) {
+    for (const marker of ['harness-state.json', 'operator-token']) {
+      try {
+        if (fs.existsSync(path.join(harnessStateDir, marker))) {
+          return { isHubHost: true, reason: `local hub state (${marker}) present` };
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  let localPort = 45280;
+  try {
+    localPort = validatePortNumber(env?.TEHARNESS_PORT || env?.PORT, 45280);
+  } catch {
+    localPort = 45280;
+  }
+  if (typeof probeHealth === 'function') {
+    try {
+      const res = await probeHealth(`http://127.0.0.1:${localPort}`, 400);
+      if (res?.reachable || res?.ok) {
+        return { isHubHost: true, reason: `local hub listening on 127.0.0.1:${localPort}` };
+      }
+    } catch { /* no local hub running */ }
+  }
+  return { isHubHost: false, reason: null };
+}
+
 export async function runConnectCommand(argv, { stdout = process.stdout, stderr = process.stderr, launchTui = null,
-  tunnelOperatorToken = null, createConnectHostImpl = null, createMachineBridgeImpl = null } = {}) {
+  tunnelOperatorToken = null, createConnectHostImpl = null, createMachineBridgeImpl = null,
+  env = process.env, probeLocalHub = probeUrlHealth } = {}) {
   guardBrokenPipeStream(stdout);
   guardBrokenPipeStream(stderr);
   if (argv[0] === 'network') {
@@ -139,9 +180,10 @@ export async function runConnectCommand(argv, { stdout = process.stdout, stderr 
   }
   const opts = parse([...argv]);
   if (opts.help) { stdout.write(HELP); return 0; }
-  const stateDir = connectStateDir();
+  const stateDir = connectStateDir(env);
   const harnessStateDir = resolveHarnessStateDir();
-  const origin = normalizeOrigin(opts.origin || process.env.TEHARNESS_CONNECT_ORIGIN || DEFAULT_CONNECT_ORIGIN);
+  const remoteStateDir = resolveConnectRemoteStateDir(stateDir, harnessStateDir, env);
+  const origin = normalizeOrigin(opts.origin || env?.TEHARNESS_CONNECT_ORIGIN || DEFAULT_CONNECT_ORIGIN);
 
   const parsedTargets = opts.passkeyTargets !== undefined
     ? (opts.passkeyTargets.trim() === 'all' || opts.passkeyTargets.trim() === '*'
@@ -151,14 +193,14 @@ export async function runConnectCommand(argv, { stdout = process.stdout, stderr 
   if (typeof opts.sharePasskey === 'boolean' || parsedTargets !== undefined) {
     const enabled = typeof opts.sharePasskey === 'boolean' ? opts.sharePasskey : true;
     writeViewPasskeyConfig(stateDir, { enabled, ...(parsedTargets !== undefined ? { allowedTargets: parsedTargets } : {}) });
-    writeViewPasskeyConfig(harnessStateDir, { enabled, ...(parsedTargets !== undefined ? { allowedTargets: parsedTargets } : {}) });
+    if (remoteStateDir !== stateDir) writeViewPasskeyConfig(remoteStateDir, { enabled, ...(parsedTargets !== undefined ? { allowedTargets: parsedTargets } : {}) });
   }
 
   if (opts.ssh) {
     const target = parseSshTarget(opts.ssh);
     const remotePort = validatePortNumber(opts.remotePort, 45280);
     const localPort = opts.localPort ? validatePortNumber(opts.localPort) : 0;
-    const saved = writeRemoteHubConfig(harnessStateDir, {
+    const saved = writeRemoteHubConfig(remoteStateDir, {
       transport: 'ssh',
       sshHost: target.display,
       remotePort,
@@ -183,7 +225,7 @@ export async function runConnectCommand(argv, { stdout = process.stdout, stderr 
 
   if (opts.status) {
     const status = await deviceStatus({ stateDir });
-    const remoteHub = readRemoteHubConfig(harnessStateDir);
+    const remoteHub = readRemoteHubConfig(remoteStateDir);
     const passkeyShare = readViewPasskeyConfig(stateDir);
     if (opts.json) stdout.write(JSON.stringify({ ...status, remoteHub, passkeyShare }) + '\n');
     else if (status.status === 'unpaired' && !remoteHub) stdout.write('This computer is not connected. Run `teharness connect`.\n');
@@ -205,7 +247,7 @@ export async function runConnectCommand(argv, { stdout = process.stdout, stderr 
   }
   if (opts.disconnect) {
     const result = forgetLocalGrant({ stateDir });
-    const clearedRemote = clearRemoteHubConfig(harnessStateDir);
+    const clearedRemote = clearRemoteHubConfig(remoteStateDir);
     stdout.write(result.forgotten
       ? `Forgot this computer's credential (kept at ${result.kept}). Remove it from your account at ${origin}/connect/#connected-computers.\n`
       : (clearedRemote ? 'Cleared saved remote hub configuration.\n' : 'This computer was not connected.\n'));
@@ -237,18 +279,24 @@ export async function runConnectCommand(argv, { stdout = process.stdout, stderr 
   } else {
     safeStreamWrite(stdout, `"${grant.name}" is already connected${grant.account ? ` to ${grant.account}` : ''}.\n`);
   }
-  // Automatically configure local-TUI-over-Connect on client computers (without overwriting an explicit SSH/URL hub).
-  const existingRemote = readRemoteHubConfig(harnessStateDir);
+  // Automatically configure local-TUI-over-Connect on client computers only (never clobber a local hub host or
+  // overwrite an explicit SSH/URL hub, and keep remote-hub.json under TEHARNESS_CONNECT_STATE_DIR when set).
+  const existingRemote = readRemoteHubConfig(remoteStateDir);
   if ((!existingRemote || existingRemote.transport === 'connect') && (!opts.allowWork || opts.tui)) {
-    try {
-      writeRemoteHubConfig(harnessStateDir, {
-        transport: 'connect',
-        peer: opts.peer || existingRemote?.peer || null,
-        origin,
-        relayUrl: opts.relay ? relaySocketUrl(opts.relay) : (existingRemote?.relayUrl || null),
-      });
-      stdout.write('  Local TUI auto-configured: run `teharness tui` (or `teharness tui --connect`) for zero-lag local typing against your hub.\n');
-    } catch { /* best-effort */ }
+    const localHub = await detectLocalHubHost({ harnessStateDir, env, probeHealth: probeLocalHub });
+    if (localHub.isHubHost) {
+      safeStreamWrite(stdout, `  Local TEHarness hub detected (${localHub.reason}); keeping local hub mode unchanged (run \`teharness tui --connect\` to open a remote hub).\n`);
+    } else {
+      try {
+        writeRemoteHubConfig(remoteStateDir, {
+          transport: 'connect',
+          peer: opts.peer || existingRemote?.peer || null,
+          origin,
+          relayUrl: opts.relay ? relaySocketUrl(opts.relay) : (existingRemote?.relayUrl || null),
+        });
+        stdout.write('  Local TUI auto-configured: run `teharness tui` (or `teharness tui --connect`) for zero-lag local typing against your hub.\n');
+      } catch { /* best-effort */ }
+    }
   }
   if (opts.pairOnly) return 0;
 

@@ -13,7 +13,10 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+
+const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 const run = promisify(execFile);
 const VALID_ID = /^tegpu-[a-f0-9]{24}$/;
@@ -42,7 +45,7 @@ const UNIT = /^tegpu-rent-[0-9a-f]{16}$/;
 const RENT_MINUTES = [5, 7 * 24 * 60];
 const VALID_KV_TYPES = new Set(['auto', 'f16', 'fp16', 'f8_e4m3', 'q8_0', 'q8_0/q4_0', 'q4_0', 'h_q4_0']);
 const VALID_ENGRAM = new Set(['auto', 'cpu', 'gpu']);
-const VALID_ENGINES = new Set(['auto', 'llama.cpp', 'ollama', 'vllm', 'tesolo-v3', 'tesolo-glimmer']);
+const VALID_ENGINES = new Set(['auto', 'llama.cpp', 'ollama', 'vllm', 'tesolo-v3']);
 
 // Keys that must NEVER be accepted anywhere on rental offer/quote/rent payloads.
 const FORBIDDEN_INSECURE_KEYS = new Set([
@@ -113,9 +116,27 @@ export function isStrictVastSecureOffer(row) {
 }
 
 export function managedRunner(env = process.env) {
-  if (env.TEHARNESS_MANAGED_RUNNER) return env.TEHARNESS_MANAGED_RUNNER;
+  const explicit = env?.TEHARNESS_MANAGED_RUNNER || env?.TE_INSTANCE_MANAGER_BIN || env?.TEGPU_BIN;
+  if (explicit && String(explicit).trim()) return String(explicit).trim();
+  if (env?.TEHARNESS_USE_EXTERNAL_IM !== '1') {
+    const bundled = path.join(PKG_ROOT, 'bin', 'instance-manager.mjs');
+    if (existsSync(bundled)) return bundled;
+  }
   const local = path.join(os.homedir(), '.local', 'bin', 'te-instance-manager');
   return existsSync(local) ? local : 'te-instance-manager';
+}
+
+export function managedRunnerCommand(args = [], env = process.env) {
+  const runner = managedRunner(env);
+  if (/\.(?:mjs|cjs|js)$/i.test(runner)) {
+    return { command: process.execPath, args: [runner, ...args] };
+  }
+  return { command: runner, args: [...args] };
+}
+
+function runManaged(args, opts = {}, env = process.env) {
+  const inv = managedRunnerCommand(args, env);
+  return run(inv.command, inv.args, opts);
 }
 
 // Older managers name no provider. Their rentals run on Vast.ai, which the GPU name says, or on Nebius.
@@ -274,7 +295,7 @@ function normalizedRecord(row) {
 async function managerRead(args, { timeout = 20000 } = {}) {
   let data;
   try {
-    const { stdout } = await run(managedRunner(), ['managed', ...args, '--json'], {
+    const { stdout } = await runManaged(['managed', ...args, '--json'], {
       timeout, windowsHide: true, maxBuffer: 2 * 1024 * 1024,
     });
     data = JSON.parse(stdout);
@@ -290,7 +311,7 @@ async function managerRead(args, { timeout = 20000 } = {}) {
 
 export async function getManagerSnapshot() {
   try {
-    const { stdout } = await run(managedRunner(), ['snapshot', '--json'], {
+    const { stdout } = await runManaged(['snapshot', '--json'], {
       timeout: 20000, windowsHide: true, maxBuffer: 2 * 1024 * 1024,
     });
     const data = JSON.parse(stdout);
@@ -502,7 +523,7 @@ export function getHpccExternalJobsCached({ env = process.env, force = false } =
   if (!cfg?.configured) return [];
   const now = Date.now();
   if ((force || now - hpccProbeCache.at > HPCC_PROBE_TTL_MS) && !hpccProbeCache.inflight) {
-    hpccProbeCache.inflight = run(managedRunner(env), ['hpcc', 'status', '--json'], { timeout: 14_000, maxBuffer: 1024 * 1024, env })
+    hpccProbeCache.inflight = runManaged(['hpcc', 'status', '--json'], { timeout: 14_000, maxBuffer: 1024 * 1024, env }, env)
       .then(({ stdout }) => {
         try {
           const parsed = JSON.parse(String(stdout || '').trim());
@@ -564,14 +585,14 @@ export function readHpccConfig({ env = process.env } = {}) {
         key: k,
         modelId: safeLabel(m.model_id) || k,
         presetModel: safeLabel(m.preset_model) || k,
-        engine: safeLabel(m.engine) || 'tesolo-glimmer',
+        engine: safeLabel(m.engine) || 'llama.cpp',
         slots: Number(m.slots) || 16,
         ctx: Number(m.ctx) || 110000,
         kvPool: Number(m.kv_pool) || 1048576,
-        basePort: Number(m.base_port) || 18299,
+        basePort: Number(m.base_port) || 8080,
       };
     }
-    const defaultModel = safeLabel(raw.default_model) || Object.keys(models)[0] || 'muse-glimmer-1.5';
+    const defaultModel = safeLabel(raw.default_model) || Object.keys(models)[0] || null;
     return {
       configured: true,
       maxGpus,
@@ -602,7 +623,7 @@ export function buildHpccSlots(activeRentals = [], pendingRentals = [], { env = 
   const extJobs = parseHpccExternalGpuJobs({ user_jobs: rawJobs }, managedIds);
   const count = Math.max(cfg?.maxGpus || 0, liveHpcc.length + extJobs.length);
   if (!count) return [];
-  const defModelKey = cfg?.defaultModel || 'muse-glimmer-1.5';
+  const defModelKey = cfg?.defaultModel || null;
   const defModelCfg = cfg?.models?.[defModelKey] || Object.values(cfg?.models || {})[0] || null;
   const modelList = Object.values(cfg?.models || {});
   const slots = [];
@@ -653,7 +674,7 @@ export function buildHpccSlots(activeRentals = [], pendingRentals = [], { env = 
       slurmNode: ext?.node_or_reason || null,
       model: rec?.model || (ext ? ext.name : defModelKey),
       defaultModel: defModelKey,
-      engine: rec?.engine || defModelCfg?.engine || 'tesolo-glimmer',
+      engine: rec?.engine || defModelCfg?.engine || 'llama.cpp',
       nSlots,
       busySlots,
       waitingCount,
@@ -696,7 +717,7 @@ export async function launchHpccInstance(body = {}, { env = process.env } = {}) 
   if (Number.isFinite(hoursNum) && hoursNum > 0 && hoursNum <= 24) args.push('--hours', String(hoursNum));
   const idleNum = Number(body.idleMinutes ?? body.idleTimeout);
   if (Number.isInteger(idleNum) && idleNum >= 0 && idleNum <= 1440) args.push('--idle-minutes', String(idleNum));
-  const { stdout, stderr } = await run(managedRunner(env), args, { timeout: 60_000, maxBuffer: 2 * 1024 * 1024, env });
+  const { stdout, stderr } = await runManaged(args, { timeout: 60_000, maxBuffer: 2 * 1024 * 1024, env }, env);
   const text = String(stdout || '').trim();
   let parsed = null;
   try { parsed = JSON.parse(text); } catch {}
@@ -708,7 +729,7 @@ export async function launchHpccInstance(body = {}, { env = process.env } = {}) 
 
 export async function stopHpccInstance(id, { env = process.env } = {}) {
   if (!VALID_ID.test(id || '')) throw new Error('Select a valid HPCC instance id.');
-  const { stdout, stderr } = await run(managedRunner(env), ['hpcc', 'stop', id, '--json'], { timeout: 45_000, maxBuffer: 1024 * 1024, env });
+  const { stdout, stderr } = await runManaged(['hpcc', 'stop', id, '--json'], { timeout: 45_000, maxBuffer: 1024 * 1024, env }, env);
   const text = String(stdout || '').trim();
   let parsed = null;
   try { parsed = JSON.parse(text); } catch {}
@@ -787,7 +808,7 @@ export async function listRentalOffers(opts = {}) {
   let data;
   const isVastRegion = Boolean(cleanRegion && VAST_REGION.test(cleanRegion));
   const execOffers = async (args) => {
-    const { stdout } = await run(managedRunner(), args, {
+    const { stdout } = await runManaged(args, {
       timeout: 35000, windowsHide: true, maxBuffer: 2 * 1024 * 1024,
     });
     return JSON.parse(stdout);
@@ -1124,7 +1145,7 @@ export async function quoteRental(body) {
   if (invalid) throw new Error(invalid);
   let data;
   try {
-    const { stdout } = await run(managedRunner(), [...rentalArgs(body), '--quote'], {
+    const { stdout } = await runManaged([...rentalArgs(body), '--quote'], {
       timeout: 60000, windowsHide: true, maxBuffer: 1024 * 1024,
     });
     data = JSON.parse(stdout);
@@ -1254,15 +1275,15 @@ export async function startRental(body, { stateDir, env = process.env, launcher 
     if (launcher) {
       await launcher({ unit, runner: managedRunner(env), args, log });
     } else {
-      const runner = managedRunner(env);
+      const inv = managedRunnerCommand(args, env);
       const sd = systemdRun(env);
       // Its own user service: a hub restart or update never stops a running rental.
       const argv = sd
         ? [sd, '--user', '--quiet', '--collect', '--unit', unit, '--property=KillMode=mixed',
           '--property=TimeoutStopSec=900', `--property=StandardOutput=append:${log}`,
           `--property=StandardError=append:${log}`, `--setenv=PATH=${env.PATH || ''}`,
-          `--setenv=HOME=${env.HOME || os.homedir()}`, '--', runner, ...args]
-        : [runner, ...args];
+          `--setenv=HOME=${env.HOME || os.homedir()}`, '--', inv.command, ...inv.args]
+        : [inv.command, ...inv.args];
       const child = spawn(argv[0], argv.slice(1), {
         detached: !sd, stdio: ['ignore', sd ? 'ignore' : fd, sd ? 'pipe' : fd], windowsHide: true, env,
       });
@@ -1349,7 +1370,7 @@ export const listNebiusRentals = listPendingRentals;
 // An older Instance Manager does not know every option of `managed stop`. Its help says which ones it knows.
 async function stopLacks(option) {
   try {
-    const { stdout } = await run(managedRunner(), ['managed', 'stop', '--help'], { timeout: 20000, windowsHide: true });
+    const { stdout } = await runManaged(['managed', 'stop', '--help'], { timeout: 20000, windowsHide: true });
     return /usage/i.test(stdout) && !stdout.includes(option);
   } catch {
     return false;

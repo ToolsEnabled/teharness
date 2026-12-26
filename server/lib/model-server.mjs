@@ -35,15 +35,15 @@ function withoutFile(id) {
   return name.replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i, '');
 }
 
-/** Our own engine names its models in small letters: `qwen4-35b-teq1` is Qwen4-35B-TEQ1. */
+/** Normalize lowercase model slugs into readable display labels (e.g. `custom-model-30b` -> `Custom-Model-30B`). */
 const spelled = (id) => withoutFile(id).split('-').map((part) => (
-  (/\d/.test(part) && part.length <= 4) || /^te(?:ci|q|glimmer)/.test(part) ? part.toUpperCase()
+  (/\d/.test(part) && part.length <= 4) || /^te(?:ci|solo)/.test(part) ? part.toUpperCase()
     : part.charAt(0).toUpperCase() + part.slice(1))).join('-');
 
 function engineOf(health, props, row = {}) {
   const owner = text(row.owned_by);
   if (/^tesolo/i.test(text(props.runtime) || text(health.runtime)) || some(record(health.scheduler).max_interactive_slots)
-    || text(row.model_family) || /^te(?:solo|glimmer|q\d)/i.test(owner)) return 'tesolo';
+    || text(row.model_family) || /^tesolo/i.test(owner)) return 'tesolo';
   if (owner === 'llamacpp' || props.build_info || some(props.total_slots)) return 'llama.cpp';
   return { vllm: 'vllm', library: 'ollama', organization_owner: 'lmstudio' }[owner] || null;
 }

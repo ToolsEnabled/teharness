@@ -58,7 +58,7 @@ def _lock_ex(lock_file):
 def card_browser_env(env):
     """Environment for the card's Chromium: no desktop portals, no inherited host or accessibility bus.
 
-    Computer Cards run only isolated Chromium inside the private display (global D152); the browser
+    Computer Cards run only isolated Chromium inside the private display; the browser
     stays on dbus-run-session's private bus so dialogs and notifications never reach the host desktop.
     """
     browser_env = dict(env)

@@ -14,14 +14,23 @@ File descriptors:
                   EOF on fd 3 terminates the child process group cleanly (no orphans).
 """
 import errno
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import os
-import pty
+try:
+    import pty
+except ImportError:
+    pty = None
 import select
 import signal
 import struct
 import sys
-import termios
+try:
+    import termios
+except ImportError:
+    termios = None
 import time
 
 
@@ -36,6 +45,8 @@ def _has_fd(fd: int) -> bool:
 def _set_winsize(fd: int, cols: int, rows: int) -> None:
     cols = max(12, min(1000, int(cols)))
     rows = max(4, min(500, int(rows)))
+    if fcntl is None or termios is None:
+        return
     try:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     except OSError:
@@ -94,6 +105,9 @@ def _terminate_group(pid: int) -> None:
 
 
 def main(argv: list[str]) -> int:
+    if fcntl is None or pty is None or termios is None:
+        sys.stderr.write("pty-host requires a POSIX platform\n")
+        return 1
     if len(argv) < 5 or argv[3] != "--":
         sys.stderr.write("usage: pty-host.py <cols> <rows> -- <exe> [args...]\n")
         return 2

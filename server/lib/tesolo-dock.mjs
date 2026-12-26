@@ -10,7 +10,7 @@
  *   - `POST /api/leads/:id/popout-tesolo` (and alias `POST /api/leads/:id/detach-teharness`)
  *
  * Zero GPU reload across pop-out and dock-back:
- *   - Pop-out writes `<HERMES_HOME>/window-instances/win-<token>.json` + `<sid>.json`
+ *   - Pop-out writes `<TESOLO_HOME>/window-instances/win-<token>.json` + `<sid>.json`
  *     (`window_pid: 0, adopt_token: <token>`) and claims the handoff lease on Colab
  *     (`attach --window-id <token>`) or Desktop (`POST /internal/leases`, 120s TTL)
  *     BEFORE detaching/archiving the TEHarness lead (and never passes `--stop-if-last`).
@@ -25,6 +25,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { effectiveUserHomeDir, isIsolatedSeatPath } from './state-migration.mjs';
 import {
+  DEFAULT_DESKTOP_URL,
+  DEFAULT_LOCAL_GPU_PORT,
   colabSlotUrl as defaultColabSlotUrl,
   resolveInstanceCatalog as defaultResolveInstanceCatalog,
 } from './model-instances.mjs';
@@ -138,7 +140,7 @@ export function resolveHermesHome({ hermesHome = null, stateDir = null, env = pr
   if (typeof hermesHome === 'string' && hermesHome.trim()) {
     return path.resolve(hermesHome.trim());
   }
-  const explicit = env?.TESOLO_HOME || env?.HERMES_HOME;
+  const explicit = env?.TESOLO_HOME;
   if (typeof explicit === 'string' && explicit.trim()) {
     return path.resolve(explicit.trim());
   }
@@ -462,11 +464,11 @@ export function collectDesktopLeaseEntries({
   leads = [],
   activeRuns = null,
   customProviders = [],
-  desktopEndpointUrl = 'http://127.0.0.1:18100/v1',
+  desktopEndpointUrl = DEFAULT_DESKTOP_URL,
   extraLeases = [],
   pid = process.pid,
 } = {}) {
-  const targetEndpoint = normalizeDesktopEndpointKey(desktopEndpointUrl || 'http://127.0.0.1:18100/v1');
+  const targetEndpoint = normalizeDesktopEndpointKey(desktopEndpointUrl || DEFAULT_DESKTOP_URL);
   const cpById = new Map();
   for (const cp of Array.isArray(customProviders) ? customProviders : []) {
     if (cp && cp.id) cpById.set(String(cp.id), cp);
@@ -565,12 +567,12 @@ export async function publishDesktopInternalLease(desktopEndpointUrl, payload, {
   fetchImpl = fetch,
   timeoutMs = 3_500,
 } = {}) {
-  const raw = String(desktopEndpointUrl || 'http://127.0.0.1:18100/v1').trim();
+  const raw = String(desktopEndpointUrl || DEFAULT_DESKTOP_URL).trim();
   let origin;
   try {
     origin = new URL(raw).origin;
   } catch {
-    origin = 'http://127.0.0.1:18100';
+    origin = `http://127.0.0.1:${DEFAULT_LOCAL_GPU_PORT}`;
   }
   const normalized = normalizeDesktopLeaseBody(payload);
   const ctrl = new AbortController();
@@ -596,7 +598,7 @@ export function createDesktopLeasePublisher({
   getState,
   activeRuns = null,
   getCustomProviders = null,
-  getDesktopBaseUrl = () => 'http://127.0.0.1:18100/v1',
+  getDesktopBaseUrl = () => DEFAULT_DESKTOP_URL,
   fetchImpl = fetch,
   intervalMs = 20_000,
   ttlSeconds = 90,
@@ -626,8 +628,8 @@ export function createDesktopLeasePublisher({
     const endpoint = String(
       desktopEndpointUrl
       || (typeof getDesktopBaseUrl === 'function' ? getDesktopBaseUrl() : null)
-      || 'http://127.0.0.1:18100/v1',
-    ).trim() || 'http://127.0.0.1:18100/v1';
+      || DEFAULT_DESKTOP_URL,
+    ).trim() || DEFAULT_DESKTOP_URL;
 
     const leases = collectDesktopLeaseEntries({
       leads,
@@ -992,7 +994,7 @@ export function createTesoloDockRoutes({
     const slotNum = Number(rawSlot);
     if (!Number.isInteger(slotNum) || slotNum < 0 || slotNum > 8) return null;
     const runner = loadInstanceRunnerConfig(stateDir);
-    const port = Number(winRec.port) || slotPortForNumber(slotNum) || 18100;
+    const port = Number(winRec.port) || slotPortForNumber(slotNum) || DEFAULT_LOCAL_GPU_PORT;
     const target = String(winRec.target || (slotNum === 0 ? 'desktop' : 'l4')).trim().toLowerCase();
     const endpointUrl = winRec.endpoint_url
       || winRec.endpointUrl
@@ -1356,7 +1358,7 @@ export function createTesoloDockRoutes({
           handoffLease = true;
         }
       } else if (mi.target === 'desktop' || Number(mi.slot) === 0) {
-        const deskUrl = mi.endpointUrl || (runner.configured ? runner.desktopBaseUrl : 'http://127.0.0.1:18100/v1');
+        const deskUrl = mi.endpointUrl || (runner.configured ? runner.desktopBaseUrl : DEFAULT_DESKTOP_URL);
         if (typeof publishDesktopLeasesNow === 'function') {
           await publishDesktopLeasesNow({
             desktopEndpointUrl: deskUrl,
@@ -1527,7 +1529,7 @@ export function createTesoloDockRoutes({
       const target = slotNum === 0 ? 'desktop' : String(curInst.target || 'l4').toLowerCase();
       const endpointUrl = curInst.endpointUrl
         || (slotNum === 0
-          ? (runner.configured ? runner.desktopBaseUrl : 'http://127.0.0.1:18100/v1')
+          ? (runner.configured ? runner.desktopBaseUrl : DEFAULT_DESKTOP_URL)
           : colabSlotUrl(runner, slotNum));
       const modelId = curInst.model || lead.model || '';
       const winRecord = {
