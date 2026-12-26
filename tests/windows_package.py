@@ -93,6 +93,23 @@ def refused_without_token(url):
     return False
 
 
+def ensure_preview_leads(url, workspace, minimum=2):
+    state = request(url + "/api/state")
+    leads = list(state.get("leads") or [])
+    while len(leads) < minimum:
+        idx = len(leads) + 1
+        created = request(url + "/api/leads", {
+            "name": f"Windows verification lead {idx}",
+            "workspace": str(workspace),
+            "mode": "READ",
+            "provider": "claude" if idx % 2 else "codex",
+        })
+        leads.append(created["lead"])
+    if leads and not state.get("activeLeadId"):
+        request(url + "/api/settings", {"activeLeadId": leads[0]["id"], "execMode": "preview"})
+    return leads
+
+
 def check_unicode_editing(tui, url):
     cases = [
         ("Accent e\u0301", ["\x7f", "Z"], "Accent Z"),
@@ -292,13 +309,14 @@ def check_disconnected_draft(exe, env, root):
         _, log = first_hub.enter_context(terminal([exe, "serve", "--port", "0"], env, root))
         url = wait_until(lambda: re.search(r"TEHarness GUI:\s*(http://127\.0\.0\.1:\d+)", log()), "hub address").group(1)
         remember_hub(url, root / "Disconnected hub state")
+        ensure_preview_leads(url, root, minimum=1)
         tui, frame = processes.enter_context(terminal([exe, "tui", "--url", url], env, root))
-        wait_until(lambda: "Harness GUI & TUI" in frame(), "terminal startup")
+        wait_until(lambda: "MAIN LEAD" in frame() or "Harness GUI & TUI" in frame(), "terminal startup")
         draft = "Keep the unsent draft"
         tui.write(draft)
         wait_until(lambda: draft in frame(), "initial draft")
         first_hub.close()
-        wait_until(lambda: "offline" in frame().lower(), "disconnect feedback")
+        wait_until(lambda: "reconnecting" in frame().lower() or "offline" in frame().lower(), "disconnect feedback")
         tui.write("\r")
         _, log = processes.enter_context(terminal([exe, "serve", "--port", url.rsplit(":", 1)[1]], env, root))
         wait_until(lambda: url in log(), "same hub restarted")
@@ -353,9 +371,11 @@ def main():
                         shim_res = subprocess.run(["cmd", "/c", str(shim_path), "--help"], cwd=root, env=shim_env,
                                                   capture_output=True, text=True, timeout=20)
                         assert shim_res.returncode == 0, f"{shim} --help failed ({shim_res.returncode}): {shim_res.stderr}"
-                    # Bare TEHarness.exe launches TUI-first cleanly in ConPTY (v0.4.0 default).
-                    with terminal([exe], env, root) as (_, bare_frame):
-                        wait_until(lambda: "Harness GUI & TUI" in bare_frame(), "bare TEHarness.exe TUI-first launch did not render")
+                    # Bare TEHarness.exe launches TUI-first cleanly in ConPTY (v0.4.0 default live-cli 0-lead hub).
+                    bare_env = dict(env, TEHARNESS_STATE_DIR=str(root / "Bare launch state"))
+                    with terminal([exe], bare_env, root) as (_, bare_frame):
+                        wait_until(lambda: "TEHarness" in bare_frame() and ("Palette" in bare_frame() or "No active leads" in bare_frame()),
+                                   "bare TEHarness.exe TUI-first launch did not render")
                 # Start the headless hub explicitly for API, reuse, ConPTY TUI, and upgrade checks.
                 with terminal([exe, "serve", "--port", "0"], env, root) as (_, output):
                     match = wait_until(lambda: re.search(r"TEHarness GUI:\s*(http://127\.0\.0\.1:\d+)", output()), "server did not print its address")
@@ -370,15 +390,17 @@ def main():
                     assert doctor["ok"] and doctor["harnessServer"]["reachable"] and len(doctor["doctorRoles"]) == 3
                     assert doctor["node"]["version"] == manifest["node"]
                     if phase == "First install":
+                        ensure_preview_leads(url, root, minimum=2)
                         # Running bare TEHarness.exe on an already-listening port reuses the running hub and attaches the TUI.
                         with terminal([exe], dict(env, TEHARNESS_PORT=url.rsplit(":", 1)[1]), root) as (_, reuse_frame):
-                            wait_until(lambda: "Harness GUI & TUI" in reuse_frame(), "bare TEHarness.exe did not attach TUI to running hub")
+                            wait_until(lambda: "TEHarness" in reuse_frame() and ("MAIN LEAD" in reuse_frame() or "Harness GUI & TUI" in reuse_frame()),
+                                       "bare TEHarness.exe did not attach TUI to running hub")
                             assert "TEHarness running:" not in reuse_frame()
                         events = urllib.request.Request(url + "/api/events?patch=1", headers=auth_headers(url))
                         with urllib.request.urlopen(events, timeout=8) as stream:
                             assert any(stream.readline().strip() == b"event: state" for _ in range(10))
                         with terminal([exe, "tui", "--url", url], env, root) as (tui, frame):
-                            wait_until(lambda: "Harness GUI & TUI" in frame(), "lead view did not render")
+                            wait_until(lambda: "MAIN LEAD" in frame() or "Harness GUI & TUI" in frame(), "lead view did not render")
                             check_rejected_account_change(tui, frame, url, local / "teharness/telogins-local.json")
                             check_unicode_editing(tui, url)
                             check_multiline_paste(tui, frame, url)
@@ -387,7 +409,9 @@ def main():
                             tui.setwinsize(24, 80)
                             before = len(frame())
                             tui.write("\x1b6")
-                            wait_until(lambda: "ToolsEnabled" in frame()[before:] and "OPEN MULTI-LEAD HARNESS" in frame()[before:],
+                            def hero_plain():
+                                return re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", frame()[before:])
+                            wait_until(lambda: "OPEN MULTI-LEAD HARNESS" in hero_plain() and "Leads + Side" in hero_plain(),
                                        "terminal hero did not render")
                         check_delayed_snapshot(exe, env, root, url)
                         if args.gui_suite:
