@@ -9,7 +9,10 @@ import { createComputerCardOps } from '../server/lib/computer-card-ops.mjs';
 import { stableMicroVmScriptPath } from '../server/lib/computer-card-microvm.mjs';
 
 function mkTmp(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const shortUnix = process.platform !== 'win32' && (process.platform === 'darwin' || os.tmpdir().length > 24) && fs.existsSync('/tmp');
+  const base = shortUnix ? '/tmp' : os.tmpdir();
+  const shortPrefix = shortUnix ? 'th-ph-' : prefix;
+  return fs.mkdtempSync(path.join(base, shortPrefix));
 }
 
 test('host.py prune_stale_sessions removes old dead card dirs and keeps live and recent cards', async () => {

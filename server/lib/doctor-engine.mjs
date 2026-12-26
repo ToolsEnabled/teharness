@@ -21,7 +21,9 @@ import { isAccountExhaustionText, parseResetTime } from './subscription-limits.m
 import { findUnrecoveredFailedLead, DEFAULT_FAILED_LEAD_WINDOW_SEC } from './failed-turn-recovery.mjs';
 import { DEFAULT_MAX_TIMEOUT_CONTINUATIONS, parseMaxContinuations } from './turn-defaults.mjs';
 import { UNKNOWN_RESET_PROBE_MS } from './subscription-continuation.mjs';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import { createHostSamples } from './doctor-host-samples.mjs';
 import { MODEL_SEED, launchModelId, leadingModels, mayLead, strongEffort } from './model-catalog.mjs';
@@ -473,6 +475,47 @@ export function buildDoctorEscalationPrompt({ role, reason, alerts = [], checks 
 // Autonomous Doctor Engine for TEHarness (Durable, Multi-Role, Failover-Ready)
 // ---------------------------------------------------------------------------
 
+export function parseDarwinVmStatAvailableBytes(text, totalMemBytes = os.totalmem()) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const pageMatch = /page size of\s+(\d+)\s+bytes/i.exec(text);
+  const pageSize = pageMatch ? Number(pageMatch[1]) : 4096;
+  if (!Number.isFinite(pageSize) || pageSize <= 0) return null;
+  const readPages = (label) => {
+    const m = new RegExp(`^Pages\\s+${label}:\\s+([0-9.]+)`, 'mi').exec(text);
+    if (!m) return 0;
+    const n = Number(m[1].replace(/\./g, ''));
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  };
+  const availPages = readPages('free') + readPages('inactive') + readPages('speculative') + readPages('purgeable');
+  if (availPages <= 0) return null;
+  const availBytes = availPages * pageSize;
+  return Number.isFinite(totalMemBytes) && totalMemBytes > 0
+    ? Math.min(totalMemBytes, availBytes)
+    : availBytes;
+}
+
+function readDefaultHostMemory() {
+  const totalBytes = os.totalmem();
+  let availableBytes = os.freemem();
+  if (process.platform === 'linux') {
+    try {
+      const m = /^MemAvailable:\s+(\d+)\s+kB\s*$/m.exec(fs.readFileSync('/proc/meminfo', 'utf8'));
+      if (m) {
+        const parsed = Number(m[1]) * 1024;
+        if (Number.isFinite(parsed) && parsed >= 0) availableBytes = parsed;
+      }
+    } catch {}
+  } else if (process.platform === 'darwin') {
+    try {
+      const raw = execFileSync('vm_stat', [], { encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'] });
+      const parsed = parseDarwinVmStatAvailableBytes(raw, totalBytes);
+      if (Number.isFinite(parsed) && parsed >= 0) availableBytes = parsed;
+    } catch {}
+  }
+  if (totalBytes > 0 && availableBytes > totalBytes) availableBytes = totalBytes;
+  return { totalBytes, availableBytes };
+}
+
 export function createDoctorEngine({
   getState,
   teloginsStore,
@@ -489,6 +532,7 @@ export function createDoctorEngine({
   checkFleetHealthAndRecover = null,
   getFleetSummary = null,
   nowMsFn = () => Date.now(),
+  readHostMemory = null,
   onStateChange = () => {},
   onJournalEntry = () => {},
   onBoardNote = null,
@@ -1457,8 +1501,9 @@ export function createDoctorEngine({
     let cpuCount = 1;
     let hostSample = null;
     try {
-      const totalMem = os.totalmem();
-      const freeMem = os.freemem();
+      const hostMem = typeof readHostMemory === 'function' ? readHostMemory() : readDefaultHostMemory();
+      const totalMem = Number(hostMem?.totalBytes) > 0 ? Number(hostMem.totalBytes) : os.totalmem();
+      const freeMem = Number.isFinite(Number(hostMem?.availableBytes)) ? Number(hostMem.availableBytes) : os.freemem();
       freePct = totalMem > 0 ? Number(((freeMem / totalMem) * 100).toFixed(1)) : 100;
       load1m = Number((os.loadavg()[0] || 0).toFixed(2));
       cpuCount = os.cpus().length || 1;
@@ -1890,9 +1935,11 @@ export function createDoctorEngine({
       if (inflightWatchdog === pass) inflightWatchdog = null;
       if (pendingLeadFailurePass && !stopped && getPolicy().enabled) {
         pendingLeadFailurePass = false;
-        setImmediate(() => {
-          runDiagnostics({ trigger: 'lead-failure', forceJournal: true }).catch(() => {});
-        });
+        const next = Promise.resolve()
+          .then(() => runDiagnostics({ trigger: 'lead-failure', forceJournal: true }))
+          .catch(() => {});
+        inflightWatchdog = next;
+        next.finally(() => { if (inflightWatchdog === next) inflightWatchdog = null; });
       }
     };
     const pass = (async () => {
@@ -2048,7 +2095,7 @@ export function createDoctorEngine({
         checksDone();
       }
     })();
-    if (trigger === 'watchdog' || trigger === 'startup') inflightWatchdog = pass;
+    if (trigger === 'watchdog' || trigger === 'startup' || trigger === 'lead-failure') inflightWatchdog = pass;
     return pass;
   }
 
@@ -2081,7 +2128,11 @@ export function createDoctorEngine({
   }
 
   async function diagnose() {
-    if (inflightWatchdog) await inflightWatchdog.catch(() => {});
+    while (inflightWatchdog) {
+      const pending = inflightWatchdog;
+      await pending.catch(() => {});
+      if (inflightWatchdog === pending) break;
+    }
     if (busy) return busyAction();
     await runDiagnostics({ trigger: 'diagnose', forceJournal: true });
     return { ok: true, doctor: getSnapshot() };
@@ -2101,7 +2152,11 @@ export function createDoctorEngine({
         doctor: getSnapshot(),
       };
     }
-    if (inflightWatchdog) await inflightWatchdog.catch(() => {});
+    while (inflightWatchdog) {
+      const pending = inflightWatchdog;
+      await pending.catch(() => {});
+      if (inflightWatchdog === pending) break;
+    }
     if (busy || (escalate && doctorAtWork)) return busyAction();
 
     const own = {};

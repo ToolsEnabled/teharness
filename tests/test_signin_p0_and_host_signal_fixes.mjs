@@ -492,7 +492,8 @@ rl.on('line', (line) => {
 });
 
 test('S3b: computer_inspect observes open sign-in cards via sign-in.sock cleanly and preserves 409 form_not_open for closed/non-sign-in cards', async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'th-s3b-inspect-'));
+  const s3bBase = process.platform !== 'win32' && (process.platform === 'darwin' || os.tmpdir().length > 24) && fs.existsSync('/tmp') ? '/tmp' : os.tmpdir();
+  const tmp = fs.mkdtempSync(path.join(s3bBase, 'th-s3b-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const env = { ...process.env, TEHARNESS_STRICT_RUNTIME_DIR: '1', XDG_RUNTIME_DIR: tmp };
   const signInCardId = 'c'.repeat(32);

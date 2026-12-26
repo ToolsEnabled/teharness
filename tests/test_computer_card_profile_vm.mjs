@@ -105,7 +105,8 @@ test('only one VM can hold a saved profile; a lock left by a stopped VM is taken
   assert.throws(() => acquireProfileVmLock(store), err => err.code === 'profile_vm_busy');
   lock.release();
   assert.equal(readProfileVmLock(store).exists, false);
-  const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+  let boot = '';
+  try { boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch {}
   fs.writeFileSync(path.join(store, 'vm.lock'), JSON.stringify({ pid: 999999999, boot }));
   const taken = acquireProfileVmLock(store);
   assert.equal(JSON.parse(fs.readFileSync(path.join(store, 'vm.lock'), 'utf8')).pid, process.pid);

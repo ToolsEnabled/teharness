@@ -5,14 +5,23 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SERVER = fileURLToPath(new URL('../server/lib/tesolo-mcp-server.mjs', import.meta.url));
-const alive = (pid) => { try { process.kill(pid, 0); return !/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8')); } catch { return false; } };
+const alive = (pid) => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); } catch { return false; }
+  if (process.platform === 'linux') {
+    try { return !/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8')); } catch { return false; }
+  }
+  const ps = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+  const stat = String(ps.stdout || '').trim();
+  return ps.status === 0 && Boolean(stat) && !stat.startsWith('Z');
+};
 async function until(probe, label, ms = 8000) {
   for (const end = Date.now() + ms; Date.now() < end;) {
     const value = probe();
@@ -39,6 +48,7 @@ for (const signal of ['SIGTERM', 'SIGINT', 'SIGKILL']) {
   test(`${signal} ends the command that is running, with everything it started`, { skip: process.platform === 'win32' }, async (t) => {
     const dir = folder(t);
     const server = spawn(process.execPath, [SERVER, '--cwd', dir], { stdio: ['pipe', 'pipe', 'inherit'] });
+    t.after(() => { try { server.kill('SIGKILL'); } catch {} });
     server.stdin.write(call(LONG));
     const pids = await running(dir);
     assert.deepEqual(pids.map(alive), [true, true]);
@@ -56,6 +66,11 @@ test('it also ends when the program that started the server was killed', { skip:
     require('node:fs').writeFileSync(${JSON.stringify(path.join(dir, 'server'))}, String(server.pid));
     server.stdin.write(${JSON.stringify(call(LONG))});
     setInterval(() => {}, 1000);`], { stdio: 'inherit' });
+  t.after(() => {
+    try { program.kill('SIGKILL'); } catch {}
+    const srvPid = Number(read(path.join(dir, 'server')));
+    if (srvPid > 0) try { process.kill(srvPid, 'SIGKILL'); } catch {}
+  });
   const pids = await running(dir);
   program.kill('SIGKILL');
   await until(() => !pids.some(alive), 'the command to end');
@@ -65,6 +80,7 @@ test('it also ends when the program that started the server was killed', { skip:
 test('a command still finishes when only the input was closed', async (t) => {
   const dir = folder(t);
   const server = spawn(process.execPath, [SERVER, '--cwd', dir], { stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => { try { server.kill('SIGKILL'); } catch {} });
   let out = '';
   server.stdout.on('data', (chunk) => { out += chunk; });
   server.stdin.end(call('sleep 1; echo finished-42'));
@@ -75,6 +91,7 @@ test('a command still finishes when only the input was closed', async (t) => {
 test('of several commands only those that still run are ended', { skip: process.platform === 'win32' }, async (t) => {
   const dir = folder(t);
   const server = spawn(process.execPath, [SERVER, '--cwd', dir], { stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => { try { server.kill('SIGKILL'); } catch {} });
   let out = '';
   server.stdout.on('data', (chunk) => { out += chunk; });
   // A program that a finished command left running on purpose goes on, as before.

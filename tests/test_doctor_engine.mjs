@@ -16,6 +16,7 @@ import {
   decideWakeAction,
   accountTier,
   classifyDoctorFailure,
+  parseDarwinVmStatAvailableBytes,
   createDoctorEngine,
 } from '../server/lib/doctor-engine.mjs';
 import { buildDriverLaunchSpec } from '../server/lib/engine-drivers.mjs';
@@ -392,4 +393,63 @@ test('Doctor records readiness at escalation even if a CLI drops before the fres
   assert.equal(next.escalation.executed, false);
   assert.equal(next.escalation.mode, 'no-ready-cli');
   assert.equal(next.doctor.stats.totalEscalations, 1);
+});
+
+test('parseDarwinVmStatAvailableBytes counts reclaimable inactive/purgeable pages so healthy Macs do not false-alert', async () => {
+  const sample = [
+    'Mach Virtual Memory Statistics: (page size of 16384 bytes)',
+    'Pages free:                               20000.',
+    'Pages active:                            200000.',
+    'Pages inactive:                          350000.',
+    'Pages speculative:                        10000.',
+    'Pages throttled:                              0.',
+    'Pages wired down:                        180000.',
+    'Pages purgeable:                          40000.',
+  ].join('\n');
+  const totalBytes = 16 * 1024 ** 3;
+  const avail = parseDarwinVmStatAvailableBytes(sample, totalBytes);
+  assert.equal(avail, (20000 + 350000 + 10000 + 40000) * 16384);
+  const freePct = (avail / totalBytes) * 100;
+  assert.ok(freePct > 40, `expected >40% available memory on healthy Mac sample, got ${freePct.toFixed(1)}%`);
+
+  const engine = createDoctorEngine({
+    getState: () => ({ execMode: 'preview', leads: [] }),
+    teloginsStore: {
+      getPublicSnapshot: () => ({
+        detectedClis: { codex: { installed: true, healthy: true } },
+        accounts: [{ provider: 'codex', enabled: true, health: 'healthy' }],
+      }),
+    },
+    store: { getHealth: () => ({ healthy: true }) },
+    readHostMemory: () => ({ totalBytes, availableBytes: avail }),
+  });
+  const res = await engine.diagnose();
+  assert.equal(res.ok, true);
+  assert.ok(!res.doctor.activeAlerts.some((a) => a.startsWith('HIGH_MEMORY_PRESSURE:')));
+});
+
+test('diagnose waits for chained lead-failure diagnostic passes instead of returning doctor_busy', async () => {
+  let checks = 0;
+  const engine = createDoctorEngine({
+    getState: () => ({ execMode: 'preview', leads: [] }),
+    teloginsStore: {
+      getPublicSnapshot: () => ({
+        detectedClis: { codex: { installed: true, healthy: true } },
+        accounts: [{ provider: 'codex', enabled: true, health: 'healthy' }],
+      }),
+    },
+    store: {
+      getHealth: () => {
+        checks += 1;
+        if (checks === 1) engine.notifyLeadFailure();
+        return { healthy: true };
+      },
+    },
+    readHostMemory: () => ({ totalBytes: 32 * 1024 ** 3, availableBytes: 24 * 1024 ** 3 }),
+  });
+  const first = await engine.diagnose();
+  const second = await engine.diagnose();
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+  assert.ok(checks >= 3, `expected initial diagnose + chained lead-failure + second diagnose, got ${checks}`);
 });

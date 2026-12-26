@@ -88,7 +88,9 @@ test('framed viewer exchanges its local launch file once and connects the select
   }));
   // Record only the launch file supplied to the system opener. Exercise the actual HTTP
   // server, packaged renderer, WebSocket and child-process bridge.
-  fs.writeFileSync(path.join(temp,'xdg-open'),'#!/bin/sh\nprintf "%s" "$1" > "$HOME/opened"\ntouch "$HOME/launch-ready"\n',{mode:0o700});
+  const openerStub = '#!/bin/sh\nprintf "%s" "$1" > "$HOME/opened"\ntouch "$HOME/launch-ready"\n';
+  fs.writeFileSync(path.join(temp,'xdg-open'),openerStub,{mode:0o700});
+  fs.writeFileSync(path.join(temp,'open'),openerStub,{mode:0o700});
   fs.writeFileSync(path.join(temp,'ssh'),'#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/routed"\nprintf "RFB 003.008\\n"\ncat >/dev/null\n',{mode:0o700});
   const id = 'c'.repeat(32);
   const child = spawn(process.execPath,[fileURLToPath(new URL('../tui/computer/viewer.mjs',import.meta.url)),id],

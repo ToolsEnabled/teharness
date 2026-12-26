@@ -429,6 +429,7 @@ function engineFor({ state, gh, root, clock, runs = new Map(), prompts = [] }) {
     store: { getHealth: () => ({ healthy: true }) },
     getActiveRuns: () => runs,
     nowMsFn: () => clock.now,
+    readHostMemory: () => ({ totalBytes: 32 * 1024 ** 3, availableBytes: 24 * 1024 ** 3 }),
     runGh: gh.run,
     releaseRoot: root,
     runDoctorAgent: async ({ prompt }) => { prompts.push(prompt); return { ok: true, mode: 'live-cli', text: 'Root cause: tool output does not count as activity.' }; },

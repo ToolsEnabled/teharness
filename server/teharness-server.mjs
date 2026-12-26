@@ -18265,8 +18265,18 @@ function createOwnedServer(options, stateDir, owner) {
     } catch (err) {
       return sendJson(res, err.status || 409, { ok: false, error: err.code || 'isolation_mode_refused', message: err.message });
     }
-    const nextFencedFolder = typeof body.fencedFolder === 'string' && body.fencedFolder.length <= 300 && !/[\r\n\0]/.test(body.fencedFolder)
+    const canonicalExistingLocalDir = (raw) => {
+      if (typeof raw !== 'string' || !raw.trim()) return raw;
+      const abs = expandLocalPath(raw);
+      if (!abs) return raw;
+      try {
+        if (fs.statSync(abs).isDirectory()) return fs.realpathSync(abs);
+      } catch {}
+      return raw;
+    };
+    const rawNextFencedFolder = typeof body.fencedFolder === 'string' && body.fencedFolder.length <= 300 && !/[\r\n\0]/.test(body.fencedFolder)
       ? body.fencedFolder : (existing?.fencedFolder || null);
+    const nextFencedFolder = rawNextFencedFolder ? canonicalExistingLocalDir(rawNextFencedFolder) : null;
     const nextIsolationMode = isolationBinding.mode;
     const isProtectedTier = nextIsolationMode === 'encrypted-folder' || nextIsolationMode === 'microvm-luks2';
     // Preserve existing legacy default for brand-new workspaces when neither preset nor knowledgeMode is provided:
@@ -18283,6 +18293,17 @@ function createOwnedServer(options, stateDir, owner) {
       });
     } catch (err) {
       return sendJson(res, err.status || 400, { ok: false, error: err.code || 'invalid_workspace_policy', message: err.message });
+    }
+    if (!attachment && computerId === 'local' && primaryPath && policyResult.policy.folderAccess === 'workspace') {
+      const canonicalPrimary = canonicalExistingLocalDir(primaryPath);
+      if (canonicalPrimary && canonicalPrimary !== primaryPath) {
+        const idx = folders.findIndex(folder => folder.computerId === 'local' && folder.path === primaryPath);
+        primaryPath = canonicalPrimary;
+        if (idx >= 0) folders[idx] = { computerId: 'local', path: primaryPath };
+        else if (!folders.some(folder => folder.computerId === 'local' && folder.path === primaryPath)) {
+          folders.push({ computerId: 'local', path: primaryPath });
+        }
+      }
     }
     if (isProtectedTier) {
       registerProtectedWorkspace(stateDir, id, { mode: nextIsolationMode, label: name.trim().slice(0, 80) });

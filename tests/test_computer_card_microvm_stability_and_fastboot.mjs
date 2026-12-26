@@ -22,7 +22,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(HERE, '..');
 
 function makeTmp(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const shortUnix = process.platform !== 'win32' && (process.platform === 'darwin' || os.tmpdir().length > 24) && fs.existsSync('/tmp');
+  const base = shortUnix ? '/tmp' : os.tmpdir();
+  const shortPrefix = shortUnix ? 'th-mv-' : prefix;
+  return fs.mkdtempSync(path.join(base, shortPrefix));
 }
 
 function sha256Buf(buf) {
@@ -104,7 +107,7 @@ test('isMicroVmCardAlive rejects stale ready + dead Unix socket files instead of
   // (simulating SIGKILL / cgroup teardown of a previous runner).
   const rfbSock = path.join(rt, 'rfb');
   const srv = net.createServer();
-  await new Promise((resolve) => srv.listen(rfbSock, resolve));
+  await new Promise((resolve, reject) => srv.once('error', reject).listen(rfbSock, resolve));
   // Close raw fd without net.Server auto-unlinking by spawning or using close + recreating dead socket?
   // Note: Node net.Server.close() unlinks Unix sockets; simulate dead socket via python AF_UNIX bind without unlink!
   await new Promise((resolve) => srv.close(resolve));
@@ -138,7 +141,7 @@ test('computer-card-viewer bridge streams 5.5 MiB RFB burst losslessly with back
   const tmpXdg = makeTmp('teharness-rfb-bridge-');
   t.after(() => fs.rmSync(tmpXdg, { recursive: true, force: true }));
   const busSrv = net.createServer();
-  await new Promise((resolve) => busSrv.listen(path.join(tmpXdg, 'bus'), resolve));
+  await new Promise((resolve, reject) => busSrv.once('error', reject).listen(path.join(tmpXdg, 'bus'), resolve));
   t.after(() => { try { busSrv.close(); } catch {} });
 
   const cardId = 'd'.repeat(32);
@@ -181,7 +184,7 @@ test('computer-card-viewer bridge streams 5.5 MiB RFB burst losslessly with back
     };
     pump();
   });
-  await new Promise((resolve) => mockVnc.listen(rfbPath, resolve));
+  await new Promise((resolve, reject) => mockVnc.once('error', reject).listen(rfbPath, resolve));
   t.after(() => { try { mockVnc.close(); } catch {} });
 
   const viewer = createViewer({
