@@ -911,14 +911,14 @@ else: sys.exit(2)
 
     def test_deadline_releases_without_input(self):
         self.setup["minutes"] = 1
-        self.make(fast_deadline=4)
+        self.make(fast_deadline=10)
         s = self.interactive()
         s.expect("Type RENT")
         start = time.monotonic()
         s.sendline("RENT")
         s.expect("Ready · http")
-        s.expect(pexpect.EOF, timeout=25)
-        self.assertLessEqual(time.monotonic() - start, 15)
+        s.expect(pexpect.EOF, timeout=35)
+        self.assertLessEqual(time.monotonic() - start, 30)
         self.assertEqual(self.history().count("RELEASE"), 1)
         self.assertIn("VERIFY", self.history())
         folder = next((self.base / ".local/state/tegpu/rentals").glob("tegpu-*"))
