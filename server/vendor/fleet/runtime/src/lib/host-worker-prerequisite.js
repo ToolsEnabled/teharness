@@ -23,6 +23,20 @@ function requireHostWorkerNative({ spawnSyncImpl = spawnSync } = {}) {
     throw Object.assign(new Error('Windows host workers require private NTFS state and a working native Job Object backend.'),
       { code: 'WINDOWS_PROCESS_NATIVE_UNAVAILABLE', retryable: false });
   }
+  if (process.platform === 'darwin') {
+    try {
+      const probe = spawnSyncImpl('/bin/ps', ['-p', String(process.pid), '-o', 'pid='], {
+        env: { LC_ALL: 'C', PATH: '/bin:/usr/bin' },
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], shell: false,
+        timeout: 5000, maxBuffer: 4096,
+      });
+      if (!probe.error && probe.status === 0 && !probe.signal && String(probe.stdout || '').trim() === String(process.pid)) {
+        return Object.freeze({ backend: 'darwin-process-group-v1' });
+      }
+    } catch { /* Native failures do not admit an uncontained provider. */ }
+    throw Object.assign(new Error('macOS host workers require /bin/ps process-group inspection support.'),
+      { code: 'DARWIN_PROCESS_NATIVE_UNAVAILABLE', retryable: false });
+  }
   let result;
   try {
     result = spawnSyncImpl('/usr/bin/python3', ['-I', '-S', '-B',

@@ -516,6 +516,34 @@ function spawnHidden(command, args = [], options = {}) {
     return child;
   }
 
+  if (containProcessTree && process.platform === 'darwin') {
+    if (Object.keys(credentialEnvironment).length > 0) {
+      throw new HiddenSpawnError(
+        'HIDDEN_SPAWN_CONTAINMENT_CREDENTIALS_REFUSED',
+        'A contained hidden child cannot use the post-scrub credential channel',
+      );
+    }
+    const containedCwd = path.resolve(rest.cwd || process.cwd());
+    const containedEnv = launchEnvironment(childEnv, { context: 'hidden child process' });
+    beforeRootSpawn?.();
+    const child = nodeSpawn(invocation.command, invocation.args, {
+      ...rest,
+      cwd: containedCwd,
+      detached: true,
+      env: containedEnv,
+      shell: false,
+      windowsHide: true,
+    });
+    attachProcessGroup(child);
+    Object.defineProperty(child, 'jobClosed', {
+      value: new Promise(resolve => {
+        child.once('close', () => resolve(Object.freeze({ backend: 'darwin-process-group-v1', failure: null })));
+      }),
+    });
+    rootLaunch?.spawned(child);
+    return child;
+  }
+
   // No containment wrapper on this path. The same check runs immediately before
   // the direct root, after resolution and environment preparation, not earlier.
   // Keep the scrub and the explicitly validated credential overlay together;

@@ -1,5 +1,6 @@
 'use strict';
 // Host observation only: no admission, provider/account selection, or subprocesses.
+const { execFileSync } = require('node:child_process');
 const os = require('node:os');
 const fs = require('node:fs');
 const { performance } = require('node:perf_hooks');
@@ -63,14 +64,20 @@ function cpuDelta(first, last, windowMs) {
     ioWaitPercent: wait === null ? null : round(wait / total), logicalProcessors: last.cores,
     windowMs, source: last.source, reason: null };
 }
-function memorySnapshot({ platform = process.platform, free = os.freemem, total = os.totalmem, read = boundedRead } = {}) {
+function memorySnapshot({ platform = process.platform, free = os.freemem, total = os.totalmem, read = boundedRead, execute = execFileSync } = {}) {
+  const capacity = total();
   let available = free(), source = 'node:os.freemem';
   if (platform === 'linux') {
     const match = /^MemAvailable:\s+(\d+) kB\s*$/m.exec(read('/proc/meminfo'));
     if (!match) throw Error('PHYSICAL_MEMORY_UNAVAILABLE');
     available = Number(match[1]) * 1024; source = 'linux:/proc/meminfo:MemAvailable';
+  } else if (platform === 'darwin' && free === os.freemem) {
+    const parsed = require('./customer-resource-sampler').readDarwinVmStat({ execute, totalBytes: capacity });
+    if (parsed && bytes(parsed.availableBytes)) {
+      available = parsed.availableBytes;
+      source = 'darwin:vm_stat';
+    }
   }
-  const capacity = total();
   if (!bytes(available) || !bytes(capacity) || capacity <= 0 || available > capacity) throw Error('PHYSICAL_MEMORY_INVALID');
   return { physicalAvailableBytes: available, physicalTotalBytes: capacity, source, reason: null,
     commit: { usedBytes: null, limitBytes: null, reason: 'NOT_MEASURED' } };

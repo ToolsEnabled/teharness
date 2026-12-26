@@ -168,6 +168,21 @@ test('ephemeral /tmp test hubs are blocked from writing to non-temp host Knowled
 
   // 5. Running under NODE_TEST_CONTEXT targeting a non-tmp host config MUST be blocked even with non-tmp stateDir
   assert.equal(isEphemeralTestTargetingHostStore({ stateDir: fakeProdState, configPath: fakeHostConfig, env: { NODE_TEST_CONTEXT: 'child' } }), true);
+
+  // 6. Non-existent stateDir beneath a symlinked tmpdir (e.g. macOS /var/folders -> /private/var/folders) MUST still match tmpdir
+  if (process.platform !== 'win32') {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'th-capture-sym-'));
+    try {
+      const realSub = path.join(base, 'real');
+      const linkSub = path.join(base, 'link');
+      fs.mkdirSync(realSub, { recursive: true });
+      fs.symlinkSync(realSub, linkSub);
+      const nonExistentThroughLink = path.join(linkSub, 'ephemeral-state-does-not-exist');
+      assert.equal(isEphemeralTestTargetingHostStore({ stateDir: nonExistentThroughLink, configPath: fakeHostConfig, env: {} }), true);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  }
 });
 
 test('isControlSlashCommand preserves /goal and /swarm operator directives while filtering control commands', () => {

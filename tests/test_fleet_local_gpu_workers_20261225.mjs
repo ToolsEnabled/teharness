@@ -470,3 +470,84 @@ test('4. End-to-end live Fleet V6 hub executes modelPolicy=local contract on moc
   }
   assert.notEqual(lastStatus?.status, 'failed', `worker failed: ${JSON.stringify(lastStatus)}`);
 });
+
+test('5. Darwin resource sampling (os.cpus + vm_stat) and process-group table admit & quiesce local-GPU workers on macOS', async () => {
+  const sampler = require(path.join(FLEET_LIB, 'customer-resource-sampler.js'));
+  const admission = require(path.join(FLEET_LIB, 'customer-resource-admission.js'));
+  const procGroup = require(path.join(FLEET_LIB, 'proc/process-group.js'));
+
+  // Simulate macOS vm_stat where os.freemem() is tiny (~2%) but inactive+purgeable+speculative is 8 GiB of 16 GiB.
+  const totalBytes = 16 * 1024 * 1024 * 1024;
+  const vmStatSample = [
+    'Mach Virtual Memory Statistics: (page size of 16384 bytes)',
+    'Pages free:                                20000.',
+    'Pages active:                             400000.',
+    'Pages inactive:                           420000.',
+    'Pages speculative:                         30000.',
+    'Pages throttled:                               0.',
+    'Pages wired down:                         120000.',
+    'Pages purgeable:                           54288.',
+  ].join('\n');
+  const parsedMem = sampler.parseDarwinVmStat(vmStatSample, totalBytes);
+  assert.ok(parsedMem && parsedMem.source === 'darwin:vm_stat');
+  assert.equal(parsedMem.availableBytes, (20000 + 420000 + 30000 + 54288) * 16384);
+
+  let clock = 1_000_000;
+  let tick = 0;
+  const fakeCpus = () => {
+    const base = tick * 500;
+    return [
+      { times: { user: 100 + base * 0.2, nice: 0, sys: 50 + base * 0.1, idle: 1000 + base * 0.7, irq: 0 } },
+      { times: { user: 100 + base * 0.2, nice: 0, sys: 50 + base * 0.1, idle: 1000 + base * 0.7, irq: 0 } },
+    ];
+  };
+  const fakeStatfs = () => ({ bsize: 4096, bavail: 20_000_000, blocks: 40_000_000 });
+  const sample = sampler.createGuestResourceSampler({
+    platform: 'darwin',
+    host: { hostname: 'macos-ci', platform: 'darwin', arch: 'arm64' },
+    now: () => clock,
+    cpus: fakeCpus,
+    freeMemory: () => 256 * 1024 * 1024, // 256 MiB raw freemem (would falsely trigger resource-pressure-memory!)
+    totalMemory: () => totalBytes,
+    readDarwinMemory: (tot) => sampler.parseDarwinVmStat(vmStatSample, tot),
+    statfs: fakeStatfs,
+  });
+
+  const first = sample();
+  assert.equal(first.memory.source, 'darwin:vm_stat');
+  assert.equal(first.memory.effectiveAvailableBytes, parsedMem.availableBytes);
+  clock += 500;
+  tick = 1;
+  const second = sample();
+  assert.equal(second.state, 'available', `expected darwin sample available, got ${JSON.stringify(second)}`);
+  assert.equal(second.cpu.source, 'node:os.cpus');
+  assert.equal(second.cpu.ioWaitPercent, 0);
+  const decision = admission.capacityDecision({ self: second, now: clock });
+  assert.equal(decision.admit, true, `expected darwin capacityDecision admit, got ${JSON.stringify(decision)}`);
+
+  // Verify Darwin ps table parser matches process-claim-lock darwin:<lstart> format and terminateProcessTree kills group + children
+  const fakePs = [
+    '  100    1  100 Ss   Sat Dec 26 13:45:01 2026',
+    '  200  100  200 S    Sat Dec 26 13:45:02 2026',
+    '  201  200  200 S    Sat Dec 26 13:45:03 2026',
+  ].join('\n');
+  const table = procGroup.readDarwinProcessTable({ execute: () => fakePs });
+  assert.equal(table.size, 3);
+  assert.deepEqual(table.get(200), {
+    pid: 200, ppid: 100, pgid: 200, state: 'S', startTime: 'darwin:Sat_Dec_26_13:45:02_2026',
+  });
+  const signalled = [];
+  let killed = false;
+  const result = await procGroup.terminateProcessTree(
+    { pid: 200, startTime: 'darwin:Sat_Dec_26_13:45:02_2026' },
+    {
+      graceMs: 200,
+      ownGroup: 100,
+      readTable: () => (killed ? new Map([[100, table.get(100)]]) : table),
+      kill: (target, sig) => { signalled.push([target, sig]); killed = true; },
+      sleep: async () => {},
+    },
+  );
+  assert.deepEqual(result.survivors, []);
+  assert.ok(signalled.some(([target, sig]) => target === -200 && sig === 'SIGTERM'), `expected -pgid SIGTERM, got ${JSON.stringify(signalled)}`);
+});
