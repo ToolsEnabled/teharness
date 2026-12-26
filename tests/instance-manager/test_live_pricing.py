@@ -6,7 +6,7 @@ for _p in (str(_IM_ROOT), str(_IM_ROOT / 'cli'), str(_im_Path(__file__).resolve(
     if _p not in _im_sys.path:
         _im_sys.path.insert(0, _p)
 import os
-os.environ["TEGPU_VAST"] = "0"  # Nebius-only checks; Vast rows are covered by test_vast_rows.py
+# Nebius-only checks isolate TEGPU_VAST="0" per-test in setUp(); Vast rows are covered by test_vast_rows.py.
 
 import contextlib
 import io
@@ -40,7 +40,23 @@ def entry(qty=1, state="DATA_STATE_FRESH", gpus=1):
     )
 
 
+def _isolate_nebius_only(case):
+    """Isolate Nebius-only pricing tests from cross-module TEGPU_VAST / cloud.PROFILE state during unittest discover."""
+    p_env = patch.dict(os.environ, {"TEGPU_VAST": "0"})
+    p_env.start()
+    case.addCleanup(p_env.stop)
+    p_vast = patch.object(cloud, "vast_enabled", return_value=False)
+    p_vast.start()
+    case.addCleanup(p_vast.stop)
+    prev_profile = cloud.PROFILE
+    cloud.PROFILE = None
+    case.addCleanup(setattr, cloud, "PROFILE", prev_profile)
+
+
 class ProviderQuote(unittest.TestCase):
+    def setUp(self):
+        _isolate_nebius_only(self)
+
     def provider(self, skip=None):
         calls = []
 
