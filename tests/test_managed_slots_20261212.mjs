@@ -85,7 +85,7 @@ test('only active profile usage and one matched recent GPU produce a Colab quote
 });
 
 async function fixture(t, profile = null, options = {}) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'instances-hub-test-'));
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'instances-hub-test-')));
   const managed = path.join(home, 'managed.json');
   const runner = path.join(home, 'runner');
   const managerPath = path.join(home, 'te-instance-manager');
@@ -321,7 +321,7 @@ test('Managed leads discover the real ToolsEngine and read workspace files with 
 });
 
 test('A second operator engine coexists with ToolsEngine and respects workspace and individual exclusions', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-catalog-'));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'slot-catalog-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'operator.json');
   const example = { command: process.execPath, args: [cli, 'connector', 'toolsengine', dir, '--no-browser'] };
@@ -371,7 +371,7 @@ function samplePeer(root) {
 }
 
 test('Optional tool sets honor connector exclusions, read-only mode and discovery pagination', async (t) => {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'extra-connector-'));
+  const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'extra-connector-')));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   fs.writeFileSync(path.join(cwd, 'example.txt'), 'fixture');
   const nativePath = samplePeer(cwd);
@@ -408,7 +408,7 @@ test('Optional tool sets honor connector exclusions, read-only mode and discover
 });
 
 test('GPU lead /tools stays per lead, preserves normal MCPs and reports loss of an optional tool set', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-tools-'));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'slot-tools-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const nativePath = samplePeer(dir);
   const hub = await fixture(t, null, { enableFleetHub: false, attachConnectors: true, teSoloNative: nativePath });
@@ -970,7 +970,7 @@ console.log(JSON.stringify({ ok: true, instances: [] }));
 });
 
 test('ToolBuilder creates a preset and /tools completes and applies it to one lead', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'preset-flow-'));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'preset-flow-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const hub = await fixture(t, null, { enableFleetHub: false, toolBuilderPrimaryDir: path.join(dir, 'presets'),
     toolBuilderCompatDir: path.join(dir, 'compat') });
