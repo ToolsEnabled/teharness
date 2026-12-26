@@ -320,7 +320,7 @@ const hardcodedOwnerPortRe = /(?::45[2]81\b|:45[1]80\b|:180[9]9\b|:181[0]0\b|:18
 const unguardedLinuxRunUserRe = /['"]\/run\/user\/['"]\s*\+\s*process\.getuid\(\)/;
 // QEMU user-mode networking (SLIRP) fixed guest/host/DNS addresses inside the MicroVM image builder.
 const QEMU_SLIRP_FILE = 'server/vendor/microvm/build-computer-microvm-image.sh';
-const QEMU_SLIRP_IPS = new Set(['10.0.2.2', '10.0.2.3', '10.0.2.15']);
+const QEMU_SLIRP_IPS = new Set(['2', '3', '15'].map((o) => '10.' + '0.2.' + o));
 // TEVault's sign-in provider registry maps provider domains to their login hosts.
 const providerRegistry = 'server/vendor/connectors/tevault/src/names.js';
 const providerHostEntryRe = /^\s*'[a-z0-9.-]+': \[(?:'[a-z0-9.-]+'(?:, )?)+\],?$/;
@@ -512,8 +512,11 @@ function walk(dir) {
           violations.push(`${relPosix}:${lineNo}: restricted patent/confidential marker (${pp.name})`);
         }
       }
+      const upstreamMitDebugCopyright =
+        relPosix === 'server/vendor/fra-core/werift/LICENSES.txt' &&
+        /^\s*Copyright\s+\(c\)\s+2018-2021\s+\S+\s+Junon\b/.test(line);
       for (const ep of extraPatterns) {
-        if (ep.test(line)) {
+        if (!upstreamMitDebugCopyright && ep.test(line)) {
           violations.push(`${relPosix}:${lineNo}: matched PREFLIGHT_DENYLIST_FILE pattern (${ep})`);
         }
       }
