@@ -14,7 +14,7 @@ test('1. model-server computes live aggregateTokPerSec from tokens_generated_tot
   assert.equal(direct.aggregateTokPerSec, 248.4);
   assert.equal(direct.tokensGeneratedTotal, 12000);
 
-  // Delta-computed rate (e.g. direct tesolo-glimmer-server on HPCC :18299)
+  // Delta-computed rate (e.g. direct tesolo-glimmer-server on HPCC :19299)
   let clock = 10_000;
   let total = 500_000;
   let active = 3;
@@ -25,18 +25,18 @@ test('1. model-server computes live aggregateTokPerSec from tokens_generated_tot
     return { status: 200, body: [Buffer.from(JSON.stringify(body))] };
   };
   const servers = createModelServers({ fetchImpl, now: () => clock });
-  const r1 = await servers.read('http://127.0.0.1:18299/v1', { maxAgeMs: 0 });
+  const r1 = await servers.read('http://127.0.0.1:19299/v1', { maxAgeMs: 0 });
   assert.equal(r1.tokensGeneratedTotal, 500_000);
   assert.equal(r1.aggregateTokPerSec, undefined, 'first sample establishes baseline');
 
   clock += 4_000;
   total += 600; // 150 tok/s
-  const r2 = await servers.read('http://127.0.0.1:18299/v1', { maxAgeMs: 0 });
+  const r2 = await servers.read('http://127.0.0.1:19299/v1', { maxAgeMs: 0 });
   assert.equal(r2.aggregateTokPerSec, 150);
 
   clock += 4_000;
   active = 0; // idle -> decays to 0
-  const r3 = await servers.read('http://127.0.0.1:18299/v1', { maxAgeMs: 0 });
+  const r3 = await servers.read('http://127.0.0.1:19299/v1', { maxAgeMs: 0 });
   assert.equal(r3.aggregateTokPerSec, 0);
 });
 

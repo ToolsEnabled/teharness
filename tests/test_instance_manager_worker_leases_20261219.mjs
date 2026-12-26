@@ -17,8 +17,8 @@ const runnerStatus = {
     target: 'desktop',
     active: true,
     healthy: true,
-    port: 18100,
-    endpoint_url: 'http://127.0.0.1:18100/v1',
+    port: 19100,
+    endpoint_url: 'http://127.0.0.1:19100/v1',
     instance_slots: 8,
     bound_window_count: 2,
     bound_windows: [

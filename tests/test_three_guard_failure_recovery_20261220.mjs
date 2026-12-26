@@ -57,7 +57,7 @@ function sseBody(chunks) {
 
 function makeConnRefusedError() {
   return Object.assign(new TypeError('fetch failed'), {
-    cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:18100'), { code: 'ECONNREFUSED' }),
+    cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:19100'), { code: 'ECONNREFUSED' }),
   });
 }
 
@@ -143,7 +143,7 @@ test('Guard 1: local-model transport retry rides out multi-attempt ECONNREFUSED 
 
   const res = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
     model: 'fixture-model',
     prompt: 'Continue work',
     cwd: dir,
@@ -163,7 +163,7 @@ test('Guard 1: local-model transport retry rides out multi-attempt ECONNREFUSED 
 
   const failed = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
     model: 'fixture-model',
     prompt: 'Continue work',
     cwd: dir,
@@ -185,7 +185,7 @@ test('Guard 1: transport retry sleep cancels immediately on abort and retries pr
   const t0 = Date.now();
   const abortedRes = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
     model: 'fixture-model',
     prompt: 'Abort me',
     cwd: dir,
@@ -206,7 +206,7 @@ test('Guard 1: transport retry sleep cancels immediately on abort and retries pr
   let streamCalls = 0;
   const streamRes = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
     model: 'fixture-model',
     prompt: 'Stream disconnect test',
     cwd: dir,
@@ -260,7 +260,7 @@ test('Guard 2A: hub automatically restarts a lead turn after Guard 1 exhausts tr
     transportRetryDelaysMs: [5],
     transientTurnRetryDelaysMs: [60, 120],
   });
-  const cpId = await addLocalProvider(hub, { baseUrl: 'http://127.0.0.1:18100/v1' });
+  const cpId = await addLocalProvider(hub, { baseUrl: 'http://127.0.0.1:19100/v1' });
   const leadId = await createCustomLead(hub, { customProviderId: cpId, workspace: dir });
 
   const sent = await hub.api(`/api/leads/${leadId}/message`, { text: 'Run task after boot', mode: 'ACT' });
@@ -322,7 +322,7 @@ test('Guard 2B: active harness /goal resumes cleanly after an interposed non-goa
   };
 
   const hub = await openHub(t, dir, { fetchImpl: gatedFetch, transportRetryDelaysMs: [5] });
-  const cpId = await addLocalProvider(hub, { baseUrl: 'http://127.0.0.1:18100/v1' });
+  const cpId = await addLocalProvider(hub, { baseUrl: 'http://127.0.0.1:19100/v1' });
   const leadId = await createCustomLead(hub, { customProviderId: cpId, workspace: dir });
 
   const g = await hub.api(`/api/leads/${leadId}/goal`, { command: '/goal --harness Keep pushing until done' });
@@ -445,7 +445,7 @@ test('Guard 3C: unhealed lead failure immediately wakes and launches Doctor esca
   });
 
   await hub.api('/api/doctor/policy', { enabled: true, autoHeal: true, autoEscalate: false, autoEscalateOnLeadFailure: true, watchdogIntervalMs: 120_000 });
-  const cpId = await addLocalProvider(hub, { baseUrl: 'http://127.0.0.1:18100/v1' });
+  const cpId = await addLocalProvider(hub, { baseUrl: 'http://127.0.0.1:19100/v1' });
   const leadId = await createCustomLead(hub, { name: 'FailingLead', customProviderId: cpId, workspace: dir });
 
   const sent = await hub.api(`/api/leads/${leadId}/message`, { text: 'Trigger unrecoverable 500', mode: 'ACT' });

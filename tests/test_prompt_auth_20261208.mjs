@@ -164,16 +164,16 @@ test('1. Canonical HMAC-SHA256[:24] vectors, header serialization, and validatio
 });
 
 test('2. Loopback URL gating, zero seed exposure, and atomic 0600 registry persistence', async () => {
-  assert.equal(isLoopbackBaseUrl('http://127.0.0.1:18100/v1'), true);
+  assert.equal(isLoopbackBaseUrl('http://127.0.0.1:19100/v1'), true);
   assert.equal(isLoopbackBaseUrl('http://localhost:11434/v1'), true);
   assert.equal(isLoopbackBaseUrl('http://[::1]:8080/v1'), true);
   assert.equal(isLoopbackBaseUrl('https://127.0.0.1:8443/v1'), true);
   assert.equal(isLoopbackBaseUrl('https://api.example.test/v1'), false);
-  assert.equal(isLoopbackBaseUrl('http://192.168.1.50:8080/v1'), false);
+  assert.equal(isLoopbackBaseUrl('http://198.51.100.50:8080/v1'), false);
   assert.equal(isLoopbackBaseUrl('file:///etc/passwd'), false);
   assert.equal(isLoopbackBaseUrl(''), false);
 
-  assert.equal(resolveAuthSessionUrl('http://127.0.0.1:18100/v1/chat/completions'), 'http://127.0.0.1:18100/v1/auth/session');
+  assert.equal(resolveAuthSessionUrl('http://127.0.0.1:19100/v1/chat/completions'), 'http://127.0.0.1:19100/v1/auth/session');
 
   const tmpDir = makeTmpDir();
   const regPath = path.join(tmpDir, 'nested', 'sessions.json');

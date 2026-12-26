@@ -48,7 +48,7 @@ test('2. provisionAgyHooks refuses to downgrade installed live release hook to a
         matcher: 'call_mcp_tool',
         hooks: [{
           type: 'command',
-          command: "'/usr/local/bin/node' '/opt/demo/.local/share/teharness-live/current/server/vendor/fleet/runtime/tools/contract-preflight.js' --mode hook --provider agy",
+          command: "'/usr/local/bin/node' '/opt/demo/.local/share/teharness/releases/current/server/vendor/fleet/runtime/tools/contract-preflight.js' --mode hook --provider agy",
           timeout: 15,
         }],
       }],
@@ -60,7 +60,7 @@ test('2. provisionAgyHooks refuses to downgrade installed live release hook to a
         matcher: 'call_mcp_tool',
         hooks: [{
           type: 'command',
-          command: "'/usr/local/bin/node' '/opt/demo/Work/teharness-staging-example/tree/server/vendor/fleet/runtime/tools/contract-preflight.js' --mode hook --provider agy",
+          command: "'/usr/local/bin/node' '/opt/demo/Work/teharness-dev-example/tree/server/vendor/fleet/runtime/tools/contract-preflight.js' --mode hook --provider agy",
           timeout: 15,
         }],
       }],

@@ -76,8 +76,8 @@ test('the Instance Manager is opened with the TEHarness theme and a theme file b
   await tui.handleSlashCommand('/im');
   assert.equal(spawned.length, 1);
   const { env, args } = spawned[0];
-  assert.equal(env.HERMES_TUI_THEME, 'light');
-  assert.equal(env.HERMES_TUI_LIGHT, '1');
+  assert.equal(env.TEHARNESS_THEME, 'light');
+  assert.equal(env.TE_FORCE_TEHARNESS_THEME, '1');
   const resultFile = args[args.indexOf('--result-file') + 1];
   assert.equal(env.TE_IM_THEME_FILE, path.join(path.dirname(resultFile), 'theme'));
   assert.ok(env.TE_IM_THEME_FILE.startsWith(dir + path.sep), 'theme file lives in the session folder, not a stale outside path');
@@ -129,7 +129,7 @@ test('when the theme file cannot be written the Instance Manager still opens wit
   setTheme('light');
   await tui.handleSlashCommand('/im');
   assert.equal(spawned.length, 1);
-  assert.equal(spawned[0].env.HERMES_TUI_THEME, 'light');
+  assert.equal(spawned[0].env.TEHARNESS_THEME, 'light');
   assert.equal('TE_IM_THEME_FILE' in spawned[0].env, false, 'no path is passed that the Instance Manager could not read');
   setTheme('dark');
   assert.equal(tui.ui.view, 'instances');

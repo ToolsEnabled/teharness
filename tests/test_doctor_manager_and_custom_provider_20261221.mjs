@@ -29,7 +29,7 @@ test('Doctor selects custom/local provider in full repair mode without falling b
   const state = { leads: [], execMode: 'live-cli' };
   const calls = [];
   const customProviders = [
-    { id: 'local-qwen', label: 'Local Model', protocol: 'openai', baseUrl: 'http://127.0.0.1:18100/v1', model: 'local-35b', models: ['local-35b', 'local-alt'], enabled: true },
+    { id: 'local-qwen', label: 'Local Model', protocol: 'openai', baseUrl: 'http://127.0.0.1:19100/v1', model: 'local-35b', models: ['local-35b', 'local-alt'], enabled: true },
   ];
   const engine = createDoctorEngine({
     getState: () => state,
@@ -77,7 +77,7 @@ test('Custom doctor CRUD, fault->repair->recheck cycle, and persistence across r
   let fixed = false;
   const agentCalls = [];
   const customProviders = [
-    { id: 'local-doc', label: 'Local Doc', protocol: 'openai', baseUrl: 'http://127.0.0.1:18100/v1', model: 'doc-35b', enabled: true },
+    { id: 'local-doc', label: 'Local Doc', protocol: 'openai', baseUrl: 'http://127.0.0.1:19100/v1', model: 'doc-35b', enabled: true },
   ];
   const makeEngine = () => createDoctorEngine({
     getState: () => state,

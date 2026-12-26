@@ -173,7 +173,7 @@ test('hub records who changed Fleet and Ask/Work, keeps one Fleet field per lead
 });
 
 test('source guards: exhausted vendors fail over in Alt+A order, stale Connect sessions recover on the same vendor first, and a goal needs confirmation', () => {
-  // Per teharness-release:D14 & teharness-fleet-routing:D13, cross-vendor fallback when all eligible
+  // Per vendor-neutral fallback policy, cross-vendor fallback when all eligible
   // accounts of the chosen vendor are exhausted remains intact across local and Connect.
   assert.match(serverSource, /providers: availableSubscriptionVendors\(computerId\),/);
   assert.match(serverSource, /const fallbackPool = vendorPriorityOrder\(\)\s*\.filter\(\(p\) => p && p !== lead\.provider && supportedConnectProviders\.has\(p\)\);/);

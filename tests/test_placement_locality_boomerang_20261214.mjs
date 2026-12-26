@@ -31,15 +31,15 @@ const LIN_DEV = 'device-' + 'b2'.repeat(12);
 
 test('1. classifyTaskLocality & computeLocalityPenalty distinguish POSIX/repo-bound work, warm mirrors, and Linux VM peers', () => {
   const descriptors = [
-    { computerId: 'local', fleetId: 'local', folder: '/home/dev/Work', platform: 'linux' },
-    { computerId: WIN_PAIR, fleetId: WIN_DEV, folder: 'C:\\Users\\dev\\Work', platform: 'win32' },
-    { computerId: LIN_PAIR, fleetId: LIN_DEV, folder: '/home/dev/Work', platform: 'linux' },
+    { computerId: 'local', fleetId: 'local', folder: '/home/user/Work', platform: 'linux' },
+    { computerId: WIN_PAIR, fleetId: WIN_DEV, folder: 'C:\\Users\\user\\Work', platform: 'win32' },
+    { computerId: LIN_PAIR, fleetId: LIN_DEV, folder: '/home/user/Work', platform: 'linux' },
   ];
 
   // POSIX + repo-bound task referencing Linux repo subfolder + bwrap/systemd
   const posixLoc = classifyTaskLocality({
-    folder: '/home/dev/Work/my-service',
-    objective: 'Run bwrap sandbox checks and ./scripts/verify.sh in /home/dev/Work/my-service',
+    folder: '/home/user/Work/my-service',
+    objective: 'Run bwrap sandbox checks and ./scripts/verify.sh in /home/user/Work/my-service',
     mirrorRepo: { enabled: true, repository: 'acme/private-mirror', verified: { private: true } },
     localComputerId: 'local',
     localPlatform: 'linux',
@@ -165,15 +165,15 @@ test('3. Boomerang pressure tracker + selectAutoLeadComputer stops piling Linux 
   const bareWinLead = selectAutoLeadComputer({
     mode: 'auto',
     primaryComputerId: 'local',
-    folder: '/home/dev/Work/linux-repo',
-    objective: 'Run pytest and bwrap checks in /home/dev/Work/linux-repo',
+    folder: '/home/user/Work/linux-repo',
+    objective: 'Run pytest and bwrap checks in /home/user/Work/linux-repo',
     boomerangPressure: snap,
     localComputerId: 'local',
     localPlatform: 'linux',
     candidates: [
-      { id: 'local', platform: 'linux', cpuPercent: 60, cores: 16, activeSlots: 3, workingLeads: 3, folder: '/home/dev/Work', allowed: true, reachable: true, supportsProvider: true, admission: { ok: true } },
-      { id: LIN_PAIR, platform: 'linux', cpuPercent: 25, cores: 16, activeSlots: 1, workingLeads: 1, folder: '/home/dev/Work', mirrorReady: true, allowed: true, reachable: true, supportsProvider: true, admission: { ok: true } },
-      { id: WIN_PAIR, platform: 'win32', cpuPercent: 1, cores: 12, activeSlots: 0, workingLeads: 0, folder: 'C:\\Users\\dev\\Work', mirrorReady: false, linuxRuntimeReady: false, allowed: true, reachable: true, supportsProvider: true, admission: { ok: true } },
+      { id: 'local', platform: 'linux', cpuPercent: 60, cores: 16, activeSlots: 3, workingLeads: 3, folder: '/home/user/Work', allowed: true, reachable: true, supportsProvider: true, admission: { ok: true } },
+      { id: LIN_PAIR, platform: 'linux', cpuPercent: 25, cores: 16, activeSlots: 1, workingLeads: 1, folder: '/home/user/Work', mirrorReady: true, allowed: true, reachable: true, supportsProvider: true, admission: { ok: true } },
+      { id: WIN_PAIR, platform: 'win32', cpuPercent: 1, cores: 12, activeSlots: 0, workingLeads: 0, folder: 'C:\\Users\\user\\Work', mirrorReady: false, linuxRuntimeReady: false, allowed: true, reachable: true, supportsProvider: true, admission: { ok: true } },
     ],
   });
   // Because local has boomerang pressure (+45 CPU, +13 slots) AND bare Windows has +95 locality penalty, Linux peer wins!
@@ -183,15 +183,15 @@ test('3. Boomerang pressure tracker + selectAutoLeadComputer stops piling Linux 
   const vmWinLead = selectAutoLeadComputer({
     mode: 'auto',
     primaryComputerId: 'local',
-    folder: '/home/dev/Work/linux-repo',
-    objective: 'Run pytest and bwrap checks in /home/dev/Work/linux-repo',
+    folder: '/home/user/Work/linux-repo',
+    objective: 'Run pytest and bwrap checks in /home/user/Work/linux-repo',
     boomerangPressure: snap,
     localComputerId: 'local',
     localPlatform: 'linux',
     candidates: [
-      { id: 'local', platform: 'linux', cpuPercent: 60, cores: 16, activeSlots: 3, workingLeads: 3, folder: '/home/dev/Work', allowed: true, reachable: true, supportsProvider: true, admission: { ok: true } },
-      { id: LIN_PAIR, platform: 'linux', cpuPercent: 50, cores: 8, activeSlots: 2, workingLeads: 2, folder: '/home/dev/Work', mirrorReady: true, allowed: true, reachable: true, supportsProvider: true, admission: { ok: true } },
-      { id: WIN_PAIR, platform: 'win32', cpuPercent: 2, cores: 16, activeSlots: 0, workingLeads: 0, folder: 'C:\\Users\\dev\\Work', mirrorReady: true, capabilities: { linuxRuntime: 'wsl2', linuxRuntimeReady: true, mirrorWorktrees: true }, allowed: true, reachable: true, supportsProvider: true, admission: { ok: true } },
+      { id: 'local', platform: 'linux', cpuPercent: 60, cores: 16, activeSlots: 3, workingLeads: 3, folder: '/home/user/Work', allowed: true, reachable: true, supportsProvider: true, admission: { ok: true } },
+      { id: LIN_PAIR, platform: 'linux', cpuPercent: 50, cores: 8, activeSlots: 2, workingLeads: 2, folder: '/home/user/Work', mirrorReady: true, allowed: true, reachable: true, supportsProvider: true, admission: { ok: true } },
+      { id: WIN_PAIR, platform: 'win32', cpuPercent: 2, cores: 16, activeSlots: 0, workingLeads: 0, folder: 'C:\\Users\\user\\Work', mirrorReady: true, capabilities: { linuxRuntime: 'wsl2', linuxRuntimeReady: true, mirrorWorktrees: true }, allowed: true, reachable: true, supportsProvider: true, admission: { ok: true } },
     ],
   });
   assert.equal(vmWinLead.computerId, WIN_PAIR);
@@ -222,12 +222,12 @@ test('4. selectAutoWorkerComputer routes POSIX work onto Windows+WSL2+mirror as 
   const mirrorRepo = { enabled: true, repository: 'acme/private-mirror', verified: { private: true } };
 
   const runCase = (winCaps) => selectAutoWorkerComputer({
-    lead: { id: 'lead-1', workspaceId: 'ws-1', workspace: '/home/dev/Work' },
+    lead: { id: 'lead-1', workspaceId: 'ws-1', workspace: '/home/user/Work' },
     objective: 'Run ./scripts/check.sh and verify bwrap isolation',
-    requestedFolder: '/home/dev/Work/core-service',
+    requestedFolder: '/home/user/Work/core-service',
     localComputerId: 'hub-linux',
     localPlatform: 'linux',
-    localFolder: '/home/dev/Work',
+    localFolder: '/home/user/Work',
     mirrorRepo,
     nowMs,
     fleetDevices: [
@@ -236,7 +236,7 @@ test('4. selectAutoWorkerComputer routes POSIX work onto Windows+WSL2+mirror as 
         connectedPairId: WIN_PAIR,
         label: 'Workstation-Win',
         platform: 'win32',
-        folder: 'C:\\Users\\dev\\Work',
+        folder: 'C:\\Users\\user\\Work',
         status: 'connected',
         allowWorkers: true,
         policyAllowWorkers: true,
@@ -261,7 +261,7 @@ test('4. selectAutoWorkerComputer routes POSIX work onto Windows+WSL2+mirror as 
           name: 'Workstation-Win',
           transport: 'ToolsEnabled Connect',
           platform: 'win32',
-          folder: 'C:\\Users\\dev\\Work',
+          folder: 'C:\\Users\\user\\Work',
           status: 'connected',
           allowWorkers: true,
           workAllowed: true,
@@ -315,7 +315,7 @@ test('5. connected-computers probe propagates capabilities and execConnectBroker
                 state: 'connected',
                 allowWorkers: true,
                 workAllowed: true,
-                folder: 'C:\\Users\\dev\\Work',
+                folder: 'C:\\Users\\user\\Work',
               }],
             },
           }),

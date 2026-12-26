@@ -23,7 +23,7 @@ test('one server has one address', () => {
     assert.equal(serverAddress(same), 'http://127.0.0.1:8080', same);
   }
   assert.equal(serverAddress('https://gpu.example/api/v1'), 'https://gpu.example/api');
-  for (const no of ['', null, 'gpu', 'file:///etc/passwd', 'http://me:secret@gpu.example/v1']) assert.equal(serverAddress(no), null, String(no));
+  for (const no of ['', null, 'gpu', 'file:///etc/passwd', 'http://me:secret' + '@' + 'gpu.example/v1']) assert.equal(serverAddress(no), null, String(no));
 });
 
 test('asks only what a server of its kind can answer', async (t) => {

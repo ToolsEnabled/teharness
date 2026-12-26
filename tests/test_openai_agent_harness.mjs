@@ -5,7 +5,7 @@
  *      with reasoning_content, chunked tool_calls, usage aggregation, list_dir, glob_files, grep_search, portalFence
  *   2. READ mode strict omission from tools[] and hard-blocking of write_file / edit_file / run_command
  *   3. Anthropic Messages API SSE multi-step thinking + tool_use / tool_result loop
- *   4. Real stdio JSON-RPC 2.0 MCP client (NDJSON + Content-Length framing, operatorMcp dot-access filtering,
+ *   4. Real stdio JSON-RPC 2.0 MCP client (NDJSON + Content-Length framing, operatorMcp TEHARNESS_EXCLUDED_MCPS filtering,
  *      mcp_list_tools + mcp_call_tool round-trip, clean process teardown)
  *   5. Mid-loop AbortController cancellation
  *   6. Graceful HTTP 400 fallback when upstream endpoint rejects `tools`
@@ -454,7 +454,7 @@ test('Anthropic SSE multi-step loop handles thinking_delta, tool_use, tool_resul
   assert.equal(step2LastMsg.content[0].tool_use_id, 'toolu_1');
 });
 
-test('real stdio MCP round-trip (NDJSON + Content-Length), dot-access filtering, and clean process teardown', async (t) => {
+test('real stdio MCP round-trip (NDJSON + Content-Length), TEHARNESS_EXCLUDED_MCPS filtering, and clean process teardown', async (t) => {
   const workDir = makeTempDir('teharness-oai-mcp-');
   t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
 
@@ -468,20 +468,20 @@ test('real stdio MCP round-trip (NDJSON + Content-Length), dot-access filtering,
     mcpServers: {
       demo_ndjson: { command: process.execPath, args: [ndjsonScript] },
       demo_cl: { command: process.execPath, args: [clScript] },
-      'dot-access': { command: process.execPath, args: [ndjsonScript] },
+      'private-local-mcp': { command: process.execPath, args: [ndjsonScript] },
     },
   }), 'utf8');
 
-  // Verify dot-access and TEHARNESS_EXCLUDED_MCPS are filtered out by operatorMcp()
+  // Verify TEHARNESS_EXCLUDED_MCPS entries are filtered out by operatorMcp()
   const excludedClient = createMcpToolClient({
     mcpConfigFile: mcpCfgPath,
     cwd: workDir,
-    env: cleanTestEnv({ TEHARNESS_EXCLUDED_MCPS: 'demo_cl' }),
+    env: cleanTestEnv({ TEHARNESS_EXCLUDED_MCPS: 'demo_cl,private-local-mcp' }),
   });
   assert.deepEqual(excludedClient.listServers(), ['demo_ndjson']);
   await excludedClient.close();
 
-  const directClient = createMcpToolClient({ mcpConfigFile: mcpCfgPath, cwd: workDir, env: cleanTestEnv() });
+  const directClient = createMcpToolClient({ mcpConfigFile: mcpCfgPath, cwd: workDir, env: cleanTestEnv({ TEHARNESS_EXCLUDED_MCPS: 'private-local-mcp' }) });
   assert.deepEqual(directClient.listServers().sort(), ['demo_cl', 'demo_ndjson']);
   const clTools = await directClient.listTools({ server: 'demo_cl' });
   assert.equal(clTools.ok, true);
@@ -549,14 +549,14 @@ test('real stdio MCP round-trip (NDJSON + Content-Length), dot-access filtering,
     prompt: 'Look up beta via MCP.',
     cwd: workDir,
     mode: 'READ',
-    env: cleanTestEnv(),
+    env: cleanTestEnv({ TEHARNESS_EXCLUDED_MCPS: 'private-local-mcp' }),
     mcpConfigFile: mcpCfgPath,
   });
 
   assert.equal(turnRes.ok, true);
   assert.ok(turnRes.text.includes('VAL-BETA'));
   assert.ok(requests[0].messages[0].content.includes('demo_ndjson'));
-  assert.equal(requests[0].messages[0].content.includes('dot-access'), false);
+  assert.equal(requests[0].messages[0].content.includes('private-local-mcp'), false);
 
   // Confirm turn teardown stopped demo_ndjson subprocess cleanly
   const ndPid = Number(fs.readFileSync(pidFileNdjson, 'utf8').trim());
@@ -941,7 +941,7 @@ test('runTesoloTurn forwards X-TE-Effort and X-TE-Depth headers cleanly', async 
   const seenHeaders = [];
   const res = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
     model: 'community-model',
     prompt: 'hello',
     mode: 'READ',
@@ -965,7 +965,7 @@ test('runTesoloTurn forwards X-TE-Effort and X-TE-Depth headers cleanly', async 
   const seenAuto = [];
   await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
     model: 'community-model',
     prompt: 'hello',
     mode: 'READ',
@@ -992,7 +992,7 @@ test('runTesoloTurn seamlessly auto-continues across finish_reason=length withou
   let callNum = 0;
   const res = await runTesoloTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18100/v1',
+    baseUrl: 'http://127.0.0.1:19100/v1',
     model: 'local-gpu-model',
     prompt: 'Build multi-lane module',
     cwd: workDir,

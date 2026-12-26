@@ -1,4 +1,4 @@
-// One Instance Manager (tegpu-business:D126, owner 2026-12-20): the terminal `instance-manager` and TEHarness
+// One Instance Manager (unified Instance Manager): the terminal `instance-manager` and TEHarness
 // are two windows onto the same Instance Manager and runtime. TEHarness embeds the shared manager
 // (`te-instance-manager pick --for teharness`) INSIDE its Instances tab via a POSIX PTY (never suspending
 // or leaving TEHarness), connects its lead to the GPU chosen there, sees all 8 Colab slots, races the
@@ -16,20 +16,20 @@ import {
   COLAB_SLOTS, ALL_GPU_SLOTS, normalizeColabSlot, normalizeRunnerSlots, colabSlotUrl, findReusableSlotForTarget,
 } from '../server/lib/model-instances.mjs';
 
-test('hub sees all 8 Colab slots of the shared runtime (slot n on :18109+n)', () => {
+test('hub sees all 8 Colab slots of the shared runtime (slot n on :19109+n)', () => {
   assert.deepEqual([...COLAB_SLOTS], ['auto', 1, 2, 3, 4, 5, 6, 7, 8]);
   assert.deepEqual([...ALL_GPU_SLOTS], [0, 1, 2, 3, 4, 5, 6, 7, 8]);
   assert.equal(normalizeColabSlot('8'), 8);
   assert.equal(normalizeColabSlot('slot-5'), 5);
   assert.equal(normalizeColabSlot(9), null);
-  assert.equal(colabSlotUrl({}, 6), 'http://127.0.0.1:18115/v1');
+  assert.equal(colabSlotUrl({}, 6), 'http://127.0.0.1:19115/v1');
   assert.equal(colabSlotUrl({ colabSlotUrls: { 7: 'http://127.0.0.1:29000/v1' } }, 7), 'http://127.0.0.1:29000/v1');
   assert.equal(colabSlotUrl({ colabSlot2BaseUrl: 'http://127.0.0.1:28000/v1' }, 2), 'http://127.0.0.1:28000/v1');
   const status = { ok: true, slots: { 5: { slot: 5, active: true, healthy: true, target: 'l4', instance_slots: 2, bound_window_count: 1 } } };
   const pool = normalizeRunnerSlots(status, { configured: true });
   for (let n = 1; n <= 8; n++) {
     assert.ok(pool.slots[n], `slot ${n} present`);
-    assert.match(String(pool.slots[n].endpointUrl || pool.slots[n].baseUrl || ''), new RegExp(`:${18109 + n}/v1$`));
+    assert.match(String(pool.slots[n].endpointUrl || pool.slots[n].baseUrl || ''), new RegExp(`:${19109 + n}/v1$`));
   }
   assert.equal(pool.slots[5].active, true);
   assert.equal(findReusableSlotForTarget(pool.slots, 'l4', 'auto')?.slot, 5);

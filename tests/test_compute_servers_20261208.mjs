@@ -166,7 +166,7 @@ test('REST /api/compute-servers ON/OFF toggle syncs mirror before stop, reuses l
             status: 'on',
             healthy: true,
             gpuLive: 'Cloud 96 GB GPU',
-            endpointUrl: 'http://127.0.0.1:18110/v1',
+            endpointUrl: 'http://127.0.0.1:19110/v1',
             sshReady: true,
             vmReady: true,
             vmWorkdir: '/content/vm-workspaces/ws-main',
@@ -286,7 +286,7 @@ test('Strict workspace attachment isolation, one-click Google Compute workspace,
         status: 'on',
         target: 'g4',
         slot: 1,
-        endpointUrl: 'http://127.0.0.1:18110/v1',
+        endpointUrl: 'http://127.0.0.1:19110/v1',
         vmWorkspaceCapable: true,
         mirrorSyncEnabled: true,
         previewPorts: [3000, 5173],
@@ -314,7 +314,7 @@ test('Strict workspace attachment isolation, one-click Google Compute workspace,
             status: 'on',
             healthy: true,
             gpuLive: 'Cloud 96 GB GPU',
-            endpointUrl: 'http://127.0.0.1:18110/v1',
+            endpointUrl: 'http://127.0.0.1:19110/v1',
             vmReady: true,
             vmWorkdir: '/content/vm-workspaces/google-compute',
             activeSlot: 1,
@@ -375,7 +375,7 @@ test('Strict workspace attachment isolation, one-click Google Compute workspace,
     assert.equal(launched.lead.computeServer.vmReady, true);
     assert.equal(launched.lead.computeServer.vmWorkdir, '/content/vm-workspaces/google-compute');
     assert.deepEqual(launched.lead.computeServer.previewPorts, [3000, 5173]);
-    assert.equal(launched.lead.modelInstance.endpointUrl, 'http://127.0.0.1:18110/v1');
+    assert.equal(launched.lead.modelInstance.endpointUrl, 'http://127.0.0.1:19110/v1');
 
     // 4. Detach workspace cleans up isolation immediately
     const det = await (await localFetch(`${base}/api/compute-servers/cloud-g4/workspaces`, {

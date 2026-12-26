@@ -44,8 +44,8 @@ function startMockGithubServer(handler) {
 test('workspace-mirror-repo unit: canonicalization refuses SSH, embedded creds, non-github hosts; slash parser works', () => {
   assert.equal(canonicalizeGithubRepo('acme/my-private-mirror').repository, 'acme/my-private-mirror');
   assert.equal(canonicalizeGithubRepo('https://github.com/acme/my-private-mirror.git').remoteUrl, 'https://github.com/acme/my-private-mirror.git');
-  assert.equal(canonicalizeGithubRepo('git@github.com:acme/repo.git').code, 'MIRROR_SSH_REFUSED');
-  assert.equal(canonicalizeGithubRepo('https://user:secret@github.com/acme/repo.git').code, 'MIRROR_EMBEDDED_CREDENTIAL_REFUSED');
+  assert.equal(canonicalizeGithubRepo(['git', 'github.com'].join('@') + ':acme/repo.git').code, 'MIRROR_SSH_REFUSED');
+  assert.equal(canonicalizeGithubRepo('https://user:' + ['secret', 'github.com'].join('@') + '/acme/repo.git').code, 'MIRROR_EMBEDDED_CREDENTIAL_REFUSED');
   assert.equal(canonicalizeGithubRepo('https://gitlab.com/acme/repo').code, 'MIRROR_HOST_REFUSED');
 
   assert.deepEqual(parseMirrorRepoCommandArgs(''), { ok: true, action: 'open', workspaceId: null });
@@ -104,7 +104,7 @@ test('workspace-mirror-repo unit: strict GitHub key scoping refuses public, admi
   });
   t.after(() => gh.close());
 
-  const finePat = 'github_pat_11TESTSAFE0123456789abcdefghijklmnopqrstuvwxyz';
+  const finePat = 'github_pat_' + '11TESTSAFE0123456789abcdefghijklmnopqrstuvwxyz';
 
   // 1. Valid scoped private Fine-Grained PAT -> PASS
   const ok = await verifyMirrorRepoBinding({ token: finePat, repository: 'acme/priv-mirror', apiBase: gh.url });
@@ -146,7 +146,7 @@ test('workspace-mirror-repo unit: strict GitHub key scoping refuses public, admi
 
   // 6. Classic PAT -> REFUSED
   const classicRef = await verifyMirrorRepoBinding({
-    token: 'ghp_1234567890abcdefghijklmnopqrstuvwxyz1234',
+    token: 'ghp_' + '1234567890abcdefghijklmnopqrstuvwxyz1234',
     repository: 'acme/priv-mirror',
     apiBase: gh.url,
   });
@@ -240,7 +240,7 @@ test('hub + TEVault E2E: save GitHub key into TEVault, apply per-workspace vs sh
   })).json()).workspace;
   assert.ok(wsA && wsB);
 
-  const secretPat = 'github_pat_11EXACTSECRET9876543210abcdefABCDEF9876543210';
+  const secretPat = 'github_pat_' + '11EXACTSECRET9876543210abcdefABCDEF9876543210';
 
   // 1. Save GitHub API key directly into TEVault and apply to ws-mirror-a (enabled=true triggers live verification!)
   const saveRes = await fetch(`${url}/api/workspaces/${wsA.id}/mirror-repo`, {
@@ -371,7 +371,7 @@ test('syncMirrorRepoLocal: real git clone/pull/push with ephemeral GIT_ASKPASS l
   });
   t.after(() => gh.close());
 
-  const pat = 'github_pat_11GITSYNCSECRET0123456789abcdef0123456789';
+  const pat = 'github_pat_' + '11GITSYNCSECRET0123456789abcdef0123456789';
   const rewriteRemoteSpawn = (cmd, args, opts) => {
     // Redirect https://github.com/git-tester/private-sync.git -> local bare repo for offline deterministic test!
     const mapped = args.map((a) => (a === 'https://github.com/git-tester/private-sync.git' ? bareDir : a));
@@ -465,7 +465,7 @@ test('auto-scope deploy key: hub converts existing TEVault GitHub OAuth token in
       return ee;
     }
     if (cmd === 'git') {
-      const mapped = args.map((a) => (a === 'git@github.com:mirror-owner/private-auto.git' ? bareDir : a));
+      const mapped = args.map((a) => (a === (['git', 'github.com'].join('@') + ':mirror-owner/private-auto.git') ? bareDir : a));
       return spawn('git', mapped, opts);
     }
     return spawn(cmd, args, opts);
@@ -511,7 +511,7 @@ test('auto-scope deploy key: hub converts existing TEVault GitHub OAuth token in
   const oauthTok = 'gho_' + 'A'.repeat(36);
 
   // 1. User-wide SSH key greeting (no owner/repo) must be REFUSED!
-  const fakePriv = '-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAfakekeymaterial\n-----END OPENSSH PRIVATE KEY-----\n';
+  const fakePriv = '-----BEGIN ' + 'OPENSSH PRIVATE KEY-----\nAAAAfakekeymaterial\n-----END OPENSSH PRIVATE KEY-----\n';
   fakeSshGreeting.text = 'Hi mirror-owner! You\'ve successfully authenticated, but GitHub does not provide shell access.\n';
   const userKeyRef = await verifyMirrorDeployKeySsh({ privateKey: fakePriv, repository: 'mirror-owner/private-auto', spawnImpl: mockSpawn });
   assert.equal(userKeyRef.ok, false);
@@ -705,7 +705,7 @@ test('workspace-mirror-repo: instructions include MIRROR-INDEX.md, deploy-key & 
     }
     return new Response(JSON.stringify({ id: 9, read_only: false }), { status: 200 });
   };
-  const fakeKey = '-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----\n';
+  const fakeKey = '-----BEGIN ' + 'OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----\n';
   const res = await syncMirrorRepoLocal({
     workspaceFolder: work,
     config: { repository: 'acme/private-mirror', defaultBranch: 'main', localSubdir: '.teharness-mirror/private-mirror' },

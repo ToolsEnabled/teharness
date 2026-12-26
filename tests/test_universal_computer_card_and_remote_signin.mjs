@@ -264,7 +264,7 @@ test('viewer.mjs opens single-use hub ticket via stdin without SSH or Firefox-on
     { mode: 0o700 },
   );
   const cardId = 'f'.repeat(32);
-  const ticketUrl = `http://127.0.0.1:45281/computer/open/${'9'.repeat(64)}`;
+  const ticketUrl = `http://127.0.0.1:46281/computer/open/${'9'.repeat(64)}`;
   const child = spawn(process.execPath, [path.join(ROOT, 'tui', 'computer', 'viewer.mjs'), cardId], {
     env: {
       ...process.env,

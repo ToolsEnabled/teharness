@@ -25,9 +25,10 @@ import { describeModelServer } from '../server/lib/model-server.mjs';
 import { normalizeLeadModelInstance } from '../server/lib/model-instances.mjs';
 
 process.env.TEHARNESS_MANAGED_RUNNER = '/nonexistent/te-instance-manager';
+process.env.TEHARNESS_LOCAL_MODEL_PORTS = 'off';
 
 // Two entries for one server. The first has the name of a model that ran there some time ago.
-const OLD = { id: 'old-model-1', label: 'Old Model 1', model: 'old-model-1', models: ['old-model-1', 'qwen4-35b-teq1'] };
+const OLD = { id: 'old-model-1', label: 'Old Model 1', model: 'old-model-1', models: ['old-model-1', 'qwen4-35b-stale'] };
 const NEW = { id: 'muse-entry', label: 'My Glimmer', model: 'muse-glimmer-1.5-30b', models: ['muse-glimmer-1.5-30b'] };
 const GLIMMER = 'Muse-Glimmer-1.5-30B';
 const BY_HAND = { 'x-teharness-client': 'terminal' };
@@ -86,7 +87,7 @@ for (const [kind, { name, id, context, slots, request = id }] of Object.entries(
 })) {
   test(`a Claude lead that is attached to a GPU gets the name, context and slots of its server: ${kind}`, async (t) => {
     // The runner's report and the first entry both name another model than the one that runs.
-    const box = await gpu(t, kind, { desktop: { model_family: 'qwen4-35b-teq1', model: 'qwen4-35b-teq1' } });
+    const box = await gpu(t, kind, { desktop: { model_family: 'qwen4-35b-stale', model: 'qwen4-35b-stale' } });
     const program = cliProgram('claude');
     program.auto = (call) => call.says('The house is white.');
     const hub = await box.open(onlyProgram(program));
@@ -133,12 +134,12 @@ for (const [kind, { name, id, context, slots, request = id }] of Object.entries(
       ['TE Instance Manager', name, `${name} · Desktop`, `Live · ${name}`]);
     assert.ok(done.messages.some((message) => message.kind === 'handoff' && message.text === `Switched lead → TE Instance Manager · ${name} (context handed off)`),
       JSON.stringify(done.messages.filter((message) => message.kind === 'handoff')));
-    assert.doesNotMatch(seen(done), /Old Model 1|qwen4-35b-teq1/, 'nothing about this lead has the name of another model');
+    assert.doesNotMatch(seen(done), /Old Model 1|qwen4-35b-stale/, 'nothing about this lead has the name of another model');
   });
 }
 
 test('every way to attach in the terminal gives the model that runs, whatever the picker had saved', async (t) => {
-  const box = await gpu(t, 'glimmer', { desktop: { model: 'qwen4-35b-teq1', model_family: 'qwen4-35b' } });
+  const box = await gpu(t, 'glimmer', { desktop: { model: 'qwen4-35b-stale', model_family: 'qwen4-35b' } });
   const hub = await box.open(onlyProgram(cliProgram('claude')));
   const tui = loadTui({ fetch: (url, init) => fetch(hub.url + String(url).replace(/^https?:\/\/[^/]+/, ''), { ...init, headers: { ...init?.headers, ...BY_HAND } }) });
   const refresh = async () => tui.applyHubState(await state(hub));
@@ -158,7 +159,7 @@ test('every way to attach in the terminal gives the model that runs, whatever th
     assert.equal(box.server.requests.at(-1).model, 'muse-glimmer-1.5-30b', how);
   };
   // What the Instance Manager hands back. An older one names the model that the person used there some time ago.
-  const picked = { ok: true, shareDesktop: true, instance: { target: 'desktop', slot: 0, model: 'qwen4-35b-teq1', model_family: 'qwen4-35b', preset_id: 'desktop-balanced' } };
+  const picked = { ok: true, shareDesktop: true, instance: { target: 'desktop', slot: 0, model: 'qwen4-35b-stale', model_family: 'qwen4-35b', preset_id: 'desktop-balanced' } };
 
   await newLead(hub, box.workspace, { name: 'From Claude', provider: 'claude' });
   const claude = await onlyLead('From Claude');
@@ -282,7 +283,7 @@ function asBefore(stateDir, id, url, change = () => {}) {
       perInstanceCtx: 131072, slots: 8, ctx: 1048576, maxConcurrentSubagents: 3, depth: '1', attached: true },
     workers: [{ id: 'w1', name: 'frontier-custom', status: 'done', provider: 'custom', model: 'muse-glimmer-1.5-30b', modelLabel: OLD.label,
       logs: [`[t(x)] Bypassed (direct custom provider) — running directly on ${OLD.label}.`, `[local-model] Calling local model "${OLD.label}" (muse-glimmer-1.5-30b)…`, `I looked at ${OLD.label}.`] },
-      { id: 'w0', name: 'frontier-custom', status: 'done', provider: 'custom', model: 'qwen4-35b-teq1', modelLabel: OLD.label, logs: [] }],
+      { id: 'w0', name: 'frontier-custom', status: 'done', provider: 'custom', model: 'qwen4-35b-stale', modelLabel: OLD.label, logs: [] }],
   });
   lead.messages.push(
     { id: 'm_s1', role: 'system', kind: 'handoff', text: `Switched lead → ${OLD.label} · ${GLIMMER} (context handed off)`, fromProvider: 'claude', toProvider: `custom:${OLD.id}`, model: 'muse-glimmer-1.5-30b' },
@@ -557,7 +558,7 @@ test('a lead follows its server, and keeps its connection object while nothing c
   const lead = { provider: 'custom', customProviderId: 'a', model: 'model-a', effort: 'medium', modelInstance: normalizeLeadModelInstance({ target: 'desktop', endpointUrl: URL_A, model: 'model-a', quant: 'UD-IQ4_XS', instanceSlots: 2, ctx: 32768 }) };
   followServer(lead, says('glimmer')());
   const { modelInstance } = lead;
-  assert.deepEqual([lead.modelLabel, modelInstance.model, modelInstance.modelFamily, modelInstance.perInstanceCtx, modelInstance.instanceSlots], [GLIMMER, 'muse-glimmer-1.5-30b', 'muse-glimmer-1.5', 131072, 8]);
+  assert.deepEqual([lead.modelLabel, modelInstance.model, modelInstance.modelFamily, modelInstance.perInstanceCtx, modelInstance.instanceSlots], [GLIMMER, 'muse-glimmer-1.5-30b', null, 131072, 8]);
   followServer(lead, says('glimmer')());
   assert.equal(lead.modelInstance, modelInstance);
   followServer(lead, says('gone')());

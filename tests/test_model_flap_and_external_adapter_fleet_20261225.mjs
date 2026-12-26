@@ -2,7 +2,7 @@
 /**
  * Regression suite for:
  * 1. Colab/local GPU 4ms model flapping when /health arrives before /v1/models or when /v1/models is stale vs health.canonical_model.
- * 2. Switchboard host dynamically resolving live Fleet hub activeFleetCli() and syncing stale poolLead.model to liveModel.
+ * 2. External orchestrator adapter dynamically resolving live Fleet hub activeFleetCli() and syncing stale poolLead.model to liveModel.
  * 3. fleetHubBridge exposing getActiveFleetCli() and stateRoot cleanly.
  */
 import test from 'node:test';
@@ -13,7 +13,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { createModelServers, describeModelServer } from '../server/lib/model-server.mjs';
-import { createTeOrchSwitchboardHost } from '../server/lib/te-orch/switchboard-host.mjs';
+import { createTeOrchExternalAdapter } from '../server/lib/te-orch/external-adapter.mjs';
 import { createFleetHubBridge } from '../server/lib/fleet-hub-bridge.mjs';
 
 test('1. describeModelServer prefers live health.canonical_model over stale /v1/models on tesolo engine and emits zero 4ms double-flip', async () => {
@@ -67,17 +67,29 @@ test('1. describeModelServer prefers live health.canonical_model over stale /v1/
     },
   });
 
-  const reading = await servers.read('http://127.0.0.1:18110/v1', { waitMs: 2000 });
+  const reading = await servers.read('http://127.0.0.1:19110/v1', { waitMs: 2000 });
   assert.equal(reading.model, 'muse-glimmer-1.5-30b');
   assert.equal(changes.length, 1, `Expected exactly 1 onChange (zero 4ms flap), got: ${JSON.stringify(changes)}`);
   assert.equal(changes[0].model, 'muse-glimmer-1.5-30b');
 });
 
-test('2. switchboard-host refreshes live getFleetCli() into switchboard.json and enforces liveModel across stale pool leads', async () => {
-  const sbCopy = '/home/j/Work/teharness-real-switchboard-20261225/switchboard-copy';
-  if (!fs.existsSync(path.join(sbCopy, 'src', 'turn-adapter.mjs'))) return;
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'teorch-sb-align-'));
+test('2. external-adapter refreshes live getFleetCli() into adapter.json and enforces liveModel across stale pool leads', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'teorch-ext-align-'));
   try {
+    const adapterDir = path.join(tmp, 'mock-adapter');
+    fs.mkdirSync(path.join(adapterDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(adapterDir, 'src', 'turn-adapter.mjs'), `
+export async function createAdapter(_cfg, hooks) {
+  return {
+    async run(_convId, prompt, _onEvent, mode) {
+      const staleLead = { name: 'router', cli: 'local', model: 'stale-previous-model', effort: 'high' };
+      const res = await hooks.execute(staleLead, prompt, { mode });
+      return { code: res.status === 'ok' ? 0 : 1, text: res.reply };
+    },
+  };
+}
+`, 'utf8');
+
     const cli1 = path.join(tmp, 'rt1', 'fleetV6.js');
     const cli2 = path.join(tmp, 'rt2', 'fleetV6.js');
     fs.mkdirSync(path.dirname(cli1), { recursive: true });
@@ -86,13 +98,14 @@ test('2. switchboard-host refreshes live getFleetCli() into switchboard.json and
     fs.writeFileSync(cli2, '// rt2\n', { mode: 0o700 });
     let activeCli = cli1;
 
-    const host = createTeOrchSwitchboardHost({
+    const host = createTeOrchExternalAdapter({
       stateDir: tmp,
-      productDir: sbCopy,
+      adapterDir,
       getFleetCli: () => activeCli,
       fleetRoot: path.join(tmp, 'fleet'),
       askWake: false,
       startupResume: false,
+      env: {},
     });
     const seenModels = [];
     const runOne = async (prompt) => host.runTurn({
@@ -109,15 +122,15 @@ test('2. switchboard-host refreshes live getFleetCli() into switchboard.json and
     });
 
     await runOne('Turn 1');
-    const sbJson1 = JSON.parse(fs.readFileSync(path.join(tmp, 'te-orch-pools', 'lead-colab-align', 'switchboard.json'), 'utf8'));
-    assert.equal(sbJson1.fleetCli, cli1, 'switchboard.json must use live getFleetCli(), not stale switchboard-copy vendor path');
-    assert.ok(seenModels.every((x) => x.model === 'muse-glimmer-1.5-30b'), JSON.stringify(seenModels));
+    const cfg1 = JSON.parse(fs.readFileSync(path.join(tmp, 'te-orch-pools', 'lead-colab-align', 'adapter.json'), 'utf8'));
+    assert.equal(cfg1.fleetCli, cli1, 'adapter.json must use live getFleetCli()');
+    assert.ok(seenModels.length >= 1 && seenModels.every((x) => x.model === 'muse-glimmer-1.5-30b'), JSON.stringify(seenModels));
 
-    // Rotate active Fleet CLI hash (simulating detached hub runtime upgrade) and verify switchboard.json updates cleanly
+    // Rotate active Fleet CLI hash (simulating detached hub runtime upgrade) and verify adapter.json updates cleanly
     activeCli = cli2;
     await runOne('Turn 2');
-    const sbJson2 = JSON.parse(fs.readFileSync(path.join(tmp, 'te-orch-pools', 'lead-colab-align', 'switchboard.json'), 'utf8'));
-    assert.equal(sbJson2.fleetCli, cli2, 'switchboard.json must refresh fleetCli when detached Fleet hub upgrades runtime');
+    const cfg2 = JSON.parse(fs.readFileSync(path.join(tmp, 'te-orch-pools', 'lead-colab-align', 'adapter.json'), 'utf8'));
+    assert.equal(cfg2.fleetCli, cli2, 'adapter.json must refresh fleetCli when detached Fleet hub upgrades runtime');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -139,7 +152,7 @@ test('3. fleetHubBridge exposes stateRoot and getActiveFleetCli() cleanly', () =
         fleet: {
           command: 'node',
           args: ['/stale/fleet-runtimes/oldhash/runtime/bin/fleetV6.js', 'serve', '--attach'],
-          env: { TEHARNESS_MODEL_POLICY: 'local', TEHARNESS_LOCAL_GPU_ENDPOINT: 'http://127.0.0.1:18299/v1' },
+          env: { TEHARNESS_MODEL_POLICY: 'local', TEHARNESS_LOCAL_GPU_ENDPOINT: 'http://127.0.0.1:19299/v1' },
         },
       },
     }, null, 2));

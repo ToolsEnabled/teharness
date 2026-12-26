@@ -1,4 +1,4 @@
-// Frontier rails for /sign-in [USER PROMPT] (owner rule teharness D261): the hub never
+// Frontier rails for /sign-in [USER PROMPT] (sign-in safety rails): the hub never
 // parses the prompt for a site. The lead receives the raw prompt with tight rails and
 // the saved TEVault hostnames as context, decides the website with no tool calls, and
 // the hub opens the Computer card, fills the saved login, verifies it and sends the

@@ -566,7 +566,7 @@ test('real frontier turn, keyless hosted TECI hits (/complete, /place-worker, di
     assert.equal(dwFb.json.worker.status, 'failed');
 
     mock.state.mode = 'error503';
-    // TECI never answers twice in a row in one conversation (owner rule, teharness D249), so the
+    // TECI never answers twice in a row in one conversation (anti-loop rule), so the
     // 503 check uses a fresh TECI conversation.
     const teci503LeadId = (await spawnLead(url, { name: 'TECI 503 Lead', provider: 'teci', mode: 'READ' })).id;
     const r503 = await jsonReq(url, `/api/leads/${teci503LeadId}/message`, 'POST', {
@@ -657,7 +657,7 @@ test('real measured savings counters & multi-lead aggregation persist identicall
       await waitForLeadReady(url, teciLeadId);
 
       mock.state.mode = 'error503';
-      // A fresh TECI conversation: TECI never answers twice in a row in one conversation (teharness D249).
+      // A fresh TECI conversation: TECI never answers twice in a row in one conversation (anti-loop rule).
       const teci503LeadId = (await spawnLead(url, { name: 'Lead C 503', provider: 'teci', mode: 'READ' })).id;
       const msgC2 = await jsonReq(url, `/api/leads/${teci503LeadId}/message`, 'POST', {
         text: 'Trigger 503 fallback.',
@@ -734,7 +734,7 @@ test('real measured savings counters & multi-lead aggregation persist identicall
       }
 
       // Accumulate one more real hosted TECI hit after restart -> builds cleanly on persisted totals.
-      // Lead C's last answer came from TECI, so this hit uses a fresh TECI conversation (teharness D249).
+      // Lead C's last answer came from TECI, so this hit uses a fresh TECI conversation (anti-loop rule).
       const teciAfterLeadId = (await spawnLead(url, { name: 'Lead C after restart', provider: 'teci', mode: 'READ' })).id;
       const msgAfter = await jsonReq(url, `/api/leads/${teciAfterLeadId}/message`, 'POST', {
         text: 'Compute 14 * 15 in JSON.',
