@@ -29,7 +29,7 @@ const selectorMod = require(path.join(FLEET_LIB, 'fleet-v5-selector.js'));
 const toolRegMod = require(path.join(FLEET_LIB, 'tool-registry.js'));
 
 function makePrivateTmp(prefix) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   fs.chmodSync(dir, 0o700);
   return dir;
 }
