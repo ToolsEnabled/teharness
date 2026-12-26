@@ -12405,8 +12405,12 @@ function createOwnedServer(options, stateDir, owner) {
 
   function addReplyUsage(reply, usage) {
     if (!(usage?.inputTokens || usage?.outputTokens || usage?.cachedTokens)) return;
-    const total = reply.usage ||= { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
-    for (const key of ['inputTokens', 'outputTokens', 'cachedTokens']) total[key] += usage[key] || 0;
+    const prev = reply.usage || { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+    reply.usage = {
+      inputTokens: (prev.inputTokens || 0) + (usage.inputTokens || 0),
+      outputTokens: (prev.outputTokens || 0) + (usage.outputTokens || 0),
+      cachedTokens: (prev.cachedTokens || 0) + (usage.cachedTokens || 0),
+    };
   }
 
   function collectLocalGpuModelsForTeOrch(computerId = LOCAL_COMPUTER_ID, { pin = null } = {}) {
@@ -20591,6 +20595,7 @@ function createOwnedServer(options, stateDir, owner) {
       providerGoalStatus = null,
       transientError = false,
       exhaustedInTurnRetries = false,
+      exhaustedProviderRetry = false,
     }) => {
       const browserFlow = turn.opts.browserSignIn && lead.signInWorkflow?.id === turn.opts.browserSignIn
         ? lead.signInWorkflow : null;
@@ -20759,6 +20764,7 @@ function createOwnedServer(options, stateDir, owner) {
       if (!ok && fallbackNote) assistantMsg.errorNote = scrubSecrets(String(fallbackNote)).slice(0, 300);
       if (!ok && transientError) assistantMsg.transientError = true;
       if (!ok && exhaustedInTurnRetries) assistantMsg.exhaustedInTurnRetries = true;
+      if (!ok && exhaustedProviderRetry) assistantMsg.exhaustedProviderRetry = true;
       if (!ok && Number(turn.doctorRecoveryCount) > 0) {
         assistantMsg.doctorRecoveryAttempts = Math.max(Number(assistantMsg.doctorRecoveryAttempts) || 0, Number(turn.doctorRecoveryCount));
       }
@@ -21106,7 +21112,8 @@ function createOwnedServer(options, stateDir, owner) {
           toolEvents: turnMessages.length > 1 ? turnMessages.flatMap((part) => part.toolEvents || []) : assistantMsg.toolEvents })
           .catch((err) => console.error('[hooks] after a turn:', err?.message || err)));
       }
-      if (!ok && !parked && !stoppedOnLimit && !waitingForSignIn && !refused && !transientRetryPlan.shouldRetry && !closing && reason !== 'time_limit') {
+      const permanentTurnFailure = !ok && isPermanentTurnFailure({ errorCode, fallbackNote, text: replyText, refused });
+      if (!ok && !parked && !stoppedOnLimit && !waitingForSignIn && !refused && !permanentTurnFailure && !exhaustedProviderRetry && !microVmContainedLead && !transientRetryPlan.shouldRetry && !closing && reason !== 'time_limit' && reason !== 'cli_exited') {
         doctorEngine.notifyLeadFailure();
       }
       if (autoSignInCard) openBlockerSignInCard(lead, assistantMsg, turn.opts.formCompletionSourceId || userId, { formCompletion: Boolean(turn.opts.formCompletionWorkflow) });
@@ -21118,12 +21125,13 @@ function createOwnedServer(options, stateDir, owner) {
         (!hasBrowserTools(lead)
           || (turn.opts.browserSignIn ? (lead.computerId || 'local') !== 'local' : !canContinueWebsiteTask(lead))
           || (turn.opts.browserSignIn && lead.signInWorkflow?.id !== turn.opts.browserSignIn))) {
-      finalizeLive({ ok: false, text: 'Use the original local Work lead for this browser request.' });
+      finalizeLive({ ok: false, errorCode: 'policy_refusal', text: 'Use the original local Work lead for this browser request.' });
       return;
     }
     if (!perm.allowed) {
       finalizeLive({
         ok: false,
+        errorCode: 'permission_denied',
         fallbackNote: perm.reason,
         text: `Permission guard blocked execution: **${perm.reason}**`,
       });
@@ -21963,7 +21971,7 @@ function createOwnedServer(options, stateDir, owner) {
         : turn.opts.signInWorkflowPrompt
         ? 'Sign-in requests never go to the hosted TECI API. Send /sign-in to a Claude, Codex, Grok or Antigravity Work lead.'
         : 'This interactive workflow cannot run on the hosted TECI API. Select a Claude, Codex, Grok or Antigravity lead to continue.';
-      finalizeLive({ ok: false, fallbackNote: detail, text: detail });
+      finalizeLive({ ok: false, errorCode: 'policy_refusal', fallbackNote: detail, text: detail });
       return;
     }
     const policyMode = state.offloadPolicy?.mode || 'auto';
@@ -23662,7 +23670,7 @@ function createOwnedServer(options, stateDir, owner) {
         assistantMsg.text = text;
         return finishAtTimeLimit();
       }
-      return finishOnce({ ok: false, text, fallbackNote: reason });
+      return finishOnce({ ok: false, errorCode: 'continuation_refused', text, fallbackNote: reason });
     }
 
     function armTurnLimit() {
@@ -23967,7 +23975,7 @@ function createOwnedServer(options, stateDir, owner) {
         ? nativeCommands.resolveForProvider(provider, promptText, { cwd: (lead.computerId || LOCAL_COMPUTER_ID) === LOCAL_COMPUTER_ID ? cwd : null })
         : null;
       const isNativeSlash = Boolean(nativeInvocation && !nativeInvocation.empty && NATIVE_CLI_PROVIDERS.includes(provider));
-      const hasAttachedSlashHandoff = Boolean(isNativeSlash && turn.handoffInjected);
+      const hasAttachedSlashHandoff = Boolean(isNativeSlash && (turn.handoffInjected || (routeHandoffPrepared && !turn.recoveryKeptPending)));
       const isPureNativePassThrough = isNativeSlash && !hasAttachedSlashHandoff && !goalTurnMeta && !recovery && !from && !modelOverride && !replacementPrompt;
 
       // Antigravity's /compact is a CLI subcommand (`agy conversations compact --yes <id>`), not a print-mode prompt skill.
@@ -24160,7 +24168,7 @@ function createOwnedServer(options, stateDir, owner) {
           }
         : baseDelegationEnv;
       const isNativeGoalSlash = Boolean(goalTurnMeta?.nativeSlash) && !recovery && !from && !modelOverride;
-      const isLeadingSlashWithHandoff = Boolean(hasAttachedSlashHandoff && !recovery && !from && !modelOverride && !recoveryHandoff && !replacementPrompt);
+      const isLeadingSlashWithHandoff = Boolean(hasAttachedSlashHandoff && !recovery && !from && !modelOverride && !recoveryHandoff && !routeHandoffPrepared && !replacementPrompt);
       const isLeadingNativeSlash = isNativeGoalSlash || isLeadingSlashWithHandoff;
       const isCodexNativeGoal = provider === 'codex' && goalTurnMeta?.transport === 'codex-rpc';
       const vaultGuidanceForAttempt = attachLeadConnectors && !turn.opts.browserSignIn && !turn.opts.signInHubCard
@@ -25627,6 +25635,7 @@ function createOwnedServer(options, stateDir, owner) {
             reason: ev.stopReason === 'cli_exited' ? 'cli_exited' : null,
             fallbackNote: ev.status !== 'completed' && !refused ? cleanFailMsg : null,
             errorCode: ev.status !== 'completed' && !refused ? 'cli_nonzero_exit' : null,
+            exhaustedProviderRetry: Boolean(ev.status !== 'completed' && !refused && providerErrorContinued),
             providerGoalStatus: observedProviderGoalStatus,
             ...(pendingAgentSchedules.length ? { agentSchedules: pendingAgentSchedules } : {}),
           };
@@ -25861,7 +25870,9 @@ function createOwnedServer(options, stateDir, owner) {
                   : activePromptText);
               const baseContinuation = recoveryPrefix
                 ? `${recoveryPrefix}\n\nOriginal request:\n${uninjectedPrompt}`
-                : uninjectedPrompt;
+                : (!runRecord.lastSteerMsg && turn.attempt
+                  ? recoveryPrompt(uninjectedPrompt, turn.pause)
+                  : uninjectedPrompt);
               const prompt = handoff
                 ? (isNativeSlash && nativeInvocation && !recoveryPrefix
                   ? `${nativeInvocation.passThroughText}\n\n---\nPrior conversation context:\n${handoff}`
@@ -26901,14 +26912,26 @@ function createOwnedServer(options, stateDir, owner) {
       ? effectivePromptOverride
       : promptText;
     const contextPrefix = [handoffContext, unreadBoard.text].filter(Boolean).join('\n\n');
+    const retainedSessionAccId = retainedTurn?.session?.accountId || null;
+    const retainedSessionCompId = retainedTurn?.session?.computerId || LOCAL_COMPUTER_ID;
+    const plannedSessionAccount = retainedSessionAccId && retainedSessionResumable && !picked?.account
+      ? teloginsStore.pickCliAccount(lead.provider, lead.accountId || null, lead.computerId || LOCAL_COMPUTER_ID, {
+          affinityId: retainedSessionAccId,
+          allowedAccountIds: allowedTeloginsIdsForWorkspace(lead.workspaceId),
+          aliasComputerIds: physicalHostSiblings(lead.computerId || LOCAL_COMPUTER_ID),
+        })?.account || null
+      : (picked?.account || null);
+    const sameRetainedSessionAccount = !retainedSessionAccId
+      || (plannedSessionAccount?.id || null) === retainedSessionAccId;
     const resumingSameNativeSession = Boolean(
       retainedTurn?.attempt
       && !restartPreSessionSwitch
       && retainedSessionResumable
+      && sameRetainedSessionAccount
       && typeof retainedTurn.session?.threadId === 'string'
       && retainedTurn.session.threadId
       && lead.cliSession?.threadId === retainedTurn.session.threadId
-      && (retainedTurn.session.computerId || LOCAL_COMPUTER_ID) === (lead.computerId || LOCAL_COMPUTER_ID)
+      && retainedSessionCompId === (lead.computerId || LOCAL_COMPUTER_ID)
     );
     const skipStaleEffectiveHandoff = Boolean(
       resumingSameNativeSession
@@ -31855,8 +31878,8 @@ function createOwnedServer(options, stateDir, owner) {
               ? body.model.trim().slice(0, 128)
               : targetCustomProvider.model;
             lead.model = nextModel;
-            lead.modelLabel = targetCustomProvider.label || nextModel;
-            lead.modelShort = shortenModelLabel(targetCustomProvider.label || nextModel, targetCustomProvider.label);
+            lead.modelLabel = nextModel || targetCustomProvider.label;
+            lead.modelShort = shortenModelLabel(nextModel || targetCustomProvider.label, targetCustomProvider.label);
             lead.modelEfforts = targetCustomProvider.kind === 'custom-cli' ? [] : [...CUSTOM_API_EFFORTS];
             if (['off', 'auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'unlimited'].includes(body.effort)) {
               lead.effort = body.effort;
@@ -34258,8 +34281,8 @@ function createOwnedServer(options, stateDir, owner) {
             && rawComputerId !== LOCAL_COMPUTER_ID
             && rawComputerId !== leadCompId
           );
-          const opPinnedReach = isMicroVmDispatch || body.pinComputer === true || body.reach === true || body.reachRouted === true;
-          const pinnedByCaller = opPinnedReach
+          const opPinnedReach = body.pinComputer === true || body.reach === true || body.reachRouted === true;
+          const pinnedByCaller = isMicroVmDispatch || opPinnedReach
             || (explicitRemoteComputer && body.pinComputer !== false);
           const blockedHostSpill = !isMicroVmDispatch
             && Boolean(rawComputerId && !explicitAuto)
@@ -34403,12 +34426,12 @@ function createOwnedServer(options, stateDir, owner) {
             const apiBase = normalizeTeciBaseUrl(teloginsStore.getApiUrl());
             const startedAt = Date.now();
             activeHostedTeciWorkers += 1;
-            const wTeciModel = 'teci-1';
+            const wTeciModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : null;
             const wEffort = normalizeTeciEffort(body.effort || lead.effort, TECI_DEFAULT_EFFORT);
             let placeRes;
             try {
               placeRes = await apiClient.placeWorker({
-                model: wTeciModel,
+                ...(wTeciModel ? { model: wTeciModel } : {}),
                 effort: wEffort,
                 timeoutMs: 15000,
                 contract: {

@@ -124,7 +124,7 @@ export function operatorMcp(opts = {}) {
 
 // Only override registrations already present in the native profile. A partial
 // override on an absent server creates an invalid transport in Codex.
-export function disabledDotArgs(env) {
+export function disabledExcludedMcpArgs(env) {
   const profile = env.CODEX_HOME || path.join(env.HOME || os.homedir(), '.codex');
   let text;
   try {
@@ -134,9 +134,6 @@ export function disabledDotArgs(env) {
     throw error;
   }
   const registrations = new Set();
-  for (const match of text.matchAll(/^\s*\[\s*mcp_servers\s*\.\s*(?:"(dot[-_]access)"|'(dot[-_]access)'|(dot[-_]access))\s*(?:\.|\])/gmi)) {
-    registrations.add(match[1] || match[2] || match[3]);
-  }
   for (const match of text.matchAll(/^\s*\[\s*mcp_servers\s*\.\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([A-Za-z0-9_-]+))\s*(?:\.|\])/gm)) {
     const candidate = match[1] || match[2] || match[3];
     if (candidate && isExcludedOperatorServer(candidate, env)) {

@@ -293,6 +293,11 @@ export function createSerializedStore({
             same = false;
             break;
           }
+        } else if (v && typeof v === 'object') {
+          if (JSON.stringify(v) !== cached.objSnaps[i]) {
+            same = false;
+            break;
+          }
         }
       }
       if (same) return { json: cached.json, token: cached.token };
@@ -300,20 +305,27 @@ export function createSerializedStore({
     const vals = new Array(keys.length);
     const arrLens = new Array(keys.length);
     const arrTails = new Array(keys.length);
+    const objSnaps = new Array(keys.length);
     for (let i = 0; i < keys.length; i += 1) {
       const v = m[keys[i]];
       vals[i] = v;
       if (Array.isArray(v)) {
         arrLens[i] = v.length;
         arrTails[i] = v.length > 0 ? v[v.length - 1] : null;
+        objSnaps[i] = null;
+      } else if (v && typeof v === 'object') {
+        arrLens[i] = -1;
+        arrTails[i] = null;
+        objSnaps[i] = JSON.stringify(v);
       } else {
         arrLens[i] = -1;
         arrTails[i] = null;
+        objSnaps[i] = null;
       }
     }
     const json = scrubWorkerRunTokens(JSON.stringify(m));
     const token = Symbol();
-    msgJsonCache.set(m, { keys, vals, arrLens, arrTails, json, token });
+    msgJsonCache.set(m, { keys, vals, arrLens, arrTails, objSnaps, json, token });
     return { json, token };
   }
 

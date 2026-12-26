@@ -2033,7 +2033,7 @@ async function readOpenAiStepResponse({
   let sawDone = false;
   const usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
   const toolCallsByIndex = new Map();
-  live.soFar = () => ({ text: stepText, thinking: stepThinking, toolCalls: [...toolCallsByIndex.values()], finishReason });
+  live.soFar = () => ({ text: stepText, thinking: stepThinking, toolCalls: [...toolCallsByIndex.values()], finishReason, usage: { ...usage } });
 
   const emitText = (chunk) => {
     if (typeof chunk !== 'string' || !chunk) return;
@@ -2216,7 +2216,7 @@ async function readAnthropicStepResponse({
   let streamError = null;
   const usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
   const blocksByIndex = new Map();
-  live.soFar = () => ({ text: stepText, thinking: stepThinking, finishReason,
+  live.soFar = () => ({ text: stepText, thinking: stepThinking, finishReason, usage: { ...usage },
     toolCalls: [...blocksByIndex.values()].filter((b) => b.type === 'tool_use').map((b) => ({ name: b.name, rawArguments: b.rawJson })) });
 
   const emitText = (chunk) => {
@@ -3785,6 +3785,13 @@ export async function runTesoloTurn({
             }
             lastErrorWasTransport = true;
             lastErrorCauseCode = transportCause;
+          }
+          const partialUsage = live.soFar?.()?.usage;
+          if (partialUsage && (partialUsage.inputTokens || partialUsage.outputTokens || partialUsage.cachedTokens)) {
+            totalUsage.inputTokens += partialUsage.inputTokens || 0;
+            totalUsage.outputTokens += partialUsage.outputTokens || 0;
+            totalUsage.cachedTokens += partialUsage.cachedTokens || 0;
+            totalUsage.totalTokens = totalUsage.inputTokens + totalUsage.outputTokens;
           }
           finalError = isAbort
             ? 'request_aborted_or_timed_out'
