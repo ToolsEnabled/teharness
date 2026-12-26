@@ -582,7 +582,7 @@ fi
 section "4c. Python syntax (py_compile) & Win32 POSIX import safety"
 if command -v python3 >/dev/null 2>&1; then
   if PYTHONDONTWRITEBYTECODE=1 python3 -B - "${ROOT_DIR}" <<'PY_AUDIT'
-import ast, os, py_compile, sys
+import ast, os, sys
 
 root = sys.argv[1]
 py_roots = ["tesolo", "instance-manager", "tui", "server", "scripts"]
@@ -638,7 +638,7 @@ errs = []
 for abs_p in sorted(py_files):
     rel = os.path.relpath(abs_p, root).replace(os.sep, "/")
     try:
-        py_compile.compile(abs_p, doraise=True)
+        compile(open(abs_p, 'rb').read(), abs_p, 'exec')
     except Exception as e:
         errs.append(f"{rel}: py_compile failed: {e}")
         continue
