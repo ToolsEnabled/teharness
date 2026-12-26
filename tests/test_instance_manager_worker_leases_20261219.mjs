@@ -29,7 +29,7 @@ const runnerStatus = {
         kind: 'worker',
         label: 'qwen-kv-signed-cuda',
         status: 'working',
-        preset_id: 'desktop-q4-i8-teq1',
+        preset_id: 'desktop-q4-i8-demo',
       },
       {
         window_id: 'lead-1',
@@ -51,7 +51,7 @@ assert.equal(pool.desktop.boundWindows[0].label, 'qwen-kv-signed-cuda');
 assert.equal(pool.desktop.boundWindows[0].kind, 'worker');
 assert.equal(pool.desktop.boundWindows[0].owner, 'teharness-glimmer-swarm');
 assert.equal(pool.desktop.boundWindows[0].status, 'working');
-assert.equal(pool.desktop.boundWindows[0].presetId, 'desktop-q4-i8-teq1');
+assert.equal(pool.desktop.boundWindows[0].presetId, 'desktop-q4-i8-demo');
 
 // 2. mergeBoundLeadsIntoPool deduplicates boundLeads vs boundWindows and exposes extWindows
 const leads = [

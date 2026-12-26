@@ -63,7 +63,7 @@ test('D340 static boundary: zero closed core files, zero closed routing modules/
   const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../server/lib/te-orch');
   assert.equal(fs.existsSync(path.join(dir, 'core')), false, 'closed core/ dir must never exist in public repo');
   const files = fs.readdirSync(dir).sort();
-  assert.deepEqual(files, ['client.mjs', 'index.mjs']);
+  assert.deepEqual(files, ['client.mjs', 'external-adapter.mjs', 'index.mjs']);
 
   for (const file of files) {
     const src = fs.readFileSync(path.join(dir, file), 'utf8');
