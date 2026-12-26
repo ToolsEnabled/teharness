@@ -34,7 +34,7 @@ def check_transcript_scroll(node, tui, env, url, get, post):
     rows = {}
     pending = ""
     decoder = codecs.getincrementaldecoder("utf-8")()
-    row_pattern = re.compile(r"\x1b\[(\d+);1H(.*?)\x1b\[0m\x1b\[K", re.S)
+    row_pattern = re.compile(r"\x1b\[(\d+);1H(.*?)\x1b\[0m(?:\x1b\[K)?(?=\x1b\[\d+;1H|\x1b\]|\x1b\[\?)", re.S)
     style = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 
     def read_screen(matches, action=None):
@@ -61,7 +61,7 @@ def check_transcript_scroll(node, tui, env, url, get, post):
 
     try:
         read_screen(lambda: visible("SIDE CHAT"))
-        os.write(master, b"\t")
+        os.write(master, b"\x1bw")
         read_screen(lambda: visible("TARGETED"))
         read_screen(lambda: visible("SideItem00"), b"\x1b[5~" * 6)
         assert not visible("New output"), "Paging older messages was reported as a live arrival"

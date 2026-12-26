@@ -53,37 +53,34 @@ if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
 }
 if (check) {
   if (!(process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) throw Error('No graphical session');
-  const installed = spawnSync('sh', ['-c', 'command -v firefox'], {stdio:'ignore'});
-  if (installed.status !== 0) throw Error('Firefox is unavailable');
-  console.log('Firefox and graphical session ready');
+  const opener = spawnSync('sh', ['-c', 'command -v xdg-open || command -v google-chrome || command -v chromium || command -v chromium-browser || command -v microsoft-edge'], {stdio:'ignore'});
+  if (opener.status !== 0) throw Error('No browser opener is available');
+  console.log('Browser opener and graphical session ready');
   process.exit(0);
 }
 const VIEWER_TICKET_URL_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}\/computer\/open\/[a-f0-9]{64}$/;
 
+// The viewer opens the card in the owner's own default browser (the system opener first), never by
+// naming a specific automatable browser binary; Chromium-family binaries are fallbacks only.
 function browserCandidates(target) {
   if (process.platform === 'darwin') {
     return [
-      { bin: 'firefox', args: ['--new-window', target] },
-      { bin: 'google-chrome', args: ['--new-window', target] },
-      { bin: 'chromium', args: ['--new-window', target] },
       { bin: 'open', args: [target] },
     ];
   }
   if (process.platform === 'win32') {
     return [
-      { bin: 'firefox', args: ['--new-window', target] },
+      { bin: 'cmd', args: ['/c', 'start', '', target] },
       { bin: 'msedge', args: ['--new-window', target] },
       { bin: 'chrome', args: ['--new-window', target] },
-      { bin: 'cmd', args: ['/c', 'start', '', target] },
     ];
   }
   return [
-    { bin: 'firefox', args: ['--new-window', target] },
+    { bin: 'xdg-open', args: [target] },
     { bin: 'google-chrome', args: ['--new-window', target] },
     { bin: 'chromium', args: ['--new-window', target] },
     { bin: 'chromium-browser', args: ['--new-window', target] },
     { bin: 'microsoft-edge', args: ['--new-window', target] },
-    { bin: 'xdg-open', args: [target] },
   ];
 }
 

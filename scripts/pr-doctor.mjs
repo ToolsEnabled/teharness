@@ -28,6 +28,12 @@ import {
   renderRubricScoreboard,
   validateRubricReviewFile,
 } from './lib/pr-quality-gates.mjs';
+import { checkGuiCompositorPerf } from './lib/gui-compositor-gate.mjs';
+import { checkNoAutoFirefox } from './lib/d152-no-auto-firefox-gate.mjs';
+import { checkNoVendorOverride } from './lib/no-vendor-override-gate.mjs';
+import { checkEsmSymlinkEntrypoints } from './lib/esm-symlink-entrypoint-gate.mjs';
+import { checkHygiene } from './lib/d74-d129-hygiene-gate.mjs';
+import { checkCatalogParity } from './lib/catalog-parity-gate.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_DIR = path.resolve(SCRIPT_DIR, '..');
@@ -360,7 +366,7 @@ export function checkDiffHygiene(repoDir, diffSummary, { allowDeps = false, plat
   const sensitiveAreas = classifySensitiveAreas(files);
 
   for (const rel of files) {
-    if (rel === AUDITED_VENDOR_TARBALL || rel.startsWith('site-preview/assets/shots/')) continue;
+    if (rel === AUDITED_VENDOR_TARBALL) continue;
     const full = path.join(repoDir, rel);
     if (!fs.existsSync(full)) continue;
 
@@ -701,6 +707,30 @@ export function runPrDoctor({
 
   // 3. Syntax check
   gates.push(checkSyntaxGate(absRepo, diffSummary, { nodeBin }));
+
+  // 3b. Generic GUI compositor / typing performance gate
+  const compStart = Date.now();
+  const comp = checkGuiCompositorPerf(absRepo);
+  gates.push({
+    name: 'gui-compositor-perf',
+    ok: comp.ok,
+    durationMs: Date.now() - compStart,
+    detail: comp.ok ? `checked ${comp.scannedFiles} web asset(s)` : comp.violations.slice(0, 6).join('; '),
+    violations: comp.violations,
+  });
+
+  // 3c. Generic deterministic hardening gates (global:D155)
+  for (const runGate of [checkNoAutoFirefox, checkNoVendorOverride, checkEsmSymlinkEntrypoints, checkHygiene, checkCatalogParity]) {
+    const gStart = Date.now();
+    const res = runGate(absRepo);
+    gates.push({
+      name: res.name,
+      ok: res.ok,
+      durationMs: Date.now() - gStart,
+      detail: res.ok ? `0 violations across ${res.scannedFiles} file(s)` : res.violations.slice(0, 6).join('; '),
+      violations: res.violations,
+    });
+  }
 
   const sandboxEnv = {
     ...process.env,

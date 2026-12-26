@@ -140,9 +140,27 @@ function observeRecord(record) {
   record.completion = contractReview.completionSummary(activeCompletionChecks(record), record.checkedOutcome?.status || 'unknown');
   // View only. The stored contract keeps an explicit list and otherwise omits
   // the field, so existing submission identities stay unchanged.
-  if (record.contract && typeof record.contract === 'object' && !Array.isArray(record.contract))
+  if (record.contract && typeof record.contract === 'object' && !Array.isArray(record.contract)) {
     record.ownerDecisionClasses = ownerDecisions.effectiveClasses(
       Object.hasOwn(record.contract, 'ownerDecisionClasses') ? record.contract.ownerDecisionClasses : undefined);
+    if (record.contract.modelPolicy !== undefined && record.modelPolicy === undefined) {
+      record.modelPolicy = record.contract.modelPolicy;
+    }
+    const taintItems = [record.taint, record.contract.taint, record.checkedOutcome?.taint].filter(t => t && typeof t === 'object');
+    if (taintItems.length) {
+      const sources = new Set();
+      let tainted = false;
+      for (const item of taintItems) {
+        if (item.tainted === true || item.trustLevel === 'untrusted') tainted = true;
+        if (Array.isArray(item.untrustedSources)) {
+          for (const s of item.untrustedSources) {
+            if (typeof s === 'string' && s.trim()) { sources.add(s.trim()); tainted = true; }
+          }
+        }
+      }
+      record.taint = { tainted, untrustedSources: [...sources], trustLevel: tainted ? 'untrusted' : 'verified' };
+    }
+  }
   return record;
 }
 // A refusal code alone is insufficient: a later start can fail with the same
@@ -568,7 +586,7 @@ function mapReviewStorage(record, direction, proofs = null) {
     try {
       const input = source.contract;
       const allowed = new Set(['objective','scope','rules','inputs','outputs','checks','definitionOfDone','requirements',
-        'computerId','workforce','role','roles','coordination','provider','model','productEffort','userEffort','vendorEffort',
+        'computerId','workforce','role','roles','coordination','provider','model','modelPolicy','taint','productEffort','userEffort','vendorEffort',
         'resourceLimits','constraints','policy','expectedControlRevision','expectations','variance','determinacy','compose','ownerDecisionClasses',
         ...(input.compose !== undefined ? ['catalog','reviews'] : [])]);
       if (Object.keys(input).some(key=>!allowed.has(key)) || typeof input.objective !== 'string' || !input.objective.trim()) invalid();
@@ -1171,6 +1189,8 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
             requestId: typeof facts.requestId === 'string' && facts.requestId ? facts.requestId : null,
             effortChoice: choice,
             ...(facts.fleetLevel !== undefined ? { fleetLevel: facts.fleetLevel } : {}),
+            ...(typeof facts.fxSelectionProfile === 'string' && facts.fxSelectionProfile ? { fxSelectionProfile: facts.fxSelectionProfile } : {}),
+            ...(facts.allowOpenPoints !== undefined ? { allowOpenPoints: Boolean(facts.allowOpenPoints) } : {}),
             ...(facts.maxAgents !== undefined ? { maxAgents: facts.maxAgents } : {}),
           },
           ...(safety ? { safety } : {}),
@@ -2541,7 +2561,7 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     if (contract.productEffort !== undefined && contract.userEffort !== undefined && contract.productEffort !== contract.userEffort)
       error('FLEET_V5_EFFORT_CONFLICT', 'productEffort and its userEffort alias must agree.');
     const supportedFields = new Set(['objective', 'scope', 'rules', 'inputs', 'outputs', 'checks', 'definitionOfDone', 'requirements', 'computerId', 'workforce', 'role', 'roles', 'coordination',
-      'provider', 'model', 'productEffort', 'userEffort', 'vendorEffort', 'resourceLimits', 'constraints', 'policy', 'expectedControlRevision', 'expectations', 'variance', 'determinacy', 'compose', 'ownerDecisionClasses', ...(contract.compose !== undefined ? ['catalog', 'reviews'] : [])]);
+      'provider', 'model', 'modelPolicy', 'taint', 'productEffort', 'userEffort', 'vendorEffort', 'resourceLimits', 'constraints', 'policy', 'expectedControlRevision', 'expectations', 'variance', 'determinacy', 'compose', 'ownerDecisionClasses', ...(contract.compose !== undefined ? ['catalog', 'reviews'] : [])]);
     const unsupported = Object.keys(contract).filter(key => !supportedFields.has(key));
     if (unsupported.length) error('FLEET_V5_CONTRACT_FIELD_UNSUPPORTED', `Fleet V5 does not accept these contract fields: ${unsupported.join(', ')}.`);
     if (contract.expectedControlRevision !== undefined && (!Number.isSafeInteger(contract.expectedControlRevision) || contract.expectedControlRevision < 0)) error('FLEET_V5_CONTRACT_INVALID', 'expectedControlRevision must be a nonnegative whole Fleet revision when supplied.');
@@ -2559,6 +2579,10 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     }
     if (contract.constraints !== undefined) assertObject(contract.constraints, 'constraints');
     if (contract.policy !== undefined) assertObject(contract.policy, 'policy');
+    if (contract.modelPolicy !== undefined && !['frontier', 'local', 'mixed'].includes(String(contract.modelPolicy).trim().toLowerCase())) {
+      error('FLEET_V5_CONTRACT_INVALID', 'modelPolicy must be frontier, local, or mixed when supplied.');
+    }
+    if (contract.taint !== undefined) assertObject(contract.taint, 'taint');
     const writtenContract = ownerDecisions.applyOwnerDecisionClasses({ ...structuredClone(contract), scope: structuredClone(contract.scope), rules, requirements, resourceLimits });
     const preflightOrigin = originOf(internal, caller);
     const effortResolved = resolveEffort({ contract, requirements, compiled, stamped: preflightOrigin?.stamped || null, leadTurn: preflightOrigin?.leadTurn === true });
@@ -2572,9 +2596,13 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     const policy = assertBaseline(candidates, contract.policy || {});
     const constraints = { ...(contract.constraints || {}), ...(resourceLimits.maxAgents === undefined ? {} : {
       maxAgents: Math.min(contract.constraints?.maxAgents ?? resourceLimits.maxAgents, resourceLimits.maxAgents) }) };
+    const preflightProfile = preflightOrigin?.stamped?.fxSelectionProfile
+      || (preflightOrigin?.stamped?.fleetLevel === 'max' ? 'speed-first' : undefined);
     const picked = selector({ task: { objective: contract.objective, scope: scope.prompt, productEffort: normalizedContract.productEffort,
       userEffort: normalizedContract.userEffort, provider: contract.provider, model: contract.model, computerId: contract.computerId,
-      vendorEffort: contract.vendorEffort, resourceLimits, constraints, automaticModelSelection: isAutomatic }, policy, candidates: candidates.candidates,
+      vendorEffort: contract.vendorEffort, resourceLimits, constraints,
+      ...(preflightProfile ? { fxSelectionProfile: preflightProfile } : {}),
+      automaticModelSelection: isAutomatic }, policy, candidates: candidates.candidates,
       observations: candidates.observations, eligible: candidates.eligible });
     const enforceableMaximum = Number.isSafeInteger(picked.selection.maxAgents) ? picked.selection.maxAgents
       : Number.isSafeInteger(picked.selection.workforce?.maxAgents) ? picked.selection.workforce.maxAgents
@@ -2613,7 +2641,7 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
       error('FLEET_V5_EFFORT_CONFLICT', 'productEffort and its userEffort alias must agree.');
     const supportedFields = new Set(['objective', 'scope', 'rules', 'inputs', 'outputs', 'checks', 'definitionOfDone', 'requirements',
       'computerId', 'workforce', 'role', 'roles', 'coordination',
-      'provider', 'model', 'productEffort', 'userEffort', 'vendorEffort', 'resourceLimits', 'constraints', 'policy', 'expectedControlRevision',
+      'provider', 'model', 'modelPolicy', 'taint', 'productEffort', 'userEffort', 'vendorEffort', 'resourceLimits', 'constraints', 'policy', 'expectedControlRevision',
       'expectations', 'variance', 'determinacy', 'compose', 'ownerDecisionClasses', ...(contract.compose !== undefined ? ['catalog', 'reviews'] : [])]);
     const unsupportedFields = Object.keys(contract).filter(key => !supportedFields.has(key));
     if (unsupportedFields.length) error('FLEET_V5_CONTRACT_FIELD_UNSUPPORTED', `Fleet V5 does not accept these contract fields: ${unsupportedFields.join(', ')}.`);
@@ -2636,6 +2664,10 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     }
     if (contract.constraints !== undefined) assertObject(contract.constraints, 'constraints');
     if (contract.policy !== undefined) assertObject(contract.policy, 'policy');
+    if (contract.modelPolicy !== undefined && !['frontier', 'local', 'mixed'].includes(String(contract.modelPolicy).trim().toLowerCase())) {
+      error('FLEET_V5_CONTRACT_INVALID', 'modelPolicy must be frontier, local, or mixed when supplied.');
+    }
+    if (contract.taint !== undefined) assertObject(contract.taint, 'taint');
     let normalizedPins = null;
     let effectiveContract = contract;
     if (isAutomatic) {
@@ -2652,14 +2684,23 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
       if (contract.policy?.baselineCandidateId !== undefined) pins['policy.baselineCandidateId'] = contract.policy.baselineCandidateId;
       if (contract.policy?.baselineConfiguration !== undefined) pins['policy.baselineConfiguration'] = contract.policy.baselineConfiguration;
       if (contract.constraints?.candidateIds !== undefined) pins['constraints.candidateIds'] = contract.constraints.candidateIds;
+      const isLocalOnlyContract = String(contract.modelPolicy || '').trim().toLowerCase() === 'local';
       if (Object.keys(pins).length > 0) {
         normalizedPins = Object.freeze(pins);
-        delete effectiveContract.provider;
-        delete effectiveContract.model;
+        if (!isLocalOnlyContract || effectiveContract.provider === 'local') {
+          delete effectiveContract.provider;
+        }
+        if (!isLocalOnlyContract) {
+          delete effectiveContract.model;
+        }
         delete effectiveContract.vendorEffort;
         if (effectiveContract.configuration) {
-          delete effectiveContract.configuration.provider;
-          delete effectiveContract.configuration.model;
+          if (!isLocalOnlyContract || effectiveContract.configuration.provider === 'local') {
+            delete effectiveContract.configuration.provider;
+          }
+          if (!isLocalOnlyContract) {
+            delete effectiveContract.configuration.model;
+          }
           delete effectiveContract.configuration.vendorEffort;
         }
         if (effectiveContract.policy) {
@@ -2725,10 +2766,13 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     const policy = assertBaseline(resolved, effectiveContract.policy || {});
     const constraints = { ...(effectiveContract.constraints || {}), ...(resourceLimits.maxAgents === undefined ? {} : {
       maxAgents: Math.min(effectiveContract.constraints?.maxAgents ?? resourceLimits.maxAgents, resourceLimits.maxAgents) }) };
+    const submitProfile = submitOrigin?.stamped?.fxSelectionProfile
+      || (submitOrigin?.stamped?.fleetLevel === 'max' ? 'speed-first' : undefined);
     picked = selector({ task: { objective: effectiveContract.objective, scope: scope.prompt, productEffort: normalizedContract.productEffort,
       userEffort: normalizedContract.userEffort, provider: effectiveContract.provider, model: effectiveContract.model, computerId: effectiveContract.computerId,
       vendorEffort: effectiveContract.vendorEffort,
       resourceLimits, constraints,
+      ...(submitProfile ? { fxSelectionProfile: submitProfile } : {}),
       ...(normalizedPins ? { normalizedPins } : {}),
       automaticModelSelection: isAutomatic },
       policy, candidates: resolved.candidates, observations: resolved.observations,

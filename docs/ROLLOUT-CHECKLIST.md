@@ -15,8 +15,8 @@ Use this step-by-step playbook before making `@toolsenabled/teharness` public on
   ```bash
   npm test
   ```
-  Confirm Doctor 3-role + no-false-kills, real measured savings meter (`tests/test_real_savings_meter.mjs`), API client rate-limit/timeout hardening (`tests/test_api_client_hardening.mjs`), atomic store crash recovery & diff parity (`tests/test_store_and_diff_resilience.mjs`), non-blocking CLI detection (`tests/test_cli_detect_nonblocking.mjs`), live tool-call & thinking traces + deduped trace rows (`tests/test_trace_rows.mjs`, `tests/test_thinking_view.mjs`, `tests/test_thinking_tail.mjs`, `tests/test_live_panel_scroll.mjs`), GUI & TUI Markdown tables/links (`tests/test_gui_markdown.mjs`, `tests/test_tui_markdown.mjs`), conversation forking, TUI theme lock (`tests/test_tui_theme_lock.mjs`), Codex protocol & notices, parallelism & speed tiers, app launcher & desktop containment (`tests/test_app_launcher.mjs`), multi-computer SSH & remote shell, automated site shots manifest (`tests/test_site_shots.mjs`), and CLI `run` / `GET /api/leads/:id` / `GET /api/board` suites (`tests/test_cli_run_and_api.mjs`) all pass cleanly.
-- [ ] **Refresh automated current-build site screenshots when GUI/TUI changes:**
+  Confirm Doctor 3-role + no-false-kills, real measured savings meter (`tests/test_real_savings_meter.mjs`), API client rate-limit/timeout hardening (`tests/test_api_client_hardening.mjs`), atomic store crash recovery & diff parity (`tests/test_store_and_diff_resilience.mjs`), non-blocking CLI detection (`tests/test_cli_detect_nonblocking.mjs`), live tool-call & thinking traces + deduped trace rows (`tests/test_trace_rows.mjs`, `tests/test_thinking_view.mjs`, `tests/test_thinking_tail.mjs`), Markdown tables/links (`tests/test_tui_markdown.mjs`), conversation forking, TUI theme lock (`tests/test_tui_theme_lock.mjs`), Codex protocol & notices, parallelism & speed tiers, app launcher & desktop containment (`tests/test_app_launcher.mjs`), multi-computer SSH & remote shell, automated site shots manifest (`tests/test_site_shots.mjs`), and CLI `run` / `GET /api/leads/:id` / `GET /api/board` suites (`tests/test_cli_run_and_api.mjs`) all pass cleanly.
+- [ ] **Refresh automated current-build site screenshots when the TUI or its window changes:**
   ```bash
   npm run site:shots
   ```
@@ -45,18 +45,18 @@ Use this step-by-step playbook before making `@toolsenabled/teharness` public on
   python3 tests/test_tui_pty.py
   ```
   Verify `0` line overflows across all terminal sizes (`144x40`, `120x34`, `100x28`, `80x24`), `0` wide-emoji chrome hits, real `$0.00 / 0% / 1.00x` savings baseline (zero fake seed numbers), `Ctrl+O` tool trace toggle, `Alt+F` fork, `/board` modal, `Alt+5` Doctor hotkeys, `Alt+M` & `Ctrl+P` live type-to-filter, OSC-52 copy, spatial nav, and clean interactive PTY exit (`0`).
-- [ ] **Run full TEHarness GUI Playwright E2E suite:**
+- [ ] **Run the window check in a browser:**
   ```bash
-  node tests/verify_and_shoot_gui.mjs
+  node tests/verify_window.mjs
   ```
-  Verify `0` console/page/HTTP>=400 errors, `0px` horizontal overflow across `1440x900` (Collective Dark `#050506` & Light `#fbfbfc`), `1366x900`, `1320x860`, `1280x800`, and `390x844` mobile, unified `56px` topbar, real `$0.00 / 0% / 1.00×` savings baseline, Markdown tables/links rendering, live low-CPU Collective Field, deduped collapsible Thinking & Tool-Call dropdowns, zero composer overlap, and zero off-scale CSS values.
+  Verify that the TUI appears and takes typing, clicks, the wheel and a new size, with `0` console errors.
 - [ ] **Windows x64 portable ZIP verification (when shipping Windows build):** Follow [docs/WINDOWS.md](WINDOWS.md) (`npm.cmd run package:windows` + `python tests/windows_package.py <zip>`).
 
 ---
 
 ## 2. Source-Available IP & Licensing Boundary Check
 
-- [ ] **Verify license & proprietary separation:** Confirm the repository contains ONLY the source-available `FSL-1.1-MIT` harness (Desktop launcher, GUI, TUI, local server, bundled Fleet V6 runtime, TEVault 0.3.5, MIT ToolsEngine, local TELogins router with `Direct CLIs (Hosted TECI Off)` default, `TEAA`/`f(x)` contract client, multi-computer SSH & guarded git-worktree helpers, local CLI drivers, Autonomous Doctor, and clean opt-in offload API hooks) — zero model weights, zero training recipes, and zero proprietary hosted routing or model internals.
+- [ ] **Verify license & proprietary separation:** Confirm the repository contains ONLY the source-available `FSL-1.1-MIT` harness (Desktop launcher, TUI and its window, local server, bundled Fleet V6 runtime, TEVault 0.3.5, MIT ToolsEngine, local TELogins router with `Direct CLIs (Hosted TECI Off)` default, `TEAA`/`f(x)` contract client, multi-computer SSH & guarded git-worktree helpers, local CLI drivers, Autonomous Doctor, and clean opt-in offload API hooks) — zero model weights, zero training recipes, and zero proprietary hosted routing or model internals.
 - [ ] **Verify published preprint citations:** Confirm all Zenodo references are strictly within the published set:
   - `TEAA` (`Zenodo 23757776`)
   - `f(x)` (`Zenodo 23757785`)

@@ -85,7 +85,7 @@ function fakeCodex({ resumeError, turnError, readThread } = {}) {
               reply({ thread: { id: launch.threadId } });
             }
           } else if (message.method === 'turn/start') {
-            launch.prompt = message.params.input[0].text.split('\n\nTo delegate distinct Work tasks,')[0];
+            launch.prompt = message.params.input[0].text.split(/\n\n(?:Fleet is Native:|To delegate distinct Work tasks,)/)[0];
             const error = turnError?.(message);
             if (error) {
               reject(error);
@@ -474,7 +474,7 @@ test('hub restart uses a new Codex thread when the persisted session cannot be r
 });
 
 test('Codex does not replay a turn rejected after a successful thread/resume', async (t) => {
-  const fake = fakeCodex({ turnError: ({ params }) => params.input[0].text.split('\n\nTo delegate distinct Work tasks,')[0] === 'Reject this turn'
+  const fake = fakeCodex({ turnError: ({ params }) => params.input[0].text.split(/\n\n(?:Fleet is Native:|To delegate distinct Work tasks,)/)[0] === 'Reject this turn'
     ? { code: -32603, message: 'Turn rejected for the fixture' } : null });
   const { url } = await scenario(t).start(fake);
   const id = await newLead(url);
@@ -674,47 +674,7 @@ test('native Claude multipart text and nested tool output reach the UI with the 
   assert.doesNotMatch(renderedTranscript(tui, finished), /Child answer/);
 });
 
-test('native completion reaches the browser across equal-length edits, multipart output and reload', {
-  skip: !process.env.PLAYWRIGHT_PATH && 'Set PLAYWRIGHT_PATH to the existing Playwright module',
-}, async (t) => {
-  const { url, fake } = await scenario(t).start();
-  const id = await newLead(url);
-  await begin(url, id, 'Show the final answer');
-  const native = await poll(() => fake.launches[0]?.turnId && fake.launches[0]);
-  const { chromium } = createRequire(import.meta.url)(path.resolve(process.env.PLAYWRIGHT_PATH));
-  const browser = await chromium.launch({
-    executablePath: process.env.TEHARNESS_FEATURE_LOCK_CHROME || undefined,
-    args: ['--password-store=basic'],
-  });
-  try {
-    const page = await browser.newPage();
-    await page.goto(url, { waitUntil: 'domcontentloaded' });
-    const expectBody = text => page.waitForFunction(expected =>
-      document.querySelector('#chat-transcript .msg-card:last-child .msg-body')?.innerText.includes(expected), text);
-    const send = (id, phase, text) => native.say({ method: 'item/completed', params: { item: { type: 'agentMessage', id, phase, text } } });
-    send('note', 'commentary', 'Reading notes');
-    await expectBody('Reading notes');
-    send('one', 'final_answer', 'Blue 🪶');
-    await expectBody('Blue 🪶');
-    send('one', 'final_answer', 'Gold 🪶');
-    await expectBody('Gold 🪶');
-    send('two', 'final_answer', 'Second paragraph');
-    native.say({ method: 'turn/completed', params: { turn: { id: native.turnId, status: 'completed' } } });
-    await waitReady(url, id);
-    const check = async () => {
-      await expectBody('Second paragraph');
-      const paragraphs = page.locator('#chat-transcript .msg-card:last-child .msg-body > p');
-      assert.deepEqual(await paragraphs.allTextContents(), ['Gold 🪶', 'Second paragraph']);
-    };
-    await check();
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    await check();
-  } finally {
-    await browser.close();
-  }
-});
-
-test('busy lead steers only the addressed Codex turn, and queues on explicit request or rejection', async (t) => {
+test('busy lead steers Codex immediately, force-steers on stale target or rejection, and queues only on explicit queue', async (t) => {
   const fixture = scenario(t);
   const { url, fake } = await fixture.start();
   const id = await newLead(url);
@@ -734,18 +694,32 @@ test('busy lead steers only the addressed Codex turn, and queues on explicit req
   assert.equal((await steering).delivery, 'steered');
   assert.equal((await call(url, route, body)).delivery, 'steered');
   assert.equal(native.messages.filter(m => m.method === 'turn/steer').length, 1);
+
+  // Explicit busyAction: 'queue' still queues.
   const queued = await call(url, route, { busyAction: 'queue', text: 'Next task' }, 202);
   assert.equal(queued.position, 1);
-  const stale = await call(url, route, { ...body, requestId: 'stale', expectedReplyId: 'other-reply', text: 'Stale target' }, 202);
-  assert.equal(stale.position, 2);
-  const rejected = call(url, route, { ...body, requestId: 'rejected', text: 'Turn ended' }, 202);
+
+  // Rejected native turn/steer must force-steer immediately (never queue).
+  const rejectedReq = call(url, route, { ...body, requestId: 'rejected', text: 'Rejected steer forces now' }, 200);
   const second = await poll(() => native.messages.filter(m => m.method === 'turn/steer')[1]);
   native.say({ id: second.id, error: { code: -32602, message: 'No matching active turn' } });
-  assert.equal((await rejected).position, 3);
+  const rejectedRes = await rejectedReq;
+  assert.equal(rejectedRes.delivery, 'steered');
+  assert.equal(rejectedRes.forced, true);
+  const launch2 = await poll(() => fake.launches[1]?.turnId && fake.launches[1]);
+
+  // Stale expectedReplyId with busyAction: 'steer' also force-steers immediately ahead of the queued item.
+  const stale = await call(url, route, { ...body, requestId: 'stale', expectedReplyId: 'other-reply', text: 'Stale target forces now' }, 200);
+  assert.equal(stale.delivery, 'steered');
+  assert.equal(stale.forced, true);
+  const launch3 = await poll(() => fake.launches[2]?.turnId && fake.launches[2]);
+  launch3.finish();
+  const launch4 = await poll(() => fake.launches[3]?.turnId && fake.launches[3]);
+  launch4.finish();
+  await waitReady(url, id);
   const lead = await getLead(url, id);
-  assert.deepEqual(lead.messages.filter(m => m.steering).map(m => [m.text, m.steering]), [[body.text, 'steered']]);
-  assert.equal(lead.queue.count, 3);
-  native.finish();
+  assert.equal(lead.queue.count, 0);
+  assert.ok(launch2);
 });
 
 test('a mismatched provider acknowledgement retains an unconfirmed message across hub restart', async (t) => {

@@ -91,10 +91,10 @@ test('hot reload keeps drafts and the outstanding request inside the same termin
   }
   const first = launch(), peer = launch();
   await Promise.all([first.see('Main lead'), peer.see('Main lead')]);
-  first.proc.stdin.write('Main draft\tPending side prompt\r');
+  first.proc.stdin.write('Main draft\x1bwPending side prompt\r');
   peer.proc.stdin.write('Other terminal draft');
   await peer.see('Other terminal draft');
-  peer.proc.stdin.write('\t/away ' + interval + '\r');
+  peer.proc.stdin.write('\x1bw/away ' + interval + '\r');
   await peer.see('2 turns stopped');
   peer.proc.stdin.write('/queue\r');
   await peer.see('Retained queued work');
@@ -104,18 +104,16 @@ test('hot reload keeps drafts and the outstanding request inside the same termin
   const changed = new Date(Date.now() + 5000);
   fs.utimesSync(path.join(install, 'tui/teharness-tui.mjs'), changed, changed);
   await Promise.all([first.reopened(), peer.reopened()]);
-  await Promise.all([first.see('Pending side prompt'), peer.see('Retained queued work')]);
+  await Promise.all([first.see('Already accepted by Side lead'), peer.see('Retained queued work')]);
   assert.deepEqual(cutoffs, [interval, interval]);
   const visits = path.join(install, 'teharness', 'tui');
   assert.equal(fs.existsSync(visits), false, 'reloading a foreground terminal is not a departure');
   peer.proc.stdin.write('\x1b');
   await peer.see('2 turns stopped');
-  peer.proc.stdin.write('\t');
+  peer.proc.stdin.write('\x1bw');
   await peer.see('Other terminal draft');
-  first.proc.stdin.write('\t');
+  first.proc.stdin.write('\x1bw');
   await first.see('Main draft');
-  first.proc.stdin.write('\t\r');
-  await first.see('Already accepted by Side lead');
   assert.deepEqual(requests, [requests[0], requests[0]]);
   assert.equal(requests[0].body.text, 'Pending side prompt');
   first.proc.stdin.write('\x1b[27;5u'); peer.proc.stdin.write('\x1b[27;5u');

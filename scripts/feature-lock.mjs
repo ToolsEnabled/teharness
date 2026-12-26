@@ -12,7 +12,6 @@ import { promisify } from 'node:util';
 
 import { createStateStreamReader } from '../web/state-stream.js';
 import { inspectSources } from './lib/feature-lock-inventory.mjs';
-import { measureGuiIdle } from './lib/feature-lock-gui.mjs';
 import {
   cliPath, jsonRequest, operatorHeaders, previewEnv, request, settings, signedInUrl, temporaryState, waitFor, withPreview,
 } from './lib/feature-lock-preview.mjs';
@@ -32,11 +31,9 @@ const BUDGETS = {
   idleStreamSeconds: 20, idleStreamFrames: 2, idleStreamBytes: 4096,
   burstFramesPerSecond: 5,
   tuiStartupBytes: 48 * 1024, tuiBytesPerSecond: 4 * 1024, tuiFramesPerSecond: 5,
-  guiTaskSeconds: 0.75, guiPaints: 320, guiIntervals: 0, guiOtherRaf: 0,
 };
 const AUDIT_ASSET_BYTES = {
-  '/app.js': 246965, '/index.html': 44445, '/app.css': 81520,
-  '/state-stream.js': 4255, '/collective-field.js': 15737, '/health': 1177,
+  '/': 655, '/window.js': 27446, '/window.css': 614, '/vt-screen.mjs': 24080, '/health': 1177,
 };
 
 export function jsonType(value) {
@@ -294,27 +291,6 @@ async function measureTui(url, dir) {
   console.log(`TUI idle: ${result.startupBytes} B startup, ${result.bytesPerSecond.toFixed(1)} B/s, ${result.framesPerSecond.toFixed(2)} frames/s`);
 }
 
-async function optionalGui(url, dir) {
-  const playwrightPath = process.env.PLAYWRIGHT_PATH;
-  if (!playwrightPath) {
-    console.warn('GUI idle could not be checked: PLAYWRIGHT_PATH is unset.');
-    return;
-  }
-  const result = await measureGuiIdle(await signedInUrl(url), previewEnv(dir), {
-    playwrightPath: path.resolve(playwrightPath),
-    executablePath: process.env.TEHARNESS_FEATURE_LOCK_CHROME || undefined,
-  });
-  if (result.unavailable) {
-    console.warn(`GUI idle could not be checked: ${result.unavailable}.`);
-    return;
-  }
-  upperBound(result.taskSeconds, BUDGETS.guiTaskSeconds, 'GUI idle task seconds');
-  upperBound(result.paints, BUDGETS.guiPaints, 'GUI idle canvas paints');
-  upperBound(result.intervals, BUDGETS.guiIntervals, 'GUI idle interval callbacks');
-  upperBound(result.otherRaf, BUDGETS.guiOtherRaf, 'GUI idle animation frames outside collective-field.js');
-  console.log(`GUI idle: ${result.taskSeconds.toFixed(3)} task seconds, ${result.paints} paints, ${result.intervals} interval callbacks, ${result.otherRaf} other animation frames`);
-}
-
 async function checkRuntime(url, dir, routes, expected) {
   // Warm the HTTP client before measuring the server's steady preview responses.
   const health = await jsonRequest(url, '/health');
@@ -390,10 +366,7 @@ async function checkRuntime(url, dir, routes, expected) {
       console.warn(`Asset warning: ${asset} grew from ${measured} B to ${reply.bytes.length} B (over 15%)`);
     }
   }
-  await measureStreams(url, async () => {
-    const results = await Promise.allSettled([measureTui(url, dir), optionalGui(url, dir)]);
-    for (const result of results) if (result.status === 'rejected') throw result.reason;
-  });
+  await measureStreams(url, () => measureTui(url, dir));
   return { shapes, shapeErrors };
 }
 

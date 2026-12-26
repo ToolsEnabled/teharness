@@ -130,7 +130,7 @@ test("TUI System view shows allowWorkers=false connected computer in Launch Capa
   });
 
   tui.ui.view = "system";
-  const frame = tui.stripAnsi(tui.buildFrame(130, 44));
+  const frame = tui.stripAnsi(tui.buildFrame(130, 48));
   // 1. Visible in Launch Capacity card via viewerOnlyNotice even though HubBox is also ready
   assert.match(frame, /Workstation-Linux-01 is connected via ToolsEnabled Connect \(Viewer only/);
   // 2. Visible in Connected Computers card with unified 2L (1 run) lead count spanning SSH + Connect aliases
@@ -139,26 +139,4 @@ test("TUI System view shows allowWorkers=false connected computer in Launch Capa
   // 3. Exactly one Workstation-Linux-01 Online row in Connected Computers
   const matches = frame.match(/Workstation-Linux-01\s+Online/g) || [];
   assert.equal(matches.length, 1);
-});
-
-test("Web renderLaunchCapacity renders escaped viewerOnlyNotice alongside launch targets", () => {
-  const web = loadFunctions("web/app.js", ["esc", "renderLaunchTarget", "renderLaunchCapacity"]);
-  const html = web.renderLaunchCapacity({
-    computers: [{ id: "local", name: "HubBox", baseName: "HubBox", state: "ready", cpuPercent: 15, cpuLimit: 100, loadPerCore: 0.5, loadLimit: 1.5, used: 1, waiting: 0, reason: "" }],
-    computer: null,
-    scoped: false,
-    used: 1,
-    caps: [{ scope: "Hub", name: "All", used: 1, limit: 8 }],
-    cpu: { value: 100, source: "Hub default" },
-    load: { value: 1.5, source: "Hub default" },
-    waits: [],
-    summary: { ready: 1, total: 1, known: true, text: "HubBox can take a launch now." },
-    additionalUsage: [],
-    viewerOnlyComputers: [{ id: "pair-x", name: "<script>alert(1)</script>" }],
-    viewerOnlyNotice: "<script>alert(1)</script> is connected via ToolsEnabled Connect (Viewer only).",
-  });
-  assert.match(html, /class="panel-sub launch-viewer-notice"/);
-  assert.match(html, /data-viewer-only-count="1"/);
-  assert.equal(html.includes("<script>"), false, "viewerOnlyNotice must be escaped via esc(...)");
-  assert.equal(html.includes("&lt;script&gt;"), true);
 });

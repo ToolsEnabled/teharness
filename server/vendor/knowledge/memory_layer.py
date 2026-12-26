@@ -88,6 +88,10 @@ KEY_RE = re.compile(r'sk-[A-Za-z0-9_-]{8,}')
 OWNER_MESSAGE_SOURCE = 'teaa-owner-message'
 OWNER_MESSAGE_INDEX = 'owner-messages.jsonl'
 OWNER_WORDS_MAX = 8
+# 1.9.8: verbatim handling is dropped. With this off, packets carry no owner
+# words and never hold on them. The code and every stored capture stay; turning it on restores the 1.9.7 behaviour.
+OWNER_WORD_HOLDS = False
+OWNER_WORDS_RETIRED = 'owner-word checks were retired in Knowledge 1.9.8'
 UNVERIFIED_SHOWN_MAX = 3
 SPOOL_RECORD_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.json$')
 UNTRUSTED_CAPTURE_SOURCE_RE = re.compile(
@@ -1081,7 +1085,8 @@ class MemoryStore:
             dropped_items = [item for item in open_items if item.get('id') not in forced and item_overlap(item) < min_overlap]
             open_items = [item for item in open_items if item.get('id') in forced or item_overlap(item) >= min_overlap]
             below += [item.get('id') or item.get('name') for item in dropped_items]
-        owner = self.owner_words(query, before=before_at)
+        owner = (self.owner_words(query, before=before_at) if OWNER_WORD_HOLDS else
+                 {'hold': False, 'holds': [], 'notice': None, 'messages': [], 'unverified': [], 'truncated': False})
         facts = []
         if verification.get('ok'):
             drifted = set(verification.get('drift') or [])

@@ -22,6 +22,7 @@ async function startFakeBroker() {
 
   const device = {
     pairId: PAIR_WIN,
+    computerId: 'device-d354win00000000000000000',
     name: 'Workstation-Win',
     state: 'connected',
     allowWorkers: true,
@@ -71,6 +72,7 @@ async function startFakeBroker() {
           folder: contract.scope?.folder || '',
           scopePrompt: String(contract.scope?.prompt || ''),
           objective: String(contract.objective || ''),
+          mcpServers: contract.mcpServers || params.args?.mcpServers || null,
         });
         const rec = {
           contractId: cid,
@@ -93,7 +95,13 @@ async function startFakeBroker() {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   return {
-    config: { brokerUrl: `http://127.0.0.1:${port}`, tokenFile, localName: 'Hub-Linux', workspaceId: 'ws-microvm', workspaceIds: ['ws-microvm'] },
+    config: {
+      brokerUrl: `http://127.0.0.1:${port}`,
+      tokenFile,
+      localName: 'Hub-Linux',
+      workspaceId: 'ws-standard',
+      workspaceIds: ['ws-standard', 'ws-microvm'],
+    },
     submits,
     async close() {
       for (const s of openStreams) { try { s.end(); s.destroy?.(); } catch {} }
@@ -105,7 +113,7 @@ async function startFakeBroker() {
   };
 }
 
-test('unit: worker reachInstructions explicitly authorizes FRA cross-OS read/edit/run and clarifies folder scope', () => {
+test('unit: worker reachInstructions explicitly authorizes FRA cross-OS read/edit/run and supports workstations MCP', () => {
   const roster = [
     { id: 'local', name: 'Hub-Linux', kind: 'local', hub: true, platform: 'linux', folder: '/home/user/Work', online: true, workTarget: true },
     { id: PAIR_WIN, name: 'Workstation-Win', kind: 'connect', hub: false, platform: 'win32', folder: WIN_WORK_DIR, online: true, workTarget: true },
@@ -117,9 +125,14 @@ test('unit: worker reachInstructions explicitly authorizes FRA cross-OS read/edi
   assert.match(text, /Workstation-Win.*the computer this turn runs on/);
   assert.match(text, /\[TEHarness on <computer>: <step>\]/);
   assert.match(text, /Your folder rule limits what you touch directly on this computer; it does not limit the other workstations, which the hub reaches for you\./);
+
+  const textWithMcp = reachInstructions({ roster, here: PAIR_WIN, placement: 'worker', mcp: true });
+  assert.match(textWithMcp, /FRA \(ToolsEnabled Connect\) lets you read, edit, and run commands on every listed authorized workstation/i);
+  assert.match(textWithMcp, /`workstations` MCP tools/);
+  assert.match(textWithMcp, /`workstation_run`/);
 });
 
-test('E2E: microvm-luks2 workspace spills worker to Windows shared folder without KVM block and injects explicit FRA cross-workstation prompt', { timeout: 30_000 }, async (t) => {
+test('E2E: standard workspace spills worker to Windows shared folder with explicit FRA cross-workstation prompt, while microvm-luks2 workspace fails closed locally (D405)', { timeout: 30_000 }, async (t) => {
   const broker = await startFakeBroker();
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-d354-state-'));
   const localDir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-d354-local-'));
@@ -158,10 +171,11 @@ test('E2E: microvm-luks2 workspace spills worker to Windows shared folder withou
   assert.equal((await api('/api/settings', { fleetMode: 'native', automaticComputeManagement: true, maxCpuPercent: 75, microVmMode: true })).status, 200);
   assert.equal((await api('/api/computers/resources?refresh=1')).status, 200);
 
-  const wsRes = await api('/api/workspaces', {
+  // 1. Standard shared workspace spills worker to idle Windows Connect workstation with FRA reach prompt.
+  const stdWsRes = await api('/api/workspaces', {
     action: 'upsert',
-    id: 'ws-microvm',
-    name: 'Protected MicroVM Workspace',
+    id: 'ws-standard-spill',
+    name: 'Standard Shared Workspace',
     computerId: 'local',
     computers: [
       { computerId: 'local', allowWorkers: true },
@@ -171,25 +185,25 @@ test('E2E: microvm-luks2 workspace spills worker to Windows shared folder withou
       { computerId: 'local', path: localDir },
       { computerId: PAIR_WIN, path: WIN_WORK_DIR },
     ],
-    isolationMode: 'microvm-luks2',
+    isolationMode: 'standard',
     knowledgeMode: 'host',
     isolatedVault: false,
   });
-  assert.equal(wsRes.status, 200, JSON.stringify(wsRes.json).slice(0, 300));
-  const savedWs = (wsRes.json.state?.workspaces || []).find((row) => row.id === 'ws-microvm');
-  assert.equal(savedWs?.isolationMode, 'microvm-luks2');
+  assert.equal(stdWsRes.status, 200, JSON.stringify(stdWsRes.json).slice(0, 300));
 
-  const leadRes = await api('/api/leads', {
-    name: 'MicroVM Local Lead',
-    workspaceId: 'ws-microvm',
+  const stdLeadRes = await api('/api/leads', {
+    name: 'Standard Local Lead',
+    workspaceId: 'ws-standard-spill',
     computerId: 'local',
+    pinComputer: true,
     workspace: localDir,
     provider: 'codex',
+    pinComputer: true,
   });
-  assert.equal(leadRes.status, 201, JSON.stringify(leadRes.json).slice(0, 300));
-  const leadId = leadRes.json.lead.id;
+  assert.equal(stdLeadRes.status, 201, JSON.stringify(stdLeadRes.json).slice(0, 300));
+  const stdLeadId = stdLeadRes.json.lead.id;
 
-  const disp = await api(`/api/leads/${leadId}/dispatch-worker`, {
+  const disp = await api(`/api/leads/${stdLeadId}/dispatch-worker`, {
     objective: 'Inspect service health and report any drift',
     provider: 'codex',
     computerId: 'auto',
@@ -212,4 +226,60 @@ test('E2E: microvm-luks2 workspace spills worker to Windows shared folder withou
   assert.match(sub.objective, /FRA \(ToolsEnabled Connect\) lets you read, edit, and run commands on every listed authorized workstation/i);
   assert.match(sub.objective, /Your folder rule limits what you touch directly on this computer; it does not limit the other workstations, which the hub reaches for you\./);
   assert.match(sub.scopePrompt, /Other designated workstations of this workspace are reached through the hub/i);
+
+  // 2. MicroVM (LUKS2) workspace strictly fails closed locally and NEVER spills agents outside the workspace MicroVM.
+  const wsRes = await api('/api/workspaces', {
+    action: 'upsert',
+    id: 'ws-microvm',
+    name: 'Protected MicroVM Workspace',
+    computerId: 'local',
+    computers: [
+      { computerId: 'local', allowWorkers: true },
+      { computerId: PAIR_WIN, allowWorkers: true },
+    ],
+    folders: [
+      { computerId: 'local', path: localDir },
+      { computerId: PAIR_WIN, path: WIN_WORK_DIR },
+    ],
+    isolationMode: 'microvm-luks2',
+    knowledgeMode: 'host',
+    isolatedVault: false,
+  });
+  assert.equal(wsRes.status, 200, JSON.stringify(wsRes.json).slice(0, 300));
+  const savedWs = (wsRes.json.state?.workspaces || []).find((row) => row.id === 'ws-microvm');
+  assert.equal(savedWs?.isolationMode, 'microvm-luks2');
+
+  const mvmPlace = await api('/api/fleet/placement?workspaceId=ws-microvm&objective=Check+files');
+  assert.equal(mvmPlace.status, 200);
+  assert.equal(mvmPlace.json.chosenComputerId, 'local');
+  assert.equal(mvmPlace.json.decision?.code, 'MICROVM_CONTAINED_LOCAL_ONLY');
+
+  const mvmLeadRes = await api('/api/leads', {
+    name: 'MicroVM Local Lead',
+    workspaceId: 'ws-microvm',
+    computerId: 'local',
+    workspace: localDir,
+    provider: 'codex',
+  });
+  assert.equal(mvmLeadRes.status, 201, JSON.stringify(mvmLeadRes.json).slice(0, 300));
+  const mvmLeadId = mvmLeadRes.json.lead.id;
+
+  const remoteMvmWorker = await api(`/api/leads/${mvmLeadId}/dispatch-worker`, {
+    objective: 'Attempt remote Connect spawn from MicroVM workspace',
+    provider: 'codex',
+    computerId: PAIR_WIN,
+    mode: 'READ',
+  });
+  assert.equal(remoteMvmWorker.status, 409);
+  assert.equal(remoteMvmWorker.json.error, 'microvm_remote_spawn_blocked');
+
+  const stoppedMvmWorker = await api(`/api/leads/${mvmLeadId}/dispatch-worker`, {
+    objective: 'Attempt auto worker while MicroVM is stopped',
+    provider: 'codex',
+    computerId: 'auto',
+    mode: 'READ',
+  });
+  assert.equal(stoppedMvmWorker.status, 503);
+  assert.equal(stoppedMvmWorker.json.error, 'microvm_not_running');
+  assert.equal(broker.submits.length, 1, 'MicroVM workspace must NEVER submit a remote Connect contract');
 });

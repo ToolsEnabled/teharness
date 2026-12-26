@@ -41,7 +41,7 @@ function writePrivateFile(filePath, content, mode = 0o600) {
   }
 }
 
-function ensureHostWrapKey(stateDir) {
+export function ensureHostWrapKey(stateDir) {
   const base = path.join(path.resolve(stateDir), 'microvms');
   fs.mkdirSync(base, { recursive: true, mode: 0o700 });
   const keyFile = path.join(base, '.host-wrap.key');
@@ -122,7 +122,7 @@ function loadOrCreateWorkspaceLuksKey(stateDir, workspaceId, providedKey = null)
   }
 }
 
-async function waitForSocketFile(sockPath, timeoutMs = 10000, getLogs = () => '') {
+export async function waitForSocketFile(sockPath, timeoutMs = 10000, getLogs = () => '') {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (fs.existsSync(sockPath)) {
@@ -137,7 +137,7 @@ async function waitForSocketFile(sockPath, timeoutMs = 10000, getLogs = () => ''
   );
 }
 
-async function performOneShotGuestUnlock(unlockSocketPath, keyBuf, timeoutMs = 20000, getLogs = () => '') {
+export async function performOneShotGuestUnlock(unlockSocketPath, keyBuf, timeoutMs = 20000, getLogs = () => '') {
   const hexKey = keyBuf.toString('hex');
   try {
     return await new Promise((resolve, reject) => {

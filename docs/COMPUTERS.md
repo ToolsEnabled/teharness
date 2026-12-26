@@ -128,7 +128,14 @@ Dispatches by `action`:
 
 ### `GET /api/models` (`[built]`)
 
-Returns the active model catalog and metadata (also included in `GET /api/state` as `state.modelCatalog` and `state.providers[vendor].models`).
+The hub asks the vendors' own programs (`claude`, `codex`, `agy`, `grok`) which models each signed-in account may use, and keeps the last good answer in `<stateDir>/model-lists.json`. The terminal, the browser view and TESolo read this one list, so a model that a vendor adds appears by itself and one that it removes leaves the choice. The programs are asked in the background: when the hub starts, after a program was updated, when somebody opens the model list and every four hours. No turn is started and nothing is charged.
+
+- `models`: the newest version of every model family, first the one that a new lead gets. `isNew` marks a model for its first week.
+- `moreModels`: earlier versions, and models of another vendor. The lists do not show them; `/model NAME` and typing in the terminal's list find them.
+- `modelCatalog.lists[vendor]`: `source` is `program`, or `release` until the program has answered; `at` is the time of the answer; `reading` and `failed` say whether the program is being asked now or did not answer. A program that does not answer changes nothing: its last list stays, with its age.
+- A lead whose model was removed keeps it. Its `modelGone` names the model and its `successor`, and a note in its chat says so. A request for a removed model is refused with `400 model_removed` and names the successor.
+
+The same data is part of `GET /api/state` as `state.modelCatalog` and `state.providers[vendor]`.
 
 ```json
 {
@@ -136,9 +143,12 @@ Returns the active model catalog and metadata (also included in `GET /api/state`
   "modelCatalog": {
     "source": "built-in",
     "file": "models.json",
-    "loadedAt": "2026-12-01T20:00:00.000Z",
+    "loadedAt": "2026-12-22T20:00:00.000Z",
     "error": null,
-    "replacedVendors": []
+    "replacedVendors": [],
+    "lists": {
+      "claude": { "source": "program", "at": "2026-12-22T20:00:04.000Z", "reading": false, "failed": false }
+    }
   },
   "providers": {
     "claude": {
@@ -147,18 +157,24 @@ Returns the active model catalog and metadata (also included in `GET /api/state`
       "short": "CLD",
       "models": [
         {
-          "id": "claude-opus-5-5",
-          "label": "Claude Opus 5.5",
-          "short": "Opus 5.5",
+          "id": "claude-opus-5-6",
+          "label": "Claude Opus 5.6",
+          "short": "Opus 5.6",
           "efforts": ["low", "medium", "high", "xhigh", "max"],
           "defaultEffort": "high",
-          "effortInModelId": false
+          "effortInModelId": false,
+          "isNew": true
         }
-      ]
+      ],
+      "moreModels": []
     }
   }
 }
 ```
+
+### `POST /api/models/renew` (`[built]`)
+
+Asks the programs whose list is older than ten minutes. It answers at once with the vendors that are being asked (`"reading": ["codex"]`); the new list follows with the next state. The windows send this when the model list opens.
 
 ### `POST /api/models/reload` (`[built]`)
 
@@ -169,7 +185,7 @@ Re-reads `<stateDir>/models.json`. If valid, updates the active catalog and broa
 
 ### `<stateDir>/models.json` format
 
-An object keyed by vendor (`claude`, `codex`, `antigravity`, `grok`, `ollama`). Top-level keys starting with `$` and `"comment"` are ignored. Any vendor present replaces that vendor's built-in list; omitted vendors keep their built-in list.
+An object keyed by vendor (`claude`, `codex`, `antigravity`, `grok`, `ollama`). Top-level keys starting with `$` and `"comment"` are ignored. You only need it to fix a list yourself: a vendor that is present keeps exactly this list, and the others follow their programs.
 
 ```json
 {
@@ -621,7 +637,6 @@ TEHarness lets you plug a physical FIDO2 / WebAuthn security key into your **vie
      - `"on"`: explicitly allows passkey sharing in this workspace (and activates relay on its attached work computers when hub passkey sharing is on).
      - `"off"`: explicitly blocks hardware passkey assertions in this workspace even when its computer is enabled.
    - **Terminal UI**: run `/passkey` (press `m` or `←/→` to switch `Per Computer` / `Per Workspace`, `Enter`/`Space` to toggle computers or workspaces, `t` for master ON/OFF), or set `Passkey:` per workspace in `/workspace`.
-   - **Companion GUI**: open **Settings → Passkey Sharing** to switch **Scope** (`Per computer` / `Per workspace`) and toggle computers or workspaces, or edit **Passkey Sharing** in the Workspace modal.
    - **CLI**: `teharness passkey on|off`, `teharness passkey mode <computers|workspaces>`, `teharness passkey workspace <id|name> [on|off]`, `teharness passkey workspaces <ws1,ws2,...>`, `teharness passkey source <auto|id>`, `teharness passkey target <id> [on|off]`.
 3. **Security & Touch Cue**:
    - Only bounded CTAP2 assertion/registration/discovery commands (`0x01`, `0x02`, `0x04`, `0x08`, `0x0B`, `<= 1200` bytes) are relayed; PIN management (`0x06`) and device reset (`0x07`) are never forwarded.

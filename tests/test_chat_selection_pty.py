@@ -88,7 +88,7 @@ class ChatClipboard(unittest.TestCase):
 
             def screen_rows():
                 rows = {}
-                for y, line in re.findall(rb"\x1b\[(\d+);1H(.*?)\x1b\[0m\x1b\[K", output, re.S):
+                for y, line in re.findall(rb"\x1b\[(\d+);1H(.*?)\x1b\[0m(?:\x1b\[K)?(?=\x1b\[\d+;1H|\x1b\]|\x1b\[\?)", output, re.S):
                     rows[int(y)] = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", line).decode(errors="replace")
                 return rows
 

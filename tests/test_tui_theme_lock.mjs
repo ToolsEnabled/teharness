@@ -11,9 +11,10 @@ const TUI_PATH = path.resolve(__dirname, '../tui/teharness-tui.mjs');
 // Locked Terminal Color Scheme hashes (Dark Obsidian + Porcelain Light palettes
 // and syncActivePalette in tui/teharness-tui.mjs). Do not modify these constants
 // without explicit owner approval.
-const LOCKED_FULL_SHA256 = '0f6e244d632bba381ed800e502a9ab64a157cc776ef16708c964ed9b1acb80de';
-const LOCKED_DARK_SHA256_PREFIX = '7e50460333e31f33';
-const LOCKED_LIGHT_SHA256_PREFIX = '1d620cf04071a58c';
+// 2026-12-23: only bgReply changed (dark #0E0E13, light #F2F4F8), so that the box of an answer stands out very slightly, as the owner asked.
+const LOCKED_FULL_SHA256 = '5480dbf5be37303a1e3f2278b5e759af74e443c86db3d4e5011980eb8b99e1d0';
+const LOCKED_DARK_SHA256_PREFIX = '8d1dd881250ae19f';
+const LOCKED_LIGHT_SHA256_PREFIX = '89b7c8dd29a1bc52';
 
 function sha256Hex(text) {
   return crypto.createHash('sha256').update(text, 'utf8').digest('hex');

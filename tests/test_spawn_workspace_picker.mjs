@@ -25,7 +25,6 @@ test('Automatic is the default lead target only when management is enabled and a
     assert.deepEqual(managedComputerChoices(state, []), []);
   }
 });
-const require = createRequire(import.meta.url);
 const exec = promisify(execFile);
 
 test('both clients treat online work-allowed Connect workstations as full lead hosts and never label them Fleet workers', () => {
@@ -74,7 +73,7 @@ test('both clients treat online work-allowed Connect workstations as full lead h
 
 // The new-lead form in both clients chooses the workspace, offers online work-allowed Connect workstations
 // alongside the local host, and only excludes viewer-only/offline peers.
-test('new-lead form chooses a workspace and spawns directly on local or Connect workstations in browser and terminal', async t => {
+test('new-lead form chooses a workspace and spawns directly on local or Connect workstations', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'teharness-spawn-ws-'));
   t.after(() => rm(dir, {recursive: true, force: true}));
   const broker = http.createServer((req, res) => {
@@ -170,72 +169,6 @@ test('new-lead form chooses a workspace and spawns directly on local or Connect 
     const {lead: forked} = await forkRes.json();
     assert.equal(forked.computerId, 'pair-test');
     assert.equal(forked.computerName, 'Connected Laptop');
-
-    let playwright = null;
-    try { playwright = require(process.env.TEHARNESS_PLAYWRIGHT || 'playwright-core'); } catch { t.skip('Playwright not installed in node_modules'); return; }
-    const browser = await playwright.chromium.launch({headless: true,
-      executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', args: ['--password-store=basic']});
-    try {
-      const page = await browser.newPage({viewport: {width: 1400, height: 950}});
-      page.setDefaultTimeout(6000);
-      const errors = [];
-      page.on('pageerror', e => errors.push(e.message));
-      await page.goto(url, {waitUntil: 'domcontentloaded'});
-      // Sidebar renders human display name @Connected Laptop (never raw @pair-test).
-      await page.waitForSelector('.lead-computer-pill');
-      const pills = await page.locator('.lead-computer-pill').allTextContents();
-      assert.ok(pills.some(p => p.includes('@Connected Laptop')), `expected @Connected Laptop pill, got ${JSON.stringify(pills)}`);
-      assert.ok(!pills.some(p => p.includes('pair-test')), `raw pair id leaked into sidebar: ${JSON.stringify(pills)}`);
-
-      await page.locator('[data-spawn-ws-id="personal"]').click();
-      assert.deepEqual(await page.locator('#spawn-ws-select option').evaluateAll(o => o.map(x => x.value)),
-        ['personal', 'ws-work', 'ws-remote', 'ws-viewer']);
-      assert.equal(await page.locator('#spawn-ws-select').inputValue(), 'personal');
-      assert.deepEqual(await page.locator('#spawn-computer option').evaluateAll(o => o.map(x => x.value)), ['auto', 'local']);
-      assert.ok(await page.locator('#spawn-ws-note').isHidden());
-
-      await page.selectOption('#spawn-ws-select', 'ws-work');
-      await page.waitForFunction(() => Array.from(document.querySelectorAll('#spawn-computer option')).some(o => o.value === 'pair-test'));
-      assert.deepEqual(await page.locator('#spawn-computer option').evaluateAll(o => o.map(x => x.value)), ['auto', 'local', 'pair-test']);
-      await page.waitForFunction(() => document.querySelector('#spawn-ws-note').textContent.includes('Viewer Tablet (Viewer only)'));
-      assert.equal(await page.locator('#spawn-ws-note').textContent(), 'Viewer Tablet (Viewer only)');
-      assert.ok(!(await page.locator('#spawn-ws-note').textContent()).includes('Fleet workers'));
-      assert.equal(await page.locator('#spawn-computer').inputValue(), 'auto');
-      assert.ok(await page.locator('#spawn-workspace').isDisabled());
-      await page.selectOption('#spawn-computer', 'local');
-      assert.equal(await page.locator('#spawn-workspace').inputValue(), dir);
-
-      // Selecting Remote (Connect-only workstation) enables spawning directly on Connected Laptop.
-      await page.selectOption('#spawn-ws-select', 'ws-remote');
-      await page.waitForFunction(() => document.querySelector('#spawn-computer').value === 'auto');
-      assert.ok(await page.locator('#spawn-form [type=submit]').isEnabled());
-      assert.ok(await page.locator('#spawn-ws-note').isHidden());
-      await page.selectOption('#spawn-computer', 'pair-test');
-      assert.equal(await page.locator('#spawn-workspace').inputValue(), '/shared');
-
-      // Selecting Viewer (viewer-only) disables spawning cleanly.
-      await page.selectOption('#spawn-ws-select', 'ws-viewer');
-      assert.ok(await page.locator('#spawn-form [type=submit]').isDisabled());
-      assert.match(await page.locator('#spawn-ws-note').textContent(), /No computer in this workspace can run a new lead\./);
-      assert.match(await page.locator('#spawn-ws-note').textContent(), /Viewer Tablet \(Viewer only\)/);
-
-      // Spawn directly on Connected Laptop in Remote workspace from GUI.
-      await page.selectOption('#spawn-ws-select', 'ws-remote');
-      await page.waitForFunction(() => document.querySelector('#spawn-computer').value === 'auto');
-      await page.locator('#spawn-name').fill('GUI picker lead');
-      const sent = page.waitForRequest(r => r.url().endsWith('/api/leads') && r.method() === 'POST');
-      await page.locator('#spawn-form [type=submit]').click();
-      const body = (await sent).postDataJSON();
-      assert.equal(body.workspaceId, 'ws-remote');
-      assert.equal(body.computerId, 'auto');
-      assert.equal(body.pinComputer, false);
-      assert.equal(body.workspace, undefined);
-      const guiLead = await leadNamed('GUI picker lead');
-      assert.equal(guiLead.workspaceId, 'ws-remote');
-      assert.equal(guiLead.computerId, 'pair-test');
-      assert.equal(guiLead.computerName, 'Connected Laptop');
-      assert.deepEqual(errors, []);
-    } finally { await browser.close(); }
   } finally {
     await instance.close();
     await new Promise(resolve => broker.close(resolve));

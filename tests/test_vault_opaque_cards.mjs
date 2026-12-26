@@ -11,7 +11,6 @@ import { createHarnessServer } from '../server/teharness-server.mjs';
 import { healthyResources } from './fixture-resources.mjs';
 import { takeVaultCard, takeVaultPrompt, validateVaultCardSubmission } from '../server/lib/vault-ui.mjs';
 import { Store } from '../server/vendor/connectors/tevault/src/store.js';
-import { vaultRequestSlot } from '../web/vault-chat.js';
 import { loadTui } from './ui-vm.mjs';
 
 const settle = async () => { for (let i = 0; i < 6; i += 1) await new Promise(r => setImmediate(r)); };
@@ -501,46 +500,4 @@ test('TUI renders framed inline opaque TEVault cards, opens via Alt+K, masks sec
   assert.match(savedFrame, /TEVAULT · SAVED OPAQUELY/);
   assert.match(savedFrame, /ov_0123456789abcdef/);
   assert.equal(savedFrame.includes(secretValue), false);
-});
-
-test('Web vaultRequestSlot renders opaque capture cards, login cards, and saved states safely', () => {
-  const lead = { id: 'lead-1', workspaceId: 'ws-a' };
-  const pendingHtml = vaultRequestSlot(lead, {
-    id: 'm1',
-    role: 'assistant',
-    streaming: false,
-    vaultCardWorkspaceId: 'ws-a',
-    vaultCard: {
-      title: 'Details <Safe>',
-      site: 'portal.example.test',
-      kind: 'answers',
-      note: 'Stays opaque.',
-      fields: [
-        { key: 'k1', label: 'ID', type: 'secret', secret: true, required: true },
-        { key: 'k2', label: 'Pick', type: 'select', secret: false, required: true, options: ['X', 'Y'] },
-      ],
-    },
-  });
-  assert.match(pendingHtml, /data-vault-kind="card"/);
-  assert.match(pendingHtml, /Details &lt;Safe&gt;/);
-  assert.match(pendingHtml, /ID ••••/);
-  assert.match(pendingHtml, /Pick \[X \| Y\]/);
-  assert.match(pendingHtml, /Fill details/);
-
-  const savedHtml = vaultRequestSlot(lead, {
-    id: 'm1',
-    role: 'assistant',
-    streaming: false,
-    vaultCardWorkspaceId: 'ws-a',
-    vaultCard: { title: 'Details', fields: [{ key: 'k1', label: 'ID', type: 'secret', secret: true }] },
-    vaultCardSaved: { ref: 'ov_aabbccddeeff0011', fieldCount: 1 },
-  });
-  assert.match(savedHtml, /is-saved/);
-  assert.match(savedHtml, /ov_aabbccddeeff0011/);
-
-  // Workspace mismatch renders nothing
-  assert.equal(vaultRequestSlot({ id: 'lead-1', workspaceId: 'ws-other' }, {
-    id: 'm1', role: 'assistant', streaming: false, vaultCardWorkspaceId: 'ws-a',
-    vaultCard: { title: 'Details', fields: [{ key: 'k1', label: 'ID' }] },
-  }), '');
 });

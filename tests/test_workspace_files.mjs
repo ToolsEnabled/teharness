@@ -61,26 +61,6 @@ test('Files uses exact account IDs, current membership and the per-workspace fol
   assert.equal((await read('/uws_alpha/folders?path=unassigned')).status,403);
   assert.equal((await read('/uws_alpha/folders?space=uws_beta')).status,400);
 
-  let playwright = null; try { playwright = createRequire(import.meta.url)(process.env.TEHARNESS_PLAYWRIGHT || 'playwright-core'); } catch { return; }
-  const browser = await playwright.chromium.launch({headless:true,
-    executablePath:process.env.CHROME_BIN || '/usr/bin/google-chrome',args:['--password-store=basic']});
-  try {
-    const page = await browser.newPage({viewport:{width:1400,height:950}});
-    page.setDefaultTimeout(7000);
-    await page.context().addCookies([{name:'tesi_local_fixture',value:'abcdefghijklmnop',url}]);
-    const errors = [];
-    page.on('pageerror', error => errors.push(error.message));
-    page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
-    await page.goto(url);
-    await page.locator('[data-workspace-files="uws_beta"]').waitFor().catch(error => {
-      throw new Error(error.message + ' ' + JSON.stringify(errors));
-    });
-    await page.locator('[data-workspace-files="uws_beta"]').click();
-    const dialog = page.locator('#native-workspaces');
-    await dialog.getByRole('button',{name:/TECI computer/}).click();
-    await dialog.getByText('beta.txt',{exact:false}).waitFor();
-    assert.equal(await dialog.getByText('alpha.txt',{exact:false}).count(),0);
-  } finally { await browser.close(); }
   revokeOnRead = true;
   const refused = await read('/uws_beta/folders?path=tesi');
   assert.equal(refused.status,403);

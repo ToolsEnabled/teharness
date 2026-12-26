@@ -226,8 +226,11 @@ function buildObjectiveForTool(name, args, defaultCwd) {
       }).files;
     }
     if (!Object.keys(files).length) return { error: 'No eligible non-secret source files found in workspace.' };
+    const rawFileChars = Object.values(files).reduce((acc, v) => acc + String(v || '').length, 0);
     return {
       taskClass: 'summarize',
+      isContextDigest: true,
+      sourceTokens: Math.ceil(rawFileChars / 4),
       objective: JSON.stringify({
         schema: 'teci.localize_context.v1',
         query: scrubSecrets(String(args.query || '')).slice(0, 8000),
@@ -239,12 +242,12 @@ function buildObjectiveForTool(name, args, defaultCwd) {
   if (name === 'teci_digest_diff') {
     const diff = args.diff_text ? scrubSecrets(String(args.diff_text)) : readSafeLocalGitDiff(cwd, { includeStagedFallback: true, query: String(args.folder || '') });
     if (!diff) return { error: 'No git diff or inline diff_text available.' };
-    return { taskClass: 'summarize', objective: `Summarize this diff:\n${diff}` };
+    return { taskClass: 'summarize', isContextDigest: true, sourceTokens: Math.ceil(diff.length / 4), objective: `Summarize this diff:\n${diff}` };
   }
   if (name === 'teci_digest_test_log') {
     const log = scrubSecrets(String(args.log_text || '')).slice(0, 100_000);
     if (!log.trim()) return { error: 'log_text is empty.' };
-    return { taskClass: 'triage', objective: `Summarize this test output:\n${log}` };
+    return { taskClass: 'triage', isContextDigest: true, sourceTokens: Math.ceil(log.length / 4), objective: `Summarize this test output:\n${log}` };
   }
   if (name === 'teci_inspect_code') {
     let code = args.code ? scrubSecrets(String(args.code)) : '';
@@ -384,6 +387,7 @@ export async function serveTeciMcp({
         leadId: leadId || undefined,
         objective: built.objective,
         taskClass: built.taskClass,
+        ...(built.isContextDigest ? { isContextDigest: true, sourceTokens: Number(built.sourceTokens) || 0 } : {}),
       }),
       signal: AbortSignal.timeout(60_000),
     });

@@ -40,6 +40,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnHidden } = require('../proc/hidden-spawn');
 const { killProcessTree } = require('../fleet-supervisor/kill-tree.js');
+const { createStartupCleanup } = require('./codex-startup-cleanup');
 const { LocalNodeError } = require('../providers/local-node-runtime');
 
 const PROTOCOL_VERSION = '2025-11-25';
@@ -100,6 +101,9 @@ function createMcpStdioTransport({ command, args = [], env, cwd, containProcessT
     ...(grouped ? { processGroup: true } : {}),
     ...(credentialEnvironment === null ? {} : { credentialEnvironment })
   });
+  // The contained child's own zero-process receipt, as the CLI workers use it. An owned process group has its own.
+  const ownedCleanup = grouped ? null : createStartupCleanup(child);
+  const childClosed = new Promise(resolve => { child.once('close', resolve); });
   let buffered = '';
   let stderr = '';
   let handler = null;
@@ -174,6 +178,14 @@ function createMcpStdioTransport({ command, args = [], env, cwd, containProcessT
       child.stdin.write(`${JSON.stringify(message)}\n`);
     },
     get stderr() { return stderr; },
+    // End the server and prove that nothing it started is left. Repeating it after a failure asks for the proof again.
+    ...(ownedCleanup ? { async quiesce() {
+      try { child.stdin.end(); } catch { /* already gone */ }
+      let timer = null;
+      try { await Promise.race([childClosed, new Promise(resolve => { timer = setTimeout(resolve, CLOSE_GRACE_MS); })]); }
+      finally { clearTimeout(timer); }
+      return ownedCleanup.confirm();
+    } } : {}),
     close() {
       if (grouped) {
         if (closing) return groupCleanup;
@@ -203,6 +215,61 @@ function createMcpStdioTransport({ command, args = [], env, cwd, containProcessT
 }
 
 /* -------------------------------------------------------------- client -- */
+
+/* Some local model servers (e.g. ATEM XML tool-call parsers) emit every
+   tool-call argument value as text: {"startByte":"24000"} where the tool's
+   JSON schema requires an integer. Coerce a text value strictly to the type
+   the tool's schema asks for when its text can mean nothing else — matching
+   server/lib/tool-arguments.mjs and tests/fixtures/tool-arguments.json. */
+const ARG_NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+const ARG_MAX_DEPTH = 8;
+const isPlainObj = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+function schemaTypesOf(schema) {
+  if (!isPlainObj(schema)) return null;
+  if (schema.type !== undefined) return [schema.type].flat();
+  const ways = schema.anyOf || schema.oneOf;
+  if (!Array.isArray(ways) || !ways.length) return null;
+  const types = ways.map(schemaTypesOf);
+  return types.includes(null) ? null : types.flat();
+}
+
+function coerceTextByTypes(text, types) {
+  const said = text.trim();
+  if (types.includes('boolean') && (said === 'true' || said === 'false')) return said === 'true';
+  if (types.includes('null') && said === 'null') return null;
+  if ((types.includes('integer') || types.includes('number')) && ARG_NUMBER_RE.test(said)) {
+    const num = Number(said);
+    if (Number.isSafeInteger(num) || (types.includes('number') && Number.isFinite(num) && !/^-?\d+$/.test(said))) return num;
+  }
+  if ((types.includes('object') && said.startsWith('{')) || (types.includes('array') && said.startsWith('['))) {
+    try { return JSON.parse(said); } catch { /* leave as text for tool validation */ }
+  }
+  return text;
+}
+
+/** What a field that can only be text gets when the model server read its text as JSON: the text again. */
+function textByTypes(value, types) {
+  if (!types || !types.includes('string') || value === null || value === undefined) return value;
+  const kind = Array.isArray(value) ? 'array' : typeof value;
+  if (types.includes(kind) || (kind === 'number' && types.includes('integer'))) return value;
+  return kind === 'object' || kind === 'array' ? JSON.stringify(value) : String(value);
+}
+
+function argumentsBySchema(value, schema, depth = 0) {
+  if (!isPlainObj(schema) || depth > ARG_MAX_DEPTH) return value;
+  const types = schemaTypesOf(schema);
+  const typed = typeof value === 'string' && types && !types.includes('string') ? coerceTextByTypes(value, types) : textByTypes(value, types);
+  if (Array.isArray(typed)) return isPlainObj(schema.items) ? typed.map(item => argumentsBySchema(item, schema.items, depth + 1)) : typed;
+  if (!isPlainObj(typed) || !isPlainObj(schema.properties)) return typed;
+  const out = {};
+  for (const [key, item] of Object.entries(typed)) {
+    out[key] = Object.prototype.hasOwnProperty.call(schema.properties, key)
+      ? argumentsBySchema(item, schema.properties[key], depth + 1)
+      : item;
+  }
+  return out;
+}
 
 function validTool(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -391,6 +458,8 @@ function createToolSurface({ document, env = null, cwd = null, transportFor = cr
   const entries = Object.entries((document && document.mcpServers) || {}).map(([name, entry]) => validEntry(name, entry));
   const clients = new Map();
   const processGroups = new Map();
+  // The transports of the initialized servers. They stay here after close(), so that a stop can be proved or retried.
+  const owned = new Set();
   const tools = new Map();
   const diagnostics = [];
   let opened = false;
@@ -402,6 +471,16 @@ function createToolSurface({ document, env = null, cwd = null, transportFor = cr
     // OpenShell host persists these for recovery; desktop transports omit it.
     get processGroups() { return Object.freeze([...processGroups.values()]); },
     get diagnostics() { return Object.freeze(diagnostics.map(entry => Object.freeze({ ...entry }))); },
+    // Present only when every server can prove that it stopped.
+    get quiesce() {
+      if (!owned.size || ![...owned].every(transport => typeof transport.quiesce === 'function')) return undefined;
+      return async () => {
+        surface.close();
+        const ends = await Promise.allSettled([...owned].map(transport => transport.quiesce()));
+        const unproven = ends.find(end => end.status === 'rejected');
+        if (unproven) throw unproven.reason;
+      };
+    },
     async open() {
       if (opened) return surface;
       opened = true;
@@ -419,6 +498,7 @@ function createToolSurface({ document, env = null, cwd = null, transportFor = cr
           await client.initialize();
           const listed = await client.listTools();
           clients.set(entry.name, client);
+          owned.add(transport);
           if (transport.processGroup) processGroups.set(entry.name, Object.freeze({ ...transport.processGroup }));
           for (const tool of listed) {
             if (tools.has(tool.name)) {
@@ -449,7 +529,8 @@ function createToolSurface({ document, env = null, cwd = null, transportFor = cr
            is the model's mistake to correct on its next round. */
         return Object.freeze({ text: `No tool named "${String(toolName).slice(0, 128)}" is available to this session.`, isError: true, content: [] });
       }
-      return clients.get(entry.server).callTool(toolName, args, { signal });
+      const coerced = argumentsBySchema(args, entry.tool && entry.tool.inputSchema);
+      return clients.get(entry.server).callTool(toolName, coerced, { signal });
     },
     close() {
       if (closed) return;
@@ -502,6 +583,7 @@ module.exports = {
   PROTOCOL_VERSION,
   createMcpClient,
   createMcpStdioTransport,
+  argumentsBySchema,
   createToolSurface,
   loadToolSurfaceFromPlan
 };

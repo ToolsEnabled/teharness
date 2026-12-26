@@ -280,5 +280,13 @@ test('force-steering an active /goal turn on Antigravity does not pause the goal
   assert.equal(goalState.goal?.status, 'active', 'steering must not pause an active /goal');
   procs[1].say({ event: 'init', conversation_id: 'agy-g1', init: { model: 'gemini' } });
   procs[1].say({ event: 'result', result: { status: 'SUCCESS', response: 'Checked Z' } });
+
+  // The goal is not reached yet, so its next turn starts by itself.
+  await poll(() => procs[2]?.lines.length);
+  assert.match(JSON.stringify(procs[2].lines[0]), /Finish the audit cleanly/);
+  assert.equal((await call(url, `/api/leads/${id}/goal`)).goal?.status, 'active');
+  procs[2].say({ event: 'init', conversation_id: 'agy-g1', init: { model: 'gemini' } });
+  procs[2].say({ event: 'result', result: { status: 'SUCCESS', response: 'The audit is finished.\n<!-- GOAL_ACHIEVED -->' } });
   await poll(async () => (await getLead(url, id))?.status === 'ready');
+  assert.equal((await call(url, `/api/leads/${id}/goal`)).goal?.status, 'achieved');
 });

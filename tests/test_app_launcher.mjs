@@ -175,23 +175,23 @@ test('app reports an occupied HTTP port before creating state and verifies healt
     if (redirect) res.writeHead(302, { location: `http://127.0.0.1:${hubPort}/health` });
     res.end('<html>Another application</html>');
   });
-  async function rejected(args, status) {
+  async function rejected(args, status, hint = /--port 0/) {
     await assert.rejects(exec(process.execPath, [cli, ...args], { env, windowsHide: true }), err => {
       assert.equal(err.code, 1);
       assert.match(err.stderr, new RegExp('HTTP ' + status));
-      assert.match(err.stderr, /--port 0/);
+      assert.match(err.stderr, hint);
       return true;
     });
-    assert.equal(fs.existsSync(state), false);
+    if (!args.includes('--url')) assert.equal(fs.existsSync(state), false);
   }
   await rejected(['app', '--host', '127.0.0.1', '--port', String(port)], 200);
   await rejected(['serve', '--open', '--host', '127.0.0.1', '--port', String(port)], 200);
   redirect = true;
-  await rejected(['app', '--url', `http://127.0.0.1:${port}`], 302);
+  await rejected(['app', '--url', `http://127.0.0.1:${port}`], 302, /did not return TEHarness health/);
   assert.equal(healthReads, 0);
 });
 
-test('the Mac app checks the hub base path and opens the original browser URL', { skip: process.platform === 'win32' }, async t => {
+test('the app checks the base path of a hub elsewhere and opens a window of this computer for it', { skip: process.platform === 'win32' }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-app-url-'));
   afterLifo(t, () => rmDirResilient(dir));
   const hits = [];
@@ -208,9 +208,16 @@ test('the Mac app checks the hub base path and opens the original browser URL', 
   fs.writeFileSync(path.join(dir, 'open'), '#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGS_FILE"\n', { mode: 0o755 });
   const env = { ...process.env, PATH: dir, ARGS_FILE: argsFile, TEHARNESS_APP: 'webkit', TEHARNESS_STATE_DIR: path.join(dir, 'state') };
   await exec(process.execPath, ['--require', preload, cli, 'app', '--url', url], { env });
-  assert.deepEqual(hits, ['/team/health']);
-  assert.deepEqual(fs.readFileSync(argsFile, 'utf8').trimEnd().split('\n'), ['-b', 'com.apple.Safari', url]);
-  assert.equal(fs.existsSync(env.TEHARNESS_STATE_DIR), false);
+  const [host] = fs.readdirSync(path.join(env.TEHARNESS_STATE_DIR, 'windows'));
+  const log = fs.readFileSync(path.join(env.TEHARNESS_STATE_DIR, 'windows', host, 'window.log'), 'utf8');
+  const pid = Number(log.match(/process (\d+)/)[1]), runs = () => { try { return process.kill(pid, 0); } catch { return false; } };
+  process.kill(pid);
+  for (let i = 0; i < 200 && runs(); i++) await new Promise(resolve => setTimeout(resolve, 50));   // it still writes to the folder that is removed next
+  assert.equal(hits[0], '/team/health');
+  const [flag, app, opened] = fs.readFileSync(argsFile, 'utf8').trimEnd().split('\n');
+  assert.deepEqual([flag, app], ['-b', 'com.apple.Safari']);
+  assert.match(opened, /^http:\/\/127\.0\.0\.1:\d+\/\?login=/);
+  assert.notEqual(new URL(opened).port, new URL(url).port, 'the TUI runs here, not on the computer of the hub');
 });
 
 test('the app releases a new hub on startup disconnect and keeps an accepted hub running', { timeout: 45000 }, async t => {
@@ -245,5 +252,34 @@ test('the app releases a new hub on startup disconnect and keeps an accepted hub
       if (child.exitCode === null && child.signalCode === null) child.kill();
       await closed;
     }
+  }
+});
+
+test('the app starts the same live hub as the terminal, and a preview only when asked', { skip: process.platform !== 'linux', timeout: 60000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-app-live-'));
+  afterLifo(t, () => rmDirResilient(dir));
+  fs.writeFileSync(path.join(dir, 'google-chrome'), '#!/bin/sh\nprintf "%s" "$1" > "$OPENED"\n', { mode: 0o755 });
+  for (const [args, mode] of [[[], 'live-cli'], [['--preview'], 'preview']]) {
+    const state = path.join(dir, mode), opened = path.join(dir, mode + '-opened');
+    const env = { PATH: dir, HOME: dir, DISPLAY: ':0', OPENED: opened, TEHARNESS_STATE_DIR: state, TECI_LOCAL_URL: 'http://127.0.0.1:1', TECI_API_URL: 'http://127.0.0.1:1' };
+    const { stdout } = await exec(process.execPath, [cli, 'app', '--host', '127.0.0.1', '--port', '0', ...args], { env });
+    const url = stdout.match(/hub at (\S+)/)[1], [writer] = fs.readdirSync(path.join(state, '.teharness-writers'));
+    try {
+      assert.equal((await (await fetch(new URL('/health', url))).json()).execMode, mode);
+      for (let i = 0; i < 100 && !fs.existsSync(opened); i++) await new Promise(resolve => setTimeout(resolve, 50));
+      assert.ok(fs.readFileSync(opened, 'utf8').startsWith('--app=' + url), 'the window shows this hub');
+    } finally {
+      process.kill(Number(writer.split('.')[1]));
+      for (let i = 0; i < 200 && fs.readdirSync(path.join(state, '.teharness-writers')).length; i++) await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+});
+
+// `node --check` does not see a name that is used but never declared or imported; it fails only when that line runs.
+test('every command starts', async () => {
+  for (const args of [['connect', '--help'], ['app', '--help'], ['serve', '--help'], ['tui', '--help'], ['connectors', '.']]) {
+    const { stdout, stderr } = await exec(process.execPath, [cli, ...args], { timeout: 30000 });
+    assert.ok(stdout.trim(), args.join(' '));
+    assert.doesNotMatch(stderr, /is not defined/, args.join(' '));
   }
 });

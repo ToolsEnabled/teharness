@@ -124,6 +124,7 @@ let crashRestartId = 0;
 let recentCrashTimes = [];
 let chromeWindow = null;
 let chromeHeader = null;
+let chromeTitle = null;
 let chromeTheme = null;
 
 function clearTimers() {
@@ -208,28 +209,135 @@ function wireThemeReporter(v) {
   }
 }
 
-function wireQuitHandler(v) {
-  try {
-    const ucm = v.get_user_content_manager();
-    if (!ucm) return;
-    if (GTK4) ucm.register_script_message_handler('teharnessQuit', null);
-    else ucm.register_script_message_handler('teharnessQuit');
-    ucm.connect('script-message-received::teharnessQuit', () => {
-      try {
+// What the page asks the window for: to end, and to open an address in the system browser.
+function wirePageHandlers(v) {
+  const ucm = v.get_user_content_manager();
+  const handle = (name, act) => {
+    try {
+      if (GTK4) ucm.register_script_message_handler(name, null);
+      else ucm.register_script_message_handler(name);
+      ucm.connect(`script-message-received::${name}`, (_ucm, result) => {
         if (!isSameHubOrigin(v.get_uri())) return;
-        clearTimers();
-        app.quit();
-      } catch (e) {}
-    });
+        const value = result && typeof result.get_js_value === 'function' ? result.get_js_value() : result;
+        act(value.to_string());
+      });
+    } catch (e) {
+      printerr(`TEHarness window: ${name} does not work here (${e.message})`);
+    }
+  };
+  handle('teharnessQuit', () => app.quit());
+  handle('teharnessOpen', openInBrowser);
+  // The TUI names its window, for example with the number of things that need a person.
+  v.connect('notify::title', () => {
+    const title = (isSameHubOrigin(v.get_uri()) && v.get_title()) || TITLE;
+    if (chromeWindow) chromeWindow.set_title(title);
+    if (chromeTitle) chromeTitle.set_label(title);
+    else if (chromeHeader) chromeHeader.set_title(title);
+  });
+}
+
+// The page says goodbye before the window goes, so that its TUI ends at once instead of waiting for it to come back.
+function closeWindow(win) {
+  if (!view) return false;
+  const goodbye = "dispatchEvent(new Event('pagehide'))";
+  try {
+    if (typeof view.evaluate_javascript === 'function') view.evaluate_javascript(goodbye, -1, null, null, null, null);
+    else view.run_javascript(goodbye, null, null);
   } catch (e) {}
+  win.hide();
+  GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => { win.destroy(); return GLib.SOURCE_REMOVE; });
+  return true;
+}
+
+// Open the window immediately, even when the private hub is still starting.
+// The signed URL is only passed over a private pipe. Keep the clean workspace
+// URL for reactivation and crash recovery, never a consumed login ticket.
+let tunnelLaunch = false;
+let connecting = false;
+let attempts = 0;
+let sessionChild = null;
+let connectionEpoch = 0;
+
+function showConnection(waiting) {
+  if (!view) return;
+  const light = readSavedTheme() === 'light';
+  const heading = waiting ? 'Waiting for your hub' : 'Connecting to your workspace';
+  const detail = waiting ? 'TEHarness will reconnect automatically. Press F5 to try now.' :
+    'Checking the connection and restoring your session…';
+  view.load_html(`<!doctype html><meta charset="utf-8"><title>TEHarness</title>
+<style>
+body{margin:0;background:${light ? '#f5f6f9' : '#0b0b0d'};color:${light ? '#19191e' : '#ededf0'};display:grid;place-items:center;height:100vh;font:15px/1.55 system-ui,sans-serif}
+main{max-width:28rem;padding:2rem;text-align:center}h1{font-size:21px;font-weight:550;letter-spacing:-.02em;margin:1em 0 .35em}p{margin:0;opacity:.78}
+i{display:inline-block;width:28px;height:28px;border:3px solid #84848e40;border-top-color:${light ? '#007965' : '#65d9be'};border-radius:50%}
+@media(prefers-reduced-motion:no-preference){i{animation:spin 1.1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}}
+</style><main role="status"><i aria-hidden="true"></i><h1>${heading}</h1><p>${detail}</p></main>`, 'about:blank');
+}
+
+function retryConnection() {
+  if (!view || retryId) return;
+  connecting = true;
+  showConnection(true);
+  retryId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, Math.min(15, 2 ** Math.min(4, ++attempts)), () => {
+    retryId = 0;
+    connectWindow();
+    return GLib.SOURCE_REMOVE;
+  });
+}
+
+function connectWindow() {
+  if (!view || !hubUrl || sessionChild) return;
+  clearTimers();
+  if (!tunnelLaunch) { view.load_uri(hubUrl); return; }
+  const epoch = ++connectionEpoch;
+  connecting = true;
+  if (!attempts) showConnection(false);
+  const helper = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'teharness']);
+  try {
+    const child = Gio.Subprocess.new([helper, 'app', '--desktop-session'],
+      Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+    sessionChild = child;
+    child.communicate_utf8_async(null, null, (proc, result) => {
+      if (epoch !== connectionEpoch || !view) return;
+      sessionChild = null;
+      try {
+        const [, value] = proc.communicate_utf8_finish(result);
+        const url = value.trim();
+        if (proc.get_successful() && (url === hubUrl || url.startsWith(hubUrl + '?login=')) &&
+            isSameHubOrigin(url) && !/[\x00-\x20]/.test(url)) {
+          view.load_uri(url);
+          return;
+        }
+      } catch (e) {}
+      retryConnection();
+    });
+  } catch (e) {
+    sessionChild = null;
+    retryConnection();
+  }
+}
+
+function endConnection() {
+  ++connectionEpoch;
+  sessionChild = null;
+  connecting = false;
+  attempts = 0;
+  clearTimers();
+}
+
+function reloadWindow(hard) {
+  if (!view) return;
+  if (connecting || retryId) { connectWindow(); return; }
+  if (hard) view.reload_bypass_cache();
+  else view.reload();
 }
 
 function showUnreachable(failingUri) {
+  if (tunnelLaunch) { retryConnection(); return; }
   const page = `<!doctype html><meta charset="utf-8"><title>${TITLE}</title>
 <style>html{color-scheme:dark light}body{font:15px/1.5 system-ui,sans-serif;margin:0;display:grid;place-items:center;height:100vh;background:#0b0b0d;color:#e8e8ea}
 main{max-width:34rem;padding:2rem}h1{font-size:1.2rem;margin:0 0 .5rem}code{background:#1c1c20;padding:.1rem .35rem;border-radius:.3rem}
 p{color:#b4b4ba}</style><main><h1>Waiting for the TEHarness hub</h1>
-<p>Nothing answers at <code>${escapeHtml(failingUri)}</code> yet. Start it with <code>teharness serve</code> (or <code>teharness app</code>, which starts it for you).</p>
+<p>Nothing answers at <code>${escapeHtml(originOf(failingUri) || 'the hub')}</code> yet. Start it with <code>teharness serve</code> (or <code>teharness app</code>, which starts it for you).</p>
 <p>This window keeps trying every few seconds.</p></main>`;
   if (!view) return;
   view.load_html(page, 'about:blank');
@@ -239,7 +347,7 @@ p{color:#b4b4ba}</style><main><h1>Waiting for the TEHarness hub</h1>
   }
   retryId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
     retryId = 0;
-    if (view && hubUrl) view.load_uri(hubUrl);
+    if (view && hubUrl) connectWindow();
     return GLib.SOURCE_REMOVE;
   });
 }
@@ -292,7 +400,9 @@ function buildView() {
     return false;
   });
   v.connect('load-changed', (_v, loadEvent) => {
-    if (WebKit.LoadEvent && loadEvent === WebKit.LoadEvent.FINISHED && isSameHubOrigin(v.get_uri())) {
+    if (WebKit.LoadEvent && loadEvent === WebKit.LoadEvent.FINISHED && isSameHubOrigin(v.get_uri()) && !retryId) {
+      connecting = false;
+      attempts = 0;
       clearTimers();
     }
   });
@@ -313,19 +423,19 @@ function buildView() {
     }
     if (recentCrashTimes.length > 3) {
       if (view) {
-        const msg = `<!doctype html><meta charset="utf-8"><title>${TITLE}</title><style>body{font:15px/1.5 system-ui,sans-serif;margin:0;display:grid;place-items:center;height:100vh;background:#0b0b0d;color:#e8e8ea}main{max-width:34rem;padding:2rem}p{color:#b4b4ba}</style><main><h1>TEHarness renderer paused</h1><p>The embedded web process restarted repeatedly. Press Ctrl+R to reload or open <code>${escapeHtml(hubUrl || '')}</code> in your browser.</p></main>`;
+        const msg = `<!doctype html><meta charset="utf-8"><title>${TITLE}</title><style>body{font:15px/1.5 system-ui,sans-serif;margin:0;display:grid;place-items:center;height:100vh;background:#0b0b0d;color:#e8e8ea}main{max-width:34rem;padding:2rem}p{color:#b4b4ba}</style><main><h1>TEHarness renderer paused</h1><p>The embedded web process restarted repeatedly. Press F5 to reconnect.</p></main>`;
         try { view.load_html(msg, 'about:blank'); } catch (e) {}
       }
       return;
     }
     crashRestartId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
       crashRestartId = 0;
-      if (view && hubUrl) view.load_uri(hubUrl);
+      if (view && hubUrl) connectWindow();
       return GLib.SOURCE_REMOVE;
     });
   });
   wireThemeReporter(v);
-  wireQuitHandler(v);
+  wirePageHandlers(v);
   return v;
 }
 
@@ -339,12 +449,10 @@ function addAction(name, accels, fn) {
 }
 
 app.connect('startup', () => {
-  addAction('reload', ['<Control>r', 'F5'], () => view && view.reload());
-  addAction('reload-hard', ['<Control><Shift>r'], () => view && view.reload_bypass_cache());
-  addAction('quit', ['<Control>q', '<Control>Escape'], () => app.quit());
-  addAction('zoom-in', ['<Control>plus', '<Control>equal'], () => view && view.set_zoom_level(Math.min(3, view.get_zoom_level() + 0.1)));
-  addAction('zoom-out', ['<Control>minus'], () => view && view.set_zoom_level(Math.max(0.5, view.get_zoom_level() - 0.1)));
-  addAction('zoom-reset', ['<Control>0'], () => view && view.set_zoom_level(1));
+  // Every other key belongs to the page.
+  addAction('reload', ['F5'], () => reloadWindow(false));
+  addAction('reload-hard', ['<Control><Shift>r'], () => reloadWindow(true));
+  addAction('quit', ['<Control>q'], () => { const win = app.get_active_window(); if (win) win.close(); else app.quit(); });
 });
 
 function applySeamlessWindowChrome(win) {
@@ -387,6 +495,7 @@ function applySeamlessWindowChrome(win) {
         const lbl = new Gtk.Label({ label: TITLE });
         if (typeof lbl.add_css_class === 'function') lbl.add_css_class('title');
         if (typeof hb.set_title_widget === 'function') hb.set_title_widget(lbl);
+        chromeTitle = lbl;
       } catch (e) {}
       if (typeof hb.add_css_class === 'function') hb.add_css_class('teharness-headerbar');
     } else {
@@ -399,28 +508,6 @@ function applySeamlessWindowChrome(win) {
   } catch (e) {}
   chromeWindow = win;
   applyChromeTheme(readSavedTheme());
-}
-
-function loadWorkspaceWindow(next, targetView) {
-  const origin=originOf(next);
-  if (!origin || !origin.startsWith('http://127.0.0.1:')) { targetView.load_uri(next); return; }
-  const helper=GLib.build_filenamev([SCRIPT_DIR,'..','bin','workspace-session.mjs']);
-  const load=()=>{ if (view===targetView && hubUrl===next) targetView.load_uri(next); };
-  try {
-    const child=Gio.Subprocess.new(['node',helper,origin], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
-    child.communicate_utf8_async(null,null,(process,result)=>{
-      try {
-        const [,key]=process.communicate_utf8_finish(result);
-        if(!process.get_successful() || !/^[A-Za-z0-9_-]{43}$/.test(key)) { load(); return; }
-        const manager=GTK4 ? targetView.get_network_session().get_cookie_manager() : targetView.get_context().get_cookie_manager();
-        const Soup=imports.gi.Soup;
-        const cookie=Soup.Cookie.new('teharness_workspace',key,'127.0.0.1','/api/workspace-files',-1);
-        cookie.set_http_only(true);
-        cookie.set_same_site_policy(Soup.SameSitePolicy.STRICT);
-        manager.add_cookie(cookie,null,(m,r)=>{ try { m.add_cookie_finish(r); } finally { load(); } });
-      } catch { load(); }
-    });
-  } catch { load(); }
 }
 
 app.connect('command-line', (_app, cmdline) => {
@@ -439,19 +526,25 @@ app.connect('command-line', (_app, cmdline) => {
     view = buildView();
     if (GTK4) win.set_child(view);
     else win.add(view);
+    win.connect(GTK4 ? 'close-request' : 'delete-event', () => closeWindow(win));
     win.connect('destroy', () => {
-      clearTimers();
+      endConnection();
+      hubUrl = null;
       view = null;
       chromeWindow = null;
       chromeHeader = null;
+      chromeTitle = null;
       chromeTheme = null;
     });
   }
-  if (next !== hubUrl) {
+  const tunnel = cmdline.get_arguments().includes('--await-hub') && /^http:\/\/127\.0\.0\.1:\d+\/$/.test(next);
+  if (next !== hubUrl || tunnel !== tunnelLaunch) {
+    endConnection();
+    tunnelLaunch = tunnel;
     hubUrl = next;
     hubOrigin = originOf(next);
-    loadWorkspaceWindow(hubUrl, view);
-  }
+    connectWindow();
+  } else if (retryId) connectWindow();
   if (GTK4) win.present();
   else { win.show_all(); win.present(); }
   return 0;

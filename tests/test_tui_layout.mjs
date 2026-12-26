@@ -15,8 +15,8 @@ import { formatDurationSec, parseMaxContinuations, parseTurnTimeoutSec } from '.
 import { loadTui } from './ui-vm.mjs';
 
 const SIZES = [[144, 40], [120, 34], [100, 28], [96, 30], [80, 24], [60, 20], [40, 16]];
-const VIEWS = ['leads', 'workers', 'diffs', 'offload', 'system'];
-const TABS = ['Leads', 'Workers', 'Diffs', 'Offload', 'System', 'Hero'];
+const VIEWS = ['leads', 'workers', 'diffs', 'offload', 'system', 'hero'];
+const TABS = ['Leads', 'Workers', 'Diffs', 'Offload', 'System', 'Hero', 'Instances', 'Builder'];
 
 const LEAD_NAME = 'Release Bridge Lead';
 const SIDE_NAME = 'Contract Core Lead';
@@ -192,15 +192,15 @@ test('the Hero screen draws the same whatever was drawn before it', () => {
 test('the tab bar shows whole tab names at every width and underlines the open tab', () => {
   const tui = makeTui();
   for (const width of [144, 100, 80, 66, 64, 60, 56, 50, 44, 40]) {
-    for (const view of [...VIEWS, 'hero']) {
+    for (const view of VIEWS) {
       const { rows } = draw(tui, view, width, 24);
-      const open = TABS[[...VIEWS, 'hero'].indexOf(view)];
+      const open = TABS[VIEWS.indexOf(view)];
       const where = `${view} at ${width} columns`;
       assert.equal(tui.cellLen(rows[0]), width, `${where}: tab row width`);
       assert.equal(tui.cellLen(rows[1]), width, `${where}: underline row width`);
       const shown = TABS.filter((tab) => new RegExp(`(^|[ ‹])${tab}( |›|$)`).test(rows[0]));
       assert.ok(shown.includes(open), `${where}: the open tab shows whole in "${rows[0].trim()}"`);
-      if (width >= 50) assert.deepEqual(shown, TABS, `${where}: every tab shows whole in "${rows[0].trim()}"`);
+      if (width >= 60) assert.deepEqual(shown, TABS, `${where}: every tab shows whole in "${rows[0].trim()}"`);
       else assert.match(rows[0], /[‹›]/, `${where}: tabs off the edge are marked`);
       // No partly shown tab: every word on the row is the wordmark, a whole tab or a pill of the right-hand side.
       for (const tab of TABS) {
@@ -218,6 +218,7 @@ test('the tab bar shows whole tab names at every width and underlines the open t
 
 test('Workers view: names show whole, columns line up, and a lead with nothing saved reads 0 tok', () => {
   const tui = makeTui();
+  tui.ui.workerFold = 'lead-main:done';
   for (const [width, height] of [[144, 40], [120, 34], [100, 30], [80, 30], [60, 30]]) {
     const { rows } = draw(tui, 'workers', width, height);
     const where = `workers at ${width}x${height}`;
@@ -228,7 +229,7 @@ test('Workers view: names show whole, columns line up, and a lead with nothing s
     assert.ok(head.includes(LEAD_NAME), `${where}: whole lead name in the head row "${head.trim()}"`);
     assert.match(head, /Target: @\S+/, `${where}: labelled target in the head row`);
     assert.doesNotMatch(head, /\S…\S/, `${where}: head row has no text cut inside a word`);
-    const workerRows = dag.filter((row) => /[├╰]── /.test(row));
+    const workerRows = dag.filter((row) => /[├╰]── ✓/.test(row));
     assert.equal(workerRows.length, 3, `${where}: three worker rows`);
     for (const name of ['contract-verifier', 'relay-check', 'schema-guard-check']) {
       assert.ok(workerRows.some((row) => row.includes(` ${name} `)), `${where}: whole worker name ${name}`);
@@ -245,7 +246,7 @@ test('Workers view: names show whole, columns line up, and a lead with nothing s
     assert.match(inspector[1], /completed .*TECI 16n .*· 0\.84s/, `${where}: inspector state, route and time show whole`);
   }
   const { rows } = draw(tui, 'workers', 144, 40);
-  const summary = cardRows(tui, rows, 'FLEET SUMMARY').filter((row) => /\d+ workers?/.test(row));
+  const summary = cardRows(tui, rows, 'FLEET SUMMARY').filter((row) => /\d+ (working|waiting)/.test(row));
   assert.equal(summary.length, 2, 'fleet summary rows');
   for (const row of summary) {
     assert.match(row, / 0 tok/, `nothing saved reads "0 tok" in "${row.trim()}"`);
@@ -317,8 +318,8 @@ test('Accounts menu: provider names show whole when the row has room and no row 
   const menuRows = (width, height) => {
     const { rows } = draw(tui, 'leads', width, height, { modal: 'accounts' });
     const top = rows.findIndex((row) => row.includes('LOCAL TELOGINS'));
-    const left = rows[top].indexOf('│');
-    const right = rows[top].lastIndexOf('│');
+    const left = rows[top].lastIndexOf('│', rows[top].indexOf('LOCAL TELOGINS'));
+    const right = rows[top].indexOf('│', rows[top].indexOf('LOCAL TELOGINS'));
     return rows.filter((row) => row[left] === '│' && row[right] === '│').map((row) => row.slice(left + 1, right));
   };
   for (const [width, height] of [[144, 40], [100, 28], [80, 24]]) {

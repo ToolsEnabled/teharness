@@ -145,18 +145,6 @@ PATCHES.push({
     '# ---------------------------------------------------------------------------\n# 6. Product names (TEHarness / TECI)\n# ---------------------------------------------------------------------------\nsection "6. Product names (TEHarness / TECI)"\nif [ -f "${ROOT_DIR}/scripts/rebrand.mjs" ]; then\n  if node "${ROOT_DIR}/scripts/rebrand.mjs" --check --quiet >/dev/null 2>&1; then\n    pass "Product names are current everywhere (TEHarness, TECI)"\n  else\n    node "${ROOT_DIR}/scripts/rebrand.mjs" --check 2>&1 | grep -E \'^(pending|retired name left|manual)\' | head -20 >&2 || true\n    fail "Retired or D330-banned product names found. Fix: scrub forbidden phrases or run node scripts/rebrand.mjs --apply, then --check"\n  fi\nelse\n  fail "scripts/rebrand.mjs is missing (product-name check could not run)"\nfi\n\n# ---------------------------------------------------------------------------\n# Summary\n# ---------------------------------------------------------------------------\necho ""\nif [ "${FAILURES}" -gt 0 ]; then\n',
 });
 
-/** Blocks appended once, recognised by their first line. */
-const APPENDS = [
-  {
-    file: 'web/app.css',
-    marker: '/* Brand lockup: TE mark + TEHarness wordmark */',
-    text:
-      '\n/* Brand lockup: TE mark + TEHarness wordmark */\n' +
-      '.brand-word { font-weight: 520; letter-spacing: -0.03em; }\n' +
-      '.brand-word b { font-weight: 780; letter-spacing: -0.045em; }\n',
-  },
-];
-
 // ---------------------------------------------------------------------------
 // Text rules, applied in order. [pattern, replacement, optional file filter]
 // ---------------------------------------------------------------------------
@@ -332,13 +320,6 @@ function transform(rel, text) {
     out = out.replace(pattern, replacement);
   }
   if (count) notes.push(`${count} name${count === 1 ? '' : 's'}`);
-  {
-    for (const a of APPENDS) {
-      if (a.file !== rel || out.includes(a.marker)) continue;
-      out += a.text;
-      notes.push('append: brand lockup styles');
-    }
-  }
   return { out, notes };
 }
 

@@ -232,7 +232,21 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
   const safeRouteCount = (raw, fallback = 1) => (
     Number.isSafeInteger(raw) && raw > 0 && raw <= MAX_ROUTE_SLOTS ? raw : fallback
   );
-  const terminalBudgetStatus = new Set(['completed', 'cancelled', 'failed', 'closed', 'abandoned', 'archived', 'superseded', 'refused', 'paused']);
+  const TERMINAL_ROUTE_STATUS = new Set(['completed', 'cancelled', 'failed', 'closed', 'abandoned', 'archived', 'superseded', 'refused']);
+  const terminalBudgetStatus = new Set([...TERMINAL_ROUTE_STATUS, 'paused']);
+  const MAX_RELAY_WAIT_MS = 25_000;
+  const hasUnsyncedDeclaredOutputs = (routeValue, recordStatus, recordRevision) => {
+    if (recordStatus !== 'completed' || typeof transport?.readOutput !== 'function') return false;
+    const declared = Array.isArray(routeValue?.declaredOutputs) ? routeValue.declaredOutputs : [];
+    const baseDir = routeValue?.outputBaseDir;
+    if (!declared.length || typeof baseDir !== 'string' || !path.isAbsolute(baseDir)) return false;
+    return !(routeValue.outputsSyncedRevision !== undefined && routeValue.outputsSyncedRevision === (recordRevision ?? null));
+  };
+  const isInactiveRoutedStatus = value => (
+    Boolean(value?.relayClosed)
+    || TERMINAL_ROUTE_STATUS.has(value?.lastKnown?.status)
+    || (!value?.pending && value?.lastKnown?.status === 'paused')
+  );
   function reserveRoute(route, count) {
     const boundedCount = safeRouteCount(count, 1);
     const admission = hubBudget?.claim(routeSlotKey(route), { count: boundedCount, durable: true });
@@ -299,6 +313,17 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
     }
     return saved;
   };
+  for (const row of entries(ROUTES)) {
+    const value = row?.value;
+    if (!value || value.schema !== 1 || isLocalComputerId(value.computerId)) continue;
+    if (value.phase === 'confirmed' && !value.relayClosed && !value.pending
+        && TERMINAL_ROUTE_STATUS.has(value.lastKnown?.status)
+        && !hasUnsyncedDeclaredOutputs(value, value.lastKnown?.status, value.lastKnown?.revision)) {
+      try {
+        write(row.key, { ...value, relayClosed: true, closedAt: value.closedAt || now() }, row.revision);
+      } catch { /* best-effort startup route settlement */ }
+    }
+  }
   function valid(row) {
     if (row && (row.value?.schema !== 1 || typeof row.value.computerId !== 'string'
         || typeof row.value.contractId !== 'string' || typeof row.value.inputDigest !== 'string'))
@@ -394,7 +419,17 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
     const declared = Array.isArray(row?.value?.declaredOutputs) ? row.value.declaredOutputs : [];
     const baseDir = row?.value?.outputBaseDir;
     if (!declared.length || typeof baseDir !== 'string' || !path.isAbsolute(baseDir)) return;
-    if (row.value.outputsSyncedRevision !== undefined && row.value.outputsSyncedRevision === record.revision) return;
+    if (row.value.outputsSyncedRevision !== undefined && row.value.outputsSyncedRevision === record.revision) {
+      if (row.value.phase === 'confirmed' && !row.value.relayClosed && !row.value.pending && TERMINAL_ROUTE_STATUS.has(record.status)) {
+        try {
+          const latest = valid(read(row.key));
+          if (latest && !latest.value.relayClosed && !latest.value.pending) {
+            write(row.key, { ...latest.value, relayClosed: true, closedAt: latest.value.closedAt || now() }, latest.revision);
+          }
+        } catch { /* best-effort */ }
+      }
+      return;
+    }
     const realpathFn = fs.realpathSync.native || fs.realpathSync;
     const tmps = [];
     try {
@@ -457,7 +492,13 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
       tmps.length = 0;
       const latest = valid(read(row.key));
       if (latest) {
-        write(row.key, { ...latest.value, outputsSyncedRevision: record.revision ?? null, syncedOutputDigests: nextDigests }, latest.revision);
+        const settleNow = !latest.value.pending && TERMINAL_ROUTE_STATUS.has(latest.value.lastKnown?.status || record.status);
+        write(row.key, {
+          ...latest.value,
+          outputsSyncedRevision: record.revision ?? null,
+          syncedOutputDigests: nextDigests,
+          ...(settleNow ? { relayClosed: true, closedAt: latest.value.closedAt || now() } : {}),
+        }, latest.revision);
       }
     } catch {
       for (const staged of tmps) {
@@ -519,9 +560,26 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
         const reservation = !stale && Number.isSafeInteger(selectedLimit) && selectedLimit > 0
           ? { ...row.value.reservation, count: Math.min(selectedLimit, row.value.reservation?.count ?? selectedLimit) }
           : row.value.reservation;
-        const saved = write(row.key, { ...row.value, phase: 'confirmed', pending, lastSeenAt: now(),
+        const effectiveKnown = stale ? row.value.lastKnown : summary;
+        const terminalSynced = !pending
+          && TERMINAL_ROUTE_STATUS.has(effectiveKnown?.status)
+          && !hasUnsyncedDeclaredOutputs(row.value, effectiveKnown?.status, effectiveKnown?.revision);
+        const nextRouteValue = {
+          ...row.value,
+          phase: 'confirmed',
+          pending,
+          lastSeenAt: now(),
           ...(reservation ? { reservation } : {}),
-          lastKnown: stale ? row.value.lastKnown : summary }, row.revision);
+          lastKnown: effectiveKnown,
+        };
+        if (terminalSynced) {
+          nextRouteValue.relayClosed = true;
+          nextRouteValue.closedAt = row.value.closedAt || now();
+        } else if (!TERMINAL_ROUTE_STATUS.has(effectiveKnown?.status)) {
+          delete nextRouteValue.relayClosed;
+          delete nextRouteValue.closedAt;
+        }
+        const saved = write(row.key, nextRouteValue, row.revision);
         if (!stale && !pending && terminalBudgetStatus.has(record.status)) hubBudget?.release(routeSlotKey(row.value));
         else if (reservation) hubBudget?.resize(routeSlotKey(row.value), reservation.count);
         return saved;
@@ -1016,6 +1074,7 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
     for (const row of entries(ROUTES)) {
       const value = row.value || {};
       if (value.schema !== 1 || isLocalComputerId(value.computerId) || value.phase === 'closed' || value.phase === 'reserved') continue;
+      if (isInactiveRoutedStatus(value)) continue;
       if (typeof value.contractId !== 'string' || typeof value.computerId !== 'string') continue;
       if (!byComputer.has(value.computerId)) byComputer.set(value.computerId, { binding: value.binding, contracts: new Set() });
       byComputer.get(value.computerId).contracts.add(value.contractId);
@@ -1034,7 +1093,7 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
   }
   // One pass for one destination: read its events after the cursor (waiting up to waitMs when
   // caught up), append this hub's routed ones locally, advance the cursor.
-  async function relayOnce(id, { contractEvents, waitMs, peer, nowMs = Date.parse(now()) }) {
+  async function relayOnce(id, { contractEvents, waitMs = MAX_RELAY_WAIT_MS, peer, nowMs = Date.parse(now()) }) {
     const routes = routedRemote().get(id);
     if (!routes) return { relayed: 0, behind: false };
     if (!peer || peer.binding !== routes.binding) peer = await destination(id, routes.binding);
@@ -1042,8 +1101,9 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
     const prior = relayCursor(id);
     const known = Boolean(prior && prior.value.binding === routes.binding && Number.isSafeInteger(prior.value.sinceSeq));
     const since = known ? prior.value.sinceSeq : 0;
+    const boundedWaitMs = Number.isFinite(waitMs) && waitMs > 0 ? Math.min(Math.trunc(waitMs), MAX_RELAY_WAIT_MS) : 0;
     // A new cursor (first relay, re-enrolled device) or a full last page reads on without waiting.
-    const page = await transport.call(peer, 'events', { sinceSeq: since, waitMs: known && prior.value.behind !== true ? waitMs : 0 });
+    const page = await transport.call(peer, 'events', { sinceSeq: since, waitMs: known && prior.value.behind !== true ? boundedWaitMs : 0 });
     const rows = Array.isArray(page?.events) ? page.events : [];
     const head = Number.isSafeInteger(page?.head) ? page.head : since;
     // A destination log that restarted below the cursor is read again from its start; the age
@@ -1062,7 +1122,7 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
         checkedOutcome: event.checkedOutcome ?? null, ...(event.askId ? { askId: event.askId } : {}),
         at: typeof event.at === 'string' ? event.at : now(), onceKey: `relay:${id}:${routes.binding}:${event.seq}:${event.at}` });
       contractEvents.remember(event.contractId, event.idempotencyKey);
-      if (appended && hubBudget?.policy() && terminalBudgetStatus.has(event.newStatus)) {
+      if (terminalBudgetStatus.has(event.newStatus)) {
         const retained = findRouteByContractId(event.contractId);
         if (retained) await remoteRead(retained).catch(() => {});
       }
@@ -1072,7 +1132,7 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
     saveRelayCursor(id, routes.binding, rows.length ? Math.max(cursor, head) : cursor, prior, behind);
     return { relayed, behind };
   }
-  function startEventRelay({ contractEvents, waitMs = 240000, scanMs = 30000, retryMs = 15000, minPassMs = 1000,
+  function startEventRelay({ contractEvents, waitMs = MAX_RELAY_WAIT_MS, scanMs = 30000, retryMs = 15000, minPassMs = 1000,
     computers = null, setTimer = setTimeout, log = () => {} } = {}) {
     // computers: optional list of destination computerIds to relay (null: every routed one).
     const allowed = Array.isArray(computers) ? new Set(computers) : null;
@@ -1134,16 +1194,17 @@ function createContractRouter({ local, store, computerId, treeKey, transport, pl
     } catch { /* Draft review stays nonblocking when computer probes fail. */ }
     return view;
   }
-  const TERMINAL_ROUTE_STATUS = new Set(['completed', 'cancelled', 'failed', 'closed', 'abandoned', 'archived', 'superseded', 'refused']);
   function placementSummary() {
     const compRows = entries(COMPUTERS).map(r => r.value).filter(Boolean);
     const enrolledPeers = compRows.filter(c => c.enrolled !== false);
     const enrolledIds = new Set(enrolledPeers.map(c => c.computerId));
     const knownIds = new Set(compRows.map(c => c.computerId));
     const curLocalId = currentComputerId();
-    const routeRows = entries(ROUTES).map(r => r.value).filter(v => v && v.computerId && !isLocalComputerId(v.computerId) && v.phase !== 'closed'
+    const routeRows = entries(ROUTES).map(r => r.value).filter(v => v && v.computerId && !isLocalComputerId(v.computerId)
+      && v.phase !== 'closed'
+      && !(v.phase === 'reserved' && !v.lastKnown)
       && (enrolledIds.has(v.computerId) || !knownIds.has(v.computerId))
-      && !TERMINAL_ROUTE_STATUS.has(v.lastKnown?.status));
+      && !isInactiveRoutedStatus(v));
     const unreachable = enrolledPeers.filter(c => c.reachable === false).map(c => c.computerId);
     const pendingRemote = routeRows.filter(v => v.pending).map(v => ({ contractId: v.contractId, computerId: v.computerId, method: v.pending.method || null }));
     return {

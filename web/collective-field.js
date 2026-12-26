@@ -39,7 +39,7 @@ function pageMode(el) {
   const html = el.ownerDocument.documentElement;
   const t = html.getAttribute('data-te-theme') || html.getAttribute('data-theme') || '';
   if (t === 'light') return 'ink';
-  if (t === 'dark') return 'light';
+  if (t === 'dark' || t === 'tokyo-night') return 'light';
   return globalThis.matchMedia && globalThis.matchMedia('(prefers-color-scheme: light)').matches ? 'ink' : 'light';
 }
 

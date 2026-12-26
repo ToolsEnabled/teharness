@@ -10,13 +10,15 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { CONSUMER_FALLBACK_CLI_BINS, getEnvValue, launchDisplayPath, normalizeCliVendor, validateExecutablePath } from './local-command.mjs';
-import { parseLocalJson, readPrivateFile, replacePrivateFile } from './local-json.mjs';
+import { parseLocalJson, readPrivateFile, replacePrivateFile, replacePrivateFileFast } from './local-json.mjs';
 import os from 'node:os';
 import { requiresTeciApiKey, TECI_API_SIGNUP_URL } from './api-client.mjs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { MACOS_FALLBACK_CLI_BINS, resolveLocalCommand, resolveLocalCommandAsync, spawnLocalCommand } from './local-command.mjs';
+import { MODEL_SEED, launchModelId, leadingModels, strongEffort, codexSubscriptionOptions } from './model-catalog.mjs';
+import { scrubSecrets } from './safety-guard.mjs';
 import { createClaudeModelLookup } from './claude-subscription-models.mjs';
 import { UNKNOWN_RESET_PROBE_MS } from './subscription-continuation.mjs';
 import { effectiveUserHomeDir } from './state-migration.mjs';
@@ -31,8 +33,6 @@ export const CLI_CATALOG = {
     bin: 'agy',
     label: 'Antigravity (agy)',
     protocol: 'agy acp / -p',
-    doctorModel: 'gemini-4-neon-xhigh',
-    doctorEffort: null,
     defaultQuotaPct: 76,
     note: 'Local user CLI via native ACP & headless subagent (no token reads)',
   },
@@ -42,8 +42,6 @@ export const CLI_CATALOG = {
     bin: 'codex',
     label: 'Codex CLI (codex)',
     protocol: 'codex app-server',
-    doctorModel: 'gpt-6.2-sol',
-    doctorEffort: 'xhigh',
     defaultQuotaPct: 68,
     note: 'Local user subscription CLI — direct lead & frontier escalation',
   },
@@ -53,14 +51,12 @@ export const CLI_CATALOG = {
     bin: 'grok',
     label: 'Grok CLI (grok)',
     protocol: 'grok-cli',
-    doctorModel: 'grok-4.7',
-    doctorEffort: 'xhigh',
     defaultQuotaPct: 89,
     note: 'Local user subscription CLI — fast parallel sweeps',
   },
   gemini: {
     provider: 'gemini', short: 'GEM', bin: 'gemini', label: 'Gemini CLI (gemini)', protocol: 'gemini-cli',
-    doctorModel: 'gemini-4-neon-xhigh', doctorEffort: null, defaultQuotaPct: 100,
+    defaultQuotaPct: 100,
     note: 'Local user subscription CLI in an isolated profile',
   },
   claude: {
@@ -69,8 +65,6 @@ export const CLI_CATALOG = {
     bin: 'claude',
     label: 'Claude Code (claude)',
     protocol: 'claude-code-cli',
-    doctorModel: 'claude-opus-5-5',
-    doctorEffort: 'xhigh',
     defaultQuotaPct: 54,
     note: 'Local user CLI session — deep architectural reasoning',
   },
@@ -87,7 +81,7 @@ function normalizeTeloginsProvider(raw) {
 }
 
 const isKnownCliProvider = (p) => typeof p === 'string' && Object.hasOwn(CLI_CATALOG, normalizeTeloginsProvider(p));
-const VALID_PROVIDERS = new Set(['antigravity', 'codex', 'grok', 'claude', 'gemini', 'teci', 'ollama', 'byok', 'custom']);
+const VALID_PROVIDERS = new Set(['antigravity', 'byok', 'claude', 'codex', 'custom', 'gemini', 'grok', 'ollama', 'teci']);
 const PLAN_TYPES = new Set(['free', 'plus', 'pro', 'team', 'max']);
 const ROLE_GRANTS = new Set(['both', 'lead', 'worker', 'none']);
 const profileSlug = value => String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
@@ -168,7 +162,7 @@ export const EXTRA_CLI_CATALOG = Object.freeze([
     bin: 'gemini',
     label: 'Gemini CLI',
     argsTemplate: ['-p', '{prompt}'],
-    defaultModel: 'gemini-4-neon',
+    defaultModel: leadingModels('antigravity', MODEL_SEED.vendors.antigravity)[0].id,
     note: 'Google Gemini command-line agent',
   },
   {
@@ -297,6 +291,26 @@ function sanitizeDisplayPath(filePath) {
     return `~${rel.startsWith('/') || rel.startsWith('\\') ? rel : `/${rel}`}`;
   }
   return filePath;
+}
+
+// Why a subscription reads unavailable, in a few plain words, or null when it is available or no reason is
+// known. The account manager stores the reason in the catalog, or as the middle part of the account note
+// ("plan · reason · usage"). Only short plain words are shown; anything else is left out.
+const UNAVAILABLE_REASON_WORDS = new Map([
+  ['unauthenticated', 'signed out'],
+  ['expired', 'sign-in expired'],
+]);
+
+export function accountUnavailableReason(acc) {
+  if (!acc || acc.catalog?.status !== 'unavailable' || acc.catalog?.placeholder) return null;
+  const plain = (value) => {
+    const text = typeof value === 'string' ? scrubSecrets(value).replace(/_/g, ' ').trim().toLowerCase() : '';
+    if (/\[redacted/i.test(text)) return '';
+    if (!text || text.length > 40 || !/^[a-z0-9 ,.()'-]+$/.test(text) || text === 'probe unavailable') return '';
+    return UNAVAILABLE_REASON_WORDS.get(text) || text;
+  };
+  const parts = typeof acc.note === 'string' ? acc.note.split('\u00b7').map((part) => part.trim()) : [];
+  return plain(acc.catalog.reason) || plain(parts.length >= 3 ? parts[1] : '') || null;
 }
 
 export function maskSecret(raw) {
@@ -614,6 +628,13 @@ function normalizeCustomModelsList(rawModels, primaryModel) {
   return list;
 }
 
+function normalizeMaxConcurrentRequests(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return null;
+  return Math.min(128, Math.floor(n));
+}
+
 function normalizeCustomProvider(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const id = typeof raw.id === 'string' && /^[a-zA-Z0-9_-]{2,64}$/.test(raw.id.trim())
@@ -651,6 +672,7 @@ function normalizeCustomProvider(raw) {
       command,
       argsTemplate,
       envVarName,
+      maxConcurrentRequests: normalizeMaxConcurrentRequests(raw.maxConcurrentRequests),
       enabled: raw.enabled !== false,
       createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : now,
       updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : now,
@@ -674,6 +696,7 @@ function normalizeCustomProvider(raw) {
     command: null,
     argsTemplate: [],
     envVarName: null,
+    maxConcurrentRequests: normalizeMaxConcurrentRequests(raw.maxConcurrentRequests),
     enabled: raw.enabled !== false,
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : now,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : now,
@@ -692,7 +715,7 @@ function isValidHttpUrl(value) {
 }
 
 function defaultAccounts(detected, checkedAt) {
-  const cliOrder = ['antigravity', 'codex', 'grok', 'claude'];
+  const cliOrder = ['antigravity', 'claude', 'codex', 'grok'];
   const accounts = cliOrder.map((provider) => {
     const meta = CLI_CATALOG[provider];
     const det = detected[provider] || { bin: meta.bin, installed: false, location: null };
@@ -799,13 +822,25 @@ function catalogReading(raw) {
       };
     }
   }
+  // The short probe reason is the only source shown to people; raw errors are kept scrubbed for diagnosis and a stored
+  // placeholder is never promoted to a reason.
+  const keptText = (v) => (typeof v === 'string' && v.trim() ? scrubSecrets(v.trim()).slice(0, 240) : null);
+  const storedUnavailable = keptText(raw.unavailableReason);
+  const rawDetail = keptText(raw.reason) || keptText(raw.error)
+    || (storedUnavailable && storedUnavailable !== 'probe_unavailable' ? storedUnavailable : null);
   return {
     status: raw.status,
     placeholder: raw.placeholder === true && raw.status === 'unavailable',
+    reason: typeof raw.reason === 'string' && raw.reason.trim() ? scrubSecrets(raw.reason.trim()).slice(0, 40) : null,
+    unavailableReason: raw.status === 'unavailable' ? (rawDetail || 'probe_unavailable') : null,
     resetAt: safeDate(raw.resetAt),
     observedAt: safeDate(raw.observedAt),
     remainingPct: pct(raw.remainingPct),
     windows,
+    ...(Array.isArray(raw.codexOptions) ? {
+      codexOptions: codexSubscriptionOptions(raw.codexOptions),
+      codexOptionsAt: safeDate(raw.codexOptionsAt),
+    } : {}),
     ...(Array.isArray(raw.models) ? {models: raw.models.filter(m => typeof m === 'string' && m.length <= 128)} : {}),
   };
 }
@@ -921,6 +956,17 @@ function normalizeLoadedStore(raw, fallbackApiUrl, detected) {
     }
   }
 
+  const removedSynced = Array.isArray(raw.removedSynced)
+    ? raw.removedSynced
+      .filter((row) => row && typeof row.provider === 'string' && typeof row.label === 'string' && row.label.trim())
+      .map((row) => ({
+        provider: row.provider.trim().toLowerCase().slice(0, 32),
+        label: row.label.trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 200),
+        removedAt: typeof row.removedAt === 'string' ? row.removedAt : null,
+      }))
+      .slice(-256)
+    : [];
+
   return {
     version: 1,
     rotation: raw.rotation === 'strict' ? 'strict' : 'weighted',
@@ -934,6 +980,7 @@ function normalizeLoadedStore(raw, fallbackApiUrl, detected) {
     accounts: accounts.length > 0 ? accounts : base.accounts,
     customProviders,
     cliOverrides,
+    removedSynced,
   };
 }
 
@@ -947,6 +994,7 @@ export function createLocalTeloginsStore({
   computerExists = (id) => id === 'local',
   remoteCliInstalled = () => null,
   deferCliDiscovery = false,
+  getModelLists = () => null,                // the hub's list of models (model-lists.mjs)
 } = {}) {
   const dir = stateDir || path.resolve(process.cwd(), 'state');
   const filePath = path.join(dir, 'telogins-local.json');
@@ -968,6 +1016,19 @@ export function createLocalTeloginsStore({
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid settings file');
     return normalizeLoadedStore(parsed, initialApiUrl, detectedClis);
   }
+  // Another process (the hub, an MCP connector, a second client) can change the settings file while this store is
+  // open. Remember which version of the file this copy came from, so reads and changes start from the latest file.
+  function settingsFileSignature() {
+    try {
+      const st = fs.statSync(accessPath(filePath));
+      // Only a regular file is a settings version. Anything else (missing, a folder in its place) is a storage
+      // problem that the next save reports; the copy in memory stays as it is.
+      return st.isFile() ? `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : null;
+    } catch {
+      return null;
+    }
+  }
+  let loadedSignature = settingsFileSignature();
   try {
     store = loadSettings();
   } catch (error) {
@@ -1002,6 +1063,7 @@ export function createLocalTeloginsStore({
       envVarName: cp.kind === 'custom-cli' ? (cp.envVarName || null) : null,
       cliDetected: cliCheck ? Boolean(cliCheck.installed) : null,
       cliLocation: cliCheck ? cliCheck.location : null,
+      maxConcurrentRequests: normalizeMaxConcurrentRequests(cp.maxConcurrentRequests),
       enabled: Boolean(cp.enabled),
       hasApiKey: Boolean(cp._secretApiKey),
       apiKeyMasked: maskSecret(cp._secretApiKey),
@@ -1010,9 +1072,15 @@ export function createLocalTeloginsStore({
     };
   }
 
+  // What the entries are called. The hub gives those of local model servers the name of the model that runs there now.
+  let nameCustomProviders = (entries) => entries;
+  function setCustomProviderNames(name) {
+    nameCustomProviders = name;
+  }
+
   function getPublicCustomProviders() {
     if (!Array.isArray(store.customProviders)) store.customProviders = [];
-    return store.customProviders.map(sanitizeCustomProvider);
+    return nameCustomProviders(store.customProviders.map(sanitizeCustomProvider));
   }
 
   function getCustomProviderWithSecret(id) {
@@ -1020,7 +1088,7 @@ export function createLocalTeloginsStore({
     const found = (store.customProviders || []).find((c) => c.id === id.trim());
     if (!found) return null;
     return {
-      ...sanitizeCustomProvider(found),
+      ...getPublicCustomProviders().find((c) => c.id === found.id),
       apiKey: found._secretApiKey || null,
     };
   }
@@ -1034,11 +1102,29 @@ export function createLocalTeloginsStore({
     return structuredClone(driverProbes);
   }
 
-  function save() {
-    replacePrivateFile(filePath, JSON.stringify(store, null, 2), accessPath);
+  function save({ fast = false } = {}) {
+    const serialized = JSON.stringify(store, null, 2);
+    if (fast) replacePrivateFileFast(filePath, serialized, accessPath);
+    else replacePrivateFile(filePath, serialized, accessPath);
+    loadedSignature = settingsFileSignature();
   }
 
-  function transaction(edit) {
+  // Reread the settings file when another process changed it since this copy was loaded or saved. A file that
+  // cannot be read now is treated like one that could not be read at startup: changes are refused until it is
+  // readable again, and it is never overwritten.
+  function refreshFromDisk() {
+    const signature = settingsFileSignature();
+    if (!signature || signature === loadedSignature) return;
+    loadedSignature = signature;
+    try {
+      store = loadSettings();
+      unreadableSettings = false;
+    } catch (error) {
+      if (error.code !== 'ENOENT') unreadableSettings = true;
+    }
+  }
+
+  function transaction(edit, { fast = false } = {}) {
     if (readOnly) return { ok: false, status: 403, error: 'read_only_store', message: 'This diagnostic account store is read-only.' };
     if (unreadableSettings) {
       try {
@@ -1059,12 +1145,13 @@ export function createLocalTeloginsStore({
       const result = edit();
       if (!result.ok) return result;
       try {
-        save();
+        save({ fast });
       } catch {
         return { ok: false, status: 503, error: 'account_settings_not_saved',
           message: 'Could not save account settings. Check the state folder and try again.' };
       }
       committed = true;
+      if (result.action === 'set_rotation') balanceState.clear();
       return result;
     } finally {
       if (!committed) {
@@ -1146,7 +1233,56 @@ export function createLocalTeloginsStore({
     return { id: account.id, label: account.label, profileDir };
   }
 
+  function currentCodexOptions(account, now) {
+    const catalog = account.catalog;
+    const age = now - Date.parse(catalog?.codexOptionsAt);
+    return age >= -60_000 && age <= 3_600_000 ? (catalog.codexOptions || []) : [];
+  }
+
+  function offeredCodexOptions(now = Date.now()) {
+    const options = new Map();
+    for (const account of store.accounts) {
+      if (account.provider !== 'codex' || !account.enabled || account.needsSignIn || account.catalog?.status === 'unavailable') continue;
+      for (const option of currentCodexOptions(account, now)) {
+        if (!options.has(option.id)) options.set(option.id, option);
+      }
+    }
+    return [...options.values()];
+  }
+
+  /** The accounts whose programs may be asked for their models, in the user's order. */
+  function modelListAccounts(vendor) {
+    return store.accounts
+      .filter((account) => account.provider === vendor && account.authKind === 'local-cli' && (account.computerId || 'local') === 'local')
+      .map((account) => ({ id: account.id, profileDir: launchAccount(account).profileDir, enabled: account.enabled && !account.needsSignIn }));
+  }
+
+  /** The strongest model that a vendor offers now, of one account or of all, as its program is given it. */
+  function strongModel(provider, account = null) {
+    const vendor = provider === 'gemini' ? 'antigravity' : provider;
+    const lists = getModelLists();
+    const rows = lists?.catalog(vendor).models || MODEL_SEED.vendors[vendor] || [];
+    const own = account && lists ? rows.filter((row) => lists.accountOffers(vendor, account.id, row.id) !== false) : rows;
+    const row = leadingModels(vendor, own.length ? own : rows)[0];
+    if (!row) return { model: null, effort: null };
+    const effort = strongEffort(row);
+    return row.effortInModelId ? { model: launchModelId(row, effort), effort: null } : { model: row.id, effort };
+  }
+
   function modelSupport(account, model, now) {
+    if (account.provider !== 'claude' && model && getModelLists()?.accountOffers(account.provider, account.id, model) === false) return false;
+    if (account.provider === 'codex' && model) {
+      // A managed account can answer definitively for ordinary versioned Codex models.
+      if (Array.isArray(account.catalog?.codexOptions) && Array.isArray(account.catalog.models)
+          && /^gpt-[0-9]+(?:\.[0-9]+)?-[a-z]+$/.test(model)) {
+        const age = now - Date.parse(account.catalog.codexOptionsAt);
+        return age >= -60_000 && age <= 3_600_000 && account.catalog.models.includes(model);
+      }
+      if (currentCodexOptions(account, now).some(entry => entry.id === model)) return true;
+      if (store.accounts.some(a => a.provider === 'codex' && a.catalog?.codexOptions?.some(entry => entry.id === model))) return false;
+    }
+    // An Antigravity account that rejected this model id (it does not offer it) is skipped for that model until its hold ends.
+    if (account.provider === 'antigravity' && model) return activeModelHolds(account.modelCreditHolds)[model] ? false : null;
     if (account.provider !== 'claude' || !model) return null;
     return includesModel({...account, profileDir: launchAccount(account).profileDir}, model, now);
   }
@@ -1360,6 +1496,7 @@ export function createLocalTeloginsStore({
         fallbackOnly: Boolean(acc.fallbackOnly),
         priority: idx + 1,
         health: acc.enabled && acc.needsSignIn ? 'needs-sign-in' : (acc.enabled && acc.catalog?.status === 'unavailable' ? 'unavailable' : acc.health),
+        unavailableReason: accountUnavailableReason(acc),
         needsSignIn: Boolean(acc.needsSignIn),
         catalog: acc.catalog || null,
         quotaRemainingPct: acc.catalog ? acc.catalog.remainingPct : acc.quotaRemainingPct,
@@ -1420,7 +1557,7 @@ export function createLocalTeloginsStore({
       doctorModelTiers: Object.fromEntries(
         Object.entries(CLI_CATALOG).map(([prov, meta]) => [
           prov,
-          { model: meta.doctorModel, effort: meta.doctorEffort },
+          strongModel(meta.provider),
         ])
       ),
       failoverOrder,
@@ -1477,6 +1614,68 @@ export function createLocalTeloginsStore({
     };
   }
 
+  function isManagedSyncedAccount(a) {
+    return Boolean(a && a.authKind === 'local-cli' && /^(?:tl-|trs-[0-9a-f])/i.test(String(a.id || '')));
+  }
+
+  function normSyncedLabel(a) {
+    return String(a?.label || '').trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 200);
+  }
+
+  function removedSyncedMatch(body) {
+    if (!/^(?:tl-|trs-[0-9a-f])/i.test(String(body?.id || ''))) return false;
+    const provider = normalizeTeloginsProvider(body.provider);
+    const label = normSyncedLabel(body);
+    return Boolean(label) && (store.removedSynced || []).some((r) => r.provider === provider && r.label === label);
+  }
+
+  function clearRemovedSynced(body) {
+    const provider = normalizeTeloginsProvider(body?.provider);
+    const label = normSyncedLabel(body);
+    if (!label) return;
+    store.removedSynced = (store.removedSynced || []).filter((r) => !(r.provider === provider && r.label === label));
+  }
+
+  function syncedIdentitySiblings(acc) {
+    if (!isManagedSyncedAccount(acc)) return [];
+    const lbl = normSyncedLabel(acc);
+    if (!lbl) return [];
+    const prov = String(acc.provider || '').trim().toLowerCase();
+    return store.accounts.filter((other) => (
+      other !== acc
+      && isManagedSyncedAccount(other)
+      && String(other.provider || '').trim().toLowerCase() === prov
+      && normSyncedLabel(other) === lbl
+    ));
+  }
+
+  function alignSyncedMirrorOrder() {
+    const tlRank = new Map();
+    for (let i = 0; i < store.accounts.length; i += 1) {
+      const a = store.accounts[i];
+      if (!a || a.authKind !== 'local-cli' || !/^tl-/i.test(String(a.id || ''))) continue;
+      const lbl = normSyncedLabel(a);
+      if (!lbl) continue;
+      const key = `${String(a.provider || '').trim().toLowerCase()}|${lbl}`;
+      if (!tlRank.has(key)) tlRank.set(key, i);
+    }
+    const trsSlots = [];
+    const trsItems = [];
+    for (let i = 0; i < store.accounts.length; i += 1) {
+      const a = store.accounts[i];
+      if (a && a.authKind === 'local-cli' && /^trs-[0-9a-f]/i.test(String(a.id || ''))) {
+        trsSlots.push(i);
+        const key = `${String(a.provider || '').trim().toLowerCase()}|${normSyncedLabel(a)}`;
+        trsItems.push({ acc: a, rank: tlRank.has(key) ? tlRank.get(key) : Number.MAX_SAFE_INTEGER, orig: i });
+      }
+    }
+    if (trsItems.length <= 1) return;
+    trsItems.sort((x, y) => (x.rank - y.rank) || (x.orig - y.orig));
+    for (let k = 0; k < trsSlots.length; k += 1) {
+      store.accounts[trsSlots[k]] = trsItems[k].acc;
+    }
+  }
+
   function findAccount(idOrProvider) {
     if (!idOrProvider || typeof idOrProvider !== 'string') return null;
     const exact = store.accounts.find((a) => a.id === idOrProvider);
@@ -1492,8 +1691,11 @@ export function createLocalTeloginsStore({
   function accountModels(acc) {
     const explicit = Object.keys(acc.modelGrants || {});
     if (explicit.length) return explicit;
-    const model = CLI_CATALOG[acc.provider]?.doctorModel;
-    return model ? [model] : [];
+    const model = CLI_CATALOG[acc.provider] ? strongModel(acc.provider, acc).model : null;
+    const defaults = model ? [model] : [];
+    return acc.provider === 'codex'
+      ? [...new Set([...defaults, ...currentCodexOptions(acc, Date.now()).map(entry => entry.id)])]
+      : defaults;
   }
 
   function quotaWindowStillBlocking(acc, which, nowMs) {
@@ -1529,10 +1731,17 @@ export function createLocalTeloginsStore({
       }
     }
     return [...byModel].map(([model, seats]) => {
-      const primarySeats = seats.filter(a => !a.fallbackOnly && !a.lastResort);
-      const nonLastResort = seats.filter(a => !a.lastResort);
+      // Owner Alt+A accountPriority (global:D124) supersedes retired lastResort/fallbackOnly demotions.
+      const hasUserManaged = seats.some(a => a.priorityUserManaged === true);
+      const primarySeats = hasUserManaged
+        ? seats.filter(a => a.priorityUserManaged === true || (!a.fallbackOnly && !a.lastResort))
+        : seats.filter(a => !a.fallbackOnly && !a.lastResort);
+      const nonLastResort = seats.filter(a => a.priorityUserManaged === true || !a.lastResort);
       const pool = primarySeats.length ? primarySeats : (nonLastResort.length ? nonLastResort : seats);
       const eligible = [...pool].sort((a, b) => {
+        if (hasUserManaged && (a.priorityUserManaged === true || b.priorityUserManaged === true)) {
+          return store.accounts.indexOf(a) - store.accounts.indexOf(b);
+        }
         const qa = effectiveRemainingQuotaPct(a);
         const qb = effectiveRemainingQuotaPct(b);
         if (qa !== null && qb !== null && qa !== qb) return qb - qa;
@@ -1566,7 +1775,7 @@ export function createLocalTeloginsStore({
     const overrideCmd = isKnownCliProvider(acc.provider) && store.cliOverrides && Object.hasOwn(store.cliOverrides, acc.provider)
       ? (store.cliOverrides[acc.provider]?.path || null)
       : null;
-    const commands = { codex: [overrideCmd || 'codex', ['login']], claude: [overrideCmd || 'claude', ['login']], grok: [overrideCmd || 'grok', []], gemini: [overrideCmd || 'gemini', []], antigravity: [overrideCmd || 'agy', []] };
+    const commands = { codex: [overrideCmd || 'codex', ['login']], claude: [overrideCmd || 'claude', ['auth', 'login']], grok: [overrideCmd || 'grok', ['login']], gemini: [overrideCmd || 'gemini', []], antigravity: [overrideCmd || 'agy', []] };
     const selected = commands[acc.provider];
     if (!selected) return { ok: false, status: 400, error: 'unsupported_login_provider' };
     const env = { HOME: acc.profileDir };
@@ -1609,7 +1818,8 @@ export function createLocalTeloginsStore({
         );
         child.on?.('error', () => {});
         child.unref?.();
-        return { ok: true, spawned: true, pid: child.pid ?? null, ...metadata };
+        const loginResult = { spawned: true, pid: child.pid ?? null, command: metadata.command, args: metadata.args, profileDir: metadata.profileDir };
+        return { ok: true, spawned: true, pid: child.pid ?? null, ...metadata, result: loginResult };
       } catch (err) {
         return {
           ok: false,
@@ -1620,14 +1830,15 @@ export function createLocalTeloginsStore({
         };
       }
     }
-    return { ok: true, spawned: false, ...metadata };
+    return { ok: true, spawned: false, ...metadata,
+      result: { spawned: false, command: metadata.command, args: metadata.args, profileDir: metadata.profileDir } };
   }
 
   function applyMutation(body = {}, options = {}) {
     return transaction(() => {
       if (options.probes) setDriverProbes(options.probes);
       return editSettings(body, options);
-    });
+    }, { fast: options.fast === true });
   }
 
   function editSettings(body, { localLlmReachable = false }) {
@@ -1649,15 +1860,12 @@ export function createLocalTeloginsStore({
       if (!account) return { ok: false, status: 404, error: 'account_not_found' };
       account.needsSignIn = false;
       recomputeHealth({ localLlmReachable });
-      save();
       return { ok: true, action, result: { id: account.id, needsSignIn: false } };
     }
 
     if (action === 'set_rotation') {
       if (!['weighted', 'strict'].includes(body.rotation)) return { ok: false, status: 400, error: 'invalid_rotation' };
       store.rotation = body.rotation;
-      balanceState.clear();
-      save();
       return { ok: true, action, result: { rotation: store.rotation } };
     }
 
@@ -1838,6 +2046,9 @@ export function createLocalTeloginsStore({
     if (action === 'launch_login') return launchLogin(body.id, { spawn: body.spawn === true });
 
     if (action === 'add' || action === 'upsert') {
+      const removedMatch = body.userAction !== true && removedSyncedMatch(body);
+      if (removedMatch) return { ok: true, action: 'add', skipped: 'removed_in_alt_a', result: { id: String(body.id || ''), skipped: 'removed_in_alt_a' } };
+      if (body.userAction === true) clearRemovedSynced(body);
       const normBodyProv = normalizeTeloginsProvider(body.provider);
       const provider = VALID_PROVIDERS.has(normBodyProv) ? normBodyProv : 'byok';
       const cat = CLI_CATALOG[provider];
@@ -1978,7 +2189,17 @@ export function createLocalTeloginsStore({
         acc.catalog = catalog;
         maybeClearRecoveredLimit(acc, catalog);
       }
-      if (typeof body.enabled === 'boolean') acc.enabled = body.enabled;
+      const isAuthoritativeTl = /^tl-/i.test(String(acc.id || ''));
+      if (typeof body.enabled === 'boolean') {
+        acc.enabled = body.enabled;
+        if (isAuthoritativeTl || body.userAction === true) {
+          for (const sib of syncedIdentitySiblings(acc)) {
+            if (/^trs-[0-9a-f]/i.test(String(sib.id || '')) || body.userAction === true) {
+              sib.enabled = acc.enabled;
+            }
+          }
+        }
+      }
       const nextLastResort = typeof body.lastResort === 'boolean'
         ? body.lastResort
         : (typeof body.fallbackOnly === 'boolean' ? body.fallbackOnly : undefined);
@@ -1986,6 +2207,15 @@ export function createLocalTeloginsStore({
         acc.fallbackOnly = nextLastResort;
         acc.lastResort = nextLastResort;
         acc.priorityUserManaged = true;
+        if (isAuthoritativeTl || body.userAction === true) {
+          for (const sib of syncedIdentitySiblings(acc)) {
+            if (/^trs-[0-9a-f]/i.test(String(sib.id || '')) || body.userAction === true) {
+              sib.fallbackOnly = nextLastResort;
+              sib.lastResort = nextLastResort;
+              sib.priorityUserManaged = true;
+            }
+          }
+        }
       }
       if (body.catalog !== undefined && !Object.hasOwn(body, 'quotaWindows')) {
         acc.quotaWindows = deriveQuotaWindows({ ...acc, quotaWindows: undefined });
@@ -2046,6 +2276,9 @@ export function createLocalTeloginsStore({
       const acc = findAccount(body.id || body.provider);
       if (!acc) return { ok: false, status: 404, error: 'account_not_found' };
       acc.enabled = typeof body.enabled === 'boolean' ? body.enabled : !acc.enabled;
+      for (const sib of syncedIdentitySiblings(acc)) {
+        sib.enabled = acc.enabled;
+      }
       recomputeHealth({ localLlmReachable });
       return { ok: true, action: 'toggle', result: { id: acc.id, enabled: acc.enabled } };
     }
@@ -2095,33 +2328,52 @@ export function createLocalTeloginsStore({
               acc.fallbackOnly = false;
               acc.lastResort = false;
               acc.priorityUserManaged = true;
+              for (const sib of syncedIdentitySiblings(acc)) {
+                sib.fallbackOnly = false;
+                sib.lastResort = false;
+                sib.priorityUserManaged = true;
+              }
             }
           }
         }
       }
+      alignSyncedMirrorOrder();
       return { ok: true, action: 'reorder', result: { failoverOrder: store.accounts.map((a) => a.id) } };
     }
 
     if (action === 'remove' || action === 'delete') {
-      const idx = store.accounts.findIndex((a) => a.id === body.id);
-      if (idx < 0) return { ok: false, status: 404, error: 'account_not_found' };
-      if (store.accounts.length <= 1) {
+      const target = store.accounts.find((a) => a.id === body.id);
+      if (!target) return { ok: false, status: 404, error: 'account_not_found' };
+      const removedIds = new Set([target.id, ...syncedIdentitySiblings(target).map((a) => a.id)]);
+      if (store.accounts.length - removedIds.size < 1) {
         return { ok: false, status: 400, error: 'cannot_remove_last_account' };
       }
-      const [removed] = store.accounts.splice(idx, 1);
-      return { ok: true, action: 'remove', result: { id: removed.id } };
+      store.accounts = store.accounts.filter((a) => !removedIds.has(a.id));
+      if (isManagedSyncedAccount(target)) {
+        const row = { provider: normalizeTeloginsProvider(target.provider), label: normSyncedLabel(target), removedAt: nowIso() };
+        store.removedSynced = [...(store.removedSynced || []).filter((r) => !(r.provider === row.provider && r.label === row.label)), row].slice(-256);
+      }
+      return { ok: true, action: 'remove', result: { id: target.id, removedIds: [...removedIds] } };
+    }
+
+    if (action === 'restore_removed' || action === 'restore-removed') {
+      const before = (store.removedSynced || []).length;
+      clearRemovedSynced(body);
+      return { ok: true, action: 'restore_removed', result: { cleared: before - (store.removedSynced || []).length } };
     }
 
     if (action === 'clear_limit' || action === 'clear-limit') {
       const acc = findAccount(body.id || body.provider);
       if (!acc) return { ok: false, status: 404, error: 'account_not_found' };
-      acc.limitedUntil = null;
-      acc.limitedMarkedAt = null;
-      acc.limitedResetUnknown = false;
-      acc.limitedReason = null;
-      acc.limitedResetText = null;
+      for (const target of [acc, ...syncedIdentitySiblings(acc)]) {
+        target.limitedUntil = null;
+        target.limitedMarkedAt = null;
+        target.limitedResetUnknown = false;
+        target.limitedReason = null;
+        target.limitedResetText = null;
+        delete target.modelCreditHolds;
+      }
       recomputeHealth({ localLlmReachable });
-      delete acc.modelCreditHolds;
       return { ok: true, action: 'clear_limit', result: { id: acc.id, isLimited: false } };
     }
 
@@ -2196,6 +2448,9 @@ export function createLocalTeloginsStore({
           command,
           argsTemplate,
           envVarName,
+          maxConcurrentRequests: Object.hasOwn(body, 'maxConcurrentRequests')
+            ? normalizeMaxConcurrentRequests(body.maxConcurrentRequests)
+            : normalizeMaxConcurrentRequests(existing?.maxConcurrentRequests),
           enabled: typeof body.enabled === 'boolean' ? body.enabled : (existing ? existing.enabled : true),
           createdAt: existing?.createdAt || now,
           updatedAt: now,
@@ -2229,6 +2484,9 @@ export function createLocalTeloginsStore({
           command: null,
           argsTemplate: [],
           envVarName: null,
+          maxConcurrentRequests: Object.hasOwn(body, 'maxConcurrentRequests')
+            ? normalizeMaxConcurrentRequests(body.maxConcurrentRequests)
+            : normalizeMaxConcurrentRequests(existing?.maxConcurrentRequests),
           enabled: typeof body.enabled === 'boolean' ? body.enabled : (existing ? existing.enabled : true),
           createdAt: existing?.createdAt || now,
           updatedAt: now,
@@ -2274,8 +2532,12 @@ export function createLocalTeloginsStore({
       const targetId = typeof body.id === 'string' ? body.id.trim() : '';
       const cp = store.customProviders.find((c) => c.id === targetId);
       if (!cp) return { ok: false, status: 404, error: 'custom_provider_not_found' };
-      cp.enabled = typeof body.enabled === 'boolean' ? body.enabled : !cp.enabled;
-      cp.updatedAt = nowIso();
+      const enabled = typeof body.enabled === 'boolean' ? body.enabled : !cp.enabled;
+      // Entries for one model server are one row, and one switch.
+      const shown = getPublicCustomProviders();
+      const main = shown.find((c) => c.id === targetId).sameAs || targetId;
+      const row = new Set(shown.filter((c) => c.id === main || c.sameAs === main).map((c) => c.id));
+      for (const entry of store.customProviders) if (row.has(entry.id)) Object.assign(entry, { enabled, updatedAt: nowIso() });
       return {
         ok: true,
         action: 'toggle_custom_provider',
@@ -2390,14 +2652,14 @@ export function createLocalTeloginsStore({
     return fallback ? { id: fallback.id, provider: fallback.provider, health: fallback.health } : null;
   }
 
-  function markModelCreditRequired(account, model, computerId) {
+  function markModelCreditRequired(account, model, computerId, holdMs = 15 * 60_000) {
     return transaction(() => {
-      const current = store.accounts.find(a => a.id === account?.id && a.provider === 'claude');
+      const current = store.accounts.find(a => a.id === account?.id && (a.provider === 'claude' || a.provider === 'antigravity'));
       if (!current || launchAccount(current).profileDir !== account.profileDir || (current.computerId || 'local') !== computerId
         || !/^[-\w.]{1,128}$/.test(model)) return { ok: false };
       current.modelCreditHolds = activeModelHolds(current.modelCreditHolds);
       // Use the existing unknown-reset retry interval so an upgraded subscription is rechecked.
-      current.modelCreditHolds[model] = Date.now() + 15 * 60_000;
+      current.modelCreditHolds[model] = Date.now() + Math.max(60_000, Math.min(6 * 3600_000, Number(holdMs) || 15 * 60_000));
       return { ok: true };
     }).ok;
   }
@@ -2423,6 +2685,15 @@ export function createLocalTeloginsStore({
     acc.limitedMarkedAt = new Date(nowMs).toISOString();
     acc.limitedReason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 200) : 'Subscription limit reached';
     acc.limitedResetText = !acc.limitedResetUnknown && typeof resetText === 'string' && resetText.trim() ? resetText.trim().slice(0, 80) : null;
+    for (const sib of syncedIdentitySiblings(acc)) {
+      const sibRetained = !sib.limitedResetUnknown ? Date.parse(sib.limitedUntil) : NaN;
+      if (sibRetained > nowMs && !(effectiveMs > sibRetained)) continue;
+      sib.limitedResetUnknown = acc.limitedResetUnknown;
+      sib.limitedUntil = acc.limitedUntil;
+      sib.limitedMarkedAt = acc.limitedMarkedAt;
+      sib.limitedReason = acc.limitedReason;
+      sib.limitedResetText = acc.limitedResetText;
+    }
     recomputeHealth();
     return { ok: true, result: {
       id: acc.id,
@@ -2435,12 +2706,13 @@ export function createLocalTeloginsStore({
   }
 
   function markAccountNeedsSignIn(accountId) {
-    const account = store.accounts.find((a) => a.id === accountId && a.authKind === 'local-cli');
-    if (!account) return false;
-    account.needsSignIn = true;
-    recomputeHealth();
-    save();
-    return true;
+    return transaction(() => {
+      const account = store.accounts.find((a) => a.id === accountId && a.authKind === 'local-cli');
+      if (!account) return { ok: false };
+      account.needsSignIn = true;
+      recomputeHealth();
+      return { ok: true };
+    }).ok;
   }
 
   function clearAccountLimit(accountId) {
@@ -2448,9 +2720,20 @@ export function createLocalTeloginsStore({
     return applyMutation({ action: 'clear_limit', id: accountId }).ok;
   }
 
-  function listCliAccounts(rawProvider, computerId = 'local', { nowMs = Date.now() } = {}) {
+  function resolveEffectiveComputerId(provider, computerId = 'local', aliasComputerIds = null) {
+    const rawCid = computerId || 'local';
+    const aliases = Array.isArray(aliasComputerIds)
+      ? aliasComputerIds.filter((id) => typeof id === 'string' && id && id !== rawCid)
+      : [];
+    if (!aliases.length) return rawCid;
+    const hasDirect = store.accounts.some((a) => a.authKind === 'local-cli' && a.provider === provider && (a.computerId || 'local') === rawCid);
+    if (hasDirect) return rawCid;
+    return aliases.find((alt) => store.accounts.some((a) => a.authKind === 'local-cli' && a.provider === provider && (a.computerId || 'local') === alt)) || rawCid;
+  }
+
+  function listCliAccounts(rawProvider, computerId = 'local', { nowMs = Date.now(), aliasComputerIds = null } = {}) {
     const provider = normalizeTeloginsProvider(rawProvider);
-    const cid = computerId || 'local';
+    const cid = resolveEffectiveComputerId(provider, computerId, aliasComputerIds);
     clearExpiredLimits(nowMs);
     return store.accounts
       .filter((a) => !a.catalog?.placeholder && a.provider === provider && a.authKind === 'local-cli' && (a.computerId || 'local') === cid)
@@ -2461,6 +2744,7 @@ export function createLocalTeloginsStore({
         computerId: cid,
         enabled: Boolean(a.enabled),
         health: a.enabled && a.needsSignIn ? 'needs-sign-in' : (a.catalog?.status === 'unavailable' ? 'unavailable' : a.health),
+        unavailableReason: accountUnavailableReason(a),
         needsSignIn: Boolean(a.needsSignIn),
         catalog: a.catalog || null,
         isLimited: isAccountLimited(a, nowMs),
@@ -2597,9 +2881,14 @@ export function createLocalTeloginsStore({
     return best;
   }
 
-  // "Fallback only" and "last resort" subscriptions are reserved as final fallbacks whenever
-  // any regular switched-on subscription is usable.
+  // Live Alt+A accountPriority controls ordering (global:D124): never let retired lastResort
+  // overrides demote accounts that the user explicitly prioritized via Alt+A (priorityUserManaged).
   function preferredPool(usable) {
+    const accountPriorityManaged = usable.some((a) => a.priorityUserManaged === true);
+    if (accountPriorityManaged) {
+      const explicitNonFallback = usable.filter((a) => !(a.fallbackOnly === true && a.priorityUserManaged === true));
+      return explicitNonFallback.length ? explicitNonFallback : usable;
+    }
     const main = usable.filter((a) => !a.fallbackOnly && !a.lastResort);
     if (main.length) return main;
     const nonLastResort = usable.filter((a) => !a.lastResort);
@@ -2623,12 +2912,13 @@ export function createLocalTeloginsStore({
   }
 
   /** Inspect eligible continuation routes in priority order, with a reset/probe hint when none can run. */
-  function subscriptionContinuation(computerId, { provider: rawProvider, providers = Object.keys(CLI_CATALOG), excludeIds = [], nowMs = Date.now(), probeUnknown = false, allowedAccountIds = null } = {}) {
+  function subscriptionContinuation(computerId, { claudeModel = null, provider: rawProvider, providers = Object.keys(CLI_CATALOG), excludeIds = [], nowMs = Date.now(), probeUnknown = false, allowedAccountIds = null } = {}) {
     const provider = normalizeTeloginsProvider(rawProvider);
     const normProviders = Array.isArray(providers) ? providers.map(normalizeTeloginsProvider) : Object.keys(CLI_CATALOG);
     const excluded = new Set(excludeIds);
     const candidates = store.accounts.filter((a) => a.authKind === 'local-cli' && canUseSubscription(a) && a.computerId === computerId
       && normProviders.includes(a.provider)
+      && (a.provider !== 'claude' || !claudeModel || modelSupport(a, claudeModel, nowMs) !== false)
       && (!(allowedAccountIds instanceof Set) || allowedAccountIds.has(a.id)));
     const usable = candidates.filter((a) => !excluded.has(a.id) && !continuationLimitBlocks(a, nowMs, probeUnknown));
     const sameProviderUsable = usable.filter((a) => a.provider === provider);
@@ -2663,15 +2953,15 @@ export function createLocalTeloginsStore({
     const order = [];
     const cli = store.accounts.filter((a) => a.authKind === 'local-cli' && canUseSubscription(a));
     const add = (a) => { if (!order.includes(a.provider)) order.push(a.provider); };
-    for (const a of cli) if (!a.fallbackOnly && !a.lastResort && !isAccountLimited(a, nowMs)) add(a);
+    for (const a of cli) if (!a.fallbackOnly && !isAccountLimited(a, nowMs)) add(a);
     for (const a of cli) if (!isAccountLimited(a, nowMs)) add(a);
     for (const a of cli) add(a);
     return order;
   }
 
-  function pickCliAccount(rawProvider, preferredId = null, computerId = 'local', { excludeIds = [], nowMs = Date.now(), affinityId = null, reserve = false, probeUnknown = false, model = null, allowedAccountIds = null } = {}) {
+  function pickCliAccount(rawProvider, preferredId = null, computerId = 'local', { excludeIds = [], nowMs = Date.now(), affinityId = null, reserve = false, probeUnknown = false, model = null, allowedAccountIds = null, aliasComputerIds = null } = {}) {
     const provider = normalizeTeloginsProvider(rawProvider);
-    const cid = computerId || 'local';
+    const cid = resolveEffectiveComputerId(provider, computerId, aliasComputerIds);
     clearExpiredLimits(nowMs);
     const excluded = new Set(Array.isArray(excludeIds) ? excludeIds : []);
     const workspaceFiltered = allowedAccountIds instanceof Set;
@@ -2758,9 +3048,9 @@ export function createLocalTeloginsStore({
     };
   }
 
-  function describeLeadAccount(rawProvider, accountId = null, computerId = 'local', computerName = 'This computer', { affinityId = null, model = null, allowedAccountIds = null } = {}) {
+  function describeLeadAccount(rawProvider, accountId = null, computerId = 'local', computerName = 'This computer', { affinityId = null, model = null, allowedAccountIds = null, aliasComputerIds = null } = {}) {
     const provider = normalizeTeloginsProvider(rawProvider);
-    const cid = computerId || 'local';
+    const cid = resolveEffectiveComputerId(provider, computerId, aliasComputerIds);
     if (provider === 'ollama') {
       return {
         accountId: null,
@@ -2822,7 +3112,7 @@ export function createLocalTeloginsStore({
         limitedResetText: limited ? (acc.limitedResetText || null) : null,
       };
     }
-    const picked = pickCliAccount(provider, null, cid, { affinityId, model, allowedAccountIds });
+    const picked = pickCliAccount(provider, null, cid, { affinityId, model, allowedAccountIds, aliasComputerIds });
     if (!picked.known) {
       const lbl = cid === 'local' ? 'Automatic' : `default sign-in on ${computerName}`;
       return {
@@ -2990,7 +3280,7 @@ export function createLocalTeloginsStore({
     });
   }
 
-  return {
+  const api = {
     filePath,
     getApiUrl,
     getCliExecutableOverride,
@@ -3013,6 +3303,7 @@ export function createLocalTeloginsStore({
     getPublicSnapshot,
     getPublicCustomProviders,
     getCustomProviderWithSecret,
+    setCustomProviderNames,
     applyMutation,
     isProviderEnabled,
     providerQuotaRemainingPct,
@@ -3032,7 +3323,19 @@ export function createLocalTeloginsStore({
     markAccountNeedsSignIn,
     isAccountLimited,
     presentAvailableModels,
+    offeredCodexOptions,
+    modelListAccounts,
     probeAccounts,
     launchLogin,
   };
+  // Every entry point starts from the latest settings file, so a long-lived reader never serves accounts that were
+  // removed or changed elsewhere, and a change never writes an older copy back over a newer one.
+  for (const [name, fn] of Object.entries(api)) {
+    if (typeof fn !== 'function') continue;
+    api[name] = function withLatestSettings(...args) {
+      refreshFromDisk();
+      return fn.apply(this, args);
+    };
+  }
+  return api;
 }

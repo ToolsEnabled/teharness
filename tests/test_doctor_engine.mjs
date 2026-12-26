@@ -297,7 +297,14 @@ test('TEHarness HTTP API exposes 3 clear Doctor roles, failover chain, wake/esca
     })).json();
     assert.equal(wakeRes.ok, true);
     assert.ok(wakeRes.doctor.stats.totalWakes >= 1);
-    if (wakeRes.doctor.failoverChain.some((route) => route.ready)) {
+    // Driver discovery can finish between routing and the refreshed snapshot.
+    const ready = wakeRes.escalation.readyProviders;
+    assert.ok(Array.isArray(ready));
+    assert.ok(ready.every(provider => wakeRes.doctor.failoverChain.some(route => route.provider === provider)));
+    if (ready.length) {
+      assert.equal(wakeRes.escalation.executed, true);
+      assert.equal(wakeRes.escalation.route.ready, true);
+      assert.equal(wakeRes.escalation.route.provider, ready[0]);
       assert.equal(wakeRes.escalation.ok, true);
       assert.equal(wakeRes.escalation.mode, 'preview-deterministic');
       assert.ok(wakeRes.doctor.stats.totalEscalations >= 1);
@@ -356,4 +363,33 @@ test('the doctor CLI reads shared settings without initializing, normalizing or 
   const after = fs.statSync(settings, { bigint: true });
   assert.equal(after.ino, before.ino);
   assert.equal(after.mtimeNs, before.mtimeNs);
+});
+
+test('Doctor records readiness at escalation even if a CLI drops before the fresh snapshot', async () => {
+  const state = { execMode: 'preview', leads: [] };
+  let healthy = true;
+  const engine = createDoctorEngine({
+    getState: () => state,
+    teloginsStore: {
+      getPublicSnapshot: () => ({
+        detectedClis: { codex: { installed: true, healthy } },
+        accounts: [{ provider: 'codex', enabled: true, health: 'healthy' }],
+      }),
+    },
+    store: { getHealth: () => ({ healthy: true }) },
+    runDoctorAgent: async ({ route }) => {
+      assert.equal(route.provider, 'codex');
+      healthy = false;
+      return { ok: true, mode: 'preview-deterministic', text: 'Check complete.' };
+    },
+  });
+  const first = await engine.wake({ reason: 'Changing CLI health', escalate: true });
+  assert.equal(first.escalation.executed, true);
+  assert.equal(first.doctor.failoverChain.some(route => route.ready), false);
+  assert.deepEqual(first.escalation.readyProviders, ['codex']);
+  const next = await engine.wake({ reason: 'CLI still unavailable', escalate: true });
+  assert.deepEqual(next.escalation.readyProviders, []);
+  assert.equal(next.escalation.executed, false);
+  assert.equal(next.escalation.mode, 'no-ready-cli');
+  assert.equal(next.doctor.stats.totalEscalations, 1);
 });

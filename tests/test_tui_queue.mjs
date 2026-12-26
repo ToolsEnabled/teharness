@@ -97,20 +97,19 @@ test('terminal shows each pending queue and preserves the original recipient and
   child.stdin.write('Prompt A\r');
   await see('Queued for Side chat · position 2');
   child.stdin.write('Prompt B\r');
-  await see('Send failed');
+  while (requests.length < 2) await delay(10);   // the answer to this one is lost on the way
+  await see('Already accepted by Side chat');   // sent again by itself, with the same request
   side.queue = { count: 0, previews: [] };
   main.queue.previews[0].preview = 'Fresh after reconnect';
   stream.destroy();
   await see('Fresh after reconnect');
   assert.equal(streams, 2);
-  child.stdin.write('\r');
-  await see('Already accepted by Side chat');
   assert.equal(requests.length, 3);
   assert.equal(requests[1].text, 'Prompt B');
   assert.deepEqual(requests[2], requests[1]);
   child.stdin.write('Main draft');
   await see('Main draft');
-  child.stdin.write('\tSide draft');
+  child.stdin.write('\x1bwSide draft');
   await see('Side draft');
   state.leads = [main];
   state.sideLeadIds = [];
@@ -122,7 +121,7 @@ test('terminal shows each pending queue and preserves the original recipient and
   child.stdin.write('\r');
   await see('Side chat changed');
   assert.equal(requests.length, 3);
-  child.stdin.write('\t');
+  child.stdin.write('\x1bw');
   await see('Main draft');
   child.stdin.write('\x1b[27;5u');
   assert.deepEqual(await closed, [0, null]);

@@ -40,7 +40,14 @@ test('TEVault 0.3.5 provides isolated full opaque CRUD without plaintext secrets
     const listed = await response.json(); assert.equal(response.status, 200); assert.equal(listed.vaultScope, 'workspace:isolated-test'); assert.equal(listed.toolCount, 24);
     assert.deepEqual(listed.cards.map(({label,brand,last4,expMonth,expYear}) => ({label,brand,last4,expMonth,expYear})),
       [{label:'daily',brand:'Visa',last4:'4242',expMonth:'12',expYear:'2030'}]);
-    assert.deepEqual(listed.tokens, [{site:'service.test',label:'automation',scopes:['read','write'],present:true}]);
+    // The GUI binds a saved token by ID. Allow only this token's public metadata.
+    const updatedAt = listed.tokens[0]?.updatedAt;
+    assert.ok(Number.isSafeInteger(updatedAt) && updatedAt > 0 && updatedAt <= Date.now());
+    assert.deepEqual(listed.tokens, [{
+      id: 'ui-' + Buffer.from('service.test\0automation').toString('hex'),
+      kind: 'access_token', updatedAt, site: 'service.test', label: 'automation',
+      scopes: ['read', 'write'], present: true,
+    }]);
     assert.equal(listed.policy.dailyCapUsd, 100);
     const vaultDir = path.join(tmp,'state','vault','workspaces','isolated-test');
     assert.equal(statSync(vaultDir).mode & 0o777, 0o700);
@@ -82,11 +89,8 @@ test('TELogins profiles, role/model grants, reserves, credits and MCP are exact 
   const seat = await call('telogins_select_seat',{role:'lead',model:'model-lead'}); assert.deepEqual(seat,{ok:true,model:'model-lead',provider:'codex',seatId:'lead-reserve',usingLastResort:true});
 });
 
-test('GUI and TUI expose the complete TEVault and TELogins controls', () => {
-  const html = readFileSync(new URL('../web/index.html', import.meta.url),'utf8');
-  const web = readFileSync(new URL('../web/vault.js', import.meta.url),'utf8');
+test('the TUI exposes the complete TEVault and TELogins controls', () => {
   const tui = readFileSync(new URL('../tui/teharness-tui.mjs', import.meta.url),'utf8');
-  for (const label of ['Logins','Cards','Tokens &amp; OAuth','Policy &amp; Security','roleGrant','lastResort','creditsAllowed','Probe / Sync']) assert.ok((html+web).includes(label));
   for (const command of ["action === 'add'", "action === 'replace'", "action === 'rm'", "action === 'request'", "['Logins', 'Cards', 'Tokens', 'Policy']", '/logins enroll']) assert.ok(tui.includes(command));
 });
 

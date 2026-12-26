@@ -14,7 +14,7 @@ const { OPENSHELL_TOOLS, OPENSHELL_AGENT_TOOLS } = require('../openshell-surface
 // The host tree also offers agent.continue; a model worker whose role grants it
 // is started like any other worker (found by the per-provider review of the
 // Windows host line's a76b012).
-const REVIEWED = new Set([...OPENSHELL_TOOLS, ...OPENSHELL_AGENT_TOOLS, ...require('../host-surface').hostAllowlist({ workers: true })]);
+const REVIEWED = new Set([...OPENSHELL_TOOLS, ...OPENSHELL_AGENT_TOOLS, ...require('../host-surface').hostAllowlist({ workers: true, fleetV2: true })]);
 const LEVELS = require('../agents/permission-level');
 const TOOL_ENV = Object.freeze(['PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'TMP', 'TEMP',
   'LANG', 'LC_ALL', 'SYSTEMROOT', 'SystemRoot', 'COMSPEC', 'PATHEXT',
@@ -151,7 +151,8 @@ async function openSession(options = {}, resume = false) {
           if (!names.has(name)) return Promise.resolve(Object.freeze({ isError: true, content: [],
             text: `No tool named "${String(name).slice(0, 128)}" is available at this worker's inherited level.` }));
           return original.call(name, ...args);
-        }, processGroups: original.processGroups, close: () => original.close() });
+        }, processGroups: original.processGroups, ...(typeof original.quiesce === 'function' ? { quiesce: original.quiesce } : {}),
+        close: () => original.close() });
       if (!names.size) throw refusal('MODEL_API_TOOLS_UNAVAILABLE', 'No Fleet tools remain at this worker\'s inherited level.');
     }
     adapter.tools = tools;
@@ -161,6 +162,16 @@ async function openSession(options = {}, resume = false) {
     return Object.freeze({ adapter, threadId: thread.threadId, model: connection.model, level,
       provider: connection.name, turnCompletion: 'event',
       ...(groups.length === 1 ? { processGroup: groups[0] } : {}),
+      // Fleet releases a worker's place only when its whole execution provably stopped: the model request is
+      // aborted here, and the tool server returns its zero-process receipt. A failed proof may be asked again.
+      ...(typeof tools.quiesce === 'function' ? { async quiesce() {
+        closed = true;
+        try { closeOwned(adapter, transport, null); } finally {
+          try { await tools.quiesce(); } catch (cause) {
+            throw Object.assign(refusal('FLEET_QUIESCENCE_UNPROVEN', 'The tool server of this model worker did not prove that it stopped.'), { cause });
+          }
+        }
+      } } : {}),
       close() { if (closed) return; closed = true; closeOwned(adapter, transport, tools); },
     });
   } catch (error) {

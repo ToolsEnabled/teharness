@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 const SAFE_SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const INTERNAL_TOKEN_RE = /\b(?:thrun|thop|thteci)_[A-Za-z0-9_-]{8,}\b/;
 const BUNDLED_KNOWLEDGE_PY = fileURLToPath(new URL('../vendor/knowledge/knowledge.py', import.meta.url));
-const DIRECTIVE_SLASH_PREFIX_RE = /^(?:\/(?:goal|swarm)\b\s*)+/i;
-const DIRECTIVE_SUBCOMMAND_ONLY_RE = /^(?:status|stop|cancel|clear|off|pause|resume|help|list)$/i;
+const DIRECTIVE_SLASH_PREFIX_RE = /^(?:\/(?:goal|swarm|hillcl?imb)\b\s*)+/i;
+const DIRECTIVE_SUBCOMMAND_ONLY_RE = /^(?:status|stop|cancel|clear|off|pause|resume|wake|now|help|list)$/i;
 
 /**
  * Returns true for pure control slash commands (/loop, /status, /compact, /sign-in, bare /goal, etc.),
@@ -29,18 +29,7 @@ export function isControlSlashCommand(text) {
 function realOrResolved(p) {
   if (!p || typeof p !== 'string') return null;
   const abs = path.resolve(p);
-  try { return fs.realpathSync(abs); } catch {}
-  const suffix = [];
-  let cur = abs;
-  for (;;) {
-    const parent = path.dirname(cur);
-    if (parent === cur) return abs;
-    suffix.unshift(path.basename(cur));
-    cur = parent;
-    try {
-      return path.join(fs.realpathSync(cur), ...suffix);
-    } catch {}
-  }
+  try { return fs.realpathSync(abs); } catch { return abs; }
 }
 
 function isInsideDir(targetPath, parentDir) {

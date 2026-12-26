@@ -19,7 +19,7 @@ const RESTARTED = /^interrupted/i;
 export function turnOutcome(msg) {
   const status = typeof msg?.turnStatus === 'string' ? msg.turnStatus : '';
   if (msg?.streaming) return { kind: 'live', label: 'Working' };
-  if (status === 'steered') return { kind: 'steered', label: 'Steered' };
+  if (status === 'steered') return { kind: 'steered', label: msg.landedBelow ? 'Continued below' : 'Steered' };
   if (status === 'waiting-for-reset') return { kind: 'waiting', label: 'Waiting for subscription' };
   if (status === 'waiting-for-sign-in') return { kind: 'waiting', label: 'Waiting for sign-in' };
   if (status === 'interrupted-by-restart') return { kind: 'interrupted', label: 'Interrupted by restart' };

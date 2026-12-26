@@ -29,7 +29,7 @@ MAIN_MESSAGE = "Please review turbine bearings\nMain message second line"
 SIDE_MESSAGE = "Side lead must not receive keyboard actions"
 CLIPBOARD_TEXT = "Clipboard fixture one\nClipboard fixture two"
 BRACKETED_TEXT = "Bracketed fixture one\nBracketed fixture two\tTabbed"
-ROW_RE = re.compile(rb"\x1b\[(\d+);1H(.*?)\x1b\[0m\x1b\[K", re.S)
+ROW_RE = re.compile(rb"\x1b\[(\d+);1H(.*?)\x1b\[0m(?:\x1b\[K)?(?=\x1b\[\d+;1H|\x1b\]|\x1b\[\?)", re.S)
 CSI_RE = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
 

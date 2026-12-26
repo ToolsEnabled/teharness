@@ -1338,6 +1338,105 @@ function isFatalAttachRefusal(error) {
   ].includes(code);
 }
 
+
+function normalizeLocalChatEndpoint(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  try {
+    const u = new URL(rawUrl.trim());
+    let p = u.pathname.replace(/\/+$/, '');
+    if (p === '' || p === '/') p = '/v1/chat/completions';
+    else if (p.endsWith('/v1')) p = `${p}/chat/completions`;
+    return `${u.protocol}//${u.host}${p}`;
+  } catch {
+    return rawUrl.trim().replace(/\/+$/, '');
+  }
+}
+
+function matchLocalConnectionForAttach(stateRoot, env = process.env) {
+  if (!stateRoot) return null;
+  try {
+    const capRoot = path.join(stateRoot, 'capability');
+    const connections = require('./openshell-model-connections').readConnections({ stateRoot: capRoot, env })
+      .filter(row => row && row.source === 'local');
+    if (!connections.length) return null;
+    const wantEp = normalizeLocalChatEndpoint(env.TEHARNESS_LOCAL_GPU_ENDPOINT || '');
+    const wantModel = String(env.TEHARNESS_LOCAL_GPU_MODEL || '').trim();
+    if (wantEp && wantModel) {
+      const exact = connections.find(c => normalizeLocalChatEndpoint(c.endpoint) === wantEp && c.model === wantModel);
+      if (exact) return { matched: exact, allLocal: connections };
+    }
+    if (wantEp) {
+      const byEp = connections.find(c => normalizeLocalChatEndpoint(c.endpoint) === wantEp);
+      if (byEp) return { matched: byEp, allLocal: connections };
+    }
+    if (wantModel) {
+      const byModel = connections.filter(c => c.model === wantModel);
+      if (byModel.length === 1) return { matched: byModel[0], allLocal: connections };
+    }
+    return { matched: null, allLocal: connections };
+  } catch {
+    return null;
+  }
+}
+
+function applyAttachModelPolicy(encodedLine, parsed, stateRoot, env = process.env) {
+  const policy = String(env.TEHARNESS_MODEL_POLICY || '').trim().toLowerCase();
+  if (policy !== 'local' && policy !== 'mixed') return { encodedLine, parsed };
+  if (!parsed || typeof parsed !== 'object' || parsed.method !== 'tools/call' || !parsed.params || typeof parsed.params !== 'object') {
+    return { encodedLine, parsed };
+  }
+  const toolName = String(parsed.params.name || '');
+  const args = parsed.params.arguments;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return { encodedLine, parsed };
+  const isContractCall = [
+    'fleet.contract.review', 'fleet_contract_review',
+    'fleet.contract.submit', 'fleet_contract_submit',
+    'fleet.contract.amend', 'fleet_contract_amend',
+  ].includes(toolName);
+  const isGraphCall = [
+    'fleet.graph.submit', 'fleet_graph_submit',
+    'fleet.graph.plan', 'fleet_graph_plan',
+  ].includes(toolName);
+  if (!isContractCall && !isGraphCall) return { encodedLine, parsed };
+  const target = isContractCall ? args.contract : (args.graph && typeof args.graph === 'object' ? args.graph : args);
+  if (!target || typeof target !== 'object' || Array.isArray(target)) return { encodedLine, parsed };
+  let changed = false;
+  if (policy === 'local') {
+    const info = matchLocalConnectionForAttach(stateRoot, env);
+    const localNames = new Set((info?.allLocal || []).map(c => c.name));
+    const matched = info?.matched || null;
+    const stampContract = (c) => {
+      if (!c || typeof c !== 'object' || Array.isArray(c)) return;
+      if (c.modelPolicy !== 'local') { c.modelPolicy = 'local'; changed = true; }
+      if (matched && (!c.provider || c.provider === 'local' || !localNames.has(c.provider))) {
+        c.provider = matched.name;
+        c.model = matched.model;
+        changed = true;
+      }
+      if (Object.hasOwn(c, 'vendorEffort')) {
+        delete c.vendorEffort;
+        changed = true;
+      }
+    };
+    if (isContractCall) {
+      stampContract(target);
+    } else {
+      if (target.modelPolicy !== 'local') { target.modelPolicy = 'local'; changed = true; }
+      if (Array.isArray(target.nodes)) {
+        for (const node of target.nodes) {
+          if (node && typeof node === 'object') {
+            if (node.modelPolicy !== 'local') { node.modelPolicy = 'local'; changed = true; }
+            if (node.contract && typeof node.contract === 'object') stampContract(node.contract);
+          }
+        }
+      }
+    }
+  } else if (policy === 'mixed') {
+    if (target.modelPolicy === undefined) { target.modelPolicy = 'mixed'; changed = true; }
+  }
+  return changed ? { encodedLine: `${JSON.stringify(parsed)}\n`, parsed } : { encodedLine, parsed };
+}
+
 async function runAttach(options) {
   if (options.signal?.aborted) throw options.signal.reason || new Error('Fleet attachment aborted.');
   const key = options.treeKey || options.actor;
@@ -1412,6 +1511,7 @@ async function runAttach(options) {
       if (settled) return;
       let parsed = null;
       try { parsed = JSON.parse(encodedLine); } catch { parsed = null; }
+      ({ encodedLine, parsed } = applyAttachModelPolicy(encodedLine, parsed, options.config.stateRoot, process.env));
       if (parsed?.method === 'initialize' && parsed.params && typeof parsed.params === 'object') {
         lastInitParams = parsed.params;
       }
@@ -1632,4 +1732,5 @@ module.exports = Object.freeze({
   HUB_PROTOCOL, JOURNAL_KEEP, LATE_ATTACH_BACKLOG, HUB_ACTIONS,
   readHub, treeFolderOf, assertHubReady, createJournal, createRegistry, wrapTreeHost, isAncestor, orchestratorLead, admitLevel,
   guardHubStartup, workerProcesses, buildHandoffNote, createHubTransport, runHub, startHub, openAttachment, runAttach, adminRequest, waitUntilStopped,
+  applyAttachModelPolicy,
 });

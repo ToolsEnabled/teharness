@@ -1,4 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import {
+  buildConversationHandoff,
+  DELIVERY_HANDOFF_OPTS,
+  findUncommittedSessionStartIndex,
+  STATE_HANDOFF_OPTS,
+} from './conversation-handoff.mjs';
+import { reconcileLanding, takeBackUnreadLanding } from './queue-landing.mjs';
+import { scrubSecrets } from './safety-guard.mjs';
 
 export const RESTART_NOTE = 'The hub restarted during this turn (not completed).';
 export const RESTART_STATUS = 'interrupted-by-restart';
@@ -17,13 +25,18 @@ export function effectiveRecoveryAttempt(attempt, startedAt, nowMs = Date.now(),
   return raw;
 }
 
+// `planned` means the hub was closed in an orderly way (a release swap, a stop), not lost in a crash. Work that was
+// getting somewhere is then not counted as a failed try, however often it happens: the limit is there for a turn that
+// takes the hub down with it. A run that was cut right after its start, or did nothing yet, still counts.
+const keptWorking = (planned, hasProgress, startedAt, nowMs) => {
+  const startedMs = typeof startedAt === 'number' ? startedAt : Date.parse(startedAt || '');
+  return Boolean(planned && hasProgress && Number.isFinite(startedMs) && (nowMs - startedMs) >= HEALTHY_RUN_RESET_MS);
+};
+
+/** Records what a restart did to one lead. The lead's own chat says it to the person, and the board says it once for all. */
 export function noteRestart(state, lead, type, text, fields = {}) {
-  const id = randomUUID();
-  const at = new Date().toISOString();
   state.restartEvents ??= [];
-  state.restartEvents.push({ restartEventId: id, at, type, leadId: lead.id, detail: text, ...fields });
-  state.board ??= [];
-  state.board.unshift({ id, at, author: lead.id, provider: lead.provider, tag: 'RESTART', text });
+  state.restartEvents.push({ restartEventId: randomUUID(), at: new Date().toISOString(), type, leadId: lead.id, detail: text, ...fields });
 }
 
 export function finalizeAssistantToolEvents(msg, ok = true) {
@@ -38,13 +51,24 @@ export function finalizeAssistantToolEvents(msg, ok = true) {
   }
 }
 
+const TRAILING_COMPUTER_CARD_RE = /(?:\r?\n)?(\[TEHarness computer: [a-f0-9]{32}\])[ \t]*$/;
+
 export function interruptMessage(message, note) {
   message.streaming = false;
   if (message.waitingForApproval) message.waitingForApproval = false;
   message.statusLine = '';
   message.turnStatus = RESTART_STATUS;
   finalizeAssistantToolEvents(message, false);
-  message.text = message.text ? `${message.text}\n\n${note}` : note;
+  const rawText = scrubSecrets(message.text);
+  const cardTail = TRAILING_COMPUTER_CARD_RE.exec(rawText);
+  if (!note) {
+    message.text = rawText;
+  } else if (cardTail) {
+    const body = rawText.slice(0, cardTail.index).trimEnd();
+    message.text = body ? `${body}\n\n${note}\n${cardTail[1]}` : `${note}\n${cardTail[1]}`;
+  } else {
+    message.text = rawText ? `${rawText}\n\n${note}` : note;
+  }
   for (const step of message.steps || []) {
     if (step.status === 'running' || step.status === 'pending') {
       step.status = 'stopped';
@@ -53,13 +77,19 @@ export function interruptMessage(message, note) {
   }
 }
 
-export function interruptWorker(worker) {
+export function interruptWorker(worker, pause = null) {
   worker.status = 'interrupted';
   if (worker.waitingForApproval) {
     worker.waitingForApproval = false;
     worker.statusLine = '';
   }
   worker.interruptionReason = RESTART_STATUS;
+  if (pause) {
+    worker.statusLine = 'Paused with its lead';
+    worker.error = null;
+    worker.logs = [...(worker.logs || []), '[pause] Paused with its lead.'];
+    return;
+  }
   worker.error = RESTART_NOTE;
   worker.checks ??= [];
   worker.checks.push({ name: RESTART_STATUS, pass: false });
@@ -67,20 +97,58 @@ export function interruptWorker(worker) {
   worker.logs.push(`[restart] ${RESTART_NOTE}`);
 }
 
-export function recoveryPrompt(prompt) {
-  return `${CONTINUE_NOTE}\n\nOriginal request:\n${prompt}`;
+// `pause` is set when the person stopped the work with /pause and made it go on with /unpause.
+export function recoveryPrompt(prompt, pause = null) {
+  if (!pause) return `${CONTINUE_NOTE}\n\nOriginal request:\n${prompt}`;
+  const stopped = pause.stoppedTools?.length
+    ? ` These were running and were stopped without a result; run them again if you still need them:\n${pause.stoppedTools.map((tool) => `- ${tool}`).join('\n')}\n`
+    : '';
+  return `The user paused you and has now told you to go on.${stopped} Continue where you stopped. Check the current state of the folder first, since time has passed and some steps may already be done. Verify existing results before repeating any action.\n\nOriginal request:\n${prompt}`;
 }
 
 export function trimWorkerHistory(lead) {
   if (!Array.isArray(lead.workers) || lead.workers.length <= 8) return;
+  const queuedResumeWorkerIds = new Set();
+  if (Array.isArray(lead.queue) && lead.queue.length > 0 && Array.isArray(lead.messages)) {
+    const resumeMsgIds = new Set(lead.queue.map((item) => item?.resumeFromMessageId).filter(Boolean));
+    for (const msg of lead.messages) {
+      if (msg?.id && msg.workerId && resumeMsgIds.has(msg.id)) queuedResumeWorkerIds.add(msg.workerId);
+    }
+  }
+  const byId = new Map();
+  for (const worker of lead.workers) {
+    if (worker?.id) byId.set(worker.id, worker);
+  }
+  // Keep earlier Connect turn rows that still hold the remote contractId for an active or queued
+  // recovery turn that has not finished reattaching yet.
+  const protectedConnectChainIds = new Set();
+  for (const worker of lead.workers) {
+    if (!worker?.id || (worker.placement !== 'connect' && !worker.connectRecoveryOf)) continue;
+    const activeOrQueued = worker.status === 'running'
+      || lead.inflight?.workerId === worker.id
+      || queuedResumeWorkerIds.has(worker.id);
+    if (!activeOrQueued) continue;
+    protectedConnectChainIds.add(worker.id);
+    if (typeof worker.contractId === 'string' && worker.contractId) continue;
+    let cur = worker;
+    for (let hops = 0; cur?.connectRecoveryOf && hops < 8; hops += 1) {
+      protectedConnectChainIds.add(cur.connectRecoveryOf);
+      const next = byId.get(cur.connectRecoveryOf);
+      if (!next) break;
+      if (typeof next.contractId === 'string' && next.contractId) break;
+      cur = next;
+    }
+  }
   let retainedRestartWorkers = 0;
   lead.workers = lead.workers.filter((worker, index) => {
     const isRestart = worker?.interruptionReason === RESTART_STATUS;
     const mustKeep = index < 8
+      || (worker.id && protectedConnectChainIds.has(worker.id))
       || ['running', 'waiting-for-reset', 'connection-lost', 'resource-paused'].includes(worker.status)
       || (worker.status === 'waiting-for-resources' && Boolean(worker.restartDispatch?.pending))
       || worker.pendingRemoteStops?.some((stop) => !stop.stoppedAt)
       || worker.restartDispatch?.pending
+      || worker.connectReattach?.pending
       || (worker.remoteRecovery && !worker.remoteRecovery.stoppedAt)
       || worker.retainFullWorkerResult;
     if (mustKeep) {
@@ -113,9 +181,9 @@ function legacyTurn(lead, execMode) {
   };
 }
 
-function disposition(state, attempt, eligible, orphanUnconfirmed, approvalExpired, totalAttempts = 0, { gracefulConnectDetach = false } = {}) {
+function disposition(state, attempt, eligible, orphanUnconfirmed, approvalExpired, totalAttempts = 0, { notCounted = false } = {}) {
   if (approvalExpired) return 'The outstanding approval expired. This turn was not retried.';
-  if (!gracefulConnectDetach && (attempt >= MAX_RAPID_RECOVERY_ATTEMPTS || totalAttempts >= MAX_TOTAL_RECOVERY_ATTEMPTS)) {
+  if (!notCounted && (attempt >= MAX_RAPID_RECOVERY_ATTEMPTS || totalAttempts >= MAX_TOTAL_RECOVERY_ATTEMPTS)) {
     return 'Recovery was interrupted repeatedly. Automatic retry has ended.';
   }
   if (!state.resumeOnRestart) return 'Automatic restart recovery is off.';
@@ -153,8 +221,13 @@ function expireRestartApprovals(state, lead, owner) {
   return pending.length > 0;
 }
 
-export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set()) {
+// With `pause` ({ stoppedTools }) the same is done for a lead that the person pauses: its work is held in the same way,
+// but nothing counts as a failed try, nothing is given up, and a job on another computer starts anew instead of being
+// followed (it is cancelled there). The reply gets no note: the model would read it as its own words later.
+export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(), { pause = null, planned = false } = {}) {
   for (const lead of state.leads) {
+    // Messages that landed in the cut turn without being read go back to the queue first.
+    reconcileLanding(lead);
     // Fold provisional recovery state into the same queue used by message intake.
     if (Array.isArray(lead.pendingTurns)) {
       const existing = lead.queue || [];
@@ -183,7 +256,7 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
     delete lead.parkedTurns;
     const streaming = (lead.messages || []).filter((m) => m.role === 'assistant' && m.streaming);
     const turn = lead.inflight || legacyTurn(lead, savedExecMode);
-    const approvalExpired = expireRestartApprovals(state, lead, lead);
+    const approvalExpired = !pause && expireRestartApprovals(state, lead, lead);
     if (lead.status === 'working' || streaming.length || lead.inflight) {
       const nowMs = Date.now();
       const interrupted = streaming.find((m) => m.id === turn?.assistantId)
@@ -197,17 +270,18 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
         && typeof inflightWorker?.contractId === 'string'
         && inflightWorker.contractId
       );
-      const gracefulConnectDetach = Boolean(hasLiveConnectContract && inflightWorker.connectDetachedAt);
+      const gracefulConnectDetach = !pause && Boolean(hasLiveConnectContract && inflightWorker.connectDetachedAt);
       const hasProgress = messageHasProgress(interrupted) || hasLiveConnectContract;
       const totalAttempts = Number(turn?.totalAttempts ?? turn?.attempt ?? 0) || 0;
       const effectiveAttempt = effectiveRecoveryAttempt(turn?.attempt, turn?.startedAt || turn?.at, nowMs, { hasProgress });
+      const notCounted = gracefulConnectDetach || (!pause && keptWorking(planned, hasProgress, turn?.startedAt, nowMs));
       const orphanUnconfirmed = unresolvedRuns.has(turn?.id)
         || (turn?.watchdog?.pending === true && turn.watchdog.remoteStopped === false);
       const watchdogDispatched = turn?.watchdog?.pending === false;
       // A remote lead's saved lease: the old remote CLI may still be running after the local SSH client died.
       // The recovered turn stays queued, and the hub holds it until that run is confirmed stopped (drainLeadQueue).
       const lease = lead.inflight?.remoteLease;
-      if (lease?.computerId && !lease.stoppedAt) {
+      if (!pause && lease?.computerId && !lease.stoppedAt) {
         const { computerId, sshTarget, identity = null, leaseMs, at } = lease;
         lead.pendingRemoteStops = [...(lead.pendingRemoteStops || []), {
           computerId, sshTarget, identity, leaseMs, at, lostAt: new Date().toISOString(), turnId: turn?.id || null,
@@ -215,15 +289,27 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
         }];
       }
       const replayable = !watchdogDispatched && typeof turn?.prompt === 'string' && Boolean(turn.prompt.trim())
-        && turn.execMode === state.execMode && !turn.externalApi && !orphanUnconfirmed && !approvalExpired;
-      const note = watchdogDispatched
-        ? 'The watchdog continuation had already been claimed. It was not repeated after restart.'
-        : disposition(state, effectiveAttempt, replayable, orphanUnconfirmed, approvalExpired, totalAttempts, { gracefulConnectDetach });
-      const retry = Boolean(
+        && turn.execMode === state.execMode && (pause || !turn.externalApi) && !orphanUnconfirmed && !approvalExpired;
+      const turnStartMs = Date.parse(turn?.startedAt || turn?.at || '');
+      const supersededByQueuedSteer = Array.isArray(lead.queue) && lead.queue.some((q) => {
+        if (!q?.forcedSteer) return false;
+        const steerMs = Date.parse(q.at || '');
+        // Only a steer known to be newer than the interrupted turn supersedes it; without both times the
+        // interrupted turn is recovered in place (an older saved state carries no times).
+        return Number.isFinite(turnStartMs) && Number.isFinite(steerMs) && steerMs >= turnStartMs;
+      });
+      const note = supersededByQueuedSteer
+        ? 'Superseded by newer steer.'
+        : (watchdogDispatched
+          ? 'The watchdog continuation had already been claimed. It was not repeated after restart.'
+          : disposition(state, effectiveAttempt, replayable, orphanUnconfirmed, approvalExpired, totalAttempts, { notCounted }));
+      const retry = !supersededByQueuedSteer && Boolean(
         state.resumeOnRestart
         && replayable
-        && (gracefulConnectDetach || (effectiveAttempt < MAX_RAPID_RECOVERY_ATTEMPTS && totalAttempts < MAX_TOTAL_RECOVERY_ATTEMPTS))
+        && (pause || notCounted || (effectiveAttempt < MAX_RAPID_RECOVERY_ATTEMPTS && totalAttempts < MAX_TOTAL_RECOVERY_ATTEMPTS))
       );
+      // A message in the saved conversation is answered when that goes on, with this turn or with a newer steer.
+      takeBackUnreadLanding(lead, { turn, given: retry || supersededByQueuedSteer ? 'read' : 'back' });
       if (interrupted && !streaming.includes(interrupted)) streaming.push(interrupted);
       if (!interrupted) {
         lead.messages ??= [];
@@ -244,11 +330,119 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
       }
       for (const message of streaming) {
         const isPrimary = message === primary;
-        const suffix = isPrimary
+        const suffix = pause && !supersededByQueuedSteer ? '' : isPrimary
           ? `${RESTART_NOTE} ${note}${collapsedCount > 1 ? ` (×${collapsedCount})` : ''}`
           : RESTART_NOTE;
         interruptMessage(message, suffix);
         if (isPrimary && collapsedCount > 1) message.restartCollapseCount = collapsedCount;
+      }
+      if (supersededByQueuedSteer) {
+        const allMsgs = Array.isArray(lead.messages) ? lead.messages : [];
+        const uIdx = turn?.userId ? allMsgs.findIndex((m) => m && m.id === turn.userId) : -1;
+        const turnCommittedToSession = Boolean(
+          lead.cliSession?.threadId
+          && turn?.session?.threadId
+          && turn.session.threadId === lead.cliSession.threadId
+          && (
+            turn.session.committed === true
+            || (Number.isInteger(lead.cliSession.lastMessageCount) && uIdx >= 0 && lead.cliSession.lastMessageCount > uIdx)
+          )
+        );
+        const needFullHandoff = !lead.cliSession?.threadId
+          || Boolean(lead.pendingHandoffFrom || turn?.consumedHandoffFrom);
+        const fromLabel = lead.pendingHandoffFrom || turn?.consumedHandoffFrom || lead.provider || 'previous session';
+        const extraTurns = [
+          ...(Array.isArray(lead.pendingHandoffMissingTurns) ? lead.pendingHandoffMissingTurns : []),
+          ...(Array.isArray(turn?.consumedHandoffMissingTurns) ? turn.consumedHandoffMissingTurns : []),
+          ...(typeof turn?.prompt === 'string' && turn.prompt.trim() ? [{
+            userId: turn.userId,
+            text: turn.prompt,
+            opts: turn.opts,
+          }] : []),
+        ];
+        if (needFullHandoff) {
+          const msgs = [...allMsgs];
+          for (const sup of extraTurns) {
+            if (typeof sup?.text === 'string' && sup.text.trim()
+                && !msgs.some((m) => m && ((sup.userId && m.id === sup.userId) || (m.role !== 'assistant' && m.text === sup.text)))) {
+              msgs.push({
+                role: sup.opts?.workerResult ? 'system' : 'user',
+                ...(sup.opts?.workerResult ? { kind: 'worker-result' } : {}),
+                text: sup.text,
+              });
+            }
+          }
+          const handoff = buildConversationHandoff({ ...lead, messages: msgs }, fromLabel, STATE_HANDOFF_OPTS);
+          if (handoff) {
+            lead.pendingHandoffContext = handoff;
+            lead.pendingHandoffFrom = fromLabel;
+            delete lead.pendingHandoffMissingTurns;
+          }
+        } else if (!turnCommittedToSession) {
+          const pIdx = primary ? allMsgs.indexOf(primary) : -1;
+          const rawStartIdx = uIdx >= 0 ? uIdx : (pIdx > 0 && allMsgs[pIdx - 1]?.role !== 'assistant' ? pIdx - 1 : pIdx);
+          const startIdx = findUncommittedSessionStartIndex(allMsgs, lead.cliSession, rawStartIdx);
+          const activeTid = lead.cliSession?.threadId || null;
+          const deltaMsgs = (startIdx >= 0 ? allMsgs.slice(startIdx) : [...allMsgs])
+            .filter((m) => !activeTid || !m?.committedThreadId || m.committedThreadId !== activeTid);
+          const unstagedMissing = [];
+          for (const sup of extraTurns) {
+            if (typeof sup?.text === 'string' && sup.text.trim()
+                && !deltaMsgs.some((m) => m && ((sup.userId && m.id === sup.userId) || (m.role !== 'assistant' && m.text === sup.text)))) {
+              deltaMsgs.unshift({
+                role: sup.opts?.workerResult ? 'system' : 'user',
+                ...(sup.opts?.workerResult ? { kind: 'worker-result' } : {}),
+                text: sup.text,
+              });
+              unstagedMissing.push(sup);
+            }
+          }
+          const rawPriorDelta = typeof lead.pendingHandoffContext === 'string' && lead.pendingHandoffContext.trim()
+            ? lead.pendingHandoffContext.trim()
+            : (typeof turn?.consumedHandoffContext === 'string' && turn.consumedHandoffContext.trim()
+              ? turn.consumedHandoffContext.trim()
+              : null);
+          const customPriorPrefix = rawPriorDelta
+            ? (rawPriorDelta.replace(/(?:^|\n\n)\[Context handoff from [\s\S]*$/, '').trim() || null)
+            : null;
+          const handoff = buildConversationHandoff({ ...lead, messages: deltaMsgs }, fromLabel, DELIVERY_HANDOFF_OPTS);
+          const combinedHandoff = [customPriorPrefix, handoff].filter(Boolean).join('\n\n') || null;
+          if (combinedHandoff) {
+            lead.pendingHandoffContext = combinedHandoff;
+            delete lead.pendingHandoffFrom;
+            if (unstagedMissing.length) lead.pendingHandoffMissingTurns = unstagedMissing;
+            else delete lead.pendingHandoffMissingTurns;
+          }
+        }
+      } else if (!retry && (turn?.consumedHandoffContext || turn?.consumedHandoffFrom) && !lead.pendingHandoffContext && !lead.pendingHandoffFrom) {
+        if (turn.consumedHandoffFrom || !lead.cliSession?.threadId) {
+          const fromLabel = turn.consumedHandoffFrom || lead.provider || 'previous session';
+          const msgs = Array.isArray(lead.messages) ? [...lead.messages] : [];
+          if (Array.isArray(turn.consumedHandoffMissingTurns) && turn.consumedHandoffMissingTurns.length) {
+            const insertIdx = turn.userId ? msgs.findIndex((m) => m && m.id === turn.userId) : -1;
+            let at = insertIdx >= 0 ? insertIdx : msgs.length;
+            for (const sup of turn.consumedHandoffMissingTurns) {
+              const uid = sup?.userId || sup?.wait?.userId || null;
+              if (typeof sup?.text === 'string' && sup.text.trim()
+                  && !msgs.some((m) => m && ((uid && m.id === uid) || (m.role !== 'assistant' && m.text === sup.text)))) {
+                msgs.splice(at, 0, {
+                  role: sup.opts?.workerResult ? 'system' : 'user',
+                  ...(sup.opts?.workerResult ? { kind: 'worker-result' } : {}),
+                  text: sup.text,
+                });
+                at += 1;
+              }
+            }
+          }
+          lead.pendingHandoffContext = buildConversationHandoff({ ...lead, messages: msgs }, fromLabel, STATE_HANDOFF_OPTS) || turn.consumedHandoffContext;
+          lead.pendingHandoffFrom = fromLabel;
+          delete lead.pendingHandoffMissingTurns;
+        } else {
+          lead.pendingHandoffContext = turn.consumedHandoffContext;
+          if (Array.isArray(turn.consumedHandoffMissingTurns) && turn.consumedHandoffMissingTurns.length) {
+            lead.pendingHandoffMissingTurns = turn.consumedHandoffMissingTurns;
+          }
+        }
       }
       if (retry) {
         const { prompt, remoteLease, ...receipt } = turn;
@@ -256,13 +450,22 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
         const recoveredItem = {
           ...receipt, id: receipt.id || `q_${randomUUID()}`, text: prompt, at: receipt.at || new Date().toISOString(),
           attempt: gracefulConnectDetach ? effectiveAttempt : (effectiveAttempt + 1),
-          totalAttempts: gracefulConnectDetach ? totalAttempts : (totalAttempts + 1),
+          totalAttempts: notCounted ? totalAttempts : (totalAttempts + 1),
           resumeFromMessageId: primary.id,
         };
+        delete recoveredItem.pause;
+        if (pause) {
+          Object.assign(recoveredItem, { attempt: Math.max(1, Number(turn.attempt) || 0), totalAttempts,
+            pause: { stoppedTools: pause.stoppedTools } });
+        }
         // Keep explicit forcedSteer messages ahead of recovered interrupted turns so user steering is never inverted.
         let insertAt = 0;
         while (insertAt < lead.queue.length && lead.queue[insertAt]?.forcedSteer) insertAt += 1;
         lead.queue.splice(insertAt, 0, recoveredItem);
+      }
+      // Work that ended here is not "ready": the lead list says so until its next turn starts.
+      if (!pause && !retry && turn && !supersededByQueuedSteer && !watchdogDispatched) {
+        lead.stoppedByRestart = { at: new Date().toISOString(), note };
       }
       lead.status = 'ready';
       delete lead.inflight;
@@ -275,7 +478,12 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
     }
 
     for (const worker of lead.workers || []) {
-      const workerApprovalExpired = expireRestartApprovals(state, lead, worker);
+      // A worker that cannot be started again is not held; the caller stops it for good.
+      if (pause && !(worker.status === 'running' && (worker.id === turn?.workerId
+        || (worker.restartDispatch?.body && worker.restartDispatch.execMode === state.execMode)))) continue;
+      if (worker.status !== 'running' && worker.recoveryTerminal) delete worker.recoveryTerminal;
+      if (worker.resourceWait) delete worker.resourceWait;
+      const workerApprovalExpired = !pause && expireRestartApprovals(state, lead, worker);
       if (workerApprovalExpired && worker.restartDispatch) worker.restartDispatch.pending = false;
       if (worker.status === 'waiting-for-sign-in') {
         worker.status = 'stopped';
@@ -304,23 +512,25 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
       );
       const workerTotalAttempts = Number(record?.totalAttempts ?? record?.attempt ?? 0) || 0;
       const workerAttempt = effectiveRecoveryAttempt(record?.attempt, record?.startedAt || worker.startedAt || worker.at, Date.now(), { hasProgress: workerHasProgress });
+      const workerNotCounted = !pause && keptWorking(planned, workerHasProgress, record?.startedAt || worker.startedAt, Date.now());
       const orphanUnconfirmed = unresolvedRuns.has(worker.id);
-      const eligible = Boolean(record?.body && record.execMode === state.execMode && !record.externalApi
+      const eligible = Boolean(record?.body && record.execMode === state.execMode && (pause || !record.externalApi)
         && !orphanUnconfirmed && !workerApprovalExpired);
       const retry = Boolean(
         state.resumeOnRestart
         && eligible
-        && workerAttempt < MAX_RAPID_RECOVERY_ATTEMPTS
-        && workerTotalAttempts < MAX_TOTAL_RECOVERY_ATTEMPTS
+        && (pause || workerNotCounted || (workerAttempt < MAX_RAPID_RECOVERY_ATTEMPTS && workerTotalAttempts < MAX_TOTAL_RECOVERY_ATTEMPTS))
       );
-      interruptWorker(worker);
+      interruptWorker(worker, pause);
       if (record && worker.placement === 'remote') {
         worker.remoteRecovery ??= { lostAt: new Date().toISOString(), ...worker.remoteLease };
       }
       if (record) {
         record.pending = retry;
         record.nextAttempt = workerAttempt + 1;
-        record.totalAttempts = workerTotalAttempts + 1;
+        record.totalAttempts = workerNotCounted ? workerTotalAttempts : (workerTotalAttempts + 1);
+        delete record.pause;
+        if (pause) Object.assign(record, { nextAttempt: Math.max(1, workerAttempt), totalAttempts: workerTotalAttempts, pause: { stoppedTools: [] } });
       }
       const note = record ? disposition(state, workerAttempt, eligible, orphanUnconfirmed, workerApprovalExpired, workerTotalAttempts) : null;
       if (worker.id === turn?.workerId) continue; // The lead turn already recorded this interruption.

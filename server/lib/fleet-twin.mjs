@@ -12,6 +12,29 @@
 
 export const TWIN_MAX_ROUNDS = 2;
 export const TWIN_LABEL = 'Twin';
+export const TECI_TWIN_NOT_ALLOWED_ERROR = 'teci_twin_not_allowed';
+export const TECI_TWIN_NOT_ALLOWED_MESSAGE = 'TECI cannot be used as a Twin.';
+
+const TECI_ID_RE = /^teci(?:[-_\s.]|$)/i;
+
+/** Return true when a lead/provider/model/message refers to TECI (forbidden from acting as a Twin). */
+export function isTeciTwinTarget(target) {
+  if (!target) return false;
+  if (typeof target === 'string') return TECI_ID_RE.test(target.trim());
+  if (typeof target !== 'object') return false;
+  const answerSource = String(target.answerSource || '').trim().toLowerCase();
+  if (answerSource === 'teci') return true;
+  const provider = String(target.provider || '').trim().toLowerCase();
+  if (provider === 'teci') return true;
+  const model = String(target.model || target.modelId || '').trim();
+  if (model && TECI_ID_RE.test(model)) return true;
+  return false;
+}
+
+/** Return true when the lead or provider is eligible to run in Twin mode (TECI is strictly disallowed). */
+export function isTwinProviderAllowed(target) {
+  return Boolean(target) && !isTeciTwinTarget(target);
+}
 
 // The verdict is the first line that starts with "TWIN: AGREE" or "TWIN: ISSUES" (markdown bold allowed).
 const VERDICT_RE = /^[ \t>*_`]*TWIN:[ \t]*(AGREE|ISSUES)\b[*_`]*[ \t]*[:.\-–—]?[ \t]*(.*)$/im;

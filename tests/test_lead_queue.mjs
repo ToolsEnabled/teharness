@@ -495,19 +495,19 @@ test('targeted Stop follows a submitted prompt across queue admission and leaves
   await hub.ready(id);
 });
 
-test('a targeted Stop sent to the original recipient stops the active automatically routed turn', async t => {
+test('a targeted Stop sent to the addressed lead stops its active turn cleanly (retired autoManageLeads stays direct)', async t => {
   installFixtureClis(t, ['claude', 'codex']);
   const hub = await openHub(t);
   await hub.api('/api/settings', 'POST', { autoManageLeads: true });
   assert.equal(hub.instance.teloginsStore.applyMutation({ action: 'reorder', order: ['acc-claude-local'] }).ok, true);
-  const target = await hub.create({ provider: 'claude', accountId: 'acc-claude-local' });
-  const { id } = await hub.create({ provider: 'codex' });
-  const accepted = await hub.send(id, 'hold the routed turn', { allowAutoRoute: true, requestId: 'routed-request' });
+  const { id } = await hub.create({ provider: 'claude', accountId: 'acc-claude-local' });
+  await hub.create({ provider: 'codex' });
+  const accepted = await hub.send(id, 'hold the addressed turn', { allowAutoRoute: true, requestId: 'direct-request' });
   assert.equal(accepted.status, 200);
-  assert.equal(accepted.body.autoRoutedFrom, id);
-  assert.equal(accepted.body.leadId, target.id);
+  assert.equal(accepted.body.autoRouted, false);
+  assert.equal(accepted.body.leadId, id);
   await hub.nextTurn(0);
-  const stop = await hub.api(`/api/leads/${id}/interrupt`, 'POST', { submittedRequestId: 'routed-request' });
+  const stop = await hub.api(`/api/leads/${id}/interrupt`, 'POST', { submittedRequestId: 'direct-request' });
   assert.equal(stop.body.lead.id, accepted.body.leadId);
   assert.equal(stop.body.interrupted, true);
   assert.equal(stop.body.lead.messages.find(message => message.id === accepted.body.assistantMsg.id).turnStatus, 'interrupted');
@@ -717,25 +717,22 @@ test('provisional recovery queues migrate into the same FIFO without duplicating
   await recovered.close();
 });
 
-test('plain sends keep their FIFO while explicit auto-routing uses the S1 global priority', async (t) => {
+test('plain sends keep their FIFO and retired allowAutoRoute never hijacks to another lead', async (t) => {
   installFixtureClis(t, ['agy', 'codex', 'grok', 'claude']);
   const hub = await openHub(t, { execMode: 'preview' });
   await hub.api('/api/settings', 'POST', { autoManageLeads: true });
   assert.equal(hub.instance.teloginsStore.applyMutation({
     action: 'reorder', order: ['acc-grok-local', 'acc-codex-local', 'acc-antigravity-local'],
   }).ok, true);
-  const { id: preferred } = await hub.create({ provider: 'grok', accountId: 'acc-grok-local', workspace: '~/workspace/teharness' });
+  await hub.create({ provider: 'grok', accountId: 'acc-grok-local', workspace: '~/workspace/teharness' });
   const { id: addressed } = await hub.create({ provider: 'antigravity', accountId: 'acc-antigravity-local', workspace: '~/workspace/teharness' });
   const { id: pinned } = await hub.create({ accountId: 'acc-claude-local', workspace: '~/workspace/teharness' });
 
-  // Hold the preview completion timers until both busy-lead checks are done.
-  // HTTP latency may exceed the normal 280 ms preview window.
   const completePreviews = [];
   const scheduleTimeout = globalThis.setTimeout;
   const previewTimers = t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
     if (ms !== 280) return scheduleTimeout(callback, ms, ...args);
     completePreviews.push(() => callback(...args));
-    // The hub still gets a native timer handle it can clear during cleanup.
     const handle = scheduleTimeout(() => {}, 0);
     clearTimeout(handle);
     return handle;
@@ -750,33 +747,16 @@ test('plain sends keep their FIFO while explicit auto-routing uses the S1 global
   assert.equal(second.body.autoRouted, false);
 
   const route = (id, text) => hub.send(id, text, { allowAutoRoute: true });
-  const best = await route(pinned, 'use highest priority ready lead even when addressed lead is busy');
-  assert.equal(best.body.leadId, preferred);
-  assert.equal(best.body.autoRouted, true);
-  assert.equal(best.body.autoRoutedFrom, pinned);
-  assert.match(best.body.autoRouteReason, /highest-priority healthy lead/);
-  const next = await route(addressed, 'skip busy higher priority lead even when addressed lead is usable');
-  assert.equal(next.body.leadId, 'lead-dag');
-  assert.equal(next.body.autoRoutedFrom, addressed);
-  assert.equal(completePreviews.length, 3, 'held completions for pinned, preferred and lead-dag');
+  const stayed = await route(addressed, 'stay on addressed lead even with allowAutoRoute');
+  assert.equal(stayed.body.leadId, addressed);
+  assert.equal(stayed.body.autoRouted, false);
+  assert.equal(stayed.body.autoRoutedFrom, null);
   previewTimers.mock.restore();
   for (const complete of completePreviews) complete();
 
-  const matched = messagesOf(await hub.ready('lead-dag'), 'assistant').at(-1);
-  assert.equal(matched.autoRouteReason, next.body.autoRouteReason);
-  assert.deepEqual(messagesOf(await hub.ready(pinned), 'user').map(({ text }) => text), ['plain first', 'plain second']);
-
-  await hub.ready(preferred);
-  const isolated = await hub.create({ accountId: 'acc-claude-local' });
-  const global = await route(isolated.id, 'explicitly allow global routing across workspaces');
-  assert.equal(global.body.leadId, preferred);
-  assert.equal(global.body.autoRoutedFrom, isolated.id);
-  await hub.ready(preferred);
-
-  assert.equal((await hub.send('lead-ui', 'direct send to an illustrative busy lead')).body.leadId, 'lead-ui');
-  await hub.ready('lead-ui');
-  assert.equal((await route(isolated.id, 'the exercised demo lead can now be selected')).body.leadId, 'lead-ui');
-  await hub.ready('lead-ui');
+  const matched = messagesOf(await hub.ready(addressed), 'assistant').at(-1);
+  assert.match(matched.text, /stay on addressed lead/);
+  await hub.ready(pinned);
   await hub.close();
 });
 

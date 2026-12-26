@@ -49,6 +49,18 @@ const MAX_PASSKEY_TARGET_FRAME_BYTES = 8192;
 const MAX_PASSKEY_TARGET_QUEUE_BYTES = 128 * 1024;
 const CLI_BINS = Object.freeze(['agy', 'codex', 'grok', 'claude']);
 
+/**
+ * The direct road between two connected computers. The relay introduces them and stays as the fallback.
+ * TEHARNESS_CONNECT_DIRECT=0 keeps everything on the relay. TEHARNESS_CONNECT_STUN names other STUN servers
+ * (comma-separated stun: URLs), or `none` to try only addresses on the same network.
+ */
+export function directRoadOptions(env = process.env) {
+  if (/^(0|off|false|no)$/i.test(env.TEHARNESS_CONNECT_DIRECT || '')) return undefined;
+  const stun = (env.TEHARNESS_CONNECT_STUN || 'stun:stun.l.google.com:19302').trim();
+  const urls = /^none$/i.test(stun) ? [] : stun.split(',').map(s => s.trim()).filter(s => /^stuns?:[^\s]+$/i.test(s)).slice(0, 8);
+  return { iceServers: urls.map(url => ({ urls: url })) };
+}
+
 export class ConnectRelayError extends Error {
   constructor(code, message) { super(message || code); this.name = 'ConnectRelayError'; this.code = code; }
 }
@@ -488,6 +500,12 @@ export function createMachineBridge({ allowWork = false, folder = null, name = o
       return json(200, { name, platform, arch: process.arch, home: effectiveUserHomeDir(env),
         cpus: os.cpus().length, memoryGb: Math.round(os.totalmem() / 2 ** 30), clis,
         allowWork: Boolean(allowWork), folder: realFolder, hasHub: Boolean(resolveHubOrigin()),
+        capabilities: {
+          linuxRuntime: platform === 'linux' ? 'native' : 'none',
+          linuxRuntimeReady: platform === 'linux',
+          mirrorWorktrees: platform === 'linux',
+          directExec: Boolean(allowWork),
+        },
         passkeyShare: passkeyInfo, passkeyTarget: passkeyTargetCapability({ platform, env }) });
     }
     if (method === 'GET' && url.pathname === `${BRIDGE_PREFIX}/passkey/status`) {
@@ -634,7 +652,7 @@ export function createConnectHost({ stateDir = connectStateDir(), accountOrigin,
   const vault = createConnectVault({ stateDir });
   const credential = JSON.parse(vault.getSecret(DEVICE_CREDENTIAL_VAULT_KEY));
   const shell = createRelayShell({ accountOrigin, relayUrl, vault, localBridge: bridge || createMachineBridge(),
-    fetchImpl, WebSocketImpl, origin: accountOrigin, allowInsecureLoopback, ...shellOptions,
+    fetchImpl, WebSocketImpl, origin: accountOrigin, allowInsecureLoopback, direct: directRoadOptions(), ...shellOptions,
     eventSink: event => log(`event ${event.kind}`) });
   const introduction = createPeerIntroductionClient({ baseUrl: accountOrigin, fetchImpl, origin: accountOrigin,
     deviceToken: credential.deviceToken, allowInsecureLoopback });
@@ -742,7 +760,7 @@ export function createConnectHost({ stateDir = connectStateDir(), accountOrigin,
 
   function peers() {
     return [...sessions].map(([relayPairId, e]) => ({ relayPairId, peerDeviceId: e.peerDeviceId, state: e.state,
-      role: e.role, lastError: e.lastError }));
+      path: e.state === 'connected' ? e.handle?.path || 'relay' : null, role: e.role, lastError: e.lastError }));
   }
 
   async function request(relayPairId, method, requestPath, { body, rawBody, headers } = {}) {
@@ -765,8 +783,16 @@ export function createConnectHost({ stateDir = connectStateDir(), accountOrigin,
     return value;
   }
 
-  async function exec(relayPairId, { argv, cwd, timeoutSec } = {}) {
-    const reply = await request(relayPairId, 'POST', `${BRIDGE_PREFIX}/exec`, { body: { argv, cwd, timeoutSec } });
+  async function exec(relayPairId, { argv, cwd, timeoutSec, executionEnv, mirrorRef } = {}) {
+    const reply = await request(relayPairId, 'POST', `${BRIDGE_PREFIX}/exec`, {
+      body: {
+        argv,
+        cwd,
+        timeoutSec,
+        ...(executionEnv ? { executionEnv } : {}),
+        ...(mirrorRef && typeof mirrorRef === 'object' ? { mirrorRef } : {}),
+      },
+    });
     return { status: reply.status, value: decodeJsonBody(reply) };
   }
 

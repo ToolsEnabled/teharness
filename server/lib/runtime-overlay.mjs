@@ -167,6 +167,64 @@ export function mergeHooksObjects(baseHooks, extraHooks) {
   return Object.keys(merged).length ? merged : null;
 }
 
+// Names and switches that RuntimeBuilder reads. A provider's own settings never see them.
+const GROUP_LABELS = ['id', 'label', 'about', 'enabled'];
+
+/** The parts of a loaded layer, each with a fixed id, so that RuntimeBuilder can list them and switch one off. */
+export function runtimeOverlayParts(loaded) {
+  const config = loaded?.config;
+  if (!config) return [];
+  const parts = [];
+  if (config.promptFile || config.promptPrefix || config.promptSuffix) {
+    parts.push({ id: 'prompt', event: 'prompt', label: config.promptLabel || 'Instructions', about: config.promptAbout || '',
+      body: String(config.promptFile || config.promptPrefix || config.promptSuffix), providers: null });
+  }
+  (Array.isArray(config.beforeTurn) ? config.beforeTurn : []).forEach((entry, index) => {
+    if (!entry || typeof entry !== 'object' || !Array.isArray(entry.command)) return;
+    parts.push({ id: `before:${entry.id || index}`, event: 'prompt', label: entry.label || entry.id || path.basename(String(entry.command[0] || 'hook')),
+      about: entry.about || '', body: entry.command.join(' '), providers: normalizeList(entry.providers, { providerAliases: true }), off: entry.enabled === false });
+  });
+  for (const [rawProvider, events] of Object.entries(config.hooks || {})) {
+    if (!events || typeof events !== 'object') continue;
+    const provider = normalizeOverlayProvider(rawProvider);
+    for (const [event, groups] of Object.entries(events)) {
+      (Array.isArray(groups) ? groups : []).forEach((group, index) => {
+        const commands = Array.isArray(group?.hooks) ? group.hooks : [group];
+        parts.push({ id: `${provider}:${event}:${index}`, event: group?.matcher ? `${event} ${group.matcher}` : event,
+          label: group?.label || event, about: group?.about || '', body: String(commands[0]?.command || ''),
+          count: commands.length, providers: [provider], off: group?.enabled === false });
+      });
+    }
+  }
+  return parts;
+}
+
+/**
+ * A loaded layer without the parts that are switched off, plus the hooks saved in RuntimeBuilder. Without a layer
+ * file, or with one that does not apply to this turn, the saved hooks run on their own.
+ */
+function withRuntimeBuilder(loaded, { off = null, extraBeforeTurn = [], stateDir, applies }) {
+  const extra = Array.isArray(extraBeforeTurn) ? extraBeforeTurn : [];
+  if (!loaded || !applies(loaded.config)) {
+    return extra.length ? { config: { reinjectOnCompact: false, beforeTurn: extra }, configPath: null, baseDir: stateDir || '.' } : loaded;
+  }
+  const isOff = (id) => Boolean(off?.has?.(id));
+  const config = { ...loaded.config };
+  if (isOff('prompt')) for (const key of ['promptFile', 'promptPrefix', 'promptSuffix', 'compactContext']) delete config[key];
+  const before = Array.isArray(config.beforeTurn) ? config.beforeTurn : [];
+  config.beforeTurn = [...before.filter((entry, index) => !isOff(`before:${entry?.id || index}`)), ...extra];
+  if (config.hooks && typeof config.hooks === 'object') {
+    config.hooks = Object.fromEntries(Object.entries(config.hooks).map(([rawProvider, events]) => {
+      const provider = normalizeOverlayProvider(rawProvider);
+      return [rawProvider, Object.fromEntries(Object.entries(events || {}).map(([event, groups]) => [event, Array.isArray(groups)
+        ? groups.filter((group, index) => group?.enabled !== false && !isOff(`${provider}:${event}:${index}`))
+          .map((group) => Object.fromEntries(Object.entries(group || {}).filter(([key]) => !GROUP_LABELS.includes(key))))
+        : groups]))];
+    }));
+  }
+  return { ...loaded, config };
+}
+
 function readOptionalFile(baseDir, filePath) {
   if (typeof filePath !== 'string' || !filePath.trim()) return '';
   const resolved = path.isAbsolute(filePath) ? filePath : path.resolve(baseDir, filePath);
@@ -218,8 +276,16 @@ export function prepareRuntimeOverlayStatic({
   nodePath = process.execPath,
   compactHookPath = FLEET_COMPACT_HOOK,
   accessPath = (p) => p,
+  off = null,
+  extraBeforeTurn = [],
 } = {}) {
-  const loaded = loadRuntimeOverlayConfig({ stateDir, explicitPath, env });
+  const loaded = withRuntimeBuilder(loadRuntimeOverlayConfig({ stateDir, explicitPath, env }), {
+    off,
+    extraBeforeTurn,
+    stateDir,
+    applies: (config) => matchesScope({ ...config, skipIsolatedKnowledge: false }, context)
+      && !(config.skipIsolatedKnowledge === true && context?.isolatedKnowledge),
+  });
   if (!loaded) {
     return {
       active: false,
@@ -264,7 +330,8 @@ export function prepareRuntimeOverlayStatic({
   const staticPromptSuffix = topStaticAllowed ? trimText(config.promptSuffix || '') : '';
   const staticCompactContext = topStaticAllowed ? trimText(config.compactContext || '') : '';
   const beforeTurn = Array.isArray(config.beforeTurn)
-    ? config.beforeTurn.filter((entry) => entry && typeof entry === 'object' && Array.isArray(entry.command) && entry.command.length > 0 && matchesScope(entry, context))
+    ? config.beforeTurn.filter((entry) => entry && typeof entry === 'object'
+      && ((Array.isArray(entry.command) && entry.command.length > 0) || typeof entry.text === 'string') && matchesScope(entry, context))
     : [];
   const isRemote = Boolean(context?.isRemote);
   // Hub-local provider hooks and local context file paths only exist on the hub OS;
@@ -321,7 +388,10 @@ export function prepareRuntimeOverlayStatic({
     if (overlayContextFile && compactHookPath && fs.existsSync(compactHookPath)) {
       const hasCompactHook = Boolean(mergedHooks?.SessionStart?.some((group) =>
         group?.matcher === 'compact' && Array.isArray(group?.hooks)
-        && group.hooks.some((h) => String(h?.command || '').includes(path.basename(compactHookPath)))));
+        && group.hooks.some((h) => {
+          const cmd = String(h?.command || '');
+          return cmd.includes(path.basename(compactHookPath)) || cmd.includes('owner-compact-hook.mjs');
+        })));
       if (!hasCompactHook) {
         const entry = buildCompactHookEntry({ nodePath, compactHookPath });
         if (entry) mergedHooks = mergeHooksObjects(mergedHooks, { SessionStart: [entry] });
@@ -333,7 +403,7 @@ export function prepareRuntimeOverlayStatic({
 
   return {
     active: true,
-    name: typeof config.name === 'string' ? config.name : path.basename(configPath),
+    name: typeof config.name === 'string' ? config.name : (configPath ? path.basename(configPath) : null),
     configPath,
     baseDir,
     hooks: mergedHooks,
@@ -347,7 +417,7 @@ export function prepareRuntimeOverlayStatic({
   };
 }
 
-function runOverlayCommand(command, stdinObj, { cwd, timeoutMs, env }) {
+export function runOverlayCommand(command, stdinObj, { cwd, timeoutMs, env }) {
   return new Promise((resolve) => {
     const [bin, ...args] = command.map((item) => String(item));
     let settled = false;
@@ -424,7 +494,7 @@ function parseCommandOutput(stdout) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         return {
-          promptPrefix: trimText(parsed.promptPrefix || ''),
+          promptPrefix: trimText(parsed.promptPrefix || parsed.hookSpecificOutput?.additionalContext || parsed.additionalContext || ''),
           promptSuffix: trimText(parsed.promptSuffix || ''),
           compactContext: trimText(parsed.compactContext || ''),
         };
@@ -622,6 +692,10 @@ export async function resolveRuntimeOverlayTurnAsync(prepared, turnContext = {},
   };
 
   for (const entry of prepared.beforeTurn || []) {
+    if (typeof entry.text === 'string') {
+      if (entry.text.trim()) prefixes.push(trimText(entry.text));
+      continue;
+    }
     const id = String(entry.id || path.basename(String(entry.command[0] || 'hook')));
     const timeoutMs = Math.min(MAX_CMD_TIMEOUT_MS, Math.max(MIN_CMD_TIMEOUT_MS, Number(entry.timeoutMs) || DEFAULT_CMD_TIMEOUT_MS));
     const cachePath = resolveCachePath(prepared.baseDir, entry.cacheFile);

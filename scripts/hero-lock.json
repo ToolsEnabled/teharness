@@ -1,78 +1,67 @@
 {
-  "approvedAt": "2026-12-05T21:41:00.573Z",
-  "why": "Update fixture workspace path to ~/workspace/teharness (Hero source & 80x24 frames unchanged)",
+  "approvedAt": "2026-12-23T02:58:51.907Z",
+  "why": "Owner 2026-12-23: the bar says ToolsEnabled in the block letters of the TE mark, without coloured circles and dots; the rest of the page stays",
+  "scope": "bar-only",
   "source": {
     "quorum glyph": {
       "lines": 28,
       "sha256": "c7ddd8e9bbed96dc5704f134802abb48ad2445bdbc40602ae5953795954733d8"
     },
-    "collective field": {
-      "lines": 274,
-      "sha256": "43fd86eba8a0506f6c35e2d2559ebc914dcf13da714038d43f43e01ebfaad9d7"
-    },
-    "hero view": {
-      "lines": 165,
-      "sha256": "105d9dfc79ca4b42b839af843e703e6c59880a2b9c87a47f008ba7f18e8bf732"
-    },
-    "hero animation": {
-      "lines": 20,
-      "sha256": "db6cbd05a5cdd1c79b21327187370e1e4401fef318470c9e28a7daa04e7d82b5"
-    },
-    "snapshot frame time": {
-      "lines": 1,
-      "sha256": "0eb9a175a4705794d6afd8f442b02e8237ed29dcc5e4c0ad3eed384e13eef333"
+    "hero banner box": {
+      "lines": 41,
+      "sha256": "d41f86c1117cdbd34580a69f3cf2bad153707491acd47f2197e4f0aabd5c9cff"
     }
   },
   "frames": {
     "144x40": {
-      "fieldRows": 20,
-      "field": "00d89d6f870376530e83f48a23e1b97c43a3744ef9841e0f69d8905ccf08d1a7",
-      "frame": "e64e8bca171ebd2aa134663300f96c9cc646ed22fa35db3b1751a4e503c51176"
+      "boxSize": "118x20",
+      "rows": 20,
+      "box": "fb8d1227d74e8ebc708701fa15a1a68d2d1bc73f1caea17417a7844e16b2c0cf"
     },
     "144x40-light": {
-      "fieldRows": 20,
-      "field": "d6b985ccd9b7b27ce4f51fbba6141b8aa92e2468b2dbd43c9aa0f8d6d30d540e",
-      "frame": "96a671111767d6c4a88ae631483cc9cc8fa0b6a8c30d12689964310e82788e4c"
+      "boxSize": "118x20",
+      "rows": 20,
+      "box": "9e0e3c859510a8f8f98f70c3761c7d83cdcc76a004fae2b8783a7cd01bb754f0"
     },
     "120x34": {
-      "fieldRows": 14,
-      "field": "b3568b225b01941327512ad9cb57facf8a7764cf54568484a825c900664497c1",
-      "frame": "06a476d8c561a100443a63fb28bae69e11b07cae0f081102808a2fbe4f89d14a"
+      "boxSize": "94x14",
+      "rows": 14,
+      "box": "f6b04b3b0c33a6a844a537017a2be55e3f3f6ac007a9774f1c3599353e77694a"
     },
     "120x34-light": {
-      "fieldRows": 14,
-      "field": "7e6348316380d4a0e0a2fcc8ead8ed0da38ae8880953eaf0d4869bcfa17c39a5",
-      "frame": "4bb14911ef6f325fd76b1714d24f1983462dbe3e4a3328b82f97c73307f4c64f"
+      "boxSize": "94x14",
+      "rows": 14,
+      "box": "5b6cd6d0ac837f9db66ce9f60876236ddaadfba801902a5a120846f57e78f07d"
     },
     "100x28": {
-      "fieldRows": 12,
-      "field": "0fcee184b98078801a342ee3e6ea45814f05592451361ef0ff5ffe7b7dbbe49b",
-      "frame": "912abfd08d0e5046aa5995526b431aeb3b78d008710f15e4d42e58e3be05ea80"
+      "boxSize": "78x12",
+      "rows": 12,
+      "box": "7676c9de59968176852a9ca109f40ba8ab186347df091f13553d22bd59f1ada7"
     },
     "100x28-light": {
-      "fieldRows": 12,
-      "field": "8d35403e637cbb6cf1af60d828a837d19b9d04ae8d2e2c819c694b4b233c836c",
-      "frame": "32df75773ef34696b6449c9f632e5955494ac2b7f89000ad9b95387c3e7a9ce2"
+      "boxSize": "78x12",
+      "rows": 12,
+      "box": "d5025ab2932724c26aeb7f00632d9c6cac902a71e0d28e7c93feb42f8dda2a2b"
     },
     "96x30": {
-      "fieldRows": 10,
-      "field": "46503aa2014b88652fb9a02e000b15e31ce3eadebfb12f0f1f315116339730b5",
-      "frame": "3bbb2cf0908b6da9c366f43232b6e4e9f620aabf5903f4c062d0e1f09a20bd1e"
+      "boxSize": "74x11",
+      "rows": 11,
+      "box": "236d0288b1cca8fd7903fb3494684e6641cfcf66d964b8e7ab50312d01a8ac3d"
     },
     "96x30-light": {
-      "fieldRows": 10,
-      "field": "bccd9ad1514ea0e687487f0b571daf54a9f4026c7d31a4dca3e5cab9e0b022a2",
-      "frame": "b2b825817044b26b972521dea22ab4c6462e62005d9519ded28848ecd00c9352"
+      "boxSize": "74x11",
+      "rows": 11,
+      "box": "d7a606ccccb15c7c05df0e8f50910b68e7400ec758a0e1a5d1962e35ee70876c"
     },
     "80x24": {
-      "fieldRows": 9,
-      "field": "1d95d124581d2d57a0c6c0ba60550b7a6e44f4b53cca4610e3582a686b627b2d",
-      "frame": "a0b7601eb79fdf60451d4624daddf3f713a7acba0fb06dd23182f9644dcccd40"
+      "boxSize": "80x9",
+      "rows": 9,
+      "box": "425dac7cacab914e97e239a51b5f6262a3cb31201b4cd585c64ecb555fe2bf03"
     },
     "80x24-light": {
-      "fieldRows": 9,
-      "field": "cb87178c5256e628113028a57dcc701e59987a5ad84ab7cc1b4d839073fdd05c",
-      "frame": "d2dc1fc1a18e80af65d377b5301931b9eea44df688bcac28e84b63e2764d21f1"
+      "boxSize": "80x9",
+      "rows": 9,
+      "box": "6084d4835135bddfd04348f6afa8f8e1a712d933b4d5426e7ed2f2ed27524c03"
     }
   }
 }

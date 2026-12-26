@@ -410,7 +410,7 @@ test('/scheduler survives a full hub restart and reliably wakes overdue threads 
   assert.equal(finalSched.turnsCompleted, 2);
 });
 
-test('/scheduler supports pause, edit, wake, resume, stop and renders in TUI + Web UI', async (t) => {
+test('/scheduler supports pause, edit, wake, resume, stop and renders in the TUI', async (t) => {
   let calls = 0;
   const { spawnImpl } = createScriptedSpawner(({ proc, msg }) => {
     if (msg?.type !== 'user') return;
@@ -459,17 +459,4 @@ test('/scheduler supports pause, edit, wake, resume, stop and renders in TUI + W
   assert.match(tuiSrc, /SCHEDULER /);
   const tuiMod = loadTui();
   assert.ok(tuiMod, 'TUI module loads cleanly in VM');
-
-  // Verify Web UI slash command + pill rendering
-  const webSrc = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../web/app.js'), 'utf8');
-  assert.match(webSrc, /cmd:\s*'\/scheduler'/);
-  assert.match(webSrc, /data-gl-kind="scheduler"/);
-  assert.match(webSrc, /data-scheduler-action/);
-  const { renderChatGoalLoop } = loadFunctions('web/app.js', ['renderChatGoalLoop'], {
-    $: () => null,
-    renderCache: {},
-    esc: (s) => String(s ?? ''),
-    formatGoalLoopClock: () => '10:30',
-  });
-  assert.equal(typeof renderChatGoalLoop, 'function');
 });

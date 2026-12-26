@@ -7,7 +7,6 @@ import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { withGuiFeatureHub } from './gui-feature-fixture.mjs';
 import { loadTui } from './ui-vm.mjs';
 
 function findPlaywright() {
@@ -217,7 +216,7 @@ test('TUI spawning a lead explicitly into Side Chat switches to Leads, opens Sid
   assert.match(frameText, /Side msg ready/);
 });
 
-test('Web GUI + Computer viewer Playwright E2E: new lead opens chat window & computer viewer is full-bleed borderless', async (t) => {
+test('Computer viewer in a real browser: full-bleed and borderless', async (t) => {
   const pw = findPlaywright();
   if (!pw) {
     t.skip('playwright not installed in test environment');
@@ -235,85 +234,13 @@ test('Web GUI + Computer viewer Playwright E2E: new lead opens chat window & com
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  // 1. Web GUI: Adding a new lead brings up its chat window immediately
-  await withGuiFeatureHub({ execMode: 'preview' }, async ({ url }) => {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-    const pageErrors = [];
-    page.on('pageerror', (err) => pageErrors.push(err.message));
-
-    await page.goto(url, { waitUntil: 'domcontentloaded' });
-    await page.locator('#leads-list .lead-item').first().waitFor({ timeout: 8000 });
-
-    // Switch away from chat to Workers tab first
-    await page.click('.tab-btn[data-view="workers"]');
-    await page.waitForFunction(() => document.querySelector('#view-workers')?.classList.contains('active'));
-
-    // Open Spawn Modal via + New Lead
-    await page.click('#btn-new-lead');
-    await page.locator('#modal-backdrop:not(.hidden)').waitFor({ timeout: 5000 });
-    assert.equal(await page.isChecked('#spawn-pin-side'), false, 'Pin to side must be unchecked by default');
-
-    await page.fill('#spawn-name', 'Window Focus Lead');
-    await page.click('#spawn-form button[type="submit"]');
-
-    await page.locator('#modal-backdrop.hidden').waitFor({ state: 'attached', timeout: 5000 });
-    await page.waitForFunction(() => document.querySelector('#view-chat')?.classList.contains('active'), null, { timeout: 5000 });
-    await page.waitForFunction(
-      () => document.querySelector('.lead-item.active')?.textContent?.includes('Window Focus Lead'),
-      null,
-      { timeout: 5000 },
-    );
-    await page.waitForFunction(
-      () => document.querySelector('#chat-transcript')?.textContent?.includes('Window Focus Lead'),
-      null,
-      { timeout: 5000 },
-    );
-    const activeTag = await page.evaluate(() => document.activeElement?.id);
-    assert.equal(activeTag, 'main-input', 'Main chat composer must be focused immediately after spawning a new lead');
-
-    // Also test /spawn <name> slash command brings up the new lead's chat window
-    await page.fill('#main-input', '/spawn Slash Focus Lead');
-    await page.press('#main-input', 'Enter');
-    await page.waitForFunction(
-      () => document.querySelector('.lead-item.active')?.textContent?.includes('Slash Focus Lead'),
-      null,
-      { timeout: 5000 },
-    );
-    assert.equal(await page.evaluate(() => document.activeElement?.id), 'main-input');
-
-    // Also test spawning explicitly into Side Chat while Side Dock is collapsed
-    await page.evaluate(() => {
-      const studio = document.querySelector('#studio');
-      if (studio && !studio.classList.contains('side-collapsed')) {
-        document.querySelector('#btn-toggle-side')?.click();
-      }
-    });
-    await page.waitForFunction(() => document.querySelector('#studio')?.classList.contains('side-collapsed'));
-    await page.click('#btn-new-lead');
-    await page.locator('#modal-backdrop:not(.hidden)').waitFor({ timeout: 5000 });
-    await page.fill('#spawn-name', 'Explicit Side Lead');
-    await page.check('#spawn-pin-side');
-    await page.click('#spawn-form button[type="submit"]');
-
-    await page.waitForFunction(() => !document.querySelector('#studio')?.classList.contains('side-collapsed'), null, { timeout: 5000 });
-    await page.waitForFunction(
-      () => document.querySelector('#side-chats-stack')?.textContent?.includes('Explicit Side Lead'),
-      null,
-      { timeout: 5000 },
-    );
-    const sideFocused = await page.evaluate(() => document.activeElement?.classList?.contains('side-win-input'));
-    assert.equal(sideFocused, true, 'Side chat composer must be focused when spawning directly into Side Chat');
-    assert.deepEqual(pageErrors, [], `Web GUI errors: ${pageErrors.join('; ')}`);
-    await page.close();
-  });
-
-  // 2. Computer Viewer: full-bleed fullscreen in browser window, zero border, zero modal chrome
+  // Computer viewer: full-bleed fullscreen in browser window, zero border, zero modal chrome
   const viewerDir = fs.mkdtempSync(path.join(tempDir, 'viewer-'));
   const watch = fs.watch(viewerDir);
   const opened = new Promise((resolve) => watch.on('change', (_, name) => {
     if (name === 'launch-ready') resolve();
   }));
-  fs.writeFileSync(path.join(viewerDir, 'firefox'), '#!/bin/sh\nprintf "%s" "$2" > "$HOME/opened"\ntouch "$HOME/launch-ready"\n', { mode: 0o700 });
+  fs.writeFileSync(path.join(viewerDir, 'xdg-open'), '#!/bin/sh\nprintf "%s" "$1" > "$HOME/opened"\ntouch "$HOME/launch-ready"\n', { mode: 0o700 });
   fs.writeFileSync(path.join(viewerDir, 'ssh'), '#!/bin/sh\nprintf "RFB 003.008\\n"\ncat >/dev/null\n', { mode: 0o700 });
   const cardId = 'd'.repeat(32);
   const viewerChild = spawn(process.execPath, [fileURLToPath(new URL('../tui/computer/viewer.mjs', import.meta.url)), cardId], {

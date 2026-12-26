@@ -125,6 +125,21 @@ export const COMPUTER_CARD_MCP_TOOLS = Object.freeze([
     },
   },
   {
+    name: 'computer_pdf',
+    description: 'Print/capture the current page of an open form Computer Card to a PDF file on the hub (with browser URL/date headers enabled by default) and return its path, size, and SHA-256.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        card_id: { type: 'string', description: '32-hex Computer Card ID.' },
+        display_header_footer: { type: 'boolean', description: 'Include standard browser print headers and footers (URL, date, page numbers). Defaults to true.' },
+        print_background: { type: 'boolean', description: 'Include page CSS backgrounds. Defaults to true.' },
+        landscape: { type: 'boolean', description: 'Use landscape orientation. Defaults to false.' },
+      },
+      required: ['card_id'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'computer_status',
     description: 'Check live status of one Computer Card or list active Computer Cards opened in this turn/workspace.',
     inputSchema: {
@@ -190,6 +205,38 @@ export const COMPUTER_CARD_MCP_TOOLS = Object.freeze([
       additionalProperties: false,
     },
   },
+  {
+    name: 'computer_choose',
+    description: 'Present a built-in inline non-secret choice card inside this lead chat so the user can pick one of 2-12 structured options without spinning up an external web page.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Short choice card title.' },
+        prompt: { type: 'string', description: 'Optional explanatory question.' },
+        options: {
+          type: 'array',
+          description: '2-12 structured non-secret choices.',
+          items: {
+            oneOf: [
+              { type: 'string' },
+              {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  label: { type: 'string' },
+                  detail: { type: 'string' },
+                },
+                required: ['label'],
+                additionalProperties: false,
+              },
+            ],
+          },
+        },
+      },
+      required: ['title', 'options'],
+      additionalProperties: false,
+    },
+  },
 ]);
 
 const TOOL_ACTION_MAP = Object.freeze({
@@ -199,10 +246,12 @@ const TOOL_ACTION_MAP = Object.freeze({
   computer_fill: 'fill',
   computer_navigate: 'navigate',
   computer_screenshot: 'screenshot',
+  computer_pdf: 'pdf',
   computer_status: 'status',
   computer_close: 'close',
   tevault_request_login: 'vault_login',
   tevault_request_card: 'vault_card',
+  computer_choose: 'choose',
 });
 
 export async function serveComputerCardMcp({

@@ -812,7 +812,7 @@ const V5_CONTRACT_PROPERTIES = {
   ] },
   productEffort: { type: 'string', minLength: 1, maxLength: 100 },
   userEffort: { type: 'string', minLength: 1, maxLength: 100 }, vendorEffort: { type: 'string', minLength: 1, maxLength: 100 }, provider: { type: 'string', minLength: 1 },
-  model: { type: 'string', minLength: 1 }, computerId: { type: 'string', minLength: 1, description: 'Target computerId; omit for local.' }, expectedControlRevision: { type: 'integer', minimum: 0 },
+  model: { type: 'string', minLength: 1 }, modelPolicy: { type: 'string', enum: ['frontier', 'local', 'mixed'] }, computerId: { type: 'string', minLength: 1, description: 'Target computerId; omit for local.' }, expectedControlRevision: { type: 'integer', minimum: 0 },
   role: { type: 'string', minLength: 1 }, roles: { type: 'array', minItems: 1, maxItems: 1, items: { type: 'string', minLength: 1 } },
   workforce: { type: 'object', required: ['topology', 'maxAgents', 'allowedRoles', 'providers'], additionalProperties: false,
     properties: { topology: { type: 'string', enum: ['solo', 'adaptive'] }, maxAgents: { anyOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }] },

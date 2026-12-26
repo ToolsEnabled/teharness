@@ -2,6 +2,11 @@
  * worker-runner.mjs — Real multi-computer worker execution, fail-closed preflight,
  * clean local/remote stop, honest preview mode, and strict per-model effort validation.
  *
+ * Native execution engine for TEHarness Fleet Standard (`normal` / `twin`) direct parallel workers:
+ * integrated directly with existing TEHarness leads, workspaces, Knowledge, TEVault, Computer Cards,
+ * per-lead OpenShell containers, MicroVM containment, and connected-computer placement.
+ * (Owned strictly inside TEHarness — NEVER modify the canonical external Fleet V4 repository.)
+ *
  * A worker in live-cli mode is one real CLI turn with its own objective on any saved computer
  * and folder, launched through the exact same local/SSH driver path as leads.
  *
@@ -50,6 +55,7 @@ import { fleetPolicy } from './parallelism.mjs';
 import { creditNoticeMatchesModel, stampLimitStoppedReceipt } from './subscription-limits.mjs';
 import {
   agyModelCapacityFailure,
+  agyModelNotOfferedFailure,
   codexFailure,
   continuationPrompt,
   corruptedSessionFailure,
@@ -59,9 +65,18 @@ import {
   reportSubscriptionFailure,
   transientProviderFailure,
 } from './subscription-continuation.mjs';
+import { leadIsPaused, pausedWorkerRefusal } from './lead-pause.mjs';
 import { recoveryPrompt, trimWorkerHistory } from './restart-recovery.mjs';
 import { createTurnDeadline, WAITING_FOR_APPROVAL, withApprovalNotices } from './approvals.mjs';
 import { createResponseAccumulator } from './response-segments.mjs';
+import { findBwrapBinary, buildBwrapCliLaunchSpec } from './portal-fence.mjs';
+import {
+  MICROVM_CONTAINMENT_ERROR,
+  MICROVM_FENCE_REQUIRED_ERROR,
+  assertMicroVmExecutionTarget,
+  isMicroVmWorkspace,
+  workspaceMicroVmAgentSandboxDir,
+} from './workspace-microvm.mjs';
 
 function nowIso() {
   return new Date().toISOString();
@@ -115,6 +130,8 @@ const WORKER_VENDOR_ALIASES = Object.freeze({
   codex: 'codex',
   grok: 'grok',
   ollama: 'ollama',
+  local: 'ollama',
+  custom: 'ollama',
   teci: 'teci',
   auto: 'auto',
 });
@@ -174,10 +191,33 @@ export function createWorkerRunner({
   onTeloginsChange = null,
   getWorkspaceAllowedAccountIds = () => null,
   buildWorkerCapabilities = null,
+  stateDir = null,
+  getLeadWorkspace = null,
+  getMicroVmMode = () => false,
+  getWorkspaceVmStatus = null,
+  probeWorkspaceVm = null,
+  bwrapEnv = null,
   spawnImpl,
   runImpl,
   resolveCliCommand = null,
+  getLeadModelPolicy = null,
+  resolveLocalGpuForWorker = null,
+  promptAuthManager = null,
 }) {
+  function normalizeWorkerTaint(...items) {
+    const sources = new Set();
+    let tainted = false;
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.tainted === true || item.trustLevel === 'untrusted') tainted = true;
+      if (Array.isArray(item.untrustedSources)) {
+        for (const s of item.untrustedSources) {
+          if (typeof s === 'string' && s.trim()) { sources.add(s.trim()); tainted = true; }
+        }
+      }
+    }
+    return { tainted, untrustedSources: [...sources], trustLevel: tainted ? 'untrusted' : 'verified' };
+  }
   const activeWorkers = new Map(); // workerId -> { leadId, worker, driver, timers, cancelled }
 
   function getActiveWorkerPids() {
@@ -461,6 +501,7 @@ export function createWorkerRunner({
   }
 
   async function dispatchWorker(lead, body = {}, { retained = null, previousWorker = null, fallbackWorker = null, delegation = null } = {}) {
+    if (leadIsPaused(lead)) return pausedWorkerRefusal();
     const recovered = previousWorker?.dispatchSource === 'lead' ? previousWorker : null;
     const queuedWorker = previousWorker?.status === 'waiting-for-resources' ? previousWorker : null;
     const continuing = retained || recovered || queuedWorker || fallbackWorker;
@@ -480,10 +521,41 @@ export function createWorkerRunner({
     const effectiveBodyProvider = (rawBodyProvider && rawBodyProvider !== 'auto')
       ? rawBodyProvider
       : (inferredModelProvider || rawBodyProvider);
-    const vendorChoice = retained?.vendorChoice || effectiveBodyProvider || lead.provider;
-    const auto = vendorChoice === 'auto';
-    const requestedTeciApi = body.kind === 'teci-api';
-    const teciApiEnabled = teloginsStore.isTeciApiEnabled();
+    const leadModelPolicy = String(
+      body.modelPolicy
+      ?? (typeof getLeadModelPolicy === 'function' ? getLeadModelPolicy(lead) : null)
+      ?? lead?.te?.modelPolicy
+      ?? ''
+    ).trim().toLowerCase();
+    const isLocalOnlyPolicy = leadModelPolicy === 'local';
+    const resolvedLocalGpu = isLocalOnlyPolicy && typeof resolveLocalGpuForWorker === 'function'
+      ? resolveLocalGpuForWorker({ lead, computerId: body.computerId || lead.computerId || LOCAL_COMPUTER_ID, requestedModel: body.model || null })
+      : null;
+    if (isLocalOnlyPolicy) {
+      const fallbackLocalUrl = teloginsStore.getByoLocalUrl();
+      if (resolvedLocalGpu && resolvedLocalGpu.wait === true) {
+        return {
+          ok: false,
+          status: 503,
+          wait: true,
+          error: 'local_wait_no_capacity',
+          message: resolvedLocalGpu.message || 'Waiting for an open local GPU slot (TE Orch Local never falls back to Frontier).',
+        };
+      }
+      if (!resolvedLocalGpu?.baseUrl && !fallbackLocalUrl) {
+        return {
+          ok: false,
+          status: 503,
+          wait: true,
+          error: 'local_wait_no_capacity',
+          message: 'No live local GPU is available (TE Orch Local never falls back to Frontier).',
+        };
+      }
+    }
+    const vendorChoice = isLocalOnlyPolicy ? 'ollama' : (retained?.vendorChoice || effectiveBodyProvider || lead.provider);
+    const auto = !isLocalOnlyPolicy && vendorChoice === 'auto';
+    const requestedTeciApi = !isLocalOnlyPolicy && body.kind === 'teci-api';
+    const teciApiEnabled = !isLocalOnlyPolicy && teloginsStore.isTeciApiEnabled();
     const execMode = getExecMode();
 
     const computerId = typeof body.computerId === 'string' && body.computerId.trim()
@@ -502,11 +574,54 @@ export function createWorkerRunner({
     const remoteTarget = remoteComputer?.sshTarget;
     const computerName = computersStore.displayName(computerId);
 
+    const leadWsObj = typeof getLeadWorkspace === 'function' ? getLeadWorkspace(lead) : null;
+    const isMicroVmWs = isMicroVmWorkspace(leadWsObj);
+    if (isMicroVmWs) {
+      let vmStatus = typeof getWorkspaceVmStatus === 'function' ? getWorkspaceVmStatus(leadWsObj.id) : null;
+      if (!vmStatus?.running && typeof probeWorkspaceVm === 'function') {
+        try {
+          await probeWorkspaceVm(leadWsObj.id);
+          vmStatus = typeof getWorkspaceVmStatus === 'function' ? getWorkspaceVmStatus(leadWsObj.id) : vmStatus;
+        } catch { /* inspected below */ }
+      }
+      try {
+        assertMicroVmExecutionTarget({
+          wsObj: leadWsObj,
+          computerId,
+          isRemote,
+          microVmMode: Boolean(typeof getMicroVmMode === 'function' && getMicroVmMode()),
+          vmStatus,
+          requireRunningVm: true,
+          requireLinuxBwrap: execMode === 'live-cli',
+          bwrapAvailable: Boolean(findBwrapBinary(bwrapEnv || process.env)),
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          status: err.status || 503,
+          error: err.code || MICROVM_CONTAINMENT_ERROR,
+          message: err.message,
+        };
+      }
+      if (requestedTeciApi || body.kind === 'teci' || effectiveBodyProvider === 'teci' || effectiveBodyProvider === 'ollama') {
+        return {
+          ok: false,
+          status: 409,
+          error: MICROVM_CONTAINMENT_ERROR,
+          message: 'Workspace is in MicroVM (LUKS2) mode; uncontained API or BYO HTTP workers outside the MicroVM are blocked.',
+        };
+      }
+    }
+
     const sameComputerAsLead = computerId === (lead.computerId || LOCAL_COMPUTER_ID);
     const explicitFolder = typeof body.folder === 'string' && body.folder.trim()
       ? body.folder.trim()
       : (typeof body.workspace === 'string' && body.workspace.trim() ? body.workspace.trim() : '');
-    const folder = explicitFolder
+    const microVmSandboxFolder = (isMicroVmWs && stateDir && leadWsObj?.id)
+      ? workspaceMicroVmAgentSandboxDir(stateDir, leadWsObj.id)
+      : '';
+    const folder = microVmSandboxFolder
+      || explicitFolder
       || (sameComputerAsLead && String(lead.workspace || '').trim() ? String(lead.workspace).trim() : '')
       || (isRemote ? (remoteComputer?.probe?.home || '~') : process.cwd());
 
@@ -518,7 +633,9 @@ export function createWorkerRunner({
     if (!placementAllowed()) return { ok: false, status: 400, error: 'worker_computer_not_allowed' };
 
     const workspaceAllowedIds = () => (typeof getWorkspaceAllowedAccountIds === 'function' ? getWorkspaceAllowedAccountIds(workspaceId) : null);
+    let continuationClaudeModel = wait?.requestedProvider === 'claude' ? wait.modelId : null;
     const pickContinuation = (provider, excludeIds = [], probeUnknown = false) => teloginsStore.subscriptionContinuation(computerId, {
+      claudeModel: resolveModel('claude', continuationClaudeModel)?.id,
       provider,
       providers: availableSubscriptionVendors(computerId),
       excludeIds,
@@ -544,8 +661,8 @@ export function createWorkerRunner({
     const requestedProvider = wait?.requestedProvider || (auto ? (balanced?.provider || lead.provider) : vendorChoice);
     if (auto) body = { ...body, provider: requestedProvider };
 
-    let provider = inferredModelProvider || lead.provider;
-    if (body.provider !== undefined && body.provider !== null && String(body.provider).trim() !== '') {
+    let provider = isLocalOnlyPolicy ? 'ollama' : (inferredModelProvider || lead.provider);
+    if (!isLocalOnlyPolicy && body.provider !== undefined && body.provider !== null && String(body.provider).trim() !== '') {
       const reqProv = (rawBodyProvider === 'auto' && inferredModelProvider)
         ? inferredModelProvider
         : normalizeWorkerVendorAlias(body.provider);
@@ -560,6 +677,14 @@ export function createWorkerRunner({
       provider = reqProv;
     }
 
+      if (provider === 'ollama' && isMicroVmWs) {
+        return {
+          ok: false,
+          status: 409,
+          error: MICROVM_CONTAINMENT_ERROR,
+          message: 'Workspace is in MicroVM (LUKS2) mode; BYO Local / Ollama HTTP workers cannot execute inside MicroVM containment.',
+        };
+      }
     if (isRemote && provider === 'ollama') {
       return {
         ok: false,
@@ -575,6 +700,7 @@ export function createWorkerRunner({
       ? body.model.trim()
       : (sameProviderAsLead ? lead.model : null);
     const resolvedModel = resolveModel(provider, requestedModel);
+    if (!wait && requestedProvider === 'claude') continuationClaudeModel = resolvedModel.id;
 
     let effort;
     if (Object.prototype.hasOwnProperty.call(body, 'effort')) {
@@ -642,19 +768,21 @@ export function createWorkerRunner({
       || autoTier === 'full'
       || (autoTier === 'strict-only' && isHighSignalSelfContained);
     const autoSaverCandidate = Boolean(
-      !requestedTeciApi
+      !isMicroVmWs
+      && !requestedTeciApi
       && !body._skipAutoTeci
       && body.reach !== true
       && body.reachRouted !== true
       && teciAllowedByPolicy
       && activationPreset !== 'frontier'
+      && activationPreset !== 'off'
       && autoAllowedByTx
       && (!isRemote || remoteSelfContainedOk)
       && !continuing
       && execMode === 'live-cli'
     );
     let localReadPackage = null;
-    if (autoSaverCandidate && !isRemote && mode === 'READ' && activationPreset === 'saver'
+    if (!isMicroVmWs && autoSaverCandidate && !isRemote && mode === 'READ' && activationPreset === 'saver'
       && typeof workspaceAssist.prepareLocalReadWorkerOffload === 'function') {
       const localCwd = expandLocalPath(folder);
       if (localCwd) {
@@ -688,7 +816,13 @@ export function createWorkerRunner({
       }
     }
     const prov = instanceProviders[provider] || instanceProviders.antigravity;
-    const byoLocalUrl = teloginsStore.getByoLocalUrl();
+    const byoLocalUrl = resolvedLocalGpu?.baseUrl || teloginsStore.getByoLocalUrl();
+    const initialWorkerTaint = normalizeWorkerTaint(
+      lead?.taint,
+      body.taint,
+      body.tainted === true ? { tainted: true, untrustedSources: ['worker-input'] } : null,
+      typeof objective === 'string' && objective.includes('[UNTRUSTED_TAINT:') ? { tainted: true, untrustedSources: ['dependency-context'] } : null,
+    );
 
     const leadFleet = getFleetPolicy(lead);
     const parallelism = leadFleet.mode;
@@ -808,14 +942,14 @@ export function createWorkerRunner({
         const fresh = pickContinuation(chooseByPriority ? null : requestedProvider, [], Date.parse(wait.retryAt) <= Date.now());
         if (fresh.account?.id !== resumePick.account?.id
           || (fresh.account && fresh.provider !== resumePick.provider)
-          || (!fresh.account && teloginsStore.pickCliAccount(resumePick.provider, null, computerId).known)) return null;
+          || (!fresh.account && teloginsStore.pickCliAccount(resumePick.provider, null, computerId, { allowedAccountIds: workspaceAllowedIds() }).known)) return null;
         resumePick.account = fresh.account;
       } else if (provider !== 'ollama' || auto) {
         initialPick = balanced?.account && !accountId
-          ? { ...teloginsStore.pickCliAccount(provider, balanced.account.id, computerId), provider }
-          : { ...teloginsStore.pickCliAccount(provider, accountId, computerId, { model: resolvedModel.id, reserve: true, affinityId: previousWorker?.computerId === computerId ? previousWorker.cliSession?.accountId : null }), provider };
+          ? { ...teloginsStore.pickCliAccount(provider, balanced.account.id, computerId, { allowedAccountIds: workspaceAllowedIds() }), provider }
+          : { ...teloginsStore.pickCliAccount(provider, accountId, computerId, { model: resolvedModel.id, reserve: true, allowedAccountIds: workspaceAllowedIds(), affinityId: previousWorker?.computerId === computerId ? previousWorker.cliSession?.accountId : null }), provider };
         if (initialPick.modelUnavailable) {
-          return {ok:false, status:409, error:'subscription_model_unavailable', message:'The selected Claude subscriptions do not include this model.'};
+          return {ok:false, status:409, error:'subscription_model_unavailable', message:`The selected ${prov.name} subscriptions do not include ${resolvedModel.label}.`};
         }
         if (initialPick.limitedAccount || initialPick.allLimited || initialPick.needsSignIn || (auto && !initialPick.account)) {
           const limited = initialPick.limitedAccount || initialPick.soonestReset;
@@ -852,9 +986,15 @@ export function createWorkerRunner({
     if (previousWorker && !previousWorker.restartDispatch?.pending) return { ok: false, error: 'recovery_cancelled' };
     const cwd = isRemote ? folder : resolvedLocalDir;
     let savedSession = previousWorker?.computerId === computerId ? previousWorker.cliSession : null;
-    if (savedSession && previousWorker.status !== 'connection-lost' && (savedSession.provider !== provider || savedSession.computerId !== computerId
-        || savedSession.cwd !== cwd || savedSession.accountId !== (initialPick.account?.id || null))) {
-      return { ok: false, error: 'saved_worker_session_unavailable' };
+    if (savedSession) {
+      if (previousWorker.status !== 'connection-lost'
+          && (savedSession.provider !== provider || savedSession.computerId !== computerId || savedSession.cwd !== cwd)) {
+        return { ok: false, error: 'saved_worker_session_unavailable' };
+      }
+      if (savedSession.provider !== provider || savedSession.computerId !== computerId
+          || savedSession.cwd !== cwd || savedSession.accountId !== (initialPick.account?.id || null)) {
+        savedSession = null;
+      }
     }
     const accInfo = teloginsStore.describeLeadAccount(provider, accountId, computerId, computerName, {model:resolvedModel.id});
     const wid = continuing?.id || `w_${crypto.randomBytes(3).toString('hex')}`;
@@ -913,6 +1053,8 @@ export function createWorkerRunner({
               : `[dispatch] Starting ${prov.name} (${resolvedModel.short}${effort ? ` · ${effort}` : ''}) on ${computerName} (${folder})…`),
       ],
       receipt: null,
+      ...(initialWorkerTaint.tainted ? { taint: initialWorkerTaint } : {}),
+      ...(leadModelPolicy ? { modelPolicy: leadModelPolicy } : {}),
       ...(previousWorker && !queuedWorker ? { resumedFromWorkerId: previousWorker.id, continuedFromWorkerId: previousWorker.id } : {}),
     };
     const restartDispatch = {
@@ -930,6 +1072,16 @@ export function createWorkerRunner({
         execMode,
         externalApi: callTeciApi,
         autoPlaced: Boolean(body.autoPlaced ?? previousWorker?.restartDispatch?.autoPlaced),
+        explicitProvider: previousWorker?.restartDispatch?.explicitProvider
+          ?? Boolean(rawBodyProvider && rawBodyProvider !== 'auto'),
+        explicitModel: previousWorker?.restartDispatch?.explicitModel
+          ?? Boolean(typeof body.model === 'string' && body.model.trim()),
+        explicitEffort: previousWorker?.restartDispatch?.explicitEffort
+          ?? Object.prototype.hasOwnProperty.call(body, 'effort'),
+        explicitSpeedTier: previousWorker?.restartDispatch?.explicitSpeedTier
+          ?? Boolean(typeof body.speedTier === 'string' && body.speedTier.trim()),
+        explicitAccountId: previousWorker?.restartDispatch?.explicitAccountId
+          ?? Object.prototype.hasOwnProperty.call(body, 'accountId'),
         requestedAccountId: previousWorker?.restartDispatch?.requestedAccountId ?? accountId,
         attempt: previousWorker && !queuedWorker
           ? (previousWorker.restartDispatch?.nextAttempt ?? ((previousWorker.restartDispatch?.attempt || 0) + 1))
@@ -989,6 +1141,7 @@ export function createWorkerRunner({
     if (slotWait && !teciSlotWait && (isPreview || leadFleet.mode === 'native' || leadFleet.mode === 'off')) {
       if (previousWorker || retained) {
         const pending = previousWorker || retained;
+        pending.resourceWait = true;
         if (pending.statusLine !== slotWait.message) {
           pending.statusLine = slotWait.message;
           saveState();
@@ -1000,6 +1153,7 @@ export function createWorkerRunner({
     if (waitForCapacity) {
       if (previousWorker || retained) {
         const pending = previousWorker || retained;
+        pending.resourceWait = true;
         if (pending.statusLine !== waitForCapacity.message) {
           pending.statusLine = waitForCapacity.message;
           saveState();
@@ -1028,22 +1182,36 @@ export function createWorkerRunner({
 
     const priorWorker = continuing ? { ...continuing } : null;
     const priorRestart = previousWorker?.restartDispatch;
+    const pauseOfWorker = priorRestart?.pause || null;
     w.restartDispatch = restartDispatch;
+    w.runStartedAt = new Date(startedAt).toISOString();
     if (continuing) {
       delete w.subscriptionWait;
+      delete w.resourceWait;
       w.status = 'running';
       w.statusLine = '';
       if (recovered && !queuedWorker && (w.status !== priorWorker.status) && w.output) {
         w.previousAttemptOutput = w.output;
       }
-      if (recovered) {
-        if (w.remoteRecovery && !w.remoteRecovery.stoppedAt) {
+      if (recovered || (queuedWorker && (w.computerId !== computerId || w.folder !== folder || w.provider !== provider || w.model !== resolvedModel.id))) {
+        if (recovered && w.remoteRecovery && !w.remoteRecovery.stoppedAt) {
           w.pendingRemoteStops = [...(w.pendingRemoteStops || []), { computerId: w.computerId, ...w.remoteRecovery }];
         }
         delete w.remoteRecovery;
         delete w.recoveryTerminal;
         if (w.computerId !== computerId) delete w.cliSession;
-        Object.assign(w, { computerId, computerName, folder, placement: isRemote ? 'remote' : 'local' });
+        Object.assign(w, {
+          computerId,
+          computerName,
+          folder,
+          placement: isRemote ? 'remote' : 'local',
+          provider,
+          model: resolvedModel.id,
+          modelLabel: resolvedModel.label,
+          effort,
+          accountId,
+          accountLabel: accInfo.label,
+        });
       }
       if (!recovered) w.output = null;
       w.error = null;
@@ -1106,14 +1274,20 @@ export function createWorkerRunner({
     if (callTeciApi) {
       const controller = new AbortController();
       const hostedPrompt = routing.hostedPrompt || routingObjective;
+      const effTaskClass = String(localReadPackage?.taskClass || routing.taskClass || '');
+      const teciWorkerModel = 'teci-1';
+      w.model = teciWorkerModel;
+      w.modelLabel = 'TECI 1';
       const pending = apiClient.requestTeciApi({
+        model: teciWorkerModel,
+        timeoutMs: 15000,
         prompt: hostedPrompt,
         contract: { ...routing.preflight, objective: hostedPrompt },
         mode: 'teci-api',
         effort,
         includePreview: true,
         maxTokens: Number.isInteger(Number(body.maxTokens)) ? Number(body.maxTokens) : 4096,
-        taskClass: localReadPackage?.taskClass || routing.taskClass,
+        taskClass: effTaskClass,
         action: 'place-worker',
         signal: controller.signal,
       });
@@ -1148,6 +1322,7 @@ export function createWorkerRunner({
               lead,
               offloaded: false,
               fallback: true,
+              isWorkflowSubtask: true,
               taskClass: apiRes?.escalateFrontier ? 'high-stakes' : routing.taskClass,
               latencyMs: apiRes?.latencyMs,
             });
@@ -1170,6 +1345,7 @@ export function createWorkerRunner({
               lead,
               offloaded: true,
               fallback: false,
+              isWorkflowSubtask: true,
               teciUsage: apiRes?.usage || { prompt_tokens: confirmed.tokensIn, completion_tokens: confirmed.tokensOut, total_tokens: confirmed.tokensIn + confirmed.tokensOut },
               taskClass: apiRes?.taskClass || routing.taskClass,
               latencyMs: confirmed.apiLatencyMs,
@@ -1179,6 +1355,7 @@ export function createWorkerRunner({
               lead,
               offloaded: false,
               fallback: true,
+              isWorkflowSubtask: true,
               taskClass: apiRes?.escalateFrontier ? 'high-stakes' : routing.taskClass,
               latencyMs: apiRes?.latencyMs,
             });
@@ -1285,6 +1462,7 @@ export function createWorkerRunner({
     const triedAccountIds = new Set();
     let failoverNotice = w.failover || null;
     let capacityRetried = Boolean(w.modelFailover);
+    let agyModelRetried = false;
     let finished = false;
     let activeProvider = provider;
     let totalUsage = w.usage;
@@ -1372,6 +1550,13 @@ export function createWorkerRunner({
         if (failoverNotice) w.failover = failoverNotice;
         w.checks.push(isRemote ? 'remote-cli-done' : 'local-cli-done');
         w.logs.push(`[done] Completed on ${computerName} (${folder}) in ${elapsedSec}s${w.usage ? ` · in=${w.usage.inputTokens} out=${w.usage.outputTokens} tok` : ''}`);
+        const outTaint = normalizeWorkerTaint(
+          w.taint,
+          typeof w.output === 'string' && (w.output.includes('[UNTRUSTED_TAINT:') || w.output.includes('<|te_untrusted_data'))
+            ? { tainted: true, untrustedSources: [`worker:${wid}`] }
+            : null,
+        );
+        if (outTaint.tainted) w.taint = outTaint;
         w.receipt = {
           ...buildContractReceipt({
             id: `fc_${wid}`,
@@ -1393,6 +1578,7 @@ export function createWorkerRunner({
           computerName,
           folder,
           usage: w.usage,
+          ...(outTaint.tainted ? { taint: outTaint } : {}),
         };
       } else {
         w.status = 'failed';
@@ -1482,20 +1668,24 @@ export function createWorkerRunner({
       const model = modelOverride || resolveModel(provider, matchesRequested ? (wait?.modelId || resolvedModel.id) : null);
       const modelEffort = effectiveEffort(model, matchesRequested ? (wait?.effort ?? effort) : null);
       const modelSpeedTier = effectiveSpeedTier(model, matchesRequested ? (wait?.speedTier ?? speedTier) : null);
-      const cliModelId = provider === 'ollama' ? (teloginsStore.getByoLocalModel() || model.id) : launchModelId(model, modelEffort);
+      const cliModelId = provider === 'ollama' ? (resolvedLocalGpu?.model || teloginsStore.getByoLocalModel() || model.id) : launchModelId(model, modelEffort);
       if (provider === 'claude') {
-        const pin = previousWorker?.cliSession?.accountId || (!from && matchesRequested ? accountId : null);
+        // Pin to the saved conversation's account only when that conversation is still resumable.
+        const pin = !from && matchesRequested
+          ? (savedSession?.provider === provider ? savedSession.accountId : accountId)
+          : null;
         const selection = teloginsStore.pickCliAccount(provider, pin, computerId, {
+          allowedAccountIds: workspaceAllowedIds(),
           model:cliModelId, affinityId:picked.account?.id, excludeIds:[...triedAccountIds],
           probeUnknown:Boolean(wait && from === wait && Date.parse(wait.retryAt) <= Date.now()),
         });
         if (selection.modelUnavailable || (selection.known && !selection.account) || (pin && !selection.account)) {
-          return finalizeWorker({ok:false, error:'No enabled Claude subscription is available for this model.'});
+          return finalizeWorker({ok:false, error:`No enabled ${instanceProviders[provider].name} subscription is available for ${model.label}.`});
         }
         picked = {...picked, account:selection.account};
       }
       const cliEffort = model.effortInModelId ? undefined : (modelEffort || undefined);
-      let attemptPrompt = previousWorker && !queuedWorker ? recoveryPrompt(objective) : objective;
+      let attemptPrompt = previousWorker && !queuedWorker ? recoveryPrompt(objective, pauseOfWorker) : objective;
       Object.assign(w, { provider, model: model.id, modelLabel: model.label, effort: modelEffort });
       const attemptFailover = from ? failoverRoute(from, picked) : null;
       if (from) {
@@ -1524,12 +1714,28 @@ export function createWorkerRunner({
       if (!priorThread) delete w.cliSession;
       Object.assign(w.restartDispatch.body, { provider, model: model.id, effort: modelEffort,
         speedTier: modelSpeedTier, accountId: cliAccount?.id || null });
-      const workerCap = typeof buildWorkerCapabilities === 'function'
-        ? (buildWorkerCapabilities({ lead, workerId: wid, provider, cwd, mode, localCli: !isRemote }) || {})
-        : {};
+      const workerCap = (() => {
+        if (typeof buildWorkerCapabilities !== 'function') return {};
+        return buildWorkerCapabilities({ lead, workerId: wid, provider, cwd, mode, localCli: !isRemote }) || {};
+      })();
+      if (isMicroVmWs) {
+        if (!workerCap.portalFence?.allowedRoot || !workerCap.portalFence?.required) {
+          return finalizeWorker({
+            ok: false,
+            error: 'MicroVM (LUKS2) workspace requires a mandatory Linux bubblewrap portal fence on the empty agent sandbox stub.',
+          });
+        }
+        if (!findBwrapBinary(bwrapEnv || process.env)) {
+          return finalizeWorker({
+            ok: false,
+            error: `Linux bubblewrap (bwrap) containment unavailable (${MICROVM_FENCE_REQUIRED_ERROR}).`,
+          });
+        }
+      }
       const reachWords = workerPromptSuffix(lead, w) || '';
       const driver = createCliDriver(provider, {
         ...(!isRemote && typeof resolveCliCommand === 'function' && resolveCliCommand(provider) ? { command: resolveCliCommand(provider) } : {}),
+        ...(bwrapEnv ? { env: bwrapEnv } : {}),
         onSpawn(proc) {
           trackWorkerProcess(wid, entry, proc);
           trackCli(wid)(proc);
@@ -1544,17 +1750,28 @@ export function createWorkerRunner({
         delegationEnv: workerCap.env,
         disableSubagents: Boolean(workerCap.disableSubagents || leadFleet.mode === 'off' || w.leafReach === true),
         isolatedKnowledge: Boolean(workerCap.isolatedKnowledge),
+        strictMcpConfig: Boolean(workerCap.strictMcpConfig || isMicroVmWs),
         extraStripEnv: workerCap.extraStripEnv,
         portalFence: workerCap.portalFence,
+        openShell: workerCap.openShell || null,
         mode,
         model: cliModelId,
         effort: cliEffort,
         speedTier: modelSpeedTier,
         byoLocalUrl,
+        priority: 'fleet',
+        ...(provider === 'ollama' ? {
+          promptAuth: !initialWorkerTaint.tainted,
+          promptAuthSession: (!initialWorkerTaint.tainted && typeof promptAuthManager?.getOrCreateLeadSession === 'function')
+            ? promptAuthManager.getOrCreateLeadSession(`worker:${wid}`)
+            : null,
+        } : {}),
         configDir: provider === 'antigravity' ? undefined : profileDir,
         accountHome: provider === 'antigravity' ? profileDir : undefined,
         actPermission,
-        ...(provider === 'claude' && reachWords.trim() ? { appendSystemPrompt: reachWords.trim() } : {}),
+        ...(provider === 'claude' && (reachWords.trim() || workerCap.openShellPromptHint)
+          ? { appendSystemPrompt: [reachWords.trim(), workerCap.openShellPromptHint].filter(Boolean).join('\n\n') }
+          : {}),
         // Keep agy's internal print-timeout 30s past entry.deadline so worker time_limit handling wins cleanly.
         printTimeoutSec: turnTimeoutSec === 0 ? 0 : Math.max(60, turnTimeoutSec + 30),
         remote: isRemote ? { sshTarget: remoteTarget, sshCommand: getSshCommand() } : undefined,
@@ -1605,7 +1822,7 @@ export function createWorkerRunner({
       function subscriptionStillEligible() {
         if (!driverSpec?.bin) return true;
         const probeUnknown = Boolean(wait && from === wait && Date.parse(wait.retryAt) <= Date.now());
-        const current = teloginsStore.pickCliAccount(provider, cliAccount?.id || null, computerId, { probeUnknown, model:cliModelId });
+        const current = teloginsStore.pickCliAccount(provider, cliAccount?.id || null, computerId, { allowedAccountIds: workspaceAllowedIds(), probeUnknown, model:cliModelId });
         return cliAccount
           ? current.account?.id === cliAccount.id && current.account.profileDir === cliAccount.profileDir
           : !current.known;
@@ -1638,9 +1855,9 @@ export function createWorkerRunner({
           const stop = () => finalizeWorker({ok:false, error:info.reason + ' on ' + signInLabel + '.'});
           prepareRetry().then(ready => {
             if (!ready) return;
-            if (!matched || accountId || usedTool || streamedText || previousWorker?.cliSession) return stop();
+            if (!matched || accountId || usedTool || streamedText || savedSession) return stop();
             triedAccountIds.add(cliAccount.id);
-            const next = teloginsStore.pickCliAccount(provider, null, computerId, {model:cliModelId, excludeIds:[...triedAccountIds]});
+            const next = teloginsStore.pickCliAccount(provider, null, computerId, {allowedAccountIds:workspaceAllowedIds(), model:cliModelId, excludeIds:[...triedAccountIds]});
             return next.account ? launchWorkerAttempt({...next, provider}, null, modelOverride) : stop();
           }).catch(err => finalizeWorker({ok:false, error:err.message}));
           return true;
@@ -1669,7 +1886,43 @@ export function createWorkerRunner({
         return true;
       }
 
+      function retryAgyModelNotOffered(event, usage) {
+        if (provider !== 'antigravity' || event.status === 'completed' || agyModelRetried || streamedText) return false;
+        const failure = agyModelNotOfferedFailure(event);
+        if (!failure) return false;
+        agyModelRetried = true;
+        addUsage(usage);
+        const notOffered = failure.kind === 'not-offered' && Boolean(cliAccount);
+        if (notOffered) {
+          teloginsStore.markModelCreditRequired(cliAccount, cliModelId, computerId, 3600_000);
+          triedAccountIds.add(cliAccount.id);
+        }
+        w.logs.push(notOffered
+          ? `[model] Antigravity account does not offer ${cliModelId}; retrying on an account that does.`
+          : '[model] Antigravity could not load its model list; retrying once.');
+        try {
+          store.appendEvent({ type: 'worker_agy_model_retry', leadId: lead.id, workerId: wid, kind: failure.kind,
+            model: cliModelId, fromAccountId: cliAccount?.id || null });
+        } catch {}
+        prepareRetry().then(async (ready) => {
+          if (!ready || finished || entry.cancelled || isClosing()) return;
+          if (!notOffered) await new Promise((resolve) => setTimeout(resolve, 3000));
+          if (finished || entry.cancelled || isClosing()) return;
+          const next = teloginsStore.pickCliAccount(provider, notOffered ? null : (cliAccount?.id ?? null), computerId, {
+            allowedAccountIds: workspaceAllowedIds(), model: cliModelId, excludeIds: notOffered ? [...triedAccountIds] : [],
+          });
+          if (!next.account && (cliAccount || next.known)) {
+            cleanupDriver().catch(() => {});
+            finalizeWorker({ ok: false, error: failure.reason });
+            return;
+          }
+          await launchWorkerAttempt({ ...next, provider });
+        }).catch((err) => finalizeWorker({ ok: false, error: err.message }));
+        return true;
+      }
+
       function retryCodexFailure(event, usage) {
+        if (retryAgyModelNotOffered(event, usage)) return true;
         if ((provider !== 'codex' && provider !== 'antigravity') || event.status === 'completed') return false;
         const failure = provider === 'codex'
           ? (codexFailure(event) || codexFailure(lastCodexError))
@@ -1700,7 +1953,7 @@ export function createWorkerRunner({
       }
 
       function retryWorkerProviderError(event, usage) {
-        if (provider !== 'antigravity' || event.status === 'completed' || w.providerErrorRetried) return false;
+        if (event.status === 'completed' || w.providerErrorRetried) return false;
         const activeThread = w.cliSession?.threadId || priorThread || null;
         const corrupted = activeThread ? corruptedSessionFailure(provider, event) : null;
         const transient = !corrupted ? transientProviderFailure(provider, event) : null;
@@ -1708,10 +1961,15 @@ export function createWorkerRunner({
         w.providerErrorRetried = true;
         addUsage(usage);
         const reason = (corrupted || transient).reason;
+        const provLabel = provider === 'antigravity' ? 'Antigravity'
+          : provider === 'claude' ? 'Claude Code'
+          : provider === 'codex' ? 'Codex'
+          : provider === 'grok' ? 'Grok'
+          : provider;
         w.logs.push(
           corrupted
-            ? `[live-cli] Antigravity reported a corrupted tool-call session (${reason}); retrying in a fresh session.`
-            : `[live-cli] Antigravity returned a temporary backend error (${reason}); continuing worker.`
+            ? `[live-cli] ${provLabel} reported a corrupted or missing session (${reason}); retrying in a fresh session.`
+            : `[live-cli] ${provLabel} returned a temporary backend error (${reason}); continuing worker.`
         );
         prepareRetry().then(async (ready) => {
           if (!ready || finished || entry.cancelled || isClosing()) return;

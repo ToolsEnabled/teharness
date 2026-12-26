@@ -161,12 +161,12 @@ test('Settings is durable on acknowledgement and refuses an unwritable change as
     fs.mkdirSync(file);
     try {
       const denied = await set({ turnTimeoutSec: 999, actPermission: 'full', offloadPolicy: 'local-only',
-        autoManageLeads: !before.autoManageLeads, activeLeadId: other.id });
+        activeLeadId: other.id });
       assert.equal(denied.status, 503);
       assert.equal((await select()).status, 503);
       const after = await state();
       assert.equal(after.selectionReceipt, before.selectionReceipt);
-      for (const key of ['turnTimeoutSec', 'actPermission', 'autoManageLeads', 'activeLeadId', 'teciApiEnabled', 'board']) {
+      for (const key of ['turnTimeoutSec', 'actPermission', 'activeLeadId', 'teciApiEnabled', 'board']) {
         assert.deepEqual(after[key], before[key], key);
       }
       assert.equal(after.offloadPolicy.mode, before.offloadPolicy.mode);
@@ -409,11 +409,9 @@ test('a retry keeps its actual recipient after automatic routing is switched off
     const unavailable = await post(hub.url, '/api/telogins', { action: 'toggle', id: 'acc-antigravity-local', enabled: false });
     assert.equal(unavailable.status, 200);
     const path = '/api/leads/' + requested + '/message';
-    const body = { requestId: 'managed-retry', text: 'managed retry across route change', allowAutoRoute: true };
-    assert.equal((await post(hub.url, '/api/settings', { autoManageLeads: true })).status, 200);
+    const body = { requestId: 'managed-retry', text: 'direct retry stays idempotent', allowAutoRoute: true };
     const first = await post(hub.url, path, body).then(r => r.json());
-    assert.notEqual(first.leadId, requested);
-    assert.equal((await post(hub.url, '/api/settings', { autoManageLeads: false })).status, 200);
+    assert.equal(first.leadId, requested);
     const retry = await post(hub.url, path, body).then(r => r.json());
     assert.equal(retry.replayed, true);
     assert.equal(retry.leadId, first.leadId);
@@ -508,7 +506,7 @@ test('Doctor and harness activity stay bounded while user and legacy Board notes
       assert.equal(wake.status, 200);
       await wake.arrayBuffer();
       if (i < 35) {
-        const mode = await post(hub.url, '/api/settings', { autoManageLeads: Boolean(i % 2) });
+        const mode = await post(hub.url, '/api/settings', { microVmMode: Boolean(i % 2) });
         assert.equal(mode.status, 200);
         await mode.arrayBuffer();
       }

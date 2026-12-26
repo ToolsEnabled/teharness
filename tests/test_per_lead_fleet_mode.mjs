@@ -237,7 +237,7 @@ test('simultaneous leads run isolated Off, Native, Twin, Standard, and Max-Ship 
     throw new Error(`Timed out waiting for ${label}`);
   };
 
-  assert.equal((await api('/api/state')).json.fleetMode, 'normal');
+  assert.equal((await api('/api/state')).json.fleetMode, 'native');
 
   // Spawn 5 leads with distinct modes on the SAME hub:
   const offRes = await api('/api/leads', 'POST', { name: 'Lead Off', provider: 'claude', workspace: stateDir, parallelism: 'off' });
@@ -256,12 +256,12 @@ test('simultaneous leads run isolated Off, Native, Twin, Standard, and Max-Ship 
   const defId = defRes.json.lead.id;
 
   const st1 = (await api('/api/state')).json;
-  assert.equal(st1.fleetMode, 'normal', 'creating per-lead modes never mutates hub default');
+  assert.equal(st1.fleetMode, 'native', 'creating per-lead modes never mutates hub default');
   assert.equal(st1.leads.find((l) => l.id === offId).parallelism, 'off');
   assert.equal(st1.leads.find((l) => l.id === natId).parallelism, 'native');
   assert.equal(st1.leads.find((l) => l.id === maxId).parallelism, 'max');
   assert.equal(st1.leads.find((l) => l.id === twinId).parallelism, 'twin');
-  assert.equal(st1.leads.find((l) => l.id === defId).parallelism, 'normal');
+  assert.equal(st1.leads.find((l) => l.id === defId).parallelism, 'native');
 
   // Invalid Fleet mode / cap combinations rejected cleanly on PATCH /api/leads/:id
   assert.equal((await api(`/api/leads/${offId}`, 'PATCH', { parallelism: 'not-a-mode' })).status, 400);
@@ -358,7 +358,7 @@ test('simultaneous leads run isolated Off, Native, Twin, Standard, and Max-Ship 
   assert.equal(capPatch.status, 200);
   assert.equal(capPatch.json.lead.parallelism, 'max');
   assert.equal(capPatch.json.lead.fleetCustomLimit, 6);
-  assert.equal(capPatch.json.state.fleetMode, 'normal', 'hub default unchanged');
+  assert.equal(capPatch.json.state.fleetMode, 'native', 'hub default unchanged');
   assert.equal(capPatch.json.state.fleetCustomLimit, null, 'hub default custom cap unchanged');
   assert.equal(capPatch.json.state.leads.find((l) => l.id === offId).parallelism, 'off', 'Lead Off unchanged');
 
@@ -404,8 +404,7 @@ test('simultaneous leads run isolated Off, Native, Twin, Standard, and Max-Ship 
   assert.equal(reloaded.leads.find((l) => l.id === forkId).fleetCustomLimit, 6);
 });
 
-test('TUI and Web Fleet selectors target the active lead independently and support /fleet default <mode>', async () => {
-  // TUI verification
+test('the TUI Fleet selector targets the active lead and supports /fleet default <mode>', async () => {
   const tuiCalls = [];
   const tui = loadTui({
     fetch: async (url, init = {}) => {
@@ -440,54 +439,6 @@ test('TUI and Web Fleet selectors target the active lead independently and suppo
     { method: 'PATCH', pathname: '/api/leads/lead-a', body: { parallelism: 'max', fleetCustomLimit: null } },
     { method: 'PATCH', pathname: '/api/leads/lead-b', body: { parallelism: 'twin', fleetCustomLimit: null } },
     { method: 'POST', pathname: '/api/settings', body: { fleetMode: 'off', fleetCustomLimit: null } },
-    { method: 'PATCH', pathname: '/api/leads/lead-b', body: { fleetModePinned: false } },
-  ]);
-
-  // Web UI verification
-  const webCalls = [];
-  const webState = {
-    fleetMode: 'normal',
-    fleetCustomLimit: null,
-    parallelismLevels: { off: 0, native: 1, normal: null, extra: null, max: null, twin: null },
-    activeLeadId: 'lead-a',
-    leads: [
-      { id: 'lead-a', name: 'Lead A', parallelism: 'off', fleetMode: 'off', fleetCustomLimit: null, fleetModePinned: true },
-      { id: 'lead-b', name: 'Lead B', parallelism: 'max', fleetMode: 'max', fleetCustomLimit: 6, fleetModePinned: true },
-    ],
-  };
-  const web = loadFunctions('web/app.js', [
-    'resolveParallelismId', 'getParallelismCap', 'getLeadFleetMode', 'getLeadFleetCustomLimit',
-    'getParallelismLabel', 'setFleetSelection', 'stepFleetSelection',
-  ], {
-    state: webState,
-    DEFAULT_PARALLELISM_CAPS: { off: 0, native: 1, normal: null, extra: null, max: null, twin: null },
-    PARALLELISM_LEVELS: [['off', 'Off'], ['native', 'Native'], ['normal', 'Standard'], ['extra', 'Efficient-Fast'], ['max', 'Max-Ship'], ['twin', 'Twin']],
-    PARALLELISM_IDS: ['off', 'native', 'normal', 'extra', 'max', 'twin'],
-    PARALLELISM_ALIASES: { off: 'off', native: 'native', normal: 'normal', standard: 'normal', extra: 'extra', max: 'max', 'max-ship': 'max', twin: 'twin' },
-    activeLead: () => webState.leads.find((l) => l.id === webState.activeLeadId) || null,
-    showToast: () => {},
-    api: async (pathname, method = 'GET', body = null) => {
-      webCalls.push({ method, pathname, body });
-      return { ok: true };
-    },
-  });
-
-  assert.equal(web.getLeadFleetMode(webState.leads[0]), 'off');
-  assert.equal(web.getLeadFleetMode(webState.leads[1]), 'max');
-  assert.equal(web.getParallelismLabel('max', web.getLeadFleetCustomLimit(webState.leads[1])), '6f');
-  assert.equal(web.getParallelismLabel('off', web.getLeadFleetCustomLimit(webState.leads[0])), 'Off');
-
-  web.setFleetSelection('max');
-  webState.activeLeadId = 'lead-b';
-  web.setFleetSelection('4f');
-  web.setFleetSelection('default twin');
-  web.setFleetSelection('default');
-  await new Promise((r) => setTimeout(r, 10));
-
-  assert.deepEqual(JSON.parse(JSON.stringify(webCalls)), [
-    { method: 'PATCH', pathname: '/api/leads/lead-a', body: { parallelism: 'max', fleetCustomLimit: null } },
-    { method: 'PATCH', pathname: '/api/leads/lead-b', body: { parallelism: 'max', fleetCustomLimit: 4 } },
-    { method: 'POST', pathname: '/api/settings', body: { fleetMode: 'twin', fleetCustomLimit: null } },
     { method: 'PATCH', pathname: '/api/leads/lead-b', body: { fleetModePinned: false } },
   ]);
 });

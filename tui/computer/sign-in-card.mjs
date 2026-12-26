@@ -8,51 +8,97 @@ import { spawn } from 'node:child_process';
 import { findChrome } from '../../server/vendor/connectors/tevault/src/browser-chrome.js';
 
 const [runtime, profile] = process.argv.slice(2);
+// --cdp-url/--target-id: the card's own tab in the workspace's saved browser VM. The driver uses only that
+// tab and never closes the browser, which other cards share.
+const argValue = flag => { const i = process.argv.indexOf(flag); return i > 1 ? String(process.argv[i + 1] || '').trim() : ''; };
+const cdpHttpUrl = argValue('--cdp-url');
+const fixedTargetId = argValue('--target-id');
 const request = JSON.parse(fs.readFileSync(path.join(runtime, 'request.json')));
 if (request.assisted !== true) throw Error('This card does not support assisted sign-in');
 const origin = new URL(request.url).origin;
-const browser = spawn(findChrome().binary, [
-  '--remote-debugging-pipe', '--password-store=basic', '--no-first-run', '--no-default-browser-check',
-  '--disable-sync', '--disable-background-networking', '--disable-session-crashed-bubble',
-  '--user-data-dir=' + profile, '--new-window', 'about:blank',
-], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
-fs.writeFileSync(path.join(runtime, 'sign-in.pid'), String(browser.pid), { mode: 0o600 });
-browser.once('error', () => process.exit(1));
-browser.once('exit', code => {
-  fs.writeFileSync(path.join(runtime, 'browser-exited'), '', { mode: 0o600 });
-  process.exit(code ?? 1);
-});
-process.on('exit', () => { try { browser.kill(); } catch {} });
+let sendPayload = null;
+let browserPid = process.pid;
+if (cdpHttpUrl) {
+  const parsedHttp = new URL(cdpHttpUrl);
+  if (parsedHttp.hostname !== '127.0.0.1' || !/^[A-F0-9]{32}$/i.test(fixedTargetId)) throw Error('Invalid saved browser target');
+  const version = await (await fetch(cdpHttpUrl.replace(/\/+$/, '') + '/json/version', { signal: AbortSignal.timeout(10000) })).json();
+  const wsUrl = new URL(String(version?.webSocketDebuggerUrl || ''));
+  wsUrl.hostname = parsedHttp.hostname;
+  wsUrl.port = parsedHttp.port;
+  const ws = new WebSocket(wsUrl.href);
+  await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(Error('Saved browser connection timed out')), 10000);
+    ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, { once: true });
+    ws.addEventListener('error', () => { clearTimeout(t); reject(Error('Saved browser connection failed')); }, { once: true });
+  });
+  ws.addEventListener('message', ev => { try { dispatch(JSON.parse(String(ev.data || ''))); } catch {} });
+  ws.addEventListener('close', () => {
+    try { fs.writeFileSync(path.join(runtime, 'browser-exited'), '', { mode: 0o600 }); } catch {}
+    process.exit(0);
+  });
+  process.on('exit', () => { try { ws.close(); } catch {} });
+  sendPayload = payload => ws.send(JSON.stringify(payload));
+} else {
+  const browser = spawn(findChrome().binary, [
+    '--remote-debugging-pipe', '--password-store=basic', '--no-first-run', '--no-default-browser-check',
+    '--disable-sync', '--disable-background-networking', '--disable-session-crashed-bubble',
+    '--user-data-dir=' + profile, '--new-window', 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+  browserPid = browser.pid;
+  browser.once('error', () => process.exit(1));
+  browser.once('exit', code => {
+    fs.writeFileSync(path.join(runtime, 'browser-exited'), '', { mode: 0o600 });
+    process.exit(code ?? 1);
+  });
+  process.on('exit', () => { try { browser.kill(); } catch {} });
+  let fragment = '';
+  browser.stdio[4].setEncoding('utf8');
+  browser.stdio[4].on('data', bytes => {
+    fragment += bytes;
+    for (let i; (i = fragment.indexOf('\0')) >= 0;) {
+      const raw = fragment.slice(0, i);
+      fragment = fragment.slice(i + 1);
+      if (!raw) continue;
+      let msg;
+      try { msg = JSON.parse(raw); } catch { continue; }
+      dispatch(msg);
+    }
+  });
+  sendPayload = payload => browser.stdio[3].write(JSON.stringify(payload) + '\0');
+}
+fs.writeFileSync(path.join(runtime, 'sign-in.pid'), String(browserPid), { mode: 0o600 });
 
 let sequence = 0;
 const pending = new Map();
-let fragment = '';
-browser.stdio[4].setEncoding('utf8');
-browser.stdio[4].on('data', bytes => {
-  fragment += bytes;
-  for (let i; (i = fragment.indexOf('\0')) >= 0;) {
-    const msg = JSON.parse(fragment.slice(0, i));
-    fragment = fragment.slice(i + 1);
-    pending.get(msg.id)?.(msg);
-  }
-});
-function command(method, params = {}, sessionId) {
+const promotedSessions = new Map();
+let promotedCdpHandler = null;
+function dispatch(msg) {
+  if (promotedCdpHandler) promotedCdpHandler(msg);
+  else pending.get(msg.id)?.(msg);
+}
+function command(method, params = {}, sessionId, timeoutMs = 5000) {
   const id = ++sequence;
   return new Promise((resolve, reject) => {
     const finish = msg => {
       clearTimeout(timer);
       pending.delete(id);
-      if (msg.error) reject(Error('Browser operation unavailable: ' + method));
-      else resolve(msg.result);
+      if (msg.error) {
+        const detail = typeof msg.error === 'object' && msg.error.message ? `: ${msg.error.message}` : '';
+        reject(Error('Browser operation unavailable: ' + method + detail));
+      } else {
+        resolve(msg.result);
+      }
     };
-    const timer = setTimeout(() => finish({ error: true }), method === 'Target.getTargets' ? 15000 : 5000);
+    const timer = setTimeout(() => finish({ error: { message: 'timeout' } }), method === 'Target.getTargets' ? 15000 : timeoutMs);
     pending.set(id, finish);
-    browser.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + '\0');
+    const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
+    sendPayload(payload);
   });
 }
 
 const targets = (await command('Target.getTargets')).targetInfos;
-const target = targets.find(t => t.type === 'page' && t.url === 'about:blank');
+const target = fixedTargetId ? targets.find(t => t.type === 'page' && t.targetId === fixedTargetId)
+  : targets.find(t => t.type === 'page' && t.url === 'about:blank');
 if (!target) throw Error('Sign-in tab did not open');
 const { sessionId } = await command('Target.attachToTarget', { targetId: target.targetId, flatten: true });
 const send = (method, params) => command(method, params, sessionId);
@@ -61,7 +107,7 @@ await send('Page.navigate', { url: request.url });
 
 // Runs in an isolated JS world of this card's original top-level tab. URL, form,
 // and submit target are checked again at the moment of every credential operation.
-async function interact(expectedOrigin, expectedAccount, action, value) {
+async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigin) {
   if (!window.isSecureContext || window !== window.top)
     return { state: 'unavailable' };
   if (document.readyState === 'loading') return { state: 'loading' };
@@ -111,15 +157,27 @@ async function interact(expectedOrigin, expectedAccount, action, value) {
     return { state: 'challenge' };
   if (passkeyPrompt && !passwords.length && !interactiveChallenge)
     return { state: 'passkey', hasTrigger: passkeyButtons.length > 0 };
+  const validSsoPage = !onSite && location.protocol === 'https:' && !location.port && Boolean(location.hostname);
+  const ssoOriginMatches = Boolean(validSsoPage && ssoOrigin && sameSiteOrigin(location.origin, ssoOrigin));
   if (!onSite) {
     if (challengeSignal) return { state: 'challenge' };
-    return hasPasskeyScreen ? { state: 'passkey', hasTrigger: passkeyButtons.length > 0 } : { state: 'unverified' };
+    if (hasPasskeyScreen && !passwords.length) return { state: 'passkey', hasTrigger: passkeyButtons.length > 0 };
+    if (!validSsoPage) return { state: 'unverified' };
+    if (['username', 'password', 'submit'].includes(action) && !ssoOriginMatches) {
+      return { state: 'unverified' };
+    }
   }
+  const formOrigin = onSite ? expectedOrigin : location.origin;
   if (/\/(?:reset|recover|forgot|signup|sign-up|register|changepassword|password\/new)(?:[/.]|$)/i.test(location.pathname) ||
       inputs.some(e => e.autocomplete === 'new-password'))
     return challengeSignal ? { state: 'challenge' } : { state: 'unverified' };
 
-  if (!authRoute && !passwords.length && !challengeSignal) {
+  if (onSite && authRoute && !passwords.length && !challengeSignal && expectedAccount &&
+      /\b(?:have\s+successfully\s+logged\s+in|log\s*in\s+successful|successfully\s+authenticated)\b/i.test(text) &&
+      text.toLowerCase().includes(expectedAccount.toLowerCase())) {
+    return { state: 'signed_in', account: expectedAccount, url: address };
+  }
+  if (onSite && !authRoute && !passwords.length && !challengeSignal) {
     if (expectedOrigin === 'https://dash.cloudflare.com') {
       // This endpoint authenticates the browser's current session. Read only
       // the principal, in this isolated world, independently of dashboard HTML.
@@ -225,7 +283,7 @@ async function interact(expectedOrigin, expectedAccount, action, value) {
     try { target = new URL(rawAction, document.baseURI || location.href); } catch { continue; }
     const method = (button?.getAttribute('formmethod') || form.getAttribute?.('method') || (typeof form.method === 'string' ? form.method : '') || 'post').toLowerCase();
     const formTarget = button?.getAttribute('formtarget') || form.getAttribute?.('target') || (typeof form.target === 'string' ? form.target : '') || '';
-    if (!sameSiteOrigin(target.origin, expectedOrigin) || target.username || target.password ||
+    if (!sameSiteOrigin(target.origin, formOrigin) || target.username || target.password ||
         nonLoginActionPath.test(target.pathname)) continue;
     const badFormAction = allSubmitControls.some(e => {
       if (e.form !== form) return false;
@@ -233,7 +291,7 @@ async function interact(expectedOrigin, expectedAccount, action, value) {
       if (!fa) return false;
       try {
         const u = new URL(fa, document.baseURI || location.href);
-        return !sameSiteOrigin(u.origin, expectedOrigin) || Boolean(u.username || u.password) || nonLoginActionPath.test(u.pathname);
+        return !sameSiteOrigin(u.origin, formOrigin) || Boolean(u.username || u.password) || nonLoginActionPath.test(u.pathname);
       } catch { return true; }
     });
     if (badFormAction) continue;
@@ -294,9 +352,14 @@ async function interact(expectedOrigin, expectedAccount, action, value) {
       usernameMatches: Boolean(username && expectedAccount && (username.value || '').trim().toLowerCase() === expectedAccount.toLowerCase()),
       canSubmit: Boolean(canSubmit),
     };
+    if (!onSite) {
+      if (challengeSignal) return { state: 'challenge', ...fieldInfo };
+      return { state: 'sso_login_required', ssoSite: location.hostname.toLowerCase(), ssoOrigin: location.origin, ...fieldInfo };
+    }
     return challengeSignal ? { state: 'challenge', ...fieldInfo } : { state: 'login_required', ...fieldInfo };
   }
   if (challengeSignal) return { state: 'challenge' };
+  if (!onSite) return { state: 'unverified' };
   if (action === 'enter' && !authRoute && !passwords.length) {
     const links = [...document.querySelectorAll('a[href]')].filter(el => {
       if (!visible(el) || !/^(?:sign in|log in|login)$/i.test(el.innerText.trim())) return false;
@@ -319,11 +382,57 @@ async function interact(expectedOrigin, expectedAccount, action, value) {
     accountInChrome: shown.some(el => el.closest('header,nav,aside,[role="navigation"],[role="banner"],[data-sidebar]')) };
 }
 let holder = null;
+let promoted = false;
 async function operation(op) {
   if (op.action === 'close' && fs.existsSync(path.join(runtime, 'closed'))) {
+    if (cdpHttpUrl) {
+      setTimeout(() => process.exit(0), 50);
+      return { state: 'closing' };
+    }
     await command('Browser.close');
     return { state: 'closing' };
   }
+  if (op.action === 'promote_form') {
+    const promoteFile = path.join(runtime, 'promote-form.json');
+    if (promoted || !fs.existsSync(promoteFile)) return { state: 'unavailable' };
+    let targetUrl = '';
+    try {
+      const parsedReq = JSON.parse(fs.readFileSync(promoteFile, 'utf8'));
+      const u = new URL(String(parsedReq?.url || '').trim());
+      if (u.protocol !== 'https:' || !u.hostname || u.username || u.password || /[ -]/.test(u.href)) {
+        return { state: 'unavailable' };
+      }
+      targetUrl = u.href;
+    } catch {
+      return { state: 'unavailable' };
+    }
+    promoted = true;
+    holder = null;
+    try { fs.unlinkSync(promoteFile); } catch {}
+    // Permanently shut down sign-in.sock before opening form.sock so no credential
+    // fill operations can ever execute after one-way promotion to form mode.
+    try { service.close(); } catch {}
+    try { fs.unlinkSync(socketPath); } catch {}
+    fs.writeFileSync(path.join(runtime, 'form.pid'), String(browserPid), { mode: 0o600 });
+    const { createCdpMessageHandler, startFormSocketService } = await import('./form-card.mjs');
+    promotedCdpHandler = createCdpMessageHandler({ pending, sessions: promotedSessions, command });
+    promotedSessions.set(sessionId, {
+      sessionId,
+      targetId: target.targetId,
+      type: 'page',
+      url: targetUrl,
+      title: '',
+      parentSessionId: null,
+    });
+    await command('Runtime.enable', {}, sessionId, 10000);
+    await command('DOM.enable', {}, sessionId, 10000);
+    await command('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId, 10000);
+    await command('Page.navigate', { url: targetUrl }, sessionId, 15000);
+    await new Promise(resolve => setTimeout(resolve, 600));
+    await startFormSocketService({ runtime, command, sessions: promotedSessions, mainSessionId: sessionId, keepBrowser: Boolean(cdpHttpUrl) });
+    return { state: 'promoted', url: targetUrl };
+  }
+  if (promoted) return { state: 'unavailable' };
   if (op.action === 'claim') {
     if (holder && Date.now() < holder.until) return { state: 'busy' };
     holder = { token: randomUUID(), until: Date.now() + 45000 };
@@ -342,9 +451,11 @@ async function operation(op) {
       (op.value && (typeof op.value !== 'string' || op.value.length > 2048))) return { state: 'unverified' };
   const { frameTree } = await send('Page.getFrameTree');
   const { executionContextId } = await send('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'TEHarness sign-in' });
+  const rawSsoOrigin = typeof op.ssoOrigin === 'string' ? op.ssoOrigin.trim() : '';
+  const safeSsoOrigin = /^https:\/\/[a-z0-9.-]+$/i.test(rawSsoOrigin) ? rawSsoOrigin : '';
   const { result, exceptionDetails } = await send('Runtime.callFunctionOn', {
     executionContextId, functionDeclaration: interact.toString(), returnByValue: true, awaitPromise: true,
-    arguments: [origin, op.account || '', op.action, op.value || ''].map(value => ({ value })),
+    arguments: [origin, op.account || '', op.action, op.value || '', safeSsoOrigin].map(value => ({ value })),
   });
   if (exceptionDetails || !result?.value) throw Error('Page unavailable');
   return result.value;
@@ -353,7 +464,7 @@ async function operation(op) {
 const socketPath = path.join(runtime, 'sign-in.sock');
 const service = net.createServer(conn => {
   let line = '';
-  conn.setEncoding('utf8').setTimeout(12000, () => conn.destroy());
+  conn.setEncoding('utf8').setTimeout(25000, () => conn.destroy());
   conn.on('error', () => {});
   conn.on('data', data => {
     line += data;

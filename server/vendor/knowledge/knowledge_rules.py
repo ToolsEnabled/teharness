@@ -416,7 +416,7 @@ def first_run_card():
         "and entries in your prompt. Workers receive their task's rules verbatim from their lead.\n"
         "3. Before storage, credential, publishing, payment, laptop or account-routing actions, call "
         "action_query with the intended action. A hold means change the action.\n"
-        "4. Rules are Knowledge entries (kind rule, citing owner capture/date/session provenance or a clean owner quote). File project rules in their project brief, "
+        "4. Rules are Knowledge entries (kind rule, citing the owner's date with a session or source). File project rules in their project brief, "
         "reserving global for short permanent universal rules; move misplaced global rules with "
         "project_reorganize(op=move, slug=global, target=<project>). Curate briefs with set_state, supersede/retire "
         "(history is preserved), and reorganize (create, merge, split, move, archive). Review other leads' changes.\n"

@@ -592,7 +592,6 @@ test('MENU-AUDIT fixes: settings ordering, symmetric local-only, unpin last side
         execMode: 'live-cli',
         turnTimeoutSec: 240,
         actPermission: 'full',
-        autoManageLeads: true,
         offloadPolicy: 'frontier-only',
       }),
     });
@@ -601,7 +600,7 @@ test('MENU-AUDIT fixes: settings ordering, symmetric local-only, unpin last side
     assert.equal(setJson.state.execMode, 'live-cli');
     assert.equal(setJson.state.turnTimeoutSec, 240);
     assert.equal(setJson.state.actPermission, 'full');
-    assert.equal(setJson.state.autoManageLeads, true);
+    assert.equal(setJson.state.autoManageLeads, undefined);
     assert.equal(setJson.state.offloadPolicy.mode, 'frontier-only');
     assert.equal(setJson.state.teciApiEnabled, false, 'frontier-only must symmetrically disable teciApiEnabled');
 
@@ -611,7 +610,7 @@ test('MENU-AUDIT fixes: settings ordering, symmetric local-only, unpin last side
     assert.equal(getSet.execMode, 'live-cli');
     assert.equal(getSet.turnTimeoutSec, 240);
     assert.equal(getSet.actPermission, 'full');
-    assert.equal(getSet.autoManageLeads, true);
+    assert.equal(getSet.autoManageLeads, undefined);
     assert.equal(getSet.offloadPolicy, 'frontier-only');
 
     // Symmetric local-only policy also disables teciApiEnabled
@@ -823,27 +822,23 @@ test('Manage for Me subscription fallback + CLI and API token tracking in state.
       afterApi.snap.savings.totalCliTokens + afterApi.snap.savings.totalApiTokens,
     );
 
-    // Force an unavailable subscription before checking transparent fallback.
+    // Verify retired autoManageLeads/allowAutoRoute never reroutes away from the addressed lead.
     const reset = await fetch(`${url}/api/settings`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ resetDemo: true, execMode: 'preview', autoManageLeads: true }),
     });
     assert.equal(reset.status, 200);
-    assert.equal(instance.teloginsStore.applyMutation({
-      action: 'toggle', id: 'acc-antigravity-local', enabled: false,
-    }).ok, true);
-    const autoRes = await (await fetch(`${url}/api/leads/lead-api/message`, {
+    const directRes = await (await fetch(`${url}/api/leads/lead-api/message`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text: 'Route me transparently', allowAutoRoute: true }),
+      body: JSON.stringify({ text: 'Stay on addressed lead', allowAutoRoute: true }),
     })).json();
-    assert.equal(autoRes.ok, true);
-    assert.equal(autoRes.autoRouted, true);
-    assert.ok(autoRes.autoRouteReason && autoRes.autoRouteReason.includes('Manage My Leads'));
-    assert.equal(autoRes.leadId, 'lead-dag');
-    assert.equal(autoRes.autoRoutedFrom, 'lead-api');
-    await waitForLeadReady(url, autoRes.leadId);
+    assert.equal(directRes.ok, true);
+    assert.equal(directRes.autoRouted, false);
+    assert.equal(directRes.leadId, 'lead-api');
+    assert.equal(directRes.autoRoutedFrom, null);
+    await waitForLeadReady(url, directRes.leadId);
   } finally {
     await instance.close();
     await apiMock.close();
@@ -851,7 +846,7 @@ test('Manage for Me subscription fallback + CLI and API token tracking in state.
   }
 });
 
-test('Manage for Me allowAutoRoute priority selection + CLI and API token tracking in state.savings & lead.tokensUsed', async () => {
+test('CLI and API token tracking in state.savings & lead.tokensUsed + retired autoManageLeads stays direct', async () => {
   const stateDir = makeTempDir('teharness-r18-tokens-');
   const apiMock = await startLoopbackMock(async (req, res) => {
     await readBody(req);
@@ -939,27 +934,23 @@ test('Manage for Me allowAutoRoute priority selection + CLI and API token tracki
       afterApi.snap.savings.totalCliTokens + afterApi.snap.savings.totalApiTokens,
     );
 
-    // Force an unavailable subscription before checking transparent fallback.
+    // Verify retired autoManageLeads/allowAutoRoute never reroutes away from the addressed lead.
     const reset = await fetch(`${url}/api/settings`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ resetDemo: true, execMode: 'preview', autoManageLeads: true }),
     });
     assert.equal(reset.status, 200);
-    assert.equal(instance.teloginsStore.applyMutation({
-      action: 'toggle', id: 'acc-antigravity-local', enabled: false,
-    }).ok, true);
-    const autoRes = await (await fetch(`${url}/api/leads/lead-api/message`, {
+    const directRes = await (await fetch(`${url}/api/leads/lead-api/message`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text: 'Route me transparently', allowAutoRoute: true }),
+      body: JSON.stringify({ text: 'Stay on addressed lead', allowAutoRoute: true }),
     })).json();
-    assert.equal(autoRes.ok, true);
-    assert.equal(autoRes.autoRouted, true);
-    assert.ok(autoRes.autoRouteReason && autoRes.autoRouteReason.includes('Manage My Leads'));
-    assert.equal(autoRes.leadId, 'lead-dag');
-    assert.equal(autoRes.autoRoutedFrom, 'lead-api');
-    await waitForLeadReady(url, autoRes.leadId);
+    assert.equal(directRes.ok, true);
+    assert.equal(directRes.autoRouted, false);
+    assert.equal(directRes.leadId, 'lead-api');
+    assert.equal(directRes.autoRoutedFrom, null);
+    await waitForLeadReady(url, directRes.leadId);
   } finally {
     await instance.close();
     await apiMock.close();

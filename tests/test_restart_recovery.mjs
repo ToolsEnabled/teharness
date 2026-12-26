@@ -136,7 +136,7 @@ test('one graceful restart retains partial text and the session, then drains the
   assert.equal(stopped.queue[0].attempt, 1);
   assert.equal(stopped.queue[1].id, queued.queueId);
   assert.equal(stopped.workers[0].status, 'interrupted');
-  assert.ok(readState(dir).board.some((entry) => entry.author === id && entry.tag === 'RESTART'));
+  assert.equal(readState(dir).board.some((entry) => entry.tag === 'RESTART'), false, 'the board says it once for all leads, when the hub is back');
 
   const resumed = await open(t, dir, { finish: true });
   const lead = await until(async () => {
@@ -182,7 +182,10 @@ test('rapid consecutive interruptions resume through doctor/hub restarts up to t
   const state = readState(dir);
   const lead = byId(state, id);
   assert.equal(lead.messages.filter((m) => m.text?.includes('Automatic retry has ended')).length, 1);
-  assert.equal(state.board.filter((entry) => entry.author === id && entry.text.includes('Automatic retry has ended')).length, 1);
+  assert.deepEqual(state.board.filter((entry) => entry.tag === 'RESTART').map((entry) => entry.text), [
+    'TEHarness restarted. Recovery fixture waits for a message.',
+    ...Array(3).fill('TEHarness restarted. Recovery fixture went on.'),
+  ]);
   assert.deepEqual(events(dir).filter((entry) => entry.type === 'turn_lost_on_restart' && entry.leadId === id)
     .map((entry) => [entry.attempt, entry.willResume]), [[0, true], [1, true], [2, true], [3, false]]);
 });

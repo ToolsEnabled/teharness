@@ -79,6 +79,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -91,7 +92,9 @@ if str(_RULES_DIR) not in sys.path:
     sys.path.insert(0, str(_RULES_DIR))
 import knowledge_rules
 
-VERSION = '1.9.5'
+VERSION = '1.9.9'
+# Commits between HEAD and origin's branch that an interrupted-checkout recovery inspects (each costs two Git reads).
+CHECKOUT_RECOVERY_CANDIDATES = 4096
 DEFAULT_STALE_AFTER = 900
 # Global rules are reserved for short, generally permanent universal rules injected every time; most rules belong in their project brief.
 GLOBAL_RULE_SOFT_LIMIT = 20
@@ -1848,6 +1851,140 @@ class Knowledge:
         read('update-ref', '-m', 'knowledge: finish interrupted fast-forward', 'HEAD', target, head)
         return True
 
+    def _recover_interrupted_checkout(self):
+        """Finish a fast-forward checkout that stopped after writing worktree files but before the index or branch moved.
+
+        Git updates the worktree, then the index, then the branch. Stopped between them (seen in production after
+        project_update had already pushed its commit), the clone keeps unstaged or staged copies of a commit that origin
+        published, so every later sync and update refused DIRTY_REPO. The recovery finds the earliest commit X on the
+        ancestry path from HEAD to origin's branch such that every path differing from HEAD, in the index or the
+        worktree, holds exactly X's bytes and mode in the worktree, and X's or HEAD's entry in the index. Every byte on
+        disk then already exists on origin, so moving index and branch to X loses nothing. A merge must have started at
+        HEAD (ORIG_HEAD), and any other Git operation, unmerged or ignored entry, symlink, or byte that no published
+        commit holds leaves the clone untouched for a person to inspect. Call with repo_lock held."""
+        repo = self.config.repo
+        git_dir = self._resolve_git_dir()
+        if any((git_dir/name).exists() for name in (
+                'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply',
+                'rebase-merge', 'sequencer', 'index.lock')):
+            return False
+
+        def read(*args, data=None):
+            return git(repo, *args, timeout=self.config.timeout, data=data)
+
+        def names(raw):
+            return {name for name in raw.split(b'\0') if name}
+
+        def tree(commit, paths):
+            entries = {}
+            for row in read('ls-tree', '-z', '--full-tree', commit, '--', *paths).split(b'\0'):
+                if row:
+                    meta, name = row.split(b'\t', 1)
+                    mode, kind, blob = meta.split(b' ')
+                    entries[name] = (mode, kind, blob)
+            return entries
+
+        try:
+            head = read('rev-parse', '--verify', 'HEAD').decode().strip()
+            if read('rev-parse', '--verify', 'ORIG_HEAD').decode().strip() != head:
+                return False
+            branch = read('symbolic-ref', '--short', 'HEAD').decode().strip()
+            try:
+                # Learn what origin published; a fetch changes no file in the worktree or index.
+                read('fetch', 'origin')
+            except KnowledgeError as error:
+                if error.code not in ('GIT_FAILED', 'GIT_TIMEOUT'):
+                    raise
+            target = read('rev-parse', '--verify', 'refs/remotes/origin/'+branch).decode().strip()
+            if target == head:
+                return False
+            read('merge-base', '--is-ancestor', head, target)
+            if read('ls-files', '-z', '--unmerged'):
+                return False
+            if read('ls-files', '-z', '--others', '--ignored', '--exclude-standard'):
+                return False
+            dirty = (names(read('diff', '--name-only', '-z', '--no-renames', 'HEAD'))
+                     | names(read('diff', '--cached', '--name-only', '-z', '--no-renames', 'HEAD'))
+                     | names(read('ls-files', '-z', '--others', '--exclude-standard')))
+            if not dirty or any(b'\n' in name for name in dirty):
+                return False
+            paths = sorted(dirty)
+            root = Path(os.path.realpath(repo))
+            on_disk = {}
+            for name in paths:
+                path = root/os.fsdecode(name)
+                # No component may be a symlink: the bytes must be the clone's own files.
+                parts = Path(os.fsdecode(name)).parts
+                for depth in range(1, len(parts)+1):
+                    part = root.joinpath(*parts[:depth])
+                    if os.path.islink(part):
+                        return False
+                if not os.path.lexists(path):
+                    on_disk[name] = None
+                    continue
+                info = os.lstat(path)
+                if not stat.S_ISREG(info.st_mode):
+                    return False
+                on_disk[name] = [bool(info.st_mode & 0o100)]
+            present = [name for name in paths if on_disk[name] is not None]
+            if present:
+                hashes = read('hash-object', '--stdin-paths',
+                              data=b'\n'.join(present)+b'\n').split()
+                if len(hashes) != len(present):
+                    return False
+                for name, blob in zip(present, hashes):
+                    on_disk[name].append(blob)
+            indexed = {}
+            for row in read('ls-files', '-z', '--stage', '--', *paths).split(b'\0'):
+                if row:
+                    meta, name = row.split(b'\t', 1)
+                    mode, blob, stage = meta.split(b' ')
+                    if stage != b'0':
+                        return False
+                    indexed[name] = (mode, blob)
+            before = tree(head, paths)
+            candidates = read('rev-list', '--reverse', '--ancestry-path', f'{head}..{target}').split()
+            if not candidates or len(candidates) > CHECKOUT_RECOVERY_CANDIDATES:
+                return False
+            chosen = None
+            for candidate in candidates:
+                commit = candidate.decode()
+                changed = names(read('diff', '--name-only', '-z', '--no-renames', head, commit))
+                if not dirty <= changed:
+                    continue
+                after = tree(commit, paths)
+                if all(self._checkout_path_matches(name, on_disk[name], indexed.get(name), before.get(name),
+                                                   after.get(name)) for name in paths):
+                    chosen = commit
+                    break
+            if chosen is None:
+                return False
+            # Every dirty byte is chosen's; the rest of chosen's paths still hold HEAD's committed bytes.
+            read('read-tree', '--reset', '-u', chosen)
+            read('update-ref', '-m', 'knowledge: finish interrupted checkout', 'HEAD', chosen, head)
+            return not read('status', '--porcelain', '-z', '--no-renames', '--ignored=matching',
+                            '--untracked-files=all')
+        except KnowledgeError as error:
+            if error.code != 'GIT_FAILED':
+                raise
+            return False
+
+    @staticmethod
+    def _checkout_path_matches(name, disk, index, before, after):
+        """True when one dirty path is exactly as an interrupted checkout from `before` to `after` can leave it."""
+        if after is None:
+            if disk is not None:
+                return False
+        else:
+            mode, kind, blob = after
+            if kind != b'blob' or mode not in (b'100644', b'100755') or disk is None:
+                return False
+            executable, current = disk
+            if current != blob or executable != (mode == b'100755'):
+                return False
+        allowed = {None if entry is None else (entry[0], entry[2]) for entry in (before, after)}
+        return index in allowed
+
     def _sync_once(self):
         stamp = now()
         reason, code = None, None
@@ -1866,7 +2003,8 @@ class Knowledge:
                 self._read_origin()
                 status = git(self.config.repo, 'status', '--porcelain', '-z', '--no-renames',
                              '--ignored=matching', timeout=self.config.timeout)
-                if status and not self._recover_interrupted_fast_forward(status):
+                if (status and not self._recover_interrupted_fast_forward(status)
+                        and not self._recover_interrupted_checkout()):
                     raise KnowledgeError('DIRTY_REPO', 'Sync refuses a dirty worktree')
                 git(self.config.repo, 'fetch', 'origin', timeout=self.config.timeout)
                 self._refresh_origin_revision()
@@ -1918,6 +2056,12 @@ class Knowledge:
             packet = knowledge_rules.query_action(action, action_types=action_types)
         except knowledge_rules.RulesError as error:
             raise KnowledgeError('INVALID_ARGUMENT', str(error), issues=error.issues, **(getattr(error, 'details', None) or {}))
+        if not memory_layer.OWNER_WORD_HOLDS:
+            # 1.9.8: verbatim handling is dropped. The key keeps the shape callers
+            # already handle for a host without memory, and owner words never raise a hold.
+            packet['ownerWords'] = {'available': False, 'reason': memory_layer.OWNER_WORDS_RETIRED,
+                                    'messages': [], 'hold': False}
+            return packet
         # Newest owner words on the action's subject, from every conversation,
         # filed or pending. Acting on words a newer owner message reverses is a hold.
         if getattr(self, 'config', None) is None:
@@ -2902,9 +3046,9 @@ class Knowledge:
                     '(e.g. 2026-12-05T23-21-10-342Z--pid1234--<id>.json), pass structured provenance '
                     '({capture/captures} or {date, session/source/priorEntry}), cite Owner + YYYY-MM-DD + '
                     'session/source/prior entry (e.g. Owner rule (2026-12-05, session <id>): ...), '
-                    'or include a clean straight double-quoted owner quote (>= 12 chars).')
+                    'or include a straight double-quoted owner quote (>= 12 chars) together with an evidence path.')
         rule_issues = [{'code': 'MISSING_RULE_PROVENANCE',
-                        'detail': 'Owner rule requires verifiable owner provenance (canonical capture, date+session/source, structured provenance, or >= 12-char straight quote).',
+                        'detail': 'Owner rule requires verifiable owner provenance (canonical capture, date+session/source, structured provenance, or >= 12-char straight quote with an evidence path).',
                         'fix': rule_fix}]
         if isinstance(text, str) and text.strip() and '\x00' not in text:
             rule_issues += knowledge_rules.lint_entry(text, kind=op, known_names=self._known_names, verbatim=self._owner_said)
@@ -3025,6 +3169,9 @@ class Knowledge:
                     size_issues = list(error.issues)
             lint_issues = knowledge_rules.lint_entry(text, kind=op, known_names=self._known_names, verbatim=self._owner_said)
             verified = self._quote_verified(text) if kind == 'rule' or (kind is None and op == 'supersede') else None
+            if verified is False and not memory_layer.OWNER_WORD_HOLDS:
+                # 1.9.8: owner turns are no longer captured, so a quote that matches no capture says nothing about it.
+                verified = None
             cited_captures = extract_capture_names(text, norm_provenance)
             if cited_captures and (kind == 'rule' or (kind is None and op == 'supersede') or norm_provenance):
                 capture_verified = self._capture_verified(cited_captures)
@@ -3264,10 +3411,11 @@ class Knowledge:
             raise
 
     def _budget_gate(self, value, path, scope, slug, op, text, decision_id, kind):
-        """Refuse a write that grows a brief's CURRENT past RESTRUCTURE_AT_TOKENS; owner rules and state notes always
-        land (owner words are never refused; a state note is how a brief gets shorter) but report the overrun. When
-        protected standing owner rules alone exceed RESTRUCTURE_AT_TOKENS and no stale candidates remain, enforce a
-        tighter non-rule cap (RESTRUCTURE_TARGET_TOKENS = 8,000) instead of deadlocking writes."""
+        """Refuse a write that grows a brief's CURRENT past RESTRUCTURE_AT_TOKENS. The limit is hard: there is no brief
+        large enough to be exempt. Owner rules and state notes still land (owner words are never refused; a state
+        note is how a brief gets shorter) and report the overrun, after which every further note is refused until
+        the brief is back under the limit. When the standing owner rules alone are over the limit the refusal says
+        so and returns the split call that partitions the brief into component child briefs."""
         document = value['documents'][path]
         before = current_bytes(document)
         rules_b = rule_bytes(document)
@@ -3301,52 +3449,89 @@ class Knowledge:
             non_rule_cap = RESTRUCTURE_TARGET_TOKENS if rules_heavy else RESTRUCTURE_AT_TOKENS
             target_bytes = budget_bytes(RESTRUCTURE_TARGET_TOKENS)
             chosen, left = stale_candidates(document, target_bytes)
-            if chosen or non_rule_tokens > non_rule_cap:
-                details = dict(facts, slug=label, currentTokensBefore=estimate_tokens(before),
-                               ruleTokensEstimate=rule_tokens, nonRuleTokensEstimate=non_rule_tokens,
-                               nonRuleCapTokens=non_rule_cap,
-                               staleCandidates=[{'id': x['id'], 'date': x['date'], 'kind': x.get('kind') or 'note',
-                                                 'bytes': entry_view_bytes(x), 'preview': ' '.join(x['text'].split())[:140]}
-                                                for x in chosen[:40]],
-                               staleCandidatesTotal=len(chosen), tokensAfterAgeOut=estimate_tokens(left))
-                if scope == 'project' and chosen:
-                    details['nextCall'] = {'tool': 'project_reorganize', 'arguments': {
-                        'op': 'age_out', 'slug': slug, 'expectedRevision': value['revision'],
-                        'reason': 'Brief reached the restructure threshold; moving stale entries to its graveyard brief before adding.'}}
-                if chosen:
-                    details['fix'] = ('Restructure, then retry this write: project_reorganize op="age_out" moves the stale entries listed '
-                                      'here (oldest first; owner rules, the state note and the newest entries stay) into the graveyard brief '
-                                      f'{age_out_slug(slug) if scope == "project" else "of the project"}, verbatim and searchable with graveyard_search. '
-                                      'Choose differently with decision_ids, or protect entries by superseding/merging them first; '
-                                      'split a second work direction into its own brief (op="split"); refresh the state note with op="set_state". '
+            details = dict(facts, slug=label, currentTokensBefore=estimate_tokens(before),
+                           ruleTokensEstimate=rule_tokens, nonRuleTokensEstimate=non_rule_tokens,
+                           nonRuleCapTokens=non_rule_cap,
+                           staleCandidates=[{'id': x['id'], 'date': x['date'], 'kind': x.get('kind') or 'note',
+                                             'bytes': entry_view_bytes(x), 'preview': ' '.join(x['text'].split())[:140]}
+                                            for x in chosen[:40]],
+                           staleCandidatesTotal=len(chosen), tokensAfterAgeOut=estimate_tokens(left))
+            if scope == 'project' and chosen:
+                details['nextCall'] = {'tool': 'project_reorganize', 'arguments': {
+                    'op': 'age_out', 'slug': slug, 'expectedRevision': value['revision'],
+                    'reason': 'Brief reached the restructure threshold; moving stale entries to its graveyard brief before adding.'}}
+            split_template = {'tool': 'project_reorganize', 'arguments': {
+                'op': 'split', 'slug': slug, 'new_slug': f'{slug}-<component>',
+                'summary': '<one line naming the component, 200 characters or fewer>',
+                'decision_ids': ['<ids of the entries, rules included, that belong to that component>'],
+                'parent': slug, 'expectedRevision': value['revision'],
+                'reason': 'Brief is over its hard size limit; partitioning it into component briefs.'}}
+            if rules_heavy:
+                # The standing owner rules alone are over the limit. There is no exemption: the brief is
+                # partitioned into component briefs, and the rules move with their component. Ageing out stale
+                # entries cannot bring it under, so the partition call is returned whatever else is in the brief.
+                details['partitionRequired'] = True
+                details['ruleEntries'] = [{'id': x['id'], 'date': x['date'], 'bytes': entry_view_bytes(x),
+                                           'preview': ' '.join(x['text'].split())[:140]}
+                                          for x in document['current'] if x.get('kind') == 'rule'][:80]
+                first = ('Stale entries can be aged out first (nextCall), but that alone cannot bring this brief under the '
+                         'limit. ' if chosen and scope == 'project' else '')
+                if scope == 'project':
+                    details['nextCallTemplate'] = split_template
+                    details['fix'] = (f'{first}The standing owner rules of {label} alone are about {rule_tokens} tokens, over the '
+                                      f'{RESTRUCTURE_AT_TOKENS}-token limit. A brief has a hard size limit, so partition it now, '
+                                      'in this turn: group the entries listed in ruleEntries by component and move each group '
+                                      'into its own child brief with project_reorganize op="split" (nextCallTemplate, with '
+                                      'new_slug, summary and decision_ids filled in; one call per component, parent set to this '
+                                      'brief, so every child still inherits the rules that stay here). Keep only the rules that '
+                                      'govern every component in this brief. Then retry this write in the brief it belongs to. '
                                       'Do not drop the finding you were writing.')
                 else:
-                    details['fix'] = (f'No stale entries remain to age_out, and non-rule CURRENT ({non_rule_tokens} tokens) exceeds '
-                                      f'the {non_rule_cap}-token non-rule cap. Split a second work direction into a child brief '
-                                      '(project_reorganize op="split"), supersede long non-rule entries with shorter ones, or retire '
-                                      'obsolete non-rule entries before retrying.')
-                raise KnowledgeError('RESTRUCTURE_REQUIRED',
-                                     f'{label} CURRENT would be about {estimate_tokens(after)} tokens, over the restructure threshold of '
-                                     f'{RESTRUCTURE_AT_TOKENS} (half of the {VENDOR_TOOL_RESULT_TOKENS}-token vendor tool-result limit). '
-                                     'Restructure the brief instead of adding to it; nothing was written', **details)
-            # Protected standing owner rules alone exceed 12,500 tokens, no stale candidates remain, and non-rule
-            # CURRENT stays within non_rule_cap (8,000 tokens): allow the write with an explicit notice instead of deadlocking.
-            facts.update(
-                ruleTokensEstimate=rule_tokens,
-                nonRuleTokensEstimate=non_rule_tokens,
-                nonRuleCapTokens=non_rule_cap,
-                rulesExceedThreshold=True,
-                budgetNotice=(f'{label} has about {rule_tokens} tokens of protected standing owner rules (over the '
-                              f'{RESTRUCTURE_AT_TOKENS}-token threshold) and 0 stale candidates; non-rule CURRENT is '
-                              f'{non_rule_tokens}/{non_rule_cap} tokens so this write is allowed without altering owner rules. '
-                              'Consider splitting a sub-direction into a child brief (op="split") when appropriate.'),
-            )
-            return facts
+                    details['fix'] = (f'{first}The global owner rules alone are about {rule_tokens} tokens, over the '
+                                      f'{RESTRUCTURE_AT_TOKENS}-token limit. Move every rule that belongs to one project into '
+                                      'that project\'s brief with project_reorganize op="move" (ruleEntries lists them), then '
+                                      'retry. Global keeps only rules that apply everywhere.')
+            elif chosen and scope == 'project':
+                details['fix'] = ('Restructure, then retry this write: project_reorganize op="age_out" moves the stale entries listed '
+                                  'here (oldest first; owner rules, the state note and the newest entries stay) into the graveyard brief '
+                                  f'{age_out_slug(slug) if scope == "project" else "of the project"}, verbatim and searchable with graveyard_search. '
+                                  'Choose differently with decision_ids, or protect entries by superseding/merging them first; '
+                                  'split a second work direction into its own brief (op="split"); refresh the state note with op="set_state". '
+                                  'Do not drop the finding you were writing.')
+            else:
+                # Nothing is stale and the rules alone are under the limit: the brief is over it as a whole.
+                details['partitionRequired'] = True
+                details['entries'] = [{'id': x['id'], 'date': x['date'], 'kind': x.get('kind') or 'note',
+                                       'bytes': entry_view_bytes(x), 'preview': ' '.join(x['text'].split())[:100]}
+                                      for x in document['current']][:80]
+                if scope == 'project':
+                    details['nextCallTemplate'] = split_template
+                    details['fix'] = (f'No stale entries remain to age_out. The owner rules of {label} (about {rule_tokens} tokens) '
+                                      f'and its other entries (about {non_rule_tokens} tokens) are together over the '
+                                      f'{RESTRUCTURE_AT_TOKENS}-token limit. A brief has a hard size limit, so partition it now, '
+                                      'in this turn: group the entries listed in entries by component and move each group into '
+                                      'its own child brief with project_reorganize op="split" (nextCallTemplate, with new_slug, '
+                                      'summary and decision_ids filled in; parent set to this brief, so the child inherits the '
+                                      'rules that stay here). Replacing long entries with shorter ones (op="supersede") or '
+                                      'retiring obsolete ones also counts. Then retry this write in the brief it belongs to. '
+                                      'Do not drop the finding you were writing.')
+                else:
+                    details['fix'] = (f'The global rules (about {rule_tokens} tokens) and the '
+                                      f'other global entries (about {non_rule_tokens} tokens) are together over the '
+                                      f'{RESTRUCTURE_AT_TOKENS}-token limit. Move every entry that belongs to one project into that '
+                                      'project\'s brief with project_reorganize op="move" (entries lists them), then retry.')
+            raise KnowledgeError('RESTRUCTURE_REQUIRED',
+                                 f'{label} CURRENT would be about {estimate_tokens(after)} tokens, over the restructure threshold of '
+                                 f'{RESTRUCTURE_AT_TOKENS} (half of the {VENDOR_TOOL_RESULT_TOKENS}-token vendor tool-result limit). '
+                                 'Restructure the brief instead of adding to it; nothing was written', **details)
         if over:
             facts['restructureRequired'] = True
-            facts['guidance'] = (f'This brief is over its restructure threshold. Run project_reorganize op="age_out" slug="{slug}" '
-                                 'now; further notes are refused until it is restructured.') if scope == 'project' else (
-                                 'Global is over its restructure threshold: move project-specific entries to their briefs.')
+            facts['guidance'] = (f'This brief is over its hard size limit. Partition it now, in this turn: project_reorganize '
+                                 f'op="split" slug="{slug}" moves one component\'s entries, rules included, into a child brief, '
+                                 'and op="age_out" moves stale notes to its graveyard brief. Further notes are refused until '
+                                 'it is back under the limit.') if scope == 'project' else (
+                                 'Global is over its hard size limit: move project-specific rules and entries to their briefs '
+                                 '(project_reorganize op="move"). Further notes are refused until it is back under the limit.')
             return facts
         if estimate_tokens(after) > RESTRUCTURE_WARN_TOKENS:
             facts['guidance'] = (f'This brief is at {estimate_tokens(after)} of {RESTRUCTURE_AT_TOKENS} tokens. Restructure soon '
@@ -3555,6 +3740,14 @@ class Knowledge:
                 documents[path] = {'current':[self._authored({'id':'D1','date':stamp,'text':f'{summary}\n\nCreated {stamp}: {reason}{placed}\n\n{text}',
                                                               'reorganize':'create'})],
                                    'history':[]}
+                created_bytes = current_bytes(documents[path])
+                if estimate_tokens(created_bytes) > RESTRUCTURE_AT_TOKENS:
+                    raise KnowledgeError('RESTRUCTURE_REQUIRED',
+                                         f'{slug} would start at about {estimate_tokens(created_bytes)} tokens, over the limit of '
+                                         f'{RESTRUCTURE_AT_TOKENS}; nothing was written',
+                                         **budget_facts(created_bytes), slug=slug,
+                                         fix='A brief has a hard size limit. Create the brief with a short opening text and add '
+                                             'the rest as separate entries, in component child briefs where it is long.')
                 files['INDEX.md'] = set_index_row(index, slug, index_line(slug, 'active', summary))
                 result.update(slug=slug, decisionId='D1', parent=parent)
             elif op in ('merge','move'):
@@ -3581,7 +3774,26 @@ class Knowledge:
                             raise KnowledgeError('INVALID_ARGUMENT',
                                                  'Global rules cannot be emptied completely by move; keep at least one permanent universal global rule')
                         raise KnowledgeError('INVALID_ARGUMENT','Moving every entry empties the source; use merge, which also archives it')
+                target_before = current_bytes(destination)
                 copied = copy_into(destination, chosen, slug)
+                target_after = current_bytes(destination)
+                target_over = (target != 'global' and target_after > target_before
+                               and estimate_tokens(target_after) > RESTRUCTURE_AT_TOKENS)
+                if target_over and any(x.get('kind') != 'rule' for x in chosen):
+                    # The hard size limit holds for the brief entries are moved into, not only for project_update.
+                    if op == 'merge':
+                        other_way = (f'Or keep {slug} as its own brief and connect the two with project_reorganize op="link".')
+                    elif slug == 'global':
+                        other_way = 'Or move these entries into a project brief that has room.'
+                    else:
+                        other_way = (f'Or put these entries in a brief of their own: project_reorganize op="split" on {slug} with '
+                                     f'parent="{target}" makes a child brief of {target} that inherits its rules.')
+                    raise KnowledgeError('RESTRUCTURE_REQUIRED',
+                                         f'{target} CURRENT would be about {estimate_tokens(target_after)} tokens after this {op}, '
+                                         f'over the limit of {RESTRUCTURE_AT_TOKENS}; nothing was written',
+                                         **budget_facts(target_after), slug=target, currentTokensBefore=estimate_tokens(target_before),
+                                         fix=(f'A brief has a hard size limit. Bring {target} under the limit first (age_out, or '
+                                              f'split a component out of it), then retry. {other_way}'))
                 verb = 'Merged' if op=='merge' else 'Moved'
                 if op == 'move' and slug == 'global':
                     # Keep rules/global.md CURRENT strictly clean active global rules (no untyped pointer notes);
@@ -3602,6 +3814,11 @@ class Knowledge:
                     result.update(slug=slug, target=target, sourcePointer=here, copiedIds=copied)
                     if target == 'global':
                         result['globalRuleCount'] = sum(1 for x in destination['current'] if x.get('kind') == 'rule' and x.get('status') != 'rejected')
+                if target_over:
+                    # Owner rules are never refused; the overrun is reported and the target must be partitioned.
+                    result['targetSizeBudget'] = dict(budget_facts(target_after), restructureRequired=True, guidance=(
+                        f'{target} is over its hard size limit after receiving these owner rules. Partition it into '
+                        'component child briefs now with project_reorganize op="split".'))
                 if op == 'merge':
                     strict(['INDEX.md'])
                     files['INDEX.md'] = flip_index_state(index, slug, 'archive')
@@ -3635,6 +3852,14 @@ class Knowledge:
                                                       'reorganize':'split'})],
                            'history':[]}
                 copied = copy_into(created, chosen, slug)
+                created_bytes = current_bytes(created)
+                if len(chosen) > 1 and estimate_tokens(created_bytes) > RESTRUCTURE_AT_TOKENS:
+                    raise KnowledgeError('RESTRUCTURE_REQUIRED',
+                                         f'{new_slug} would start at about {estimate_tokens(created_bytes)} tokens, over the limit of '
+                                         f'{RESTRUCTURE_AT_TOKENS}; nothing was written',
+                                         **budget_facts(created_bytes), slug=new_slug,
+                                         fix='A brief has a hard size limit. Split fewer entries into this child brief and put the '
+                                             'rest in another component brief with a second op="split" call.')
                 documents[path] = created
                 here = pointer(source, f'Split {compact_ids([x["id"] for x in chosen])} into new project {new_slug} as {compact_ids(copied)} on {stamp}: {reason}',
                                {x['id'] for x in chosen})
@@ -4010,7 +4235,7 @@ class Knowledge:
         machine pushed meanwhile. attempt returns (None, result) when nothing needs writing, else (commit, result)."""
         repo, timeout = self.config.repo, self.config.timeout
         with self.repo_lock(wait=self.config.lock_wait):
-            if git(repo, 'status', '--porcelain', timeout=timeout):
+            if git(repo, 'status', '--porcelain', timeout=timeout) and not self._recover_interrupted_checkout():
                 raise KnowledgeError('DIRTY_REPO', 'Update refuses uncommitted changes')
             if not self._origin:
                 raise KnowledgeError('ORIGIN_MISSING', 'project_update requires origin')
@@ -4388,6 +4613,10 @@ class Knowledge:
 
     def memory_owner_words(self, query, before=None):
         """Owner messages on the query's subject from every conversation, newest first, with supersession."""
+        if not memory_layer.OWNER_WORD_HOLDS:
+            # 1.9.8: no caller receives a hold from old owner words.
+            return {'available': False, 'reason': memory_layer.OWNER_WORDS_RETIRED, 'hold': False, 'holds': [],
+                    'notice': None, 'messages': [], 'unverified': [], 'truncated': False}
         return self._memory_call('owner_words', query, before=before)
 
     def memory_propose(self, actor, scope, capture, key=None, parent_id=None, supersedes=None, why=None):
@@ -4433,7 +4662,7 @@ TEXT = {'type':'string','minLength':1}
 ACTION_TYPES = ['storage-route','credential','publishing','payment','laptop','account-route']
 TOOLS = [
     {'name':'knowledge_start','description':'Quick-start card for Knowledge; no repository read.', 'inputSchema':schema({})},
-    {'name':'action_query','description':'Check a planned action sentence against active rules and newest owner words across conversations; returns applicable rules, ownerWords, and hold=true on contradiction or superseded words.', 'inputSchema':schema({'action':TEXT,'action_types':{'type':'array','items':{'type':'string','enum':ACTION_TYPES}}}, ['action'])},
+    {'name':'action_query','description':'Check a planned action sentence against active rules; returns applicable rules and hold=true on contradiction.', 'inputSchema':schema({'action':TEXT,'action_types':{'type':'array','items':{'type':'string','enum':ACTION_TYPES}}}, ['action'])},
     {'name':'entry_check','description':'Lint a proposed entry (readability, evidence path, active-rule consistency) without writing.', 'inputSchema':schema({'text':TEXT,'kind':{'type':'string','enum':['add','supersede','retire','checkpoint','set_state'],'default':'add'}}, ['text'])},
     {'name':'set_current','description':'Preview a <4000-byte state note replacement without writing.', 'inputSchema':schema({'text':TEXT}, ['text'])},
     {'name':'project_list','description':'List active projects (slug, summary, host locations, brief-tree links; detail=true adds stateNote preview).', 'inputSchema':schema({'detail':{'type':'boolean','default':False}})},
@@ -4443,7 +4672,7 @@ TOOLS = [
     {'name':'graveyard_search','description':'Deliberate recall across archived briefs only when past history or an old citation is explicitly needed (not current authority).', 'inputSchema':schema({'query':TEXT,'limit':{'type':'integer','minimum':1,'maximum':50,'default':8},'offset':{'type':'integer','minimum':0,'default':0}},['query'])},
     {'name':'graveyard_read','description':'Read an archived brief with paging and SHA256; does not reactivate work or confer current authority.', 'inputSchema':schema({'slug':TEXT,'offset':{'type':'integer','minimum':0,'default':0},'limit':{'type':'integer','minimum':1,'maximum':100000,'default':8000},'expectedRevision':TEXT},['slug'])},
     {'name':'project_brief','description':'Read a project brief. Prefer view="orient" or section="ORIENT" (defaults limit=64000 so full rules+state+newest entries return in 1 call; optional `also` for up to 4 extra slugs, optional `action` for action_query): returns stateNote, verbatim scoped rules + global rule digest, newest entries. Or pass section="CURRENT"|"STATE"|"RULES"|"TREE"|"INDEX" (default limit=16000); view="document" reads stored file (+ HISTORY with include_history).', 'inputSchema':schema({'slug':{'type':'string','pattern':'^'+SLUG+'$'},'offset':{'type':'integer','minimum':0,'default':0},'limit':{'type':'integer','minimum':1},'view':{'type':'string','enum':list(VIEWS)},'section':{'type':'string','enum':['ALL','ORIENT','RULES','CURRENT','STATE','TREE','INDEX','all','orient','rules','current','state','tree','index']},'also':{'type':'array','maxItems':4,'uniqueItems':True,'items':{'type':'string','pattern':'^'+SLUG+'$'}},'action':TEXT,'action_types':{'type':'array','items':{'type':'string','enum':ACTION_TYPES}},'include_history':{'type':'boolean','default':False}}, ['slug'])},
-    {'name':'project_update','description':'Revision-checked brief write (dry_run=true previews): add, supersede, retire (decision_id; replaced_by, reason), set_state (<4000B; bump), checkpoint. Rules (kind="rule") accept provenance/owner_approved or clean quote. Over 12.5k tokens: age_out. Inline lint; safe retries.', 'inputSchema':schema({'slug':{'type':'string','pattern':'^'+SLUG+'$'},'scope':{'type':'string','enum':['project','global'],'default':'project'},'op':{'type':'string','enum':['add','supersede','retire','checkpoint','set_state'],'default':'add'},'text':TEXT,'decision_id':{'type':'string','pattern':'^D[1-9][0-9]*$'},'kind':{'type':'string','enum':list(ENTRY_KINDS)},'bump':{'type':'string','enum':['major','minor','patch']},'checkpoint':TEXT,'replaced_by':{'type':'string','pattern':'^(?:global|'+SLUG+'):D[1-9][0-9]*$'},'reason':TEXT,'provenance':{'type':'object'},'owner_approved':{'type':'boolean'},'expectedRevision':{'type':'string','pattern':'^(?:[0-9a-f]{40}|[0-9a-f]{64})$'},'dry_run':{'type':'boolean','default':False}},['expectedRevision'])},
+    {'name':'project_update','description':'Revision-checked brief write (dry_run=true previews): add, supersede, retire (decision_id; replaced_by, reason), set_state (<4000B; bump), checkpoint. Rules (kind="rule") need provenance (date + session/source) or a cited capture. Over 12.5k tokens: age_out. Inline lint; safe retries.', 'inputSchema':schema({'slug':{'type':'string','pattern':'^'+SLUG+'$'},'scope':{'type':'string','enum':['project','global'],'default':'project'},'op':{'type':'string','enum':['add','supersede','retire','checkpoint','set_state'],'default':'add'},'text':TEXT,'decision_id':{'type':'string','pattern':'^D[1-9][0-9]*$'},'kind':{'type':'string','enum':list(ENTRY_KINDS)},'bump':{'type':'string','enum':['major','minor','patch']},'checkpoint':TEXT,'replaced_by':{'type':'string','pattern':'^(?:global|'+SLUG+'):D[1-9][0-9]*$'},'reason':TEXT,'provenance':{'type':'object'},'owner_approved':{'type':'boolean'},'expectedRevision':{'type':'string','pattern':'^(?:[0-9a-f]{40}|[0-9a-f]{64})$'},'dry_run':{'type':'boolean','default':False}},['expectedRevision'])},
     {'name':'project_reorganize','description':'Atomic, reversible brief-tree reorganization (create, merge, split, move, archive, restore, link) with reason. age_out moves stale to graveyard <slug>-history. op="move" also moves kind="rule" between global and project briefs preserving rule kind and provenance.',
      'inputSchema':schema({'op':{'type':'string','enum':list(REORGANIZE_OPS)},'expectedRevision':{'type':'string','pattern':'^(?:[0-9a-f]{40}|[0-9a-f]{64})$'},
                            'reason':TEXT,'slug':{'type':'string','pattern':'^'+SLUG+'$'},'target':{'type':'string','pattern':'^'+SLUG+'$'},
@@ -4484,6 +4713,10 @@ for tool in TOOLS:
                            'destructiveHint':False,
                            'idempotentHint':tool['name'] not in BRIEF_WRITES and tool['name'] not in MEMORY_WRITES,
                            'openWorldHint':tool['name'] in BRIEF_WRITES or tool['name']=='memory_packet'}
+# 1.9.8: the verbatim capture tools are retired from the advertised list. Their handlers
+# stay callable, so a session that listed tools before the upgrade keeps working, and stored captures are untouched.
+RETIRED_TOOLS = MEMORY_READS | MEMORY_WRITES
+LISTED_TOOLS = [tool for tool in TOOLS if tool['name'] not in RETIRED_TOOLS]
 
 
 def _spellings(name):
@@ -4497,7 +4730,7 @@ def _spellings(name):
 def call(knowledge, name, arguments):
     tool = next((t for t in TOOLS if t['name']==name),None)
     if tool is None:
-        raise KnowledgeError('UNKNOWN_TOOL','Unknown tool; the tools are '+', '.join(t['name'] for t in TOOLS))
+        raise KnowledgeError('UNKNOWN_TOOL','Unknown tool; the tools are '+', '.join(t['name'] for t in LISTED_TOOLS))
     shape = tool['inputSchema']
     if not isinstance(arguments,dict):
         raise KnowledgeError('INVALID_ARGUMENT','Tool arguments must be an object')
@@ -4663,14 +4896,14 @@ def serve(knowledge, source=sys.stdin, sink=sys.stdout):
                 proposed = init_params.get('protocolVersion')
                 response['result']={'protocolVersion':proposed if proposed in PROTOCOLS else PROTOCOLS[0],
                                     'capabilities':{'tools':{'listChanged':False}},'serverInfo':{'name':'knowledge','version':VERSION},
-                                    'instructions':'Locate briefs with project_find (or project_list), then orient in 1 call via project_brief(slug, view="orient", also=[...], action="...") — returns stateNote, verbatim scoped rules, newest entries, sectionOffsets, and optional actionCheck. Use section="CURRENT"|"STATE"|"RULES" for direct section reads, project_search + project_entry for granular facts (owner rules and stateNote govern over entries marked beforeStateNote/newerOnSubject), and entry_check + project_update (add or set_state) to record verified changes. Capture owner turns verbatim via memory_capture(..., include_packet=true) before acting; never rewrite captured words. Use graveyard_search/graveyard_read only for explicit historical recall.'}
+                                    'instructions':'Locate briefs with project_find (or project_list), then orient in 1 call via project_brief(slug, view="orient", also=[...], action="...") — returns stateNote, verbatim scoped rules, newest entries, sectionOffsets, and optional actionCheck. Use section="CURRENT"|"STATE"|"RULES" for direct section reads, project_search + project_entry for granular facts (owner rules and stateNote govern over entries marked beforeStateNote/newerOnSubject), and entry_check + project_update (add or set_state) to record verified changes. Use graveyard_search/graveyard_read only for explicit historical recall.'}
                 initialized = True
             elif method=='ping':
                 response['result']={}
             elif not initialized:
                 response['error']={'code':-32002,'message':'Initialize first'}
             elif method=='tools/list':
-                response['result']={'tools':TOOLS}
+                response['result']={'tools':LISTED_TOOLS}
             elif method=='tools/call':
                 if executor is None:
                     from concurrent.futures import ThreadPoolExecutor

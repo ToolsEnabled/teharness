@@ -9,6 +9,19 @@ export function splitResponseSegments(text) {
   return String(text ?? '').split(DEFAULT_SEGMENT_DELIMITER).map((part) => part.trim()).filter(Boolean);
 }
 
+/** What follows the given texts in `whole`, compared without white space, or null when it does not begin with them. */
+export function textAfterSegments(whole, segments) {
+  const text = String(whole ?? '');
+  const start = segments.join('').replace(/\s+/g, '');
+  let at = 0;
+  for (let i = 0; i < start.length; i += 1) {
+    while (at < text.length && /\s/.test(text[at])) at += 1;
+    if (text[at] !== start[i]) return null;
+    at += 1;
+  }
+  return text.slice(at).trim();
+}
+
 function normalizeWhitespace(value) {
   return String(value ?? '').replace(/\s+/g, ' ').trim();
 }

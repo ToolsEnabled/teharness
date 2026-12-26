@@ -1,3 +1,4 @@
+import { LIVE_STATUSES, WAITING_STATUSES } from './contract-recovery-status.mjs';
 /**
  * fleet-hub-bridge.mjs — First-Class Fleet V6 Hub + FRA / ToolsEnabled Connect Bridge for TEHarness.
  *
@@ -11,8 +12,10 @@
  *     (including Windows `win32` and Linux peers with `allowWorkers !== false`) execute Fleet workers
  *     while thin-client devices (`allowWorkers: false`) are strictly excluded.
  *   - Enforces Fleet contract review (`fleet.contract.review` openPoints === 0) prior to contract submission.
- *   - Generates per-lead 0600 MCP catalogs attaching `fleet`, `tevault`, `toolsengine`, and `telogins`
- *     alongside any operator-configured MCP servers.
+ *   - Generates per-lead 0600 MCP catalogs attaching `tevault`, `toolsengine`, `telogins`, `knowledge`,
+ *     `teci`, `computer`, and `microvm`, plus `fleet` ONLY for Contract-First tiers (`extra` / `max`).
+ *     TEHarness Fleet Standard (`normal` / `twin`) uses TEHarness's native direct workers (`worker-runner.mjs`)
+ *     without mounting standalone `mcpServers.fleet` (NEVER modify the canonical external Fleet V4 repository).
  */
 import { agentServers, resolveStableReleasePath } from './operator-mcp.mjs';
 import crypto from 'node:crypto';
@@ -22,10 +25,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
 import { buildRemoteTurnMcpCatalog } from './remote-turn-knowledge.mjs';
 import { defaultHostKnowledgeConfig } from './workspace-knowledge.mjs';
-import { replacePrivateFile, parseLocalJson } from './local-json.mjs';
+import { replacePrivateFileFast as replacePrivateFile, parseLocalJson } from './local-json.mjs';
 import { setConnectedComputerAllowWorkers } from './connected-computers.mjs';
 import { derivedPairComputerId, REMOTE_KNOWLEDGE_SCHEMA } from '../vendor/fleet/connected-computer/guest-connected-work.mjs';
 import { createRateLimitedHubLogger } from './fleet-hub-log.mjs';
@@ -48,6 +52,67 @@ import {
 import { defaultHome as defaultTevaultHome } from '../vendor/connectors/tevault/src/store.js';
 
 export { derivedPairComputerId };
+
+function normalizeLoopbackChatUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const u = new URL(rawUrl.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (!LOOPBACK_HOSTS.has(u.hostname.toLowerCase())) return null;
+    let p = u.pathname.replace(/\/+$/, '');
+    if (p === '' || p === '/') p = '/v1/chat/completions';
+    else if (p.endsWith('/v1')) p = `${p}/chat/completions`;
+    return { chatUrl: `${u.protocol}//${u.host}${p}`, port: u.port || (u.protocol === 'https:' ? '443' : '80') };
+  } catch {
+    return null;
+  }
+}
+
+// Thinking counts toward the length of a reply. With 8192 a local reasoning model stopped in the middle of an answer.
+const LOCAL_GPU_MAX_OUTPUT_TOKENS = 24_576;
+
+export function ensureLocalGpuFleetConnection({ fleetStateRoot, fleetCliPath, endpointUrl, model, logger = null }) {
+  const norm = normalizeLoopbackChatUrl(endpointUrl);
+  const cleanModel = typeof model === 'string' ? model.trim() : '';
+  if (!norm || !cleanModel || !fleetStateRoot || !fleetCliPath) return null;
+  try {
+    const connModPath = path.resolve(path.dirname(fleetCliPath), '../src/lib/openshell-model-connections.js');
+    if (!fs.existsSync(connModPath)) return null;
+    const requireCjs = createRequire(import.meta.url);
+    const connMod = requireCjs(connModPath);
+    const capRoot = path.join(fleetStateRoot, 'capability');
+    fs.mkdirSync(capRoot, { recursive: true, mode: 0o700 });
+    const existing = connMod.readConnections({ stateRoot: capRoot }) || [];
+    const match = existing.find((c) => c && c.source === 'local' && c.model === cleanModel
+      && normalizeLoopbackChatUrl(c.endpoint)?.chatUrl === norm.chatUrl);
+    if (match && match.limits?.maxOutputTokens === LOCAL_GPU_MAX_OUTPUT_TOKENS) {
+      try {
+        connMod.assertHostConnectionAuthority(match, { stateRoot: capRoot, env: {} });
+        return { name: match.name, model: match.model, endpoint: match.endpoint, reused: true };
+      } catch { /* fall through to re-seal */ }
+    }
+    const connName = match?.name || `local-gpu-${norm.port}`.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 38);
+    connMod.connectionCommand([
+      'add', connName,
+      '--transport', 'openai-chat',
+      '--endpoint', norm.chatUrl,
+      '--model', cleanModel,
+      '--source', 'local',
+      '--auth', 'none',
+      '--tier', 'standard',
+      '--token-parameter', 'max_tokens',
+      '--max-output-tokens', String(LOCAL_GPU_MAX_OUTPUT_TOKENS),
+    ], { stateRoot: capRoot, stdout: { write() {} } });
+    return { name: connName, model: cleanModel, endpoint: norm.chatUrl, reused: false };
+  } catch (err) {
+    if (typeof logger === 'function') {
+      logger(`[teharness] ensureLocalGpuFleetConnection warning: ${String(err?.message || err).slice(0, 200)}`);
+    }
+    return null;
+  }
+}
+
+
 
 const execFileAsync = promisify(execFile);
 
@@ -171,7 +236,7 @@ export function sanitizeLocalComputerId(rawName = os.hostname()) {
 // Fleet tools at all.
 export function mapLeadProviderToFleetActor(provider, { allowLocal = false } = {}) {
   const p = String(provider || '').trim().toLowerCase();
-  if (allowLocal && p === 'local') return 'local';
+  if (allowLocal && (p === 'local' || p === 'custom' || p === 'ollama')) return 'local';
   if (p === 'claude') return 'claude';
   if (p === 'grok') return 'grok';
   if (p === 'antigravity' || p === 'agy' || p === 'gemini') return 'gemini';
@@ -1031,13 +1096,28 @@ export function createFleetHubBridge({
     return reasons.length ? reasons.join('+') : null;
   }
 
+  function appendHubLifecycleLog(message) {
+    if (!hubLogFile || !message) return;
+    try {
+      fs.mkdirSync(path.dirname(hubLogFile), { recursive: true, mode: 0o700 });
+      const evLog = createRateLimitedHubLogger(hubLogFile);
+      try { evLog.writeEvent(message); } finally { evLog.close(); }
+    } catch {}
+  }
+
+  let lastLoggedAttachedPid = null;
   function noteAttached(hub) {
+    const prevPid = lastLoggedAttachedPid;
     attachedHub = hub;
     hubPid = hub.pid;
     if (Number.isSafeInteger(hub?.pid) && hub.pid > 0) lastKnownHubPid = hub.pid;
     const sup = readPrivateJson(supervisorRecordFile);
     hubIsolation = sup && sup.hubPid === hub.pid ? (sup.isolation || 'session') : 'external';
     pendingUpgrade = upgradeReason(hub);
+    if (Number.isSafeInteger(hub?.pid) && hub.pid > 0 && prevPid !== hub.pid) {
+      lastLoggedAttachedPid = hub.pid;
+      appendHubLifecycleLog(`[teharness] attached to Fleet hub pid=${hub.pid} isolation=${hubIsolation}${pendingUpgrade ? ` pendingUpgrade=${pendingUpgrade}` : ''}`);
+    }
     if (pendingUpgrade && !upgradeTimer && !stopping) {
       upgradeTimer = setInterval(() => { if (!stopping) upgradeTick().catch(() => {}); }, Math.max(1000, hubUpgradeCheckMs));
       upgradeTimer.unref?.();
@@ -1360,8 +1440,8 @@ export function createFleetHubBridge({
     return startingPromise;
   }
 
-  async function callTool(toolName, args = {}, { timeoutSec = 90 } = {}) {
-    await ensureStarted();
+  async function callTool(toolName, args = {}, { timeoutSec = 90, existingOnly = false } = {}) {
+    if (!existingOnly) await ensureStarted();
     const coordName = `th-${crypto.randomBytes(4).toString('hex')}`;
     const res = await runFleetAdminCmd([
       'call', '--admin',
@@ -1390,16 +1470,19 @@ export function createFleetHubBridge({
     return callTool('fleet.contract.review', { contract }, { timeoutSec: 60 });
   }
 
-  async function submitContract({ idempotencyKey, contract, timeoutSec = 180, allowOpenPoints = false }) {
+  async function submitContract({ idempotencyKey, contract, timeoutSec = 180, allowOpenPoints = undefined, fleetLevel = null }) {
     if (!idempotencyKey || typeof idempotencyKey !== 'string') {
       return { ok: false, exitCode: 2, data: { code: 'INVALID_IDEMPOTENCY_KEY', message: 'idempotencyKey is required.' } };
     }
-    // Enforce contract review before submission; raw Fleet contracts require 0 openPoints while
-    // conversational Connect lead turns & free-form worker prompts pass allowOpenPoints: true.
+    // Enforce contract review before submission: Efficient-Fast requires 0 openPoints, while
+    // Max-Ship (lightened f(x)) and conversational Connect/worker turns allow advisory openPoints.
+    const effectiveAllowOpen = allowOpenPoints !== undefined
+      ? Boolean(allowOpenPoints)
+      : Boolean(fleetLevel === 'max' || contract?.fxSelectionProfile === 'speed-first' || process.env.TEHARNESS_FLEET_LEVEL === 'max');
     const review = await reviewContract(contract);
     if (!review.ok) return review;
     const openPoints = Array.isArray(review.data?.openPoints) ? review.data.openPoints : [];
-    if (!allowOpenPoints && openPoints.length > 0) {
+    if (!effectiveAllowOpen && openPoints.length > 0) {
       return {
         ok: false,
         exitCode: 2,
@@ -1419,12 +1502,30 @@ export function createFleetHubBridge({
         contractId: c.contractId || null,
         objective: contract?.objective || '',
         computerId: c.selection?.computerId || contract?.computerId || localComputerId,
-        provider: c.selection?.provider || contract?.provider || 'codex',
+        provider: c.selection?.provider || contract?.provider || (contract?.modelPolicy === 'local' ? 'local' : 'codex'),
         model: c.selection?.model || contract?.model || null,
         status: c.status || sub.data?.disposition || 'submitted',
       });
     }
     return sub;
+  }
+
+  async function readRecoveryContract(contractId) {
+    if (stopping || !enabled || !contractId) return null;
+    // Never start the hub or update the tracker from a background observation.
+    const response = await callTool('fleet.contract.inspect', { contractId }, { timeoutSec: 5, existingOnly: true });
+    const envelope = response.data;
+    const record = unwrapContractRecord(envelope);
+    if (!response.ok || !record || record.contractId !== contractId) return null;
+    // Fleet annotates routed replies on the outside, even for nested contracts.
+    // A stale inner record or a conflicting route cannot resolve this alert.
+    for (const item of [envelope, record]) {
+      if (item.ok === false || item.error || (item.contractId != null && item.contractId !== contractId)) return null;
+      if (item.reachability && item.reachability.state !== 'reachable') return null;
+    }
+    if (record !== envelope && (envelope.status != null && envelope.status !== record.status)) return null;
+    if (record.computerId != null && envelope.computerId != null && record.computerId !== envelope.computerId) return null;
+    return { contractId, computerId: envelope.computerId ?? record.computerId, status: record.status };
   }
 
   async function inspectContract({ contractId = '', idempotencyKey = '', timeoutSec = 20 } = {}) {
@@ -1468,14 +1569,60 @@ export function createFleetHubBridge({
   function recordPeerCapabilities(devices = []) {
     let changed = false;
     for (const d of Array.isArray(devices) ? devices : []) {
-      if (!d || !d.id || d.id === 'local' || !Array.isArray(d.clis) || !d.clis.length) continue;
-      const clis = [...new Set(d.clis.map((x) => String(x).trim().toLowerCase()).filter(Boolean))];
-      if (!clis.length) continue;
-      peerClisById.set(d.id, clis);
+      if (!d || d.id === 'local' || d.transport === 'local') continue;
+      const candidateIds = [d.id, d.connectedPairId, d.pairId, d.computerId]
+        .filter((v) => typeof v === 'string' && v.trim() && v.trim() !== 'local')
+        .map((v) => v.trim());
+      if (!candidateIds.length) continue;
+      const rawClis = Array.isArray(d.clis) ? [...d.clis] : [];
+      if (d.cliCapabilities && typeof d.cliCapabilities === 'object') {
+        for (const [k, ok] of Object.entries(d.cliCapabilities)) {
+          if (ok) rawClis.push(k === 'gemini' ? 'agy' : k);
+        }
+      }
+      const clis = [...new Set(rawClis.map((x) => String(x).trim().toLowerCase()).filter(Boolean))];
+      if (clis.length) {
+        for (const cid of candidateIds) peerClisById.set(cid, clis);
+      }
       for (const row of lastFraDevices) {
-        if (row && (row.connectedPairId === d.id || row.computerId === d.id)) {
+        if (!row || row.transport === 'local') continue;
+        const matched = candidateIds.some((cid) => row.connectedPairId === cid || row.computerId === cid);
+        if (!matched) continue;
+        if (clis.length) {
+          if (row.connectedPairId) peerClisById.set(row.connectedPairId, clis);
+          if (row.computerId) peerClisById.set(row.computerId, clis);
           if (JSON.stringify(row.clis || []) !== JSON.stringify(clis)) {
             row.clis = clis;
+            changed = true;
+          }
+        }
+        if (d.platform && row.platform !== d.platform) {
+          row.platform = d.platform;
+          changed = true;
+        }
+        if (d.capabilities && typeof d.capabilities === 'object') {
+          const nextCaps = { ...(row.capabilities || {}), ...d.capabilities };
+          if (JSON.stringify(row.capabilities || {}) !== JSON.stringify(nextCaps)) {
+            row.capabilities = nextCaps;
+            changed = true;
+          }
+        }
+        if (d.folder && !row.folder) {
+          row.folder = d.folder;
+          changed = true;
+        }
+        if (typeof d.status === 'string' && d.status && row.status !== d.status) {
+          row.status = d.status;
+          changed = true;
+        }
+        if (typeof d.allowWorkers === 'boolean' || typeof d.workAllowed === 'boolean') {
+          const nextPolicy = (typeof row.policyAllowWorkers === 'boolean' ? row.policyAllowWorkers : true) && d.allowWorkers !== false;
+          const nextWork = typeof d.workAllowed === 'boolean' ? d.workAllowed : row.deviceWorkAllowed !== false;
+          const nextAllow = nextPolicy && nextWork;
+          if (row.policyAllowWorkers !== nextPolicy || row.deviceWorkAllowed !== nextWork || row.allowWorkers !== nextAllow) {
+            row.policyAllowWorkers = nextPolicy;
+            row.deviceWorkAllowed = nextWork;
+            row.allowWorkers = nextAllow;
             changed = true;
           }
         }
@@ -1527,31 +1674,59 @@ export function createFleetHubBridge({
     activationPreset = 'auto',
     fleetEnabled = true,
     microVmPortalSocket = null,
+    microVmContained = false,
     computerCardCapability = null,
+    screenControlCapability = null,
+    workstationsMcp = null,
+    engineOnly = false,
+    modelPolicy = null,
+    allowLocalActor = false,
+    localGpuEndpoint = null,
+    localGpuModel = null,
   }) {
     fs.mkdirSync(mcpLeadsDir, { recursive: true, mode: 0o700 });
     const safeId = String(leadId || 'default').replace(/[^A-Za-z0-9_-]/g, '_');
     const catalogPath = path.join(mcpLeadsDir, `${safeId}-${mode.toLowerCase()}.json`);
+    const resolvedCwd = path.resolve(cwd || workspaceDir);
+    const workspaceEngine = {
+      command: nodePath,
+      args: [teharnessCli, 'connector', 'toolsengine', resolvedCwd],
+    };
+    const writeCatalog = (servers) => {
+      const serialized = JSON.stringify({ mcpServers: servers }, null, 2) + '\n';
+      let existing = '';
+      try { existing = fs.readFileSync(catalogPath, 'utf8'); } catch {}
+      if (existing !== serialized) replacePrivateFile(catalogPath, serialized, accessPath);
+      return { catalogPath, serverNames: Object.keys(servers) };
+    };
+    if (engineOnly) {
+      if (!fs.existsSync(teharnessCli)) throw new Error('The bundled ToolsEngine connector is missing. Reinstall TEHarness.');
+      return writeCatalog({ toolsengine: workspaceEngine });
+    }
     const servers = hostMcps === 'workspace' ? {} : { ...loadOperatorExtraMcps() };
-    if (mode !== 'ACT' || fleetEnabled === false) delete servers.fleet;
+    const effectiveFleetEnabled = microVmContained ? false : fleetEnabled;
+    if (mode !== 'ACT' || effectiveFleetEnabled === false) delete servers.fleet;
+    if (microVmContained) {
+      delete servers.fleet;
+      delete servers.workstations;
+    }
     if (boardSharing === 'workspace' || fencedFolder) {
-      const boardStrip = ['board', 'lead-board', 'shared-board',
+      const boardStrip = ['lead-comms', 'board', 'lead-board', 'shared-board',
         ...String(process.env.TEHARNESS_ISOLATED_STRIP_MCPS || '').split(',').map((x) => x.trim()).filter(Boolean)];
       for (const boardName of boardStrip) delete servers[boardName];
     }
     if (knowledgeScope?.isolated) {
       delete servers.knowledge;
+      delete servers['lead-comms'];
       const extraStrip = String(process.env.TEHARNESS_ISOLATED_STRIP_MCPS || '')
         .split(',').map((s) => s.trim()).filter(Boolean);
       for (const name of extraStrip) delete servers[name];
     }
 
-    const resolvedCwd = path.resolve(cwd || workspaceDir);
     if (fs.existsSync(teharnessCli)) {
-      servers.toolsengine = {
-        command: nodePath,
-        args: [teharnessCli, 'connector', 'toolsengine', resolvedCwd],
-      };
+      if (servers.toolsengine?.disabled !== true && servers.toolsengine?.enabled !== false) {
+        servers.toolsengine = workspaceEngine;
+      }
       const hostVaultDir = process.env.TEVAULT_HOME || process.env.TEAA_VAULT_HOME || process.env.TEVAULT_DIR
         || defaultTevaultHome(process.env);
       const effectiveVaultDir = isolatedVaultDir || hostVaultDir;
@@ -1642,17 +1817,51 @@ export function createFleetHubBridge({
           },
         };
       }
+      if (!microVmContained && screenControlCapability && typeof screenControlCapability === 'object'
+          && screenControlCapability.sessionId) {
+        const scEnv = {
+          TE_SCREEN_SESSION: String(screenControlCapability.sessionId),
+        };
+        if (screenControlCapability.stateDir) scEnv.TE_SCREEN_STATE_DIR = String(screenControlCapability.stateDir);
+        if (screenControlCapability.display) scEnv.TE_SCREEN_DISPLAY = String(screenControlCapability.display);
+        if (screenControlCapability.allowSignIn) scEnv.TE_SCREEN_ALLOW_SIGN_IN = '1';
+        servers['screen-control'] = {
+          command: nodePath,
+          args: [teharnessCli, 'connector', 'screen-control'],
+          env: scEnv,
+        };
+      }
+      if (!microVmContained && workstationsMcp && typeof workstationsMcp === 'object' && workstationsMcp.command) {
+        servers.workstations = {
+          command: String(workstationsMcp.command),
+          args: Array.isArray(workstationsMcp.args) ? workstationsMcp.args.map(String) : [],
+          env: workstationsMcp.env && typeof workstationsMcp.env === 'object' ? { ...workstationsMcp.env } : {},
+        };
+      }
     }
 
     // The runtime that serves the hub: the hub admits a lead only through its own entry file.
     const leadFleetCli = activeFleetCli();
-    if (enabled && mode === 'ACT' && fleetEnabled !== false && fs.existsSync(leadFleetCli) && fs.existsSync(ownerContextFile)) {
-      const actor = mapLeadProviderToFleetActor(provider);
+    if (enabled && mode === 'ACT' && effectiveFleetEnabled !== false && fs.existsSync(leadFleetCli) && fs.existsSync(ownerContextFile)) {
+      const effectiveAllowLocal = Boolean(allowLocalActor || modelPolicy === 'local' || modelPolicy === 'mixed');
+      if ((modelPolicy === 'local' || modelPolicy === 'mixed') && localGpuEndpoint && localGpuModel) {
+        ensureLocalGpuFleetConnection({
+          fleetStateRoot,
+          fleetCliPath: leadFleetCli,
+          endpointUrl: localGpuEndpoint,
+          model: localGpuModel,
+          logger: hubLog,
+        });
+      }
+      const actor = mapLeadProviderToFleetActor(provider, { allowLocal: effectiveAllowLocal });
       const fleetEnv = {
         TOOLSENABLED_COMPUTERS_CONFIG: computersFile,
         FLEET_AUTOMATIC_MODEL_SELECTION: '1',
-        TEHARNESS_TECI_NODES: String(teciApiEnabled && Number.isSafeInteger(teciNodes) && teciNodes > 0 ? teciNodes : 0),
+        TEHARNESS_TECI_NODES: String(modelPolicy === 'local' ? 0 : (teciApiEnabled && Number.isSafeInteger(teciNodes) && teciNodes > 0 ? teciNodes : 0)),
         TEHARNESS_ACTIVATION_PRESET: String(activationPreset || 'auto'),
+        ...(modelPolicy ? { TEHARNESS_MODEL_POLICY: String(modelPolicy) } : {}),
+        ...(localGpuEndpoint ? { TEHARNESS_LOCAL_GPU_ENDPOINT: String(localGpuEndpoint) } : {}),
+        ...(localGpuModel ? { TEHARNESS_LOCAL_GPU_MODEL: String(localGpuModel) } : {}),
       };
       if (knowledgeScope?.isolated && knowledgeScope.configFile) {
         fleetEnv.TEHARNESS_KNOWLEDGE_ISOLATED = '1';
@@ -1681,13 +1890,7 @@ export function createFleetHubBridge({
       };
     }
 
-    const serialized = JSON.stringify({ mcpServers: servers }, null, 2) + '\n';
-    let existing = '';
-    try { existing = fs.readFileSync(catalogPath, 'utf8'); } catch {}
-    if (existing !== serialized) {
-      replacePrivateFile(catalogPath, serialized, accessPath);
-    }
-    return { catalogPath, serverNames: Object.keys(servers) };
+    return writeCatalog(servers);
   }
 
   function browserSignInCatalog(leadId, env) {
@@ -1922,6 +2125,8 @@ export function createFleetHubBridge({
     requestId,
     effortChoice,
     fleetLevel = null,
+    fxSelectionProfile = undefined,
+    allowOpenPoints = undefined,
     maxAgents = undefined,
     activationPreset = undefined,
     teciApiEnabled = undefined,
@@ -1943,6 +2148,8 @@ export function createFleetHubBridge({
         requestId: String(requestId),
         effortChoice: String(effortChoice),
         ...(typeof fleetLevel === 'string' && fleetLevel ? { fleetLevel } : {}),
+        ...(typeof fxSelectionProfile === 'string' && fxSelectionProfile ? { fxSelectionProfile } : {}),
+        ...(typeof allowOpenPoints === 'boolean' ? { allowOpenPoints } : {}),
         ...(maxAgents !== undefined ? { maxAgents } : {}),
         ...(typeof activationPreset === 'string' && activationPreset ? { activationPreset } : {}),
         ...(typeof teciApiEnabled === 'boolean' ? { teciApiEnabled } : {}),
@@ -2081,8 +2288,6 @@ export function createFleetHubBridge({
     const resumedContracts = [];
     const waitingContracts = [];
     const unrecoveredContracts = [];
-    const LIVE_STATUSES = new Set(['in_progress', 'running', 'active', 'queued', 'pending', 'dispatched', 'starting', 'resuming', 'submitted']);
-    const WAITING_STATUSES = new Set(['waiting_capacity', 'waiting_resources', 'waiting', 'held', 'awaiting_answer']);
     const RESUMABLE_STATUSES = new Set(['recovery_required', 'interrupted', 'stalled', 'paused', 'quiescent']);
 
     for (const candidate of candidateMap.values()) {
@@ -2107,10 +2312,12 @@ export function createFleetHubBridge({
       }
 
       if (RESUMABLE_STATUSES.has(st) && resumeInterrupted) {
+        // A V6 hub reports the task revision under `execution`; without it every resume is refused.
+        const taskRevision = d?.execution?.taskRevision ?? d?.taskRevision;
         const resumeArgs = {
           contractId: candidate.contractId,
           ...(Number.isSafeInteger(d?.revision) ? { expectedRevision: d.revision } : {}),
-          ...(Number.isSafeInteger(d?.taskRevision) ? { expectedTaskRevision: d.taskRevision } : {}),
+          ...(Number.isSafeInteger(taskRevision) ? { expectedTaskRevision: taskRevision } : {}),
           ...(Number.isSafeInteger(d?.controlRevision) ? { expectedControlRevision: d.controlRevision } : {}),
         };
         const res = await callTool('fleet.contract.resume', resumeArgs, { timeoutSec: 30 }).catch(() => ({ ok: false }));
@@ -2143,23 +2350,33 @@ export function createFleetHubBridge({
       }
 
       if (st === 'completed' || LIVE_STATUSES.has(st)) {
+        if (st === 'completed') updateTrackedContract(candidate.contractId, { status: 'completed', checkedStatus: st });
         verifiedContracts.push({ contractId: candidate.contractId, status: st, hubPid: currentPid });
       } else if (WAITING_STATUSES.has(st)) {
         waitingContracts.push({ contractId: candidate.contractId, status: st, hubPid: currentPid });
         verifiedContracts.push({ contractId: candidate.contractId, status: st, hubPid: currentPid });
       } else if (st === 'failed') {
-        unrecoveredContracts.push({
-          contractId: candidate.contractId,
-          status: st,
-          reason: String(d?.failure?.message || d?.error?.message || d?.checkedOutcome?.reason || 'contract_failed_across_restart').slice(0, 180),
-        });
+        updateTrackedContract(candidate.contractId, { status: 'failed', checkedStatus: st });
+        if (!hubRestarted) {
+          verifiedContracts.push({ contractId: candidate.contractId, status: st, hubPid: currentPid, settledOnSurvivingHub: true });
+        } else {
+          unrecoveredContracts.push({
+            contractId: candidate.contractId,
+            status: st,
+            reason: String(d?.failure?.message || d?.error?.message || d?.checkedOutcome?.reason || 'contract_failed_across_restart').slice(0, 180),
+          });
+        }
       } else if (st === 'cancelled') {
+        updateTrackedContract(candidate.contractId, { status: 'cancelled', checkedStatus: st });
         verifiedContracts.push({ contractId: candidate.contractId, status: st, hubPid: currentPid });
       } else {
         unrecoveredContracts.push({
           contractId: candidate.contractId,
           status: st,
-          reason: `unrecognized_contract_status_${st}`,
+          ...(st === 'unreachable' && d?.reachability?.code === 'FLEET_V5_COMPUTER_UNREACHABLE'
+              && d.contractId === candidate.contractId && typeof d.computerId === 'string' && d.computerId
+            ? { computerId: d.computerId, reason: 'remote_computer_unreachable' }
+            : { reason: `unrecognized_contract_status_${st}` }),
         });
       }
     }
@@ -2269,6 +2486,7 @@ export function createFleetHubBridge({
     getQuickSummary,
     getDetailedStatus,
     reconcileAfterRestart,
+    readRecoveryContract,
     checkHealthAndRecover,
     restartHubAndVerify,
     getLastRecoveryReport: () => (lastRecoveryReport ? structuredClone(lastRecoveryReport) : null),
@@ -2286,6 +2504,9 @@ export function createFleetHubBridge({
         contractWatchTimer.unref?.();
       }
       return true;
+    },
+    countLeadContracts(leadId) {
+      return [...watchedLeadContracts.values()].filter((entry) => entry.leadId === leadId).length;
     },
     unwatchLeadContracts(leadId) {
       const lid = String(leadId || '').trim();
@@ -2331,6 +2552,25 @@ export function createFleetHubBridge({
       }
     },
     hubLifecycle: lifecycle,
+    stateRoot: fleetStateRoot,
+    get fleetCli() { return activeFleetCli(); },
+    getActiveFleetCli: () => activeFleetCli(),
+    refreshCatalogFleetEntry(catalogPath) {
+      if (!catalogPath || !fs.existsSync(catalogPath)) return false;
+      const liveCli = activeFleetCli();
+      if (!liveCli || !fs.existsSync(liveCli)) return false;
+      try {
+        const doc = parseLocalJson(fs.readFileSync(accessPath(catalogPath)));
+        const args = doc?.mcpServers?.fleet?.args;
+        if (!Array.isArray(args) || !args.length || args[0] === liveCli) return false;
+        if (!/(?:^|[\\/])fleetV[0-9]+\.js$/.test(String(args[0] || ''))) return false;
+        args[0] = liveCli;
+        replacePrivateFile(catalogPath, JSON.stringify(doc, null, 2) + '\n', accessPath);
+        return true;
+      } catch {
+        return false;
+      }
+    },
     async inspectHub() {
       const live = readServingHub({ verifyIdentity: true });
       if (!live) return { running: false };

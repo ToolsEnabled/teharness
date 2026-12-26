@@ -1253,7 +1253,6 @@ function describeRepairs(repairs) {
     UNMEDIATED_CHANGE: 'changed outside mediated tools (host.exec, a native tool or another process)',
     WHOLE_FILE_WRITE: 'replaced by a whole-file write from another session',
     MEDIATED_WRITE: 'patched by another session',
-    OBSERVATION_EXPIRED: 'your observation expired',
     OBSERVED_BYTES_CHANGED: 'its bytes changed',
     DEPENDENCY_ABSENT: 'the file was deleted',
     DEPENDENCY_UNREADABLE: 'the file could not be read'

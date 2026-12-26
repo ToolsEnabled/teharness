@@ -34,7 +34,7 @@ const COUNTERS = new Map([
 const COUNT_KEYS = [...new Set([...COUNTERS.values()].flatMap((entry) =>
   typeof entry === 'string' ? [entry] : [...entry.values()]))];
 const IDENTIFIERS = ['leadId', 'workerId', 'turnId', 'replyId', 'messageId', 'provider', 'fromProvider', 'toProvider', 'fromAccountId', 'toAccountId', 'accountId'];
-const REASONS = new Set(['operator', 'stall', 'lead_deleted', 'shutdown', 'time_limit', 'safety_refusal',
+const REASONS = new Set(['operator', 'stall', 'lead_deleted', 'shutdown', 'time_limit', 'step_timeout', 'safety_refusal',
   'execution_failed', 'cli_exited', 'subscription_limit', 'provider_wait_timeout']);
 
 export function parseAwaySince(value) {
@@ -88,7 +88,7 @@ export function createAwayDigest(since, limitParam, through = new Date()) {
     if (Number.isFinite(event.elapsedSec) && event.elapsedSec >= 0) line.elapsedSec = event.elapsedSec;
     if (REASONS.has(event.reason)) line.reason = event.reason;
     if (event.type === 'lead_time_limit_stopped' || event.type === 'lead_time_limit_resumed') {
-      for (const key of ['limitSec', 'stops', 'continuations', 'maxContinuations']) {
+      for (const key of ['limitSec', 'stepLimitSec', 'stops', 'continuations', 'maxContinuations']) {
         if (Number.isSafeInteger(event[key]) && event[key] >= 0) line[key] = event[key];
       }
     }

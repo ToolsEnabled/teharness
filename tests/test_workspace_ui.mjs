@@ -1,21 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, readFile, stat, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import http from 'node:http';
-import { createRequire } from 'node:module';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { createHarnessServer } from '../server/teharness-server.mjs';
-import { resolveWorkspaceVault } from '../server/lib/workspace-vault.mjs';
+import { bearer } from '../server/lib/operator-auth.mjs';
+import { waitFor } from '../scripts/lib/feature-lock-preview.mjs';
+import { openPage } from './helpers/window-page.mjs';
 import { workspaceForLead, workspaceGroups, workspaceMembers, workerComputers } from '../web/workspaces.js';
 
-const require = createRequire(import.meta.url);
-const exec = promisify(execFile);
-
-test('both clients resolve explicit IDs, legacy folders and empty grants consistently', () => {
+test('leads resolve explicit IDs, legacy folders and empty grants consistently', () => {
   const alpha = { id: 'a', path: '/same', computerId: 'local', computers: [{computerId: 'local', allowWorkers: false}] };
   const beta = { ...alpha, id: 'b', computers: [{computerId: 'local', allowWorkers: true}] };
   const lead = { id: 'lead', workspaceId: 'b', workspace: '/other' };
@@ -30,7 +26,7 @@ test('both clients resolve explicit IDs, legacy folders and empty grants consist
   assert.deepEqual(workspaceMembers({...beta, computers: []}), []);
 });
 
-test('workspace editors, rail and placement through browser and terminal', async t => {
+test('the workspace editor, the lead list and placement in the terminal', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'teharness-workspace-ui-'));
   t.after(() => rm(dir, {recursive: true, force: true}));
   const broker = http.createServer((_req, res) => res.end(JSON.stringify({ok: true, value: {computers: [
@@ -48,103 +44,28 @@ test('workspace editors, rail and placement through browser and terminal', async
         body: JSON.stringify({id, name, computers: [{computerId: 'local', allowWorkers: true}]})});
       assert.equal(r.status, 200, await r.text());
     }
-    let playwright = null; try { playwright = require(process.env.TEHARNESS_PLAYWRIGHT || 'playwright-core'); } catch { t.skip('Playwright not installed in node_modules'); return; }
-    const browser = await playwright.chromium.launch({headless: true,
-      executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', args: ['--password-store=basic']});
-    try {
-      const page = await browser.newPage({viewport: {width: 1400, height: 950}});
-      page.setDefaultTimeout(6000);
-      const errors = [];
-      page.on('pageerror', e => errors.push(e.message));
-      const snapshot = () => fetch(url + '/api/state').then(r => r.json());
-      const save = async () => {
-        const [r] = await Promise.all([
-          page.waitForResponse(r => r.url().endsWith('/api/workspaces') && r.request().method() === 'POST'),
-          page.locator('#btn-save-workspace').click(),
-        ]);
-        assert.equal(r.status(), 200, await r.text());
-      };
-      await page.goto(url, {waitUntil: 'domcontentloaded'});
-      await page.locator('[data-edit-ws="scope-a"]').click();
-      assert.equal(await page.locator('#ws-vault-scope').inputValue(), 'user');
-      await page.selectOption('#ws-vault-scope', 'workspace');
-      await page.selectOption('#ws-knowledge-mode', 'host');
-      for (const isolationMode of ['encrypted-folder', 'microvm-luks2']) {
-        await page.selectOption('#ws-isolation-mode', isolationMode);
-        assert.ok(await page.locator('#ws-vault-scope').isDisabled());
-        assert.equal(await page.locator('#ws-vault-scope').inputValue(), 'workspace');
-        assert.ok(await page.locator('#ws-knowledge-mode').isDisabled());
-        assert.equal(await page.locator('#ws-knowledge-mode').inputValue(), 'isolated');
-      }
-      await page.selectOption('#ws-isolation-mode', 'standard');
-      assert.ok(await page.locator('#ws-vault-scope').isEnabled());
-      assert.equal(await page.locator('#ws-vault-scope').inputValue(), 'workspace');
-      assert.equal(await page.locator('#ws-knowledge-mode').inputValue(), 'host');
-      await page.locator('#ws-name').fill('Read only');
-      await page.selectOption('#ws-folder-mode', 'existing');
-      await page.locator('#ws-path').fill(dir);
-      const a = await page.locator('#ws-id').inputValue();
-      await page.locator('[data-attach][value="pair-test"]').check();
-      await page.locator('[data-workers][value="pair-test"]').uncheck();
-      await page.locator('[data-workers][value="local"]').uncheck();
-      await save();
-      const firstSave = (await snapshot()).workspaces;
-      assert.equal(firstSave.find(w => w.id === a).knowledgeMode, 'host');
-      assert.equal(resolveWorkspaceVault({stateDir: dir, workspaces: firstSave, workspaceId: a}).vaultScope, `workspace:${a}`);
-      assert.equal(resolveWorkspaceVault({stateDir: dir, workspaces: firstSave, workspaceId: 'scope-t'}).vaultScope, 'user');
-      assert.deepEqual(firstSave.find(w => w.id === a).computers,
-        [{computerId: 'local', allowWorkers: false}, {computerId: 'pair-test', allowWorkers: false}]);
-      await page.locator('[data-spawn-ws-id="' + a + '"]').click();
-      assert.ok(await page.locator('#spawn-form [type=submit]').isDisabled());
-      await page.keyboard.press('Escape');
-      const createInventory = page.waitForResponse(r => r.url().endsWith('/api/connected-computers'));
-      await page.locator('#btn-new-workspace').click();
-      assert.equal((await createInventory).status(), 200);
-      await page.locator('[data-attach][value="pair-test"]').check();
-      await page.locator('[data-workers][value="pair-test"]').uncheck();
-      await page.locator('#ws-name').fill('Build');
-      const newFolder = join(dir, 'Build');
-      await page.selectOption('#ws-folder-mode', 'new');
-      await page.locator('#ws-path').fill(newFolder);
-      const b = await page.locator('#ws-id').inputValue();
-      assert.notEqual(a, b);
-      await save();
-      assert.deepEqual((await snapshot()).workspaces.find(w => w.id === b).computers,
-        [{computerId:'local', allowWorkers:true}, {computerId:'pair-test', allowWorkers:false}]);
-      await page.locator('[data-spawn-ws-id="' + b + '"]').click();
-      await page.locator('#spawn-name').fill('Workspace UI lead');
-      assert.ok((await stat(newFolder)).isDirectory());
-      await page.locator('#spawn-workspace').fill(newFolder);
-      const sent = page.waitForRequest(r => r.url().endsWith('/api/leads') && r.method() === 'POST');
-      await page.locator('#spawn-form [type=submit]').click();
-      assert.equal((await sent).postDataJSON().workspaceId, b);
-      await page.waitForFunction(() => document.querySelector('#modal-backdrop').classList.contains('hidden'));
-      const spawned = (await snapshot()).leads.find(l => l.name === 'Workspace UI lead');
-      assert.equal(spawned.workspaceId, b);
-      assert.equal(spawned.workspace, newFolder);
-      await page.locator('[data-edit-ws="' + b + '"]').click();
-      await writeFile(join(newFolder,'retained.txt'), 'original');
-      await page.selectOption('#ws-folder-mode', 'existing');
-      await page.locator('#ws-path').fill(dir);
-      await page.locator('#ws-name').fill('Renamed');
-      await save();
-      const renamed = (await snapshot()).workspaces.find(w => w.name === 'Renamed');
-      assert.equal(renamed.id, b);
-      assert.equal(await readFile(join(newFolder,'retained.txt'), 'utf8'), 'original');
-      assert.deepEqual(renamed.folders.map(f => f.path), [newFolder, dir]);
-      await page.locator('[data-edit-ws="' + a + '"]').click();
-      assert.equal(await page.locator('#ws-vault-scope').inputValue(), 'workspace');
-      await page.selectOption('#ws-vault-scope', 'user');
-      await page.locator('[data-attach][value="pair-test"]').uncheck();
-      await page.locator('[data-attach][value="local"]').uncheck();
-      await save();
-      const finalSave = (await snapshot()).workspaces;
-      assert.equal(resolveWorkspaceVault({stateDir: dir, workspaces: finalSave, workspaceId: a}).vaultScope, 'user');
-      assert.ok((await stat(join(dir, 'vault', 'workspaces', a))).isDirectory());
-      assert.deepEqual(finalSave.find(w => w.id === a).computers, []);
-      assert.deepEqual(errors, []);
-    } finally { await browser.close(); }
-    await exec('python3', [fileURLToPath(new URL('./workspace_editor_pty.py', import.meta.url)), url], {timeout: 25000});
+    const state = async () => (await fetch(url + '/api/state')).json();
+    const page = openPage(url, {cols: 150, rows: 42, headers: bearer(instance.operatorAuth.tokenForInternalUse())});
+    const keys = async (...list) => { for (const key of list) { page.tell({keys: key}); await sleep(120); } };
+    await page.shows('Initial');
+    await keys('/workspace\r');
+    await page.shows('open/edit');
+    const index = (await state()).workspaces.findIndex(w => w.id === 'scope-t');
+    await keys(...Array(index).fill('\x1b[B'), '\r');
+    await page.shows('Connected Laptop');
+    await keys('\x15Terminal scope', '\t', '\t', '\t', 'w');   // the row of this computer: it stays, without workers
+    await keys('\t', ' ', 'w', 'p', '\t', '\t', '\t');           // the other computer: added, without workers, made the first
+    await page.shows('TEVault: Shared user vault');
+    await keys('\x1b[C');
+    await page.shows('TEVault: Workspace-only vault');
+    await keys('\r');
+    await page.shows('Apply changes to Terminal?');
+    await keys('y');
+    let saved;
+    await waitFor(async () => (saved = (await state()).workspaces.find(w => w.name === 'Terminal scope')), 'the saved workspace');
+    assert.deepEqual([saved.computerId, saved.isolatedVault, saved.knowledgeMode], ['pair-test', true, 'isolated']);
+    assert.deepEqual(saved.computers, [{computerId: 'local', allowWorkers: false}, {computerId: 'pair-test', allowWorkers: false}]);
+    page.tell({bye: true});
   } finally {
     await instance.close();
     await new Promise(resolve => broker.close(resolve));

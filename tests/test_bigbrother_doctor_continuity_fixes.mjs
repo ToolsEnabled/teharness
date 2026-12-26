@@ -285,8 +285,8 @@ test('Fix 1A & 1D: live Connect lead turn verifies clean in Doctor (no connect_p
       connectConfig: { brokerUrl: broker.url, tokenFile, localName: 'test-hub' },
       directConnectWorkTransport: transport,
       remoteKnowledgePolicy: 'notice',
-      workerVerifyIntervalMs: 120,
-      workerVerifyMaxAttempts: 8,
+      workerVerifyIntervalMs: 40,
+      workerVerifyMaxAttempts: 3,
     });
     const { url } = await hub.listen();
     return url;

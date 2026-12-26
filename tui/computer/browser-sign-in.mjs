@@ -25,13 +25,13 @@ function sameSiteOrigin(a, b) {
   } catch { return false; }
 }
 
-function cardCall(dir, account, action, value, token) {
+function cardCall(dir, account, action, value, token, ssoOrigin = '') {
   return new Promise((resolve, reject) => {
     let line = '';
     const socket = net.createConnection(path.join(dir, 'sign-in.sock'));
     socket.setEncoding('utf8').setTimeout(7000, () => socket.destroy(new Error('Card timed out')));
     socket.on('error', reject);
-    socket.on('connect', () => socket.write(JSON.stringify({ account, action, value, token }) + '\n'));
+    socket.on('connect', () => socket.write(JSON.stringify({ account, action, value, token, ...(ssoOrigin ? { ssoOrigin } : {}) }) + '\n'));
     socket.on('data', chunk => {
       line += chunk;
       if (line.length > 4096) socket.destroy(new Error('Invalid card response'));
@@ -80,7 +80,7 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
       else await exec('python3', [host, 'open-sign-in', cardId], { timeout: 75000, maxBuffer: 8192 });
     }
     let claim;
-    const call = (action, value) => cardCall(dir, account, action, value, claim);
+    const call = (action, value, ssoOrigin = '') => cardCall(dir, account, action, value, claim, ssoOrigin);
     const observe = async (waitForChange = false) => {
       let result;
       const until = Date.now() + (waitForChange ? 5500 : 3000);
@@ -156,7 +156,7 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
       result = await maybeTriggerPasskey(result);
       return project(result, result.state === 'signed_in' ? 'passkey' : null);
     }
-    const hasFillableFields = r => (r.state === 'login_required' || r.state === 'challenge') && Boolean(r.username || r.password);
+    const hasFillableFields = r => (r.state === 'login_required' || r.state === 'sso_login_required' || r.state === 'challenge') && Boolean(r.username || r.password);
     if (observeOnly || result.state === 'wrong_account') return project(result);
     if (result.state === 'challenge' && !(fillAllowed && account && flow.hasLogin && hasFillableFields(result))) return project(result);
     // D352 Step 2: even when no login is stored in TEVault, visit/enter the sign-in screen
@@ -192,7 +192,9 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
         return project({ state: 'passkey', hasTrigger: result.hasTrigger !== false });
       }
     }
-    if (!fillAllowed || !hasFillableFields(result) || !account || !flow.hasLogin) return project(result);
+    const isSsoFill = result.state === 'sso_login_required' && typeof result.ssoSite === 'string' && typeof result.ssoOrigin === 'string';
+    if (!fillAllowed || !hasFillableFields(result)) return project(result);
+    if (!isSsoFill && (!account || !flow.hasLogin)) return project(result);
     const isolated = scope.vaultDir && scope.workspaceId && scope.vaultScope === 'workspace:' + scope.workspaceId;
     const bindings = (process.env.TEHARNESS_SIGN_IN_CONNECTOR_WORKSPACE_ID || process.env.TEHARNESS_OWNER_WORKSPACE_ID || '')
       .split(',').map(s => s.trim()).filter(Boolean);
@@ -201,6 +203,36 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
     // An externally configured vault executable is a different custody provider.
     // Never read the local default store on its behalf.
     if (!(isolated || owner) || process.env.TEHARNESS_TEVAULT_BIN) return project(result);
+    let fillSite = flow.site;
+    let fillAccount = account;
+    let fillOrigin = '';
+    if (isSsoFill) {
+      const probeVault = createVault({ env: vaultEnvironment(scope), home: scope.vaultDir || undefined });
+      let listed = null;
+      try {
+        listed = await probeVault.call('vault_list', { site: result.ssoSite });
+      } catch {
+        listed = null;
+      } finally {
+        await probeVault.closeAll().catch(() => {});
+      }
+      const siteEntry = (listed?.sites || []).find(s => String(s?.site || '').toLowerCase() === result.ssoSite.toLowerCase());
+      const loginAccounts = (siteEntry?.accounts || []).filter(a => Array.isArray(a?.has) && a.has.includes('login') && allowedAccount(a?.label));
+      if (!loginAccounts.length) return project(result);
+      let picked = null;
+      if (loginAccounts.length === 1) {
+        picked = loginAccounts[0].label;
+      } else if (account) {
+        const exact = loginAccounts.find(a => a.label.toLowerCase() === account.toLowerCase());
+        const localPart = account.includes('@') ? account.split('@')[0].toLowerCase() : account.toLowerCase();
+        const byLocal = loginAccounts.filter(a => a.label.toLowerCase() === localPart || a.label.toLowerCase().startsWith(localPart + '@'));
+        picked = exact?.label || (byLocal.length === 1 ? byLocal[0].label : null);
+      }
+      if (!picked) return project(result);
+      fillSite = result.ssoSite;
+      fillAccount = picked;
+      fillOrigin = result.ssoOrigin;
+    }
     const reservation = await call('claim');
     if (reservation.state !== 'claimed' || !reservation.token) return project(result);
     claim = reservation.token;
@@ -208,22 +240,23 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
     // driver has one attached card. No other browser/profile can be selected.
     const driver = {
       name: 'teharness-card',
-      attachExistingTab: async ({ site }) => site !== flow.site ? null : ({
+      attachExistingTab: async ({ site }) => site !== fillSite ? null : ({
         facts: async () => {
-          const now = await call('observe');
-          return { url: hasFillableFields(now) ? expected.href : 'about:blank' };
+          const now = await call('observe', undefined, fillOrigin);
+          const targetHref = isSsoFill ? (fillOrigin + '/') : expected.href;
+          return { url: hasFillableFields(now) ? targetHref : 'about:blank' };
         },
         fill: async (field, value) => {
           if (!['username','password'].includes(field)) return 'no-field';
-          return (await call(field, value)).state === 'filled' ? 'ok' : 'no-field';
+          return (await call(field, value, fillOrigin)).state === 'filled' ? 'ok' : 'no-field';
         },
         close: async () => {},
       }),
     };
     const vault = createVault({ env: vaultEnvironment(scope), home: scope.vaultDir || undefined, driver });
     const fill = async field => {
-      const ack = await vault.call('vault_fill', { site: flow.site, account, field, exact_account: true });
-      return ack?.ok && ack.site === flow.site && ack.label === account && ack.field === field &&
+      const ack = await vault.call('vault_fill', { site: fillSite, account: fillAccount, field, exact_account: true });
+      return ack?.ok && ack.site === fillSite && ack.label === fillAccount && ack.field === field &&
         ack.filled === true && ack.submitted === false;
     };
     try {
@@ -248,7 +281,7 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
           result = await observe();
           break;
         }
-        if ((await call('submit')).state !== 'submitted') break;
+        if ((await call('submit', undefined, fillOrigin)).state !== 'submitted') break;
         const submittedPassword = result.password;
         await delay(300);
         result = await observe(true);
@@ -256,8 +289,12 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
           // A submitting login page briefly looks like a challenge. Follow it
           // until the site settles, and accept the account it now shows in its
           // own chrome on this origin as the account whose login was just submitted.
-          for (const until = Date.now() + 8000; Date.now() < until &&
+          for (const until = Date.now() + 10000; Date.now() < until &&
             !['signed_in', 'wrong_account', 'passkey'].includes(result.state) && !result.accountShown;) {
+            if (isSsoFill && result.state === 'unverified' && typeof result.url === 'string' &&
+                sameSiteOrigin(new URL(result.url).origin, expected.origin)) {
+              break;
+            }
             await delay(400);
             result = await call('observe');
           }
@@ -270,7 +307,11 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
         usedPasskey = true;
         result = await maybeTriggerPasskey(result);
       }
-      return project(result, result.state === 'signed_in' ? (usedPasskey ? 'passkey' : 'password') : null);
+            if (isSsoFill && result.state === 'unverified' && typeof result.url === 'string' &&
+          sameSiteOrigin(new URL(result.url).origin, expected.origin)) {
+        result = { state: 'signed_in', account: account || fillAccount, url: result.url };
+      }
+      return project(result, result.state === 'signed_in' ? (usedPasskey ? 'passkey' : (isSsoFill ? 'sso' : 'password')) : null);
     } finally { await vault.closeAll(); await call('release').catch(() => {}); }
   } catch { return state(cardId, 'unavailable'); }
 }

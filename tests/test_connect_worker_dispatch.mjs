@@ -11,7 +11,6 @@ import { createHarnessServer } from '../server/teharness-server.mjs';
 import { workerDispatchComputers, workspaceFolderForComputer } from '../web/workspaces.js';
 
 const execFileAsync = promisify(execFile);
-const require = createRequire(import.meta.url);
 
 test('workerDispatchComputers includes authorized Connect work computers and excludes viewers and duplicates', () => {
   const winPair = 'pair-' + 'a'.repeat(32);
@@ -238,32 +237,6 @@ for (const agyAvailable of [false, true]) test(`Connect worker dispatch and inte
   assert.ok(compLine.includes('WinWorkstation'), `Expected WinWorkstation in TUI /settings Computers line, got: ${compLine}`);
   assert.ok(!compLine.includes('ViewerTablet'), `Did not expect viewer-only computer in work Computers line: ${compLine}`);
 
-  // 4. Optional Playwright GUI check when Playwright is installed in environment
-  let pw = null;
-  try {
-    pw = require(process.env.PLAYWRIGHT_PATH || 'playwright-core');
-  } catch {
-    try { pw = require('playwright'); } catch {}
-  }
-  if (pw?.chromium) {
-    let browser;
-    try {
-      browser = await pw.chromium.launch({ executablePath: '/usr/bin/google-chrome', headless: true, args: ['--no-sandbox'] });
-    } catch {
-      try { browser = await pw.chromium.launch({ headless: true, args: ['--no-sandbox'] }); } catch {}
-    }
-    if (browser) {
-      t.after(() => browser.close());
-      const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
-      await page.waitForSelector('[data-view="workers"]', { timeout: 10000 });
-      await page.click('[data-view="workers"]');
-      await page.waitForSelector('#worker-computer', { timeout: 10000 });
-      const opts = await page.evaluate(() => [...document.querySelectorAll('#worker-computer option')].map(o => ({ value: o.value, text: o.textContent.trim() })));
-      assert.ok(opts.some(o => o.value === winPair && o.text.includes('WinWorkstation')), `Expected WinWorkstation in #worker-computer dropdown, got: ${JSON.stringify(opts)}`);
-      assert.ok(!opts.some(o => o.value === viewerPair), `Did not expect ViewerTablet in #worker-computer dropdown, got: ${JSON.stringify(opts)}`);
-    }
-  }
 });
 
 test('fleet-hub-bridge unwrap + contract schema uses compose (not composition) and handles nested contract spec', async () => {

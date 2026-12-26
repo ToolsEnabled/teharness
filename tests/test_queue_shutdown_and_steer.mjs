@@ -248,10 +248,3 @@ test('Antigravity --print-timeout honors unlimited (0s) and configured turnTimeo
   const idx2 = fallback.launchSpec.args.indexOf('--print-timeout');
   assert.equal(fallback.launchSpec.args[idx2 + 1], '3600s');
 });
-
-test('Web GUI sends busyAction: "steer" on main and side chat submits', () => {
-  const appJs = fs.readFileSync(path.join(workspace, 'web/app.js'), 'utf8');
-  const matches = appJs.match(/busyAction:\s*'steer'/g) || [];
-  assert.ok(matches.length >= 2, `Expected busyAction: 'steer' for main and side chat in web/app.js, found ${matches.length}`);
-  assert.match(appJs, /receipt\.delivery === 'steered'/);
-});

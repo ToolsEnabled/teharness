@@ -206,7 +206,7 @@ test('interrupting the previous model launches the waiting message on the newly 
   assert.equal(lead.queue.count, 0);
 });
 
-test('steering sent after a switch is consumed by the newly selected model, not the finishing one', async (t) => {
+test('steering sent after a switch immediately interrupts the old model and runs on the newly selected model', async (t) => {
   const f = await boot(t);
   const first = await f.send('Task the original model is finishing');
   assert.equal(first.status, 200);
@@ -217,18 +217,18 @@ test('steering sent after a switch is consumed by the newly selected model, not 
   const steer = await f.send('Correction for whichever model runs next', {
     busyAction: 'steer', expectedReplyId: first.data.assistantMsg.id,
   });
-  assert.equal(steer.status, 202, JSON.stringify(steer.data));
-  assert.equal(steer.data.queued, true);
+  assert.equal(steer.status, 200, JSON.stringify(steer.data));
+  assert.equal(steer.data.delivery, 'steered');
+  assert.equal(steer.data.forced, true);
   assert.equal(old.rpc.some((msg) => msg.method === 'turn/steer'), false);
 
-  old.answer('Original model wrapped up');
   const next = await f.attemptFor('Correction for whichever model runs next');
   assert.equal(next.provider, 'claude');
-  assert.match(next.prompt, /Original model wrapped up/);
   next.answer('Correction applied by the new model');
   const lead = await eventually(f.getLead, (row) => row.status === 'ready'
     && row.messages.at(-1)?.text === 'Correction applied by the new model');
   assert.deepEqual(skipped(lead), []);
+  assert.equal(lead.queue.count, 0);
 });
 
 test('a subscription account switch also carries the queued request to the new account', async (t) => {

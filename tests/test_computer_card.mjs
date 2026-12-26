@@ -86,9 +86,9 @@ test('framed viewer exchanges its local launch file once and connects the select
   const opened = new Promise(resolve => watch.on('change', (_,name) => {
     if (name === 'launch-ready') resolve();
   }));
-  // Record only the launch file supplied to Firefox. Exercise the actual HTTP
+  // Record only the launch file supplied to the system opener. Exercise the actual HTTP
   // server, packaged renderer, WebSocket and child-process bridge.
-  fs.writeFileSync(path.join(temp,'firefox'),'#!/bin/sh\nprintf "%s" "$2" > "$HOME/opened"\ntouch "$HOME/launch-ready"\n',{mode:0o700});
+  fs.writeFileSync(path.join(temp,'xdg-open'),'#!/bin/sh\nprintf "%s" "$1" > "$HOME/opened"\ntouch "$HOME/launch-ready"\n',{mode:0o700});
   fs.writeFileSync(path.join(temp,'ssh'),'#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/routed"\nprintf "RFB 003.008\\n"\ncat >/dev/null\n',{mode:0o700});
   const id = 'c'.repeat(32);
   const child = spawn(process.execPath,[fileURLToPath(new URL('../tui/computer/viewer.mjs',import.meta.url)),id],
@@ -99,7 +99,7 @@ test('framed viewer exchanges its local launch file once and connects the select
     clearTimeout(timeout); watch.close(); socket?.terminate(); child.kill(); await exited;
     rmDirResilient(temp);
   });
-  await Promise.race([opened,new Promise((_,reject) => {timeout=setTimeout(()=>reject(Error('Firefox launcher did not run')),5000);})]);
+  await Promise.race([opened,new Promise((_,reject) => {timeout=setTimeout(()=>reject(Error('Browser opener did not run')),5000);})]);
   const bootstrap = fileURLToPath(fs.readFileSync(path.join(temp,'opened'),'utf8'));
   const entry = fs.readFileSync(bootstrap,'utf8').match(/url=(http:[^"]+)/)[1];
   const initial = await fetch(entry);
@@ -144,7 +144,7 @@ test('an SSH terminal targets its paired viewer on activation and checks it with
   assert.notEqual(run('--check').status,0);
 });
 
-test('computer viewer renders full-bleed fullscreen in Firefox without modal borders or backdrop', () => {
+test('computer viewer renders full-bleed fullscreen without modal borders or backdrop', () => {
   const computerDir = fileURLToPath(new URL('../tui/computer/', import.meta.url));
   const html = fs.readFileSync(path.join(computerDir, 'frame.html'), 'utf8');
   const css = fs.readFileSync(path.join(computerDir, 'frame.css'), 'utf8');
@@ -156,8 +156,9 @@ test('computer viewer renders full-bleed fullscreen in Firefox without modal bor
   assert.match(css, /\.computer-stage\s*\{[^}]*border:\s*0;[^}]*border-radius:\s*0;[^}]*box-shadow:\s*none;/s);
   assert.doesNotMatch(css, /92vw|84dvh|inset 0 0 0 2px/);
   assert.match(hostPy, /maximized_vert,maximized_horz/);
-  assert.match(hostPy, /datareporting\.policy\.firstRunURL/);
-  assert.match(hostPy, /'-url',url/);
+  assert.doesNotMatch(hostPy, /datareporting\.policy\.firstRunURL|user_pref\(/, 'host.py writes no Firefox profile preferences (Chromium only)');
+  assert.doesNotMatch(hostPy, /'firefox','--no-remote'/, 'host.py must never spawn automated Firefox');
+  assert.match(hostPy, /sign-in-card\.mjs/);
 
   const pyCheck = spawnSync('python3', ['-B', '-c', 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")', path.join(computerDir, 'host.py')], { encoding: 'utf8' });
   assert.equal(pyCheck.status, 0, pyCheck.stderr);
@@ -214,32 +215,15 @@ print(json.dumps({'xauth': xp, 'active': active_stable, 'stale': stale_stable}))
   }
 });
 
-test('host.py isolates native Firefox D-Bus and disables xdg-desktop-portal in env and user.js', () => {
+test('host.py card browser env disables desktop portals, drops host buses, and holds no Firefox code (global D152)', () => {
   const hostPy = fileURLToPath(new URL('../tui/computer/host.py', import.meta.url));
-  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-host-dbus-')));
-  try {
-    const freshProfile = path.join(temp, 'fresh-profile');
-    const existingProfile = path.join(temp, 'existing-profile');
-    fs.mkdirSync(freshProfile, { recursive: true });
-    fs.mkdirSync(existingProfile, { recursive: true });
-    fs.writeFileSync(path.join(existingProfile, 'user.js'), 'user_pref("custom.keep", true);\nuser_pref("browser.aboutwelcome.enabled", false);\n');
-    const fakeSnapShim = path.join(temp, 'firefox-snap-shim');
-    const fakeNativeBin = path.join(temp, 'firefox-native');
-    const fakeSnapTarget = path.join(temp, 'snap-firefox');
-    fs.writeFileSync(fakeSnapShim, '#!/bin/sh\nexec /snap/bin/firefox "$@"\n');
-    fs.writeFileSync(fakeNativeBin, '#!/bin/sh\necho native\n');
-    fs.writeFileSync(fakeSnapTarget, '');
-
-    const py = `
-import importlib.util, json, pathlib, sys
+  const src = fs.readFileSync(hostPy, 'utf8');
+  assert.doesNotMatch(src, /['"]firefox['"]|--no-remote|firefox_|FIREFOX_|is_snap_firefox/, 'host.py must hold no Firefox launch code');
+  const py = `
+import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location('host', sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-fresh = pathlib.Path(sys.argv[2])
-existing = pathlib.Path(sys.argv[3])
-mod.write_firefox_user_js(fresh)
-mod.write_firefox_user_js(existing)
-mod.write_firefox_user_js(existing)  # idempotent
 base_env = {
     'DISPLAY': ':101',
     'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/tmp/private-dbus-123',
@@ -247,60 +231,14 @@ base_env = {
     'DBUS_STARTER_BUS_TYPE': 'session',
     'AT_SPI_BUS_ADDRESS': 'unix:path=/tmp/th-fixture-atspi-bus',
 }
-native_env = mod.firefox_browser_env(base_env, is_chrome=False, is_snap=False, host_bus_path='/tmp/th-fixture-host-bus')
-snap_env = mod.firefox_browser_env(base_env, is_chrome=False, is_snap=True, host_bus_path='/tmp/th-fixture-host-bus')
-chrome_env = mod.firefox_browser_env(base_env, is_chrome=True, is_snap=True, host_bus_path='/tmp/th-fixture-host-bus')
-print(json.dumps({
-    'fresh': (fresh / 'user.js').read_text(encoding='utf-8'),
-    'existing': (existing / 'user.js').read_text(encoding='utf-8'),
-    'nativeEnv': native_env,
-    'snapEnv': snap_env,
-    'chromeEnv': chrome_env,
-    'shimDetected': mod.is_snap_firefox(sys.argv[4], sys.argv[6]),
-    'nativeDetected': mod.is_snap_firefox(sys.argv[5], sys.argv[6]),
-    'noSnapDetected': mod.is_snap_firefox(sys.argv[4], sys.argv[6] + '.missing'),
-}))
+print(json.dumps(mod.card_browser_env(base_env)))
 `;
-    const res = spawnSync(
-      'python3',
-      ['-B', '-c', py, hostPy, freshProfile, existingProfile, fakeSnapShim, fakeNativeBin, fakeSnapTarget],
-      { encoding: 'utf8', timeout: 25_000 },
-    );
-    assert.equal(res.status, 0, res.stderr);
-    const out = JSON.parse(res.stdout.trim());
-
-    for (const key of [
-      'widget.use-xdg-desktop-portal.file-picker',
-      'widget.use-xdg-desktop-portal.mime-handler',
-      'widget.use-xdg-desktop-portal.open-uri',
-      'widget.use-xdg-desktop-portal.settings',
-      'widget.use-xdg-desktop-portal.location',
-      'widget.use-xdg-desktop-portal.native-messaging',
-      'alerts.useSystemBackend',
-      'print.prefer_system_dialog',
-    ]) {
-      assert.ok(out.fresh.includes(`"${key}"`), `fresh user.js missing ${key}`);
-      assert.ok(out.existing.includes(`"${key}"`), `existing user.js migration missing ${key}`);
-    }
-    assert.ok(out.existing.includes('user_pref("custom.keep", true);'), 'existing custom prefs must be preserved');
-    assert.equal((out.existing.match(/browser\.aboutwelcome\.enabled/g) || []).length, 1, 'write_firefox_user_js must be idempotent');
-
-    // Native Firefox and Chrome MUST keep dbus-run-session private bus and never inherit host bus or AT-SPI.
-    assert.equal(out.nativeEnv.DBUS_SESSION_BUS_ADDRESS, 'unix:path=/tmp/private-dbus-123');
-    assert.equal(out.chromeEnv.DBUS_SESSION_BUS_ADDRESS, 'unix:path=/tmp/private-dbus-123');
-    assert.equal(out.snapEnv.DBUS_SESSION_BUS_ADDRESS, 'unix:path=/tmp/th-fixture-host-bus');
-    for (const envObj of [out.nativeEnv, out.snapEnv, out.chromeEnv]) {
-      assert.equal(envObj.GTK_USE_PORTAL, '0');
-      assert.equal(envObj.GIO_USE_PORTALS, '0');
-      assert.equal(envObj.GDK_DEBUG, 'no-portals');
-      assert.equal('DBUS_STARTER_ADDRESS' in envObj, false);
-      assert.equal('DBUS_STARTER_BUS_TYPE' in envObj, false);
-      assert.equal('AT_SPI_BUS_ADDRESS' in envObj, false);
-    }
-    assert.equal(out.shimDetected, true);
-    assert.equal(out.nativeDetected, false);
-    assert.equal(out.noSnapDetected, false);
-  } finally {
-    rmDirResilient(temp);
-  }
+  const res = spawnSync('python3', ['-B', '-c', py, hostPy], { encoding: 'utf8', timeout: 25_000 });
+  assert.equal(res.status, 0, res.stderr);
+  const env = JSON.parse(res.stdout.trim());
+  assert.equal(env.DBUS_SESSION_BUS_ADDRESS, 'unix:path=/tmp/private-dbus-123');
+  assert.equal(env.GTK_USE_PORTAL, '0');
+  assert.equal(env.GIO_USE_PORTALS, '0');
+  assert.equal(env.GDK_DEBUG, 'no-portals');
+  for (const key of ['DBUS_STARTER_ADDRESS', 'DBUS_STARTER_BUS_TYPE', 'AT_SPI_BUS_ADDRESS']) assert.equal(key in env, false);
 });

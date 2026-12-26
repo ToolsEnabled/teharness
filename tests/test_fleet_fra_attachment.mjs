@@ -165,8 +165,10 @@ test('Fleet+FRA 2: ensureLeadMcpCatalog injects fleet, tevault, toolsengine, and
   const delegationEnv = { TEHARNESS_MCP_CONFIG: catalogPath };
 
   const codexSpec = buildDriverLaunchSpec('codex', { cwd: stateDir, mode: 'ACT', delegationEnv });
-  assert.ok(codexSpec.args.some((a) => a.includes('mcp_servers."fleet"')), 'Codex app-server receives fleet MCP override');
-  assert.ok(codexSpec.args.some((a) => a.includes('mcp_servers."tevault"')), 'Codex app-server receives tevault MCP override');
+  // Codex keeps quotes in a `-c` path segment as part of the server name, so registrations must be bare.
+  assert.ok(codexSpec.args.some((a) => a.startsWith('mcp_servers.fleet=')), 'Codex app-server receives fleet MCP override');
+  assert.ok(codexSpec.args.some((a) => a.startsWith('mcp_servers.tevault=')), 'Codex app-server receives tevault MCP override');
+  assert.ok(!codexSpec.args.some((a) => a.startsWith('mcp_servers."')), 'Codex MCP registrations never quote the server name');
 
   const claudeSpec = buildDriverLaunchSpec('claude', { cwd: stateDir, mode: 'ACT', delegationEnv });
   const mcpIdx = claudeSpec.args.indexOf('--mcp-config');

@@ -416,7 +416,9 @@ test('local and SSH workers queue independently on target CPU and run once after
   const { id: box, comp } = await h.add('cpu-box');
   comp.resources = { ...healthy, cpuBusyPercent: 90 };
   h.resources({ ...healthy, cpuBusyPercent: 81 });
-  await h.request('/api/settings', { maxCpuPercent: 75 });
+  // Independent queues: automatic compute management off, so the local waiter stays on this computer
+  // (with it on, a waiting local worker may spill to an idle peer; test_issue_14 covers that).
+  await h.request('/api/settings', { fleetMode: 'normal', automaticComputeManagement: false, maxCpuPercent: 75 });
   const local = await h.request(route, { computerId: 'local', objective: 'local CPU waiter', folder: h.dir, mode: 'READ' }, 202);
   assert.match(local.worker.statusLine, /This computer.*75%.*81%/);
   const remote = await h.request(route,
@@ -522,6 +524,7 @@ test('workspace and computer launch limits govern target CPU and scoped slots ac
 
 test('two low-memory samples stop only the newest independent worker and retry it once after recovery', async (t) => {
   const h = await harness(t);
+  await h.request('/api/settings', { fleetMode: 'normal' });
   const id = await h.lead();
   await h.request(`/api/leads/${id}/message`, { text: 'active lead' });
   const older = await h.request(`/api/leads/${id}/dispatch-worker`, { objective: 'older worker', folder: h.dir, mode: 'READ' }, 201);

@@ -1163,3 +1163,55 @@ test('trailing newline on [TEHarness sign-in: host], passkey-first alert without
     await hub.close();
   }
 });
+
+test('a check that needs the person shows the card, waits, and resumes the saved-login sign-in once it passes', async t => {
+  const tmp = await fixture(t);
+  const site = 'dash.cloudflare.com', account = 'fixture@example.com';
+  assert.equal((await vaultResponse('save_login', { site, username: account, password: 'example-synthetic-pass' }))[0], 200);
+  let checkShown = true;
+  const calls = [];
+  const hub = createHarnessServer({ host: '127.0.0.1', port: 0, execMode: 'live-cli', stateDir: path.join(tmp, 'hub'),
+    attachConnectors: true, readResources: healthyResources, browserObservationIntervalMs: 80,
+    detectCliOnPath: bin => ({ bin, installed: bin === 'claude', location: '/fixture/' + bin }),
+    async signInBrowser(flow, scope, { observeOnly }) {
+      calls.push({ observeOnly, cardId: flow.cardId });
+      if (checkShown) return { cardId: flow.cardId, state: 'needs_person', reason: 'challenge' };
+      // The person passed the check: the page now shows the login form again.
+      if (observeOnly) return { cardId: flow.cardId, state: 'needs_person', reason: 'login_required' };
+      return { cardId: flow.cardId, state: 'signed_in', account, url: 'https://' + site + '/zones' };
+    },
+    spawnImpl() { return provider(['ok'], []); },
+  });
+  const { url } = await hub.listen();
+  try {
+    const post = async (route, body) => {
+      const r = await fetch(new URL(route, url), { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body) });
+      return { status: r.status, ...await r.json() };
+    };
+    const { lead } = await post('/api/leads', { name: 'Check test', provider: 'claude', workspace: tmp });
+    const read = async () => (await (await fetch(new URL('/api/leads/' + lead.id, url))).json()).lead;
+    const until = async fn => {
+      for (let i = 0; i < 300; i++) { const state = await read(); if (fn(state)) return state; await delay(30); }
+      assert.fail('Missing expected state. Last reply: ' + (await read()).messages.at(-1)?.text);
+    };
+    assert.equal((await post('/api/leads/' + lead.id + '/message',
+      { text: '/sign-in https://' + site + '/ as ' + account })).ok, true);
+    const waiting = await until(l => l.signInWorkflow?.phase === 'waiting' && l.signInWorkflow.browserReceipt?.reason === 'challenge');
+    const shown = waiting.messages.at(-1).text;
+    assert.match(shown, /A check needs your click/);
+    assert.match(shown, /continues automatically/);
+    if (waiting.signInWorkflow.cardId) assert.ok(shown.includes('[TEHarness computer: ' + waiting.signInWorkflow.cardId + ']'));
+    assert.equal(waiting.status, 'waiting-for-sign-in');
+    // While the check is still shown, the hub only watches the card; it never retries the login on its own.
+    await delay(400);
+    assert.equal(calls.filter(c => !c.observeOnly).length, 1);
+    assert.equal((await read()).signInWorkflow?.browserReceipt?.reason, 'challenge');
+    checkShown = false;
+    const done = await until(l => l.signInWorkflow === null && l.messages.some(m => m.browserSignIn?.account === account));
+    assert.equal(done.messages.find(m => m.browserSignIn)?.browserSignIn.account, account);
+    assert.equal(calls.filter(c => !c.observeOnly).length, 2); // the first attempt and one resumed fill
+  } finally {
+    await hub.close();
+  }
+});

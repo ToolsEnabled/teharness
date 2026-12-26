@@ -49,7 +49,7 @@ Good-faith security research is welcome and protected under safe harbor **strict
 - Local TELogins credential storage, TEVault key handling, permission enforcement, and secret masking (`server/lib/telogins-local.mjs`, `server/lib/store.mjs`, `server/vendor/connectors/tevault/`)
 - CLI driver safety guard, remote SSH quoting, git worktree fencing, and Autonomous Doctor boundaries (`server/lib/safety-guard.mjs`, `server/lib/remote-shell.mjs`, `server/lib/git-worktree.mjs`, `server/lib/doctor-engine.mjs`)
 - Checked contract guard bypasses and thin-client metadata boundaries (`server/lib/fx-contract.mjs`, `server/lib/te-orch/`)
-- TEHarness GUI (`web/`, incl. `web/collective-field.js`) XSS, injection, or origin handling
+- TEHarness GUI (`web/`, `server/lib/tui-window.mjs`, `server/lib/window-host.mjs`) XSS, injection, or origin handling
 - TEHarness TUI (`tui/teharness-tui.mjs`) escape-sequence injection or terminal safety bugs
 - Standalone packaging installers and CI/PR gate integrity (`packaging/`, `scripts/`, `.github/`)
 

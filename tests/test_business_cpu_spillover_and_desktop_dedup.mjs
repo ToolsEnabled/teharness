@@ -388,7 +388,7 @@ test('System Launch Capacity and Fleet placement show Desktop ONCE (merging SSH 
   assert.ok(finishedWorker, `Expected spilled Connect worker to complete; submitted=${JSON.stringify(fx.submitted.slice(beforeWorkerSubs))}`);
   assert.equal(fx.submitted[beforeWorkerSubs].pairId, winPair);
   assert.notEqual(fx.submitted[beforeWorkerSubs].args.contract.provider, 'gemini');
-  assert.deepEqual(fx.submitted[beforeWorkerSubs].mcpServers, ['knowledge', 'computer', 'tevault']);
+  assert.deepEqual(fx.submitted[beforeWorkerSubs].mcpServers, ['knowledge', 'computer', 'tevault', 'workstations']);
   assert.match(fx.submitted[beforeWorkerSubs].mcpRunId || '', /^wrun_/);
 
   // 4. Spawning a new Business lead with computerId='local' (no explicit local folder) while local is CPU-blocked

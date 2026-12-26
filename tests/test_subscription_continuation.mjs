@@ -15,7 +15,7 @@ import { createAwayDigest } from '../server/lib/away-digest.mjs';
 import { awayEventLabel } from '../web/away-format.js';
 import { classifyDoctorFailure } from '../server/lib/doctor-engine.mjs';
 import { createLocalTeloginsStore } from '../server/lib/telogins-local.mjs';
-import { createHarnessServer } from '../server/teharness-server.mjs';
+import { createHarnessServer, resolveProviderModel } from '../server/teharness-server.mjs';
 import { detectClaudeLimit, detectCodexLimit, detectGrokLimit, parseResetTime } from '../server/lib/subscription-limits.mjs';
 import { UNKNOWN_RESET_PROBE_MS } from '../server/lib/subscription-continuation.mjs';
 
@@ -422,6 +422,7 @@ test('a live-style worker rotates within the vendor and crosses vendors with the
     ? { limit: true, text: 'Usage limit reached', partial: 'Worker inspected fixture' }
     : { text: 'Worker completed after failover' } });
   const profiles = await configureAccounts(hub, root, { secondCodex: true });
+  await hub.mutate({ action: 'reorder', order: ['acc-codex-local', 'cx-backup', 'acc-claude-local'] });
   await hub.mutate({ action: 'set_rotation', rotation: 'strict' });
   const { id } = await hub.addLead(root, { provider: 'claude' });
   const dispatched = await hub.request(`/api/leads/${id}/dispatch-worker`, { provider: 'auto', objective: 'Review the fixture' });
@@ -627,6 +628,65 @@ test('a quota-parked reply retains its scrubbed traces when it wakes after resta
   assert.deepEqual(script.attempts.map(({ provider }) => provider), ['codex', 'claude']);
 });
 
+test('restart continues an in-flight attempt on the second subscription of the same vendor before touching another vendor', async (t) => {
+  const root = fixtureFolder(t);
+  const dir = path.join(root, 'state');
+  const attempts = [];
+  const text = 'Inspect an interrupted second-seat run';
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  const backupProfile = path.join(root, 'codexBackup');
+  let restarted = false;
+  const script = { attempts, response: ({ profile }) => profile !== backupProfile
+    ? { limit: true, text: 'Usage limit reached.', reset }
+    : (restarted ? { text: 'Recovered second-seat session' } : { hold: true }) };
+  let hub = await boot(dir, script);
+  const profiles = await configureAccounts(hub, root, { secondCodex: true });
+  await hub.mutate({ action: 'set_rotation', rotation: 'strict' });
+  await hub.mutate({ action: 'update', id: 'cx-backup', fallbackOnly: true });
+  const { id } = await hub.addLead(root, { accountId: 'acc-codex-local' });
+  const original = await hub.request(`/api/leads/${id}/message`, { text });
+  await eventually(() => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, 'harness-state.json'), 'utf8')).leads[0]?.inflight?.session;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      return null;
+    }
+  }, (session) => attempts.length === 2 && JSON.stringify(session || {}).includes('thread-2'));
+  await hub.harness.close();
+  restarted = true;
+  hub = await boot(dir, script);
+  const done = await eventually(() => hub.getLead(id), (lead) => lead.messages.some((msg) =>
+    msg.resumedFromMessageId === original.data.assistantMsg.id && msg.contract && /Recovered second-seat session/.test(msg.text || '')));
+  assert.deepEqual(attempts.map(({ provider }) => provider), ['codex', 'codex', 'codex']);
+  assert.deepEqual(attempts.map(({ profile }) => profile), [profiles.codex, profiles.codexBackup, profiles.codexBackup]);
+  const continued = attempts[2];
+  assert.equal(continued.opened, 'thread/resume', JSON.stringify([continued.opened, continued.threadId, String(continued.prompt).slice(0, 300)]));
+  assert.equal(continued.threadId, 'thread-2');
+  assert.equal(done.provider, 'codex');
+  assert.equal(done.messages.filter((msg) => msg.role === 'user' && msg.text === text).length, 1);
+});
+
+test('a TE Orch lead moves to another vendor on a usage limit', async (t) => {
+  const root = fixtureFolder(t);
+  const attempts = [];
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  const hub = await boot(path.join(root, 'state'), { attempts, response: ({ provider }) => provider === taskAttempts(attempts)[0]?.provider
+    ? { limit: true, text: 'Usage limit reached.', reset }
+    : { text: 'Finished on the other vendor' } });
+  await configureAccounts(hub, root);
+  const lead = await hub.addLead(root, { provider: 'te', model: 'orch', effort: 'auto', fleetMode: 'off' });
+  assert.equal(lead.te?.kind, 'orch', JSON.stringify(lead.te));
+  const sent = await hub.request(`/api/leads/${lead.id}/message`, { text: 'Cross vendors when the first is at its limit' });
+  assert.ok(sent.status === 200 || sent.status === 202, JSON.stringify(sent.data).slice(0, 300));
+  const done = await eventually(() => hub.getLead(lead.id), (value) => value.status === 'ready'
+    && value.messages.some((msg) => msg.role === 'assistant' && !msg.streaming && /Finished on the other vendor/.test(msg.text || '')));
+  const vendors = [...new Set(taskAttempts(attempts).map((row) => row.provider))];
+  assert.equal(vendors.length, 2, `the limit on ${vendors[0]} moved the turn to another vendor: ${JSON.stringify(taskAttempts(attempts).map((row) => row.provider))}`);
+  assert.equal(done.te?.kind, 'orch');
+  assert.equal(done.messages.filter((msg) => msg.role === 'user' && /Cross vendors when the first/.test(msg.text || '')).length, 1);
+});
+
 test('away suppresses the legacy stopped duplicate for a parked turn and retains a subsequent real stop', () => {
   const digest = createAwayDigest(new Date(1000), '20', new Date(3000));
   digest.visit({ type: 'lead_turn_parked', leadId: 'lead', replyId: 'turn' }, 999);
@@ -635,3 +695,54 @@ test('away suppresses the legacy stopped duplicate for a parked turn and retains
   digest.visit({ type: 'lead_turn_finished', leadId: 'lead', turnId: 'turn', status: 'stopped', reason: 'subscription_limit' }, 2001);
   assert.equal(digest.result({ oldestAt: null }).totals.turnsStopped, 1);
 });
+
+test('continuation checks the Claude launch model before ranking subscriptions', t => {
+  const accounts = createLocalTeloginsStore({ stateDir: fixtureFolder(t) });
+  for (const provider of CLI_VENDORS) {
+    assert.ok(accounts.applyMutation({action:'toggle', id:`acc-${provider}-local`, enabled:true}).ok);
+  }
+  const opts = { provider:'claude', providers:['claude','codex'], claudeModel:'claude-opus-4-6' };
+  const pick = overrides => accounts.subscriptionContinuation('local', {...opts,...overrides});
+  const original = pick().account;
+  assert.equal(pick().provider, 'claude');
+  assert.ok(accounts.markModelCreditRequired(original, opts.claudeModel, 'local'));
+  assert.equal(pick().provider, 'codex');
+  assert.equal(pick({probeUnknown:true, claudeModel:opts.claudeModel+'[1m]'}).provider, 'codex');
+  assert.equal(pick({allowedAccountIds:new Set([original.id])}).account, null);
+  assert.equal(pick({claudeModel:'claude-sonnet-4-6'}).account.id, original.id);
+  assert.equal(pick({nowMs: Date.now() + 16 * 60_000}).account.id, original.id);
+});
+
+
+for (const role of ['lead', 'worker']) {
+  test(`a ${role} waits for a real subscription reset when fallback needs model credits`, async t => {
+    const root = fixtureFolder(t);
+    const stateDir = path.join(root, 'state');
+    const attempts = [];
+    const reset = Math.floor(Date.now() / 1000) + 3600;
+    const script = { attempts, response: () => ({ limit: true, text: 'Usage limit reached.', reset }) };
+    const setup = await boot(stateDir, script);
+    const profiles = await configureAccounts(setup, root);
+    await setup.harness.close();
+    const store = createLocalTeloginsStore({ stateDir });
+    const model = resolveProviderModel('claude', null).id;
+    assert.ok(store.markModelCreditRequired({ id:'acc-claude-local', profileDir:profiles.claude }, model, 'local'));
+    const hub = await boot(stateDir, script);
+    const { id } = await hub.addLead(root);
+    if (role === 'worker') {
+      const dispatched = await hub.request(`/api/leads/${id}/workers`, { provider:'codex', objective:'Read the test file' });
+      assert.equal(dispatched.status, 201);
+      const getWorker = lead => worker(lead, dispatched.data.worker.id);
+      const result = await eventually(() => hub.getLead(id), lead => ['waiting-for-reset', 'failed'].includes(getWorker(lead)?.status));
+      assert.equal(getWorker(result).status, 'waiting-for-reset');
+    } else {
+      const sent = await hub.request(`/api/leads/${id}/message`, { text:'Read the test file' });
+      const replyId = sent.data.assistantMsg.id;
+      const result = await eventually(() => hub.getLead(id), lead => assistant(lead, replyId)?.streaming === false);
+      assert.equal(assistant(result, replyId).turnStatus, 'waiting-for-reset');
+      assert.equal(result.parkedTurns[0].resetsAt, new Date(reset * 1000).toISOString());
+    }
+    assert.deepEqual(taskAttempts(attempts).map(row => row.provider), ['codex']);
+  });
+}
+

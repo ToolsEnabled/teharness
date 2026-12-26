@@ -5,11 +5,41 @@
  * Guarantees:
  *   - Completely silent (returns `{ count: 0, text: null, entries: [] }`, zero tokens)
  *     whenever there are no unread authored Shared Board posts.
- *   - Skips routine automated harness/doctor activity entries (`entry.generatedBy`),
+ *   - Skips routine automated harness/doctor activity entries (`isAutomaticLine`),
  *     preview demo seed entries, and posts authored by the lead itself.
  *   - Bounded by `maxEntries` and `maxChars` and scrubbed for secrets before injection.
  */
+import { RESTART_NOTE } from './restart-recovery.mjs';
 import { scrubSecrets } from './safety-guard.mjs';
+
+/** Earlier versions wrote one line per lead and restart, without a mark. They stay stored, but nobody reads them. */
+const isOldRestartLine = (entry) => entry?.tag === 'RESTART' && !entry.generatedBy
+  && (String(entry.text).includes(RESTART_NOTE) || String(entry.text).endsWith('expired when the hub restarted.'));
+
+/** Written by the hub, not by a person or a lead. */
+export const isAutomaticLine = (entry) => Boolean(entry?.generatedBy) || isOldRestartLine(entry);
+
+/** The board as people see it. */
+export const visibleBoard = (board) => (Array.isArray(board) ? board.filter((entry) => !isOldRestartLine(entry)) : []);
+
+/**
+ * The board, newest first, with at most `capacity` visible lines. The oldest automatic lines give way first. Notes
+ * only give way to a new note (`forNote`).
+ */
+export function fitBoard(board, capacity, { forNote = false } = {}) {
+  const lines = visibleBoard(board);
+  let excess = lines.length - capacity;
+  if (excess <= 0) return board;
+  const gone = new Set();
+  for (const wanted of [(entry) => entry?.generatedBy, () => forNote]) {
+    for (let i = lines.length - 1; i > 0 && excess > 0; i -= 1) {
+      if (gone.has(lines[i]) || !wanted(lines[i])) continue;
+      gone.add(lines[i]);
+      excess -= 1;
+    }
+  }
+  return board.filter((entry) => !gone.has(entry));
+}
 
 const DEMO_SEED_BOARD_IDS = new Set(['b-101', 'b-102', 'b-103']);
 
@@ -37,7 +67,7 @@ export function collectUnreadBoardPosts(
   for (const entry of board) {
     if (!entry || typeof entry !== 'object') continue;
     if (lastSeenId && entry.id === lastSeenId) break;
-    if (entry.generatedBy) continue;
+    if (isAutomaticLine(entry)) continue;
     if (DEMO_SEED_BOARD_IDS.has(entry.id)) continue;
     if (typeof entry.text !== 'string' || !entry.text.trim()) continue;
     if (isSelfAuthored(entry, lead)) continue;
@@ -94,7 +124,7 @@ export function markBoardPostsSeen(lead, collectedOrBoard) {
   }
   if (Array.isArray(collectedOrBoard)) {
     const newest = collectedOrBoard.find(
-      (e) => e && !e.generatedBy && !DEMO_SEED_BOARD_IDS.has(e.id),
+      (e) => e && !isAutomaticLine(e) && !DEMO_SEED_BOARD_IDS.has(e.id),
     );
     if (newest) {
       if (newest.id) lead.lastSeenBoardId = newest.id;

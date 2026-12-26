@@ -424,8 +424,9 @@ test('Codex rejected steer (-32602 turn ended) cleanly merges split back and sub
     busyAction: 'steer',
     text: 'Turn 2 follow-up',
     requestId: 'reject-merge-1',
-  }, [200, 202]);
-  assert.equal(res.queued, true);
+  }, 200);
+  assert.equal(res.delivery, 'steered');
+  assert.equal(res.forced, true);
 
   await poll(() => procs[1]?.turnStarted);
   procs[1].say({
@@ -451,7 +452,7 @@ test('Codex rejected steer (-32602 turn ended) cleanly merges split back and sub
     ['user', 'assistant', 'user', 'assistant'],
   );
   assert.equal(msgs[0].text, 'Turn 1');
-  assert.equal(msgs[1].text, 'Finished turn 1.');
+  assert.match(msgs[1].text, /Pre-steer output/);
   assert.equal(msgs[2].text, 'Turn 2 follow-up');
   assert.equal(msgs[3].text, 'Turn 2 answer.');
 });
@@ -740,85 +741,4 @@ test('Antigravity/Gemini force-steer parity preserves bottom-inserted user steer
   assert.equal(msgs[2].steering, 'steered');
   assert.equal(msgs[3].role, 'assistant');
   assert.equal(msgs[3].text, 'Gemini pivoted result.');
-});
-
-test('Web GUI renders steered Codex turn with user steer below pre-steer agent output and continuation below steer', {
-  skip: !process.env.PLAYWRIGHT_PATH && 'Set PLAYWRIGHT_PATH to the existing Playwright module',
-}, async (t) => {
-  const procs = [];
-  const { url } = await hubWith(t, () => {
-    const p = fakeProcess();
-    attachFakeCodex(p);
-    procs.push(p);
-    return p;
-  });
-
-  const id = (await call(url, '/api/leads', { name: 'Browser steer', provider: 'codex', mode: 'ACT', workspace }, 201)).lead.id;
-  await call(url, `/api/leads/${id}/message`, { text: 'Initial browser prompt', mode: 'ACT' });
-  await poll(() => procs[0]?.turnStarted);
-  procs[0].say({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { itemId: 'b_1', delta: 'Pre-steer agent update.' } });
-  await poll(async () => (await getLead(url, id)).messages.at(-1)?.text === 'Pre-steer agent update.');
-
-  const { chromium } = createRequire(import.meta.url)(path.resolve(process.env.PLAYWRIGHT_PATH));
-  const browser = await chromium.launch({
-    executablePath: process.env.TEHARNESS_FEATURE_LOCK_CHROME || undefined,
-    args: ['--password-store=basic'],
-  });
-  try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-    await page.goto(url, { waitUntil: 'domcontentloaded' });
-    await page.waitForFunction(() => document.querySelector('#chat-transcript')?.innerText.includes('Pre-steer agent update.'));
-
-    // Submit steer directly from the Web GUI composer.
-    await page.fill('#main-input', 'Steer from browser');
-    await page.press('#main-input', 'Enter');
-    await page.waitForFunction(() => {
-      const cards = [...document.querySelectorAll('#chat-transcript .msg-card')];
-      return cards.length >= 5 && cards[3]?.innerText.includes('Steer from browser');
-    });
-
-    // Stream continuation below the steer message and complete the turn.
-    procs[0].say({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { itemId: 'b_2', delta: 'Post-steer continuation reply.' } });
-    procs[0].say({
-      jsonrpc: '2.0',
-      method: 'turn/completed',
-      params: {
-        threadId: 'codex-thr-1',
-        turn: {
-          id: 'codex-turn-1',
-          status: 'completed',
-          items: [
-            { id: 'b_1', type: 'agentMessage', phase: 'commentary', text: 'Pre-steer agent update.' },
-            { id: 'b_2', type: 'agentMessage', phase: 'final_answer', text: 'Post-steer continuation reply.' },
-          ],
-        },
-      },
-    });
-    await poll(async () => (await getLead(url, id)).status === 'ready');
-
-    const assertDomOrder = async () => {
-      await page.waitForFunction(() => document.querySelector('#chat-transcript')?.innerText.includes('Post-steer continuation reply.'));
-      const cards = await page.evaluate(() => [...document.querySelectorAll('#chat-transcript .msg-card')].slice(1).map((el) => ({
-        isUser: el.classList.contains('is-user'),
-        head: el.querySelector('.msg-head')?.innerText || '',
-        body: el.querySelector('.msg-body')?.innerText || '',
-      })));
-      assert.equal(cards.length, 4);
-      assert.equal(cards[0].isUser, true);
-      assert.match(cards[0].body, /Initial browser prompt/);
-      assert.equal(cards[1].isUser, false);
-      assert.match(cards[1].body, /Pre-steer agent update\./);
-      assert.equal(cards[2].isUser, true);
-      assert.match(cards[2].head, /Steered/);
-      assert.match(cards[2].body, /Steer from browser/);
-      assert.equal(cards[3].isUser, false);
-      assert.match(cards[3].body, /Post-steer continuation reply\./);
-      assert.doesNotMatch(cards[3].body, /Pre-steer agent update\./);
-    };
-    await assertDomOrder();
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    await assertDomOrder();
-  } finally {
-    await browser.close();
-  }
 });

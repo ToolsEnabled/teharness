@@ -108,9 +108,13 @@ function resolveComputerRequest(catalog, request) {
     const why = models.effortRefusal(hit.row, request.effort, hit.listed ? `${hit.provider}/${request.model}` : hit.provider);
     if (why) throw refusal('FLEET_V5_EFFORT_REFUSED', why);
   }
-  const args = { tier: hit.listed ? `${hit.provider}/${request.model}` : hit.provider, provider: hit.provider };
+  const isModelApi = hit.row?.adapter === 'model-api';
+  const args = {
+    tier: isModelApi ? `model-${hit.provider}` : (hit.listed ? `${hit.provider}/${request.model}` : hit.provider),
+    provider: hit.provider,
+  };
   if (request.model !== undefined) args.model = request.model;
-  if (request.effort !== undefined) args.effort = request.effort;
+  if (request.effort !== undefined && !isModelApi) args.effort = request.effort;
   return Object.freeze({ computer: hit.computer.id, runtimeRevision: hit.computer.runtimeRevision,
     provider: hit.provider, model: request.model === undefined ? null : request.model,
     selection: hit.listed ? 'listed' : request.model === undefined ? 'provider-default' : 'pass-through',
@@ -359,6 +363,30 @@ function createFleetV5ComputerResolver({
         reason: discovery.lists[provider].reason,
         rows: discovery.rows,
       }]));
+      try {
+        const workerProviders = require('./openshell-worker-providers');
+        const catalogTiers = workerProviders.workerCatalog({ env }).tiers || {};
+        for (const row of Object.values(catalogTiers)) {
+          if (!row || row.adapter !== 'model-api' || !row.provider || !row.model) continue;
+          if (!providerAllowed(row.provider) || Object.hasOwn(choices, row.provider)) continue;
+          choices[row.provider] = {
+            state: 'listed',
+            reason: null,
+            rows: {
+              [`${row.provider}/${row.model}`]: {
+                provider: row.provider,
+                model: row.model,
+                listed: true,
+                adapter: 'model-api',
+                source: row.connection?.source || 'local',
+                connectionTier: row.tier || 'standard',
+                takesEffort: false,
+                efforts: [],
+              },
+            },
+          };
+        }
+      } catch { /* ignore unreadable model connections during discovery */ }
       result = [{ id: local.computerId, runtimeRevision: local.runtimeRevision, choices }];
     }
     const selected = controlState(tree)?.fleetControl.accountDefaults?.codex;
@@ -498,8 +526,17 @@ function createFleetV5ComputerResolver({
     const existing = rootNodeId ? host.list().find(node => node.nodeId === rootNodeId) : null;
     if (rootNodeId && !existing) throw refusal('FLEET_V5_WORKER_UNKNOWN', 'The requested existing worker is not in this tree.');
     const auto = isAutomatic || Boolean(options?.automaticModelSelection);
-    const requestedModel = auto ? undefined : (contract?.model ?? contract?.configuration?.model);
-    const requestedProvider = auto ? undefined : (contract?.provider ?? contract?.configuration?.provider);
+    const modelPolicy = String(contract?.modelPolicy || '').trim().toLowerCase();
+    const isLocalOnly = modelPolicy === 'local';
+    const isMixed = modelPolicy === 'mixed';
+    const rawRequestedProvider = contract?.provider ?? contract?.configuration?.provider;
+    const rawRequestedModel = contract?.model ?? contract?.configuration?.model;
+    const requestedProvider = isLocalOnly
+      ? (rawRequestedProvider && rawRequestedProvider !== 'local' ? rawRequestedProvider : undefined)
+      : (auto ? undefined : rawRequestedProvider);
+    const requestedModel = isLocalOnly
+      ? rawRequestedModel
+      : (auto ? undefined : rawRequestedModel);
     const requestedComputer = contract?.computerId ?? contract?.configuration?.computerId;
     const choices = [];
     const bindingByCandidateId = new Map();
@@ -514,17 +551,25 @@ function createFleetV5ComputerResolver({
         if (requestedProvider !== undefined && provider !== requestedProvider) continue;
         for (const [key, row] of Object.entries(choice.rows)) {
           if (row.provider !== provider || !(key === provider && row.providerDefault || row.listed)) continue;
+          const isModelApiRow = row.adapter === 'model-api';
+          if (isLocalOnly) {
+            if (!isModelApiRow || row.source !== 'local') continue;
+          } else if (isModelApiRow) {
+            const explicitModelApi = !auto && requestedProvider === provider;
+            if (!isMixed && !explicitModelApi) continue;
+          }
           if (requestedModel !== undefined && (row.listed ? row.model !== requestedModel : !row.passThrough)) continue;
           const selectedModel = !row.listed && requestedModel !== undefined ? requestedModel : undefined;
           const selectedRow = selectedModel === undefined ? row : { ...row, selectedModel };
-          const requestedEffort = auto ? undefined : contract?.vendorEffort;
+          const requestedEffort = (auto || isModelApiRow) ? undefined : contract?.vendorEffort;
           if (requestedEffort !== undefined) {
             const effortWhy = models.effortRefusal(row, requestedEffort,
               row.listed ? `${provider}/${row.model}` : provider);
             if (effortWhy) continue;
           }
-          const efforts = requestedEffort !== undefined ? [requestedEffort]
-            : Array.isArray(row.efforts) ? [...new Set([undefined, ...row.efforts])] : [undefined];
+          const efforts = isModelApiRow ? [undefined]
+            : (requestedEffort !== undefined ? [requestedEffort]
+              : Array.isArray(row.efforts) ? [...new Set([undefined, ...row.efforts])] : [undefined]);
           for (const effort of efforts) {
             const configuration = configurationFor(computer, provider, selectedRow, effort, contract, options?.effortWidth || null);
             if (!configuration) continue;
@@ -546,8 +591,9 @@ function createFleetV5ComputerResolver({
             const accountWhy = accountModelRefusal(rootNodeId, configuration, accountBinding, presentedAccounts);
             const boundAccount = accountBinding?.account
               || (rootNodeId && existing?.accountRoute?.provider === provider ? existing.accountRoute.account : null);
-            const presentedWhy = require('./fleet-tree-width').presentedModelRefusal(presentedAccounts, provider, configuration.model,
-              boundAccount ? { account: boundAccount } : undefined);
+            const presentedWhy = isModelApiRow ? null
+              : require('./fleet-tree-width').presentedModelRefusal(presentedAccounts, provider, configuration.model,
+                boundAccount ? { account: boundAccount } : undefined);
             const eligibility = !hasNativeRoute ? { eligible: false, reason: 'No native preparation route exists for this computer.' }
               : accountWhy ? { eligible: false, reason: accountWhy }
               : presentedWhy ? { eligible: false, reason: presentedWhy }

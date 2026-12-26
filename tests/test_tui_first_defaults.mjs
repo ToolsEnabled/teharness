@@ -406,27 +406,8 @@ test('fresh preview state has no TEAA Contract Core and no $0.05/M or local GPU 
   assert.equal(state.providers?.teci?.note, 'Free hosted TECI 1 model (Work & Ask)');
 });
 
-test('web/ carries subtle topbar Beta badge, hides BYO Local card, omits Local Pool (teci-local), and README leads with TUI', () => {
-  const html = fs.readFileSync(path.join(ROOT_DIR, 'web', 'index.html'), 'utf8');
-  const css = fs.readFileSync(path.join(ROOT_DIR, 'web', 'app.css'), 'utf8');
-  const js = fs.readFileSync(path.join(ROOT_DIR, 'web', 'app.js'), 'utf8');
+test('README leads with TUI', () => {
   const readme = fs.readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8');
-
-  const topbarMatch = html.match(/<header class="stage-topbar">[\s\S]*?<\/header>/);
-  assert.ok(topbarMatch, 'expected stage-topbar header in web/index.html');
-  assert.match(topbarMatch[0], /class="gui-beta-badge"[^>]*>Beta<\/span>/, 'topbar must carry subtle Beta badge');
-  assert.match(css, /\.gui-beta-badge\s*\{/, 'web/app.css must style .gui-beta-badge');
-
-  assert.match(
-    html,
-    /<section class="teci-key-card hidden" hidden[^>]*aria-label="Optional BYO Local/,
-    'BYO Local card must be hidden in web/index.html per D151'
-  );
-  assert.equal(html.includes('Local Pool'), false, 'web/index.html must not show Local Pool');
-  assert.equal(js.includes('Local Pool'), false, 'web/app.js must not show Local Pool');
-  assert.equal(html.includes('value="teci-local"'), false, 'web/index.html must not offer teci-local option');
-  assert.equal(js.includes('data-pol="teci-local"'), false, 'web/app.js must not render teci-local policy button');
-  assert.equal(js.includes('Local GPU (:18088)'), false, 'web/app.js must not display Local GPU (:18088)');
 
   const head = readme.split('\n').slice(0, 35).join('\n');
   assert.match(head, /Terminal Agent Harness/i, 'README headline must lead with Terminal UI');

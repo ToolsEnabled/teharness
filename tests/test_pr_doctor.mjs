@@ -241,8 +241,8 @@ test('buildNpmCommand uses cmd.exe wrapper on win32 (CVE-2024-27980) and optiona
   assert.equal(winPack.cmd, 'cmd.exe');
   assert.deepEqual(winPack.args, ['/d', '/s', '/c', 'npm.cmd', 'pack', '--dry-run', '--json', '--offline']);
 
-  const posixPack = buildNpmCommand(['pack', '--dry-run', '--json', '--offline'], { platform: 'linux', env: { NPM_BIN: process.execPath } });
-  assert.equal(posixPack.cmd, process.execPath);
+  const posixPack = buildNpmCommand(['pack', '--dry-run', '--json', '--offline'], { platform: 'linux', env: { NPM_BIN: '/usr/bin/npm' } });
+  assert.equal(posixPack.cmd, '/usr/bin/npm');
   assert.deepEqual(posixPack.args, ['pack', '--dry-run', '--json', '--offline']);
 
   // External PR_DOCTOR_DENYLIST_FILE adds private patterns without embedding them in public code.

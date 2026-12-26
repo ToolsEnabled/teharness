@@ -5,8 +5,8 @@
  *
  * Captures 5 real screenshots from the current TEHarness build on an isolated
  * ephemeral localhost server (never touching live user state or running ports):
- *   1. gui-dark.png   — 1440x900 GUI in Obsidian Dark mode (expanded tool trace)
- *   2. gui-light.png  — 1440x900 GUI in Porcelain Light mode (expanded tool trace)
+ *   1. gui-dark.png   — 1440x900 window (the TUI in a browser) in Obsidian Dark mode
+ *   2. gui-light.png  — 1440x900 window in Porcelain Light mode
  *   3. tui-dark.png   — 144x40 Terminal UI in Obsidian Dark mode (rendered at 2x, like the GUI shots)
  *   4. tui-light.png  — 144x40 Terminal UI in Porcelain Light mode
  *   5. tui-hero.png   — 144x40 Terminal UI Collective Field Hero
@@ -23,7 +23,12 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { MODEL_SEED, leadingModels } from '../server/lib/model-catalog.mjs';
 import { RESTART_NOTE, RESTART_STATUS } from '../server/lib/restart-recovery.mjs';
+
+// The pictures show the leading model of each vendor as this release knows it.
+const [API_MODEL] = leadingModels('antigravity', MODEL_SEED.vendors.antigravity);
+const [REVIEW_MODEL] = leadingModels('codex', MODEL_SEED.vendors.codex);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,8 +49,9 @@ const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 const UI_BUILD_HASH_FILES = [
   'web/index.html',
-  'web/app.css',
-  'web/app.js',
+  'web/window.css',
+  'web/window.js',
+  'tui/lib/vt-screen.mjs',
   'web/collective-field.js',
   'web/state-stream.js',
   'tui/teharness-tui.mjs',
@@ -435,9 +441,9 @@ function seedShowcaseState(stateDir) {
   if (leadApi) {
     leadApi.name = 'API & Trace Bridge';
     leadApi.provider = 'antigravity';
-    leadApi.model = 'gemini-4-neon';
-    leadApi.modelLabel = 'Gemini 4 Neon';
-    leadApi.modelShort = 'Gem 4 Neon';
+    leadApi.model = API_MODEL.id;
+    leadApi.modelLabel = API_MODEL.label;
+    leadApi.modelShort = API_MODEL.short;
     leadApi.workspace = '~/workspace/teharness';
     leadApi.branch = 'feat/tool-traces';
     // Seed the showcase at rest. The capture boots a fresh server on this state, and a fresh boot correctly
@@ -467,10 +473,10 @@ function seedShowcaseState(stateDir) {
         elapsedSec: 4.2,
         provider: 'antigravity',
         providerLabel: 'Antigravity',
-        model: 'Gemini 4 Neon',
-        modelId: 'gemini-4-neon',
-        modelLabel: 'Gemini 4 Neon',
-        modelShort: 'Gem 4 Neon',
+        model: API_MODEL.label,
+        modelId: API_MODEL.id,
+        modelLabel: API_MODEL.label,
+        modelShort: API_MODEL.short,
         routeBadge: 'Direct CLI · Local Worktree',
         thinkingSec: 3,
         thinking:
@@ -578,9 +584,9 @@ function seedShowcaseState(stateDir) {
   if (leadDag) {
     leadDag.name = 'Side Review Lead';
     leadDag.provider = 'codex';
-    leadDag.model = 'gpt-6.2-sol';
-    leadDag.modelLabel = 'GPT-6.2 Sol';
-    leadDag.modelShort = 'GPT-6.2 Sol';
+    leadDag.model = REVIEW_MODEL.id;
+    leadDag.modelLabel = REVIEW_MODEL.label;
+    leadDag.modelShort = REVIEW_MODEL.short;
     leadDag.workspace = '~/workspace/teharness';
     leadDag.branch = 'feat/fork-handoff';
     leadDag.status = 'ready';
@@ -607,10 +613,10 @@ function seedShowcaseState(stateDir) {
         elapsedSec: 2.9,
         provider: 'codex',
         providerLabel: 'OpenAI Codex',
-        model: 'GPT-6.2 Sol',
-        modelId: 'gpt-6.2-sol',
-        modelLabel: 'GPT-6.2 Sol',
-        modelShort: 'GPT-6.2 Sol',
+        model: REVIEW_MODEL.label,
+        modelId: REVIEW_MODEL.id,
+        modelLabel: REVIEW_MODEL.label,
+        modelShort: REVIEW_MODEL.short,
         routeBadge: 'Direct CLI · Side Chat',
         toolEvents: [
           {
@@ -633,7 +639,7 @@ function seedShowcaseState(stateDir) {
           },
         ],
         text: [
-          'Cross-checked the forked thread on **GPT-6.2 Sol** — zero regressions found:',
+          `Cross-checked the forked thread on **${REVIEW_MODEL.label}** — zero regressions found:`,
           '',
           '- `GET /api/leads/:id` and incremental SSE patches stay backwards-compatible.',
           '- One full-height Side Chat stays synced between the Browser GUI and Terminal UI (`Tab`).',
@@ -736,86 +742,20 @@ async function captureGuiShots(serverUrl, stageDir, tmpBaseDir) {
     });
 
     const captureTheme = async (theme, outFile) => {
-      // Align server uiTheme before opening page so initial hydration matches cleanly.
       await httpJson(`${serverUrl}/api/settings`, 'POST', { uiTheme: theme });
-      const context = await browser.newContext({
-        viewport: { width: 1440, height: 900 },
-        deviceScaleFactor: 2,
-      });
-      const page = await context.newPage();
-      const origin = new URL(serverUrl).origin;
-      await page.route('**/*', (route) => {
-        try {
-          return new URL(route.request().url()).origin === origin ? route.continue() : route.abort();
-        } catch {
-          return route.abort();
-        }
-      });
-      await page.addInitScript((t) => {
-        try {
-          localStorage.setItem('teharness-theme', t);
-          localStorage.setItem('teharness_side_open', '1');
-        } catch {}
-      }, theme);
-
-      await Promise.all([
-        page.waitForResponse((res) => new URL(res.url()).pathname === '/api/state' && res.ok(), { timeout: 12000 }),
-        page.goto(await signedIn(serverUrl), { waitUntil: 'load', timeout: 15000 }),
-      ]);
-
-      await page.waitForSelector('button[data-toggle-tools="m-2"]', { timeout: 10000 });
-      await page.evaluate((t) => {
-        document.documentElement.setAttribute('data-te-theme', t);
-      }, theme);
-
-      // Expand the tool-call trace dropdown cleanly so visitors see real tool-call transparency.
-      const expanded = await page.getAttribute('button[data-toggle-tools="m-2"]', 'aria-expanded');
-      if (expanded !== 'true') {
-        await page.click('button[data-toggle-tools="m-2"]');
-        await page.waitForSelector('.trace-tool-list .trace-tool-item', { timeout: 5000 });
-      }
-
-      // Let Collective Field canvas waves glow and layout settle cleanly.
-      await page.waitForTimeout(550);
-
       const destPath = path.join(stageDir, outFile);
-      await page.screenshot({ path: destPath, fullPage: false });
-
-      // Ensure file stays well within the 2 MiB release budget; fall back to 1x if ever oversized.
-      if (fs.statSync(destPath).size > MAX_SHOT_BYTES) {
+      // Twice the pixels; at once only if that picture is larger than the release allows.
+      for (const deviceScaleFactor of [2, 1]) {
+        const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor });
+        const page = await context.newPage();
+        await page.goto(await signedIn(serverUrl), { waitUntil: 'load', timeout: 15000 });
+        await page.waitForFunction((wanted) => document.documentElement.dataset.teTheme === wanted
+          && globalThis.teharnessScreen.buf.grid.filter((row) => row.some((cell) => cell.ch.trim())).length > 12, theme, { timeout: 30000 });
+        await page.waitForTimeout(550);   // the last frames of the start
+        await page.screenshot({ path: destPath, fullPage: false });
         await context.close();
-        const fallbackCtx = await browser.newContext({
-          viewport: { width: 1440, height: 900 },
-          deviceScaleFactor: 1,
-        });
-        const fbPage = await fallbackCtx.newPage();
-        await fbPage.route('**/*', (route) => {
-          try {
-            return new URL(route.request().url()).origin === origin ? route.continue() : route.abort();
-          } catch {
-            return route.abort();
-          }
-        });
-        await fbPage.addInitScript((t) => {
-          try {
-            localStorage.setItem('teharness-theme', t);
-            localStorage.setItem('teharness_side_open', '1');
-          } catch {}
-        }, theme);
-        await Promise.all([
-          fbPage.waitForResponse((res) => new URL(res.url()).pathname === '/api/state' && res.ok(), { timeout: 12000 }),
-          fbPage.goto(await signedIn(serverUrl), { waitUntil: 'load', timeout: 15000 }),
-        ]);
-        await fbPage.waitForSelector('button[data-toggle-tools="m-2"]', { timeout: 10000 });
-        await fbPage.click('button[data-toggle-tools="m-2"]');
-        await fbPage.waitForSelector('.trace-tool-list .trace-tool-item', { timeout: 5000 });
-        await fbPage.waitForTimeout(550);
-        await fbPage.screenshot({ path: destPath, fullPage: false });
-        await fallbackCtx.close();
-        return;
+        if (fs.statSync(destPath).size <= MAX_SHOT_BYTES) return;
       }
-
-      await context.close();
     };
 
     await captureTheme('dark', 'gui-dark.png');

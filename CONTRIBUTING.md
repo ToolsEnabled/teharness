@@ -11,7 +11,7 @@ This repository contains the source-available (`FSL-1.1-MIT`, converts to MIT af
 - **Local TELogins, Model Catalog, Parallelism & CLI Drivers:** `server/lib/telogins-local.mjs`, `server/lib/model-catalog.mjs`, `server/lib/parallelism.mjs`, `server/lib/subscription-limits.mjs`, `server/lib/engine-drivers.mjs`, `server/lib/safety-guard.mjs`, `server/lib/worker-runner.mjs`
 - **Unified Multi-Computer SSH & Guarded Git Worktrees:** `server/lib/computers.mjs`, `server/lib/connected-computers.mjs`, `server/lib/remote-shell.mjs`, `server/lib/git-worktree.mjs` (`docs/COMPUTERS.md`)
 - **Checked Contract Client & Offload API Hooks:** `server/lib/fx-contract.mjs`, `server/lib/api-client.mjs` (opt-in hooks for `https://toolsenabled.ai/api/v1/teci` and optional local endpoints)
-- **TEHarness GUI:** `web/` including `web/collective-field.js` and `web/state-stream.js` (Collective Dark `#050506` & Light `#fbfbfc` themes, ONE full-height Side Chat, live Tool-Call & Thinking dropdowns, Workers, Diffs & PR, Offload, Doctor)
+- **TEHarness GUI (the TUI in a window):** `web/index.html`, `web/window.js`, `tui/lib/vt-screen.mjs` (the page), `server/lib/tui-window.mjs` (one TUI per window), `tui/lib/window-terminal.mjs` (the terminal that TUI finds), `server/lib/window-host.mjs` (the window of a hub on another computer)
 - **TEHarness TUI:** `tui/teharness-tui.mjs`, `tui/lib/terminal-input.mjs` (locked Obsidian Dark & Porcelain Light themes, Unicode Braille Collective Field Hero, SGR mouse support, OSC-52 clipboard, real-time SSE sync)
 - **Packaging, Verification & Preflight:** `tests/`, `scripts/release-preflight.sh`, `scripts/rebrand.mjs`, `scripts/hero-lock.mjs`, `docs/WINDOWS.md`
 
@@ -24,7 +24,7 @@ Hosted model weights, training pipelines, and proprietary placement solver inter
 - **Node.js >= 20** (ESM native; zero external runtime npm dependencies)
 - Optional for running verification suites:
   - Python 3 (for PTY TUI verification in `tests/test_tui_pty.py`)
-  - Playwright + Chromium (for TEHarness GUI E2E checks in `tests/verify_and_shoot_gui.mjs`)
+  - Playwright + Chromium (for the TEHarness window in a real browser, `tests/verify_window.mjs`)
   - Go 1.20+ & Python 3.9+ (for building the Windows x64 portable ZIP — see [docs/WINDOWS.md](docs/WINDOWS.md))
 
 ### Running Locally
@@ -54,9 +54,10 @@ node bin/teharness.mjs doctor
    - Preserve explicit per-row differential rendering, DECAWM guards (`\x1b[?7l` / `\x1b[?7h`), and synchronized output (`\x1b[?2026h` / `\x1b[?2026l`).
    - Never break locked TUI theme tokens (`tests/test_tui_theme_lock.mjs`) or Hero lock (`scripts/hero-lock.mjs`).
    - Never exceed `process.stdout.columns`.
-3. **TEHarness GUI & Collective Design Standards (`web/`):**
-   - Follow the Collective Intelligence rule (*a hue is one mind; white light / black ink is the collective*), keeping `web/collective-field.js` low-CPU (`fps: 9`, pausing off-screen/hidden), avoiding `backdrop-filter` inside the app, and staying strictly within the typography, weight, radius, and spacing scales.
-   - Maintain crisp contrast, unified `56px` topbar alignment, and zero clipping in both Dark (`#050506`) and Light (`#fbfbfc`) themes across `1440x900`, `1320x860`, `1280x800`, and `390x844` mobile with `0px` horizontal overflow.
+3. **TEHarness GUI (`web/`):**
+   - It is the TUI in a window: the same text, colours and keys, with lines, corners, bars and braille dots drawn as shapes. Change the TUI and the window follows. Do not give the window controls, panels, screens or colours of its own.
+   - Its page uses only addresses relative to itself, so it also works below another path, and talks to one address, `api/window`.
+   - Run `node tests/verify_window.mjs` after a change: it opens the window in a real browser, types, clicks, turns the wheel and changes its size.
 4. **Security, Naming & Privacy Hygiene:**
    - Preserve `Direct CLIs (Hosted TECI Off)` as the default zero-phone-home behavior; never leak raw secrets in `/api/state`, `/api/telogins`, `/api/doctor`, SSE payloads, or logs.
    - Never commit personal names, personal email addresses, private hostnames, private/Tailscale IPs, local user paths, API keys, OAuth tokens, model weights, or runtime `state/` / `shots/` files; keep `node scripts/rebrand.mjs --check` green.
@@ -118,8 +119,8 @@ bash scripts/release-preflight.sh
 # 4. Verify TEHarness TUI PTY invariants (when editing tui/)
 python3 tests/test_tui_pty.py
 
-# 5. Verify TEHarness GUI E2E (when editing web/, with isolated server running)
-node tests/verify_and_shoot_gui.mjs
+# 5. Verify the TEHarness window in a real browser (when editing web/)
+PLAYWRIGHT_PATH=/path/to/playwright node tests/verify_window.mjs
 ```
 
 ## Pull Request Guidelines

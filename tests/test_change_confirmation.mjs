@@ -1,38 +1,7 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { createRequire } from 'node:module';
 import test from 'node:test';
 
 import { describeChangeConfirmation, requestChangeConfirmation } from '../web/change-confirmation.js';
-import { createHarnessServer } from '../server/teharness-server.mjs';
-
-const require = createRequire(import.meta.url);
-
-function loadOptionalPlaywright() {
-  for (const candidate of [process.env.TEHARNESS_PLAYWRIGHT, process.env.PLAYWRIGHT_PATH].filter(Boolean)) {
-    if (fs.existsSync(candidate)) {
-      try { return require(candidate); } catch {}
-    }
-  }
-  for (const pkg of ['playwright', 'playwright-core']) {
-    try { return require(pkg); } catch {}
-  }
-  return null;
-}
-
-function findChromeExecutable() {
-  for (const p of [
-    process.env.TEHARNESS_CHROME,
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ].filter(Boolean)) {
-    if (fs.existsSync(p)) return p;
-  }
-  return undefined;
-}
 
 test('describeChangeConfirmation detects high-impact settings/workspace/computer changes and stays silent on routine saves', () => {
   const snapshot = {
@@ -92,57 +61,6 @@ test('requestChangeConfirmation cancels cleanly and rejects stale snapshots when
     }),
     /changed while confirmation was open/i,
   );
-});
-
-test('Chromium E2E (SAB-12a / SAB-H02): high-impact Live CLI toggle opens Cancel-focused dialog, Cancel sends 0 writes, Apply executes write', { timeout: 60000 }, async (t) => {
-  const pw = loadOptionalPlaywright();
-  const executablePath = findChromeExecutable();
-  if (!pw?.chromium || !executablePath) {
-    t.skip('Playwright Chromium not available in this environment');
-    return;
-  }
-
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-change-confirm-e2e-'));
-  const srv = createHarnessServer({ port: 0, stateDir: tmpDir, execMode: 'preview', enableFleetHub: false });
-  const { url } = await srv.listen();
-  const browser = await pw.chromium.launch({ headless: true, executablePath, args: ['--no-sandbox'] });
-  t.after(async () => {
-    try { await browser.close(); } catch {}
-    try { await srv.close(); } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
-  });
-
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  const settingsPosts = [];
-  await page.route('**/api/settings', async (route) => {
-    if (route.request().method() === 'POST') {
-      settingsPosts.push(route.request().postDataJSON());
-    }
-    await route.continue();
-  });
-
-  await page.goto(url, { waitUntil: 'domcontentloaded' });
-  await page.locator('.lead-item.active').waitFor({ timeout: 15000 });
-
-  await page.locator('#exec-mode-pill').click();
-  const dlg = page.locator('#change-confirmation');
-  await dlg.waitFor({ state: 'visible', timeout: 5000 });
-  const warningsText = await page.locator('#change-confirmation-warnings').innerText();
-  assert.match(warningsText, /Preview to Live CLI/i);
-  const activeTag = await page.evaluate(() => document.activeElement?.getAttribute('value'));
-  assert.equal(activeTag, 'cancel', 'Confirmation dialog must default focus to Cancel');
-
-  await dlg.locator('button[value="cancel"]').click();
-  await dlg.waitFor({ state: 'hidden', timeout: 5000 });
-  assert.equal(settingsPosts.length, 0, 'Cancel must send zero POST /api/settings writes');
-
-  await page.locator('#exec-mode-pill').click();
-  await dlg.waitFor({ state: 'visible', timeout: 5000 });
-  const resp = page.waitForResponse((r) => r.url().endsWith('/api/settings') && r.request().method() === 'POST');
-  await page.locator('#change-confirmation-apply').click();
-  assert.equal((await resp).status(), 200);
-  await dlg.waitFor({ state: 'hidden', timeout: 5000 });
-  assert.equal(settingsPosts.length, 1);
-  assert.equal(settingsPosts[0].execMode, 'live-cli');
 });
 
 test('TUI (SAB-12a / SAB-H02): high-impact Live CLI toggle opens confirm-change modal; Esc cancels with 0 writes; Y confirms and sends POST', async () => {

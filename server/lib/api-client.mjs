@@ -723,6 +723,7 @@ export function createTeciApiClient({
    */
   function getAutoTeciThrottleTier(layer, { nowMs = now() } = {}) {
     if (!layer || typeof layer !== 'object') return 'full';
+    if (layer.preset === 'off' || layer.preset === 'frontier') return 'paused';
     if (layer.preset !== 'auto') return 'full';
     const drift = decayAutoEscalateBias(layer, nowMs);
     const teciUnit = Array.isArray(layer.units)
@@ -737,12 +738,42 @@ export function createTeciApiClient({
    * Public t(x) preset & risk hook with a simple client-side local fallback.
    * All quota, preset, risk, and escalation-drift calculations run 100% locally with zero phone-home.
    */
-  function evaluateActivationLayer(layer, { effort = 'high', autoManageLeads = false, providers = {}, nowMs = now() } = {}) {
+  function evaluateActivationLayer(layer, { effort = 'high', providers = {}, nowMs = now() } = {}) {
     if (!layer || !Array.isArray(layer.units)) return layer;
 
-    const preset = ['saver', 'auto', 'frontier'].includes(layer.preset) ? layer.preset : 'auto';
+    const rawPreset = String(layer.preset || 'auto').trim().toLowerCase();
+    const preset = (rawPreset === 'off' || rawPreset === 'disabled' || rawPreset === 'none')
+      ? 'off'
+      : (['saver', 'auto', 'frontier'].includes(rawPreset) ? rawPreset : 'auto');
+    layer.preset = preset;
+    layer.enabled = preset !== 'off';
     const isHighRisk = layer.riskContext === 'high-stakes';
     const autoDrift = preset === 'auto' ? decayAutoEscalateBias(layer, nowMs) : 0;
+    if (preset === 'off') {
+      layer.autoEscalateBias = 0;
+      layer.lastEscalatedAt = null;
+      for (const u of layer.units) {
+        const tBase = typeof u.t_base === 'number' ? u.t_base : (u.t_wake ?? 0.6);
+        u.t_base = tBase;
+        u.d_gamma = 0;
+        u.d_quota = 0;
+        u.d_risk = 0;
+        u.d_preset = 0;
+        u.d_escalate = 0;
+        u.t_computed = Number(tBase.toFixed(2));
+        u.t_wake = Number(tBase.toFixed(2));
+        u.t_sleep = Number(Math.max(0.02, u.t_wake - 0.08).toFixed(2));
+        const isFrontierUnit = u.kind === 'frontier' || u.kind === 'local-cli';
+        u.state = isFrontierUnit ? 'AWAKE' : 'SLEEP';
+      }
+      layer.apiStatus = getApiStatus();
+      layer.apiEndpoint = normalizeTeciBaseUrl(getApiUrl());
+      layer.source = 'disabled';
+      layer.awakeCount = layer.units.filter((u) => u.state === 'AWAKE').length;
+      layer.sleepCount = layer.units.length - layer.awakeCount;
+      layer.totalSleepSavedK = layer.units.reduce((acc, u) => acc + (u.sleepSavedK || 0), 0);
+      return layer;
+    }
 
     const effortBias = {
       auto: 0,
@@ -785,8 +816,6 @@ export function createTeciApiClient({
         dRisk = isHighRisk ? 0.34 : 0;
         dPreset = presetBiasTeci[preset] ?? 0;
         dEscalate = autoDrift;
-      } else if (u.kind === 'coordinator') {
-        u.a_u = autoManageLeads ? 0.92 : 0.24;
       }
 
       u.d_gamma = Number(dGamma.toFixed(2));
@@ -828,6 +857,7 @@ export function createTeciApiClient({
    * Call POST ${apiUrl}/place-worker (authenticates with Bearer TECI_API_KEY for hosted endpoints; loopback dev endpoints may omit auth).
    */
   async function placeWorker({
+    model,
     contract,
     mode = 'auto',
     effort = TECI_DEFAULT_EFFORT,
@@ -923,8 +953,10 @@ export function createTeciApiClient({
     const reqMode = ['auto', 'teci-api', 'frontier-only', 'READ', 'ACT'].includes(mode) ? mode : 'auto';
     const clampedMaxTokens = Math.min(65536, Math.max(1, Math.round(Number(maxTokens) || 4096)));
     const normalizedEffort = normalizeTeciEffort(effort, TECI_DEFAULT_EFFORT);
+    const trimmedModel = typeof model === 'string' && model.trim() ? model.trim() : null;
     const payload = {
       schema: 'teci.place_worker.v1',
+      ...(trimmedModel ? { model: trimmedModel } : {}),
       mode: reqMode,
       effort: normalizedEffort,
       reasoning_nodes: teciNodesForEffort(normalizedEffort),
@@ -1107,6 +1139,7 @@ export function createTeciApiClient({
    * Call POST ${apiUrl}/complete (authenticates with Bearer TECI_API_KEY for hosted endpoints; loopback dev endpoints may omit auth).
    */
   async function complete({
+    model,
     messages,
     prompt,
     maxTokens = 4096,
@@ -1187,7 +1220,9 @@ export function createTeciApiClient({
 
     const clampedMaxTokens = Math.min(65536, Math.max(1, Math.round(Number(maxTokens) || 4096)));
     const normalizedEffort = normalizeTeciEffort(effort, TECI_DEFAULT_EFFORT);
+    const trimmedModel = typeof model === 'string' && model.trim() ? model.trim() : null;
     const body = {
+      ...(trimmedModel ? { model: trimmedModel } : {}),
       max_tokens: clampedMaxTokens,
       effort: normalizedEffort,
       reasoning_nodes: teciNodesForEffort(normalizedEffort),
@@ -1394,7 +1429,7 @@ export function createTeciApiClient({
   /**
    * Backwards-compatible placement hook (`teci.place_worker.v1`).
    */
-  async function requestPlacement({ contract, prompt, mode = 'auto', effort = TECI_DEFAULT_EFFORT, includePreview = false, maxTokens = 256, timeoutMs = 15000, signal } = {}) {
+  async function requestPlacement({ model, contract, prompt, mode = 'auto', effort = TECI_DEFAULT_EFFORT, includePreview = false, maxTokens = 256, timeoutMs = 15000, signal } = {}) {
     const enabled = Boolean(isTeciApiEnabled && isTeciApiEnabled()) || process.env.TECI_API_LIVE === '1';
     if (!enabled || mode === 'frontier-only' || mode === 'local-only') {
       return {
@@ -1415,7 +1450,7 @@ export function createTeciApiClient({
       title: String(baseContract.title || fullObjective).slice(0, 120),
       objective: fullObjective,
     };
-    return placeWorker({ contract: mergedContract, mode, effort, includePreview, maxTokens, timeoutMs, signal });
+    return placeWorker({ model, contract: mergedContract, mode, effort, includePreview, maxTokens, timeoutMs, signal });
   }
 
   async function requestTeciApi(opts = {}) {

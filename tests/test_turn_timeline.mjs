@@ -12,7 +12,6 @@ import {
   fmtDuration, shortToolName, splitSegments, toolNamesLine, toolSummary, turnFooterParts, turnOutcome, turnTimeline,
 } from '../web/turn-timeline.js';
 import { emptyReplyNote, isDoneNote } from '../web/turn-note.js';
-import { vaultRequestSlot } from '../web/vault-chat.js';
 import { loadFunctions, loadTui } from './ui-vm.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
 import { healthyResources } from './fixture-resources.mjs';
@@ -86,62 +85,6 @@ const reply = {
   steps: [{ label: 'Plan', status: 'done' }, { label: 'Execute on Claude', status: 'done' }, { label: 'Verify', status: 'done' }],
 };
 
-function web() {
-  return loadFunctions('web/app.js', ['esc', 'computerCardIdFromMessage', 'stripComputerCardDirective', 'renderComputerCardSlot', 'renderSingleMessageHtml', 'renderTurnTimeline', 'renderTurnFooter', 'renderStepsRibbon', 'renderToolEventsDropdown', 'traceInputRepeatsName'], {
-    vaultRequestSlot, emptyReplyNote, isDoneNote, expandedStepMsgs: new Set(), expandedToolMsgs: new Set(), expandedToolItems: new Set(),
-    codeBlockScope: 'chat', codeBlockMap: new Map(),
-    getProviderDisplayMeta: () => ({ name: 'Claude', short: 'Claude' }), fmtTime: () => '', renderMd: (t) => `<p>${t}</p>`,
-    renderLiveStatusLine: () => '', renderMessageSubscriptionBanner: () => '', renderThinkingDropdown: () => '',
-    parseContractQuorum: () => ({ passedNodes: 0, totalNodes: 0, checks: [] }), renderQuorumGlyph: () => '',
-  });
-}
-
-test('web: responses and tool groups interleave, then one footer line; steps fold into its details', () => {
-  const gui = web();
-  const html = gui.renderSingleMessageHtml(lead, reply, true);
-  const order = [...html.matchAll(/class="(turn-say[^"]*|trace-block trace-tools-block[^"]*|turn-footer[^"]*)"/g)].map((m) => m[1].split(' ')[0]);
-  assert.deepEqual(order.filter((c) => ['turn-say', 'trace-block', 'turn-footer'].includes(c)),
-    ['turn-say', 'trace-block', 'turn-say', 'trace-block', 'turn-say', 'turn-footer']);
-  assert.match(html, /data-toggle-tools="a1"/, 'the first group keeps the message id');
-  assert.match(html, /data-toggle-tools="a1:g2"/);
-  assert.match(html, /<span class="trace-tool-names">Bash · Edit<\/span>/);
-  assert.match(html, /turn-footer is-done/);
-  assert.match(html, /1\.4s<span class="turn-footer-dot">·<\/span>4 tool calls<span class="turn-footer-dot">·<\/span>1 failed<span class="turn-footer-dot">·<\/span>1 edit/);
-  assert.doesNotMatch(html, /steps-ribbon/, 'the hub steps are details of a finished turn');
-  assert.match(html, /data-toggle-steps="a1"/);
-  assert.doesNotMatch(html, /msg-done-note|---/);
-  // An empty final keeps nothing hidden: the footer says there was no written reply, never a bare "Done".
-  const silent = gui.renderSingleMessageHtml(lead, { ...reply, text: '' }, true);
-  assert.match(silent, /no written reply/);
-  assert.doesNotMatch(silent, /msg-done-note/);
-});
-
-test('web: an interrupted or failed turn says so, and its unfinished steps are not ticked as done', () => {
-  const gui = web();
-  const interrupted = { ...reply, id: 'a2', turnStatus: 'interrupted-by-restart',
-    steps: [{ label: 'Plan', status: 'done' }, { label: 'Execute on Claude', status: 'stopped', detail: 'interrupted by restart' }] };
-  const html = gui.renderSingleMessageHtml(lead, interrupted, true);
-  assert.match(html, /turn-footer is-interrupted/);
-  assert.match(html, />Interrupted by restart</);
-  const failed = gui.renderSingleMessageHtml(lead, { ...reply, id: 'a3', turnFailed: true }, true);
-  assert.match(failed, /turn-footer is-failed/);
-  const ribbon = gui.renderStepsRibbon({ id: 'a2', steps: interrupted.steps.concat({ label: 'Verify', status: 'failed' }) });
-  assert.match(ribbon, /step-chip step-stopped">▲ Execute on Claude/);
-  assert.match(ribbon, /step-chip step-failed">✕ Verify/);
-});
-
-test('web: a running turn shows what the running call is doing, and the hub steps stay one line', () => {
-  const gui = web();
-  const live = { ...reply, id: 'a4', streaming: true, text: 'Checking the deploy.',
-    toolEvents: [call('Read', 1), { id: 'run', kind: 'tool', name: 'Bash', input: 'node --test tests/test_response_segments.mjs', status: 'running', seg: 1 }],
-    steps: [{ label: 'Plan', status: 'done' }, { label: 'Execute on Claude', status: 'running' }] };
-  const html = gui.renderSingleMessageHtml(lead, live, true);
-  assert.match(html, /Running Bash…<\/span>\s*<span class="trace-run-count">\(1\/2\)<\/span>\s*<span class="trace-tool-preview">node --test tests\/test_response_segments\.mjs<\/span>/);
-  assert.match(html, /steps-ribbon is-live/);
-  assert.doesNotMatch(html, /steps-detail-list/, 'the pipeline steps do not unfold while the agent works');
-  assert.doesNotMatch(html, /turn-footer/, 'no outcome line until the turn ends');
-});
-
 test('terminal: the same order, compact call rows, and an honest footer', () => {
   const tui = loadTui();
   tui.ui.connected = true;
@@ -175,7 +118,14 @@ for (const emptyFinal of [false, true]) {
     const hub = createHarnessServer({ port: 0, stateDir: dir, execMode: 'live-cli', readResources: healthyResources,
       localLlmUrl: 'http://127.0.0.1:1', detectCliOnPath: () => ({ installed: true }), spawnImpl: () => (proc = fakeClaude()) });
     const { url } = await hub.listen();
-    t.after(async () => { await hub.close(); fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(workspace, { recursive: true, force: true }); });
+    t.after(async () => {
+      await hub.close();
+      // The test hub can be finishing its workspace Knowledge init as the turn closes.
+      // Give pending filesystem writes a chance to settle on ENOTEMPTY.
+      const cleanup = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 };
+      await fs.promises.rm(dir, cleanup);
+      await fs.promises.rm(workspace, cleanup);
+    });
     const api = async (route, body) => (await fetch(url + route, body
       ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : undefined)).json();
     const id = (await api('/api/leads', { name: 'Timeline', provider: 'claude', mode: 'ACT', workspace })).lead.id;

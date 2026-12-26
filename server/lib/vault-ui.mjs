@@ -13,6 +13,25 @@ const bundle = fileURLToPath(new URL('../vendor/connectors/tevault/bin/tevault.j
 const clean = (value, max = 1024) => typeof value === 'string' && value.trim() && value.length <= max && !/[\x00-\x1f\x7f]/.test(value);
 export const validHost = site => typeof site === 'string' && site.length <= 253
   && /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(site);
+
+// Normalize a user-supplied "Where (site)" value (bare domain, host/path, or https URL)
+// into a lowercase hostname so logins always bind cleanly per site + account.
+export function normalizeVaultSite(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1024 || /[\x00-\x1f\x7f\s]/.test(trimmed)) return '';
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return '';
+      const host = parsed.hostname.toLowerCase().replace(/^\.+|\.+$/g, '');
+      return validHost(host) ? host : '';
+    } catch { return ''; }
+  }
+  if (trimmed.includes('@') || trimmed.includes('..')) return '';
+  const host = trimmed.replace(/[/?#].*$/, '').replace(/:\d+$/, '').toLowerCase().replace(/^\.+|\.+$/g, '');
+  return validHost(host) ? host : '';
+}
 const scopeEnv = vaultDir => vaultDir ? { ...process.env, TEVAULT_HOME: vaultDir, TEAA_VAULT_HOME: vaultDir, TEVAULT_DIR: vaultDir } : process.env;
 
 export function localVaultRequest(req, host) {
@@ -349,7 +368,7 @@ export async function signInIdentity(flow, scope) {
 }
 
 const errors = {
-  LOGIN_ALREADY_SAVED: [409, 'A login is already saved for this account.'],
+  LOGIN_ALREADY_SAVED: [409, 'A login for this account is already saved on this site. Enable "Replace existing login on this site" to update it.'],
   ARGUMENT_INVALID: [400, 'Check the submitted fields.'], INVALID_SITE: [400, 'Enter a valid website domain.'],
   GROUP_DISABLED: [403, 'Your TEVault configuration disables this operation.'],
   SITE_NOT_ALLOWED: [403, 'This site is outside the allowed TEVault scope.'],
@@ -359,11 +378,13 @@ const unavailable = saving => [503, { ok: false, message: saving ? 'Could not co
   : 'Could not read TEVault on this computer. Check the local connector and try again.' }];
 
 function publicSites(result) {
-  return result.sites.map(({ site, accounts }) => ({ site, accounts: accounts.map(({ label, has = [], preferred_method, last_successful_method }) => ({
-    label, hasLogin: has.includes('login'), hasSession: has.includes('session'), hasPasskey: has.includes('passkey'), hasTotp: has.includes('totp'),
-    ...(VALID_AUTH_METHODS.has(preferred_method) ? { preferredMethod: preferred_method } : {}),
-    ...(VALID_AUTH_METHODS.has(last_successful_method) ? { lastSuccessfulMethod: last_successful_method } : {}),
-  })) }));
+  return result.sites
+    .map(({ site, accounts }) => ({ site, accounts: accounts.map(({ label, has = [], preferred_method, last_successful_method }) => ({
+      label, hasLogin: has.includes('login'), hasSession: has.includes('session'), hasPasskey: has.includes('passkey'), hasTotp: has.includes('totp'),
+      ...(VALID_AUTH_METHODS.has(preferred_method) ? { preferredMethod: preferred_method } : {}),
+      ...(VALID_AUTH_METHODS.has(last_successful_method) ? { lastSuccessfulMethod: last_successful_method } : {}),
+    })) }))
+    .sort((a, b) => String(a.site || '').localeCompare(String(b.site || '')));
 }
 
 // Process-level OS credential-store key cache shared across short-lived Vault instances in vault-ui,
@@ -384,8 +405,20 @@ function encryptedMetadata(vault) {
   if (!read.readable) throw Object.assign(new Error(read.code), { code: read.code });
   const doc = read.data;
   const cards = Object.entries(doc.uiCards || {}).filter(([ref]) => doc.cards?.[ref]).map(([ref, meta]) => ({ ref, ...meta }));
-  const tokens = Object.values(doc.serviceCredentials || {}).filter(t => t?.key).map(t => ({
-    site: t.site, label: t.label || t.name, scopes: Array.isArray(t.scopes) ? t.scopes : [], present: true,
+  const tokens = Object.entries(doc.serviceCredentials || {}).filter(([, t]) => t?.key).map(([id, t]) => ({
+    id,
+    site: t.site,
+    label: t.label || t.name,
+    scopes: Array.isArray(t.scopes) ? t.scopes : [],
+    ...(t.kind ? { kind: t.kind } : {}),
+    ...(t.githubLogin ? { githubLogin: t.githubLogin } : {}),
+    ...(t.tokenKind ? { tokenKind: t.tokenKind } : {}),
+    ...(t.verifiedRepo ? { verifiedRepo: t.verifiedRepo } : {}),
+    ...(Number.isSafeInteger(t.deployKeyId) ? { deployKeyId: t.deployKeyId } : {}),
+    ...(t.sourceTokenId ? { sourceTokenId: t.sourceTokenId } : {}),
+    ...(t.sourceTokenLabel ? { sourceTokenLabel: t.sourceTokenLabel } : {}),
+    ...(t.updatedAt ? { updatedAt: t.updatedAt } : {}),
+    present: true,
   }));
   const records = Object.entries(doc.opaqueRecords || {})
     .filter(([, rec]) => rec && typeof rec === 'object' && rec.fields && Object.keys(rec.fields).length)
@@ -417,8 +450,11 @@ async function nativeOperation(operation, body, options) {
     if (!listed.ok || !Array.isArray(listed.sites)) return listed;
     return withNative(vaultDir, async vault => ({ ...listed, ...encryptedMetadata(vault) }));
   }
-  if (operation === 'save_login') return vaultCommand('vault_save_login', { site: body.site.trim(), account: body.label || body.username,
-    username: body.username, password: body.password, replace: body.replace === true }, { vaultDir });
+  if (operation === 'save_login') {
+    const normalizedSite = normalizeVaultSite(body.site) || body.site.trim();
+    return vaultCommand('vault_save_login', { site: normalizedSite, account: (body.label && String(body.label).trim()) || body.username.trim(),
+      username: body.username, password: body.password, replace: body.replace === true }, { vaultDir });
+  }
   if (operation === 'delete_login') return vaultCommand('vault_remove', { site: body.site, account: body.label || undefined, reason: 'no_longer_needed' }, { vaultDir });
   return withNative(vaultDir, async vault => {
     if (operation === 'save_card') {
@@ -438,9 +474,10 @@ async function nativeOperation(operation, body, options) {
     }
     if (operation === 'save_token') {
       const id = `ui-${Buffer.from(`${body.site}\0${body.label}`).toString('hex').slice(0, 96)}`;
+      const updatedAt = Date.now();
       vault.store.transact(doc => { (doc.serviceCredentials ||= {})[id] = { site: body.site, label: body.label, name: body.label,
-        kind: 'access_token', key: body.token, scopes: Array.isArray(body.scopes) ? body.scopes : [], updatedAt: Date.now() }; });
-      return { ok: true, token: { site: body.site, label: body.label, scopes: Array.isArray(body.scopes) ? body.scopes : [], present: true } };
+        kind: 'access_token', key: body.token, scopes: Array.isArray(body.scopes) ? body.scopes : [], updatedAt }; });
+      return { ok: true, token: { id, site: body.site, label: body.label, scopes: Array.isArray(body.scopes) ? body.scopes : [], updatedAt, present: true } };
     }
     if (operation === 'delete_token') {
       let removed = false;
@@ -524,8 +561,17 @@ export async function vaultResponse(operation, body = {}, callOrOptions = {}) {
   const op = operation === 'save' ? 'save_login' : operation;
   const saving = op !== 'list';
   try {
-    if (op === 'save_login' && (!clean(body?.site, 253) || !clean(body?.username) || !clean(body?.password)))
-      return [400, { ok: false, message: 'Enter a site, username and password.' }];
+    if (op === 'save_login') {
+      const normalizedSite = normalizeVaultSite(body?.site);
+      if (!normalizedSite) {
+        if (!clean(body?.site, 1024)) return [400, { ok: false, message: 'Enter a site (where), account, and password.' }];
+        return [400, { ok: false, message: 'Enter a valid website domain (for example example.com).' }];
+      }
+      if (!clean(body?.username) || !clean(body?.password)) {
+        return [400, { ok: false, message: 'Enter a site (where), account, and password.' }];
+      }
+      body = { ...body, site: normalizedSite };
+    }
     if (op === 'delete_login' && !clean(body?.site, 253)) return [400, { ok: false, message: 'Enter a site.' }];
     if (op === 'save_card' && !['label','cardholderName','number','expMonth','expYear','cvc'].every(k => clean(String(body?.[k] ?? ''), 200)))
       return [400, { ok: false, message: 'Complete the card fields.' }];
@@ -552,13 +598,26 @@ export async function vaultResponse(operation, body = {}, callOrOptions = {}) {
         ? { site: body.site.trim(), username: body.username, password: body.password, replace: body.replace === true } : {})
       : await nativeOperation(op, body || {}, options);
     if (!result?.ok) {
+      if (result?.code === 'LOGIN_ALREADY_SAVED') {
+        const conflictSite = (typeof result.site === 'string' && result.site) || (typeof body?.site === 'string' ? body.site.trim().toLowerCase() : '');
+        const existingLabel = typeof result.label === 'string' && result.label ? result.label : '';
+        const msg = conflictSite
+          ? `A login is already saved on ${conflictSite}${existingLabel ? ` (${existingLabel})` : ''}. Logins are stored per site + account — enable "Replace existing login on this site" to update it.`
+          : errors.LOGIN_ALREADY_SAVED[1];
+        return [409, { ok: false, code: 'LOGIN_ALREADY_SAVED', ...(conflictSite ? { site: conflictSite } : {}), ...(existingLabel ? { existingLabel } : {}), message: msg }];
+      }
       const refusal = errors[result?.code];
       return refusal ? [refusal[0], { ok: false, message: refusal[1] }] : unavailable(saving);
     }
     if (op === 'list') {
       if (!Array.isArray(result.sites)) return unavailable(false);
       const sites = publicSites(result);
-      return [200, { ok: true, sites, logins: sites.flatMap(s => s.accounts.map(a => ({ site: s.site, ...a }))), cards: result.cards || [],
+      const querySite = normalizeVaultSite(body?.site);
+      const siteAccounts = querySite
+        ? (sites.find(s => s.site.toLowerCase() === querySite)?.accounts || [])
+        : undefined;
+      return [200, { ok: true, sites, ...(querySite ? { requestedSite: querySite, siteAccounts } : {}),
+        logins: sites.flatMap(s => s.accounts.map(a => ({ site: s.site, ...a }))), cards: result.cards || [],
         tokens: result.tokens || [], records: result.records || [], policy: result.policy || {}, vaultScope: options.vaultScope || 'user', toolCount: TOOLS.length }];
     }
     if (op === 'save_login') return result.saved === true ? [200, { ok: true, login: { site: result.site || body.site, label: result.label || body.label || body.username } }] : unavailable(true);
@@ -568,4 +627,211 @@ export async function vaultResponse(operation, body = {}, callOrOptions = {}) {
     if (op === 'policy') return [200, { ok: true, policy: result.policy }];
     return [200, { ok: true, removed: result.removed !== false }];
   } catch { return unavailable(saving); }
+}
+
+// Safe metadata listing of GitHub API keys and saved github.com accounts in TEVault (zero raw secrets).
+export async function listVaultGithubCredentials(scope = {}) {
+  const vaultDir = scope?.vaultDir || null;
+  let tokens = [];
+  let accounts = [];
+  try {
+    const meta = await withNative(vaultDir, async (vault) => encryptedMetadata(vault));
+    tokens = (meta.tokens || []).filter((t) => {
+      const s = String(t?.site || '').trim().toLowerCase();
+      return s === 'github.com' || s === 'api.github.com' || s.endsWith('.github.com');
+    });
+  } catch {}
+  try {
+    accounts = await exactSiteAccounts('github.com', { vaultDir });
+  } catch {}
+  return { ok: true, tokens, accounts };
+}
+
+// Server-internal opaque lookup for a stored GitHub API key in TEVault. Never serialize the returned
+// `token` to HTTP responses, harness-state.json, SSE events, or LLM transcripts.
+export async function readVaultTokenSecret({ tokenId = '', label = '', site = 'github.com' } = {}, scope = {}) {
+  const vaultDir = scope?.vaultDir || null;
+  const wantedId = String(tokenId || '').trim();
+  const wantedLabel = String(label || '').trim();
+  const wantedSite = String(site || 'github.com').trim().toLowerCase();
+  if (!wantedId && !wantedLabel) return { ok: false, code: 'TOKEN_SELECTOR_REQUIRED' };
+  try {
+    return await withNative(vaultDir, async (vault) => {
+      const read = vault.store.read();
+      if (!read.readable) return { ok: false, code: read.code || 'VAULT_UNREADABLE' };
+      const entries = Object.entries(read.data?.serviceCredentials || {});
+      const matchSite = (t) => {
+        const s = String(t?.site || '').trim().toLowerCase();
+        if (!wantedSite) return true;
+        if (wantedSite === 'github.com') return s === 'github.com' || s === 'api.github.com';
+        return s === wantedSite;
+      };
+      let found = null;
+      if (wantedId) {
+        const pair = entries.find(([id, t]) => id === wantedId && t?.key && matchSite(t));
+        if (pair) found = pair;
+      }
+      if (!found && wantedLabel) {
+        const pair = entries.find(([, t]) => t?.key && matchSite(t)
+          && (String(t.label || t.name || '').trim().toLowerCase() === wantedLabel.toLowerCase()));
+        if (pair) found = pair;
+      }
+      if (!found) return { ok: false, code: 'TOKEN_NOT_FOUND' };
+      const [id, rec] = found;
+      return {
+        ok: true,
+        id,
+        site: rec.site || 'github.com',
+        label: rec.label || rec.name || id,
+        kind: rec.kind || 'access_token',
+        token: String(rec.key),
+        scopes: Array.isArray(rec.scopes) ? rec.scopes : [],
+        githubLogin: rec.githubLogin || null,
+        tokenKind: rec.tokenKind || null,
+        verifiedRepo: rec.verifiedRepo || null,
+        deployKeyId: Number.isSafeInteger(rec.deployKeyId) ? rec.deployKeyId : null,
+        sourceTokenId: rec.sourceTokenId || null,
+        sourceTokenLabel: rec.sourceTokenLabel || null,
+      };
+    });
+  } catch {
+    return { ok: false, code: 'VAULT_UNAVAILABLE' };
+  }
+}
+
+const DEPLOY_KEY_PEM_RE = /^-----BEGIN (?:OPENSSH )?PRIVATE KEY-----[\r\n][\s\S]+[\r\n]-----END (?:OPENSSH )?PRIVATE KEY-----$/;
+
+export async function saveVaultGithubToken({
+  label,
+  token,
+  scopes = [],
+  kind = 'access_token',
+  tokenKind = null,
+  deployKeyId = null,
+  verifiedRepo = null,
+  githubLogin = null,
+  sourceTokenId = null,
+  sourceTokenLabel = null,
+} = {}, scope = {}) {
+  const cleanLabel = typeof label === 'string' ? label.trim() : '';
+  const rawToken = typeof token === 'string' ? token.trim() : '';
+  const isDeployKey = kind === 'deploy_key' || tokenKind === 'deploy-key' || DEPLOY_KEY_PEM_RE.test(rawToken);
+  if (!clean(cleanLabel, 80)) {
+    return { ok: false, code: 'ARGUMENT_INVALID', message: 'Enter a valid TEVault key label.' };
+  }
+  if (isDeployKey) {
+    if (!rawToken || rawToken.length > 8192 || rawToken.includes('\0') || !DEPLOY_KEY_PEM_RE.test(rawToken)) {
+      return { ok: false, code: 'ARGUMENT_INVALID', message: 'Invalid GitHub deploy key material.' };
+    }
+  } else if (!clean(rawToken, 512)) {
+    return { ok: false, code: 'ARGUMENT_INVALID', message: 'Enter a label and valid GitHub API key.' };
+  }
+  const storedKey = isDeployKey ? `${rawToken.replace(/\r\n/g, '\n')}\n` : rawToken;
+  const effectiveKind = isDeployKey ? 'deploy_key' : 'access_token';
+  const effectiveTokenKind = isDeployKey ? 'deploy-key' : (tokenKind ? String(tokenKind) : null);
+  const vaultDir = scope?.vaultDir || null;
+  try {
+    return await withNative(vaultDir, async (vault) => {
+      const id = `ui-${Buffer.from(`github.com\0${cleanLabel}`).toString('hex').slice(0, 96)}`;
+      const updatedAt = Date.now();
+      vault.store.transact((doc) => {
+        (doc.serviceCredentials ||= {})[id] = {
+          site: 'github.com',
+          label: cleanLabel,
+          name: cleanLabel,
+          kind: effectiveKind,
+          key: storedKey,
+          scopes: Array.isArray(scopes) ? scopes : [],
+          ...(effectiveTokenKind ? { tokenKind: effectiveTokenKind } : {}),
+          ...(Number.isSafeInteger(deployKeyId) ? { deployKeyId } : {}),
+          ...(verifiedRepo ? { verifiedRepo: String(verifiedRepo) } : {}),
+          ...(githubLogin ? { githubLogin: String(githubLogin) } : {}),
+          ...(sourceTokenId ? { sourceTokenId: String(sourceTokenId) } : {}),
+          ...(sourceTokenLabel ? { sourceTokenLabel: String(sourceTokenLabel) } : {}),
+          updatedAt,
+        };
+      });
+      return {
+        ok: true,
+        token: {
+          id,
+          site: 'github.com',
+          label: cleanLabel,
+          kind: effectiveKind,
+          ...(effectiveTokenKind ? { tokenKind: effectiveTokenKind } : {}),
+          ...(Number.isSafeInteger(deployKeyId) ? { deployKeyId } : {}),
+          ...(verifiedRepo ? { verifiedRepo: String(verifiedRepo) } : {}),
+          ...(githubLogin ? { githubLogin: String(githubLogin) } : {}),
+          ...(sourceTokenId ? { sourceTokenId: String(sourceTokenId) } : {}),
+          ...(sourceTokenLabel ? { sourceTokenLabel: String(sourceTokenLabel) } : {}),
+          scopes: Array.isArray(scopes) ? scopes : [],
+          updatedAt,
+          present: true,
+        },
+      };
+    });
+  } catch {
+    return { ok: false, code: 'VAULT_UNAVAILABLE', message: 'Could not save GitHub API key into TEVault.' };
+  }
+}
+
+export async function findVaultMirrorDeployKey(repository, scope = {}) {
+  const wanted = String(repository || '').trim().toLowerCase();
+  if (!wanted) return { ok: false, code: 'MIRROR_REPO_REQUIRED' };
+  const vaultDir = scope?.vaultDir || null;
+  try {
+    return await withNative(vaultDir, async (vault) => {
+      const read = vault.store.read();
+      if (!read.readable) return { ok: false, code: read.code || 'VAULT_UNREADABLE' };
+      const entries = Object.entries(read.data?.serviceCredentials || {});
+      const pair = entries.find(([, rec]) => {
+        if (!rec?.key) return false;
+        const s = String(rec.site || '').trim().toLowerCase();
+        if (s !== 'github.com' && s !== 'api.github.com') return false;
+        const isDk = rec.kind === 'deploy_key' || rec.tokenKind === 'deploy-key';
+        return isDk && String(rec.verifiedRepo || '').trim().toLowerCase() === wanted;
+      });
+      if (!pair) return { ok: false, code: 'TOKEN_NOT_FOUND' };
+      const [id, rec] = pair;
+      return {
+        ok: true,
+        id,
+        site: rec.site || 'github.com',
+        label: rec.label || rec.name || id,
+        kind: rec.kind || 'deploy_key',
+        tokenKind: 'deploy-key',
+        token: String(rec.key),
+        deployKeyId: Number.isSafeInteger(rec.deployKeyId) ? rec.deployKeyId : null,
+        verifiedRepo: rec.verifiedRepo || null,
+        githubLogin: rec.githubLogin || null,
+        sourceTokenId: rec.sourceTokenId || null,
+        sourceTokenLabel: rec.sourceTokenLabel || null,
+      };
+    });
+  } catch {
+    return { ok: false, code: 'VAULT_UNAVAILABLE' };
+  }
+}
+
+export async function recordVaultTokenVerification({ tokenId, githubLogin, tokenKind, verifiedRepo, deployKeyId = null } = {}, scope = {}) {
+  if (!tokenId) return { ok: false };
+  const vaultDir = scope?.vaultDir || null;
+  try {
+    return await withNative(vaultDir, async (vault) => {
+      let updated = false;
+      vault.store.transact((doc) => {
+        const rec = doc.serviceCredentials?.[tokenId];
+        if (!rec) return;
+        if (githubLogin) rec.githubLogin = String(githubLogin);
+        if (tokenKind) rec.tokenKind = String(tokenKind);
+        if (verifiedRepo) rec.verifiedRepo = String(verifiedRepo);
+        if (Number.isSafeInteger(deployKeyId)) rec.deployKeyId = deployKeyId;
+        rec.verifiedAt = Date.now();
+        updated = true;
+      });
+      return { ok: updated };
+    });
+  } catch {
+    return { ok: false };
+  }
 }

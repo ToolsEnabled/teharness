@@ -4,22 +4,146 @@ import { effectiveUserHomeDir, isIsolatedSeatPath, nonSeatXdgDir, userStateDirec
 import { resolveStableReleasePath } from './operator-mcp.mjs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { pidAlive, readPrivateJson, stagedRuntimeRootOf } from './fleet-hub-supervisor.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const vendor = fileURLToPath(new URL('../vendor/connectors/', import.meta.url));
 const manifest = JSON.parse(fs.readFileSync(path.join(vendor, 'manifest.json'), 'utf8'));
 const cli = resolveStableReleasePath(path.resolve(vendor, manifest.launcher));
 const engineDigest = manifest.toolsengine.sha256;
 
-export function connectorSpecs(workspace, { stateDir = null, vaultDir = null } = {}) {
+export function screenControlEntryPath() {
+  return fileURLToPath(new URL('../vendor/screen-control/bin/screen-control.mjs', import.meta.url));
+}
+
+export function screenControlConnectorSpec({ sessionId = 'local', stateDir = null, display = null, allowSignIn = false } = {}) {
+  const env = { TE_SCREEN_SESSION: String(sessionId || 'local') };
+  if (stateDir) env.TE_SCREEN_STATE_DIR = path.resolve(stateDir);
+  if (display) env.TE_SCREEN_DISPLAY = String(display);
+  if (allowSignIn) env.TE_SCREEN_ALLOW_SIGN_IN = '1';
   return {
+    command: process.execPath,
+    args: [cli, 'connector', 'screen-control'],
+    env,
+  };
+}
+
+export function parseScreenControlCommand(rawCommand = '') {
+  const stripped = String(rawCommand || '').trim().replace(/^\/screen-control(?:\s+|$)/i, '').trim();
+  const parts = stripped ? stripped.split(/\s+/).map((p) => p.toLowerCase()) : [];
+  const sub = parts[0] || 'status';
+  const arg = parts[1] || '';
+  if (sub === 'status') return { ok: true, action: 'status', scope: 'session' };
+  if (sub === 'grant') {
+    if (!arg || arg === 'session') return { ok: true, action: 'grant', lifetime: 'session' };
+    if (arg === 'remember') return { ok: true, action: 'grant', lifetime: 'remember' };
+    return { ok: false, error: 'Usage: /screen-control grant [session|remember]' };
+  }
+  if (sub === 'revoke') {
+    if (!arg || arg === 'session') return { ok: true, action: 'revoke', scope: 'session' };
+    if (arg === 'all') return { ok: true, action: 'revoke', scope: 'all' };
+    return { ok: false, error: 'Usage: /screen-control revoke [session|all]' };
+  }
+  if (sub === 'stop') return { ok: true, action: 'stop', scope: 'all' };
+  return { ok: false, error: 'Usage: /screen-control status | grant [session|remember] | revoke [session|all] | stop' };
+}
+
+export async function runScreenControlCommand({
+  command = '',
+  sessionId = 'local',
+  agentId = 'lead',
+  stateDir = null,
+  display = null,
+  allowSignIn = false,
+} = {}) {
+  const parsed = parseScreenControlCommand(command);
+  if (!parsed.ok) throw new Error(parsed.error);
+  const entry = screenControlEntryPath();
+  if (!fs.existsSync(entry)) {
+    throw new Error('Bundled screen-control binary was not found. Reinstall this release.');
+  }
+  const sid = String(sessionId || 'local').trim() || 'local';
+  const aid = String(agentId || 'lead').trim() || 'lead';
+  const resolvedStateDir = stateDir ? path.resolve(stateDir) : null;
+  let cliArgs;
+  if (parsed.action === 'status') {
+    cliArgs = ['status', '--session', sid];
+  } else if (parsed.action === 'grant') {
+    cliArgs = ['grant', sid, '--agent-id', aid];
+  } else if (parsed.action === 'revoke' && parsed.scope === 'session') {
+    cliArgs = ['revoke', 'session', sid];
+  } else {
+    cliArgs = ['revoke', 'all'];
+  }
+  if (resolvedStateDir) cliArgs.push('--state-dir', resolvedStateDir);
+  if (display) cliArgs.push('--display', String(display));
+  if (allowSignIn) cliArgs.push('--allow-sign-in');
+  if (parsed.action === 'grant' && parsed.lifetime === 'remember') cliArgs.push('--remember');
+
+  const { stdout } = await execFileAsync(process.execPath, [entry, ...cliArgs], {
+    encoding: 'utf8',
+    timeout: 15_000,
+    maxBuffer: 1024 * 1024,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      ...(resolvedStateDir ? { TE_SCREEN_STATE_DIR: resolvedStateDir } : {}),
+      ...(display ? { TE_SCREEN_DISPLAY: String(display) } : {}),
+    },
+  });
+  let result;
+  try {
+    result = JSON.parse(String(stdout || '').trim());
+  } catch {
+    throw new Error('screen-control returned malformed JSON output.');
+  }
+  let message;
+  if (parsed.action === 'status') {
+    const ctrl = result?.control || {};
+    const granted = Boolean(ctrl.granted || ctrl.remembered);
+    const modeLabel = ctrl.remembered ? 'granted (remembered)' : (ctrl.granted ? 'granted (session)' : 'revoked');
+    const holder = ctrl.holder ? ` · holder: ${ctrl.holder}` : '';
+    const plat = result?.supported === false
+      ? `platform: ${result.platform || process.platform} (display unavailable${result.reason ? `: ${result.reason}` : ''})`
+      : `platform: ${result.platform || process.platform} (${result.display || 'ready'})`;
+    message = `Screen Control (${sid}) · ${modeLabel}${holder} · ${plat}\nCommands: /screen-control grant [session|remember] · revoke [session|all] · stop`;
+  } else if (parsed.action === 'grant') {
+    const modeLabel = parsed.lifetime === 'remember' ? 'remembered across sessions' : 'this session';
+    message = `Screen Control granted for ${sid} (${modeLabel}). Run /screen-control stop or /screen-control revoke all to revoke immediately.`;
+  } else if (parsed.scope === 'all' || parsed.action === 'stop') {
+    message = 'Screen Control stopped: all active sessions and remembered grants revoked.';
+  } else {
+    message = `Screen Control revoked for ${sid}.`;
+  }
+  return {
+    ok: true,
+    action: parsed.action,
+    scope: parsed.scope || null,
+    lifetime: parsed.lifetime || null,
+    sessionId: sid,
+    result,
+    message,
+  };
+}
+
+export function connectorSpecs(workspace, { stateDir = null, vaultDir = null, includeScreenControl = false, screenSessionId = 'local', screenStateDir = null } = {}) {
+  const specs = {
     toolsengine: { command: process.execPath, args: [cli, 'connector', 'toolsengine', path.resolve(workspace)] },
     tevault: { command: process.execPath, args: [cli, 'connector', 'tevault', ...(vaultDir ? ['--vault-dir', vaultDir] : [])],
       ...(vaultDir ? { env: { TEVAULT_DIR: vaultDir, TEVAULT_HOME: vaultDir } } : {}) },
     telogins: { command: process.execPath, args: [cli, 'connector', 'telogins', ...(stateDir ? ['--state-dir', stateDir] : [])] },
   };
+  if (includeScreenControl) {
+    specs['screen-control'] = screenControlConnectorSpec({
+      sessionId: screenSessionId,
+      stateDir: screenStateDir || (stateDir ? path.join(stateDir, 'screen-control') : null),
+    });
+  }
+  return specs;
 }
 
 function safeUserTmpConnectorsCache() {
@@ -198,7 +322,22 @@ export async function runConnector(name, workspace) {
     const opts = typeof workspace === 'object' && workspace !== null ? workspace : {};
     return serveComputerCardMcp(opts);
   }
-  if (!['tevault', 'toolsengine', 'telogins'].includes(name)) throw new Error('Choose toolsengine, tevault, telogins, teci, knowledge, microvm, or computer.');
+  if (name === 'screen-control') {
+    const entry = screenControlEntryPath();
+    if (!fs.existsSync(entry)) {
+      throw new Error('Bundled screen-control connector was not found. Reinstall this release.');
+    }
+    const opts = typeof workspace === 'object' && workspace !== null ? workspace : {};
+    const args = ['mcp'];
+    if (opts.sessionId) args.push('--session', String(opts.sessionId));
+    if (opts.stateDir) args.push('--state-dir', path.resolve(opts.stateDir));
+    if (opts.display) args.push('--display', String(opts.display));
+    if (opts.allowSignIn) args.push('--allow-sign-in');
+    process.argv = [process.execPath, entry, ...args];
+    await import(pathToFileURL(entry).href);
+    return;
+  }
+  if (!['tevault', 'toolsengine', 'telogins'].includes(name)) throw new Error('Choose toolsengine, tevault, telogins, teci, knowledge, microvm, computer, or screen-control.');
   if (name === 'telogins') {
     const { serveTeloginsMcp } = await import('./telogins-mcp.mjs');
     return serveTeloginsMcp({ stateDir: process.env.TEHARNESS_STATE_DIR || workspace || undefined });
@@ -227,15 +366,15 @@ export async function runConnector(name, workspace) {
     const cwd = path.resolve(workspace || process.cwd());
     if (!fs.statSync(cwd).isDirectory()) throw new Error('ToolsEngine needs an existing workspace directory.');
     entry = engineProgram();
-    args = ['--workspace', cwd, '--tool-names', 'underscore'];
-    // Reuse the browser discovery shipped with TEVault (Chrome, Chromium, or Edge).
-    const { findChrome } = await import('../vendor/connectors/tevault/src/browser-chrome.js');
-    let browser = process.env.TEHARNESS_BROWSER_EXECUTABLE;
-    if (!browser) {
-      try { browser = findChrome({ ...process.env, TEVAULT_CHROME: '', TEAA_VAULT_CHROME: '' }).binary; }
-      catch { /* File and web tools work without an installed browser. */ }
+    // A lead's private HOME holds no ToolsEnabled settings: name the account's own file, so that ToolsEngine finds the
+    // GPU text service (or finds it switched off) as it does outside a seat.
+    if (!process.env.TOOLSENABLED_SETTINGS && isIsolatedSeatPath(process.env.HOME)) {
+      const settings = path.join(effectiveUserHomeDir(process.env), '.toolsenabled-host', 'services', 'settings.json');
+      if (fs.existsSync(settings)) process.env.TOOLSENABLED_SETTINGS = settings;
     }
-    args.push(...(browser ? ['--browser-executable', browser] : ['--no-browser']));
+    // Workspace tools run independently of the Computer Card. Never select a
+    // browser from the host or from a lead's inherited environment.
+    args = ['--workspace', cwd, '--tool-names', 'underscore', '--no-browser'];
   }
   process.argv = [process.execPath, entry, ...args];
   await import(pathToFileURL(entry).href);

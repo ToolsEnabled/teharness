@@ -433,7 +433,10 @@ test('a pending worker dispatch of a lead on a paired computer stays pending unt
   const held = (await leadOf(url, leadId)).workers.find((w) => w.id === 'w_pairlocal1');
   assert.doesNotMatch(String(held.statusLine || ''), /Could not continue the saved dispatch/,
     'the saved dispatch was given up as if permission had been removed');
-  assert.equal(held.restartDispatch?.pending, true, 'the saved dispatch stays pending');
+  // The saved dispatch is internal state: the public worker status does not carry it, the saved state does.
+  await hub.store.flush();
+  const heldSaved = readSaved(dir).leads.find((l) => l.id === leadId).workers.find((w) => w.id === 'w_pairlocal1');
+  assert.equal(heldSaved.restartDispatch?.pending, true, 'the saved dispatch stays pending');
   assert.equal(spawns.length, 0, 'nothing started while the lead computer was not known');
   broker.releaseStatus();
   const resumed = await until(async () => {

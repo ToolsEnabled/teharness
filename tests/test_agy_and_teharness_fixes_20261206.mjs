@@ -129,7 +129,7 @@ test('Antigravity launch spec preserves real ~/.local/bin in PATH under isolated
   } finally {
     if (prevReal === undefined) delete process.env.TEHARNESS_REAL_HOME;
     else process.env.TEHARNESS_REAL_HOME = prevReal;
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -163,7 +163,7 @@ test('provisionAgyMcp and provisionAgyHooks succeed cleanly across concurrent up
     const row = snap.accounts.find((a) => a.id === 'tl-antigravity-test');
     assert.equal(Math.round(row.quotaRemainingPct), 96);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -358,7 +358,7 @@ test('Hub Twin check never offloads to TECI chat, workstation_run kind=exec runs
 
   t.after(async () => {
     await harness.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   // 1. Verify stale unreferenced signInWorkflow and superseded paused goal were cleaned on load!
@@ -429,7 +429,7 @@ test('Hub Twin check never offloads to TECI chat, workstation_run kind=exec runs
 test('Windows PATH containing %LOCALAPPDATA%\\agy\\bin\\agy.cmd resolves via trusted cmd.exe wrapper instead of aborting lookup', async (t) => {
   const { resolveLocalCommand } = await import('../server/lib/local-command.mjs');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'th-win-path-agy-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
   const localAppData = path.join(root, 'LocalAppData');
   const agyBinDir = path.join(localAppData, 'agy', 'bin');
@@ -465,7 +465,7 @@ test('POST /api/telogins deduplicates periodic upsert observedAt ticks and idemp
   const { url } = await hub.listen();
   t.after(async () => {
     await hub.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   const post = async (body) => {
@@ -496,7 +496,7 @@ test('POST /api/telogins deduplicates periodic upsert observedAt ticks and idemp
   const first = await post(baseUpsert);
   assert.equal(first.unchanged, undefined);
 
-  // Ticking only catalog.observedAt (as periodic seat-sync pollers do every 60s) must be deduplicated!
+  // Ticking only catalog.observedAt (as telogins-bridge.py does every 60s) must be deduplicated!
   const second = await post({
     ...baseUpsert,
     catalog: { ...baseUpsert.catalog, observedAt: '2026-12-06T20:01:00Z' },
@@ -524,7 +524,7 @@ test('buildBwrapCliLaunchSpec mounts symlinked Antigravity HOME/.gemini (1-hop &
     return;
   }
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'th-bwrap-agy-gem-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
   const wsDir = path.join(root, 'workspace');
   const sibWsDir = path.join(root, 'sibling-workspace');
@@ -565,7 +565,7 @@ test('buildBwrapCliLaunchSpec mounts symlinked Antigravity HOME/.gemini (1-hop &
 test('native-commands resolves remote/nonexistent cwd to local fallback and preserves live commands across transient probe failure', async () => {
   const { createNativeCommandsRegistry, resolveLocalProbeCwd } = await import('../server/lib/native-commands.mjs');
 
-  const remoteWinCwd = 'C:\\Users\\user\\Work';
+  const remoteWinCwd = 'C:\\Users\\test-worker\\Work';
   const remotePosixCwd = '/nonexistent/remote-peer/workspace-404';
   assert.equal(fs.existsSync(resolveLocalProbeCwd(remoteWinCwd)), true);
   assert.equal(fs.existsSync(resolveLocalProbeCwd(remotePosixCwd)), true);
@@ -598,7 +598,7 @@ test('native-commands resolves remote/nonexistent cwd to local fallback and pres
 
 test('telogins launchLogin wraps Windows .cmd Antigravity shims with prefix and handles missing CLI without crashing', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'th-login-win-agy-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
   const store = createLocalTeloginsStore({ stateDir: root });
   const enrolled = store.applyMutation({
@@ -663,13 +663,13 @@ test('contract-preflight hasAgyBypassAncestor detects Windows cmd.exe /c agy.cmd
 
   assert.equal(
     preflight.hasAgyBypassAncestor([
-      ['C:\\Windows\\System32\\cmd.exe', '/d', '/s', '/c', '""C:\\Users\\user\\AppData\\Local\\agy\\bin\\agy.cmd" "--dangerously-skip-permissions" "--output-format" "stream-json""'],
+      ['C:\\Windows\\System32\\cmd.exe', '/d', '/s', '/c', '""C:\\Users\\worker\\AppData\\Local\\agy\\bin\\agy.cmd" "--dangerously-skip-permissions" "--output-format" "stream-json""'],
     ]),
     true,
   );
   assert.equal(
     preflight.hasAgyBypassAncestor([
-      ['C:\\Windows\\System32\\cmd.exe', '/d', '/s', '/c', '"C:\\Users\\user\\AppData\\Local\\agy\\bin\\agy.cmd" "--output-format" "stream-json"'],
+      ['C:\\Windows\\System32\\cmd.exe', '/d', '/s', '/c', '"C:\\Users\\worker\\AppData\\Local\\agy\\bin\\agy.cmd" "--output-format" "stream-json"'],
     ]),
     false,
   );
@@ -727,7 +727,7 @@ test('resolveProviderModel and lead spawn/patch map all effort-suffixed Antigrav
   const bound = await srv.listen();
   t.after(async () => {
     await srv.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   const spawnRes = await fetch(`${bound.url}/api/leads`, {
@@ -807,7 +807,7 @@ test('provider aliases (agy/gemini -> antigravity) work across leads, fork, work
   // Isolated seat HOME resolves TEHARNESS_REAL_HOME while normal /tmp test HOME stays untouched
   assert.equal(effectiveUserHomeDir({ HOME: '/tmp/unit-test-home', TEHARNESS_REAL_HOME: '/srv/real-user' }), '/tmp/unit-test-home');
   assert.equal(
-    effectiveUserHomeDir({ HOME: '/srv/real-user/.local/share/teharness/homes/gemini/seat-a', TEHARNESS_REAL_HOME: '/srv/real-user' }),
+    effectiveUserHomeDir({ HOME: '/srv/real-user/.local/share/surface-terminal/homes/gemini/seat-a', TEHARNESS_REAL_HOME: '/srv/real-user' }),
     '/srv/real-user',
   );
   assert.equal(
@@ -815,7 +815,7 @@ test('provider aliases (agy/gemini -> antigravity) work across leads, fork, work
     path.join('/srv/real-user', '.local', 'state', 'teharness'),
   );
   assert.equal(
-    connectStateDir({ HOME: '/srv/real-user/.local/share/teharness/homes/gemini/seat-a', TEHARNESS_REAL_HOME: '/srv/real-user' }, 'linux'),
+    connectStateDir({ HOME: '/srv/real-user/.local/share/surface-terminal/homes/gemini/seat-a', TEHARNESS_REAL_HOME: '/srv/real-user' }, 'linux'),
     path.join('/srv/real-user', '.local', 'share', 'tesi-connect'),
   );
 
@@ -975,7 +975,7 @@ test('provider aliases (agy/gemini -> antigravity) work across leads, fork, work
   assert.equal(gemWorker.effort, 'high');
 });
 
-test('Antigravity native /goal transient retry preserves slash-prompt mode and multi-workstation Connect /goal + /swarm stay at index 0', async (t) => {
+test('Antigravity native /goal retry requires explicit completion when framed locally or via Connect and preserves native /swarm', async (t) => {
   const { providerGoalLoopCapability } = await import('../server/lib/goal-loop.mjs');
   const { createHarnessServer } = await import('../server/teharness-server.mjs');
   const { EventEmitter } = await import('node:events');
@@ -1072,7 +1072,7 @@ test('Antigravity native /goal transient retry preserves slash-prompt mode and m
           });
         } else {
           setImmediate(() => {
-            const text = 'Goal finished cleanly.\n<!-- GOAL_COMPLETE -->';
+            const text = localAgyRuns.length === 2 ? 'Still working.' : 'Goal finished cleanly.\n<!-- GOAL_COMPLETE -->';
             proc.stdout.write(`${JSON.stringify({ event: 'init', conversation_id: 'agy-sess-w14', init: { model: 'gemini-4-neon' } })}\n`);
             proc.stdout.write(`${JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'agy-sess-w14', step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: text } })}\n`);
             proc.stdout.write(`${JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: text } })}\n`);
@@ -1090,10 +1090,10 @@ test('Antigravity native /goal transient retry preserves slash-prompt mode and m
     async call(pairId, method, args = {}) {
       if (method === 'submit') {
         submittedObjectives.push(String(args.contract?.objective || ''));
-        return { contractId: `fc_w14_${submittedObjectives.length}`, status: 'completed', revision: 1, result: { summary: 'CONNECT_OK' } };
+        return { contractId: `fc_w14_${submittedObjectives.length}`, status: 'completed', revision: 1, result: { summary: submittedObjectives.length === 2 ? 'Remote work in progress.' : 'CONNECT_OK\n<!-- GOAL_COMPLETE -->' } };
       }
       if (method === 'inspect') {
-        return { contractId: args.contractId, status: 'completed', revision: 1, result: { summary: 'CONNECT_OK' } };
+        return { contractId: args.contractId, status: 'completed', revision: 1, result: { summary: submittedObjectives.length === 2 ? 'Remote work in progress.' : 'CONNECT_OK\n<!-- GOAL_COMPLETE -->' } };
       }
       return { ok: true };
     },
@@ -1147,7 +1147,7 @@ test('Antigravity native /goal transient retry preserves slash-prompt mode and m
     }),
   });
 
-  // 1. Local Antigravity native /goal hits transient Turn-1 error and retries with /goal at index 0 and slash commands enabled
+  // 1. Local Antigravity native /goal retries the same framed turn before continuing to explicit completion
   const localLeadRes = await fetch(`${bound.url}/api/leads`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -1167,11 +1167,15 @@ test('Antigravity native /goal transient retry preserves slash-prompt mode and m
     await new Promise((r) => setTimeout(r, 40));
   }
   assert.equal(finalGoal?.status, 'achieved');
-  assert.equal(localAgyRuns.length, 2, 'Turn 1 failed transiently and Turn 2 retried');
-  assert.ok(localAgyRuns[1].prompt.startsWith('/goal Ship resilient retry'), `Retry must keep /goal at index 0, got: ${localAgyRuns[1].prompt.slice(0, 80)}`);
-  assert.equal(localAgyRuns[1].args.includes('--disable-slash-commands'), false, 'Retry must keep slash commands enabled');
+  assert.equal(localAgyRuns.length, 3, 'Transient failure retries once and an incomplete response needs another turn');
+  for (const [i, run] of localAgyRuns.entries()) {
+    assert.ok(run.prompt.includes('Ship resilient retry'));
+    assert.equal(run.args.includes('--disable-slash-commands'), false, 'Retry must keep slash commands enabled');
+    assert.ok(run.prompt.includes('[TEHarness Goal · Turn ' + (i < 2 ? 1 : 2)), run.prompt.slice(0, 80));
+    assert.ok(!run.prompt.startsWith('/goal '));
+  }
 
-  // 2. Multi-workstation Connect Antigravity lead preserves /goal and /swarm at index 0 despite reach injection
+  // 2. Multi-workstation Connect Antigravity lead frames /goal and preserves /swarm at index 0 despite reach injection
   const connLeadRes = await fetch(`${bound.url}/api/leads`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -1203,8 +1207,19 @@ test('Antigravity native /goal transient retry preserves slash-prompt mode and m
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ command: '/goal Fix remote edge cases' }),
   });
-  await waitDone();
-  assert.ok(submittedObjectives[1]?.startsWith('/goal Fix remote edge cases'), `Connect /goal must stay at index 0, got: ${submittedObjectives[1]?.slice(0, 120)}`);
+  let remoteGoal;
+  const remoteDeadline = Date.now() + 10_000;
+  while (Date.now() < remoteDeadline) {
+    remoteGoal = (await (await fetch(`${bound.url}/api/leads/${connLead.id}/goal`)).json()).goal;
+    if (remoteGoal?.status === 'achieved' || submittedObjectives.length > 3) break;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  assert.equal(remoteGoal?.status, 'achieved');
+  assert.equal(submittedObjectives.length, 3, 'Incomplete Connect summary must continue the goal');
+  for (const [i, text] of submittedObjectives.slice(1).entries()) {
+    assert.ok(text.startsWith('[TEHarness Goal · Turn ' + (i + 1)), text.slice(0, 90));
+    assert.ok(text.includes('Fix remote edge cases'));
+  }
 });
 
 test('TUI /use and /model accept gemini/agy aliases and effort-suffixed Antigravity model IDs', async () => {
@@ -1308,7 +1323,7 @@ test('engineProgram shares host connectors cache under isolated Antigravity HOME
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-w16-cache-'));
   try {
     const fakeRealHome = path.join(tmp, 'real-home');
-    const seatHome = path.join(fakeRealHome, '.local', 'share', 'teharness', 'homes', 'gemini', 'seat-1');
+    const seatHome = path.join(fakeRealHome, '.local', 'share', 'surface-terminal', 'homes', 'gemini', 'seat-1');
     fs.mkdirSync(seatHome, { recursive: true, mode: 0o700 });
     const hostKbDir = path.join(fakeRealHome, '.local', 'share', 'knowledge-mcp', 'v1.9.5');
     fs.mkdirSync(hostKbDir, { recursive: true, mode: 0o700 });
@@ -1326,10 +1341,7 @@ test('engineProgram shares host connectors cache under isolated Antigravity HOME
       TEHARNESS_REAL_HOME: fakeRealHome,
       XDG_CACHE_HOME: '',
     });
-    const expectedCacheBase = process.platform === 'darwin'
-      ? path.join(fakeRealHome, 'Library', 'Caches', 'teharness', 'connectors')
-      : path.join(fakeRealHome, '.cache', 'teharness', 'connectors');
-    assert.ok(unpackedEntry.startsWith(expectedCacheBase), `Expected shared real-home cache, got: ${unpackedEntry}`);
+    assert.ok(unpackedEntry.startsWith(path.join(fakeRealHome, '.cache', 'teharness', 'connectors')), `Expected shared real-home cache, got: ${unpackedEntry}`);
     assert.equal(fs.existsSync(unpackedEntry), true);
     assert.equal(fs.existsSync(path.join(seatHome, '.cache')), false, 'must not duplicate toolsengine cache inside isolated seat HOME');
 
@@ -1359,7 +1371,7 @@ test('engineProgram shares host connectors cache under isolated Antigravity HOME
       assert.ok(bwrapSpec.args.some((a) => String(a).endsWith(path.join('.cache', 'teharness', 'connectors'))), 'bwrap mounts shared connectors cache');
     }
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -1464,7 +1476,7 @@ test('createReverseMcpMux adoptOrphanChannels restores multi-server Connect chan
     assert.ok(closes.some((c) => c.channelId === 'ch-amb' && c.reason === 'MCP_CHANNEL_NOT_RESTORED'));
   } finally {
     try { mux?.closeAll('test_done'); await mux?.waitForReap(1500); } catch {}
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -1503,7 +1515,7 @@ test('Doctor healthyLeadProviders excludes quota-limited accounts and self-updat
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-w17-home-'));
   try {
     const realHome = path.join(tmp, 'real-home');
-    const seatHome = path.join(realHome, '.local', 'share', 'teharness', 'homes', 'gemini', 'seat-a');
+    const seatHome = path.join(realHome, '.local', 'share', 'surface-terminal', 'homes', 'gemini', 'seat-a');
     const customBundle = path.join(tmp, 'opt-bundle', 'app');
     fs.mkdirSync(path.join(tmp, 'opt-bundle', 'bin'), { recursive: true });
     fs.mkdirSync(customBundle, { recursive: true });
@@ -1528,7 +1540,7 @@ test('Doctor healthyLeadProviders excludes quota-limited accounts and self-updat
     assert.equal(resolvedImg.ready, true);
     assert.equal(resolvedImg.dir, imgDir);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -1789,7 +1801,7 @@ test('nonSeatXdgDir unwraps isolated Antigravity seat XDG_*_HOME vars across sta
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-w19-xdg-'));
   try {
     const realHome = path.join(tmp, 'real-home');
-    const seatHome = path.join(realHome, '.local', 'share', 'teharness', 'homes', 'gemini', 'seat-xdg');
+    const seatHome = path.join(realHome, '.local', 'share', 'surface-terminal', 'homes', 'gemini', 'seat-xdg');
     const seatEnv = {
       HOME: seatHome,
       TEHARNESS_REAL_HOME: realHome,
@@ -1805,10 +1817,7 @@ test('nonSeatXdgDir unwraps isolated Antigravity seat XDG_*_HOME vars across sta
     assert.equal(userStateDirectory(seatEnv), path.join(realHome, '.local', 'state', 'teharness'));
 
     const unpacked = engineProgram(seatEnv);
-    const expectedRealCache = process.platform === 'darwin'
-      ? path.join(realHome, 'Library', 'Caches', 'teharness', 'connectors')
-      : path.join(realHome, '.cache', 'teharness', 'connectors');
-    assert.ok(unpacked.startsWith(expectedRealCache), `Expected realHome cache, got: ${unpacked}`);
+    assert.ok(unpacked.startsWith(path.join(realHome, '.cache', 'teharness', 'connectors')), `Expected realHome/.cache, got: ${unpacked}`);
     assert.equal(fs.existsSync(path.join(seatHome, '.cache')), false, 'Seat XDG_CACHE_HOME must not receive duplicate toolsengine copy');
 
     // Even if an outdated seat-local knowledge-mcp exists in seat XDG_DATA_HOME, host install in realHome wins
@@ -1829,7 +1838,7 @@ test('nonSeatXdgDir unwraps isolated Antigravity seat XDG_*_HOME vars across sta
     fs.writeFileSync(path.join(imgDir, 'initramfs-microvm.cpio.gz'), dummy);
     assert.equal(resolveMicroVmGuestImage(null, seatEnv).dir, imgDir);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -1860,7 +1869,7 @@ test('23. Wave 20: probeAllDrivers honors >=8000ms cold-start floor for antigrav
     assert.equal(probes.antigravity?.healthy, true, 'antigravity must survive >2500ms cold start via >=8000ms floor');
     assert.equal(probes.antigravity?.version, '1.5.25');
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -2030,7 +2039,7 @@ test('25. Wave 21: conversation-handoff preserves completed tool calls on textle
     const geminiHooks = buildFleetHooksObject({ provider: 'gemini' });
     assert.match(geminiHooks.PreToolUse[0].matcher, /call_mcp_tool/);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 
   // 4. telogins_select_seat resolves effort-suffixed Antigravity model IDs against canonical presented models
@@ -2096,7 +2105,7 @@ test('26. Wave 22: runtime-overlay normalizes agy/gemini provider aliases, merge
     });
     assert.equal(remotePrep.hooks?.PostToolUse, undefined);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 
   assert.equal(resolveFrontierModelRates({ model: 'gemini-4-argon', provider: 'antigravity' }), FRONTIER_MODEL_RATES.fast);
@@ -2112,7 +2121,7 @@ test('27. Wave 23: buildRemoteCliCommand exports TEHARNESS_REAL_HOME="$HOME" bef
   const cmd = buildRemoteCliCommand({
     cwd: '~/Work/project',
     env: {
-      HOME: '~/.local/share/teharness/homes/gemini/seat-a',
+      HOME: '~/.local/share/surface-terminal/homes/gemini/seat-a',
       XDG_CONFIG_HOME: '~/.config-alt',
     },
     command: 'agy',
@@ -2123,14 +2132,14 @@ test('27. Wave 23: buildRemoteCliCommand exports TEHARNESS_REAL_HOME="$HOME" bef
     cmd.includes('export TEHARNESS_REAL_HOME="$HOME"'),
     `Expected TEHARNESS_REAL_HOME="$HOME" export before env HOME=... override, got: ${cmd}`,
   );
-  assert.ok(cmd.includes('HOME="$HOME"/\'.local/share/teharness/homes/gemini/seat-a\''));
+  assert.ok(cmd.includes('HOME="$HOME"/\'.local/share/surface-terminal/homes/gemini/seat-a\''));
   assert.ok(cmd.includes('XDG_CONFIG_HOME="$HOME"/\'.config-alt\''));
 
   const seatEnv = {
-    HOME: '/tmp/real/.local/share/teharness/homes/gemini/seat-b',
+    HOME: '/tmp/real/.local/share/surface-terminal/homes/gemini/seat-b',
     TEHARNESS_REAL_HOME: '/tmp/real',
-    XDG_CONFIG_HOME: '/tmp/real/.local/share/teharness/homes/gemini/seat-b/.config',
-    XDG_CACHE_HOME: '/tmp/real/.local/share/teharness/homes/gemini/seat-b/.cache',
+    XDG_CONFIG_HOME: '/tmp/real/.local/share/surface-terminal/homes/gemini/seat-b/.config',
+    XDG_CACHE_HOME: '/tmp/real/.local/share/surface-terminal/homes/gemini/seat-b/.cache',
     DISPLAY: ':0',
   };
   const deskEnv = desktopProcessEnv(seatEnv);
@@ -2218,7 +2227,7 @@ test('29. Wave 25: connect-hub devices() normalizes relay probe.clis object to s
       env: {
         PATH: '',
         LOCALAPPDATA: localApp,
-        HOME: path.join(tmp, 'real', '.local', 'share', 'teharness', 'homes', 'gemini', 'seat-1'),
+        HOME: path.join(tmp, 'real', '.local', 'share', 'surface-terminal', 'homes', 'gemini', 'seat-1'),
         TEHARNESS_REAL_HOME: path.join(tmp, 'real'),
       },
     });
@@ -2226,7 +2235,7 @@ test('29. Wave 25: connect-hub devices() normalizes relay probe.clis object to s
     assert.equal(probe.clis.agy, true, 'Windows %LOCALAPPDATA%\\agy\\bin\\agy.cmd must be detected by connect-relay probe');
     assert.equal(probe.home, path.join(tmp, 'real'));
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -2389,7 +2398,7 @@ test('Wave 26: Hub /scheduler honors Antigravity native schedule tool without de
   });
   t.after(async () => {
     await srv.close();
-    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(stateDir, { recursive: true, force: true });
   });
   const { url } = await srv.listen();
   const req = async (p, method = 'GET', body = null) => {
@@ -2428,7 +2437,7 @@ test('Wave 26: Hub /scheduler honors Antigravity native schedule tool without de
   assert.equal(seenLaunchArgs[0][ptIdx + 1], '150s', 'agy --print-timeout must include +30s grace beyond turnTimeoutSec=120');
 });
 
-test('Wave 27: local-command fences explicit empty PATH from host system/realHome dirs while preserving isolated-seat realHome fallback on normal PATH, and web/app.js maps gemini CLI accounts cleanly', async () => {
+test('Wave 27: local-command fences explicit empty PATH from host system/realHome dirs while preserving isolated-seat realHome fallback on normal PATH', async () => {
   const { platformCliFallbackCandidates } = await import('../server/lib/local-command.mjs');
   const tmpEmptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-w27-empty-'));
   try {
@@ -2448,7 +2457,7 @@ test('Wave 27: local-command fences explicit empty PATH from host system/realHom
     // 2. Normal system PATH (/usr/bin:/bin) inside an isolated Antigravity seat HOME under realHome STILL discovers realHome/.local/bin/agy
     const realHome = os.userInfo().homedir;
     if (realHome && process.platform === 'linux') {
-      const seatHome = path.join(realHome, '.local', 'share', 'teharness', 'homes', 'gemini', 'seat-w27-test');
+      const seatHome = path.join(realHome, '.local', 'share', 'surface-terminal', 'homes', 'gemini', 'seat-w27-test');
       const seatCands = platformCliFallbackCandidates('agy', { PATH: '/usr/bin:/bin', HOME: seatHome }, { platform: 'linux' });
       assert.equal(
         seatCands.some((c) => c.executable === path.join(realHome, '.local', 'bin', 'agy')),
@@ -2465,16 +2474,8 @@ test('Wave 27: local-command fences explicit empty PATH from host system/realHom
       );
     }
 
-    // 3. web/app.js providerMetaFromId maps gemini CLI accounts to local-cli gemini/antigravity rather than teci byok-api
-    const appSrc = fs.readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
-    const fnMatch = appSrc.match(/function providerMetaFromId\(rawId\)\s*\{[\s\S]*?\n\}/);
-    assert.ok(fnMatch, 'providerMetaFromId must exist in web/app.js');
-    const fn = new Function('rawId', `${fnMatch[0]}\nreturn providerMetaFromId(rawId);`);
-    assert.equal(fn('gemini').provider, 'gemini');
-    assert.equal(fn('gemini').cli, 'gemini');
-    assert.equal(fn('agy').provider, 'antigravity');
   } finally {
-    fs.rmSync(tmpEmptyHome, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(tmpEmptyHome, { recursive: true, force: true });
   }
 });
 
@@ -2600,7 +2601,7 @@ test('Wave 28: Connect lead & worker tool progress tracks >40 sliding-window too
     await srv.close();
     broker.closeAllConnections?.();
     await new Promise((r) => broker.close(r));
-    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(stateDir, { recursive: true, force: true });
   });
   const { url } = await srv.listen();
   const req = async (p, method = 'GET', body = null) => {
@@ -2662,14 +2663,14 @@ test('Wave 29: Fleet runtime discovery.js mirrors empty-PATH hermeticity & isola
     }
     const realHome = os.userInfo().homedir;
     if (realHome && process.platform === 'linux' && fs.existsSync(path.join(realHome, '.local', 'bin', 'agy'))) {
-      const seatHome = path.join(realHome, '.local', 'share', 'teharness', 'homes', 'gemini', 'seat-w29');
+      const seatHome = path.join(realHome, '.local', 'share', 'surface-terminal', 'homes', 'gemini', 'seat-w29');
       assert.equal(
         fleetDiscovery.findOnPath('agy', { PATH: '/nonexistent-bin', HOME: seatHome }, { platform: 'linux', optDirs: [tmpEmpty], usrShareDirs: [tmpEmpty], systemBinDirs: [tmpEmpty] }),
         path.join(realHome, '.local', 'bin', 'agy'),
       );
     }
   } finally {
-    fs.rmSync(tmpEmpty, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(tmpEmpty, { recursive: true, force: true });
   }
 
   // 2. TE Orch createLeadOrchestrator normalizes agy/gemini across Array, Set, Object installedVendors & TELogins rows
@@ -2701,8 +2702,8 @@ test('Wave 30: Antigravity driver, remote SSH command, and native-commands probe
   const { buildRemoteCliCommand } = await import('../server/lib/remote-shell.mjs');
   const { createNativeCommandsRegistry, probeAgyCommands, TEHARNESS_OWNED_COMMANDS } = await import('../server/lib/native-commands.mjs');
 
-  const seatA = '/tmp/teharness-seat-test/.local/share/teharness/homes/gemini/seat-a';
-  const seatB = '/tmp/teharness-seat-test/.local/share/teharness/homes/gemini/seat-b';
+  const seatA = '/tmp/teharness-seat-test/.local/share/surface-terminal/homes/gemini/seat-a';
+  const seatB = '/tmp/teharness-seat-test/.local/share/surface-terminal/homes/gemini/seat-b';
   const spec = buildDriverLaunchSpec('antigravity', {
     accountHome: seatB,
     env: {
@@ -2723,7 +2724,7 @@ test('Wave 30: Antigravity driver, remote SSH command, and native-commands probe
 
   const remoteCmd = buildRemoteCliCommand({
     cwd: '~/Work',
-    env: { HOME: '~/.local/share/teharness/homes/gemini/seat-b', AGY_CLI_DISABLE_AUTO_UPDATE: '1' },
+    env: { HOME: '~/.local/share/surface-terminal/homes/gemini/seat-b', AGY_CLI_DISABLE_AUTO_UPDATE: '1' },
     command: 'agy',
     args: ['--version'],
   });
@@ -2924,7 +2925,6 @@ test('Wave 32: Fleet-Off Antigravity reach worker passes disableSubagents (--set
       enableFleetHub: false,
       disableExternalPasskeyRelay: true,
       tesiProfile: null,
-      detectCliOnPath: (bin) => ({ bin, installed: bin === 'agy' || bin === 'antigravity', path: '/usr/bin/agy', healthy: true }),
       readResources: healthyResources,
     sampleResources: () => healthyResources(),
       spawnImpl: (cmd, args, opts) => {
@@ -3034,7 +3034,7 @@ test('Wave 35: parseAgyStreamLine & detectAgyLimit handle structured result.erro
 
 test('Wave 36: symlinked /current/ direct entrypoints run fleet-compact-hook, remote-workers-mcp, and computer-card-mcp cleanly', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-w36-symlink-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
   const releasesDir = path.join(tmpDir, 'releases', '20261207T999999Z');
@@ -3102,10 +3102,10 @@ test('Wave 36: symlinked /current/ direct entrypoints run fleet-compact-hook, re
 
 test('Wave 36: Antigravity /compact strips mismatched cross-seat XDG_*_HOME locally and unsets XDG_*_HOME over remote SSH', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-w36-compact-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
-  const seatA = path.join(tmpDir, '.local', 'share', 'teharness', 'homes', 'gemini', 'seat-a');
-  const seatB = path.join(tmpDir, '.local', 'share', 'teharness', 'homes', 'gemini', 'seat-b');
+  const seatA = path.join(tmpDir, '.local', 'share', 'surface-terminal', 'homes', 'gemini', 'seat-a');
+  const seatB = path.join(tmpDir, '.local', 'share', 'surface-terminal', 'homes', 'gemini', 'seat-b');
   fs.mkdirSync(seatA, { recursive: true, mode: 0o700 });
   fs.mkdirSync(seatB, { recursive: true, mode: 0o700 });
 
@@ -3247,7 +3247,7 @@ test('Wave 36: Antigravity /compact strips mismatched cross-seat XDG_*_HOME loca
 
 test('Wave 36: TELogins launchLogin strips cross-seat XDG_*_HOME when spawning CLI login', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-w36-login-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
   const store = createLocalTeloginsStore({ stateDir: tmpDir, deferCliDiscovery: true });
   const enrolled = store.applyMutation({
@@ -3304,7 +3304,7 @@ test('Wave 36: providerHasModel, inferProviderFromModel, POST /api/leads model-o
   assert.equal(inferProviderFromModel('orch'), 'te');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-w36-model-infer-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
   const srv = createHarnessServer({
     host: '127.0.0.1',
@@ -3666,11 +3666,6 @@ test('Wave 38: TUI Connect spawn vendor list includes Antigravity before resourc
 
   // Web UI computerProviders also includes antigravity on unprobed Connect computers and filters probed ones
   const { loadFunctions } = await import('./ui-vm.mjs');
-  const webFns = loadFunctions('web/app.js', ['computerProviders'], { state: tui.ui.server });
-  const webUnprobed = webFns.computerProviders({ id: 'pair-00000000000000000000000000000001' }, true, true);
-  assert.ok(webUnprobed.builtin.some((p) => p.id === 'antigravity'), 'Web computerProviders must include antigravity on unprobed Connect peer');
-  const webJoy = webFns.computerProviders({ id: 'pair-00000000000000000000000000000002', clis: ['grok', 'agy'] }, true, true);
-  assert.deepEqual(Array.from(webJoy.builtin, (p) => p.id).sort(), ['antigravity', 'grok']);
 
   // TUI /model resolves legacy gemini-3-1-pro and gemini-3-1-pro-medium aliases cleanly
   await tui.handleSlashCommand('/model gemini-3-1-pro');
@@ -3685,9 +3680,9 @@ test('Wave 38: TUI Connect spawn vendor list includes Antigravity before resourc
 
 test('Wave 38: buildDriverLaunchSpec remote SSH resolves existing localSshCwd under missing isolated seat HOME and claude-subscription-models unwraps TEHARNESS_REAL_HOME', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-w38-realhome-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
-  const missingSeatHome = path.join(tmpDir, 'nonexistent', '.local', 'share', 'teharness', 'homes', 'gemini', 'dead-seat');
+  const missingSeatHome = path.join(tmpDir, 'nonexistent', '.local', 'share', 'surface-terminal', 'homes', 'gemini', 'dead-seat');
   const spec = buildDriverLaunchSpec('antigravity', {
     remote: { sshTarget: 'user@remote-host' },
     cwd: '/remote/work',
@@ -3803,7 +3798,7 @@ test('Wave 40: PATCH /api/leads/:id, worker dispatch, and telogins_select_seat i
   const bound = await srv.listen();
   t.after(async () => {
     await srv.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    fs.rmSync(dir, { recursive: true, force: true });
   });
   const base = `http://127.0.0.1:${bound.port}`;
   const headers = { 'content-type': 'application/json', 'x-teharness-client': '1' };
@@ -3991,7 +3986,7 @@ test('Wave 42: archived-chat /resume normalizes agy/gemini & infers cross-vendor
   // 3. local-command discovers Claude Desktop & nvm CLIs from TEHARNESS_REAL_HOME under isolated Antigravity seat HOME
   const { discoverVendorClis, resolveLocalCommand } = await import('../server/lib/local-command.mjs');
   const realHome = path.join(tmpDir, 'real-home');
-  const seatHome = path.join(realHome, '.local', 'share', 'teharness', 'homes', 'gemini', 'seat-1');
+  const seatHome = path.join(realHome, '.local', 'share', 'surface-terminal', 'homes', 'gemini', 'seat-1');
   const claudeVerDir = path.join(realHome, '.config', 'Claude', 'claude-code', '2.1.337');
   const nvmBinDir = path.join(realHome, '.nvm', 'versions', 'node', 'v22.9.0', 'bin');
   fs.mkdirSync(seatHome, { recursive: true, mode: 0o700 });
@@ -4157,7 +4152,7 @@ test('Wave 44: buildBwrapCliLaunchSpec executes ~/.local/bin & ~/bin CLIs under 
     return;
   }
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'th-bwrap-w44-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
   const fakeRealHome = path.join(root, 'user-home');
   const wsDir = path.join(fakeRealHome, 'ws-isolated');
@@ -4166,8 +4161,8 @@ test('Wave 44: buildBwrapCliLaunchSpec executes ~/.local/bin & ~/bin CLIs under 
   const userBinDir = path.join(fakeRealHome, 'bin');
   const hostKnowledgeDir = path.join(fakeRealHome, '.local', 'share', 'knowledge');
   const hostStateDir = path.join(fakeRealHome, '.local', 'state', 'teharness');
-  const seatA = path.join(fakeRealHome, '.local', 'share', 'teharness', 'homes', 'gemini', 'seat-a');
-  const seatB = path.join(fakeRealHome, '.local', 'share', 'teharness', 'homes', 'gemini', 'seat-b');
+  const seatA = path.join(fakeRealHome, '.local', 'share', 'surface-terminal', 'homes', 'gemini', 'seat-a');
+  const seatB = path.join(fakeRealHome, '.local', 'share', 'surface-terminal', 'homes', 'gemini', 'seat-b');
   for (const d of [wsDir, sibWsDir, localBinDir, userBinDir, hostKnowledgeDir, hostStateDir, seatA, seatB]) {
     fs.mkdirSync(d, { recursive: true, mode: 0o700 });
   }
@@ -4316,7 +4311,7 @@ test('Wave 46: presentAvailableModels unblocks healthy seats with expired pre-re
   assert.equal(second.unchanged, true, '±3s future resetAt countdown jitter must mark mutation unchanged');
 });
 
-test('Wave 47: Fleet accountAcceptsModel accepts effort-suffixed Gemini models against base slugs, fleet-account-continuation unifies agy/gemini/antigravity seats & resets, and web/app.js normalizes provider="agy"', async () => {
+test('Wave 47: Fleet accountAcceptsModel accepts effort-suffixed Gemini models against base slugs, fleet-account-continuation unifies agy/gemini/antigravity seats & resets', async () => {
   const { createRequire } = await import('node:module');
   const req = createRequire(import.meta.url);
   const width = req('../server/vendor/fleet/runtime/src/lib/fleet-tree-width.js');
@@ -4380,9 +4375,6 @@ test('Wave 47: Fleet accountAcceptsModel accepts effort-suffixed Gemini models a
     true
   );
 
-  // 3. web/app.js normalizeTeloginsPayload normalizes item.provider === "agy" to "antigravity"
-  const webAppSrc = fs.readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
-  assert.match(webAppSrc, /const normItemProv = rawProv\.toLowerCase\(\) === 'agy' \? 'antigravity' : rawProv;/);
 });
 
 test('Wave 48: buildBwrapCliLaunchSpec exposes <base>/current symlink for release roots, isolates sibling mcp-leads/*.json capability tokens, and POST /api/telogins deduplicates limitedResetText countdown jitter', async (t) => {
@@ -4397,8 +4389,8 @@ test('Wave 48: buildBwrapCliLaunchSpec exposes <base>/current symlink for releas
 
   // 1. Real bwrap test: <base>/current symlink works inside fence while sibling mcp-leads/*.json stays unmounted
   if (process.platform === 'linux' && findBwrapBinary()) {
-    const releaseDir = path.join(tmpDir, 'teharness-install', 'releases', '20261207T060000Z');
-    const currentLink = path.join(tmpDir, 'teharness-install', 'current');
+    const releaseDir = path.join(tmpDir, 'teharness-live', 'releases', '20261207T060000Z');
+    const currentLink = path.join(tmpDir, 'teharness-live', 'current');
     const stateRoot = path.join(tmpDir, 'state');
     const mcpLeadsDir = path.join(stateRoot, 'mcp-leads');
     const wsDir = path.join(tmpDir, 'ws-fenced');
@@ -4532,7 +4524,7 @@ test('Wave 49: remote SSH Antigravity delivers clean stdin EOF via TEHARNESS_REM
   // 3. Real setsid + REMOTE_LEASE_WRAPPER execution: remote single-line CLI waiting for stdin EOF finishes cleanly while SSH pipe stays open
   if (process.platform === 'linux') {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-w49-'));
-    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
     const token = 'a'.repeat(32);
     // Child CLI reads ALL of stdin until EOF (`cat`) before printing output — hangs forever if FIFO stays open!
     const childCliScript = 'payload=$(cat); printf "GOT_EOF:%s\\n" "$payload"; printf "ENV_LEAK:%s\\n" "${TEHARNESS_REMOTE_SINGLE_LINE_STDIN:-CLEAN}"';

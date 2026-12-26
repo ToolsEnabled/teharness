@@ -159,15 +159,15 @@ test('hub launch identity changes with the runtime and the hub environment, not 
   assert.notEqual(hubSpecHash(base), h1, 'an in-place runtime upgrade at the same path counts');
 });
 
-test('Max-Ship guidance tells leads to queue every independent contract; other modes keep their sizing note', () => {
+test('Max-Ship guidance tells leads to write and submit every independent contract immediately without Fleet internals; non-MCP keeps worker guidance', () => {
   const ship = fleetWorkflowGuidance({ level: 'max', maxAgents: null, widthMode: 'ultrafast', fleetMcpEnabled: true });
-  assert.match(ship, /submit every independently deliverable contract or graph part now/);
-  assert.match(ship, /waiting_capacity \(check the submit disposition: queued contracts are accepted/);
-  assert.match(ship, /Do not hold contracts back, ration them, or ask before delegating/);
-  assert.doesNotMatch(ship, /not required to use up to the max/);
-  assert.match(ship, /Prefer Fleet contracts and graphs for delegated work/);
+  assert.match(ship, /Contract-First Mode \(Fleet is ON\)/);
+  assert.match(ship, /split and submit every independently deliverable contract or graph part immediately/);
+  assert.match(ship, /do not hold contracts back, ration them, or ask before submitting/i);
+  assert.match(ship, /Doctor oversight/);
+  assert.doesNotMatch(ship, /waiting_capacity|widthMode|not required to use up to the max/);
   const noMcp = fleetWorkflowGuidance({ level: 'max', widthMode: 'ultrafast', fleetMcpEnabled: false });
-  assert.doesNotMatch(noMcp, /Prefer Fleet contracts|waiting_capacity/, 'no Fleet-contract advice when the Fleet MCP is not attached');
+  assert.doesNotMatch(noMcp, /Contract-First Mode|fleet_contract_submit/, 'no Fleet-contract advice when the Fleet MCP is not attached');
   assert.match(noMcp, /delegate every independently deliverable part now/);
   const std = fleetWorkflowGuidance({ level: 'normal', maxAgents: null, widthMode: 'auto' });
   assert.match(std, /not required to use up to the max/);

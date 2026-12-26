@@ -3,8 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import http from 'node:http';
-import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +11,6 @@ import { createHarnessServer } from '../server/teharness-server.mjs';
 import { localFetch } from './fixture-http.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const require = createRequire(import.meta.url);
 
 function makeTempDir(t, prefix = 'teharness-ui-latency-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -21,137 +18,10 @@ function makeTempDir(t, prefix = 'teharness-ui-latency-') {
   return dir;
 }
 
-function rawHttpGet(url, headers = {}) {
-  return new Promise((resolve, reject) => {
-    const u = new URL(url);
-    const req = http.request({
-      hostname: u.hostname,
-      port: u.port,
-      path: u.pathname + u.search,
-      method: 'GET',
-      headers,
-    }, (res) => {
-      const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
-    });
-    req.on('error', reject);
-    req.end();
-  });
-}
-
-function seedMultiLeadState(stateDir, leadCount = 6, msgCount = 24) {
-  const hd = path.join(stateDir, 'lead-history');
-  fs.mkdirSync(hd, { recursive: true });
-  const leads = [];
-  for (let i = 0; i < leadCount; i++) {
-    const id = `lead-lat-${i}`;
-    const msgs = [];
-    for (let m = 0; m < msgCount; m++) {
-      msgs.push(m % 2 === 0
-        ? { id: `m_${i}_${m}`, role: 'user', at: new Date(Date.now() - (msgCount - m) * 60000).toISOString(), text: `Prompt ${i}-${m}` }
-        : {
-          id: `m_${i}_${m}`,
-          role: 'assistant',
-          at: new Date(Date.now() - (msgCount - m) * 55000).toISOString(),
-          provider: 'antigravity',
-          providerLabel: 'Antigravity',
-          model: 'gemini-4-neon',
-          modelLabel: 'Gemini 4 Neon',
-          modelShort: 'Gem 4 Neon',
-          thinking: `Checking render cache ${i}.${m}`,
-          toolEvents: [{ id: `t_${i}_${m}`, kind: 'tool', name: 'read_file', input: 'web/app.js', output: 'ok', status: 'done', durationMs: 11 }],
-          text: `### Turn ${i}.${m}\n\nVerified **cache** and \`fast path\`.\n\n\`\`\`js\nconst n = ${m};\n\`\`\``,
-        });
-    }
-    fs.writeFileSync(path.join(hd, `${id}.json`), JSON.stringify({ historyFormat: 'split-v1', leadId: id, messages: msgs }));
-    leads.push({
-      id,
-      name: `Latency Lead ${i}`,
-      computerId: 'local',
-      computerName: 'This computer',
-      provider: 'antigravity',
-      model: 'gemini-4-neon',
-      modelLabel: 'Gemini 4 Neon',
-      modelShort: 'Gem 4 Neon',
-      workspaceId: 'ws-lat',
-      workspace: ROOT,
-      branch: `feat/lat-${i}`,
-      status: 'ready',
-      mode: 'ACT',
-      effort: 'high',
-      parallelism: 'auto',
-      speedTier: 'standard',
-      unread: 0,
-      asks: [],
-      workers: [],
-      diffs: [],
-      queue: [],
-    });
-  }
-  Object.assign(leads[1], { provider: 'codex', model: 'gpt-6.2-sol', modelLabel: 'GPT-6.2 Sol', modelShort: 'GPT-6.2 Sol' });
-  Object.assign(leads[2], { provider: 'codex', model: 'gpt-6.2-astra', modelLabel: 'GPT-6.2 Astra', modelShort: 'GPT-6.2 Astra' });
-  fs.writeFileSync(path.join(stateDir, 'harness-state.json'), JSON.stringify({
-    version: 3,
-    historyFormat: 'split-v1',
-    execMode: 'preview',
-    uiTheme: 'dark',
-    activeLeadId: leads[0].id,
-    sideLeadIds: [leads[1].id],
-    sideChatsExplicit: true,
-    defaultWorkspaceId: 'ws-lat',
-    workspaces: [{
-      id: 'ws-lat',
-      name: 'Latency WS',
-      path: ROOT,
-      computerId: 'local',
-      folders: [{ computerId: 'local', path: ROOT, name: 'teharness' }],
-      computers: [{ computerId: 'local', allowWorkers: true }],
-    }],
-    leads,
-    board: [],
-  }));
-}
-
-test('static assets select the requested encoding and revalidate the exact representation', async (t) => {
-  const stateDir = makeTempDir(t);
-  const srv = createHarnessServer({ host: '127.0.0.1', port: 0, stateDir,
-    execMode: 'preview', probeVersionsOnStart: false, enableFleetHub: false, attachConnectors: false });
-  const { url } = await srv.listen();
-  t.after(() => srv.close());
-  const assetUrl = `${url}/app.js`;
-  const gzip = await rawHttpGet(assetUrl, { 'accept-encoding': 'gzip' });
-  assert.equal(gzip.status, 200);
-  assert.equal(gzip.headers['content-encoding'], 'gzip');
-  assert.equal(gzip.headers.vary.toLowerCase(), 'accept-encoding');
-  assert.equal(Number(gzip.headers['content-length']), gzip.body.length);
-  const body = fs.readFileSync(path.join(ROOT, 'web/app.js'));
-  assert.deepEqual(zlib.gunzipSync(gzip.body), body);
-
-  const identity = await rawHttpGet(assetUrl, { 'accept-encoding': '*;q=1, gzip;q=0',
-    'if-none-match': gzip.headers.etag });
-  assert.equal(identity.status, 200);
-  assert.equal(identity.headers['content-encoding'], undefined);
-  assert.notEqual(identity.headers.etag, gzip.headers.etag);
-  assert.deepEqual(identity.body, body);
-
-  const cached = await rawHttpGet(assetUrl, { 'accept-encoding': 'gzip',
-    'if-none-match': `"stale", W/${gzip.headers.etag}` });
-  assert.equal(cached.status, 304);
-  assert.equal(cached.body.length, 0);
-
-  const head = await localFetch(assetUrl, { method: 'HEAD', headers: { 'accept-encoding': 'gzip' } });
-  assert.equal(head.status, 200);
-  assert.equal(head.headers.get('etag'), gzip.headers.etag);
-  assert.equal(Number(head.headers.get('content-length')), gzip.body.length);
-  assert.equal((await head.arrayBuffer()).byteLength, 0);
-});
-
 test('TUI PTY cache coherence across typing, PageUp/PageDown from cold bottom-up render, lead switching, and Escape', {
   skip: process.platform === 'win32',
 }, async (t) => {
   const dir = makeTempDir(t);
-  seedMultiLeadState(dir, 4, 24);
   const srv = createHarnessServer({
     host: '127.0.0.1',
     port: 0,
@@ -248,8 +118,8 @@ shortcut(b"\\x1b[1;2B", b"Turn 1.23")
 shortcut(b"\\x1b[1;2A", b"Turn 0.23")
 shortcut(b"\\x1b[1;3A", "Effort → XHigh".encode())
 shortcut(b"\\x1b[1;3B", "Effort → High".encode())
-shortcut(b"\\x1b[1;3C", "Fleet → Efficient-Fast".encode())
-shortcut(b"\\x1b[1;3D", "Fleet → Standard".encode())
+shortcut(b"\\x1b[1;4C", "Fleet → Efficient-Fast".encode())
+shortcut(b"\\x1b[1;4D", "Fleet → TEHarness Fleet Standard".encode())
 shortcut(b"\\x1bs", b"16n global")
 shortcut(b"\\x1b[1;2C", "Side Chat →".encode())
 shortcut(b"\\x1b[1;2C", b"WORKER DAG")
@@ -306,121 +176,6 @@ print("OK")
     });
     assert.equal(out, 'OK');
   } finally {
-    await srv.close();
-  }
-});
-
-test('Web GUI switches leads, keeps the side-chat draft, and opens the slash menu', async (t) => {
-  const pwCandidates = [
-    process.env.PLAYWRIGHT_PATH,
-    'playwright',
-  ].filter(Boolean);
-  let pw = null;
-  for (const p of pwCandidates) {
-    try { pw = require(p); break; } catch {}
-  }
-  const chromeBin = process.env.TEHARNESS_FEATURE_LOCK_CHROME || (fs.existsSync('/usr/bin/google-chrome') ? '/usr/bin/google-chrome' : undefined);
-  if (!pw || !chromeBin) {
-    t.skip('Playwright or Chrome binary unavailable');
-    return;
-  }
-
-  const dir = makeTempDir(t);
-  seedMultiLeadState(dir, 4, 24);
-  const srv = createHarnessServer({
-    host: '127.0.0.1',
-    port: 0,
-    stateDir: dir,
-    execMode: 'preview',
-    probeVersionsOnStart: false,
-    enableFleetHub: false,
-    attachConnectors: false,
-    localLlmUrl: 'http://127.0.0.1:9',
-    apiUrl: 'http://127.0.0.1:9',
-    teciApiEnabled: true,
-  });
-  const { url } = await srv.listen();
-  const browser = await pw.chromium.launch({
-    headless: true,
-    executablePath: chromeBin,
-    args: ['--password-store=basic', '--disable-background-networking'],
-  });
-  try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-    await page.goto(url, { waitUntil: 'load', timeout: 15000 });
-    await page.waitForSelector('.msg-card', { timeout: 10000 });
-    await page.waitForTimeout(150);
-
-    const initial = page.locator('#chat-transcript .msg-card').last();
-    await initial.getByText('Turn 0.23').waitFor();
-    await page.locator('.lead-item', { hasText: 'Latency Lead 2' }).click();
-    await page.locator('#chat-transcript .msg-card', { hasText: 'Turn 2.23' }).waitFor();
-    await page.locator('.lead-item', { hasText: 'Latency Lead 0' }).click();
-    await initial.getByText('Turn 0.23').waitFor();
-
-    // 2. Side chat message append preserves .side-win-input focus and draft text
-    const sideInp = page.locator('.side-win-input').first();
-    await sideInp.click();
-    await sideInp.fill('unsent side draft');
-    await localFetch(`${url}/api/leads/lead-lat-1/message`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text: 'incoming side check' }),
-    });
-    await page.waitForFunction(() => document.querySelector('.side-win-messages')?.textContent?.includes('incoming side check'), null, { timeout: 5000 });
-    assert.equal(await sideInp.inputValue(), 'unsent side draft', 'side chat draft must survive live message update');
-
-    // 3. Delegated slash popover opens on '/' and closes on clear
-    const mainInp = page.locator('#main-input');
-    await mainInp.click();
-    await mainInp.fill('/he');
-    await page.waitForSelector('#slash-popover:not(.hidden) .slash-item', { timeout: 3000 });
-    await page.locator('#slash-popover [data-slash-idx]').filter({ hasText: '/help' }).dispatchEvent('mousedown', { button: 0 });
-    await page.waitForSelector('#slash-popover.hidden', { state: 'attached', timeout: 3000 });
-    await page.keyboard.press('Escape');
-
-    // 4. The composer, side chat and slash menu all use the same provider tier commands.
-    const promptPosts = [];
-    await page.route('**/api/leads/*/message', route => {
-      promptPosts.push(route.request().postData());
-      return route.abort();
-    });
-    const waitForSpeedPatch = leadId => page.waitForResponse(res => {
-      const request = res.request();
-      return res.url().endsWith(`/api/leads/${leadId}`)
-        && request.method() === 'PATCH' && Object.hasOwn(request.postDataJSON(), 'speedTier');
-    }, { timeout: 5000 });
-    const submitSpeed = async (input, command, leadId, tier) => {
-      const patched = waitForSpeedPatch(leadId);
-      await input.fill(command);
-      await input.press('Enter');
-      const response = await patched;
-      assert.equal(response.ok(), true);
-      assert.deepEqual(response.request().postDataJSON(), { speedTier: tier });
-      const snapshot = await (await localFetch(`${url}/api/state`)).json();
-      assert.equal(snapshot.leads.find(lead => lead.id === leadId).speedTier, tier);
-    };
-    await submitSpeed(sideInp, '/ultrafast', 'lead-lat-1', 'ultrafast');
-    await submitSpeed(sideInp, '/ultrafast off', 'lead-lat-1', 'standard');
-    await page.locator('.lead-item', { hasText: 'Latency Lead 1' }).click();
-    await page.locator('#chat-transcript .msg-card', { hasText: 'Turn 1.23' }).waitFor();
-    await submitSpeed(mainInp, '/fast', 'lead-lat-1', 'fast');
-    await submitSpeed(mainInp, '/fast', 'lead-lat-1', 'standard');
-    await mainInp.fill('/ultraf');
-    const ultraPatched = waitForSpeedPatch('lead-lat-1');
-    await page.locator('#slash-popover [data-slash-idx]').filter({ hasText: '/ultrafast' }).dispatchEvent('mousedown', { button: 0 });
-    assert.deepEqual((await ultraPatched).request().postDataJSON(), { speedTier: 'ultrafast' });
-    await submitSpeed(mainInp, '/fast', 'lead-lat-1', 'fast');
-    await submitSpeed(mainInp, '/fast off', 'lead-lat-1', 'standard');
-    await page.locator('.lead-item', { hasText: 'Latency Lead 2' }).click();
-    await mainInp.fill('/ultrafast');
-    await mainInp.press('Enter');
-    await page.getByText('GPT-6.2 Astra does not support Ultrafast', { exact: true }).waitFor();
-    const snapshot = await (await localFetch(`${url}/api/state`)).json();
-    assert.equal(snapshot.leads.find(lead => lead.id === 'lead-lat-2').speedTier, 'standard');
-    assert.deepEqual(promptPosts, []);
-  } finally {
-    await browser.close();
     await srv.close();
   }
 });

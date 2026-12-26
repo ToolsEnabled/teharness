@@ -272,3 +272,37 @@ test('refreshCliPathCacheAsync populates cache asynchronously with a bounded tim
   assert.equal(syncStatOnStalled, 0, 'warmed cache must never call fs.statSync on stalled mount');
   invalidateCliPathCache();
 });
+
+test('cold CLI version checks tolerate slow entrypoints without delaying health', { skip: process.platform === 'win32' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-cold-cli-'));
+  const previous = process.env.PATH;
+  for (const bin of ['codex', 'claude', 'grok']) {
+    fs.writeFileSync(path.join(dir, bin), '#!/bin/sh\n/bin/sleep 3.25\necho 7.1.2\n', {mode: 0o755});
+  }
+  process.env.PATH = dir;
+  let hub;
+  try {
+    hub = createHarnessServer({ host: '127.0.0.1', port: 0, stateDir: path.join(dir, 'state'),
+      apiUrl: 'http://127.0.0.1:1', localLlmUrl: 'http://127.0.0.1:1', fleetHubEnabled: false });
+    const { url } = await hub.listen();
+    const health = await fetch(new URL('/health', url), { signal: AbortSignal.timeout(2500) });
+    assert.equal(health.status, 200);
+    await health.text();
+    assert.equal(hub.teloginsStore.getDriverProbes().codex, undefined, 'listener ready before cold CLI result');
+    const end = performance.now() + 10000;
+    while (!hub.teloginsStore.getDriverProbes().codex && performance.now() < end) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const results = hub.teloginsStore.getDriverProbes();
+    for (const p of ['codex', 'claude', 'grok']) {
+      assert.equal(results[p]?.healthy, true, p + ' version check: ' + results[p]?.outcome);
+      assert.equal(results[p].version, '7.1.2');
+    }
+  } finally {
+    try { await hub?.close(); } finally {
+      if (previous === undefined) delete process.env.PATH;
+      else process.env.PATH = previous;
+      invalidateCliPathCache();
+    }
+  }
+});

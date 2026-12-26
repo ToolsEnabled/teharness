@@ -69,14 +69,20 @@ export const TEHARNESS_OWNED_COMMANDS = new Set([
   '/accounts', '/telogins', '/logins', '/vault', '/settings', '/theme',
   '/effort', '/size', '/parallel', '/parallelism', '/fast', '/ultrafast', '/sidebar', '/rail',
   '/worker', '/files', '/workspace', '/workspaces', '/feedback', '/pin', '/unpin',
-  '/copy', '/select', '/trace', '/board', '/away', '/needs', '/tx', '/mode', '/live',
+  '/pause', '/unpause', '/copy', '/select', '/trace', '/board', '/away', '/needs', '/tx', '/mode', '/live',
   '/side', '/pr', '/hero', '/offload', '/fleet', '/doctor', '/diffs', '/workers',
-  '/routing', '/shortcuts', '/help', '/native', '/goal', '/loop', '/scheduler', '/sheduler',
+  '/routing', '/shortcuts', '/help', '/native', '/goal', '/loop', '/delay', '/schedule', '/schedules', '/scheduler', '/sheduler', '/hillclimb', '/hillcimb',
+  '/monitor', '/workflows', '/hooks', '/retry', '/compact', '/clear', '/busy', '/thinking', '/cot', '/timeout',
+  '/agents.md', '/agentsmd', '/nebius', '/vast', '/rentals', '/gpu-rentals',
+  '/builder', '/toolbuilder', '/runtimebuilder', '/toolsengine', '/toolsenege',
+  '/screen-control', '/voice',
+  '/event-owner', '/eventowner', '/task-owner', '/taskowner', '/event-planner', '/eventplanner',
+  '/join-teharness', '/detach-teharness', '/dock-teharness', '/pop-out', '/popout', '/pop-in', '/popin', '/tesolo', '/orch',
 ]);
 
 // Commands that take a prompt/task argument by default when picked from autocomplete.
 const ARG_TAKING_COMMANDS = new Set([
-  'swarm', 'plan', 'goal', 'loop', 'schedule', 'browser', 'grill-me', 'teamwork',
+  'swarm', 'plan', 'goal', 'loop', 'delay', 'schedule', 'hillclimb', 'event-owner', 'task-owner', 'event-planner', 'browser', 'grill-me', 'teamwork',
   'boost', 'batch', 'deep-research', 'design', 'execute-plan', 'implement',
   'workflow', 'advisor', 'debug', 'run', 'create-skill', 'create-workflow',
 ]);
@@ -149,6 +155,81 @@ const BASELINE_COMMANDS = Object.freeze({
   ],
 });
 
+const BASELINE_COMMAND_NAMES_BY_PROVIDER = Object.freeze(
+  Object.fromEntries(
+    Object.entries(BASELINE_COMMANDS).map(([prov, list]) => [
+      prov,
+      new Set(list.map((c) => String(c.name || '').trim().toLowerCase()).filter(Boolean)),
+    ]),
+  ),
+);
+
+const KNOWN_BUILTIN_CONTROL_SLASH_NAMES = new Set([
+  'compact', 'clear', 'reset', 'new', 'context', 'cost', 'usage', 'stats', 'status', 'info',
+  'session-info', 'version', 'about', 'help', 'exit', 'quit', 'logout', 'login', 'auth',
+  'sign-in', 'signin', 'signout', 'model', 'models', 'advisor', 'effort', 'fast', 'ultrafast',
+  'vim', 'emacs', 'keybindings', 'theme', 'color', 'config', 'settings', 'permissions',
+  'approvals', 'sandbox', 'trust', 'mcp', 'hooks', 'agents', 'list-agents', 'subagents',
+  'plugin', 'plugins', 'ide', 'terminal-setup', 'doctor', 'skill-doctor', 'bug', 'feedback',
+  'release-notes', 'changelog', 'upgrade', 'update', 'memory', 'dream', 'flush', 'undo',
+  'revert', 'diff', 'fork', 'export', 'copy', 'share', 'rename', 'tag', 'resume', 'continue',
+  'history', 'sessions', 'conversations', 'tasks', 'bashes', 'background', 'ps', 'kill',
+  'stop', 'cancel', 'pause', 'schedule', 'loop', 'goal', 'workflow', 'add-dir', 'cwd', 'dir',
+  'files', 'rate-limit-options', 'passes', 'privacy-settings', 'extra-usage', 'billing',
+  'account', 'org', 'team', 'desktop', 'web', 'mobile', 'remote-control', 'install-github-app',
+  'install-slack-app', 'stickers',
+]);
+
+function inferDiscoveredEntryKind(provider, name, item, source) {
+  if (item?.kind && item.kind !== 'slash') return item.kind;
+  if (item?.skillPath) return 'skill';
+  return item?.kind || 'slash';
+}
+
+function resolveFilesystemSkillPath(provider, rawName, cwd) {
+  if (typeof cwd !== 'string' || !cwd.trim() || !['antigravity', 'claude', 'grok'].includes(provider)) return null;
+  const name = normalizeName(rawName);
+  if (!name || name.includes('..') || name.includes('/') || name.includes('\\')) return null;
+  const low = name.toLowerCase();
+  if (
+    BASELINE_COMMAND_NAMES_BY_PROVIDER[provider]?.has(low)
+    || TEHARNESS_OWNED_COMMANDS.has(`/${low}`)
+    || KNOWN_BUILTIN_CONTROL_SLASH_NAMES.has(low)
+  ) {
+    return null;
+  }
+  const relParts = name.split(':').filter(Boolean);
+  if (!relParts.length || relParts.some((p) => p === '.' || p === '..')) return null;
+  const root = cwd.trim();
+  const candidates = provider === 'claude'
+    ? [
+        `${path.join(root, '.claude', 'commands', ...relParts)}.md`,
+        path.join(root, '.claude', 'skills', name, 'SKILL.md'),
+        path.join(root, '.agents', 'skills', name, 'SKILL.md'),
+      ]
+    : provider === 'antigravity'
+      ? [
+          path.join(root, '.gemini', 'antigravity-cli', 'skills', name, 'SKILL.md'),
+          path.join(root, '.gemini', 'skills', name, 'SKILL.md'),
+          path.join(root, '.agents', 'skills', name, 'SKILL.md'),
+          `${path.join(root, '.agent', 'workflows', ...relParts)}.md`,
+        ]
+      : [
+          path.join(root, '.grok', 'skills', name, 'SKILL.md'),
+          `${path.join(root, '.grok', 'commands', ...relParts)}.md`,
+          path.join(root, '.agents', 'skills', name, 'SKILL.md'),
+        ];
+  for (const cand of candidates) {
+    try {
+      if (!fs.statSync(cand).isFile()) continue;
+      // Only a file that really lies inside the workspace counts (no links out of it).
+      const realRoot = fs.realpathSync(root);
+      if (fs.realpathSync(cand).startsWith(realRoot + path.sep)) return cand;
+    } catch {}
+  }
+  return null;
+}
+
 function cleanDesc(text, maxLen = 140) {
   const s = String(text || '').replace(/\s+/g, ' ').trim();
   if (!s) return '';
@@ -175,7 +256,7 @@ function normalizeEntry(provider, item, source = 'builtin') {
     provider,
     args,
     desc,
-    kind: item?.kind || (provider === 'codex' && item?.skillPath ? 'skill' : 'slash'),
+    kind: inferDiscoveredEntryKind(provider, name, item, source),
     ...(item?.skillPath ? { skillPath: String(item.skillPath) } : {}),
     needsArg,
     teharnessOwned: TEHARNESS_OWNED_COMMANDS.has(cmd.toLowerCase()),
@@ -660,7 +741,7 @@ export function createNativeCommandsRegistry({
     }
   }
 
-  function resolveForProvider(rawProvider, rawText) {
+  function resolveForProvider(rawProvider, rawText, { cwd = null } = {}) {
     const provider = normalizeNativeCliProvider(rawProvider);
     const parsed = parseNativeSlashInvocation(rawText);
     if (!parsed || parsed.empty) return null;
@@ -682,14 +763,16 @@ export function createNativeCommandsRegistry({
         passThroughText = parsed.args ? `${match.cmd} ${parsed.args}` : match.cmd;
       }
     }
+    // CLIs list workspace skills by name only, so a listed plain command may still be a skill file.
+    const fsSkillPath = (!match || (match.kind === 'slash' && !match.skillPath)) ? resolveFilesystemSkillPath(provider, resolvedName, cwd) : null;
     return {
       ...parsed,
       cmd: resolvedCmd,
       name: resolvedName,
       passThroughText,
-      known: Boolean(match),
-      kind: match?.kind || 'slash',
-      skillPath: match?.skillPath || null,
+      known: Boolean(match || fsSkillPath),
+      kind: fsSkillPath ? 'skill' : (match?.kind || 'slash'),
+      skillPath: match?.skillPath || fsSkillPath || null,
       desc: match?.desc || '',
       argsHint: match?.args || '',
     };

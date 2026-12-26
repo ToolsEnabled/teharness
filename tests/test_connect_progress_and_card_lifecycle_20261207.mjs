@@ -553,9 +553,9 @@ setTimeout(() => finish(), 150);
           (async () => {
             const ready = await waitStream(params.mcpRunId, 15_000);
             if (ready) {
-              const mcpPromise = callMcp(params.mcpRunId, 'workstations', 'workstation_run', {
+              const mcpPromise = callMcp(params.mcpRunId, 'workstations', 'workstation_task', {
                 computer: 'HUB-LAPTOP',
-                command: 'echo hello',
+                task: 'echo hello',
               });
               // Observe wk_* in 'running' state while workstation_run is in flight (and across a Connect revision tick).
               const midDeadline = Date.now() + 5000;

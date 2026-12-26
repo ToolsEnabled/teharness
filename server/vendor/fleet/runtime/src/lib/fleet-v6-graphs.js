@@ -50,6 +50,26 @@ const ARTIFACT_LIMIT = 3072;
 const PREFIX = 'graph-';
 function fail(code, message) { throw Object.assign(new Error(message), { code }); }
 function hash(value) { return crypto.createHash('sha256').update(value).digest('hex'); }
+function normalizeTaint(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { tainted: false, untrustedSources: [], trustLevel: 'verified' };
+  }
+  const sources = Array.isArray(raw.untrustedSources)
+    ? [...new Set(raw.untrustedSources.filter(s => typeof s === 'string' && s.trim()).map(s => s.trim()))]
+    : [];
+  const tainted = Boolean(raw.tainted === true || raw.trustLevel === 'untrusted' || sources.length > 0);
+  return { tainted, untrustedSources: sources, trustLevel: tainted ? 'untrusted' : 'verified' };
+}
+function mergeTaintMetadata(...items) {
+  const sources = new Set();
+  let tainted = false;
+  for (const item of items) {
+    const norm = normalizeTaint(item);
+    if (norm.tainted) tainted = true;
+    for (const s of norm.untrustedSources) sources.add(s);
+  }
+  return { tainted, untrustedSources: [...sources], trustLevel: tainted ? 'untrusted' : 'verified' };
+}
 function stable(value) {
   if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
   if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${stable(value[k])}`).join(',')}}`;
@@ -123,7 +143,12 @@ function validateGraph(input) {
       || guard.outputIds.some(id => !byId.get(guard.nodeId).guards.outputIds.includes(id))
       || guard.checkIds.some(id => !byId.get(guard.nodeId).guards.checkIds.includes(id))))
     fail('FLEET_V6_GRAPH_FINAL_GUARD_INVALID', 'finalGuards must explicitly bind output and Fleet check IDs to declared nodes.');
+  const modelPolicy = typeof input.modelPolicy === 'string' && ['frontier', 'local', 'mixed'].includes(input.modelPolicy.trim().toLowerCase())
+    ? input.modelPolicy.trim().toLowerCase() : undefined;
+  const taint = input.taint ? normalizeTaint(input.taint) : undefined;
   return { idempotencyKey: input.idempotencyKey, maxConcurrent: input.maxConcurrent,
+    ...(modelPolicy ? { modelPolicy } : {}),
+    ...(taint ? { taint } : {}),
     nodes: input.nodes.map(node => structuredClone({ ...node, dependsOn: node.dependsOn || [], guards: { ...node.guards, artifacts: node.guards.artifacts.map(row => ({ ...row })) } })),
     finalGuards: structuredClone(finalGuards) };
 }
@@ -408,12 +433,15 @@ function createFleetV6Graphs({ store, nativeContracts, identity = {}, workspaceR
     return node.dependsOn.map(depId => {
       const producer = record.nodes.find(candidate => candidate.id === depId);
       if (producer.status !== 'verified' || !producer.guardEvidence) return null;
+      const depTaint = mergeTaintMetadata(record.taint, producer.taint, producer.contract?.taint, producer.teciResult?.taint);
+      const taintPrefix = depTaint.tainted ? `[UNTRUSTED_TAINT: ${depTaint.untrustedSources.join(', ') || depId}] ` : '';
       if (producer.teciResult?.ok === true && producer.guardEvidence.teciVerified === true) {
         const snippet = String(producer.teciResult.output || '').slice(0, 2000);
         return {
           id: `v6-${depId}`,
           reference: `fleet-v6://graph/${record.graphId}/node/${depId}/teci`,
-          description: `Verified TECI sub-task ${depId} (${producer.teciResult.kind || 'teci-api'}): ${snippet}`,
+          description: `${taintPrefix}Verified TECI sub-task ${depId} (${producer.teciResult.kind || 'teci-api'}): ${snippet}`,
+          ...(depTaint.tainted ? { taint: depTaint } : {}),
         };
       }
       const artifacts = producer.guardEvidence.artifacts || [];
@@ -424,7 +452,8 @@ function createFleetV6Graphs({ store, nativeContracts, identity = {}, workspaceR
       });
       if (snapshots.length !== producer.guards.outputIds.length) return null;
       return { id: `v6-${depId}`, reference: `fleet-v6://graph/${record.graphId}/node/${depId}/revision/${producer.guardEvidence.taskRevision}`,
-        description: `Verified producer ${depId}, contract ${producer.guardEvidence.producerContractId}, contract revision ${producer.guardEvidence.contractRevision}, task/check revision ${producer.guardEvidence.checkRevision}, outputs ${JSON.stringify(artifacts)}, immutable checked snapshots ${JSON.stringify(snapshots)}, checks ${producer.guards.checkIds.join(', ')}, evidence digest ${producer.guardEvidence.evidenceDigest}.` };
+        description: `${taintPrefix}Verified producer ${depId}, contract ${producer.guardEvidence.producerContractId}, contract revision ${producer.guardEvidence.contractRevision}, task/check revision ${producer.guardEvidence.checkRevision}, outputs ${JSON.stringify(artifacts)}, immutable checked snapshots ${JSON.stringify(snapshots)}, checks ${producer.guards.checkIds.join(', ')}, evidence digest ${producer.guardEvidence.evidenceDigest}.`,
+        ...(depTaint.tainted ? { taint: depTaint } : {}) };
     });
   }
   async function reconcile(record) {
@@ -532,7 +561,21 @@ function createFleetV6Graphs({ store, nativeContracts, identity = {}, workspaceR
     const concurrentCap = record.autoWidth === true ? Number.MAX_SAFE_INTEGER : record.maxConcurrent;
     const externalRunning = Number.isSafeInteger(snapshot?.outsideOccupants) ? snapshot.outsideOccupants : 0;
     const externalUnknown = snapshot?.known === true ? Math.max(0, snapshot.unknownOccupants || 0) : Math.max(1, snapshot?.unknownOccupants || 1);
-    const isFrontierActive = (node) => node.selection?.route !== 'teci-api'
+    const graphModelPolicy = String(record.modelPolicy || record.policy?.modelPolicy || '').trim().toLowerCase();
+    const isLocalOnlyGraph = graphModelPolicy === 'local';
+    const applyNodePolicyAndTaint = (contract, node, deps) => {
+      const mergedTaint = mergeTaintMetadata(record.taint, node.taint, contract.taint, ...deps.map(d => d?.taint));
+      if (mergedTaint.tainted) {
+        node.taint = mergedTaint;
+        contract.taint = mergedTaint;
+        record.taint = mergeTaintMetadata(record.taint, mergedTaint);
+      }
+      if (isLocalOnlyGraph || String(contract.modelPolicy || '').trim().toLowerCase() === 'local') {
+        contract.modelPolicy = 'local';
+        contract.provider = 'local';
+      }
+    };
+    const isFrontierActive = (node) => node.selection?.route !== 'teci-api' && node.selection?.provider !== 'local'
       && (['submitting', 'submitted', 'in_progress', 'verifying', 'paused', 'unknown'].includes(node.status)
         || node.status === 'verified' && ['pending', 'unknown'].includes(node.release?.status));
     let active = record.nodes.filter(isFrontierActive).length;
@@ -541,19 +584,24 @@ function createFleetV6Graphs({ store, nativeContracts, identity = {}, workspaceR
       if (deps.some(x => x === null)) { node.status = 'unknown'; continue; }
       const contract = structuredClone(node.contract);
       const prior = contract.requirements?.inputs || contract.inputs || [];
-      const edgeInputs = deps.map(input => ({ ...input }));
+      const edgeInputs = deps.map(({ taint: _t, ...input }) => ({ ...input }));
+      applyNodePolicyAndTaint(contract, node, deps);
       if (contract.requirements) contract.requirements.inputs = [...prior, ...edgeInputs]; else contract.inputs = [...prior, ...edgeInputs];
       if (edgeInputs.length) contract.objective += `\n\nVerified dependency context:\n${edgeInputs.map(item => `- ${item.description} (${item.reference})`).join('\n')}`;
       try { const receipt = await submitPart({ contract: placedContract(contract), idempotencyKey: node.idempotencyKey }, undefined, stampedOptions); const native = receipt?.contract;
         if (!native?.contractId) node.status = 'unknown'; else { node.native = { contractId: native.contractId, revision: native.revision, status: native.status, execution: native.execution || null, disposition: receipt.disposition }; node.status = 'submitted'; }
-      } catch (cause) { node.status = cause.code === 'FLEET_HUB_CAPACITY' ? 'pending' : 'unknown'; node.submitError = { code: cause.code || 'FLEET_V6_SUBMIT_RECONCILE_UNKNOWN' }; }
+      } catch (cause) {
+        node.status = (cause.code === 'FLEET_HUB_CAPACITY' || (isLocalOnlyGraph && cause.code === 'LOCAL_NO_CAPACITY')) ? 'pending' : 'unknown';
+        node.submitError = { code: cause.code || 'FLEET_V6_SUBMIT_RECONCILE_UNKNOWN' };
+        if (isLocalOnlyGraph && node.status === 'pending') node.localWait = { reason: 'local_wait_no_capacity', at: now() };
+      }
       save(record, record.revision);
     }
     active = record.nodes.filter(isFrontierActive).length;
     // Quota-Saver TECI sub-task routing: eligible read/verify/localize/inspect/digest nodes execute via
     // teciExecutor up to global `n` TECI nodes (0n when API is off — never caps frontier nodes!).
-    // Any TECI abstention, error, or failed check automatically falls back fail-closed to frontier below.
-    if (typeof teciExecutor === 'function') {
+    // Local-only graphs skip hosted TECI completely and never fall back to frontier.
+    if (typeof teciExecutor === 'function' && !isLocalOnlyGraph) {
       const teciCfg = readTeciRuntimeConfig();
       if (teciCfg.apiActive && teciCfg.effectiveNodes > 0) {
         const teciEligibleBatch = [];
@@ -640,10 +688,11 @@ function createFleetV6Graphs({ store, nativeContracts, identity = {}, workspaceR
       }
       const contract = structuredClone(node.contract);
       const existingInputs = contract.inputs || contract.requirements?.inputs || [];
-      const edgeInputs = deps.map(input => ({ ...input }));
+      const edgeInputs = deps.map(({ taint: _t, ...input }) => ({ ...input }));
+      applyNodePolicyAndTaint(contract, node, deps);
       if (contract.requirements) contract.requirements.inputs = [...existingInputs, ...edgeInputs];
       else contract.inputs = [...existingInputs, ...edgeInputs];
-      contract.objective += `\n\nVerified dependency context:\n${edgeInputs.map(item => `- ${item.description} (${item.reference})`).join('\n')}`;
+      if (edgeInputs.length) contract.objective += `\n\nVerified dependency context:\n${edgeInputs.map(item => `- ${item.description} (${item.reference})`).join('\n')}`;
       node.status = 'submitting'; node.idempotencyKey = idForNode(record, node.id);
       save(record, record.revision);
       try {
@@ -1045,4 +1094,4 @@ function createFleetV6Graphs({ store, nativeContracts, identity = {}, workspaceR
   }
   return Object.freeze({ submit, inspect, snapshot, cancel, validate: validateGraph });
 }
-module.exports = Object.freeze({ createFleetV6Graphs, validateGraph, NAMESPACE });
+module.exports = Object.freeze({ createFleetV6Graphs, validateGraph, normalizeTaint, mergeTaintMetadata, NAMESPACE });

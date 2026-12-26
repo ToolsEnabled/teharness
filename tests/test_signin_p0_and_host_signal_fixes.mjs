@@ -492,9 +492,7 @@ rl.on('line', (line) => {
 });
 
 test('S3b: computer_inspect observes open sign-in cards via sign-in.sock cleanly and preserves 409 form_not_open for closed/non-sign-in cards', async (t) => {
-  // Keep AF_UNIX socket path well under macOS 104-byte sun_path limit (/var/folders/... + 32-hex cardId exceeds 104B).
-  const shortTmpRoot = process.platform === 'darwin' && fs.existsSync('/tmp') ? '/tmp' : os.tmpdir();
-  const tmp = fs.mkdtempSync(path.join(shortTmpRoot, 'th-s3b-'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'th-s3b-inspect-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const env = { ...process.env, TEHARNESS_STRICT_RUNTIME_DIR: '1', XDG_RUNTIME_DIR: tmp };
   const signInCardId = 'c'.repeat(32);

@@ -7,7 +7,7 @@ const SHA256 = /^[a-f0-9]{64}$/;
 const REF = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,255}$/;
 const MAX_REPAIRS = 32; // Bounded per response; omitted repairs remain blocking.
 const REASONS = new Set(['DEPENDENCY_UNREADABLE', 'UNMEDIATED_CHANGE',
-  'MEDIATED_WRITE', 'OBSERVATION_EXPIRED', 'OBSERVED_BYTES_CHANGED']);
+  'MEDIATED_WRITE', 'OBSERVED_BYTES_CHANGED']);
 
 function publicByteRefusal(error) {
   const { ByteCoordinationRefusal } = require('./region-holds/byte-authority');

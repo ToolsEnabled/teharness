@@ -11,6 +11,7 @@ import { createFixtureChild } from './fixture-cli-child.mjs';
 import { loadFunctions, loadTui } from './ui-vm.mjs';
 
 import {
+  agyGoalDelivery,
   computeNextLoopFireAt,
   nextCronTimeMs,
   parseCronExpr,
@@ -335,7 +336,7 @@ function createScriptedSpawner(handler) {
   return { spawnImpl, launches };
 }
 
-async function openGoalLoopHub(t, { stateDir, execMode = 'live-cli', spawnImpl, minLoopIntervalMs = 50 } = {}) {
+async function openGoalLoopHub(t, { stateDir, execMode = 'live-cli', spawnImpl, minLoopIntervalMs = 50, ...extra } = {}) {
   stateDir ??= tempState();
   const srv = createHarnessServer({
     host: '127.0.0.1',
@@ -347,6 +348,7 @@ async function openGoalLoopHub(t, { stateDir, execMode = 'live-cli', spawnImpl, 
     probeVersionsOnStart: false,
     detectCliOnPath: (bin) => ({ bin, installed: true, location: `/fixture/${bin}` }),
     spawnImpl,
+    ...extra,
   });
   let closed = false;
   const close = async () => {
@@ -702,36 +704,6 @@ test('Workers page: server normalizes stale failover frontier names & fills mode
   assert.equal(w.modelLabel, 'Claude Opus 5.5', 'missing modelLabel derived from provider+model');
 });
 
-test('Workers page: Web UI fingerprints invalidate on worker provider/model & goal/loop changes', () => {
-  const { workerPlacementFingerprint, computeStateFingerprint } = loadFunctions('web/app.js', [
-    'workerPlacementFingerprint', 'transcriptKey', 'computeStateFingerprint',
-  ], {
-    diffPaneFingerprint: () => '',
-    computerChoicesKey: () => '',
-    activeLead: (st) => (st?.leads || [])[0] || null,
-  });
-
-  const w1 = { id: 'w1', name: 'frontier-codex', provider: 'codex', model: 'gpt-6.2-sol', modelLabel: 'GPT-6.2 Sol', status: 'running', placement: 'frontier', nodes: 1 };
-  const w2 = { ...w1, name: 'frontier-claude', provider: 'claude', model: 'claude-opus-5-5', modelLabel: 'Claude Opus 5.5' };
-  assert.notEqual(workerPlacementFingerprint(w1), workerPlacementFingerprint(w2));
-
-  const baseState = {
-    activeLeadId: 'l1',
-    leads: [{ id: 'l1', name: 'Goals', provider: 'antigravity', model: 'gemini-4-neon', messages: [], workers: [w1] }],
-  };
-  const fp0 = computeStateFingerprint(baseState);
-  const fpGoal = computeStateFingerprint({
-    ...baseState,
-    leads: [{ ...baseState.leads[0], goal: { objective: 'Ship', status: 'active', turnsCompleted: 1 } }],
-  });
-  const fpLoop = computeStateFingerprint({
-    ...baseState,
-    leads: [{ ...baseState.leads[0], loop: { prompt: 'Ping', status: 'active', turnsCompleted: 1 } }],
-  });
-  assert.notEqual(fp0, fpGoal, 'goal update invalidates state fingerprint');
-  assert.notEqual(fp0, fpLoop, 'loop update invalidates state fingerprint');
-});
-
 test('Workers page: TUI inspects focused Side Chat lead instead of masking it with Main Chat Claude lead', () => {
   const tui = loadTui({ fetch: async () => new Response('{}', { status: 200 }) });
   const mainLead = {
@@ -774,3 +746,156 @@ test('Workers page: TUI inspects focused Side Chat lead instead of masking it wi
   assert.match(plain, /frontier-antigravity/, 'Shows Antigravity worker, not Main Chat Claude worker');
   assert.match(plain, /AGY CLI/, 'Shows worker actual AGY provider badge');
 });
+
+test('a vendor /goal run that ends without a completion signal stays active and finishes on the TEHarness goal loop', async (t) => {
+  // 2026-12-16: a goal was marked achieved after one turn because a run that merely ended counted as done.
+  const prompts = [];
+  const { spawnImpl } = createScriptedSpawner(({ cmd, proc, msg }) => {
+    if (cmd === 'agy' && msg?.event === 'user') {
+      prompts.push(msg.message?.content?.[0]?.text || '');
+      replyAgy(proc, prompts.length === 1 ? 'Stopped after the first step.' : 'Every step is verified.\n<!-- GOAL_COMPLETE -->');
+    }
+  });
+  const hub = await openGoalLoopHub(t, { spawnImpl });
+  const lead = (await hub.req('/api/leads', 'POST', { name: 'Agy Early Stop', provider: 'antigravity', workspace: hub.stateDir })).data.lead;
+  await hub.req(`/api/leads/${lead.id}/goal`, 'POST', { command: '/goal Finish every step' });
+  const goal = await waitFor(
+    async () => (await hub.req(`/api/leads/${lead.id}/goal`)).data.goal,
+    (g) => g?.status === 'achieved',
+    'goal achieved only after the agent confirmed it',
+  );
+  assert.ok(prompts.length >= 2, 'the goal went on after the run that ended without a signal');
+  assert.ok(prompts[0].startsWith('/goal Finish every step'), 'the first run is the vendor /goal');
+  assert.match(prompts[1], /TEHarness Goal/, 'the next turn comes from the TEHarness goal loop');
+  assert.equal(goal.mode, 'harness');
+  assert.equal(goal.turnsCompleted, prompts.length);
+});
+
+test('an unconfirmed vendor /goal with no turn limit stops at the safety cap instead of looping without end', async (t) => {
+  // 2026-12-16 review: a goal moved to the TEHarness loop with no turn limit could continue until the quota was gone.
+  const prompts = [];
+  const { spawnImpl } = createScriptedSpawner(({ cmd, proc, msg }) => {
+    if (cmd === 'agy' && msg?.event === 'user') {
+      prompts.push(msg.message?.content?.[0]?.text || '');
+      replyAgy(proc, 'Still working, nothing confirmed.');
+    }
+  });
+  const hub = await openGoalLoopHub(t, { spawnImpl, goalUnconfirmedSafetyTurns: 2 });
+  const lead = (await hub.req('/api/leads', 'POST', { name: 'Agy Never Confirms', provider: 'antigravity', workspace: hub.stateDir })).data.lead;
+  await hub.req(`/api/leads/${lead.id}/goal`, 'POST', { command: '/goal Finish every step' });
+  const goal = await waitFor(
+    async () => (await hub.req(`/api/leads/${lead.id}/goal`)).data.goal,
+    (g) => g?.status === 'limit_reached',
+    'goal stopped at the safety cap',
+  );
+  assert.equal(prompts.length, 3, 'the vendor run plus two TEHarness turns, then no more');
+  assert.equal(goal.turnsCompleted, 3);
+  assert.match(goal.lastCheckNote, /safety continuation cap \(3 turns\) without the agent confirming the goal/);
+  await delay(250);
+  assert.equal(prompts.length, 3, 'nothing is sent after the cap');
+  // A resume is the user's go-ahead: it lifts the cap.
+  const resumed = await hub.req(`/api/leads/${lead.id}/goal`, 'POST', { command: '/goal resume 1t' });
+  assert.equal(resumed.status, 200, JSON.stringify(resumed.data).slice(0, 300));
+  assert.equal(resumed.data.goal.safetyCapTurns, undefined);
+});
+
+test('the same command sent again within seconds is carried out once; a status question is always answered fresh', async (t) => {
+  // 2026-12-16: "/goal 1440m ..." was accepted six times within seconds.
+  const prompts = [];
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const { spawnImpl } = createScriptedSpawner(({ cmd, proc, msg }) => {
+    if (cmd === 'agy' && msg?.event === 'user') {
+      prompts.push(msg.message?.content?.[0]?.text || '');
+      void held.then(() => replyAgy(proc, 'All done.\n<!-- GOAL_COMPLETE -->'));
+    }
+  });
+  const hub = await openGoalLoopHub(t, { spawnImpl });
+  const lead = (await hub.req('/api/leads', 'POST', { name: 'Agy Double Enter', provider: 'antigravity', workspace: hub.stateDir })).data.lead;
+  const send = () => hub.req(`/api/leads/${lead.id}/goal`, 'POST', { command: '/goal Tidy the notes', mode: 'ACT', busyAction: 'steer' });
+  const answers = await Promise.all([send(), send(), send()]);
+  answers.push(await send());
+  for (const answer of answers) assert.equal(answer.status, answers[0].status, JSON.stringify(answer.data).slice(0, 300));
+  assert.equal(answers.filter((a) => a.data.duplicate === true).length, 3, 'three of the four are answered as repeats');
+  assert.equal(answers.filter((a) => a.data.duplicate !== true).length, 1);
+  for (const answer of answers.filter((a) => a.data.duplicate)) assert.match(answer.data.message, /not carried out a second time/);
+  const state = (await hub.req(`/api/leads/${lead.id}`)).data.lead;
+  assert.equal(state.messages.filter((m) => m.role === 'user' && /Tidy the notes/.test(m.text || '')).length, 1, 'one request in the chat');
+  assert.ok(!(Number(state.queue?.count) > 0), 'nothing queued behind it');
+  // Status is a question, not a command to repeat: both answers are real.
+  const status = await Promise.all([1, 2].map(() => hub.req(`/api/leads/${lead.id}/goal`, 'POST', { command: '/goal status' })));
+  for (const answer of status) assert.notEqual(answer.data.duplicate, true);
+  release();
+  await waitFor(async () => prompts.length, (n) => n >= 1, 'the one goal turn started');
+  await delay(200);
+  assert.equal(prompts.filter((p) => /Tidy the notes/.test(p)).length, 1, 'the agent received the goal once');
+  // A different command right after is a new command, not a repeat.
+  const cleared = await hub.req(`/api/leads/${lead.id}/goal`, 'POST', { command: '/goal clear' });
+  assert.notEqual(cleared.data.duplicate, true);
+});
+
+test('a command sent as a chat message is guarded the same way; questions are never held; a bare /hillclimb that starts a run is', async (t) => {
+  const prompts = [];
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const { spawnImpl } = createScriptedSpawner(({ cmd, proc, msg }) => {
+    if (cmd === 'agy' && msg?.event === 'user') {
+      prompts.push(msg.message?.content?.[0]?.text || '');
+      void held.then(() => replyAgy(proc, 'All done.\n<!-- GOAL_COMPLETE -->'));
+    }
+  });
+  const hub = await openGoalLoopHub(t, { spawnImpl });
+  const lead = (await hub.req('/api/leads', 'POST', { name: 'Agy Message Route', provider: 'antigravity', workspace: hub.stateDir })).data.lead;
+
+  // Questions first, while nothing runs: every one is answered for itself.
+  for (const [route, body] of [['goal', {}], ['goal', { action: 'status' }], ['loop', { command: '/loop list' }], ['scheduler', { command: '/scheduler list' }], ['goal', { command: '/goal' }]]) {
+    const pair = await Promise.all([1, 2].map(() => hub.req(`/api/leads/${lead.id}/${route}`, 'POST', body)));
+    for (const answer of pair) assert.notEqual(answer.data.duplicate, true, `${route} ${JSON.stringify(body)} is a question`);
+  }
+
+  // The same /goal typed as a chat message, twice, and once more through the command route.
+  const viaMessage = () => hub.req(`/api/leads/${lead.id}/message`, 'POST', { text: '/goal Sort the files', mode: 'ACT' });
+  const answers = await Promise.all([viaMessage(), viaMessage()]);
+  answers.push(await hub.req(`/api/leads/${lead.id}/goal`, 'POST', { command: '/goal Sort the files', mode: 'ACT', busyAction: 'steer' }));
+  assert.equal(answers.filter((a) => a.data.duplicate === true).length, 2, JSON.stringify(answers.map((a) => [a.status, a.data.duplicate, a.data.error])));
+  for (const answer of answers.filter((a) => a.data.duplicate)) {
+    // A repeat is answered with the state as it is now.
+    if (answer.data.state) assert.ok(Array.isArray(answer.data.state.leads));
+  }
+  release();
+  await waitFor(async () => prompts.length, (n) => n >= 1, 'the one goal turn started');
+  await delay(200);
+  assert.equal(prompts.filter((p) => /Sort the files/.test(p)).length, 1, 'the agent received the goal once');
+  const state = (await hub.req(`/api/leads/${lead.id}`)).data.lead;
+  assert.equal(state.messages.filter((m) => m.role === 'user' && /Sort the files/.test(m.text || '')).length, 1, 'one request in the chat');
+
+  // A bare /hillclimb with no run active starts one: pressed twice, it starts one.
+  const second = (await hub.req('/api/leads', 'POST', { name: 'Agy Hillclimb', provider: 'antigravity', workspace: hub.stateDir })).data.lead;
+  const climbs = await Promise.all([1, 2].map(() => hub.req(`/api/leads/${second.id}/hillclimb`, 'POST', { command: '/hillclimb', mode: 'ACT' })));
+  assert.ok(climbs.every((a) => a.status >= 200 && a.status < 300), JSON.stringify(climbs.map((a) => [a.status, a.data.error])));
+  // The second press either arrives while the first is being answered (a repeat) or after the run
+  // exists (then the bare command only shows the run). Either way one run is started, once.
+  assert.equal(climbs.filter((a) => a.data.action === 'start' && a.data.duplicate !== true).length, 1, JSON.stringify(climbs.map((a) => [a.data.action, a.data.duplicate])));
+  assert.ok(climbs.some((a) => a.data.duplicate === true || a.data.action === 'status'), 'the second press started nothing');
+  // With a run active the bare command is a question again.
+  const asked = await Promise.all([1, 2].map(() => hub.req(`/api/leads/${second.id}/hillclimb`, 'POST', { command: '/hillclimb' })));
+  for (const answer of asked) assert.notEqual(answer.data.duplicate, true);
+});
+
+test('a /goal rewritten for delivery keeps its own objective and turn number on later turns', () => {
+  // On a connected computer with a runtime overlay the /goal command is delivered as a TEHarness goal
+  // prompt. One vendor continues with "/goal resume": the objective must still be the goal's own.
+  const later = agyGoalDelivery({ slashLead: '/goal resume', trailingContext: 'Overlay note', objective: 'Ship the report', turnNumber: 3, overlayAttached: true });
+  assert.equal(later.kind, 'harness');
+  assert.match(later.prompt, /Ship the report/);
+  assert.doesNotMatch(later.prompt, /Objective:\s*resume/);
+  assert.match(later.prompt, /Turn 3/);
+  const source = fs.readFileSync(new URL('../server/teharness-server.mjs', import.meta.url), 'utf8');
+  const at = source.indexOf('const goalMeta = turn.opts?.goalTurn || null;');
+  assert.ok(at > 0, 'the connected-computer rewrite reads the goal itself');
+  const block = source.slice(at, at + 1400);
+  assert.match(block, /objective: String\(goalMeta\?\.objective \|\| ''\)\.trim\(\) \|\| slashOnly/);
+  assert.match(block, /turnNumber: Number\(goalMeta\?\.turnNumber\) \|\| 1/);
+  assert.doesNotMatch(block, /turnNumber: 1,/);
+});
+

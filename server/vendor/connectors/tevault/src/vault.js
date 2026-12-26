@@ -33,6 +33,7 @@ import { runEnsureAuth } from './ensure-auth.js';
 import { normalizeSignupProfile, formatSignupProfileResponse, validateSignupProfileArgs, generateCompliantPassword } from './signup-profile.js';
 import { runDomProvisionFlow, submitDomVerificationCode } from './provision.js';
 import { runDiscoverAccount } from './discover-account.js';
+import { createPhonePushApprover } from './firefox/phone-push.js';
 import { findAccount, sameLabel, answersTo, identityOf, kindsOf, validLabel, labelKey, detectIdentity, belongsElsewhere, newRef, PLACEHOLDER, validPasskey, resolveAccountMarker } from './accounts.js';
 
 // Fixed sentences. An error's own message is never carried to a caller: a
@@ -318,7 +319,7 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
   const workRoot = path.join(home, 'work');
   const exportsRoot = path.join(home, 'exports');
   driver ||= createAutoBrowserDriver({ env, workRoot });
-  const approvePush = phoneApprover !== undefined ? phoneApprover : null;
+  const approvePush = phoneApprover !== undefined ? phoneApprover : ((driver.name === 'firefox' || driver.name === 'chrome') ? createPhonePushApprover({ env }) : null);
   const live = new Map(); // lkey(site, account) -> { site, kind: 'session'|'handoff', session, timer }
   const chains = new Map();
   const lkey = (site, label) => `${site}\n${labelKey(label)}`;
@@ -2708,14 +2709,15 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
         let acc = entry.accounts.find(a => sameLabel(a.account, label) || sameLabel(a.login?.username, trimmedUser)) || null;
         if (args.exact_account === true) {
           const candidates = entry.accounts.filter(a => sameLabel(a.account, label) || sameLabel(a.login?.username, trimmedUser));
+          const sameUserPromotion = Boolean(replace && acc && acc.login && sameLabel(acc.login.username, trimmedUser) && !acc.pendingLogin);
           if (!explicitAccount || trimmedUser !== label || candidates.length > 1 ||
-              (acc && (acc.account !== label || acc.pendingLogin || (acc.login && acc.login.username !== trimmedUser)))) {
+              (acc && (acc.pendingLogin || (!sameUserPromotion && (acc.account !== label || (acc.login && acc.login.username !== trimmedUser)))))) {
             refusal = new VaultError('ARGUMENT_INVALID');
             return { save: false };
           }
         }
         if (acc?.login && !replace) {
-          refusal = new VaultError('LOGIN_ALREADY_SAVED', { site });
+          refusal = new VaultError('LOGIN_ALREADY_SAVED', { site, label: acc.account });
           return { save: false };
         }
         if (!acc) {
@@ -2728,7 +2730,12 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
             createdAt: now,
           };
           entry.accounts.push(acc);
+        } else if (replace && validLabel(label) && !sameLabel(acc.account, label)
+            && !entry.accounts.some(other => other !== acc && sameLabel(other.account, label))) {
+          acc.account = label;
+          acc.labelFrom = explicitAccount ? 'admin' : 'saved_login';
         }
+        if (acc.pendingLogin) delete acc.pendingLogin;
         acc.login = { origin: `https://${site}`, username, password, setDirectlyAt: now };
         acc.capturedAt = now;
         d.sites[site] = entry;
@@ -3042,6 +3049,7 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
         const code = e instanceof VaultError ? e.code : (typeof e?.code === 'string' && e.code in DETAIL ? e.code : 'VAULT_ERROR');
         result = { ok: false, code };
         if (e instanceof VaultError && e.extra.site) result.site = e.extra.site;
+        if (e instanceof VaultError && typeof e.extra.label === 'string' && e.extra.label) result.label = e.extra.label;
         if (e instanceof VaultError && Array.isArray(e.extra.labels)) {
           result.labels = e.extra.labels;
           const ch = result.site ? safeChoicesFor(result.site) : null;

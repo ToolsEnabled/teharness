@@ -23,7 +23,7 @@ export const MCP_MUX_ERROR_CODES = Object.freeze({
   SERVER_ISOLATION_FAILED: 'SERVER_ISOLATION_FAILED',
 });
 
-const OWNER_ONLY_SERVERS = new Set();
+const OWNER_ONLY_SERVERS = new Set(['owner-phone-mcp', 'tephoneuse', 'robinhood']);
 const FLEET_SERVER_NAMES = new Set(['fleet', 'fleet_owner', 'fleet_owner_p']);
 
 const ORPHAN_TOOL_SERVER_RULES = Object.freeze([

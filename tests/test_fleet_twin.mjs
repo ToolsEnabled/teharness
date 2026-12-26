@@ -8,7 +8,11 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  TECI_TWIN_NOT_ALLOWED_ERROR,
+  TECI_TWIN_NOT_ALLOWED_MESSAGE,
   TWIN_MAX_ROUNDS,
+  isTeciTwinTarget,
+  isTwinProviderAllowed,
   parseTwinVerdict,
   twinCheckPrompt,
   twinFixPrompt,
@@ -23,11 +27,15 @@ import {
   fleetWorkflowGuidance,
   fxSignalForFleet,
   isFleetMode,
+  leadFleetPolicy,
   legacySpeedFor,
   parallelismLevels,
   parseFleetSelection,
   resolveParallelismAlias,
 } from '../server/lib/parallelism.mjs';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { createLeadOrchestrator } from '../server/lib/te-orch/index.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
 
 test('Twin is a Fleet mode sized like Standard', () => {
@@ -263,6 +271,345 @@ test('hub: Twin runs a hidden twin lead per lead, shows its verdict in the lead 
     const deleted = await call(`/api/leads/${leadId}`, 'DELETE');
     assert.equal(deleted.status, 200, JSON.stringify(deleted.json).slice(0, 300));
     assert.equal((await call(`/api/leads/${done.twinLeadId}`)).status, 404, 'the twin went with its lead');
+  } finally {
+    await harness.close();
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('TECI is strictly disallowed from being a Twin (pure helpers + leadFleetPolicy clamp)', () => {
+  assert.equal(isTeciTwinTarget({ provider: 'teci', model: 'teci-preview' }), true);
+  assert.equal(isTeciTwinTarget({ provider: 'antigravity', model: 'teci-1' }), true);
+  assert.equal(isTeciTwinTarget({ provider: 'antigravity', model: 'gemini-4-neon', answerSource: 'teci' }), true);
+  assert.equal(isTeciTwinTarget('teci'), true);
+  assert.equal(isTwinProviderAllowed({ provider: 'teci', model: 'teci-preview' }), false);
+  assert.equal(isTwinProviderAllowed({ provider: 'antigravity', model: 'gemini-4-neon' }), true);
+  assert.equal(isTwinProviderAllowed({ provider: 'claude', model: 'claude-opus-5-5' }), true);
+
+  // Inherited hub default fleetMode=twin clamps to normal on TECI leads while staying twin on frontier leads.
+  assert.equal(leadFleetPolicy({ provider: 'teci', model: 'teci-preview', fleetModePinned: false }, { fleetMode: 'twin' }).mode, 'normal');
+  assert.equal(leadFleetPolicy({ provider: 'teci', model: 'teci-preview', parallelism: 'twin', fleetModePinned: true }, { fleetMode: 'normal' }).mode, 'normal');
+  assert.equal(leadFleetPolicy({ provider: 'claude', model: 'claude-opus-5-5', fleetModePinned: false }, { fleetMode: 'twin' }).mode, 'twin');
+});
+
+test('TE Orch excludes TECI in Twin mode on start, beforeTurn, and onLimit', async () => {
+  const seenPayloads = [];
+  const fakeTelogins = {
+    presentAvailableModels: () => [
+      { provider: 'claude', model: 'claude-opus-5-5' },
+    ],
+    providerPriority: () => ['claude', 'codex', 'antigravity', 'grok'],
+    getApiUrl: () => 'https://toolsenabled.ai/api/v1/teci',
+    getEffectiveApiKey: () => 'teci_test_key_0001',
+  };
+  const fakeResolveModel = (provider, model) => {
+    if (provider === 'teci') return { id: 'teci-preview', efforts: ['low', 'medium', 'high'] };
+    return { id: model || 'claude-opus-5-5', efforts: ['low', 'medium', 'high'] };
+  };
+
+  // Remote TE Orch server tries to return provider='teci'; Twin mode must exclude TECI from candidates and reject any TECI decision.
+  const orch = createLeadOrchestrator({
+    teloginsStore: fakeTelogins,
+    resolveModel: fakeResolveModel,
+    installedVendors: () => ['claude'],
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      seenPayloads.push(body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          decision: {
+            provider: 'teci',
+            model: 'teci-preview',
+            effort: 'medium',
+            freshSession: false,
+            reasonCode: 'forced-teci-test',
+          },
+        }),
+      };
+    },
+  });
+
+  // In standard mode TECI is included in available candidates; in Twin mode it is excluded.
+  assert.equal(orch.available('local').some((e) => e.provider === 'teci'), true);
+  assert.equal(orch.available('local', { excludeTeci: true }).some((e) => e.provider === 'teci'), false);
+
+  const startedTwin = await orch.start('local', { mode: 'ACT', effort: 'auto', fleetMode: 'twin' });
+  assert.equal(startedTwin.ok, true, 'falls back locally to frontier claude when remote returns disallowed teci');
+  assert.equal(startedTwin.route.provider, 'claude');
+  assert.equal(seenPayloads[0].available.some((e) => e.provider === 'teci'), false, 'TECI omitted from TE Orch start candidates in Twin mode');
+
+  const turnRes = await orch.beforeTurn(
+    { provider: 'claude', model: 'claude-opus-5-5', effort: 'high', computerId: 'local', te: startedTwin.te },
+    { text: 'Check status', mode: 'READ', fleetMode: 'twin' },
+  );
+  assert.notEqual(turnRes.route?.provider, 'teci');
+  assert.equal(seenPayloads[1].available.some((e) => e.provider === 'teci'), false, 'TECI omitted from TE Orch turn candidates in Twin mode');
+
+  // onLimit rejects picked provider === 'teci' in Twin mode.
+  assert.equal(await orch.onLimit({ computerId: 'local', te: startedTwin.te }, { provider: 'teci' }, { fleetMode: 'twin' }), null);
+
+  // With ONLY a TECI API key and zero frontier CLIs, TE Orch refuses Twin start rather than picking TECI.
+  const teciOnlyOrch = createLeadOrchestrator({
+    teloginsStore: {
+      presentAvailableModels: () => [],
+      providerPriority: () => ['claude'],
+      getApiUrl: () => 'https://toolsenabled.ai/api/v1/teci',
+      getEffectiveApiKey: () => 'teci_test_key_0001',
+    },
+    resolveModel: fakeResolveModel,
+    installedVendors: () => [],
+  });
+  const refused = await teciOnlyOrch.start('local', { mode: 'ACT', effort: 'auto', fleetMode: 'twin' });
+  assert.equal(refused.ok, false);
+  assert.match(refused.message, /TECI cannot be used as a Twin/);
+});
+
+test('hub enforces no TECI as Twin across create, patch, fork, settings propagation, provider switch, and legacy state load', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teh-no-teci-twin-'));
+  // Seed legacy state with a disallowed TECI hidden twin and a TECI parent marked twin.
+  const seeded = {
+    execMode: 'preview',
+    fleetMode: 'twin',
+    leads: [
+      {
+        id: 'lead-legacy-teci',
+        name: 'Legacy TECI',
+        provider: 'teci',
+        model: 'teci-preview',
+        workspace: stateDir,
+        parallelism: 'twin',
+        fleetModePinned: true,
+        twinLeadId: 'lead-legacy-teci-twin',
+        twinCycle: { id: 'tw_legacy', status: 'working', round: 0 },
+        status: 'ready',
+        mode: 'ACT',
+        messages: [],
+        workers: [],
+        queue: [],
+      },
+      {
+        id: 'lead-legacy-teci-twin',
+        name: 'Legacy TECI · Twin',
+        twinOf: 'lead-legacy-teci',
+        provider: 'teci',
+        model: 'teci-preview',
+        workspace: stateDir,
+        status: 'ready',
+        mode: 'READ',
+        messages: [],
+        workers: [],
+        queue: [],
+      },
+    ],
+  };
+  fs.writeFileSync(path.join(stateDir, 'harness-state.json'), JSON.stringify(seeded, null, 2));
+
+  const harness = createHarnessServer({
+    host: '127.0.0.1', port: 0, stateDir, execMode: 'preview',
+    readResources: healthyResources,
+    detectCliOnPath: () => ({ installed: true }),
+  });
+  const { url } = await harness.listen();
+  const call = async (p, method = 'GET', body) => {
+    const res = await fetch(`${url}${p}`, {
+      method, headers: { 'content-type': 'application/json', origin: url },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, json: await res.json() };
+  };
+  const leadOf = async (id) => (await call('/api/state')).json.leads.find((l) => l.id === id);
+  const idle = (lead) => lead && lead.status !== 'working' && !(lead.queue?.length);
+  const until = async (what, check, ms = 12000) => {
+    const end = Date.now() + ms;
+    for (;;) {
+      const value = await check();
+      if (value) return value;
+      if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+  try {
+    // 1. Startup hygiene purged the legacy TECI twin and clamped the TECI parent off Twin mode.
+    const legacyParent = await leadOf('lead-legacy-teci');
+    assert.ok(legacyParent);
+    assert.equal(legacyParent.parallelism, 'normal');
+    assert.equal(legacyParent.fleetMode, 'normal');
+    assert.equal(legacyParent.twinLeadId, undefined);
+    assert.equal((await call('/api/leads/lead-legacy-teci-twin')).status, 404, 'legacy TECI hidden twin purged on load');
+
+    // 2. Explicit POST /api/leads with TECI + fleetMode=twin is rejected with 400.
+    const badCreate1 = await call('/api/leads', 'POST', { name: 'Bad TECI Twin', provider: 'teci', fleetMode: 'twin', workspace: stateDir });
+    assert.equal(badCreate1.status, 400);
+    assert.equal(badCreate1.json.error, TECI_TWIN_NOT_ALLOWED_ERROR);
+    assert.equal(badCreate1.json.message, TECI_TWIN_NOT_ALLOWED_MESSAGE);
+
+    const badCreate2 = await call('/api/leads', 'POST', { name: 'Bad TE TECI Twin', provider: 'te', model: 'teci-1', fleetMode: 'twin', workspace: stateDir });
+    assert.equal(badCreate2.status, 400);
+    assert.equal(badCreate2.json.error, TECI_TWIN_NOT_ALLOWED_ERROR);
+
+    // 3. Implicit hub default fleetMode=twin allows creating a TECI lead cleanly clamped to normal (no twin spawned).
+    const okTeci = await call('/api/leads', 'POST', { name: 'TECI Inherited', provider: 'teci', workspace: stateDir });
+    assert.equal(okTeci.status, 201, JSON.stringify(okTeci.json));
+    assert.equal(okTeci.json.lead.parallelism, 'normal');
+    assert.equal(okTeci.json.lead.fleetMode, 'normal');
+    const teciId = okTeci.json.lead.id;
+
+    // Explicit PATCH fleetMode=twin on TECI lead is rejected with 400.
+    const badPatch = await call(`/api/leads/${teciId}`, 'PATCH', { fleetMode: 'twin' });
+    assert.equal(badPatch.status, 400);
+    assert.equal(badPatch.json.error, TECI_TWIN_NOT_ALLOWED_ERROR);
+
+    // Global settings switch to twin keeps TECI leads on normal.
+    assert.equal((await call('/api/settings', 'POST', { fleetMode: 'twin' })).status, 200);
+    assert.equal((await leadOf(teciId)).fleetMode, 'normal');
+
+    // Sending a message to the TECI lead never spawns a twin.
+    assert.equal((await call(`/api/leads/${teciId}/message`, 'POST', { text: 'Quick check' })).json.ok, true);
+    await until('TECI turn finishes', async () => {
+      const l = await leadOf(teciId);
+      return idle(l) && l.messages.some((m) => m.role === 'user' && m.text === 'Quick check') && l;
+    });
+    assert.equal((await leadOf(teciId)).twinLeadId, undefined, 'TECI lead never spawns a twin');
+
+    // 4. Frontier lead in Twin mode spawns a frontier twin; switching that lead to TECI tears down the twin and clamps to normal.
+    const frontier = await call('/api/leads', 'POST', { name: 'Claude Twin Parent', provider: 'claude', fleetMode: 'twin', workspace: stateDir });
+    assert.equal(frontier.status, 201);
+    const fId = frontier.json.lead.id;
+    await call(`/api/leads/${fId}/message`, 'POST', { text: 'Verify frontier twin lifecycle' });
+    const withTwin = await until('frontier twin completes', async () => {
+      const l = await leadOf(fId);
+      return l?.twinCycle?.status === 'done' && l.twinLeadId && l;
+    });
+    const spawnedTwinId = withTwin.twinLeadId;
+    assert.equal((await call(`/api/leads/${spawnedTwinId}`)).status, 200);
+
+    // Forking a twin-mode frontier lead to TECI clamps inherited mode to normal, and explicit twin fork to TECI returns 400.
+    const badFork = await call(`/api/leads/${fId}/fork`, 'POST', { provider: 'teci', fleetMode: 'twin' });
+    assert.equal(badFork.status, 400);
+    assert.equal(badFork.json.error, TECI_TWIN_NOT_ALLOWED_ERROR);
+
+    const okFork = await call(`/api/leads/${fId}/fork`, 'POST', { provider: 'teci' });
+    assert.equal(okFork.status, 201, JSON.stringify(okFork.json));
+    assert.equal(okFork.json.lead.parallelism, 'normal');
+    assert.equal(okFork.json.lead.twinLeadId, undefined);
+
+    // Switching the frontier lead itself onto TECI removes its hidden twin and downgrades parallelism to normal.
+    const switched = await call(`/api/leads/${fId}`, 'PATCH', { provider: 'teci' });
+    assert.equal(switched.status, 200, JSON.stringify(switched.json));
+    assert.equal(switched.json.lead.provider, 'teci');
+    assert.equal(switched.json.lead.parallelism, 'normal');
+    assert.equal(switched.json.lead.twinLeadId, undefined);
+    assert.equal((await call(`/api/leads/${spawnedTwinId}`)).status, 404, 'hidden twin removed when parent switches to TECI');
+  } finally {
+    await harness.close();
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('live-cli Twin under Quota Saver never offloads to TECI, never injects TECI prompts, and never mounts TECI MCP on the twin', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teh-twin-no-teci-mcp-'));
+  const workDir = path.join(stateDir, 'work');
+  fs.mkdirSync(workDir, { recursive: true });
+  let teciCalls = 0;
+  const twinPrompts = [];
+  const twinMcpHasTeci = [];
+
+  const spawnImpl = (_cmd, args, spawnOpts = {}) => {
+    const isTwinReadOnly = args.includes('plan');
+    const mcpPath = spawnOpts?.env?.TEHARNESS_MCP_CONFIG;
+    if (isTwinReadOnly && mcpPath && fs.existsSync(mcpPath)) {
+      const doc = JSON.parse(fs.readFileSync(mcpPath, 'utf8'));
+      const names = (doc?.stdio || []).map((s) => s?.name);
+      twinMcpHasTeci.push(names.includes('teci'));
+    }
+    const proc = new EventEmitter();
+    proc.pid = Math.floor(300000 + Math.random() * 50000);
+    proc.exitCode = null;
+    proc.killed = false;
+    proc.stdin = new PassThrough();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.kill = () => { proc.killed = true; proc.exitCode = 0; setImmediate(() => { proc.emit('exit', 0, null); proc.emit('close', 0, null); }); };
+    let buf = '';
+    proc.stdin.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      for (const line of buf.split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(line);
+          const txt = parsed?.message?.content?.[0]?.text || '';
+          if (isTwinReadOnly) twinPrompts.push(txt);
+          buf = '';
+          setImmediate(() => {
+            proc.stdout.write(JSON.stringify({ event: 'init', conversation_id: isTwinReadOnly ? 'conv-t' : 'conv-l', init: { model: 'gemini-4-neon-high' } }) + '\n');
+            proc.stdout.write(JSON.stringify({
+              event: 'result',
+              result: {
+                status: 'SUCCESS',
+                response: isTwinReadOnly ? 'TWIN: AGREE\nChecked directly on frontier.' : 'Lead finished.',
+                usage: { input_tokens: 100, output_tokens: 20 },
+              },
+            }) + '\n');
+            proc.exitCode = 0;
+            proc.emit('exit', 0, null);
+            proc.emit('close', 0, null);
+          });
+        } catch {}
+      }
+    });
+    return proc;
+  };
+
+  const harness = createHarnessServer({
+    host: '127.0.0.1', port: 0, stateDir, execMode: 'live-cli',
+    readResources: healthyResources,
+    detectCliOnPath: () => ({ installed: true }),
+    spawnImpl,
+  });
+  const { url } = await harness.listen();
+  const opToken = fs.readFileSync(path.join(stateDir, 'operator-token'), 'utf8').trim();
+  const headers = { authorization: `Bearer ${opToken}`, 'content-type': 'application/json' };
+  try {
+    harness.apiClient.placeWorker = async () => {
+      teciCalls += 1;
+      return { ok: true, offload: true, fallback: false, escalateFrontier: false, output: 'TECI should never answer', usage: { total_tokens: 10 } };
+    };
+    await fetch(`${url}/api/telogins`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ action: 'set_teci_api', enabled: true, apiKey: 'teci_test_key_1234567890' }),
+    });
+    await fetch(`${url}/api/activation`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ preset: 'saver' }),
+    });
+    const spawned = await (await fetch(`${url}/api/leads`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ name: 'Saver Twin Parent', provider: 'antigravity', model: 'gemini-4-neon', fleetMode: 'twin', mode: 'ACT', workspace: workDir }),
+    })).json();
+    const leadId = spawned.lead.id;
+    await fetch(`${url}/api/leads/${leadId}/message`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ text: 'Check the math invariant in scope', mode: 'ACT' }),
+    });
+
+    const deadline = Date.now() + 10000;
+    let doneLead = null;
+    while (Date.now() < deadline) {
+      const st = await (await fetch(`${url}/api/state`, { headers })).json();
+      const l = st.leads.find((x) => x.id === leadId);
+      if (l?.twinCycle?.status === 'done') { doneLead = l; break; }
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    assert.ok(doneLead, 'Twin cycle finished cleanly');
+    assert.equal(doneLead.twinCycle.outcome, 'agree');
+    assert.equal(teciCalls, 0, 'Twin work and check never invoked hosted TECI API');
+    assert.ok(twinPrompts.length >= 2, 'Twin ran both work and check turns on frontier CLI');
+    for (const p of twinPrompts) {
+      assert.doesNotMatch(p, /TECI Quota-Saver MCP Tools|TECI API Offload/, 'Hidden twin prompt never injects TECI offload instructions');
+    }
+    assert.ok(twinMcpHasTeci.every((v) => v === false), 'Hidden twin MCP catalog never mounts TECI server');
   } finally {
     await harness.close();
     fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });

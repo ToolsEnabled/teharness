@@ -63,9 +63,7 @@ export function routesFrom(source) {
   for (const [, route, method] of source.matchAll(/if \(pathname === '(\/api\/[^']+)'\) \{[\s\S]*?if \(req\.method !== '([A-Z]+)'\) return sendJson\(res, 405/g)) {
     routes.push(`${method} ${route}`);
   }
-  if (/if \(req\.method === 'GET' \|\| req\.method === 'HEAD'\).*?\{/s.test(source) && source.includes("pathname === '/' ? 'index.html'")) {
-    routes.push('GET /*', 'HEAD /*');
-  }
+  if (source.includes('sendPage(req, res, pathname)')) routes.push('GET /*', 'HEAD /*');   // the window's page
   return unique(routes);
 }
 
@@ -110,47 +108,6 @@ function cliInventory(bin, tui, help) {
   };
 }
 
-function guiInventory(html, js, modules) {
-  const controls = html.replace(/<!--[\s\S]*?-->/g, '') + '\n' + js + '\n' + modules;
-  const ids = unique([
-    ...matches(controls, /(?<![\w-])id=["']([\w-]+)["']/g),
-    ...matches(controls, /\.id\s*=\s*['"]([\w-]+)['"]/g),
-  ]);
-  const refs = unique([
-    ...matches(js, /\bgetElementById\(\s*['"]([\w-]+)['"]/g),
-    ...matches(js, /(?:\$|querySelector(?:All)?)\(\s*['"]#([\w-]+)(?=['" .:#\[])/g),
-  ]);
-  const keys = block(js, "window.addEventListener('keydown',", '\nasync function boot');
-  const keyModifiers = /\be\.(?:metaKey|ctrlKey|altKey|shiftKey)\b/;
-  // The Alt-shortcut gate is named by its modifier terms only, and k may be const or let: an added guard such as an
-  // IME `!e.isComposing` check does not change which keys are bound, so it must not read as every Alt shortcut removed.
-  const alt = (keys.match(/if \(([^\n]+)\) \{\s*(?:const|let|var) k = e\.key\.toLowerCase\(\)/)?.[1] || '')
-    .split(/\s*&&\s*/).filter(term => keyModifiers.test(term)).join(' && ');
-  return {
-    guiIds: ids,
-    guiMissingIds: refs.filter(id => !ids.includes(id)),
-    guiDataAttributes: unique([
-      ...matches(controls, /\b(data-[\w-]+)=(?=["'])/g),
-      ...matches(modules, /\.setAttribute\(\s*['"](data-[\w-]+)['"]/g),
-    ]),
-    guiButtonClasses: unique(matches(controls, /\belement\(\s*'button',\s*'([\w-]+)'/g)),
-    guiDataValues: unique([
-      ...matches(controls, /\b(data-(?:action|view|mode|exec-mode|set-exec|custom-tab|tl-filter|tx-preset)=["'][\w-]+)["']/g)
-        .map(value => value.replace(/["']/, '')),
-      ...matches(js, /\.dataset\.action\s*=\s*['"]([\w-]+)['"]/g).map(value => `data-action=${value}`),
-    ]),
-    guiSlashCommands: unique(matches(block(js, 'function getSlashCommands()', '\nfunction closeSlashPopover'), /\bcmd: '(\/[^']+)'/g)),
-    guiSlashDispatch: unique(matches(js, /\bcmdName === '(\/[^']+)'/g)),
-    guiPalette: unique(matches(block(js, 'function openPalette()', 'let filtered = commands;'), /\{ label: (?:'([^']+)'|`([^`]+)`)/g, 0)
-      .map(label => label.replace(/^\{ label: ['`]|['`]$/g, '').split('${')[0].trim())),
-    guiKeys: unique([
-      ...matches(keys, /^\s*if \((.*?\be\.key(?:\.toLowerCase\(\))? === ['"].*?['"].*)\) \{/gm)
-        .map(condition => condition.replace(/\s*&& !isEditableTarget\(e\.target\)/, '').replace(/\s*&& !e\.isComposing\b/g, '')),
-      ...matches(keys, /\bk === '([^']+)'/g).map(key => `${keyModifiers.test(alt) ? alt : '(no modifiers)'}: ${key}`),
-    ]),
-  };
-}
-
 function keyBindings(keys) {
   const inputComparison = /\b(?:name|str|key\.sequence) === '(?:\\.|[^'\\])*'/;
   const bindings = [];
@@ -185,21 +142,18 @@ export function inspectSources(root, help) {
   const read = name => fs.readFileSync(path.join(root, name), 'utf8');
   const bin = code(read('bin/teharness.mjs'));
   const server = code(read('server/teharness-server.mjs'));
-  const js = code(read('web/app.js'));
   const tui = code(read('tui/teharness-tui.mjs'));
-  const stream = code(read('web/state-stream.js'));
   const lib = fs.readdirSync(path.join(root, 'server/lib')).filter(file => file.endsWith('.mjs'));
   const cli = cliInventory(bin, tui, help);
-  const modules = ['web/away.js', 'web/needs-view.js', 'web/vault.js']
-    .filter(file => fs.existsSync(path.join(root, file))).map(file => code(read(file))).join('\n');
-  const gui = guiInventory(read('web/index.html'), js, modules);
   const terminal = tuiInventory(tui);
-  const routes = routesFrom(server);
+  const instanceRoutes = server.includes("from './lib/instance-routes.mjs'") && server.includes('instanceRoutes.handle(req, res, url)')
+    ? code(read('server/lib/instance-routes.mjs')) : '';
+  const routes = routesFrom(server + '\n' + instanceRoutes);
   const routeKey = route => route.replace(/:\w+/g, ':id');
   const known = new Set(routes.map(routeKey));
   const errors = [];
   const warnings = [];
-  for (const [client, source] of Object.entries({ CLI: bin, GUI: js, TUI: tui })) {
+  for (const [client, source] of Object.entries({ CLI: bin, TUI: tui })) {
     for (const route of requestRoutes(source)) {
       if (!known.has(routeKey(route))) errors.push(`${client} requests missing server route ${route}`);
     }
@@ -213,17 +167,10 @@ export function inspectSources(root, help) {
   }
   const unlisted = cli.cliParserFlags.filter(flag => !cli.cliHelpFlags.includes(flag));
   if (unlisted.length) warnings.push(`CLI parser flags absent from help: ${unlisted.join(', ')}`);
-  if (gui.guiMissingIds.includes('btn-broadcast-mode')) {
-    warnings.push('Known GUI Broadcast gap: #btn-broadcast-mode, /broadcast, palette entry and Alt+B were absent at baseline.');
-  }
-  for (const id of gui.guiMissingIds.filter(id => id !== 'btn-broadcast-mode')) errors.push(`GUI references missing id #${id}`);
-  if (!js.includes("openStateStream('/api/events'") || !stream.includes('patch=1') || !tui.includes('/api/events?patch=1')) {
-    errors.push('GUI and TUI must opt in to state patches');
-  }
+  if (!tui.includes('/api/events?patch=1')) errors.push('TUI must opt in to state patches');
   const app = block(bin, 'async function runApp(', '\nasync function runTui');
   for (const flag of ['--live', '--teci-api', '--api-url', '--llm-url']) {
-    if (!app.includes(`args.push('${flag}'`)) errors.push(`app no longer forwards ${flag} to serve`);
+    if (!new RegExp(`args\\.push\\([^\\n]*'${flag}'`).test(app)) errors.push(`app no longer forwards ${flag} to serve`);
   }
-  delete gui.guiMissingIds;
-  return { inventory: { routes, ...cli, ...gui, ...terminal }, errors, warnings };
+  return { inventory: { routes, ...cli, ...terminal }, errors, warnings };
 }

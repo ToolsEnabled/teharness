@@ -473,46 +473,6 @@ test("TUI /isolation slash command opens modal, prints status, and patches API c
   assert.equal(modalSave.body.encryptionMode, "encrypted-folder");
 });
 
-test("Web /isolation parser, XSS escaping, and local-only encryption HTML markup", () => {
-  const webFns = loadFunctions("web/app.js", [
-    "esc",
-    "parseIsolationSlashArgs",
-    "formatIsolationSummaryText",
-    "renderIsolationAccountRows",
-  ]);
-
-  assert.deepEqual(structuredClone(webFns.parseIsolationSlashArgs("")), { ok: true, action: "open", workspaceId: null, patch: {} });
-  assert.deepEqual(structuredClone(webFns.parseIsolationSlashArgs("status")), { ok: true, action: "status", workspaceId: null, patch: {} });
-  const patched = structuredClone(webFns.parseIsolationSlashArgs("knowledge=host tevault=isolated telogins=all enc=microvm-luks2"));
-  assert.equal(patched.ok, true);
-  assert.deepEqual(patched.patch, {
-    knowledgeMode: "host",
-    tevaultMode: "isolated",
-    teloginsMode: "all",
-    encryptionMode: "microvm-luks2",
-  });
-  assert.equal(webFns.parseIsolationSlashArgs("badarg").ok, false);
-
-  // Strict XSS escaping in account rows
-  const html = webFns.renderIsolationAccountRows([
-    { id: "acc\" onclick=\"alert(1)", label: "<script>alert(1)</script>", provider: "codex<b>", computerId: "win<img src=x>" },
-  ], new Set(["acc\" onclick=\"alert(1)"]));
-  assert.equal(html.includes("<script>"), false, "raw script tag must never appear");
-  assert.equal(html.includes("<img"), false, "raw img tag must never appear");
-  assert.equal(html.includes("&lt;script&gt;"), true);
-  assert.equal(html.includes("&quot;"), true);
-
-  // Verify web/index.html modal markup is strictly local (no cloud/HSM/KMS/enterprise mentions)
-  const indexHtml = readSource("web/index.html");
-  assert.match(indexHtml, /id="isolation-backdrop"/);
-  assert.match(indexHtml, /id="iso-knowledge-mode"/);
-  assert.match(indexHtml, /id="iso-tevault-mode"/);
-  assert.match(indexHtml, /id="iso-telogins-mode"/);
-  assert.match(indexHtml, /id="iso-encryption-mode"/);
-  const modalSlice = indexHtml.slice(indexHtml.indexOf("id=\"isolation-backdrop\""), indexHtml.indexOf("id=\"cli-limits\""));
-  assert.equal(/\b(?:hsm|kms|cloud\s*encryption|enterprise\s*encryption)\b/i.test(modalSlice), false, "strictly local encryption tiers only");
-});
-
 test("B8 TELogins deduplication collapses duplicate tl-* vs trs-* rows with contradictory enabled flags", (t) => {
   const raw = [
     { id: "tl-codex-team", provider: "codex", label: "Codex — team@example.com (Team)", computerId: "local", authKind: "local-cli", enabled: true, health: "healthy", profileDir: "/p1" },

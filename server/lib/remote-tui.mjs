@@ -15,10 +15,14 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { normalizeAppUrl } from './app-launcher.mjs';
 import { BRIDGE_PREFIX } from './connect-relay.mjs';
 import { createComputerCardViewer } from './computer-card-viewer.mjs';
 import { isLocalProgramRequest } from './local-request-guard.mjs';
-import { OPERATOR_PROOF_PATH, operatorProof, PROOF_NONCE_PATTERN } from './operator-auth.mjs';
+import {
+  candidateOperatorTokens, chooseVerifiedOperatorToken, OPERATOR_PROOF_PATH, operatorProof, PROOF_NONCE_PATTERN, saveHubCredential, tokenFingerprint, verifyHubHoldsToken,
+} from './operator-auth.mjs';
+import { resolveHarnessStateDir } from './state-folder.mjs';
 import { isLoopbackAddress } from './worker-delegation.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -211,7 +215,7 @@ export function findFreeLoopbackPort() {
  * Build non-interactive SSH local loopback port-forward arguments.
  * Strictly uses `-N -T -L` (never `-t` / remote PTY) so TUI typing always stays local.
  */
-export function buildSshTunnelArgs({ sshHost, localPort, remotePort = 45280 }) {
+export function buildSshTunnelArgs({ sshHost, localPort, remotePort = 45280, ownConnection = false }) {
   const target = parseSshTarget(sshHost);
   const lp = validatePortNumber(localPort);
   const rp = validatePortNumber(remotePort, 45280);
@@ -224,8 +228,12 @@ export function buildSshTunnelArgs({ sshHost, localPort, remotePort = 45280 }) {
     '-o', 'ConnectTimeout=10',
     '-o', 'ExitOnForwardFailure=yes',
     '-o', 'ForwardAgent=no',
-    '-o', 'ServerAliveInterval=15',
+    '-o', `ServerAliveInterval=${ownConnection ? 6 : 15}`,   // the one for messages is nearly empty, so silence there means a break
     '-o', 'ServerAliveCountMax=3',
+    '-o', 'TCPKeepAlive=yes',
+    '-o', 'Compression=yes',   // the hub's updates are JSON and shrink to about a sixth
+    '-o', 'IPQoS=lowdelay',
+    ...(ownConnection ? ['-o', 'ControlMaster=no', '-o', 'ControlPath=none'] : []),   // also when the user's ssh shares connections
     ...(target.sshPort ? ['-p', String(target.sshPort)] : []),
     '-L', `127.0.0.1:${lp}:127.0.0.1:${rp}`,
     target.destination,
@@ -316,6 +324,8 @@ export async function openSshHubTunnel({
   spawnImpl = spawn,
   sshBin = 'ssh',
   timeoutMs = 12000,
+  probeMs = 700,
+  ownConnection = false,
   log = () => {},
 } = {}) {
   const target = parseSshTarget(sshHost);
@@ -349,7 +359,7 @@ export async function openSshHubTunnel({
   }
 
   const url = `http://127.0.0.1:${bindPort}`;
-  const args = buildSshTunnelArgs({ sshHost: target.display, localPort: bindPort, remotePort: rp });
+  const args = buildSshTunnelArgs({ sshHost: target.display, localPort: bindPort, remotePort: rp, ownConnection });
 
   let stopped = false;
   let child = null;
@@ -409,7 +419,7 @@ export async function openSshHubTunnel({
   const deadline = Date.now() + timeoutMs;
   let healthy = false;
   while (Date.now() < deadline) {
-    const h = await probeHealth(url, 700);
+    const h = await probeHealth(url, probeMs);
     if (h.reachable) {
       healthy = true;
       backoffMs = 1000;
@@ -619,10 +629,15 @@ export async function createConnectHubProxy({
           return;
         }
         bridgeId = parsed.bridgeId;
+        let ackSeq = 0;
+        let writeSeq = 0;
+        let pendingWrite = null;
+        let lastHasMore = false;
+        const RETRY_DELAYS_MS = [150, 300, 600, 1000, 1500];
+
         while (!stopped && !closed) {
-          let payloadBuf = Buffer.alloc(0);
-          if (writeQueue.length) {
-            payloadBuf = Buffer.concat(writeQueue);
+          if (!pendingWrite && writeQueue.length) {
+            let payloadBuf = Buffer.concat(writeQueue);
             writeQueue = [];
             writeBytes = 0;
             if (payloadBuf.length > 200_000) {
@@ -630,21 +645,65 @@ export async function createConnectHubProxy({
               writeBytes = payloadBuf.length - 200_000;
               payloadBuf = payloadBuf.subarray(0, 200_000);
             }
+            pendingWrite = { seq: ++writeSeq, b64: payloadBuf.toString('base64') };
           }
-          const ioRes = await relayHubCall('POST', `/api/computer/bridge/${bridgeId}/io`, {
-            headers: { 'content-type': 'application/json' },
-            rawBody: Buffer.from(JSON.stringify({
-              writeB64: payloadBuf.length ? payloadBuf.toString('base64') : '',
-              waitMs: payloadBuf.length ? 80 : 1200,
-            })),
-          });
-          const ioData = ioRes.body ? JSON.parse(Buffer.from(ioRes.body).toString('utf8')) : {};
-          if (ioRes.status >= 300 || !ioData?.ok) {
-            finish(new Error(ioData?.message || `Bridge IO failed (HTTP ${ioRes.status})`));
+
+          let ioRes = null;
+          let ioData = null;
+          let lastIoErr = null;
+          for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+            if (stopped || closed) break;
+            try {
+              ioRes = await relayHubCall('POST', `/api/computer/bridge/${bridgeId}/io`, {
+                headers: { 'content-type': 'application/json' },
+                rawBody: Buffer.from(JSON.stringify({
+                  writeB64: pendingWrite ? pendingWrite.b64 : '',
+                  writeSeq: pendingWrite ? pendingWrite.seq : undefined,
+                  ackSeq,
+                  waitMs: (pendingWrite || lastHasMore) ? 0 : 1200,
+                })),
+              });
+              ioData = ioRes.body ? JSON.parse(Buffer.from(ioRes.body).toString('utf8')) : {};
+              if (ioRes.status === 502 || ioRes.status === 503 || ioRes.status === 504) {
+                lastIoErr = new Error(ioData?.message || `Bridge IO transient HTTP ${ioRes.status}`);
+                if (attempt < RETRY_DELAYS_MS.length) {
+                  await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
+                  continue;
+                }
+              }
+              lastIoErr = null;
+              break;
+            } catch (err) {
+              lastIoErr = err;
+              if (attempt < RETRY_DELAYS_MS.length) {
+                await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
+                continue;
+              }
+            }
+          }
+          if (lastIoErr) {
+            finish(lastIoErr);
             return;
           }
+          if (!ioRes || ioRes.status >= 300 || !ioData?.ok) {
+            finish(new Error(ioData?.message || `Bridge IO failed (HTTP ${ioRes?.status ?? 0})`));
+            return;
+          }
+          pendingWrite = null;
+          lastHasMore = Boolean(ioData.hasMore);
           if (typeof ioData.dataB64 === 'string' && ioData.dataB64.length > 0) {
-            stdout.write(Buffer.from(ioData.dataB64, 'base64'));
+            const incomingSeq = Number.isInteger(ioData.seq) ? ioData.seq : null;
+            if (incomingSeq === null || incomingSeq > ackSeq) {
+              if (incomingSeq !== null) ackSeq = incomingSeq;
+              const chunkBuf = Buffer.from(ioData.dataB64, 'base64');
+              if (!stdout.write(chunkBuf)) {
+                await new Promise((resolve) => {
+                  const t = setTimeout(resolve, 1500);
+                  t.unref?.();
+                  stdout.once('drain', () => { clearTimeout(t); resolve(); });
+                });
+              }
+            }
           }
           if (ioData.ended) {
             finish();
@@ -794,4 +853,184 @@ export async function createConnectHubProxy({
   };
 
   return { url, port: boundPort, peer: targetPeer, close, operatorToken: proxyToken };
+}
+
+// --- The hub a command works with -----------------------------------------------------------------------
+
+export function hubBaseUrl(address) {
+  const url = new URL(address);
+  url.search = '';
+  url.hash = '';
+  return url.href.replace(/\/+$/, '');
+}
+
+export async function probeUrlHealth(baseUrl, timeoutMs = 800) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let httpStatus;
+  try {
+    const res = await fetch(`${hubBaseUrl(baseUrl)}/health`, { signal: ctrl.signal, redirect: 'manual' });
+    httpStatus = res.status;
+    if (!res.ok) {
+      await res.body?.cancel();
+      return { reachable: false, httpStatus };
+    }
+    const data = await res.json();
+    return { reachable: data?.ok === true && data.service === 'teharness', data, httpStatus };
+  } catch {
+    return { reachable: false, httpStatus };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function healthFailure(url, health) {
+  return health.httpStatus
+    ? `The service at ${url} did not return TEHarness health (HTTP ${health.httpStatus}).`
+    : `Could not reach TEHarness at ${url}.`;
+}
+
+// Operator sign-in (server/lib/operator-auth.mjs): the token this program can read for the hub at `baseUrl`,
+// chosen by the fingerprint the hub publishes in /health and used only after the hub answers a fresh
+// challenge with it (so a program that took over the port cannot collect it). Null for an older hub or when
+// none fits.
+export async function operatorTokenFor(baseUrl, healthData, credentialKeys = []) {
+  const candidates = candidateOperatorTokens(baseUrl, { stateDir: resolveHarnessStateDir(), credentialKeys });
+  return (await chooseVerifiedOperatorToken(baseUrl, candidates, healthData))?.token || null;
+}
+
+// For a hub reached through an SSH port-forward: a saved token for that host and port, or the remote
+// computer's own answer to `teharness auth token` over the same verified SSH route (then saved, 0600).
+export async function tunnelOperatorToken(tunnelUrl, sshHost, remotePort) {
+  const health = await probeUrlHealth(tunnelUrl, 1500);
+  const auth = health.data?.operatorAuth;
+  if (!auth?.fingerprint) return null;
+  const key = `ssh:${sshHost}:${remotePort}`;
+  const known = await operatorTokenFor(tunnelUrl, health.data, [key]);
+  if (known) return known;
+  try {
+    const token = await fetchRemoteOperatorToken({ sshHost, remotePort });
+    if (tokenFingerprint(token) !== auth.fingerprint || !(await verifyHubHoldsToken(tunnelUrl, token))) {
+      throw Object.assign(new Error('The token read over SSH belongs to a different hub than the one on the tunnel.'),
+        { code: 'REMOTE_OPERATOR_TOKEN_MISMATCH' });
+    }
+    saveHubCredential(resolveHarnessStateDir(), key, token);
+    return token;
+  } catch (err) {
+    if (auth.mode === 'required') throw err;
+    console.error(`[teharness] ${err.message} Continuing without it while that hub is in its sign-in transition.`);
+    return null;
+  }
+}
+
+export function resolveExplicitRemoteSpec(flags) {
+  if (flags.local) return null;
+  if (flags.ssh) {
+    return {
+      transport: 'ssh',
+      sshHost: flags.ssh,
+      remotePort: validatePortNumber(flags.remotePort ?? process.env.TEHARNESS_REMOTE_PORT, 45280),
+      localPort: Number.isFinite(flags.port) && flags.port > 0 ? flags.port : 0,
+      explicit: true,
+    };
+  }
+  if (flags.connect) {
+    return {
+      transport: 'connect',
+      peer: flags.peer || null,
+      explicit: true,
+    };
+  }
+  if (!flags.url && !flags.preview && process.env.TEHARNESS_REMOTE_SSH) {
+    return {
+      transport: 'ssh',
+      sshHost: process.env.TEHARNESS_REMOTE_SSH,
+      remotePort: validatePortNumber(flags.remotePort ?? process.env.TEHARNESS_REMOTE_PORT, 45280),
+      localPort: Number.isFinite(flags.port) && flags.port > 0 ? flags.port : 0,
+      explicit: true,
+    };
+  }
+  if (!flags.url && !flags.preview && process.env.TEHARNESS_REMOTE_URL) {
+    return {
+      transport: 'url',
+      url: process.env.TEHARNESS_REMOTE_URL,
+      explicit: true,
+    };
+  }
+  return null;
+}
+
+export async function openRemoteHubTransport(spec, { saveRemote = false, waitPeerMs = 15000 } = {}) {
+  const stateDir = resolveHarnessStateDir();
+  if (spec.transport === 'ssh') {
+    const tunnel = await openSshHubTunnel({
+      sshHost: spec.sshHost,
+      remotePort: spec.remotePort || 45280,
+      localPort: spec.localPort || 0,
+      probeHealth: probeUrlHealth,
+    });
+    if (saveRemote) {
+      writeRemoteHubConfig(stateDir, {
+        transport: 'ssh',
+        sshHost: tunnel.sshHost,
+        remotePort: tunnel.remotePort,
+        localPort: spec.localPort || 0,
+      });
+    }
+    let operatorToken;
+    try {
+      operatorToken = await tunnelOperatorToken(tunnel.url, tunnel.sshHost, tunnel.remotePort);
+    } catch (err) {
+      await tunnel.stop();
+      throw err;
+    }
+    return { url: tunnel.url, close: tunnel.stop, operatorToken, credentialKey: `ssh:${tunnel.sshHost}:${tunnel.remotePort}`, computerHost: tunnel.sshHost };
+  }
+  if (spec.transport === 'url') {
+    const normalized = normalizeAppUrl(spec.url);
+    if (!normalized) throw new Error(`Not an http(s) URL: ${spec.url}`);
+    const probe = await probeUrlHealth(normalized, 1500);
+    if (!probe.reachable) throw new Error(healthFailure(normalized, probe));
+    if (saveRemote) writeRemoteHubConfig(stateDir, { transport: 'url', url: hubBaseUrl(normalized) });
+    return { url: hubBaseUrl(normalized), close: async () => {}, operatorToken: await operatorTokenFor(hubBaseUrl(normalized), probe.data) };
+  }
+  if (spec.transport === 'connect') {
+    const { connectStateDir, readGrant } = await import('./connect-pairing.mjs');
+    const cStateDir = connectStateDir();
+    const grant = readGrant({ stateDir: cStateDir });
+    if (!grant) throw new Error('This computer is not paired with ToolsEnabled Connect yet. Run `teharness connect` first.');
+    const { createConnectHost, createMachineBridge } = await import('./connect-relay.mjs');
+    const host = createConnectHost({
+      stateDir: cStateDir,
+      accountOrigin: spec.origin || grant.origin,
+      relayUrl: spec.relayUrl || undefined,
+      bridge: createMachineBridge({ allowWork: false, name: grant.name }),
+    });
+    await host.start();
+    let proxy = null;
+    try {
+      proxy = await createConnectHubProxy({ host, peerSelector: spec.peer || null, waitPeerMs });
+    } catch (err) {
+      await host.stop().catch(() => {});
+      throw err;
+    }
+    if (saveRemote) {
+      writeRemoteHubConfig(stateDir, {
+        transport: 'connect',
+        peer: spec.peer || null,
+        origin: spec.origin || grant.origin,
+        relayUrl: spec.relayUrl || null,
+      });
+    }
+    return {
+      url: proxy.url,
+      // The proxy's own secret: the remote hub's token stays on the remote computer.
+      operatorToken: proxy.operatorToken,
+      close: async () => {
+        await proxy.close().catch(() => {});
+        await host.stop().catch(() => {});
+      },
+    };
+  }
+  throw new Error(`Unsupported remote hub transport: ${spec.transport}`);
 }

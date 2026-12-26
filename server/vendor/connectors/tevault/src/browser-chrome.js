@@ -13,9 +13,8 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { resolveVisibleDisplay, findX11WindowId, findFirefox } from './firefox/launch.js';
+import { resolveVisibleDisplay, findX11WindowId } from './firefox/launch.js';
 import { FACTS_SCRIPT, FILL_SCRIPT, CLICK_PASSKEY_SCRIPT, CLICK_SIGN_IN_ENTRY_SCRIPT, CLICK_ALT_AUTH_SCRIPT, CLICK_STAY_SIGNED_IN_SCRIPT, CLICK_CONSENT_SCRIPT, classify } from './firefox/page.js';
-import { createFirefoxDriver } from './browser-firefox.js';
 import { cookieMatchesSite, normalizeSite, hostMatches, sameRegistrableDomain } from './names.js';
 import { validPasskey } from './accounts.js';
 import { defaultHome, effectiveOsHome } from './store.js';
@@ -238,12 +237,6 @@ export function readInlineBrowserCdpFile(env = process.env, { explicitFile = nul
   if (!explicitFile && autodiscover && configuredVaultHome && path.isAbsolute(configuredVaultHome)) {
     candidates.push({
       filePath: path.join(path.dirname(path.resolve(configuredVaultHome)), 'desktop', 'browser-cdp.json'),
-      explicit: false,
-    });
-  }
-  if (!explicitFile && autodiscover && homeDir) {
-    candidates.push({
-      filePath: path.join(homeDir, '.local', 'state', 'tesi-local-app', 'owner', 'desktop', 'browser-cdp.json'),
       explicit: false,
     });
   }
@@ -1480,28 +1473,15 @@ export function createChromeDriver({ env = process.env, workRoot, platform = pro
 
 export function createAutoBrowserDriver({ env = process.env, workRoot, attach = null, cdpFile = null } = {}) {
   const forced = String(env.TEAA_VAULT_DRIVER || env.TEVAULT_DRIVER || '').trim().toLowerCase();
-  if (forced === 'chrome' || forced === 'chromium' || forced === 'edge') {
-    return createChromeDriver({ env, workRoot, attach, cdpFile });
-  }
   if (forced === 'firefox') {
-    return createFirefoxDriver({ env, workRoot });
+    throw Object.assign(
+      new Error('Automated Firefox is disabled by security policy; use the TEHarness Computer Card Chromium/CDP workflow.'),
+      { code: 'BROWSER_FIREFOX_BANNED' },
+    );
   }
-  const firefox = createFirefoxDriver({ env, workRoot });
   const chrome = createChromeDriver({ env, workRoot, attach, cdpFile });
-  let primary = firefox;
-  try {
-    findFirefox(env, { probeAaExec: false });
-    primary = firefox;
-  } catch {
-    try {
-      findChrome(env);
-      primary = chrome;
-    } catch {
-      primary = firefox;
-    }
-  }
   return {
-    name: primary.name,
+    name: chrome.name,
     hasHardwarePasskey: () => hasHardwareFidoRelay(env),
     hardwarePasskeyInfo: () => readHardwareFidoRelay(env),
     async attachExistingTab(opts = {}) {
@@ -1514,9 +1494,7 @@ export function createAutoBrowserDriver({ env = process.env, workRoot, attach = 
       return chrome.openIsolated(opts);
     },
     async open(opts = {}) {
-      // Person capture needs Chromium CDP (isolated context and password capture).
       if (opts?.isolated) return chrome.open(opts);
-      // Non-interactive CTAP2 PKCS#8 passkey injection requires Chromium CDP WebAuthn.
       if ((opts?.passkey && !opts.visible) || opts?.hardwarePasskey) return chrome.open(opts);
       if (opts?.visible && attach) return chrome.open(opts);
       const ep = readInlineBrowserCdpFile(env, { explicitFile: cdpFile });
@@ -1528,22 +1506,10 @@ export function createAutoBrowserDriver({ env = process.env, workRoot, attach = 
           throw Object.assign(new Error('Inline browser CDP unreachable'), { code: 'BROWSER_ATTACH_REFUSED' });
         }
       }
-      try {
-        return await primary.open(opts);
-      } catch (e) {
-        if (primary !== chrome && e?.code === 'BROWSER_UNAVAILABLE') {
-          return chrome.open(opts);
-        }
-        throw e;
-      }
+      return chrome.open(opts);
     },
     async exportProfile(opts) {
-      try {
-        return await primary.exportProfile(opts);
-      } catch (e) {
-        if (primary !== chrome) return chrome.exportProfile(opts);
-        throw e;
-      }
+      return chrome.exportProfile(opts);
     },
   };
 }

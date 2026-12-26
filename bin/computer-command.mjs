@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -80,6 +81,7 @@ function printFormUsage() {
     '  teharness computer form fill ID (--json JSON | --file PATH)\n' +
     '  teharness computer form navigate ID HTTPS_URL\n' +
     '  teharness computer form screenshot ID [--out PATH | PATH]\n' +
+    '  teharness computer form pdf ID [--out PATH | PATH] [--no-header-footer] [--landscape]\n' +
     '  teharness computer form close ID'
   );
 }
@@ -170,6 +172,46 @@ async function runFormCommand(args) {
     fs.mkdirSync(path.dirname(resolved), { recursive: true });
     fs.writeFileSync(resolved, buf, { mode: 0o600 });
     console.log(JSON.stringify({ ok: true, cardId, path: resolved, bytes: buf.length }, null, 2));
+    return 0;
+  }
+
+  if (sub === 'pdf') {
+    const cardId = rest[0];
+    if (!CARD_ID_RE.test(cardId || '')) { printFormUsage(); return 2; }
+    let outPath = null;
+    let displayHeaderFooter = true;
+    let landscape = false;
+    for (let i = 1; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === '--out' && rest[i + 1]) {
+        outPath = rest[++i];
+      } else if (arg === '--no-header-footer') {
+        displayHeaderFooter = false;
+      } else if (arg === '--landscape') {
+        landscape = true;
+      } else if (!arg.startsWith('-') && !outPath) {
+        outPath = arg;
+      } else {
+        printFormUsage();
+        return 2;
+      }
+    }
+    if (!outPath) outPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-form-')), `${cardId}.pdf`);
+    const reply = await callFormSocket(cardId, { action: 'pdf', displayHeaderFooter, printBackground: true, landscape }, 45000);
+    if (!reply?.ok || !reply.base64) {
+      console.log(JSON.stringify(reply || { ok: false, error: 'pdf_failed' }, null, 2));
+      return 1;
+    }
+    const buf = Buffer.from(reply.base64, 'base64');
+    if (buf.length < 5 || !buf.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
+      console.log(JSON.stringify({ ok: false, error: 'invalid_pdf_output' }, null, 2));
+      return 1;
+    }
+    const resolved = path.resolve(outPath);
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    fs.writeFileSync(resolved, buf, { mode: 0o600 });
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    console.log(JSON.stringify({ ok: true, cardId, path: resolved, bytes: buf.length, sha256 }, null, 2));
     return 0;
   }
 

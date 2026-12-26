@@ -3,13 +3,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { effectiveUserHomeDir } from './state-migration.mjs';
 
 const require = createRequire(import.meta.url);
 const empty = () => ({ workspaces: [] });
 
-export function localTesiProfile(directory = process.env.TEHARNESS_TESI_PROFILE_DIR ||
-    path.join(effectiveUserHomeDir(), '.local', 'state', 'tesi-local-app', 'owner')) {
+export function localTesiProfile(directory) {
+  if (directory === undefined) {
+    // The standalone desktop app is retired; a TECI workspace profile is read only from an explicit directory.
+    directory = process.env.TEHARNESS_TESI_PROFILE_DIR;
+    if (!directory) return null;
+  }
   // The private installer publishes the selected OS profile and listening port here.
   try {
     const st = fs.lstatSync(directory);

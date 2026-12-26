@@ -15,7 +15,7 @@
  *     sensitive keys before logging, and auto-rotates at 2 MiB to `events.jsonl.1` (`0600`).
  */
 import fs from 'node:fs';
-import { parseLocalJson } from './local-json.mjs';
+import { parseLocalJson, scheduleAsyncFileSync } from './local-json.mjs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -27,6 +27,8 @@ import { scrubSecrets, scrubWorkerRunTokens } from './safety-guard.mjs';
 export const DEFAULT_AUDIT_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB
 const HISTORY_FORMAT = 'split-v1';
 const ENQUEUE_COALESCE_MS = 1500;
+const BG_DURABILITY_SYNC_MS = 8000;
+const HARDLINK_BACKUP_MIN_BYTES = 32768;
 
 const SENSITIVE_KEY_RE = /(?:api[_-]?key|secret|token|password|passwd|credential|authorization)/i;
 
@@ -41,6 +43,15 @@ function replaceOrWait(source, destination, attempt) {
     if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(err.code) || attempt >= renameWaits.length) throw err;
     return renameWaits[attempt];
   }
+}
+
+// A chmod of a file already at 0600 can still queue a journal commit.
+// Keep the correction for restrictive umasks and platform-specific modes.
+function ensurePrivateModeSync(file, mode) {
+  if (process.platform !== 'win32') {
+    try { if ((fs.statSync(file).mode & 0o7777) === mode) return; } catch {}
+  }
+  fs.chmodSync(file, mode);
 }
 
 function sanitizeForAudit(value, depth = 0) {
@@ -117,16 +128,130 @@ export function createSerializedStore({
     lastDiagnostic: null,
   };
 
-  let pendingSerialized = null;
+  let pendingSave = null;
   let syncGeneration = 0;
+  // Archive and resume also commit histories independently of the primary.
+  let historyRevision = 0;
+  const directHistoryRevisions = new Map();
   let drainPromise = null;
   let drainTimer = null;
   let drainResolve = null;
   let lastStateDigest = null;
+  let lastCommittedStat = null;
+  let lastCommittedSerialized = null;
   let legacyMigrationPending = false;
   let preserveLegacyBackup = false;
   const historyDigests = new Map();
+  const msgJsonCache = new WeakMap();
+  const leadHistoryMemo = new Map();
   let auditChain = Promise.resolve();
+  const pendingSyncPaths = new Set();
+  let bgSyncTimer = null;
+  let bgSyncInFlight = null;
+
+  function recordCommittedStat(serialized) {
+    try {
+      const st = fs.lstatSync(accessPath(stateFile));
+      lastCommittedStat = { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs };
+      lastCommittedSerialized = serialized;
+    } catch {
+      lastCommittedStat = null;
+      lastCommittedSerialized = null;
+    }
+  }
+
+  function statMatchesLastCommit(resolvedPath) {
+    if (!lastCommittedStat) return false;
+    try {
+      const st = fs.lstatSync(resolvedPath);
+      return st.ino === lastCommittedStat.ino
+        && st.size === lastCommittedStat.size
+        && st.mtimeMs === lastCommittedStat.mtimeMs;
+    } catch {
+      return false;
+    }
+  }
+
+  async function drainDurabilitySyncNow() {
+    if (bgSyncTimer) {
+      clearTimeout(bgSyncTimer);
+      bgSyncTimer = null;
+    }
+    while (bgSyncInFlight || pendingSyncPaths.size > 0) {
+      if (bgSyncInFlight) {
+        await bgSyncInFlight;
+        continue;
+      }
+      const batch = [...pendingSyncPaths];
+      pendingSyncPaths.clear();
+      if (!batch.length) break;
+      bgSyncInFlight = (async () => {
+        for (const target of batch) {
+          let handle = null;
+          try {
+            handle = await fsp.open(target, 'r');
+            await handle.sync();
+          } catch {
+            // Best-effort off-thread durability flush (file may have been replaced or removed).
+          } finally {
+            if (handle) try { await handle.close(); } catch {}
+          }
+        }
+      })().finally(() => { bgSyncInFlight = null; });
+      await bgSyncInFlight;
+    }
+  }
+
+  function scheduleDurabilitySync(paths) {
+    for (const p of paths) {
+      if (p) pendingSyncPaths.add(p);
+    }
+    if (process.platform !== 'win32') pendingSyncPaths.add(accessPath(dir));
+    if (bgSyncTimer || bgSyncInFlight) return;
+    bgSyncTimer = setTimeout(() => {
+      bgSyncTimer = null;
+      void drainDurabilitySyncNow().catch(() => {});
+    }, BG_DURABILITY_SYNC_MS);
+    bgSyncTimer.unref?.();
+  }
+
+  // A history is replaced without waiting for the disk, so after a power loss the newest file can be empty.
+  // Before each replacement the current copy is kept under a second name (a hard link: no data is copied),
+  // and the disk flush of the new file is scheduled off the request thread. The kept copy has normally been
+  // flushed long before, so a lead's conversation can be restored from it.
+  function previousHistoryPath(file) {
+    return `${file}.prev`;
+  }
+
+  function keepPreviousHistorySync(destination) {
+    const prev = previousHistoryPath(destination);
+    const link = `${prev}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
+    try {
+      fs.linkSync(accessPath(destination), accessPath(link));
+      fs.renameSync(accessPath(link), accessPath(prev));
+    } catch {
+      // No current copy yet, or links are not supported here: the write goes ahead without one.
+      try { fs.unlinkSync(accessPath(link)); } catch {}
+    }
+  }
+
+  function parseHistory(raw) {
+    const parsed = parseStrictJson(Buffer.from(raw));
+    return parsed.ok && isValidStateObject(parsed.parsed) && Array.isArray(parsed.parsed.messages) ? parsed.parsed : null;
+  }
+
+  // Moves an unreadable history aside under a new name in the same folder (never deleted) and returns that name.
+  function setAsideDamagedHistory(file) {
+    const target = `${file}.corrupt-${corruptTimestamp()}-${crypto.randomUUID().slice(0, 8)}`;
+    fs.renameSync(accessPath(file), accessPath(target));
+    if (process.platform !== 'win32') {
+      try {
+        const parent = fs.openSync(accessPath(historyDir), 'r');
+        try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+      } catch { /* The rename stands; the folder flush is best effort. */ }
+    }
+    return path.basename(target);
+  }
 
   function historyPath(leadId) {
     // Lead ids are generated internally, but keep the filename safe for imported C3 state.
@@ -140,42 +265,123 @@ export function createSerializedStore({
 
   function stateFileMatches(nextDigest) {
     if (lastStateDigest !== nextDigest) return false;
+    const resolved = accessPath(stateFile);
+    if (statMatchesLastCommit(resolved)) return true;
     try {
-      return digest(fs.readFileSync(accessPath(stateFile))) === nextDigest;
+      return digest(fs.readFileSync(resolved)) === nextDigest;
     } catch {
       return false;
     }
   }
 
+  function serializeMessageCached(m) {
+    if (!m || typeof m !== 'object' || Array.isArray(m) || m.streaming === true || typeof m.toJSON === 'function') {
+      const json = scrubWorkerRunTokens(JSON.stringify(m));
+      return { json, token: null };
+    }
+    const cached = msgJsonCache.get(m);
+    const keys = Object.keys(m);
+    if (cached && cached.keys.length === keys.length) {
+      let same = true;
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i];
+        if (k !== cached.keys[i]) { same = false; break; }
+        const v = m[k];
+        if (v !== cached.vals[i]) { same = false; break; }
+        if (Array.isArray(v)) {
+          if (v.length !== cached.arrLens[i] || (v.length > 0 && v[v.length - 1] !== cached.arrTails[i])) {
+            same = false;
+            break;
+          }
+        }
+      }
+      if (same) return { json: cached.json, token: cached.token };
+    }
+    const vals = new Array(keys.length);
+    const arrLens = new Array(keys.length);
+    const arrTails = new Array(keys.length);
+    for (let i = 0; i < keys.length; i += 1) {
+      const v = m[keys[i]];
+      vals[i] = v;
+      if (Array.isArray(v)) {
+        arrLens[i] = v.length;
+        arrTails[i] = v.length > 0 ? v[v.length - 1] : null;
+      } else {
+        arrLens[i] = -1;
+        arrTails[i] = null;
+      }
+    }
+    const json = scrubWorkerRunTokens(JSON.stringify(m));
+    const token = Symbol();
+    msgJsonCache.set(m, { keys, vals, arrLens, arrTails, json, token });
+    return { json, token };
+  }
+
   function serializeLeadHistory(lead) {
     const list = Array.isArray(lead?.messages) ? lead.messages : [];
     const workerLogs = {};
+    const workerLogRefs = [];
     if (Array.isArray(lead?.workers)) {
       for (const w of lead.workers) {
         if (w && typeof w === 'object' && w.id && Array.isArray(w.logs) && w.logs.length > 0) {
           workerLogs[w.id] = w.logs;
+          workerLogRefs.push(w.id, w.logs, w.logs.length, w.logs[w.logs.length - 1]);
         }
       }
     }
-    const historyObj = Object.keys(workerLogs).length
-      ? { historyFormat: HISTORY_FORMAT, leadId: lead.id, messages: list, workerLogs }
-      : { historyFormat: HISTORY_FORMAT, leadId: lead.id, messages: list };
-    const serialized = scrubWorkerRunTokens(JSON.stringify(historyObj, null, 2));
-    return { leadId: lead.id, serialized, digest: digest(serialized) };
+    const prev = leadHistoryMemo.get(lead.id);
+    let canReuseDigest = Boolean(
+      prev
+      && prev.msgCount === list.length
+      && prev.workerLogRefs.length === workerLogRefs.length
+      && historyDigests.get(lead.id) === prev.digest
+    );
+    if (canReuseDigest) {
+      for (let i = 0; i < workerLogRefs.length; i += 1) {
+        if (workerLogRefs[i] !== prev.workerLogRefs[i]) { canReuseDigest = false; break; }
+      }
+    }
+    const msgJsons = new Array(list.length);
+    const msgTokens = new Array(list.length);
+    for (let i = 0; i < list.length; i += 1) {
+      const res = serializeMessageCached(list[i]);
+      msgJsons[i] = res.json;
+      msgTokens[i] = res.token;
+      if (canReuseDigest && (res.token === null || res.token !== prev.msgTokens[i])) {
+        canReuseDigest = false;
+      }
+    }
+    if (canReuseDigest) {
+      return { leadId: lead.id, serialized: null, digest: prev.digest };
+    }
+    const hasWorkerLogs = workerLogRefs.length > 0;
+    const prefix = `{"historyFormat":${JSON.stringify(HISTORY_FORMAT)},"leadId":${JSON.stringify(lead.id)},"messages":[`;
+    const suffix = hasWorkerLogs
+      ? `],"workerLogs":${scrubWorkerRunTokens(JSON.stringify(workerLogs))}}`
+      : `]}`;
+    const serialized = `${prefix}${msgJsons.join(',')}${suffix}`;
+    const nextDigest = digest(serialized);
+    leadHistoryMemo.set(lead.id, { msgCount: list.length, msgTokens, workerLogRefs, digest: nextDigest });
+    return { leadId: lead.id, serialized, digest: nextDigest };
   }
 
-  function prepareState(data) {
+  function prepareState(data, { touchedLeadIds = null } = {}) {
     const split = Array.isArray(data?.leads)
       && data.leads.some((lead) => lead && typeof lead.id === 'string' && Array.isArray(lead.messages));
     if (!split && data?.historyFormat !== HISTORY_FORMAT) {
-      const serialized = scrubWorkerRunTokens(JSON.stringify(data, null, 2));
+      const serialized = scrubWorkerRunTokens(JSON.stringify(data));
       return { serialized, stateDigest: digest(serialized), histories: [] };
     }
+    const touched = touchedLeadIds === null
+      ? null
+      : (touchedLeadIds instanceof Set ? touchedLeadIds : new Set(touchedLeadIds));
     const histories = [];
     const compact = { ...data, historyFormat: HISTORY_FORMAT,
       leads: (data.leads || []).map((lead) => {
         if (!lead || typeof lead !== 'object') return lead;
-        histories.push(serializeLeadHistory(lead));
+        if (touched === null || touched.has(lead.id) || !historyDigests.has(lead.id)) {
+          histories.push(serializeLeadHistory(lead));
+        }
         const { messages, ...rest } = lead;
         if (Array.isArray(rest.workers)) {
           rest.workers = rest.workers.map((w) => {
@@ -186,7 +392,7 @@ export function createSerializedStore({
         }
         return rest;
       }) };
-    const serialized = scrubWorkerRunTokens(JSON.stringify(compact, null, 2));
+    const serialized = scrubWorkerRunTokens(JSON.stringify(compact));
     return { serialized, stateDigest: digest(serialized), histories };
   }
 
@@ -208,12 +414,33 @@ export function createSerializedStore({
         }
         throw err;
       }
-      const parsed = parseStrictJson(Buffer.from(raw));
-      if (!parsed.ok || !isValidStateObject(parsed.parsed) || !Array.isArray(parsed.parsed.messages)) {
-        throw new Error(`Invalid split lead history for ${lead.id}`);
+      let history = parseHistory(raw);
+      let damaged = null;
+      if (!history) {
+        // One unreadable history (for example zero bytes left by a power loss during a save) must not stop
+        // the hub for every lead. Its bytes are kept under a new name; the previous copy is used when valid.
+        const setAside = setAsideDamagedHistory(file);
+        let previous = null;
+        try { previous = parseHistory(fs.readFileSync(accessPath(previousHistoryPath(file)), 'utf8')); } catch {}
+        damaged = { setAside, restored: Boolean(previous) };
+        history = previous || { messages: [] };
+        health.historyRecoveries = [...(health.historyRecoveries || []),
+          { leadId: lead.id, setAside, restoredFromPrevious: Boolean(previous), at: new Date().toISOString() }].slice(-20);
+        health.lastError = `Recovered unreadable lead history for ${lead.id} (kept as ${setAside})`;
       }
-      lead.messages = parsed.parsed.messages;
-      const savedWorkerLogs = parsed.parsed.workerLogs && typeof parsed.parsed.workerLogs === 'object' ? parsed.parsed.workerLogs : null;
+      lead.messages = history.messages;
+      if (damaged) {
+        lead.messages.push({
+          id: `m_${crypto.randomBytes(4).toString('hex')}`,
+          role: 'system',
+          kind: 'history_recovered',
+          at: new Date().toISOString(),
+          text: damaged.restored
+            ? `This lead's saved conversation could not be read after the computer stopped unexpectedly. The previous saved copy was restored, so the last messages before the stop may be missing. The unreadable file was kept as ${damaged.setAside}.`
+            : `This lead's saved conversation could not be read after the computer stopped unexpectedly, and no earlier copy was available, so the conversation shown here starts again. The lead keeps its settings and workers. The unreadable file was kept as ${damaged.setAside}.`,
+        });
+      }
+      const savedWorkerLogs = history.workerLogs && typeof history.workerLogs === 'object' ? history.workerLogs : null;
       if (Array.isArray(lead.workers)) {
         for (const w of lead.workers) {
           if (w && typeof w === 'object' && !Array.isArray(w.logs)) {
@@ -221,7 +448,8 @@ export function createSerializedStore({
           }
         }
       }
-      historyDigests.set(lead.id, digest(raw));
+      if (damaged) historyDigests.delete(lead.id);
+      else historyDigests.set(lead.id, digest(raw));
     }
     return state;
   }
@@ -288,43 +516,103 @@ export function createSerializedStore({
   function writeBackupIfExistingValidSync() {
     if (preserveLegacyBackup) return false;
     const resolvedStatePath = accessPath(stateFile);
-    let existingRaw;
-    try {
-      existingRaw = fs.readFileSync(resolvedStatePath);
-    } catch (err) {
-      if (err.code === 'ENOENT' && !fs.lstatSync(resolvedStatePath, { throwIfNoEntry: false })) return false;
-      throw err;
-    }
-    const check = parseStrictJson(existingRaw);
-    if (!check.ok || !validateState(check.parsed)) return false;
-
     const bakTmp = `${backupFile}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
+    const resolvedBakTmp = accessPath(bakTmp);
+    const resolvedBak = accessPath(backupFile);
+
+    let backupContents = null;
+    if (statMatchesLastCommit(resolvedStatePath) && lastCommittedSerialized !== null) {
+      if (process.platform !== 'win32' && lastCommittedStat.size >= HARDLINK_BACKUP_MIN_BYTES) {
+        let linked = false;
+        try {
+          fs.linkSync(resolvedStatePath, resolvedBakTmp);
+          linked = true;
+          for (let attempt = 0; ; attempt++) {
+            const wait = replaceOrWait(resolvedBakTmp, resolvedBak, attempt);
+            if (!wait) break;
+            Atomics.wait(syncWait, 0, 0, wait);
+          }
+          try { ensurePrivateModeSync(resolvedBak, 0o600); } catch {}
+          health.backupCount += 1;
+          return true;
+        } catch (err) {
+          if (linked) try { fs.unlinkSync(resolvedBakTmp); } catch {}
+          if (!['EXDEV', 'EPERM', 'EMLINK', 'ENOSYS', 'EOPNOTSUPP'].includes(err?.code)) throw err;
+        }
+      }
+      backupContents = lastCommittedSerialized;
+    } else {
+      let existingRaw;
+      try {
+        existingRaw = fs.readFileSync(resolvedStatePath);
+      } catch (err) {
+        if (err.code === 'ENOENT' && !fs.lstatSync(resolvedStatePath, { throwIfNoEntry: false })) return false;
+        throw err;
+      }
+      const check = parseStrictJson(existingRaw);
+      if (!check.ok || !validateState(check.parsed)) return false;
+      backupContents = scrubWorkerRunTokens(existingRaw.toString('utf8'));
+    }
+
     let bfd = null;
     try {
-      bfd = fs.openSync(accessPath(bakTmp), 'w', 0o600);
-      fs.writeFileSync(bfd, scrubWorkerRunTokens(existingRaw.toString('utf8')), 'utf8');
-      fs.fsyncSync(bfd);
+      bfd = fs.openSync(resolvedBakTmp, 'w', 0o600);
+      fs.writeFileSync(bfd, backupContents, 'utf8');
       fs.closeSync(bfd);
       bfd = null;
-      try { fs.chmodSync(accessPath(bakTmp), 0o600); } catch {}
+      try { ensurePrivateModeSync(resolvedBakTmp, 0o600); } catch {}
       for (let attempt = 0; ; attempt++) {
-        const wait = replaceOrWait(accessPath(bakTmp), accessPath(backupFile), attempt);
+        const wait = replaceOrWait(resolvedBakTmp, resolvedBak, attempt);
         if (!wait) break;
         Atomics.wait(syncWait, 0, 0, wait);
       }
-      try { fs.chmodSync(accessPath(backupFile), 0o600); } catch {}
+      try { ensurePrivateModeSync(resolvedBak, 0o600); } catch {}
       health.backupCount += 1;
       return true;
     } catch (err) {
       if (bfd !== null) {
         try { fs.closeSync(bfd); } catch {}
       }
-      try { fs.unlinkSync(accessPath(bakTmp)); } catch {}
+      try { fs.unlinkSync(resolvedBakTmp); } catch {}
       throw err;
     }
   }
 
+  // A hub that is stopped in the middle of a save leaves its temp file behind, and nothing ever
+  // picked those up: they stayed in the state folder for good, each a full copy of the state. At
+  // start, the temp files of processes that no longer exist are moved into one side folder. They
+  // are moved, never deleted, so a person can still inspect them.
+  const ORPHAN_TEMP_MIN_AGE_MS = 10 * 60 * 1000;
+  function setAsideOrphanedTempFiles() {
+    const moved = [];
+    let names;
+    try { names = fs.readdirSync(accessPath(dir)); } catch { return moved; }
+    const escaped = stateFilename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const tempRe = new RegExp(`^${escaped}(?:\\.bak)?\\.tmp\\.(\\d+)\\.[0-9a-f]+$`);
+    const sideDir = path.join(dir, 'orphaned-temp');
+    for (const name of names) {
+      const match = tempRe.exec(name);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      if (pid === process.pid) continue;
+      let alive = true;
+      try { process.kill(pid, 0); } catch (err) { alive = err?.code === 'EPERM'; }
+      if (alive) continue;
+      const from = path.join(dir, name);
+      try {
+        // lstat: a link with a temp-file name is never followed or moved.
+        const stat = fs.lstatSync(accessPath(from));
+        if (!stat.isFile() || Date.now() - stat.mtimeMs < ORPHAN_TEMP_MIN_AGE_MS) continue;
+        fs.mkdirSync(accessPath(sideDir), { recursive: true, mode: 0o700 });
+        fs.renameSync(accessPath(from), accessPath(path.join(sideDir, name)));
+        moved.push(name);
+      } catch { /* Leave a file that cannot be moved exactly where it is. */ }
+    }
+    return moved;
+  }
+
   function load(createFallback, validate) {
+    try { setAsideOrphanedTempFiles(); } catch { /* Housekeeping must never block a start. */ }
     const resolveFallback = () => (typeof createFallback === 'function' ? createFallback() : null);
     const hydrate = (candidate) => {
       const hasInlineHistory = Array.isArray(candidate?.leads)
@@ -474,8 +762,10 @@ export function createSerializedStore({
     };
   }
 
-  async function writeHistoryAtomic({ leadId, serialized, digest: nextDigest }, generation) {
-    if (historyDigests.get(leadId) === nextDigest) return;
+  async function writeHistoryAtomic({ leadId, serialized, digest: nextDigest }, generation, revision) {
+    const superseded = () => generation !== syncGeneration || directHistoryRevisions.get(leadId) > revision;
+    if (superseded()) return null;
+    if (historyDigests.get(leadId) === nextDigest || serialized === null) return null;
     await fsp.mkdir(accessPath(historyDir), { recursive: true, mode: 0o700 });
     const destination = historyPath(leadId);
     const tmp = `${destination}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
@@ -483,17 +773,24 @@ export function createSerializedStore({
     try {
       handle = await fsp.open(accessPath(tmp), 'w', 0o600);
       await handle.writeFile(serialized, 'utf8');
-      await handle.sync();
       await handle.close();
       handle = null;
-      if (generation !== syncGeneration) {
-        await fsp.unlink(accessPath(tmp));
-        return;
-      }
       try { await fsp.chmod(accessPath(tmp), 0o600); } catch {}
-      await fsp.rename(accessPath(tmp), accessPath(destination));
-      try { await fsp.chmod(accessPath(destination), 0o600); } catch {}
+      // Like the primary, publish without yielding between the final check,
+      // rename and digest update. A Windows retry must recheck ownership.
+      for (let attempt = 0; ; attempt++) {
+        if (superseded()) {
+          await fsp.unlink(accessPath(tmp));
+          return null;
+        }
+        if (attempt === 0) keepPreviousHistorySync(destination);
+        const wait = replaceOrWait(accessPath(tmp), accessPath(destination), attempt);
+        if (!wait) break;
+        await delay(wait);
+      }
+      scheduleAsyncFileSync(destination, accessPath);
       historyDigests.set(leadId, nextDigest);
+      return accessPath(destination);
     } catch (err) {
       if (handle) try { await handle.close(); } catch {}
       try { await fsp.unlink(accessPath(tmp)); } catch {}
@@ -502,7 +799,7 @@ export function createSerializedStore({
   }
 
   function writeHistoryAtomicSync({ leadId, serialized, digest: nextDigest }) {
-    if (historyDigests.get(leadId) === nextDigest) return;
+    if (historyDigests.get(leadId) === nextDigest || serialized === null) return null;
     fs.mkdirSync(accessPath(historyDir), { recursive: true, mode: 0o700 });
     const destination = historyPath(leadId);
     const tmp = `${destination}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
@@ -510,17 +807,19 @@ export function createSerializedStore({
     try {
       fd = fs.openSync(accessPath(tmp), 'w', 0o600);
       fs.writeFileSync(fd, serialized, 'utf8');
-      fs.fsyncSync(fd);
       fs.closeSync(fd);
       fd = null;
-      try { fs.chmodSync(accessPath(tmp), 0o600); } catch {}
+      try { ensurePrivateModeSync(accessPath(tmp), 0o600); } catch {}
+      keepPreviousHistorySync(destination);
       for (let attempt = 0; ; attempt++) {
         const wait = replaceOrWait(accessPath(tmp), accessPath(destination), attempt);
         if (!wait) break;
         Atomics.wait(syncWait, 0, 0, wait);
       }
-      try { fs.chmodSync(accessPath(destination), 0o600); } catch {}
+      scheduleAsyncFileSync(destination, accessPath);
+      try { ensurePrivateModeSync(accessPath(destination), 0o600); } catch {}
       historyDigests.set(leadId, nextDigest);
+      return accessPath(destination);
     } catch (err) {
       if (fd !== null) try { fs.closeSync(fd); } catch {}
       try { fs.unlinkSync(accessPath(tmp)); } catch {}
@@ -528,13 +827,16 @@ export function createSerializedStore({
     }
   }
 
-  async function atomicWriteFsync({ serialized, stateDigest, histories, generation }) {
+  async function atomicWriteFsync({ serialized, stateDigest, histories, generation, revision }) {
+    const writtenHistories = [];
     try {
       for (const history of histories) {
-        await writeHistoryAtomic(history, generation);
+        const writtenPath = await writeHistoryAtomic(history, generation, revision);
+        if (writtenPath) writtenHistories.push(writtenPath);
         if (generation !== syncGeneration) return;
       }
       if (stateFileMatches(stateDigest)) {
+        if (writtenHistories.length) scheduleDurabilitySync(writtenHistories);
         health.healthy = true;
         health.lastError = null;
         return;
@@ -552,7 +854,6 @@ export function createSerializedStore({
     try {
       handle = await fsp.open(accessPath(tmp), 'w', 0o600);
       await handle.writeFile(serialized, 'utf8');
-      await handle.sync();
       await handle.close();
       handle = null;
       try { await fsp.chmod(accessPath(tmp), 0o600); } catch {}
@@ -563,26 +864,47 @@ export function createSerializedStore({
       }
 
       // Prepare single previous-good backup only if existing stateFile is valid JSON.
-      let existingRaw = null;
       const resolvedStatePath = accessPath(stateFile);
-      try {
-        // A synchronous Windows admission can run between readFile's open and
-        // close callbacks. Close our own reader before yielding so it cannot
-        // deny that admission's rename while the main thread waits for it.
-        existingRaw = process.platform === 'win32' ? fs.readFileSync(resolvedStatePath) : await fsp.readFile(resolvedStatePath);
-      } catch (err) {
-        if (err.code !== 'ENOENT' || fs.lstatSync(resolvedStatePath, { throwIfNoEntry: false })) throw err;
-      }
-      if (existingRaw && !preserveLegacyBackup) {
-        const check = parseStrictJson(existingRaw);
-        if (check.ok && validateState(check.parsed)) {
+      if (!preserveLegacyBackup) {
+        if (statMatchesLastCommit(resolvedStatePath) && lastCommittedSerialized !== null) {
           bakTmp = `${backupFile}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
-          bakHandle = await fsp.open(accessPath(bakTmp), 'w', 0o600);
-          await bakHandle.writeFile(scrubWorkerRunTokens(existingRaw.toString('utf8')), 'utf8');
-          await bakHandle.sync();
-          await bakHandle.close();
-          bakHandle = null;
-          try { await fsp.chmod(accessPath(bakTmp), 0o600); } catch {}
+          let linked = false;
+          if (process.platform !== 'win32' && lastCommittedStat.size >= HARDLINK_BACKUP_MIN_BYTES) {
+            try {
+              await fsp.link(resolvedStatePath, accessPath(bakTmp));
+              linked = true;
+            } catch (err) {
+              if (!['EXDEV', 'EPERM', 'EMLINK', 'ENOSYS', 'EOPNOTSUPP'].includes(err?.code)) throw err;
+            }
+          }
+          if (!linked) {
+            bakHandle = await fsp.open(accessPath(bakTmp), 'w', 0o600);
+            await bakHandle.writeFile(lastCommittedSerialized, 'utf8');
+            await bakHandle.close();
+            bakHandle = null;
+            try { await fsp.chmod(accessPath(bakTmp), 0o600); } catch {}
+          }
+        } else {
+          let existingRaw = null;
+          try {
+            // A synchronous Windows admission can run between readFile's open and
+            // close callbacks. Close our own reader before yielding so it cannot
+            // deny that admission's rename while the main thread waits for it.
+            existingRaw = process.platform === 'win32' ? fs.readFileSync(resolvedStatePath) : await fsp.readFile(resolvedStatePath);
+          } catch (err) {
+            if (err.code !== 'ENOENT' || fs.lstatSync(resolvedStatePath, { throwIfNoEntry: false })) throw err;
+          }
+          if (existingRaw) {
+            const check = parseStrictJson(existingRaw);
+            if (check.ok && validateState(check.parsed)) {
+              bakTmp = `${backupFile}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
+              bakHandle = await fsp.open(accessPath(bakTmp), 'w', 0o600);
+              await bakHandle.writeFile(scrubWorkerRunTokens(existingRaw.toString('utf8')), 'utf8');
+              await bakHandle.close();
+              bakHandle = null;
+              try { await fsp.chmod(accessPath(bakTmp), 0o600); } catch {}
+            }
+          }
         }
       }
 
@@ -611,12 +933,9 @@ export function createSerializedStore({
         if (!wait) break;
         await delay(wait);
       }
-      if (process.platform !== 'win32') {
-        const parent = await fsp.open(accessPath(dir), 'r');
-        try { await parent.sync(); } finally { await parent.close(); }
-      }
       if (generation !== syncGeneration) return;
-      try { await fsp.chmod(accessPath(stateFile), 0o600); } catch {}
+      recordCommittedStat(serialized);
+      scheduleDurabilitySync([accessPath(stateFile), ...writtenHistories]);
       health.healthy = true;
       health.writeCount += 1;
       health.lastSavedAt = new Date().toISOString();
@@ -644,16 +963,28 @@ export function createSerializedStore({
   }
 
   async function drainWriteQueue() {
-    while (pendingSerialized !== null) {
-      const payload = pendingSerialized;
-      pendingSerialized = null;
-      await atomicWriteFsync(payload);
+    while (pendingSave !== null) {
+      const save = pendingSave;
+      pendingSave = null;
+      let payload;
+      try {
+        payload = save.snapshot ?? prepareState(save.liveState);
+      } catch (err) {
+        health.healthy = false;
+        health.lastError = err?.message || 'state serialization failed';
+        continue;
+      }
+      await atomicWriteFsync({ ...payload, generation: save.generation, revision: save.revision });
     }
   }
 
-  function enqueueSave(data) {
+  // Only the server's shared state can opt into reading the latest value at
+  // drain time. Other callers keep their immutable enqueue-time snapshot.
+  function enqueueSave(data, { deferSerialization = false } = {}) {
     try {
-      pendingSerialized = { ...prepareState(data), generation: syncGeneration };
+      pendingSave = deferSerialization
+        ? { liveState: data, generation: syncGeneration, revision: historyRevision }
+        : { snapshot: prepareState(data), generation: syncGeneration, revision: historyRevision };
     } catch (err) {
       health.healthy = false;
       health.lastError = err?.message || 'state serialization failed';
@@ -672,14 +1003,14 @@ export function createSerializedStore({
         drainResolve = null;
         drainPromise = null;
         done?.();
-        if (pendingSerialized !== null) scheduleDrain();
+        if (pendingSave !== null) scheduleDrain();
       }
     }, ENQUEUE_COALESCE_MS);
   }
 
-  function saveSync(data) {
+  function saveSync(data, options = {}) {
     syncGeneration += 1;
-    pendingSerialized = null;
+    pendingSave = null;
     if (drainTimer) {
       clearTimeout(drainTimer);
       drainTimer = null;
@@ -691,19 +1022,23 @@ export function createSerializedStore({
     let fd = null;
     let committed = false;
     try {
-      const { serialized, stateDigest, histories } = prepareState(data);
-      for (const history of histories) writeHistoryAtomicSync(history);
+      const { serialized, stateDigest, histories } = prepareState(data, options);
+      const writtenHistories = [];
+      for (const history of histories) {
+        const writtenPath = writeHistoryAtomicSync(history);
+        if (writtenPath) writtenHistories.push(writtenPath);
+      }
       if (stateFileMatches(stateDigest)) {
+        if (writtenHistories.length) scheduleDurabilitySync(writtenHistories);
         health.healthy = true;
         health.lastError = null;
         return true;
       }
       fd = fs.openSync(accessPath(tmp), 'w', 0o600);
       fs.writeFileSync(fd, serialized, 'utf8');
-      fs.fsyncSync(fd);
       fs.closeSync(fd);
       fd = null;
-      try { fs.chmodSync(accessPath(tmp), 0o600); } catch {}
+      try { ensurePrivateModeSync(accessPath(tmp), 0o600); } catch {}
       writeBackupIfExistingValidSync();
       for (let attempt = 0; ; attempt++) {
         const wait = replaceOrWait(accessPath(tmp), accessPath(stateFile), attempt);
@@ -711,11 +1046,9 @@ export function createSerializedStore({
         Atomics.wait(syncWait, 0, 0, wait);
       }
       committed = true;
-      if (process.platform !== 'win32') {
-        const parent = fs.openSync(accessPath(dir), 'r');
-        try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
-      }
-      try { fs.chmodSync(accessPath(stateFile), 0o600); } catch {}
+      try { ensurePrivateModeSync(accessPath(stateFile), 0o600); } catch {}
+      recordCommittedStat(serialized);
+      scheduleDurabilitySync([accessPath(stateFile), ...writtenHistories]);
       health.healthy = true;
       health.writeCount += 1;
       health.lastSavedAt = new Date().toISOString();
@@ -784,12 +1117,13 @@ export function createSerializedStore({
     }
     let flushingAudit;
     do {
-      if (!drainPromise && pendingSerialized !== null) {
+      if (!drainPromise && pendingSave !== null) {
         drainPromise = drainWriteQueue().finally(() => { drainPromise = null; });
       }
       flushingAudit = auditChain;
       await Promise.all([drainPromise, flushingAudit]);
-    } while (drainPromise || pendingSerialized !== null || flushingAudit !== auditChain);
+    } while (drainPromise || pendingSave !== null || flushingAudit !== auditChain);
+    await drainDurabilitySyncNow();
   }
 
   function readRecentEvents(limit = 50, { includeRotated = false } = {}) {
@@ -844,7 +1178,9 @@ export function createSerializedStore({
   function saveLeadHistorySync(lead) {
     if (!lead || typeof lead.id !== 'string' || !lead.id.trim()) return false;
     try {
-      writeHistoryAtomicSync(serializeLeadHistory(lead));
+      const writtenPath = writeHistoryAtomicSync(serializeLeadHistory(lead));
+      if (writtenPath) scheduleDurabilitySync([writtenPath]);
+      directHistoryRevisions.set(lead.id, ++historyRevision);
       return true;
     } catch (err) {
       health.lastError = err?.message || 'lead history save failed';

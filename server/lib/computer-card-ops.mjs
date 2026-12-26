@@ -18,7 +18,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { computerRuntimeDir } from '../../bin/computer-command.mjs';
 import { readCardRequestMeta } from './computer-card-viewer.mjs';
-import { probeComputerMicroVmHost, normalizeComputerCardIsolation } from './computer-card-microvm.mjs';
+import { probeComputerMicroVmHost, normalizeComputerCardIsolation, ensureOpenMicroVmCard } from './computer-card-microvm.mjs';
 
 const execFileAsync = promisify(execFile);
 const CARD_ID_RE = /^[a-f0-9]{32}$/;
@@ -191,6 +191,13 @@ export function createComputerCardOps({
     if (!cardId) {
       throw Object.assign(new Error('Could not prepare the Computer card on this hub.'), { code: 'prepare_failed', status: 500 });
     }
+    if (chosen.backend === 'microvm' && execFileImpl === execFileAsync && env?.TEHARNESS_COMPUTER_EAGER_OPEN !== '0'
+        && (!process.env.NODE_TEST_CONTEXT || env?.TEHARNESS_COMPUTER_EAGER_OPEN === '1')) {
+      const cardDir = computerRuntimeDir(cardId, { env: childEnv });
+      if (fs.existsSync(path.join(cardDir, 'request.json'))) {
+        void ensureOpenMicroVmCard({ sessionId: cardId, stateDir, env: childEnv }).catch(() => {});
+      }
+    }
     return { ok: true, cardId, url: cleanUrl, mode: 'browser', backend: chosen.backend, workspaceId: wsName(workspaceId), directive: `[TEHarness computer: ${cardId}]` };
   }
 
@@ -199,11 +206,21 @@ export function createComputerCardOps({
     if (!cleanUrl) {
       throw Object.assign(new Error('Provide a valid HTTPS URL without embedded credentials.'), { code: 'invalid_url', status: 400 });
     }
-    const chosen = selectCardBackend({ computerCardIsolation, preferMicroVm });
+    let srcMeta = null;
+    if (fromCard) {
+      srcMeta = assertWorkspaceCard(fromCard, workspaceId);
+    }
+    const requestedPolicy = normalizeComputerCardIsolation(computerCardIsolation, 'auto');
+    const inheritHostIsolated = Boolean(
+      srcMeta && requestedPolicy === 'auto' && (srcMeta.backend || 'host-isolated') === 'host-isolated',
+    );
+    const chosen = selectCardBackend({
+      computerCardIsolation: inheritHostIsolated ? 'host-isolated' : computerCardIsolation,
+      preferMicroVm: inheritHostIsolated ? false : preferMicroVm,
+    });
     const args = [hostPy, 'prepare', cleanUrl, '--form', '--backend', chosen.backend];
     if (stateDir) args.push('--state-dir', stateDir);
     if (fromCard) {
-      assertWorkspaceCard(fromCard, workspaceId);
       args.push('--from-card', fromCard);
     }
     const childEnv = { ...env, TEHARNESS_WORKSPACE_ID: wsName(workspaceId), ...(stateDir ? { TEHARNESS_STATE_DIR: stateDir } : {}) };
@@ -272,7 +289,36 @@ export function createComputerCardOps({
     const reply = await callForm(cardId, { action: 'screenshot', path: outPath });
     let sizeBytes = 0;
     try { sizeBytes = fs.statSync(outPath).size; } catch {}
-    return { ok: Boolean(reply?.ok !== false), cardId, path: outPath, sizeBytes, ...reply };
+    if (sizeBytes === 0 && reply?.ok !== false && typeof reply?.base64 === 'string' && reply.base64) {
+      const buf = Buffer.from(reply.base64, 'base64');
+      fs.writeFileSync(outPath, buf, { mode: 0o600 });
+      sizeBytes = buf.length;
+    }
+    const { base64: _b64, ...rest } = (reply && typeof reply === 'object') ? reply : {};
+    return { ok: Boolean(reply?.ok !== false), cardId, path: outPath, sizeBytes, ...rest };
+  }
+
+  async function pdfFormCard({ cardId, workspaceId, displayHeaderFooter = true, printBackground = true, landscape = false } = {}) {
+    assertWorkspaceCard(cardId, workspaceId);
+    const reply = await callForm(cardId, {
+      action: 'pdf',
+      displayHeaderFooter: displayHeaderFooter !== false,
+      printBackground: printBackground !== false,
+      landscape: Boolean(landscape),
+    }, { timeoutMs: 45_000 });
+    if (!reply || reply.ok === false || typeof reply.base64 !== 'string' || !reply.base64) {
+      return { ok: false, cardId, error: reply?.error || 'pdf_failed', message: reply?.message || 'PDF capture failed.' };
+    }
+    const buf = Buffer.from(reply.base64, 'base64');
+    if (buf.length < 5 || !buf.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
+      return { ok: false, cardId, error: 'invalid_pdf_output', message: 'Browser did not return a valid PDF document.' };
+    }
+    const dir = path.join(os.tmpdir(), 'teharness-card-pdfs');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const outPath = path.join(dir, `card-${cardId}-${crypto.randomBytes(6).toString('hex')}.pdf`);
+    fs.writeFileSync(outPath, buf, { mode: 0o600 });
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    return { ok: true, cardId, path: outPath, sizeBytes: buf.length, sha256, mime: 'application/pdf' };
   }
 
   async function closeCard({ cardId, workspaceId } = {}) {
@@ -299,9 +345,13 @@ export function createComputerCardOps({
         },
       };
     }
-    const cards = (Array.isArray(trackedCards) ? trackedCards : []).map((entry) => {
+    const seen = new Set();
+    const cards = [];
+    for (const entry of (Array.isArray(trackedCards) ? trackedCards : [])) {
+      if (!entry?.cardId || seen.has(entry.cardId)) continue;
+      seen.add(entry.cardId);
       const meta = readCardRequestMeta(entry.cardId, { env });
-      return {
+      cards.push({
         cardId: entry.cardId,
         url: meta?.url || entry.url || null,
         mode: entry.mode || (meta?.form ? 'form' : (meta?.assisted ? 'sign-in' : 'browser')),
@@ -310,8 +360,37 @@ export function createComputerCardOps({
         closed: Boolean(meta?.closed),
         formOpen: Boolean(meta?.formOpen),
         signInOpen: Boolean(meta?.signInOpen),
-      };
-    });
+      });
+    }
+    const targetWs = wsName(workspaceId);
+    try {
+      const runtimeRoot = path.dirname(computerRuntimeDir('0'.repeat(32), { env }));
+      if (fs.existsSync(runtimeRoot)) {
+        for (const name of fs.readdirSync(runtimeRoot)) {
+          if (!CARD_ID_RE.test(name) || seen.has(name)) continue;
+          const meta = readCardRequestMeta(name, { env });
+          if (!meta || meta.closed || !meta.ready) continue;
+          if (wsName(meta.workspace) !== targetWs) continue;
+          const dir = path.join(runtimeRoot, name);
+          const hasLiveSocket = Boolean(meta.formOpen || meta.signInOpen || fs.existsSync(path.join(dir, 'rfb')));
+          if (!hasLiveSocket) continue;
+          if (fs.existsSync(path.join(dir, 'browser-exited'))) continue;
+          seen.add(name);
+          cards.push({
+            cardId: name,
+            url: meta.url || null,
+            mode: meta.form ? 'form' : (meta.assisted ? 'sign-in' : 'browser'),
+            backend: meta.backend || 'host-isolated',
+            ready: Boolean(meta.ready),
+            closed: false,
+            formOpen: Boolean(meta.formOpen),
+            signInOpen: Boolean(meta.signInOpen),
+          });
+        }
+      }
+    } catch {
+      // Best-effort live workspace card discovery.
+    }
     return { ok: true, cards };
   }
 
@@ -325,6 +404,7 @@ export function createComputerCardOps({
     fillFormCard,
     navigateFormCard,
     screenshotFormCard,
+    pdfFormCard,
     closeCard,
     cardStatus,
   });

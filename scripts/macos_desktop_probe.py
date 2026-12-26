@@ -85,17 +85,18 @@ def qualify_browser_launch(cli, url, env, work, artifacts, run, wait_for, stage,
     if not github_hosted_mac():
         raise RuntimeError("Desktop launches require a disposable GitHub-hosted macOS runner")
     opener = artifacts / "opener.jsonl"
+    # The hub is on this computer, as after a plain `teharness app`: the browser opens the hub's own page.
     launch_env = {**env, "HOME": str(Path.home()), "TEHARNESS_LAUNCH_RECEIPT": str(opener),
                   "TEHARNESS_APP": "chromium" if chromium else "browser",
                   "NODE_OPTIONS": "--require=" + json.dumps(str(Path(__file__).with_name("macos-browser-requests.cjs")))}
-    run([cli, "app", "--url", url], launch_env, work, artifacts / "app-launch.log", timeout=25)
+    run([cli, "app", "--port", url.rsplit(":", 1)[1]], launch_env, work, artifacts / "app-launch.log", timeout=25)
     launches = [json.loads(line) for line in opener.read_text().splitlines()]
     starts = [event for event in launches if event["event"] == "start"]
     expected_mode = "app-window" if chromium else "url"
     if len(starts) != 1 or starts[0]["mode"] != expected_mode:
         raise RuntimeError(f"Expected exactly one {expected_mode} launch, observed {starts}")
     traffic = artifacts / "browser-requests.jsonl"
-    required = {"/", "/app.js", "/api/state", "/api/events"}
+    required = {"/", "/window.js", "/vt-screen.mjs", "the TUI"}
 
     def opened():
         browsers = {}
@@ -105,7 +106,7 @@ def qualify_browser_launch(cli, url, env, work, artifacts, run, wait_for, stage,
                 browsers.setdefault(event["browser"], set()).add(event["path"])
         return next((name for name, paths in browsers.items() if paths >= required), None)
 
-    browser = wait_for(opened, "browser navigation, module load, state fetch and live stream", seconds=50)
+    browser = wait_for(opened, "browser navigation, module load and the window's TUI", seconds=50)
     if chromium and browser not in {"Chromium", "Edge"}:
         raise RuntimeError(f"Requested Chromium but observed {browser}")
     (artifacts / "launch-services.json").write_text(json.dumps({

@@ -135,10 +135,10 @@ export function createTerminalInput({ onChunk = () => {}, onClick = () => {}, on
         const m = /^\x1b\[<(\d+);(\d{1,5});(\d{1,5})([Mm])$/.exec(sequence);
         if (m) {
           const btn = Number(m[1]), col = Number(m[2]), row = Number(m[3]), base = btn & ~28;
-          if (btn === 0 || btn === 32) {
-            const phase = m[4] === 'm' ? 'up' : btn === 32 ? 'move' : 'down';
-            const handled = onPointer?.(phase, col, row);
-            if (!handled && phase === 'down') onClick(col, row);
+          if (base === 0 || base === 32 || (m[4] === 'm' && base === 3)) {
+            const phase = m[4] === 'm' ? 'up' : base === 32 ? 'move' : 'down';
+            const handled = onPointer?.(phase, col, row, btn);
+            if (!handled && phase === 'down' && btn === 0) onClick(col, row);
           }
           if (m[4] === 'M' && (base === 64 || base === 65)) emit(undefined, { name: base === 64 ? 'scroll-up' : 'scroll-down', sequence });
         }

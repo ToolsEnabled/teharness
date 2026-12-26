@@ -11,7 +11,6 @@ import test from 'node:test';
 import { createStateStreamReader, openStateStream } from '../web/state-stream.js';
 import { launchCapacity, preferredLaunchComputerId } from '../web/launch-capacity.js';
 import { allConnectedComputers } from '../web/workspaces.js';
-import { bindFleetPanel } from '../web/fleet-panel.js';
 import { createHarnessServer } from '../server/teharness-server.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -193,66 +192,6 @@ test('launchCapacity and preferredLaunchComputerId share conservative admission 
   assert.equal(desk.resources.cpuBusyPercent, 79.9);
 });
 
-test('bindFleetPanel syncFra sends CSRF header and displays HTTP failures cleanly', async () => {
-  const prevDoc = globalThis.document;
-  const prevFetch = globalThis.fetch;
-  const makeEl = (tag) => ({
-    tag,
-    attrs: {},
-    children: [],
-    listeners: {},
-    textContent: '',
-    disabled: false,
-    setAttribute(k, v) { this.attrs[k] = v; },
-    addEventListener(ev, fn) { this.listeners[ev] = fn; },
-    replaceChildren() { this.children = []; },
-    appendChild(c) { this.children.push(c); return c; },
-    append(...xs) { for (const x of xs) this.appendChild(x); },
-  });
-  const elements = {
-    'btn-fleet-hub': makeEl('button'),
-    'fleet-backdrop': makeEl('div'),
-    'fleet-close': makeEl('button'),
-    'fleet-refresh': makeEl('button'),
-    'fleet-sync-fra': makeEl('button'),
-    'fleet-status-summary': makeEl('div'),
-    'fleet-computers-list': makeEl('div'),
-    'fleet-contracts-list': makeEl('div'),
-  };
-  const seenRequests = [];
-
-  globalThis.document = {
-    cookie: 'teharness_csrf=tok%2F123',
-    getElementById: (id) => elements[id] || null,
-    createElement: makeEl,
-  };
-  globalThis.fetch = async (url, opts) => {
-    seenRequests.push({ url, opts });
-    return {
-      ok: false,
-      status: 503,
-      json: async () => ({ ok: false, error: 'fleet_busy', message: 'Fleet hub restarting' }),
-    };
-  };
-
-  try {
-    bindFleetPanel({ openDialog: () => {}, closeDialog: () => {} });
-    elements['fleet-sync-fra'].listeners.click();
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(seenRequests.length, 1);
-    assert.equal(seenRequests[0].url, '/api/fleet');
-    assert.equal(seenRequests[0].opts.headers['x-teharness-csrf'], 'tok/123');
-    assert.equal(elements['fleet-sync-fra'].disabled, false);
-    assert.ok(
-      elements['fleet-status-summary'].children.some((c) => String(c.textContent).includes('Fleet hub restarting')),
-      'syncFra failure must surface error message in statusBox',
-    );
-  } finally {
-    globalThis.document = prevDoc;
-    globalThis.fetch = prevFetch;
-  }
-});
-
 test('TUI Offload view at 120x34 does not truncate 100% wakeRate or -515.5K savings, and Settings aligns Auto compute', async () => {
   const state = {
     version: '0.1.0',
@@ -358,16 +297,8 @@ test('TUI System view allows typing /doctor clear without letter l hijacking int
   }
 });
 
-test('web/app.js and tui/teharness-tui.mjs contain required reliability guards and preserve D171 Hero byte parity', () => {
-  const appSrc = fs.readFileSync(path.join(ROOT, 'web/app.js'), 'utf8');
+test('tui/teharness-tui.mjs contains required reliability guards and preserves D171 Hero byte parity', () => {
   const tuiSrc = fs.readFileSync(path.join(ROOT, 'tui/teharness-tui.mjs'), 'utf8');
-
-  assert.doesNotMatch(appSrc, /applyIncomingState\(next\);\s*\}\s*catch\s*\{\s*\}/, 'web/app.js must not silently swallow applyIncomingState errors');
-  assert.match(appSrc, /console\.error\('\[TEHarness UI\] applyIncomingState failed:'/);
-  assert.match(appSrc, /function isUiBusyForReload\(\)/);
-  assert.match(appSrc, /function scheduleDeferredUiReload\(/);
-  assert.match(appSrc, /DEFAULT_API_TIMEOUT_MS/);
-  assert.match(appSrc, /onConnectionChange:/);
 
   assert.match(tuiSrc, /SSE_CONNECT_TIMEOUT_MS/);
   assert.match(tuiSrc, /SSE_INACTIVITY_TIMEOUT_MS/);
@@ -375,11 +306,11 @@ test('web/app.js and tui/teharness-tui.mjs contain required reliability guards a
   assert.match(tuiSrc, /sinceInstance/);
   assert.match(tuiSrc, /DEFAULT_API_TIMEOUT_MS/);
 
-  // D171 Hero regions must match BASE (20261204T204920Z) byte-for-byte
+  // Hero banner animation-box regions stay strictly locked (amended 2026-12-20: Hero page outside the animation box is unlocked)
   const regions = [
     ['quorum glyph', /^\/\/ 4x4 Quorum Glyph/, /^function quorumGlyph\(/, 'c7ddd8e9bbed96dc5704f134802abb48ad2445bdbc40602ae5953795954733d8'],
     ['collective field', /^\/\/ Braille Collective Wave-Interference Field/, /^function renderBrailleCollectiveField\(/, '43fd86eba8a0506f6c35e2d2559ebc914dcf13da714038d43f43e01ebfaad9d7'],
-    ['hero view', /^function renderHeroNarrowMark\(/, /^function renderHeroView\(/, '105d9dfc79ca4b42b839af843e703e6c59880a2b9c87a47f008ba7f18e8bf732'],
+    ['hero banner box', /^function renderHeroNarrowMark\(/, /^function renderHeroBannerBox\(/, 'e6a6ebdedf5f87c2fb7290c14c3094803bdf57a09fe6bb117d5c35c10c32e556'],
     ['hero animation', /^let heroAnimTimer = null;/, /^function syncHeroTimer\(/, 'db6cbd05a5cdd1c79b21327187370e1e4401fef318470c9e28a7daa04e7d82b5'],
   ];
   const lines = tuiSrc.split('\n');

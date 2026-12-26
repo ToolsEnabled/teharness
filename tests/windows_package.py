@@ -382,8 +382,8 @@ def main():
                                        "terminal hero did not render")
                         check_delayed_snapshot(exe, env, root, url)
                         if args.gui_suite:
-                            qa_env = dict(os.environ, TEHARNESS_URL=url)
-                            result = subprocess.run([str(location / "runtime/node.exe"), str(Path(__file__).with_name("verify_and_shoot_gui.mjs").resolve())],
+                            qa_env = dict(os.environ, TEHARNESS_URL=request(url + "/api/operator/login-code", {})["url"])
+                            result = subprocess.run([str(location / "runtime/node.exe"), str(Path(__file__).with_name("verify_window.mjs").resolve())],
                                                     env=qa_env, cwd=root, timeout=210)
                             result.check_returncode()
                         result = request(url + "/api/workspaces", {"action": "upsert", "id": "ws-native-proof",

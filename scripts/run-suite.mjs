@@ -20,6 +20,10 @@ if (process.platform !== 'win32') {
 // exercise the OS store pass their own policy and a fake or private store.
 process.env.TEVAULT_KEY_STORE ??= 'file';
 
+// Tests drive TEHarness's built-in Instance Manager view. Never open the machine's installed shared
+// Instance Manager (te-instance-manager pick) from a test terminal: it can start real GPUs.
+process.env.TEHARNESS_INSTANCE_MANAGER ??= 'builtin';
+
 // Each test file may start several real hubs and CLI processes. On busy
 // workstations those processes can starve one another's HTTP and turn timers.
 const files = process.argv.slice(2);

@@ -57,7 +57,7 @@ Direct standalone downloads (with `SHA256SUMS.txt`) are also available for **mac
 
 **TEHarness** gives you one fast, dependency-free local hub (`server/teharness-server.mjs`) paired with a native 24-bit **TEHarness Terminal UI** (`tui/teharness-tui.mjs`), synced in real time over SSE:
 
-- **Direct Multi-Lead Workspace Sidebar & Current-Gen Models:** Organize leads by real local or remote workspaces with instant filtering and exact Vendor + Model selectors covering **`Opus 5.5`**, **`Sonnet 5.5`**, **`Haiku 5.5`**, **`Fable 5.2`**, **`GPT-6.2 Sol`**, **`GPT-6.2 Astra`**, **`GPT-6.1 Sol`**, **`Gemini 4 Neon`**, **`Gemini 4 Carbon`**, **`Grok 4.7`**, and **`TECI 1`** — plus **Any OpenAI/Anthropic API Key** and **Any Custom CLI** (`models.json` customizable).
+- **Direct Multi-Lead Workspace Sidebar & Current-Gen Models:** Organize leads by real local or remote workspaces with instant filtering and exact Vendor + Model selectors. The list follows the vendors' own programs, so new Claude, GPT, Gemini and Grok models appear by themselves, next to **`TECI 1`** — plus **Any OpenAI/Anthropic API Key** and **Any Custom CLI** (`models.json` customizable).
 - **ONE Full-Height Side Chat:** Pop any second lead into a dedicated, full-height Side Chat (`Tab` or `Alt+V`) so you can steer two parallel leads side-by-side without losing context or tab-hopping.
 - **Rich Terminal Markdown, Live Tool-Call Traces & Queued-Message Editing:** Inspect streaming reasoning and tool executions cleanly in your terminal — rich Markdown tables and clickable links, `Ctrl+O` / `/trace` inline tool-call expansion, `Alt+C` / `/copy` OSC-52 clipboard copy across SSH, and `↑` inline editing of queued follow-up prompts while a lead is busy.
 - **Real Conversation Forking (`Alt+F` / `/fork`):** Fork any conversation at any point into Main or Side Chat (`/fork --side`) — including cross-vendor handoff to continue the exact same context on another provider.
@@ -78,6 +78,9 @@ Direct standalone downloads (with `SHA256SUMS.txt`) are also available for **mac
 ```bash
 # Launch the 24-bit Terminal UI (auto-starts or attaches local hub in live-cli mode)
 teharness
+
+# Open the same screen in a window of its own instead of a terminal
+teharness app
 
 # Launch the Terminal UI in safe preview sandbox mode (zero CLI quota spend)
 teharness --preview
@@ -175,14 +178,14 @@ TEHarness ships with an always-on, crash-safe **Autonomous Doctor** (`server/lib
 | `route-doctor` | **TELogins Route & Driver Watchdog** | Verifies Local TELogins CLI drivers (`claude`, `codex`, `antigravity`, `grok`), enforces current-generation strong model tiers, manages limit-aware cooldown circuit-breakers + automatic failover, and suppresses single-provider noise when another healthy provider exists. | Never reads/prints OAuth tokens or API keys; never mutates CLI login files; refuses legacy or worker-only models. |
 | `host-doctor` | **Runtime & Store Integrity Guard** | Checks crash-safe atomic store durability, host memory/CPU margins, and persists Doctor journal, stats, and cooldowns across restarts. | Never monitors, alerts on, moves, or deletes user disk space unless `storageOffloadEnabled` is explicitly turned ON; zero cloud/workstation dependencies. |
 
-- **Strong TELogins Model Tiers**: `claude-opus-5-5` (`xhigh`), `gpt-6.2-sol` (`xhigh`), `gemini-4-neon-xhigh`, and `grok-4.7` (`xhigh`) — legacy and worker-only models are rejected automatically with zero silent downgrades.
+- **Strong TELogins Model Tiers**: the newest leading model that each vendor offers, at `xhigh` — legacy and worker-only models are rejected automatically with zero silent downgrades.
 - **Control Surfaces**: `GET /api/doctor`, `POST /api/doctor/diagnose`, `POST /api/doctor/wake` (`{ escalate }`), `POST /api/doctor/policy`, `POST /api/doctor/clear-cooldowns`, CLI `teharness doctor [--diagnose] [--wake] [--escalate] [--provider <name>] [--clear-cooldowns] [--json]`, and TUI `/doctor` + `System` view (`Alt+5`).
 
 ---
 
 ## Keyboard Shortcuts
 
-In the web or terminal chat, type `/sign-in sign me in to Cloudflare` to name a site. If you’re already discussing the site, type `/sign-in sign me in`. Each command uses the conversation where you send it, including Side Chat.
+In the chat, type `/sign-in sign me in to Cloudflare` to name a site. If you’re already discussing the site, type `/sign-in sign me in`. Each command uses the conversation where you send it, including Side Chat.
 
 ### TEHarness Terminal UI (`teharness`)
 
@@ -191,11 +194,12 @@ In the web or terminal chat, type `/sign-in sign me in to Cloudflare` to name a 
 | `↑` / `↓` | Edit queued prompts or recall prompt history |
 | `Shift+↑` / `Shift+↓` | Walk the sidebar leads |
 | `Shift+←` / `Shift+→` | Walk the top tabs and the open Side Chat |
-| `Alt+←` / `Alt+→` | Step backward / forward through the hub's Fleet modes |
+| `Alt+←` / `Alt+→` | Select text in the message box, letter by letter from the cursor |
+| `Shift+Alt+←` / `Shift+Alt+→` | Step backward / forward through the hub's Fleet modes |
 | `Alt+↑` / `Alt+↓` | Raise or lower the focused lead's effort |
 | `/fleet 12f` | Set a hub-wide maximum of 12 Fleet agents (also configurable in Quota Saver / Offload settings via `Alt+4` or `Alt+O`). Use `/fleet auto` for dynamic `f(x)` sizing. |
 | `Alt+S` | Step the global TECI scheduler concurrency cap (`1n..256n`; `0n` when TECI API is off). Per-request TECI reasoning depth is set solely by `Low / Medium / High` effort. |
-| `Tab` | Pop out / toggle focus between Main Chat and Side Chat |
+| `Tab` / `Alt+W` | Pop out / toggle focus between Main Chat and Side Chat |
 | `Ctrl+B` / `Alt+B` / `Alt+L` | Toggle left workspace & leads sidebar |
 | `Alt+V` / `Ctrl+\` | Toggle full-height **Side Chat** |
 | `Ctrl+O` / `/trace` | Expand / collapse live tool-call & thinking trace |

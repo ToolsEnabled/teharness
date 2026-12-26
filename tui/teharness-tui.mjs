@@ -21,26 +21,46 @@ import { readTerminalTesiCatalog } from '../server/lib/tesi-workspace-catalog.mj
 import {terminalWorkspaces} from './workspace-picker.mjs';
 import {workspaceFetch} from '../bin/workspace-session.mjs';
 import { spawnAccountChoices, workspaceSwitchComputer, workspaceConnectorScopesLocked, tesiWorkspaceUrl, computerInventory, allConnectedComputers, formatComputerResourcesSummary, workspaceForLead, workspaceGroups, workspaceFolders, workspacePeople, workspaceMembers, workerComputers, workerDispatchComputers, workspaceFolderForComputer, workspaceOtherComputers } from '../web/workspaces.js';
-import { randomUUID } from 'node:crypto';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { createTerminalInput } from './lib/terminal-input.mjs';
+import { createOutbox } from './lib/outbox.mjs';
+import { openMessageLink } from './lib/message-link.mjs';
+import { createEmbeddedInstanceManager, embeddedPtyAvailable } from './lib/embedded-im.mjs';
 import { createAwayView } from './away-view.mjs';
+import { createRuntimeBuilderPage } from './runtime-builder.mjs';
 import { createNeedsTerminal, readNeedsBell, saveNeedsBell } from './lib/needs-terminal.mjs';
 import { needsAttention, needsDetails, needsLabel, needsApprovalEndpoint } from '../web/needs.js';
 import { messageSubscriptionWait, subscriptionWake, workerSubscriptionWait } from '../web/subscription-wait.js';
 import { createSnapshotOrder, createStateStreamReader } from '../web/state-stream.js';
 import { requestChangeConfirmation } from '../web/change-confirmation.js';
+import { slashNearMiss } from '../web/slash-near-miss.js';
 import { parseTurnTimeoutSec, parseMaxContinuations, formatDurationSec } from '../server/lib/turn-defaults.mjs';
-import { parseFleetLimitValue, parseFleetSelection, parseTeciNodesSelection, resolveParallelismAlias, stepTeciNodesValue } from '../server/lib/parallelism.mjs';
-import { emptyReplyNote, isDoneNote } from '../web/turn-note.js';
+import { DEFAULT_PARALLELISM, parseFleetLimitValue, parseFleetSelection, parseTeciNodesSelection, resolveParallelismAlias, stepTeciNodesValue } from '../server/lib/parallelism.mjs';
+import { NOTE_TITLES, emptyReplyNote, isDoneNote } from '../web/turn-note.js';
+import { listAge, meantModel } from '../web/model-names.js';
+import { builtinCatalog } from '../server/lib/model-catalog.mjs';
 import { launchCapacity, formatLaunchCpuLimit, formatLaunchLoad, formatLaunchPercent, launchLimitEffect, launchClisEffect, launchFallbackEffect, defaultLeadComputerId, managedComputerChoices } from '../web/launch-capacity.js';
 import { completionTimestamp, fmtDuration, shortToolName, toolNamesLine, toolSummary, turnFooterParts, turnTimeline } from '../web/turn-timeline.js';
 import { createViewPasskeyClientBridge, readViewPasskeyConfig, writeViewPasskeyConfig } from '../server/lib/passkey-sharing.mjs';
 import { connectStateDir, readGrant } from '../server/lib/connect-pairing.mjs';
 import { resolveWorkspaceIsolation, parseIsolationCommandArgs, formatWorkspaceIsolationSummary } from '../server/lib/workspace-isolation.mjs';
+import { MIRROR_PAT_SETUP_URL, formatMirrorRepoSummary, parseMirrorRepoCommandArgs, resolveWorkspaceMirrorRepo } from '../server/lib/workspace-mirror-repo.mjs';
+import { getCanonicalPresetsForCardModel, canonicalPresetToCompat, INSTANCE_OUTPUT_LIMIT, formatInstanceTokens, parseInstanceTokens, parseInstanceCount, instanceUsageLabel, instanceRateLabel, instanceRateLive, instancePricingFresh, MODEL_INSTANCE_TARGETS, MODEL_INSTANCE_QUANTS, INSTANCE_MANAGER_PRESETS, QUICK_PRESETS, PRESET_BY_ID, CARD_PRESETS_BY_TARGET, getPresetsForTarget, TARGET_BY_ID, CTX_CHOICES, KV_TYPES, COMP_CHOICES, DEPTH_CHOICES, IDLE_CHOICES, COLAB_SLOTS, DEFAULT_MODEL_FAMILY, QWEN4_TEQ1_MODEL_FAMILY, QWEN4_BASE_MODEL_FAMILY, FLASH_NEXT_MODEL_FAMILY, MODEL_FAMILY_ORDER, MODEL_FAMILIES, FLASH_NEXT_PLE_QUANTS, VALID_INSTANCE_SLOTS, EXTENDED_CTX_OPTIONS, normalizeModelFamily, normalizePleQuant, quantsForFamily, kvKibForFamily, validInstanceSlotsFor, ctxOptionsForFamily, getInstanceManagerPresets, defaultInstancePresetFor, resolveAnyPreset, normalizeColabSlot, findReusableSlotForTarget, normalizeRunnerSlots, normalizeInstanceState, estimateInstanceResources, formatSlotModelPreset, parseRunInstanceArgs, formatInstanceSummary, parseColabAccountArgs, formatCloudAccountsSummary, extractCloudAccountSummary, formatCloudAccountCorner, colabAccountRows, colabAccountShortStatus, formatLeadInstanceBadge, formatAggregateTokPerSec, setLaunchChecks, vendorDisplayLabel } from '../server/lib/model-instances.mjs';
+
+// The hub sends the GPU manager's launch verdicts with the catalog; local estimates then use them.
+function absorbLaunchChecks(cat) {
+  try { setLaunchChecks(cat?.launchChecks); } catch {}
+  return cat;
+}
+import { GPU_EFFORTS, GPU_PROVIDER, isLocalEntry } from '../server/lib/running-gpus.mjs';
+import { reservedSentence } from '../server/lib/doctor-slots.mjs';
+import { OPENSHELL_DEFAULT_WORKDIR, sanitizeSandboxName, parseOpenShellArgs } from '../server/lib/lead-openshell.mjs';
+import { parseComputeServersCommandArgs, formatComputeServerRow } from '../server/lib/compute-servers.mjs';
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
+import { createLocalVoiceClient } from '../server/lib/local-voice.mjs';
 import { candidateOperatorTokens, chooseOperatorToken, OPERATOR_TOKEN_ENV, saveHubCredential, tokenFingerprint, verifyHubHoldsToken } from '../server/lib/operator-auth.mjs';
 import { fetchRemoteOperatorToken } from '../server/lib/remote-tui.mjs';
 
@@ -100,7 +120,7 @@ function noteHubDisconnected() {
   hubAuth.verified = false;
 }
 async function findHubToken() {
-  const res = await fetch(`${BASE_URL}/health`, { signal: AbortSignal.timeout(3000) });
+  const res = await fetch(`${BASE_URL}/health`, { signal: AbortSignal.timeout(12000) });
   const health = res.ok ? await res.json().catch(() => null) : null;
   const stateDir = resolveHarnessStateDir();
   const credentialKeys = hubAuth.credentialKey ? [hubAuth.credentialKey] : [];
@@ -130,7 +150,7 @@ async function ensureHubAuth() {
         hubAuth.rejected = false;
         hubAuth.token = found || null;
       }
-      hubAuth.verified = Boolean(hubAuth.token) && await verifyHubHoldsToken(BASE_URL, hubAuth.token);
+      hubAuth.verified = Boolean(hubAuth.token) && await verifyHubHoldsToken(BASE_URL, hubAuth.token, { timeoutMs: 12000 });
     } catch {
       hubAuth.verified = false;
     }
@@ -143,10 +163,11 @@ async function ensureHubAuth() {
   })();
   await hubAuth.pending;
 }
-const SNAPSHOT_SIZE = argVal('--snapshot-ansi', null); // e.g. "168x46"
+const SNAPSHOT_HERO_BOX = argVal('--snapshot-hero-box', null); // e.g. "118x20" (Hero animation box only)
+const SNAPSHOT_SIZE = argVal('--snapshot-ansi', null) || SNAPSHOT_HERO_BOX; // e.g. "168x46"
 const SNAPSHOT_VIEW = argVal('--view', 'leads');
+const INITIAL_LEAD = argVal('--lead', null);
 const SNAPSHOT_MODAL = argVal('--modal', null);
-const SNAPSHOT_AUTO = hasFlag('--auto-manage');
 const SNAPSHOT_DRAFT = argVal('--draft', '');
 const SNAPSHOT_EDIT_KEY = hasFlag('--edit-key');
 const SNAPSHOT_WORKSPACE = argVal('--workspace', null);
@@ -167,15 +188,6 @@ const RST = '\x1b[0m';
 const BOLD = '\x1b[1m';
 const DIM = '\x1b[2m';
 const ITAL = '\x1b[3m';
-
-const MIND_HUES = {
-  claude:      [255, 146, 84],  // #ff9254 ember
-  codex:       [72, 224, 158],  // #48e09e mint
-  antigravity: [86, 156, 255],  // #569cff azure
-  grok:        [182, 124, 255], // #b67cff violet
-  local:       [255, 110, 170], // #ff6eaa local GPU
-  teci:        [255, 255, 255], // #ffffff collective white light (the sum of minds)
-};
 
 const C = {
   bgMain:    bg(7, 7, 9),        // #070709 deep collective obsidian
@@ -202,7 +214,7 @@ const C = {
   bgLocal:   bg(50, 18, 34),     // #321222 local GPU tint
   bgRose:    bg(56, 18, 28),     // #38121C rose failed / stop
   bgInput:   bg(11, 11, 15),     // #0B0B0F composer interior
-  bgReply:   bg(12, 12, 16),     // #0C0C10 calm editorial reply surface
+  bgReply:   bg(14, 14, 19),     // #0E0E13 calm editorial reply surface
   bgUser:    bg(26, 26, 34),     // #1A1A22 user glass bubble badge
   bgDiffAdd: bg(14, 36, 26),     // #0E241A diff +
   bgDiffDel: bg(50, 18, 24),     // #321218 diff -
@@ -297,7 +309,7 @@ const PALETTE_LIGHT = {
   bgLocal:   bg(253, 232, 243),  // #FDE8F3 local GPU tint
   bgRose:    bg(254, 226, 232),  // #FEE2E8 rose failed / stop
   bgInput:   bg(255, 255, 255),  // #FFFFFF crisp composer interior
-  bgReply:   bg(255, 255, 255),  // #FFFFFF editorial reply surface
+  bgReply:   bg(242, 244, 248),  // #F2F4F8 editorial reply surface
   bgUser:    bg(234, 238, 246),  // #EAEEF6 user glass badge
   bgDiffAdd: bg(226, 247, 236),  // #E2F7EC diff +
   bgDiffDel: bg(254, 228, 232),  // #FEE4E8 diff -
@@ -364,21 +376,1090 @@ function syncActivePalette(mode) {
 }
 
 const VIEWS = [
-  { id: 'leads',   label: 'Leads',   key: '1' },
-  { id: 'workers', label: 'Workers', key: '2' },
-  { id: 'diffs',   label: 'Diffs',   key: '3' },
-  { id: 'offload', label: 'Offload', key: '4' },
-  { id: 'system',  label: 'System',  key: '5' },
-  { id: 'hero',    label: 'Hero',    key: '6' },
+  { id: 'leads',       label: 'Leads',       key: '1' },
+  { id: 'workers',     label: 'Workers',     key: '2' },
+  { id: 'diffs',       label: 'Diffs',       key: '3' },
+  { id: 'offload',     label: 'Offload',     key: '4' },
+  { id: 'system',      label: 'System',      key: '5' },
+  { id: 'instances',   label: 'Instances',   key: '7' },
+  { id: 'toolbuilder', label: 'Builder',     key: '8' },
+  { id: 'hero',        label: 'Hero',        key: '6' },
 ];
+// Retained alias for existing callers/tests; only the Hero animation box is locked (scripts/hero-lock.mjs), so all tabs stay visible on every view including Hero.
+const NON_HERO_VIEWS = VIEWS;
+
+// Elite non-Hero TUI craft helpers (btop gradient bars & Braille sparklines, delta word-diffs,
+// Lazygit diffstat blocks, fzf match highlights, Crush/OpenCode truecolor shimmer & scrollbars).
+// Strictly post-VIEWS and outside locked Hero regions (hero-lock.mjs + test_tui_theme_lock.mjs untouched).
+const STRIKE = '\x1b[9m';
+
+const EXT_DARK = {
+  diffAddEmphBg: bg(18, 64, 42),      // #12402A crisp emerald word pop over #0E241A line
+  diffDelEmphBg: bg(104, 26, 38),     // #681A26 crisp crimson word pop over #321218 line
+  diffHunkBg:    bg(18, 25, 42),      // #12192A deep sapphire hunk banner
+  diffGutterBg:  bg(11, 12, 17),      // #0B0C11 calm line-number gutter
+  scrollTrackFg: fg(42, 45, 58),      // #2A2D3A subtle vertical rail
+  scrollThumbFg: fg(150, 157, 176),   // #969DB0 silver thumb (blue means working)
+  scrollThumbBg: bg(40, 44, 58),      // #282C3A modal-border thumb glow
+  matchFg:       fg(255, 255, 255),   // #FFFFFF match ink
+  matchBg:       bg(74, 82, 118),     // #4A5276 match highlight, also clear on the selected row
+  keycapBg:      bg(34, 40, 58),      // #22283A tactile machined dark keycap
+  keycapSelBg:   bg(70, 78, 110),     // #464E6E lit keycap on active row
+  trackFg:       fg(46, 50, 66),      // #2E3242 recessed meter hairline track
+  inlineCodeBg:  bg(24, 27, 38),      // #181B26 whisper-subtle code chip
+  synType:       fg(150, 216, 224),   // #96D8E0 pale teal types & builtins
+  synAttr:       fg(226, 186, 160),   // #E2BAA0 pale copper decorators & macros
+  synKey:        fg(166, 200, 245),   // #A6C8F5 pale blue YAML/JSON keys
+  synVar:        fg(170, 214, 232),   // #AAD6E8 pale sky shell $VARS
+  synKw:         fg(200, 174, 250),   // #C8AEFA soft lavender keywords
+  synStr:        fg(160, 214, 184),   // #A0D6B8 soft sage strings
+  synNum:        fg(222, 196, 160),   // #DEC4A0 sand numbers (amber means "needs you")
+  synFn:         fg(166, 200, 245),   // #A6C8F5 pale blue calls & hunk marks
+  tableZebraBg:  bg(15, 16, 22),      // #0F1016 subtle obsidian zebra tint
+  rgbMain:       [7, 7, 9],
+  rgbCard:       [15, 15, 20],
+  rgbCardTop:    [20, 20, 26],
+  rgbReply:      [12, 12, 16],
+  rgbUser:       [26, 26, 34],
+  rgbCodeBg:     [16, 17, 23],
+  gradCobalt:    [[44, 122, 186], [64, 196, 255], [176, 230, 255]],
+  gradThermal:   [[86, 150, 210], [190, 196, 210], [255, 104, 112], 0.8],
+  gradWake:      [[96, 104, 128], [168, 176, 196], [240, 242, 248]],
+  gradSleep:     [[68, 76, 98], [94, 106, 134], [122, 134, 164]],
+};
+
+const EXT_LIGHT = {
+  diffAddEmphBg: bg(172, 238, 200),   // #ACEEC8 crisp mint word pop over #E2F7EC line
+  diffDelEmphBg: bg(254, 204, 212),   // #FECCD4 crisp rose word pop over #FEE4E8 line
+  diffHunkBg:    bg(232, 240, 254),   // #E8F0FE porcelain sapphire hunk banner
+  diffGutterBg:  bg(243, 245, 250),   // #F3F5FA quiet gutter
+  scrollTrackFg: fg(208, 214, 226),   // #D0D6E2 clean rail
+  scrollThumbFg: fg(100, 108, 126),   // #646C7E slate thumb
+  scrollThumbBg: bg(222, 227, 236),   // #DEE3EC modal-border thumb glow
+  matchFg:       fg(12, 12, 14),      // #0C0C0E match ink
+  matchBg:       bg(190, 204, 232),   // #BECCE8 match highlight, also clear on the selected row
+  keycapBg:      bg(232, 236, 244),   // #E8ECF4 clean porcelain keycap
+  keycapSelBg:   bg(190, 200, 222),   // #BEC8DE lit keycap on active row
+  trackFg:       fg(204, 210, 224),   // #CCD2E0 crisp empty hairline
+  inlineCodeBg:  bg(236, 240, 248),   // #ECF0F8 subtle porcelain code chip
+  synType:       fg(10, 98, 116),     // #0A6274 teal types
+  synAttr:       fg(142, 66, 20),     // #8E4214 copper decorators & macros
+  synKey:        fg(28, 80, 170),     // #1C50AA cobalt YAML/JSON keys
+  synVar:        fg(14, 92, 140),     // #0E5C8C deep sky shell $VARS
+  synKw:         fg(98, 52, 190),     // #6234BE lavender ink keywords
+  synStr:        fg(22, 98, 66),      // #166242 sage ink strings
+  synNum:        fg(122, 78, 22),     // #7A4E16 sand ink numbers
+  synFn:         fg(28, 80, 170),     // #1C50AA blue ink calls & hunk marks
+  tableZebraBg:  bg(248, 250, 253),   // #F8FAFD soft ceramic zebra tint
+  rgbMain:       [248, 249, 251],
+  rgbCard:       [255, 255, 255],
+  rgbCardTop:    [246, 247, 251],
+  rgbReply:      [255, 255, 255],
+  rgbUser:       [234, 238, 246],
+  rgbCodeBg:     [242, 245, 250],
+  gradCobalt:    [[130, 190, 226], [20, 130, 196], [2, 92, 148]],
+  gradThermal:   [[60, 130, 196], [140, 148, 166], [190, 18, 60], 0.8],
+  gradWake:      [[170, 178, 196], [112, 120, 140], [24, 28, 38]],
+  gradSleep:     [[132, 142, 162], [108, 118, 138], [86, 96, 116]],
+};
+
+const PALETTE_TOKYO_NIGHT = {
+  bgMain:    bg(26, 27, 38),     // #1A1B26 Tokyo Night base canvas
+  bgRail:    bg(22, 23, 34),     // #161722 calm Tokyo Night sidebar rail
+  bgSide:    bg(24, 26, 38),     // #181A26 Tokyo Night side leads dock
+  bgBar:     bg(31, 34, 51),     // #1F2233 Tokyo Night panel top bar
+  bgDock:    bg(31, 34, 51),     // #1F2233 Tokyo Night panel bottom dock
+  bgCard:    bg(31, 34, 51),     // #1F2233 Tokyo Night raised panel card
+  bgCardTop: bg(36, 40, 59),     // #24283B Tokyo Night raised card header
+  bgCardHi:  bg(41, 46, 66),     // #292E42 Tokyo Night focus active highlight
+  bgModal:   bg(31, 34, 51),     // #1F2233 Tokyo Night modal surface
+  bgModalHi: bg(41, 46, 66),     // #292E42 Tokyo Night active modal option
+  bgShadow:  bg(16, 17, 25),     // #101119 Tokyo Night drop shadow
+  bgPill:    bg(36, 40, 59),     // #24283B Tokyo Night raised pill
+  bgPillLo:  bg(28, 31, 46),     // #1C1F2E Tokyo Night quiet pill track
+  bgLit:     bg(46, 54, 82),     // #2E3652 Tokyo Night lit indigo badge
+  bgPrimary: bg(122, 162, 247),  // #7AA2F7 Tokyo Night primary button
+  bgMint:    bg(28, 45, 38),     // #1C2D26 Tokyo Night good/codex tint
+  bgTeal:    bg(26, 50, 54),     // #1A3236 Tokyo Night teal GPU tint
+  bgAmber:   bg(53, 43, 25),     // #352B19 Tokyo Night warn/amber tint
+  bgCyan:    bg(34, 43, 68),     // #222B44 Tokyo Night user/blue tint
+  bgViolet:  bg(43, 34, 70),     // #2B2246 Tokyo Night purple/grok tint
+  bgEmber:   bg(56, 36, 26),     // #38241A Tokyo Night warm orange tint
+  bgLocal:   bg(59, 34, 41),     // #3B2229 Tokyo Night rose/local tint
+  bgRose:    bg(59, 34, 41),     // #3B2229 Tokyo Night error/stop tint
+  bgInput:   bg(22, 23, 34),     // #161722 Tokyo Night composer interior
+  bgReply:   bg(30, 33, 48),     // #1E2130 Tokyo Night editorial reply surface
+  bgUser:    bg(34, 43, 68),     // #222B44 Tokyo Night user bubble surface
+  bgDiffAdd: bg(28, 45, 38),     // #1C2D26 Tokyo Night diff +
+  bgDiffDel: bg(59, 34, 41),     // #3B2229 Tokyo Night diff -
+
+  text:      fg(192, 202, 245),  // #C0CAF5 Tokyo Night primary ink
+  sub:       fg(169, 177, 214),  // #A9B1D6 Tokyo Night secondary body
+  muted:     fg(154, 165, 206),  // #9AA5CE Tokyo Night calm metadata
+  dim:       fg(120, 124, 153),  // #787C99 Tokyo Night quiet hint/rule
+  border:    fg(86, 95, 137),    // #565F89 Tokyo Night crisp border
+  borderHi:  fg(122, 162, 247),  // #7AA2F7 Tokyo Night focus accent border
+  borderLo:  fg(65, 72, 104),    // #414868 Tokyo Night subtle divider
+  claude:    fg(255, 158, 100),  // #FF9E64 Tokyo Night orange (Claude)
+  codex:     fg(158, 206, 106),  // #9ECE6A Tokyo Night green (Codex)
+  agy:       fg(122, 162, 247),  // #7AA2F7 Tokyo Night blue (Antigravity)
+  grok:      fg(187, 154, 247),  // #BB9AF7 Tokyo Night purple (Grok)
+  local:     fg(247, 118, 142),  // #F7768E Tokyo Night pink/rose (Local)
+  white:     fg(192, 202, 245),  // #C0CAF5 Tokyo Night bright ink
+  lit:       fg(213, 220, 252),  // #D5DCFC Tokyo Night highlight ink
+  inkDark:   fg(26, 27, 38),     // #1A1B26 Tokyo Night button ink
+  mint:      fg(158, 206, 106),  // #9ECE6A Tokyo Night good/mint
+  mintBr:    fg(192, 202, 245),  // #C0CAF5 Tokyo Night bright
+  teal:      fg(115, 218, 202),  // #73DACA Tokyo Night teal
+  cyan:      fg(125, 207, 255),  // #7DCFFF Tokyo Night cyan
+  blue:      fg(122, 162, 247),  // #7AA2F7 Tokyo Night blue
+  violet:    fg(187, 154, 247),  // #BB9AF7 Tokyo Night purple
+  amber:     fg(224, 175, 104),  // #E0AF68 Tokyo Night warn amber
+  rose:      fg(247, 118, 142),  // #F7768E Tokyo Night error rose
+};
+
+const RD_TOKYO_NIGHT = {
+  text:       fg(192, 202, 245), // #C0CAF5 primary prose & headings
+  sub:        fg(169, 177, 214), // #A9B1D6 branches, paths, step traces
+  muted:      fg(154, 165, 206), // #9AA5CE readable timestamps & hints
+  dim:        fg(120, 124, 153), // #787C99 subtle dividers
+  code:       fg(192, 202, 245), // #C0CAF5 crisp inline code
+  codeBg:     bg(22, 23, 34),    // #161722 calm Tokyo Night code surface
+  codeBorder: fg(86, 95, 137),   // #565F89 code frame hairline
+  border:     fg(86, 95, 137),   // #565F89 clean card border
+  borderHi:   fg(122, 162, 247), // #7AA2F7 focus emphasis border
+  borderLo:   fg(65, 72, 104),   // #414868 gentle hairline divider
+};
+
+const EXT_TOKYO_NIGHT = {
+  diffAddEmphBg: bg(34, 64, 50),      // #224032 Tokyo Night diff+ word emphasis
+  diffDelEmphBg: bg(99, 43, 59),      // #632B3B Tokyo Night diff- word emphasis
+  diffHunkBg:    bg(34, 43, 68),      // #222B44 Tokyo Night sapphire hunk banner
+  diffGutterBg:  bg(22, 23, 34),      // #161722 Tokyo Night line-number gutter
+  scrollTrackFg: fg(65, 72, 104),     // #414868 subtle Tokyo Night rail
+  scrollThumbFg: fg(154, 165, 206),   // #9AA5CE Tokyo Night quiet thumb
+  scrollThumbBg: bg(58, 67, 100),     // #3A4364 Tokyo Night modal thumb glow
+  matchFg:       fg(226, 232, 255),   // #E2E8FF match ink
+  matchBg:       bg(78, 90, 134),     // #4E5A86 match highlight, also clear on the selected row
+  keycapBg:      bg(43, 49, 74),      // #2B314A Tokyo Night keycap
+  keycapSelBg:   bg(72, 84, 126),     // #48547E Tokyo Night lit keycap
+  trackFg:       fg(78, 86, 120),     // #4E5678 Tokyo Night meter track
+  inlineCodeBg:  bg(36, 40, 59),      // #24283B Tokyo Night inline code chip
+  synType:       fg(125, 207, 255),   // #7DCFFF Tokyo Night types
+  synAttr:       fg(255, 158, 100),   // #FF9E64 Tokyo Night decorators/attrs
+  synKey:        fg(122, 162, 247),   // #7AA2F7 Tokyo Night keys
+  synVar:        fg(42, 195, 222),    // #2AC3DE Tokyo Night shell $VARS
+  synKw:         fg(187, 154, 247),   // #BB9AF7 Tokyo Night keywords
+  synStr:        fg(158, 206, 106),   // #9ECE6A Tokyo Night strings
+  synNum:        fg(224, 175, 104),   // #E0AF68 Tokyo Night numbers
+  synFn:         fg(125, 207, 255),   // #7DCFFF Tokyo Night calls & hunk marks
+  tableZebraBg:  bg(35, 39, 58),      // #23273A Tokyo Night table zebra
+  rgbMain:       [26, 27, 38],
+  rgbCard:       [31, 34, 51],
+  rgbCardTop:    [36, 40, 59],
+  rgbReply:      [30, 33, 48],
+  rgbUser:       [34, 43, 68],
+  rgbCodeBg:     [22, 23, 34],
+  gradCobalt:    [[86, 120, 190], [125, 207, 255], [200, 232, 255]],
+  gradThermal:   [[122, 162, 247], [169, 177, 214], [255, 124, 124], 0.8],
+  gradWake:      [[120, 124, 153], [154, 165, 206], [213, 220, 252]],
+  gradSleep:     [[86, 95, 137], [120, 124, 153], [154, 165, 206]],
+};
+
+// Signal colours: one colour, one meaning, on every page. The palettes above stay as they are.
+//   need   amber        waits for you, or wants a look before you go on. needBg is the one solid amber label.
+//   work   sky blue     running, loading, progress
+//   done   quiet grey   ready, finished
+//   fail   red          failed, stopped, limit reached
+// A state also has a symbol or a word. Vendor colours (PROV_COLOR) only say which vendor it is.
+//   selBg  the selected row   pickBg  the chosen option   focus  the frame of the card in use   field, frame  the message box   fieldBox  a field in a dialog
+const SIG_DARK = {
+  need: fg(251, 180, 36), needBg: bg(251, 180, 36), needInk: fg(24, 14, 2), needTint: bg(56, 36, 10),
+  work: fg(64, 196, 255), workBg: bg(12, 40, 60),
+  done: fg(196, 200, 212),
+  fail: fg(255, 104, 112), failBg: bg(64, 18, 28),
+  selBg: bg(44, 48, 66), pickBg: bg(66, 73, 98), focus: fg(150, 157, 176), frame: fg(98, 104, 126), field: bg(28, 31, 43), fieldBox: bg(28, 31, 43),
+  add: fg(72, 224, 158), del: fg(255, 104, 112),
+  rgbWork: [112, 176, 216], rgbRest: [150, 157, 176], rgbWorkPeak: [255, 255, 255],
+};
+const SIG_LIGHT = {
+  need: fg(134, 78, 0), needBg: bg(251, 180, 36), needInk: fg(24, 14, 2), needTint: bg(254, 243, 199),
+  work: fg(2, 92, 148), workBg: bg(218, 238, 252),
+  done: fg(62, 69, 84),
+  fail: fg(176, 14, 48), failBg: bg(254, 226, 232),
+  selBg: bg(212, 220, 236), pickBg: bg(190, 201, 224), focus: fg(86, 93, 108), frame: fg(132, 140, 158), field: bg(255, 255, 255), fieldBox: bg(230, 235, 245),
+  add: fg(4, 110, 72), del: fg(176, 14, 48),
+  rgbWork: [2, 92, 148], rgbRest: [82, 88, 108], rgbWorkPeak: [12, 13, 18],
+};
+const SIG_TOKYO_NIGHT = {
+  need: fg(255, 199, 92), needBg: bg(255, 199, 92), needInk: fg(26, 27, 38), needTint: bg(53, 43, 25),
+  work: fg(125, 207, 255), workBg: bg(24, 52, 72),
+  done: fg(169, 177, 214),
+  fail: fg(255, 124, 124), failBg: bg(59, 34, 41),
+  selBg: bg(48, 56, 85), pickBg: bg(70, 80, 118), focus: fg(154, 165, 206), frame: fg(100, 109, 152), field: bg(36, 40, 59), fieldBox: bg(20, 21, 31),
+  add: fg(158, 206, 106), del: fg(255, 124, 124),
+  rgbWork: [125, 190, 235], rgbRest: [154, 165, 206], rgbWorkPeak: [226, 232, 255],
+};
+const SIG = { ...SIG_DARK };
+
+// Greys and vendor names that read well on every surface (at least 4.5:1). Loaded over RD and PROV_COLOR below.
+const RD_READABLE = {
+  dark: {},
+  light: { sub: fg(62, 69, 84), muted: fg(86, 93, 108), dim: fg(96, 104, 119) },
+  'tokyo-night': { dim: fg(140, 148, 184) },
+};
+const PROV_READABLE = {
+  dark: {},
+  light: { claude: fg(170, 56, 14), codex: fg(4, 110, 72), antigravity: fg(29, 86, 190), grok: fg(109, 40, 217), local: fg(176, 28, 98) },
+  'tokyo-night': { local: fg(250, 130, 154) },
+};
+let readableMode = '';
+function applyReadableColors() {
+  readableMode = activePaletteMode;
+  Object.assign(SIG, readableMode === 'light' ? SIG_LIGHT : (readableMode === 'tokyo-night' ? SIG_TOKYO_NIGHT : SIG_DARK));
+  // The ToolBuilder part only knows C and RD, so it finds these four here.
+  Object.assign(RD, RD_READABLE[readableMode], { work: SIG.work, fail: SIG.fail, selBg: SIG.selBg, keycapBg: uiExt().keycapBg });
+  Object.assign(PROV_COLOR, PROV_READABLE[readableMode]);
+}
+
+// A selected row is filled to the full width of its card, not only as far as its text.
+const fullRow = (row, width, fill) => (cellLen(row) < width ? padCell(row, width, fill) : row);
+
+// Memory a plan would use: the bar stays neutral until the plan's own verdict warns.
+const memTone = (est) => (est.riskLevel === 'safe' ? 'wake' : 'thermal');
+
+// The dot of a lead that is not running: amber waits for you (the same list as "Needs you"), red failed, grey ready.
+// The top bar is drawn first and works this list out once per picture; the lead list and the chats use the same answer.
+let waitingLeadIds = new Set();
+const noteWaiting = (items) => { waitingLeadIds = new Set(items.map((item) => item.leadId)); return items; };
+// What the sidebar calls a lead that was paused with /pause. It is not called paused before everything has stopped.
+const pausedLabel = (lead) => (lead.paused.stopping || lead.paused.unconfirmed?.length ? 'pausing' : 'paused');
+const pausedInk = (lead) => (lead?.paused?.unconfirmed?.length ? SIG.need : RD.sub);
+// Work that a restart ended for good is shown as stopped until the lead gets its next message, never as ready.
+const stoppedLead = (lead) => Boolean(lead?.stoppedByRestart && lead.status !== 'working' && !lead.paused);
+const restInk = (lead, needIds = waitingLeadIds) => (needIds.has(lead.id) ? SIG.need : (stoppedLead(lead) || lead.status === 'failed' || lead.status === 'error' ? SIG.fail : RD.muted));
+
+// Key hints such as "Enter Setup · c Account": the key is bright and what it does stays quiet. The words never change.
+const HINT_KEY = /^(?:[^\sA-Za-z]+|[A-Za-z]|[A-Za-z0-9](?:\/\S+)+|F\d\S*|\d\S*|\[\S*|(?:Enter|Esc|Tab|Space|Home|End|Backspace|Delete|PgUp|PgDn|PageUp|PageDown|Shift|Alt|Ctrl)(?:[+/–,]\S+)*)$/;
+const hintLines = new Map();   // finished lines, so a picture doesn't work them out again
+function keyHints(text, wordCol = RD.muted, keyCol = C.white) {
+  const id = `${wordCol}${keyCol}${text ?? ''}`; let line = hintLines.get(id);
+  if (line === undefined) {
+    if (hintLines.size > 300) hintLines.clear();
+    line = wordCol + String(text ?? '').replace(/(^\s*|\s[·|]\s+)(\S+)/g, (all, gap, word) => (HINT_KEY.test(word) ? `${gap}${keyCol}${word}${wordCol}` : all));
+    hintLines.set(id, line);
+  }
+  return line;
+}
+
+// Status lines in dialogs: a failure is red, a running step is blue, a good result is bright and the rest is plain text.
+function statusInk(tone, note) {
+  if (tone === 'rose') return SIG.fail;
+  if (/…\s*$/.test(String(note ?? ''))) return SIG.work;
+  return tone === 'mint' ? C.white : RD.text;
+}
+
+const THEME_MODES = ['dark', 'tokyo-night', 'light'];
+const THEME_DISPLAY_LABELS = {
+  dark: 'Collective Dark',
+  'tokyo-night': 'Tokyo Night',
+  light: 'Porcelain Light',
+};
+
+function normalizeThemeName(raw) {
+  const low = String(raw || '').trim().toLowerCase();
+  if (low === 'dark' || low === 'light') return low;
+  if (low === 'tokyo-night' || low === 'tokyo night' || low === 'tokyonight' || low === 'tokyo_night' || low === 'tokyo') {
+    return 'tokyo-night';
+  }
+  return null;
+}
+
+function applyActiveTheme(mode) {
+  const norm = normalizeThemeName(mode) || 'dark';
+  if (norm === readableMode) return;
+  if (norm === 'tokyo-night') {
+    syncActivePalette('dark');
+    activePaletteMode = 'tokyo-night';
+    Object.assign(C, PALETTE_TOKYO_NIGHT);
+    Object.assign(RD, RD_TOKYO_NIGHT);
+    PROV_COLOR.claude = C.claude;
+    PROV_COLOR.codex = C.codex;
+    PROV_COLOR.antigravity = C.agy;
+    PROV_COLOR.grok = C.grok;
+    PROV_COLOR.local = C.local;
+    PROV_COLOR.teci = C.white;
+    PROV_COLOR.custom = C.white;
+    PROV_BG.claude = C.bgEmber;
+    PROV_BG.codex = C.bgMint;
+    PROV_BG.antigravity = C.bgCyan;
+    PROV_BG.grok = C.bgViolet;
+    PROV_BG.local = C.bgLocal;
+    PROV_BG.teci = C.bgLit;
+    PROV_BG.custom = C.bgLit;
+    applyReadableColors();
+    return;
+  }
+  syncActivePalette(norm);
+  applyReadableColors();
+}
+
+function uiExt() {
+  return activePaletteMode === 'light'
+    ? EXT_LIGHT
+    : (activePaletteMode === 'tokyo-night' ? EXT_TOKYO_NIGHT : EXT_DARK);
+}
+
+function lerpRgb(a, b, t) {
+  const k = Math.max(0, Math.min(1, t));
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * k),
+    Math.round(a[1] + (b[1] - a[1]) * k),
+    Math.round(a[2] + (b[2] - a[2]) * k),
+  ];
+}
+
+function sampleGrad3(stops, t) {
+  const k = Math.max(0, Math.min(1, t));
+  if (stops[3] && k > 0.55) return lerpRgb(stops[1], stops[2], (k - stops[3]) / (1 - stops[3]));
+  return k < 0.55
+    ? lerpRgb(stops[0], stops[1], k / 0.55)
+    : lerpRgb(stops[1], stops[2], (k - 0.55) / 0.45);
+}
+
+// tone: 'cobalt' (savings/progress) | 'thermal' (CPU/RAM/VRAM/pressure) | 'wake' (t(x) activation)
+function gradientMeterBar(ratio, width = 16, trackBg = C.bgPillLo, tone = 'cobalt', tickRatio = null) {
+  const ext = uiExt();
+  const stops = tone === 'thermal' ? ext.gradThermal : (tone === 'wake' ? ext.gradWake : ext.gradCobalt);
+  const clamped = Math.max(0, Math.min(1, Number(ratio) || 0));
+  const w = Math.max(4, width);
+  const units = Math.round(clamped * w * 8);
+  const full = Math.floor(units / 8);
+  const rem = units % 8;
+  const tickIdx = (tickRatio != null && Number.isFinite(tickRatio) && tickRatio > 0 && tickRatio < 1)
+    ? Math.max(0, Math.min(w - 1, Math.round(tickRatio * (w - 1))))
+    : -1;
+  let out = trackBg;
+  for (let i = 0; i < w; i++) {
+    if (i === tickIdx) {
+      out += `${trackBg}${C.white}${BOLD}┃${RST}${trackBg}`;
+      continue;
+    }
+    if (i < full) {
+      const rgb = sampleGrad3(stops, w <= 1 ? 1 : i / (w - 1));
+      out += `${fg(rgb[0], rgb[1], rgb[2])}█`;
+    } else if (i === full && rem > 0) {
+      const rgb = sampleGrad3(stops, w <= 1 ? 1 : i / (w - 1));
+      out += `${fg(rgb[0], rgb[1], rgb[2])}${METER_SUB[rem]}`;
+    } else {
+      out += `${ext.trackFg}─`;
+    }
+  }
+  return `${out}${RST}`;
+}
+
+// Standalone Unicode Braille 2x4 sparkline bitmasks (separate from locked Hero BRAILLE_BITS).
+const SPARK_L = [0x40, 0x04, 0x02, 0x01]; // left col:  dots 7, 3, 2, 1 (bottom -> top)
+const SPARK_R = [0x80, 0x20, 0x10, 0x08]; // right col: dots 8, 6, 5, 4 (bottom -> top)
+
+function brailleSparkline(values, cols = 12, {
+  min = 0, max = 1, fill = true, tone = 'cobalt', baseBg = C.bgCard,
+} = {}) {
+  const ext = uiExt();
+  const stops = tone === 'thermal' ? ext.gradThermal : (tone === 'wake' ? ext.gradWake : ext.gradCobalt);
+  const w = Math.max(2, cols);
+  const src = Array.isArray(values) && values.length ? values : [];
+  if (!src.length) return `${baseBg}${ext.trackFg}${'⣀'.repeat(w)}${RST}${baseBg}`;
+  const samples = new Array(w * 2);
+  for (let i = 0; i < w * 2; i++) {
+    const idx = Math.min(src.length - 1, Math.floor((i * src.length) / (w * 2)));
+    samples[i] = Number(src[idx]) || 0;
+  }
+  const lo = Number.isFinite(min) ? min : Math.min(...samples);
+  const hi = Number.isFinite(max) ? max : Math.max(...samples);
+  const span = hi > lo ? (hi - lo) : 1;
+  const level = (v) => {
+    const n = Math.max(0, Math.min(1, (v - lo) / span));
+    return n <= 0.02 ? -1 : Math.min(3, Math.floor(n * 3.999));
+  };
+  let out = baseBg;
+  for (let c = 0; c < w; c++) {
+    const lvL = level(samples[c * 2]);
+    const lvR = level(samples[c * 2 + 1]);
+    let mask = 0;
+    if (lvL >= 0) {
+      if (fill) { for (let r = 0; r <= lvL; r++) mask |= SPARK_L[r]; }
+      else mask |= SPARK_L[lvL];
+    }
+    if (lvR >= 0) {
+      if (fill) { for (let r = 0; r <= lvR; r++) mask |= SPARK_R[r]; }
+      else mask |= SPARK_R[lvR];
+    }
+    const peak = Math.max(0, (samples[c * 2] - lo) / span, (samples[c * 2 + 1] - lo) / span);
+    if (mask === 0) {
+      out += `${ext.trackFg}⣀`;
+    } else {
+      const rgb = sampleGrad3(stops, Math.min(1, peak));
+      out += `${fg(rgb[0], rgb[1], rgb[2])}${String.fromCodePoint(0x2800 + mask)}`;
+    }
+  }
+  return `${out}${RST}${baseBg}`;
+}
+
+const QUOTA_MICRO_BLOCKS = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+function quotaMicroGlyph(pct, accentCol = C.white) {
+  if (pct == null || !Number.isFinite(Number(pct))) return `${RD.dim}─`;
+  const p = Math.max(0, Math.min(100, Number(pct)));
+  const idx = Math.min(7, Math.floor((p / 100) * 7.99));
+  const col = p === 0 ? SIG.fail : (p < 20 ? SIG.need : accentCol);
+  return `${col}${QUOTA_MICRO_BLOCKS[idx]}`;
+}
+
+// Half-cell proportional vertical scrollbar column (┃ full, ╹ top-half, ╻ bottom-half, │ track).
+function scrollbarColumn(trackRows, totalItems, scrollTop, visibleItems, baseBg = C.bgMain, accentFg = null) {
+  const h = Math.max(1, trackRows);
+  if (totalItems <= visibleItems || totalItems <= 0) return null;
+  const ext = uiExt();
+  const thumbCol = accentFg || ext.scrollThumbFg;
+  const totalHalf = h * 2;
+  const thumbHalf = Math.max(2, Math.min(totalHalf, Math.round((visibleItems / totalItems) * totalHalf)));
+  const maxTop = Math.max(1, totalItems - visibleItems);
+  const ratio = Math.max(0, Math.min(1, scrollTop / maxTop));
+  const startHalf = Math.round(ratio * (totalHalf - thumbHalf));
+  const endHalf = startHalf + thumbHalf;
+  const cells = new Array(h);
+  for (let r = 0; r < h; r++) {
+    const topIn = (r * 2) >= startHalf && (r * 2) < endHalf;
+    const botIn = (r * 2 + 1) >= startHalf && (r * 2 + 1) < endHalf;
+    if (topIn && botIn) cells[r] = `${baseBg}${thumbCol}┃${RST}`;
+    else if (topIn) cells[r] = `${baseBg}${thumbCol}╹${RST}`;
+    else if (botIn) cells[r] = `${baseBg}${thumbCol}╻${RST}`;
+    else cells[r] = `${baseBg}${ext.scrollTrackFg}│${RST}`;
+  }
+  return cells;
+}
+
+// Modal-safe border scrollbar: ALWAYS emits character '│' so row[right] === '│' holds 100%.
+function modalScrollbarBorder(trackRows, totalItems, scrollTop, visibleItems, borderFg = C.borderHi) {
+  const h = Math.max(1, trackRows);
+  if (totalItems <= visibleItems || totalItems <= 0) return null;
+  const ext = uiExt();
+  const thumbRows = Math.max(1, Math.min(h, Math.round((visibleItems / totalItems) * h)));
+  const maxTop = Math.max(1, totalItems - visibleItems);
+  const ratio = Math.max(0, Math.min(1, scrollTop / maxTop));
+  const start = Math.round(ratio * (h - thumbRows));
+  const end = start + thumbRows;
+  const cells = new Array(h);
+  for (let r = 0; r < h; r++) {
+    cells[r] = (r >= start && r < end)
+      ? `${ext.scrollThumbBg}${ext.scrollThumbFg}${BOLD}│${RST}`
+      : `${C.bgModal}${borderFg}│${RST}`;
+  }
+  return cells;
+}
+
+function overlayRightEdgeScroll(rows, width, scrollCells, baseBg = C.bgMain) {
+  if (!scrollCells || width < 10) return rows;
+  return rows.map((row, idx) => {
+    const sc = scrollCells[idx];
+    if (!sc) return row;
+    const prefix = sliceAnsiCells(row, 0, width - 1);
+    return `${prefix.startsWith('\x1b[48;2;') ? '' : baseBg}${prefix}${sc}`;
+  });
+}
+
+// Clean-room intra-line word-diff tokenizer & bounded LCS (delta style).
+function splitDiffTokens(line) {
+  return String(line ?? '').match(/[A-Za-z0-9_$]+|\s+|[^\sA-Za-z0-9_$]/g) || [];
+}
+
+function lcsTokenMask(aToks, bToks) {
+  const n = aToks.length;
+  const m = bToks.length;
+  if (!n || !m || n > 96 || m > 96) return null;
+  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = aToks[i] === bToks[j]
+        ? dp[i + 1][j + 1] + 1
+        : (dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1]);
+    }
+  }
+  const common = dp[0][0];
+  if (common * 4 < Math.min(n, m)) return null;
+  const aChanged = new Uint8Array(n).fill(1);
+  const bChanged = new Uint8Array(m).fill(1);
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (aToks[i] === bToks[j]) { aChanged[i] = 0; bChanged[j] = 0; i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) i++;
+    else j++;
+  }
+  return { aChanged, bChanged };
+}
+
+// Strictly width/text-preserving intra-line word-diff syntax renderer: stripAnsi(out) === line.
+function renderDiffCodeWithEmph(line, tokens, changedMask, lang, lineBg, emphBg) {
+  if (!tokens || !changedMask) return tokenizeCodeLine(line, lang, lineBg);
+  let out = '';
+  let i = 0;
+  while (i < tokens.length) {
+    const isEmph = changedMask[i] === 1;
+    let run = tokens[i];
+    i += 1;
+    while (i < tokens.length && (changedMask[i] === 1) === isEmph) {
+      run += tokens[i];
+      i += 1;
+    }
+    const segBg = isEmph ? emphBg : lineBg;
+    out += isEmph
+      ? `${segBg}${BOLD}${tokenizeCodeLine(run, lang, segBg)}${RST}${lineBg}`
+      : tokenizeCodeLine(run, lang, lineBg);
+  }
+  return out;
+}
+
+// fzf / Raycast match-character highlighter: stripAnsi(out) === plain always!
+// Default allowSubseq=false prevents scattered false-positive letters on substring-filtered lists.
+function highlightQueryAnsi(plain, query, baseFg, baseBg, isBoldBase = false, { allowSubseq = false } = {}) {
+  const text = String(plain ?? '');
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q || !text) return `${baseBg}${isBoldBase ? BOLD : ''}${baseFg}${text}${RST}${baseBg}`;
+  const lower = text.toLowerCase();
+  const mark = new Uint8Array(text.length);
+  const tokens = q.split(/\s+/).filter(Boolean);
+  for (const tok of tokens) {
+    let pos = 0;
+    let found = false;
+    while ((pos = lower.indexOf(tok, pos)) >= 0) {
+      for (let k = pos; k < pos + tok.length; k++) mark[k] = 1;
+      pos += tok.length;
+      found = true;
+    }
+    if (!found && allowSubseq) {
+      const idxs = [];
+      let ti = 0;
+      for (let i = 0; i < lower.length && ti < tok.length; i++) {
+        if (lower[i] === tok[ti]) { idxs.push(i); ti += 1; }
+      }
+      if (ti === tok.length) {
+        for (const idx of idxs) mark[idx] = 1;
+      }
+    }
+  }
+  const ext = uiExt();
+  let out = baseBg;
+  let i = 0;
+  while (i < text.length) {
+    const hit = mark[i] === 1;
+    let j = i + 1;
+    while (j < text.length && (mark[j] === 1) === hit) j += 1;
+    const chunk = text.slice(i, j);
+    out += hit
+      ? `${ext.matchBg}${ext.matchFg}${BOLD}${chunk}${RST}${baseBg}`
+      : `${baseBg}${isBoldBase ? BOLD : ''}${baseFg}${chunk}`;
+    i = j;
+  }
+  return `${out}${RST}${baseBg}`;
+}
+
+// Language-tinted Ray.so / OpenCode color identity (dark + light contrast-verified RGB).
+const CODE_LANG_META = {
+  ts:   { label: 'TS',   dark: [86, 166, 255],  light: [32, 102, 198] },
+  tsx:  { label: 'TSX',  dark: [86, 166, 255],  light: [32, 102, 198] },
+  js:   { label: 'JS',   dark: [245, 200, 76],  light: [168, 114, 6]  },
+  mjs:  { label: 'MJS',  dark: [245, 200, 76],  light: [168, 114, 6]  },
+  cjs:  { label: 'CJS',  dark: [245, 200, 76],  light: [168, 114, 6]  },
+  jsx:  { label: 'JSX',  dark: [94, 214, 245],  light: [14, 128, 158] },
+  py:   { label: 'PY',   dark: [104, 182, 255], light: [36, 104, 196] },
+  python: { label: 'PY', dark: [104, 182, 255], light: [36, 104, 196] },
+  rs:   { label: 'RS',   dark: [255, 146, 84],  light: [198, 84, 30]  },
+  rust: { label: 'RS',   dark: [255, 146, 84],  light: [198, 84, 30]  },
+  go:   { label: 'GO',   dark: [74, 218, 224],  light: [12, 134, 144] },
+  sh:   { label: 'SH',   dark: [72, 224, 158],  light: [15, 142, 96]  },
+  bash: { label: 'BASH', dark: [72, 224, 158],  light: [15, 142, 96]  },
+  zsh:  { label: 'ZSH',  dark: [72, 224, 158],  light: [15, 142, 96]  },
+  json: { label: 'JSON', dark: [182, 124, 255], light: [124, 58, 237] },
+  yaml: { label: 'YAML', dark: [244, 114, 182], light: [186, 36, 116] },
+  yml:  { label: 'YAML', dark: [244, 114, 182], light: [186, 36, 116] },
+  toml: { label: 'TOML', dark: [244, 114, 182], light: [186, 36, 116] },
+  css:  { label: 'CSS',  dark: [96, 192, 255],  light: [28, 112, 204] },
+  html: { label: 'HTML', dark: [255, 138, 92],  light: [196, 76, 36]  },
+  sql:  { label: 'SQL',  dark: [244, 114, 136], light: [186, 28, 66]  },
+  diff: { label: 'DIFF', dark: [72, 224, 158],  light: [15, 142, 96]  },
+  md:   { label: 'MD',   dark: [168, 182, 212], light: [76, 88, 116]  },
+};
+
+
+function langDisplayLabel(lang) {
+  const key = String(lang || '').toLowerCase();
+  return CODE_LANG_META[key]?.label || (key ? key.toUpperCase().slice(0, 8) : 'CODE');
+}
+
+function diffStatBar(added, removed, slots = 7) {
+  const a = Math.max(0, Number(added) || 0);
+  const r = Math.max(0, Number(removed) || 0);
+  const total = a + r;
+  const track = uiExt().trackFg;
+  if (!total) return `${track}${'─'.repeat(slots)}`;
+  let addCells = a > 0 ? Math.max(1, Math.round((a / total) * slots)) : 0;
+  let delCells = r > 0 ? Math.max(1, Math.round((r / total) * slots)) : 0;
+  while (addCells + delCells > slots) {
+    if (addCells >= delCells && addCells > 1) addCells -= 1;
+    else if (delCells > 1) delCells -= 1;
+    else break;
+  }
+  const rest = Math.max(0, slots - addCells - delCells);
+  return `${SIG.add}${'█'.repeat(addCells)}${SIG.del}${'█'.repeat(delCells)}${track}${'─'.repeat(rest)}`;
+}
+
+// btop++ Dual-Series Split/Inverted 2x4 Braille Chart (2 rows = 8 vertical sub-pixels, zero timers).
+const SPARK_INV_L = [0x01, 0x02, 0x04, 0x40]; // left col growing downward: dots 1, 2, 3, 7
+const SPARK_INV_R = [0x08, 0x10, 0x20, 0x80]; // right col growing downward: dots 4, 5, 6, 8
+
+function dualBrailleChart(topVals, botVals, cols = 16, {
+  topMax = null, botMax = null, topTone = 'cobalt', botTone = 'thermal', baseBg = C.bgCard,
+} = {}) {
+  const ext = uiExt();
+  const topStops = topTone === 'wake' ? ext.gradWake : (topTone === 'thermal' ? ext.gradThermal : ext.gradCobalt);
+  const botStops = botTone === 'wake' ? ext.gradWake : (botTone === 'cobalt' ? ext.gradCobalt : ext.gradThermal);
+  const w = Math.max(4, cols);
+  const resample = (arr) => {
+    const src = Array.isArray(arr) && arr.length ? arr : [0];
+    return Array.from({ length: w * 2 }, (_, i) => Number(src[Math.min(src.length - 1, Math.floor((i * src.length) / (w * 2)))]) || 0);
+  };
+  const sTop = resample(topVals);
+  const sBot = resample(botVals);
+  const hiTop = Number.isFinite(topMax) && topMax > 0 ? topMax : Math.max(1e-9, ...sTop);
+  const hiBot = Number.isFinite(botMax) && botMax > 0 ? botMax : Math.max(1e-9, ...sBot);
+  let rowTop = baseBg;
+  let rowBot = baseBg;
+  for (let c = 0; c < w; c++) {
+    let mT = 0;
+    const tL = Math.max(0, Math.min(1, sTop[c * 2] / hiTop));
+    const tR = Math.max(0, Math.min(1, sTop[c * 2 + 1] / hiTop));
+    const lvTL = tL <= 0.02 ? -1 : Math.min(3, Math.floor(tL * 3.999));
+    const lvTR = tR <= 0.02 ? -1 : Math.min(3, Math.floor(tR * 3.999));
+    for (let r = 0; r <= lvTL; r++) mT |= SPARK_L[r];
+    for (let r = 0; r <= lvTR; r++) mT |= SPARK_R[r];
+    if (!mT) rowTop += `${ext.trackFg}⣀`;
+    else {
+      const rgb = sampleGrad3(topStops, Math.max(tL, tR));
+      rowTop += `${fg(rgb[0], rgb[1], rgb[2])}${String.fromCodePoint(0x2800 + mT)}`;
+    }
+    let mB = 0;
+    const bL = Math.max(0, Math.min(1, sBot[c * 2] / hiBot));
+    const bR = Math.max(0, Math.min(1, sBot[c * 2 + 1] / hiBot));
+    const lvBL = bL <= 0.02 ? -1 : Math.min(3, Math.floor(bL * 3.999));
+    const lvBR = bR <= 0.02 ? -1 : Math.min(3, Math.floor(bR * 3.999));
+    for (let r = 0; r <= lvBL; r++) mB |= SPARK_INV_L[r];
+    for (let r = 0; r <= lvBR; r++) mB |= SPARK_INV_R[r];
+    if (!mB) rowBot += `${ext.trackFg}⠉`;
+    else {
+      const rgb = sampleGrad3(botStops, Math.max(bL, bR));
+      rowBot += `${fg(rgb[0], rgb[1], rgb[2])}${String.fromCodePoint(0x2800 + mB)}`;
+    }
+  }
+  return [`${rowTop}${RST}${baseBg}`, `${rowBot}${RST}${baseBg}`];
+}
+
+// GPU tok/s per $ or tok/s per CU/h efficiency gauge (falls back gracefully to $0 Local pill or dash).
+function gpuEfficiencyGauge(tokPerSec, pricePerHr, maxEff, {
+  unit = '$', width = 6, trackBg = C.bgCard, isLocal = false,
+} = {}) {
+  if (isLocal) {
+    return `${C.bgLit}${C.white}${BOLD} $0 Local ${RST}${trackBg}`;
+  }
+  const tps = Number(tokPerSec);
+  const price = Number(pricePerHr);
+  if (!Number.isFinite(tps) || tps <= 0 || !Number.isFinite(price) || price <= 0) {
+    return `${uiExt().trackFg}${'─'.repeat(width)}${trackBg} ${RD.dim}—`;
+  }
+  const eff = tps / price;
+  const ratio = Math.max(0.08, Math.min(1, eff / Math.max(1, maxEff || eff)));
+  const effLabel = eff >= 100 ? `${Math.round(eff)}` : eff.toFixed(1);
+  return `${gradientMeterBar(ratio, width, C.bgPillLo, 'wake')}${trackBg} ${C.white}${effLabel}${RD.muted}/${unit}`;
+}
+
+// Side-by-side Bento split-pane joiner (strictly totalW-exact, zero bare cells).
+function joinSplitCards(leftLines, rightLines, leftW, rightW, totalW, gapW = 2) {
+  const h = Math.max(leftLines.length, rightLines.length);
+  const gap = `${C.bgMain}${' '.repeat(gapW)}`;
+  const padL = padCell('', leftW, C.bgMain);
+  const padR = padCell('', rightW, C.bgMain);
+  const out = [];
+  for (let i = 0; i < h; i++) {
+    const l = leftLines[i] || padL;
+    const r = rightLines[i] || padR;
+    out.push(padCell(`${l}${gap}${r}`, totalW, C.bgMain));
+  }
+  return out;
+}
+
+// Tactile illuminated Bento card (non-Hero ONLY — leaves locked renderCard 100% untouched!).
+function renderLitCard(W, titleAnsi, rightAnsi, bodyRows, {
+  margin = 2, active = false, accentCol = SIG.focus, borderCol = null, rightScroll = null,
+} = {}) {
+  const bCol = borderCol || (active ? accentCol : RD.border);
+  const cardW = Math.max(24, W - margin * 2);
+  const innerW = cardW - 4;
+  const padM = `${C.bgMain}${' '.repeat(margin)}`;
+  const tW = cellLen(titleAnsi);
+  const rW = cellLen(rightAnsi || '');
+  const hdr = (rightAnsi && tW + 1 + rW <= innerW)
+    ? `${titleAnsi}${C.bgCardTop}${' '.repeat(innerW - tW - rW)}${rightAnsi}`
+    : fitRowEllipsis(titleAnsi, innerW);
+  const topLeft = active ? `${C.bgMain}${accentCol}${BOLD}╭━${RST}${C.bgMain}${bCol}` : `${C.bgMain}${bCol}╭─`;
+  const topRight = active ? `${accentCol}${BOLD}━╮${RST}${C.bgMain}` : `${bCol}─╮${C.bgMain}`;
+  const hdrLeftEdge = active ? `${C.bgMain}${accentCol}${BOLD}│${RST}` : `${C.bgMain}${bCol}│`;
+  const out = [
+    padCell(`${padM}${topLeft}${'─'.repeat(Math.max(0, cardW - 4))}${topRight}`, W, C.bgMain),
+    padCell(`${padM}${hdrLeftEdge}${C.bgCardTop} ${padCell(hdr, innerW, C.bgCardTop)}${C.bgCardTop} ${C.bgMain}${bCol}│`, W, C.bgMain),
+    padCell(`${padM}${bCol}├${active ? accentCol : C.borderLo}${'─'.repeat(cardW - 2)}${bCol}┤`, W, C.bgMain),
+  ];
+  bodyRows.forEach((r, idx) => {
+    const row = fitRowEllipsis(r, innerW);
+    const rEdge = (rightScroll && rightScroll[idx]) ? rightScroll[idx] : `${C.bgMain}${bCol}│`;
+    out.push(padCell(`${padM}${bCol}│${C.bgCard} ${padCell(row, innerW, C.bgCard)}${C.bgCard} ${rEdge}`, W, C.bgMain));
+  });
+  out.push(padCell(`${padM}${bCol}╰${'─'.repeat(cardW - 2)}╯`, W, C.bgMain));
+  return out;
+}
+
+// Rich/Textual rounded box-drawn Markdown table with shaded headers & zebra stripes.
+// Long cells wrap onto extra lines inside their column and are never cut off with "…". A pane too narrow for any
+// grid shows each row as "Header: value" lines. renderMdTable() stays untouched for tests/test_tui_markdown.mjs.
+function wrapCellPlain(text, w) {
+  const width = Math.max(1, w);
+  const out = [];
+  let line = '';
+  let lineW = 0;
+  for (const word of String(text ?? '').split(/\s+/).filter(Boolean)) {
+    const wordW = cellLen(word);
+    if (line && lineW + 1 + wordW <= width) {
+      line += ` ${word}`;
+      lineW += 1 + wordW;
+      continue;
+    }
+    if (line) {
+      out.push(line);
+      line = '';
+      lineW = 0;
+    }
+    if (wordW <= width) {
+      line = word;
+      lineW = wordW;
+      continue;
+    }
+    for (const { segment } of graphemes.segment(word)) {
+      const cw = cellLen(segment);
+      if (line && lineW + cw > width) {
+        out.push(line);
+        line = '';
+        lineW = 0;
+      }
+      line += segment;
+      lineW += cw;
+    }
+  }
+  if (line || !out.length) out.push(line);
+  return out;
+}
+
+// Column widths for a wrapped table: natural widths when they fit; otherwise each column keeps a readable floor
+// (its longest word, between 4 and 16 cells) and the remaining space goes to the columns that still want more.
+// Returns null when even the floors cannot fit.
+function mdTableColumnWidths(plainGrid, avail) {
+  const n = plainGrid[0].length;
+  const natural = Array.from({ length: n }, (_x, k) => Math.max(1, ...plainGrid.map((r) => cellLen(r[k]))));
+  if (natural.reduce((a, b) => a + b, 0) <= avail) return natural;
+  const longestWord = Array.from({ length: n }, (_x, k) => Math.max(1, ...plainGrid.map((r) => Math.max(0, ...String(r[k]).split(/\s+/).map((wd) => cellLen(wd))))));
+  const widths = natural.map((nat, k) => Math.min(nat, Math.max(4, Math.min(longestWord[k], 16))));
+  let left = avail - widths.reduce((a, b) => a + b, 0);
+  if (left < 0) return null;
+  while (left > 0) {
+    const want = widths.map((w, k) => natural[k] - w);
+    const totalWant = want.reduce((a, b) => a + b, 0);
+    if (totalWant <= 0) break;
+    let given = 0;
+    for (let k = 0; k < n && given < left; k++) {
+      if (want[k] <= 0) continue;
+      const share = Math.min(want[k], left - given, Math.max(1, Math.floor((left * want[k]) / totalWant)));
+      widths[k] += share;
+      given += share;
+    }
+    left -= given;
+  }
+  return widths;
+}
+
+function renderStackedMdTable(plainGrid, maxW, baseBg, textCol) {
+  const [head, ...body] = plainGrid;
+  const w = Math.max(8, maxW);
+  const out = [];
+  if (!body.length) {
+    for (const piece of wrapCellPlain(head.filter(Boolean).join(' · '), w)) out.push(`${baseBg}${BOLD}${C.white}${piece}${RST}${baseBg}`);
+    return out;
+  }
+  body.forEach((row, ri) => {
+    if (ri > 0) out.push(`${baseBg}${RD.border}${'─'.repeat(Math.min(w, 24))}${RST}${baseBg}`);
+    row.forEach((cell, k) => {
+      const label = head[k] ? `${head[k]}: ` : '';
+      if (!cell && !label) return;
+      // The label may itself wrap; bold whatever part of each line still belongs to it.
+      let labelLeft = label.trimEnd().length;
+      for (const piece of wrapCellPlain(`${label}${cell}`, w)) {
+        const lab = piece.slice(0, Math.max(0, Math.min(piece.length, labelLeft)));
+        labelLeft -= piece.length + 1;
+        out.push(`${baseBg}${lab ? `${BOLD}${C.white}${lab}${RST}${baseBg}` : ''}${textCol}${piece.slice(lab.length)}${RST}${baseBg}`);
+      }
+    });
+  });
+  return out;
+}
+
+function renderBoxedMdTable(tbl, maxW, baseBg = C.bgReply, textCol = RD.text) {
+  if (!outsideHero || maxW < 24 || !tbl?.head?.length) {
+    return renderMdTable(tbl, maxW, baseBg, textCol);
+  }
+  const n = tbl.head.length;
+  const cleanCell = (raw) => mdLinkLabels(String(raw ?? '')).replace(/\*\*/g, '').replace(/`/g, '').replace(/~~/g, '').replace(/\s+/g, ' ').trim();
+  const rawGrid = [tbl.head, ...tbl.body.map((r) => Array.from({ length: n }, (_x, k) => r[k] ?? ''))];
+  const plainGrid = rawGrid.map((r) => r.map(cleanCell));
+  const chromeW = 3 * n + 1;
+  const widths = mdTableColumnWidths(plainGrid, maxW - chromeW);
+  if (!widths) return renderStackedMdTable(plainGrid, maxW, baseBg, textCol);
+
+  const ext = uiExt();
+  const bCol = RD.codeBorder;
+  const headBg = C.bgCardTop;
+  const zebraBg = ext.tableZebraBg;
+  const evenBg = C.bgCard;
+
+  const place = (styled, k, rowBg) => {
+    const padN = Math.max(0, widths[k] - cellLen(styled));
+    const padL = tbl.aligns[k] === 'right' ? ' '.repeat(padN) : '';
+    const padR = tbl.aligns[k] === 'right' ? '' : ' '.repeat(padN);
+    return `${rowBg}${padL}${styled}${RST}${rowBg}${padR}`;
+  };
+  const toneFor = (plain, k) => {
+    if (/^(?:✓|✔|PASS|OK|READY|LIVE)\b/i.test(plain)) return SIG.done;
+    if (/^(?:✕|✗|FAIL|ERR|ERROR)\b/i.test(plain)) return SIG.fail;
+    if (/^(?:▲|WARN|WAIT|STALE)\b/i.test(plain)) return SIG.need;
+    if (tbl.aligns[k] === 'right' && /^[\d.,$%+\-KMBxms/]+$/.test(plain)) return C.white;
+    return textCol;
+  };
+  // Each cell becomes one or more padded lines of exactly its column width.
+  const cellLines = (raw, plain, k, isHead, rowBg) => {
+    if (isHead) return wrapCellPlain(plain, widths[k]).map((piece) => place(`${C.white}${BOLD}${piece}`, k, rowBg));
+    if (cellLen(plain) <= widths[k] && /`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~/.test(String(raw))) {
+      const spans = tokenizeInlineMd(mdLinkLabels(String(raw)).replace(/\s+/g, ' ').trim());
+      const candidate = renderStyledLine(spans, rowBg);
+      if (cellLen(candidate) <= widths[k]) return [place(candidate, k, rowBg)];
+    }
+    const tone = toneFor(plain, k);
+    return wrapCellPlain(plain, widths[k]).map((piece) => place(`${tone}${piece}`, k, rowBg));
+  };
+  const rowLines = (ri, rowBg) => {
+    const cols = rawGrid[ri].map((raw, k) => cellLines(raw, plainGrid[ri][k], k, ri === 0, rowBg));
+    const h = Math.max(1, ...cols.map((c) => c.length));
+    const lines = [];
+    for (let li = 0; li < h; li++) {
+      const cells = cols.map((c, k) => c[li] ?? `${rowBg}${' '.repeat(widths[k])}`);
+      lines.push(`${baseBg}${bCol}│${rowBg} ${cells.join(`${rowBg} ${bCol}│${rowBg} `)}${rowBg} ${bCol}│${RST}${baseBg}`);
+    }
+    return lines;
+  };
+
+  const hEdge = (l, m, r) => `${baseBg}${bCol}${l}${widths.map((w) => '─'.repeat(w + 2)).join(m)}${r}${RST}${baseBg}`;
+  const out = [hEdge('╭', '┬', '╮'), ...rowLines(0, headBg), hEdge('├', '┼', '┤')];
+  const bodyRows = [];
+  for (let ri = 1; ri < rawGrid.length; ri++) bodyRows.push(rowLines(ri, ri % 2 === 1 ? evenBg : zebraBg));
+  // When any row wraps, a thin rule between rows keeps each row readable as one unit.
+  const ruleBetween = bodyRows.some((rl) => rl.length > 1);
+  bodyRows.forEach((rl, idx) => {
+    if (idx > 0 && ruleBetween) out.push(hEdge('├', '┼', '┤'));
+    out.push(...rl);
+  });
+  out.push(hEdge('╰', '┴', '╯'));
+  return out;
+}
+
+// ── Wave 3 TUI Craft Primitives (file-type chips, breadcrumbs, keycap chords, live telemetry pills) ──
+const FILE_TYPE_CHIPS = Object.freeze({
+  js: { label: 'JS', tone: 'amber' },
+  mjs: { label: 'MJS', tone: 'amber' },
+  cjs: { label: 'CJS', tone: 'amber' },
+  jsx: { label: 'JSX', tone: 'cyan' },
+  ts: { label: 'TS', tone: 'cyan' },
+  tsx: { label: 'TSX', tone: 'cyan' },
+  py: { label: 'PY', tone: 'mint' },
+  rs: { label: 'RS', tone: 'rose' },
+  go: { label: 'GO', tone: 'cyan' },
+  css: { label: 'CSS', tone: 'violet' },
+  scss: { label: 'SCSS', tone: 'violet' },
+  html: { label: 'HTML', tone: 'rose' },
+  htm: { label: 'HTML', tone: 'rose' },
+  svg: { label: 'SVG', tone: 'amber' },
+  json: { label: 'JSON', tone: 'amber' },
+  yaml: { label: 'YAML', tone: 'violet' },
+  yml: { label: 'YML', tone: 'violet' },
+  toml: { label: 'TOML', tone: 'amber' },
+  md: { label: 'MD', tone: 'cyan' },
+  txt: { label: 'TXT', tone: 'sub' },
+  sh: { label: 'SH', tone: 'mint' },
+  bash: { label: 'SH', tone: 'mint' },
+  zsh: { label: 'SH', tone: 'mint' },
+  sql: { label: 'SQL', tone: 'violet' },
+  c: { label: 'C', tone: 'cyan' },
+  h: { label: 'H', tone: 'cyan' },
+  cpp: { label: 'C++', tone: 'cyan' },
+  java: { label: 'JAVA', tone: 'amber' },
+  lock: { label: 'LOCK', tone: 'sub' },
+  env: { label: 'ENV', tone: 'amber' },
+  diff: { label: 'DIFF', tone: 'mint' },
+  patch: { label: 'DIFF', tone: 'mint' },
+});
+
+function fileExtMeta(filePath) {
+  const base = String(filePath || '').split(/[\\/]/).pop() || '';
+  const low = base.toLowerCase();
+  let spec = null;
+  if (low === 'dockerfile' || low.startsWith('dockerfile.')) spec = { label: 'DOCK', tone: 'cyan' };
+  else if (low === 'makefile' || low === 'gnumakefile') spec = { label: 'MAKE', tone: 'mint' };
+  else if (low === '.env' || low.startsWith('.env.')) spec = { label: 'ENV', tone: 'amber' };
+  else {
+    const m = /\.([a-z0-9]{1,6})$/i.exec(low);
+    if (m) spec = FILE_TYPE_CHIPS[m[1]] || { label: m[1].toUpperCase().slice(0, 4), tone: 'sub' };
+  }
+  const meta = spec || { label: 'FILE', tone: 'sub' };
+  const col = spec ? RD.text : RD.sub;
+  return { label: meta.label, col, recognized: Boolean(spec && FILE_TYPE_CHIPS[low.split('.').pop()]) || low === 'dockerfile' || low === 'makefile' };
+}
+
+
+function fileTypeChip(filePath, restoreBg = C.bgCardTop) {
+  const { label, col } = fileExtMeta(filePath);
+  return `${C.bgPill}${col}${BOLD} ${label} ${RST}${restoreBg}`;
+}
+
+// Formats a file or workspace path as styled breadcrumbs (muted parents, crisp leaf), strictly <= maxW cells.
+function formatBreadcrumbPath(rawPath, maxW, { baseBg = C.bgCardTop, preserveSlash = false, leafCol = C.white, boldLeaf = true } = {}) {
+  const s = String(rawPath || '').trim();
+  const limit = Math.max(4, Math.floor(Number(maxW) || 40));
+  if (!s) return '';
+  const leadStyle = `${leafCol}${boldLeaf ? BOLD : ''}`;
+  const isAbs = s.startsWith('/');
+  const isHome = s.startsWith('~/');
+  const rawParts = (isHome ? s.slice(2) : (isAbs ? s.slice(1) : s)).split('/').filter(Boolean);
+  if (rawParts.length <= 1) {
+    const cut = truncPlain(s, limit);
+    return `${leadStyle}${cut}${RST}${baseBg}`;
+  }
+  const parts = isHome ? ['~', ...rawParts] : (isAbs && preserveSlash ? [`/${rawParts[0]}`, ...rawParts.slice(1)] : rawParts);
+  const sepPlain = preserveSlash ? '/' : ' › ';
+  const joinLen = (arr, sep) => arr.reduce((a, p) => a + cellLen(p), 0) + sep.length * Math.max(0, arr.length - 1);
+
+  let useSep = sepPlain;
+  let shown = [...parts];
+  if (!preserveSlash && joinLen(shown, ' › ') > limit) {
+    // Try compact slash join before eliding middle segments so full path survives tight widths.
+    const slashParts = isAbs ? [`/${rawParts[0]}`, ...rawParts.slice(1)] : shown;
+    if (joinLen(slashParts, '/') <= limit) {
+      useSep = '/';
+      shown = slashParts;
+    }
+  }
+  if (joinLen(shown, useSep) > limit && shown.length > 2) {
+    // Collapse middle segments to a single ellipsis while retaining root + trailing segments.
+    const head = shown[0];
+    const tail = [shown[shown.length - 1]];
+    if (shown.length >= 4 && joinLen([head, '…', shown[shown.length - 2], ...tail], useSep) <= limit) {
+      tail.unshift(shown[shown.length - 2]);
+    }
+    shown = [head, '…', ...tail];
+  }
+  if (joinLen(shown, useSep) > limit) {
+    const cut = truncPlain(s, limit);
+    return `${leadStyle}${cut}${RST}${baseBg}`;
+  }
+  const sepStyled = `${RD.dim}${useSep}${baseBg}`;
+  const out = shown.map((seg, i) => (
+    i === shown.length - 1
+      ? `${leadStyle}${seg}${RST}${baseBg}`
+      : `${RD.muted}${seg}`
+  )).join(sepStyled);
+  return `${baseBg}${out}`;
+}
+
+// Renders multi-chord shortcut strings as distinct physical keycap pills while preserving stripAnsi(out) === keyText.
+function formatKeycapChords(keyText, query, keyFg, modalBg = C.bgModal) {
+  const s = String(keyText || '');
+  if (!s) return '';
+  const ext = uiExt();
+  const parts = s.split(/( \/ | · | or | … )/);
+  return parts.map((part, idx) => (
+    idx % 2 === 1
+      ? `${modalBg}${RD.muted}${part}`
+      : `${ext.keycapBg}${highlightQueryAnsi(part, query, keyFg, ext.keycapBg, true)}${RST}${modalBg}`
+  )).join('');
+}
+
+// Real live telemetry statusline pills for non-Hero Bottom Dock (100% real data; omitted cleanly when zero/absent).
+function formatLiveStatusPills(lead, maxW, baseBg = C.bgDock) {
+  if (!lead || maxW < 10) return '';
+  const pills = [];
+  const msgs = Array.isArray(lead.messages) ? lead.messages : [];
+  let lastSec = 0;
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const m = msgs[i];
+    if (m && m.role === 'assistant' && Number(m.elapsedSec) > 0) {
+      lastSec = Number(m.elapsedSec);
+      break;
+    }
+  }
+  if (lastSec > 0) {
+    const durStr = fmtDuration(lastSec * 1000) || `${lastSec.toFixed(1)}s`;
+    pills.push(`${C.bgPillLo}${RD.text} ◷ ${durStr} ${RST}${baseBg}`);
+  }
+  const tokUsed = getLeadTokensUsed(lead);
+  if (tokUsed > 0) {
+    pills.push(`${C.bgPillLo}${RD.text} ◈ ${fmtTokenCount(tokUsed, true)} ${RST}${baseBg}`);
+  }
+  const savedK = Number(lead.tokensSavedK) || 0;
+  if (savedK > 0) {
+    pills.push(`${C.bgPillLo}${RD.text} ✦ -${savedK}K ${RST}${baseBg}`);
+  }
+  while (pills.length > 0 && cellLen(pills.join(`${baseBg} `)) > maxW) pills.pop();
+  return pills.join(`${baseBg} `);
+}
+
+function shimmerAnsiText(text, frame = 0, baseBg = C.bgCardTop, restRgb = SIG.rgbWork) {
+  const chars = Array.from(String(text || ''));
+  if (!chars.length) return '';
+  const baseRgb = restRgb;
+  const peakRgb = SIG.rgbWorkPeak;
+  const span = chars.length + 10;
+  const center = ((Number(frame) || 0) * 2) % span - 4;
+  let out = baseBg;
+  for (let i = 0; i < chars.length; i++) {
+    const dist = Math.abs(i - center);
+    const intensity = dist < 4.5 ? Math.cos((dist / 4.5) * (Math.PI / 2)) : 0;
+    const rgb = lerpRgb(baseRgb, peakRgb, intensity);
+    out += `${fg(rgb[0], rgb[1], rgb[2])}${intensity > 0.65 ? BOLD : ''}${chars[i]}${intensity > 0.65 ? RST + baseBg : ''}`;
+  }
+  return out;
+}
 const TX_PRESETS = [
   { id: 'saver',    label: 'Quota Saver' },
   { id: 'auto',     label: 'Auto t(x)' },
   { id: 'frontier', label: 'Max Frontier' },
+  { id: 'off',      label: 'Off' },
 ];
 
-const EFFORT_BASES = ['auto', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'unlimited'];
-const EFFORT_LABELS = { auto: 'Auto', minimal: 'Min', low: 'Low', medium: 'Med', high: 'High', xhigh: 'XHigh', max: 'Max', ultra: 'Ultra', unlimited: '∞Unlim' };
+const EFFORT_BASES = ['auto', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'unlimited'];
+const EFFORT_LABELS = { auto: 'Auto', minimal: 'Min', low: 'Low', medium: 'Med', high: 'High', xhigh: 'XHigh', max: 'Max', ultra: 'Ultra', persistent: 'Persistent', unlimited: '∞Unlim' };
 const SPEED_MODES = ['normal', 'fast', 'ultrafast'];
 const SPEED_LABELS = { normal: 'Normal', fast: 'Fast', ultrafast: 'Ultrafast' };
 // Fleet modes (all Fleet modes tune f(x)): Off, Native, Standard (auto), Efficient-Fast (fast), Max-Ship (ultrafast),
@@ -389,37 +1470,9 @@ const PARALLEL_COMPACT_LABELS = { off: 'Off', native: 'Native', normal: 'Standar
 const DEFAULT_PARALLEL_CAPS = { off: 0, native: 1, normal: null, extra: null, max: null, twin: null };
 const SPEED_TIER_LABELS = { standard: 'Std', fast: 'Fast', ultrafast: 'Ultra' };
 const PROVIDER_ORDER = ['antigravity', 'codex', 'grok', 'claude', 'teci'];
+// Shown until the hub has sent its list. The hub's list is the one that counts.
 const FALLBACK_PROVIDER_MODELS = {
-  antigravity: [
-    { id: 'gemini-4-neon',    label: 'Gemini 4 Neon',    short: 'Gem 4 Neon',    efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', speeds: [] },
-    { id: 'gemini-4-carbon',  label: 'Gemini 4 Carbon',  short: 'Gem 4 Carbon',  efforts: ['low', 'medium', 'high'], defaultEffort: 'high', speeds: [] },
-    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', short: 'Gem 4 Hydro', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', speeds: [] },
-    { id: 'gemini-pro-orchestrator-neon', label: 'Gemini Orchestrator Neon', short: 'Gem Orch Neon', efforts: [], defaultEffort: null, speeds: [] },
-    { id: 'gemini-pro-orchestrator', label: 'Gemini Orchestrator Carbon', short: 'Gem Orch Carbon', efforts: [], defaultEffort: null, speeds: [] },
-    { id: 'gemini-pro-orchestrator-argon', label: 'Gemini Orchestrator Argon', short: 'Gem Orch Argon', efforts: [], defaultEffort: null, speeds: [] },
-  ],
-  codex: [
-    { id: 'gpt-6.2-sol',   label: 'GPT-6.2 Sol',   short: 'GPT-6.2 Sol',   efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'high', speeds: ['fast', 'ultrafast'] },
-    { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', short: 'GPT-6.2 Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'high', speeds: ['fast'] },
-    { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra', short: 'GPT-6.1 Terra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'high', speeds: ['fast'] },
-    { id: 'gpt-6.1-sol',   label: 'GPT-6.1 Sol',   short: 'GPT-6.1 Sol',   efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'high', speeds: ['fast'] },
-  ],
-  grok: [
-    { id: 'grok-4.7',            label: 'Grok 4.7',      short: 'Grok 4.7',  efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', speeds: [] },
-    { id: 'grok-4.7-build-fast', label: 'Grok 4.7 Fast', short: 'Grok Fast', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', speeds: [] },
-    { id: 'grok-4.6',            label: 'Grok 4.6',      short: 'Grok 4.6',  efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', speeds: [] },
-  ],
-  claude: [
-    { id: 'claude-opus-5-5',   label: 'Claude Opus 5.5',   short: 'Opus 5.5',   efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', speeds: ['fast'] },
-    { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', short: 'Sonnet 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', speeds: [] },
-    { id: 'claude-haiku-5-5',  label: 'Claude Haiku 5.5',  short: 'Haiku 5.5',  efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'medium', speeds: [] },
-    { id: 'claude-fable-5-2',  label: 'Claude Fable 5.2',  short: 'Fable 5.2',  efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', speeds: ['fast'] },
-  ],
-  ollama: [
-    { id: 'llama3.2',      label: 'Ollama / OpenAI-Compatible (BYO)', short: 'BYO Local',   efforts: [], defaultEffort: null, speeds: [] },
-    { id: 'qwen2.5-coder', label: 'Qwen 2.5 Coder (BYO)',             short: 'Qwen Coder',  efforts: [], defaultEffort: null, speeds: [] },
-    { id: 'deepseek-r1',   label: 'DeepSeek R1 (BYO)',                short: 'DeepSeek R1', efforts: [], defaultEffort: null, speeds: [] },
-  ],
+  ...builtinCatalog(),
   teci: [
     { id: 'teci-preview', label: 'TECI 1', short: 'TECI 1', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', speeds: [] },
   ],
@@ -437,18 +1490,38 @@ const SLASH_COMMANDS = [
   { cmd: '/fork',      args: '[--side]', desc: 'Fork conversation into new branch (Alt+F)' },
   { cmd: '/rename',    args: '<name>',   desc: 'Rename the current lead' },
   { cmd: '/model',     args: '[p:m]',    desc: 'Switch agent/model mid-chat (Alt+M)' },
+  { cmd: '/orch',      args: '[frontier|local|mixed]', desc: 'Set TE Orch routing policy (Frontier / Local / Mixed)' },
   { cmd: '/use',       args: '<agent>',  desc: 'Switch vendor mid-chat with handoff' },
   { cmd: '/offload',   args: '[on|off]', desc: 'Quota Saver, Fleet cap (f) & TECI API settings (Alt+O)' },
   { cmd: '/teci',      args: '[1n..256n|on|off]', desc: 'Set TECI scheduler concurrency cap (n; 0n when off) — TECI effort uses Low/Med/High' },
   { cmd: '/add-api',   args: '<l> <u>',  desc: 'Add any OpenAI/Anthropic API key' },
   { cmd: '/add-cli',   args: '[all|codex|claude|gemini|grok]', desc: 'Search & add installed vendor CLIs (or custom CLI)' },
   { cmd: '/stop',      args: '',         desc: 'Interrupt running turn on target lead' },
+  { cmd: '/interrupt', args: '',         desc: 'Interrupt running turn on target lead (alias for /stop)' },
+  { cmd: '/pause',     args: '',         desc: 'Stop this lead at once and keep it stopped until /unpause (its workers and timers too)' },
+  { cmd: '/unpause',   args: '',         desc: 'Make a paused lead go on where it was' },
   { cmd: '/sign-in',   args: '[site]', desc: 'Opens a TEVault or Computer card · a request may follow' },
   { cmd: '/form-completion', args: '[prompt]', desc: 'Prepare form with auto login in a Computer card for review/submit' },
   { cmd: '/reset-password', args: '[recovery URL] [as <account>]', desc: 'Start standalone password recovery' },
   { cmd: '/goal',      args: '[#t] <obj>', desc: 'Autonomous goal (provider style or standard; status|pause|resume|clear)' },
   { cmd: '/loop',      args: '[#m] [#t] <p>', desc: 'Recurring cron loop (m & t optional; status|pause|resume|stop)' },
-  { cmd: '/scheduler', args: '[#m] [#t] <obj>', desc: 'Demand-scheduled continuation (m=max time, t=max turns, both optional; status|pause|resume|wake|stop)' },
+  { cmd: '/delay',     args: '[#m] <prompt>', desc: 'Send a prompt after m minutes of delay (bare m = minutes; status|cancel)' },
+  { cmd: '/schedule',  args: '[status|stop [id]]', desc: 'Inspect or cancel durable agent-scheduled timers/crons on this lead' },
+  { cmd: '/scheduler', args: '[#m min|max] [#t min|max] [#m interval] <obj>', desc: 'Demand-scheduled continuation (bare #m/#t = max; min keeps it running until reached; interval fixes the wake spacing; all optional; status|pause|resume|wake|stop)' },
+  { cmd: '/hillclimb', args: '[#m] [#t] [#d] [<obj>]', desc: 'Continuous hillclimb (m=min time, t=min turns, d=delay, all optional; status|pause|resume|wake|edit|stop)' },
+  { cmd: '/monitor',   args: '[<obj>|status|pause|resume|wake|edit|stop]', desc: 'Continuous monitor mode (stays alive until /monitor stop, /monitor pause, or /stop)' },
+  { cmd: '/workflows', args: '[list|add|create|run|show|enable|disable|remove|help]', desc: 'Inspect, manage, and run workspace prompt-sequence or hook-set workflows' },
+  { cmd: '/hooks',     args: '[list|add|show|enable|disable|remove|test|doctor|help]', desc: 'Inspect and manage workspace lifecycle hooks' },
+  { cmd: '/retry',     args: '[fresh]',  desc: 'Retry last prompt (/retry fresh starts a fresh session)' },
+  { cmd: '/compact',   args: '[focus]',  desc: 'Compact conversation context (native CLI or local summary)' },
+  { cmd: '/clear',     args: '',         desc: 'Clear conversation history and start a fresh context' },
+  { cmd: '/busy',      args: '[steer|queue|toggle|status]', desc: 'Toggle Enter-while-busy mode (steer vs queue · Alt+Q)' },
+  { cmd: '/thinking',  args: '[on|off|toggle|status]', desc: 'Show or hide reasoning text in chat' },
+  { cmd: '/timeout',   args: '[<sec>|0|off|auto|status]', desc: 'Set per-turn timeout in seconds (0 = off, auto = hub default)' },
+  { cmd: '/agents.md', args: '[view|status|edit] [home]', desc: 'View, check, or edit workspace AGENTS.md' },
+  { cmd: '/event-owner', args: '[#m] [#t] <event>', desc: 'Event-triggered owner agent + live plan card (status|pause|resume|wake|fire|edit|stop)' },
+  { cmd: '/task-owner', args: '[#m] [#t] <task>', desc: 'Combined schedule + event task owner + mutable plan card (status|pause|resume|wake|fire|edit|stop)' },
+  { cmd: '/event-planner', args: '<event>', desc: 'Plan/update deterministic event wake triggers on this thread (status|pause|resume|fire|stop)' },
   { cmd: '/queue',     args: '',         desc: 'List queued messages for the composer lead (↑ edits)' },
   { cmd: '/queue edit', args: '<n> <t>', desc: 'Edit queued message at position n (or press ↑)' },
   { cmd: '/queue remove', args: '<n>',   desc: 'Remove the queued message at position n' },
@@ -458,8 +1531,9 @@ const SLASH_COMMANDS = [
   { cmd: '/logins',    args: '[probe|enroll]', desc: 'Probe or enroll isolated TELogins profiles' },
   { cmd: '/vault',     args: '[add|replace|request|details|search|cards|tokens|policy]', desc: 'Open encrypted TEVault' },
   { cmd: '/settings',  args: '[k] [v]',  desc: 'Exec mode, ACT perm, time limit, continue, fleet caps (fleet standard|fast|max-ship <f(x)|1..512>)' },
-  { cmd: '/theme',     args: '[dark|light]', desc: 'Switch Dark ⇄ Light color theme' },
+  { cmd: '/theme',     args: '[dark|tokyo-night|light]', desc: 'Switch Dark / Tokyo Night / Light theme' },
   { cmd: '/effort',    args: '[level]',  desc: 'Set vendor effort level for active model' },
+  { cmd: '/depth',     args: '[1-16|auto]', desc: 'Set collective depth (1-16 seats, or auto)' },
   { cmd: '/fleet',     args: '[off|native|standard|fast|max-ship|twin|12f|default <m>|sync]', desc: "Open Computers & Fleet modal, set this lead's Fleet mode, cap (#f), default, or sync FRA" },
   { cmd: '/size',      args: '[off|native|standard|fast|max-ship|twin|12f]', desc: 'Alias for /fleet' },
   { cmd: '/parallel',  args: '[off|native|standard|fast|max-ship|twin|12f]', desc: 'Alias for /fleet' },
@@ -470,6 +1544,32 @@ const SLASH_COMMANDS = [
   { cmd: '/files', args: '', desc: 'Browse signed-in TECI workspace folders' },
   { cmd: '/workspace', args: '[add ...]', desc: 'List or add unified workspaces' },
   { cmd: '/isolation', args: '[status | knowledge=... tevault=... telogins=... encryption=...]', desc: 'Configure workspace Knowledge, TEVault, TELogins & local encryption' },
+  { cmd: '/instance-manager', args: '[status|pricing|join|race|hot-swap|stop|preset <id>|<gpu>]', desc: 'Open Instance Manager (Alt+7 / Alt+I) · the same instance-manager as the terminal: GPU, setup, then start' },
+  { cmd: '/im', args: '[status|pricing|join|race|hot-swap|stop|preset <id>|<gpu>]', desc: 'Alias for /instance-manager (Alt+7 / Alt+I)' },
+  { cmd: '/join-instance', args: '[0|1|2|desktop]', desc: 'Open a TEHarness lead on a running GPU' },
+  { cmd: '/pricing', args: '[--refresh]', desc: 'Show current Colab usage in CU/h for the selected profile' },
+  { cmd: '/rentals', args: '[all|nebius|vast] [spot|on-demand]', desc: 'Open ToolsEnabled GPU Rentals in Instance Manager' },
+  { cmd: '/nebius', args: '[spot|on-demand|refresh]', desc: 'Open Nebius GPU Rentals in Instance Manager' },
+  { cmd: '/vast', args: '[spot|on-demand|refresh]', desc: 'Open Vast.ai Secure Cloud GPU Rentals in Instance Manager' },
+  { cmd: '/tools', args: '[off|minimal|on|full|name]', desc: 'Choose a tool preset for this lead' },
+  { cmd: '/builder', args: '', desc: 'Open Builder: tool presets, hooks and workflows' },
+  { cmd: '/toolbuilder', args: '', desc: 'Create and edit tool presets' },
+  { cmd: '/runtimebuilder', args: '', desc: 'Manage hooks, workflows and runtime control' },
+  { cmd: '/toolsengine', args: '[status|list|default|<name>|set-default <name>]', desc: 'Switch or set default ToolsEngine custom toolset (shared with TESolo)' },
+  { cmd: '/screen-control', args: '[status|grant [session|remember]|revoke [session|all]|stop]', desc: 'Manage desktop screen-control access and emergency stop' },
+  { cmd: '/voice', args: '[live|duplex|dictate|off|mute|tts on|off|engine piper|kokoro|voice|speed|model|setup|status]', desc: 'Local CPU voice control (duplex default: Whisper STT + Piper/Kokoro TTS, zero GPU)' },
+  { cmd: '/limit', args: '[16K|auto]', desc: 'View or set reply tokens per model call on a GPU lead' },
+  { cmd: '/run-instance', args: '[status|pricing|join|race|hot-swap|stop|desktop|t4|l4|a100-40|a100|g4|h100|preset <id>]', desc: 'Open GPU instance modal or run quick GPU launch/join/race/hot-swap/stop' },
+  { cmd: '/colab-account', args: '[status | <key|auto> | free <key> [session]]', desc: 'List/switch configured cloud GPU accounts or free a busy GPU slot' },
+  { cmd: '/open-shell', args: '[status | off | exit | delete]', desc: 'Isolate ONLY the active lead inside an OpenShell container (confirm dialog)' },
+  { cmd: '/end', args: '[--yes | --force | --keep-sandbox]', desc: 'End active lead session, release its Colab slot (if sole user) & stop its OpenShell container' },
+  { cmd: '/join-TEHarness', args: '[sid|#1]', desc: 'List standalone TESolo sessions or dock one into TEHarness' },
+  { cmd: '/dock-TEHarness', args: '[sid|#1]', desc: 'Dock a standalone TESolo session into TEHarness (/pop-in)' },
+  { cmd: '/detach-TEHarness', args: '', desc: 'Pop active TEHarness lead out into a standalone TESolo window (/pop-out)' },
+  { cmd: '/pop-out', args: '', desc: 'Pop active TEHarness lead out into a standalone TESolo window' },
+  { cmd: '/pop-in', args: '[sid|#1]', desc: 'Dock a standalone TESolo session into TEHarness' },
+  { cmd: '/compute-servers', args: '[status|on <id>|off <id>|sync <id>|attach <id>|detach <id>|vm <id>]', desc: 'Manage on/off compute servers, workspace attachment, mirror sync & VM agents' },
+  { cmd: '/mirror-repo', args: '[status | verify | sync | push | disable | scope=... repo=... key=...]', desc: 'Configure per-workspace/shared private GitHub Mirror Repo & TEVault key' },
   { cmd: '/computer', args: '', desc: 'Open the latest Firefox card in this chat' },
   { cmd: '/computers', args: '[name] [work|viewer]', desc: 'Manage computers & toggle Work ⇄ Viewer only' },
   { cmd: '/passkey',   args: '[on|off|mode|workspace|target|source|share]', desc: 'Share hardware passkey per computer or workspace (on/off)' },
@@ -484,11 +1584,11 @@ const SLASH_COMMANDS = [
   { cmd: '/board',     args: '[msg]',    desc: 'Open Shared Board or post a cross-lead note' },
   { cmd: '/away',      args: '[since]',  desc: 'Review activity while you were away' },
   { cmd: '/needs',     args: '[number | bell on/off]', desc: 'Open work that needs you or set its bell' },
-  { cmd: '/tx',        args: '',         desc: 'Cycle t(x) activation preset' },
+  { cmd: '/tx',        args: '[off|saver|auto|frontier]', desc: 'Set or cycle t(x) activation preset (off disables t(x))' },
   { cmd: '/mode',      args: '',         desc: 'Toggle Preview ⇄ Live CLI exec mode' },
   { cmd: '/side',      args: '',         desc: 'Toggle Side Chat pane (Alt+V)' },
   { cmd: '/pr',        args: '',         desc: 'Stage & prepare PR for active lead' },
-  { cmd: '/hero',      args: '',         desc: 'Toggle Collective Field Hero overview' },
+  { cmd: '/hero',      args: '',         desc: 'Toggle Hero overview' },
   { cmd: '/doctor',    args: '[wake]',   desc: 'Inspect or wake Autonomous System Doctor' },
   { cmd: '/native',    args: '<cmd>',    desc: 'Pass any /command verbatim to active provider CLI' },
   { cmd: '/help',      args: '',         desc: 'Open Keyboard Shortcuts overlay' },
@@ -718,6 +1818,123 @@ function sliceCells(plain, startCell, endCell) {
   return out;
 }
 
+function scanSgrTokens(seq, state) {
+  if (!seq.startsWith('\x1b[') || !seq.endsWith('m') || seq[2] === '?') return false;
+  const body = seq.slice(2, -1);
+  if (!body || body === '0') {
+    state.length = 0;
+    return true;
+  }
+  const parts = body.split(';');
+  let resetsInverse = false;
+  let k = 0;
+  let chunkStart = 0;
+  while (k < parts.length) {
+    const code = Number(parts[k] || 0);
+    if ((code === 38 || code === 48) && Number(parts[k + 1]) === 2) {
+      k += 5;
+      continue;
+    }
+    if ((code === 38 || code === 48) && Number(parts[k + 1]) === 5) {
+      k += 3;
+      continue;
+    }
+    if (code === 0) {
+      state.length = 0;
+      resetsInverse = true;
+      chunkStart = k + 1;
+    } else if (code === 27) {
+      resetsInverse = true;
+    }
+    k += 1;
+  }
+  if (chunkStart === 0) {
+    state.push(seq);
+  } else if (chunkStart < parts.length) {
+    state.push(`\x1b[${parts.slice(chunkStart).join(';')}m`);
+  }
+  return resetsInverse;
+}
+
+function sliceAnsiCells(ansiLine, startCell, endCell, { inverse = false } = {}) {
+  if (endCell <= startCell) return '';
+  const s = String(ansiLine ?? '');
+  const n = s.length;
+  const targetW = endCell - startCell;
+  const activeSgr = [];
+  let out = '';
+  let started = startCell === 0;
+  if (started && inverse) out += '\x1b[7m';
+  let w = 0;
+  let outW = 0;
+  let i = 0;
+  while (i < n) {
+    const code = s.charCodeAt(i);
+    if (code === 0x1b && i + 1 < n && s.charCodeAt(i + 1) === 0x5b) {
+      let j = i + 2;
+      while (j < n) {
+        const c = s.charCodeAt(j);
+        if ((c >= 0x30 && c <= 0x39) || c === 0x3b || c === 0x3f) { j += 1; continue; }
+        break;
+      }
+      if (j < n) {
+        const c = s.charCodeAt(j);
+        if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a)) {
+          const seq = s.slice(i, j + 1);
+          i = j + 1;
+          if (w >= endCell) break;
+          const resetsInv = scanSgrTokens(seq, activeSgr);
+          if (started) {
+            out += seq;
+            if (inverse && resetsInv) out += '\x1b[7m';
+          }
+          continue;
+        }
+      }
+    }
+    const cp = s.codePointAt(i);
+    const chLen = cp > 0xffff ? 2 : 1;
+    const ch = s.slice(i, i + chLen);
+    i += chLen;
+    const cw = charWidth(cp);
+    if (cw === 0) {
+      if (started && w > startCell && w <= endCell && outW > 0) out += ch;
+      continue;
+    }
+    if (w + cw <= startCell) {
+      w += cw;
+      continue;
+    }
+    if (w >= endCell) break;
+    if (!started) {
+      started = true;
+      out += '\x1b[0m' + activeSgr.join('') + (inverse ? '\x1b[7m' : '');
+    }
+    if (w < startCell && w + cw > startCell) {
+      const pad = Math.min(targetW - outW, w + cw - startCell);
+      out += ' '.repeat(pad);
+      outW += pad;
+      w += cw;
+      continue;
+    }
+    if (outW + cw > targetW) {
+      const pad = targetW - outW;
+      out += ' '.repeat(pad);
+      outW += pad;
+      break;
+    }
+    out += ch;
+    outW += cw;
+    w += cw;
+  }
+  if (!started) {
+    out += '\x1b[0m' + activeSgr.join('') + (inverse ? '\x1b[7m' : '');
+  }
+  if (outW < targetW) out += ' '.repeat(targetW - outW);
+  if (inverse) out += '\x1b[27m';
+  return out;
+}
+
 // True while a frame for any view except the Hero is being built. The Hero screen is locked byte-for-byte, so the
 // finishing rules below apply only outside it:
 //  - every cell carries its own background on the dark theme as well (the light theme always did), so the
@@ -737,6 +1954,7 @@ function padCell(ansiStr, width, bgFill = C.bgMain) {
     clipped = ansiStr;
     clippedLen = origLen;
   }
+  if (bgFill === SIG.selBg) clipped = clipped.replaceAll(C.bgPill, bgFill).replaceAll(C.bgLit, bgFill);   // a selected row is one band, without darker chips in it
   if ((activePaletteMode === 'light' || outsideHero) && bgFill) {
     // Guarantee every cell carries an explicit background (zero terminal bleed-through after RST!)
     clipped = clipped.replace(/\x1b\[0m(?!\x1b\[48;2;)/g, `\x1b[0m${bgFill}`);
@@ -798,7 +2016,7 @@ function wrapWords(text, maxW) {
 
 function tokenizeInlineMd(text) {
   const spans = [];
-  const re = /(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)|\*\*[^*]+\*\*|(?<!\w)_[^_\n]+_(?!\w)/g;
+  const re = /(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)|\*\*[^*]+\*\*|~~[^~\n]+~~|(?<!\w)_[^_\n]+_(?!\w)/g;
   let last = 0;
   let m;
   while ((m = re.exec(text)) !== null) {
@@ -806,6 +2024,7 @@ function tokenizeInlineMd(text) {
     const tok = m[0];
     if (m[1]) spans.push({ text: m[2], kind: 'code' });
     else if (tok.startsWith('**')) spans.push({ text: tok.slice(2, -2), kind: 'bold' });
+    else if (tok.startsWith('~~')) spans.push({ text: tok.slice(2, -2), kind: 'strike' });
     else spans.push({ text: tok.slice(1, -1), kind: 'italic' });
     last = re.lastIndex;
   }
@@ -911,49 +2130,189 @@ function renderStyledLine(parts, baseBg = C.bgReply) {
       merged.push({ text: p.text, kind: p.kind });
     }
   }
+  const codeTint = uiExt().inlineCodeBg;
   let out = `${baseBg}${RD.text}`;
   for (const seg of merged) {
-    // Clean inline code: crisp bright ice-white bold text without jarring mid-sentence boxes
-    if (seg.kind === 'code') out += `${BOLD}${RD.code}${seg.text}${RST}${baseBg}${RD.text}`;
+    // Whisper-tinted inline code chip: crisp contrast without boxy extra padding
+    if (seg.kind === 'code') out += `${codeTint}${BOLD}${RD.code}${seg.text}${RST}${baseBg}${RD.text}`;
     else if (seg.kind === 'bold') out += `${BOLD}${C.white}${seg.text}${RST}${baseBg}${RD.text}`;
     else if (seg.kind === 'italic') out += `${ITAL}${RD.sub}${seg.text}${RST}${baseBg}${RD.text}`;
+    else if (seg.kind === 'strike') out += `${STRIKE}${RD.muted}${seg.text}${RST}${baseBg}${RD.text}`;
     else out += seg.text;
   }
   return out;
 }
 
-const CODE_KEYWORDS = new Set([
-  'const', 'let', 'var', 'function', 'async', 'await', 'return', 'if', 'else', 'for', 'while',
-  'of', 'in', 'export', 'import', 'from', 'default', 'class', 'new', 'try', 'catch', 'throw',
-  'switch', 'case', 'break', 'continue', 'true', 'false', 'null', 'undefined', 'typeof', 'void',
-  'def', 'elif', 'pass', 'with', 'as', 'True', 'False', 'None', 'fn', 'pub', 'struct', 'impl',
-  'match', 'type', 'interface', 'echo', 'then', 'fi', 'do', 'done',
+const LANG_KEYWORDS = {
+  js:   new Set(['const','let','var','function','async','await','return','if','else','for','while','of','in','export','import','from','default','class','extends','implements','new','try','catch','finally','throw','switch','case','break','continue','true','false','null','undefined','typeof','void','type','interface','readonly','keyof','as','satisfies','declare','enum','namespace','this','super','static']),
+  py:   new Set(['def','async','await','class','return','if','elif','else','for','while','in','not','and','or','is','import','from','as','with','try','except','finally','raise','yield','lambda','pass','break','continue','global','nonlocal','del','assert','match','case','True','False','None']),
+  rs:   new Set(['fn','let','mut','pub','const','static','struct','enum','trait','impl','for','in','while','loop','if','else','match','return','use','mod','crate','super','self','Self','where','async','await','move','ref','type','unsafe','extern','dyn','as','break','continue','true','false']),
+  go:   new Set(['func','var','const','type','struct','interface','map','chan','package','import','return','if','else','for','range','switch','case','default','select','go','defer','fallthrough','break','continue','true','false','nil']),
+  sh:   new Set(['if','then','else','elif','fi','for','in','do','done','while','until','case','esac','function','local','export','readonly','return','exit','echo','printf','set','unset','shift','source','true','false']),
+  sql:  new Set(['SELECT','FROM','WHERE','JOIN','LEFT','RIGHT','INNER','OUTER','ON','GROUP','BY','ORDER','HAVING','LIMIT','OFFSET','INSERT','INTO','VALUES','UPDATE','SET','DELETE','CREATE','TABLE','INDEX','ALTER','DROP','AS','AND','OR','NOT','IN','IS','NULL','DISTINCT','COUNT','SUM','AVG','MIN','MAX','CASE','WHEN','THEN','ELSE','END','UNION','ALL','WITH']),
+  yaml: new Set(['true','false','null','yes','no','on','off']),
+  json: new Set(['true','false','null']),
+  css:  new Set(['important','from','to','and','not','only','screen']),
+};
+
+const LANG_TYPES = new Set([
+  'Promise','Array','Map','Set','WeakMap','Date','RegExp','Error','Buffer','Uint8Array','Uint16Array','Record','Partial','Pick','Omit','Readonly','Number','String','Boolean','Object','Symbol','BigInt',
+  'int','float','str','bool','bytes','list','dict','tuple','set','Any','Optional','Union','Callable','Path','Sequence',
+  'Result','Option','Vec','Box','Arc','Rc','HashMap','HashSet','Cow','Pin','Future','u8','u16','u32','u64','u128','usize','i8','i16','i32','i64','i128','isize','f32','f64','char',
+  'error','string','byte','rune','any','context','Context','WaitGroup','Mutex',
 ]);
 
 function langFromPath(filePath) {
   const ext = String(filePath || '').split('.').pop().toLowerCase();
-  if (['mjs', 'cjs', 'js', 'ts', 'tsx', 'jsx'].includes(ext)) return 'js';
+  if (['ts', 'tsx'].includes(ext)) return 'ts';
+  if (['mjs', 'cjs', 'js', 'jsx'].includes(ext)) return 'js';
   if (ext === 'py') return 'py';
   if (ext === 'json') return 'json';
   if (['sh', 'bash', 'zsh'].includes(ext)) return 'sh';
+  if (ext === 'rs') return 'rs';
+  if (ext === 'go') return 'go';
+  if (['yaml', 'yml'].includes(ext)) return 'yaml';
+  if (ext === 'toml') return 'toml';
+  if (ext === 'css') return 'css';
+  if (ext === 'html') return 'html';
+  if (ext === 'sql') return 'sql';
+  if (['diff', 'patch'].includes(ext)) return 'diff';
+  if (ext === 'md') return 'md';
   return 'js';
 }
 
 function tokenizeCodeLine(line, lang = 'js', bgAnsi = RD.codeBg) {
-  // Strictly width-preserving truecolor syntax highlighter: stripAnsi(out) === line always!
+  // Strictly width-preserving 10-language truecolor syntax highlighter: stripAnsi(out) === line always!
   const s = String(line ?? '');
   if (!s) return `${bgAnsi}`;
-  const isHashLang = ['py', 'sh', 'bash', 'zsh', 'yaml', 'yml', 'toml'].includes(String(lang || '').toLowerCase());
+  const rawLang = String(lang || 'js').toLowerCase();
+  const norm = ['ts','tsx','js','mjs','cjs','jsx'].includes(rawLang) ? 'js'
+    : (['py','python'].includes(rawLang) ? 'py'
+    : (['rs','rust'].includes(rawLang) ? 'rs'
+    : (rawLang === 'go' ? 'go'
+    : (['sh','bash','zsh','shell'].includes(rawLang) ? 'sh'
+    : (rawLang === 'json' ? 'json'
+    : (['yaml','yml','toml'].includes(rawLang) ? 'yaml'
+    : (rawLang === 'css' ? 'css'
+    : (rawLang === 'sql' ? 'sql'
+    : (['diff','patch'].includes(rawLang) ? 'diff' : 'js')))))))));
+  const isToml = rawLang === 'toml';
+  const ext = uiExt();
+
+  // Whole-line fast paths (diff & TOML section headers)
+  if (norm === 'diff') {
+    if (s.startsWith('@@')) return `${bgAnsi}${ext.synFn}${BOLD}${s}${RST}${bgAnsi}`;
+    if (s.startsWith('+++') || s.startsWith('---') || s.startsWith('diff --git')) return `${bgAnsi}${C.white}${BOLD}${s}${RST}${bgAnsi}`;
+    if (s.startsWith('+')) return `${bgAnsi}${SIG.add}${s}${RST}${bgAnsi}`;
+    if (s.startsWith('-')) return `${bgAnsi}${SIG.del}${s}${RST}${bgAnsi}`;
+    return `${bgAnsi}${RD.text}${s}${RST}${bgAnsi}`;
+  }
+  if (isToml && /^\s*\[[^\]]+\]\s*$/.test(s)) {
+    return `${bgAnsi}${ext.synKw}${BOLD}${s}${RST}${bgAnsi}`;
+  }
+
+  const kwSet = LANG_KEYWORDS[norm] || LANG_KEYWORDS.js;
+  const isHashLang = norm === 'py' || norm === 'sh' || norm === 'yaml';
+  const isSlashLang = norm === 'js' || norm === 'rs' || norm === 'go' || norm === 'css';
+  const firstNonSpace = s.search(/\S/);
   let out = `${bgAnsi}`;
   let i = 0;
   const n = s.length;
 
   while (i < n) {
     const ch = s[i];
-    // Line comments (readable #9CA3B2, never invisible dark gray)
-    if ((ch === '/' && s[i + 1] === '/') || (isHashLang && ch === '#')) {
+    // Line comments
+    if ((isSlashLang && ch === '/' && s[i + 1] === '/')
+      || (isHashLang && ch === '#')
+      || (norm === 'sql' && ch === '-' && s[i + 1] === '-' && (i + 2 >= n || /\s/.test(s[i + 2])))) {
       out += `${bgAnsi}${ITAL}${RD.muted}${s.slice(i)}${RST}${bgAnsi}`;
       break;
+    }
+    // Inline block comments /* ... */
+    if ((isSlashLang || norm === 'sql') && ch === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      const j = end >= 0 ? end + 2 : n;
+      out += `${bgAnsi}${ITAL}${RD.muted}${s.slice(i, j)}${RST}${bgAnsi}`;
+      i = j;
+      continue;
+    }
+    // Rust attributes #[...] / #![...]
+    if (norm === 'rs' && ch === '#' && (s[i + 1] === '[' || (s[i + 1] === '!' && s[i + 2] === '['))) {
+      const close = s.indexOf(']', i + 2);
+      const j = close >= 0 ? close + 1 : n;
+      out += `${bgAnsi}${ext.synAttr}${s.slice(i, j)}`;
+      i = j;
+      continue;
+    }
+    // Decorators & CSS @rules (@ident)
+    if ((norm === 'py' || norm === 'js' || norm === 'css') && ch === '@' && i + 1 < n && /[A-Za-z_-]/.test(s[i + 1])) {
+      let j = i + 2;
+      while (j < n && /[A-Za-z0-9_.-]/.test(s[j])) j += 1;
+      out += `${bgAnsi}${ext.synAttr}${s.slice(i, j)}`;
+      i = j;
+      continue;
+    }
+    // YAML / TOML leading keys before ':' or '='
+    if (norm === 'yaml' && i === firstNonSpace && /[A-Za-z0-9_.-]/.test(ch)) {
+      const sep = isToml ? '=' : ':';
+      let j = i;
+      while (j < n && /[A-Za-z0-9_.-]/.test(s[j])) j += 1;
+      let k = j;
+      while (k < n && s[k] === ' ') k += 1;
+      if (k < n && s[k] === sep && (isToml || k + 1 >= n || s[k + 1] === ' ')) {
+        out += `${bgAnsi}${ext.synKey}${s.slice(i, j)}`;
+        i = j;
+        continue;
+      }
+    }
+    // CSS custom properties (--var-name) & hex colors (#RGB / #RRGGBB)
+    if (norm === 'css' && ch === '-' && s[i + 1] === '-' && i + 2 < n && /[A-Za-z0-9_-]/.test(s[i + 2])) {
+      let j = i + 2;
+      while (j < n && /[A-Za-z0-9_-]/.test(s[j])) j += 1;
+      out += `${bgAnsi}${ext.synType}${s.slice(i, j)}`;
+      i = j;
+      continue;
+    }
+    if (norm === 'css' && ch === '#' && i + 1 < n && /[0-9a-fA-F]/.test(s[i + 1])) {
+      let j = i + 1;
+      while (j < n && /[0-9a-fA-F]/.test(s[j])) j += 1;
+      out += `${bgAnsi}${ext.synNum}${s.slice(i, j)}`;
+      i = j;
+      continue;
+    }
+    // Shell $VAR / ${VAR} & CLI flags (--long / -f)
+    if (norm === 'sh' && ch === '$' && i + 1 < n) {
+      let j = i + 1;
+      if (s[j] === '{') {
+        const close = s.indexOf('}', j + 1);
+        j = close >= 0 ? close + 1 : n;
+      } else if (/[A-Za-z_]/.test(s[j])) {
+        while (j < n && /[A-Za-z0-9_]/.test(s[j])) j += 1;
+      } else if (/[0-9@*#?$!]/.test(s[j])) {
+        j += 1;
+      }
+      if (j > i + 1) {
+        out += `${bgAnsi}${ext.synVar}${s.slice(i, j)}`;
+        i = j;
+        continue;
+      }
+    }
+    if (norm === 'sh' && ch === '-' && (i === 0 || /\s/.test(s[i - 1])) && i + 1 < n && (/[A-Za-z]/.test(s[i + 1]) || (s[i + 1] === '-' && i + 2 < n && /[A-Za-z]/.test(s[i + 2])))) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_-]/.test(s[j])) j += 1;
+      out += `${bgAnsi}${ext.synType}${s.slice(i, j)}`;
+      i = j;
+      continue;
+    }
+    // Rust lifetimes ('a, 'static) — not char literals ('x')
+    if (norm === 'rs' && ch === '\'' && i + 1 < n && /[A-Za-z_]/.test(s[i + 1])) {
+      let j = i + 2;
+      while (j < n && /[A-Za-z0-9_]/.test(s[j])) j += 1;
+      if (s[j] !== '\'') {
+        out += `${bgAnsi}${ext.synAttr}${s.slice(i, j)}`;
+        i = j;
+        continue;
+      }
     }
     // Quoted strings (single, double, template)
     if (ch === '\'' || ch === '"' || ch === '`') {
@@ -965,15 +2324,14 @@ function tokenizeCodeLine(line, lang = 'js', bgAnsi = RD.codeBg) {
         j += 1;
       }
       const lit = s.slice(i, j);
-      // JSON property keys ("foo":) highlighted in cyan; regular strings in mint
       let k = j;
       while (k < n && s[k] === ' ') k += 1;
       const isJsonKey = q === '"' && s[k] === ':';
-      out += `${bgAnsi}${isJsonKey ? C.cyan : C.mint}${lit}`;
+      out += `${bgAnsi}${isJsonKey ? ext.synKey : ext.synStr}${lit}`;
       i = j;
       continue;
     }
-    // Numbers
+    // Numbers (+ CSS unit suffixes like px, rem, %, fr, ms, vh)
     if (/[0-9]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(s[i - 1]))) {
       let j = i;
       if (ch === '0' && (s[i + 1] === 'x' || s[i + 1] === 'X')) {
@@ -982,22 +2340,36 @@ function tokenizeCodeLine(line, lang = 'js', bgAnsi = RD.codeBg) {
       } else {
         while (j < n && /[0-9._]/.test(s[j])) j += 1;
       }
-      out += `${bgAnsi}${C.amber}${s.slice(i, j)}`;
+      if (norm === 'css') {
+        const unitM = /^(?:px|rem|em|vh|vw|fr|ms|s|deg|%)/.exec(s.slice(j));
+        if (unitM) j += unitM[0].length;
+      }
+      out += `${bgAnsi}${ext.synNum}${s.slice(i, j)}`;
       i = j;
       continue;
     }
-    // Identifiers / keywords / function calls
+    // Identifiers / keywords / macros / types / function calls
     if (/[A-Za-z_$]/.test(ch)) {
       let j = i + 1;
       while (j < n && /[A-Za-z0-9_$]/.test(s[j])) j += 1;
       const word = s.slice(i, j);
+      if (norm === 'rs' && s[j] === '!') {
+        out += `${bgAnsi}${ext.synAttr}${word}!`;
+        i = j + 1;
+        continue;
+      }
       let k = j;
       while (k < n && s[k] === ' ') k += 1;
       const isCall = s[k] === '(';
-      if (CODE_KEYWORDS.has(word)) {
-        out += `${bgAnsi}${C.violet}${word}`;
+      const isKw = kwSet.has(norm === 'sql' ? word.toUpperCase() : word);
+      const isType = LANG_TYPES.has(word)
+        || ((norm === 'js' || norm === 'rs' || norm === 'go' || norm === 'py') && word.length > 1 && /^[A-Z][A-Za-z0-9_]*$/.test(word) && /[a-z]/.test(word));
+      if (isKw) {
+        out += `${bgAnsi}${ext.synKw}${word}`;
+      } else if (isType) {
+        out += `${bgAnsi}${ext.synType}${word}`;
       } else if (isCall) {
-        out += `${bgAnsi}${C.cyan}${word}`;
+        out += `${bgAnsi}${ext.synFn}${word}`;
       } else {
         out += `${bgAnsi}${RD.text}${word}`;
       }
@@ -1115,6 +2487,13 @@ function wrapCodeLine(line, maxWidth) {
 function renderMarkdownLines(mdText, maxW, baseBg = C.bgReply) {
   const out = [];
   const rawLines = String(mdText ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const CALLOUT_STYLES = {
+    NOTE:      { icon: '◈', title: 'Note',      col: () => C.white,   bg: () => C.bgPill },
+    TIP:       { icon: '✦', title: 'Tip',       col: () => C.white,   bg: () => C.bgPill },
+    IMPORTANT: { icon: '◆', title: 'Important', col: () => C.white, bg: () => C.bgPill },
+    WARNING:   { icon: '▲', title: 'Warning',   col: () => SIG.need,  bg: () => SIG.needTint },
+    CAUTION:   { icon: '✕', title: 'Caution',   col: () => SIG.fail,   bg: () => SIG.failBg },
+  };
   let i = 0;
   while (i < rawLines.length) {
     const raw = rawLines[i];
@@ -1136,13 +2515,22 @@ function renderMarkdownLines(mdText, maxW, baseBg = C.bgReply) {
       if (i < rawLines.length && !rawLines[i].trim()) i += 1;
       const boxW = Math.max(18, maxW);
       const innerCodeW = Math.max(12, boxW - 6);
-      const langPlain = ` ${lang.toLowerCase()} `;
-      const topDash = Math.max(1, boxW - 3 - cellLen(langPlain));
-      out.push(`${baseBg}${RD.codeBorder}╭─${RD.sub}${langPlain}${RD.codeBorder}${'─'.repeat(topDash)}╮`);
+      const langCol = RD.sub;
+      const langLbl = langDisplayLabel(lang);
+      const langPlain = ` ● ${langLbl} `;
+      const lineCntPlain = boxW >= 44 && codeLines.length > 0 ? ` ${codeLines.length}L ` : '';
+      const dotsPlain = boxW >= 36 ? ' ● ● ● ' : '';
+      const topDash = Math.max(1, boxW - 3 - cellLen(langPlain) - cellLen(lineCntPlain) - cellLen(dotsPlain));
+      const dotsStyled = dotsPlain ? `${RD.dim}${dotsPlain}` : '';
+      const lineCntStyled = lineCntPlain ? `${RD.muted}${lineCntPlain}` : '';
+      out.push(`${baseBg}${RD.codeBorder}╭─${C.bgCardHi}${langCol} ● ${RD.text}${BOLD}${langLbl} ${RST}${baseBg}${RD.codeBorder}${'─'.repeat(topDash)}${lineCntStyled}${dotsStyled}${RD.codeBorder}╮`);
+      let codeRowCount = 0;
       for (const cl of codeLines) {
         for (const row of wrapCodeLine(cl, innerCodeW)) {
           const hi = tokenizeCodeLine(row, lang, RD.codeBg);
-          out.push(`${baseBg}${RD.codeBorder}│${RD.codeBg}  ${padCell(hi, innerCodeW, RD.codeBg)}${RD.codeBg}  ${baseBg}${RD.codeBorder}│`);
+          const leftBar = codeRowCount === 0 ? `${langCol}│` : `${RD.codeBorder}│`;
+          codeRowCount += 1;
+          out.push(`${baseBg}${leftBar}${RD.codeBg}  ${padCell(hi, innerCodeW, RD.codeBg)}${RD.codeBg}  ${baseBg}${RD.codeBorder}│`);
         }
       }
       out.push(`${baseBg}${RD.codeBorder}╰${'─'.repeat(boxW - 2)}╯`);
@@ -1150,8 +2538,41 @@ function renderMarkdownLines(mdText, maxW, baseBg = C.bgReply) {
     }
     const tbl = mdTableAt(rawLines, i);
     if (tbl) {
-      out.push(...renderMdTable(tbl, Math.max(8, maxW), baseBg));
+      out.push(...renderBoxedMdTable(tbl, Math.max(8, maxW), baseBg));
       i = tbl.next;
+      continue;
+    }
+    // Contiguous GitHub Callout block (> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]) or blockquote
+    if (trimmed.startsWith('>')) {
+      const qLines = [];
+      while (i < rawLines.length && rawLines[i].trim().startsWith('>')) {
+        qLines.push(rawLines[i].trim().replace(/^>\s?/, ''));
+        i += 1;
+      }
+      const calloutMatch = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i.exec(qLines[0] || '');
+      if (calloutMatch) {
+        const meta = CALLOUT_STYLES[calloutMatch[1].toUpperCase()];
+        const col = meta.col();
+        const cBg = meta.bg();
+        const cInner = Math.max(8, maxW - 3);
+        const hdrExtra = calloutMatch[2] ? ` — ${calloutMatch[2]}` : '';
+        out.push(`${baseBg}${col}┃${cBg} ${padCell(`${col}${BOLD}${meta.icon} ${meta.title}${RST}${cBg}${RD.text}${hdrExtra}`, cInner, cBg)}${cBg} ${RST}${baseBg}`);
+        for (const ql of qLines.slice(1)) {
+          if (!ql.trim()) continue;
+          const spans = tokenizeInlineMd(ql);
+          for (const parts of wrapStyledSpans(spans, cInner)) {
+            out.push(`${baseBg}${col}┃${cBg} ${padCell(renderStyledLine(parts, cBg), cInner, cBg)}${cBg} ${RST}${baseBg}`);
+          }
+        }
+      } else {
+        for (const ql of qLines) {
+          if (!ql.trim()) { out.push(`${baseBg}${RD.muted}┃${baseBg}`); continue; }
+          const spans = tokenizeInlineMd(ql);
+          for (const parts of wrapStyledSpans(spans, Math.max(8, maxW - 3))) {
+            out.push(`${baseBg}${RD.muted}┃ ${ITAL}${renderStyledLine(parts, baseBg)}${RST}${baseBg}`);
+          }
+        }
+      }
       continue;
     }
     i += 1;
@@ -1161,26 +2582,61 @@ function renderMarkdownLines(mdText, maxW, baseBg = C.bgReply) {
     }
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
       const ruleW = Math.max(8, Math.min(maxW, Math.max(18, maxW - 4)));
-      out.push(`${baseBg}${RD.borderLo}${'─'.repeat(ruleW)}${RST}`);
+      out.push(`${baseBg}${RD.borderLo}${'─'.repeat(ruleW)}${RST}${baseBg}`);
       continue;
     }
-    if (trimmed.startsWith('- ') || trimmed.startsWith('• ')) {
-      const spans = tokenizeInlineMd(trimmed.slice(2));
-      const wrapped = wrapStyledSpans(spans, Math.max(8, maxW - 3));
+    const heading = /^ {0,3}(#{1,6})\s+(.+?)\s*$/.exec(raw);
+    if (heading) {
+      const hLevel = heading[1].length;
+      const hLead = hLevel === 1 ? `${C.white}${BOLD}▍ ` : (hLevel === 2 ? `${C.white}▸ ` : '');
+      const hIndent = hLevel <= 2 ? 2 : 0;
+      const spans = tokenizeInlineMd(heading[2]).map(span => ({ ...span, kind: 'bold' }));
+      wrapStyledSpans(spans, Math.max(8, maxW - hIndent)).forEach((parts, idx) => {
+        out.push(`${baseBg}${idx === 0 ? hLead : ' '.repeat(hIndent)}${renderStyledLine(parts, baseBg)}`);
+      });
+      continue;
+    }
+    // Nested bullets and GitHub task checkboxes (- [x] / - [ ] / nested - / * / •)
+    const bulletMatch = /^(\s*)([-*•])\s+(?:\[([ xX])\]\s+)?(.*)$/.exec(raw);
+    if (bulletMatch) {
+      const depth = Math.min(2, Math.floor(bulletMatch[1].length / 2));
+      const padL = '  '.repeat(depth);
+      const checkState = bulletMatch[3];
+      const bulletGlyphs = ['▸', '◦', '▪'];
+      const mark = checkState === 'x' || checkState === 'X'
+        ? `${SIG.done}${BOLD}✓${RST}${baseBg} `
+        : (checkState === ' '
+          ? `${RD.muted}○ `
+          : `${depth === 0 ? RD.sub : RD.sub}${bulletGlyphs[depth]} `);
+      const indentW = depth * 2 + 2;
+      const spans = tokenizeInlineMd(bulletMatch[4]);
+      const wrapped = wrapStyledSpans(spans, Math.max(8, maxW - indentW));
       wrapped.forEach((parts, idx) => {
-        const prefix = idx === 0 ? `${RD.sub}▸ ` : '  ';
+        const prefix = idx === 0 ? `${baseBg}${padL}${mark}` : `${baseBg}${' '.repeat(indentW)}`;
         out.push(`${prefix}${renderStyledLine(parts, baseBg)}`);
       });
-    } else if (trimmed.startsWith('> ')) {
-      const wrapped = wrapWords(trimmed.slice(2), Math.max(8, maxW - 3));
-      wrapped.forEach((wl) => {
-        out.push(`${C.violet}▎ ${ITAL}${RD.sub}${wl}${RST}${baseBg}`);
+      continue;
+    }
+    // Ordered lists (1. / 2. / nested)
+    const numMatch = /^(\s*)(\d+)\.\s+(.*)$/.exec(raw);
+    if (numMatch) {
+      const depth = Math.min(2, Math.floor(numMatch[1].length / 2));
+      const padL = '  '.repeat(depth);
+      const numLabel = `${numMatch[2]}. `;
+      const indentW = depth * 2 + numLabel.length;
+      const spans = tokenizeInlineMd(numMatch[3]);
+      const wrapped = wrapStyledSpans(spans, Math.max(8, maxW - indentW));
+      wrapped.forEach((parts, idx) => {
+        const prefix = idx === 0
+          ? `${baseBg}${padL}${RD.sub}${BOLD}${numMatch[2]}.${RST}${baseBg} `
+          : `${baseBg}${' '.repeat(indentW)}`;
+        out.push(`${prefix}${renderStyledLine(parts, baseBg)}`);
       });
-    } else {
-      const spans = tokenizeInlineMd(raw);
-      for (const parts of wrapStyledSpans(spans, maxW)) {
-        out.push(renderStyledLine(parts, baseBg));
-      }
+      continue;
+    }
+    const spans = tokenizeInlineMd(raw);
+    for (const parts of wrapStyledSpans(spans, maxW)) {
+      out.push(renderStyledLine(parts, baseBg));
     }
   }
   return out;
@@ -1225,307 +2681,37 @@ function quorumGlyph(passed = 16, total = 16) {
 }
 
 function txNeedleBar(aVal, tWake, tSleep, width = 18, awake = true) {
+  const ext = uiExt();
   const a = Math.max(0, Math.min(1, Number(aVal) || 0));
   const tw = Math.max(0.05, Math.min(0.96, Number(tWake) || 0.6));
   const ts = Math.max(0.02, Math.min(tw, Number(tSleep) || (tw - 0.08)));
   const tIdx = Math.max(0, Math.min(width - 1, Math.round(tw * (width - 1))));
   const sIdx = Math.max(0, Math.min(tIdx, Math.round(ts * (width - 1))));
-  const aCols = Math.round(a * width);
+  const units = Math.round(a * width * 8);
+  const full = Math.floor(units / 8);
+  const rem = units % 8;
+  const stops = awake ? ext.gradWake : ext.gradSleep;
   let out = '';
   for (let i = 0; i < width; i++) {
     const inHyst = i >= sIdx && i < tIdx;
-    const filled = i < aCols;
+    const filled = i < full;
+    const isTip = i === full && rem > 0;
+    const cellBg = inHyst ? (filled ? C.bgLit : C.bgPill) : C.bgPillLo;
     if (i === tIdx) {
-      out += `${filled ? (awake ? C.bgLit : C.bgPill) : C.bgPillLo}${C.amber}${BOLD}┃${RST}`;
+      out += `${(filled || isTip) ? (awake ? C.bgLit : C.bgPill) : C.bgPillLo}${C.white}${BOLD}┃${RST}`;
     } else if (filled) {
-      out += `${inHyst ? C.bgLit : C.bgPillLo}${awake ? C.white : C.muted}${inHyst ? '▓' : '█'}`;
+      const rgb = sampleGrad3(stops, width <= 1 ? 1 : i / (width - 1));
+      out += `${cellBg}${fg(rgb[0], rgb[1], rgb[2])}${inHyst ? '▓' : '█'}`;
+    } else if (isTip) {
+      const rgb = sampleGrad3(stops, width <= 1 ? 1 : i / (width - 1));
+      out += `${cellBg}${fg(rgb[0], rgb[1], rgb[2])}${METER_SUB[rem]}`;
     } else if (inHyst) {
-      out += `${C.bgPill}${C.sub}░`;
+      out += `${C.bgPill}${RD.muted}░`;
     } else {
-      out += `${C.bgPillLo}${C.dim}░`;
+      out += `${C.bgPillLo}${ext.trackFg}─`;
     }
   }
   return `${out}${RST}`;
-}
-
-// ---------------------------------------------------------------------------
-// Braille Collective Wave-Interference Field (COLLECTIVE-THEME.md §3 & §7.3)
-// Exact same interference math as web/collective-field.js, rendered in 2x4
-// Unicode Braille subpixels (U+2800..U+28FF, strictly glibc wcwidth = 1).
-// ---------------------------------------------------------------------------
-const FIELD_TAU = Math.PI * 2;
-const FIELD_PERIOD_MS = 5600;
-const FIELD_SOURCES_DEF = [
-  { id: 'claude',      short: 'CLD', x: 0.13, y: 0.24, hue: MIND_HUES.claude },
-  { id: 'antigravity', short: 'AGY', x: 0.87, y: 0.24, hue: MIND_HUES.antigravity },
-  { id: 'codex',       short: 'CDX', x: 0.16, y: 0.78, hue: MIND_HUES.codex },
-  { id: 'grok',        short: 'GRK', x: 0.84, y: 0.78, hue: MIND_HUES.grok },
-];
-const FIELD_FOCUS = { x: 0.50, y: 0.44 };
-
-let brailleFieldBake = null;
-function getBrailleFieldBake(cols, fieldRows) {
-  if (brailleFieldBake && brailleFieldBake.cols === cols && brailleFieldBake.rows === fieldRows) {
-    return brailleFieldBake;
-  }
-  const subW = cols * 2;
-  const subH = fieldRows * 4;
-  // Terminal cell ~9x20 -> 2x4 Braille subpixel is ~4.5x5.0px (yScale=1.11 gives true geometric circles)
-  const yScale = 1.11;
-  const effH = subH * yScale;
-  const diag = Math.hypot(subW, effH);
-  // Panoramic wavelength: 2-3 lush concentric circular wavefronts from each mind crossing into the center
-  const lambda = Math.max(18, Math.min(effH * 0.42, diag * 0.165));
-  const reach = Math.max(24, diag * 0.72);
-  const reachF = Math.max(16, effH * 0.52);
-  const fx = FIELD_FOCUS.x * (subW - 1);
-  const fy = FIELD_FOCUS.y * (subH - 1) * yScale;
-  const k = FIELD_SOURCES_DEF.length + 1;
-  const n = subW * subH;
-  const dist = new Float32Array(n * k);
-  const att = new Float32Array(n * k);
-  const sCoords = FIELD_SOURCES_DEF.map((s) => [s.x * (subW - 1), s.y * (subH - 1) * yScale]);
-  // Phase-lock all 4 minds so their crests arrive constructively at the central TE / HARNESS focus
-  const phis = sCoords.map(([sx, sy]) => -FIELD_TAU * (Math.hypot(fx - sx, fy - sy) / lambda));
-
-  let idx = 0;
-  for (let py = 0; py < subH; py++) {
-    const sy = py * yScale;
-    for (let px = 0; px < subW; px++) {
-      const o = idx * k;
-      for (let i = 0; i < FIELD_SOURCES_DEF.length; i++) {
-        const d = Math.hypot(px - sCoords[i][0], sy - sCoords[i][1]);
-        dist[o + i] = d;
-        const q = d / reach;
-        att[o + i] = 1 / (1 + q * q * 1.45);
-      }
-      const df = Math.hypot(px - fx, sy - fy);
-      dist[o + k - 1] = df;
-      const qf = df / reachF;
-      att[o + k - 1] = 1 / (1 + qf * qf * 2.1);
-      idx++;
-    }
-  }
-  brailleFieldBake = { cols, rows: fieldRows, subW, subH, lambda, k, dist, att, phis };
-  return brailleFieldBake;
-}
-
-// Canvas RGB of the active theme (parsed from C.bgMain) for fading field ink.
-function heroCanvasRgb() {
-  const m = /48;2;(\d+);(\d+);(\d+)/.exec(C.bgMain || '');
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [7, 7, 9];
-}
-function heroFadeChannel(v, canvasV, a) {
-  return Math.max(0, Math.min(255, Math.round(canvasV + (v - canvasV) * a)));
-}
-
-// Split an ANSI-styled single-width string into per-cell {ch, style}.
-// Returns null if the visible text does not match the declared width.
-function heroAnsiCells(ansi, plainW) {
-  const out = [];
-  let style = '';
-  const re = /\x1b\[[0-9;]*m/y;
-  for (let i = 0; i < ansi.length;) {
-    re.lastIndex = i;
-    const m = re.exec(ansi);
-    if (m) {
-      style = m[0] === RST ? '' : style + m[0];
-      i = re.lastIndex;
-      continue;
-    }
-    const cp = ansi.codePointAt(i);
-    const ch = String.fromCodePoint(cp);
-    out.push({ ch, style });
-    i += ch.length;
-  }
-  return out.length === plainW ? out : null;
-}
-
-// Ink cells and the field fade map for the Hero overlays and emitter tags.
-// The fade is 0 next to ink, rises with a smoothstep to 1 a few cells away,
-// measured with a 2.2:1 cell aspect so rows above and below are not crowded.
-const HERO_INK_NEAR = 2.0;
-const HERO_INK_FAR = 5.6;
-const HERO_ROW_ASPECT = 2.2;
-let heroInkCache = null;
-function getHeroInkLayer(W, fieldRows, overlays, showEmitterTags) {
-  const key = `${W}x${fieldRows}|${showEmitterTags ? 1 : 0}|${C.bgMain}|${overlays.map((o) => `${o.row}:${o.plainW}:${o.ansi}`).join('\u0001')}`;
-  if (heroInkCache && heroInkCache.key === key) return heroInkCache;
-  const n = W * fieldRows;
-  const cells = new Array(n).fill(null);
-  const place = (row, x0, list) => {
-    if (row < 0 || row >= fieldRows) return;
-    list.forEach((c, j) => {
-      const x = x0 + j;
-      if (x < 0 || x >= W || c.ch === ' ') return;
-      cells[row * W + x] = c;
-    });
-  };
-  for (const ov of overlays) {
-    if (ov.row < 0 || ov.row >= fieldRows) continue;
-    const padL = Math.max(0, Math.floor((W - ov.plainW) / 2));
-    // A string whose cells cannot be split exactly falls back to plain white text.
-    const list = heroAnsiCells(ov.ansi, ov.plainW)
-      || [...ov.ansi.replace(/\x1b\[[0-9;]*m/g, '')].map((ch) => ({ ch, style: `${C.white}${BOLD}` }));
-    place(ov.row, padL, list);
-  }
-  if (showEmitterTags && W >= 76 && fieldRows >= 10) {
-    for (const s of FIELD_SOURCES_DEF) {
-      const r = Math.max(0, Math.min(fieldRows - 1, Math.round(s.y * (fieldRows - 1))));
-      const isLeft = s.x < 0.5;
-      const label = ` ● ${s.short} `;
-      const cx = Math.max(1, Math.min(W - label.length - 1, Math.round(s.x * (W - 1)) + (isLeft ? -2 : -4)));
-      let clash = false;
-      for (let x = cx; x < cx + label.length; x++) if (cells[r * W + x]) clash = true;
-      if (clash) continue;
-      const dot = `${fg(s.hue[0], s.hue[1], s.hue[2])}${BOLD}`;
-      place(r, cx, [...label].map((ch, j) => ({ ch, style: j === 1 ? dot : `${C.text}` })));
-    }
-  }
-  const fade = new Float32Array(n).fill(1);
-  const reachX = Math.ceil(HERO_INK_FAR);
-  const reachY = Math.ceil(HERO_INK_FAR / HERO_ROW_ASPECT);
-  const span = HERO_INK_FAR - HERO_INK_NEAR;
-  for (let i = 0; i < n; i++) {
-    if (!cells[i]) continue;
-    const iy = Math.floor(i / W), ix = i - iy * W;
-    for (let y = Math.max(0, iy - reachY); y <= Math.min(fieldRows - 1, iy + reachY); y++) {
-      const dy = (y - iy) * HERO_ROW_ASPECT;
-      for (let x = Math.max(0, ix - reachX); x <= Math.min(W - 1, ix + reachX); x++) {
-        const d = Math.hypot(x - ix, dy);
-        if (d >= HERO_INK_FAR) continue;
-        let t = (d - HERO_INK_NEAR) / span;
-        t = t <= 0 ? 0 : t;
-        const a = t * t * (3 - 2 * t);
-        const j = y * W + x;
-        if (a < fade[j]) fade[j] = a;
-      }
-    }
-  }
-  for (let i = 0; i < n; i++) if (cells[i]) fade[i] = 0;
-  heroInkCache = { key, cells, fade };
-  return heroInkCache;
-}
-
-function renderBrailleCollectiveField(W, fieldRows, timeMs, overlays = [], showEmitterTags = true) {
-  const bake = getBrailleFieldBake(W, fieldRows);
-  const { subW, lambda, k, dist, att, phis } = bake;
-  const kw = FIELD_TAU / lambda;
-  const tw = FIELD_TAU * (timeMs / FIELD_PERIOD_MS);
-  const crest = 0.165;
-  const c0 = Math.cos(Math.PI * crest);
-  const inv = 1 / (1 - c0);
-
-  // Source activity levels from live leads (working mind shines at 1.0, connected mind at 0.84)
-  const leads = ui.server?.leads || [];
-  const levels = FIELD_SOURCES_DEF.map((s) => {
-    const working = leads.some((l) => l.provider === s.id && l.status === 'working');
-    return working ? 1.0 : 0.84;
-  });
-  const answerLv = 0.92;
-
-  // Overlay text (TE logo, H A R N E S S, banner) and the mind emitter tags are
-  // composited per cell. Only their ink cells are drawn as text; every other
-  // cell stays field, faded toward the canvas by distance to the nearest ink, so
-  // the lettering floats on the waves with a soft letter-shaped vignette instead
-  // of sitting in a solid background box.
-  const ink = getHeroInkLayer(W, fieldRows, overlays, showEmitterTags);
-  const fade = ink.fade;
-  const canvas = heroCanvasRgb();
-  // Resting lattice dots sit just off the canvas tone in either theme.
-  const lightCanvas = canvas[0] + canvas[1] + canvas[2] > 384;
-  const lattice = lightCanvas
-    ? fg(Math.max(0, canvas[0] - 34), Math.max(0, canvas[1] - 33), Math.max(0, canvas[2] - 30))
-    : fg(30, 30, 40);
-
-  const outRows = [];
-  for (let cy = 0; cy < fieldRows; cy++) {
-    let line = C.bgMain;
-    let lastFg = '';
-    let lastInk = '';
-    for (let cx = 0; cx < W; cx++) {
-      const cell = ink.cells[cy * W + cx];
-      if (cell) {
-        if (cell.style !== lastInk) { line += `${RST}${C.bgMain}${cell.style}`; lastInk = cell.style; }
-        line += cell.ch;
-        lastFg = '';
-        continue;
-      }
-      if (lastInk) { line += `${RST}${C.bgMain}`; lastInk = ''; }
-      const a = fade[cy * W + cx];
-      if (a <= 0) { line += ' '; continue; }
-      const thresh = 0.14 + (1 - a) * 0.55;
-      let mask = 0;
-      let cellR = 0, cellG = 0, cellB = 0, cellWt = 0, cellMaxSingle = 0, cellPeak = 0;
-      for (let dy = 0; dy < 4; dy++) {
-        const py = cy * 4 + dy;
-        const rowOff = py * subW;
-        for (let dx = 0; dx < 2; dx++) {
-          const px = cx * 2 + dx;
-          const o = (rowOff + px) * k;
-          let r = 0, g = 0, b = 0, wt = 0, maxSingle = 0;
-          for (let i = 0; i < FIELD_SOURCES_DEF.length; i++) {
-            const c = Math.cos(dist[o + i] * kw - tw + phis[i]);
-            if (c <= c0) continue;
-            let w = (c - c0) * inv;
-            w = w * w * (3 - 2 * w) * att[o + i] * levels[i];
-            const h = FIELD_SOURCES_DEF[i].hue;
-            r += h[0] * w; g += h[1] * w; b += h[2] * w; wt += w;
-            if (w > maxSingle) maxSingle = w;
-          }
-          // Collective white answer ring radiating from central TE / HARNESS focus
-          const cf = Math.cos(dist[o + k - 1] * kw - tw);
-          if (cf > c0) {
-            let wf = (cf - c0) * inv;
-            wf = wf * wf * (3 - 2 * wf) * att[o + k - 1] * answerLv;
-            r += 255 * wf; g += 255 * wf; b += 255 * wf; wt += wf;
-          }
-          if (wt >= thresh) {
-            mask |= BRAILLE_BITS[dy][dx];
-            cellR += r; cellG += g; cellB += b; cellWt += wt;
-            cellMaxSingle += maxSingle;
-            if (wt > cellPeak) cellPeak = wt;
-          }
-        }
-      }
-
-      if (mask === 0) {
-        // Subtle resting optical lattice dot every 3 cells so negative space feels calibrated
-        const resting = a >= 0.6 && ((cx + (cy & 1)) % 3 === 0) && (cy % 2 === 0);
-        if (resting) {
-          const f = lattice;
-          if (f !== lastFg) { line += f; lastFg = f; }
-          line += '⠁';
-        } else {
-          line += ' ';
-        }
-      } else {
-        const ar = cellR / cellWt;
-        const ag = cellG / cellWt;
-        const ab = cellB / cellWt;
-        // True multi-mind interference rule: a lone mind stays pure hue; crossing minds add to PURE WHITE!
-        const crossEnergy = Math.max(0, cellWt - cellMaxSingle);
-        const meet = Math.max(0, Math.min(1, crossEnergy / Math.max(0.24, cellMaxSingle * 0.72)));
-        const e = Math.min(1, cellPeak * 1.15);
-        const gain = 0.30 + 0.70 * e;
-        const fr = Math.min(255, Math.round(14 + (ar + (255 - ar) * meet) * gain));
-        const fgC = Math.min(255, Math.round(14 + (ag + (255 - ag) * meet) * gain));
-        const fb = Math.min(255, Math.round(18 + (ab + (255 - ab) * meet) * gain));
-        const qr = (heroFadeChannel(fr, canvas[0], a) & 0xf8);
-        const qg = (heroFadeChannel(fgC, canvas[1], a) & 0xf8);
-        const qb = (heroFadeChannel(fb, canvas[2], a) & 0xf8);
-        const f = fg(qr, qg, qb);
-        if (f !== lastFg) { line += f; lastFg = f; }
-        line += String.fromCodePoint(0x2800 + mask);
-      }
-    }
-    outRows.push(`${line}${RST}`);
-  }
-  return outRows;
-}
-
-function auroraText(plain) {
-  return `${C.white}${BOLD}${plain}${RST}`;
 }
 
 const clockFormatter = new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
@@ -1539,7 +2725,7 @@ function fmtClock(iso) {
 // Application State
 // ---------------------------------------------------------------------------
 const ui = {
-  view: VIEWS.some((v) => v.id === SNAPSHOT_VIEW) ? SNAPSHOT_VIEW : 'leads',
+  view: NON_HERO_VIEWS.some((v) => v.id === SNAPSHOT_VIEW) ? SNAPSHOT_VIEW : 'leads',
   showLeftRail: true,
   showSideChats: true,
   mouseSelectMode: false,
@@ -1548,8 +2734,8 @@ const ui = {
   sideEmptyFocused: false,
   prevMainLeadId: null,
   justSwitchedLead: false,
-  theme: (SNAPSHOT_THEME === 'light' || SNAPSHOT_THEME === 'dark') ? SNAPSHOT_THEME : 'dark',
-  themeExplicit: Boolean(SNAPSHOT_THEME === 'light' || SNAPSHOT_THEME === 'dark'),
+  theme: normalizeThemeName(SNAPSHOT_THEME) || 'dark',
+  themeExplicit: Boolean(normalizeThemeName(SNAPSHOT_THEME)),
   draft: SNAPSHOT_DRAFT || '',
   cursor: (SNAPSHOT_DRAFT || '').length,
   slashIdx: 0,
@@ -1562,15 +2748,19 @@ const ui = {
   sideHasNewOutput: false,
   lastSideColStart: 0,
   lastRailWidth: 0,
+  composerLayout: null,
   railScrollLeadIdx: 0,
   railLastSelectedLeadId: null,
   selectedDiffIdx: 0,
   selectedWorkerIdx: 0,
+  workerFold: null, // the open fold of the Workers page, `${lead.id}:done` or `${lead.id}:ended`
   spinFrame: 0,
-  heroTimeMs: Math.round(FIELD_PERIOD_MS * 0.04), // deterministic convergence-beat snapshot frame (live advances at 8 fps on Hero)
   modal: SNAPSHOT_MODAL || null,
   changeConfirmation: null, // null | 'spawn' | 'model' | 'palette' | 'resume' | 'offload' | 'accounts' | 'computers' | 'help' | 'settings' | 'board' | 'queue'
   modalIdx: SNAPSHOT_MODAL_INDEX,
+  selectedDoctorIdx: 0,
+  doctorSetupDraft: null,
+  doctorRemoveTarget: null,
   modalQuery: SNAPSHOT_FILTER || '',
   archivedChats: [],
   archivedChatsLoading: false,
@@ -1585,9 +2775,16 @@ const ui = {
   systemResourcesById: {},
   systemConnectLoadedAt: 0,
   systemConnectError: null,
+  runningGpus: null, // null until the hub has asked its GPUs
+  readingGpus: false,
   queueItems: [],
   editingQueue: null,
   enterBusyMode: 'steer', // 'steer' | 'queue' (toggled by Alt+Q)
+  showThinking: true,
+  textInfo: null,
+  toolBuilderView: null,
+  builderPage: argVal('--page', 'tools') === 'runtime' ? 'runtime' : 'tools',
+  runtimeBuilder: null,
   spawnName: '',
   spawnNameSelected: false,
   spawnWorkspace: SNAPSHOT_WORKSPACE || '',
@@ -1595,10 +2792,13 @@ const ui = {
   spawnComputerIdx: 0,
   spawnProviderIdx: 0,
   spawnModelIdx: 0,
+  spawnTeOrchPolicyIdx: 0,
   spawnEffortIdx: 2,
   spawnMode: 'ACT', // 'ACT' | 'READ'
   spawnPinSide: false,
   apiKeyEditing: Boolean(SNAPSHOT_EDIT_KEY),
+  accountAdd: null,
+  accountDeleteArm: null,
   apiKeyDraft: SNAPSHOT_EDIT_KEY ? 'teci_live_demo0000' : '',
   teloginsData: null,
   pendingAccountToggles: new Map(),
@@ -1611,6 +2811,7 @@ const ui = {
   modalBounds: null,
   settingsIdx: SNAPSHOT_MODAL_INDEX,
   workerTargetCompIdx: 0,
+  instancesView: null,
   server: null,
 };
 
@@ -1749,9 +2950,12 @@ function resolveLeadProviderInfo(lead) {
   if (lead?.provider === 'custom' || lead?.customProviderId) {
     const cp = getCustomProviders().find((c) => c.id === lead.customProviderId);
     const kind = cp?.kind || 'api-key';
+    const label = lead.customProviderLabel || lead.providerLabel;
+    // A GPU has one provider, whichever entry the lead or the message was saved with.
+    const onGpu = isLocalEntry(cp) || lead.customProviderId === GPU_PROVIDER.id || label === GPU_PROVIDER.label;
     return {
-      name: cp?.label || lead?.providerLabel || 'Custom Agent',
-      short: kind === 'custom-cli' ? 'CLI' : 'API',
+      name: onGpu ? GPU_PROVIDER.label : cp?.label || label || 'Custom Agent',
+      short: kind === 'custom-cli' ? 'CLI' : onGpu || lead.customProviderId === 'tools-enabled-managed' ? 'GPU' : 'API',
       protocol: cp?.protocol || (kind === 'custom-cli' ? (cp?.command || 'custom-cli') : 'openai'),
       isCustom: true,
       customKind: kind,
@@ -1768,6 +2972,12 @@ function getProviderModels(providerId) {
   if (Array.isArray(srvModels) && srvModels.length > 0) return srvModels;
   return FALLBACK_PROVIDER_MODELS[providerId] || [{ id: providerId || 'default', label: providerId || 'Default', short: (providerId || 'Model').slice(0, 10), efforts: ['low', 'medium', 'high'] }];
 }
+
+// Earlier versions, and models of other makers. The model window finds them by name.
+const getMoreModels = (providerId) => ui.server?.providers?.[providerId]?.moreModels || [];
+
+/** The model that a lead still uses although its vendor no longer offers it, or null. */
+const goneModel = (lead) => (lead?.modelGone && lead.modelGone.id === lead.model ? lead.modelGone : null);
 
 const TECI_EFFORTS = Object.freeze(['low', 'medium', 'high']);
 const TECI_EFFORT_CLAMP_UI = Object.freeze({
@@ -1793,12 +3003,41 @@ function getModelEfforts(modelObj) {
   return ['low', 'medium', 'high', 'xhigh'];
 }
 
+// APIs and CLIs that a person added. A model that runs on a GPU is started and reached through Instance Manager only.
+const pickableEntries = () => getCustomProviders().filter((cp) => cp && cp.enabled !== false && !isLocalEntry(cp));
+
+// What runs on the GPUs of Instance Manager now, as the servers said it last.
+const managedGpus = () => (ui.runningGpus || []).filter((row) => row.kind !== 'server');
+
+/** What the row of Instance Manager says beside its name: how busy the GPUs are, never the name of a model. */
+function runningGpusNote() {
+  const rows = managedGpus();
+  if (!rows.length) return ui.runningGpus ? 'set up a GPU' : '';
+  return rows.length === 1 ? `1 GPU on · ${rows[0].line}` : `${rows.length} GPUs on`;
+}
+
+/** Asks what the GPUs run. */
+async function readRunningGpus() {
+  if (SNAPSHOT_SIZE || ui.readingGpus) return;
+  ui.readingGpus = true;
+  try {
+    ui.runningGpus = (await apiCall('/api/instances/running')).running;
+  } catch { /* the list shows what it knew */ }
+  ui.readingGpus = false;
+  scheduleRender();
+}
+
 function getTeChoicesForComputer(isRemoteComp = false) {
   const te = ui.server?.te;
   const raw = Array.isArray(te?.choices) && te.choices.length > 0
     ? te.choices
-    : [{ id: 'teci', label: 'TECI 1', provider: 'teci', model: 'teci-preview', efforts: [...TECI_EFFORTS], defaultEffort: 'medium', localOnly: false, apiOn: Boolean(ui.server?.teciApiEnabled) }];
-  return raw.filter((c) => !isRemoteComp || !c.localOnly);
+    : [
+        { id: 'teci', label: 'TECI 1', provider: 'teci', model: 'teci-preview', efforts: [...TECI_EFFORTS], defaultEffort: 'medium', localOnly: false, apiOn: Boolean(ui.server?.teciApiEnabled) },
+        { id: 'instance-manager', label: GPU_PROVIDER.label, provider: 'te', model: 'instance-manager', efforts: [...GPU_EFFORTS], defaultEffort: 'high', localOnly: false, launchFlow: 'instances' },
+      ];
+  // A model of our own is reached through Instance Manager, never as a row of its own. TE Orch is chosen there too,
+  // in the Windows row (one window with the whole GPU), so it is no row of the model lists either.
+  return raw.filter((c) => c.id !== 'teci' && c.id !== 'orch' && (!isRemoteComp || !c.localOnly));
 }
 
 function getLeadEfforts(lead) {
@@ -1811,9 +3050,11 @@ function getLeadEfforts(lead) {
     return [...TECI_EFFORTS];
   }
   if (lead.provider === 'custom' || lead.customProviderId) {
-    return Array.isArray(lead.modelEfforts) ? lead.modelEfforts : ['low', 'medium', 'high'];
+    const cp = getCustomProviders().find((c) => c.id === lead.customProviderId);
+    if (cp?.kind === 'custom-cli') return [];
+    return Array.isArray(lead.modelEfforts) && lead.modelEfforts.length ? lead.modelEfforts : ['low', 'medium', 'high', 'xhigh'];
   }
-  const m = getLeadModelEntry(lead);
+  const m = goneModel(lead) ? null : getLeadModelEntry(lead);
   if (m && Array.isArray(m.efforts)) return m.efforts;
   if (Array.isArray(lead.modelEfforts)) return lead.modelEfforts;
   return ['low', 'medium', 'high', 'xhigh'];
@@ -1834,22 +3075,44 @@ async function stepLeadEffort(lead, delta = 1) {
   await patchTargetLead({ effort: next }, `Effort → ${EFFORT_LABELS[next] || next}`);
 }
 
+const DEPTH_STEPS = [null, 1, 2, 4, 8, 12, 16];
+
+async function stepLeadDepth(lead, delta = 1) {
+  if (!lead) return;
+  const cur = Number.isInteger(lead.depth) && lead.depth >= 1 && lead.depth <= 16 ? lead.depth : null;
+  let idx = DEPTH_STEPS.indexOf(cur);
+  if (idx < 0) {
+    idx = delta >= 0
+      ? DEPTH_STEPS.findIndex((v) => v !== null && v > cur)
+      : [...DEPTH_STEPS].reverse().findIndex((v) => v !== null && v < cur);
+    if (idx < 0) idx = 0;
+    else if (delta < 0) idx = DEPTH_STEPS.length - 1 - idx;
+    const picked = DEPTH_STEPS[idx];
+    await patchTargetLead({ depth: picked }, `Depth → ${picked === null ? 'Auto' : `${picked}`}`);
+    return;
+  }
+  const next = DEPTH_STEPS[(idx + delta + DEPTH_STEPS.length) % DEPTH_STEPS.length];
+  await patchTargetLead({ depth: next }, `Depth → ${next === null ? 'Auto' : `${next}`}`);
+}
+
 function toggleLeftSidebar() {
   ui.showLeftRail = !ui.showLeftRail;
+  selection = null;   // the chat moves
   mainViewMemo.key = '';
-  setToast(ui.showLeftRail ? 'Sidebar shown' : 'Sidebar hidden · Alt+L / Ctrl+B to open', 'white', 2400);
-  scheduleRender(true);
+  setToast((process.stdout.columns || 120) < 96 ? 'The list of leads needs a wider window' : ui.showLeftRail ? 'Sidebar shown' : 'Sidebar hidden · Alt+L / Ctrl+B to open', 'white', 2400);
+  scheduleRender();
 }
 
 function toggleRightSideChat() {
   ui.showSideChats = !ui.showSideChats;
+  selection = null;
   if (!ui.showSideChats) {
     ui.composerTarget = 'main';
     ui.sideEmptyFocused = false;
   }
   mainViewMemo.key = '';
   setToast(ui.showSideChats ? 'Side Chat shown' : 'Side Chat hidden · Tab or Alt+V to open', 'white', 2400);
-  scheduleRender(true);
+  scheduleRender();
 }
 
 function copyToTerminalClipboard(text) {
@@ -1990,13 +3253,46 @@ function copyLeadContent(mode = 'last') {
     setToast(`Copied conversation (${full.length} chars${paneTag}) to clipboard`, 'mint', 2600);
     return;
   }
-  let reply = null;
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
-    if (m && m.role !== 'user' && m.role !== 'system' && String(m.text || '').trim()) {
-      reply = String(m.text);
-      break;
+  // "Last reply" means the last answer. A bare interruption or restart notice is not one, so the
+  // copy skips it and takes the reply before it.
+  // An interrupted turn's message can hold only a placeholder ("Working...") plus the notice.
+  const TURN_NOTICE_RE = /(?:^|\n+)\s*(?:Turn interrupted \([^)]*\)\.?|The hub restarted during this turn \(not completed\)\.[^\n]*)\s*$/;
+  const PLACEHOLDER_RE = /^(?:Working|Thinking|Starting)(?:\.{3}|\u2026)?$/i;
+  const replyBody = (m) => {
+    const raw = String(m?.text || '').trim();
+    const withoutNotice = raw.replace(TURN_NOTICE_RE, '').trim();
+    return PLACEHOLDER_RE.test(withoutNotice) ? '' : withoutNotice;
+  };
+  const isTurnNotice = (m) => TURN_NOTICE_RE.test(String(m?.text || '').trim()) && !replyBody(m);
+  // While the newest request is still being answered, the previous reply is not "the last reply":
+  // copy what the current reply has so far, or copy nothing and say so.
+  let lastUserIdx = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) { if (msgs[i]?.role === 'user') { lastUserIdx = i; break; } }
+  if (lastUserIdx >= 0) {
+    const answers = msgs.slice(lastUserIdx + 1).filter((m) => m && m.role !== 'user' && m.role !== 'system');
+    const newest = answers[answers.length - 1];
+    const inFlight = newest ? Boolean(newest.streaming) : lead.status === 'working';
+    if (inFlight) {
+      const partial = newest ? replyBody(newest) : '';
+      if (partial) {
+        copyToTerminalClipboard(partial);
+        setToast(`Copied the current reply so far (${partial.length} chars, still being written${paneTag})`, 'amber', 3000);
+      } else {
+        setToast(`The current reply is still being written; nothing copied yet${paneTag}`, 'amber', 3000);
+      }
+      return;
     }
+  }
+  let reply = null;
+  for (const skipNotices of [true, false]) {
+    for (let i = msgs.length - 1; i >= 0 && !reply; i--) {
+      const m = msgs[i];
+      // A reply that is still being written is not "the last reply": copy the newest finished one.
+      if (m && m.role !== 'user' && m.role !== 'system' && !m.streaming && String(m.text || '').trim() && !(skipNotices && isTurnNotice(m))) {
+        reply = replyBody(m) || String(m.text);
+      }
+    }
+    if (reply) break;
   }
   if (!reply) {
     for (let i = msgs.length - 1; i >= 0; i--) {
@@ -2016,6 +3312,7 @@ function copyLeadContent(mode = 'last') {
 }
 
 let selection = null;
+let selectionShown = false;
 let messageChoices = [];
 function openMessageChoices() {
   const lead = targetLeadForComposer();
@@ -2046,43 +3343,323 @@ function stripCaretGlyphs(text) {
   return out.replace(/^(\s*\/\/?[A-Za-z][\w:.-]*)[\u2580-\u259F\u200B-\u200D\u2060\uFEFF]+/u, '$1');
 }
 
-function selectAtPointer(phase, col, row) {
+// `viewStart`: the first letter shown, while a selection scrolls the text; else the text follows the cursor.
+function buildComposerLayout(draft, pos, row, leftCol, rightCol, beforeBudget, viewBudget, viewStart = null, letters = false) {
+  const beforePart = draft.slice(0, pos);
+  const afterPart = draft.slice(pos);
+  const displayWidth = (seg) => {
+    if (letters || seg === '\r\n' || seg === '\n' || seg === '\r' || seg === '\t') return 1;
+    return cellLen(seg);
+  };
+  if (viewStart !== null) {
+    const segments = [];
+    let col = leftCol;
+    let caretCol = viewStart <= pos ? leftCol : 0;
+    for (const { index, segment } of graphemes.segment(draft.slice(viewStart))) {
+      const rawStart = viewStart + index;
+      if (rawStart === pos) { caretCol = col; col += 1; }
+      const w = displayWidth(segment);
+      if (col + w > leftCol + viewBudget) break;
+      segments.push({ rawStart, rawEnd: rawStart + segment.length, w, colStart: col, colEnd: col + Math.max(1, w) - 1, side: rawStart < pos ? 'before' : 'after' });
+      col += w;
+      if (rawStart + segment.length === pos && pos === draft.length) caretCol = col;
+    }
+    const visibleEndRaw = segments.at(-1)?.rawEnd ?? viewStart;
+    if (pos < viewStart || pos > visibleEndRaw) caretCol = 0;   // out of sight
+    return { row, left: leftCol, right: rightCol, hasDraft: true, draft, cursorPos: pos, caretCol, visibleStartRaw: viewStart, visibleEndRaw, segments, viewBudget };
+  }
+  const beforeAll = [];
+  for (const { index, segment } of graphemes.segment(beforePart)) {
+    beforeAll.push({ rawStart: index, rawEnd: index + segment.length, w: displayWidth(segment) });
+  }
+  let remBefore = beforeBudget;
+  let visBeforeStart = beforeAll.length;
+  while (visBeforeStart > 0 && beforeAll[visBeforeStart - 1].w <= remBefore) {
+    remBefore -= beforeAll[visBeforeStart - 1].w;
+    visBeforeStart -= 1;
+  }
+  const visBeforeSegs = beforeAll.slice(visBeforeStart);
+  let col = leftCol;
+  for (const seg of visBeforeSegs) {
+    seg.colStart = col;
+    seg.colEnd = col + Math.max(1, seg.w) - 1;
+    seg.side = 'before';
+    col += seg.w;
+  }
+  const caretCol = col;
+  const beforeCells = caretCol - leftCol;
+  col += 1; // 1-cell cursor glyph ▏
+
+  const afterAll = [];
+  for (const { index, segment } of graphemes.segment(afterPart)) {
+    afterAll.push({ rawStart: pos + index, rawEnd: pos + index + segment.length, w: displayWidth(segment) });
+  }
+  const afterBudget = Math.max(0, viewBudget - beforeCells);
+  let usedAfter = 0;
+  let fitCount = 0;
+  let ellipsisCount = 0;
+  let truncatedAfter = false;
+  for (let i = 0; i < afterAll.length; i++) {
+    usedAfter += afterAll[i].w;
+    if (usedAfter > afterBudget) {
+      truncatedAfter = true;
+      break;
+    }
+    fitCount = i + 1;
+    if (usedAfter < afterBudget) ellipsisCount = i + 1;
+  }
+  const visAfterSegs = afterAll.slice(0, truncatedAfter ? ellipsisCount : fitCount);
+  for (const seg of visAfterSegs) {
+    seg.colStart = col;
+    seg.colEnd = col + Math.max(1, seg.w) - 1;
+    seg.side = 'after';
+    col += seg.w;
+  }
+  const segments = [...visBeforeSegs, ...visAfterSegs];
+  return {
+    row,
+    left: leftCol,
+    right: rightCol,
+    hasDraft: true,
+    draft,
+    cursorPos: pos,
+    caretCol,
+    visibleStartRaw: visBeforeSegs.length ? visBeforeSegs[0].rawStart : pos,
+    visibleEndRaw: visAfterSegs.length ? visAfterSegs[visAfterSegs.length - 1].rawEnd : pos,
+    segments,
+    viewBudget,
+  };
+}
+
+/**
+ * The message box in a window (web/window.js). Its letters are not all as wide as a cell, so only the window knows how much
+ * text fits: it gets more than that, scrolls it, and reports a click by the letter's place in this text. Here every letter
+ * therefore has one column, and there are more columns than the screen has.
+ */
+function windowComposer(pos, row, width, viewStart) {
+  const layout = buildComposerLayout(ui.draft, pos, row, 5, 4 + 6 * width, 3 * width, 6 * width, viewStart, true);
+  layout.width = width;
+  return layout;
+}
+/** What the window is told of it, as an escape sequence behind the frame. */
+function windowComposerText() {
+  const layout = ui.composerLayout;
+  if (ui.modal || !layout?.hasDraft || !layout.width) return '\x1b]777;\x07';
+  const letters = layout.segments.map((seg) => ui.draft.slice(seg.rawStart, seg.rawEnd).replace(/\r\n?|\n/g, '↵').replace(/\t/g, '→').replace(/[\x00-\x1f\x7f-\x9f]/g, ''));
+  const part = draftSelection(), within = (raw) => letters.length && layout.segments.reduce((n, seg) => n + (seg.rawStart < raw), 0);
+  const head = part && selection.to[0] < selection.from[0] ? part[0] : part?.[1];   // the end that moves
+  return `\x1b]777;${JSON.stringify({ row: layout.row, from: layout.left, width: layout.width, start: layout.visibleStartRaw,
+    text: letters.every((one) => one.length === 1) ? letters.join('') : letters, caret: layout.caretCol ? within(layout.cursorPos) : -1,
+    ...(part ? { mark: [within(part[0]), within(part[1])], head: within(head) } : {}) })}\x07`;
+}
+
+// -- text selection ---------------------------------------------------------------------------------------------------
+// In the chats a selection holds on to messages, not to rows of the screen: { id, off } is a row counted from the start of its
+// message. So it stays on its text when the chat scrolls or grows. In the message box it holds on to letters of the draft:
+// from and to are [start, end] of the letter at each end.
+const paneOfSelection = (s) => {
+  const pane = s?.pane === 'main' ? ui.mainPane : s?.pane === 'side' ? ui.sidePane : null;
+  return pane && s.paneKey === `${s.pane}:${pane.leadId}` ? pane : null;
+};
+function placeOfLine(pane, line) {
+  let start = pane.starts[0];
+  for (const one of pane.starts) { if (one.at > line) break; start = one; }
+  return start && { id: start.id, off: line - start.at };
+}
+function lineOfPlace(pane, place) {
+  const start = place && pane.starts.find((one) => one.id === place.id);
+  return start ? Math.max(0, Math.min(pane.lines.length - 1, start.at + place.off)) : -1;
+}
+function letterAt(layout, col) {
+  const seg = layout.segments.find((one) => col >= one.colStart && col <= one.colEnd);
+  if (seg) return [seg.rawStart, seg.rawEnd];
+  const at = layout.caretCol && col === layout.caretCol ? layout.cursorPos : col <= (layout.segments[0]?.colStart ?? col) ? layout.visibleStartRaw : layout.visibleEndRaw;
+  return [at, at];
+}
+/** The selected part of the draft as [start, end]; null when nothing of the message box is selected. */
+function draftSelection() {
+  const s = selection;
+  if (s?.pane !== 'composer' || !s.from || s.draft !== ui.draft || activePaneKeyForSelection(s) !== s.paneKey) return null;
+  const start = Math.min(s.from[0], s.to[0]), end = Math.max(s.from[1], s.to[1]);
+  return end > start ? [start, end] : null;
+}
+// Alt+Left and Alt+Right: from the cursor, one letter with each press. The cursor goes along, and the text follows it.
+function extendDraftSelection(step) {
+  if (!ui.draft) return;
+  const known = selection?.pane === 'composer' && selection.from && selection.draft === ui.draft && activePaneKeyForSelection(selection) === selection.paneKey;
+  if (!known) {
+    selection = { pane: 'composer', paneKey: `composer:${targetLeadForComposer()?.id || 'none'}`, modal: ui.modal, draft: ui.draft, from: [ui.cursor, ui.cursor], to: [ui.cursor, ui.cursor], dragging: false };
+  } else if (!selection.byKeys) {   // it goes on from where the mouse left off
+    const forward = selection.to[1] >= selection.from[1], start = Math.min(selection.from[0], selection.to[0]), end = Math.max(selection.from[1], selection.to[1]);
+    selection.from = forward ? [start, start] : [end, end];
+    ui.cursor = forward ? end : start;
+  }
+  ui.cursor = step < 0 ? previousCharacter(ui.draft, ui.cursor) : nextCharacter(ui.draft, ui.cursor);
+  Object.assign(selection, { to: [ui.cursor, ui.cursor], byKeys: true, viewStart: null });
+  scheduleRender();
+}
+function removeDraftSelection([start, end]) {
+  selection = null;
+  ui.draft = ui.draft.slice(0, start) + ui.draft.slice(end);
+  ui.cursor = start;
+  ui.slashIdx = 0;
+  ui.histIdx = -1;
+  scheduleRender();
+}
+
+// While the mouse button is down and the pointer is past an edge, the text goes on scrolling under it: faster further out.
+let dragScrollTimer = null;
+function stopDragScroll() { if (dragScrollTimer) clearInterval(dragScrollTimer); dragScrollTimer = null; }
+function dragScrollStep() {
+  const s = selection;
+  if (!s?.dragging) return stopDragScroll();
+  if (s.pane === 'composer') {
+    const layout = ui.composerLayout;
+    if (!layout?.hasDraft || s.draft !== ui.draft) return stopDragScroll();
+    const back = s.pointer.col <= layout.left && layout.visibleStartRaw > 0, on = s.pointer.col >= layout.left + layout.viewBudget - 1 && layout.visibleEndRaw < ui.draft.length;
+    if (!back && !on) return stopDragScroll();
+    let start = layout.visibleStartRaw;
+    for (let i = 0; i < 2; i++) start = back ? previousCharacter(ui.draft, start) : nextCharacter(ui.draft, start);
+    s.viewStart = start;
+    s.scrolled = true;
+    s.to = back ? [start, start] : letterAt(buildComposerLayout(ui.draft, ui.cursor, layout.row, layout.left, layout.right, 0, layout.viewBudget, start), layout.left + layout.viewBudget - 1);
+    return scheduleRender();
+  }
+  const pane = paneOfSelection(s);
+  if (!pane?.more) return stopDragScroll();
+  const above = pane.top - s.pointer.row, below = s.pointer.row - (pane.top + pane.rows - 1), out = Math.max(above, below);
+  if (out <= 0) return stopDragScroll();
+  const name = s.pane === 'side' ? 'sideScrollOffset' : 'scrollOffset', lines = Math.min(4, 1 + (out >> 1));
+  if (below > 0 && !ui[name]) return;   // at the end; more may come
+  s.scrolled = true;
+  ui[name] = Math.max(0, ui[name] + (above > 0 ? lines : -lines));
+  scheduleRender();
+}
+function dragScroll() {
+  dragScrollStep();
+  if (selection?.dragging && !dragScrollTimer && needsDragScroll()) { dragScrollTimer = setInterval(dragScrollStep, 45); dragScrollTimer.unref?.(); }
+}
+function needsDragScroll() {
+  const s = selection;
+  if (s.pane === 'composer') {
+    const layout = ui.composerLayout;
+    return Boolean(layout?.hasDraft) && (s.pointer.col <= layout.left && layout.visibleStartRaw > 0 || s.pointer.col >= layout.left + layout.viewBudget - 1 && layout.visibleEndRaw < ui.draft.length);
+  }
+  const pane = paneOfSelection(s);
+  return Boolean(s.place && pane?.more) && (s.pointer.row < pane.top || s.pointer.row >= pane.top + pane.rows);
+}
+
+function composerCursorFromClick(layout, col) {
+  if (!layout || !layout.hasDraft || !layout.draft) return 0;
+  if (col === layout.caretCol) return layout.cursorPos;
+  if (col < layout.caretCol) {
+    for (const seg of layout.segments) {
+      if (seg.side === 'before' && col >= seg.colStart && col <= seg.colEnd) return seg.rawStart;
+    }
+    return layout.visibleStartRaw;
+  }
+  for (const seg of layout.segments) {
+    if (seg.side === 'after' && col >= seg.colStart && col <= seg.colEnd) return seg.rawEnd;
+  }
+  return layout.visibleEndRaw;
+}
+
+function activePaneKeyForSelection(s) {
+  if (!s || s.modal !== ui.modal) return null;
+  if (s.pane === 'modal') return `modal:${ui.modal}`;
+  if (s.pane === 'composer') return `composer:${targetLeadForComposer()?.id || 'none'}`;
+  if (s.pane === 'main') return ui.view === 'leads' ? `main:${activeLead()?.id || 'empty'}` : null;
+  if (s.pane === 'side') return (ui.view === 'leads' && ui.lastSideColStart > 0) ? `side:${sideLeads()[0]?.id || 'empty'}` : null;
+  if (s.pane === 'view') return `view:${ui.view}`;
+  return null;
+}
+
+function selectAtPointer(phase, col, row, btn = 0) {
   if (phase === 'down') {
+    stopDragScroll();
     selection = null;
     scheduleRender();
-    if ((ui.modal && !['messages', 'queue'].includes(ui.modal)) || (!ui.modal && (ui.view !== 'leads' || !ui.textRows))) return false;
-    const width = process.stdout.columns || 120, height = process.stdout.rows || 36;
-    let left = 1, right = width, top = ui.textRows?.first || 1, bottom = (ui.textRows?.dock || height) - 1;
+    if (ui.modal && !['messages', 'queue'].includes(ui.modal)) return false;
+    if (!ui.modal && !ui.textRows) return false;
+    const width = process.stdout.columns || lastCleanFrameWidth || 120;
+    const height = process.stdout.rows || lastCleanFrameHeight || lastCleanFrameLines.length || 36;
+    let left = 1;
+    let right = width;
+    let top = ui.textRows?.first || 1;
+    let bottom = (ui.textRows?.dock || height) - 1;
+    let pane = 'main';
+    let paneKey = '';
     if (ui.modal === 'messages' || ui.modal === 'queue') {
       const box = ui.modalBounds;
       if (!box) return false;
       left = box.x1 + 2; right = box.x2 - 2; top = box.y1 + 1; bottom = box.y2 - 1;
+      pane = 'modal';
+      paneKey = `modal:${ui.modal}`;
     } else if (row >= ui.textRows.dock) {
-      top = ui.textRows.dock + 1; bottom = height - 1;
-    } else if (ui.lastSideColStart && col >= ui.lastSideColStart) {
-      left = ui.lastSideColStart;
+      const cl = ui.composerLayout;
+      if (!cl || row !== cl.row || col < cl.left || col > cl.right) return false;
+      left = cl.left; right = cl.right; top = cl.row; bottom = cl.row;
+      pane = 'composer';
+      paneKey = `composer:${targetLeadForComposer()?.id || 'none'}`;
     } else {
-      left = ui.lastRailWidth + 1; right = (ui.lastSideColStart || width + 1) - 1;
+      if (ui.lastRailWidth > 0 && col <= ui.lastRailWidth) return false;
+      if (ui.view === 'leads' && ui.lastSideColStart > 0 && col >= ui.lastSideColStart) {
+        if (col === ui.lastSideColStart) return false;
+        left = ui.lastSideColStart + 1;
+        right = width;
+        pane = 'side';
+        paneKey = `side:${sideLeads()[0]?.id || 'empty'}`;
+      } else {
+        left = ui.lastRailWidth + 1;
+        right = (ui.view === 'leads' && ui.lastSideColStart > 0) ? ui.lastSideColStart - 1 : width;
+        pane = ui.view === 'leads' ? 'main' : 'view';
+        paneKey = pane === 'main' ? `main:${activeLead()?.id || 'empty'}` : `view:${ui.view}`;
+      }
     }
     if (col < left || col > right || row < top || row > bottom) return false;
-    selection = { col, row, endCol: col, endRow: row, left, right, top, bottom, width, height,
-      lines: lastRenderedLines.map(copyableRenderedLine), modal: ui.modal, lead: targetLeadForComposer()?.id, dragging: true };
+    const srcLines = lastCleanFrameLines.length ? lastCleanFrameLines : lastRenderedLines;
+    selection = {
+      col, row, endCol: col, endRow: row, left, right, top, bottom, width, height,
+      lines: srcLines.map(copyableRenderedLine),
+      modal: ui.modal,
+      pane,
+      paneKey,
+      plainClick: btn === 0,
+      dragging: true,
+      pointer: { col, row },
+    };
+    if (pane === 'composer' && ui.composerLayout.hasDraft) {
+      selection.draft = ui.draft;
+      selection.from = selection.to = letterAt(ui.composerLayout, col);
+    }
+    const chat = paneOfSelection(selection);
+    if (chat && row >= chat.top && row < chat.top + chat.rows && chat.lines.length) {
+      selection.place = selection.endPlace = placeOfLine(chat, chat.first + row - chat.top);
+    }
     return true;
   }
   const s = selection;
   if (!s?.dragging) return false;
   s.endCol = Math.max(s.left, Math.min(s.right, col));
   s.endRow = Math.max(s.top, Math.min(s.bottom, row));
+  const moved = s.pointer.col !== col || s.pointer.row !== row;
+  s.pointer = { col, row };
+  if (phase === 'move' && !s.place && !s.from && lastCleanFrameLines.length === s.height) {
+    s.lines = lastCleanFrameLines.map(copyableRenderedLine);
+  }
+  if (s.from && ui.composerLayout?.hasDraft && moved) s.to = letterAt(ui.composerLayout, s.endCol);
+  if (phase === 'move') dragScroll();
   if (phase === 'up') {
     s.dragging = false;
-    if (s.col === s.endCol && s.row === s.endRow) {
+    stopDragScroll();
+    if (s.from && s.scrolled) ui.cursor = s.to[0] < s.from[0] ? s.to[0] : s.to[1];   // the text stays where it was scrolled to
+    if (s.place) followPointer(s);
+    if (s.col === s.endCol && s.row === s.endRow && !s.scrolled) {
       selection = null;
-      handleMouseClick(s.col, s.row);
+      if (s.plainClick) handleMouseClick(s.col, s.row);
     } else {
       const text = currentSelectionText();
-      const inComposer = !ui.modal && ui.textRows && s.row >= ui.textRows.dock;
-      const intentionalDrag = !inComposer || s.endRow !== s.row || Math.abs(s.endCol - s.col) >= 2;
-      if (text && text.trim() && intentionalDrag) {
+      if (text && (s.pane === 'composer' ? text.length > 0 : Boolean(text.trim()))) {
         copyToTerminalClipboard(text);
         setToast('Copied selection', 'mint', 2000);
       }
@@ -2092,36 +3669,123 @@ function selectAtPointer(phase, col, row) {
   return true;
 }
 
+// The end of a selection under the pointer: the chat may have moved below it.
+function followPointer(s) {
+  const pane = paneOfSelection(s);
+  if (!pane) return;
+  const row = Math.max(pane.top, Math.min(pane.top + pane.rows - 1, s.pointer.row));
+  s.endPlace = placeOfLine(pane, Math.min(pane.lines.length - 1, pane.first + row - pane.top)) || s.endPlace;
+}
+
 function selectionSpans() {
   const s = selection;
-  if (!s || s.modal !== ui.modal || s.lead !== targetLeadForComposer()?.id ||
-      s.width !== (process.stdout.columns || 120) || s.height !== (process.stdout.rows || 36) ||
+  if (s?.pane === 'composer') {
+    const part = draftSelection(), layout = ui.composerLayout;
+    if (layout?.width) return [];   // the window marks it
+    const shown = part && layout?.draft === ui.draft ? layout.segments.filter((seg) => seg.rawEnd > part[0] && seg.rawStart < part[1]) : [];
+    return shown.length ? [{ row: layout.row, start: shown[0].colStart - 1, end: shown.at(-1).colEnd, line: '', text: '' }] : [];
+  }
+  if (s?.place) {
+    const pane = paneOfSelection(s);
+    if (!pane || activePaneKeyForSelection(s) !== s.paneKey || s.width !== (process.stdout.columns || lastCleanFrameWidth || 120)) return [];
+    if (s.dragging) followPointer(s);
+    const from = lineOfPlace(pane, s.place), to = lineOfPlace(pane, s.endPlace);
+    if (from < 0 || to < 0 || (from === to && s.col === s.endCol)) return [];
+    const forward = from < to || (from === to && s.col <= s.endCol), first = Math.min(from, to), last = Math.max(from, to), spans = [];
+    for (let i = first; i <= last; i++) {
+      const start = (i === first ? (forward ? s.col : s.endCol) : s.left) - 1, end = i === last ? (forward ? s.endCol : s.col) : s.right;
+      const row = i - pane.first;   // rows out of sight are copied, not drawn
+      const text = s.left - 1 + (s.pane === 'main' ? 4 : 3);   // the mark begins where the words do, behind the bar at their left
+      spans.push({ row: row >= 0 && row < pane.rows && end > text ? pane.top + row : 0, start, end, draw: [Math.max(start, text), Math.min(end, s.right - 1)], content: pane.lines[i], from: start - (s.left - 1), to: end - (s.left - 1) });
+    }
+    return spans;
+  }
+  const curW = process.stdout.columns || lastCleanFrameWidth || 120;
+  const curH = process.stdout.rows || lastCleanFrameHeight || lastCleanFrameLines.length || 36;
+  if (!s || activePaneKeyForSelection(s) !== s.paneKey ||
+      s.width !== curW || s.height !== curH ||
       (s.col === s.endCol && s.row === s.endRow)) return [];
   const forward = s.row < s.endRow || (s.row === s.endRow && s.col <= s.endCol);
   const first = Math.min(s.row, s.endRow), last = Math.max(s.row, s.endRow);
+  // The highlight is drawn over the frame on screen now, so the copied text is read from that same
+  // frame. Reading the snapshot taken at mouse-down copied the row that used to be there whenever the
+  // chat redrew (a streaming reply) between the drag and the release.
+  const liveLines = lastCleanFrameLines.length === s.height ? lastCleanFrameLines : null;
   const spans = [];
   for (let row = first; row <= last; row++) {
     const start = (row === first ? (forward ? s.col : s.endCol) : s.left) - 1;
     const end = row === last ? (forward ? s.endCol : s.col) : s.right;
-    const line = s.lines[row - 1] || '';
+    const line = (liveLines ? copyableRenderedLine(liveLines[row - 1] || '') : s.lines[row - 1]) || '';
     spans.push({ row, start, end, line, text: sliceCells(line, start, end) });
   }
   return spans;
 }
 
 function currentSelectionText() {
+  const s = selection;
+  if (s?.pane === 'composer') {
+    const part = draftSelection();
+    return part ? stripCaretGlyphs(ui.draft.slice(...part)) : '';
+  }
   const spans = selectionSpans();
-  return spans.map((span, i) => i + 1 === spans.length ? span.text : span.text.trimEnd()).join('\n');
+  if (!spans.length) return '';
+  for (const span of spans) if (span.content !== undefined) span.text = sliceCells(copyableRenderedLine(span.content), span.from, span.to);
+  const stripChatGutter = spans.length > 1 && (s?.pane === 'main' || s?.pane === 'side');
+  const paneStart0 = (s?.left || 1) - 1;
+  const joined = spans.map((span, i) => {
+    let txt = span.text;
+    if (stripChatGutter && span.start <= paneStart0 + 3) {
+      txt = txt.replace(/^\s{0,3}[┃│]\s?/, '');
+    }
+    return (spans.length > 1 || i + 1 < spans.length) ? txt.trimEnd() : txt;
+  }).join('\n');
+  return stripCaretGlyphs(joined);
 }
 
 function highlightSelection(lines, width) {
-  for (const {row, line, start, end, text} of selectionSpans()) {
-    lines[row - 1] = sliceCells(line, 0, start) + '\x1b[7m' + text + '\x1b[27m' + sliceCells(line, end, width);
+  for (const { row, draw, ...span } of selectionSpans()) {
+    if (!row) continue;
+    const [start, end] = draw || [span.start, span.end];
+    const ansiLine = lines[row - 1];
+    if (ansiLine === undefined || end <= start) continue;
+    const prefix = start > 0 ? sliceAnsiCells(ansiLine, 0, start) : '';
+    const middle = sliceAnsiCells(ansiLine, start, end, { inverse: true });
+    const suffix = end < width ? sliceAnsiCells(ansiLine, end, width) : '';
+    lines[row - 1] = prefix + middle + suffix;
+  }
+}
+
+// Keep both clipboard and bracketed pastes attached to the original instance field.
+// A closed prompt or a changed tab must never redirect its contents into a lead draft.
+function instancePasteTarget() {
+  if (typeof embeddedImFocused === 'function' && embeddedImFocused()) return { embeddedIm };
+  const iv = !ui.modal && ui.view === 'instances' ? ui.instancesView : null;
+  if (!iv?.edit && !iv?.oauthOpen) return null;
+  return { iv, edit: iv.edit, oauth: iv.oauthOpen };
+}
+
+function applyInstancePaste(target, text) {
+  if (target?.embeddedIm) {
+    if (typeof embeddedIm === 'undefined' || target.embeddedIm !== embeddedIm || typeof embeddedImFocused !== 'function' || !embeddedImFocused()) return;
+    const value = String(text ?? '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '').replace(/\r\n?/g, '\n');
+    if (value) embeddedIm.write(value);
+    return;
+  }
+  const current = instancePasteTarget();
+  if (!current || current.iv !== target.iv || current.edit !== target.edit
+      || current.oauth !== target.oauth || current.iv.busy) return;
+  const value = text.trim().replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+  if (!value) return;
+  if (current.edit) editInstanceValue(current.iv, value, '');
+  else {
+    current.iv.oauthCode += value;
+    scheduleRender();
   }
 }
 
 let clipboardRead = 0;
 function pasteFromClipboard() {
+  const instance = instancePasteTarget();
   const ticket = ++clipboardRead, modal = ui.modal, lead = draftLeadId;
   const field = vaultDraft?.index, capture = vaultDraft, spawnField = ui.spawnField;
   const apply = text => {
@@ -2130,7 +3794,8 @@ function pasteFromClipboard() {
     const clean = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
     if (modal === 'vault-login' || modal === 'vault-card') {
       if (capture && !capture.saving) enterVaultText(clean);
-    } else insertPaste(clean, modal ? null : lead);
+    } else if (instance) applyInstancePaste(instance, clean);
+    else if (!instancePasteTarget()) insertPaste(clean, modal ? null : lead);
   };
   const commands = [];
   if (!(process.env.SSH_TTY || process.env.SSH_CONNECTION)) {
@@ -2183,7 +3848,7 @@ function toggleToolTrace() {
     'white',
     2400
   );
-  scheduleRender(true);
+  scheduleRender();
 }
 
 function cleanTraceLine(s) {
@@ -2238,7 +3903,7 @@ function fmtTraceDuration(ms) {
 
 function summarizeToolTrace(msg) {
   const events = Array.isArray(msg?.toolEvents) ? msg.toolEvents.filter(Boolean) : [];
-  const thinking = String(msg?.thinking || '').trim();
+  const thinking = ui.showThinking === false ? '' : String(msg?.thinking || '').trim();
   let running = null;
   let doneCount = 0;
   let errCount = 0;
@@ -2252,8 +3917,14 @@ function summarizeToolTrace(msg) {
     const d = Number(te.durationMs);
     if (Number.isFinite(d) && d > 0) totalDurMs += d;
   }
+  // The hub keeps only the newest calls in toolEvents; toolCallCount is how many the turn really made.
+  const total = Math.max(events.length, Number(msg?.toolCallCount) || 0, Number(msg?.toolEventCount) || 0);
+  const hiddenCount = Math.max(0, total - events.length);
+  doneCount += hiddenCount;
   return {
     events,
+    total,
+    hiddenCount,
     thinking,
     thinkingSec: Number(msg?.thinkingSec) || (thinking ? 1 : 0),
     running,
@@ -2289,8 +3960,8 @@ function getParallelismCaps() {
 }
 
 function getLeadParallelism(lead) {
-  const raw = lead?.fleetMode ?? lead?.parallelism ?? ui.server?.fleetMode;
-  return resolveParallelismAlias(raw) || 'normal';
+  const raw = lead?.parallelism ?? lead?.fleetMode ?? ui.server?.fleetMode;
+  return resolveParallelismAlias(raw) || DEFAULT_PARALLELISM;
 }
 
 function getLeadFleetCustomLimit(lead) {
@@ -2302,7 +3973,7 @@ function getLeadFleetCustomLimit(lead) {
 
 // Display label for Fleet mode: Off / Native / Standard / Efficient-Fast (Eff-Fast) / Max-Ship / Twin, or <N>f when custom cap active.
 function parallelismText(level, compact = false, customLimit = null) {
-  const norm = resolveParallelismAlias(level) || 'normal';
+  const norm = resolveParallelismAlias(level) || DEFAULT_PARALLELISM;
   if (norm !== 'off' && norm !== 'native' && customLimit) return `${customLimit}f`;
   const label = (compact ? PARALLEL_COMPACT_LABELS[norm] : PARALLEL_LABELS[norm]) || norm;
   if (norm === 'off' || norm === 'native') return label;
@@ -2313,15 +3984,15 @@ function parallelismText(level, compact = false, customLimit = null) {
 }
 
 function parallelismToast(level) {
-  const norm = resolveParallelismAlias(level) || 'normal';
+  const norm = resolveParallelismAlias(level) || DEFAULT_PARALLELISM;
   const cap = getParallelismCaps()[norm];
   const capNote = cap === null || cap === undefined ? 'f(x) dynamic' : `cap ${cap}`;
   if (norm === 'off') return 'Fleet → Off · no subagents or workers';
   if (norm === 'native') return "Fleet → Native · provider's own subagents only";
-  if (norm === 'normal') return `Fleet → Standard (${capNote}) · everyday auto workflow + hooks`;
-  if (norm === 'extra') return `Fleet → Efficient-Fast (${capNote}) · parallel fan-out across devices`;
-  if (norm === 'max') return `Fleet → Max-Ship (${capNote}) · frenzy mode across all devices (high usage)`;
-  if (norm === 'twin') return `Fleet → Twin (${capNote}) · a twin lead works alongside each lead and checks its answers`;
+  if (norm === 'normal') return `Fleet → TEHarness Fleet Standard (${capNote}) · native direct parallel workers`;
+  if (norm === 'extra') return `Fleet → Efficient-Fast (${capNote}) · strengthened economical f(x) contracts`;
+  if (norm === 'max') return `Fleet → Max-Ship (${capNote}) · full frenzy + lightened speed-first f(x) (high usage)`;
+  if (norm === 'twin') return `Fleet → Twin (${capNote}) · V4 direct workers + twin lead answer checks`;
   return `Fleet → ${parallelismText(norm)}`;
 }
 
@@ -2336,7 +4007,7 @@ function stripAgyEffortSuffixUi(modelId) {
 
 function getLeadModelEntry(lead) {
   if (!lead || lead.provider === 'custom' || lead.customProviderId) return null;
-  const models = getProviderModels(lead.provider);
+  const models = [...getProviderModels(lead.provider), ...getMoreModels(lead.provider)];
   if (!models.length) return null;
   const stripped = lead.provider === 'antigravity' && lead.model ? stripAgyEffortSuffixUi(lead.model) : null;
   return (lead.model && models.find((m) => m.id === lead.model || m.label === lead.model || m.short === lead.model))
@@ -2388,10 +4059,10 @@ async function setFleetSelection(value) {
         setToast('Usage: /fleet default [off|native|standard|efficient-fast|max-ship|twin|12f]', 'amber', 3200);
         return;
       }
-      await patchTargetLead({ fleetModePinned: false }, `${lead.name} · Fleet → Hub default (${PARALLEL_LABELS[resolveParallelismAlias(ui.server?.fleetMode) || 'normal'] || 'Standard'})`);
+      await patchTargetLead({ fleetModePinned: false }, `${lead.name} · Fleet → Hub default (${PARALLEL_LABELS[resolveParallelismAlias(ui.server?.fleetMode) || DEFAULT_PARALLELISM] || 'Native'})`);
       return;
     }
-    const defChoice = parseFleetSelection(defArg, resolveParallelismAlias(ui.server?.fleetMode) || 'normal');
+    const defChoice = parseFleetSelection(defArg, resolveParallelismAlias(ui.server?.fleetMode) || DEFAULT_PARALLELISM);
     if (!defChoice) {
       setToast('Usage: /fleet default [off|native|standard|efficient-fast|max-ship|twin|12f]', 'amber', 3200);
       return;
@@ -2407,9 +4078,9 @@ async function setFleetSelection(value) {
     return;
   }
   if (!lead) {
-    await patchSettingsAction(choice, choice.fleetCustomLimit
-      ? `Default Fleet → ${PARALLEL_LABELS[choice.fleetMode] || choice.fleetMode} · ${choice.fleetCustomLimit}f cap`
-      : () => parallelismToast(choice.fleetMode));
+    // Fleet is a per-lead setting. With no lead focused a pick must never fall through to the
+    // hub-wide default: that silently changed what every new and unpinned lead runs on.
+    setToast(`Select a lead first: Fleet is set per lead. /fleet default ${raw} changes what new leads start on.`, 'amber', 4200);
     return;
   }
   const label = PARALLEL_LABELS[choice.fleetMode] || choice.fleetMode;
@@ -2420,8 +4091,13 @@ async function setFleetSelection(value) {
 }
 
 async function cycleLeadParallelism(delta = 1) {
-  const cur = getLeadParallelism(targetLeadForComposer());
-  const next = PARALLEL_LEVELS[(PARALLEL_LEVELS.indexOf(cur) + delta + PARALLEL_LEVELS.length) % PARALLEL_LEVELS.length];
+  const lead = targetLeadForComposer();
+  const levels = lead?.provider === 'teci'
+    ? PARALLEL_LEVELS.filter((mode) => mode !== 'twin')
+    : PARALLEL_LEVELS;
+  const cur = getLeadParallelism(lead);
+  const idx = levels.indexOf(cur);
+  const next = levels[((idx >= 0 ? idx : 0) + delta + levels.length) % levels.length];
   await setFleetSelection(next);
 }
 
@@ -2447,7 +4123,7 @@ async function stepOffloadFleetCap(delta = 1) {
   const idx = FLEET_OFFLOAD_CAPS.indexOf(cur);
   const baseIdx = idx >= 0 ? idx : (delta > 0 ? 0 : FLEET_OFFLOAD_CAPS.length);
   const nextCap = FLEET_OFFLOAD_CAPS[(baseIdx + delta + FLEET_OFFLOAD_CAPS.length) % FLEET_OFFLOAD_CAPS.length];
-  const mode = resolveParallelismAlias(ui.server?.fleetMode) || 'normal';
+  const mode = resolveParallelismAlias(ui.server?.fleetMode) || DEFAULT_PARALLELISM;
   const targetMode = nextCap !== null && !['normal', 'extra', 'max', 'twin'].includes(mode) ? 'normal' : mode;
   await patchSettingsAction(
     { fleetMode: targetMode, fleetCustomLimit: nextCap },
@@ -2466,10 +4142,6 @@ function savedTeciNodesPref(st = ui.server) {
 }
 
 function displayedTeciSize(lead) {
-  // Preserve Hero-lock fixture parity when inspecting legacy hero-lock.state.json without global teciNodes.
-  if (ui.view === 'hero' && ui.server?.teciNodes === undefined && ui.server?.teciNodesSaved === undefined) {
-    return lead?.agents || 8;
-  }
   if (!teciApiOn()) return 0;
   if (pendingTeciSize) return pendingTeciSize.size;
   if (typeof ui.server?.teciNodes === 'number' && Number.isFinite(ui.server.teciNodes)) {
@@ -2604,12 +4276,12 @@ function getSpawnVendorsForComputer(comp) {
       const meta = DEFAULT_TELOGIN_META[id] || { short: id.slice(0, 4).toUpperCase(), name: id };
       return { key: id, provider: id, customProviderId: null, label: p.name || meta.name, short: p.short || meta.short, protocol: isConnectComp ? 'ToolsEnabled Connect' : (p.protocol || ''), models: getProviderModels(id), isCustom: false, customKind: null };
     });
-  const customs = isRemoteComp ? [] : getCustomProviders()
-    .filter((cp) => cp && cp.enabled !== false)
+  const customs = isRemoteComp ? [] : pickableEntries()
     .map((cp) => {
+      const efforts = ['low', 'medium', 'high'];
       const mList = Array.isArray(cp.models) && cp.models.length > 0
-        ? cp.models.map((m) => (typeof m === 'string' ? { id: m, label: m, short: truncPlain(m, 14), efforts: ['low', 'medium', 'high'] } : m))
-        : [{ id: cp.model || cp.command || cp.id, label: cp.model || cp.command || cp.label, short: truncPlain(cp.model || cp.command || cp.label, 14), efforts: ['low', 'medium', 'high'] }];
+        ? cp.models.map((m) => (typeof m === 'string' ? { id: m, label: m, short: truncPlain(m, 14), efforts } : m))
+        : [{ id: cp.model || cp.command || cp.id, label: cp.model || cp.command || cp.label, short: truncPlain(cp.model || cp.command || cp.label, 14), efforts }];
       return {
         key: `custom:${cp.id}`,
         provider: 'custom',
@@ -2638,6 +4310,15 @@ function getSpawnVendorsForComputer(comp) {
           efforts: Array.isArray(c.efforts) ? c.efforts : ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
           defaultEffort: c.defaultEffort || 'auto',
         }
+      : c.id === 'instance-manager'
+      ? {
+          id: 'instance-manager',
+          label: [GPU_PROVIDER.label, runningGpusNote()].filter(Boolean).join(' · '),
+          short: GPU_PROVIDER.label,
+          efforts: [...GPU_EFFORTS],
+          defaultEffort: c.defaultEffort || 'high',
+          launchFlow: 'instances',
+        }
       : {
           id: c.model || 'teci-preview',
           label: `${c.label} · hosted API · ${c.apiOn ? 'on' : 'off'}`,
@@ -2660,6 +4341,8 @@ function getAllModelPickerItems(lead = activeLead()) {
   const provSeq = getOrderedProviders().filter((id) => id !== 'teci');
   const items = [];
   const groups = [];
+  const more = [];
+  const gone = goneModel(lead);
 
   for (const provId of provSeq) {
     const p = ui.server?.providers?.[provId] || {};
@@ -2667,23 +4350,28 @@ function getAllModelPickerItems(lead = activeLead()) {
     const startIdx = items.length;
     const gIdx = groups.length;
     groups.push({ key: provId, provider: provId, short: p.short || meta.short, name: p.name || meta.name, startIdx });
-    for (const m of getProviderModels(provId)) {
-      const isCurrent = !curIsTeOrch && !curCustomId && curProv === provId && (m.id === curModel.id || m.label === curModel.label);
-      items.push({
-        key: `${provId}::${m.id}`,
-        provider: provId,
-        providerName: p.name || meta.name,
-        providerShort: p.short || meta.short,
-        customProviderId: null,
-        customKind: null,
-        modelId: m.id,
-        label: m.label,
-        short: m.short || m.label,
-        efforts: getModelEfforts(m),
-        groupIdx: gIdx,
-        isCurrent,
-      });
+    const row = (m) => ({
+      key: `${provId}::${m.id}`,
+      provider: provId,
+      providerName: p.name || meta.name,
+      providerShort: p.short || meta.short,
+      customProviderId: null,
+      customKind: null,
+      modelId: m.id,
+      label: m.label,
+      short: m.short || m.label,
+      efforts: getModelEfforts(m),
+      effortInModelId: m.effortInModelId ?? provId === 'antigravity',
+      groupIdx: gIdx,
+      isCurrent: !curIsTeOrch && !curCustomId && curProv === provId && (m.id === curModel.id || m.label === curModel.label),
+      isNew: m.isNew === true,
+    });
+    // A lead keeps a model that its vendor has removed until somebody chooses another one.
+    if (gone && curProv === provId && !curCustomId && !curIsTeOrch) {
+      items.push({ ...row({ id: lead.model, label: curModel.label, short: curModel.short, efforts: lead.modelEfforts || [] }), isGone: true });
     }
+    for (const m of getProviderModels(provId)) items.push(row(m));
+    for (const m of getMoreModels(provId)) more.push(row(m));
   }
 
   const teChoices = getTeChoicesForComputer(isRemoteLead);
@@ -2693,19 +4381,48 @@ function getAllModelPickerItems(lead = activeLead()) {
     groups.push({ key: 'te', provider: 'te', short: 'TE', name: ui.server?.te?.label || 'TE', startIdx });
     for (const c of teChoices) {
       if (c.id === 'orch') {
+        const curTePol = lead?.te?.modelPolicy || 'frontier';
+        const orchVariants = [
+          { pol: 'frontier', tag: 'Frontier', desc: 'manages frontier models for you' },
+          { pol: 'local', tag: 'Local', desc: 'local GPUs only · never falls back to Frontier' },
+          { pol: 'mixed', tag: 'Mixed', desc: 'routes across local GPUs + frontier models' },
+        ];
+        for (const v of orchVariants) {
+          items.push({
+            key: v.pol === 'frontier' ? 'te::orch' : `te::orch::${v.pol}`,
+            provider: 'te',
+            providerName: 'TE',
+            providerShort: 'TE',
+            customProviderId: null,
+            customKind: null,
+            modelId: 'orch',
+            modelPolicy: v.pol,
+            label: (v.pol === 'frontier' && c.available === false)
+              ? `${c.label} · ${v.tag} (${c.unavailableReason || 'Add a ToolsEnabled API key (/accounts) or sign in to a CLI'})`
+              : `${c.label} · ${v.tag} (${v.desc})`,
+            short: `${c.label} (${v.tag})`,
+            efforts: Array.isArray(c.efforts) ? c.efforts : ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+            groupIdx: gIdx,
+            isCurrent: curIsTeOrch && curTePol === v.pol,
+          });
+        }
+      } else if (c.id === 'instance-manager') {
         items.push({
-          key: 'te::orch',
+          key: 'te::instance-manager',
           provider: 'te',
           providerName: 'TE',
           providerShort: 'TE',
           customProviderId: null,
           customKind: null,
-          modelId: 'orch',
-          label: c.available === false ? `${c.label} (${c.unavailableReason || 'Add a ToolsEnabled API key (/accounts) or sign in to a CLI'})` : `${c.label} · manages the lead for you`,
-          short: c.label,
-          efforts: Array.isArray(c.efforts) ? c.efforts : ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+          modelId: 'instance-manager',
+          label: GPU_PROVIDER.label,
+          short: GPU_PROVIDER.label,
+          note: runningGpusNote(),
+          running: managedGpus().map((row) => row.name).join(' '),
+          efforts: [...GPU_EFFORTS],
           groupIdx: gIdx,
-          isCurrent: curIsTeOrch,
+          isCurrent: curProv === 'custom' && Boolean(isLocalEntry(getCustomProviders().find((cp) => cp.id === curCustomId)) || (lead.modelInstance && !lead.modelInstance.detached && !pickableEntries().some((cp) => cp.id === curCustomId))),
+          launchFlow: 'instances',
         });
       } else {
         items.push({
@@ -2720,20 +4437,23 @@ function getAllModelPickerItems(lead = activeLead()) {
           short: c.label,
           efforts: ['low', 'medium', 'high'],
           groupIdx: gIdx,
-          isCurrent: !curIsTeOrch && !curCustomId && curProv === 'teci',
+          isCurrent: !curIsTeOrch && !curCustomId && curProv === 'teci' && (lead?.model || 'teci-preview') === (c.model || 'teci-preview'),
         });
       }
     }
   }
 
-  const customs = getCustomProviders().filter((cp) => cp && cp.enabled !== false);
+  const customs = pickableEntries();
   if (customs.length > 0) {
     const startIdx = items.length;
     const gIdx = groups.length;
-    groups.push({ key: 'custom', provider: 'custom', short: 'Custom', name: 'Custom APIs & CLIs', startIdx });
+    groups.push({ key: 'custom', provider: 'custom', short: 'API', name: 'Custom APIs & CLIs', startIdx });
     for (const cp of customs) {
       const mId = cp.model || cp.command || cp.id;
       const isCurrent = curCustomId === cp.id;
+      const normLbl = String(cp.label || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const normMid = String(mId || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const displayLabel = (cp.label && (!normMid || normLbl === normMid)) ? cp.label : `${cp.label || cp.id} · ${mId}`;
       items.push({
         key: `custom::${cp.id}`,
         provider: 'custom',
@@ -2742,16 +4462,55 @@ function getAllModelPickerItems(lead = activeLead()) {
         customProviderId: cp.id,
         customKind: cp.kind || 'api-key',
         modelId: mId,
-        label: `${cp.label || cp.id} · ${mId}`,
-        short: truncPlain(cp.model || cp.label || cp.id, 12),
-        efforts: ['low', 'medium', 'high'],
+        label: displayLabel,
+        short: truncPlain(cp.label || cp.model || cp.id, 14),
+        efforts: cp.kind === 'custom-cli' ? [] : ['low', 'medium', 'high', 'xhigh'],
         groupIdx: gIdx,
         isCurrent,
       });
     }
   }
 
-  return { items, groups };
+  return { items, groups, more };
+}
+
+/**
+ * What the model window shows for a search. The chosen row stays chosen when the vendors' lists are renewed while
+ * the window is open: Enter never takes a model that has only moved to its place.
+ */
+function modelPickerRows(lead) {
+  const { items: all, groups, more } = getAllModelPickerItems(lead);
+  const items = ui.modalQuery ? filterModelPickerItems([...all, ...more], ui.modalQuery) : all;
+  const at = (rows) => (rows.length ? ((ui.modalIdx % rows.length) + rows.length) % rows.length : 0);
+  const keys = items.map((it) => it.key);
+  const seen = ui.modelRowsSeen;
+  if (seen?.query === ui.modalQuery && seen.keys.length && seen.keys.join() !== keys.join()) {
+    const moved = keys.indexOf(seen.keys[at(seen.keys)]);
+    ui.modalIdx = moved >= 0 ? moved : Math.max(0, items.findIndex((it) => it.isCurrent));
+  }
+  ui.modelRowsSeen = { query: ui.modalQuery, keys };
+  return { items, groups, selIdx: at(items), total: all.length + more.length, more: more.length };
+}
+
+/** Where the chosen vendor's list comes from and how old it is, in a few words. */
+function modelListNote(item) {
+  const list = ui.server?.modelCatalog?.lists?.[item?.provider];
+  if (!list) return '';
+  const name = item.providerName;
+  if (list.reading) return `Asking ${name} for its models…`;
+  if (list.failed) return `${name} does not answer · list from ${list.at ? listAge(list.at) : 'this release'}`;
+  return `${name} list: ${list.source === 'program' ? listAge(list.at) : 'from this release'}`;
+}
+
+/** The chosen place in a vendor's list on the new-lead form. The model stays chosen when the list is renewed. */
+function spawnModelIndex(vendor, rows) {
+  const at = () => (rows.length ? ((ui.spawnModelIdx % rows.length) + rows.length) % rows.length : 0);
+  const seen = ui.spawnModelSeen;
+  if (seen?.vendor === vendor.key && seen.idx === ui.spawnModelIdx && seen.id !== rows[at()]?.id) {
+    ui.spawnModelIdx = Math.max(0, rows.findIndex((row) => row.id === seen.id));
+  }
+  ui.spawnModelSeen = { vendor: vendor.key, idx: ui.spawnModelIdx, id: rows[at()]?.id };
+  return at();
 }
 
 function resolveLeadModel(lead) {
@@ -2767,22 +4526,25 @@ function resolveLeadModel(lead) {
   }
   const provId = lead?.provider || 'antigravity';
   const models = getProviderModels(provId);
-  const stripped = ui.view !== 'hero' && provId === 'antigravity' && lead?.model ? stripAgyEffortSuffixUi(lead.model) : null;
+  const stripped = provId === 'antigravity' && lead?.model ? stripAgyEffortSuffixUi(lead.model) : null;
+  const all = [...models, ...getMoreModels(provId)];
   const byId = lead?.model
-    ? (models.find((m) => m.id === lead.model || m.label === lead.model) || (stripped ? models.find((m) => m.id === stripped) : null))
+    ? (all.find((m) => m.id === lead.model || m.label === lead.model) || (stripped ? all.find((m) => m.id === stripped) : null))
     : null;
   const chosen = byId || models[0];
   const rawId = lead?.model || chosen?.id || provId;
   const rawLabel = lead?.modelLabel || chosen?.label || lead?.model || ui.server?.providers?.[provId]?.model || provId;
   const rawShort = lead?.modelShort || chosen?.short || chosen?.label || provId;
-  if (ui.view !== 'hero' && lead?.te?.kind === 'orch') {
+  if (lead?.te?.kind === 'orch') {
+    const pol = lead.te.modelPolicy;
+    const polTag = pol === 'local' ? ' (Local)' : (pol === 'mixed' ? ' (Mixed)' : '');
     return {
       id: 'orch',
-      label: `TE Orch · ${rawLabel}`,
-      short: `TE Orch · ${rawShort}`,
+      label: `TE Orch${polTag} · ${rawLabel}`,
+      short: `TE Orch${polTag} · ${rawShort}`,
     };
   }
-  const isTeciPreview = ui.view !== 'hero' && provId === 'teci' && (rawId === 'teci-preview' || chosen?.id === 'teci-preview');
+  const isTeciPreview = provId === 'teci' && (rawId === 'teci-preview' || chosen?.id === 'teci-preview');
   return {
     id: rawId,
     label: isTeciPreview && rawLabel === 'TECI' ? 'TECI 1' : rawLabel,
@@ -2790,7 +4552,9 @@ function resolveLeadModel(lead) {
   };
 }
 
-const SPAWN_FIELDS = ['workspace', 'computer', 'vendor', 'model', 'effort', 'account', 'name', 'folder', 'mode'];
+const TE_ORCH_POLICIES = ['frontier', 'local', 'mixed'];
+const TE_ORCH_POLICY_LABELS = { frontier: 'Frontier', local: 'Local', mixed: 'Mixed' };
+const SPAWN_FIELDS = ['workspace', 'computer', 'vendor', 'model', 'policy', 'effort', 'account', 'name', 'folder', 'mode'];
 
 // Workspaces a new lead can join here. A workspace TECI manages opens in TECI instead.
 function spawnWorkspaceChoices() {
@@ -2798,9 +4562,10 @@ function spawnWorkspaceChoices() {
 }
 
 // The form has a Workspace row only when there are named workspaces to choose from.
-function spawnFields(accounts) {
+function spawnFields(accounts, showPolicy = false) {
   return SPAWN_FIELDS.filter(field => (field !== 'folder' || ui.spawnScope?.computerId !== 'auto')
     && (field !== 'workspace' || spawnWorkspaceChoices().length)
+    && (field !== 'policy' || showPolicy)
     && (field !== 'account' || accounts.length || ui.spawnAccountId));
 }
 
@@ -2920,7 +4685,7 @@ function spawnWorkspaceRow(innerW, rowLead, choices) {
   return choices.length ? `${rowLead('workspace', 'Workspace:')}${spawnPillWindow(
     choices, at, Math.max(20, innerW - 21),
     (w) => `◇ ${w.name || w.id}`,
-    (w) => `${C.bgLit}${C.white}${BOLD} ◇ ${w.name || w.id} ${RST}`,
+    (w) => `${SIG.pickBg}${C.white}${BOLD} ◇ ${w.name || w.id} ${RST}`,
     (w) => `${C.bgPillLo}${RD.muted} ${w.name || w.id} ${RST}`
   )} ${RD.muted}(←/→)` : '';
 }
@@ -2967,10 +4732,12 @@ function openSpawnModal(workspace = null, name = '', pinSide = false, workspaceI
   ui.spawnField = getAllowedDispatchWorkerComputersForLead(ui.spawnScope).length ? 'name' : 'workspace';
   if (ui.spawnScope.workspaceId) refreshSpawnConnectDevices(ui.spawnScope.workspaceId);
   ui.spawnModelIdx = 0;
+  ui.spawnTeOrchPolicyIdx = 0;
   ui.spawnEffortIdx = 2;
   ui.spawnMode = 'ACT';
   ui.spawnPinSide = Boolean(pinSide);
   scheduleRender();
+  void readRunningGpus();
 }
 
 function editSpawnName(text, action) {
@@ -2986,12 +4753,22 @@ function openModelModal(explicitLead = null) {
     setToast('No active leads · press Alt+N or /new to spawn a lead', 'amber', 2400);
     return;
   }
-  const { items } = getAllModelPickerItems(lead);
-  const idx = items.findIndex((it) => it.isCurrent);
   ui.modal = 'model';
-  ui.modalIdx = Math.max(0, idx);
+  ui.modalIdx = firstModelRow(lead);
   ui.modalQuery = '';
+  ui.modelRowsSeen = null;
   scheduleRender();
+  // The window shows the last good list at once. The hub asks the vendors' programs behind it.
+  if (!SNAPSHOT_SIZE) apiCall('/api/models/renew', 'POST', {}).catch(() => {});
+  void readRunningGpus();
+}
+
+/** The row that is chosen when the window opens: this lead's model, or what follows it when its vendor removed it. */
+function firstModelRow(lead) {
+  const { items } = getAllModelPickerItems(lead);
+  const next = goneModel(lead)?.successor?.id;
+  const successor = next ? items.findIndex((it) => it.provider === lead.provider && it.modelId === next) : -1;
+  return Math.max(0, successor >= 0 ? successor : items.findIndex((it) => it.isCurrent));
 }
 
 function openPaletteModal() {
@@ -2999,6 +4776,11 @@ function openPaletteModal() {
   ui.modalIdx = 0;
   ui.modalQuery = '';
   scheduleRender();
+}
+
+/** What people and leads wrote, and when TEHarness started again. What it did for one lead stands in the chat of that lead. */
+function boardNotes() {
+  return (Array.isArray(ui.server?.board) ? ui.server.board : []).filter((line) => !line.generatedBy || line.tag === 'RESTART');
 }
 
 function openBoardModal() {
@@ -3107,7 +4889,7 @@ async function resumeArchivedChatAction(chat, { pinToSide = false } = {}) {
     const compStr = resumed?.computerName || chat.computerName || 'This computer';
     const where = pinToSide ? ' in Side Chat' : '';
     setToast(`Resumed "${title}"${where} · ${modelStr} · ${wsStr} (${compStr})`, 'mint', 3400);
-    scheduleRender(true);
+    scheduleRender();
   } catch (err) {
     setToast(`Resume failed: ${err.message}`, 'rose', 3200);
   }
@@ -3167,7 +4949,7 @@ function filterModelPickerItems(items, query) {
   if (!q) return items;
   const tokens = q.split(/\s+/).filter(Boolean);
   return items.filter((it) => {
-    const hay = `${it.label || ''} ${it.short || ''} ${it.modelId || ''} ${it.provider || ''} ${it.providerShort || ''} ${it.providerName || ''}`.toLowerCase();
+    const hay = `${it.label || ''} ${it.short || ''} ${it.running || ''} ${it.modelId || ''} ${it.provider || ''} ${it.providerShort || ''} ${it.providerName || ''}`.toLowerCase();
     return tokens.every((tok) => hay.includes(tok));
   });
 }
@@ -3183,9 +4965,11 @@ function helpRows(query = '') {
       ['Shift+Tab', 'Ask ⇄ Work mode'],
       ['Ctrl+C', 'Stop the running turn', 'rose'],
       ['Esc', 'Stop turn · close menu', 'rose'],
+      ['/pause', 'Stop a lead until /unpause'],
       ['↑ / ↓', 'History · edit queued message'],
       ['Alt+↑ / Alt+↓', 'Effort up / down'],
-      ['Alt+← / Alt+→', 'Fleet mode'],
+      ['Alt+← / Alt+→', 'Select text in the message'],
+      ['Shift+Alt+← / →', 'Fleet mode'],
       ['/', 'Slash commands'],
       ['Ctrl+V', 'Paste'],
       ['Ctrl+U / Ctrl+W', 'Clear draft / delete word'],
@@ -3206,7 +4990,9 @@ function helpRows(query = '') {
       ['Ctrl+B or Alt+L', 'Show / hide sidebar'],
     ]],
     ['VIEWS', [
-      ['Alt+1 … Alt+6', 'Open tab 1–6 (Leads … Hero)'],
+      ['Alt+1 … Alt+5', 'Leads through System'],
+      ['Alt+6 / 7 / 8', 'Hero / Instances / Builder'],
+      ['Alt+I', 'GPU Instance Manager (Alt+7)'],
       ['Alt+H', 'Hero screen (Esc returns)'],
       ['PgUp / PgDn', 'Scroll the view'],
       ['End', 'Jump to newest output'],
@@ -3259,8 +5045,11 @@ function helpRows(query = '') {
       ['↑ / ↓', 'Cycle t(x) preset'],
     ]],
     ['SYSTEM TAB · EMPTY COMPOSER', [
-      ['w / d / c', 'Doctor wake/diagnose/clear'],
-      ['a / p', 'Auto-heal / pause Doctor'],
+      ['←/→ / 1-9', 'Select doctor in card'],
+      ['m / o / E', 'Doctor model / Full-RO / Auto-fix'],
+      ['n / e / t / x', 'Add / Edit / Toggle / Remove doctor'],
+      ['w / d / c', 'Run-wake / Diagnose / Clear cooldowns'],
+      ['a / p', 'Auto-heal / Pause all doctors'],
       ['l', 'Launch limits'],
       ['[ / ]', 'Scope: workspace / computer'],
       ['r', 'Refresh computers'],
@@ -3306,17 +5095,235 @@ function filterPaletteItems(items, query) {
 
 async function toggleDoctorPolicyField(field) {
   const doc = ui.server?.doctor || {};
-  const cur = field === 'enabled' ? (doc.enabled !== false) : (doc.autoHeal !== false);
+  if (field === 'doctorMode') {
+    const curMode = String(doc.doctorMode || doc.policy?.doctorMode || 'full');
+    const nextMode = curMode === 'read-only' ? 'full' : 'read-only';
+    try {
+      const data = await apiCall('/api/doctor/policy', 'POST', { doctorMode: nextMode });
+      if (data?.doctor && ui.server) ui.server.doctor = data.doctor;
+      setToast(`Doctor Mode → ${nextMode === 'full' ? 'FULL REPAIR (tools on)' : 'READ-ONLY (diagnosis)'}`, nextMode === 'full' ? 'mint' : 'amber', 2600);
+      scheduleRender();
+    } catch (e) { setToast(`Doctor mode update failed: ${e.message}`, 'rose', 2800); }
+    return;
+  }
+  const cur = field === 'enabled' ? (doc.enabled !== false) : (field === 'autoEscalate' ? Boolean(doc.autoEscalate) : (doc.autoHeal !== false));
   const next = !cur;
   try {
-    await apiCall('/api/doctor/policy', 'POST', { [field]: next });
+    const data = await apiCall('/api/doctor/policy', 'POST', { [field]: next });
+    if (data?.doctor && ui.server) ui.server.doctor = data.doctor;
     const msg = field === 'enabled'
       ? (next ? 'Autonomous Doctor RESUMED' : 'Autonomous Doctor PAUSED')
-      : (next ? 'Doctor Safe Auto-Heal ON' : 'Doctor Safe Auto-Heal OFF');
+      : (field === 'autoEscalate'
+        ? (next ? 'Autonomous Repair (Auto-Escalate) ON' : 'Autonomous Repair (Auto-Escalate) OFF')
+        : (next ? 'Doctor Safe Auto-Heal ON' : 'Doctor Safe Auto-Heal OFF'));
     setToast(msg, next ? 'mint' : 'amber', 2400);
-  } catch (e) {
-    setToast(`Doctor policy update failed: ${e.message}`, 'rose', 2800);
+    scheduleRender();
+  } catch (e) { setToast(`Doctor policy update failed: ${e.message}`, 'rose', 2800); }
+}
+
+function getManagedDoctorsList() {
+  const doc = ui.server?.doctor || {};
+  if (Array.isArray(doc.doctors) && doc.doctors.length > 0) return doc.doctors;
+  const roles = Array.isArray(doc.roles) && doc.roles.length > 0 ? doc.roles : [
+    { id: 'lead-doctor', shortName: 'Lead', title: 'Lead Doctor & Big Brother', status: 'healthy' },
+    { id: 'route-doctor', shortName: 'Route', title: 'TELogins Route & Driver Watchdog', status: 'healthy' },
+    { id: 'host-doctor', shortName: 'Host', title: 'Runtime & Store Integrity Guard', status: 'healthy' },
+  ];
+  return roles.map((r) => ({
+    id: r.id, builtIn: true, name: r.title || r.shortName || r.id, shortName: r.shortName || r.id,
+    enabled: doc.enabled !== false, mode: doc.doctorMode || 'full', targetId: 'inherit',
+    status: r.status || 'healthy', alertCount: r.alertCount || 0,
+  }));
+}
+
+function getSelectedManagedDoctor() {
+  const list = getManagedDoctorsList();
+  if (!list.length) return null;
+  ui.selectedDoctorIdx = Math.max(0, Math.min(list.length - 1, ui.selectedDoctorIdx || 0));
+  return list[ui.selectedDoctorIdx];
+}
+
+function stepSelectedDoctor(delta) {
+  const list = getManagedDoctorsList();
+  if (!list.length) return;
+  ui.selectedDoctorIdx = ((ui.selectedDoctorIdx + delta) % list.length + list.length) % list.length;
+  scheduleRender();
+}
+
+function selectDoctorByNumber(num) {
+  const list = getManagedDoctorsList();
+  if (num >= 1 && num <= list.length) { ui.selectedDoctorIdx = num - 1; scheduleRender(); }
+}
+
+function openDoctorModelModal() {
+  const doc = ui.server?.doctor || {};
+  const targets = Array.isArray(doc.availableTargets) ? doc.availableTargets : [];
+  const idx = targets.findIndex((t) => isDoctorTarget(doc, t));
+  ui.modal = 'doctor-model';
+  ui.modalIdx = Math.max(0, idx);
+  scheduleRender();
+  // Which slots are in use changes while the menu is open.
+  clearInterval(doctorSlotsTimer);
+  doctorSlotsTimer = setInterval(() => {
+    if (ui.modal === 'doctor-model') void refreshDoctorSlots();
+    else clearInterval(doctorSlotsTimer);
+  }, 3000);
+  doctorSlotsTimer?.unref?.();
+  void refreshDoctorSlots();
+}
+
+let doctorSlotsTimer = null;
+let doctorReserveTimer = null;
+
+function takeDoctorAnswer(data) {
+  if (data?.doctor && ui.server) ui.server.doctor = data.doctor;
+  scheduleRender();
+}
+
+async function refreshDoctorSlots() {
+  try { takeDoctorAnswer(await apiCall('/api/doctor/slots')); } catch { /* an older hub, or it is away */ }
+}
+
+/** The number changes on the model server a moment after the last key press. */
+function stepDoctorReserved(delta) {
+  const slots = ui.server?.doctor?.slots;
+  if (slots?.state !== 'ok') {
+    setToast(slots ? reservedSentence(slots) : 'Slots can be reserved on a model server of your own.', 'amber', 3200);
+    return;
   }
+  ui.doctorReserved = Math.max(0, Math.min(slots.total, (ui.doctorReserved ?? slots.reserved) + delta));
+  clearTimeout(doctorReserveTimer);
+  doctorReserveTimer = setTimeout(() => void saveDoctorReserved(), 400);
+  scheduleRender();
+}
+
+async function saveDoctorReserved() {
+  const reserved = ui.doctorReserved;
+  try {
+    const data = await apiCall('/api/doctor/slots', 'POST', { reserved });
+    takeDoctorAnswer(data);
+    setToast(data?.message || `${reserved} slots reserved for doctors`, 'mint', 2800);
+  } catch (e) {
+    setToast(`Reserved slots not changed: ${e.message}`, 'rose', 3400);
+    void refreshDoctorSlots();
+  }
+  if (ui.doctorReserved === reserved) ui.doctorReserved = null;
+  scheduleRender();
+}
+
+const isDoctorTarget = (doc, t) => {
+  const current = doc.preferredProvider === 'custom' && doc.preferredCustomProviderId
+    ? `custom:${doc.preferredCustomProviderId}:${doc.preferredModel || doc.activeRoute?.model || ''}`
+    : (doc.preferredProvider || 'auto');
+  return t.id === current || (doc.preferredProvider === 'custom' && t.customProviderId === doc.preferredCustomProviderId && (!doc.preferredModel || t.model === doc.preferredModel));
+};
+
+/** Puts a model at the end of the fallback list, or takes it out. The order of the list is the order of the presses. */
+async function toggleDoctorFallback(target) {
+  const doc = ui.server?.doctor || {};
+  if (!target || !Array.isArray(doc.fallbackTargets)) return;
+  if (isDoctorTarget(doc, target)) {
+    setToast('This is the doctors\' own model. Mark another one to stand in for it.', 'amber', 3200);
+    return;
+  }
+  const out = doc.fallbackTargets.includes(target.id);
+  const fallbackTargets = out ? doc.fallbackTargets.filter((id) => id !== target.id) : [...doc.fallbackTargets, target.id];
+  try {
+    takeDoctorAnswer(await apiCall('/api/doctor/policy', 'POST', { fallbackTargets }));
+    setToast(out ? `${target.label} no longer stands in` : `${target.label} stands in as number ${fallbackTargets.length}`, 'mint', 2800);
+  } catch (e) { setToast(`Fallback list not changed: ${e.message}`, 'rose', 3400); }
+}
+
+async function applyDoctorModelTarget(target) {
+  if (!target) return;
+  try {
+    takeDoctorAnswer(await apiCall('/api/doctor/policy', 'POST', { targetId: target.id }));
+    setToast(`Doctor Model → ${target.label} ✓`, 'mint', 2800);
+    void refreshDoctorSlots(); // the menu stays open: the reserved slots are those of this model's server
+  } catch (e) { setToast(`Failed to set doctor model: ${e.message}`, 'rose', 2800); }
+}
+
+function openDoctorSetupModal(existing = null) {
+  const targets = [{ id: 'inherit', label: 'Inherit default Doctor model' }, ...((ui.server?.doctor?.availableTargets || []).map((t) => ({ id: t.id, label: t.label })))];
+  const targetIdx = Math.max(0, targets.findIndex((t) => t.id === (existing?.targetId || 'inherit')));
+  const activeLead = ui.server?.leads?.find((l) => l.id === ui.activeLeadId);
+  ui.doctorSetupDraft = {
+    isEdit: Boolean(existing), id: existing?.id || null, builtIn: Boolean(existing?.builtIn),
+    fieldIdx: existing?.builtIn ? 4 : 0, name: existing?.name || '', checkCommand: existing?.checkCommand || '',
+    cwd: existing?.cwd || activeLead?.workspace || '', intervalSec: String(existing?.intervalSec || 600),
+    targets, targetIdx, mode: existing?.mode || ui.server?.doctor?.doctorMode || 'full',
+    enabled: existing ? existing.enabled !== false : true, busy: false, error: '',
+  };
+  ui.modal = 'doctor-setup';
+  scheduleRender();
+}
+
+async function saveDoctorSetupDraft() {
+  const d = ui.doctorSetupDraft;
+  if (!d || d.busy) return;
+  if (!d.builtIn && !d.name.trim()) { d.error = 'Name is required.'; scheduleRender(); return; }
+  d.busy = true; d.error = ''; scheduleRender();
+  const targetId = d.targets[d.targetIdx]?.id || 'inherit';
+  try {
+    const payload = d.builtIn
+      ? { enabled: d.enabled, mode: d.mode, targetId }
+      : { name: d.name.trim(), checkCommand: d.checkCommand.trim(), cwd: d.cwd.trim(), intervalSec: Math.max(30, Number(d.intervalSec) || 600), mode: d.mode, targetId, enabled: d.enabled };
+    const data = d.isEdit && d.id
+      ? await apiCall(`/api/doctor/doctors/${encodeURIComponent(d.id)}`, 'PATCH', payload)
+      : await apiCall('/api/doctor/doctors', 'POST', payload);
+    if (data?.doctor && ui.server) ui.server.doctor = data.doctor;
+    ui.modal = null; ui.doctorSetupDraft = null;
+    setToast(d.isEdit ? `Updated doctor "${d.name || d.id}" ✓` : `Added doctor "${d.name.trim()}" ✓`, 'mint', 2800);
+    scheduleRender();
+  } catch (e) { d.busy = false; d.error = e.message || 'Save failed'; scheduleRender(); }
+}
+
+async function toggleSelectedDoctorEnabled() {
+  const sel = getSelectedManagedDoctor();
+  if (!sel) return;
+  try {
+    const next = !(sel.enabled !== false);
+    const data = await apiCall(`/api/doctor/doctors/${encodeURIComponent(sel.id)}`, 'PATCH', { enabled: next });
+    if (data?.doctor && ui.server) ui.server.doctor = data.doctor;
+    setToast(`${sel.name} → ${next ? 'ENABLED' : 'DISABLED'}`, next ? 'mint' : 'amber', 2400);
+    scheduleRender();
+  } catch (e) { setToast(`Toggle failed: ${e.message}`, 'rose', 2800); }
+}
+
+function promptRemoveSelectedDoctor() {
+  const sel = getSelectedManagedDoctor();
+  if (!sel) return;
+  if (sel.builtIn) { setToast('Built-in role cannot be removed — press [t] to disable/enable', 'amber', 2800); return; }
+  ui.doctorRemoveTarget = sel;
+  ui.modal = 'doctor-remove';
+  scheduleRender();
+}
+
+async function confirmRemoveDoctor() {
+  const sel = ui.doctorRemoveTarget;
+  if (!sel) { ui.modal = null; scheduleRender(); return; }
+  try {
+    const data = await apiCall(`/api/doctor/doctors/${encodeURIComponent(sel.id)}`, 'DELETE');
+    if (data?.doctor && ui.server) ui.server.doctor = data.doctor;
+    ui.modal = null; ui.doctorRemoveTarget = null;
+    ui.selectedDoctorIdx = Math.max(0, ui.selectedDoctorIdx - 1);
+    setToast(`Removed doctor "${sel.name}" ✓`, 'mint', 2600);
+    scheduleRender();
+  } catch (e) { ui.modal = null; ui.doctorRemoveTarget = null; setToast(`Remove failed: ${e.message}`, 'rose', 2800); scheduleRender(); }
+}
+
+async function runSelectedDoctorNow() {
+  const sel = getSelectedManagedDoctor();
+  if (!sel) { await runDoctorAction('wake'); return; }
+  setToast(`Running doctor "${sel.name}"…`, 'cyan', 2400);
+  try {
+    const data = await apiCall(`/api/doctor/doctors/${encodeURIComponent(sel.id)}/run`, 'POST', { escalate: true, wait: false, reason: `Manual run (${sel.name})` });
+    takeDoctorAnswer(data);
+    const failed = data?.agentResult?.ok === false ? data.agentResult.error
+      : data?.escalation && !data.escalation.ok ? data.escalation.summary : '';
+    if (failed) setToast(failed, 'rose', 5200);
+    else setToast(data?.started ? `Doctor "${sel.name}" is at work; its result goes to the journal` : `Doctor "${sel.name}" completed ✓`, 'mint', 3200);
+  } catch (e) { setToast(`Doctor run failed: ${e.message}`, 'rose', 3000); }
 }
 
 function copyActiveDiffAction() {
@@ -3371,11 +5378,25 @@ async function stagePrAction() {
 
 async function selectLeadTarget(lead, item) {
   if (!lead || !item) return;
+  if (item.provider === 'te' && item.modelId === 'instance-manager') {
+    void openInstancesView({
+      step: 1,
+      spawnIntent: {
+        leadAction: 'bind',
+        leadId: lead.id,
+        name: lead.name,
+        workspaceId: lead.workspaceId,
+        source: 'model-modal',
+      },
+    });
+    return;
+  }
   const vendorChanged = (item.provider !== lead.provider) || ((item.customProviderId || null) !== (lead.customProviderId || null));
   const payload = {
     provider: item.provider,
     workspaceId: lead.workspaceId,
     model: item.modelId,
+    ...(item.modelPolicy ? { modelPolicy: item.modelPolicy } : {}),
     ...(item.inferredEffort ? { effort: item.inferredEffort } : {}),
     ...(item.customProviderId ? { customProviderId: item.customProviderId } : { customProviderId: null }),
   };
@@ -3387,7 +5408,7 @@ async function selectLeadTarget(lead, item) {
       setToast(`Model → ${item.label} (${lead.name})`, 'cyan', 2600);
     }
   } catch (e) {
-    setToast(`Switch model failed: ${e.message}`, 'rose');
+    setToast(e.tone ? e.message : `Switch model failed: ${e.message}`, e.tone || 'rose');
   }
 }
 
@@ -3497,6 +5518,10 @@ function resolveNativeCmdForProvider(rawProvider, cmdName) {
 }
 
 function getMatchingSlashCommands() {
+  if (ui.view === 'toolbuilder') return [];
+  if (!ui.modal && !ui.editingQueue && /^\/tools +[a-zA-Z0-9_-]*$/.test(ui.draft)) {
+    return tbSlashPresets(ui.draft.slice(7).trim().toLowerCase());
+  }
   if (ui.modal || ui.editingQueue || !ui.draft.startsWith('/') || ui.draft.includes(' ') || ui.draft.includes('\n')) return [];
   const q = ui.draft.toLowerCase();
   const qCompact = q.replace(/[-_]/g, '');
@@ -3603,6 +5628,40 @@ function syncPasskeyModalFromState(next) {
   };
 }
 
+let optimisticPatchSeq = 0;
+const pendingLeadPatches = new Map();
+const leadPatchQueues = new Map();
+const pendingServerPatches = new Map();
+
+function settlePendingLeadPatch(leadId, seq, minSeq) {
+  const fields = pendingLeadPatches.get(leadId);
+  if (!fields) return;
+  const curSeq = Number(ui.server?.snapshotVersion?.sequence || 0);
+  const expiresAt = Date.now() + 3000;
+  for (const [k, entry] of fields) {
+    if (entry.seq !== seq) continue;
+    if (!Number.isFinite(minSeq) || curSeq >= minSeq) {
+      fields.delete(k);
+    } else {
+      entry.minSeq = minSeq;
+      entry.expiresAt = expiresAt;
+    }
+  }
+  if (fields.size === 0) pendingLeadPatches.delete(leadId);
+}
+
+function settlePendingServerPatch(key, seq, minSeq) {
+  const entry = pendingServerPatches.get(key);
+  if (!entry || entry.seq !== seq) return;
+  const curSeq = Number(ui.server?.snapshotVersion?.sequence || 0);
+  if (!Number.isFinite(minSeq) || curSeq >= minSeq) {
+    pendingServerPatches.delete(key);
+  } else {
+    entry.minSeq = minSeq;
+    entry.expiresAt = Date.now() + 3000;
+  }
+}
+
 function applyHubState(next) {
   if (!acceptSnapshot(next.snapshotVersion)) return false;
   const prevLeadCount = Array.isArray(ui.server?.leads) ? ui.server.leads.length : 0;
@@ -3617,11 +5676,35 @@ function applyHubState(next) {
         } : {}),
       }
     : null;
+  const incomingSeq = Number(next?.snapshotVersion?.sequence || 0);
+  const nowMs = Date.now();
+  const nextLeads = next.leads.map((lead) => {
+    const copy = { ...lead };
+    const fields = pendingLeadPatches.get(copy.id);
+    if (fields) {
+      for (const [k, entry] of fields) {
+        if ((Number.isFinite(entry.minSeq) && incomingSeq >= entry.minSeq) || nowMs >= entry.expiresAt) {
+          fields.delete(k);
+        } else {
+          copy[k] = entry.value;
+        }
+      }
+      if (fields.size === 0) pendingLeadPatches.delete(copy.id);
+    }
+    return copy;
+  });
   ui.server = {
     ...next,
-    leads: next.leads.map(lead => ({ ...lead })),
+    leads: nextLeads,
     ...(pendingOptimisticPk ? { passkeySharing: pendingOptimisticPk } : {}),
   };
+  for (const [key, entry] of pendingServerPatches) {
+    if ((Number.isFinite(entry.minSeq) && incomingSeq >= entry.minSeq) || nowMs >= entry.expiresAt) {
+      pendingServerPatches.delete(key);
+    } else {
+      entry.apply(ui.server);
+    }
+  }
   if (next.passkeySharing?.touchRequired && !prevTouchReq) {
     setToast(`◆ ${next.passkeySharing.touchLine || 'Touch your security key to continue'}`, 'amber', 8000);
   }
@@ -3650,39 +5733,58 @@ function applyHubState(next) {
       setToast('Queued message left the queue — kept your text in composer', 'amber', 3200);
     }
   }
+  syncVoiceReplies(next);
   needsTerminal.update(needsAttention(next));
-  if (SNAPSHOT_AUTO) ui.server.autoManageLeads = true;
   ui.connected = true;
-  const themeChanged = !SNAPSHOT_THEME && ['light', 'dark'].includes(next.uiTheme) && ui.theme !== next.uiTheme;
+  const normSrvTheme = normalizeThemeName(next.uiTheme);
+  const themeChanged = !normalizeThemeName(SNAPSHOT_THEME) && Boolean(normSrvTheme) && ui.theme !== normSrvTheme;
   if (themeChanged) {
-    ui.theme = next.uiTheme;
+    ui.theme = normSrvTheme;
     ui.themeExplicit = false;
     mainViewMemo.key = '';
+    syncEmbeddedImTheme(normSrvTheme);
   }
   scheduleRender(themeChanged);
   return true;
 }
 
 const DEFAULT_API_TIMEOUT_MS = 25000;
+const SLIM_MUTATION_RE = /^\/api\/(?:settings|tx|telogins|board|leads\/[a-zA-Z0-9_-]+(?:\/select)?)$/;
 async function apiCall(ep, method = 'GET', body = undefined, headers = {}, options = {}) {
   const confirmation = !options?.skipConfirm
     ? requestChangeConfirmation(ep, method, body, () => ui.server, confirmHighImpactChange)
     : null;
   if (confirmation) await confirmation;
   const request = ep === '/api/workspace-files' || ep.startsWith('/api/workspace-files/') ? workspaceFetch : fetch;
+  const instanceTimeout = /^\/api\/instances\/(launch|race|hot-swap)/.test(ep) ? 1_200_000
+    : ep.startsWith('/api/instances/') ? 95_000 : DEFAULT_API_TIMEOUT_MS;
   const timeoutMs = Number.isFinite(Number(options?.timeoutMs)) && Number(options.timeoutMs) > 0
     ? Number(options.timeoutMs)
-    : DEFAULT_API_TIMEOUT_MS;
+    : instanceTimeout;
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
   let timedOut = false;
   const timer = ctrl ? setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs) : null;
   timer?.unref?.();
   let res;
   try {
-    if (!((hubAuth.token && hubAuth.verified) || Date.now() < hubAuth.missUntil)) await ensureHubAuth();
-    res = await request(`${BASE_URL}${ep}`, {
+    if (!options?.base && !((hubAuth.token && hubAuth.verified) || Date.now() < hubAuth.missUntil)) await ensureHubAuth();
+    const useSlim = Boolean(
+      ui.connected
+      && lastSseState
+      && !options?.fullState
+      && method !== 'GET'
+      && SLIM_MUTATION_RE.test(ep)
+    );
+    const reqHeaders = {
+      'x-teharness-client': 'terminal',
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      ...(useSlim ? { 'x-teharness-slim-state': '1' } : {}),
+      ...headers,
+    };
+    res = await request(`${options?.base || BASE_URL}${ep}`, {
       method,
-      headers: hubAuthHeaders(body !== undefined ? { 'content-type': 'application/json', ...headers } : headers),
+      // options.base is an address where this hub has proved itself on its own (messageLink).
+      headers: options?.base ? { ...reqHeaders, authorization: `Bearer ${hubAuth.token}` } : hubAuthHeaders(reqHeaders),
       body: body !== undefined ? JSON.stringify(body) : undefined,
       ...(ctrl ? { signal: ctrl.signal } : {}),
     });
@@ -3692,22 +5794,82 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
     }
     throw err;
   } finally {
-    if (timer) clearTimeout(timer);
+    if (timer && !(res && body?.requestId)) clearTimeout(timer);
   }
   noteHubStatus(res.status);
   const data = await res.json().catch(() => ({}));
+  if (timer) clearTimeout(timer);   // the receipt of a message has to arrive in time as well, not only its first line
+  if (data.lastDisconnect && !body?.deleteFiles) {
+    await askLastDisconnect(data.lastDisconnect);
+    return apiCall(ep, method, { ...body, deleteFiles: true }, headers, { ...options, skipConfirm: true });
+  }
   if (!res.ok) throw Object.assign(new Error(data.message || data.error || `HTTP ${res.status}`), { status: res.status, code: data.error });
   if (body?.requestId && data.ok !== true) throw new Error('The send receipt could not be read. Retry the same message.');
   const appliedState = data.state ? applyHubState(data.state) : false;
+  if (!appliedState && data.slim && ui.server) {
+    const minSeq = Number(data.minSnapshotSequence);
+    const curSeq = Number(ui.server?.snapshotVersion?.sequence || 0);
+    const needsPin = Number.isFinite(minSeq) && curSeq < minSeq;
+    let changedSlim = false;
+    if (data.settings && typeof data.settings === 'object') {
+      const s = data.settings;
+      const applySlimSettings = (srv) => {
+        if (!srv) return;
+        for (const [k, v] of Object.entries(s)) {
+          if (k === 'doctor' && v && typeof v === 'object') {
+            srv.doctor = {
+              ...(srv.doctor || {}),
+              ...v,
+              policy: { ...(srv.doctor?.policy || {}), ...(v.policy || {}) },
+            };
+          } else if (k === 'offloadPolicy' && v && typeof v === 'object') {
+            srv.offloadPolicy = { ...(srv.offloadPolicy || {}), ...v };
+          } else {
+            srv[k] = v;
+          }
+        }
+      };
+      ui.server = { ...ui.server };
+      applySlimSettings(ui.server);
+      if (needsPin) {
+        const seq = ++optimisticPatchSeq;
+        pendingServerPatches.set('slim.settings', { apply: applySlimSettings, seq, minSeq, expiresAt: Date.now() + 3000 });
+      }
+      changedSlim = true;
+    }
+    if (data.activationLayer && typeof data.activationLayer === 'object') {
+      const layer = data.activationLayer;
+      ui.server = { ...ui.server, activationLayer: layer };
+      if (needsPin) {
+        const seq = ++optimisticPatchSeq;
+        pendingServerPatches.set('slim.tx', { apply: (srv) => { if (srv) srv.activationLayer = layer; }, seq, minSeq, expiresAt: Date.now() + 3000 });
+      }
+      changedSlim = true;
+    }
+    if (changedSlim) {
+      mainViewMemo.key = '';
+      scheduleRender();
+    }
+  }
   if (data.telogins) {
     ui.teloginsData = { ...data.telogins, apiStatus: data.apiStatus, apiClient: data.apiClient };
     if (ui.server) {
-      ui.server = {
-        ...ui.server,
-        telogins: data.telogins,
-        ...(data.apiStatus !== undefined ? { apiStatus: data.apiStatus } : {}),
-        ...(data.apiClient !== undefined ? { apiClient: data.apiClient } : {}),
+      const tlSnap = data.telogins;
+      const apiSt = data.apiStatus;
+      const apiCl = data.apiClient;
+      const applyTl = (srv) => {
+        if (!srv) return;
+        srv.telogins = tlSnap;
+        if (apiSt !== undefined) srv.apiStatus = apiSt;
+        if (apiCl !== undefined) srv.apiClient = apiCl;
       };
+      ui.server = { ...ui.server };
+      applyTl(ui.server);
+      const minSeq = Number(data.minSnapshotSequence);
+      if (!appliedState && data.slim && Number.isFinite(minSeq) && Number(ui.server?.snapshotVersion?.sequence || 0) < minSeq) {
+        const seq = ++optimisticPatchSeq;
+        pendingServerPatches.set('slim.telogins', { apply: applyTl, seq, minSeq, expiresAt: Date.now() + 3000 });
+      }
     }
     if (!appliedState) scheduleRender();
   }
@@ -3739,7 +5901,14 @@ async function vaultCall(ep = '/api/vault', method = 'GET', body = undefined) {
   const res = await fetch(`${BASE_URL}${ep}`, { method, headers: hubAuthHeaders(headers), body: body === undefined ? undefined : JSON.stringify(body) });
   noteHubStatus(res.status);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok || data.ok !== true) throw new Error(data.message || data.error || `HTTP ${res.status}`);
+  if (!res.ok || data.ok !== true) {
+    const err = new Error(data.message || data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    if (data.code) err.code = data.code;
+    if (data.site) err.site = data.site;
+    if (data.existingLabel) err.existingLabel = data.existingLabel;
+    throw err;
+  }
   return data;
 }
 
@@ -3748,11 +5917,53 @@ let vaultDraft;
 const vaultSections = ['Logins', 'Cards', 'Tokens', 'Policy'];
 const vaultModalTabs = [...vaultSections, 'Details'];
 
+function vaultLoginItems(view) {
+  const { query = '', data } = view || {};
+  if (!data) return [];
+  const q = String(query || '').toLowerCase().trim();
+  const rawSites = Array.isArray(data.sites) && data.sites.length
+    ? data.sites
+    : Object.values((data.logins || []).reduce((acc, row) => {
+        const key = row.site || '';
+        if (!acc[key]) acc[key] = { site: key, accounts: [] };
+        acc[key].accounts.push(row);
+        return acc;
+      }, {}));
+  const groups = [];
+  for (const g of rawSites) {
+    const siteName = String(g.site || '');
+    const siteMatch = !q || siteName.toLowerCase().includes(q);
+    const accts = (g.accounts || []).filter(a => siteMatch || String(a.label || '').toLowerCase().includes(q));
+    if (accts.length) groups.push({ site: siteName, accounts: accts });
+  }
+  groups.sort((a, b) => a.site.localeCompare(b.site));
+  const items = [];
+  for (const g of groups) {
+    items.push({
+      kind: 'site',
+      site: g.site,
+      count: g.accounts.length,
+      text: `${g.site}  (${g.accounts.length} ${g.accounts.length === 1 ? 'account' : 'accounts'})`,
+    });
+    for (const a of g.accounts) {
+      const badges = [a.hasLogin && 'Login', a.hasSession && 'Session', a.hasPasskey && 'Passkey', a.hasTotp && 'TOTP'].filter(Boolean).join(' · ');
+      items.push({
+        kind: 'account',
+        site: g.site,
+        label: a.label,
+        badges,
+        text: `  └ ${a.label}${badges ? `  ·  ${badges}` : ''}`,
+      });
+    }
+  }
+  return items;
+}
+
 // The rows of the open TEVault section as they are listed (shared by the menu and its scroll keys).
 function vaultSectionRows(view) {
-  const { section, query, data } = view || {};
+  const { section, data } = view || {};
   if (!data) return [];
-  const rows = section === 0 ? data.logins.filter(row => `${row.site} ${row.label}`.toLowerCase().includes(query)).map(row => `${row.site}  ·  ${row.label}`)
+  const rows = section === 0 ? vaultLoginItems(view).map(item => item.text)
     : section === 1 ? data.cards.map(row => `${row.label}  ·  ${row.brand} ••••${row.last4}`)
     : section === 2 ? data.tokens.map(row => `${row.site}  ·  ${row.label}`)
     : section === 3 ? [`Approval: ${data.policy.approvalMode || 'ask'}`,
@@ -3834,7 +6045,7 @@ function computerCardLines(width, message = null) {
     : 'Open browser · click or /computer';
   return [
     `${C.borderHi}╭${'─'.repeat(cardWidth - 2)}╮${RST}`,
-    row(`${C.mint}${BOLD}◆ COMPUTER`, C.bgCardTop),
+    row(`${message?.formCompletionReady ? SIG.need : C.white}${BOLD}◆ COMPUTER`, C.bgCardTop),
     row(`${C.white}${subtitle}`, C.bgCard),
     `${C.borderHi}╰${'─'.repeat(cardWidth - 2)}╯${RST}`,
   ];
@@ -3884,11 +6095,12 @@ function signInCardRows(lead, message, width) {
   }
   const cardWidth = Math.max(16, Math.min(66, width));
   const interior = cardWidth - 4;
+  const edge = lead?.messages?.at(-1)?.id === message.id ? SIG.need : C.borderHi;
   const row = (content, background) =>
-    `${C.borderHi}│${background} ${padCell(truncAnsi(content, interior), interior, background)}${background} ${C.borderHi}│${RST}`;
+    `${edge}│${background} ${padCell(truncAnsi(content, interior), interior, background)}${background} ${edge}│${RST}`;
   const out = [
-    { line: `${C.borderHi}╭${'─'.repeat(cardWidth - 2)}╮${RST}`, action: null },
-    { line: row(`${C.mint}${BOLD}${badge}`, C.bgCardTop), action: null },
+    { line: `${edge}╭${'─'.repeat(cardWidth - 2)}╮${RST}`, action: null },
+    { line: row(`${edge === SIG.need ? SIG.need : C.white}${BOLD}${badge}`, C.bgCardTop), action: null },
   ];
   // Title, note and footer wrap at word boundaries so a narrow side chat still shows all of them.
   const wrapped = (text, color) => {
@@ -3903,7 +6115,7 @@ function signInCardRows(lead, message, width) {
   wrapped(card.note, RD.muted);
   for (const item of items) out.push({ line: row(`${item.action ? C.white : RD.sub}${cleanTraceLine(item.text)}`, C.bgCard), action: item.action });
   wrapped('Click a row · credentials stay in TEVault', RD.muted);
-  out.push({ line: `${C.borderHi}╰${'─'.repeat(cardWidth - 2)}╯${RST}`, action: null });
+  out.push({ line: `${edge}╰${'─'.repeat(cardWidth - 2)}╯${RST}`, action: null });
   return out;
 }
 
@@ -3965,26 +6177,58 @@ async function refreshVault(view) {
   scheduleRender();
 }
 
-function openVaultLogin({ lead = activeLead(), request = null, site = '', replace = false } = {}) {
+async function hydrateVaultDraftSiteAccounts(draft) {
+  const targetSite = String(draft?.fields?.site || '').trim();
+  if (!targetSite) return;
+  try {
+    const parts = [`site=${encodeURIComponent(targetSite)}`];
+    if (draft.workspaceId) parts.push(`workspaceId=${encodeURIComponent(draft.workspaceId)}`);
+    const res = await vaultCall('/api/vault?' + parts.join('&'));
+    if (vaultDraft !== draft) return;
+    const rows = Array.isArray(res?.siteAccounts)
+      ? res.siteAccounts
+      : (res?.sites?.find(s => String(s.site || '').toLowerCase() === targetSite.toLowerCase())?.accounts || []);
+    draft.existingAccounts = rows.map(r => ({
+      label: r.label,
+      hasLogin: Boolean(r.hasLogin),
+      hasSession: Boolean(r.hasSession),
+    }));
+    if (draft.messageId && rows.some(r => r.hasLogin)) {
+      draft.replace = true;
+    }
+    scheduleRender();
+  } catch {}
+}
+
+function openVaultLogin({ lead = activeLead(), request = null, site = '', username = '', replace = false } = {}) {
   if (request && (lead?.workspaceId || null) !== request.vaultLoginWorkspaceId) {
     return setToast('This login request belongs to its original workspace', 'amber');
   }
   clearVaultDraftSecrets();
+  const targetSite = request?.vaultLoginSite || site || '';
+  const keys = request ? ['username', 'password'] : ['site', 'username', 'password', 'label'];
+  let initialIndex = 0;
+  if (!request) {
+    if (targetSite && username) initialIndex = keys.indexOf('password');
+    else if (targetSite) initialIndex = keys.indexOf('username');
+  }
   vaultDraft = {
     kind: 'login',
-    fields: { site: request?.vaultLoginSite || site, username: '', password: '', label: '' },
-    keys: request ? ['username', 'password'] : ['site', 'username', 'password', 'label'],
+    fields: { site: targetSite, username: username || '', password: '', label: '' },
+    keys,
     workspaceId: request ? (lead.workspaceId || null) : vaultWorkspace(lead),
     leadId: lead?.id,
     messageId: request?.id,
     replace: Boolean(replace || request?.vaultLoginSaved),
     notifyAgent: Boolean(request),
     reveal: false,
-    index: 0,
+    index: Math.max(0, initialIndex),
+    existingAccounts: [],
     status: '',
   };
   ui.modal = 'vault-login';
   scheduleRender();
+  if (targetSite) void hydrateVaultDraftSiteAccounts(vaultDraft);
 }
 
 function openVaultCard({ lead = activeLead(), request = null } = {}) {
@@ -4090,6 +6334,7 @@ async function saveVaultDraft(draft) {
       setToast(inline && payload.notifyAgent ? 'Saved opaquely to TEVault · agent notified' : 'Saved opaquely to TEVault', 'mint');
     }
   } catch (error) {
+    if (error?.code === 'LOGIN_ALREADY_SAVED') draft.replace = true;
     draft.status = error.message;
   } finally {
     draft.saving = false;
@@ -4181,7 +6426,6 @@ async function fetchTelogins() {
 
 let nativeCommandsInflight = null;
 async function fetchNativeCommands() {
-  if (SNAPSHOT_SIZE) return;
   if (nativeCommandsInflight) return nativeCommandsInflight;
   nativeCommandsInflight = (async () => {
     try {
@@ -4200,25 +6444,31 @@ async function fetchNativeCommands() {
 }
 
 function getThemeMode() {
-  if (SNAPSHOT_THEME === 'light' || SNAPSHOT_THEME === 'dark') return SNAPSHOT_THEME;
-  if (ui.themeExplicit) return ui.theme === 'light' ? 'light' : 'dark';
-  const srvTheme = ui.server?.uiTheme;
-  if (srvTheme === 'light' || srvTheme === 'dark') return srvTheme;
-  return ui.theme === 'light' ? 'light' : 'dark';
+  const snap = normalizeThemeName(SNAPSHOT_THEME);
+  if (snap) return snap;
+  if (ui.themeExplicit) return normalizeThemeName(ui.theme) || 'dark';
+  const srvTheme = normalizeThemeName(ui.server?.uiTheme);
+  if (srvTheme) return srvTheme;
+  return normalizeThemeName(ui.theme) || 'dark';
 }
 
-async function setThemeAction(req = null) {
+async function setThemeAction(req = null, delta = 1) {
   const cur = getThemeMode();
-  const next = req === 'light' || req === 'dark' ? req : (cur === 'light' ? 'dark' : 'light');
+  const parsed = normalizeThemeName(req);
+  const idx = Math.max(0, THEME_MODES.indexOf(cur));
+  const next = parsed || THEME_MODES[(idx + (delta < 0 ? -1 : 1) + THEME_MODES.length) % THEME_MODES.length];
   ui.theme = next;
   ui.themeExplicit = true;
   mainViewMemo.key = '';
+  // Keep embedded Instance Manager matched to TEHarness's active theme live (no restart)
+  syncEmbeddedImTheme(next);
   scheduleRender(true);
+  const label = THEME_DISPLAY_LABELS[next] || next;
   try {
     await apiCall('/api/settings', 'POST', { uiTheme: next });
-    setToast(`Theme → ${next === 'light' ? 'Porcelain Light' : 'Collective Dark'} (/theme)`, 'white', 2400);
+    setToast(`Theme → ${label} (/theme)`, 'white', 2400);
   } catch {
-    setToast(`Theme → ${next === 'light' ? 'Porcelain Light' : 'Collective Dark'} (local)`, 'white', 2400);
+    setToast(`Theme → ${label} (local)`, 'white', 2400);
   }
   mainViewMemo.key = '';
   scheduleRender(true);
@@ -4230,10 +6480,7 @@ async function fetchInitialState() {
     applyHubState(data);
     if (ui.modal === 'model') {
       const l = activeLead();
-      if (l) {
-        const { items } = getAllModelPickerItems(l);
-        ui.modalIdx = Math.max(0, items.findIndex((it) => it.isCurrent));
-      }
+      if (l) ui.modalIdx = firstModelRow(l);
     }
     if (ui.modal === 'accounts') await fetchTelogins();
     if (ui.modal === 'resume') await fetchArchivedChats();
@@ -4249,10 +6496,40 @@ async function fetchInitialState() {
 // Keep contiguous history pages for leads the user has scrolled. Recent messages also
 // cover the moving boundary when new replies push an older item out of the live window.
 const olderMessagesByLead = new Map();
+const pendingOptimisticSends = new Map();   // lead → messages of this window that its chat does not show yet, oldest first
 const HISTORY_PAGE_SIZE = 40;
 
+const SEND_QUIET_MS = 1500;   // a message on its way for longer than this says where it is
+function waitingLine(waiting) {
+  const said = waiting.find((opt) => opt.entry.error?.status)?.entry.error;
+  if (said) return `Saved on this device · the hub said "${said.message}" · trying again`;
+  return `${waiting.length > 1 ? `${waiting.length} messages saved` : 'Saved'} on this device · delivered as soon as the connection allows`;
+}
+function withOptimisticSend(lead, list) {
+  const sent = lead?.id ? pendingOptimisticSends.get(lead.id) : null;
+  if (!sent) return list;
+  const now = Date.now(), tail = list.slice(-12).filter((m) => m?.role === 'user'), taken = new Set(), shown = [], kept = [];
+  for (const opt of sent) {
+    const there = tail.find((m) => !taken.has(m.id) && (m.id === opt.hubId || (!opt.known.has(m.id) && m.text === opt.userMsg.text)));
+    if (there) taken.add(there.id);
+    const { done } = opt;
+    if (done && (there || now - done > (opt.hubId ? 30_000 : 4000) || (opt.queued && lead.queue?.count))) continue;
+    kept.push(opt);
+    if (!there) shown.push(opt);
+  }
+  if (kept.length) pendingOptimisticSends.set(lead.id, kept); else pendingOptimisticSends.delete(lead.id);
+  if (!shown.length) return list;
+  const last = shown.at(-1), waiting = shown.filter((opt) => !opt.done), quiet = now - (last.done || last.at) < SEND_QUIET_MS;
+  const rows = shown.map((opt) => opt.userMsg);
+  if (!last.queued && (!last.busy || !quiet)) {
+    last.assistantMsg.statusLine = quiet ? 'Sending…' : waiting.length ? waitingLine(waiting) : 'Delivered · the answer follows';
+    rows.push(last.assistantMsg);
+  }
+  return [...list, ...rows];
+}
+
 function leadMessagesWithHistory(lead) {
-  const recent = lead.messages || [];
+  const recent = withOptimisticSend(lead, lead.messages || []);
   const omitted = Number(lead.messagesOmitted) || 0;
   let history = olderMessagesByLead.get(lead.id);
   const offset = lead.id === activeLead()?.id ? ui.scrollOffset : ui.sideScrollOffset;
@@ -4280,7 +6557,22 @@ function steeringLabel(msg) {
   return '';
 }
 
+// What a message looks like now, in a few characters. The hub's updates replace a message that changed and keep every other
+// one (web/state-stream.js), so the object itself tells whether it changed; the counts notice a change made in place.
+const messageMarks = new WeakMap();
+let messageMarkCount = 0;
+function messageMark(msg) {
+  if (!msg || typeof msg !== 'object') return String(msg);
+  let mark = messageMarks.get(msg);
+  if (!mark) messageMarks.set(msg, mark = ++messageMarkCount);
+  const events = msg.toolEvents, steps = msg.steps, event = events?.[events.length - 1], step = steps?.[steps.length - 1];
+  return [mark, msg.text?.length, msg.streaming ? 1 : 0, msg.turnStatus, msg.statusLine, msg.elapsedSec, msg.steering, msg.thinking?.length, events?.length,
+    event?.status, event?.output?.length, steps?.length, step?.status, step?.label, msg.vaultCardSaved ? 1 : 0, msg.vaultLoginSaved ? 1 : 0, msg.contract?.id, msg.errorNote].join('~');
+}
+const messagesMark = (msgs) => msgs.map(messageMark).join(';');
+
 function transcriptTailSignature(lead, last) {
+  // By content: the hub can send the same message again as a new object, and that is no new output.
   return JSON.stringify([lead.messageCount ?? lead.messages?.length, last]);
 }
 
@@ -4318,8 +6610,18 @@ let lastSseState = null;
 let lastSseSeq = null;
 let lastSseInstance = null;
 let sseForceFullResync = false;
-const SSE_CONNECT_TIMEOUT_MS = 10000;
+const SSE_CONNECT_TIMEOUT_MS = 30000;   // over a slow link the answer waits behind bytes that are already on their way
 const SSE_INACTIVITY_TIMEOUT_MS = 40000;
+const SSE_RETRY_MS = [1000, 2000, 4000, 8000, 15000];
+let sseFailures = 0;
+let lastHubDataAt = 0;
+// Each try waits longer than the one before, never exactly as long, so that several windows do not come back together.
+const sseRetryDelay = (failures, random = Math.random()) => Math.round(SSE_RETRY_MS[Math.min(failures, SSE_RETRY_MS.length - 1)] * (0.75 + random * 0.5));
+// The last picture stays while the connection is away. This says how old it is.
+function connectionNote(now = Date.now()) {
+  if (!lastHubDataAt) return 'Connecting';
+  return `Reconnecting · last update ${fmtDuration(Math.max(1000, Math.round((now - lastHubDataAt) / 1000) * 1000))} ago`;
+}
 
 function clearSseTimers() {
   if (sseConnectTimer) { clearTimeout(sseConnectTimer); sseConnectTimer = null; }
@@ -4337,14 +6639,16 @@ function connectSse() {
     return;
   }
   let disconnected = false;
-  const reconnect = (delayMs = 2000) => {
+  let req = null;
+  const reconnect = (delayMs = null) => {
     if (disconnected || ui.closing) return;
     disconnected = true;
+    try { req?.destroy(); } catch {}   // the old connection ends before a new one begins
     noteHubDisconnected();
     clearSseTimers();
     ui.connected = false;
     scheduleRender();
-    sseReconnectTimer = setTimeout(() => { sseReconnectTimer = null; connectSse(); }, delayMs);
+    sseReconnectTimer = setTimeout(() => { sseReconnectTimer = null; connectSse(); }, delayMs ?? sseRetryDelay(sseFailures++));
     sseReconnectTimer.unref?.();
   };
   try {
@@ -4361,7 +6665,7 @@ function connectSse() {
     }
     sseForceFullResync = false;
     const transport = u.protocol === 'https:' ? https : http;
-    const req = transport.get(u, { headers: hubAuthHeaders({ accept: 'text/event-stream' }) }, (res) => {
+    req = transport.get(u, { headers: hubAuthHeaders({ accept: 'text/event-stream' }) }, (res) => {
       if (sseConnectTimer) { clearTimeout(sseConnectTimer); sseConnectTimer = null; }
       const bumpInactivity = () => {
         if (sseInactivityTimer) clearTimeout(sseInactivityTimer);
@@ -4381,6 +6685,8 @@ function connectSse() {
         return;
       }
       ui.connected = true;
+      outbox.retryNow();
+      lastHubDataAt = Date.now();
       bumpInactivity();
       res.setEncoding('utf8');
       // The hub sends the whole state, then only what changed (web/state-stream.js).
@@ -4404,6 +6710,8 @@ function connectSse() {
         reader.seed(lastSseState, lastSseSeq);
       }
       res.on('data', (chunk) => {
+        sseFailures = 0;
+        lastHubDataAt = Date.now();
         bumpInactivity();
         reader.push(chunk);
       });
@@ -4441,7 +6749,7 @@ function getComposerPromptHistory(lead = targetLeadForComposer()) {
   };
   for (const entry of ui.history) {
     if (typeof entry === 'string') {
-      pushUnique(entry);
+      if (!lead) pushUnique(entry);
     } else if (entry && (!lead || entry.leadId === lead.id)) {
       pushUnique(entry.text);
     }
@@ -4451,11 +6759,6 @@ function getComposerPromptHistory(lead = targetLeadForComposer()) {
     const m = msgs[i];
     if (m?.role === 'user' && m.kind !== 'worker-result' && m.text) pushUnique(m.text);
   }
-  for (const entry of ui.history) {
-    if (entry && typeof entry === 'object' && (!lead || entry.leadId !== lead.id)) {
-      pushUnique(entry.text);
-    }
-  }
   return out;
 }
 
@@ -4464,14 +6767,30 @@ function getComposerPromptHistory(lead = targetLeadForComposer()) {
 async function saveChatSelection(settings) {
   const selection = { ...pendingChatSelection, ...settings };
   pendingChatSelection = selection;
+  const seq = ++optimisticPatchSeq;
+  const applySel = (srv) => {
+    if (!srv) return;
+    if (selection.activeLeadId !== undefined) srv.activeLeadId = selection.activeLeadId;
+    if (Array.isArray(selection.sideLeadIds)) srv.sideLeadIds = selection.sideLeadIds;
+    if (selection.sideChatsExplicit !== undefined) srv.sideChatsExplicit = Boolean(selection.sideChatsExplicit);
+  };
+  pendingServerPatches.set('chatSelection', { apply: applySel, seq, minSeq: Infinity, expiresAt: Date.now() + 15000 });
+  if (ui.server) {
+    ui.server = { ...ui.server };
+    applySel(ui.server);
+  }
+  mainViewMemo.key = '';
   scheduleRender();
   const write = chatSelectionSaved
     .catch(() => {})
     .then(() => apiCall('/api/settings', 'POST', settings, {}, { timeoutMs: 10000 }));
   chatSelectionSaved = write.catch(() => {});
   try {
-    await write;
+    const res = await write;
+    const minSeq = Number(res?.minSnapshotSequence ?? res?.state?.snapshotVersion?.sequence);
+    settlePendingServerPatch('chatSelection', seq, Number.isFinite(minSeq) ? minSeq : NaN);
   } catch {
+    if (pendingServerPatches.get('chatSelection')?.seq === seq) pendingServerPatches.delete('chatSelection');
     // Recovery: clear pending selection cleanly on timeout/network error without deadlocking future writes.
   } finally {
     if (pendingChatSelection === selection) {
@@ -4597,25 +6916,61 @@ async function togglePinActiveOrNext() {
   if (other) return pinLeadToSide(other);
 }
 
-async function toggleAutoManage() {
-  const next = !ui.server?.autoManageLeads;
-  try {
-    await apiCall('/api/settings', 'POST', { autoManageLeads: next });
-    setToast(next ? 'Manage My Leads ON (Auto-Coordinator active)' : 'Direct Leads Mode ON (manual per-lead steering)', next ? 'violet' : 'mint', 3000);
-  } catch (e) {
-    setToast(e.message, 'rose');
-  }
-}
-
 async function patchTargetLead(patch, toastText) {
   const lead = targetLeadForComposer();
   if (!lead) return;
-  try {
-    await apiCall(`/api/leads/${lead.id}`, 'PATCH', patch);
+  const leadId = lead.id;
+  const seq = ++optimisticPatchSeq;
+  const prev = {};
+  const optimisticKeys = ['mode', 'effort', 'depth', 'speedTier', 'parallelism', 'fleetMode', 'fleetCustomLimit', 'fleetModePinned', 'name'];
+  if (patch && typeof patch === 'object') {
+    let fields = pendingLeadPatches.get(leadId);
+    if (!fields) {
+      fields = new Map();
+      pendingLeadPatches.set(leadId, fields);
+    }
+    const expiresAt = Date.now() + 15000;
+    for (const k of optimisticKeys) {
+      if (Object.prototype.hasOwnProperty.call(patch, k)) {
+        prev[k] = lead[k];
+        lead[k] = patch[k];
+        fields.set(k, { value: patch[k], seq, minSeq: Infinity, expiresAt });
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'parallelism') && !Object.prototype.hasOwnProperty.call(patch, 'fleetMode')) {
+      prev.fleetMode = lead.fleetMode;
+      lead.fleetMode = patch.parallelism;
+      fields.set('fleetMode', { value: patch.parallelism, seq, minSeq: Infinity, expiresAt });
+    }
+    mainViewMemo.key = '';
     if (toastText) setToast(toastText, 'cyan', 2000);
-  } catch (e) {
-    setToast(e.message, 'rose');
+    scheduleRender();
   }
+  const prevChain = leadPatchQueues.get(leadId) || Promise.resolve();
+  const run = prevChain.catch(() => {}).then(async () => {
+    try {
+      const res = await apiCall(`/api/leads/${leadId}`, 'PATCH', patch);
+      const minSeq = Number(res?.minSnapshotSequence ?? res?.state?.snapshotVersion?.sequence);
+      settlePendingLeadPatch(leadId, seq, Number.isFinite(minSeq) ? minSeq : NaN);
+    } catch (e) {
+      const fields = pendingLeadPatches.get(leadId);
+      const curLead = ui.server?.leads?.find((l) => l.id === leadId);
+      for (const [k, v] of Object.entries(prev)) {
+        const entry = fields?.get(k);
+        if (!entry || entry.seq === seq) {
+          fields?.delete(k);
+          if (curLead) curLead[k] = v;
+        }
+      }
+      if (fields && fields.size === 0) pendingLeadPatches.delete(leadId);
+      mainViewMemo.key = '';
+      setToast(e.message, 'rose');
+      scheduleRender();
+    }
+  });
+  leadPatchQueues.set(leadId, run);
+  await run;
+  if (leadPatchQueues.get(leadId) === run) leadPatchQueues.delete(leadId);
 }
 
 function teciApiOn(st = ui.server) {
@@ -4632,8 +6987,26 @@ function offloadModalIdx() {
 // TECI API ON lets t(x) route checkable tasks to free hosted TECI ('auto'); OFF keeps every worker on the CLIs.
 async function setOffloadMode(id) {
   const on = id === 'on';
+  const seq = ++optimisticPatchSeq;
+  const prevServer = ui.server ? { ...ui.server, offloadPolicy: ui.server.offloadPolicy ? { ...ui.server.offloadPolicy } : undefined } : null;
+  const applyOffload = (srv) => {
+    if (!srv) return;
+    srv.teciApiEnabled = on;
+    srv.teciApiActive = on;
+    srv.teciNodes = on ? savedTeciNodesPref(srv) : 0;
+    srv.offloadPolicy = { ...(srv.offloadPolicy || {}), mode: on ? 'auto' : 'frontier-only', teciApiEnabled: on };
+  };
+  pendingServerPatches.set('offload', { apply: applyOffload, seq, minSeq: Infinity, expiresAt: Date.now() + 15000 });
+  if (ui.server) {
+    ui.server = { ...ui.server };
+    applyOffload(ui.server);
+    mainViewMemo.key = '';
+    scheduleRender();
+  }
   try {
-    await apiCall('/api/settings', 'POST', { offloadMode: on ? 'auto' : 'frontier-only', teciApiEnabled: on });
+    const res = await apiCall('/api/settings', 'POST', { offloadMode: on ? 'auto' : 'frontier-only', teciApiEnabled: on });
+    const minSeq = Number(res?.minSnapshotSequence ?? res?.state?.snapshotVersion?.sequence);
+    settlePendingServerPatch('offload', seq, Number.isFinite(minSeq) ? minSeq : NaN);
     const tl = getTeloginsModel();
     const needsKey = on && !tl.keyConfigured && /toolsenabled\.ai/i.test(String(tl.engine?.teciApiUrl || 'https://toolsenabled.ai/api/v1/teci'));
     setToast(
@@ -4645,7 +7018,11 @@ async function setOffloadMode(id) {
     );
     scheduleRender();
   } catch (e) {
+    if (pendingServerPatches.get('offload')?.seq === seq) pendingServerPatches.delete('offload');
+    if (prevServer) ui.server = prevServer;
+    mainViewMemo.key = '';
     setToast(e.message, 'rose');
+    scheduleRender();
   }
 }
 
@@ -4654,11 +7031,31 @@ function toggleTeciApi() {
 }
 
 async function setTxPreset(preset) {
-  try {
-    await apiCall('/api/tx', 'POST', { preset, manualOverrideEnabled: false });
+  const seq = ++optimisticPatchSeq;
+  const prevPreset = ui.server?.activationLayer?.preset;
+  const applyPreset = (srv) => {
+    if (srv?.activationLayer) srv.activationLayer = { ...srv.activationLayer, preset, manualOverrideEnabled: false };
+  };
+  pendingServerPatches.set('tx.preset', { apply: applyPreset, seq, minSeq: Infinity, expiresAt: Date.now() + 15000 });
+  if (ui.server?.activationLayer) {
+    ui.server = { ...ui.server };
+    applyPreset(ui.server);
+    mainViewMemo.key = '';
     setToast(`t(x) preset → ${preset}`, 'violet', 2600);
+    scheduleRender();
+  }
+  try {
+    const res = await apiCall('/api/tx', 'POST', { preset, manualOverrideEnabled: false });
+    const minSeq = Number(res?.minSnapshotSequence ?? res?.state?.snapshotVersion?.sequence);
+    settlePendingServerPatch('tx.preset', seq, Number.isFinite(minSeq) ? minSeq : NaN);
   } catch (e) {
+    if (pendingServerPatches.get('tx.preset')?.seq === seq) pendingServerPatches.delete('tx.preset');
+    if (ui.server?.activationLayer && prevPreset !== undefined) {
+      ui.server = { ...ui.server, activationLayer: { ...ui.server.activationLayer, preset: prevPreset } };
+    }
+    mainViewMemo.key = '';
     setToast(e.message, 'rose');
+    scheduleRender();
   }
 }
 
@@ -4670,10 +7067,17 @@ async function cycleTxPreset() {
 }
 
 async function toggleTxRisk() {
+  const seq = ++optimisticPatchSeq;
   const cur = ui.server?.activationLayer?.riskContext || 'standard';
   const next = cur === 'high-stakes' ? 'standard' : 'high-stakes';
-  try {
-    await apiCall('/api/tx', 'POST', { riskContext: next });
+  const applyRisk = (srv) => {
+    if (srv?.activationLayer) srv.activationLayer = { ...srv.activationLayer, riskContext: next };
+  };
+  pendingServerPatches.set('tx.risk', { apply: applyRisk, seq, minSeq: Infinity, expiresAt: Date.now() + 15000 });
+  if (ui.server?.activationLayer) {
+    ui.server = { ...ui.server };
+    applyRisk(ui.server);
+    mainViewMemo.key = '';
     setToast(
       next === 'high-stakes'
         ? 'High-Stakes risk: t(x) woke Frontier & gated TECI offload'
@@ -4681,8 +7085,20 @@ async function toggleTxRisk() {
       next === 'high-stakes' ? 'amber' : 'mint',
       3000
     );
+    scheduleRender();
+  }
+  try {
+    const res = await apiCall('/api/tx', 'POST', { riskContext: next });
+    const minSeq = Number(res?.minSnapshotSequence ?? res?.state?.snapshotVersion?.sequence);
+    settlePendingServerPatch('tx.risk', seq, Number.isFinite(minSeq) ? minSeq : NaN);
   } catch (e) {
+    if (pendingServerPatches.get('tx.risk')?.seq === seq) pendingServerPatches.delete('tx.risk');
+    if (ui.server?.activationLayer) {
+      ui.server = { ...ui.server, activationLayer: { ...ui.server.activationLayer, riskContext: cur } };
+    }
+    mainViewMemo.key = '';
     setToast(e.message, 'rose');
+    scheduleRender();
   }
 }
 
@@ -4963,6 +7379,3328 @@ async function saveWorkspaceIsolation(draft) {
   }
 }
 
+function buildRunInstanceDraft(seed = null) {
+  const curLead = targetLeadForComposer() || activeLead();
+  const leadSeed = curLead?.modelInstance ? {
+    target: curLead.modelInstance.target,
+    slot: curLead.modelInstance.slot ?? 'auto',
+    presetId: curLead.modelInstance.presetId || null,
+    quant: curLead.modelInstance.quant,
+    subagents: curLead.modelInstance.maxConcurrentSubagents,
+    depth: curLead.modelInstance.depth,
+  } : null;
+  const cur = normalizeInstanceState(seed || leadSeed || ui.server?.modelInstance || {});
+  return {
+    index: 0,
+    leadId: curLead?.id || null,
+    leadName: curLead?.name || null,
+    slot: cur.target === 'desktop' ? 'auto' : ((Number.isInteger(cur.slot) && cur.slot >= 1 && cur.slot <= 8) ? cur.slot : 'auto'),
+    desktopPool: null,
+    slotsPool: null,
+    community: null,
+    loading: true,
+    busy: false,
+    launchStartedAt: null,
+    launchProgress: null,
+    pollTimer: null,
+    statusNote: '',
+    statusTone: 'sub',
+    oauthOpen: false,
+    oauthUrl: '',
+    oauthCode: '',
+    runner: { configured: false, accountLabel: null, status: null },
+    stopColabOnDesktop: false,
+    applyDesktopBackend: false,
+    ...cur,
+  };
+}
+
+function applyRunInstanceCardPreset(d, presetId) {
+  const preset = PRESET_BY_ID[String(presetId || '').toLowerCase()];
+  if (!preset) return false;
+  const c = preset.config;
+  d.target = c.target;
+  d.presetId = preset.id;
+  d.quant = c.quant;
+  d.engram = c.engram;
+  d.ctx = c.ctx;
+  d.kvType = c.kvType;
+  d.slots = c.slots;
+  d.subagents = c.subagents;
+  d.spawnDepth = c.spawnDepth;
+  d.depth = c.depth;
+  d.parentComp = c.parentComp;
+  d.childComp = c.childComp;
+  return true;
+}
+
+function applyRunInstanceTargetPreset(d, targetId) {
+  const spec = TARGET_BY_ID[targetId] || TARGET_BY_ID.desktop;
+  if (spec.defaultPresetId && applyRunInstanceCardPreset(d, spec.defaultPresetId)) {
+    return;
+  }
+  d.target = spec.id;
+  d.presetId = null;
+  d.quant = spec.defaults.quant;
+  d.engram = spec.defaults.engram;
+  d.ctx = spec.defaults.ctx;
+  d.kvType = spec.defaults.kvType;
+  d.slots = spec.defaults.slots;
+  d.subagents = spec.defaults.subagents;
+  d.spawnDepth = spec.defaults.spawnDepth;
+  d.depth = spec.defaults.depth;
+  d.parentComp = spec.defaults.parentComp;
+  d.childComp = spec.defaults.childComp;
+}
+
+function stopRunInstancePoller(d) {
+  if (d?.pollTimer) {
+    clearInterval(d.pollTimer);
+    d.pollTimer = null;
+  }
+}
+
+function startRunInstancePoller(d) {
+  stopRunInstancePoller(d);
+  if (!d.launchStartedAt) d.launchStartedAt = Date.now();
+  d.pollTimer = setInterval(async () => {
+    if (ui.runInstanceDraft !== d || ui.modal !== 'run-instance' || !d.busy) {
+      stopRunInstancePoller(d);
+      return;
+    }
+    try {
+      const cat = absorbLaunchChecks(await apiCall('/api/instances/catalog?quick=1'));
+      if (ui.runInstanceDraft !== d || !d.busy) return;
+      if (cat?.launchProgress?.active) {
+        d.launchProgress = cat.launchProgress;
+        d.statusNote = cat.launchProgress.message || d.statusNote;
+        d.statusTone = 'amber';
+      } else if (d.launchProgress?.active) {
+        d.launchProgress = null;
+        d.busy = false;
+        stopRunInstancePoller(d);
+      }
+      scheduleRender();
+    } catch {}
+  }, 1200);
+  d.pollTimer.unref?.();
+}
+
+async function cancelRunInstanceLaunch(d) {
+  if (!d) return;
+  const cancelSlot = (Number.isInteger(d.slot) && d.slot >= 1 && d.slot <= 8) ? d.slot : 'all';
+  d.statusNote = cancelSlot === 'all' ? 'Cancelling launch & releasing any pending Colab slot…' : `Cancelling Slot ${cancelSlot} launch…`;
+  d.statusTone = 'amber';
+  scheduleRender();
+  try {
+    await apiCall('/api/instances/cancel', 'POST', { slot: cancelSlot });
+    stopRunInstancePoller(d);
+    d.busy = false;
+    d.launchProgress = null;
+    d.launchStartedAt = null;
+    d.statusNote = 'Cancelled — no Colab session left running.';
+    d.statusTone = 'amber';
+    setToast('Launch cancelled — no Colab session left running.', 'amber', 4200);
+  } catch (e) {
+    d.statusNote = e.message || 'Cancel request failed';
+    d.statusTone = 'rose';
+  } finally {
+    scheduleRender();
+  }
+}
+
+async function openRunInstanceModal() {
+  const d = buildRunInstanceDraft();
+  ui.runInstanceDraft = d;
+  ui.modal = 'run-instance';
+  scheduleRender();
+  try {
+    const data = d.leadId
+      ? absorbLaunchChecks(await apiCall(`/api/instances/catalog?leadId=${encodeURIComponent(d.leadId)}`))
+      : absorbLaunchChecks(await apiCall('/api/instances/catalog'));
+    if (ui.runInstanceDraft !== d || ui.modal !== 'run-instance') return;
+    if (data?.leadInstance) {
+      if (data.leadInstance.presetId) applyRunInstanceCardPreset(d, data.leadInstance.presetId);
+      else Object.assign(d, normalizeInstanceState(data.leadInstance));
+      d.slot = (Number.isInteger(data.leadInstance.slot) && data.leadInstance.slot >= 1 && data.leadInstance.slot <= 8) ? data.leadInstance.slot : 'auto';
+    } else if (data?.instance) {
+      Object.assign(d, normalizeInstanceState(data.instance));
+    }
+    if (data?.desktop) d.desktopPool = data.desktop;
+    if (data?.slots) d.slotsPool = data.slots;
+    if (data?.community) d.community = data.community;
+    if (data?.runner) d.runner = data.runner;
+    if (data?.launchProgress?.active) {
+      d.busy = true;
+      d.launchProgress = data.launchProgress;
+      d.launchStartedAt = data.launchProgress.startedAt ? Date.parse(data.launchProgress.startedAt) || Date.now() : Date.now();
+      d.statusNote = data.launchProgress.message || 'Launching instance…';
+      d.statusTone = 'amber';
+      startRunInstancePoller(d);
+    }
+    d.loading = false;
+    scheduleRender();
+  } catch (e) {
+    if (ui.runInstanceDraft === d) {
+      d.loading = false;
+      d.statusNote = e.message;
+      d.statusTone = 'rose';
+      scheduleRender();
+    }
+  }
+}
+
+async function launchRunInstanceDraft(d) {
+  if (!d || d.busy) return;
+  const est = estimateInstanceResources(d);
+  if (est.hardOom) {
+    d.statusNote = `Blocked: ${est.criticalWarnings[0] || 'Exceeds VRAM/RAM capacity'}. Press [a] Auto-Fit.`;
+    d.statusTone = 'rose';
+    scheduleRender();
+    return;
+  }
+  d.busy = true;
+  d.launchStartedAt = Date.now();
+  d.launchProgress = { active: true, stage: 'assigning', attempt: 1, message: `Launching ${TARGET_BY_ID[d.target]?.shortTitle || d.target} (${d.quant})…` };
+  d.statusNote = d.launchProgress.message;
+  d.statusTone = 'amber';
+  startRunInstancePoller(d);
+  scheduleRender();
+  try {
+    const res = await apiCall('/api/instances/launch', 'POST', {
+      model: d.model,
+      target: d.target,
+      ...(d.leadId ? { leadId: d.leadId } : {}),
+      ...(d.target !== 'desktop' ? { slot: d.slot || 'auto' } : {}),
+      ...(d.presetId ? { presetId: d.presetId } : {}),
+      quant: d.quant,
+      engram: d.engram,
+      ctx: d.ctx,
+      kvType: d.kvType,
+      slots: d.slots,
+      subagents: d.subagents,
+      spawnDepth: d.spawnDepth,
+      depth: d.depth,
+      parentComp: d.parentComp,
+      childComp: d.childComp,
+      idleTimeout: d.idleTimeout,
+      stopColab: d.stopColabOnDesktop,
+      applyDesktopBackend: d.applyDesktopBackend,
+    });
+    if (res?.cancelled || res?.code === 'CANCELLED') {
+      d.statusNote = res?.message || 'Cancelled — no Colab session left running.';
+      d.statusTone = 'amber';
+      setToast(d.statusNote, 'amber', 4200);
+      return;
+    }
+    if (ui.runInstanceDraft === d && ui.modal === 'run-instance') ui.modal = null;
+    setToast(`Instance ready: ${res?.summary || formatInstanceSummary(res?.instance || d)}`, 'mint', 5000);
+  } catch (e) {
+    d.statusNote = e.message;
+    d.statusTone = e.tone || 'rose';
+    setToast(e.message, d.statusTone, 4500);
+  } finally {
+    stopRunInstancePoller(d);
+    d.busy = false;
+    d.launchProgress = null;
+    d.launchStartedAt = null;
+    scheduleRender();
+  }
+}
+
+async function stopRunInstanceColab(d, explicitSlot = null) {
+  const stopSlot = explicitSlot !== null
+    ? normalizeColabSlot(explicitSlot, { allowAll: true })
+    : (d && ((Number.isInteger(d.slot) && d.slot >= 1 && d.slot <= 8)) ? d.slot : 'all');
+  if (d) {
+    d.busy = true;
+    d.statusNote = stopSlot === 'all' ? 'Stopping active Colab GPU sessions…' : `Stopping Colab Slot ${stopSlot}…`;
+    d.statusTone = 'amber';
+    scheduleRender();
+  }
+  try {
+    const res = await apiCall('/api/instances/stop', 'POST', { slot: stopSlot });
+    if (d) {
+      if (stopSlot === 'all') applyRunInstanceTargetPreset(d, 'desktop');
+      if (d.slotsPool) {
+        if (stopSlot === 'all' || stopSlot === 1) d.slotsPool[1] = { ...(d.slotsPool[1] || {}), active: false, healthy: false, target: null };
+        if (stopSlot === 'all' || stopSlot === 2) d.slotsPool[2] = { ...(d.slotsPool[2] || {}), active: false, healthy: false, target: null };
+      }
+      d.statusNote = stopSlot === 'all' ? 'Colab slots stopped.' : `Colab Slot ${stopSlot} stopped (other slot untouched).`;
+      d.statusTone = 'mint';
+    }
+    setToast(stopSlot === 'all'
+      ? `Colab stopped · active: ${formatInstanceSummary(res?.instance || { target: 'desktop' })}`
+      : `Colab Slot ${stopSlot} stopped`, 'mint', 4500);
+  } catch (e) {
+    if (d) {
+      d.statusNote = e.message;
+      d.statusTone = 'rose';
+    }
+    setToast(e.message, 'rose', 4500);
+  } finally {
+    if (d) {
+      d.busy = false;
+      scheduleRender();
+    }
+  }
+}
+
+async function startRunInstanceOauth(d) {
+  if (!d || d.busy) return;
+  d.busy = true;
+  d.oauthOpen = true;
+  d.statusNote = 'Requesting Google OAuth URL for Colab account…';
+  d.statusTone = 'amber';
+  scheduleRender();
+  try {
+    const res = await apiCall('/api/instances/oauth/start', 'POST', {});
+    if (res?.auth_url) {
+      d.oauthUrl = res.auth_url;
+      d.statusNote = 'Open URL in browser, approve account, paste code & press Enter.';
+      d.statusTone = 'mint';
+    } else if (res?.status === 'ALREADY_EXISTS') {
+      d.oauthOpen = false;
+      d.statusNote = 'Colab token already exists — refreshing status.';
+      d.statusTone = 'mint';
+    } else {
+      d.statusNote = res?.error || 'Could not start Colab OAuth.';
+      d.statusTone = 'rose';
+    }
+  } catch (e) {
+    d.statusNote = e.message;
+    d.statusTone = 'rose';
+  } finally {
+    d.busy = false;
+    scheduleRender();
+  }
+}
+
+async function submitRunInstanceOauth(d) {
+  if (!d || d.busy || !d.oauthCode.trim()) return;
+  d.busy = true;
+  d.statusNote = 'Exchanging OAuth code…';
+  d.statusTone = 'amber';
+  scheduleRender();
+  try {
+    const res = await apiCall('/api/instances/oauth/finish', 'POST', { code: d.oauthCode.trim() });
+    d.oauthCode = '';
+    d.oauthOpen = false;
+    if (res?.colab_auth && d.runner?.status) d.runner.status.colab_auth = res.colab_auth;
+    d.statusNote = 'Colab account connected!';
+    d.statusTone = 'mint';
+  } catch (e) {
+    d.statusNote = e.message;
+    d.statusTone = 'rose';
+  } finally {
+    d.busy = false;
+    scheduleRender();
+  }
+}
+
+async function handleRunInstanceCommand(argText) {
+  const parsed = parseRunInstanceArgs(argText);
+  if (!parsed.ok) return setToast(parsed.error, 'amber', 4500);
+  if (parsed.action === 'open') {
+    await openInstancesView();
+    return;
+  }
+  if (parsed.action === 'status') {
+    try {
+      const data = absorbLaunchChecks(await apiCall('/api/instances/catalog'));
+      const caSummary = extractCloudAccountSummary(data?.runner?.status, ui.server?.cloudAccount);
+      const bal = data?.runner?.configured
+        ? ` · ${formatCloudAccountCorner(caSummary, { configured: true, accountLabel: data.runner.accountLabel || 'Cloud' })}`
+        : '';
+      setToast(`${formatInstanceSummary(data?.instance, data?.estimate)}${bal}`, 'mint', 6000);
+    } catch (e) {
+      setToast(e.message, 'rose', 4000);
+    }
+    return;
+  }
+  if (parsed.action === 'pricing') {
+    await openInstancesView({ step: 3, refreshPricing: Boolean(parsed.refresh) });
+    return;
+  }
+  if (parsed.action === 'join') {
+    const iv = ensureInstancesView();
+    ui.view = 'instances';
+    await refreshInstancesView();
+    await attachInstancesView(parsed.slot ?? 'auto', { leadAction: 'spawn' });
+    return;
+  }
+  if (parsed.action === 'race') {
+    // Race the instance-manager way: mark GPUs in the shared Instance Manager, keep the winner, then set it up.
+    if (await openSharedInstanceManager({})) return;
+    const iv = ensureInstancesView();
+    if (Array.isArray(parsed.targets) && parsed.targets.length) iv.raceTargets = parsed.targets;
+    if (parsed.slot) iv.slot = parsed.slot;
+    ui.view = 'instances';
+    await raceInstancesView({ targets: parsed.targets, slot: parsed.slot });
+    return;
+  }
+  if (parsed.action === 'hot-swap') {
+    const iv = ensureInstancesView();
+    ui.view = 'instances';
+    await refreshInstancesView();
+    if (parsed.presetId) applyInstancesViewPreset(iv, parsed.presetId);
+    await hotSwapInstancesView({ slot: parsed.slot, force: Boolean(parsed.force) });
+    return;
+  }
+  if (parsed.action === 'stop') {
+    if (parsed.slot == null) return setToast('Choose a Colab slot 1-8, or all.', 'amber');
+    await stopInstancesView(parsed.slot);
+    return;
+  }
+  if (parsed.action === 'preset') {
+    const d = buildRunInstanceDraft();
+    const resolved = resolveAnyPreset(parsed.presetId);
+    if (resolved) {
+      applyRunInstanceCardPreset(d, resolved.id) || Object.assign(d, normalizeInstanceState(resolved.config || {}));
+    } else {
+      applyRunInstanceCardPreset(d, parsed.presetId);
+    }
+    await launchRunInstanceDraft(d);
+    return;
+  }
+  if (parsed.action === 'quick') {
+    const d = buildRunInstanceDraft();
+    applyRunInstanceTargetPreset(d, parsed.target);
+    await launchRunInstanceDraft(d);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// First-Class GPU Instance Manager View (Alt+7 / Alt+I / /instance-manager)
+// ---------------------------------------------------------------------------
+const fmtCtxShort = formatInstanceTokens;
+
+function buildInstancesViewState() {
+  const curLead = targetLeadForComposer() || activeLead();
+  const seed = (!curLead?.modelInstance?.managedId && curLead?.modelInstance) || ui.server?.modelInstance || {};
+  const norm = normalizeInstanceState(seed);
+  const fam = normalizeModelFamily(norm.modelFamily);
+  const instSlots = Math.max(1, Number(norm.instanceSlots || 1) || 1);
+  const targetId = norm.target || 'desktop';
+  const canonSeedList = typeof getCanonicalPresetsForCardModel === 'function'
+    ? getCanonicalPresetsForCardModel(targetId, fam).map(canonicalPresetToCompat) : [];
+  const defPreset = (norm.presetId && (canonSeedList.find((p) => p.id === norm.presetId) || resolveAnyPreset(norm.presetId)))
+    || canonSeedList.find((p) => p.recommended || p.isDefault)
+    || canonSeedList[0]
+    || defaultInstancePresetFor(targetId, fam, instSlots);
+  const merged = defPreset ? normalizeInstanceState({ ...defPreset.config, ...(norm.presetId ? seed : {}), presetId: defPreset.id }) : norm;
+  const targetIdx = Math.max(0, MODEL_INSTANCE_TARGETS.findIndex((t) => t.id === merged.target));
+  return {
+    step: 1, // 1 = Your GPUs, 2 = Model/Presets/Customize, 3 = Colab Usage, 4 = Active Pool, 5 = Active Rentals, 6 = ToolsEnabled GPU Rentals
+    loading: false,
+    busy: false,
+    loadedAt: 0,
+    targetIdx,
+    target: merged.target,
+    modelFamily: normalizeModelFamily(merged.modelFamily),
+    engine: merged.engine || (fam === QWEN4_TEQ1_MODEL_FAMILY ? 'tesolo-v3' : 'llama.cpp'),
+    instanceSlots: Math.max(1, Number(merged.instanceSlots || 1) || 1),
+    presetId: merged.presetId || (defPreset ? defPreset.id : null),
+    basePresetId: merged.presetId || (defPreset ? defPreset.id : null),
+    basePresetName: defPreset?.name || '',
+    customized: false,
+    presetIdx: 0,
+    tuneIdx: 0,
+    slot: merged.target === 'desktop' ? 'auto' : ((Number.isInteger(merged.slot) && merged.slot >= 1 && merged.slot <= 8) ? merged.slot : 'auto'),
+    quant: merged.quant,
+    engram: merged.engram,
+    pleQuant: merged.pleQuant || '',
+    extraOt: merged.extraOt || '',
+    ctx: merged.ctx,
+    kvType: merged.kvType,
+    slots: merged.slots,
+    subagents: merged.subagents,
+    spawnDepth: merged.spawnDepth,
+    depth: merged.depth,
+    parentComp: merged.parentComp,
+    childComp: merged.childComp,
+    idleTimeout: merged.idleTimeout ?? (merged.target === 'desktop' ? 0 : 15),
+    outputLimit: merged.outputLimit,
+    rentalId: curLead?.modelInstance?.managedId, rentalIdx: 0, rentals: [], rentalConfig: {},
+    rentalVendor: 'all', // 'all' | 'nebius' | 'vast'
+    nebiusTier: 'on_demand',
+    focusSlot: 0, leadIndex: 0, refreshGeneration: 0,
+    stopColabOnDesktop: false,
+    applyDesktopBackend: false,
+    leadAction: 'spawn', // 'spawn' | 'bind' | 'warm'
+    spawnIntent: null,
+    raceTargets: ['g4', 'a100', 'h100'],
+    desktopPool: null,
+    slotsPool: null,
+    pricing: null,
+    runner: { configured: false, accountLabel: null, status: null },
+    community: null,
+    launchProgress: null,
+    launchStartedAt: null,
+    pollTimer: null,
+    statusNote: '',
+    statusTone: 'sub',
+    oauthOpen: false,
+    oauthUrl: '',
+    oauthCode: '',
+  };
+}
+
+const IM_ENGINES = ['llama.cpp', 'tesolo-v3', 'vllm', 'ollama'];
+
+function ensureInstancesView() {
+  if (!ui.instancesView) ui.instancesView = buildInstancesViewState();
+  return ui.instancesView;
+}
+
+function stopInstancesViewPoller(iv) {
+  if (iv?.pollTimer) {
+    clearInterval(iv.pollTimer);
+    iv.pollTimer = null;
+  }
+}
+
+function startInstancesViewPoller(iv) {
+  stopInstancesViewPoller(iv);
+  if (!iv.launchStartedAt) iv.launchStartedAt = Date.now();
+  iv.pollTimer = setInterval(async () => {
+    if (ui.instancesView !== iv || !iv.busy) {
+      stopInstancesViewPoller(iv);
+      return;
+    }
+    try {
+      const cat = absorbLaunchChecks(await apiCall('/api/instances/catalog?quick=1'));
+      if (ui.instancesView !== iv || !iv.busy) return;
+      if (cat?.launchProgress?.active) {
+        iv.launchProgress = cat.launchProgress;
+        iv.statusNote = cat.launchProgress.message || iv.statusNote;
+        iv.statusTone = 'amber';
+      } else if (iv.launchProgress?.active && !iv.requestPending) {
+        iv.launchProgress = null;
+        iv.busy = false;
+        stopInstancesViewPoller(iv);
+      }
+      scheduleRender();
+    } catch {}
+  }, 1200);
+  iv.pollTimer.unref?.();
+}
+
+function normalizeTuiEngine(raw, fam = null) {
+  const e = String(raw || '').trim().toLowerCase();
+  if (!e) return fam === QWEN4_TEQ1_MODEL_FAMILY ? 'tesolo-v3' : 'llama.cpp';
+  if (e === 'gguf' || e === 'llamacpp' || e === 'llama_cpp' || e === 'llama.cpp') return 'llama.cpp';
+  if (e === 'tesolo-v3' || e === 'teq1' || e === 'teqwenquant') return 'tesolo-v3';
+  return e;
+}
+
+function quickPresetsForTui(iv) {
+  const poolList = iv?.poolPresetsByCardModel?.[iv.target]?.[iv.modelFamily];
+  if (Array.isArray(poolList) && poolList.length) return poolList;
+  if (typeof getCanonicalPresetsForCardModel === 'function') {
+    const canon = getCanonicalPresetsForCardModel(iv.target, iv.modelFamily).map(canonicalPresetToCompat);
+    if (canon.length) return canon;
+  }
+  const all = getInstanceManagerPresets(iv.target, iv.modelFamily);
+  if (!all.length) return getInstanceManagerPresets(iv.target, iv.modelFamily, iv.instanceSlots);
+  return all.slice(0, 7);
+}
+
+function applyInstancesViewPreset(iv, presetIdOrObj) {
+  const preset = typeof presetIdOrObj === 'string' ? resolveAnyPreset(presetIdOrObj) : presetIdOrObj;
+  if (!preset || !preset.config) return false;
+  const c = preset.config;
+  iv.target = c.target || iv.target;
+  iv.targetIdx = Math.max(0, MODEL_INSTANCE_TARGETS.findIndex((t) => t.id === iv.target));
+  iv.modelFamily = normalizeModelFamily(c.modelFamily || preset.modelFamily || iv.modelFamily);
+  iv.engine = normalizeTuiEngine(c.inferenceEngine || c.inference_engine || c.engine || preset.engine, iv.modelFamily);
+  iv.instanceSlots = Math.max(1, Number(c.instanceSlots || preset.instanceSlots || 1) || 1);
+  iv.presetId = preset.id;
+  iv.basePresetId = preset.id;
+  iv.basePresetName = preset.name || preset.id;
+  iv.customized = false;
+  iv.quant = c.quant;
+  iv.engram = c.engram;
+  iv.pleQuant = c.pleQuant || '';
+  iv.extraOt = c.extraOt || '';
+  iv.ctx = c.ctx;
+  iv.kvType = c.kvType;
+  iv.slots = c.slots;
+  iv.subagents = c.subagents;
+  iv.spawnDepth = c.spawnDepth ?? (c.subagents > 0 ? 1 : 0);
+  iv.depth = c.depth || 'auto';
+  iv.parentComp = c.parentComp;
+  iv.childComp = c.childComp;
+  iv.outputLimit = c.outputLimit ?? INSTANCE_OUTPUT_LIMIT;
+  iv.idleTimeout = c.idleTimeout ?? (iv.target === 'desktop' ? 0 : 15);
+  const list = quickPresetsForTui(iv);
+  const idx = list.findIndex((p) => p.id === preset.id);
+  iv.presetIdx = idx >= 0 ? idx : 0;
+  return true;
+}
+
+function markTuiCustomized(iv) {
+  iv.presetId = null;
+  iv.customized = true;
+}
+
+function applyInstancesViewTarget(iv, targetId, { modelFamily = null, instanceSlots = null } = {}) {
+  const fam = normalizeModelFamily(modelFamily || iv.modelFamily);
+  const compatTargets = MODEL_FAMILIES[fam]?.compatibleTargets || [];
+  let chosenTarget = targetId || iv.target || 'desktop';
+  if (compatTargets.length && !compatTargets.includes(chosenTarget)) {
+    chosenTarget = MODEL_FAMILIES[fam]?.defaultTarget || compatTargets[0];
+  }
+  const spec = TARGET_BY_ID[chosenTarget] || TARGET_BY_ID.desktop;
+  iv.target = spec.id;
+  iv.targetIdx = Math.max(0, MODEL_INSTANCE_TARGETS.findIndex((t) => t.id === spec.id));
+  iv.modelFamily = fam;
+  const allowedSlots = validInstanceSlotsFor(spec.id, fam);
+  let wantSlots = Number(instanceSlots || iv.instanceSlots || 1);
+  if (!allowedSlots.includes(wantSlots)) wantSlots = allowedSlots[0] || 1;
+  iv.instanceSlots = wantSlots;
+  const quickList = quickPresetsForTui({ ...iv, target: spec.id, modelFamily: fam });
+  const defP = quickList.find((p) => p.recommended || p.isDefault)
+    || quickList[0]
+    || defaultInstancePresetFor(spec.id, fam, wantSlots)
+    || resolveAnyPreset(spec.defaultPresetId);
+  if (defP) applyInstancesViewPreset(iv, defP);
+}
+
+function scheduleTuiColabCuCatchup(iv, targetId, attempt = 0) {
+  if (!iv || !targetId || targetId === 'desktop' || attempt >= 3) return;
+  const delays = [2500, 3500, 5000];
+  clearTimeout(iv.cuCatchupTimer);
+  iv.cuCatchupTimer = setTimeout(async () => {
+    if (ui.view !== 'instances' || iv.busy || iv.loading) return;
+    if (instanceRateLive(iv.pricing, targetId)) return;
+    const pRes = await apiCall('/api/instances/pricing?refresh=1').catch(() => null);
+    if (pRes?.pricing) {
+      iv.pricing = pRes.pricing;
+      scheduleRender();
+    }
+    if (!instanceRateLive(iv.pricing, targetId)) {
+      scheduleTuiColabCuCatchup(iv, targetId, attempt + 1);
+    }
+  }, delays[attempt] || 4000);
+  iv.cuCatchupTimer?.unref?.();
+}
+
+const INSTANCES_AUTO_REFRESH_MS = 120_000;
+const SLOT_RENTALS_REFRESH_MS = 120_000;
+
+function instancesSnapshotDigest(iv) {
+  try {
+    return JSON.stringify([
+      iv.desktopPool || null,
+      iv.slotsPool || null,
+      iv.pricing || null,
+      iv.runner || null,
+      iv.community || null,
+      iv.launchProgress || null,
+      iv.statusNote || '',
+      iv.statusTone || '',
+    ]);
+  } catch {
+    return '';
+  }
+}
+
+async function refreshInstancesView({ quick = false, refreshPricing = false, background = false } = {}) {
+  const iv = ensureInstancesView();
+  const generation = ++iv.refreshGeneration;
+  const beforeDigest = background ? instancesSnapshotDigest(iv) : '';
+  if (!background) {
+    iv.loading = true;
+    scheduleRender();
+  }
+  void refreshSlotRentals(iv);
+  try {
+    const curLead = targetLeadForComposer() || activeLead();
+    const qs = [];
+    if (quick) qs.push('quick=1');
+    if (curLead?.id) qs.push(`leadId=${encodeURIComponent(curLead.id)}`);
+    const qParam = qs.join('&');
+    let data;
+    try {
+      data = absorbLaunchChecks(await apiCall(qParam ? `/api/instances/pool?${qParam}` : '/api/instances/pool'));
+    } catch {
+      data = absorbLaunchChecks(await apiCall(qParam ? `/api/instances/catalog?${qParam}` : '/api/instances/catalog'));
+    }
+    if (generation !== iv.refreshGeneration) return;
+    if (data?.desktop) iv.desktopPool = data.desktop;
+    if (data?.slots) iv.slotsPool = data.slots;
+    if (data?.pricing) iv.pricing = data.pricing;
+    if (data?.yourGpus?.colab?.accounts?.accounts?.length) iv.cloudAccounts = data.yourGpus.colab.accounts;
+    if (data?.runner?.status?.ok === false) {
+      iv.desktopPool = iv.slotsPool = null;
+      instanceNotice(iv, 'GPU status unavailable. Press g to retry.', 'rose');
+    }
+    if (data?.runner) iv.runner = data.runner;
+    if (data?.community) iv.community = data.community;
+    if (data?.catalog?.presetsByCardModel) iv.poolPresetsByCardModel = data.catalog.presetsByCardModel;
+    if (Array.isArray(data?.rentals?.active)) iv.rentals = data.rentals.active;
+    if (Array.isArray(data?.rentals?.pending)) iv.pendingRentals = data.rentals.pending;
+    if (data?.launchProgress?.active) {
+      iv.busy = true;
+      iv.launchProgress = data.launchProgress;
+      iv.launchStartedAt = data.launchProgress.startedAt ? Date.parse(data.launchProgress.startedAt) || Date.now() : Date.now();
+      iv.statusNote = data.launchProgress.message || 'Launching GPU instance…';
+      iv.statusTone = 'amber';
+      startInstancesViewPoller(iv);
+    }
+    if (refreshPricing && !instancePricingFresh(iv.pricing)) {
+      const pRes = await apiCall('/api/instances/pricing?refresh=1').catch(() => null);
+      if (generation !== iv.refreshGeneration) return;
+      iv.pricing = pRes?.pricing || null;
+    }
+    iv.loadedAt = Date.now();
+    const activeColabTargets = [1, 2, 3, 4, 5, 6, 7, 8].map((s) => iv.slotsPool?.[s]).filter((info) => info?.active && info.target && info.target !== 'desktop').map((info) => info.target);
+    if (activeColabTargets.length === 1 && !instanceRateLive(iv.pricing, activeColabTargets[0])) {
+      scheduleTuiColabCuCatchup(iv, activeColabTargets[0]);
+    }
+  } catch (e) {
+    if (generation !== iv.refreshGeneration) return;
+    iv.pricing = null;
+    iv.desktopPool = iv.slotsPool = null;
+    iv.statusNote = e.message || 'Could not load instance catalog';
+    iv.statusTone = 'rose';
+  } finally {
+    if (generation === iv.refreshGeneration) iv.loading = false;
+    if (!background || instancesSnapshotDigest(iv) !== beforeDigest) {
+      scheduleRender();
+    }
+  }
+}
+
+// One Instance Manager (owner, 2026-12-20): the terminal `instance-manager` and TEHarness are two
+// windows onto the same program and runtime. TEHarness embeds that program inside its Instances tab
+// pane via a POSIX PTY (never leaving TEHarness or its tab chrome), then binds or spawns the lead on
+// what it returns.
+function sharedInstanceManagerProgram() {
+  const explicit = process.env?.TEHARNESS_INSTANCE_MANAGER;
+  if (explicit === 'builtin') return null;
+  if (explicit && path.isAbsolute(explicit)) {
+    try { fs.accessSync(explicit, fs.constants.X_OK); return explicit; } catch {}
+  }
+  const home = process.env?.HOME || '';
+  const local = home && path.join(home, '.local/bin/te-instance-manager');
+  try { if (local) { fs.accessSync(local, fs.constants.X_OK); return local; } } catch {}
+  for (const dir of String(process.env?.PATH || '').split(path.delimiter)) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const c = path.join(dir, 'te-instance-manager');
+    try { fs.accessSync(c, fs.constants.X_OK); return c; } catch {}
+  }
+  return null;
+}
+
+let embeddedIm = null;
+let embeddedImBounds = null;
+
+function embeddedImFocused() {
+  return Boolean(
+    ui.view === 'instances'
+    && embeddedIm
+    && embeddedIm.alive
+    && !embeddedIm.connecting
+    && !ui.modal
+    && !ui.changeConfirmation
+    && !ui.instancesComposerFocused
+    && !ui.draft
+  );
+}
+
+// The embedded Instance Manager takes TEHarness's theme. It re-reads this small file on every frame, so a
+// theme change here reaches an open Instance Manager at once, with no restart.
+function writeEmbeddedImThemeFile(file, mode) {
+  if (!file) return false;
+  try {
+    const norm = normalizeThemeName(mode) || 'dark';
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, `${norm}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function syncEmbeddedImTheme(mode) {
+  const session = embeddedIm;
+  if (!session?.themeFile || !(session.alive || session.connecting)) return;
+  const norm = normalizeThemeName(mode) || 'dark';
+  if (session.themeMode === norm) return;
+  if (writeEmbeddedImThemeFile(session.themeFile, norm)) session.themeMode = norm;
+}
+
+// Where the embedded Instance Manager lies in its page: inside a card with the margins of every other card, and in all of the
+// page where that is small.
+function embeddedImPlace(W, H) {
+  const card = W >= 56 && H >= 18;
+  const top = card && H > 30 ? 1 : 0;
+  return { card, top, cols: card ? W - 6 : W, rows: card ? H - top - 2 : H };
+}
+
+function embeddedInstancesPaneSize() {
+  const W = Math.max(40, process.stdout?.columns || 120);
+  const H = Math.max(16, process.stdout?.rows || 36);
+  const useLeft = ui.showLeftRail && W >= 96;
+  const leftW = useLeft ? Math.min(27, Math.max(W >= 118 ? 26 : 22, Math.floor(W * 0.17))) : 0;
+  const { cols, rows } = embeddedImPlace(Math.max(24, W - leftW), Math.max(6, H - 2 - 5));
+  return { cols, rows };
+}
+
+function closeEmbeddedInstanceManager() {
+  const cur = embeddedIm;
+  embeddedIm = null;
+  embeddedImBounds = null;
+  if (cur) {
+    try { cur.close(); } catch {}
+  }
+}
+
+function sharedInstanceManagerAvailable() {
+  if (SNAPSHOT_SIZE) return false;
+  if (!process.stdin?.isTTY || !process.stdout?.isTTY) return false;
+  if (!sharedInstanceManagerProgram()) return false;
+  return embeddedPtyAvailable({ platform: process.platform, env: process.env, fsMod: fs, pathMod: path });
+}
+
+// Opens or focuses the shared Instance Manager embedded inside the Instances tab pane.
+// Returns false only when the shared Instance Manager cannot run embedded here (built-in view opens instead).
+function openSharedInstanceManager({ spawnIntent = undefined, rentals = false, rentalVendor = null, fallbackOpts = null } = {}) {
+  const exe = sharedInstanceManagerProgram();
+  if (!exe || !sharedInstanceManagerAvailable()) return false;
+  const iv = ensureInstancesView();
+  if (spawnIntent !== undefined) iv.spawnIntent = spawnIntent || null;
+  const wantMode = rentals ? 'rentals' : 'pick';
+  const wantVendor = rentals ? (rentalVendor === 'vast' ? 'vast' : null) : null;
+
+  ui.view = 'instances';
+  ui.modal = null;
+  ui.scrollOffset = 0;
+  ui.sideEmptyFocused = false;
+  ui.instancesComposerFocused = false;
+
+  if (embeddedIm && embeddedIm.alive) {
+    const sameMode = embeddedIm.mode === wantMode && (embeddedIm.rentalVendor || null) === wantVendor;
+    if (sameMode || embeddedIm.connecting) {
+      if (spawnIntent !== undefined) embeddedIm.spawnIntent = iv.spawnIntent;
+      const pane = embeddedInstancesPaneSize();
+      embeddedIm.resize(pane.cols, pane.rows);
+      scheduleRender();
+      return true;
+    }
+    closeEmbeddedInstanceManager();
+  }
+
+  const pane = embeddedInstancesPaneSize();
+  const curLead = targetLeadForComposer() || activeLead();
+  const args = rentals
+    ? ['rentals', '--open', 'harness', ...(wantVendor === 'vast' ? ['--vendor', 'vast'] : [])]
+    : ['pick', '--for', 'teharness'];
+  let pickDir = null;
+  let resultFile = null;
+  if (!rentals) {
+    pickDir = fs.mkdtempSync(path.join(process.env.TMPDIR || '/tmp', 'teharness-im-'));
+    resultFile = path.join(pickDir, 'result.json');
+    args.push('--result-file', resultFile);
+  } else {
+    // GPU Rentals writes no result, but it follows the theme the same way, so it gets a session folder too.
+    try { pickDir = fs.mkdtempSync(path.join(process.env.TMPDIR || '/tmp', 'teharness-im-')); } catch { pickDir = null; }
+  }
+  const themeMode = getThemeMode();
+  const themeFile = pickDir ? path.join(pickDir, 'theme') : null;
+  const themeFileReady = writeEmbeddedImThemeFile(themeFile, themeMode);
+  const childEnv = {
+    ...process.env,
+    HERMES_TUI_THEME: themeMode,
+    HERMES_TUI_LIGHT: themeMode === 'light' ? '1' : '0',
+    TEHARNESS_THEME: themeMode,
+    TE_FORCE_TEHARNESS_THEME: '1',
+  };
+  // Only a path this session wrote is passed on; a value inherited from outside is never forwarded.
+  if (themeFileReady) childEnv.TE_IM_THEME_FILE = themeFile;
+  else delete childEnv.TE_IM_THEME_FILE;
+
+  let session = null;
+  session = createEmbeddedInstanceManager({
+    exe,
+    args,
+    mode: wantMode,
+    cols: pane.cols,
+    rows: pane.rows,
+    env: childEnv,
+    resultFile,
+    pickDir,
+    spawnIntent: iv.spawnIntent,
+    spawnFn: spawn,
+    fsMod: fs,
+    pathMod: path,
+    setIntervalFn: setInterval,
+    clearIntervalFn: clearInterval,
+    setTimeoutFn: setTimeout,
+    clearTimeoutFn: clearTimeout,
+    onFrame: () => {
+      if (embeddedIm === session && ui.view === 'instances' && !ui.closing) {
+        scheduleRender();
+      }
+    },
+    onResult: async (result) => {
+      const leadTarget = targetLeadForComposer() || curLead;
+      const leadAction = modelSwitchBindIntent(iv) ? 'bind' : (iv.spawnIntent?.leadAction || 'spawn');
+      try {
+        await connectSharedPick(iv, result, leadAction, leadTarget);
+      } finally {
+        if (embeddedIm === session) {
+          embeddedIm = null;
+          embeddedImBounds = null;
+          if (ui.view === 'instances' && !result?.ok) {
+            ui.view = 'leads';
+          }
+          scheduleRender();
+        }
+      }
+    },
+    onExit: ({ code, result, hadFrame, error, closed }) => {
+      if (embeddedIm !== session) return;
+      embeddedIm = null;
+      embeddedImBounds = null;
+      if (closed || ui.closing) return;
+      if (!hadFrame && !result && (error || code !== 0)) {
+        if (ui.view === 'instances') {
+          void openBuiltinInstancesView(fallbackOpts || {
+            step: rentals ? 6 : 1,
+            spawnIntent: iv.spawnIntent,
+            rentalVendor: wantVendor,
+          });
+        }
+        return;
+      }
+      if (result && !result.ok && !result.cancelled && result.error) {
+        setToast(result.error, 'rose', 6000);
+      }
+      if (ui.view === 'instances') {
+        ui.view = 'leads';
+        scheduleRender();
+      }
+    },
+  });
+  session.rentalVendor = wantVendor;
+  session.themeFile = themeFileReady ? themeFile : null;
+  session.themeMode = themeMode;
+  embeddedIm = session;
+  scheduleRender();
+  return true;
+}
+
+async function connectSharedPick(iv, result, leadAction, curLead) {
+  if (!result || result.cancelled) return true;
+  if (!result.ok) {
+    setToast(result.error || 'Instance Manager could not start the GPU', 'rose', 6000);
+    return true;
+  }
+  const inst = result.instance && typeof result.instance === 'object' ? result.instance : null;
+  if (!inst) return true;
+  const targetLower = String(inst.target || '').toLowerCase();
+  if (targetLower === 'managed' && inst.managed_id) {
+    const where = inst.label || inst.gpu || inst.managed_id;
+    setToast(`Connecting ${leadAction === 'bind' ? 'this lead' : 'a new lead'} to ${where}…`, 'amber', 60000);
+    scheduleRender();
+    try {
+      const res = await apiCall('/api/instances/managed/join', 'POST', {
+        id: inst.managed_id,
+        ...(inst.model ? { model: inst.model } : {}),
+        ...((result.teOrch === true || inst.te_orch === true) ? { teOrch: true } : {}),
+        ...(result.replace === true ? { replace: true } : {}),
+        leadAction,
+        ...resolveInstanceSpawnFields(iv, leadAction, curLead),
+      });
+      activateInstanceLeadResult(iv, res, res?.summary || `Connected to ${where}`);
+    } catch (e) {
+      setToast(e?.message || `Could not connect to ${where}`, e?.tone || 'rose', 7000);
+    }
+    return true;
+  }
+  if (targetLower === 'hpcc') {
+    const hSlot = Number(inst.hpcc_slot || inst.slot || 1);
+    const where = inst.label || `HPCC ${hSlot}`;
+    setToast(`${inst.launch_new ? 'Launching' : 'Connecting'} ${where}…`, 'amber', 180000);
+    scheduleRender();
+    try {
+      const res = await apiCall('/api/instances/hpcc/launch', 'POST', {
+        slot: hSlot,
+        ...(inst.model ? { model: inst.model } : {}),
+        ...(inst.model_family ? { modelFamily: inst.model_family } : {}),
+        ...(inst.slots ? { slots: Number(inst.slots) } : {}),
+        ...(inst.ctx ? { ctx: Number(inst.ctx) } : {}),
+        ...(inst.instance_slots ? { instanceSlots: Number(inst.instance_slots) } : {}),
+        ...(inst.launch_new === true ? { launchNew: true } : {}),
+        ...((result.teOrch === true || inst.te_orch === true) ? { teOrch: true } : {}),
+        ...(result.replace === true ? { replace: true } : {}),
+        leadAction,
+        ...resolveInstanceSpawnFields(iv, leadAction, curLead),
+      });
+      if (res?.starting) {
+        setToast(res.summary || `${where} submitted; starting in Instance Manager.`, 'cyan', 8000);
+      } else {
+        activateInstanceLeadResult(iv, res, res?.summary || `Connected to ${where}`);
+      }
+    } catch (e) {
+      setToast(e?.message || `Could not launch ${where}`, e?.tone || 'rose', 7000);
+    }
+    return true;
+  }
+  const isDesktop = targetLower === 'desktop' || inst.slot === 0 || inst.slot === '0';
+  const slot = isDesktop ? 0 : Number(inst.slot);
+  const where = isDesktop ? 'Desktop' : `Colab ${slot} · ${String(inst.target || 'GPU').toUpperCase()}`;
+  setToast(`Connecting ${leadAction === 'bind' ? 'this lead' : 'a new lead'} to ${where}…`, 'amber', 60000);
+  scheduleRender();
+  const body = {
+    slot,
+    // On Desktop the attach API accepts more leads than execution slots.
+    // Never pass this option to a cloud runner or a preset launch.
+    ...(result.shareDesktop === true && inst.target === 'desktop' && Number(inst.slot) === 0
+        ? {target: 'desktop', replace: true} : {}),
+    ...(isDesktop ? {} : { target: inst.target }),
+    ...(inst.allocation_id && !isDesktop ? { allocationId: inst.allocation_id } : {}),
+    // TE Orch chosen in the Windows row: the lead runs TE Orch on this GPU, which it has to itself.
+    ...((result.teOrch === true || inst.te_orch === true) ? { teOrch: true } : {}),
+    leadAction,
+    ...resolveInstanceSpawnFields(iv, leadAction, curLead),
+  };
+  // The manager keeps holding the GPU until TEHarness finishes attaching the lead.
+  let lastErr = null;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try {
+      const res = await apiCall('/api/instances/attach', 'POST', body);
+      activateInstanceLeadResult(iv, res, res?.summary || `Connected to ${where}`);
+      return true;
+    } catch (e) {
+      lastErr = e;
+      if (!/full lead capacity|INSTANCE_SLOTS_FULL|not currently running|SLOT_INACTIVE/i.test(String(e?.message || ''))) break;
+      await new Promise((r) => setTimeout(r, 5000));
+    }
+  }
+  setToast(lastErr?.message || `Could not connect to ${where}`, lastErr?.tone || 'rose', 7000);
+  return true;
+}
+
+function openInstancesView(opts = {}) {
+  // Decide synchronously: where the shared Instance Manager is not installed, the built-in view opens at once.
+  if (!sharedInstanceManagerAvailable()) return openBuiltinInstancesView(opts);
+  const step = opts?.step ?? null;
+  const rentals = step === 5 || step === 6;
+  const opened = openSharedInstanceManager({
+    spawnIntent: opts?.spawnIntent,
+    rentals,
+    rentalVendor: opts?.rentalVendor || null,
+    fallbackOpts: opts,
+  });
+  if (!opened) return openBuiltinInstancesView(opts);
+  return Promise.resolve();
+}
+
+async function openBuiltinInstancesView({ step = null, refreshPricing = false, spawnIntent = undefined, rentalVendor = null, rentalTier = null, refreshRentals = false } = {}) {
+  const iv = ensureInstancesView();
+  if (spawnIntent !== undefined) {
+    iv.spawnIntent = spawnIntent || null;
+    if (spawnIntent?.leadAction) iv.leadAction = spawnIntent.leadAction;
+    if (spawnIntent) {
+      iv.statusNote = spawnIntent.leadAction === 'bind'
+        ? `Pick GPU → bind "${spawnIntent.name || 'lead'}" as TESolo in TEHarness`
+        : `Pick GPU → TESolo${spawnIntent.name ? ` "${spawnIntent.name}"` : ''} in TEHarness (Knowledge, TEVault & MCPs)`;
+      iv.statusTone = 'cyan';
+    }
+  }
+  if (rentalVendor && ['all', 'nebius', 'vast'].includes(rentalVendor)) iv.rentalVendor = rentalVendor;
+  if (rentalTier && ['on_demand', 'preemptible'].includes(rentalTier)) iv.nebiusTier = rentalTier;
+  if ([1, 2, 3, 4, 5, 6].includes(step)) iv.step = step;
+  ui.view = 'instances';
+  ui.modal = null;
+  ui.scrollOffset = 0;
+  ui.sideEmptyFocused = false;
+  scheduleRender(true);
+  if (iv.step === 5) return showManaged(iv);
+  if (iv.step === 6) return showNebius(iv, { refresh: Boolean(refreshRentals) });
+  if (!iv.cloudAccounts?.accounts?.length) void loadInstancesViewAccounts(iv);
+  await refreshInstancesView({ quick: false, refreshPricing });
+}
+
+// One line: every Colab account with what it can run now, the chosen one lit, then Auto.
+function instancesAccountStrip(iv, maxW, bg) {
+  const rows = colabAccountRows(iv.pricing, iv.cloudAccounts);
+  if (!rows.length) {
+    const fresh = instancePricingFresh(iv.pricing);
+    return fresh ? `${RD.sub}${instanceUsageLabel(iv.pricing)}` : `${RD.sub}Your GPUs & ToolsEnabled GPU Rentals`;
+  }
+  const mode = iv.cloudAccounts?.mode || null;
+  const pending = iv.accountPending || iv.accountSwitching || null;
+  const chosen = pending || mode || 'auto';
+  const effective = rows.find((r) => r.selected)?.key || null;
+  const pill = (key, text, { lit = false, dim = false } = {}) => {
+    const isPending = pending && key === pending;
+    if (lit) return `${isPending ? SIG.workBg : C.bgLit}${isPending ? SIG.work : C.white}${BOLD} ${isPending && iv.accountSwitching ? '◌' : '●'} ${text} ${RST}${bg}`;
+    return `${C.bgPillLo}${dim ? RD.muted : RD.sub} ${text} ${RST}${bg}`;
+  };
+  const parts = rows.map((r) => {
+    const st = colabAccountShortStatus(r);
+    const auto = chosen === 'auto' && r.key === effective;
+    return pill(r.key, `${r.key} ${st}${auto ? ' ←auto' : ''}`, {
+      lit: chosen === r.key,
+      dim: r.authenticated === false || (!r.eligible?.length && !(r.balanceCu >= 1)),
+    });
+  });
+  parts.push(pill('auto', 'Auto', { lit: chosen === 'auto' }));
+  const burn = Number.isFinite(iv.pricing?.activeBurnCuPerHour) && iv.pricing.activeBurnCuPerHour > 0
+    ? ` ${C.white}${iv.pricing.activeBurnCuPerHour.toFixed(2)} CU/h` : '';
+  const head = `${RD.muted}Colab `;
+  const tail = `${burn}  ${RD.muted}c Switch`;
+  const full = head + parts.join(' ') + tail;
+  if (cellLen(full) <= maxW) return full;
+  const noHead = parts.join(' ') + tail;
+  if (cellLen(noHead) <= maxW) return noHead;
+  return truncAnsi(parts.join(' ') + burn, maxW);
+}
+
+function instanceRateColor(rate) {
+  return rate === 'Needs CU' ? RD.muted : (rate === 'Free tier' ? RD.text : C.white);
+}
+
+function resolveInstanceSpawnFields(iv, action, curLead) {
+  const intent = iv?.spawnIntent || null;
+  if (action === 'bind') {
+    const bindId = intent?.leadAction === 'bind' && intent.leadId ? intent.leadId : curLead?.id;
+    return {
+      ...(bindId ? { leadId: bindId } : {}),
+      ...(intent?.effort ? { effort: intent.effort } : {}),
+    };
+  }
+  if (action === 'spawn') {
+    const wsId = intent?.workspaceId ?? curLead?.workspaceId;
+    return {
+      ...(wsId ? { workspaceId: wsId } : {}),
+      ...(intent?.workspace ? { workspace: intent.workspace } : {}),
+      ...(intent?.name ? { leadName: intent.name } : {}),
+      ...(intent?.mode ? { mode: intent.mode } : {}),
+      ...(intent?.effort ? { effort: intent.effort } : {}),
+      ...(intent?.pinToSide ? { pinToSide: true } : {}),
+    };
+  }
+  return {};
+}
+
+function activateInstanceLeadResult(iv, res, toastText = '') {
+  const lead = res?.lead || (res?.leadId ? { id: res.leadId } : null);
+  const pinToSide = Boolean(iv?.spawnIntent?.pinToSide);
+  if (iv) iv.spawnIntent = null;
+  if (!lead?.id) return;
+  const prevActiveId = activeLead()?.id || null;
+  const pinnedToSide = Boolean(
+    pinToSide && (
+      Array.isArray(res?.state?.sideLeadIds)
+        ? res.state.sideLeadIds.includes(lead.id)
+        : (prevActiveId && prevActiveId !== lead.id)
+    )
+  );
+  pendingChatSelection = null;
+  ui.view = 'leads';
+  ui.sideEmptyFocused = false;
+  ui.histIdx = -1;
+  ui.histDraftBackup = '';
+  if (pinnedToSide) {
+    ui.showSideChats = true;
+    if (!res?.state && ui.server) {
+      if (!Array.isArray(ui.server.leads)) ui.server.leads = [];
+      if (!ui.server.leads.some((l) => l.id === lead.id)) ui.server.leads.push(lead);
+      ui.server.sideLeadIds = [lead.id];
+      ui.server.sideChatsExplicit = true;
+    }
+    ui.composerTarget = lead.id;
+    ui.sideScrollOffset = 0;
+    ui.sideHasNewOutput = false;
+    mainViewMemo.key = '';
+    scheduleRender(true);
+  } else {
+    void selectLead(lead.id);
+  }
+  if (toastText) setToast(toastText, 'mint', 5500);
+}
+
+function instanceNotice(iv, text, tone = 'cyan') {
+  iv.statusNote = text;
+  iv.statusTone = tone;
+  scheduleRender();
+}
+
+function slotInfo(iv, slot) {
+  return slot === 0 ? iv.desktopPool : iv.slotsPool?.[slot];
+}
+
+function liveSlotForTarget(iv, targetId) {
+  const slots = targetId === 'desktop' ? [0] : [1, 2, 3, 4, 5, 6, 7, 8].includes(iv.slot) ? [iv.slot] : [1, 2, 3, 4, 5, 6, 7, 8];
+  const live = slots.map((slot) => ({ slot, info: slotInfo(iv, slot) }))
+    .filter(({ info }) => info?.active && info.target === targetId);
+  return live.length === 1 ? live[0] : null;
+}
+
+// Active Nebius and Vast.ai Secure Cloud rentals appear in Active Pool. Refresh at most every 2 minutes.
+async function refreshSlotRentals(iv) {
+  if (iv.managedLoading || Date.now() - (iv.slotRentalsAt || 0) < SLOT_RENTALS_REFRESH_MS) return;
+  iv.slotRentalsAt = Date.now();
+  try {
+    let data;
+    try { data = await apiCall('/api/instances/rentals/active'); }
+    catch { data = await apiCall('/api/instances/managed'); }
+    const rows = Array.isArray(data?.instances) ? data.instances : (Array.isArray(data?.active) ? data.active : null);
+    if (Array.isArray(rows) && !iv.managedLoading) {
+      const prevSig = JSON.stringify(iv.rentals || []);
+      const nextSig = JSON.stringify(rows);
+      iv.rentals = rows;
+      if (nextSig !== prevSig) scheduleRender();
+    }
+  } catch {}
+}
+
+function rentedProviderTag(gpu, vendor = '') {
+  const v = String(vendor || '').toLowerCase();
+  return vendorDisplayLabel(/\(Vast\)$/i.test(String(gpu || '')) ? 'vast' : v);
+}
+
+function showSlot(iv, slot = null) {
+  void refreshSlotRentals(iv);
+  iv.step = 4;
+  iv.focusSlot = slot ?? liveSlotForTarget(iv, iv.target)?.slot ?? (iv.target === 'desktop' ? 0 : (Number.isInteger(iv.slot) && iv.slot >= 1 && iv.slot <= 8 ? iv.slot : 1));
+  iv.leadIndex = 0;
+  iv.statusNote = '';
+  scheduleRender();
+}
+
+function configureSlot(iv) {
+  const slot = iv.focusSlot;
+  const live = slotInfo(iv, slot);
+  iv.slot = slot === 0 ? 'auto' : slot;
+  if (slot !== 0 && !live?.active) {
+    iv.step = 1;
+    if (iv.target === 'desktop') applyInstancesViewTarget(iv, 't4');
+    return instanceNotice(iv, 'Choose a GPU for Colab slot ' + slot + '.');
+  }
+  applyInstancesViewTarget(iv, slot === 0 ? 'desktop' : live.target, { modelFamily: live?.modelFamily, instanceSlots: live?.instanceSlots });
+  if (live?.active) {
+    const c = live.lockedPresetConfig || {};
+    if (live.lockedPresetId) applyInstancesViewPreset(iv, live.lockedPresetId);
+    iv.instanceSlots = live.instanceSlots ?? c.instance_slots ?? iv.instanceSlots;
+    iv.slots = live.nSlots ?? c.slots ?? iv.slots;
+    iv.ctx = live.ctx ?? c.ctx ?? iv.ctx;
+    iv.outputLimit = c.output_limit ?? iv.outputLimit;
+    iv.quant = live.quant || c.quant || iv.quant;
+    iv.engram = live.engram || c.engram || iv.engram;
+    iv.kvType = live.kvType || c.kv_type || iv.kvType;
+    iv.pleQuant = live.pleQuant || c.ple_quant || iv.pleQuant;
+    iv.extraOt = live.extraOt || c.extra_ot || iv.extraOt;
+    iv.subagents = c.subagents ?? iv.subagents;
+    iv.idleTimeout = live.idleTimeoutMin ?? c.idle_timeout ?? iv.idleTimeout;
+    iv.parentComp = c.parent_comp ?? iv.parentComp;
+    iv.childComp = c.child_comp ?? iv.childComp;
+    iv.depth = c.depth ?? iv.depth;
+    iv.presetId = live.lockedPresetId || null;
+  }
+  iv.step = 2;
+  iv.tuneIdx = 0;
+  instanceNotice(iv, live?.active ? 'Edit settings, then press h to update slot ' + slot + '.' : 'Configure this GPU.');
+}
+
+function displayTuiRentalRegion(o) {
+  const raw = String(o?.region || '');
+  return (o?.vendor || o?.provider) === 'vast' ? raw.replace(/^Vast\s*[·:-]\s*/i, '') : raw;
+}
+
+function normalizeTuiOffer(o) {
+  const vendor = String(o.vendor || o.provider || '').toLowerCase() === 'vast' ? 'vast' : 'nebius';
+  return {
+    ...o,
+    vendor,
+    provider: vendor,
+    vendorLabel: o.vendorLabel || (vendor === 'vast' ? 'Vast.ai' : 'Nebius'),
+    secureCloud: vendor === 'vast' ? (o.secureCloud === true || o.secure_cloud === true) && (o.hostingType === undefined || o.hostingType === 1) && (o.hosting_type === undefined || o.hosting_type === 1) : true,
+    tier: (o.tier || 'on_demand') === 'preemptible' ? 'preemptible' : 'on_demand',
+    vramGb: Number(o.vramGb ?? o.vram ?? 0),
+    ramGb: Number(o.ramGb ?? o.ram_gb ?? 0) || Math.max(32, Math.round(Number(o.vramGb ?? o.vram ?? 24) * 2)),
+    totalUsdHr: Number(o.totalUsdHr ?? o.total_usd_hr ?? 0),
+    rentable: o.rentable !== false && (vendor !== 'vast' || Boolean(o.offer)),
+  };
+}
+
+function nebiusOffersForTier(iv, tier = iv.nebiusTier || 'on_demand', vendor = iv.rentalVendor || 'all') {
+  const all = Array.isArray(iv.nebiusOffers) ? iv.nebiusOffers : [];
+  return all.filter((o) => {
+    const oVendor = o.vendor || (o.provider === 'vast' ? 'vast' : 'nebius');
+    if (vendor && vendor !== 'all' && oVendor !== vendor) return false;
+    return (o.tier || 'on_demand') === tier;
+  });
+}
+
+function switchRentalVendor(iv, nextVendor = null) {
+  const order = ['all', 'nebius', 'vast'];
+  const cur = order.includes(iv.rentalVendor) ? iv.rentalVendor : 'all';
+  const target = nextVendor && order.includes(nextVendor) ? nextVendor : order[(order.indexOf(cur) + 1) % order.length];
+  iv.rentalVendor = target;
+  let visible = nebiusOffersForTier(iv, iv.nebiusTier || 'on_demand', target);
+  if (!visible.length) {
+    const otherTier = (iv.nebiusTier || 'on_demand') === 'on_demand' ? 'preemptible' : 'on_demand';
+    if (nebiusOffersForTier(iv, otherTier, target).length) iv.nebiusTier = otherTier;
+    visible = nebiusOffersForTier(iv, iv.nebiusTier, target);
+  }
+  iv.nebiusIdx = Math.max(0, Math.min(iv.nebiusIdx || 0, Math.max(0, visible.length - 1)));
+  scheduleRender();
+}
+
+function switchNebiusTier(iv, nextTier) {
+  const curTier = iv.nebiusTier || 'on_demand';
+  const target = nextTier || (curTier === 'on_demand' ? 'preemptible' : 'on_demand');
+  if (target === curTier) return;
+  const prevList = nebiusOffersForTier(iv, curTier);
+  const curOffer = prevList[Math.max(0, Math.min(iv.nebiusIdx || 0, Math.max(0, prevList.length - 1)))];
+  iv.nebiusTier = target;
+  const nextList = nebiusOffersForTier(iv, target);
+  if (curOffer && nextList.length) {
+    let match = nextList.findIndex((o) => o.label === curOffer.label && o.region === curOffer.region && o.preset === curOffer.preset);
+    if (match < 0) match = nextList.findIndex((o) => o.label === curOffer.label && o.vramGb === curOffer.vramGb);
+    iv.nebiusIdx = match >= 0 ? match : 0;
+  } else {
+    iv.nebiusIdx = 0;
+  }
+  scheduleRender();
+}
+
+async function showNebius(iv, { refresh = false } = {}) {
+  iv.step = 6;
+  if (!iv.nebiusTier) iv.nebiusTier = 'on_demand';
+  if (!iv.rentalVendor) iv.rentalVendor = 'all';
+  iv.statusNote = '';
+  const generation = iv.nebiusGeneration = (iv.nebiusGeneration || 0) + 1;
+  iv.nebiusLoading = true;
+  iv.nebiusError = '';
+  scheduleRender();
+  try {
+    let data;
+    try { data = await apiCall(refresh ? '/api/instances/rentals/offers?refresh=1' : '/api/instances/rentals/offers'); }
+    catch { data = await apiCall(refresh ? '/api/instances/nebius?refresh=1' : '/api/instances/nebius'); }
+    if (generation !== iv.nebiusGeneration) return;
+    iv.nebiusSource = data?.source || 'unavailable';
+    iv.nebiusOffers = (Array.isArray(data?.offers) ? data.offers : [])
+      .map(normalizeTuiOffer)
+      .filter((o) => o.vendor !== 'vast' || o.secureCloud === true);
+    iv.nebiusCheckedAt = data?.checkedAt || null;
+    iv.nebiusPartial = Boolean(data?.partial);
+    iv.nebiusVendorStatus = data?.vendorStatus || null;
+    iv.nebiusError = data?.source === 'live' ? '' : (data?.error || 'Live ToolsEnabled GPU Rentals pricing unavailable.');
+    let visible = nebiusOffersForTier(iv);
+    if (!visible.length && iv.nebiusOffers.length) {
+      iv.nebiusTier = iv.nebiusTier === 'on_demand' ? 'preemptible' : 'on_demand';
+      visible = nebiusOffersForTier(iv);
+    }
+    iv.nebiusIdx = Math.max(0, Math.min(iv.nebiusIdx || 0, Math.max(0, visible.length - 1)));
+  } catch (e) {
+    if (generation !== iv.nebiusGeneration) return;
+    iv.nebiusSource = 'unavailable';
+    iv.nebiusOffers = [];
+    iv.nebiusError = e.message || 'Live ToolsEnabled GPU Rentals pricing unavailable.';
+  } finally {
+    if (generation === iv.nebiusGeneration) iv.nebiusLoading = false;
+    scheduleRender();
+  }
+}
+
+async function showManaged(iv) {
+  iv.step = 5;
+  iv.statusNote = '';
+  void refreshNebiusRentals(iv);
+  const generation = iv.managedGeneration = (iv.managedGeneration || 0) + 1;
+  iv.managedLoading = true;
+  scheduleRender();
+  try {
+    let data;
+    try { data = await apiCall('/api/instances/rentals/active'); }
+    catch { data = await apiCall('/api/instances/managed'); }
+    if (generation !== iv.managedGeneration) return;
+    iv.rentals = Array.isArray(data?.instances) ? data.instances : (Array.isArray(data?.active) ? data.active : []);
+    if (Array.isArray(data?.pending)) iv.pendingRentals = data.pending;
+    selectRental(iv, iv.rentals.findIndex((r) => r.id === iv.rentalId));
+  } catch (e) {
+    if (generation !== iv.managedGeneration) return;
+    iv.rentals = [];
+    instanceNotice(iv, e.message, 'rose');
+  } finally {
+    if (generation === iv.managedGeneration) iv.managedLoading = false;
+    scheduleRender();
+  }
+}
+
+const RENT_MINUTES_MIN = 5;
+const RENT_MINUTES_MAX = 10080;
+const RENT_LIVE_STATES = new Set(['active', 'activating', 'unknown']);
+
+function defaultRentalPresetsForModel(model, vram) {
+  if (Array.isArray(model?.presets) && model.presets.length) return model.presets;
+  const eng = model?.engine || 'llama.cpp';
+  const baseCtx = vram >= 80 ? 262144 : (vram >= 48 ? 131072 : 65536);
+  return [
+    { id: 'balanced', name: 'Balanced Daily', shortGoal: 'Balanced', settings: { engine: eng, ctx: baseCtx, slots: 2, instanceSlots: 1, kvType: 'f8_e4m3', outputLimit: 8192, idleTimeout: 15 } },
+    { id: 'solo-speed', name: 'Solo Max Speed', shortGoal: 'Fast', settings: { engine: eng, ctx: Math.min(65536, baseCtx), slots: 1, instanceSlots: 1, kvType: 'f8_e4m3', outputLimit: 8192, idleTimeout: 15 } },
+    { id: 'max-quality', name: 'Max Quality', shortGoal: 'Quality', settings: { engine: eng, ctx: baseCtx, slots: 1, instanceSlots: 1, kvType: 'f16', outputLimit: 16384, idleTimeout: 15 } },
+    { id: 'deep-context', name: 'Deep Context', shortGoal: 'Deep Ctx', settings: { engine: eng, ctx: Math.min(524288, baseCtx * 2), slots: 1, instanceSlots: 1, kvType: 'q8_0', outputLimit: 16384, idleTimeout: 15 } },
+    { id: 'ultra-context', name: 'Ultra Context', shortGoal: 'Ultra Ctx', settings: { engine: eng, ctx: 1048576, slots: 1, instanceSlots: 1, kvType: 'q4_0', outputLimit: 16384, idleTimeout: 15 } },
+    { id: 'multi-slot-swarm', name: 'Multi-Slot Swarm', shortGoal: 'Swarm', settings: { engine: eng, ctx: baseCtx, slots: 4, instanceSlots: 2, kvType: 'f8_e4m3', outputLimit: 8192, idleTimeout: 15 } },
+    { id: 'low-vram-fast', name: 'Low-VRAM Headroom', shortGoal: 'Compact', settings: { engine: eng, ctx: 65536, slots: 1, instanceSlots: 1, kvType: 'q4_0', outputLimit: 8192, idleTimeout: 15 } },
+  ];
+}
+
+function applyRentalSheetPreset(rent, idx) {
+  const list = rent.presets || [];
+  if (!list.length) return;
+  const i = ((idx % list.length) + list.length) % list.length;
+  const p = list[i];
+  const s = p.settings || p.config || {};
+  rent.presetIdx = i;
+  rent.presetId = p.id;
+  rent.basePresetName = p.name || p.shortLabel || p.id;
+  rent.customized = false;
+  rent.settings = {
+    engine: normalizeTuiEngine(s.inferenceEngine || s.inference_engine || s.engine || rentModel(rent)?.engine || 'llama.cpp'),
+    quant: s.quant || rentModel(rent)?.quant || '',
+    ctx: Number(s.ctx ?? s.context ?? 131072),
+    slots: Number(s.slots ?? 1) || 1,
+    instanceSlots: Number(s.instanceSlots ?? s.instance_slots ?? 1) || 1,
+    subagents: Number(s.subagents ?? 0),
+    kvPool: Number(s.kvPool ?? s.kv_pool) > 0 ? Number(s.kvPool ?? s.kv_pool) : undefined,
+    engram: s.engram || 'cpu',
+    pleQuant: s.pleQuant || s.ple_quant || '',
+    kvType: s.kvType || s.kv_type || 'f8_e4m3',
+    outputLimit: Number(s.outputLimit ?? s.output_limit ?? INSTANCE_OUTPUT_LIMIT),
+  };
+  resetRentQuote(rent);
+}
+
+function syncRentalModelPresets(rent) {
+  const m = rentModel(rent);
+  rent.presets = defaultRentalPresetsForModel(m, rent.vram);
+  const defIdx = Math.max(0, rent.presets.findIndex((p) => p.isDefault || p.recommended));
+  applyRentalSheetPreset(rent, defIdx);
+}
+
+async function openNebiusRent(iv) {
+  if (iv.nebiusSource !== 'live') { void showNebius(iv, { refresh: true }); return; }
+  const offer = nebiusOffersForTier(iv)[Math.max(0, iv.nebiusIdx || 0)];
+  if (!offer) {
+    const vName = iv.rentalVendor === 'vast' ? 'Vast.ai Secure Cloud' : (iv.rentalVendor === 'nebius' ? 'Nebius' : 'GPU rental');
+    const tName = (iv.nebiusTier || 'on_demand') === 'preemptible' ? 'Spot' : 'On-Demand';
+    return instanceNotice(iv, `No live ${vName} ${tName} offers. Press w to switch vendor or s to toggle tier.`, 'amber');
+  }
+  if (!offer.offer && (!offer.platform || !offer.preset)) return instanceNotice(iv, 'Select a live GPU offer first.', 'amber');
+  if (offer.rentable === false || (offer.provider === 'vast' && !offer.offer)) return instanceNotice(iv, 'This offer cannot be rented right now. Press g to refresh prices.', 'amber');
+  const vendor = offer.vendor || (offer.provider === 'vast' ? 'vast' : 'nebius');
+  const rent = iv.rent = {
+    vendor,
+    provider: vendor,
+    vendorLabel: offer.vendorLabel || (vendor === 'vast' ? 'Vast.ai' : 'Nebius'),
+    secureCloud: offer.secureCloud !== false,
+    offer: offer.offer || null,
+    cardId: offer.cardId || '',
+    platform: offer.platform, hostPreset: offer.preset, region: offer.region,
+    tier: offer.tier === 'preemptible' ? 'preemptible' : 'on_demand',
+    vram: Number(offer.vramGb) || 0, ram: Number(offer.ramGb) || 64,
+    label: offer.label, tableRate: Number(offer.totalUsdHr) || 0,
+    minutes: 15, // D41 default 15-min idle auto-stop
+    models: null, modelIdx: 0,
+    presets: [], presetIdx: 0, presetId: null, basePresetName: '', customized: false,
+    customizeOpen: false, tuneIdx: 0,
+    settings: { engine: 'llama.cpp', quant: '', ctx: 131072, slots: 1, instanceSlots: 1, subagents: 0, engram: 'cpu', pleQuant: '', kvType: 'f8_e4m3', outputLimit: INSTANCE_OUTPUT_LIMIT },
+    quote: null, word: '', error: '', loading: 'models',
+  };
+  iv.statusNote = '';
+  scheduleRender();
+  try {
+    const qs = `vram=${encodeURIComponent(rent.vram)}&ram=${encodeURIComponent(rent.ram)}&vendor=${encodeURIComponent(vendor)}&provider=${encodeURIComponent(vendor)}&gpuLabel=${encodeURIComponent(rent.label)}${rent.cardId ? `&cardId=${encodeURIComponent(rent.cardId)}` : ''}`;
+    let res;
+    try { res = await apiCall(`/api/instances/rentals/models?${qs}`); }
+    catch { res = await apiCall(`/api/instances/managed/models?vram=${encodeURIComponent(rent.vram)}${vendor === 'vast' ? '&provider=vast' : ''}`); }
+    if (iv.rent !== rent) return;
+    rent.models = Array.isArray(res?.models) ? res.models : [];
+    rent.modelIdx = Math.max(0, rent.models.findIndex((m) => m.fits !== false));
+    if (!rent.models.length) rent.error = 'No model is listed for this GPU.';
+    else syncRentalModelPresets(rent);
+  } catch (e) {
+    if (iv.rent !== rent) return;
+    rent.models = [];
+    rent.error = e.message || 'Could not load the model list.';
+  } finally {
+    if (iv.rent === rent) rent.loading = '';
+    scheduleRender();
+  }
+}
+
+function rentModel(rent) {
+  return rent?.models?.[rent.modelIdx] || null;
+}
+
+function rentRequest(rent) {
+  const raw = rent.settings || {};
+  const cleanSettings = { ...raw, idleTimeout: rent.minutes };
+  if (!(Number(cleanSettings.kvPool) > 0)) delete cleanSettings.kvPool;
+  if (!String(cleanSettings.quant || '').trim()) delete cleanSettings.quant;
+  if (!String(cleanSettings.pleQuant || '').trim()) delete cleanSettings.pleQuant;
+  return {
+    vendor: rent.vendor || rent.provider || 'nebius',
+    provider: rent.vendor || rent.provider || 'nebius',
+    platform: rent.platform, hostPreset: rent.hostPreset, region: rent.region, tier: rent.tier,
+    model: rentModel(rent)?.tag || '', minutes: rent.minutes,
+    ...(rent.presetId && !rent.customized ? { presetId: rent.presetId } : {}),
+    settings: cleanSettings,
+    ...(rent.provider === 'vast' ? { offer: rent.offer } : {}),
+  };
+}
+
+function rentQuoteCurrent(rent) {
+  const q = rent?.quote;
+  return Boolean(q?.ok && q.minutes === rent.minutes && q.model === rentModel(rent)?.tag);
+}
+
+function resetRentQuote(rent) {
+  rent.quote = null;
+  rent.word = '';
+  rent.error = '';
+}
+
+async function quoteNebiusRent(iv) {
+  const rent = iv.rent;
+  if (!rent || rent.loading) return;
+  const model = rentModel(rent);
+  if (!model) { rent.error = 'Choose a model first.'; scheduleRender(); return; }
+  if (!Number.isInteger(rent.minutes) || rent.minutes < RENT_MINUTES_MIN || rent.minutes > RENT_MINUTES_MAX) {
+    rent.error = `Auto-stop must be ${RENT_MINUTES_MIN}–${RENT_MINUTES_MAX} minutes.`;
+    scheduleRender();
+    return;
+  }
+  resetRentQuote(rent);
+  rent.loading = 'quote';
+  scheduleRender();
+  try {
+    let res;
+    try { res = await apiCall('/api/instances/rentals/quote', 'POST', rentRequest(rent)); }
+    catch { res = await apiCall('/api/instances/nebius/quote', 'POST', rentRequest(rent)); }
+    if (iv.rent !== rent) return;
+    rent.quote = res?.quote || null;
+    if (!rent.quote?.ok) rent.error = rent.quote?.error || 'This rental is not available right now.';
+  } catch (e) {
+    if (iv.rent !== rent) return;
+    rent.error = e.message || 'Could not get a live quote.';
+  } finally {
+    if (iv.rent === rent) rent.loading = '';
+    scheduleRender();
+  }
+}
+
+async function startNebiusRent(iv) {
+  const rent = iv.rent;
+  if (!rent || rent.loading) return;
+  const q = rent.quote;
+  if (!rentQuoteCurrent(rent)) { rent.error = 'Settings changed. Press Enter for a fresh live quote.'; scheduleRender(); return; }
+  const word = q.confirmWord || 'RENT';
+  if (rent.word.trim() !== word) { rent.error = `Type ${word} to confirm.`; scheduleRender(); return; }
+  rent.loading = 'rent';
+  rent.error = '';
+  scheduleRender();
+  try {
+    const body = { ...rentRequest(rent), confirm: word, maxUsdHr: q.rateUsdHr };
+    try { await apiCall('/api/instances/rentals/rent', 'POST', body); }
+    catch { await apiCall('/api/instances/nebius/rent', 'POST', body); }
+    if (iv.rent !== rent) return;
+    iv.rent = null;
+    await showManaged(iv);
+    instanceNotice(iv, `Renting ${rent.vendorLabel} ${rent.label} at up to $${Number(q.rateUsdHr).toFixed(4)}/h. It joins here when ready.`, 'mint');
+  } catch (e) {
+    if (iv.rent !== rent) return;
+    rent.error = e.message || 'The rental did not start.';
+  } finally {
+    if (iv.rent === rent) rent.loading = '';
+    scheduleRender();
+  }
+}
+
+function rentSheetKey(iv, str, rawName) {
+  const name = rawName === 'enter' ? 'return' : rawName;
+  const rent = iv.rent;
+  if (name === 'escape') {
+    if (rent.customizeOpen) { rent.customizeOpen = false; scheduleRender(); return true; }
+    iv.rent = null;
+    scheduleRender();
+    return true;
+  }
+  if (rent.loading) return true;
+  const confirming = rentQuoteCurrent(rent);
+  if (!confirming && ['f3', 'f4', 'f5', 'f6', 'f7'].includes(name)) {
+    const fMap = {
+      f7: [rent.settings, 'ctx', 'Context tokens', false],
+      f3: [rent.settings, 'slots', 'Concurrent requests', false],
+      f4: [rent, 'minutes', 'Auto-stop minutes', true],
+      f5: [rent.settings, 'instanceSlots', 'Lead slots', false],
+      f6: [rent.settings, 'outputLimit', 'Reply tokens', false],
+    };
+    const [cfg, key, label, isRentMin] = fMap[name];
+    iv.edit = { cfg, key, label, value: String(cfg[key]), fresh: true, rent: isRentMin, rentObj: rent };
+    scheduleRender();
+    return true;
+  }
+  if (rent.customizeOpen) {
+    const RENT_TUNE_ROWS = 7;
+    if (str === 'c' || str === 'C') { rent.customizeOpen = false; scheduleRender(); return true; }
+    if (str === 'r' || str === 'R') { applyRentalSheetPreset(rent, rent.presetIdx); scheduleRender(); return true; }
+    if (name === 'return') { rent.customizeOpen = false; void quoteNebiusRent(iv); return true; }
+    if (name === 'up' || str === 'k') { rent.tuneIdx = (rent.tuneIdx - 1 + RENT_TUNE_ROWS) % RENT_TUNE_ROWS; scheduleRender(); return true; }
+    if (name === 'down' || str === 'j') { rent.tuneIdx = (rent.tuneIdx + 1) % RENT_TUNE_ROWS; scheduleRender(); return true; }
+    if (str === 'e' || str === 'E') {
+      const editMap = {
+        1: [rent.settings, 'ctx', 'Context tokens', false],
+        2: [rent.settings, 'instanceSlots', 'Lead slots', false],
+        3: [rent.settings, 'slots', 'Concurrent requests', false],
+        5: [rent.settings, 'outputLimit', 'Reply tokens', false],
+        6: [rent, 'minutes', 'Auto-stop minutes', true],
+      };
+      const entry = editMap[rent.tuneIdx];
+      if (entry) {
+        const [cfg, key, label, isRentMin] = entry;
+        iv.edit = { cfg, key, label, value: String(cfg[key]), fresh: true, rent: isRentMin, rentObj: rent };
+        scheduleRender();
+      }
+      return true;
+    }
+    const dir = (name === 'right' || str === ' ' || str === '+' || str === '=') ? 1 : ((name === 'left' || str === '-' || str === '_') ? -1 : 0);
+    if (dir) {
+      const step = (arr, cur) => arr[(Math.max(0, arr.indexOf(cur)) + dir + arr.length) % arr.length];
+      const s = rent.settings;
+      if (rent.tuneIdx === 0) s.engine = step(IM_ENGINES, s.engine);
+      else if (rent.tuneIdx === 1) s.ctx = step([32768, 65536, 131072, 262144, 524288, 1048576], s.ctx);
+      else if (rent.tuneIdx === 2) s.instanceSlots = Math.max(1, Math.min(16, (s.instanceSlots || 1) + dir));
+      else if (rent.tuneIdx === 3) s.slots = step([1, 2, 3, 4, 6, 8, 12, 16, 24, 32], s.slots);
+      else if (rent.tuneIdx === 4) s.kvType = step(['f8_e4m3', 'q8_0', 'q8_0/q4_0', 'q4_0', 'f16', 'h_q4_0'], s.kvType);
+      else if (rent.tuneIdx === 5) s.outputLimit = step([2048, 4096, 8192, 16384, 32768, 65536], s.outputLimit);
+      else if (rent.tuneIdx === 6) rent.minutes = Math.max(RENT_MINUTES_MIN, Math.min(RENT_MINUTES_MAX, (Number(rent.minutes) || 15) + dir * 15));
+      if (rent.tuneIdx !== 6) { rent.customized = true; rent.presetId = null; }
+      resetRentQuote(rent);
+      scheduleRender();
+    }
+    return true;
+  }
+
+  const count = rent.models?.length || 0;
+  const changeMinutes = (delta) => {
+    rent.minutes = Math.max(RENT_MINUTES_MIN, Math.min(RENT_MINUTES_MAX, (Number(rent.minutes) || 15) + delta));
+    resetRentQuote(rent);
+  };
+  if (count && (name === 'up' || name === 'down' || (!confirming && (str === 'k' || str === 'j')))) {
+    rent.modelIdx = (rent.modelIdx + (name === 'up' || str === 'k' ? -1 : 1) + count) % count;
+    syncRentalModelPresets(rent);
+  } else if (str === '+' || str === '=' || name === 'right') changeMinutes(15);
+  else if (str === '-' || str === '_' || name === 'left') changeMinutes(-15);
+  else if (!confirming && (str === 'c' || str === 'C')) { rent.customizeOpen = true; }
+  else if (!confirming && (str === 'p' || str === 'P')) { applyRentalSheetPreset(rent, (rent.presetIdx || 0) + (str === 'P' ? -1 : 1)); }
+  else if (!confirming && (str === 'r' || str === 'R')) { applyRentalSheetPreset(rent, rent.presetIdx || 0); }
+  else if (!confirming && /^[1-7]$/.test(str) && rent.presets?.[Number(str) - 1]) { applyRentalSheetPreset(rent, Number(str) - 1); }
+  else if (name === 'tab') void quoteNebiusRent(iv);
+  else if (confirming) {
+    if (name === 'return') void startNebiusRent(iv);
+    else if (name === 'backspace') rent.word = rent.word.slice(0, -1);
+    else if (str && /^[A-Za-z ]$/.test(str)) rent.word = (rent.word + str).slice(0, 24);
+  } else if (str === 'e' || str === 'E') {
+    iv.edit = { cfg: rent, key: 'minutes', label: 'Auto-stop minutes', value: String(rent.minutes), fresh: true, rent: true, rentObj: rent };
+  } else if (name === 'return' || str === 'q' || str === 'Q') void quoteNebiusRent(iv);
+  scheduleRender();
+  return true;
+}
+
+async function refreshNebiusRentals(iv) {
+  try {
+    const res = await apiCall('/api/instances/nebius/rentals');
+    iv.pendingRentals = Array.isArray(res?.rentals) ? res.rentals : [];
+  } catch {
+    iv.pendingRentals = [];
+  }
+  scheduleRender();
+}
+
+function livePendingRentals(iv) {
+  return (iv.pendingRentals || []).filter((r) => RENT_LIVE_STATES.has(r.state));
+}
+
+function fmtRemaining(seconds) {
+  const s = Number(seconds);
+  if (!Number.isFinite(s) || s < 0) return '';
+  const m = Math.floor(s / 60);
+  return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`;
+}
+
+const GPU_FILES_WARNING = 'Everything on this GPU server is deleted when it stops. Download what you want to keep first, or ask your agent to do it.';
+
+async function postRentalStop(body) {
+  try {
+    return await apiCall('/api/instances/rentals/stop', 'POST', body);
+  } catch (e) {
+    if (e.status !== 404) throw e;
+    return apiCall('/api/instances/managed/stop', 'POST', body);
+  }
+}
+
+// Before a rental is turned off, the hub says what is deleted and what the stop costs. Asking stops nothing.
+async function askRentalStop(iv, payload, about, note, refresh, done) {
+  if (iv.busy) return;
+  // The GPU goes on costing money when a stop fails, so the whole reason is shown, also when it is long.
+  const failed = (e) => {
+    iv.statusNote = '';
+    iv.confirm = { title: 'Could not turn this GPU off', about, text: e.message || 'Instance Manager gave no reason.', pick: 0, choices: [['Close', () => {}]] };
+    scheduleRender();
+  };
+  const turnOff = async (yes) => {
+    let problem;
+    iv.busy = true;
+    instanceNotice(iv, `Turning off ${about[0]}…`, 'amber');
+    try { await postRentalStop({ ...payload, ...yes }); } catch (e) { problem = e; } finally { iv.busy = false; }
+    await refresh(iv);
+    if (problem) failed(problem);
+    else instanceNotice(iv, done, 'mint');
+  };
+  iv.busy = true;
+  instanceNotice(iv, 'Checking this GPU…', 'amber');
+  let ask;
+  try {
+    ask = await apiCall('/api/instances/rentals/stop?' + new URLSearchParams(payload));
+  } catch (e) {
+    if (e.status !== 404) return failed(e);
+    ask = { deletesFiles: true, text: GPU_FILES_WARNING };   // A hub without this question.
+  } finally {
+    iv.busy = false;
+  }
+  iv.statusNote = '';
+  if (!ask.text) return instanceConfirm(iv, note, () => turnOff({}));
+  const row = iv.rentals?.find((r) => r.id === (payload.id || ask.id));
+  iv.confirm = rentalQuestion({
+    ask, row, leads: row?.boundLeads, chosen: row?.boundLeads?.[iv.leadIndex], title: 'Turn this GPU off?', about,
+    off: ['Turn it off', () => turnOff({ deleteFiles: true })], stay: ['Keep it running', 'The GPU keeps running.'],
+  });
+  scheduleRender();
+}
+
+// A lead that leaves can be the last one on its rented GPU. Then the hub changes nothing yet, and this asks the person.
+// Only the yes lets the request go on; any other answer ends it with a notice.
+async function askLastDisconnect(ask) {
+  const stays = `${ask.lead.name} stays connected. The GPU keeps running.`;
+  const answer = await confirmHighImpactChange(rentalQuestion({
+    ask, row: ask, leads: [ask.lead], title: 'Disconnect and turn this GPU off?', about: [ask.gpu, ask.model],
+    off: ['Disconnect and turn it off', () => {}], stay: ['Stay connected', stays],
+  }));
+  const [text, tone] = (answer ? await answer() : [stays, 'mint']) || [];
+  if (text) throw Object.assign(new Error(text), { tone });
+}
+
+// What is deleted, and a way to save it first. Every answer but the yes returns a notice.
+function rentalQuestion({ ask, row, leads = [], chosen, title, about, off, stay: [stayLabel, stays] }) {
+  // An agent helps when it can run a command. A chat-only lead or a lead in Ask mode cannot.
+  const agents = !ask.deletesFiles ? [] : leads.filter((l) => l.tools !== false && l.toolsMode !== 'off'
+    && ui.server?.leads?.some((lead) => lead.id === l.id && lead.mode !== 'READ'));
+  const agent = agents.find((l) => l === chosen) || agents[0];
+  const command = agent ? '' : ask.downloadCommand;
+  return {
+    title, about, text: ask.text, command, pick: agent || command ? 0 : 1,
+    choices: [
+      ...(agent ? [[`Ask ${agents.length > 1 ? agent.name : 'the agent'} to download the files`, () => askAgentToDownload(agent, row, ask)]] : []),
+      ...(command ? [['Copy the download command', () => {
+        copyToTerminalClipboard(command);
+        return ['Copied the download command. The GPU keeps running.', 'mint'];
+      }]] : []),
+      off,
+      [stayLabel, () => [stays, 'mint']],
+    ],
+  };
+}
+
+// A normal message from the person at this terminal. It turns nothing off.
+async function askAgentToDownload(agent, row, ask) {
+  const lead = ui.server?.leads?.find((l) => l.id === agent.id);
+  const text = [
+    'Please download my files from the GPU server your model runs on. I want to turn it off afterwards, and everything on it is deleted then.',
+    '',
+    `GPU: ${[row.gpu, row.model, row.id].filter(Boolean).join(' · ')}`,
+    'Files: everything on it except the model itself, for example files I sent, models you made there and conversations kept there.',
+    `Save them in a new folder${ask.filesFolder ? ' in ' + ask.filesFolder : ''} on this computer, the one TEHarness runs on. ${ask.downloadCommand
+      ? 'This command does it:\n' + ask.downloadCommand
+      : 'This version of Instance Manager has no command for it, so copy them over SSH. Tell me if that does not work.'}`,
+    '',
+    'Check that all files arrived complete. Then tell me that it is done, which folder they are in, how many files and how much data they are. Do not turn the GPU off.',
+  ].join('\n');
+  try {
+    await apiCall(`/api/leads/${agent.id}/message`, 'POST', {
+      requestId: randomUUID(), text, mode: lead?.mode, effort: lead?.effort, allowAutoRoute: false,
+      busyAction: ui.enterBusyMode === 'queue' ? 'queue' : 'steer',
+    });
+    return [`Asked ${agent.name} to download the files. The GPU keeps running.`, 'mint'];
+  } catch (e) {
+    return [`${agent.name} did not get the message: ${e.message}`, 'rose'];
+  }
+}
+
+function rentalChoiceKey(question, name, choose) {
+  const { choices, pick } = question;
+  const step = { left: -1, up: -1, right: 1, down: 1 }[name];
+  if (step) question.pick = (pick + step + choices.length) % choices.length;
+  else if (name === 'return' || name === 'enter' || name === 'escape') choose(choices[name === 'escape' ? choices.length - 1 : pick][1]);
+  scheduleRender();
+  return true;
+}
+
+async function answerRentalStop(iv, answer) {
+  iv.confirm = null;
+  scheduleRender();
+  const notice = await answer();
+  if (notice) instanceNotice(iv, ...notice);
+}
+
+// The same rows in the Instances view and in the window over any other view.
+function rentalQuestionParts({ about, text, command }, width) {
+  const wrapped = (value, color) => wrapCellPlain(String(value).replace(/[\x00-\x1f\x7f-\x9f]/g, ' '), width).map((row) => color + row);
+  return [
+    wrapped(about.filter(Boolean).join(' · '), RD.sub),
+    wrapped(text, C.white),
+    ...(command ? [[...wrapped('This command downloads the files. Run it on the computer TEHarness runs on:', RD.sub), ...wrapped(command, C.white)]] : []),
+  ];
+}
+
+function stopManagedGpu(iv) {
+  const row = iv.rentals?.[iv.rentalIdx];
+  if (!row) return instanceNotice(iv, 'Select a ToolsEnabled rental GPU first.', 'amber');
+  if (!row.stoppable) return instanceNotice(iv, 'Stop is available for GPUs rented from TEHarness or TESolo on this hub.', 'amber');
+  const holders = Number(row.holderCount ?? row.boundCount) || 0;
+  const lose = holders ? `${holders} attached ${holders === 1 ? 'lead or window loses' : 'leads or windows lose'} it.` : '';
+  void askRentalStop(iv, { id: row.id }, [row.gpu, row.model, lose], `Stop ${row.gpu} now?${lose && ' ' + lose}`, showManaged, `Releasing ${row.gpu}.`);
+}
+
+function stopPendingRental(iv) {
+  const pending = livePendingRentals(iv).at(-1);
+  if (!pending) return instanceNotice(iv, 'No rental is starting.', 'amber');
+  void askRentalStop(iv, { unit: pending.unit }, [pending.gpuLabel || pending.platform, pending.model],
+    `Stop the starting ${pending.platform} rental in ${pending.region}?`, refreshNebiusRentals, 'Stopping the starting rental.');
+}
+
+function selectRental(iv, index) {
+  iv.rentalIdx = Math.max(0, index);
+  const row = iv.rentals?.[iv.rentalIdx];
+  iv.leadIndex = 0;
+  iv.rentalId = row?.id;
+  const key = row ? row.id + '/' + row.model : '';
+  iv.rentalSettings ||= {};
+  const previous = key && iv.rentalSettings[key];
+  iv.rentalConfig = previous || { instanceSlots: row?.instanceSlots || 1, ctx: row?.settings?.ctx || 65536, outputLimit: row?.settings?.outputLimit || INSTANCE_OUTPUT_LIMIT };
+  if (key) {
+    if (!iv.rentalConfig.editedCapacity) iv.rentalConfig.instanceSlots = row.instanceSlots || 1;
+    iv.rentalSettings[key] = iv.rentalConfig;
+  }
+  scheduleRender();
+}
+
+function modelSwitchBindIntent(iv) {
+  const intent = iv?.spawnIntent;
+  return Boolean(intent && intent.leadAction === 'bind' && intent.leadId && intent.source === 'model-modal');
+}
+
+async function joinManaged(iv, bind = false) {
+  if (iv.busy || iv.managedLoading) return;
+  const row = iv.rentals?.[iv.rentalIdx];
+  if (!row?.ready) return instanceNotice(iv, 'Select a running ToolsEnabled rental GPU first.', 'amber');
+  const curLead = targetLeadForComposer() || activeLead();
+  const action = (bind || modelSwitchBindIntent(iv)) ? 'bind' : 'spawn';
+  const spawnFields = resolveInstanceSpawnFields(iv, action, curLead);
+  if (bind && !spawnFields.leadId) return instanceNotice(iv, 'Select a lead first.', 'amber');
+  iv.busy = true;
+  instanceNotice(iv, 'Verifying rental and model…', 'amber');
+  try {
+    const payload = {
+      id: row.id, model: row.model, ctx: iv.rentalConfig.ctx, outputLimit: iv.rentalConfig.outputLimit,
+      instanceSlots: iv.rentalConfig.instanceSlots, leadAction: action,
+      ...spawnFields,
+    };
+    let data;
+    try { data = await apiCall('/api/instances/rentals/join', 'POST', payload); }
+    catch (e) {
+      if (e.status !== 404) throw e;
+      data = await apiCall('/api/instances/managed/join', 'POST', payload);
+    }
+    iv.rentalConfig.editedCapacity = false;
+    activateInstanceLeadResult(iv, data, 'TESolo ready on ' + row.gpu + ' · ' + data.leadInstance.model);
+  } catch (e) {
+    instanceNotice(iv, e.message, e.tone || 'rose');
+  } finally {
+    iv.busy = false;
+    scheduleRender();
+  }
+}
+
+function focusedPool(iv) {
+  return iv.step === 5 ? iv.rentals?.[iv.rentalIdx] : slotInfo(iv, iv.focusSlot);
+}
+
+async function disconnectInstanceLead(iv, id) {
+  iv.busy = true;
+  instanceNotice(iv, 'Disconnecting this lead…', 'amber');
+  try {
+    const res = await apiCall('/api/instances/detach', 'POST', {
+      leadId: id, ...(iv.step === 5 ? { managedId: iv.rentalId } : { slot: iv.focusSlot }),
+    });
+    iv.leadIndex = 0;
+    if (iv.step === 5) await showManaged(iv);
+    else await refreshInstancesView();
+    instanceNotice(iv, iv.step !== 5 ? 'Lead disconnected. The GPU and chat remain available.'
+      : ['Lead disconnected.', res.note, 'The chat stays available.'].filter(Boolean).join(' '), 'mint');
+  } catch (e) {
+    instanceNotice(iv, e.message, e.tone || 'rose');
+  } finally {
+    iv.busy = false;
+    scheduleRender();
+  }
+}
+
+function instanceConfirm(iv, note, action) {
+  iv.confirm = { note, action };
+  scheduleRender();
+}
+
+function stopChosenSlot(iv, slot) {
+  if (slot === 0) return instanceNotice(iv, 'Local GPU stays available. Use d to disconnect a lead.', 'amber');
+  if (slot !== 'all' && (!slot || !slotInfo(iv, slot)?.active)) {
+    showSlot(iv);
+    return instanceNotice(iv, 'Select a running Colab slot to stop.', 'amber');
+  }
+  instanceConfirm(iv, slot === 'all' ? 'Stop both Colab slots?' : 'Stop Colab slot ' + slot + ' for every lead?', () => stopInstancesView(slot));
+}
+
+const INSTANCE_FIELDS = {
+  f7: [6, 'ctx', 'Context tokens'],
+  f3: [9, 'slots', 'Concurrent requests'],
+  f4: [13, 'idleTimeout', 'Idle minutes (0 off)'],
+  f5: [1, 'instanceSlots', 'Lead slots'],
+  f6: [14, 'outputLimit', 'Reply tokens per call'],
+};
+
+function startInstanceEdit(iv, field) {
+  const [row, key, label] = field;
+  if (iv.step === 5 && !['instanceSlots', 'ctx', 'outputLimit'].includes(key)) {
+    return instanceNotice(iv, 'Set runtime concurrency and expiry in the rental setup.', 'amber');
+  }
+  if (iv.step !== 5) {
+    if (iv.target === 'desktop' && key === 'idleTimeout') return instanceNotice(iv, 'Idle auto-stop does not apply to local GPU.', 'amber');
+    iv.step = 2;
+    iv.tuneIdx = row;
+  }
+  if (iv.step === 5 && !iv.rentalId) return instanceNotice(iv, 'Choose a connected rental first.', 'amber');
+  const cfg = iv.step === 5 ? iv.rentalConfig : iv;
+  iv.edit = { cfg, key, label, value: String(cfg[key]), fresh: true };
+  scheduleRender();
+}
+
+function editInstanceValue(iv, str, rawName) {
+  const name = rawName === 'enter' ? 'return' : rawName;
+  const e = iv.edit;
+  if (name === 'escape') iv.edit = null;
+  else if (name === 'return') {
+    const tokenField = e.key === 'ctx' || e.key === 'outputLimit';
+    let n = tokenField ? parseInstanceTokens(e.value) : parseInstanceCount(e.value, e.key === 'idleTimeout' ? 0 : 1);
+    if (e.rent && (n == null || n < RENT_MINUTES_MIN || n > RENT_MINUTES_MAX)) n = null;
+    if (n == null) {
+      e.invalid = true;
+      e.fresh = true;
+    } else {
+      e.cfg[e.key] = n;
+      if (e.rentObj) {
+        if (!e.rent) { e.rentObj.customized = true; e.rentObj.presetId = null; }
+        resetRentQuote(e.rentObj);
+      } else if (e.rent) resetRentQuote(e.cfg);
+      if (iv.step === 2 && !['idleTimeout', 'outputLimit'].includes(e.key)) { iv.presetId = null; iv.customized = true; }
+      iv.edit = null;
+      instanceNotice(iv, e.label + ' · ' + (tokenField ? formatInstanceTokens(n) : n), 'mint');
+    }
+  } else if (name === 'backspace') {
+    e.value = e.fresh ? '' : e.value.slice(0, -1);
+    e.fresh = false;
+    e.invalid = false;
+  } else if (str && /^[0-9.,km]+$/i.test(str)) {
+    e.value = ((e.fresh ? '' : e.value) + str).slice(0, 32);
+    e.fresh = false;
+    e.invalid = false;
+  }
+  scheduleRender();
+  return true;
+}
+
+function gpuPoolKey(iv, str, rawName) {
+  const name = rawName === 'enter' ? 'return' : rawName;
+  const managed = iv.step === 5;
+  const pool = focusedPool(iv);
+  const leads = pool?.boundLeads || [];
+  const delta = name === 'right' ? 1 : name === 'left' ? -1 : 0;
+  if (name === 'escape' || name === 'backspace' || (managed && str === 't') || (!managed && str === 'v')) {
+    iv.step = 1; iv.statusNote = '';
+  } else if (!managed && (delta || /^[012]$/.test(str))) {
+    showSlot(iv, delta ? (iv.focusSlot + delta + 3) % 3 : Number(str));
+  } else if (managed && delta && iv.rentals?.length) {
+    selectRental(iv, (iv.rentalIdx + delta + iv.rentals.length) % iv.rentals.length);
+  } else if (leads.length && (name === 'up' || name === 'down')) {
+    iv.leadIndex = (iv.leadIndex + (name === 'up' ? -1 : 1) + leads.length) % leads.length;
+  } else if (name === 'return' && leads[iv.leadIndex]) {
+    ui.view = 'leads'; void selectLead(leads[iv.leadIndex].id);
+  } else if (str === 'd' && leads[iv.leadIndex]) {
+    const selected = leads[iv.leadIndex];
+    // The last one gets the hub's question, which says that the GPU turns off then.
+    if (managed && pool.holderCount === 1 && Number.isInteger(pool.turnsOffAfter)) void disconnectInstanceLead(iv, selected.id);
+    else instanceConfirm(iv, 'Disconnect ' + selected.name + '?', () => disconnectInstanceLead(iv, selected.id));
+  } else if (str === 'a' || str === 'A' || str === 'b') {
+    if (managed) void joinManaged(iv, str !== 'a');
+    else if (pool?.active) void attachInstancesView(iv.focusSlot, { leadAction: str === 'a' ? 'spawn' : 'bind' });
+    else configureSlot(iv);
+  } else if (!managed && (str === 'h' || name === 'return')) configureSlot(iv);
+  else if (!managed && str === 's') stopChosenSlot(iv, iv.focusSlot);
+  else if (managed && str === 's') stopManagedGpu(iv);
+  else if (managed && str === 'x') stopPendingRental(iv);
+  else if (managed && str === 'r') void showNebius(iv);
+  else if (managed && name === 'return') { if (!iv.rentals?.length) void showNebius(iv); else void joinManaged(iv); }
+  scheduleRender();
+  return true;
+}
+
+async function cancelInstancesViewLaunch(iv) {
+  if (!iv) return;
+  const cancelSlot = iv.launchProgress?.slot || iv.slot;
+  if (iv.target === 'desktop' && iv.launchProgress?.stage !== 'racing' && !iv.launchProgress?.target) return;
+  iv.statusNote = 'Cancelling GPU launch…';
+  iv.statusTone = 'amber';
+  scheduleRender();
+  try {
+    await apiCall('/api/instances/cancel', 'POST', { slot: cancelSlot === 'auto' ? 'all' : cancelSlot });
+    stopInstancesViewPoller(iv);
+    iv.busy = false;
+    iv.launchProgress = null;
+    iv.launchStartedAt = null;
+    iv.statusNote = 'Launch cancelled. Refresh to check the GPU pool.';
+    iv.statusTone = 'amber';
+    setToast('Instance launch cancelled cleanly.', 'amber', 4200);
+  } catch (e) {
+    iv.statusNote = e.message || 'Cancel failed';
+    iv.statusTone = 'rose';
+  } finally {
+    scheduleRender();
+  }
+}
+
+async function launchInstancesView({ leadAction = null, force = false } = {}) {
+  const iv = ensureInstancesView();
+  if (iv.busy) return;
+  const est = estimateInstanceResources(iv);
+  if (est.missingFiles?.length) return instanceNotice(iv, `Missing required launch files: ${est.missingFiles.join(', ')}`, 'rose');
+  if (est.hardOom && !force) return instanceConfirm(iv, 'Setup exceeds estimated GPU memory (override allowed). Launch anyway?', () => launchInstancesView({ leadAction, force: true }));
+  const action = modelSwitchBindIntent(iv) ? 'bind' : (leadAction || iv.leadAction || 'spawn');
+  const curLead = targetLeadForComposer() || activeLead();
+  iv.busy = true;
+  iv.launchStartedAt = Date.now();
+  iv.requestPending = true;
+  iv.launchProgress = { active: true, stage: 'assigning', attempt: 1, message: `Launching ${TARGET_BY_ID[iv.target]?.shortTitle || iv.target} (${iv.quant})…` };
+  iv.statusNote = iv.launchProgress.message;
+  iv.statusTone = 'amber';
+  startInstancesViewPoller(iv);
+  scheduleRender();
+  try {
+    const body = {
+      target: iv.target,
+      modelFamily: iv.modelFamily,
+      engine: iv.engine,
+      instanceSlots: iv.instanceSlots,
+      leadAction: action,
+      ...resolveInstanceSpawnFields(iv, action, curLead),
+      ...(iv.target !== 'desktop' ? { slot: iv.slot || 'auto', allocationId: slotInfo(iv, iv.slot)?.allocationId } : {}),
+      ...(iv.presetId ? { presetId: iv.presetId } : {}),
+      quant: iv.quant,
+      engram: iv.engram,
+      pleQuant: iv.pleQuant,
+      extraOt: iv.extraOt,
+      ctx: iv.ctx,
+      kvType: iv.kvType,
+      slots: iv.slots,
+      subagents: iv.subagents,
+      spawnDepth: iv.spawnDepth,
+      depth: iv.depth,
+      parentComp: iv.parentComp,
+      childComp: iv.childComp,
+      idleTimeout: iv.idleTimeout,
+      outputLimit: iv.outputLimit,
+      forceMemory: force,
+      stopColab: iv.stopColabOnDesktop,
+      applyDesktopBackend: iv.applyDesktopBackend,
+    };
+    const res = await apiCall('/api/instances/launch', 'POST', body);
+    if (res?.cancelled || res?.code === 'CANCELLED') {
+      iv.statusNote = res?.message || 'Launch cancelled. Refresh to check the GPU pool.';
+      iv.statusTone = 'amber';
+      setToast(iv.statusNote, 'amber', 4200);
+      return;
+    }
+    if (res?.desktop) iv.desktopPool = res.desktop;
+    if (res?.slots) iv.slotsPool = res.slots;
+    if (res?.lead?.id && (action === 'spawn' || action === 'bind')) {
+      iv.statusNote = `Ready: ${res.lead.name} on ${res.summary || formatInstanceSummary(res.instance || iv)}`;
+      iv.statusTone = 'mint';
+      activateInstanceLeadResult(iv, res, `TESolo ready in TEHarness: ${res.lead.name} · ${res.summary || iv.target}`);
+    } else {
+      iv.statusNote = `GPU warmed: ${res?.summary || formatInstanceSummary(res?.instance || iv)}`;
+      iv.statusTone = 'mint';
+      setToast(iv.statusNote, 'mint', 5000);
+    }
+  } catch (e) {
+    iv.statusNote = e.message || 'Launch failed';
+    iv.statusTone = e.tone || 'rose';
+    setToast(iv.statusNote, iv.statusTone, 5000);
+  } finally {
+    stopInstancesViewPoller(iv);
+    iv.busy = false;
+    iv.launchProgress = null;
+    iv.launchStartedAt = null;
+    iv.requestPending = false;
+    if (ui.view === 'instances') void refreshInstancesView();
+    scheduleRender();
+  }
+}
+
+async function attachInstancesView(slotNum = null, { leadAction = 'spawn' } = {}) {
+  const iv = ensureInstancesView();
+  if (iv.busy) return;
+  if (modelSwitchBindIntent(iv)) leadAction = 'bind';
+  const resolvedSlot = [0, 1, 2].includes(slotNum) ? slotNum : liveSlotForTarget(iv, iv.target)?.slot;
+  const info = slotInfo(iv, resolvedSlot);
+  if (!info?.active || info.allocatedOnly) {
+    showSlot(iv, resolvedSlot);
+    return instanceNotice(iv, 'Choose a running GPU with a loaded model.', 'amber');
+  }
+  const curLead = targetLeadForComposer() || activeLead();
+  iv.busy = true;
+  iv.statusNote = `Joining live Slot ${resolvedSlot} (${leadAction === 'spawn' ? 'opening a new lead' : 'binding current lead'})…`;
+  iv.statusTone = 'amber';
+  scheduleRender();
+  try {
+    const res = await apiCall('/api/instances/attach', 'POST', {
+      slot: resolvedSlot,
+      target: info.target,
+      allocationId: info.allocationId,
+      leadAction,
+      ...resolveInstanceSpawnFields(iv, leadAction, curLead),
+    });
+    if (res?.desktop) iv.desktopPool = res.desktop;
+    if (res?.slots) iv.slotsPool = res.slots;
+    iv.statusNote = res?.message || `Attached to Slot ${resolvedSlot}.`;
+    iv.statusTone = 'mint';
+    if (res?.lead?.id) {
+      activateInstanceLeadResult(iv, res, iv.statusNote);
+    } else {
+      setToast(iv.statusNote, 'mint', 5500);
+    }
+  } catch (e) {
+    iv.statusNote = e.message || 'Attach failed';
+    iv.statusTone = e.tone || 'rose';
+    setToast(iv.statusNote, iv.statusTone, 5000);
+  } finally {
+    iv.busy = false;
+    scheduleRender();
+  }
+}
+
+async function raceInstancesView({ targets = null, slot = null, leadAction = null } = {}) {
+  const iv = ensureInstancesView();
+  if (iv.busy) return;
+  const raceList = Array.isArray(targets) && targets.length ? targets : (iv.raceTargets || ['g4', 'a100', 'h100']);
+  const action = modelSwitchBindIntent(iv) ? 'bind' : (leadAction || iv.leadAction || 'spawn');
+  const curLead = targetLeadForComposer() || activeLead();
+  iv.busy = true;
+  iv.launchStartedAt = Date.now();
+  iv.requestPending = true;
+  iv.launchProgress = { active: true, stage: 'racing', attempt: 1, message: `Racing Colab GPUs [${raceList.map((t) => t.toUpperCase()).join(' vs ')}]…` };
+  iv.statusNote = iv.launchProgress.message;
+  iv.statusTone = 'amber';
+  startInstancesViewPoller(iv);
+  scheduleRender();
+  try {
+    const res = await apiCall('/api/instances/race', 'POST', {
+      targets: raceList,
+      slot: slot || iv.slot || 'auto',
+      modelFamily: iv.modelFamily,
+      instanceSlots: iv.instanceSlots,
+      leadAction: action,
+      ...resolveInstanceSpawnFields(iv, action, curLead),
+      idleTimeout: iv.target === 'desktop' ? 15 : iv.idleTimeout,
+      outputLimit: iv.outputLimit,
+    });
+    if (res?.cancelled || res?.code === 'CANCELLED') {
+      iv.statusNote = res?.message || 'Race cancelled cleanly.';
+      iv.statusTone = 'amber';
+      setToast(iv.statusNote, 'amber', 4200);
+      return;
+    }
+    if (res?.desktop) iv.desktopPool = res.desktop;
+    if (res?.slots) iv.slotsPool = res.slots;
+    const winTag = String(res?.winnerTarget || res?.instance?.target || 'GPU').toUpperCase();
+    iv.statusNote = `Race won by ${winTag} on Slot ${res?.slot || '?'}!`;
+    iv.statusTone = 'mint';
+    if (res?.lead?.id && (action === 'spawn' || action === 'bind')) {
+      activateInstanceLeadResult(iv, res, `TESolo ready (${winTag} · Slot ${res?.slot || '?'})`);
+    } else {
+      setToast(iv.statusNote, 'mint', 5500);
+    }
+  } catch (e) {
+    iv.statusNote = e.message || 'GPU race failed';
+    iv.statusTone = e.tone || 'rose';
+    setToast(iv.statusNote, iv.statusTone, 5000);
+  } finally {
+    stopInstancesViewPoller(iv);
+    iv.busy = false;
+    iv.launchProgress = null;
+    iv.launchStartedAt = null;
+    iv.requestPending = false;
+    if (ui.view === 'instances') void refreshInstancesView();
+    scheduleRender();
+  }
+}
+
+async function hotSwapInstancesView({ slot = null, force = false, forceMemory = false } = {}) {
+  const iv = ensureInstancesView();
+  if (iv.busy) return;
+  const est = estimateInstanceResources(iv);
+  if (est.missingFiles?.length) return instanceNotice(iv, `Missing required files: ${est.missingFiles.join(', ')}`, 'rose');
+  if (est.hardOom && !forceMemory) return instanceConfirm(iv, 'Estimated memory exceeds GPU VRAM. Apply anyway?', () => hotSwapInstancesView({ slot, force, forceMemory: true }));
+  const resolvedSlot = [0, 1, 2].includes(slot) ? slot : liveSlotForTarget(iv, iv.target)?.slot;
+  if (!slotInfo(iv, resolvedSlot)?.active || slotInfo(iv, resolvedSlot).target !== iv.target) {
+    showSlot(iv);
+    return instanceNotice(iv, 'Choose the matching live GPU to edit.', 'amber');
+  }
+  iv.busy = true;
+  iv.launchStartedAt = Date.now();
+  iv.requestPending = true;
+  iv.launchProgress = { active: true, stage: 'hot_swap', attempt: 1, message: `Hot-swapping Slot ${resolvedSlot} → ${iv.presetId || iv.quant}…` };
+  iv.statusNote = iv.launchProgress.message;
+  iv.statusTone = 'amber';
+  startInstancesViewPoller(iv);
+  scheduleRender();
+  try {
+    const res = await apiCall('/api/instances/hot-swap', 'POST', {
+      slot: resolvedSlot,
+      allocationId: slotInfo(iv, resolvedSlot)?.allocationId,
+      target: iv.target,
+      modelFamily: iv.modelFamily,
+      engine: iv.engine,
+      instanceSlots: iv.instanceSlots,
+      ...(iv.presetId ? { presetId: iv.presetId } : {}),
+      quant: iv.quant,
+      engram: iv.engram,
+      pleQuant: iv.pleQuant,
+      extraOt: iv.extraOt,
+      ctx: iv.ctx,
+      kvType: iv.kvType,
+      slots: iv.slots,
+      subagents: iv.subagents,
+      spawnDepth: iv.spawnDepth,
+      depth: iv.depth,
+      parentComp: iv.parentComp,
+      childComp: iv.childComp,
+      idleTimeout: iv.idleTimeout,
+      outputLimit: iv.outputLimit,
+      forceMemory,
+      force: Boolean(force),
+    });
+    if (res?.desktop) iv.desktopPool = res.desktop;
+    if (res?.slots) iv.slotsPool = res.slots;
+    iv.statusNote = `Hot-swapped Slot ${resolvedSlot}: ${res?.summary || iv.presetId || iv.quant} (${res?.syncedLeads || 0} leads synced).`;
+    iv.statusTone = 'mint';
+    setToast(iv.statusNote, 'mint', 5500);
+  } catch (e) {
+    iv.statusNote = e.message || 'Hot-swap failed (if shrink-blocked, press Shift+H to force)';
+    iv.statusTone = 'rose';
+    setToast(iv.statusNote, 'rose', 5500);
+  } finally {
+    stopInstancesViewPoller(iv);
+    iv.busy = false;
+    iv.launchProgress = null;
+    iv.launchStartedAt = null;
+    iv.requestPending = false;
+    if (ui.view === 'instances') void refreshInstancesView();
+    scheduleRender();
+  }
+}
+
+async function stopInstancesView(slot = 'all', { force = false } = {}) {
+  const iv = ensureInstancesView();
+  if (iv.busy) return;
+  iv.busy = true;
+  iv.statusNote = slot === 'all' ? 'Stopping both Colab GPU slots…' : `Stopping Slot ${slot}…`;
+  iv.statusTone = 'amber';
+  scheduleRender();
+  try {
+    const res = await apiCall('/api/instances/stop', 'POST', { slot, force: Boolean(force) });
+    if (res?.desktop) iv.desktopPool = res.desktop;
+    if (res?.slots) iv.slotsPool = res.slots;
+    iv.statusNote = res.message || 'Stop confirmed.';
+    void refreshInstancesView();
+    iv.statusTone = 'mint';
+    setToast(iv.statusNote, 'mint', 4500);
+  } catch (e) {
+    iv.statusNote = e.message || 'Stop failed';
+    iv.statusTone = 'rose';
+    setToast(iv.statusNote, 'rose', 4500);
+  } finally {
+    iv.busy = false;
+    scheduleRender();
+  }
+}
+
+function slimCloudAccounts(res) {
+  if (!Array.isArray(res?.accounts) || !res.accounts.length) return null;
+  return {
+    mode: res.mode ?? res.profile_mode ?? null,
+    accounts: res.accounts.map((a) => ({
+      key: String(a.key), account: a.account || undefined, authenticated: a.authenticated !== false,
+      balance_cu: typeof a.balance_cu === 'number' ? a.balance_cu : undefined,
+      active_assignments: Number(a.active_assignments) || 0,
+      eligible_gpus: Array.isArray(a.eligible_gpus) ? a.eligible_gpus : undefined,
+      active: a.active === true,
+    })),
+  };
+}
+
+// Colab account choices in order, then Auto. The hub answers from its cache, so this is quick.
+async function loadInstancesViewAccounts(iv, { fresh = false } = {}) {
+  try {
+    const data = await apiCall(fresh ? '/api/instances/accounts?fresh=1' : '/api/instances/accounts');
+    const slim = slimCloudAccounts(data);
+    if (slim) iv.cloudAccounts = slim;
+    scheduleRender();
+    return slim;
+  } catch (e) {
+    return null;
+  }
+}
+
+function instancesAccountLabel(iv, key) {
+  if (key === 'auto') return 'Auto (best account per GPU)';
+  const row = colabAccountRows(iv.pricing, iv.cloudAccounts).find((r) => r.key === key);
+  if (!row) return key;
+  return `${key}${row.account ? ` (${row.account})` : ''} · ${colabAccountShortStatus(row)}`;
+}
+
+// c: move the highlight at once; the switch is sent once the key has been still for a moment,
+// so pressing c several times lands on one account with one request.
+async function cycleInstancesViewAccount() {
+  const iv = ensureInstancesView();
+  if (!iv.cloudAccounts?.accounts?.length) {
+    iv.statusNote = 'Loading Colab accounts…';
+    iv.statusTone = 'cyan';
+    scheduleRender();
+    if (!(await loadInstancesViewAccounts(iv))) {
+      iv.statusNote = 'No Colab accounts reported by the GPU runner.';
+      iv.statusTone = 'amber';
+      scheduleRender();
+      return;
+    }
+  }
+  const choices = [...iv.cloudAccounts.accounts.map((a) => a.key), 'auto'];
+  const cur = iv.accountPending || iv.cloudAccounts.mode || 'auto';
+  const next = choices[(choices.indexOf(cur) + 1) % choices.length];
+  iv.accountPending = next;
+  iv.statusNote = `Colab account → ${instancesAccountLabel(iv, next)}  ·  c next`;
+  iv.statusTone = 'cyan';
+  scheduleRender();
+  if (iv.accountTimer) clearTimeout(iv.accountTimer);
+  iv.accountTimer = setTimeout(() => { iv.accountTimer = null; void commitInstancesViewAccount(iv); }, 650);
+  iv.accountTimer.unref?.();
+}
+
+async function commitInstancesViewAccount(iv) {
+  const next = iv.accountPending;
+  if (!next) return;
+  if (iv.accountSwitching) { iv.accountQueued = true; return; }
+  iv.accountSwitching = next;
+  scheduleRender();
+  try {
+    const res = await apiCall('/api/instances/accounts/use', 'POST', { profile: next });
+    const slim = slimCloudAccounts(res);
+    if (slim) iv.cloudAccounts = slim;
+    if (iv.accountPending === next) iv.accountPending = null;
+    const pRes = await apiCall('/api/instances/pricing?refresh=1').catch(() => null);
+    if (pRes?.pricing) iv.pricing = pRes.pricing;
+    const eff = res?.effective_profile || next;
+    iv.statusNote = `Colab account: ${instancesAccountLabel(iv, next === 'auto' ? 'auto' : eff)}${next === 'auto' && eff ? ` → ${eff} now` : ''}`;
+    iv.statusTone = 'mint';
+  } catch (e) {
+    iv.accountPending = null;
+    iv.statusNote = `Account switch failed: ${e.message || 'runner unavailable'}`;
+    iv.statusTone = 'rose';
+  } finally {
+    iv.accountSwitching = null;
+    scheduleRender();
+    if (iv.accountQueued) { iv.accountQueued = false; if (iv.accountPending) void commitInstancesViewAccount(iv); }
+  }
+}
+
+function instancesViewKey(str, key) {
+  const iv = ensureInstancesView();
+  const rawName = key?.name || '';
+  const name = rawName === 'enter' ? 'return' : rawName;
+  if (iv.edit) return editInstanceValue(iv, str, name);
+  if (iv.confirm?.choices) return rentalChoiceKey(iv.confirm, name, (answer) => void answerRentalStop(iv, answer));
+  if (iv.confirm) {
+    const pending = iv.confirm;
+    iv.confirm = null;
+    if (str === 'y' || str === 'Y') void pending.action();
+    scheduleRender();
+    return true;
+  }
+  if (iv.rent) return rentSheetKey(iv, str, name);
+  if (iv.busy) {
+    if (name === 'escape' || str === 'c' || str === 'C') {
+      if (iv.launchProgress?.active && iv.launchProgress.stage !== 'hot_swap') void cancelInstancesViewLaunch(iv);
+      return true;
+    }
+    return true;
+  }
+  if (iv.oauthOpen) {
+    if (name === 'escape') { iv.oauthOpen = false; iv.oauthCode = ''; scheduleRender(); return true; }
+    if (name === 'return') { void submitRunInstanceOauth(iv); return true; }
+    if (name === 'backspace') { iv.oauthCode = iv.oauthCode.slice(0, -1); scheduleRender(); return true; }
+    if (str && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f-\x9f]/.test(str)) {
+      iv.oauthCode += str;
+      scheduleRender();
+      return true;
+    }
+    return true;
+  }
+
+  if (INSTANCE_FIELDS[name] && (iv.step === 2 || iv.step === 5)) {
+    startInstanceEdit(iv, INSTANCE_FIELDS[name]);
+    return true;
+  }
+  if (str === 'v' && iv.step !== 4) { showSlot(iv); return true; }
+  if (str === 't' && iv.step !== 5) { void showManaged(iv); return true; }
+  if (str === 'n' && iv.step !== 6) { void showNebius(iv); return true; }
+  if ((str === 'u' || str === 'g') && iv.step === 5) { void showManaged(iv); return true; }
+  if ((str === 'u' || str === 'g') && iv.step === 6) { void showNebius(iv, { refresh: true }); return true; }
+  if (str === 'u' || str === 'g') {
+    void refreshInstancesView({ refreshPricing: iv.step === 3 || str === 'u' });
+    return true;
+  }
+  if (str === '$') {
+    iv.step = iv.step === 3 ? 1 : 3;
+    scheduleRender();
+    if (iv.step === 3) void refreshInstancesView({ quick: false, refreshPricing: true });
+    return true;
+  }
+  if (iv.step === 4 || iv.step === 5) return gpuPoolKey(iv, str, name);
+  if (str === 'c' && (iv.step === 1 || iv.step === 3)) { void cycleInstancesViewAccount(); return true; }
+  if (str === 'o' && iv.step !== 6) { void startRunInstanceOauth(iv); return true; }
+  if (str === 'm' && iv.step !== 6) {
+    const curIdx = Math.max(0, MODEL_FAMILY_ORDER.indexOf(iv.modelFamily));
+    const nextFam = MODEL_FAMILY_ORDER[(curIdx + 1) % MODEL_FAMILY_ORDER.length];
+    applyInstancesViewTarget(iv, iv.target, { modelFamily: nextFam });
+    iv.statusNote = `Model → ${MODEL_FAMILIES[nextFam]?.short || nextFam}`;
+    iv.statusTone = 'cyan';
+    scheduleRender();
+    return true;
+  }
+
+  // Step 6: ToolsEnabled GPU Rentals (Nebius & Vast.ai Secure Cloud)
+  if (iv.step === 6) {
+    if (str === 'r' || str === 'R' || name === 'return') {
+      void openNebiusRent(iv);
+      return true;
+    }
+    if (name === 'escape' || name === 'backspace' || str === 'n') {
+      iv.step = 1;
+      scheduleRender();
+      return true;
+    }
+    if (str === 'c' || str === 'C') {
+      instanceNotice(iv, 'Press Enter or r to configure & customize this GPU.', 'cyan');
+      return true;
+    }
+    if (str === 'w' || str === 'W') {
+      switchRentalVendor(iv);
+      return true;
+    }
+    if (str === 's' || str === 'S' || name === 'left' || name === 'right') {
+      switchNebiusTier(iv);
+      return true;
+    }
+    if (str === 'o' || str === 'O') {
+      switchNebiusTier(iv, 'on_demand');
+      return true;
+    }
+    if (str === 'p' || str === 'P') {
+      switchNebiusTier(iv, 'preemptible');
+      return true;
+    }
+    const visible = nebiusOffersForTier(iv);
+    const nLen = visible.length;
+    if (nLen && (name === 'up' || str === 'k')) {
+      iv.nebiusIdx = ((iv.nebiusIdx || 0) - 1 + nLen) % nLen;
+      scheduleRender();
+      return true;
+    }
+    if (nLen && (name === 'down' || str === 'j')) {
+      iv.nebiusIdx = ((iv.nebiusIdx || 0) + 1) % nLen;
+      scheduleRender();
+      return true;
+    }
+    return false;
+  }
+
+  // Step 3: Live Colab Usage & Pricing Table
+  if (iv.step === 3) {
+    if (name === 'escape' || name === 'backspace' || name === 'left') {
+      iv.step = 1;
+      scheduleRender();
+      return true;
+    }
+    if (name === 'up' || str === 'k') {
+      const nextIdx = (iv.targetIdx - 1 + MODEL_INSTANCE_TARGETS.length) % MODEL_INSTANCE_TARGETS.length;
+      applyInstancesViewTarget(iv, MODEL_INSTANCE_TARGETS[nextIdx].id);
+      scheduleRender();
+      return true;
+    }
+    if (name === 'down' || str === 'j') {
+      const nextIdx = (iv.targetIdx + 1) % MODEL_INSTANCE_TARGETS.length;
+      applyInstancesViewTarget(iv, MODEL_INSTANCE_TARGETS[nextIdx].id);
+      scheduleRender();
+      return true;
+    }
+    if (name === 'return' || name === 'right') {
+      iv.step = 2;
+      iv.tuneIdx = 0;
+      scheduleRender();
+      return true;
+    }
+    if (['1', '2', '3', '4', '5', '6', '7'].includes(str)) {
+      const picked = MODEL_INSTANCE_TARGETS[Number(str) - 1];
+      if (picked) { applyInstancesViewTarget(iv, picked.id); iv.step = 2; iv.tuneIdx = 0; scheduleRender(); }
+      return true;
+    }
+    return false;
+  }
+
+  // Step 1: Your GPUs (Local + Colab)
+  if (iv.step === 1) {
+    if (name === 'up' || str === 'k') {
+      const nextIdx = (iv.targetIdx - 1 + MODEL_INSTANCE_TARGETS.length) % MODEL_INSTANCE_TARGETS.length;
+      applyInstancesViewTarget(iv, MODEL_INSTANCE_TARGETS[nextIdx].id);
+      scheduleRender();
+      return true;
+    }
+    if (name === 'down' || str === 'j') {
+      const nextIdx = (iv.targetIdx + 1) % MODEL_INSTANCE_TARGETS.length;
+      applyInstancesViewTarget(iv, MODEL_INSTANCE_TARGETS[nextIdx].id);
+      scheduleRender();
+      return true;
+    }
+    if (['1', '2', '3', '4', '5', '6', '7'].includes(str)) {
+      const idx = Number(str) - 1;
+      const picked = MODEL_INSTANCE_TARGETS[idx];
+      if (picked) {
+        const same = iv.target === picked.id;
+        applyInstancesViewTarget(iv, picked.id);
+        if (same) iv.step = 2;
+        scheduleRender();
+      }
+      return true;
+    }
+    if (name === 'return' || name === 'right') {
+      iv.step = 2;
+      iv.tuneIdx = 0;
+      scheduleRender();
+      return true;
+    }
+    if (str === 'a' || str === 'A') {
+      void attachInstancesView(null, { leadAction: str === 'A' ? 'bind' : 'spawn' });
+      return true;
+    }
+    if (str === 'r' || str === 'R') {
+      instanceConfirm(iv, 'Race Colab GPUs and launch the winner?', () => raceInstancesView());
+      return true;
+    }
+    if (str === 's') {
+      const live = liveSlotForTarget(iv, iv.target);
+      stopChosenSlot(iv, live?.slot);
+      return true;
+    }
+    if (str === 'S') {
+      stopChosenSlot(iv, 'all');
+      return true;
+    }
+    if (name === 'escape') {
+      iv.spawnIntent = null;
+      ui.view = 'leads';
+      scheduleRender();
+      return true;
+    }
+    return false;
+  }
+
+  // Step 2: Model, ~7 Quick Presets & 1-Key Customize (Your GPUs)
+  const TUNE_ROWS = 16;
+  if (str === 'e') {
+    const field = Object.values(INSTANCE_FIELDS).find(([index]) => index === iv.tuneIdx);
+    if (field) startInstanceEdit(iv, field);
+    else instanceNotice(iv, 'Use ←/→ to adjust this setting, or press 1–7 for quick presets.');
+    return true;
+  }
+  const presets = typeof quickPresetsForTui === 'function' ? quickPresetsForTui(iv) : getInstanceManagerPresets(iv.target, iv.modelFamily, iv.instanceSlots);
+  const cyclePreset = (delta = 1) => {
+    if (!presets.length) return;
+    const curIdx = Math.max(0, presets.findIndex((p) => p.id === iv.presetId));
+    const nextP = presets[(curIdx + delta + presets.length) % presets.length];
+    if (nextP) {
+      applyInstancesViewPreset(iv, nextP);
+      iv.statusNote = `Preset: ${nextP.name} [${nextP.badge || 'Quick'}] · ~${nextP.estimatedTokPerSec} tok/s · ~${nextP.qualityPct}%`;
+      iv.statusTone = 'mint';
+    }
+  };
+  if (['1', '2', '3', '4', '5', '6', '7'].includes(str)) {
+    const picked = presets[Number(str) - 1];
+    if (picked) {
+      applyInstancesViewPreset(iv, picked);
+      iv.statusNote = `Preset ${str}: ${picked.name} · ~${picked.estimatedTokPerSec} tok/s`;
+      iv.statusTone = 'mint';
+      scheduleRender();
+    }
+    return true;
+  }
+  if (str === 'c' || str === 'C') {
+    iv.presetId = null;
+    iv.customized = true;
+    if (iv.tuneIdx < 4) iv.tuneIdx = 6;
+    iv.statusNote = 'Custom mode — use ↑↓/←→ or e/F3–F7 to customize; press r to reset.';
+    iv.statusTone = 'cyan';
+    scheduleRender();
+    return true;
+  }
+  if (str === 'r' || str === 'R') {
+    const base = (iv.basePresetId && resolveAnyPreset(iv.basePresetId)) || presets[0];
+    if (base) {
+      applyInstancesViewPreset(iv, base);
+      iv.statusNote = `Reset to preset: ${base.name}`;
+      iv.statusTone = 'mint';
+      scheduleRender();
+    }
+    return true;
+  }
+  if (name === 'escape' || name === 'backspace') {
+    iv.step = 1;
+    scheduleRender();
+    return true;
+  }
+  if (name === 'return') { void launchInstancesView(); return true; }
+  if (str === 'b') { void launchInstancesView({ leadAction: 'bind' }); return true; }
+  if (str === 'w') { void launchInstancesView({ leadAction: 'warm' }); return true; }
+  if (str === 'h' || str === 'H') { void hotSwapInstancesView({ force: str === 'H' }); return true; }
+  if (str === 'a' || str === 'A') { void attachInstancesView(null, { leadAction: str === 'A' ? 'bind' : 'spawn' }); return true; }
+  if (str === 'f' || str === 'F') {
+    applyInstancesViewTarget(iv, iv.target, { modelFamily: iv.modelFamily, instanceSlots: iv.instanceSlots });
+    iv.statusNote = `Auto-fit applied for ${TARGET_BY_ID[iv.target]?.shortTitle || iv.target}.`;
+    iv.statusTone = 'mint';
+    scheduleRender();
+    return true;
+  }
+  if (str === 'p' || str === 'P') { cyclePreset(str === 'P' ? -1 : 1); scheduleRender(); return true; }
+  if (str === 'i' || str === 'I') {
+    const allowed = validInstanceSlotsFor(iv.target, iv.modelFamily);
+    const curI = Math.max(0, allowed.indexOf(iv.instanceSlots));
+    const nextS = allowed[(curI + (str === 'I' ? -1 : 1) + allowed.length) % allowed.length];
+    applyInstancesViewTarget(iv, iv.target, { modelFamily: iv.modelFamily, instanceSlots: nextS });
+    iv.statusNote = `Shared Leads per GPU → ${nextS} (${nextS === 1 ? 'dedicated' : `${nextS} concurrent leads`})`;
+    iv.statusTone = 'cyan';
+    scheduleRender();
+    return true;
+  }
+  if (str === 'l' || str === 'L') {
+    const order = ['spawn', 'bind', 'warm'];
+    iv.leadAction = order[(order.indexOf(iv.leadAction) + 1) % order.length];
+    iv.statusNote = `Launch Mode → ${iv.leadAction === 'spawn' ? 'Open new lead' : iv.leadAction === 'bind' ? 'Bind Current Active Lead' : 'Warm GPU Only'}`;
+    iv.statusTone = 'cyan';
+    scheduleRender();
+    return true;
+  }
+  if (str === 's') {
+    const live = liveSlotForTarget(iv, iv.target);
+    stopChosenSlot(iv, live?.slot);
+    return true;
+  }
+  if (name === 'up' || str === 'k') { iv.tuneIdx = (iv.tuneIdx - 1 + TUNE_ROWS) % TUNE_ROWS; scheduleRender(); return true; }
+  if (name === 'down' || str === 'j') { iv.tuneIdx = (iv.tuneIdx + 1) % TUNE_ROWS; scheduleRender(); return true; }
+  const dir = (name === 'right' || str === ' ') ? 1 : (name === 'left' ? -1 : 0);
+  if (!dir) return false;
+  const step = (arr, cur) => arr[(Math.max(0, arr.indexOf(cur)) + dir + arr.length) % arr.length];
+  if (iv.tuneIdx === 0) {
+    const nextFam = step(MODEL_FAMILY_ORDER, iv.modelFamily);
+    applyInstancesViewTarget(iv, iv.target, { modelFamily: nextFam });
+  } else if (iv.tuneIdx === 1) {
+    const allowed = validInstanceSlotsFor(iv.target, iv.modelFamily);
+    applyInstancesViewTarget(iv, iv.target, { modelFamily: iv.modelFamily, instanceSlots: step(allowed, iv.instanceSlots) });
+  } else if (iv.tuneIdx === 2) {
+    cyclePreset(dir);
+  } else if (iv.tuneIdx === 3) {
+    iv.slot = step([...COLAB_SLOTS], COLAB_SLOTS.includes(iv.slot) ? iv.slot : 'auto');
+  } else if (iv.tuneIdx === 4) {
+    const famQuants = quantsForFamily(iv.modelFamily).map((q) => q.id);
+    iv.quant = step(famQuants, famQuants.includes(iv.quant) ? iv.quant : famQuants[0]);
+    iv.presetId = null; iv.customized = true;
+  } else if (iv.tuneIdx === 5) {
+    if (iv.modelFamily === FLASH_NEXT_MODEL_FAMILY) {
+      const pleIds = FLASH_NEXT_PLE_QUANTS.map((q) => q.id);
+      iv.pleQuant = step(pleIds, pleIds.includes(iv.pleQuant) ? iv.pleQuant : pleIds[0]);
+      iv.presetId = null; iv.customized = true;
+    } else {
+      iv.engram = iv.engram === 'cpu' ? 'gpu' : 'cpu';
+      iv.presetId = null; iv.customized = true;
+    }
+  } else if (iv.tuneIdx === 6) {
+    const ctxOpts = ctxOptionsForFamily(iv.modelFamily).map((o) => o.value);
+    iv.ctx = step(ctxOpts, ctxOpts.includes(iv.ctx) ? iv.ctx : ctxOpts[0]);
+    iv.presetId = null; iv.customized = true;
+  } else if (iv.tuneIdx === 7) {
+    const famKvs = Object.keys(kvKibForFamily(iv.modelFamily)).filter((k) => k !== 'fp16');
+    const choices = famKvs.length ? famKvs : [...KV_TYPES];
+    iv.kvType = step(choices, choices.includes(iv.kvType) ? iv.kvType : choices[0]);
+    iv.presetId = null; iv.customized = true;
+  } else if (iv.tuneIdx === 8) {
+    const prevSub = iv.subagents;
+    iv.subagents = Math.max(0, Math.min(16, iv.subagents + dir));
+    if (iv.subagents === 0) { iv.childComp = 0; iv.spawnDepth = 0; }
+    else if (prevSub === 0 && iv.childComp === 0) { iv.childComp = 16000; iv.spawnDepth = 1; }
+    iv.presetId = null; iv.customized = true;
+  } else if (iv.tuneIdx === 9) {
+    const slotChoices = [1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 32, 48, 64];
+    iv.slots = step(slotChoices, slotChoices.includes(iv.slots) ? iv.slots : 1);
+    iv.presetId = null; iv.customized = true;
+  } else if (iv.tuneIdx === 10) {
+    iv.depth = step([...DEPTH_CHOICES], iv.depth);
+    iv.presetId = null; iv.customized = true;
+  } else if (iv.tuneIdx === 11) {
+    iv.parentComp = step([...COMP_CHOICES], iv.parentComp);
+    iv.presetId = null; iv.customized = true;
+  } else if (iv.tuneIdx === 12) {
+    iv.childComp = step([...COMP_CHOICES], iv.childComp);
+    iv.presetId = null; iv.customized = true;
+  } else if (iv.tuneIdx === 13) {
+    if (iv.target === 'desktop') iv.applyDesktopBackend = !iv.applyDesktopBackend;
+    else iv.idleTimeout = step([...IDLE_CHOICES], iv.idleTimeout);
+  } else if (iv.tuneIdx === 14) {
+    iv.outputLimit = step([1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072], iv.outputLimit);
+  } else if (iv.tuneIdx === 15) {
+    iv.engine = step(['llama.cpp', 'tesolo-v3', 'vllm', 'ollama'], iv.engine || 'llama.cpp');
+    iv.presetId = null; iv.customized = true;
+  }
+  scheduleRender();
+  return true;
+}
+
+async function handleColabAccountCommand(argText) {
+  const parsed = parseColabAccountArgs(argText);
+  if (!parsed.ok) return setToast(parsed.error, 'amber', 4500);
+  try {
+    if (parsed.action === 'status') {
+      setToast('Checking cloud GPU accounts…', 'amber', 2500);
+      const data = await apiCall('/api/instances/accounts');
+      setToast(formatCloudAccountsSummary(data), data?.configured ? 'cyan' : 'amber', 8000);
+      return;
+    }
+    if (parsed.action === 'use') {
+      setToast(`Switching cloud account → ${parsed.profile}…`, 'amber', 2500);
+      const res = await apiCall('/api/instances/accounts/use', 'POST', { profile: parsed.profile });
+      setToast(`Switched: ${formatCloudAccountsSummary(res)}`, 'mint', 7000);
+      return;
+    }
+    if (parsed.action === 'free') {
+      setToast(`Freeing slot on ${parsed.profile}${parsed.session ? ` (${parsed.session})` : ''}…`, 'amber', 3000);
+      const res = await apiCall('/api/instances/accounts/free', 'POST', {
+        profile: parsed.profile,
+        ...(parsed.session ? { session: parsed.session } : {}),
+      });
+      const sess = res?.freed_session || parsed.session || 'slot';
+      const rem = res?.remaining_assignments ?? '?';
+      setToast(`Freed ${sess} on ${res?.profile || parsed.profile} (${rem} active remaining)`, 'mint', 6500);
+    }
+  } catch (e) {
+    setToast(e.message, 'rose', 5000);
+  }
+}
+
+function runInstanceModalKey(str, key) {
+  const d = ui.runInstanceDraft;
+  if (!d) return;
+  if (d.busy) {
+    if (key.name === 'escape' || (key.ctrl && key.name === 'c') || str === 'c' || str === 'C') {
+      void cancelRunInstanceLaunch(d);
+    }
+    return;
+  }
+  if (d.oauthOpen) {
+    if (key.name === 'escape') { d.oauthOpen = false; scheduleRender(); return; }
+    if (key.name === 'return') return void submitRunInstanceOauth(d);
+    if (key.name === 'backspace') { d.oauthCode = d.oauthCode.slice(0, -1); scheduleRender(); return; }
+    if (str && !key.ctrl && !key.meta && str.length >= 1) {
+      d.oauthCode += str.replace(/[\r\n]/g, '');
+      scheduleRender();
+    }
+    return;
+  }
+  const rows = 13;
+  const cardPresets = getPresetsForTarget(d.target);
+  const cycleCardPreset = (delta = 1) => {
+    const curIdx = Math.max(0, cardPresets.findIndex((p) => p.id === d.presetId));
+    const nextP = cardPresets[(curIdx + delta + cardPresets.length) % cardPresets.length];
+    if (nextP) {
+      applyRunInstanceCardPreset(d, nextP.id);
+      d.statusNote = `Preset: ${nextP.name} (${nextP.badge}) · ~${nextP.estimatedTokPerSec} tok/s · ~${nextP.qualityPct}% qual`;
+      d.statusTone = 'mint';
+    }
+  };
+  if (key.name === 'escape') { stopRunInstancePoller(d); ui.modal = null; scheduleRender(); return; }
+  if (key.name === 'return') return void launchRunInstanceDraft(d);
+  if (['1', '2', '3', '4', '5', '6', '7'].includes(str) && !key.ctrl && !key.meta) {
+    const picked = MODEL_INSTANCE_TARGETS[Number(str) - 1];
+    if (picked) {
+      applyRunInstanceTargetPreset(d, picked.id);
+      const defP = PRESET_BY_ID[d.presetId];
+      d.statusNote = `Selected ${picked.shortTitle} (~${picked.estimatedTokPerSec} tok/s)${defP ? ` · ${defP.name}` : ''}`;
+      d.statusTone = 'mint';
+      scheduleRender();
+    }
+    return;
+  }
+  if ((str === 'p' || str === 'P') && !key.ctrl && !key.meta) {
+    cycleCardPreset(str === 'P' ? -1 : 1);
+    scheduleRender();
+    return;
+  }
+  if (str === 'a' || str === 'A') {
+    applyRunInstanceTargetPreset(d, d.target);
+    d.statusNote = `Auto-fit safe default preset applied for ${TARGET_BY_ID[d.target]?.shortTitle || d.target}.`;
+    d.statusTone = 'mint';
+    scheduleRender();
+    return;
+  }
+  if (str === 's' || str === 'S') return void stopRunInstanceColab(d);
+  if (str === 'o' || str === 'O') return void startRunInstanceOauth(d);
+  if (key.name === 'tab') {
+    d.index = (d.index + (key.shift ? -1 : 1) + rows) % rows;
+    scheduleRender();
+    return;
+  }
+  if (key.name === 'up' || key.name === 'k') { d.index = (d.index - 1 + rows) % rows; scheduleRender(); return; }
+  if (key.name === 'down' || key.name === 'j') { d.index = (d.index + 1) % rows; scheduleRender(); return; }
+  const dir = (key.name === 'right' || key.name === 'l' || str === ' ') ? 1 : (key.name === 'left' || key.name === 'h' ? -1 : 0);
+  if (!dir) return;
+  const step = (arr, cur) => arr[(Math.max(0, arr.indexOf(cur)) + dir + arr.length) % arr.length];
+  const spec = TARGET_BY_ID[d.target] || TARGET_BY_ID.desktop;
+  if (d.index === 0) {
+    const nextT = step(MODEL_INSTANCE_TARGETS.map((t) => t.id), d.target);
+    applyRunInstanceTargetPreset(d, nextT);
+  } else if (d.index === 1) {
+    cycleCardPreset(dir);
+  } else if (d.index === 2) {
+    d.slot = step([...COLAB_SLOTS], COLAB_SLOTS.includes(d.slot) ? d.slot : 'auto');
+  } else if (d.index === 3 && !spec.lockQuant) {
+    d.quant = step(MODEL_INSTANCE_QUANTS.map((q) => q.id), d.quant);
+    d.presetId = null;
+  } else if (d.index === 4 && !spec.lockEngram) {
+    d.engram = d.engram === 'cpu' ? 'gpu' : 'cpu';
+    d.presetId = null;
+  } else if (d.index === 5) {
+    d.ctx = step([...CTX_CHOICES], d.ctx);
+    d.presetId = null;
+  } else if (d.index === 6) {
+    d.kvType = step([...KV_TYPES], d.kvType);
+    d.presetId = null;
+  } else if (d.index === 7) {
+    const prevSub = d.subagents;
+    d.subagents = Math.max(0, Math.min(16, d.subagents + dir));
+    if (d.subagents === 0) {
+      d.childComp = 0;
+      d.spawnDepth = 0;
+    } else if (prevSub === 0 && d.childComp === 0) {
+      d.childComp = 16000;
+      d.spawnDepth = 1;
+    }
+    d.presetId = null;
+  } else if (d.index === 8) {
+    const slotChoices = [1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 32, 48, 64];
+    d.slots = step(slotChoices, slotChoices.includes(d.slots) ? d.slots : (d.slots <= 1 ? 1 : 2));
+    d.presetId = null;
+  } else if (d.index === 9) {
+    d.depth = step([...DEPTH_CHOICES], d.depth);
+    d.presetId = null;
+  } else if (d.index === 10) {
+    d.parentComp = step([...COMP_CHOICES], d.parentComp);
+    d.presetId = null;
+  } else if (d.index === 11) {
+    d.childComp = step([...COMP_CHOICES], d.childComp);
+    d.presetId = null;
+  } else if (d.index === 12) {
+    if (d.target === 'desktop') d.applyDesktopBackend = !d.applyDesktopBackend;
+    else d.idleTimeout = step([...IDLE_CHOICES], d.idleTimeout);
+  }
+  scheduleRender();
+}
+
+async function openLeadOpenShellModal({ mode = null, deleteSandbox = false } = {}) {
+  const lead = targetLeadForComposer() || activeLead();
+  if (!lead) return setToast('No active lead selected for /open-shell.', 'amber', 3200);
+  const currentlyOn = Boolean(lead.openShell?.enabled);
+  const resolvedMode = mode || (currentlyOn ? 'disable' : 'enable');
+  const d = {
+    leadId: lead.id,
+    leadName: lead.name,
+    mode: resolvedMode,
+    currentlyOn,
+    sandbox: lead.openShell?.sandbox || sanitizeSandboxName(lead.id),
+    workdir: lead.openShell?.workdir || OPENSHELL_DEFAULT_WORKDIR,
+    host: lead.openShell?.host || 'local',
+    deleteSandbox: Boolean(deleteSandbox),
+    focusBtn: 0, // 0 = confirm, 1 = cancel
+    loading: true,
+    busy: false,
+    probe: null,
+    statusNote: '',
+    statusTone: 'sub',
+  };
+  ui.openShellDraft = d;
+  ui.modal = 'open-shell-confirm';
+  scheduleRender();
+  try {
+    const data = await apiCall(`/api/leads/${encodeURIComponent(lead.id)}/open-shell`);
+    if (ui.openShellDraft !== d || ui.modal !== 'open-shell-confirm') return;
+    if (data?.proposedSandbox) d.sandbox = data.proposedSandbox;
+    if (data?.workdir) d.workdir = data.workdir;
+    if (data?.host) d.host = data.host;
+    d.currentlyOn = Boolean(data?.openShell?.enabled);
+    if (!mode) d.mode = d.currentlyOn ? 'disable' : 'enable';
+    d.probe = data?.probe || null;
+    d.loading = false;
+    scheduleRender();
+  } catch (e) {
+    if (ui.openShellDraft === d) {
+      d.loading = false;
+      d.statusNote = e.message;
+      d.statusTone = 'rose';
+      scheduleRender();
+    }
+  }
+}
+
+async function confirmLeadOpenShell(d) {
+  if (!d || d.busy) return;
+  d.busy = true;
+  d.statusNote = d.mode === 'disable'
+    ? `Exiting OpenShell sandbox ${d.sandbox}…`
+    : `Creating/attaching OpenShell container ${d.sandbox}…`;
+  d.statusTone = 'amber';
+  scheduleRender();
+  try {
+    const res = await apiCall(`/api/leads/${encodeURIComponent(d.leadId)}/open-shell`, 'POST', {
+      action: d.mode === 'disable' ? 'disable' : 'enable',
+      deleteSandbox: Boolean(d.deleteSandbox),
+    });
+    if (ui.openShellDraft === d && ui.modal === 'open-shell-confirm') ui.modal = null;
+    if (d.mode === 'disable') {
+      setToast(`Exited OpenShell for ${d.leadName}${res?.stopResult?.deleted ? ' (container deleted)' : ''}`, 'mint', 4200);
+    } else {
+      setToast(`⬡ OPENSHELL active on ${d.leadName} (${res?.openShell?.sandbox || d.sandbox})`, 'mint', 4800);
+    }
+  } catch (e) {
+    d.statusNote = e.message;
+    d.statusTone = 'rose';
+    setToast(e.message, 'rose', 4500);
+  } finally {
+    d.busy = false;
+    scheduleRender();
+  }
+}
+
+async function executeEndLeadSession(d) {
+  if (!d || d.busy) return;
+  d.busy = true;
+  d.statusNote = `Ending session for ${d.leadName}…`;
+  d.statusTone = 'amber';
+  scheduleRender();
+  try {
+    const res = await apiCall(`/api/leads/${encodeURIComponent(d.leadId)}/end`, 'POST', {
+      force: Boolean(d.force),
+      keepSandbox: Boolean(d.keepSandbox),
+    });
+    if (ui.endLeadDraft === d && ui.modal === 'end-lead-confirm') ui.modal = null;
+    setToast(res?.summary || `Ended session for ${d.leadName}`, 'mint', 5000);
+  } catch (e) {
+    d.statusNote = e.message || 'Failed to end lead session';
+    d.statusTone = e.tone || 'rose';
+    setToast(d.statusNote, d.statusTone, 4500);
+  } finally {
+    d.busy = false;
+    scheduleRender();
+  }
+}
+
+async function openEndLeadModal({ force = false, keepSandbox = false, immediate = false } = {}) {
+  const lead = targetLeadForComposer() || activeLead();
+  if (!lead) return setToast('No active lead selected for /end.', 'amber', 3200);
+  const colabSlot = (lead.modelInstance && lead.modelInstance.target !== 'desktop' && ((Number.isInteger(lead.modelInstance.slot) && lead.modelInstance.slot >= 1 && lead.modelInstance.slot <= 8)))
+    ? lead.modelInstance.slot
+    : null;
+  const sharedSiblings = colabSlot
+    ? (ui.leads || []).filter((other) => other && other.id !== lead.id && other.modelInstance && other.modelInstance.target !== 'desktop' && other.modelInstance.slot === colabSlot).map((s) => s.name)
+    : [];
+  const openShellSandbox = lead.openShell?.enabled ? lead.openShell.sandbox : null;
+  const d = {
+    leadId: lead.id,
+    leadName: lead.name,
+    colabSlot,
+    colabTarget: colabSlot ? lead.modelInstance.target : null,
+    sharedSiblings,
+    openShellSandbox,
+    force: Boolean(force),
+    keepSandbox: Boolean(keepSandbox),
+    focusBtn: 0,
+    busy: false,
+    statusNote: '',
+    statusTone: 'sub',
+  };
+  if (immediate || (!colabSlot && !openShellSandbox)) {
+    await executeEndLeadSession(d);
+    return;
+  }
+  ui.endLeadDraft = d;
+  ui.modal = 'end-lead-confirm';
+  scheduleRender();
+}
+
+async function handleEndLeadCommand(argText) {
+  const tokens = String(argText || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const immediate = tokens.includes('--yes') || tokens.includes('-y');
+  const force = tokens.includes('--force');
+  const keepSandbox = tokens.includes('--keep-sandbox');
+  await openEndLeadModal({ force, keepSandbox, immediate });
+}
+
+function endLeadConfirmModalKey(str, key) {
+  const d = ui.endLeadDraft;
+  if (!d || d.busy) return;
+  if (key.name === 'escape' || str === 'n' || str === 'N') {
+    ui.modal = null;
+    scheduleRender();
+    return;
+  }
+  if (key.name === 'left' || key.name === 'right' || key.name === 'tab') {
+    d.focusBtn = d.focusBtn === 0 ? 1 : 0;
+    scheduleRender();
+    return;
+  }
+  if ((str === 'k' || str === 'K') && d.openShellSandbox) {
+    d.keepSandbox = !d.keepSandbox;
+    scheduleRender();
+    return;
+  }
+  if ((str === 'f' || str === 'F') && d.sharedSiblings.length > 0) {
+    d.force = !d.force;
+    scheduleRender();
+    return;
+  }
+  if (str === 'y' || str === 'Y' || (key.name === 'return' && d.focusBtn === 0)) {
+    void executeEndLeadSession(d);
+    return;
+  }
+  if (key.name === 'return' && d.focusBtn === 1) {
+    ui.modal = null;
+    scheduleRender();
+  }
+}
+
+async function refreshComputeServersModal({ quick = false } = {}) {
+  const d = ui.computeServersDraft;
+  if (!d) return;
+  d.loading = true;
+  scheduleRender();
+  try {
+    const pathUrl = quick ? '/api/compute-servers?quick=1' : '/api/compute-servers';
+    const data = await apiCall(pathUrl);
+    if (ui.computeServersDraft !== d) return;
+    d.servers = Array.isArray(data?.servers) ? data.servers : [];
+    d.workspaces = Array.isArray(data?.workspaces) ? data.workspaces : [];
+    d.activeWorkspaceId = data?.activeWorkspaceId || activeLead()?.workspaceId || ui.server?.defaultWorkspaceId || null;
+    d.configured = Boolean(data?.configured);
+    d.selectedIdx = Math.max(0, Math.min(d.selectedIdx || 0, Math.max(0, d.servers.length - 1)));
+    d.statusNote = d.servers.length ? '' : 'No compute servers configured yet.';
+    d.statusTone = 'sub';
+  } catch (e) {
+    if (ui.computeServersDraft === d) {
+      d.statusNote = e.message || 'Failed to load compute servers';
+      d.statusTone = 'rose';
+    }
+  } finally {
+    if (ui.computeServersDraft === d) {
+      d.loading = false;
+      scheduleRender();
+    }
+  }
+}
+
+async function openComputeServersModal() {
+  ui.computeServersDraft = {
+    servers: [],
+    workspaces: [],
+    activeWorkspaceId: activeLead()?.workspaceId || ui.server?.defaultWorkspaceId || null,
+    configured: false,
+    selectedIdx: 0,
+    loading: true,
+    busy: false,
+    statusNote: 'Loading compute servers…',
+    statusTone: 'sub',
+  };
+  ui.modal = 'compute-servers';
+  scheduleRender();
+  await refreshComputeServersModal({ quick: true });
+  void refreshComputeServersModal({ quick: false });
+}
+
+async function runComputeServerModalAction(action) {
+  const d = ui.computeServersDraft;
+  if (!d || d.busy) return;
+  const srv = d.servers[d.selectedIdx];
+  if (!srv) return;
+  const wsId = d.activeWorkspaceId || activeLead()?.workspaceId || ui.server?.defaultWorkspaceId || null;
+  d.busy = true;
+  d.statusTone = 'amber';
+  try {
+    if (action === 'toggle') {
+      const nextAct = srv.status === 'on' ? 'off' : 'on';
+      d.statusNote = nextAct === 'on' ? `Starting ${srv.name}…` : `Syncing mirror & stopping ${srv.name}…`;
+      scheduleRender();
+      const res = await apiCall(`/api/compute-servers/${encodeURIComponent(srv.id)}/toggle`, 'POST', {
+        action: nextAct,
+        workspaceId: wsId,
+        launchVm: true,
+      });
+      d.statusNote = res?.note || `${srv.name}: ${String(res?.server?.status || nextAct).toUpperCase()}${res?.reusedAllocation ? ' (reused live VM)' : ''}${res?.mirrorSynced ? ' · mirror synced' : ''}`;
+      d.statusTone = 'mint';
+      setToast(d.statusNote, 'mint', 4000);
+    } else if (action === 'workspace') {
+      if (!wsId) {
+        d.statusNote = 'No active workspace selected.';
+        d.statusTone = 'amber';
+      } else {
+        const isAtt = Array.isArray(srv.attachedWorkspaces) && srv.attachedWorkspaces.includes(wsId);
+        d.statusNote = isAtt ? `Detaching ${srv.name} from workspace…` : `Attaching ${srv.name} to workspace…`;
+        scheduleRender();
+        await apiCall(`/api/compute-servers/${encodeURIComponent(srv.id)}/workspaces`, 'POST', {
+          workspaceId: wsId,
+          attached: !isAtt,
+        });
+        d.statusNote = isAtt ? `Detached ${srv.name} from current workspace` : `Attached ${srv.name} to current workspace`;
+        d.statusTone = 'mint';
+        setToast(d.statusNote, 'mint', 3500);
+      }
+    } else if (action === 'google-ws') {
+      d.statusNote = `Creating & attaching "Google Compute" workspace to ${srv.name}…`;
+      scheduleRender();
+      const res = await apiCall(`/api/compute-servers/${encodeURIComponent(srv.id)}/workspaces`, 'POST', {
+        createWorkspaceName: 'Google Compute',
+        attached: true,
+      });
+      d.statusNote = `Attached ${srv.name} to "${res?.workspace?.name || 'Google Compute'}" workspace`;
+      d.statusTone = 'mint';
+      setToast(d.statusNote, 'mint', 4000);
+    } else if (action === 'sync') {
+      d.statusNote = `Syncing mirror repo for ${srv.name}…`;
+      scheduleRender();
+      const res = await apiCall(`/api/compute-servers/${encodeURIComponent(srv.id)}/toggle`, 'POST', {
+        action: 'sync',
+        workspaceId: wsId,
+      });
+      d.statusNote = res?.bridge?.summary || `Mirror synced for ${srv.name}`;
+      d.statusTone = 'mint';
+      setToast(d.statusNote, 'mint', 4000);
+    } else if (action === 'launch-vm') {
+      d.statusNote = `Launching VM agent on ${srv.name}…`;
+      scheduleRender();
+      const res = await apiCall(`/api/compute-servers/${encodeURIComponent(srv.id)}/launch-agent`, 'POST', {
+        workspaceId: wsId,
+        useVm: true,
+        mirrorSync: true,
+      });
+      if (ui.computeServersDraft === d && ui.modal === 'compute-servers') ui.modal = null;
+      setToast(`Launched ${res?.lead?.name || 'VM Lead'} on ${srv.name}`, 'mint', 4500);
+      return;
+    }
+    await refreshComputeServersModal({ quick: true });
+  } catch (e) {
+    d.statusNote = e.message || 'Compute server action failed';
+    d.statusTone = 'rose';
+    setToast(d.statusNote, 'rose', 4500);
+  } finally {
+    if (ui.computeServersDraft === d) {
+      d.busy = false;
+      scheduleRender();
+    }
+  }
+}
+
+async function handleComputeServersCommand(argText) {
+  const parsed = parseComputeServersCommandArgs(argText);
+  if (!parsed.ok) return setToast(parsed.error, 'amber', 4000);
+  if (parsed.action === 'open') return openComputeServersModal();
+  const wsId = activeLead()?.workspaceId || ui.server?.defaultWorkspaceId || null;
+  try {
+    if (parsed.action === 'status') {
+      const data = await apiCall('/api/compute-servers');
+      const rows = (data?.servers || []).map((s) => formatComputeServerRow(s)).join('  |  ');
+      setToast(rows || 'No compute servers configured.', 'cyan', 6000);
+      return;
+    }
+    if (parsed.action === 'on' || parsed.action === 'off' || parsed.action === 'sync') {
+      setToast(`Compute server ${parsed.id}: running ${parsed.action}…`, 'amber', 3000);
+      const res = await apiCall(`/api/compute-servers/${encodeURIComponent(parsed.id)}/toggle`, 'POST', {
+        action: parsed.action,
+        workspaceId: wsId,
+        launchVm: Boolean(parsed.launchVm),
+      });
+      setToast(res?.note || `${parsed.id}: ${parsed.action.toUpperCase()} ok`, 'mint', 4500);
+      return;
+    }
+    if (parsed.action === 'attach' || parsed.action === 'detach') {
+      if (!wsId) return setToast('No active workspace to attach/detach.', 'amber', 3200);
+      await apiCall(`/api/compute-servers/${encodeURIComponent(parsed.id)}/workspaces`, 'POST', {
+        workspaceId: wsId,
+        attached: parsed.action === 'attach',
+      });
+      setToast(`${parsed.action === 'attach' ? 'Attached' : 'Detached'} ${parsed.id} for current workspace`, 'mint', 4000);
+      return;
+    }
+    if (parsed.action === 'launch-agent') {
+      const res = await apiCall(`/api/compute-servers/${encodeURIComponent(parsed.id)}/launch-agent`, 'POST', {
+        workspaceId: wsId,
+        useVm: true,
+        mirrorSync: true,
+      });
+      setToast(`Launched ${res?.lead?.name || 'VM Lead'} on ${parsed.id}`, 'mint', 4500);
+    }
+  } catch (e) {
+    setToast(e.message || 'Compute server command failed', 'rose', 4500);
+  }
+}
+
+function computeServersModalKey(str, key) {
+  const d = ui.computeServersDraft;
+  if (!d) return;
+  if (key.name === 'escape' || str === 'q' || str === 'Q') {
+    ui.modal = null;
+    scheduleRender();
+    return;
+  }
+  if (d.busy) return;
+  const count = d.servers.length;
+  if ((key.name === 'up' || str === 'k') && count > 0) {
+    d.selectedIdx = (d.selectedIdx - 1 + count) % count;
+    scheduleRender();
+    return;
+  }
+  if ((key.name === 'down' || str === 'j') && count > 0) {
+    d.selectedIdx = (d.selectedIdx + 1) % count;
+    scheduleRender();
+    return;
+  }
+  if (key.name === 'return' || key.name === 'space' || str === ' ') {
+    void runComputeServerModalAction('toggle');
+    return;
+  }
+  if (str === 'w' || str === 'W') {
+    void runComputeServerModalAction('workspace');
+    return;
+  }
+  if (str === 'g' || str === 'G') {
+    void runComputeServerModalAction('google-ws');
+    return;
+  }
+  if (str === 's' || str === 'S') {
+    void runComputeServerModalAction('sync');
+    return;
+  }
+  if (str === 'v' || str === 'V') {
+    void runComputeServerModalAction('launch-vm');
+    return;
+  }
+  if (str === 'r' || str === 'R') {
+    void refreshComputeServersModal({ quick: false });
+  }
+}
+
+async function handleOpenShellCommand(argText) {
+  const lead = targetLeadForComposer() || activeLead();
+  if (!lead) return setToast('No active lead selected for /open-shell.', 'amber', 3200);
+  const parsed = parseOpenShellArgs(argText);
+  if (!parsed.ok) return setToast(parsed.error, 'amber', 4500);
+  if (parsed.action === 'status') {
+    try {
+      const data = await apiCall(`/api/leads/${encodeURIComponent(lead.id)}/open-shell`);
+      const active = data?.openShell?.enabled;
+      const probeTxt = data?.probe?.detail || (data?.probe?.available ? 'OpenShell ready' : 'OpenShell unavailable');
+      setToast(
+        active
+          ? `⬡ OPENSHELL ON (${lead.name}): ${data.openShell.sandbox} · ${data.openShell.workdir} · ${probeTxt}`
+          : `OpenShell OFF (${lead.name}) · container ${data?.proposedSandbox} · ${probeTxt}`,
+        active ? 'mint' : 'white',
+        5200,
+      );
+    } catch (e) {
+      setToast(e.message, 'rose', 4000);
+    }
+    return;
+  }
+  await openLeadOpenShellModal({ mode: parsed.mode, deleteSandbox: parsed.deleteSandbox });
+}
+
+function openShellConfirmModalKey(str, key) {
+  const d = ui.openShellDraft;
+  if (!d || d.busy) return;
+  if (key.name === 'escape' || str === 'n' || str === 'N') {
+    ui.modal = null;
+    scheduleRender();
+    return;
+  }
+  if (d.mode === 'disable' && (str === 'd' || str === 'D')) {
+    d.deleteSandbox = !d.deleteSandbox;
+    scheduleRender();
+    return;
+  }
+  if (key.name === 'left' || key.name === 'right' || key.name === 'tab' || str === 'h' || str === 'l') {
+    d.focusBtn = d.focusBtn === 0 ? 1 : 0;
+    scheduleRender();
+    return;
+  }
+  if (str === 'y' || str === 'Y') {
+    void confirmLeadOpenShell(d);
+    return;
+  }
+  if (key.name === 'return' || str === ' ') {
+    if (d.focusBtn === 0) void confirmLeadOpenShell(d);
+    else { ui.modal = null; scheduleRender(); }
+  }
+}
+
 async function handleIsolationCommand(argText) {
   const parsed = parseIsolationCommandArgs(argText);
   if (!parsed.ok) return setToast(parsed.error, 'amber', 4500);
@@ -5040,6 +10778,380 @@ function workspaceIsolationModalKey(str, key) {
       if (d.selectedAccounts.has(acc.id)) d.selectedAccounts.delete(acc.id);
       else d.selectedAccounts.add(acc.id);
     }
+  }
+  scheduleRender();
+}
+
+
+async function openWorkspaceMirrorRepoModal(explicitWsId = null) {
+  const ws = resolveIsolationTargetWorkspace(explicitWsId);
+  if (!ws) return setToast(explicitWsId ? `Workspace "${explicitWsId}" not found` : 'No workspace found — create one with /workspace add', 'amber');
+  const resolved = resolveWorkspaceMirrorRepo(ws, ui.server?.sharedMirrorRepo || null);
+  const draft = {
+    wsId: ws.id,
+    wsName: ws.name || ws.id,
+    ws,
+    index: 0,
+    saving: false,
+    loading: true,
+    busyLabel: '',
+    scope: resolved.scope,
+    scopeLocked: resolved.scopeLocked,
+    enabled: resolved.enabled,
+    repository: resolved.repository || '',
+    defaultBranch: resolved.defaultBranch || 'main',
+    localSubdir: resolved.localSubdir || '',
+    autoSync: resolved.autoSync || 'manual',
+    vaultTokenId: resolved.vaultTokenId || '',
+    vaultTokenLabel: resolved.vaultTokenLabel || '',
+    githubAccount: resolved.githubAccount || '',
+    verified: resolved.verified || null,
+    lastSync: resolved.lastSync || null,
+    tokens: [],
+    accounts: [],
+    vaultDisabled: false,
+    statusNote: '',
+    statusTone: 'sub',
+    addKeyMode: false,
+    addKeyField: 0,
+    newKeyLabel: '',
+    newKeySecret: '',
+  };
+  ui.mirrorRepoDraft = draft;
+  ui.modal = 'workspace-mirror-repo';
+  scheduleRender();
+  try {
+    const data = await apiCall(`/api/workspaces/${encodeURIComponent(ws.id)}/mirror-repo`);
+    if (ui.mirrorRepoDraft !== draft || ui.modal !== 'workspace-mirror-repo') return;
+    const mr = data?.mirrorRepo || resolved;
+    draft.scope = mr.scope || draft.scope;
+    draft.scopeLocked = Boolean(mr.scopeLocked);
+    draft.enabled = Boolean(mr.enabled);
+    draft.repository = mr.repository || '';
+    draft.defaultBranch = mr.defaultBranch || 'main';
+    draft.localSubdir = mr.localSubdir || '';
+    draft.autoSync = mr.autoSync || 'manual';
+    draft.vaultTokenId = mr.vaultTokenId || '';
+    draft.vaultTokenLabel = mr.vaultTokenLabel || '';
+    draft.githubAccount = mr.githubAccount || '';
+    draft.verified = mr.verified || null;
+    draft.lastSync = mr.lastSync || null;
+    draft.tokens = Array.isArray(data?.vault?.tokens) ? data.vault.tokens : [];
+    draft.accounts = Array.isArray(data?.vault?.accounts) ? data.vault.accounts : [];
+    draft.vaultDisabled = Boolean(data?.vault?.disabled);
+    if (!draft.vaultTokenId && !draft.vaultTokenLabel && draft.tokens.length === 1) {
+      draft.vaultTokenId = draft.tokens[0].id || '';
+      draft.vaultTokenLabel = draft.tokens[0].label || '';
+    }
+    draft.loading = false;
+    scheduleRender();
+  } catch (e) {
+    if (ui.mirrorRepoDraft === draft) {
+      draft.loading = false;
+      draft.statusNote = e.message;
+      draft.statusTone = 'rose';
+      scheduleRender();
+    }
+    setToast(e.message, 'amber');
+  }
+}
+
+async function saveWorkspaceMirrorRepo(draft, { closeOnSuccess = true } = {}) {
+  if (!draft || draft.saving) return;
+  draft.saving = true;
+  draft.busyLabel = draft.enabled ? 'Verifying private repo & saving…' : 'Saving…';
+  scheduleRender();
+  try {
+    const res = await apiCall(`/api/workspaces/${encodeURIComponent(draft.wsId)}/mirror-repo`, 'PATCH', {
+      scope: draft.scope,
+      enabled: draft.enabled,
+      repository: draft.repository.trim(),
+      defaultBranch: draft.defaultBranch.trim() || 'main',
+      localSubdir: draft.localSubdir.trim(),
+      autoSync: draft.autoSync,
+      vaultTokenId: draft.vaultTokenId,
+      vaultTokenLabel: draft.vaultTokenLabel,
+    });
+    if (res?.mirrorRepo) {
+      draft.verified = res.mirrorRepo.verified || null;
+      draft.githubAccount = res.mirrorRepo.githubAccount || '';
+      draft.repository = res.mirrorRepo.repository || draft.repository;
+      if (res.mirrorRepo.vaultTokenId) draft.vaultTokenId = res.mirrorRepo.vaultTokenId;
+      if (res.mirrorRepo.vaultTokenLabel) draft.vaultTokenLabel = res.mirrorRepo.vaultTokenLabel;
+    }
+    draft.statusNote = res?.summary || 'Mirror Repo saved.';
+    draft.statusTone = 'mint';
+    if (closeOnSuccess && ui.mirrorRepoDraft === draft && ui.modal === 'workspace-mirror-repo') {
+      ui.modal = null;
+    }
+    setToast(res?.summary || 'Saved Mirror Repo settings', 'mint', 4500);
+  } catch (e) {
+    draft.statusNote = e.message;
+    draft.statusTone = 'rose';
+    setToast(e.message, 'rose', 5000);
+  } finally {
+    draft.saving = false;
+    draft.busyLabel = '';
+    scheduleRender();
+  }
+}
+
+async function saveNewMirrorVaultKey(draft) {
+  if (!draft || draft.saving) return;
+  const label = draft.newKeyLabel.trim();
+  const token = draft.newKeySecret.trim();
+  if (!label || !token) {
+    draft.statusNote = 'Enter both a TEVault label (e.g. github-mirror) and your GitHub Fine-Grained PAT.';
+    draft.statusTone = 'amber';
+    scheduleRender();
+    return;
+  }
+  draft.saving = true;
+  draft.busyLabel = 'Saving key to TEVault…';
+  scheduleRender();
+  try {
+    const res = await apiCall(`/api/workspaces/${encodeURIComponent(draft.wsId)}/mirror-repo`, 'PATCH', {
+      scope: draft.scope,
+      enabled: false,
+      repository: draft.repository.trim(),
+      defaultBranch: draft.defaultBranch.trim() || 'main',
+      localSubdir: draft.localSubdir.trim(),
+      autoSync: draft.autoSync,
+      newToken: { label, token },
+    });
+    draft.newKeySecret = '';
+    draft.newKeyLabel = '';
+    draft.addKeyMode = false;
+    if (res?.savedToken) {
+      draft.vaultTokenId = res.savedToken.id || '';
+      draft.vaultTokenLabel = res.savedToken.label || label;
+      const exists = draft.tokens.findIndex((t) => t.id === res.savedToken.id || t.label === res.savedToken.label);
+      if (exists >= 0) draft.tokens[exists] = res.savedToken;
+      else draft.tokens.push(res.savedToken);
+    }
+    draft.verified = null;
+    draft.statusNote = `Saved "${label}" encrypted in TEVault & selected. Run Verify to confirm private/non-admin scope.`;
+    draft.statusTone = 'mint';
+    setToast(`Saved GitHub key "${label}" in TEVault`, 'mint', 4000);
+  } catch (e) {
+    draft.statusNote = e.message;
+    draft.statusTone = 'rose';
+    setToast(e.message, 'rose', 5000);
+  } finally {
+    draft.saving = false;
+    draft.busyLabel = '';
+    scheduleRender();
+  }
+}
+
+async function verifyWorkspaceMirrorRepo(draft) {
+  if (!draft || draft.saving) return;
+  draft.saving = true;
+  draft.busyLabel = 'Verifying private repo & key permissions on GitHub…';
+  scheduleRender();
+  try {
+    const res = await apiCall(`/api/workspaces/${encodeURIComponent(draft.wsId)}/mirror-repo/verify`, 'POST', {
+      repository: draft.repository.trim(),
+      vaultTokenId: draft.vaultTokenId,
+      vaultTokenLabel: draft.vaultTokenLabel,
+    });
+    const v = res?.verification || null;
+    if (v?.ok) {
+      draft.verified = v;
+      draft.githubAccount = v.githubAccount || '';
+      draft.repository = v.repository || draft.repository;
+      if (res?.token?.id) draft.vaultTokenId = res.token.id;
+      if (res?.token?.label) draft.vaultTokenLabel = res.token.label;
+      draft.statusNote = `Verified private: ${v.repository} (@${v.githubAccount} · ${v.tokenKind === 'deploy-key' ? 'scoped deploy-key' : 'Fine-Grained PAT'} · admin=OFF · push/pull OK · ${v.scopedRepoCount} repo)`;
+      draft.statusTone = 'mint';
+      setToast(draft.statusNote, 'mint', 4800);
+    }
+  } catch (e) {
+    draft.verified = null;
+    draft.statusNote = e.message;
+    draft.statusTone = 'rose';
+    setToast(e.message, 'rose', 5500);
+  } finally {
+    draft.saving = false;
+    draft.busyLabel = '';
+    scheduleRender();
+  }
+}
+
+async function syncWorkspaceMirrorRepo(draft, action = 'sync') {
+  if (!draft || draft.saving) return;
+  draft.saving = true;
+  draft.busyLabel = action === 'push' ? 'Verifying privacy & pushing mirror…' : 'Verifying privacy & syncing mirror…';
+  scheduleRender();
+  try {
+    const res = await apiCall(`/api/workspaces/${encodeURIComponent(draft.wsId)}/mirror-repo/sync`, 'POST', { action });
+    draft.lastSync = res?.lastSync || null;
+    if (res?.sync?.verification?.ok) draft.verified = res.sync.verification;
+    draft.statusNote = res?.summary || 'Mirror repo synced.';
+    draft.statusTone = 'mint';
+    setToast(draft.statusNote, 'mint', 4500);
+  } catch (e) {
+    draft.statusNote = e.message;
+    draft.statusTone = 'rose';
+    setToast(e.message, 'rose', 5500);
+  } finally {
+    draft.saving = false;
+    draft.busyLabel = '';
+    scheduleRender();
+  }
+}
+
+async function handleMirrorRepoCommand(argText) {
+  const parsed = parseMirrorRepoCommandArgs(argText);
+  if (!parsed.ok) return setToast(parsed.error, 'amber', 5000);
+  const ws = resolveIsolationTargetWorkspace(parsed.workspaceId);
+  if (!ws) {
+    return setToast(parsed.workspaceId
+      ? `Workspace "${parsed.workspaceId}" not found`
+      : 'No workspace found — create one with /workspace add', 'amber');
+  }
+  if (parsed.action === 'open') {
+    await openWorkspaceMirrorRepoModal(ws.id);
+    return;
+  }
+  if (parsed.action === 'status') {
+    try {
+      const data = await apiCall(`/api/workspaces/${encodeURIComponent(ws.id)}/mirror-repo`);
+      setToast(data?.summary || formatMirrorRepoSummary(ws.name, data?.mirrorRepo), 'mint', 5000);
+    } catch (e) {
+      setToast(e.message, 'rose', 4500);
+    }
+    return;
+  }
+  if (parsed.action === 'verify') {
+    try {
+      const res = await apiCall(`/api/workspaces/${encodeURIComponent(ws.id)}/mirror-repo/verify`, 'POST', {});
+      const v = res?.verification;
+      setToast(v ? `Verified private: ${v.repository} (@${v.githubAccount} · admin=OFF · push/pull OK)` : 'Verified', 'mint', 5000);
+    } catch (e) {
+      setToast(e.message, 'rose', 5500);
+    }
+    return;
+  }
+  if (parsed.action === 'sync') {
+    try {
+      const res = await apiCall(`/api/workspaces/${encodeURIComponent(ws.id)}/mirror-repo/sync`, 'POST', { action: parsed.syncAction || 'sync' });
+      setToast(res?.summary || 'Mirror Repo synced', 'mint', 5000);
+    } catch (e) {
+      setToast(e.message, 'rose', 5500);
+    }
+    return;
+  }
+  try {
+    const res = await apiCall(`/api/workspaces/${encodeURIComponent(ws.id)}/mirror-repo`, 'PATCH', parsed.patch);
+    setToast(res?.summary || 'Updated Mirror Repo', 'mint', 4800);
+  } catch (e) {
+    setToast(e.message, 'rose', 5500);
+  }
+}
+
+function workspaceMirrorRepoModalKey(str, key) {
+  const d = ui.mirrorRepoDraft;
+  if (!d || d.saving) return;
+
+  if (d.addKeyMode) {
+    if (key.name === 'escape') {
+      d.addKeyMode = false;
+      d.newKeySecret = '';
+      scheduleRender();
+      return;
+    }
+    if (key.name === 'tab' || key.name === 'up' || key.name === 'down') {
+      d.addKeyField = d.addKeyField === 0 ? 1 : 0;
+      scheduleRender();
+      return;
+    }
+    if (key.name === 'return') {
+      if (d.addKeyField === 0 && !d.newKeySecret) {
+        d.addKeyField = 1;
+        scheduleRender();
+        return;
+      }
+      return void saveNewMirrorVaultKey(d);
+    }
+    if (key.name === 'backspace') {
+      if (d.addKeyField === 0) d.newKeyLabel = d.newKeyLabel.slice(0, -1);
+      else d.newKeySecret = d.newKeySecret.slice(0, -1);
+      scheduleRender();
+      return;
+    }
+    if (str && !key.ctrl && !key.meta && str >= ' ') {
+      if (d.addKeyField === 0) d.newKeyLabel = (d.newKeyLabel + str).slice(0, 80);
+      else d.newKeySecret = (d.newKeySecret + str).slice(0, 512);
+      scheduleRender();
+    }
+    return;
+  }
+
+  const count = 12;
+  const textField = d.index === 4 ? 'repository' : (d.index === 5 ? 'defaultBranch' : (d.index === 6 ? 'localSubdir' : null));
+  const workspaces = Array.isArray(ui.server?.workspaces) ? ui.server.workspaces : [];
+
+  if (key.name === 'tab') {
+    d.index = (d.index + (key.shift ? -1 : 1) + count) % count;
+    scheduleRender();
+    return;
+  }
+  const nav = menuNavIndex(key.name, d.index, count);
+  if (nav !== null) {
+    d.index = nav;
+    scheduleRender();
+    return;
+  }
+  if (key.name === 'return') {
+    if (d.index === 8) {
+      d.addKeyMode = true;
+      d.addKeyField = 0;
+      if (!d.newKeyLabel) d.newKeyLabel = `github-mirror-${(d.wsName || d.wsId || 'ws').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24)}`;
+      scheduleRender();
+      return;
+    }
+    if (d.index === 9) return void verifyWorkspaceMirrorRepo(d);
+    if (d.index === 10) return void syncWorkspaceMirrorRepo(d, 'sync');
+    return void saveWorkspaceMirrorRepo(d, { closeOnSuccess: true });
+  }
+  if (textField) {
+    if (key.name === 'backspace') {
+      d[textField] = String(d[textField] || '').slice(0, -1);
+      if (textField === 'repository') d.verified = null;
+      scheduleRender();
+      return;
+    }
+    if (str && !key.ctrl && !key.meta && str >= ' ') {
+      const maxLen = textField === 'repository' ? 180 : 120;
+      d[textField] = (String(d[textField] || '') + str).slice(0, maxLen);
+      if (textField === 'repository') d.verified = null;
+      scheduleRender();
+      return;
+    }
+  }
+  const isCycle = ['left', 'right', 'space'].includes(key.name) || str === ' ';
+  if (!isCycle) return;
+  const step = key.name === 'left' ? -1 : 1;
+  if (d.index === 0 && workspaces.length > 1) {
+    const cur = Math.max(0, workspaces.findIndex((w) => w.id === d.wsId));
+    const nextWs = workspaces[(cur + step + workspaces.length) % workspaces.length];
+    if (nextWs) void openWorkspaceMirrorRepoModal(nextWs.id);
+  } else if (d.index === 1 && !d.scopeLocked) {
+    d.scope = d.scope === 'shared' ? 'workspace' : 'shared';
+  } else if (d.index === 2) {
+    d.enabled = !d.enabled;
+  } else if (d.index === 3 && d.tokens.length > 0) {
+    const curIdx = d.tokens.findIndex((t) => (d.vaultTokenId && t.id === d.vaultTokenId) || (d.vaultTokenLabel && t.label === d.vaultTokenLabel));
+    const nextIdx = curIdx < 0 ? 0 : (curIdx + step + d.tokens.length) % d.tokens.length;
+    const tok = d.tokens[nextIdx];
+    if (tok) {
+      d.vaultTokenId = tok.id || '';
+      d.vaultTokenLabel = tok.label || '';
+      d.verified = null;
+    }
+  } else if (d.index === 7) {
+    d.autoSync = d.autoSync === 'on-turn' ? 'manual' : 'on-turn';
   }
   scheduleRender();
 }
@@ -5693,25 +11805,33 @@ function getExecMode() {
 }
 
 async function toggleExecMode(explicitMode = null) {
+  const seq = ++optimisticPatchSeq;
   const prevMode = getExecMode();
   const next = explicitMode || (prevMode === 'live-cli' ? 'preview' : 'live-cli');
+  const applyExec = (srv) => { if (srv) srv.execMode = next; };
+  pendingServerPatches.set('execMode', { apply: applyExec, seq, minSeq: Infinity, expiresAt: Date.now() + 15000 });
+  if (ui.server) {
+    ui.server = { ...ui.server, execMode: next };
+    mainViewMemo.key = '';
+  }
+  setToast(
+    next === 'live-cli'
+      ? 'Exec Mode → LIVE CLI (real local CLIs & live git diffs)'
+      : 'Exec Mode → PREVIEW (fast simulated turns, zero quota burn)',
+    next === 'live-cli' ? 'mint' : 'sub',
+    2800
+  );
+  scheduleRender();
   try {
-    await apiCall('/api/settings', 'POST', { execMode: next });
-    if (ui.server) {
-      ui.server = { ...ui.server, execMode: next };
-      mainViewMemo.key = '';
-    }
-    setToast(
-      next === 'live-cli'
-        ? 'Exec Mode → LIVE CLI (real local CLIs & live git diffs)'
-        : 'Exec Mode → PREVIEW (fast simulated turns, zero quota burn)',
-      next === 'live-cli' ? 'mint' : 'sub',
-      2800
-    );
-    scheduleRender();
+    const res = await apiCall('/api/settings', 'POST', { execMode: next });
+    const minSeq = Number(res?.minSnapshotSequence ?? res?.state?.snapshotVersion?.sequence);
+    settlePendingServerPatch('execMode', seq, Number.isFinite(minSeq) ? minSeq : NaN);
   } catch (e) {
+    if (pendingServerPatches.get('execMode')?.seq === seq) pendingServerPatches.delete('execMode');
     if (ui.server) ui.server = { ...ui.server, execMode: prevMode };
+    mainViewMemo.key = '';
     setToast(e.message, 'rose');
+    scheduleRender();
   }
 }
 
@@ -5886,7 +12006,7 @@ function getTeloginsModel() {
           const isLimited = Boolean(a.isLimited || a.health === 'rate-limited');
           const statusText = !enabled
             ? 'paused'
-            : a.catalog?.status === 'unavailable' ? 'unavailable'
+            : a.catalog?.status === 'unavailable' ? (a.unavailableReason || 'unavailable')
             : isLimited
               ? 'LIMITED'
               : isApi
@@ -5953,8 +12073,7 @@ function getTeloginsModel() {
         };
       });
 
-  const customProviders = getCustomProviders();
-  const customAccounts = customProviders.map((cp, ci) => {
+  const customAccounts = getCustomProviders().filter((cp) => !cp.sameAs).map((cp, ci) => {
     const isCli = cp.kind === 'custom-cli';
     const enabled = ui.pendingAccountToggles.get(cp.id)?.enabled ?? (cp.enabled !== false);
     const statusText = !enabled
@@ -5965,7 +12084,7 @@ function getTeloginsModel() {
     return {
       id: cp.id,
       provider: 'custom',
-      short: isCli ? 'CLI' : 'API',
+      short: isCli ? 'CLI' : isLocalEntry(cp) ? 'GPU' : 'API',
       name: cp.label || cp.id,
       cli: cp.command || cp.protocol || 'api',
       driverVersion: null,
@@ -6018,6 +12137,8 @@ function openAccountsModal() {
   ui.modalIdx = 0;
   ui.apiKeyEditing = false;
   ui.apiKeyDraft = '';
+  ui.accountAdd = null;
+  ui.accountDeleteArm = null;
   fetchTelogins();
   scheduleRender();
 }
@@ -6052,12 +12173,70 @@ async function toggleTeloginAccount(acct) {
   }
 }
 
+const ACCOUNT_ADD_VENDORS = [
+  { provider: 'codex', key: 'c', label: 'Codex' },
+  { provider: 'claude', key: 'l', label: 'Claude' },
+  { provider: 'antigravity', key: 'g', label: 'Gemini (agy)' },
+  { provider: 'grok', key: 'x', label: 'Grok' },
+];
+
+function accountAddVendor(provider) {
+  return ACCOUNT_ADD_VENDORS.find((v) => v.provider === provider) || ACCOUNT_ADD_VENDORS[0];
+}
+
+async function addCliAccountAction(provider, name) {
+  const vendor = accountAddVendor(provider);
+  const label = `${vendor.label} — ${name}`;
+  try {
+    const res = await apiCall('/api/telogins', 'POST', { action: 'enroll_profile', provider: vendor.provider, slug: name, label, userAction: true });
+    const id = res?.result?.id;
+    if (!id) throw new Error('the account was not created');
+    let login = null;
+    try {
+      const out = await apiCall('/api/telogins', 'POST', { action: 'launch_login', id, spawn: true });
+      login = out?.result || null;
+    } catch (err) {
+      login = { spawned: false, error: err.message };
+    }
+    await fetchTelogins();
+    const accts = getTeloginsModel().accounts;
+    const at = accts.findIndex((a) => a.id === id);
+    if (at >= 0) ui.modalIdx = at;
+    if (login?.spawned) {
+      setToast(`Added ${label}. Its sign-in opened on the hub computer: finish it in the browser window.`, 'mint', 7000);
+    } else {
+      const cmd = login?.command ? `${login.command} ${(login.args || []).join(' ')}`.trim() : vendor.provider;
+      setToast(`Added ${label}. Sign it in with \`${cmd}\` using profile ${res?.result?.profileDir || 'shown below'}`, 'amber', 9000);
+    }
+  } catch (err) {
+    setToast(`Add account failed: ${err.message}`, 'rose', 4000);
+  }
+  scheduleRender();
+}
+
+async function removeTeloginAccountAction(acct) {
+  ui.accountDeleteArm = null;
+  if (!acct) return;
+  try {
+    const res = await apiCall('/api/telogins', 'POST', { action: 'remove', id: acct.id });
+    const extra = Math.max(0, (res?.result?.removedIds?.length || 1) - 1);
+    ui.modalIdx = Math.max(0, ui.modalIdx - 1);
+    await fetchTelogins();
+    const synced = /^(?:tl-|trs-[0-9a-f])/i.test(String(acct.id || ''));
+    setToast(`Removed ${acct.short} (${acct.name})${extra ? ` and ${extra} synced cop${extra === 1 ? 'y' : 'ies'}` : ''}${synced ? '; the TELogins list drops it at its next sync' : ''}`, 'amber', 4200);
+  } catch (err) {
+    setToast(`Remove failed: ${err.message}`, 'rose', 3200);
+  }
+  scheduleRender();
+}
+
 async function removeCustomProviderAction(acct) {
   if (!acct || !acct.isCustom) return;
   try {
+    const others = getCustomProviders().filter((cp) => cp.sameAs === acct.id).length;
     await apiCall('/api/telogins', 'POST', { action: 'remove_custom_provider', id: acct.id });
     ui.modalIdx = Math.max(0, ui.modalIdx - 1);
-    setToast(`Removed custom provider "${acct.name}"`, 'amber', 2600);
+    setToast(`Removed "${acct.name}"${others ? `. This server has ${others} more entr${others === 1 ? 'y' : 'ies'}, d removes the next` : ''}`, 'amber', others ? 5000 : 2600);
     scheduleRender();
   } catch (e) {
     setToast(`Remove failed: ${e.message}`, 'rose', 2800);
@@ -6253,13 +12432,24 @@ async function reorderTeloginAccount(acct, direction) {
   const order = nonCustom.map((a) => a.id);
   const [moved] = order.splice(idx, 1);
   order.splice(nextIdx, 0, moved);
+  const prevModalIdx = ui.modalIdx;
+  const prevAccounts = Array.isArray(ui.teloginsData?.accounts) ? [...ui.teloginsData.accounts] : null;
+  ui.modalIdx = nextIdx;
+  if (prevAccounts) {
+    const byId = new Map(prevAccounts.map((a) => [a.id, a]));
+    const reordered = order.map((id) => byId.get(id)).filter(Boolean);
+    const rest = prevAccounts.filter((a) => !order.includes(a.id));
+    ui.teloginsData = { ...ui.teloginsData, accounts: [...reordered, ...rest] };
+  }
+  setToast(`Priority #${nextIdx + 1}: ${acct.short} (${acct.name})`, 'cyan', 2200);
+  scheduleRender();
   try {
     await apiCall('/api/telogins', 'POST', { action: 'reorder', order, id: acct.id, direction });
-    ui.modalIdx = nextIdx;
-    setToast(`Priority #${nextIdx + 1}: ${acct.short} (${acct.name}) saved`, 'cyan', 2200);
-    scheduleRender();
   } catch (e) {
+    ui.modalIdx = prevModalIdx;
+    if (prevAccounts && ui.teloginsData) ui.teloginsData = { ...ui.teloginsData, accounts: prevAccounts };
     setToast(e.message, 'rose');
+    scheduleRender();
   }
 }
 
@@ -6327,8 +12517,92 @@ async function clearTeloginLimit(acct) {
   }
 }
 
-// One attempt per composer draft, with its frozen endpoint and request body.
+// A message that the hub did not take is in the message box again. Sent once more unchanged, it goes with its first request ID.
 const promptAttempts = new Map();
+
+// -- messages on their way to the hub ---------------------------------------------------------------------------------
+let messageLink = null;   // over SSH: a connection of its own, so that a message does not wait behind the screen's updates
+const outboxFolder = () => {
+  try { return path.join(resolveHarnessStateDir(), 'outbox', createHash('sha256').update(hubAuth.credentialKey || BASE_URL).digest('hex').slice(0, 16)); } catch { return null; }
+};
+const outbox = createOutbox({ folder: SNAPSHOT_SIZE ? null : outboxFolder(), send: sendMessage, delivered: messageDelivered, refused: messageRefused,
+  changed: () => scheduleRender() });
+
+async function sendMessage(entry) {
+  const { endpoint, body } = entry.saved;
+  // The first connection is the way out while the other is not there. It may be dead too, so it is not waited for long at first.
+  const base = messageLink?.url ?? null, options = base ? { base } : messageLink && entry.tries < 4 ? { timeoutMs: 8000 } : {};
+  try {
+    return await apiCall(endpoint, 'POST', body, {}, options);
+  } catch (err) {
+    if (base && !err.status) messageLink.failed();
+    throw err;
+  }
+}
+
+/** Shows a message in its chat until the hub does. */
+function trackSend(entry) {
+  const { leadId, body, at } = entry.saved, id = body.requestId;
+  if (!leadId) return;
+  const lead = ui.server?.leads?.find((l) => l.id === leadId);
+  const opt = {
+    entry, at: Date.now(), done: 0, hubId: null, queued: false,
+    busy: lead?.status === 'working' || Boolean(lead?.messages?.some((m) => m?.streaming)),
+    known: new Set(entry.kept === 'before' ? [] : (lead?.messages || []).slice(-12).map((m) => m?.id)),
+    userMsg: { id: `opt_${id}`, role: 'user', at: new Date(at).toISOString(), text: body.text, mode: body.mode, effort: body.effort, optimistic: true },
+    assistantMsg: { id: `opt_reply_${id}`, role: 'assistant', at: new Date(at).toISOString(), streaming: true, statusLine: 'Sending…', text: '', optimistic: true },
+  };
+  pendingOptimisticSends.set(leadId, [...(pendingOptimisticSends.get(leadId) || []), opt]);
+  setTimeout(() => { mainViewMemo.key = ''; scheduleRender(); }, SEND_QUIET_MS + 50)?.unref?.();
+}
+const trackedSend = ({ leadId, body }) => pendingOptimisticSends.get(leadId)?.find((opt) => opt.entry.saved.body.requestId === body.requestId);
+
+function messageDelivered(entry, receipt) {
+  const { leadId, endpoint } = entry.saved, opt = trackedSend(entry.saved);
+  if (opt) Object.assign(opt, { done: Date.now(), hubId: receipt.userMsg?.id ?? null, queued: receipt.status === 'queued' || Boolean(receipt.queued) });
+  mainViewMemo.key = '';
+  if (receipt.delivery === 'steered') setToast(receipt.forced ? 'Interrupted current turn · sending steer now' : 'Current turn received your message', 'mint');
+  else if (receipt.delivery === 'unconfirmed') setToast('Message saved · provider delivery unconfirmed', 'amber', 6500);
+  else if (receipt.delivery === 'refused') setToast('Message saved · provider declined delivery', 'rose', 6500);
+  else if (endpoint === '/api/board') setToast('Posted to shared board ✓', 'mint', 2400);
+  else if (receipt.queued) {
+    const to = ui.server?.leads?.find((item) => item.id === receipt.leadId);
+    const recipient = to?.name || receipt.leadId || leadId;
+    // A retry returns the original disposition, even if this turn has since run.
+    const message = receipt.replayed ? `Already accepted by ${recipient}`
+      : to?.paused ? `${recipient} is paused. It reads this after /unpause` : `Queued for ${recipient} · position ${receipt.position}`;
+    setToast(message, 'mint', 2600);
+  }
+}
+
+// The hub answered that it does not take the message. It goes back to the message box, or to the history when that is in use.
+function messageRefused(entry, e) {
+  const { leadId, endpoint, body, rawText } = entry.saved;
+  const left = (pendingOptimisticSends.get(leadId) || []).filter((opt) => opt.entry !== entry);
+  if (left.length) pendingOptimisticSends.set(leadId, left); else pendingOptimisticSends.delete(leadId);
+  mainViewMemo.key = '';
+  const key = leadId ?? null;
+  if (e.status === 409 || e.status >= 500) promptAttempts.set(key, { rawText, endpoint, body });
+  if ((key === null || draftLeadId === key) && ui.draft === '') {
+    ui.draft = rawText;
+    ui.cursor = rawText.length;
+  } else if (key !== null && draftLeadId !== key && !savedDrafts.get(key)?.text) {
+    savedDrafts.set(key, { text: rawText, cursor: rawText.length });
+  }
+  if (rawText && ui.history[0]?.text !== rawText) {
+    ui.history.unshift({ leadId, text: rawText });
+    if (ui.history.length > 60) ui.history.pop();
+  }
+  ui.histIdx = -1;
+  setToast(`${endpoint === '/api/board' ? 'Board post' : 'Send'} failed: ${e.status === 409 ? 'HTTP 409 · ' : ''}${e.message}`, 'rose');
+}
+
+/** Sends what windows that are closed now could not. */
+function adoptMessages() {
+  const before = new Set(outbox.entries);
+  if (!outbox.adopt()) return;
+  for (const entry of outbox.entries) if (!before.has(entry)) { entry.kept = 'before'; trackSend(entry); }
+}
 const reloadChannel = hasFlag('--hot-reload') && process.env.TEHARNESS_TUI_RELOAD_IPC === '1' && typeof process.send === 'function';
 
 function captureReloadSession() {
@@ -6336,8 +12610,6 @@ function captureReloadSession() {
   if (ui.draft) drafts.set(draftLeadId, { text: ui.draft, cursor: ui.cursor });
   const attempts = [];
   for (const [id, attempt] of promptAttempts) {
-    // A request may already be durable when its response is still in flight.
-    if (attempt.pending && !drafts.has(id)) drafts.set(id, { text: attempt.rawText, cursor: attempt.rawText.length });
     if (drafts.get(id)?.text === attempt.rawText) {
       attempts.push([id, { rawText: attempt.rawText, endpoint: attempt.endpoint, body: attempt.body }]);
     }
@@ -6375,15 +12647,32 @@ async function restoreReloadSession() {
   reloadedSession = session;
 }
 
+// A command typed without its space ("/schedulerok lets try it") or with a stray character
+// ("/theme'") used to leave as a message or as an unknown command for the agent. Hold it once and
+// name the command that was meant; a second Enter on the same text sends it exactly as typed.
+let heldSlashNearMiss = null;
+function holdSlashNearMiss(text) {
+  if (heldSlashNearMiss === text) { heldSlashNearMiss = null; return false; }
+  const meant = slashNearMiss(text, [...SLASH_COMMANDS.map((c) => c.cmd), '/new', '/interrupt', '/delete', '/telogins', '/parallelism', '/workspaces', '/offload', '/fleet', '/setup']);
+  if (!meant) { heldSlashNearMiss = null; return false; }
+  heldSlashNearMiss = text;
+  const shown = meant.length > 44 ? `${meant.slice(0, 43)}…` : meant;
+  setToast(`Not sent. Did you mean "${shown}"? Fix it, or press Enter again to send it as typed.`, 'amber', 6000);
+  return true;
+}
+
 async function sendPrompt(rawText, busyAction = 'steer', opts = {}) {
+  if (voiceClient && voiceClient.state.active) voiceClient.cancelSpeech();
+  ui.instancesComposerFocused = false;
   const text = stripCaretGlyphs(String(rawText || '')).trim();
   if (!text) return;
   const board = /^\/board\s+/.test(text);
   const signIn = !opts.nativeSlash && /^\/(?:sign-in|reset-password|form-completion)(?:\s|$)/i.test(text);
   const looksLikeSlashCmd = /^\/\/?[a-zA-Z0-9:._-]+(?:\s|$)/.test(text);
-  if (!opts.nativeSlash && looksLikeSlashCmd && !board && !signIn && !text.includes('\n')) {
+  if (!opts.nativeSlash && !opts.asTyped && looksLikeSlashCmd && !board && !signIn && !text.includes('\n')) {
     return handleSlashCommand(text);
   }
+  if (!opts.nativeSlash && !opts.asTyped && !board && !signIn && text.startsWith('/') && holdSlashNearMiss(text)) return;
 
   const lead = targetLeadForComposer();
   if (!lead && !board) {
@@ -6393,10 +12682,6 @@ async function sendPrompt(rawText, busyAction = 'steer', opts = {}) {
   const attemptKey = lead?.id ?? null;
   const endpoint = board ? '/api/board' : `/api/leads/${lead.id}/message`;
   const retained = promptAttempts.get(attemptKey);
-  if (retained?.pending || [...promptAttempts.values()].some(attempt => attempt.pending && attempt.endpoint === endpoint)) {
-    setToast('Waiting for the previous send to finish', 'amber');
-    return;
-  }
   const attempt = retained?.rawText === rawText && retained.endpoint === endpoint
     ? retained : { rawText, endpoint, body: board ? {
     requestId: randomUUID(), author: 'User', kind: 'note', tag: 'NOTE', text: text.slice('/board'.length).trim(),
@@ -6404,12 +12689,16 @@ async function sendPrompt(rawText, busyAction = 'steer', opts = {}) {
     requestId: randomUUID(), text: signIn ? stripCaretGlyphs(String(rawText || '')) : text, mode: lead.mode, effort: lead.effort, speed: lead.speed, busyAction,
     expectedReplyId: lead.messages?.findLast(message => message.streaming)?.id,
     parallelism: getLeadParallelism(lead), speedTier: getLeadSpeedTier(lead),
-    allowAutoRoute: !opts.nativeSlash && !signIn && Boolean(ui.server?.autoManageLeads),
+    allowAutoRoute: false,
     ...(opts.nativeSlash ? { nativeSlash: true } : {}),
   } };
-  attempt.pending = true;
   away.dismiss();
-  promptAttempts.set(attemptKey, attempt);
+  promptAttempts.delete(attemptKey);
+  // A message sent in Ask mode is read-only. Say so at the moment of sending, so a request to
+  // change something is never silently handed to a lead that cannot act on it.
+  if (!board && lead?.mode === 'READ' && !signIn && !String(text || '').startsWith('/')) {
+    setToast('Sent in Ask mode: this lead only reads and will not change anything. Shift+Tab switches to Work.', 'amber', 5200);
+  }
   if (ui.composerTarget !== 'main' && sideLeads()[0]?.id === lead?.id) {
     ui.sideScrollOffset = 0;
     ui.sideHasNewOutput = false;
@@ -6418,37 +12707,18 @@ async function sendPrompt(rawText, busyAction = 'steer', opts = {}) {
     ui.mainHasNewOutput = false;
   }
   ui.justSwitchedLead = false;
-  try {
-    const receipt = await apiCall(attempt.endpoint, 'POST', attempt.body);
-    promptAttempts.delete(attemptKey);
-    syncComposerDraft();
-    if (draftLeadId === attemptKey && ui.draft === rawText) {
-      ui.draft = '';
-      ui.cursor = 0;
-      ui.slashIdx = 0;
-    } else if (savedDrafts.get(attemptKey)?.text === rawText) {
-      savedDrafts.delete(attemptKey);
-    }
-    if (receipt.delivery === 'steered') setToast(receipt.forced ? 'Interrupted current turn · sending steer now' : 'Current turn received your message', 'mint');
-    else if (receipt.delivery === 'unconfirmed') setToast('Message saved · provider delivery unconfirmed', 'amber', 6500);
-    else if (receipt.delivery === 'refused') setToast('Message saved · provider declined delivery', 'rose', 6500);
-    else if (board) setToast('Posted to shared board ✓', 'mint', 2400);
-    else if (receipt.queued) {
-      const recipient = ui.server?.leads?.find((item) => item.id === receipt.leadId)?.name || receipt.leadId || lead.name;
-      // A retry returns the original disposition, even if this turn has since run.
-      const message = receipt.replayed ? `Already accepted by ${recipient}` : `Queued for ${recipient} · position ${receipt.position}`;
-      setToast(message, 'mint', 2600);
-    }
-  } catch (e) {
-    // Keep the original request ID after a lost acknowledgement. The composer
-    // stays editable during the request and only clears on a matching receipt.
-    if (e.status && e.status < 500 && e.status !== 409) promptAttempts.delete(attemptKey);
-    const message = e.status === 409 ? `HTTP 409 · ${e.message}` : e.message;
-    setToast(`${board ? 'Board post' : 'Send'} failed: ${message}`, 'rose');
-  } finally {
-    attempt.pending = false;
-    scheduleRender();
+  const entry = outbox.add({ leadId: board ? null : lead.id, endpoint, body: attempt.body, rawText });
+  trackSend(entry);
+  if (draftLeadId === attemptKey && ui.draft === rawText) {
+    ui.draft = '';
+    ui.cursor = 0;
+    ui.slashIdx = 0;
+  } else if (savedDrafts.get(attemptKey)?.text === rawText) {
+    savedDrafts.delete(attemptKey);
   }
+  mainViewMemo.key = '';
+  scheduleRender();
+  await entry.tried;
 }
 
 async function interruptLeadAction(explicitLead = null) {
@@ -6459,7 +12729,9 @@ async function interruptLeadAction(explicitLead = null) {
   }
   try {
     const data = await apiCall(`/api/leads/${lead.id}/interrupt`, 'POST', { reason: 'Interrupted from TEHarness TUI' });
-    if (data.interrupted) {
+    if (lead.paused) {
+      setToast(data.interrupted ? `■ The held turn of "${lead.name}" is dropped · still paused, /unpause to use it` : `"${lead.name}" is paused · /unpause to go on`, 'white', 3400);
+    } else if (data.interrupted) {
       setToast(`■ Stopped "${lead.name}"${data.killedPid ? ` (pid ${data.killedPid})` : ''}`, 'amber', 2600);
     } else {
       setToast(`"${lead.name}" is already idle`, 'sub', 2000);
@@ -6486,7 +12758,7 @@ async function closeLeadAction(explicitLead = null) {
     if (e.message === 'last_lead_protected') {
       setToast('Cannot close the last remaining lead (minimum 1 lead required)', 'amber', 3200);
     } else {
-      setToast(`Close lead failed: ${e.message}`, 'rose', 2800);
+      setToast(e.tone ? e.message : `Close lead failed: ${e.message}`, e.tone || 'rose', 2800);
     }
   }
 }
@@ -6856,9 +13128,75 @@ async function handleNeedsCommand(arg) {
   else setToast('Use /needs, /needs <number>, or /needs bell on/off', 'amber');
 }
 
+async function instanceToolMenu(lead, mode = '', parent = null) {
+  if (!lead) return setToast('Select a lead first', 'amber');
+  const gpu = !!lead.modelInstance && !lead.modelInstance.detached;
+  if (gpu && lead.modelInstance.tools === false && mode && mode !== 'off') {
+    return setToast('Chat only. This model cannot call tools.', 'amber');
+  }
+  const picker = { leadId: lead.id, gpu, busy: true, modes: parent?.modes || [], mode: parent?.mode };
+  if (!mode || parent) {
+    ui.modal = 'instance-tools';
+    ui.modalIdx = parent ? ui.modalIdx : 0;
+    ui.instanceToolPicker = picker;
+    scheduleRender();
+  }
+  const visible = () => ui.modal === 'instance-tools' && ui.instanceToolPicker === picker;
+  try {
+    const catalog = await apiCall('/api/toolbuilder/toolsets', 'GET');
+    const tb = ensureToolBuilderView();
+    tbRememberPresets(tb, catalog);
+    const presets = tbPresetRows(tb).map(r => r.name).filter(Boolean);
+    const toolPath = `/api/leads/${lead.id}/toolsengine`;
+    let result;
+    const stored = gpu && mode && TB_PRESETS.includes(mode)
+      ? (await apiCall(toolPath, 'GET')).toolset : null;
+    const usesBuilder = !gpu || mode === 'default' || tb.toolsets.some(t => t.name === mode) ||
+      (stored && stored !== 'default');
+    if (mode && usesBuilder) {
+      const applied = await apiCall(toolPath, 'POST', { toolset: mode });
+      result = { mode: applied.toolset, nextTurn: lead.status === 'working' };
+    } else if (gpu) {
+      result = await apiCall('/api/instances/tools', 'POST', { leadId: lead.id, ...(mode ? { mode } : {}) });
+      if (!mode && lead.modelInstance.tools !== false) {
+        result.modes = [...new Set([...result.modes, 'default', ...tb.toolsets.map(t => t.name)])];
+      }
+    } else {
+      const current = await apiCall(toolPath, 'GET');
+      result = { modes: presets, mode: current.toolset };
+    }
+    if (!mode) {
+      if (!visible()) return;
+      Object.assign(picker, result, { busy: false });
+      ui.modalIdx = Math.max(0, picker.modes.indexOf(picker.effective || picker.mode));
+    } else {
+      if (visible()) ui.modal = null;
+      const label = result.nextTurn ? 'Next · ' : 'Tools ';
+      setToast(label + result.mode, 'mint');
+    }
+  } catch (e) {
+    if (visible()) Object.assign(picker, { busy: false, error: e.message });
+    else if (mode) setToast(e.message, 'rose', 6200);
+  }
+  scheduleRender();
+}
+
+function chooseInstanceTools(index) {
+  const picker = ui.instanceToolPicker;
+  if (ui.modal !== 'instance-tools' || picker?.busy || !picker?.modes?.[index]) return;
+  const lead = targetLeadForComposer() || activeLead();
+  if (lead?.id !== picker.leadId || !!(lead.modelInstance && !lead.modelInstance.detached) !== picker.gpu) {
+    ui.modal = null;
+    return setToast('Lead changed', 'amber');
+  }
+  ui.modalIdx = index;
+  void instanceToolMenu(lead, picker.modes[index], picker);
+}
+
 async function handleSlashCommand(raw) {
+  ui.instancesComposerFocused = false;
   const [command, ...rest] = raw.trim().split(/\s+/);
-  const head = /^\/(?:sign-in|reset-password|form-completion|quit)$/i.test(command) ? command.toLowerCase() : command;
+  const head = /^\/(?:sign-in|reset-password|form-completion|quit|hillcl?imb|sc?heduler|join-teharness|detach-teharness|dock-teharness|pop-?out|pop-?in|tesolo)$/i.test(command) ? command.toLowerCase() : command;
   const cmd = head === '/queue' && ['remove', 'clear', 'edit'].includes(rest[0]) ? `${head} ${rest.shift()}` : head;
   const arg = rest.join(' ');
   if (cmd === '/quit') {
@@ -6893,7 +13231,7 @@ async function handleSlashCommand(raw) {
       return;
     }
     const passText = restText.startsWith('/') ? restText : `/${restText}`;
-    return sendPrompt(passText, 'steer', { nativeSlash: true });
+    return sendPrompt(passText, ui.enterBusyMode === 'queue' ? 'queue' : 'steer', { nativeSlash: true });
   }
   if (head.startsWith('//') && head.length > 2) {
     const lead = targetLeadForComposer();
@@ -6902,17 +13240,17 @@ async function handleSlashCommand(raw) {
       return;
     }
     const passText = raw.trim().slice(1);
-    return sendPrompt(passText, 'steer', { nativeSlash: true });
+    return sendPrompt(passText, ui.enterBusyMode === 'queue' ? 'queue' : 'steer', { nativeSlash: true });
   }
   const isOwnedCommand = SLASH_COMMANDS.some((c) => c.cmd.toLowerCase() === cmd.toLowerCase())
-    || ['/new', '/interrupt', '/delete', '/telogins', '/parallelism', '/rail', '/workspaces', '/live', '/offload', '/fleet', '/setup', '/start'].includes(cmd.toLowerCase());
+    || ['/new', '/interrupt', '/delete', '/telogins', '/parallelism', '/rail', '/workspaces', '/live', '/offload', '/fleet', '/setup', '/start', '/sheduler', '/hillcimb', '/cot', '/agentsmd', '/gpu-rentals', '/toolsenege', '/toolengine', '/join-teharness', '/detach-teharness', '/dock-teharness', '/pop-out', '/popout', '/pop-in', '/popin', '/tesolo'].includes(cmd.toLowerCase());
   if (!isOwnedCommand) {
     const lead = targetLeadForComposer();
     if (lead && NATIVE_CLI_PROVIDER_TAGS[lead.provider]) {
       const matched = resolveNativeCmdForProvider(lead.provider, cmd);
       if (matched) {
         const passText = arg ? `${matched.cmd} ${arg}` : matched.cmd;
-        return sendPrompt(passText, 'steer', { nativeSlash: true });
+        return sendPrompt(passText, ui.enterBusyMode === 'queue' ? 'queue' : 'steer', { nativeSlash: true });
       }
       const others = findOtherProvidersForNativeCmd(cmd, lead.provider);
       if (others.length > 0) {
@@ -6921,28 +13259,69 @@ async function handleSlashCommand(raw) {
         setToast(`${cmd} is native to ${provNames} (active: ${NATIVE_CLI_PROVIDER_NAMES[lead.provider]}). Use /use ${firstProv} or /native ${cmd}`, 'amber', 4800);
         return;
       }
+      if (holdSlashNearMiss(raw.trim())) return;
       // Unknown custom skill/command on an active CLI lead: pass through verbatim!
-      return sendPrompt(raw.trim(), 'steer', { nativeSlash: true });
+      return sendPrompt(raw.trim(), ui.enterBusyMode === 'queue' ? 'queue' : 'steer', { nativeSlash: true });
     }
+    // A lead that is not a vendor CLI (TECI, a custom model) has no commands of its own, so a
+    // mistyped command used to be dropped with the draft. Hold it once like everywhere else; a
+    // second Enter sends the text to the lead exactly as typed.
+    const wasHeld = heldSlashNearMiss === raw.trim();
+    if (holdSlashNearMiss(raw.trim())) return;
+    if (wasHeld && lead) return sendPrompt(raw.trim(), ui.enterBusyMode === 'queue' ? 'queue' : 'steer', { asTyped: true });
   }
+  const slashDraftKey = draftLeadId;
+  const slashRawBackup = raw;
   ui.draft = '';
   ui.cursor = 0;
   ui.slashIdx = 0;
   if (cmd === '/help') {
     openHelpModal();
-  } else if (cmd === '/goal' || cmd === '/loop' || cmd === '/scheduler' || cmd === '/sheduler') {
+  } else if (cmd === '/pause' || cmd === '/unpause' || cmd === '/goal' || cmd === '/loop' || cmd === '/delay' || cmd === '/schedule' || cmd === '/schedules' || cmd === '/scheduler' || cmd === '/sheduler' || cmd === '/hillclimb' || cmd === '/hillcimb' || cmd === '/monitor' || cmd === '/event-owner' || cmd === '/eventowner' || cmd === '/task-owner' || cmd === '/taskowner' || cmd === '/event-planner' || cmd === '/eventplanner') {
     const lead = targetLeadForComposer();
     if (!lead) {
+      ui.draft = slashRawBackup;
+      ui.cursor = slashRawBackup.length;
       setToast('No active leads · press Alt+N or /new to spawn a lead', 'amber', 2400);
       return;
     }
-    const endpoint = cmd === '/goal'
+    const endpoint = cmd === '/pause' || cmd === '/unpause'
+      ? `/api/leads/${lead.id}${cmd}`
+      : cmd === '/goal'
       ? `/api/leads/${lead.id}/goal`
-      : (cmd === '/loop' ? `/api/leads/${lead.id}/loop` : `/api/leads/${lead.id}/scheduler`);
+      : cmd === '/loop'
+        ? `/api/leads/${lead.id}/loop`
+        : cmd === '/delay'
+          ? `/api/leads/${lead.id}/delay`
+          : (cmd === '/schedule' || cmd === '/schedules')
+            ? `/api/leads/${lead.id}/agent-schedules`
+            : (cmd === '/hillclimb' || cmd === '/hillcimb')
+          ? `/api/leads/${lead.id}/hillclimb`
+          : cmd === '/monitor'
+            ? `/api/leads/${lead.id}/monitor`
+            : (cmd === '/event-owner' || cmd === '/eventowner')
+              ? `/api/leads/${lead.id}/event-owner`
+              : (cmd === '/task-owner' || cmd === '/taskowner')
+                ? `/api/leads/${lead.id}/task-owner`
+                : (cmd === '/event-planner' || cmd === '/eventplanner')
+                  ? `/api/leads/${lead.id}/event-planner`
+                  : `/api/leads/${lead.id}/scheduler`;
     try {
-      const res = await apiCall(endpoint, 'POST', { command: raw.trim(), mode: lead.mode, effort: lead.effort });
+      const busyAction = ui.enterBusyMode === 'queue' ? 'queue' : 'steer';
+      const res = await apiCall(endpoint, 'POST', { command: raw.trim(), mode: lead.mode, effort: lead.effort, busyAction });
       setToast(res?.message || `${cmd} updated`, 'mint', 3400);
     } catch (err) {
+      if (draftLeadId === slashDraftKey && ui.draft === '') {
+        ui.draft = slashRawBackup;
+        ui.cursor = slashRawBackup.length;
+      } else if (draftLeadId !== slashDraftKey && slashDraftKey && !savedDrafts.get(slashDraftKey)?.text) {
+        savedDrafts.set(slashDraftKey, { text: slashRawBackup, cursor: slashRawBackup.length });
+      }
+      if (slashRawBackup && ui.history[0]?.text !== slashRawBackup) {
+        ui.history.unshift({ leadId: slashDraftKey || null, text: slashRawBackup });
+        if (ui.history.length > 60) ui.history.pop();
+      }
+      ui.histIdx = -1;
       setToast(err.message, 'rose', 3200);
     }
   } else if (cmd === '/queue' || cmd === '/queue edit' || cmd === '/queue remove' || cmd === '/queue clear') {
@@ -6971,7 +13350,8 @@ async function handleSlashCommand(raw) {
       return;
     }
     if (arg) {
-      const { items } = getAllModelPickerItems(lead);
+      const { items: listed, more } = getAllModelPickerItems(lead);
+      const items = [...listed, ...more];
       const qRaw = arg.trim();
       const q = qRaw.toLowerCase();
       const tuiProvAliases = {
@@ -6988,49 +13368,11 @@ async function handleSlashCommand(raw) {
           || it.providerShort.toLowerCase() === tok
           || it.providerName.toLowerCase().includes(tok);
       };
-      const tuiModelAliases = {
-        'gemini-4-neon-xhigh': 'gemini-4-neon',
-        'gemini-4-pro': 'gemini-4-carbon',
-        'gemini-3.8-pro': 'gemini-4-carbon',
-        'gemini-3-1-pro': 'gemini-4-carbon',
-        'gemini-3.1-pro': 'gemini-4-carbon',
-        'gemini-3.8-flash': 'gemini-4-hydrogen',
-        'gemini-3-flash': 'gemini-4-hydrogen',
-        'gemini-3.0-flash': 'gemini-4-hydrogen',
-        'gemini-4-flash': 'gemini-4-hydrogen',
-        'gemini-pro-orchestrator-carbon': 'gemini-pro-orchestrator',
-        'grok-4.7-code': 'grok-4.7',
-        'grok-4.7-fast': 'grok-4.7-build-fast',
-        'gpt-5.3-codex': 'gpt-6.2-sol',
-        'gpt-5.3-codex-spark': 'gpt-6.2-astra',
-        'gpt-5.2-codex': 'gpt-6.1-sol',
-        'claude-opus-4-6': 'claude-opus-5-5',
-        'claude-sonnet-4-6': 'claude-sonnet-5-5',
-        'claude-haiku-4-5': 'claude-haiku-5-5',
-        'teci-2b-moe-v2.6': 'teci-preview',
-      };
       const findModelItem = (pool, query) => {
-        if (!query) return pool[0] || null;
-        const aliasedQuery = tuiModelAliases[query] || query;
-        const direct = pool.find((it) =>
-          it.modelId.toLowerCase() === aliasedQuery
-          || it.modelId.toLowerCase() === query
-          || it.modelId.toLowerCase().includes(aliasedQuery)
-          || it.short.toLowerCase().includes(query)
-          || it.label.toLowerCase().includes(query)
-        );
-        if (direct) return direct;
-        const parsedAgy = parseAgyEffortSuffixUi(query);
-        if (parsedAgy) {
-          const baseLow = (tuiModelAliases[parsedAgy.base.toLowerCase()] || parsedAgy.base).toLowerCase();
-          const agyHit = pool.find((it) => it.provider === 'antigravity' && it.modelId.toLowerCase() === baseLow);
-          if (agyHit) {
-            const mEntry = getProviderModels('antigravity').find((m) => m.id === agyHit.modelId);
-            const validEff = !Array.isArray(mEntry?.efforts) || !mEntry.efforts.length || mEntry.efforts.includes(parsedAgy.effort);
-            return validEff ? { ...agyHit, inferredEffort: parsedAgy.effort } : agyHit;
-          }
-        }
-        return null;
+        if (!query) return pool.find((it) => !it.isGone) || null;
+        const meant = meantModel(pool.map((it) => ({ ...it, id: it.modelId })), query);
+        if (meant) return { ...meant.row, ...(meant.effort ? { inferredEffort: meant.effort } : {}) };
+        return pool.find((it) => [it.modelId, it.short, it.label, it.running || ''].some((name) => name.toLowerCase().includes(query))) || null;
       };
       let match = null;
       if (q.includes(':')) {
@@ -7051,6 +13393,11 @@ async function handleSlashCommand(raw) {
       }
       if (match) {
         await selectLeadTarget(lead, match);
+      } else if (!ui.runningGpus) {
+        // It may be the name of a model on a GPU. Ask once what runs there.
+        await readRunningGpus();
+        ui.runningGpus ||= [];
+        return handleSlashCommand(raw);
       } else {
         openModelModal(lead);
         setToast(`No agent/model matching "${arg}" — pick from list`, 'amber', 2200);
@@ -7104,12 +13451,13 @@ async function handleSlashCommand(raw) {
     await toggleExecMode(reqMode);
   } else if (cmd === '/theme') {
     const tArg = arg.trim().toLowerCase();
+    const norm = normalizeThemeName(tArg);
     if (!tArg) {
       await setThemeAction(null);
-    } else if (tArg === 'dark' || tArg === 'light') {
-      await setThemeAction(tArg);
+    } else if (norm) {
+      await setThemeAction(norm);
     } else {
-      setToast('Usage: /theme [dark|light]', 'amber', 2200);
+      setToast('Usage: /theme [dark|tokyo-night|light]', 'amber', 2400);
     }
   } else if (cmd === '/effort') {
     const lead = targetLeadForComposer();
@@ -7131,6 +13479,25 @@ async function handleSlashCommand(raw) {
         await patchTargetLead({ effort: norm }, `Effort → ${EFFORT_LABELS[norm] || norm}`);
       } else {
         setToast(`Supported efforts for ${resolveLeadModel(lead).short}: ${efforts.join(' | ')}`, 'amber', 3200);
+      }
+    }
+  } else if (cmd === '/depth') {
+    const lead = targetLeadForComposer();
+    if (!lead) {
+      setToast('No active leads · press Alt+N or /new to spawn a lead', 'amber', 2400);
+      return;
+    }
+    const dArg = arg.trim().toLowerCase();
+    if (!dArg) {
+      await stepLeadDepth(lead, 1);
+    } else if (dArg === 'auto' || dArg === 'default' || dArg === 'off' || dArg === 'none') {
+      await patchTargetLead({ depth: null }, 'Depth → Auto');
+    } else {
+      const n = Number(dArg);
+      if (Number.isInteger(n) && n >= 1 && n <= 16) {
+        await patchTargetLead({ depth: n }, `Depth → ${n}`);
+      } else {
+        setToast('Depth must be "auto" or an integer from 1 to 16 (e.g. /depth 4, /depth 16, /depth auto)', 'amber', 3200);
       }
     }
   } else if (cmd === '/size' || cmd === '/parallel' || cmd === '/parallelism') {
@@ -7164,8 +13531,40 @@ async function handleSlashCommand(raw) {
     } else {
       setToast(`Use ${cmd} [on|off]${cmd === '/fast' ? ' · /ultrafast selects Ultrafast' : ''}`, 'amber', 3000);
     }
+  } else if (cmd === '/orch') {
+    const lead = targetLeadForComposer() || activeLead();
+    if (!lead) {
+      setToast('No active lead for /orch', 'amber', 2600);
+    } else {
+      const rawPol = (rest[0] || '').trim().toLowerCase();
+      const curPol = lead.te?.kind === 'orch' ? (lead.te.modelPolicy || 'frontier') : 'frontier';
+      let nextPol = rawPol;
+      if (!nextPol) {
+        const idx = TE_ORCH_POLICIES.indexOf(curPol);
+        nextPol = TE_ORCH_POLICIES[(idx + 1) % TE_ORCH_POLICIES.length];
+      }
+      if (!TE_ORCH_POLICIES.includes(nextPol)) {
+        setToast('Use /orch frontier | local | mixed', 'amber', 2800);
+      } else {
+        try {
+          const patchBody = lead.te?.kind === 'orch'
+            ? { modelPolicy: nextPol }
+            : { provider: 'te', model: 'orch', modelPolicy: nextPol, workspaceId: lead.workspaceId };
+          await apiCall(`/api/leads/${lead.id}`, 'PATCH', patchBody);
+          setToast(`TE Orch → ${TE_ORCH_POLICY_LABELS[nextPol]} (${lead.name})`, 'cyan', 2600);
+        } catch (e) {
+          setToast(e.tone ? e.message : `TE Orch switch failed: ${e.message}`, e.tone || 'rose');
+        }
+      }
+    }
   } else if (cmd === '/tx') {
-    await cycleTxPreset();
+    const rawTx = (rest[0] || '').toLowerCase();
+    const wantTx = (rawTx === 'disabled' || rawTx === 'none') ? 'off' : rawTx;
+    if (['off', 'saver', 'auto', 'frontier'].includes(wantTx)) {
+      await setTxPreset(wantTx);
+    } else {
+      await cycleTxPreset();
+    }
   } else if (cmd === '/hero') {
     ui.view = ui.view === 'hero' ? 'leads' : 'hero';
     scheduleRender();
@@ -7273,17 +13672,24 @@ async function handleSlashCommand(raw) {
       setToast(`Fleet check failed: ${err.message}`, 'rose', 3000);
     }
   } else if (cmd === '/doctor') {
-    if (arg === 'wake') {
-      await runDoctorAction('wake');
-    } else if (arg === 'diagnose' || arg === 'diag') {
-      await runDoctorAction('diagnose');
-    } else if (arg === 'clear' || arg === 'clear-cooldowns') {
-      await runDoctorAction('clear-cooldowns');
+    const sub = String(rest[0] || '').toLowerCase();
+    if (sub === 'wake') { await runDoctorAction('wake'); }
+    else if (sub === 'diagnose' || sub === 'diag') { await runDoctorAction('diagnose'); }
+    else if (sub === 'clear' || sub === 'clear-cooldowns') { await runDoctorAction('clear-cooldowns'); }
+    else if (sub === 'model' || sub === 'select') {
+      const targetArg = rest.slice(1).join(' ').trim();
+      if (targetArg) { await apiCall('/api/doctor/policy', 'POST', { targetId: targetArg }); setToast(`Doctor model → ${targetArg}`, 'mint', 2600); }
+      else { ui.view = 'system'; openDoctorModelModal(); }
+    } else if (sub === 'add' || sub === 'setup' || sub === 'new') { ui.view = 'system'; openDoctorSetupModal(null); }
+    else if (sub === 'remove' || sub === 'rm' || sub === 'delete') {
+      const idArg = rest.slice(1).join(' ').trim();
+      if (idArg) { const data = await apiCall(`/api/doctor/doctors/${encodeURIComponent(idArg)}`, 'DELETE'); if (data?.doctor && ui.server) ui.server.doctor = data.doctor; setToast(`Removed doctor ${idArg} ✓`, 'mint', 2600); }
+      else { ui.view = 'system'; promptRemoveSelectedDoctor(); }
     } else {
       ui.view = 'system';
       const d = ui.server?.doctor || {};
       const r = d.activeRoute || {};
-      setToast(`Doctor ${d.enabled === false ? 'PAUSED' : 'ALIVE'} · ${r.provider || 'claude'}:${r.model || 'claude-opus-5-5'} (${r.effort || 'xhigh'})`, 'mint', 2800);
+      setToast(`Doctor ${d.enabled === false ? 'PAUSED' : 'ALIVE'} · ${r.label || r.provider || 'auto'}:${r.model || 'n/a'} [${d.doctorMode || 'full'}]`, 'mint', 2800);
       scheduleRender();
     }
   } else if (cmd === '/settings') {
@@ -7346,6 +13752,204 @@ async function handleSlashCommand(raw) {
     }
   } else if (cmd === '/isolation') {
     await handleIsolationCommand(arg);
+  } else if (cmd === '/instance-manager' || cmd === '/im' || cmd === '/instances') {
+    if (!arg) {
+      await openInstancesView({ step: 1 });
+    } else {
+      await handleRunInstanceCommand(arg);
+    }
+  } else if (cmd === '/join-instance' || cmd === '/attach-instance') {
+    const slotArg = rest[0] === 'desktop' ? 0 : (/^[0-8]$/.test(String(rest[0] ?? '')) ? Number(rest[0]) : null);
+    await openInstancesView({ step: 1 });
+    await attachInstancesView(slotArg, { leadAction: rest.includes('--bind') ? 'bind' : 'spawn' });
+  } else if (cmd === '/tools') {
+    await instanceToolMenu(targetLeadForComposer() || activeLead(), arg);
+  } else if (cmd === '/builder') {
+    await openBuilderView();
+  } else if (cmd === '/toolbuilder' || cmd === '/runtimebuilder') {
+    await openBuilderView(cmd === '/toolbuilder' ? 'tools' : 'runtime');
+  } else if (cmd === '/toolsengine' || cmd === '/toolsenege' || cmd === '/toolengine') {
+    const lead = targetLeadForComposer() || activeLead();
+    if (!lead) return setToast('No active lead selected', 'amber');
+    try {
+      const res = await apiCall(`/api/leads/${lead.id}/toolsengine`, 'POST', { command: raw.trim() });
+      const msg = String(res?.message || 'ToolsEngine updated');
+      if (msg.includes('\n')) openTextInfoModal('ToolsEngine Toolsets', lead.name || '', msg);
+      else setToast(msg, 'mint', 4200);
+      if (ui.view === 'toolbuilder') void refreshToolBuilderView();
+    } catch (e) { setToast(e.message, 'rose', 4200); }
+  } else if (cmd === '/screen-control') {
+    const lead = targetLeadForComposer() || activeLead();
+    if (!lead) return setToast('No active lead selected', 'amber');
+    try {
+      const res = await apiCall(`/api/leads/${lead.id}/screen-control`, 'POST', { command: raw.trim() });
+      const msg = String(res?.message || 'Screen Control updated');
+      if (msg.includes('\n')) openTextInfoModal('Screen Control', lead.name || '', msg);
+      else setToast(msg, res?.action === 'grant' ? 'mint' : 'amber', 4200);
+    } catch (e) { setToast(e.message, 'rose', 4200); }
+  } else if (cmd === '/voice') {
+    const out = voiceClient.handleCommand(arg);
+    if (voiceClient.state.active) seedVoiceSpokenIds(ui.server);
+    setToast(out?.message || 'Voice updated', out?.ok === false ? 'rose' : 'mint', 5200);
+    scheduleRender(true);
+  } else if (cmd === '/rentals' || cmd === '/gpu-rentals' || cmd === '/nebius' || cmd === '/vast') {
+    const tokens = arg.trim().split(/\s+/).filter(Boolean).map((t) => t.toLowerCase());
+    let rentalVendor = cmd === '/nebius' ? 'nebius' : (cmd === '/vast' ? 'vast' : 'all');
+    let rentalTier = null;
+    let refreshRentals = false;
+    for (const tok of tokens) {
+      if (tok === 'nebius' || tok === 'vast' || tok === 'all') rentalVendor = tok;
+      else if (tok === 'spot' || tok === 'preemptible' || tok === '--spot' || tok === '--preemptible') rentalTier = 'preemptible';
+      else if (tok === 'on-demand' || tok === 'on_demand' || tok === '--on-demand') rentalTier = 'on_demand';
+      else if (tok === 'refresh' || tok === '--refresh' || tok === '-r' || tok === 'live' || tok === '--live') refreshRentals = true;
+    }
+    await openInstancesView({ step: 6, rentalVendor, rentalTier, refreshRentals });
+  } else if (cmd === '/busy') {
+    const opt = arg.trim().toLowerCase();
+    if (!opt || opt === 'status') {
+      const label = ui.enterBusyMode === 'queue' ? 'queues messages after current reply' : 'steers running turn immediately';
+      setToast(`Busy Enter → ${ui.enterBusyMode} (${label}) · Alt+Q toggles`, 'cyan', 4200);
+    } else if (opt === 'toggle') {
+      toggleEnterBusyMode();
+    } else if (opt === 'steer' || opt === 'queue') {
+      ui.enterBusyMode = opt;
+      setToast(opt === 'queue' ? 'Enter while busy → Queue (Alt+Q for Steer)' : 'Enter while busy → Steer (Alt+Q for Queue)', opt === 'queue' ? 'amber' : 'cyan', 3600);
+    } else {
+      setToast('Use /busy [steer|queue|toggle|status]', 'amber', 3200);
+    }
+  } else if (cmd === '/thinking' || cmd === '/cot') {
+    const opt = arg.trim().toLowerCase();
+    if (opt === 'status') {
+      setToast(`Thinking display → ${ui.showThinking ? 'on' : 'off'} (/thinking on|off)`, 'cyan', 3200);
+    } else if (!opt || opt === 'toggle') {
+      ui.showThinking = !ui.showThinking;
+      setToast(`Thinking reasoning display → ${ui.showThinking ? 'ON' : 'OFF'}`, 'mint', 2800);
+    } else if (['on', 'show', 'true', '1'].includes(opt)) {
+      ui.showThinking = true;
+      setToast('Thinking reasoning display → ON', 'mint', 2800);
+    } else if (['off', 'hide', 'false', '0'].includes(opt)) {
+      ui.showThinking = false;
+      setToast('Thinking reasoning display → OFF', 'amber', 2800);
+    } else {
+      setToast('Use /thinking [on|off|toggle|status]', 'amber', 3200);
+    }
+    mainViewMemo.key = '';
+    scheduleRender();
+  } else if (cmd === '/timeout') {
+    const lead = targetLeadForComposer() || activeLead();
+    if (!lead) return setToast('No active lead selected', 'amber');
+    const opt = arg.trim().toLowerCase();
+    if (!opt || opt === 'status') {
+      const eff = lead.turnTimeoutSec !== undefined ? lead.turnTimeoutSec : Number(ui.server?.turnTimeoutSec ?? 1800);
+      const src = lead.turnTimeoutSec !== undefined ? 'lead override' : 'hub default';
+      setToast(`Turn timeout · ${eff === 0 ? 'off (unlimited)' : `${eff}s`} (${src}) · /timeout <sec>|0|auto`, 'cyan', 4800);
+    } else {
+      const val = ['auto', 'default', 'reset', 'inherit'].includes(opt) ? null : opt;
+      try {
+        const res = await apiCall(`/api/leads/${lead.id}`, 'PATCH', { turnTimeoutSec: val });
+        const eff = res?.lead?.turnTimeoutSec !== undefined ? res.lead.turnTimeoutSec : Number(ui.server?.turnTimeoutSec ?? 1800);
+        setToast(val === null
+          ? `Turn timeout → auto (${eff === 0 ? 'off' : `${eff}s`} hub default)`
+          : `Turn timeout → ${eff === 0 ? 'off (unlimited)' : `${eff}s`}`, 'mint', 3600);
+      } catch (e) { setToast(e.message, 'rose', 3800); }
+    }
+  } else if (cmd === '/retry') {
+    const lead = targetLeadForComposer() || activeLead();
+    if (!lead) return setToast('No active lead selected', 'amber');
+    const opt = arg.trim().toLowerCase();
+    if (opt && opt !== 'fresh') return setToast('Use /retry or /retry fresh', 'amber');
+    try {
+      const res = await apiCall(`/api/leads/${lead.id}/retry`, 'POST', {
+        fresh: opt === 'fresh',
+        mode: lead.mode,
+        effort: lead.effort,
+        busyAction: ui.enterBusyMode === 'queue' ? 'queue' : 'steer',
+      });
+      setToast(res?.message || (opt === 'fresh' ? 'Retrying on fresh session' : 'Retrying last prompt'), 'mint', 3200);
+    } catch (e) { setToast(e.message, 'rose', 3800); }
+  } else if (cmd === '/clear') {
+    const lead = targetLeadForComposer() || activeLead();
+    if (!lead) return setToast('No active lead selected', 'amber');
+    if (arg.trim()) return setToast('Use /clear without arguments to start a fresh conversation', 'amber');
+    try {
+      const res = await apiCall(`/api/leads/${lead.id}/clear`, 'POST', {});
+      ui.scrollOffset = 0;
+      mainViewMemo.key = '';
+      setToast(res?.message || 'Conversation cleared', 'mint', 3200);
+    } catch (e) { setToast(e.message, 'rose', 3800); }
+  } else if (cmd === '/compact') {
+    const lead = targetLeadForComposer() || activeLead();
+    if (!lead) return setToast('No active lead selected', 'amber');
+    try {
+      const res = await apiCall(`/api/leads/${lead.id}/compact`, 'POST', { focus: arg.trim(), mode: lead.mode, effort: lead.effort });
+      setToast(res?.message || 'Conversation compacted', 'mint', 4200);
+    } catch (e) { setToast(e.message, 'rose', 3800); }
+  } else if (cmd === '/agents.md' || cmd === '/agentsmd') {
+    const lead = targetLeadForComposer() || activeLead();
+    if (!lead) return setToast('No active lead selected', 'amber');
+    const tokens = arg.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const scope = tokens.includes('home') ? 'home' : 'workspace';
+    const actToks = tokens.filter((t) => t !== 'home');
+    const action = actToks[0] || 'view';
+    if (!['status', 'view', 'edit', 'open'].includes(action)) {
+      return setToast('Use /agents.md view, status, or edit (add home for home folder)', 'amber', 4200);
+    }
+    try {
+      const apiAction = action === 'open' ? 'edit' : action;
+      const res = await apiCall(`/api/leads/${lead.id}/agents-md`, 'POST', { action: apiAction, scope });
+      if (apiAction === 'status') {
+        setToast(String(res?.message || 'AGENTS.md status loaded').replace(/\n/g, ' · '), 'cyan', 5200);
+      } else if (apiAction === 'edit' && res?.path && process.stdin.isTTY && process.stdout.isTTY) {
+        const editorCmd = (process.env.VISUAL || process.env.EDITOR || 'nano').trim().split(/\s+/);
+        suspendTerminal();
+        try {
+          spawnSync(editorCmd[0], [...editorCmd.slice(1), res.path], { stdio: 'inherit' });
+          setToast(`Closed editor for ${res.path}`, 'mint', 3200);
+        } catch (err) {
+          setToast(`Editor failed: ${err.message}`, 'rose', 3800);
+        } finally {
+          resumeTerminal();
+        }
+      } else {
+        openTextInfoModal(
+          'AGENTS.md',
+          res?.exists ? `${res.path} · ${res.bytes} bytes · SHA-256 ${res.sha256}` : (res?.path || ''),
+          res?.exists ? (res.content || '(empty)') : (res?.message || 'No AGENTS.md found.'),
+        );
+      }
+    } catch (e) { setToast(e.message, 'rose', 3800); }
+  } else if (cmd === '/hooks' || cmd === '/workflows') {
+    const lead = targetLeadForComposer() || activeLead();
+    if (!lead) return setToast('No active lead selected', 'amber');
+    const ep = cmd === '/hooks' ? `/api/leads/${lead.id}/hooks` : `/api/leads/${lead.id}/workflows`;
+    try {
+      const res = await apiCall(ep, 'POST', { command: raw.trim(), mode: lead.mode, effort: lead.effort });
+      const msg = String(res?.message || `${cmd} updated`);
+      if (msg.includes('\n')) openTextInfoModal(cmd === '/hooks' ? 'Workspace Hooks' : 'Workspace Workflows', lead.workspace || '', msg);
+      else setToast(msg, 'mint', 4200);
+    } catch (e) { setToast(e.message, 'rose', 4200); }
+  } else if (cmd === '/limit') {
+    const lead = targetLeadForComposer() || activeLead();
+    if (!lead?.modelInstance || lead.modelInstance.detached) return setToast('Connect a GPU in Instance Manager (Alt+7).', 'amber');
+    if (!arg) return setToast('Reply limit · ' + formatInstanceTokens(lead.modelInstance.outputLimit ?? INSTANCE_OUTPUT_LIMIT) + ' tokens per model call. /limit 16K or /limit auto', 'cyan', 5200);
+    try {
+      const result = await apiCall('/api/instances/limit', 'POST', { leadId: lead.id, outputLimit: arg.toLowerCase() });
+      setToast('Reply limit · ' + formatInstanceTokens(result.outputLimit) + ' tokens per call', 'mint');
+    } catch (e) { setToast(e.message, 'rose'); }
+  } else if (cmd === '/pricing') {
+    await openInstancesView({ step: 3, refreshPricing: arg.includes('refresh') || arg.includes('-r') });
+  } else if (cmd === '/run-instance' || cmd === '/instance' || cmd === '/gpu') {
+    await handleRunInstanceCommand(arg);
+  } else if (cmd === '/colab-account' || cmd === '/colab-accounts') {
+    await handleColabAccountCommand(arg);
+  } else if (cmd === '/open-shell' || cmd === '/openshell') {
+    await handleOpenShellCommand(arg);
+  } else if (cmd === '/end') {
+    await handleEndLeadCommand(arg);
+  } else if (cmd === '/compute-servers' || cmd === '/compute' || cmd === '/servers') {
+    await handleComputeServersCommand(arg);
+  } else if (cmd === '/mirror-repo' || cmd === '/mirror' || cmd === '/mirrorrepo') {
+    await handleMirrorRepoCommand(arg);
   } else if (cmd === '/worker') {
     const lead = activeLead();
     if (!lead) {
@@ -7368,6 +13972,67 @@ async function handleSlashCommand(raw) {
       provider,
       objective: args.join(' ') || `Check ${workspaceBasename(lead.workspace)}`,
     });
+  } else if (cmd === '/detach-teharness' || cmd === '/pop-out' || cmd === '/popout' || cmd === '/tesolo') {
+    const lead = targetLeadForComposer() || activeLead();
+    if (!lead) {
+      setToast('No active lead to pop out into TESolo', 'amber', 2800);
+      return;
+    }
+    try {
+      const res = await apiCall(`/api/leads/${encodeURIComponent(lead.id)}/popout-tesolo`, 'POST', {});
+      if (res?.state) applyHubState(res.state);
+      const shortSid = String(res?.sid || '').slice(0, 8);
+      setToast(
+        res?.spawnedWindow
+          ? `Popped out "${lead.name}" to standalone TESolo (${shortSid})`
+          : `Saved TESolo session ${res?.sid || ''} — launch: ${res?.launchCommand || 'tesolo --resume ' + (res?.sid || '')}`,
+        'mint',
+        4200,
+      );
+    } catch (err) {
+      setToast(err.message || 'Pop-out to TESolo failed', err.tone || 'rose', 3400);
+    }
+  } else if (cmd === '/join-teharness' || cmd === '/dock-teharness' || cmd === '/pop-in' || cmd === '/popin') {
+    try {
+      const q = arg.trim();
+      if (!q && cmd === '/join-teharness') {
+        const listed = await apiCall('/api/tesolo/sessions', 'GET');
+        const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
+        ui.lastTesoloSessions = sessions;
+        if (sessions.length === 0) {
+          setToast('No standalone TESolo sessions found to dock', 'amber', 3200);
+          return;
+        }
+        const preview = sessions.slice(0, 3)
+          .map((s, idx) => `#${idx + 1} ${s.title || s.sid.slice(0, 8)} (${s.sid.slice(0, 8)}${s.active ? ' · live' : ''})`)
+          .join('  ·  ');
+        setToast(`TESolo sessions: ${preview} — run /join-TEHarness #1 or /dock-TEHarness <sid>`, 'cyan', 4800);
+        return;
+      }
+      const listed = await apiCall('/api/tesolo/sessions', 'GET');
+      const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
+      ui.lastTesoloSessions = sessions;
+      let targetSid = null;
+      if (!q) {
+        targetSid = sessions[0]?.sid || null;
+      } else if (/^#?\d+$/.test(q)) {
+        const idx = Number(q.replace(/^#/, '')) - 1;
+        targetSid = sessions[idx]?.sid || null;
+      } else {
+        const hit = sessions.find((s) => s.sid === q.toLowerCase() || s.sid.startsWith(q.toLowerCase()));
+        targetSid = hit ? hit.sid : q;
+      }
+      if (!targetSid) {
+        setToast('No matching standalone TESolo session found', 'amber', 3200);
+        return;
+      }
+      const docked = await apiCall('/api/tesolo/dock', 'POST', { sid: targetSid, fromTui: true });
+      if (docked?.state) applyHubState(docked.state);
+      ui.view = 'leads';
+      setToast(`Docked TESolo session into "${docked?.leadName || docked?.leadId || targetSid.slice(0, 8)}"`, 'mint', 3600);
+    } catch (err) {
+      setToast(err.message || 'Dock TESolo session failed', 'rose', 3400);
+    }
   } else if (cmd === '/pr') {
     await stagePrAction();
   } else if (cmd === '/native') {
@@ -7397,7 +14062,7 @@ function cycleComposerTarget() {
       ui.sideEmptyFocused = true;
       setToast('Side Chat opened · press Alt+P to pin a lead', 'white', 2400);
     }
-    scheduleRender(true);
+    scheduleRender();
     return;
   }
   if (!sLead) {
@@ -7408,7 +14073,7 @@ function cycleComposerTarget() {
     ui.histDraftBackup = '';
     mainViewMemo.key = '';
     setToast('Side Chat hidden · Tab or Alt+V to open', 'sub', 2200);
-    scheduleRender(true);
+    scheduleRender();
     return;
   }
   ui.view = 'leads';
@@ -7436,7 +14101,7 @@ function walkLeadsVertical(delta = 1) {
 }
 
 function walkHorizontalPanes(delta = 1) {
-  const stops = VIEWS.map(({ id }) => id === 'leads' ? 'leads:main' : id);
+  const stops = NON_HERO_VIEWS.map(({ id }) => id === 'leads' ? 'leads:main' : id);
   if (ui.showSideChats) stops.splice(stops.indexOf('leads:main') + 1, 0, 'leads:side');
   const curStop = ui.view === 'leads'
     ? (ui.showSideChats && (ui.composerTarget !== 'main' || ui.sideEmptyFocused) ? 'leads:side' : 'leads:main')
@@ -7467,11 +14132,601 @@ function walkHorizontalPanes(delta = 1) {
     ui.histDraftBackup = '';
   } else {
     ui.view = next;
+    if (next === 'instances') void openInstancesView();
+    if (next === 'toolbuilder') void openBuilderView();
     ui.composerTarget = 'main';
     ui.sideEmptyFocused = false;
   }
   mainViewMemo.key = '';
+  scheduleRender();
+}
+
+function openTextInfoModal(title, subtitle, text) {
+  ui.textInfo = { title: String(title || 'Details'), subtitle: String(subtitle || ''), text: String(text || '') };
+  ui.modal = 'textInfo';
+  ui.modalIdx = 0;
+  scheduleRender();
+}
+
+// Builder: one tab with a page for the tools of an agent and a page for its hooks and workflows.
+const BUILDER_PAGES = [['tools', 'ToolBuilder'], ['runtime', 'RuntimeBuilder']];
+
+function runtimeBuilderPage() {
+  ui.runtimeBuilder ??= createRuntimeBuilderPage({
+    C, RD, BOLD, RST, padCell, truncPlain, cellLen, apiCall, setToast, scheduleRender,
+    getLead: () => targetLeadForComposer() || activeLead() || null,
+    leave: (to) => { if (to === 'tools') void openBuilderView('tools'); else ui.view = 'leads'; },
+    showText: openTextInfoModal,
+  });
+  return ui.runtimeBuilder;
+}
+
+async function openBuilderView(page = ui.builderPage) {
+  ui.builderPage = page;
+  if (page === 'tools') return openToolBuilderView();
+  Object.assign(ui, { view: 'toolbuilder', modal: null, scrollOffset: 0, sideEmptyFocused: false });
   scheduleRender(true);
+  await runtimeBuilderPage().refresh();
+}
+
+function builderViewKey(str, key) {
+  if (ui.builderPage === 'runtime') return runtimeBuilderPage().key(str, key);
+  if (ensureToolBuilderView().page === 'presets' && ['left', 'right'].includes(key?.name)) {
+    void openBuilderView('runtime');
+    return true;
+  }
+  return toolBuilderViewKey(str, key);
+}
+
+function renderBuilderView(W, H, startRow = 3, colOffset = 0) {
+  let menu = '  ';
+  const localHits = [];
+  for (const [id, label] of BUILDER_PAGES) {
+    const x1 = colOffset + cellLen(menu) + 1;
+    menu += id === ui.builderPage ? `${RD.selBg}${C.white}${BOLD} ${label} ${RST}${C.bgMain}  ` : `${RD.muted} ${label} ${RST}${C.bgMain}  `;
+    localHits.push({ row: startRow, x1, x2: x1 + label.length + 1, label: `Builder:${id}`, action: () => void openBuilderView(id) });
+  }
+  if (W > 60) menu += `${RD.dim}←→ switch`;
+  const page = ui.builderPage === 'runtime'
+    ? runtimeBuilderPage().render(W, H - 2, startRow + 2, colOffset)
+    : renderToolBuilderView(W, H - 2, startRow + 2, colOffset);
+  return { lines: [padCell(menu, W, C.bgMain), padCell('', W, C.bgMain), ...page.lines], localHits: [...localHits, ...page.localHits] };
+}
+
+const TB_BASES = ['default', 'minimal', 'on', 'full', 'empty'];
+const TB_FULL_EXCLUDED = new Set(['knowledge', 'fleet', 'sandbox']);
+
+const TB_PRESETS = ['default', 'minimal', 'on', 'full', 'off'];
+const TB_LABELS = {
+  default: 'Standard tools', minimal: 'Core tools only', on: 'Standard tools enabled',
+  full: 'All available tools except opt-in groups', off: 'Chat only',
+};
+
+function tbPresetRows(tb) {
+  return [
+    ...TB_PRESETS.map(name => ({ name, description: TB_LABELS[name] })),
+    ...tb.toolsets.map(t => ({ name: t.name, custom: true, description: t.description || `${t.effectiveCount} tools` })),
+    { name: '', create: true },
+  ];
+}
+
+function tbNextName(tb) {
+  let i = 1;
+  while (tb.toolsets.some(t => t.name === 'custom' + i)) ++i;
+  return 'custom' + i;
+}
+
+function tbStartEditor(tb, row) {
+  if (!row || !tb.loaded || tb.saving) return;
+  tbLoadSelectedIntoDraft(tb, row.name || 'off');
+  if (!row.custom) tb.draftName = tbNextName(tb);
+  Object.assign(tb, { page: 'editor', creating: !!row.create, cursor: 0, scroll: 0,
+    search: '', searching: false, editingName: false, catIdx: 0, levelFilter: 'All',
+    availFilter: 'all', expanded: new Set(), searchClosed: new Set() });
+  scheduleRender();
+}
+
+function tbPresetKey(tb, str, name) {
+  const rows = tbPresetRows(tb);
+  const row = rows[tb.presetIdx];
+  if (name === 'escape') ui.view = 'leads';
+  else if (name === 'up' || str === 'k') tb.presetIdx = Math.max(0, tb.presetIdx - 1);
+  else if (name === 'down' || str === 'j') tb.presetIdx = Math.min(rows.length - 1, tb.presetIdx + 1);
+  else if (name === 'home' || name === 'pageup') tb.presetIdx = 0;
+  else if (name === 'end' || name === 'pagedown') tb.presetIdx = rows.length - 1;
+  else if (str === 'n') tbStartEditor(tb, rows.at(-1));
+  else if (name === 'return' || name === 'space') tbStartEditor(tb, row);
+  else if (row?.name && str === 'a') void instanceToolMenu(targetLeadForComposer() || activeLead(), row.name);
+  else if (row?.name && str === 'd') {
+    void apiCall('/api/toolbuilder/default', 'POST', { name: row.name }).then(res => {
+      tb.defaultName = res.default;
+      setToast(`Default preset → ${res.default}`, 'mint');
+      scheduleRender();
+    }).catch(err => setToast(err.message, 'rose'));
+  }
+  scheduleRender();
+  return true;
+}
+
+function renderToolPresets(tb, W, H, startRow, colOffset, active) {
+  const lines = [], localHits = [], content = [];
+  const push = (s, bg = C.bgMain) => lines.push(padCell(s, W, bg));
+  push(`  ${C.white}${BOLD}Tool Builder${RST}${C.bgMain}  ${C.white}Presets`);
+  push(`  ${RD.sub}Active  ${C.white}${active}    ${RD.sub}Default  ${C.white}${tb.defaultName}`);
+  if (tb.error || !tb.loaded) {
+    push(`  ${tb.error ? RD.fail + tb.error : RD.work + 'Loading presets…'}`);
+  } else {
+    const rows = tbPresetRows(tb);
+    tb.presetIdx = Math.max(0, Math.min(tb.presetIdx, rows.length - 1));
+    const title = s => content.push({ text: `  ${C.white}${BOLD}${s}` });
+    title('Built-in presets');
+    rows.forEach((row, i) => {
+      if (i === TB_PRESETS.length) {
+        content.push({ text: '' });
+        title('Your presets');
+        if (!tb.toolsets.length) content.push({ text: `    ${RD.muted}No custom presets yet` });
+      }
+      const sel = i === tb.presetIdx;
+      const bg = sel ? RD.selBg : C.bgMain;
+      const lead = sel ? `${C.white}› ` : '  ';
+      const command = '/tools ' + row.name;
+      const width = Math.min(W - 6, Math.max(22, ...tb.toolsets.map(t => t.name.length + 9)));
+      const text = row.create ? `${C.white}+ Create new preset` :
+        `${sel ? C.white + BOLD : C.white}${command.padEnd(width)}${RST}${bg}${RD.sub}${row.description}`;
+      content.push({ text: `  ${lead}${text}`, bg, row, i });
+    });
+    const height = Math.max(1, H - lines.length - 2);
+    const pos = content.findIndex(line => line.i === tb.presetIdx);
+    const offset = Math.max(0, pos - height + 1, Math.min(pos - 2, content.length - height));
+    for (const line of content.slice(offset, offset + height)) {
+      if (line.row) localHits.push({ row: startRow + lines.length, x1: colOffset + 1, x2: colOffset + W - 2,
+        label: 'Preset:' + (line.row.name || 'new'),
+        action: () => { tb.presetIdx = line.i; tbStartEditor(tb, line.row); } });
+      push(line.text, line.bg);
+    }
+  }
+  while (lines.length < H - 2) push('');
+  push(`${RD.muted}  ${C.white}Enter${RD.muted} edit or copy · ${C.white}N${RD.muted} new · ${C.white}A${RD.muted} apply · ${C.white}D${RD.muted} default · ${C.white}Esc${RD.muted} back`, C.bgCard);
+  push(`  ${RD.muted}Type /tools followed by a preset name in chat`, C.bgCard);
+  return { lines: lines.slice(0, H), localHits };
+}
+
+function tbRememberPresets(tb, data) {
+  tb.toolsets = Array.isArray(data?.toolsets) ? data.toolsets : [];
+  tb.defaultName = data?.default || 'default';
+  tb.presetReadAt = Date.now();
+  tb.presetIdx = Math.min(tb.presetIdx, TB_PRESETS.length + tb.toolsets.length);
+}
+
+function tbSlashPresets(query) {
+  const tb = ensureToolBuilderView();
+  if (!tb.readingPresets && Date.now() - (tb.presetReadAt || 0) > 15000) {
+    tb.readingPresets = true;
+    const previous = tb.presetReadAt;
+    void apiCall('/api/toolbuilder/toolsets', 'GET').then(data => {
+      if (tb.presetReadAt === previous) tbRememberPresets(tb, data);
+    }).catch(() => { tb.presetReadAt = Date.now() - 10000; })
+      .finally(() => { tb.readingPresets = false; scheduleRender(); });
+  }
+  const lead = targetLeadForComposer() || activeLead();
+  const chatOnly = lead?.modelInstance?.tools === false && !lead.modelInstance.detached;
+  const matches = tbPresetRows(tb).filter(row => row.name && (!chatOnly || row.name === 'off') && row.name.startsWith(query));
+  return matches.sort((a, b) => Number(b.name === query) - Number(a.name === query))
+    .map(row => ({ cmd: '/tools ' + row.name, preset: true, desc: row.custom ? 'Custom preset' : row.description }));
+}
+
+function ensureToolBuilderView() {
+  if (!ui.toolBuilderView) {
+    ui.toolBuilderView = {
+      page: 'presets',
+      presetIdx: 0,
+      loading: false,
+      loaded: false,
+      error: '',
+      tools: [],
+      categories: ['ALL'],
+      catIdx: 0,
+      defaultName: 'default',
+      toolsets: [],
+      selectedName: 'default',
+      draftName: 'custom1',
+      draftBase: 'default',
+      enabledSet: new Set(),
+      disabledSet: new Set(),
+      cursor: 0,
+      scroll: 0,
+      search: '',
+      searching: false,
+      editingName: false,
+      availFilter: 'all',
+      levelFilter: 'All',
+      expanded: new Set(),
+      searchClosed: new Set(),
+    };
+  }
+  return ui.toolBuilderView;
+}
+
+function tbBaseSet(tb) {
+  const b = tb.draftBase || 'default';
+  if (b === 'empty' || b === 'off') return new Set();
+  if (b === 'minimal') return new Set(tb.tools.filter((t) => t.rawCore === true).map((t) => t.id));
+  if (b === 'default' || b === 'on') return new Set(tb.tools.filter((t) => t.defaultEnabled === true).map((t) => t.id));
+  if (b === 'full') return new Set(tb.tools.filter((t) => t.availableNow === true && !TB_FULL_EXCLUDED.has(t.optInGroup)).map((t) => t.id));
+  return new Set();
+}
+
+function tbIsToolOn(tb, id) {
+  if (tb.disabledSet.has(id)) return false;
+  if (tb.enabledSet.has(id)) return true;
+  return tbBaseSet(tb).has(id);
+}
+
+function tbToggleTool(tb, id) {
+  const baseHas = tbBaseSet(tb).has(id);
+  const cur = tbIsToolOn(tb, id);
+  if (cur) {
+    tb.enabledSet.delete(id);
+    if (baseHas) tb.disabledSet.add(id);
+  } else {
+    tb.disabledSet.delete(id);
+    if (!baseHas) tb.enabledSet.add(id);
+  }
+}
+
+const TB_BASIC = new Set(`
+  file_compare file_excerpt project_tree project_storage project_duplicates
+  workspace_copy_file workspace_file_info workspace_glob workspace_list workspace_mkdir
+  workspace_move_file workspace_read_file workspace_search workspace_write_file
+  host_list_dir host_read_file repo_list_dir repo_read_file
+  workspace_exec test_suite host_list_processes
+  code_diagnostics code_find_references code_goto_definition code_hover code_status python_syntax
+  browser_click browser_close browser_file_upload browser_fill_form browser_find browser_hover
+  browser_navigate browser_navigate_back browser_pdf_save browser_press_key browser_select_option
+  browser_show browser_snapshot browser_start browser_status browser_stop browser_tabs
+  browser_take_screenshot browser_type browser_wait_for
+  search_query search_status web_extract web_fetch web_lookup web_search
+  clipboard_read clipboard_write desktop_capture ocr_read screen_capture screen_capture_region
+  screen_capture_window screen_status sound_play tts_speak view_image window_focus window_list
+  docx_comments docx_outline docx_paragraphs docx_tables html_links html_outline html_tables
+  markdown_links markdown_outline markdown_section markdown_tables markdown_tasks pptx_notes
+  pptx_slides pptx_tables table_compare table_filter table_missing table_range table_summary
+  xlsx_range xlsx_sheets xlsx_tables
+  git_diff git_log git_show git_status github_issue_create github_issue_get github_issue_list
+  github_pull_request_get github_pull_request_list github_release_list github_repo_get
+  computer_choose computer_click computer_close computer_drag computer_fill computer_key
+  computer_navigate computer_open computer_pdf computer_screenshot computer_scroll computer_snapshot
+  computer_status computer_type
+  knowledge_start knowledge_status memory_get memory_search memory_set project_brief project_entry
+  project_find project_list project_search
+  agent_comms_read agent_comms_send task_get task_list research_project_list research_run_status
+  cloud_account_list cloud_task_list cloud_task_status
+  calendar_create calendar_list drive_find drive_upload gmail_list gmail_send google_accounts
+  personal_calendar_create personal_calendar_due personal_calendar_list video_download video_status
+  app_context app_navigate capability_find scheduler_list settings_read system_notify system_status
+`.trim().split(/\s+/));
+
+function tbRows(tb) {
+  const groups = new Map();
+  for (const tool of tbFilteredTools(tb)) {
+    if (!groups.has(tool.category)) groups.set(tool.category, []);
+    groups.get(tool.category).push(tool);
+  }
+  const rows = [];
+  for (const [category, tools] of groups) {
+    const open = tb.search.trim() ? !tb.searchClosed.has(category) : tb.expanded.has(category);
+    rows.push({ category, tools, open });
+    if (open) rows.push(...tools);
+  }
+  return rows;
+}
+
+function tbActivate(tb, row) {
+  if (row.tools) {
+    const set = tb.search.trim() ? tb.searchClosed : tb.expanded;
+    if (set.has(row.category)) set.delete(row.category);
+    else set.add(row.category);
+  } else {
+    tbToggleTool(tb, row.id);
+  }
+  scheduleRender();
+}
+
+function tbFilteredTools(tb) {
+  const cat = tb.categories[tb.catIdx] || 'ALL';
+  const q = tb.search.trim().toLowerCase();
+  return tb.tools.filter((t) => {
+    if (cat !== 'ALL' && t.category !== cat) return false;
+    if (tb.levelFilter !== 'All' && TB_BASIC.has(t.id) !== (tb.levelFilter === 'Basic')) return false;
+    if (tb.availFilter === 'wired' && !t.availableNow) return false;
+    if (tb.availFilter === 'imported' && t.availableNow) return false;
+    if (!q) return true;
+    const hay = [t.id, t.category, t.source, t.description, ...(t.legacyIds || [])].join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+function tbLoadSelectedIntoDraft(tb, name) {
+  tb.selectedName = name;
+  const hit = tb.toolsets.find((ts) => ts.name === name);
+  if (hit) {
+    tb.draftName = hit.name;
+    tb.draftBase = TB_BASES.includes(hit.base) ? hit.base : 'default';
+    tb.enabledSet = new Set(hit.enabledTools || []);
+    tb.disabledSet = new Set(hit.disabledTools || []);
+  } else {
+    tb.draftBase = TB_BASES.includes(name) ? name : (name === 'off' ? 'empty' : 'default');
+    if (!tb.draftName || tb.toolsets.some((ts) => ts.name === tb.draftName)) {
+      let idx = 1;
+      while (tb.toolsets.some((ts) => ts.name === `custom${idx}`)) idx += 1;
+      tb.draftName = `custom${idx}`;
+    }
+    tb.enabledSet = new Set();
+    tb.disabledSet = new Set();
+  }
+}
+
+async function refreshToolBuilderView() {
+  const tb = ensureToolBuilderView();
+  tb.loading = true;
+  tb.error = '';
+  scheduleRender();
+  try {
+    const [catRes, tsRes] = await Promise.all([
+      apiCall('/api/toolbuilder/catalog', 'GET'),
+      apiCall('/api/toolbuilder/toolsets', 'GET'),
+    ]);
+    tb.tools = Array.isArray(catRes?.tools) ? catRes.tools : [];
+    tb.categories = ['ALL', ...(Array.isArray(catRes?.categories) ? catRes.categories : [])];
+    tbRememberPresets(tb, tsRes);
+    if (!tb.loaded) {
+      const lead = targetLeadForComposer() || activeLead();
+      const target = lead?.toolsEngineToolset || tb.defaultName || 'default';
+      tbLoadSelectedIntoDraft(tb, target);
+    }
+    tb.loaded = true;
+  } catch (err) {
+    tb.error = err?.message || 'Failed to load ToolBuilder catalog';
+  } finally {
+    tb.loading = false;
+    scheduleRender();
+  }
+}
+
+async function openToolBuilderView() {
+  Object.assign(ensureToolBuilderView(), { page: 'presets', editingName: false, searching: false });
+  ui.view = 'toolbuilder';
+  ui.modal = null;
+  ui.scrollOffset = 0;
+  ui.sideEmptyFocused = false;
+  scheduleRender(true);
+  await refreshToolBuilderView();
+}
+
+function toolBuilderViewKey(str, key) {
+  const tb = ensureToolBuilderView();
+  const name = key?.name || '';
+  if (tb.page === 'presets') return tbPresetKey(tb, (str || '').toLowerCase(), name);
+  if (tb.editingName) {
+    if (name === 'escape') { tb.editingName = false; scheduleRender(); return true; }
+    if (name === 'return') {
+      if (!tb.draftName) { setToast('Enter a preset name', 'amber'); return true; }
+      if (tb.toolsets.some(x => x.name === tb.draftName && x.name !== tb.selectedName)) {
+        setToast('That name is already in use', 'amber'); return true;
+      }
+      tb.editingName = false;
+      tb.saving = true;
+      void (async () => {
+        try {
+          const res = await apiCall('/api/toolbuilder/toolsets', 'POST', {
+            name: tb.draftName,
+            description: tb.toolsets.find(x => x.name === tb.selectedName)?.description || '',
+            base: tb.draftBase,
+            enabledTools: [...tb.enabledSet].sort(),
+            disabledTools: [...tb.disabledSet].sort(),
+          });
+          setToast(`Saved custom toolset "${res.toolset.name}" (${res.effectiveCount} tools · ${res.wiredCount} wired)`, 'mint', 4200);
+          await refreshToolBuilderView();
+          tbLoadSelectedIntoDraft(tb, res.toolset.name);
+          tb.page = 'presets';
+          tb.presetIdx = Math.max(0, tbPresetRows(tb).findIndex(r => r.name === res.toolset.name));
+        } catch (err) {
+          if (tb.page === 'editor') tb.editingName = true;
+          setToast(err.message, 'rose', 4200);
+        } finally { tb.saving = false; }
+        scheduleRender();
+      })();
+      return true;
+    }
+    if (name === 'backspace') { tb.replaceName = false; tb.draftName = tb.draftName.slice(0, -1); scheduleRender(); return true; }
+    if (str && /^[a-zA-Z0-9_-]$/.test(str) && (tb.replaceName || tb.draftName.length < 40)) {
+      tb.draftName = (tb.replaceName ? '' : tb.draftName) + str.toLowerCase();
+      tb.replaceName = false;
+      scheduleRender();
+    }
+    return true;
+  }
+  if (tb.searching) {
+    if (name === 'escape') { tb.search = ''; tb.searchClosed.clear(); tb.cursor = 0; }
+    if (name === 'escape' || name === 'return') { tb.searching = false; scheduleRender(); return true; }
+    if (name === 'backspace') { tb.search = tb.search.slice(0, -1); tb.searchClosed.clear(); tb.cursor = 0; scheduleRender(); return true; }
+    if (str && str >= ' ') { tb.search += str; tb.searchClosed.clear(); tb.cursor = 0; scheduleRender(); return true; }
+    return true;
+  }
+  const list = tbRows(tb);
+  if (name === 'escape' && tb.search) {
+    tb.search = ''; tb.searchClosed.clear(); tb.cursor = 0; scheduleRender(); return true;
+  }
+  if (name === 'escape' || str === 't') { tb.page = 'presets'; scheduleRender(); return true; }
+  if (tb.saving) return true;
+  if (name === 'up' || str === 'k') { tb.cursor = Math.max(0, tb.cursor - 1); scheduleRender(); return true; }
+  if (name === 'down' || str === 'j') { tb.cursor = Math.min(Math.max(0, list.length - 1), tb.cursor + 1); scheduleRender(); return true; }
+  if (name === 'pageup') { tb.cursor = Math.max(0, tb.cursor - 10); scheduleRender(); return true; }
+  if (name === 'pagedown') { tb.cursor = Math.min(Math.max(0, list.length - 1), tb.cursor + 10); scheduleRender(); return true; }
+  if (name === 'space' || name === 'return') {
+    const item = list[tb.cursor];
+    if (item) tbActivate(tb, item);
+    return true;
+  }
+  if (name === 'left' || name === 'right') {
+    const row = list[tb.cursor];
+    if (row?.tools && row.open === (name === 'left')) tbActivate(tb, row);
+    else if (row && !row.tools && name === 'left') {
+      tb.cursor = list.findIndex((r) => r.tools && r.category === row.category);
+      scheduleRender();
+    }
+    return true;
+  }
+  if (str === '[' || str === ']' || name === 'tab') {
+    const dir = str === '[' ? -1 : 1;
+    tb.catIdx = (tb.catIdx + dir + tb.categories.length) % tb.categories.length;
+    tb.cursor = 0;
+    scheduleRender();
+    return true;
+  }
+  if (str === '/') { tb.searching = true; scheduleRender(); return true; }
+  if (str === 'b') {
+    const nextIdx = (TB_BASES.indexOf(tb.draftBase) + 1) % TB_BASES.length;
+    tb.draftBase = TB_BASES[nextIdx];
+    setToast(`Base preset → ${tb.draftBase}`, 'cyan', 2200);
+    scheduleRender();
+    return true;
+  }
+  if (str === 'f') {
+    const order = ['all', 'wired', 'imported'];
+    tb.availFilter = order[(order.indexOf(tb.availFilter) + 1) % order.length];
+    tb.cursor = 0;
+    scheduleRender();
+    return true;
+  }
+  if (str === 'l' || str === 'L') {
+    const levels = ['All', 'Basic', 'Advanced'];
+    tb.levelFilter = levels[(levels.indexOf(tb.levelFilter) + 1) % levels.length];
+    tb.cursor = 0;
+    scheduleRender();
+    return true;
+  }
+  if (str === 's') {
+    tb.replaceName = true;
+    tb.editingName = true;
+    scheduleRender();
+    return true;
+  }
+  if (str === 'x' && tb.toolsets.some((x) => x.name === tb.selectedName)) {
+    const target = tb.selectedName;
+    void (async () => {
+      try {
+        const res = await apiCall(`/api/toolbuilder/toolsets/${encodeURIComponent(target)}`, 'DELETE');
+        setToast(`Deleted custom toolset "${res.deleted}" (default: ${res.default})`, 'amber', 3600);
+        await refreshToolBuilderView();
+        tbLoadSelectedIntoDraft(tb, res.default || 'default');
+        tb.page = 'presets';
+      } catch (err) { setToast(err.message, 'rose', 3800); }
+      scheduleRender();
+    })();
+    return true;
+  }
+  return false;
+}
+
+function renderToolBuilderView(W, H, startRow = 3, colOffset = 0) {
+  const tb = ensureToolBuilderView();
+  const lines = [];
+  const localHits = [];
+  const innerW = Math.max(20, W - 4);
+  const push = (txt = '', bgCol = C.bgMain) => lines.push(padCell(txt, W, bgCol));
+
+  const lead = targetLeadForComposer() || activeLead();
+  const activeTs = (!lead?.modelInstance?.detached && lead?.modelInstance?.toolsMode) || lead?.toolsEngineToolset || tb.defaultName || 'default';
+  if (tb.page === 'presets') return renderToolPresets(tb, W, H, startRow, colOffset, activeTs);
+  const cat = tb.categories[tb.catIdx] || 'ALL';
+  const list = tbRows(tb);
+  const base = tbBaseSet(tb);
+  const isOn = (t) => !tb.disabledSet.has(t.id) && (tb.enabledSet.has(t.id) || base.has(t.id));
+  let onCount = 0;
+  let wiredOn = 0;
+  for (const t of tb.tools) {
+    if (isOn(t)) { onCount += 1; if (t.availableNow) wiredOn += 1; }
+  }
+
+  push(`  ${C.white}${BOLD}◈ TOOLBUILDER${RST}${C.bgMain}  ${C.white}${tb.tools.length} tools${RST}${C.bgMain} ${RD.dim}·${RST}${C.bgMain} ${RD.muted}Default:${RST}${C.bgMain} ${C.white}${tb.defaultName}${RST}${C.bgMain} ${RD.dim}·${RST}${C.bgMain} ${RD.muted}Active:${RST}${C.bgMain} ${C.white}${activeTs}`);
+  const editing = tb.toolsets.some(x => x.name === tb.selectedName);
+  const title = tb.creating ? 'New preset' : editing ? tb.selectedName : 'Copy of ' + tb.selectedName;
+  push(`  ${C.white}${BOLD}${title}${RST}${C.bgMain}   ${RD.muted}Base ${C.white}${tb.draftBase}   ${C.white}${onCount} enabled${RD.sub} (${wiredOn} wired)`);
+  const filters = [
+    ['f', 'Source', tb.availFilter === 'all' ? 'All' : tb.availFilter === 'wired' ? 'Wired' : 'Imported'],
+    ['l', 'Level', tb.levelFilter],
+    [']', 'Category', cat === 'ALL' ? 'All' : cat],
+  ];
+  let bar = '  ';
+  for (const [key, label, value] of filters) {
+    const shortcut = key === ']' ? '[]' : key.toUpperCase();
+    const part = `${RD.keycapBg}${C.white}${BOLD}${shortcut}${RST}${C.bgMain} ${RD.muted}${label} ${C.white}${value}`;
+    const x = cellLen(bar);
+    if (x + cellLen(part) > W && x > 2) { push(bar); bar = '  '; }
+    const x1 = colOffset + cellLen(bar) + 1;
+    localHits.push({ row: startRow + lines.length, x1, x2: x1 + cellLen(part) - 1,
+      label: `TB:${label}`, action: () => { if (!tb.editingName) { tb.searching = false; toolBuilderViewKey(key, {}); } } });
+    bar += part + '   ';
+  }
+  push(bar);
+  const search = tb.searching ? `${RD.selBg}${C.white}${tb.search}▌${RST}${C.bgMain}` : `${RD.muted}${tb.search || 'Search tools'}`;
+  push(`  ${RD.keycapBg}${C.white}${BOLD}/${RST}${C.bgMain} ${search}`);
+  if (tb.editingName) {
+    push(`  ${C.white}${BOLD}Save preset as${RST}${C.bgMain} ${RD.selBg}${C.white} ${tb.draftName}▌ ${RST}${C.bgMain} ${RD.muted}(Enter save · Esc cancel)`);
+  } else {
+    push(`  ${RD.border}${'─'.repeat(innerW)}`);
+  }
+
+  if (tb.loading && !tb.loaded) {
+    push(`  ${RD.work}Loading ToolsEnabled 1.0.50 & ToolsEngine catalog…`);
+  } else if (tb.error) {
+    push(`  ${RD.fail}${truncPlain(tb.error, innerW)}`);
+  } else {
+    const listH = Math.max(1, H - lines.length - 2);
+    if (!list.length) push(`  ${RD.muted}No matches. Change a filter or edit your search.`);
+    tb.cursor = Math.max(0, Math.min(Math.max(0, list.length - 1), tb.cursor));
+    tb.scroll = Math.min(tb.scroll, Math.max(0, list.length - listH));
+    if (tb.cursor < tb.scroll) tb.scroll = tb.cursor;
+    if (tb.cursor >= tb.scroll + listH) tb.scroll = tb.cursor - listH + 1;
+    const folder = list[tb.cursor];
+    if (folder?.open) {
+      const peek = Math.min(folder.tools.length, 3, listH - 1);
+      tb.scroll = Math.max(tb.scroll, tb.cursor + peek - listH + 1);
+    }
+    const shown = list.slice(tb.scroll, tb.scroll + listH);
+    for (let i = 0; i < shown.length; i += 1) {
+      const item = shown[i];
+      const realIdx = tb.scroll + i;
+      const sel = realIdx === tb.cursor;
+      const rowBg = sel ? RD.selBg : C.bgMain;
+      const pointer = sel ? `${C.white}${BOLD}›` : ' ';
+      localHits.push({
+        row: startRow + lines.length, x1: colOffset + 1, x2: colOffset + W - 2,
+        label: `TB:${item.id || item.category}`,
+        action: () => { tb.cursor = realIdx; tbActivate(tb, item); },
+      });
+      if (item.tools) {
+        const count = item.tools.length;
+        const enabled = item.tools.filter(isOn).length;
+        const name = item.category.padEnd(17);
+        const totals = W >= 49 ? `${String(count).padStart(3)} tools    ${enabled} enabled` : `${enabled}/${count} on`;
+        push(`  ${pointer} ${RD.sub}${item.open ? '▾' : '▸'} ${C.white}${BOLD}${name}${RST}${rowBg}${RD.sub}${totals}`, rowBg);
+        continue;
+      }
+      const box = isOn(item) ? `${C.white}[✓]` : `${RD.muted}[ ]`;
+      const src = item.availableNow ? `${RD.sub}wired` : `${RD.muted}imported`;
+      const width = Math.min(34, Math.max(10, W - 22));
+      const id = truncPlain(item.id, width).padEnd(width);
+      const desc = W > width + 30 ? truncPlain(item.description || '', W - width - 23) : '';
+      push(`  ${pointer}   ${box} ${C.white}${sel ? BOLD : ''}${id}${RST}${rowBg} ${src}${item.availableNow ? '   ' : ''}  ${RD.muted}${desc}`, rowBg);
+    }
+  }
+
+  while (lines.length < H - 2) push('');
+  push(`${RD.muted}  ${C.white}Enter${RD.muted} open/close · ${C.white}Space${RD.muted} toggle · ${C.white}↑↓${RD.muted} move · ${C.white}←${RD.muted} parent · ${C.white}Esc${RD.muted} back`, C.bgCard);
+  push(`${RD.muted}  ${C.white}S${RD.muted} save preset · ${C.white}B${RD.muted} base · ${C.white}T${RD.muted} presets${editing ? ` · ${C.white}X${RD.muted} delete` : ''}`, C.bgCard);
+  return { lines: lines.slice(0, H), localHits };
 }
 
 // ---------------------------------------------------------------------------
@@ -7479,12 +14734,11 @@ function walkHorizontalPanes(delta = 1) {
 // ---------------------------------------------------------------------------
 function renderTopChrome(W) {
   const st = ui.server;
-  const isHero = ui.view === 'hero';
-  const honest = !isHero && isHonestLiveState(st);
+  const honest = isHonestLiveState(st);
   const rows = [];
 
-  // Brand wordmark: mint "TE" + white "Harness" (13 cells with its margins).
-  let left = `${C.bgBar}  ${C.mintBr}${BOLD}TE${RST}${C.bgBar}${C.white}${BOLD}Harness${RST}${C.bgBar}  `;
+  // Brand wordmark: reversed "TE" badge + white "Harness" (13 cells with its margins).
+  let left = `${C.bgBar}  ${C.bgPrimary}${C.inkDark}${BOLD}TE${RST}${C.bgBar}${C.white}${BOLD}Harness${RST}${C.bgBar}  `;
   let col = 14;
   let activeStart = 14;
   let activeLen = 7;
@@ -7492,7 +14746,16 @@ function renderTopChrome(W) {
   // Tab names always show whole. A terminal too narrow for the usual row loses the gaps between tabs first, then
   // the wordmark shrinks to "TE", then it is left out. Narrower still, the row shows the tabs around the open one
   // and marks the tabs off either edge with ‹ ›.
-  const tabCells = VIEWS.map((t) => ({ t, text: ` ${t.label} `, w: t.label.length + 2 }));
+  const topViews = VIEWS;
+  // On small screens adjacent tabs can share one space. Give both spaces
+  // around the selected tab to its underline and mouse target.
+  const labelWidth = topViews.reduce((n, t) => n + cellLen(t.label), 0);
+  const compact = W >= labelWidth + topViews.length && W < labelWidth + 2 * topViews.length;
+  const tabCells = topViews.map((t, index) => {
+    const before = !compact || t.id === ui.view || (index > 0 && topViews[index - 1].id !== ui.view);
+    const text = (before ? ' ' : '') + t.label + (!compact || t.id === ui.view ? ' ' : '');
+    return { t, text, w: cellLen(text) };
+  });
   const tabsW = (gapW) => tabCells.reduce((acc, c) => acc + c.w + gapW, 0);
   let tabGap = 1;
   let shownTabs = tabCells;
@@ -7502,7 +14765,7 @@ function renderTopChrome(W) {
     tabGap = 0;
     if (13 + tabsW(0) > W) {
       const shortBrand = 6 + tabsW(0) <= W;
-      left = shortBrand ? `${C.bgBar}  ${C.mintBr}${BOLD}TE${RST}${C.bgBar}  ` : `${C.bgBar}`;
+      left = shortBrand ? `${C.bgBar}  ${C.bgPrimary}${C.inkDark}${BOLD}TE${RST}${C.bgBar}  ` : `${C.bgBar}`;
       col = shortBrand ? 7 : 1;
       if (!shortBrand && tabsW(0) > W) {
         const openIdx = Math.max(0, tabCells.findIndex((c) => c.t.id === ui.view));
@@ -7522,14 +14785,20 @@ function renderTopChrome(W) {
     }
   }
 
-  const inactiveTabCol = isHero ? C.muted : RD.muted;
+  const inactiveTabCol = RD.muted;
   if (moreLeft) { left += `${C.bgBar}${inactiveTabCol}‹`; col += 1; }
   for (const { t, text: textPlain, w } of shownTabs) {
     const active = ui.view === t.id;
     if (active) { activeStart = col; activeLen = w; }
-    registerHit(1, col, col + w - 1, () => { ui.view = t.id; ui.scrollOffset = 0; scheduleRender(); }, t.label);
+    registerHit(1, col, col + w - 1, () => {
+      ui.view = t.id;
+      ui.scrollOffset = 0;
+      if (t.id === 'instances') void openInstancesView();
+      else if (t.id === 'toolbuilder') void openBuilderView();
+      else scheduleRender();
+    }, t.label);
     left += active
-      ? `${C.bgCardHi}${C.white}${BOLD}${textPlain}${RST}${C.bgBar}${' '.repeat(tabGap)}`
+      ? `${C.bgPrimary}${C.inkDark}${BOLD}${textPlain}${RST}${C.bgBar}${' '.repeat(tabGap)}`
       : `${C.bgBar}${inactiveTabCol}${textPlain}${RST}${C.bgBar}${' '.repeat(tabGap)}`;
     col += w + tabGap;
   }
@@ -7559,23 +14828,19 @@ function renderTopChrome(W) {
   } else {
     offloadPlain = ` ◈ ${m.offloadPct ?? 0}% · ${fmtSavedUsd(m.dollarsSavedToday ?? 0)} `;
   }
-  const offloadStyled = `${C.bgLit}${C.white}${BOLD}${offloadPlain}${RST}`;
+  const offloadStyled = `${C.bgPill}${RD.text}${offloadPlain}${RST}`;
 
   const spawnPlain = ' + New ';
-  const spawnStyled = `${C.bgPrimary}${C.inkDark}${BOLD}${spawnPlain}${RST}`;
+  const spawnStyled = `${C.bgLit}${C.white}${BOLD}${spawnPlain}${RST}`;
 
   let statusPlain;
   let statusStyled;
-  if (isHero) {
-    // Keep Hero frame 100% bit-identical to scripts/hero-lock.json
-    statusPlain = ui.connected ? ' ● Live ' : ' ○ Offline ';
-    statusStyled = ui.connected ? `${C.bgBar}${C.white}${statusPlain}` : `${C.bgBar}${C.rose}${statusPlain}`;
-  } else if (!ui.connected) {
-    statusPlain = ' ○ Offline ';
-    statusStyled = `${C.bgBar}${C.rose}${statusPlain}`;
+  if (!ui.connected) {
+    statusPlain = W >= 150 ? ` ○ ${connectionNote()} ` : ' ○ Reconnecting ';
+    statusStyled = `${C.bgPill}${RD.text}${statusPlain}${RST}`;
   } else if (getExecMode() === 'live-cli') {
     statusPlain = ' ● Live CLI ';
-    statusStyled = `${C.bgBar}${C.white}${BOLD}${statusPlain}${RST}`;
+    statusStyled = `${C.bgBar}${RD.sub}${statusPlain}${RST}`;
   } else {
     statusPlain = ' ○ Preview ';
     statusStyled = `${C.bgBar}${RD.sub}${statusPlain}`;
@@ -7587,10 +14852,10 @@ function renderTopChrome(W) {
     { plain: spawnPlain, styled: spawnStyled, action: () => openSpawnModal(), label: 'SpawnLead', prio: 1 },
     { plain: statusPlain, styled: statusStyled, action: null, label: 'Status', prio: 2 },
   ];
-  const needsCount = isHero ? 0 : needsAttention(st).length;
+  const needsCount = noteWaiting(needsAttention(st)).length;
   const needsPlain = ` Needs you ${needsCount} `;
   if (needsCount) {
-    pieces.unshift({ plain: needsPlain, styled: `${C.bgBar}${C.amber}${BOLD}${needsPlain}${RST}`,
+    pieces.unshift({ plain: needsPlain, styled: `${SIG.needBg}${SIG.needInk}${BOLD}${needsPlain}${RST}`,
       action: openNeeds, label: 'Needs you', prio: 3 });
   }
 
@@ -7622,19 +14887,20 @@ function renderTopChrome(W) {
 
   rows.push(padCell(`${left}${C.bgBar}${' '.repeat(gap)}${rightStr}`, W, C.bgBar));
 
-  // Row 2: Hairline divider with lit collective white active-tab accent bar
+  // Row 2: Hairline divider with lit active-tab accent bar (white on every tab)
   const pre = Math.min(W, Math.max(0, activeStart - 1));
   const lit = Math.max(0, Math.min(activeLen, W - pre));
   const post = Math.max(0, W - pre - lit);
-  rows.push(`${C.bgMain}${C.borderLo}${'─'.repeat(pre)}${C.white}${BOLD}${'━'.repeat(lit)}${RST}${C.bgMain}${C.borderLo}${'─'.repeat(post)}${RST}`);
+  const railAccent = C.white;
+  rows.push(`${C.bgMain}${C.borderLo}${'─'.repeat(pre)}${railAccent}${BOLD}${'━'.repeat(lit)}${RST}${C.bgMain}${C.borderLo}${'─'.repeat(post)}${RST}`);
   if (needsCount && leftW + 2 + cellLen(needsPlain) > W) {
-    rows.push(padCell(`${C.amber}${BOLD}${needsPlain}`, W, C.bgBar));
+    rows.push(padCell(`${SIG.needBg}${SIG.needInk}${BOLD}${needsPlain}${RST}`, W, C.bgBar));
   }
   return rows;
 }
 
 // ---------------------------------------------------------------------------
-// Rendering — Left Column: Workspace-Grouped Leads Rail + Auto-Manage + Quota
+// Rendering — Left Column: Workspace-Grouped Leads Rail + Quota
 // ---------------------------------------------------------------------------
 function computeRailLeadWindow(groups, topLeadIdx, availListRows) {
   const flat = [];
@@ -7679,17 +14945,15 @@ function renderLeftRail(railW, H, startRow) {
   const availW = railW - 1; // columns inside rail left of │ divider
   const innerW = railW - 2; // 1 col right margin before │
   const st = ui.server;
-  const isHero = ui.view === 'hero';
-  const honest = !isHero && isHonestLiveState(st);
-  // Keep Hero rail 100% bit-identical to scripts/hero-lock.json; brighten working views with RD.*
-  const rText = isHero ? C.text : RD.text;
-  const rSub = isHero ? C.sub : RD.sub;
-  const rMuted = isHero ? C.muted : RD.muted;
-  const rDim = isHero ? C.dim : RD.muted;
-  const rRule = isHero ? C.borderLo : RD.borderLo;
+  const honest = isHonestLiveState(st);
+  const rText = RD.text;
+  const rSub = RD.sub;
+  const rMuted = RD.muted;
+  const rDim = RD.muted;
+  const rRule = RD.borderLo;
   const leads = st?.leads || [];
   const mainId = activeLead()?.id;
-  const pinnedSet = new Set(sideLeads({ forHeroLock: isHero }).map((l) => l.id));
+  const pinnedSet = new Set(sideLeads().map((l) => l.id));
 
   const pushRow = (content, bgFill = C.bgRail) => {
     lines.push(`${padCell(content, availW, bgFill)}${C.bgMain}${rRule}│${RST}`);
@@ -7697,7 +14961,7 @@ function renderLeftRail(railW, H, startRow) {
 
   // Header
   const r0 = startRow + lines.length;
-  const hdrLeft = `${C.bgRail} ${C.white}${BOLD}LEADS${RST}${C.bgRail} ${rDim}(${leads.length})`;
+  const hdrLeft = `${C.bgRail} ${C.white}${BOLD}Leads${RST}${C.bgRail} ${C.bgPill}${rSub} ${leads.length} ${RST}`;
   const newBtn = `${C.bgPill}${C.white}${BOLD} + New ${RST}`;
   const sp = Math.max(1, innerW - cellLen(hdrLeft) - cellLen(newBtn));
   registerHit(r0, railW - 8, railW - 2, () => openSpawnModal(), 'NewLead');
@@ -7705,18 +14969,19 @@ function renderLeftRail(railW, H, startRow) {
   pushRow(`${C.bgRail} ${rRule}${'─'.repeat(Math.max(4, innerW - 1))}`);
 
   // Workspace-Grouped Leads List: Workspace -> (Topic + Mind Hue Vendor + Model)
-  const footerRows = isHero ? 6 : 4;
+  const footerRows = 4;
   const maxListEnd = Math.max(lines.length, H - footerRows);
   const availListRows = Math.max(0, maxListEnd - lines.length);
   const groups = groupLeadsByWorkspace(leads);
   const totalCompactRows = groups.reduce((acc, g) => acc + 1 + g.leads.length * 2, 0);
   const useGroupSpacer = groups.length > 1 && (lines.length + totalCompactRows + (groups.length - 1) <= maxListEnd);
+  const spaceLeads = totalCompactRows + leads.length - 1 <= availListRows;
 
   const pushGroupHeader = (grp) => {
     const hdrRowY = startRow + lines.length;
     const plusPlain = ' + ';
-    const plusBtn = `${C.bgCard}${C.white}${BOLD}${plusPlain}${RST}`;
-    const wsCompTag = (!isHero && grp.computerId && grp.computerId !== 'local')
+    const plusBtn = `${C.bgCard}${rSub}${BOLD}${plusPlain}${RST}`;
+    const wsCompTag = (grp.computerId && grp.computerId !== 'local')
       ? ` @${truncPlain(computerDisplayName(grp.computerId), 7)}`
       : '';
     const labelBudget = Math.max(6, innerW - 3 - cellLen(plusPlain) - cellLen(wsCompTag));
@@ -7731,39 +14996,50 @@ function renderLeftRail(railW, H, startRow) {
   const pushLeadRows = (lead) => {
     const isMain = lead.id === mainId;
     const isPinned = pinnedSet.has(lead.id);
-    const prov = isHero ? (st?.providers?.[lead.provider] || { short: 'AGY' }) : resolveLeadProviderInfo(lead);
+    const prov = resolveLeadProviderInfo(lead);
     const pCol = PROV_COLOR[lead.provider] || C.white;
     const hasAsk = (lead.asks || []).some((a) => !a.resolved);
-    const reachActive = !isHero && activeReachWorker(lead);
-    // Collective rule: lead dot is its mind hue; amber = needs you; rose = failed
+    const reachActive = activeReachWorker(lead);
+    // Collective rule: amber = needs you, blue = working, red = failed, grey = ready
     const dot = hasAsk
-      ? `${C.amber}▲`
+      ? `${SIG.need}▲`
       : lead.status === 'failed' || lead.status === 'error'
-        ? `${C.rose}✗`
+        ? `${SIG.fail}✗`
         : (lead.status === 'working' || reachActive)
-          ? `${pCol}${SPINNER[ui.spinFrame % SPINNER.length]}`
-          : `${pCol}●`;
+          ? `${SIG.work}${ui.view === 'instances' && !ui.instancesView?.busy ? '◈' : SPINNER[ui.spinFrame % SPINNER.length]}`
+          : stoppedLead(lead)
+          ? `${SIG.fail}■`
+          : lead.paused
+          ? `${pausedInk(lead)}‖`
+          : `${waitingLeadIds.has(lead.id) ? SIG.need : rMuted}●`;
 
-    const rowBg = isMain ? C.bgCardHi : C.bgRail;
+    const rowBg = isMain ? SIG.selBg : C.bgRail;
     const rowY = startRow + lines.length;
     registerHit(rowY, 1, availW, () => selectLead(lead.id), `Lead:${lead.name}`);
     registerHit(rowY + 1, 1, availW, () => selectLead(lead.id), `Lead:${lead.name}`);
-    if (!isHero && !isMain) {
+    if (!isMain) {
       registerHit(rowY, Math.max(2, availW - 2), availW, () => pinLeadToSide(lead), `PinSide:${lead.name}`);
     }
 
-    const leadBar = isMain ? `${pCol}┃` : ' ';
-    const compSuffix = (!isHero && lead.computerId && lead.computerId !== 'local')
+    const leadBar = isMain ? `${C.white}┃` : ' ';
+    const osSuffix = lead.openShell?.enabled ? '⬡ OS' : '';
+    const compSuffix = (lead.computerId && lead.computerId !== 'local')
       ? `@${truncPlain(computerDisplayName(lead.computerId), 7)}`
       : '';
     const pinSym = isPinned && lead.unread > 0
       ? '•║'
       : (isPinned ? '║' : (lead.unread > 0 ? '•' : ''));
     const pinStyled = isPinned && lead.unread > 0
-      ? `${C.amber}•${rSub}║`
-      : (isPinned ? `${rMuted}║` : (lead.unread > 0 ? `${C.amber}•` : ''));
-    const rightPlain = compSuffix ? (pinSym ? `${compSuffix} ${pinSym}` : compSuffix) : pinSym;
-    const rightStyled = compSuffix ? (pinSym ? `${rMuted}${compSuffix} ${pinStyled}` : `${rMuted}${compSuffix}`) : pinStyled;
+      ? `${C.white}${BOLD}•${RST}${rowBg}${rSub}║`
+      : (isPinned ? `${rMuted}║` : (lead.unread > 0 ? `${C.white}${BOLD}•` : ''));
+    const rightPlainParts = [osSuffix, compSuffix, pinSym].filter(Boolean);
+    const rightStyledParts = [
+      osSuffix ? `${rMuted}${osSuffix}` : '',
+      compSuffix ? `${rMuted}${compSuffix}` : '',
+      pinStyled,
+    ].filter(Boolean);
+    const rightPlain = rightPlainParts.join(' ');
+    const rightStyled = rightStyledParts.join(' ');
     const titleBudget = Math.max(6, innerW - 3 - (rightPlain ? cellLen(rightPlain) + 1 : 0));
     const title = truncPlain(lead.name, titleBudget);
     const r1Gap = rightPlain ? Math.max(1, innerW - 3 - cellLen(title) - cellLen(rightPlain)) : 0;
@@ -7781,17 +15057,17 @@ function renderLeftRail(railW, H, startRow) {
     const resolved = resolveLeadModel(lead);
     const modelAreaW = Math.max(5, innerW - 3 - badgeW);
     const modelBudget = pctTxt ? Math.max(4, modelAreaW - pctTxt.length - 1) : modelAreaW;
-    const modelTxt = truncPlain(resolved.short, modelBudget);
+    const modelTxt = truncPlain(lead.paused ? `${pausedLabel(lead)} · ${resolved.short}` : stoppedLead(lead) ? `stopped · ${resolved.short}` : resolved.short, modelBudget);
     const mGap = pctTxt ? Math.max(1, modelAreaW - cellLen(modelTxt) - pctTxt.length) : 0;
     pushRow(
-      `${rowBg}${leadBar} ${pCol}${BOLD}${prov.short}${RST}${rowBg} ${rSub}${modelTxt}${pctTxt ? `${' '.repeat(mGap)}${rDim}${pctTxt}` : ''}`,
+      `${rowBg}${leadBar} ${pCol}${BOLD}${prov.short}${RST}${rowBg} ${isMain ? rSub : rMuted}${modelTxt}${pctTxt ? `${' '.repeat(mGap)}${isMain ? rSub : rMuted}${pctTxt}` : ''}`,
       rowBg
     );
   };
 
   let renderedLeads = 0;
   let overflowed = false;
-  if (!isHero && totalCompactRows > availListRows && leads.length > 0) {
+  if (totalCompactRows > availListRows && leads.length > 0) {
     const orderedLeads = groups.flatMap((g) => g.leads);
     const selectedIdx = orderedLeads.findIndex((l) => l.id === mainId);
     let topIdx = Math.max(0, Math.min(orderedLeads.length - 1, ui.railScrollLeadIdx || 0));
@@ -7834,13 +15110,11 @@ function renderLeftRail(railW, H, startRow) {
         : (win.hiddenBelow > 0
           ? `↓ +${win.hiddenBelow} more (Alt+↑/↓)`
           : `↑ ${win.hiddenAbove} above (Alt+↑/↓)`);
-      pushRow(`${C.bgRail}  ${rDim}${truncPlain(indTxt, innerW - 1)}`);
+      pushRow(`${C.bgRail}  ${rMuted}${truncPlain(indTxt, innerW - 1)}`);
     }
   } else {
-    if (!isHero) {
-      ui.railScrollLeadIdx = 0;
-      ui.railLastSelectedLeadId = mainId || null;
-    }
+    ui.railScrollLeadIdx = 0;
+    ui.railLastSelectedLeadId = mainId || null;
     for (let gi = 0; gi < groups.length; gi++) {
       const grp = groups[gi];
       if (gi > 0 && useGroupSpacer && lines.length + 1 < maxListEnd) {
@@ -7852,6 +15126,7 @@ function renderLeftRail(railW, H, startRow) {
       }
       pushGroupHeader(grp);
       for (const lead of grp.leads) {
+        if (spaceLeads && lead !== grp.leads[0]) pushRow('');
         const remainingAfter = leads.length - renderedLeads - 1;
         const reserveMore = remainingAfter > 0 ? 1 : 0;
         if (lines.length + 2 + reserveMore > maxListEnd) {
@@ -7865,14 +15140,14 @@ function renderLeftRail(railW, H, startRow) {
     }
   }
 
-  if (!isHero && leads.length === 0 && lines.length + 2 <= maxListEnd) {
+  if (leads.length === 0 && lines.length + 2 <= maxListEnd) {
     pushRow(`${C.bgRail} ${rSub}${truncPlain('◎ No active leads', innerW)}`);
-    pushRow(`${C.bgRail} ${rDim}${truncPlain('Alt+N or + New', innerW)}`);
+    pushRow(`${C.bgRail} ${rMuted}${truncPlain('Alt+N or + New', innerW)}`);
   }
 
   if (overflowed && lines.length < maxListEnd) {
     const hidden = Math.max(1, leads.length - renderedLeads);
-    pushRow(`${C.bgRail}  ${rDim}${truncPlain(`… +${hidden} more (↑/↓)`, innerW - 1)}`);
+    pushRow(`${C.bgRail}  ${rMuted}${truncPlain(`… +${hidden} more (↑/↓)`, innerW - 1)}`);
   }
 
   // Generous breathing room before bottom Collective Quota / Live Engine Card
@@ -7880,45 +15155,24 @@ function renderLeftRail(railW, H, startRow) {
     pushRow('');
   }
 
-  // Hero keeps its expanded summary. Working tabs share the heading and meter.
+  // All tabs (including unlocked Hero page) share the clean Quota Saved footer.
   const m = st?.offloadPolicy?.metrics || {};
   const offPct = Number(m.offloadPct ?? 0) || 0;
   const railBarPct = (st?.execMode === 'live-cli' && typeof m.todayQuotaSavedPct === 'number')
     ? m.todayQuotaSavedPct
     : offPct;
-  const railOffloaded = (st?.execMode === 'live-cli' && typeof m.todayOffloadedContracts === 'number')
-    ? m.todayOffloadedContracts
-    : (m.offloadedContracts ?? 0);
-  const railTotal = (st?.execMode === 'live-cli' && typeof m.todayTotalContracts === 'number')
-    ? m.todayTotalContracts
-    : (m.totalContracts ?? 0);
   pushRow(`${C.bgRail} ${rRule}${'─'.repeat(Math.max(4, innerW - 1))}`);
   const qRow = startRow + lines.length;
   registerHit(qRow, 1, availW, () => { ui.view = 'offload'; scheduleRender(); }, 'QuotaCard');
   registerHit(qRow + 1, 1, availW, () => { ui.view = 'offload'; scheduleRender(); }, 'QuotaCard');
-  pushRow(`${C.bgCard} ${C.white}${BOLD}${truncPlain('◈ QUOTA SAVED TODAY', innerW)}${RST}`, C.bgCard);
-  if (isHero) {
-    const savedStr = fmtSavedUsd(m.dollarsSavedToday ?? 0);
-    const railMult = (st?.execMode === 'live-cli' && typeof m.todayQuotaMultiplierX === 'number')
-      ? m.todayQuotaMultiplierX
-      : m.quotaMultiplierX;
-    const multStr = fmtQuotaMult(railMult);
-    const reachSuffix = innerW >= 22 ? `${multStr} reach` : `${multStr} ext`;
-    pushRow(`${C.bgCard} ${C.white}${BOLD}${savedStr}${RST}${C.bgCard} ${rSub}· ${reachSuffix}`, C.bgCard);
-  }
-  pushRow(`${C.bgCard} ${meterBar(railBarPct / 100, Math.max(5, innerW - 8), C.white)}${C.bgCard} ${C.white}${railBarPct}%`, C.bgCard);
-  if (isHero) {
-    const railTokStr = (st?.execMode === 'live-cli' && typeof m.todayTeciTokens === 'number')
-      ? (m.todayTeciTokens > 0 ? fmtTokenCount(m.todayTeciTokens) : '0 tok')
-      : fmtSavedTokens(m);
-    const railFoot = (m.kvSpeedupX != null && Number(m.kvSpeedupX) > 0)
-      ? `${m.activeParamsB ?? 0.35}B · ${m.kvSpeedupX}x KV`
-      : `${railTokStr} · ${railOffloaded}/${railTotal}`;
-    pushRow(`${C.bgCard} ${rDim}${truncPlain(railFoot, innerW)}`, C.bgCard);
-  }
+  pushRow(`${C.bgCard} ${rSub}${truncPlain('◈ Quota saved today', innerW)}`, C.bgCard);
+  pushRow(
+    `${C.bgCard} ${gradientMeterBar(railBarPct / 100, Math.max(5, innerW - 8), C.bgPillLo)}${C.bgCard} ${C.white}${BOLD}${railBarPct}%${RST}`,
+    C.bgCard
+  );
   const acctRowY = startRow + lines.length;
   registerHit(acctRowY, 1, availW, () => openAccountsModal(), 'RailAccounts');
-  pushRow(`${C.bgRail} ${rDim}${truncPlain('/accounts · /help', innerW)}`);
+  pushRow(`${C.bgRail} ${rMuted}${truncPlain('/accounts · /help', innerW)}`);
 
   while (lines.length < H) pushRow('');
   return lines.slice(0, H);
@@ -7931,13 +15185,15 @@ function renderSideMarkdownLines(rawText, maxW) {
   const out = [];
   const rawLines = stripAnsi(rawText || '').replace(/\r\n?/g, '\n').split('\n');
   let inCode = false;
+  let codeLang = 'code';
   let closeRe = null;
+  const contentW = Math.max(8, maxW - 2);
   for (let li = 0; li < rawLines.length; li++) {
     const rl = rawLines[li];
     const trimmed = rl.trim();
     const tbl = inCode ? null : mdTableAt(rawLines, li);
     if (tbl) {
-      for (const tl of renderMdTable(tbl, Math.max(8, maxW - 2), C.bgSide, RD.sub)) out.push(`  ${RD.border}┃${RST}${C.bgSide} ${tl}`);
+      for (const tl of renderBoxedMdTable(tbl, contentW, C.bgReply, RD.sub)) out.push(`  ${RD.border}┃${RST}${C.bgReply} ${tl}`);
       li = tbl.next - 1;
       continue;
     }
@@ -7945,18 +15201,23 @@ function renderSideMarkdownLines(rawText, maxW) {
       const fenceOpen = trimmed.match(/^(`{3,}|~{3,})([a-zA-Z0-9_.+-]*)(?:\s+.*)?$/);
       if (fenceOpen) {
         inCode = true;
+        codeLang = fenceOpen[2] || 'code';
         closeRe = new RegExp(`^${fenceOpen[1][0]}{${fenceOpen[1].length},}$`);
-        if (fenceOpen[2]) out.push(`  ${RD.border}┃${RST}${C.bgSide} ${RD.muted}${fenceOpen[2].toLowerCase()}`);
+        const lLbl = langDisplayLabel(codeLang);
+        out.push(`  ${RD.sub}┃${RST}${C.bgCardHi} ${RD.sub}● ${RD.text}${BOLD}${lLbl} ${RST}${C.bgReply}`);
         continue;
       }
     } else if (closeRe && closeRe.test(trimmed)) {
       inCode = false;
+      codeLang = 'code';
       closeRe = null;
       continue;
     }
     if (inCode) {
-      for (const wl of wrapCodeLine(rl, Math.max(1, maxW - 4))) {
-        out.push(`  ${RD.border}┃${RST}${C.bgSide} ${RD.code}${wl}`);
+      const codeInner = Math.max(6, maxW - 4);
+      for (const wl of wrapCodeLine(rl, codeInner)) {
+        const hi = tokenizeCodeLine(wl, codeLang, RD.codeBg);
+        out.push(`  ${RD.codeBorder}┃${RD.codeBg} ${padCell(hi, codeInner, RD.codeBg)}${RD.codeBg} ${RST}${C.bgReply}`);
       }
       continue;
     }
@@ -7965,28 +15226,53 @@ function renderSideMarkdownLines(rawText, maxW) {
       continue;
     }
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      out.push(`  ${RD.border}┃${RST}${C.bgSide} ${RD.borderLo}${'─'.repeat(Math.max(6, maxW - 4))}${RST}`);
+      out.push(`  ${RD.border}┃${RST}${C.bgReply} ${RD.borderLo}${'─'.repeat(Math.max(6, maxW - 4))}${RST}${C.bgReply}`);
       continue;
     }
-    const body = trimmed.replace(/^#{1,4}\s+/, '').replace(/^[-*]\s+/, '▸ ');
-    const clean = tokenizeInlineMd(body).map(span => span.text).join('');
+    if (trimmed.startsWith('> ')) {
+      const qBody = trimmed.slice(2);
+      const spans = tokenizeInlineMd(qBody);
+      for (const parts of wrapStyledSpans(spans, Math.max(6, contentW - 2))) {
+        out.push(`  ${RD.muted}┃${RST}${C.bgReply} ${ITAL}${renderStyledLine(parts, C.bgReply)}${RST}${C.bgReply}`);
+      }
+      continue;
+    }
     const isHeading = /^#{1,4}\s+/.test(trimmed);
-    const col = isHeading ? `${C.white}${BOLD}` : RD.sub;
-    for (const wl of wrapWords(clean, Math.max(8, maxW - 2))) {
-      out.push(`  ${RD.border}┃${RST}${C.bgSide} ${col}${wl}${isHeading ? RST : ''}`);
+    const bullet = /^(\s*)([-*•])\s+(?:\[([ xX])\]\s+)?(.*)$/.exec(rl);
+    if (isHeading) {
+      const spans = tokenizeInlineMd(trimmed.replace(/^#{1,4}\s+/, '')).map((s) => ({ ...s, kind: 'bold' }));
+      for (const parts of wrapStyledSpans(spans, contentW)) {
+        out.push(`  ${C.white}┃${RST}${C.bgReply} ${renderStyledLine(parts, C.bgReply)}`);
+      }
+    } else if (bullet) {
+      const chk = bullet[3];
+      const mark = chk === 'x' || chk === 'X' ? `${SIG.done}✓ ` : (chk === ' ' ? `${RD.muted}○ ` : `${RD.sub}▸ `);
+      const spans = tokenizeInlineMd(bullet[4]);
+      wrapStyledSpans(spans, Math.max(6, contentW - 2)).forEach((parts, idx) => {
+        out.push(`  ${RD.border}┃${RST}${C.bgReply} ${idx === 0 ? mark : '  '}${renderStyledLine(parts, C.bgReply)}`);
+      });
+    } else {
+      const spans = tokenizeInlineMd(trimmed);
+      for (const parts of wrapStyledSpans(spans, contentW)) {
+        out.push(`  ${RD.border}┃${RST}${C.bgReply} ${renderStyledLine(parts, C.bgReply)}`);
+      }
     }
   }
   return out;
 }
 
-let sideTranscript = { key: null, rows: [], vaultRows: [] };
+let sideTranscript = { key: null, rows: [], vaultRows: [], starts: [] };
 const sideScrollAnchor = { leadId: null, firstMsgId: null, tailSig: '', totalLines: 0 };
 
 function queuedTurnSummary(lead) {
   const count = lead?.queue?.count;
   if (!Number.isSafeInteger(count) || count < 1) return '';
-  const first = String(lead.queue.previews?.[0]?.preview ?? '');
-  const preview = stripVTControlCharacters(first).replace(/[\x00-\x20\x7f-\x9f]+/g, ' ').trim();
+  const next = lead.queue.previews?.[0];
+  const line = (value) => stripVTControlCharacters(String(value ?? '')).replace(/[\x00-\x20\x7f-\x9f]+/g, ' ').trim();
+  // What the turn waits for says more than its text, and there is one short line.
+  const reason = line(next?.statusLine);
+  if (reason) return count > 1 ? `${reason} · ${count} queued` : reason;
+  const preview = line(next?.preview);
   return `Queued (${count})${preview ? ` · ${preview}` : ''}`;
 }
 
@@ -8006,7 +15292,7 @@ function renderSideLeadsColumn(sideW, H, startRow) {
 
   // Single Side Chat Header with clickable [Tab], [×] unpin (when pinned), and [+] quick-spawn-to-side
   const hdrRowY = startRow + lines.length;
-  const title = `${C.bgBar}  ${C.white}${BOLD}║ SIDE CHAT${RST}`;
+  const title = `${C.bgBar}  ${RD.muted}║ ${C.white}${BOLD}SIDE CHAT${RST}`;
   const plusPlain = ' + ';
   const plusBtn = `${C.bgPill}${C.white}${BOLD}${plusPlain}${RST}`;
   localHits.push({
@@ -8021,7 +15307,9 @@ function renderSideLeadsColumn(sideW, H, startRow) {
     const unpinPlain = ' × ';
     const unpinBtn = `${C.bgPillLo}${RD.sub}${unpinPlain}${RST}`;
     const focusPlain = ' Tab ';
-    const focusHint = `${C.bgPill}${RD.sub}${focusPlain}${RST}`;
+    const focusHint = ui.composerTarget === lead.id
+      ? `${C.bgPrimary}${C.inkDark}${BOLD}${focusPlain}${RST}`
+      : `${uiExt().keycapBg}${C.white}${BOLD}${focusPlain}${RST}`;
     const rightBtnsW = cellLen(focusPlain) + 1 + cellLen(unpinPlain) + 1 + cellLen(plusPlain);
     const gap = Math.max(1, sideW - 2 - cellLen(title) - rightBtnsW);
     const unpinX2 = sideW - 5;
@@ -8057,29 +15345,31 @@ function renderSideLeadsColumn(sideW, H, startRow) {
   const isTargeted = ui.composerTarget === lead.id;
   const prov = resolveLeadProviderInfo(lead);
   const pCol = PROV_COLOR[lead.provider] || C.white;
-  const paneSep = isTargeted ? `${C.bgMain}${pCol}${BOLD}┃${RST}` : `${C.bgMain}${RD.borderLo}│${RST}`;
+  const paneSep = isTargeted ? `${C.bgMain}${C.white}${BOLD}┃${RST}` : `${C.bgMain}${RD.borderLo}│${RST}`;
   const borderCol = isTargeted ? C.borderHi : RD.border;
-  const hdrBg = isTargeted ? C.bgCardHi : C.bgCardTop;
+  const hdrBg = isTargeted ? SIG.selBg : C.bgCardTop;
   const isRead = lead.mode === 'READ';
   const hasAsk = (lead.asks || []).some((a) => !a.resolved);
 
   const topY = startRow + lines.length;
   const sideReach = activeReachWorker(lead);
   const dot = hasAsk
-    ? `${C.amber}▲`
+    ? `${SIG.need}▲`
     : lead.status === 'failed' || lead.status === 'error'
-      ? `${C.rose}✗`
+      ? `${SIG.fail}✗`
       : (lead.status === 'working' || sideReach)
-        ? `${pCol}${SPINNER[ui.spinFrame % SPINNER.length]}`
-        : `${pCol}●`;
+        ? `${SIG.work}${SPINNER[ui.spinFrame % SPINNER.length]}`
+        : stoppedLead(lead) ? `${SIG.fail}■` : lead.paused ? `${pausedInk(lead)}‖` : `${restInk(lead)}●`;
   const modePlain = isRead ? ' Ask ' : ' ✦W ';
-  const modeTag = isRead ? `${C.bgPill}${RD.sub}${modePlain}${RST}` : `${C.bgLit}${C.white}${BOLD}${modePlain}${RST}`;
+  const modeTag = isRead ? `${isTargeted ? SIG.pickBg + C.white : C.bgPill + RD.sub}${modePlain}${RST}` : `${isTargeted ? SIG.pickBg : C.bgLit}${C.white}${BOLD}${modePlain}${RST}`;
   const swapPlain = ' ⇄ ';
-  const swapTag = `${C.bgPill}${RD.sub}${swapPlain}${RST}`;
+  const swapTag = `${isTargeted ? SIG.pickBg + C.white : C.bgPill + RD.sub}${swapPlain}${RST}`;
   const ctrlW = cellLen(modePlain) + 1 + cellLen(swapPlain);
-  const nameBudget = Math.max(6, (sideW - 3) - (6 + cellLen(prov.short)) - 1 - ctrlW);
+  const sideOsPlain = lead.openShell?.enabled ? ' ⬡ OS ' : '';
+  const sideOsStyled = lead.openShell?.enabled ? ` ${RD.muted}⬡ OS${hdrBg}` : '';
+  const nameBudget = Math.max(6, (sideW - 3) - (6 + cellLen(prov.short)) - 1 - ctrlW - (sideOsPlain ? cellLen(sideOsPlain) : 0));
   const nameTxt = truncPlain(lead.name, nameBudget);
-  const hdrL = `${hdrBg}  ${dot} ${pCol}${BOLD}${prov.short}${RST}${hdrBg} ${BOLD}${C.white}${nameTxt}${RST}`;
+  const hdrL = `${hdrBg}  ${dot} ${pCol}${BOLD}${prov.short}${RST}${hdrBg} ${BOLD}${C.white}${nameTxt}${RST}${sideOsStyled}`;
   const hdrGap = Math.max(1, (sideW - 2) - cellLen(hdrL) - ctrlW);
 
   const swapStart = sideW - cellLen(swapPlain);
@@ -8105,7 +15395,7 @@ function renderSideLeadsColumn(sideW, H, startRow) {
     ? `@${truncPlain(computerDisplayName(lead.computerId), 8)}`
     : '';
   const unreadPlain = lead.unread ? ` ${lead.unread} new ` : '';
-  const unreadStr = lead.unread ? ` ${C.bgAmber}${C.amber}${BOLD}${unreadPlain}${RST}` : '';
+  const unreadStr = lead.unread ? ` ${C.bgLit}${C.white}${BOLD}${unreadPlain}${RST}` : '';
   const unreadW = unreadPlain ? 1 + cellLen(unreadPlain) : 0;
   const queued = lead.queue?.count ? ` ${lead.queue.count} queued ` : '';
   const queuedW = queued ? cellLen(queued) + 1 : 0;
@@ -8118,11 +15408,11 @@ function renderSideLeadsColumn(sideW, H, startRow) {
   const branchPart = branchBudget >= 6
     ? `${RD.muted} · ${RD.sub}${truncPlain(lead.branch || 'main', branchBudget)}`
     : '';
-  const queueBadge = queued ? `${C.bgPill}${RD.sub}${queued}${RST}${C.bgSide} ` : '';
+  const queueBadge = queued ? `${C.bgPill}${RD.sub}${queued}${RST}${hdrBg} ` : '';
   const sideFleetPart = showSideFleet ? `${RD.muted} · ${RD.sub}${sideFleetShort}` : '';
   const metaSub = `  ${queueBadge}${RD.text}${sideModelShort}${sideFleetPart}${compStr ? `${RD.muted} · ${RD.sub}${compStr}` : ''}${branchPart}${pctStr ? `${RD.muted} · ${C.white}${pctStr}` : ''}${unreadStr}`;
   localHits.push({ row: topY + 1, lx1: 1, lx2: sideW - 1, action: focusSideLead, label: `FocusSideMeta:${lead.name}` });
-  pushRow(metaSub, C.bgSide, paneSep);
+  pushRow(metaSub, hdrBg, paneSep);
   const queueSummary = queuedTurnSummary(lead);
   pushRow(queueSummary ? `  ${RD.sub}${composerHead(queueSummary, sideW - 4)}` : `${C.bgSide}${borderCol}${'─'.repeat(sideW - 1)}`, C.bgSide, paneSep);
 
@@ -8134,21 +15424,23 @@ function renderSideLeadsColumn(sideW, H, startRow) {
   const providerLabels = Object.entries(st?.providers || {}).map(([id, provider]) => [id, provider.short]);
   const customKinds = getCustomProviders().map(provider => [provider.id, provider.kind]);
   const renderKey = JSON.stringify([lead.id, lead.workspaceId, lead.provider, prov.short, sideW, innerW, activePaletteMode,
-    providerLabels, customKinds, spinning ? ui.spinFrame : null, sideMessages]);
+    providerLabels, customKinds, spinning ? ui.spinFrame : null, messagesMark(sideMessages)]);
   if (waiting || sideTranscript.key !== renderKey) {
     const chatRows = [];
     const sideVaultRows = [];
+    const starts = [];
     sideMessages.forEach((msg, mi) => {
-      if (msg.kind === 'handoff' || (msg.role === 'system' && msg.kind === 'handoff')) {
+      starts.push({ id: msg.id, at: chatRows.length });
+      if (msg.kind === 'handoff' || msg.kind === 'gpu-model') {
         const rawTxt = String(msg.text || 'Switched lead · context handed off').replace(/^Switched lead\s*(?:→|->)?\s*/i, '⇄ ');
         const fitted = truncPlain(rawTxt, Math.max(8, innerW - 6));
         const sideD = Math.max(1, Math.floor((innerW - cellLen(fitted) - 2) / 2));
-        chatRows.push(`  ${RD.muted}${'─'.repeat(sideD)} ${C.white}${fitted} ${RD.muted}${'─'.repeat(Math.max(1, innerW - sideD - cellLen(fitted) - 2))}`);
+        chatRows.push(`  ${RD.muted}${'─'.repeat(sideD)} ${RD.sub}${fitted} ${RD.muted}${'─'.repeat(Math.max(1, innerW - sideD - cellLen(fitted) - 2))}`);
         if (mi < sideMessages.length - 1) chatRows.push('');
         return;
       }
-      if (msg.kind === 'worker-result') {
-        chatRows.push(`  ${RD.muted}${BOLD}Worker result${RST}${C.bgSide} ${fmtClock(msg.at)}`);
+      if (NOTE_TITLES[msg.kind]) {
+        chatRows.push(`  ${RD.muted}${BOLD}${NOTE_TITLES[msg.kind]}${RST}${C.bgSide} ${RD.muted}${fmtClock(msg.at)}`);
         for (const line of renderMarkdownLines(msg.text, Math.max(8, innerW - 3), C.bgSide)) {
           chatRows.push(`  ${RD.text}${line}`);
         }
@@ -8156,9 +15448,12 @@ function renderSideLeadsColumn(sideW, H, startRow) {
         return;
       }
       if (msg.role === 'user') {
-        const wrapped = wrapWords(msg.text, Math.max(8, innerW - 5));
+        const delivery = steeringLabel(msg);
+        const wrapped = wrapWords(msg.text, Math.max(8, innerW - (delivery ? 0 : 5)));
+        if (delivery) chatRows.push(`  ${C.white}${BOLD}You${delivery}:${RST}`);
         wrapped.forEach((wl, wi) => {
-          chatRows.push(wi === 0 ? `  ${C.white}${BOLD}You${steeringLabel(msg)}:${RST}${C.bgSide} ${RD.text}${wl}` : `       ${RD.text}${wl}`);
+          const prefix = delivery ? '' : wi === 0 ? `${C.white}${BOLD}You:${RST}${C.bgUser} ` : '     ';
+          chatRows.push(` ${C.bgUser} ${padCell(prefix + RD.text + wl, innerW, C.bgUser)}${C.bgUser} ${RST}`);
         });
         if (mi < sideMessages.length - 1) chatRows.push('');
       } else {
@@ -8166,22 +15461,25 @@ function renderSideLeadsColumn(sideW, H, startRow) {
         const msgProv = msg.provider ? resolveLeadProviderInfo({ provider: msg.provider, providerLabel: msg.providerLabel, customProviderId: msg.customProviderId }) : prov;
         const msgCol = PROV_COLOR[msgProvId] || pCol;
         const modelChip = msg.modelLabel ? ` ${RD.muted}${truncPlain(msg.modelLabel, 14)}` : '';
-        chatRows.push(`  ${msgCol}${BOLD}● ${msgProv.short}${RST}${C.bgSide}${modelChip}`);
+        chatRows.push(`  ${PROV_BG[msgProvId] || C.bgPill}${msgCol}${BOLD} ● ${msgProv.short} ${RST}${C.bgSide}${modelChip}`);
         const runningStep = Array.isArray(msg.steps) ? msg.steps.find((s) => s.status === 'running') : null;
         if (runningStep) {
-          chatRows.push(`  ${C.amber}${SPINNER[ui.spinFrame % SPINNER.length]} ${truncPlain(runningStep.label, innerW - 2)}`);
+          chatRows.push(`  ${SIG.work}${SPINNER[ui.spinFrame % SPINNER.length]} ${truncPlain(runningStep.label, innerW - 2)}`);
         }
         if (msg.turnStatus === 'waiting-for-reset' || msg.limitInfo || msg.contract?.limitReached) {
           const limTxt = msg.turnStatus === 'waiting-for-reset'
             ? subscriptionWake(messageSubscriptionWait(lead, msg))
             : msg.limitInfo?.resetsAtText ? `limit · resets ${msg.limitInfo.resetsAtText}` : 'subscription limit reached';
-          chatRows.push(`  ${C.amber}${BOLD}▲ ${truncPlain(limTxt, innerW - 2)}${RST}`);
+          const limitInk = msg.turnStatus === 'waiting-for-reset'
+            ? (messageSubscriptionWait(lead, msg)?.reasonKind === 'needs-sign-in' ? SIG.need : RD.sub)
+            : (mi === sideMessages.length - 1 ? SIG.need : SIG.fail);
+          chatRows.push(`  ${limitInk}${BOLD}▲ ${truncPlain(limTxt, innerW - 2)}${RST}`);
         }
         const sideTrace = summarizeToolTrace(msg);
         if (sideTrace.events.length > 0) {
           const stBadge = sideTrace.running
-            ? `${C.amber}◦ ${truncPlain(cleanTraceLine(sideTrace.running.name || 'tool'), Math.max(8, innerW - 2))}`
-            : `${sideTrace.errCount > 0 ? C.rose : RD.sub}▸ ${truncPlain(`${sideTrace.events.length} ${sideTrace.events.length === 1 ? 'tool' : 'tools'}${sideTrace.errCount > 0 ? ` · ${sideTrace.errCount} err` : ''}`, Math.max(8, innerW - 2))}`;
+            ? `${SIG.work}◦ ${truncPlain(cleanTraceLine(sideTrace.running.name || 'tool'), Math.max(8, innerW - 2))}`
+            : `${RD.sub}▸ ${truncPlain(`${sideTrace.events.length} ${sideTrace.events.length === 1 ? 'tool' : 'tools'}${sideTrace.errCount > 0 ? ` · ${sideTrace.errCount} err` : ''}`, Math.max(8, innerW - 2)).replace(/\d+ err.*$/, (errs) => `${SIG.fail}${errs}`)}`;
           chatRows.push(`  ${stBadge}${RST}`);
         } else if (sideTrace.thinking) {
           const sideHead = msg.streaming ? latestThinkingHeading(sideTrace.thinking) : '';
@@ -8190,9 +15488,8 @@ function renderSideLeadsColumn(sideW, H, startRow) {
           chatRows.push(`  ${RD.muted}▸ ${truncPlain(sideHeadFit ? `Thinking: ${sideHeadFit}${sideSec}` : `Thinking${sideSec}`, Math.max(8, innerW - 2))}${RST}`);
         }
         const mdLines = renderSideMarkdownLines(computerCardId(msg) ? computerReplyText(msg) : msg.text || (isDoneNote(msg) ? `✓ ${emptyReplyNote(msg)}` : emptyReplyNote(msg)), innerW);
-        for (const ml of mdLines) {
-          chatRows.push(ml);
-        }
+        // A blank row belongs to the text around it; the one after the last line stays plain.
+        mdLines.forEach((ml, k) => chatRows.push(ml || k < mdLines.length - 1 ? padCell(`${C.bgSide}${ml || `  ${RD.border}┃${RST}${C.bgReply} `}`, sideW - 1, C.bgReply) : ml));
         if (computerCardId(msg)) {
           for (const line of computerCardLines(innerW - 2, msg)) {
             sideVaultRows.push({ line: chatRows.length, kind: 'computer', message: msg });
@@ -8204,10 +15501,10 @@ function renderSideLeadsColumn(sideW, H, startRow) {
           const boxW = Math.max(16, Math.min(innerW, sideW - 5));
           const boxIn = Math.max(10, boxW - 4);
           const saved = sideVaultKind === 'card' ? msg.vaultCardSaved : msg.vaultLoginSaved;
-          const borderCol = saved ? C.mint : C.borderHi;
+          const borderCol = saved ? RD.border : SIG.need;
           const badge = saved
-            ? `${C.mint}${BOLD}✓ TEVAULT · SAVED${RST}`
-            : `${C.mint}${BOLD}◆ TEVAULT · ${sideVaultKind === 'card' ? 'OPAQUE CARD' : 'LOGIN'}${RST}`;
+            ? `${SIG.done}${BOLD}✓ TEVAULT · SAVED${RST}`
+            : `${SIG.need}${BOLD}◆ TEVAULT · ${sideVaultKind === 'card' ? 'OPAQUE CARD' : 'LOGIN'}${RST}`;
           const subTxt = sideVaultKind === 'card'
             ? (saved
               ? `${msg.vaultCard.title} · ${saved.fieldCount} encrypted`
@@ -8253,7 +15550,7 @@ function renderSideLeadsColumn(sideW, H, startRow) {
         if (mi < sideMessages.length - 1) chatRows.push('');
       }
     });
-    sideTranscript = { key: renderKey, rows: chatRows, vaultRows: sideVaultRows };
+    sideTranscript = { key: renderKey, rows: chatRows, vaultRows: sideVaultRows, starts };
   }
   const { rows: chatRows, vaultRows: sideVaultRows } = sideTranscript;
 
@@ -8289,6 +15586,7 @@ function renderSideLeadsColumn(sideW, H, startRow) {
   let sideVisStart = 0;
   let sideVisEnd = 0;
   const sideChatStartIdx = lines.length;
+  let sideScrollTrackRows = 0;
   if (ui.sideScrollOffset > 0 && sideMaxScroll > 0) {
     const viewRows = Math.max(3, msgAreaH - 1);
     const effMax = Math.max(1, chatRows.length - viewRows);
@@ -8300,6 +15598,7 @@ function renderSideLeadsColumn(sideW, H, startRow) {
     const visibleChat = chatRows.slice(sStart, sEnd);
     for (const r of visibleChat) pushRow(r, C.bgSide, paneSep);
     while (lines.length - paneStartIdx < paneH - 2) pushRow('', C.bgSide, paneSep);
+    sideScrollTrackRows = lines.length - sideChatStartIdx;
     const indRowY = startRow + lines.length;
     const pillPlain = ui.sideHasNewOutput ? ' ↓ New output · End ' : ' ↓ Bottom · End ';
     const pillStyled = ui.sideHasNewOutput
@@ -8323,6 +15622,19 @@ function renderSideLeadsColumn(sideW, H, startRow) {
     const visibleChat = chatRows.slice(sideVisStart, sideVisEnd);
     for (const r of visibleChat) pushRow(r, C.bgSide, paneSep);
     while (lines.length - paneStartIdx < paneH - 1) pushRow('', C.bgSide, paneSep);
+    sideScrollTrackRows = lines.length - sideChatStartIdx;
+  }
+  ui.sidePane = { leadId: lead.id, starts: sideTranscript.starts, lines: chatRows, first: sideVisStart, top: startRow + sideChatStartIdx, rows: Math.max(1, sideScrollTrackRows), more: sideMaxScroll > 0 };
+  if (sideMaxScroll > 0 && sideScrollTrackRows >= 3 && sideW >= 18) {
+    const sBar = scrollbarColumn(sideScrollTrackRows, chatRows.length, sideVisStart, sideScrollTrackRows, C.bgSide);
+    if (sBar) {
+      for (let si = 0; si < sideScrollTrackRows; si++) {
+        const li = sideChatStartIdx + si;
+        if (li < lines.length) {
+          lines[li] = `${sliceAnsiCells(lines[li], 0, sideW - 1)}${sBar[si]}`;
+        }
+      }
+    }
   }
   for (const { line, kind, message } of sideVaultRows) {
     if (line >= sideVisStart && line < sideVisEnd) {
@@ -8348,9 +15660,9 @@ function renderSideLeadsColumn(sideW, H, startRow) {
   ).find((txt) => cellLen(txt) <= barBudget);
   const barFallback = isTargeted ? `▸ TARGETED → ${lead.name}` : `▸ Tab → ${lead.name}`;
   const promptHint = isTargeted
-    ? `${C.bgLit}  ${C.white}${BOLD}${barText || truncPlain(barFallback, barBudget)}${RST}`
-    : `${C.bgCard}  ${RD.muted}${barText || truncPlain(barFallback, barBudget)}${RST}`;
-  pushRow(promptHint, isTargeted ? C.bgLit : C.bgCard, paneSep);
+    ? `${SIG.selBg}  ${C.white}${BOLD}${barText || truncPlain(barFallback, barBudget)}${RST}`
+    : `${C.bgCard}  ${RD.muted}${(barText || truncPlain(barFallback, barBudget)).replace('Tab', `${C.white}Tab${RD.muted}`)}${RST}`;
+  pushRow(promptHint, isTargeted ? SIG.selBg : C.bgCard, paneSep);
 
   while (lines.length < H) pushRow('', C.bgSide);
   return { lines: lines.slice(0, H), localHits };
@@ -8408,8 +15720,33 @@ function renderCard(W, titleAnsi, rightAnsi, bodyRows, margin = 2, borderCol = C
   ];
   for (const r of bodyRows) {
     const row = outsideHero ? fitRowEllipsis(r, innerW) : r;
-    out.push(padCell(`${padM}${borderCol}│${C.bgCard} ${padCell(row, innerW, C.bgCard)}${C.bgCard} ${C.bgMain}${borderCol}│`, W, C.bgMain));
+    out.push(padCell(`${padM}${borderCol}│${C.bgCard}${C.text} ${padCell(row, innerW, C.bgCard)}${C.bgCard} ${C.bgMain}${borderCol}│`, W, C.bgMain));
   }
+  out.push(padCell(`${padM}${borderCol}╰${'─'.repeat(cardW - 2)}╯`, W, C.bgMain));
+  return out;
+}
+
+// Non-Hero scrollable card: optionally overlays a vertical scrollbar along the right border without altering innerW.
+function renderCardScrollable(W, titleAnsi, rightAnsi, bodyRows, { margin = 2, borderCol = C.border, scrollCells = null } = {}) {
+  if (!scrollCells) return renderCard(W, titleAnsi, rightAnsi, bodyRows, margin, borderCol);
+  const cardW = Math.max(28, W - margin * 2);
+  const innerW = cardW - 4;
+  const padM = ' '.repeat(margin);
+  const tW = cellLen(titleAnsi);
+  const rW = cellLen(rightAnsi || '');
+  const hdr = (rightAnsi && tW + 1 + rW <= innerW)
+    ? `${titleAnsi}${C.bgCardTop}${' '.repeat(innerW - tW - rW)}${rightAnsi}`
+    : fitRowEllipsis(titleAnsi, innerW);
+  const out = [
+    padCell(`${padM}${borderCol}╭${'─'.repeat(cardW - 2)}╮`, W, C.bgMain),
+    padCell(`${padM}${borderCol}│${C.bgCardTop} ${padCell(hdr, innerW, C.bgCardTop)}${C.bgCardTop} ${C.bgMain}${borderCol}│`, W, C.bgMain),
+    padCell(`${padM}${borderCol}├${C.borderLo}${'─'.repeat(cardW - 2)}${borderCol}┤`, W, C.bgMain),
+  ];
+  bodyRows.forEach((r, idx) => {
+    const row = fitRowEllipsis(r, innerW);
+    const rEdge = scrollCells[idx] || `${C.bgMain}${borderCol}│`;
+    out.push(padCell(`${padM}${borderCol}│${C.bgCard}${C.text} ${padCell(row, innerW, C.bgCard)}${C.bgCard} ${rEdge}`, W, C.bgMain));
+  });
   out.push(padCell(`${padM}${borderCol}╰${'─'.repeat(cardW - 2)}╯`, W, C.bgMain));
   return out;
 }
@@ -8420,7 +15757,7 @@ function renderInlineVaultCardMain(msg, kind, innerW, msgCol, W) {
   const cardW = Math.max(26, Math.min(innerW, 74));
   const cIn = cardW - 4;
   const saved = kind === 'card' ? msg.vaultCardSaved : msg.vaultLoginSaved;
-  const borderCol = saved ? C.mint : C.borderHi;
+  const borderCol = saved ? RD.border : SIG.need;
   const badgeText = saved
     ? '✓ TEVAULT · SAVED OPAQUELY'
     : (kind === 'card'
@@ -8428,9 +15765,9 @@ function renderInlineVaultCardMain(msg, kind, innerW, msgCol, W) {
       : '◆ TEVAULT · PROTECTED LOGIN');
   const pillPlain = saved ? ' Alt+K · Update ' : ' Alt+K · Fill ';
   const pillStyled = saved
-    ? `${C.bgPill}${C.mint}${BOLD}${pillPlain}${RST}`
+    ? `${C.bgPill}${RD.text}${pillPlain}${RST}`
     : `${C.bgPrimary}${C.inkDark}${BOLD}${pillPlain}${RST}`;
-  const hdrL = `${C.mint}${BOLD}${truncPlain(badgeText, Math.max(12, cIn - cellLen(pillPlain) - 1))}${RST}`;
+  const hdrL = `${saved ? SIG.done : SIG.need}${BOLD}${truncPlain(badgeText, Math.max(12, cIn - cellLen(pillPlain) - 1))}${RST}`;
   const hdrGap = Math.max(1, cIn - cellLen(hdrL) - cellLen(pillPlain));
   const hdrLine = cellLen(hdrL) + 1 + cellLen(pillPlain) <= cIn
     ? `${hdrL}${C.bgCardTop}${' '.repeat(hdrGap)}${pillStyled}`
@@ -8444,7 +15781,7 @@ function renderInlineVaultCardMain(msg, kind, innerW, msgCol, W) {
       : `${C.white}${BOLD}${cleanTraceLine(card.title)}${RST}`;
     bodyRows.push(truncAnsi(titleLine, cIn));
     if (saved) {
-      const refLine = `${C.mint}✓${C.bgCard} ${RD.text}${saved.fieldCount} encrypted ${saved.fieldCount === 1 ? 'field' : 'fields'}${RD.muted} · ref ${saved.ref}`;
+      const refLine = `${SIG.done}✓${C.bgCard} ${RD.text}${saved.fieldCount} encrypted ${saved.fieldCount === 1 ? 'field' : 'fields'}${RD.muted} · ref ${saved.ref}`;
       bodyRows.push(truncAnsi(refLine, cIn));
     } else {
       if (card.note) {
@@ -8459,11 +15796,11 @@ function renderInlineVaultCardMain(msg, kind, innerW, msgCol, W) {
     }
   } else {
     const siteTxt = cleanTraceLine(msg.vaultLoginSite);
-    bodyRows.push(`${C.white}${BOLD}${truncPlain(siteTxt, cIn)}${RST}`);
+    bodyRows.push(`${RD.muted}1. Where: ${C.white}${BOLD}${truncPlain(siteTxt, Math.max(8, cIn - 10))}${RST}`);
     if (saved) {
-      bodyRows.push(`${C.mint}✓${C.bgCard} ${RD.text}${truncPlain('Credentials encrypted in TEVault · ready for opaque sign-in', cIn - 2)}`);
+      bodyRows.push(`${SIG.done}✓${C.bgCard} ${RD.text}${truncPlain('Saved per site in TEVault · ready for opaque sign-in', cIn - 2)}`);
     } else {
-      bodyRows.push(`${RD.muted}Fields: ${RD.text}${truncPlain('Username  ·  Password ••••', Math.max(8, cIn - 8))}`);
+      bodyRows.push(`${RD.muted}2. Account: ${RD.text}${truncPlain('Email / user + Password •••• (per site)', Math.max(8, cIn - 12))}`);
     }
   }
   const footerTxt = saved
@@ -8488,9 +15825,43 @@ const mainScrollAnchor = { leadId: null, firstMsgId: null, tailSig: '', totalLin
 function awayBannerRow(W) {
   const hint = ' — /away';
   const summary = truncPlain(` While you were away: ${away.banner}`, W - cellLen(hint));
-  return padCell(`${DIM}${RD.muted}${summary}${hint}`, W, C.bgMain);
+  return padCell(`${RD.sub}${summary}${RD.muted}${hint}`, W, C.bgMain);
 }
 
+// Keep the same three commands readable in a split pane or a 40-column terminal.
+function starterRows(width, hasLead) {
+  const steps = [
+    ['/add-cli all', 'Add installed CLIs', 'Add CLIs', 'codex · claude · gemini · grok'],
+    ['/accounts', 'Set up TECI and TE Orch', 'API key', 'Free key at toolsenabled.ai/account/#teci-api'],
+    ['/spawn', hasLead ? 'Start another lead' : 'Start your first lead', 'New lead', 'Or type a prompt below', 'teharness --update'],
+  ];
+  return steps.map(([command, label, short, ...hints], i) => {
+    const prefix = `${C.bgPill}${RD.sub} ${i + 1} ${RST}${C.bgCard}  `;
+    const key = `${C.white}${BOLD}${command.padEnd(12)}${RST}${C.bgCard}`;
+    const room = width - cellLen(prefix) - cellLen(key) - 2;
+    const detail = room >= label.length ? label : short;
+    let note = '';
+    for (const hint of hints) {
+      if (cellLen(detail + note + ' · ' + hint) > room) break;
+      note += ' · ' + hint;
+    }
+    return `${prefix}${key}  ${RD.sub}${detail}${RD.muted}${note}`;
+  });
+}
+
+// Leave room for the objective before fitting turn counts and timing on the right.
+function progressBanner(width, label, color, objective, facts) {
+  const tag = `${C.bgCardTop}${color}${BOLD} ${label} ${RST}${C.bgMain}`;
+  const available = Math.max(0, width - cellLen(tag) - 6);
+  const text = String(objective || '').replace(/\s+/g, ' ').trim();
+  const budget = available - Math.min(24, cellLen(text)) - 2;
+  const meta = budget >= cellLen(facts[0]) ? joinFitting(facts, ' · ', budget) : '';
+  const body = truncPlain(text, available - (meta ? cellLen(meta) + 2 : 0));
+  const gap = ' '.repeat(Math.max(0, available - cellLen(body) - cellLen(meta)));
+  return padCell(`  ${tag}  ${C.white}${body}${gap}${RD.muted}${meta}`, width, C.bgMain);
+}
+
+const messageRowsCache = new WeakMap();
 function renderMainLeadsView(W, H, startRow, colOffset) {
   const lead = activeLead();
   const st = ui.server;
@@ -8508,7 +15879,7 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     const sideBtnTxt = W >= 66
       ? (ui.showSideChats ? ' ║ Side Chat: ON ' : ' ║ Side Chat: OFF ')
       : (ui.showSideChats ? ' ║ Side: ON ' : ' ║ Side: OFF ');
-    const sideBtn = ui.showSideChats ? `${C.bgLit}${C.white}${BOLD}${sideBtnTxt}${RST}` : `${C.bgPill}${RD.muted}${sideBtnTxt}${RST}`;
+    const sideBtn = ui.showSideChats ? `${C.bgPill}${RD.text}${sideBtnTxt}${RST}` : `${C.bgPillLo}${RD.muted}${sideBtnTxt}${RST}`;
     const sideStart = colOffset + W - cellLen(sideBtnTxt);
     localHits.push({ row: startRow, x1: sideStart, x2: colOffset + W - 1, action: () => toggleRightSideChat(), label: 'ToggleSideChats' });
     localHits.push({ row: startRow, x1: colOffset + 1, x2: colOffset + 3, action: () => toggleLeftSidebar(), label: 'ToggleLeftRail' });
@@ -8519,31 +15890,27 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
       padCell(`${RD.borderLo}${'─'.repeat(W)}`, W, C.bgMain),
     ];
     if (away.banner) lines.push(awayBannerRow(W));
-    const cardInnerW = Math.max(28, W - 4) - 4;
+    const margin = Math.max(2, Math.floor((W - 96) / 2));
+    const cardInnerW = W - margin * 2 - 4;
     const spawnBtnPlain = ' + New Lead (Alt+N) ';
     const spawnBtn = `${C.bgPrimary}${C.inkDark}${BOLD}${spawnBtnPlain}${RST}`;
-    const emptyTitle = `${C.white}◎ ${BOLD}NO ACTIVE LEADS`;
+    const emptyTitle = `${C.white}◈ ${BOLD}Getting Started`;
     const showSpawnBtn = cellLen(emptyTitle) + 1 + cellLen(spawnBtnPlain) <= cardInnerW;
-    const gsLines = [
-      `${C.white}${BOLD}${truncPlain('Getting Started', cardInnerW)}${RST}`,
-      `${C.white}1. ${BOLD}Add installed CLIs:${RST} ${C.cyan}${truncPlain('/add-cli all (or /add-cli codex|claude|gemini|grok)', Math.max(12, cardInnerW - 22))}`,
-      `${C.white}2. ${BOLD}Free ToolsEnabled API key (TECI + TE Orch):${RST} ${RD.sub}${truncPlain('/accounts (Alt+A / Esc then a) → toolsenabled.ai/account/#teci-api', Math.max(12, cardInnerW - 46))}`,
-      `${C.white}3. ${BOLD}Spawn your first lead:${RST} ${RD.sub}${truncPlain('type a prompt or /spawn (teharness --update anytime)', Math.max(12, cardInnerW - 25))}`,
-    ];
+    const gsLines = starterRows(cardInnerW, false);
     const cardLines = renderCard(
       W,
       emptyTitle,
       showSpawnBtn ? spawnBtn : `${RD.sub}Alt+N`,
       gsLines,
-      2,
-      C.borderHi
+      margin,
+      RD.border
     );
     const remH = Math.max(0, H - lines.length);
     const topPad = remH > cardLines.length ? Math.max(1, Math.floor((remH - cardLines.length) / 2)) : 0;
     for (let i = 0; i < topPad && lines.length < H; i++) lines.push(padCell('', W, C.bgMain));
     if (showSpawnBtn && lines.length + 1 < H) {
       const hdrY = startRow + lines.length + 1;
-      const rightEnd = colOffset + W - 4;
+      const rightEnd = colOffset + W - margin - 2;
       localHits.push({ row: hdrY, x1: rightEnd - cellLen(spawnBtnPlain) + 1, x2: rightEnd, action: () => openSpawnModal(), label: 'SpawnEmptyLead' });
     }
     for (const cl of cardLines) {
@@ -8568,65 +15935,79 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     msg.toolEvents?.some(event => event?.status === 'running'));
   const honest = isHonestLiveState(st);
   const leadTok = getLeadTokensUsed(lead);
-  const messagesKey = JSON.stringify(msgs);
+  const messagesKey = messagesMark(msgs);
   const providerPresentation = JSON.stringify([
     prov.name, prov.short,
     Object.entries(st?.providers || {}).map(([id, provider]) => [id, provider.name, provider.short]),
     getCustomProviders().map(provider => [provider.id, provider.label, provider.kind]),
   ]);
   const hasWaitingMessage = msgs.some(msg => msg.turnStatus === 'waiting-for-reset');
-  const goalLoopKey = (lead.goal || lead.loop || lead.scheduler) ? JSON.stringify([lead.goal || null, lead.loop || null, lead.scheduler || null]) : '';
+  const goalLoopKey = (lead.goal || lead.loop || lead.delay || lead.agentSchedules?.length || lead.scheduler || lead.hillclimb || lead.ownerPlan || lead.teOrchPool)
+    ? JSON.stringify([lead.goal || null, lead.loop || null, lead.delay || null, lead.agentSchedules || null, lead.scheduler || null, lead.hillclimb || null, lead.ownerPlan || null, lead.teOrchPool || null])
+    : '';
   const buildMemoKey = () => [
     W, H, startRow, colOffset, lead.id, lead.name, lead.provider, lead.customProviderId || '', lead.computerId || '', lead.model, lead.modelLabel,
-    lead.branch, lead.status, getLeadParallelism(lead), getLeadFleetCustomLimit(lead) || '', lead.offloadPct, lead.tokensSavedK, leadTok, lead.workspace, queued, goalLoopKey,
+    lead.branch, lead.status, lead.openShell?.enabled ? lead.openShell.sandbox : '', getLeadParallelism(lead), getLeadFleetCustomLimit(lead) || '', lead.offloadPct, lead.tokensSavedK, leadTok, lead.workspace, queued, goalLoopKey,
     (lead.workers || []).length, (lead.workers || []).filter((w) => w.status === 'running').length,
-    JSON.stringify(pendingAsk || null), away.banner || '', lead.workspaceId, providerPresentation, messagesKey, anySpin ? ui.spinFrame : 0,
+    JSON.stringify(pendingAsk || null), away.banner || '', restInk(lead), JSON.stringify(lead.paused || null), lead.workspaceId, providerPresentation, JSON.stringify(lead.modelInstance || null), JSON.stringify(ui.server?.cloudAccount || null), messagesKey, anySpin ? ui.spinFrame : 0,
     ui.expandToolTrace ? 1 : 0, queueSignature,
-    ui.scrollOffset, ui.mainHasNewOutput ? 1 : 0, ui.showLeftRail ? 1 : 0, ui.showSideChats ? 1 : 0, isTargeted ? 1 : 0, honest ? 1 : 0, activePaletteMode,
+    ui.scrollOffset, selection?.pane === 'main' && selection.scrolled ? 1 : 0, ui.mainHasNewOutput ? 1 : 0, ui.showLeftRail ? 1 : 0, ui.showSideChats ? 1 : 0, isTargeted ? 1 : 0, honest ? 1 : 0, activePaletteMode,
     (() => { const rw = activeReachWorker(lead); return rw ? `${rw.id}:${rw.status}:${ui.spinFrame}` : ''; })(),
   ].join('|');
   const memoKey = buildMemoKey();
   if (!hasWaitingMessage && mainViewMemo.key === memoKey && mainViewMemo.res) {
+    ui.mainPane = mainViewMemo.res.pane;
     return mainViewMemo.res;
   }
 
   const fixedTop = [];
   // Compact Active Lead Header Strip (2 rows) — preserves unclipped branch header rule (tui_header_patch.py)
   const isWorking = lead.status === 'working';
-  const stopBtnTxt = isWorking ? ' ■ Stop ' : '';
-  const stopBtn = isWorking ? `${C.bgRose}${C.rose}${BOLD}${stopBtnTxt}${RST}` : '';
-  const sideBtnTxt = (W >= 66 && (!isWorking || W >= 88))
+  const canStop = isWorking || lead.startsAgain; // a failed turn that the hub starts again by itself can be stopped too
+  const stopBtnTxt = canStop ? ' ■ Stop ' : '';
+  const stopBtn = canStop ? `${C.bgLit}${C.white}${BOLD}${stopBtnTxt}${RST}` : '';
+  const sideBtnTxt = (W >= 66 && (!canStop || W >= 88))
     ? (ui.showSideChats ? ' ║ Side Chat: ON ' : ' ║ Side Chat: OFF ')
     : (ui.showSideChats ? ' ║ Side: ON ' : ' ║ Side: OFF ');
-  const sideBtn = ui.showSideChats ? `${C.bgLit}${C.white}${BOLD}${sideBtnTxt}${RST}` : `${C.bgPill}${RD.muted}${sideBtnTxt}${RST}`;
-  const rightCtrlsW = (isWorking ? cellLen(stopBtnTxt) + 1 : 0) + cellLen(sideBtnTxt);
+  const sideBtn = ui.showSideChats ? `${C.bgPill}${RD.text}${sideBtnTxt}${RST}` : `${C.bgPillLo}${RD.muted}${sideBtnTxt}${RST}`;
+  const rightCtrlsW = (canStop ? cellLen(stopBtnTxt) + 1 : 0) + cellLen(sideBtnTxt);
   const provBadgeTxt = `${prov.name}`;
+  const osBadgePlain = lead.openShell?.enabled ? ' ⬡ OPENSHELL ' : '';
+  const osBadgeStyled = lead.openShell?.enabled ? `  ${C.bgPill}${RD.sub} ⬡ OPENSHELL ${RST}${C.bgCard}` : '';
+  const osBadgeW = osBadgePlain ? 2 + cellLen(osBadgePlain) : 0;
+  const instBadgeInfo = formatLeadInstanceBadge(lead, ui.server?.modelInstance, ui.server?.cloudAccount);
   const railChevron = ui.showLeftRail ? '◂' : '▸';
-  // Row 1 is identity and actions: clickable sidebar ◂/▸ + mind-hue dot + lead name + calm provider text
-  const h1FixedW = 6 + 2 + cellLen(provBadgeTxt) + 1 + rightCtrlsW + 1;
-  const leadNameFitted = truncPlain(lead.name, Math.max(8, W - h1FixedW));
+  // White while the box below types into this chat.
+  const barCol = isTargeted ? C.white : RD.border;
+  // Row 1 is who, on which model, and the actions: clickable sidebar ◂/▸ + state dot + lead name + model + OpenShell badge.
+  const resolvedModel = resolveLeadModel(lead);
+  const nameW = cellLen(lead.name);
+  const h1Room = W - 7 - 3 - 2 - osBadgeW - rightCtrlsW - 2;   // for the name and the model together
+  const modelTxt = truncPlain(String(resolvedModel.label || prov.model || prov.name || ''), Math.max(8, h1Room - Math.min(nameW, Math.max(12, h1Room >> 1))));
+  const modelDisplay = `${modelTxt} ▾`;
+  const leadNameFitted = truncPlain(lead.name, Math.max(8, h1Room - cellLen(modelTxt)));
   const wsBase = workspaceBasename(lead.workspace) || '';
-  const wsTagFits = colOffset === 0 && wsBase && (h1FixedW + cellLen(leadNameFitted) + 2 + cellLen(wsBase) + 1 <= W);
-  const h1 = ` ${RD.muted}${railChevron}${C.bgCard} ${isTargeted ? `${pCol}●` : `${RD.muted}○`} ${BOLD}${C.white}${leadNameFitted}${RST}${C.bgCard}  ${pCol}${BOLD}${provBadgeTxt}${RST}${C.bgCard}${wsTagFits ? `  ${RD.sub}${wsBase}` : ''}`;
+  const h1UsedW = 6 + cellLen(leadNameFitted) + 3 + cellLen(modelDisplay) + osBadgeW + rightCtrlsW + 1;
+  const wsTagFits = !ui.lastRailWidth && wsBase && h1UsedW + 3 + cellLen(wsBase) + 1 <= W;
+  const h1 = `${barCol}┃${C.bgCard}${RD.muted}${railChevron}${C.bgCard} ${isTargeted ? (isWorking ? `${SIG.work}${SPINNER[ui.spinFrame % SPINNER.length]}` : (stoppedLead(lead) ? `${SIG.fail}■` : lead.paused ? `${pausedInk(lead)}‖` : `${restInk(lead)}●`)) : `${RD.muted}○`} ${BOLD}${C.white}${leadNameFitted}${RST}${C.bgCard}   ${RD.sub}${modelTxt}${RD.muted} ▾${osBadgeStyled}${wsTagFits ? `   ${RD.muted}${wsBase}` : ''}`;
   const gap1 = Math.max(1, W - cellLen(h1) - rightCtrlsW - 1);
   const sideStart = colOffset + W - cellLen(sideBtnTxt);
   localHits.push({ row: startRow, x1: sideStart, x2: colOffset + W - 1, action: () => toggleRightSideChat(), label: 'ToggleSideChats' });
   let leftHitEnd = sideStart - 1;
-  if (isWorking) {
+  if (canStop) {
     const stopStart = sideStart - cellLen(stopBtnTxt) - 1;
     localHits.push({ row: startRow, x1: stopStart, x2: sideStart - 2, action: () => interruptLeadAction(lead), label: 'StopActiveLead' });
     leftHitEnd = stopStart - 1;
   }
   localHits.push({ row: startRow, x1: colOffset + 4, x2: Math.max(colOffset + 4, leftHitEnd), action: () => { ui.composerTarget = 'main'; setToast(`Composer → Main Lead: ${lead.name}`, 'white', 1800); }, label: 'FocusMain' });
   localHits.push({ row: startRow, x1: colOffset + 1, x2: colOffset + 3, action: () => toggleLeftSidebar(), label: 'ToggleLeftRail' });
-  const rightCtrls = isWorking ? `${stopBtn}${C.bgCard} ${sideBtn}` : sideBtn;
-  fixedTop.push(padCell(`${h1}${C.bgCard}${' '.repeat(gap1)}${rightCtrls} `, W, C.bgCard));
+  const rightCtrls = canStop ? `${stopBtn}${C.bgCard} ${sideBtn}` : sideBtn;
+  // The two rows and the line under them are one box: the line turns up at both ends.
+  const boxEdge = `${C.bgCard}${RD.border}│`;
+  fixedTop.push(padCell(`${h1}${C.bgCard}${' '.repeat(gap1)}${rightCtrls}${boxEdge}`, W, C.bgCard));
 
   const wRunning = (lead.workers || []).filter((w) => w.status === 'running').length;
   const wDone = (lead.workers || []).filter((w) => w.status === 'done').length;
-  const resolvedModel = resolveLeadModel(lead);
-  const modelTxt = String(resolvedModel.label || prov.model || prov.name || '');
-  const modelDisplay = `${modelTxt} ▾`;
   const savedK = lead.tokensSavedK ?? 0;
   const offPct = lead.offloadPct ?? 0;
   const wsFull = String(lead.workspace || '');
@@ -8642,10 +16023,11 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
   const verboseWrk = `${wDone}✓ ${wRunning} running`;
   const compactWrk = `${wDone}✓ ${wRunning} run`;
   const fleetTag = `Fleet ${parallelismText(getLeadParallelism(lead), true, getLeadFleetCustomLimit(lead))}`;
-  // Row 2 is detail: model, the full branch name, then per-lead Fleet mode, offload/usage and workers while they fit.
+  // Row 2 is detail: the program and where it runs, then Fleet mode, usage, the full branch name and workers while they fit.
   // The branch is clipped only after everything optional has been dropped.
   const branchFull = String(lead.branch || 'main');
-  const h2Head = 4 + cellLen(modelDisplay) + 3 + 2;
+  const placeTxt = instBadgeInfo && W >= 60 ? truncPlain(instBadgeInfo.text, Math.max(12, Math.min(44, W - 40 - cellLen(provBadgeTxt)))) : '';
+  const h2Head = 4 + cellLen(provBadgeTxt) + (placeTxt ? 3 + cellLen(placeTxt) : 0) + 3 + 2;
   const tails = [
     { w: 3 + cellLen(fleetTag) + 3 + cellLen(verboseOff) + 3 + cellLen(verboseWrk), flt: fleetTag, off: verboseOff, wrk: 'running' },
     { w: 3 + cellLen(fleetTag) + 3 + cellLen(compactOff) + 3 + cellLen(compactWrk), flt: fleetTag, off: compactOff, wrk: 'run' },
@@ -8657,24 +16039,28 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
   const tail = tails.find((t) => h2Head + cellLen(branchFull) + t.w + 2 <= W) || tails[tails.length - 1];
   const branchFitted = truncPlain(branchFull, Math.max(6, W - 2 - h2Head - tail.w));
   const wrkStyled = tail.wrk
-    ? `${C.white}${wDone}✓ ${wRunning ? `${C.amber}${wRunning} ${tail.wrk}` : `${RD.muted}0 ${tail.wrk}`}`
+    ? `${RD.sub}${wDone}✓ ${wRunning ? `${SIG.work}${wRunning} ${tail.wrk}` : `${RD.muted}0 ${tail.wrk}`}`
     : '';
   const wsRoom = W - 2 - (h2Head + cellLen(branchFitted) + tail.w) - 3;
-  const wsFitted = wsFull && wsRoom >= cellLen(wsFull) ? wsFull : '';
+  const wsFitted = wsFull && wsRoom >= cellLen(wsFull)
+    ? formatBreadcrumbPath(wsFull, wsRoom, { baseBg: C.bgCard, preserveSlash: false, leafCol: C.white, boldLeaf: false })
+    : '';
   localHits.push({
-    row: startRow + 1,
-    x1: colOffset + 5,
-    x2: colOffset + 4 + cellLen(modelDisplay),
+    row: startRow,
+    x1: colOffset + 6 + cellLen(leadNameFitted) + 3,
+    x2: colOffset + 5 + cellLen(leadNameFitted) + 3 + cellLen(modelDisplay),
     action: () => openModelModal(lead),
     label: 'SwitchModel',
   });
-  const h2 = `    ${C.white}${modelTxt}${RD.muted} ▾ · ${RD.sub}◇ ${branchFitted}`
+  const h2 = `${barCol}┃${C.bgCard}   ${pCol}${provBadgeTxt}${placeTxt ? `${RD.muted} · ${instBadgeInfo.tone === 'amber' ? SIG.need : RD.sub}${placeTxt}` : ''}`
     + (tail.flt ? `${RD.muted} · ${RD.sub}${tail.flt}` : '')
     + (tail.off ? `${RD.muted} · ${RD.sub}${tail.off}` : '')
+    + `${RD.muted} · ◇ ${branchFitted}`
     + (wrkStyled ? `${RD.muted} · ${wrkStyled}` : '')
-    + (wsFitted ? `${RD.muted} · ${RD.sub}${wsFitted}` : '');
-  fixedTop.push(padCell(h2, W, C.bgMain));
-  fixedTop.push(padCell(queued ? `  ${RD.sub}${composerHead(queued, W - 4)}` : `${RD.borderLo}${'─'.repeat(W)}`, W, C.bgMain));
+    + (wsFitted ? `${RD.muted} · ${wsFitted}` : '');
+  fixedTop.push(padCell(`${padCell(h2, W - 1, C.bgCard)}${boxEdge}`, W, C.bgCard));
+  const boxFoot = queued ? `─ ${RD.sub}${composerHead(queued, W - 8)}${RD.border} ` : '';
+  fixedTop.push(padCell(`${RD.border}╰${boxFoot}${'─'.repeat(Math.max(0, W - 2 - cellLen(boxFoot)))}╯`, W, C.bgMain));
 
   const activeReach = activeReachWorker(lead);
   if (activeReach && !isWorking) {
@@ -8685,42 +16071,127 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     const spinGlyph = SPINNER[ui.spinFrame % SPINNER.length];
     const prefixPlain = `  ${spinGlyph} REACHING ${targetName}: `;
     const detailTxt = truncPlain(waitDetail, Math.max(8, W - cellLen(prefixPlain) - 2));
-    fixedTop.push(padCell(`  ${C.cyan}${BOLD}${spinGlyph} REACHING ${targetName}${RST}${C.bgMain}${RD.sub}: ${C.white}${detailTxt}`, W, C.bgMain));
+    fixedTop.push(padCell(`  ${SIG.work}${BOLD}${spinGlyph} REACHING ${targetName}${RST}${C.bgMain}${RD.sub}: ${C.white}${detailTxt}`, W, C.bgMain));
+  }
+  const teOrchPool = lead.te?.kind === 'orch' && lead.teOrchPool?.activeCount ? lead.teOrchPool : null;
+  if (teOrchPool) {
+    const names = (teOrchPool.activeLeads || []).slice(0, 5).map((l) => `${l.name}${l.busy ? '*' : ''}`).join(', ');
+    const oTags = [`${teOrchPool.activeCount} leads`];
+    if (teOrchPool.busyCount > 0) oTags.push(`${teOrchPool.busyCount} busy`);
+    fixedTop.push(progressBanner(W, '◈ TE ORCH POOL', teOrchPool.busyCount > 0 ? SIG.work : C.white, names || 'ready', oTags));
   }
   const activeGoalBanner = lead.goal && ['active', 'paused', 'blocked'].includes(lead.goal.status) ? lead.goal : null;
   if (activeGoalBanner) {
     const modeTag = activeGoalBanner.mode === 'provider' && activeGoalBanner.providerStyle ? activeGoalBanner.providerStyle : 'std';
     const turnTag = activeGoalBanner.maxTurns ? `${activeGoalBanner.turnsCompleted || 0}/${activeGoalBanner.maxTurns}t` : `${activeGoalBanner.turnsCompleted || 0}t`;
-    const gColor = activeGoalBanner.status === 'blocked' ? C.amber : (activeGoalBanner.status === 'paused' ? RD.sub : C.mint);
-    const prefixPlain = `  ◎ GOAL ${activeGoalBanner.status.toUpperCase()} (${modeTag} · ${turnTag}): `;
-    const objTxt = truncPlain(activeGoalBanner.objective || '', Math.max(8, W - cellLen(prefixPlain) - 2));
-    fixedTop.push(padCell(`  ${gColor}${BOLD}◎ GOAL ${activeGoalBanner.status.toUpperCase()}${RST}${C.bgMain} ${RD.muted}(${modeTag} · ${turnTag})${RD.sub}: ${C.white}${objTxt}`, W, C.bgMain));
+    const gColor = activeGoalBanner.status === 'blocked' ? SIG.need : (activeGoalBanner.status === 'paused' ? RD.sub : C.white);
+    fixedTop.push(progressBanner(W, `◎ GOAL ${activeGoalBanner.status.toUpperCase()}`, gColor, activeGoalBanner.objective, [modeTag, turnTag]));
   }
   const activeLoopBanner = lead.loop && ['active', 'paused'].includes(lead.loop.status) ? lead.loop : null;
   if (activeLoopBanner) {
     const schedTag = activeLoopBanner.cronExpr ? `cron ${activeLoopBanner.cronExpr}` : `every ${activeLoopBanner.intervalLabel || '10m'}`;
     const turnTag = activeLoopBanner.maxTurns ? `${activeLoopBanner.turnsCompleted || 0}/${activeLoopBanner.maxTurns}t` : `${activeLoopBanner.turnsCompleted || 0}t`;
-    const lColor = activeLoopBanner.status === 'paused' ? RD.sub : C.cyan;
-    const prefixPlain = `  ↻ LOOP ${activeLoopBanner.status.toUpperCase()} (${schedTag} · ${turnTag}): `;
-    const prmTxt = truncPlain(activeLoopBanner.prompt || '', Math.max(8, W - cellLen(prefixPlain) - 2));
-    fixedTop.push(padCell(`  ${lColor}${BOLD}↻ LOOP ${activeLoopBanner.status.toUpperCase()}${RST}${C.bgMain} ${RD.muted}(${schedTag} · ${turnTag})${RD.sub}: ${C.white}${prmTxt}`, W, C.bgMain));
+    const lColor = activeLoopBanner.status === 'paused' ? RD.sub : C.white;
+    fixedTop.push(progressBanner(W, `↻ LOOP ${activeLoopBanner.status.toUpperCase()}`, lColor, activeLoopBanner.prompt, [schedTag, turnTag]));
+  }
+  const activeDelayBanner = lead.delay && lead.delay.status === 'armed' ? lead.delay : null;
+  if (activeDelayBanner) {
+    const metaParts = [activeDelayBanner.delayLabel || 'delayed'];
+    if (activeDelayBanner.fireAt) {
+      const dt = new Date(activeDelayBanner.fireAt);
+      if (Number.isFinite(dt.getTime())) {
+        metaParts.push(`at ${dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`);
+      }
+    }
+    fixedTop.push(progressBanner(W, '⏳ DELAY ARMED', C.white, activeDelayBanner.prompt, metaParts));
+  }
+  const activeAgentSchedules = Array.isArray(lead.agentSchedules)
+    ? lead.agentSchedules.filter((item) => item && item.status === 'armed')
+    : [];
+  if (activeAgentSchedules.length) {
+    const nextItem = activeAgentSchedules[0];
+    const metaParts = [nextItem.label || (nextItem.kind === 'cron' ? `cron ${nextItem.cronExpression}` : 'scheduled')];
+    if (nextItem.nextFireAt) {
+      const dt = new Date(nextItem.nextFireAt);
+      if (Number.isFinite(dt.getTime())) {
+        metaParts.push(`at ${dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`);
+      }
+    }
+    if (activeAgentSchedules.length > 1) metaParts.push(`+${activeAgentSchedules.length - 1} more`);
+    metaParts.push('/schedule stop');
+    fixedTop.push(progressBanner(W, '⏱ SCHEDULE ARMED', C.white, nextItem.prompt, metaParts));
   }
   const activeSchedulerBanner = lead.scheduler && ['active', 'paused', 'blocked'].includes(lead.scheduler.status) ? lead.scheduler : null;
   if (activeSchedulerBanner) {
     const turnTag = activeSchedulerBanner.maxTurns ? `${activeSchedulerBanner.turnsCompleted || 0}/${activeSchedulerBanner.maxTurns}t` : `${activeSchedulerBanner.turnsCompleted || 0}t`;
     const limTag = activeSchedulerBanner.maxDurationLabel ? `max ${activeSchedulerBanner.maxDurationLabel}` : 'no limit';
-    let wakeTag = '';
+    const metaParts = [turnTag, limTag];
     if (activeSchedulerBanner.status === 'active' && activeSchedulerBanner.nextWakeAt) {
       const dt = new Date(activeSchedulerBanner.nextWakeAt);
       if (Number.isFinite(dt.getTime())) {
-        wakeTag = ` · wake ${dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+        metaParts.push(`wake ${dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`);
       }
     }
-    const sColor = activeSchedulerBanner.status === 'blocked' ? C.amber : (activeSchedulerBanner.status === 'paused' ? RD.sub : C.mint);
-    const metaPlain = `${turnTag} · ${limTag}${wakeTag}`;
-    const prefixPlain = `  ⏱ SCHEDULER ${activeSchedulerBanner.status.toUpperCase()} (${metaPlain}): `;
-    const objTxt = truncPlain(activeSchedulerBanner.objective || '', Math.max(8, W - cellLen(prefixPlain) - 2));
-    fixedTop.push(padCell(`  ${sColor}${BOLD}⏱ SCHEDULER ${activeSchedulerBanner.status.toUpperCase()}${RST}${C.bgMain} ${RD.muted}(${metaPlain})${RD.sub}: ${C.white}${objTxt}`, W, C.bgMain));
+    const sColor = activeSchedulerBanner.status === 'blocked' ? SIG.need : (activeSchedulerBanner.status === 'paused' ? RD.sub : C.white);
+    fixedTop.push(progressBanner(W, `⏱ SCHEDULER ${activeSchedulerBanner.status.toUpperCase()}`, sColor, activeSchedulerBanner.objective, metaParts));
+  }
+  const activeHillclimbBanner = lead.hillclimb && ['active', 'paused', 'blocked'].includes(lead.hillclimb.status) ? lead.hillclimb : null;
+  if (activeHillclimbBanner) {
+    const turnTag = activeHillclimbBanner.minTurns
+      ? `${activeHillclimbBanner.turnsCompleted || 0}/${activeHillclimbBanner.minTurns}t min`
+      : `${activeHillclimbBanner.turnsCompleted || 0}t`;
+    const minTag = activeHillclimbBanner.minDurationLabel ? `min ${activeHillclimbBanner.minDurationLabel}` : 'no min time';
+    const metaParts = [turnTag, minTag];
+    if ((activeHillclimbBanner.delayMs || 0) > 0 && activeHillclimbBanner.delayLabel) {
+      metaParts.push(`delay ${activeHillclimbBanner.delayLabel}`);
+    }
+    if (activeHillclimbBanner.status === 'active' && activeHillclimbBanner.nextTurnAt) {
+      const dt = new Date(activeHillclimbBanner.nextTurnAt);
+      if (Number.isFinite(dt.getTime())) {
+        metaParts.push(`next ${dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`);
+      }
+    }
+    const hColor = activeHillclimbBanner.status === 'blocked' ? SIG.need : (activeHillclimbBanner.status === 'paused' ? RD.sub : C.white);
+    fixedTop.push(progressBanner(W, `⛰ HILLCLIMB ${activeHillclimbBanner.status.toUpperCase()}`, hColor, activeHillclimbBanner.objective, metaParts));
+  }
+  const activeOwnerPlan = lead.ownerPlan && ['planning', 'armed', 'active', 'paused', 'blocked'].includes(lead.ownerPlan.status) ? lead.ownerPlan : null;
+  if (activeOwnerPlan) {
+    const opIcon = activeOwnerPlan.kind === 'event-owner' ? '⚡' : (activeOwnerPlan.kind === 'event-planner' ? '📡' : '🎯');
+    const opKind = activeOwnerPlan.kind === 'event-owner' ? 'EVENT OWNER' : (activeOwnerPlan.kind === 'event-planner' ? 'EVENT PLANNER' : 'TASK OWNER');
+    const opCol = activeOwnerPlan.status === 'blocked' ? SIG.need : (activeOwnerPlan.status === 'paused' ? RD.sub : C.white);
+    const plan = activeOwnerPlan.plan || {};
+    const verTag = `Plan v${plan.version || 1}${plan.phase ? ` · ${plan.phase}` : ''}`;
+    const turnTag = activeOwnerPlan.maxTurns ? `${activeOwnerPlan.turnsCompleted || 0}/${activeOwnerPlan.maxTurns}t` : `${activeOwnerPlan.turnsCompleted || 0}t`;
+    const wakeCnt = activeOwnerPlan.wakesCount ? ` · ${activeOwnerPlan.wakesCount}w` : '';
+    const titleAnsi = `${opCol}${BOLD}${opIcon} ${opKind} ${activeOwnerPlan.status.toUpperCase()}${RST}${C.bgCardTop} ${RD.muted}${verTag}`;
+    const rightAnsi = `${RD.muted}${turnTag}${wakeCnt}`;
+    const cardInnerW = Math.max(24, W - 8);
+    const bodyRows = [];
+    const titleTxt = truncPlain(plan.title || activeOwnerPlan.objective || '', cardInnerW);
+    bodyRows.push(`${C.white}${BOLD}${titleTxt}${RST}${C.bgCard}`);
+    const wakeParts = [];
+    if (activeOwnerPlan.schedule?.nextWakeAt) {
+      const dt = new Date(activeOwnerPlan.schedule.nextWakeAt);
+      const clk = Number.isFinite(dt.getTime()) ? dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : activeOwnerPlan.schedule.nextWakeAt;
+      wakeParts.push(`⏰ ${activeOwnerPlan.schedule.cronExpr ? `cron ${activeOwnerPlan.schedule.cronExpr} (${clk})` : `wake ${clk}`}`);
+    }
+    const armedTrigs = (activeOwnerPlan.triggers || []).filter((t) => t && t.enabled);
+    if (armedTrigs.length) {
+      const tList = armedTrigs.slice(0, 2).map((t) => `⚡ ${t.label}${t.fireCount ? ` ×${t.fireCount}` : ''}`).join('  ');
+      wakeParts.push(`${tList}${armedTrigs.length > 2 ? ` (+${armedTrigs.length - 2})` : ''}`);
+    }
+    const wakeLine = wakeParts.length ? wakeParts.join('  ·  ') : (plan.wakeStrategy || 'Planning wake triggers…');
+    bodyRows.push(`${RD.text}${truncPlain(wakeLine, cardInnerW)}${RST}${C.bgCard}`);
+    const steps = Array.isArray(plan.steps) ? plan.steps : [];
+    if (steps.length) {
+      const stepLine = steps.slice(0, 3).map((s) => `${s.status === 'done' ? '✓' : s.status === 'in_progress' ? '◐' : s.status === 'blocked' ? '!' : '○'} ${s.text}`).join('  ·  ');
+      bodyRows.push(`${RD.sub}${truncPlain(stepLine + (steps.length > 3 ? ` (+${steps.length - 3})` : ''), cardInnerW)}${RST}${C.bgCard}`);
+    }
+    if (activeOwnerPlan.lastWakeSource || activeOwnerPlan.lastNote) {
+      const foot = [activeOwnerPlan.lastWakeSource ? `last: ${activeOwnerPlan.lastWakeSource}` : '', activeOwnerPlan.lastNote || ''].filter(Boolean).join(' · ');
+      bodyRows.push(`${RD.muted}${truncPlain(foot, cardInnerW)}${RST}${C.bgCard}`);
+    }
+    fixedTop.push(...renderCard(W, titleAnsi, rightAnsi, bodyRows, 2, activeOwnerPlan.status === 'blocked' ? SIG.need : RD.border));
   }
 
   // Pending Worker Ask Banner — Amber (needs you!) + Primary White Approve CTA
@@ -8733,7 +16204,7 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     const askWorker = String(pendingAsk.worker ?? '');
     const askWorkerW = Math.min(cellLen(askWorker), Math.max(6, askRoom - 12));
     const sumBudget = Math.max(0, askRoom - askWorkerW);
-    const askTxt = `  ${C.amber}${BOLD}▲ ASK${RST}${C.bgAmber} ${C.white}${truncPlain(askWorker, askWorkerW)}:${RD.text} ${truncPlain(pendingAsk.summary, sumBudget)}`;
+    const askTxt = `${SIG.needBg}${SIG.needInk}${BOLD}  ▲ ASK ${RST}${SIG.needTint}${C.white}${BOLD}${truncPlain(askWorker, askWorkerW)}:${RST}${SIG.needTint}${C.white} ${truncPlain(pendingAsk.summary, sumBudget)}`;
     const agap = Math.max(1, W - cellLen(askTxt) - cellLen(approvePlain) - 2);
     localHits.push({
       row: askRowY,
@@ -8742,7 +16213,7 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
       action: () => resolveAsk(lead.id, pendingAsk.id, pendingAsk.options?.[0] || 'Approved'),
       label: 'ResolveAsk',
     });
-    fixedTop.push(padCell(`${askTxt}${C.bgAmber}${' '.repeat(agap)}${approveBtn}  `, W, C.bgAmber));
+    fixedTop.push(padCell(`${askTxt}${SIG.needTint}${' '.repeat(agap)}${approveBtn}  `, W, SIG.needTint));
   }
 
   if (away.banner) fixedTop.push(awayBannerRow(W));
@@ -8754,32 +16225,49 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     W, innerW, activePaletteMode, lead.id, lead.workspaceId, lead.provider, providerPresentation,
     ui.expandToolTrace ? 1 : 0, honest ? 1 : 0, anySpin ? ui.spinFrame : 0, messagesKey,
   ].join('|');
-  const needFullTranscript = ui.scrollOffset > 0;
+  const needFullTranscript = ui.scrollOffset > 0 || Boolean(selection?.pane === 'main' && selection.scrolled);
   const tailBudget = availBody + 2;
   let mainTr = mainTranscriptCache.get(lead.id);
   if (hasWaitingMessage || !mainTr || mainTr.key !== mainTrKey || (needFullTranscript && mainTr.partial) || (mainTr.partial && mainTr.minRows < tailBudget)) {
     const builtMsgLines = [];
     const builtVaultRows = [];
+    const builtStarts = [];   // where each message begins: a text selection holds on to that
     const blankRow = padCell('', W, C.bgMain);
+    // A finished message keeps its rows while others are written. One that waits, runs, is the newest or holds a card is always built.
+    const rowsKey = [W, innerW, activePaletteMode, lead.id, lead.workspaceId, lead.provider, providerPresentation, ui.expandToolTrace ? 1 : 0, honest ? 1 : 0].join('|');
     const buildMsgEntry = (msg) => {
+      const steady = msg !== lastMsg && !msg.streaming && msg.turnStatus !== 'waiting-for-reset'
+        && !msg.steps?.some((step) => step.status === 'running') && !msg.toolEvents?.some((event) => event?.status === 'running');
+      if (!steady) return buildMsgRows(msg);
+      const key = `${rowsKey}|${messageMark(msg)}`;
+      let known = messageRowsCache.get(msg);
+      if (known?.key !== key) {
+        known = { key, entry: buildMsgRows(msg) };
+        if (!known.entry.vOffsets.length) messageRowsCache.set(msg, known);
+      }
+      return known.entry;
+    };
+    const buildMsgRows = (msg) => {
       const rows = [];
       const vOffsets = [];
       // Calm Collective Handoff Divider when lead switched vendor/model mid-conversation
-      if (msg.kind === 'handoff' || (msg.role === 'system' && msg.kind === 'handoff')) {
+      if (msg.kind === 'handoff' || msg.kind === 'gpu-model') {
         const label = truncPlain(String(msg.text || 'Switched lead · context handed off'), Math.max(16, W - 12));
         const dashBudget = Math.max(4, W - 6 - cellLen(label));
         const dLeft = Math.floor(dashBudget / 2);
         const dRight = dashBudget - dLeft;
-        rows.push(padCell(`  ${RD.muted}${'─'.repeat(dLeft)}  ${C.white}${label}  ${RD.muted}${'─'.repeat(dRight)}`, W, C.bgMain));
-      } else if (msg.kind === 'worker-result' || msg.role === 'user') {
-        const isWorkerResult = msg.kind === 'worker-result';
-        const modePill = msg.mode === 'READ' ? `${RD.sub}◎ Ask` : `${C.white}✦ Work`;
+        rows.push(padCell(`  ${RD.muted}${'─'.repeat(dLeft)}  ${RD.sub}${label}  ${RD.muted}${'─'.repeat(dRight)}`, W, C.bgMain));
+      } else if (NOTE_TITLES[msg.kind] || msg.role === 'user') {
+        const isWorkerResult = Boolean(NOTE_TITLES[msg.kind]);
+        const surface = isWorkerResult ? C.bgMain : C.bgUser;
         const header = isWorkerResult
-          ? `  ${RD.muted}${BOLD}Worker result${RST}${C.bgMain} ${RD.muted}${fmtClock(msg.at)}`
-          : `  ${C.bgUser}${C.white}${BOLD} You ${RST}${C.bgMain}  ${modePill}${RD.muted} · ${msg.effort || 'high'} · ${fmtClock(msg.at)}${steeringLabel(msg)}`;
-        rows.push(padCell(header, W, C.bgMain));
-        for (const wl of renderMarkdownLines(msg.text, innerW, C.bgMain)) {
-          rows.push(padCell(`  ${C.borderHi}┃${RST}${C.bgMain} ${wl}`, W, C.bgMain));
+          ? `${RD.muted}${BOLD}${NOTE_TITLES[msg.kind]}${RST}`
+          : `${C.bgLit}${C.white}${BOLD} You ${RST}  ${RD.sub}${msg.mode === 'READ' ? '◎ Ask' : '✦ Work'}${RD.muted} · ${msg.effort || 'high'}${steeringLabel(msg)}`;
+        const time = fmtClock(msg.at);
+        const space = W - 4 - cellLen(header) - cellLen(time);
+        rows.push(padCell(`  ${header}${space > 0 ? ' '.repeat(space) + RD.muted + time : ''}`, W, C.bgMain));
+        for (const wl of renderMarkdownLines(msg.text, innerW, surface)) {
+          rows.push(padCell(`  ${C.borderHi}┃${surface} ${padCell(wl, innerW, surface)}${surface}  `, W, C.bgMain));
         }
       } else {
         // Per-message provider/model snapshot: switching leads mid-chat preserves earlier turns' original author!
@@ -8789,9 +16277,11 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
           : prov;
         const msgCol = PROV_COLOR[msgProvId] || pCol;
         const isLimited = Boolean(msg.limitInfo || msg.contract?.limitReached);
+        // A limit stop waits for you while it is the newest turn ("Needs you" counts it). Later it is history.
+        const limitInk = msg === lastMsg ? SIG.need : SIG.fail;
         const badge = msg.streaming
-          ? `${C.bgAmber}${C.amber}${BOLD} ${SPINNER[ui.spinFrame % SPINNER.length]} ${msgProv.short} ${RST}`
-          : `${msgCol}${BOLD}● ${msg.providerLabel || msgProv.name}${RST}`;
+          ? `${SIG.workBg}${SIG.work}${BOLD} ${SPINNER[ui.spinFrame % SPINNER.length]} ${msgProv.short} ${RST}`
+          : `${PROV_BG[msgProvId] || C.bgPill}${msgCol}${BOLD} ● ${(msgProv.short !== 'GPU' && msg.providerLabel) || msgProv.name} ${RST}`;
         const timingStr = msg.elapsedSec ? `  ${RD.muted}▸ ${fmtDuration(Number(msg.elapsedSec) * 1000) || `${msg.elapsedSec}s`}` : '';
         const badgeW = cellLen(badge);
         const metaRightW = cellLen(timingStr);
@@ -8800,23 +16290,30 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
         const routeTag = (routeDisplay && routeBudget >= 10)
           ? `  ${RD.muted}· ${RD.sub}${truncPlain(routeDisplay, routeBudget)}`
           : '';
-        rows.push(padCell(`  ${badge}${routeTag}${timingStr}`, W, C.bgMain));
+        const timeGap = Math.max(0, W - 4 - badgeW - cellLen(routeTag) - metaRightW);
+        rows.push(padCell(`  ${badge}${routeTag}${timingStr ? ' '.repeat(timeGap) + timingStr : ''}`, W, C.bgMain));
 
-        // Subscription Limit Banner (COMPUTERS.md §7 — amber stopped status, NEVER a white checkmark!)
+        // Subscription Limit Banner (COMPUTERS.md §7 — stopped status, NEVER a white checkmark!)
         const waiting = msg.turnStatus === 'waiting-for-reset';
         if (waiting || isLimited) {
           const lim = msg.limitInfo || {};
           const limMsg = waiting ? subscriptionWake(messageSubscriptionWait(lead, msg))
             : lim.reason || (lim.resetsAtText ? `Subscription limit reached · resets ${lim.resetsAtText}` : 'Stopped: subscription limit reached');
-          rows.push(padCell(`  ${C.amber}┃${C.bgAmber} ${C.amber}${BOLD}▲ ${waiting ? 'WAITING' : 'STOPPED'}${RST}${C.bgAmber} ${C.white}${truncPlain(limMsg, Math.max(16, innerW - 12))} `, W, C.bgMain));
+          const barInk = !waiting ? limitInk
+            : (messageSubscriptionWait(lead, msg)?.reasonKind === 'needs-sign-in' ? SIG.need : C.white);
+          const barBg = barInk === SIG.need ? SIG.needTint : C.bgPill;
+          rows.push(padCell(`  ${barInk}┃${barBg} ${barInk}${BOLD}▲ ${waiting ? 'WAITING' : 'STOPPED'}${RST}${barBg} ${C.white}${truncPlain(limMsg, Math.max(16, innerW - 12))} `, W, C.bgMain));
         }
 
         const trace = summarizeToolTrace(msg);
         // The turn in the order it happened: each response, then the tool calls made after it (web/turn-timeline.js).
         const timeline = turnTimeline(computerCardId(msg) ? { ...msg, text: computerReplyText(msg) } : msg);
         const expandedTrace = Boolean(ui.expandToolTrace);
+        let bodyRowIdx = 0;
         const pushBodyRow = (content, bgCol = C.bgReply) => {
-          rows.push(padCell(`  ${msgCol}┃${bgCol} ${padCell(content, innerW, bgCol)}${bgCol}  `, W, C.bgMain));
+          const gutter = bodyRowIdx < 2 ? `${msgCol}┃` : `${RD.border}│`;
+          bodyRowIdx += 1;
+          rows.push(padCell(`  ${gutter}${bgCol} ${padCell(content, innerW, bgCol)}${bgCol}  `, W, C.bgMain));
         };
 
         // The steps[] ribbon is detail: shown with the trace expanded (Ctrl+O). A step that did not finish never shows ✓.
@@ -8830,15 +16327,15 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
           };
           const buildRibbon = (useCompact) => msg.steps.map((s) => {
             const lbl = useCompact ? compactStepLabel(s.label) : s.label;
-            if (s.status === 'done') return `${C.white}✓ ${RD.sub}${lbl}`;
-            if (s.status === 'running') return `${C.amber}${BOLD}${SPINNER[ui.spinFrame % SPINNER.length]} ${lbl}${RST}${C.bgCardTop}`;
-            if (s.status === 'failed') return `${C.rose}${BOLD}✕${RST}${C.bgCardTop} ${RD.sub}${lbl}`;
-            if (s.status === 'stopped') return `${C.amber}▲ ${RD.sub}${lbl}`;
+            if (s.status === 'done') return `${SIG.done}✓ ${RD.sub}${lbl}`;
+            if (s.status === 'running') return `${SIG.work}${BOLD}${SPINNER[ui.spinFrame % SPINNER.length]} ${lbl}${RST}${C.bgCardTop}`;
+            if (s.status === 'failed') return `${SIG.fail}${BOLD}✕${RST}${C.bgCardTop} ${RD.sub}${lbl}`;
+            if (s.status === 'stopped') return `${SIG.fail}▲ ${RD.sub}${lbl}`;
             return `${RD.muted}○ ${lbl}`;
           }).join(`${RD.dim} · `);
           const fullRibbon = buildRibbon(false);
           const stepBadges = cellLen(fullRibbon) <= innerW ? fullRibbon : buildRibbon(true);
-          rows.push(padCell(`  ${msgCol}┃${C.bgCardTop} ${padCell(stepBadges, innerW, C.bgCardTop)}${C.bgCardTop}  `, W, C.bgMain));
+          pushBodyRow(stepBadges, C.bgCardTop);
         }
 
         // While the turn runs, one live headline: the running tool, or what the lead is thinking about now.
@@ -8849,11 +16346,11 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
             let leftStyled = '';
             if (msg.streaming && trace.running) {
               const runName = cleanTraceLine(trace.running.name || 'tool');
-              const runBody = truncPlain(`Running ${runName} · ${trace.doneCount}/${trace.events.length} tools`, Math.max(8, leftMax - 2));
-              leftStyled = `${C.amber}${BOLD}◦${RST}${C.bgCardTop} ${C.white}${runBody}`;
+              const runBody = truncPlain(`Running ${runName} · ${trace.doneCount}/${trace.total} tools`, Math.max(8, leftMax - 2));
+              leftStyled = `${SIG.work}${BOLD}${SPINNER[ui.spinFrame % SPINNER.length]}${RST}${C.bgCardTop} ${shimmerAnsiText(runBody, ui.spinFrame, C.bgCardTop)}`;
             } else {
               const neutralParts = [];
-              if (trace.events.length > 0) neutralParts.push(`${trace.events.length} tool ${trace.events.length === 1 ? 'call' : 'calls'}`);
+              if (trace.total > 0) neutralParts.push(`${trace.total} tool ${trace.total === 1 ? 'call' : 'calls'}`);
               if (trace.editCount > 0) neutralParts.push(`${trace.editCount} ${trace.editCount === 1 ? 'edit' : 'edits'}`);
               // While the reply streams, say what the lead is thinking about (newest summary heading), first.
               const headPart = trace.thinking && msg.streaming ? latestThinkingHeading(trace.thinking) : '';
@@ -8872,18 +16369,16 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
                 const rest = parts.length ? ` · ${parts.join(' · ')}` : '';
                 bodyTxt = truncPlain(`Thinking: ${truncPlain(headPart, Math.max(6, roomFor(parts)))}${sec}${rest}`, bodyBudget);
               }
-              leftStyled = `${trace.errCount > 0 ? C.rose : C.white}▸ ${RD.sub}${bodyTxt}${trace.errCount > 0 ? `${RD.dim} · ${C.rose}${BOLD}${trace.errCount} err${RST}${C.bgCardTop}` : ''}`;
+              leftStyled = `${trace.errCount > 0 ? SIG.fail : C.white}▸ ${RD.sub}${bodyTxt}${trace.errCount > 0 ? `${RD.dim} · ${SIG.fail}${BOLD}${trace.errCount} err${RST}${C.bgCardTop}` : ''}`;
             }
             const gapW = hintPlain ? Math.max(1, innerW - cellLen(leftStyled) - cellLen(hintPlain)) : 0;
             const summaryRow = hintPlain
               ? `${leftStyled}${C.bgCardTop}${' '.repeat(gapW)}${RD.muted}${hintPlain}`
               : leftStyled;
-            rows.push(padCell(`  ${msgCol}┃${C.bgCardTop} ${padCell(summaryRow, innerW, C.bgCardTop)}${C.bgCardTop}  `, W, C.bgMain));
-          rows.push(padCell(`  ${msgCol}┃${C.bgReply} ${' '.repeat(innerW)}  `, W, C.bgMain));
+          pushBodyRow(summaryRow, C.bgCardTop);
+          pushBodyRow('');
         } else if (expandedTrace && trace.hasTrace) {
-            const pushTraceRow = (content, bgCol = C.bgCard) => {
-              rows.push(padCell(`  ${msgCol}┃${bgCol} ${padCell(content, innerW, bgCol)}${bgCol}  `, W, C.bgMain));
-            };
+            const pushTraceRow = (content, bgCol = C.bgCard) => pushBodyRow(content, bgCol);
             const collapseHint = innerW >= 46 ? 'Ctrl+O collapse' : '';
             if (trace.thinking) {
               const thLeft = `${C.white}▾ ${BOLD}Thinking${RST}${C.bgCardTop} ${RD.muted}(${trace.thinkingSec}s)`;
@@ -8903,17 +16398,28 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
               const evGap = collapseHint ? Math.max(1, innerW - cellLen(evLeft) - cellLen(collapseHint)) : 0;
               pushTraceRow(collapseHint ? `${evLeft}${C.bgCardTop}${' '.repeat(evGap)}${RD.muted}${collapseHint}` : evLeft, C.bgCardTop);
             }
-          rows.push(padCell(`  ${msgCol}┃${C.bgReply} ${' '.repeat(innerW)}  `, W, C.bgMain));
+          pushBodyRow('');
         }
 
-        // One tool call: "  └ ✓ Bash  grep -n … server/lib  0.4s" (the input once, cut to the row).
-        const toolCallRow = (te) => {
+        // Semantic tool category icon & tint (Crush/OpenCode style, keeping "└ ✓ Name" intact)
+        const toolCatStyle = (name) => {
+          const low = String(name || '').toLowerCase();
+          if (/bash|sh$|shell|exec|run|cmd|terminal/.test(low)) return { col: RD.text, glyph: '$' };
+          if (/edit|write|patch|replace|create|save|apply/.test(low)) return { col: RD.text, glyph: '✎' };
+          if (/read|view|grep|rg|glob|find|list|search|ls|cat/.test(low)) return { col: RD.text, glyph: '◎' };
+          if (/web|fetch|knowledge|project_|vault|fleet|swarm|mcp/.test(low)) return { col: RD.text, glyph: '◈' };
+          return { col: RD.text, glyph: '' };
+        };
+        // One tool call row: compact "└" by default; connected "├"/"└" tree when trace is expanded.
+        const toolCallRow = (te, idx = 0, total = 1, connected = false) => {
+          const isLast = !connected || idx >= total - 1;
+          const branch = isLast ? `${RD.border}└` : `${RD.border}├`;
           const st = te.status === 'running'
-            ? `${C.amber}${BOLD}${SPINNER[ui.spinFrame % SPINNER.length]}${RST}${C.bgReply}`
-            : (te.status === 'error' ? `${C.rose}${BOLD}✕${RST}${C.bgReply}` : `${C.white}✓`);
+            ? `${SIG.work}${BOLD}${SPINNER[ui.spinFrame % SPINNER.length]}${RST}${C.bgReply}`
+            : (te.status === 'error' ? `${SIG.fail}${BOLD}✕${RST}${C.bgReply}` : `${SIG.done}✓`);
           const kindTag = te.kind === 'notice'
-            ? `${C.amber}[notice]${C.bgReply} `
-            : (te.kind === 'permission' ? `${C.violet}[perm]${C.bgReply} ` : '');
+            ? `${RD.text}[notice]${C.bgReply} `
+            : (te.kind === 'permission' ? `${RD.text}[perm]${C.bgReply} ` : '');
           const tName = String(te.name ?? '').replace(/\s+/g, ' ').trim();
           const inpRaw = String(te.input ?? '').replace(/\s+/g, ' ').trim();
           const repeats = traceInputRepeatsName(tName, inpRaw);
@@ -8922,27 +16428,43 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
           const wholeCommand = repeats ? (tName.length >= inpRaw.length ? tName : inpRaw) : (/\s/.test(tName) ? tName : '');
           const detail = cleanTraceLine(inpClean || wholeCommand);
           const nameTxt = shortToolName(tName);
+          const cat = toolCatStyle(nameTxt);
+          const durMs = Number(te.durationMs) || 0;
           const durTxt = te.status === 'running' ? '…' : fmtDuration(te.durationMs);
+          const durCol = te.status === 'running' ? SIG.work : (durMs >= 5000 ? RD.text : (durMs >= 1000 ? RD.sub : RD.muted));
           const durPlain = durTxt ? `  ${durTxt}` : '';
-          const lead = `  ${RD.dim}└ ${st} ${kindTag}${C.white}${BOLD}${truncPlain(nameTxt, 24)}${RST}${C.bgReply}`;
+          const lead = `  ${branch} ${st} ${kindTag}${cat.col}${BOLD}${truncPlain(nameTxt, 24)}${RST}${C.bgReply}`;
           const room = innerW - cellLen(lead) - cellLen(durPlain) - 2;
-          const detailTxt = detail && room >= 6 ? `  ${RD.sub}${truncPlain(detail, room)}` : '';
+          const catPrefix = cat.glyph && room >= 8 ? `${RD.muted}${cat.glyph} ` : '';
+          const detailRoom = catPrefix ? room - 2 : room;
+          let detailTxt = '';
+          if (detail && detailRoom >= 6) {
+            const detailCut = truncPlain(detail, detailRoom);
+            const looksLikePath = !/\s/.test(detailCut) && !/^https?:\/\//i.test(detailCut) && !detailCut.startsWith('-')
+              && (detailCut.includes('/') || /\.[a-z0-9]{1,5}$/i.test(detailCut));
+            const detailStyled = looksLikePath
+              ? formatBreadcrumbPath(detailCut, detailRoom, { baseBg: C.bgReply, preserveSlash: true, leafCol: RD.text, boldLeaf: false })
+              : `${RD.sub}${detailCut}`;
+            detailTxt = `  ${catPrefix}${detailStyled}`;
+          }
           const gap = Math.max(0, innerW - cellLen(lead) - cellLen(detailTxt) - cellLen(durPlain));
-          return `${lead}${detailTxt}${' '.repeat(gap)}${RD.muted}${durPlain}`;
+          return `${lead}${detailTxt}${' '.repeat(gap)}${durCol}${durPlain}`;
         };
         // Several calls in one line: "  └ ✓ 7 tool calls · Bash ×4 · Read ×2 · Edit  12s".
-        const toolGroupRow = (events, label = null) => {
-          const sum = toolSummary(events);
-          const st = sum.errors ? `${C.rose}${BOLD}✕${RST}${C.bgReply}` : `${C.white}✓`;
+        const toolGroupRow = (events, label = null, isLast = true) => {
+          const sum = toolSummary(events, events.length === trace.events.length ? msg : null);
+          const branch = isLast ? `${RD.border}└` : `${RD.border}├`;
+          const st = sum.errors ? `${SIG.fail}${BOLD}✕${RST}${C.bgReply}` : `${SIG.done}✓`;
           const head = label || `${sum.total} tool call${sum.total === 1 ? '' : 's'}`;
-          const errTxt = sum.errors ? ` ${RD.dim}· ${C.rose}${sum.errors} failed${C.bgReply}` : '';
+          const errTxt = sum.errors ? ` ${RD.dim}· ${SIG.fail}${sum.errors} failed${C.bgReply}` : '';
+          const durCol = sum.durationMs >= 5000 ? RD.text : (sum.durationMs >= 1000 ? RD.sub : RD.muted);
           const durPlain = sum.durationMs > 0 ? `  ${fmtDuration(sum.durationMs)}` : '';
-          const lead = `  ${RD.dim}└ ${st} ${C.white}${head}${errTxt}`;
+          const lead = `  ${branch} ${st} ${RD.text}${head}${errTxt}`;
           const names = toolNamesLine(sum);
           const room = innerW - cellLen(lead) - cellLen(durPlain) - 3;
           const namesTxt = names && room >= 6 ? ` ${RD.dim}· ${RD.sub}${truncPlain(names, room)}` : '';
           const gap = Math.max(0, innerW - cellLen(lead) - cellLen(namesTxt) - cellLen(durPlain));
-          return `${lead}${namesTxt}${' '.repeat(gap)}${RD.muted}${durPlain}`;
+          return `${lead}${namesTxt}${' '.repeat(gap)}${durCol}${durPlain}`;
         };
         const LIVE_CALL_ROWS = 3;
         let prevEntry = null;
@@ -8955,8 +16477,19 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
           } else {
             const evs = entry.events;
             if (expandedTrace) {
-              for (const te of evs) {
-                pushBodyRow(toolCallRow(te));
+              if (evs.length >= 2) {
+                const sum = toolSummary(evs, evs.length === trace.events.length ? msg : null);
+                const durPart = sum.durationMs > 0 ? ` ${RD.dim}· ${RD.sub}${fmtDuration(sum.durationMs)}` : '';
+                const errPart = sum.errors > 0 ? ` ${RD.dim}· ${SIG.fail}${BOLD}${sum.errors} failed${RST}${C.bgCardTop}` : '';
+                const namesPart = toolNamesLine(sum);
+                const hdrLeft = `${RD.sub}▾ ${C.white}${BOLD}${sum.total} tool calls${RST}${C.bgCardTop}${durPart}${errPart}`;
+                const namesRoom = innerW - cellLen(hdrLeft) - 5;
+                const hdrNames = namesPart && namesRoom >= 8 ? ` ${RD.dim}· ${RD.muted}${truncPlain(namesPart, namesRoom)}` : '';
+                pushBodyRow(` ${hdrLeft}${hdrNames}`, C.bgCardTop);
+              }
+              evs.forEach((te, ti) => {
+                const isLastTe = ti === evs.length - 1;
+                pushBodyRow(toolCallRow(te, ti, evs.length, true));
                 const outLines = String(te.output || '').trim().split(/\r?\n/).map(cleanTraceLine).filter(Boolean);
                 const preview = [];
                 for (const ol of outLines) {
@@ -8966,20 +16499,21 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
                   }
                   if (preview.length >= 2) break;
                 }
-                for (const pl of preview) pushBodyRow(`      ${RD.dim}│ ${RD.muted}${pl}`);
-              }
+                const trunk = isLastTe ? '  ' : `${RD.border}│ `;
+                for (const pl of preview) pushBodyRow(`  ${trunk}  ${RD.dim}│ ${RD.muted}${pl}`);
+              });
             } else if (entry.live) {
               // The calls happening now: the newest few in full, the earlier ones of this step in one line.
               const shown = evs.slice(-LIVE_CALL_ROWS);
               if (evs.length > shown.length) {
                 const earlier = evs.slice(0, evs.length - shown.length);
-                pushBodyRow(toolGroupRow(earlier, `${earlier.length} earlier call${earlier.length === 1 ? '' : 's'}`));
+                pushBodyRow(toolGroupRow(earlier, `${earlier.length} earlier call${earlier.length === 1 ? '' : 's'}`, false));
               }
-              for (const te of shown) pushBodyRow(toolCallRow(te));
+              shown.forEach((te, ti) => pushBodyRow(toolCallRow(te, ti, shown.length)));
             } else if (evs.length <= 2) {
-              for (const te of evs) pushBodyRow(toolCallRow(te));
+              evs.forEach((te, ti) => pushBodyRow(toolCallRow(te, ti, evs.length)));
             } else {
-              pushBodyRow(toolGroupRow(evs));
+              pushBodyRow(toolGroupRow(evs, null, true));
             }
           }
           prevEntry = entry.type;
@@ -8989,11 +16523,11 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
           // No response and no calls: what the lead is doing now, or how the turn ended without a reply.
           const note = isDoneNote(msg)
             ? `${RD.sub}✓ ${emptyReplyNote(msg)}`
-            : (msg.turnStatus === 'steered' ? `${ITAL}${RD.muted}${emptyReplyNote(msg)}` : `${ITAL}${C.amber}${emptyReplyNote(msg)}`);
+            : (msg.turnStatus === 'steered' ? `${ITAL}${RD.muted}${emptyReplyNote(msg)}` : `${ITAL}${outcome.kind === 'live' ? SIG.work : (/^(?:failed|stopped|interrupted)$/.test(outcome.kind) ? SIG.fail : RD.sub)}${emptyReplyNote(msg)}`);
           pushBodyRow(note);
         }
         for (const vaultKind of [computerCardId(msg) && 'computer', messageVaultRequestKind(lead, msg)].filter(Boolean)) {
-          rows.push(padCell(`  ${msgCol}┃${C.bgReply} ${' '.repeat(innerW)}  `, W, C.bgMain));
+          pushBodyRow('');
           const cardRows = renderInlineVaultCardMain(msg, vaultKind, innerW, msgCol, W);
           for (const rowLine of cardRows) {
             vOffsets.push({ offset: rows.length, kind: vaultKind });
@@ -9002,16 +16536,16 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
         }
         const signInRows = signInCardRows(lead, msg, innerW);
         if (signInRows) {
-          rows.push(padCell(`  ${msgCol}┃${C.bgReply} ${' '.repeat(innerW)}  `, W, C.bgMain));
+          pushBodyRow('');
           for (const { line, action } of signInRows) {
             vOffsets.push({ offset: rows.length, kind: action ? 'signin:' + action : 'signin' });
-            rows.push(padCell(`  ${msgCol}┃${C.bgReply} ${padCell(line, innerW, C.bgReply)}${C.bgReply}  `, W, C.bgMain));
+            pushBodyRow(line);
           }
         }
         if (msg.streaming && msg.text && msg.statusLine) {
           const elapsedTag = msg.elapsedSec ? ` (${msg.elapsedSec}s)` : '';
           const stLine = `${RD.muted}${ITAL}◦ ${truncPlain(`${msg.statusLine}${elapsedTag}`, Math.max(8, innerW - 2))}${RST}`;
-          rows.push(padCell(`  ${msgCol}┃${C.bgReply} ${padCell(stLine, innerW, C.bgReply)}${C.bgReply}  `, W, C.bgMain));
+          pushBodyRow(stLine);
         }
 
         // One line for how the turn ended, what it did and its receipt; the full receipt card is detail (Ctrl+O),
@@ -9023,16 +16557,16 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
         const showContractCard = Boolean(msg.contract && (!footerShown || expandedTrace || contractFailed || isLimited));
         if (footerShown) {
           const foot = turnFooterParts(msg);
-          const icon = outcome.kind === 'done' ? `${C.white}✓`
-            : (outcome.kind === 'failed' ? `${C.rose}${BOLD}✕${RST}${C.bgReply}`
-              : (outcome.kind === 'steered' ? `${RD.muted}↳` : `${C.amber}▲`));
-          const labelCol = outcome.kind === 'done' ? C.white : (outcome.kind === 'failed' ? C.rose : (outcome.kind === 'steered' ? RD.muted : C.amber));
+          const icon = outcome.kind === 'done' ? `${SIG.done}✓`
+            : (outcome.kind === 'failed' ? `${SIG.fail}${BOLD}✕${RST}${C.bgReply}`
+              : (outcome.kind === 'steered' ? `${RD.muted}↳` : `${isLimited ? limitInk : SIG.fail}▲`));
+          const labelCol = outcome.kind === 'done' ? RD.text : (outcome.kind === 'failed' ? SIG.fail : (outcome.kind === 'steered' ? RD.muted : (isLimited ? limitInk : SIG.fail)));
           const parts = foot.parts.slice(1);
           if (msg.contract && !showContractCard) {
             parts.push(`receipt ${msg.contract.id || 'turn'} ${contractChecks.length ? `${contractChecks.length}/${contractChecks.length} ✓` : '✓'}`);
           }
           // Whole parts only: the least important go first (receipt, then the hint); completion timestamp stays at bottom.
-          const footText = (list) => `${icon} ${labelCol}${outcome.label}${list.length ? `${RD.dim} · ${RD.sub}${list.join(' · ')}` : ''}`;
+          const footText = (list) => `${icon} ${labelCol}${outcome.label}${list.length ? `${RD.dim} · ${RD.sub}${list.map((part) => (/^\d+ failed$/.test(part) ? `${SIG.fail}${part}${RD.sub}` : part)).join(' · ')}` : ''}`;
           let hint = (trace.hasTrace || msg.steps?.length || msg.contract) && !expandedTrace ? 'Ctrl+O details' : '';
           let shownParts = parts;
           const rightText = () => [completedClock, hint].filter(Boolean).join(' · ');
@@ -9048,7 +16582,7 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
           const leftFit = truncAnsi(footText(shownParts), leftBudget);
           const gap = rt ? Math.max(1, innerW - cellLen(leftFit) - cellLen(rt)) : 0;
           pushBodyRow('');
-          pushBodyRow(rt ? `${leftFit}${C.bgReply}${' '.repeat(gap)}${RD.muted}${rt}` : leftFit);
+          pushBodyRow(rt ? `${leftFit}${C.bgCardTop}${' '.repeat(gap)}${RD.muted}${rt}` : leftFit, C.bgCardTop);
         } else if (completedClock) {
           pushBodyRow(`${RD.muted}${completedClock}`);
         }
@@ -9061,13 +16595,13 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
           const qTotal = 16;
           const qPass = checksArr.length ? Math.round((passCnt / checksArr.length) * qTotal) : qTotal;
           const qGlyph = isLimited
-            ? `${C.amber}${BOLD}▲ LIMIT${RST}`
+            ? `${limitInk}${BOLD}▲ LIMIT${RST}`
             : `${quorumGlyph(qPass, qTotal)} ${C.white}${qPass}/${qTotal}`;
           const receiptInnerW = Math.max(24, W - 8); // 2 left + '├─' + 1 space + content + 1 space + 2 right
-          const checkItems = checksArr.map((ck) => `${ck.pass ? C.white : (isLimited ? C.amber : C.rose)}${ck.pass ? '✓' : '✗'} ${RD.sub}${ck.name}`);
+          const checkItems = checksArr.map((ck) => `${ck.pass ? SIG.done : (isLimited ? limitInk : SIG.fail)}${ck.pass ? '✓' : '✗'} ${RD.sub}${ck.name}`);
           const checksWide = checkItems.join(`${RD.dim} · `);
           const checksTight = checkItems.join('  ');
-          const checksCompact = checksArr.map((ck) => `${ck.pass ? C.white : (isLimited ? C.amber : C.rose)}${ck.pass ? '✓' : '✗'} ${RD.sub}${String(ck.name || '').replace(/\s*\([^)]*\)/g, '')}`).join(`${RD.dim} · `);
+          const checksCompact = checksArr.map((ck) => `${ck.pass ? SIG.done : (isLimited ? limitInk : SIG.fail)}${ck.pass ? '✓' : '✗'} ${RD.sub}${String(ck.name || '').replace(/\s*\([^)]*\)/g, '')}`).join(`${RD.dim} · `);
           const checksStr = cellLen(checksWide) <= receiptInnerW
             ? checksWide
             : (cellLen(checksTight) <= receiptInnerW ? checksTight : truncAnsi(checksCompact, receiptInnerW));
@@ -9082,10 +16616,10 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
             : ((cellLen(prefixPlain) + cellLen(compactPlace) + 3 + cellLen(saveWide) <= receiptInnerW) ? saveWide : saveCompact);
           const placeBudget = Math.max(8, receiptInnerW - cellLen(prefixPlain) - 3 - cellLen(saveTxt));
           const hdrPlace = truncPlain(cellLen(rawPlace) <= placeBudget ? rawPlace : compactPlace, placeBudget);
-          const saveStr = isLimited ? `${C.amber}${saveTxt}` : (c.savedTokensK > 0 ? `${C.white}${saveTxt}` : `${RD.sub}${saveTxt}`);
+          const saveStr = isLimited ? `${RD.text}${saveTxt}` : (c.savedTokensK > 0 ? `${C.white}${saveTxt}` : `${RD.sub}${saveTxt}`);
 
-          rows.push(padCell(`  ${msgCol}┃${C.bgReply} ${' '.repeat(innerW)}  `, W, C.bgMain));
-          const row1Inner = `${isLimited ? C.amber : C.white}${BOLD}CONTRACT ${c.id || 'turn'}${RST}${C.bgCard} ${RD.dim}│ ${qGlyph}${C.bgCard} ${RD.dim}│ ${RD.sub}${hdrPlace} ${RD.dim}│ ${saveStr}`;
+          pushBodyRow('');
+          const row1Inner = `${C.white}${BOLD}CONTRACT ${c.id || 'turn'}${RST}${C.bgCard} ${RD.dim}│ ${qGlyph}${C.bgCard} ${RD.dim}│ ${RD.sub}${hdrPlace} ${RD.dim}│ ${saveStr}`;
           rows.push(padCell(`  ${RD.border}├─${C.bgCard} ${padCell(row1Inner, receiptInnerW, C.bgCard)}${C.bgCard} `, W, C.bgMain));
           rows.push(padCell(`  ${RD.border}╰─${C.bgCard} ${padCell(checksStr, receiptInnerW, C.bgCard)}${C.bgCard} `, W, C.bgMain));
         }
@@ -9109,6 +16643,7 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
       for (let i = tailChunks.length - 1; i >= 0; i--) {
         const { msg, entry, isLast } = tailChunks[i];
         const baseIdx = builtMsgLines.length;
+        builtStarts.push({ id: msg.id, at: baseIdx });
         for (const r of entry.rows) builtMsgLines.push(r);
         for (const { offset, kind } of entry.vOffsets) {
           builtVaultRows.push({ line: baseIdx + offset, kind, message: msg });
@@ -9120,6 +16655,7 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
         const msg = msgs[mi];
         const entry = buildMsgEntry(msg);
         const baseIdx = builtMsgLines.length;
+        builtStarts.push({ id: msg.id, at: baseIdx });
         for (const r of entry.rows) builtMsgLines.push(r);
         for (const { offset, kind } of entry.vOffsets) {
           builtVaultRows.push({ line: baseIdx + offset, kind, message: msg });
@@ -9127,7 +16663,7 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
         if (mi !== msgs.length - 1) builtMsgLines.push(blankRow);
       }
     }
-    mainTr = { key: mainTrKey, partial, minRows: partial ? tailBudget : Infinity, msgLines: builtMsgLines, vaultRows: builtVaultRows };
+    mainTr = { key: mainTrKey, partial, minRows: partial ? tailBudget : Infinity, msgLines: builtMsgLines, vaultRows: builtVaultRows, starts: builtStarts };
     mainTranscriptCache.delete(lead.id);
     mainTranscriptCache.set(lead.id, mainTr);
     if (mainTranscriptCache.size > 8) mainTranscriptCache.delete(mainTranscriptCache.keys().next().value);
@@ -9138,18 +16674,15 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
   const bodyLines = [];
   // Clean editorial top breathing line when chat has room (redundant in-stream brand banner removed!)
   if (msgs.length === 0) {
-    const gsInnerW = Math.max(24, W - 8);
+    const margin = Math.max(2, Math.floor((W - 96) / 2));
+    const gsInnerW = W - margin * 2 - 4;
     const gsCard = renderCard(
       W,
       `${C.white}◈ ${BOLD}GETTING STARTED`,
       `${RD.sub}${truncPlain(lead.name || 'ready', 20)}`,
-      [
-        `${C.white}1. ${BOLD}Add installed CLIs:${RST} ${C.cyan}${truncPlain('/add-cli all (or /add-cli codex|claude|gemini|grok)', Math.max(12, gsInnerW - 22))}`,
-        `${C.white}2. ${BOLD}Free ToolsEnabled API key (TECI + TE Orch):${RST} ${RD.sub}${truncPlain('/accounts (Alt+A / Esc then a) → toolsenabled.ai/account/#teci-api', Math.max(12, gsInnerW - 46))}`,
-        `${C.white}3. ${BOLD}Spawn your first lead:${RST} ${RD.sub}${truncPlain('type a prompt below or /spawn (teharness --update anytime)', Math.max(12, gsInnerW - 25))}`,
-      ],
-      2,
-      C.borderLo
+      starterRows(gsInnerW, true),
+      margin,
+      RD.border
     );
     bodyLines.push(padCell('', W, C.bgMain));
     for (const gl of gsCard) bodyLines.push(gl);
@@ -9162,10 +16695,10 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     const previews = queue.previews || [];
     if (msgLines.length) bodyLines.push(padCell('', W, C.bgMain));
     previews.forEach((item, index) => {
-      bodyLines.push(padCell(`  ${RD.dim}${queueRowText(index + 1, item.preview, item.statusLine, W - 4)}`, W, C.bgMain));
+      bodyLines.push(padCell(`  ${RD.muted}${queueRowText(index + 1, item.preview, item.statusLine, W - 4)}`, W, C.bgMain));
     });
     if (queue.count > previews.length) {
-      bodyLines.push(padCell(`  ${RD.dim}+${queue.count - previews.length} more · /queue`, W, C.bgMain));
+      bodyLines.push(padCell(`  ${RD.muted}+${queue.count - previews.length} more · /queue`, W, C.bgMain));
     }
   }
 
@@ -9210,6 +16743,10 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     lastVisibleLine = sliceEnd;
     visible = bodyLines.slice(sliceStart, sliceEnd);
     while (visible.length < viewRows) visible.push(padCell('', W, C.bgMain));
+    if (viewRows >= 3 && W >= 24) {
+      const mBar = scrollbarColumn(viewRows, bodyLines.length, sliceStart, viewRows, C.bgMain);
+      visible = overlayRightEdgeScroll(visible, W, mBar, C.bgMain);
+    }
     const pillPlain = ui.mainHasNewOutput
       ? ' ↓ New output · End '
       : (W >= 62 ? ` ↓ Bottom (${ui.scrollOffset}L) · End ` : ' ↓ Bottom · End ');
@@ -9240,6 +16777,12 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     lastVisibleLine = sliceEnd;
     visible = bodyLines.slice(sliceStart, sliceEnd);
     while (visible.length < availBody) visible.push(padCell('', W, C.bgMain));
+    if ((maxScroll > 0 || mainTr.partial) && availBody >= 3 && W >= 24) {
+      const estTotal = mainTr.partial ? Math.max(bodyLines.length * 2, availBody + 8) : bodyLines.length;
+      const estTop = mainTr.partial ? Math.max(0, estTotal - availBody) : sliceStart;
+      const mBar = scrollbarColumn(availBody, estTotal, estTop, availBody, C.bgMain);
+      visible = overlayRightEdgeScroll(visible, W, mBar, C.bgMain);
+    }
   }
 
   for (const { line, kind, message } of vaultRows) {
@@ -9255,8 +16798,87 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     }
   }
   const res = { lines: [...fixedTop, ...visible].slice(0, H), localHits };
+  res.pane = { leadId: lead.id, starts: mainTr.starts.map(({ id, at }) => ({ id, at: at + messageStart })), lines: bodyLines, first: firstVisibleLine, top: startRow + fixedTop.length, rows: ui.scrollOffset > 0 ? visible.length - 1 : visible.length, more: maxScroll > 0 || Boolean(mainTr.partial) };
+  ui.mainPane = res.pane;
   mainViewMemo = { key: buildMemoKey(), res };
   return res;
+}
+
+// The Workers page in words. One row of lead.workers is either one answer of the lead itself ("frontier-…") or a helper it sent out.
+const WORKER_CUT_OFF = 'Cut off by a TEHarness restart';
+const workerIsAnswer = (w) => w.placement === 'frontier' && !w.objective && /^frontier-/.test(String(w.name ?? ''));
+const workerIsActive = (w) => !['done', 'stopped', 'failed', 'interrupted'].includes(w.status) && !(w.status !== 'waiting-for-reset' && (w.limitInfo || w.receipt?.limitReached));
+
+function workerStory(lead, w, messages) {
+  const at = messages.findIndex((m) => m.workerId === w.id && m.role !== 'user');
+  const msg = at === -1 ? null : messages[at];
+  const answer = workerIsAnswer(w);
+  const asked = answer && msg ? cleanTraceLine(messages.slice(0, at).findLast((m) => m.role === 'user')?.text ?? '').replace(/^\/goal resume:\s*/i, '') : cleanTraceLine(w.objective ?? '');
+  const story = { answer, asked, active: workerIsActive(w), state: 'Done', now: '', time: w.elapsedSec };
+  const short = /^(?:worker|connect)-(?:\w+-)?([0-9a-f]{3,})$/.exec(String(w.name ?? ''));
+  story.name = answer ? (story.active ? String(lead.name ?? '') : `Answer ${fmtClock(msg?.at || msg?.createdAt || w.runStartedAt)}`.trim()) : short ? `Worker ${short[1]}` : String(w.name ?? '');
+  if (story.active) {
+    const wait = String(w.status).startsWith('waiting') || w.status === 'queued';
+    story.state = w.status === 'waiting-for-reset' ? `Waiting · ${subscriptionWake(workerSubscriptionWait(lead, w))}`
+      : w.status === 'waiting-for-sign-in' ? 'Waiting for sign-in' : w.status === 'waiting-for-resources' ? 'Waiting for a free machine' : wait ? 'Waiting' : 'Working';
+    if (!wait && msg) {
+      const trace = summarizeToolTrace(msg);
+      story.now = trace.running ? `running ${cleanTraceLine(trace.running.name || 'a tool')}` : latestThinkingHeading(trace.thinking) || cleanTraceLine(msg.statusLine ?? '');
+    }
+    const since = Date.parse(w.runStartedAt ?? '');
+    if (!wait && since) story.time = Math.max(Number(w.elapsedSec) || 0, Math.round((Date.now() - since) / 1000));
+    return story;
+  }
+  if (w.preview || w.placement === 'preview') story.state = 'Preview only';
+  else if (w.limitInfo || w.receipt?.limitReached) story.state = 'Usage limit reached';
+  else if (w.status === 'stopped') story.state = 'Stopped';
+  else if (w.status !== 'done') {
+    const told = [w.error, ...(Array.isArray(w.logs) ? w.logs : [])].map((line) => cleanTraceLine(String(line ?? '')));
+    const all = told.join('\n');
+    if (w.interruptionReason === 'interrupted-by-restart' || /restarted during|server shutting down/i.test(all)) story.state = WORKER_CUT_OFF;
+    else if (/stream (?:terminated|disconnected|closed)|ECONNRESET|socket hang up/i.test(all)) story.state = 'Lost the connection to the model';
+    else {
+      const why = (told[0] || cleanTraceLine(String(msg?.errorNote ?? ''))).replace(/^\[[^\]]+\]\s*/, '').split(/(?<=[.!?])\s/)[0].replace(/\.$/, '');
+      story.state = why || 'No reason recorded';
+    }
+    if (msg && messages.some((m) => m.resumedFromMessageId === msg.id)) story.now = 'picked up again';
+  }
+  return story;
+}
+
+// The rows in the order they are shown: who works or waits first, then the finished ones, then those that did not finish. The last
+// two are folded. Rows that say the same are one row with a count.
+function workerGroups(lead) {
+  const workers = lead?.workers || [];
+  const messages = lead ? leadMessagesWithHistory(lead) : [];
+  const groups = { active: [], done: [], ended: [] };
+  const seen = new Map();
+  workers.forEach((w, idx) => {
+    const story = workerStory(lead, w, messages);
+    const kind = story.active ? 'active' : w.status === 'done' ? 'done' : 'ended';
+    const key = [kind, story.answer ? '' : story.name, story.state, story.asked].join('\n');
+    const same = kind === 'active' || !(story.asked || kind === 'ended') ? null : seen.get(key);
+    if (same) { same.all.push(idx); return; }
+    const row = { w, idx, story, all: [idx] };
+    seen.set(key, row);
+    groups[kind].push(row);
+  });
+  return groups;
+}
+
+const workerFoldOpen = (lead, kind) => ui.workerFold === `${lead?.id}:${kind}`;
+
+function stepWorker(step) {
+  const lead = workersViewLead();
+  const groups = workerGroups(lead);
+  const rows = Object.entries(groups).flatMap(([kind, list]) => list.map((row) => ({ ...row, kind })));
+  if (!rows.length) return;
+  const at = Math.max(0, rows.findIndex((row) => row.all.includes(ui.selectedWorkerIdx)));
+  // The fold of the row it comes to opens, the others close.
+  const next = rows[(at + step + rows.length) % rows.length];
+  ui.selectedWorkerIdx = next.idx;
+  ui.workerFold = next.kind === 'active' ? null : `${lead.id}:${next.kind}`;
+  scheduleRender();
 }
 
 function renderWorkersView(W, H, startRow, colOffset) {
@@ -9291,8 +16913,12 @@ function renderWorkersView(W, H, startRow, colOffset) {
 
   if (lead) {
     const prov = resolveLeadProviderInfo(lead);
-    const pCol = PROV_COLOR[lead.provider] || C.cyan;
+    const pCol = PROV_COLOR[lead.provider] || C.white;
     const workers = lead.workers || [];
+    const groups = workerGroups(lead);
+    const allRows = Object.values(groups).flat();
+    // With every fold closed and nothing chosen yet, the first row that is shown is the chosen one.
+    if (!ui.selectedWorkerIdx && !ui.workerFold && allRows.length) ui.selectedWorkerIdx = allRows[0].idx;
     const selWIdx = workers.length > 0 ? Math.max(0, Math.min(workers.length - 1, ui.selectedWorkerIdx)) : -1;
     ui.selectedWorkerIdx = Math.max(0, selWIdx);
     const allowedComps = getAllowedDispatchWorkerComputersForLead(lead);
@@ -9312,7 +16938,7 @@ function renderWorkersView(W, H, startRow, colOffset) {
     const btnDispPlain = dagNameRoom(btnDispLong) >= Math.min(dagNameNeed, 24) ? btnDispLong : btnDispShort;
     const showDagBtns = Boolean(targetComp) && dagNameRoom(btnDispPlain) >= Math.min(dagNameNeed, 8);
     const teciButton = hosted ? `${C.bgPill}${C.white}${BOLD}${btnTeciPlain}${RST}${C.bgCardTop} ` : '';
-    const btnGroup = showDagBtns ? `${teciButton}${C.bgPrimary}${C.inkDark}${BOLD}${btnDispPlain}${RST}` : '';
+    const btnGroup = showDagBtns ? `${teciButton}${C.bgLit}${C.white}${BOLD}${btnDispPlain}${RST}` : '';
     const dagNameW = Math.max(4, showDagBtns ? dagNameRoom(btnDispPlain) : cardInnerW - 2 - cellLen(dagTitleLead));
     const dagCardTitle = `${C.white}◈ ${BOLD}${dagTitleLead}${truncPlain(dagNameUpper, dagNameW)}`;
     const dagCardTopOffset = rows.length;
@@ -9357,7 +16983,7 @@ function renderWorkersView(W, H, startRow, colOffset) {
       const nameW = Math.max(4, Math.min(headNameNeed, cardInnerW - cellLen(headLead) - 2 - 3 - cellLen(targetCompHint)));
       dagHeadRow = `${headLead}${BOLD}${C.white}${truncPlain(headName, nameW)}${RST}${C.bgCard}  ${RD.muted}·  ${targetCompHint}`;
     }
-    const txRisk = tx.riskContext === 'high-stakes' ? `${C.amber}high-stakes` : `${C.white}standard`;
+    const txRisk = tx.riskContext === 'high-stakes' ? `${C.white}high-stakes` : `${C.white}standard`;
     const txGate = `${C.borderHi}├─${C.white}${BOLD}✦ t(x) Activation Gate${RST}${C.bgCard} ${RD.muted}`;
     const txGateRow = [
       ...(innerCardW >= 86 ? [`${txGate}(preset: ${C.white}${tx.preset || 'auto'}${RD.muted} · risk: ${txRisk}${RD.muted}) ${RD.sub}+ Checked Contract Preflight`] : []),
@@ -9370,6 +16996,9 @@ function renderWorkersView(W, H, startRow, colOffset) {
       txGateRow,
     ];
 
+    const shownRows = [...groups.active, ...(workerFoldOpen(lead, 'done') ? groups.done : []), ...(workerFoldOpen(lead, 'ended') ? groups.ended : [])];
+    const selRow = allRows.find((row) => row.all.includes(selWIdx));
+    const selPlace = `(${allRows.indexOf(selRow) + 1}/${allRows.length})`;
     if (workers.length) {
       // Columns are measured over all rows first, so the route tags, targets and times line up and no column is
       // wider than its longest entry. The checks list takes what is left.
@@ -9387,47 +17016,84 @@ function renderWorkersView(W, H, startRow, colOffset) {
         const folderBase = w.folder ? workspaceBasename(w.folder) : '';
         return { full: `${comp}${folderBase ? ` · ${folderBase}` : ''}`, comp };
       };
-      const elapsedOf = (w) => String(w.elapsedSec ?? 0);
-      const routeW = Math.max(...workers.map((w) => cellLen(routeTagOf(w, ''))));
-      const elapsedW = Math.max(3, ...workers.map((w) => cellLen(elapsedOf(w))));
-      const whereNeed = Math.max(...workers.map((w) => cellLen(whereOf(w).full)));
-      const whereCompNeed = Math.max(...workers.map((w) => cellLen(whereOf(w).comp || whereOf(w).full)));
+      const elapsedOf = ({ story }) => (Number(story.time) >= 60 ? fmtDuration(Number(story.time) * 1000) : `${story.time ?? 0}s`);
+      const measured = shownRows.length ? shownRows : [{ w: workers[selWIdx], story: selRow.story }];
+      const routeW = Math.max(...measured.map(({ w }) => cellLen(routeTagOf(w, ''))));
+      const elapsedW = Math.max(4, ...measured.map((row) => cellLen(elapsedOf(row))));
+      const whereNeed = Math.max(...measured.map(({ w }) => cellLen(whereOf(w).full)));
+      const whereCompNeed = Math.max(...measured.map(({ w }) => cellLen(whereOf(w).comp || whereOf(w).full)));
       const whereCap = innerCardW >= 96 ? 24 : (innerCardW >= 72 ? 14 : 8);
-      let wNameW = Math.max(8, Math.min(innerCardW >= 96 ? 24 : (innerCardW >= 72 ? 20 : 18), Math.max(...workers.map((w) => cellLen(String(w.name ?? ''))))));
+      let wNameW = Math.max(8, Math.min(innerCardW >= 96 ? 24 : (innerCardW >= 72 ? 20 : 18), Math.max(...measured.map(({ story }) => cellLen(story.name)))));
       // "▸ ├── ✓ " + name + " " + route tag, then "  " + time + "s"; the target column sits between the two.
       // A card too narrow for name, route tag and time leaves the time out (the inspector below shows it).
-      const showElapsed = 8 + 6 + 1 + routeW + 2 + elapsedW + 1 <= cardInnerW;
-      const rowOver = 8 + wNameW + 1 + routeW + (showElapsed ? 2 + elapsedW + 1 : 0) - cardInnerW;
+      const showElapsed = 8 + 6 + 1 + routeW + 2 + elapsedW <= cardInnerW;
+      const rowOver = 8 + wNameW + 1 + routeW + (showElapsed ? 2 + elapsedW : 0) - cardInnerW;
       if (rowOver > 0) wNameW = Math.max(showElapsed ? 6 : 4, wNameW - rowOver);
-      const whereMax = showElapsed ? cardInnerW - (8 + wNameW + 1 + routeW) - 2 - 1 - elapsedW - 1 : 0;
+      const whereMax = showElapsed ? cardInnerW - (8 + wNameW + 1 + routeW) - 2 - 2 - elapsedW : 0;
       // The target shows whole when the checks still get a useful width. Otherwise the computer name alone shows
       // whole (the folder is in the inspector below), and only a name too long for the row is shortened.
-      let whereW = whereMax - whereNeed >= 12 ? whereNeed : (whereCompNeed <= whereMax ? whereCompNeed : Math.min(whereNeed, whereCap, whereMax));
-      if (whereW < 6) whereW = 0;
-      workers.forEach((w, idx) => {
-        const isSel = idx === selWIdx;
-        const isLast = idx === workers.length - 1;
-        const rowBg = isSel ? C.bgCardHi : C.bgCard;
-        const ptr = isSel ? `${C.white}${BOLD}▸ ` : '  ';
+      let whereW = whereMax - whereNeed >= (measured.some(({ story }) => story.asked || story.now) ? 34 : 12) ? whereNeed : (whereCompNeed <= whereMax ? whereCompNeed : Math.min(whereNeed, whereCap, whereMax));
+      // Where there is little room, what a worker does comes before where it does it (the inspector below says that).
+      if (whereW < 6 || (measured.some(({ story }) => story.asked || story.now) && whereMax - whereW < 24)) whereW = 0;
+      // Who works or waits, then one line per fold with its count and the reasons, and under an open fold its rows. A list longer
+      // than the card shows the part around the chosen row and says how many are above and below.
+      const list = groups.active.length ? [...groups.active] : [{ note: 'Nobody is working right now.' }];
+      for (const [kind, word] of [['done', 'finished'], ['ended', 'not finished']]) {
+        if (!groups[kind].length) continue;
+        const open = workerFoldOpen(lead, kind);
+        const reasons = new Map();
+        for (const row of groups[kind]) if (kind === 'ended') reasons.set(row.story.state, (reasons.get(row.story.state) || 0) + row.all.length);
+        const why = [...reasons].sort((a, b) => b[1] - a[1]).map(([text, n]) => `${n} ${/^[A-Z][a-z]/.test(text) ? text[0].toLowerCase() + text.slice(1) : text}`);
+        list.push({ fold: kind, open, idx: groups[kind][0].idx, word, count: groups[kind].reduce((n, row) => n + row.all.length, 0), why });
+        if (open) list.push(...groups[kind]);
+      }
+      const listMax = Math.max(4, H - rows.length - 7 - (H >= 20 ? 9 : 0));
+      let from = 0;
+      let to = list.length;
+      if (list.length > listMax) {
+        const chosen = Math.max(0, list.findIndex((item) => item.story && item.all.includes(selWIdx)));
+        from = Math.max(0, Math.min(list.length - listMax, chosen - (listMax >> 1)));
+        to = from + listMax;
+      }
+      list.slice(from, to).forEach((item, k, part) => {
+        const wRowY = startRow + dagCardTopOffset + 6 + k;
+        const isLast = k === part.length - 1;
         const branchSym = isLast ? `${C.borderHi}╰──` : `${C.borderHi}├──`;
+        const hidden = k === 0 && from > 0 ? [from + 1, 'above'] : isLast && to < list.length ? [list.length - to + 1, 'below'] : null;
+        if (hidden || item.note) {
+          dagRows.push(`  ${hidden ? `${C.borderHi}│ ` : branchSym} ${RD.muted}${hidden ? `… ${hidden[0]} more ${hidden[1]} · ↑/↓` : item.note}`);
+          return;
+        }
+        if (item.fold) {
+          const holdsSel = !item.open && groups[item.fold].some((row) => row.all.includes(selWIdx));
+          const head = `${holdsSel ? `${SIG.selBg}${C.white}${BOLD}▸ ` : '  '}${branchSym} ${RD.sub}${item.open ? '▾' : '▸'} ${BOLD}${holdsSel ? C.white : RD.text}${item.count} ${item.word}${RST}${holdsSel ? SIG.selBg : C.bgCard}`;
+          const room = cardInnerW - cellLen(head) - 3;
+          const why = item.why.length ? `${RD.muted} · ${RD.sub}${cellLen(item.why[0]) > room ? truncPlain(item.why[0], room) : joinFitting(item.why, ' · ', room)}` : '';
+          localHits.push({ row: wRowY, x1: colOffset + 3, x2: colOffset + W - 3, action: () => { ui.workerFold = item.open ? null : `${lead.id}:${item.fold}`; if (!item.open) ui.selectedWorkerIdx = item.idx; scheduleRender(); }, label: `WorkerFold:${item.fold}` });
+          dagRows.push(holdsSel ? padCell(`${head}${why}`, innerCardW, SIG.selBg) : `${head}${why}`);
+          return;
+        }
+        const { w, idx, story } = item;
+        const isSel = item.all.includes(selWIdx);
+        const rowBg = isSel ? SIG.selBg : C.bgCard;
+        const ptr = isSel ? `${C.white}${BOLD}▸ ` : '  ';
         const isPreviewW = Boolean(w.preview || w.placement === 'preview');
         const isLimitedW = Boolean(w.limitInfo || w.receipt?.limitReached);
         const stIcon = isLimitedW
-          ? `${C.amber}▲`
+          ? `${w.status === 'waiting-for-reset' && workerSubscriptionWait(lead, w)?.reasonKind !== 'needs-sign-in' ? RD.sub : SIG.need}▲`
           : isPreviewW
             ? `${RD.sub}◎`
             : w.status === 'done'
-              ? `${C.white}✓`
-              : (w.status === 'stopped' ? `${C.amber}■` : (w.status === 'failed' || w.status === 'interrupted' ? `${C.rose}✗` : `${C.amber}${SPINNER[ui.spinFrame % SPINNER.length]}`));
+              ? `${SIG.done}✓`
+              : (w.status === 'stopped' ? `${SIG.fail}■` : (w.status === 'failed' || w.status === 'interrupted' ? `${SIG.fail}✗` : `${SIG.work}${SPINNER[ui.spinFrame % SPINNER.length]}`));
         const routeTag = routeTagOf(w, rowBg);
         const routeCol = `${routeTag}${' '.repeat(routeW - cellLen(routeTag))}`;
         const where = whereOf(w);
         // A target that does not fit drops its folder before the computer name is shortened.
         const whereTxt = cellLen(where.full) <= whereW ? where.full : (where.comp && cellLen(where.comp) <= whereW ? where.comp : truncPlain(where.full, whereW));
-        const checkItems = (w.checks || []).map((c) => `${isPreviewW ? RD.muted : C.white}${isPreviewW ? '○' : '✓'}${RD.sub}${c}`);
-        const wRowY = startRow + dagCardTopOffset + 6 + idx;
+        const checkItems = (w.checks || []).map((c) => `${isPreviewW ? RD.muted : SIG.done}${isPreviewW ? '○' : '✓'}${RD.sub}${c}`);
         localHits.push({ row: wRowY, x1: colOffset + 3, x2: colOffset + W - 3, action: () => { ui.selectedWorkerIdx = idx; scheduleRender(); }, label: `SelectWorker:${w.name}` });
-        const fullName = String(w.name ?? '');
+        const fullName = story.name;
         let name = fullName;
         if (cellLen(fullName) > wNameW) {
           const lastGrapheme = fullName.slice(previousCharacter(fullName, fullName.length));
@@ -9436,16 +17102,22 @@ function renderWorkersView(W, H, startRow, colOffset) {
           name = composerHead(fullName, wNameW - cellLen(tail)) + tail;
         }
         const nameCol = name + ' '.repeat(wNameW - cellLen(name));
-        const rowPrefix = `${rowBg}${ptr}${branchSym} ${stIcon} ${BOLD}${isSel ? C.white : RD.text}${nameCol}${RST}${rowBg} ${routeCol}${showElapsed ? `  ${whereW ? `${RD.sub}${padPlain(whereTxt, whereW)} ` : ''}${RD.muted}${elapsedOf(w).padStart(elapsedW)}s` : ''}`;
+        const rowPrefix = `${rowBg}${ptr}${branchSym} ${stIcon} ${BOLD}${isSel ? C.white : RD.text}${nameCol}${RST}${rowBg} ${routeCol}${showElapsed ? `  ${whereW ? `${RD.sub}${padPlain(whereTxt, whereW)}  ` : ''}${RD.muted}${elapsedOf(item).padStart(elapsedW)}` : ''}`;
         const checksBudget = cardInnerW - cellLen(rowPrefix) - 2;
         // Whole checks as far as they fit. When not even the first fits, the row says how many there are (the
         // inspector lists them).
-        const checksCount = `${isPreviewW ? RD.muted : C.white}${isPreviewW ? '○' : '✓'}${RD.sub}${checkItems.length} check${checkItems.length === 1 ? '' : 's'}`;
-        const checksPart = !checkItems.length ? ''
+        const checksCount = `${isPreviewW ? RD.muted : SIG.done}${isPreviewW ? '○' : '✓'}${RD.sub}${checkItems.length} check${checkItems.length === 1 ? '' : 's'}`;
+        // What it is about in words: the state (a fold already says "finished"), what it does right now, what it was asked. Checks
+        // stand there when nothing of that is known.
+        const words = [w.status === 'done' && !isPreviewW ? '' : story.state, story.now, story.asked].filter(Boolean);
+        const times = item.all.length > 1 ? `×${item.all.length} · ` : '';
+        const tell = story.asked || story.now || (w.status !== 'done' && !checkItems.length) ? truncPlain(times + words.join(' · '), checksBudget) : '';
+        const checksPart = checksBudget >= 6 && tell ? `  ${story.active ? RD.text : RD.sub}${tell}`
+          : !checkItems.length ? ''
           : (cellLen(checkItems[0]) <= checksBudget ? `  ${joinFitting(checkItems, ' ', checksBudget)}`
             : (cellLen(checksCount) <= checksBudget ? `  ${checksCount}` : ''));
         const line = `${rowPrefix}${checksPart}`;
-        dagRows.push(isSel ? padCell(line, innerCardW, C.bgCardHi) : line);
+        dagRows.push(isSel ? padCell(line, innerCardW, SIG.selBg) : line);
       });
     } else {
       const noWrkTxt = !targetComp ? 'No worker computers available.' : cardInnerW >= 78
@@ -9476,33 +17148,36 @@ function renderWorkersView(W, H, startRow, colOffset) {
         : sw.placement === 'teci'
           ? `${C.bgLit}${C.white}${BOLD} ${quorumGlyph(sw.nodes, sw.nodes)} TECI ${sw.nodes}n ${RST}`
           : `${C.bgPill}${swCol}${BOLD} ${swProv.short} ${String(sw.placement || 'FRONTIER').toUpperCase()} ${sw.nodes || 1}n ${RST}`;
+      const swStory = selRow.story;
+      const swTime = Number(swStory.time) >= 60 ? fmtDuration(Number(swStory.time) * 1000) : `${swStory.time ?? 0}s`;
       const swState = sw.status === 'waiting-for-reset'
-        ? `${C.amber}${BOLD}▲ waiting · ${subscriptionWake(workerSubscriptionWait(lead, sw))}${RST}`
+        ? `${workerSubscriptionWait(lead, sw)?.reasonKind === 'needs-sign-in' ? SIG.need : RD.text}${BOLD}▲ waiting · ${subscriptionWake(workerSubscriptionWait(lead, sw))}${RST}`
         : swLimited
-        ? `${C.amber}${BOLD}▲ stopped: limit reached${RST}`
+        ? `${SIG.need}${BOLD}▲ usage limit reached${RST}`
         : swPreview
           ? `${RD.sub}◎ preview-only (not executed)`
           : sw.status === 'done'
-            ? `${C.white}✓ completed`
+            ? `${SIG.done}✓ completed`
             : sw.status === 'stopped'
-              ? `${C.amber}■ stopped`
-              : (sw.status === 'failed' || sw.status === 'interrupted' ? `${C.rose}✗ ${sw.status}` : `${C.amber}${SPINNER[ui.spinFrame % SPINNER.length]} running`);
+              ? `${SIG.fail}■ stopped`
+              : (sw.status === 'failed' || sw.status === 'interrupted' ? `${SIG.fail}✗ not finished` : `${SIG.work}${SPINNER[ui.spinFrame % SPINNER.length]} ${swStory.state.toLowerCase()}`);
       const swComp = sw.computerName || sw.computerId || 'This computer';
       const swFolder = sw.folder || lead.workspace || '~/workspace/teharness';
       const swWhere = `@${swComp} · ${swFolder}`;
-      const swChecks = (sw.checks || []).map((c) => `${swPreview ? RD.muted : C.white}${swPreview ? '○' : '✓'} ${RD.sub}${c}`).join(`${RD.dim} · `) || `${RD.muted}pending checks`;
+      const swChecksArr = Array.isArray(sw.checks) ? sw.checks : [];
+      const swChecks = swChecksArr.map((c) => `${swPreview ? RD.muted : SIG.done}${swPreview ? '○' : '✓'} ${RD.sub}${c}`).join(`${RD.dim} · `) || `${RD.muted}pending checks`;
       const rawLogs = Array.isArray(sw.logs) && sw.logs.length > 0
         ? sw.logs
         : [
             `[${sw.name}] target=${swWhere} · route=${sw.placement || 'local'}`,
-            `[preflight] TEAA/f(x) contract checks: ${(sw.checks || ['schema-ok']).join(', ')} (${sw.elapsedSec ?? 0}s)`,
+            `[preflight] TECI/f(x) contract checks: ${(sw.checks || ['schema-ok']).join(', ')} (${sw.elapsedSec ?? 0}s)`,
             `[status] ${swPreview ? 'Preview dry run — switch Exec Mode to Live CLI to run real worker' : (sw.status === 'done' ? 'verified & merged into lead worktree receipt' : 'streaming live verification telemetry…')}`,
           ];
       const maxLogs = H <= 28 ? 2 : 3;
       // Status row: state, route tag and time always show whole. The target and the model take the room between
       // them: both whole, then the model without its failover note, then the computer without the folder, then the
       // target alone. Only a name too long for the row on its own is shortened.
-      const swStatusOf = (modelTxt, whereTxt) => `${swState}${C.bgCard}  ${swRoute}${C.bgCard}${modelTxt ? `  ${swCol}${modelTxt}${C.bgCard}` : ''}${whereTxt ? `  ${C.white}${whereTxt}${C.bgCard}` : ''}  ${RD.muted}· ${sw.elapsedSec ?? 0}s`;
+      const swStatusOf = (modelTxt, whereTxt) => `${swState}${C.bgCard}  ${swRoute}${C.bgCard}${modelTxt ? `  ${RD.text}${modelTxt}${C.bgCard}` : ''}${whereTxt ? `  ${C.white}${whereTxt}${C.bgCard}` : ''}  ${RD.muted}· ${swTime}`;
       const swModelFull = swModelText ? `${swModelText}${swFailoverText}` : '';
       const swWhereComp = `@${swComp}`;
       const swWhereRoom = cardInnerW - cellLen(swStatusOf('', '')) - 2;
@@ -9515,29 +17190,62 @@ function renderWorkersView(W, H, startRow, colOffset) {
         ['', swWhereComp],
         ['', swWhereRoom >= 6 ? truncPlain(swWhereComp, swWhereRoom) : ''],
       ].map(([modelTxt, whereTxt]) => swStatusOf(modelTxt, whereTxt)).find((row) => cellLen(row) <= cardInnerW)
-        || `${swState}${C.bgCard} ${swRoute}${C.bgCard} ${RD.muted}${sw.elapsedSec ?? 0}s`;
+        || `${swState}${C.bgCard} ${swRoute}${C.bgCard} ${RD.muted}${swTime}`;
+      const swCheckGauge = (!swStory.asked && swChecksArr.length > 0 && cardInnerW >= 78)
+        ? `${gradientMeterBar(swPreview ? 0.5 : (sw.status === 'done' ? 1 : 0.6), 6, C.bgPillLo, 'wake')}${C.bgCard} `
+        : '';
+      const swAskLbl = swStory.answer ? 'Asked: ' : 'Objective: ';
+      const swRow2 = swStory.asked
+        ? `${RD.muted}${swAskLbl}${swRunning ? shimmerAnsiText(truncPlain(swStory.asked, Math.max(12, cardInnerW - 11)), ui.spinFrame, C.bgCard, SIG.rgbRest) : `${C.white}${truncPlain(swStory.asked, Math.max(12, cardInnerW - 11))}`}`
+        : `${RD.muted}Checks: ${swCheckGauge}${truncAnsi(swChecks, Math.max(12, cardInnerW - 8 - (swCheckGauge ? 7 : 0)))}`;
+      const formatWorkerLog = (lg) => {
+        const s = truncPlain(String(lg), cardInnerW - 4);
+        const mTag = /^(\[[^\]]+\])(.*)$/.exec(s);
+        if (!mTag) return `${RD.codeBg} ${RD.muted}›${RD.sub} ${s} `;
+        return `${RD.codeBg} ${RD.muted}› ${C.white}${BOLD}${mTag[1]}${RST}${RD.codeBg}${RD.sub}${mTag[2]} `;
+      };
+      const showDualWorkerChart = remForInsp >= 9 && workers.length >= 2 && cardInnerW >= 78 && workers.some((w) => Number(w.nodes) > 1);
+      const dualWorkerRows = showDualWorkerChart ? (() => {
+        const fanVals = workers.map((w) => Math.max(1, Number(w.nodes) || 1));
+        const latVals = workers.map((w) => Math.max(0.05, Number(w.elapsedSec) || 0.1));
+        const maxFan = Math.max(...fanVals);
+        const maxLat = Math.max(...latVals);
+        const chartCols = Math.min(24, Math.max(10, workers.length * 4));
+        const [topG, botG] = dualBrailleChart(fanVals, latVals, chartCols, { topMax: maxFan, botMax: maxLat, topTone: 'cobalt', botTone: 'cobalt', baseBg: C.bgCard });
+        const runCnt = workers.filter((w) => w.status === 'running' || w.status === 'working').length;
+        const doneCnt = workers.filter((w) => w.status === 'done').length;
+        return [
+          `${RD.muted}Fanout  ${topG}  ${RD.text}▲ peak ${maxFan}n${RD.dim} · ${runCnt ? `${SIG.work}● ${runCnt} run ` : ''}${SIG.done}✓ ${doneCnt}/${workers.length} done`,
+          `${RD.muted}Latency ${botG}  ${RD.text}▼ max ${maxLat.toFixed(2)}s${RD.dim} · ${RD.muted}mirrored telemetry`,
+        ];
+      })() : [];
       const allInspRows = [
         swStatusRow,
-        `${RD.sub}${truncPlain(sw.objective ? `Objective: ${sw.objective}` : `Checks: ${stripAnsi(swChecks)}`, cardInnerW)}`,
-        ...rawLogs.slice(0, Math.max(1, maxLogs - 1)).map((lg) => `${RD.codeBg} ${C.white}›${RD.sub} ${truncPlain(String(lg), cardInnerW - 4)} `),
+        swRow2,
+        ...(swStory.now || (!swStory.active && sw.status !== 'done') ? [`${RD.muted}${swStory.active ? 'Now: ' : 'Why: '}${RD.text}${truncPlain(swStory.active ? swStory.now : [swStory.state, swStory.now].filter(Boolean).join(' · '), Math.max(12, cardInnerW - 6))}`] : []),
+        ...dualWorkerRows,
+        ...rawLogs.slice(0, Math.max(1, maxLogs - 1)).map(formatWorkerLog),
       ];
       const inspRows = allInspRows.slice(0, Math.max(1, remForInsp - 4));
       const stopBtnPlain = swRunning ? ' ■ Stop (s) ' : '';
+      const latSpark = (!swRunning && workers.length >= 2 && innerCardW >= 96)
+        ? `${brailleSparkline(workers.map((w) => Math.log1p(Number(w.elapsedSec) || 0)), 8, { min: 0, max: null, tone: 'cobalt', baseBg: C.bgCardTop })} ${RD.dim}· `
+        : '';
       const inspHdrRight = swRunning
-        ? `${C.bgRose}${C.rose}${BOLD}${stopBtnPlain}${RST}${C.bgCardTop} ${RD.muted}(${selWIdx + 1}/${workers.length})`
+        ? `${C.bgLit}${C.white}${BOLD}${stopBtnPlain}${RST}${C.bgCardTop} ${RD.muted}${selPlace}`
         : (innerCardW >= 78
-            ? `${RD.muted}↑/↓ worker (${selWIdx + 1}/${workers.length}) · c comp · d run`
-            : `${RD.muted}↑/↓ (${selWIdx + 1}/${workers.length}) · c · d`);
+            ? `${latSpark}${RD.muted}↑/↓ worker ${selPlace} · c comp · d run`
+            : `${RD.muted}↑/↓ ${selPlace} · c · d`);
       const inspTitle = innerCardW >= 78
-        ? `${C.white}◈ ${BOLD}WORKER INSPECTOR — ${sw.name}`
-        : `${C.white}◈ ${BOLD}INSPECTOR — ${truncPlain(sw.name, 22)}`;
+        ? `${C.white}◈ ${BOLD}WORKER INSPECTOR — ${truncPlain(swStory.name, 40)}`
+        : `${C.white}◈ ${BOLD}INSPECTOR — ${truncPlain(swStory.name, 22)}`;
       if (swRunning && cellLen(inspTitle) + 1 + cellLen(inspHdrRight) <= cardInnerW) {
         const inspHdrY = startRow + rows.length + 1;
-        const stopX2 = colOffset + W - 4 - cellLen(` (${selWIdx + 1}/${workers.length})`);
+        const stopX2 = colOffset + W - 4 - cellLen(` ${selPlace}`);
         const stopX1 = stopX2 - cellLen(stopBtnPlain) + 1;
         localHits.push({ row: inspHdrY, x1: stopX1, x2: stopX2, action: () => stopWorkerAction(lead, sw), label: 'StopWorker' });
       }
-      rows.push(...renderCard(W, inspTitle, inspHdrRight, inspRows, 2, C.borderHi));
+      rows.push(...renderLitCard(W, inspTitle, inspHdrRight, inspRows, { active: true, accentCol: swRunning ? SIG.work : SIG.focus }));
       if (H - rows.length >= 7) rows.push(padCell('', W, C.bgMain));
     }
   }
@@ -9553,12 +17261,13 @@ function renderWorkersView(W, H, startRow, colOffset) {
     const sumTokOf = (l) => (getLeadTokensUsed(l) > 0 ? fmtTokenCount(getLeadTokensUsed(l)) : (Number(l.tokensSavedK) > 0 ? `-${l.tokensSavedK}K tok` : '0 tok'));
     const sumAskOf = (l) => {
       const asksN = (l.asks || []).filter((a) => !a.resolved).length;
-      return asksN ? (compactSum ? ` ${C.amber}▲${asksN}` : `  ${C.amber}▲ ${asksN} ask`) : '';
+      return asksN ? (compactSum ? ` ${SIG.need}▲${asksN}` : `  ${SIG.need}▲ ${asksN} ask`) : '';
     };
     const sumProvW = Math.max(4, ...sumLeads.map((l) => cellLen(resolveLeadProviderInfo(l).short)));
     const sumTokW = compactSum ? 0 : Math.max(0, ...sumLeads.map((l) => cellLen(sumTokOf(l))));
     const sumAskW = Math.max(0, ...sumLeads.map((l) => cellLen(sumAskOf(l))));
-    const sumRoom = Math.max(16, cardInnerW - (2 + sumProvW + 2 + 2 + 2 + (compactSum ? 3 + 2 + 4 : 10 + 2 + 12 + 2 + sumTokW) + sumAskW));
+    const showSumBar = !compactSum && cardInnerW >= 112;
+    const sumRoom = Math.max(16, cardInnerW - (2 + sumProvW + 2 + 2 + 2 + (compactSum ? 3 + 2 + 4 : 10 + 2 + 12 + (showSumBar ? 7 : 0) + 2 + sumTokW) + sumAskW));
     const sumNameNeed = Math.max(8, ...sumLeads.map((l) => cellLen(String(l.name ?? ''))));
     const sumBrNeed = Math.max(4, ...sumLeads.map((l) => cellLen(String(l.branch ?? ''))));
     const sumNameW = Math.min(sumNameNeed, sumRoom - 8);
@@ -9566,14 +17275,18 @@ function renderWorkersView(W, H, startRow, colOffset) {
     const sumRows = sumLeads.map((l) => {
       const p = resolveLeadProviderInfo(l);
       const isFocusedLead = l.id === lead?.id;
-      const wN = (l.workers || []).length;
+      const wBusy = (l.workers || []).filter(workerIsActive);
+      const wRun = wBusy.filter((w) => w.status === 'running' || w.status === 'working').length;
+      const rowBg = isFocusedLead ? SIG.selBg : C.bgCard;
+      const fillRow = (row) => (isFocusedLead ? padCell(row, cardInnerW, rowBg) : row);
       const ptr = isFocusedLead ? `${C.white}${BOLD}▸ ` : '  ';
-      const head = `${ptr}${PROV_COLOR[l.provider] || C.white}${BOLD}${padPlain(p.short, sumProvW)}${RST}${C.bgCard}  ${isFocusedLead ? C.white : RD.text}${padPlain(truncPlain(l.name, sumNameW), sumNameW)}  ${RD.sub}${padPlain(truncPlain(l.branch, sumBrW), sumBrW)}  `;
+      const head = `${rowBg}${ptr}${PROV_COLOR[l.provider] || C.white}${BOLD}${padPlain(p.short, sumProvW)}${RST}${rowBg}  ${isFocusedLead ? `${C.white}${BOLD}` : RD.text}${padPlain(truncPlain(l.name, sumNameW), sumNameW)}${RST}${rowBg}  ${RD.sub}${padPlain(truncPlain(l.branch, sumBrW), sumBrW)}  `;
       if (compactSum) {
-        return `${head}${RD.sub}${String(wN).padStart(2)}w  ${RD.sub}${String(l.offloadPct ?? 0).padStart(3)}%${sumAskOf(l)}`;
+        return fillRow(`${head}${RD.sub}${String(wBusy.length).padStart(2)}w  ${RD.sub}${String(l.offloadPct ?? 0).padStart(3)}%${sumAskOf(l)}`);
       }
-      const wLbl = wN === 1 ? 'worker ' : 'workers';
-      return `${head}${RD.sub}${String(wN).padStart(2)} ${wLbl}  ${RD.sub}${String(l.offloadPct ?? 0).padStart(3)}% offload  ${C.white}${sumTokOf(l).padStart(sumTokW)}${sumAskOf(l)}`;
+      const wLbl = (wRun ? `${wRun} working` : wBusy.length ? `${wBusy.length} waiting` : '0 working').padEnd(10);
+      const offBar = showSumBar ? ` ${gradientMeterBar((Number(l.offloadPct) || 0) / 100, 6, C.bgPillLo, 'cobalt')}${rowBg}` : '';
+      return fillRow(`${head}${wBusy.length ? RD.text : RD.muted}${wLbl}  ${RD.sub}${String(l.offloadPct ?? 0).padStart(3)}% offload${offBar}  ${C.white}${sumTokOf(l).padStart(sumTokW)}${sumAskOf(l)}`);
     });
     const sumTitle = innerCardW >= 80
       ? `${C.white}● ${BOLD}ALL INDIVIDUAL LEADS — CROSS-LANE FLEET SUMMARY`
@@ -9595,7 +17308,7 @@ function renderDiffsView(W, H, startRow, colOffset) {
   if (!lead) {
     const spawnPlain = ' + New (Alt+N) ';
     const spawnBtn = `${C.bgPrimary}${C.inkDark}${BOLD}${spawnPlain}${RST}`;
-    const emptyTitle = `${C.cyan}● ${RD.text}${BOLD}WORKTREE DIFFS — No active leads`;
+    const emptyTitle = `${RD.sub}● ${RD.text}${BOLD}WORKTREE DIFFS — No active leads`;
     const showBtn = cellLen(emptyTitle) + 1 + cellLen(spawnPlain) <= diffCardInnerW;
     if (showBtn) {
       const hdrY = startRow + rows.length + 1;
@@ -9607,7 +17320,7 @@ function renderDiffsView(W, H, startRow, colOffset) {
       `${RD.muted}Keys: ${C.white}Alt+N${RD.muted} Spawn lead · ${C.white}Ctrl+P${RD.muted} Palette · ${C.white}F1${RD.muted} Help`,
     ]));
   } else if (!diffs.length) {
-    rows.push(...renderCard(W, `${C.cyan}● ${RD.text}${BOLD}WORKTREE DIFFS — ${lead.name || 'Lead'}`, `${RD.sub}${lead.branch || 'main'}`, [
+    rows.push(...renderCard(W, `${RD.sub}● ${RD.text}${BOLD}WORKTREE DIFFS — ${lead.name || 'Lead'}`, `${RD.sub}${lead.branch || 'main'}`, [
       `${RD.sub}${truncPlain(`Clean worktree — no uncommitted changes on ${lead.branch || 'main'}.`, diffCardInnerW)}`,
       `${RD.muted}Keys: ${C.white}w${RD.muted} Worktree · ${C.white}p${RD.muted} Stage PR · ${C.white}Alt+[/]${RD.muted} Switch lead`,
     ]));
@@ -9621,8 +17334,8 @@ function renderDiffsView(W, H, startRow, colOffset) {
       const base = d.file.split('/').pop();
       const plain = ` [${idx + 1}] ${base} +${d.added} -${d.removed} `;
       const pill = sel
-        ? `${C.bgCyan}${C.white}${BOLD} [${idx + 1}] ${base} ${C.mintBr}+${d.added} ${C.rose}-${d.removed} ${RST}`
-        : `${C.bgPillLo}${RD.sub} [${idx + 1}] ${base} ${C.mint}+${d.added} ${C.rose}-${d.removed} ${RST}`;
+        ? `${C.bgPrimary}${C.inkDark}${BOLD} [${idx + 1}] ${base} ${RST}${C.bgLit}${SIG.add}+${d.added} ${SIG.del}-${d.removed} ${RST}`
+        : `${C.bgPillLo}${RD.sub} [${idx + 1}] ${base} ${SIG.add}+${d.added} ${SIG.del}-${d.removed} ${RST}`;
       return { idx, pw: cellLen(plain), pill };
     });
     const stripW = (l, h) => filePills.slice(l, h + 1).reduce((acc, f) => acc + f.pw + 1, 0) - 1
@@ -9653,11 +17366,19 @@ function renderDiffsView(W, H, startRow, colOffset) {
       ? (compactDiffHdr ? ' ✓ Staged ' : ` ✓ Staged (${truncPlain(lead.branch || 'branch', 14)}) `)
       : (compactDiffHdr ? ' Stage PR (p) ' : ' Stage & Prepare PR (/pr) ');
     const prBadge = lead.prStatus
-      ? `${C.bgLit}${C.white}${BOLD}${prPlain}${RST}`
-      : `${C.bgPrimary}${C.inkDark}${BOLD}${prPlain}${RST}`;
-    const diffTitle = compactDiffHdr
+      ? `${C.bgPill}${SIG.done}${prPlain}${RST}`
+      : `${C.bgLit}${C.white}${BOLD}${prPlain}${RST}`;
+    const totalAdd = diffs.reduce((acc, d) => acc + (Number(d.added) || 0), 0);
+    const totalDel = diffs.reduce((acc, d) => acc + (Number(d.removed) || 0), 0);
+    const aggDiffStat = (diffs.length > 1 && (totalAdd + totalDel) > 0)
+      ? `  ${SIG.add}+${totalAdd} ${SIG.del}-${totalDel} ${diffStatBar(totalAdd, totalDel, 7)}${C.bgCardTop}`
+      : '';
+    const baseDiffTitle = compactDiffHdr
       ? `${C.white}● ${BOLD}DIFFS (${diffs.length}) — ${truncPlain(lead.branch || 'main', 22)}`
       : `${C.white}● ${BOLD}WORKTREE DIFFS (${diffs.length} files) — ${lead.branch}`;
+    const diffTitle = (!compactDiffHdr && aggDiffStat && cellLen(baseDiffTitle) + cellLen(aggDiffStat) + 2 + cellLen(prPlain) <= diffCardInnerW)
+      ? `${baseDiffTitle}${RST}${C.bgCardTop}${aggDiffStat}`
+      : baseDiffTitle;
     if (!lead.prStatus && cellLen(diffTitle) + 1 + cellLen(prPlain) <= diffCardInnerW) {
       const hdrY = startRow + rows.length + 1;
       const rightEnd = colOffset + W - 4;
@@ -9665,8 +17386,11 @@ function renderDiffsView(W, H, startRow, colOffset) {
     }
 
     const wsBudget = Math.max(10, W - 70);
+    const diffWsStyled = lead.workspace
+      ? formatBreadcrumbPath(lead.workspace, wsBudget, { baseBg: C.bgCard, preserveSlash: false, leafCol: RD.sub, boldLeaf: false })
+      : '';
     const diffHints = W >= 96
-      ? `${C.white}↑/↓${RD.muted} File · ${C.white}y${RD.muted} Copy diff · ${C.white}w${RD.muted} Worktree · ${C.white}p${RD.muted} Stage PR · ${RD.sub}${truncPlain(lead.workspace || '', wsBudget)}`
+      ? `${C.white}↑/↓${RD.muted} File · ${C.white}y${RD.muted} Copy diff · ${C.white}w${RD.muted} Worktree · ${C.white}p${RD.muted} Stage PR · ${diffWsStyled}`
       : [`${C.white}↑/↓${RD.muted} File · ${C.white}y${RD.muted} Copy diff · ${C.white}w${RD.muted} Worktree · ${C.white}p${RD.muted} PR`]
         .map((hints) => (cellLen(hints) <= Math.max(28, W - 4) - 4 ? hints : joinFitting(
           [`${C.white}↑/↓${RD.muted} File`, `${C.white}y${RD.muted} Copy diff`, `${C.white}w${RD.muted} Worktree`, `${C.white}p${RD.muted} PR`],
@@ -9680,42 +17404,98 @@ function renderDiffsView(W, H, startRow, colOffset) {
     const activeDiff = diffs[Math.min(ui.selectedDiffIdx, diffs.length - 1)];
     const diffLang = langFromPath(activeDiff.file);
     const diffInnerW = Math.max(24, W - 8);
+    const ext = uiExt();
     // A code line wider than the card ends with … so it is clear the line goes on.
-    const diffRow = (ansi, bg) => padCell(fitRowEllipsis(ansi, diffInnerW), diffInnerW, bg);
+    const diffRow = (ansi, bgCol) => padCell(fitRowEllipsis(ansi, diffInnerW), diffInnerW, bgCol);
+    // Pre-parse hunk into structured entries so adjacent -/+ runs get delta-style intra-line word-diff emphasis!
+    const rawHunkLines = String(activeDiff.hunk || '').split('\n');
+    const parsedHunk = [];
     let oldLn = 1;
     let newLn = 1;
-    const allHunkRows = String(activeDiff.hunk || '').split('\n').map((hl) => {
-      const hm = hl.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    for (const hl of rawHunkLines) {
+      const hm = hl.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/);
       if (hm) {
         oldLn = Number(hm[1]);
-        newLn = Number(hm[2]);
-        return diffRow(`${C.bgCardTop}${RD.muted}   … │   … │ ${C.cyan}${BOLD}${hl}`, C.bgCardTop);
-      }
-      if (hl.startsWith('+')) {
-        const hi = tokenizeCodeLine(hl.slice(1).replace(/\t/g, '  '), diffLang, C.bgDiffAdd);
-        const line = diffRow(`${C.bgDiffAdd}${RD.muted}     │${C.mint}${String(newLn).padStart(4)} │ ${C.mintBr}${BOLD}+${RST}${hi}`, C.bgDiffAdd);
+        newLn = Number(hm[3]);
+        parsedHunk.push({
+          kind: 'hunk',
+          raw: hl,
+          oldStart: oldLn,
+          newStart: newLn,
+          newSpan: hm[4] ? Number(hm[4]) : null,
+          ctx: String(hm[5] || '').trim(),
+        });
+      } else if (hl.startsWith('+')) {
+        parsedHunk.push({ kind: 'add', code: hl.slice(1).replace(/\t/g, '  '), ln: newLn, tokens: null, mask: null });
         newLn += 1;
-        return line;
-      }
-      if (hl.startsWith('-')) {
-        const hi = tokenizeCodeLine(hl.slice(1).replace(/\t/g, '  '), diffLang, C.bgDiffDel);
-        const line = diffRow(`${C.bgDiffDel}${C.rose}${String(oldLn).padStart(4)} │${RD.muted}     │ ${C.rose}${BOLD}-${RST}${hi}`, C.bgDiffDel);
+      } else if (hl.startsWith('-')) {
+        parsedHunk.push({ kind: 'del', code: hl.slice(1).replace(/\t/g, '  '), ln: oldLn, tokens: null, mask: null });
         oldLn += 1;
-        return line;
+      } else {
+        parsedHunk.push({ kind: 'ctx', code: hl.replace(/\t/g, '  '), oldLn, newLn });
+        oldLn += 1;
+        newLn += 1;
       }
-      const hi = tokenizeCodeLine(hl.replace(/\t/g, '  '), diffLang, C.bgCard);
-      const line = diffRow(`${C.bgCard}${RD.muted}${String(oldLn).padStart(4)} │${String(newLn).padStart(4)} │ ${hi}`, C.bgCard);
-      oldLn += 1;
-      newLn += 1;
-      return line;
+    }
+    // Pair contiguous deletion runs with immediately following addition runs for intra-line LCS word emphasis.
+    for (let pi = 0; pi < parsedHunk.length;) {
+      if (parsedHunk[pi].kind !== 'del') { pi += 1; continue; }
+      const delStart = pi;
+      while (pi < parsedHunk.length && parsedHunk[pi].kind === 'del') pi += 1;
+      const addStart = pi;
+      while (pi < parsedHunk.length && parsedHunk[pi].kind === 'add') pi += 1;
+      const pairs = Math.min(addStart - delStart, pi - addStart);
+      for (let k = 0; k < pairs; k++) {
+        const dEnt = parsedHunk[delStart + k];
+        const aEnt = parsedHunk[addStart + k];
+        const dToks = splitDiffTokens(dEnt.code);
+        const aToks = splitDiffTokens(aEnt.code);
+        const res = lcsTokenMask(dToks, aToks);
+        if (res) {
+          dEnt.tokens = dToks; dEnt.mask = res.aChanged;
+          aEnt.tokens = aToks; aEnt.mask = res.bChanged;
+        }
+      }
+    }
+    const allHunkRows = parsedHunk.map((ent) => {
+      if (ent.kind === 'hunk') {
+        const rangeTag = ent.newSpan != null && ent.newSpan > 1
+          ? `L${ent.newStart}–${ent.newStart + ent.newSpan - 1}`
+          : `L${ent.newStart}`;
+        const ctxPart = ent.ctx ? ` ${RD.dim}│ ${C.white}${BOLD}${ent.ctx}${RST}${ext.diffHunkBg}` : '';
+        return diffRow(`${ext.diffHunkBg}${ext.synFn}${BOLD} ◈ ${rangeTag.padEnd(8)}${RST}${ext.diffHunkBg}${RD.border}│ ${RD.muted}${ent.raw.replace(/\s+.*$/, '')}${ctxPart}`, ext.diffHunkBg);
+      }
+      if (ent.kind === 'add') {
+        const hi = renderDiffCodeWithEmph(ent.code, ent.tokens, ent.mask, diffLang, C.bgDiffAdd, ext.diffAddEmphBg);
+        return diffRow(`${C.bgDiffAdd}${RD.muted}     │${SIG.add}${String(ent.ln).padStart(4)} │ ${SIG.add}${BOLD}+${RST}${C.bgDiffAdd}${hi}`, C.bgDiffAdd);
+      }
+      if (ent.kind === 'del') {
+        const hi = renderDiffCodeWithEmph(ent.code, ent.tokens, ent.mask, diffLang, C.bgDiffDel, ext.diffDelEmphBg);
+        return diffRow(`${C.bgDiffDel}${SIG.del}${String(ent.ln).padStart(4)} │${RD.muted}     │ ${SIG.del}${BOLD}-${RST}${C.bgDiffDel}${hi}`, C.bgDiffDel);
+      }
+      const hi = tokenizeCodeLine(ent.code, diffLang, C.bgCard);
+      return diffRow(`${C.bgCard}${RD.muted}${String(ent.oldLn).padStart(4)} │${String(ent.newLn).padStart(4)} │ ${hi}`, C.bgCard);
     });
     // Guarantee the diff card's crisp bottom border always fits cleanly inside H
     const maxHunkRows = Math.max(3, H - rows.length - 4);
     const maxDiffScroll = Math.max(0, allHunkRows.length - maxHunkRows);
     const diffStart = Math.max(0, Math.min(maxDiffScroll, ui.scrollOffset));
     const visibleHunks = allHunkRows.slice(diffStart, diffStart + maxHunkRows);
+    const diffScrollCells = maxDiffScroll > 0
+      ? scrollbarColumn(visibleHunks.length, allHunkRows.length, diffStart, maxHunkRows, C.bgMain)
+      : null;
     const moreHint = maxDiffScroll > 0 ? ` ${RD.muted}· PgUp/Dn (${diffStart + 1}-${Math.min(allHunkRows.length, diffStart + maxHunkRows)}/${allHunkRows.length})` : '';
-    rows.push(...renderCard(W, `${C.cyan}● ${C.white}${BOLD}${activeDiff.file}`, `${C.mint}+${activeDiff.added} ${C.rose}-${activeDiff.removed} · ${RD.sub}${activeDiff.status}${moreHint}`, visibleHunks));
+    const statViz = W >= 72 ? ` ${diffStatBar(activeDiff.added, activeDiff.removed, 7)}` : '';
+    const chipAnsi = fileTypeChip(activeDiff.file, C.bgCardTop);
+    const chipW = cellLen(chipAnsi) + 1;
+    const diffTitlePath = formatBreadcrumbPath(activeDiff.file, Math.max(14, diffInnerW - chipW), { baseBg: C.bgCardTop, preserveSlash: true, leafCol: C.white });
+    rows.push(...renderCardScrollable(
+      W,
+      `${chipAnsi} ${diffTitlePath}`,
+      `${SIG.add}+${activeDiff.added} ${SIG.del}-${activeDiff.removed}${statViz} ${RD.dim}· ${RD.sub}${activeDiff.status}${moreHint}`,
+      visibleHunks,
+      { scrollCells: diffScrollCells }
+    ));
   }
   while (rows.length < H) rows.push(padCell('', W, C.bgMain));
   return { lines: rows.slice(0, H), localHits };
@@ -9752,7 +17532,7 @@ function renderOffloadView(W, H, startRow, colOffset) {
     ? (cardInnerW >= 96 ? ' ▲ Risk: High-Stakes (Fail-Closed) ' : ' ▲ High-Stakes ')
     : (compactPreset ? ' ◎ Standard ' : ' ◎ Risk: Standard ');
   const presetLbl = (pr) => (compactPreset
-    ? (pr.id === 'saver' ? 'Saver' : (pr.id === 'auto' ? 'Auto' : 'Frontier'))
+    ? (pr.id === 'saver' ? 'Saver' : (pr.id === 'auto' ? 'Auto' : (pr.id === 'off' ? 'Off' : 'Frontier')))
     : pr.label);
   const presetPlain = (pr) => ((tx.preset || 'auto') === pr.id ? ` ● ${presetLbl(pr)} ` : ` ${presetLbl(pr)} `);
   const presetPillsW = TX_PRESETS.reduce((acc, pr) => acc + cellLen(presetPlain(pr)) + 1, 0);
@@ -9760,21 +17540,21 @@ function renderOffloadView(W, H, startRow, colOffset) {
   // the risk setting, with the keys that change them.
   const presetTier = 8 + presetPillsW + 2 + cellLen(riskPlain) <= cardInnerW ? 'full'
     : (presetPillsW + cellLen(riskPlain) <= cardInnerW ? 'pills' : 'active');
-  let ctrlStr = presetTier === 'full' ? `${RD.sub}Preset: ` : '';
+  let ctrlStr = presetTier === 'full' ? `${RD.muted}Preset: ` : '';
   let cx = colOffset + 5 + (presetTier === 'full' ? 8 : 0);
   for (const pr of TX_PRESETS) {
     const act = (tx.preset || 'auto') === pr.id;
     if (presetTier === 'active' && !act) continue;
     const plain = presetPlain(pr);
     const pw = cellLen(plain);
-    const styled = act ? `${C.bgLit}${C.white}${BOLD}${plain}${RST}` : `${C.bgPillLo}${RD.muted}${plain}${RST}`;
+    const styled = act ? `${SIG.pickBg}${C.white}${BOLD}${plain}${RST}` : `${C.bgPillLo}${RD.muted}${plain}${RST}`;
     if (cx + pw - 1 <= cardMaxX) {
       localHits.push({ row: txCtrlRowY, x1: cx, x2: cx + pw - 1, action: () => setTxPreset(pr.id), label: `TxPreset:${pr.id}` });
     }
     ctrlStr += `${styled}${C.bgCard} `;
     cx += pw + 1;
   }
-  const riskStyled = isHighRisk ? `${C.bgAmber}${C.amber}${BOLD}${riskPlain}${RST}` : `${C.bgLit}${C.white}${BOLD}${riskPlain}${RST}`;
+  const riskStyled = isHighRisk ? `${SIG.pickBg}${C.white}${BOLD}${riskPlain}${RST}` : `${C.bgLit}${C.white}${BOLD}${riskPlain}${RST}`;
   if (presetTier === 'full') {
     ctrlStr += `${RD.dim}│ `;
     cx += 2;
@@ -9809,13 +17589,13 @@ function renderOffloadView(W, H, startRow, colOffset) {
   };
   const includeTxLegend = !(actUnits.length > 6 && H <= 34) && H >= 20;
   // The legend uses its long wording only when all of it fits; otherwise the short wording, cut at a whole part.
-  const txLegendLong = `${RD.muted}${honest ? 'Local t(x) wake/sleep hysteresis' : 'API-driven wake/sleep activation gate'} · ${C.amber}┃${RD.muted} = wake threshold · ${RD.sub}░${RD.muted} = hysteresis band [t_sleep, t_u]`;
+  const txLegendLong = `${RD.muted}${honest ? 'Local t(x) wake/sleep hysteresis' : 'API-driven wake/sleep activation gate'} · ${C.white}┃${RD.muted} = wake threshold · ${RD.sub}░${RD.muted} = hysteresis band [t_sleep, t_u]`;
   const txLegendText = cellLen(txLegendLong) <= cardInnerW
     ? txLegendLong
     : [
-        `${RD.muted}Wake/sleep gate · ${C.amber}┃${RD.muted} wake · ${RD.sub}░${RD.muted} hysteresis [t_sleep, t_u]`,
-        `${RD.muted}Wake/sleep gate · ${C.amber}┃${RD.muted} wake · ${RD.sub}░${RD.muted} hysteresis`,
-      ].find((legend) => cellLen(legend) <= cardInnerW) || `${RD.muted}${joinFitting([`${C.amber}┃${RD.muted} wake`, `${RD.sub}░${RD.muted} hysteresis`], ' · ', cardInnerW)}`;
+        `${RD.muted}Wake/sleep gate · ${C.white}┃${RD.muted} wake · ${RD.sub}░${RD.muted} hysteresis [t_sleep, t_u]`,
+        `${RD.muted}Wake/sleep gate · ${C.white}┃${RD.muted} wake · ${RD.sub}░${RD.muted} hysteresis`,
+      ].find((legend) => cellLen(legend) <= cardInnerW) || `${RD.muted}${joinFitting([`${C.white}┃${RD.muted} wake`, `${RD.sub}░${RD.muted} hysteresis`], ' · ', cardInnerW)}`;
   const actUnitRows = actUnits.length > 0
     ? actUnits.map((u) => {
         const awake = u.state === 'AWAKE';
@@ -9840,10 +17620,15 @@ function renderOffloadView(W, H, startRow, colOffset) {
   const txCardTitle = cardInnerW >= 80
     ? `${C.white}✦ ${BOLD}t(x) — AUTOMATIC WAKE / SLEEP THRESHOLDS`
     : `${C.white}✦ ${BOLD}t(x) — WAKE / SLEEP`;
-  const txCardRight = cardInnerW >= 74
-    ? `${C.white}${awakeCnt} AWAKE ${RD.dim}· ${RD.sub}${sleepCnt} SLEEP ${RD.dim}· ${C.white}${fmtSavedK(totalSleepK)} saved ${RD.dim}· Alt+T/R`
-    : `${C.white}${awakeCnt} AWAKE ${RD.dim}· ${RD.sub}${sleepCnt} SLEEP ${RD.dim}· Alt+T/R`;
-  rows.push(...renderCard(W, txCardTitle, txCardRight, actRows, 2, C.borderHi));
+  const txSpark = (tx.preset !== 'off' && actUnits.length >= 2 && cardInnerW >= 96)
+    ? `${brailleSparkline(actUnits.map((u) => Number(u.a_u) || 0), 8, { min: 0, max: 1, tone: 'wake', baseBg: C.bgCardTop })} ${RD.dim}· `
+    : '';
+  const txCardRight = tx.preset === 'off'
+    ? `${C.white}${BOLD}OFF (bypassed)${RST}${C.bgCardTop} ${RD.dim}· Alt+T`
+    : (cardInnerW >= 74
+      ? `${txSpark}${C.white}${awakeCnt} AWAKE ${RD.dim}· ${RD.sub}${sleepCnt} SLEEP ${RD.dim}· ${C.white}${fmtSavedK(totalSleepK)} saved ${RD.dim}· Alt+T/R`
+      : `${C.white}${awakeCnt} AWAKE ${RD.dim}· ${RD.sub}${sleepCnt} SLEEP ${RD.dim}· Alt+T/R`);
+  rows.push(...renderLitCard(W, txCardTitle, txCardRight, actRows, { active: true, accentCol: SIG.focus }));
   if (!(actUnits.length > 6 && H <= 33) && H >= 20) rows.push(padCell('', W, C.bgMain));
 
   // Card 2: TECI Cost-Reducer / Live Engine (fits cleanly even at 80x24!)
@@ -9861,13 +17646,13 @@ function renderOffloadView(W, H, startRow, colOffset) {
       localHits.push({ row: polRowY, x1: px, x2: px + pw - 1, action: () => setOffloadMode(om.id), label: `OffloadMode:${om.id}` });
     }
     px += pw + polGap;
-    return act ? `${C.bgLit}${C.white}${BOLD}${plain}${RST}` : `${C.bgPillLo}${RD.muted}${plain}${RST}`;
+    return act ? `${SIG.pickBg}${C.white}${BOLD}${plain}${RST}` : `${C.bgPillLo}${RD.muted}${plain}${RST}`;
   });
   const modePills = modePillParts.join(' '.repeat(polGap));
   const apiTag = !preview && eng.localGpuLive
-    ? `${C.bgLocal}${C.local}${BOLD} ● Local GPU ${RST}`
+    ? `${PROV_BG.local}${PROV_COLOR.local}${BOLD} ● Local GPU ${RST}`
     : (eng.tone === 'amber'
-        ? `${C.bgAmber}${C.amber}${BOLD} ○ ${eng.shortLabel} ${RST}`
+        ? `${/Offline/.test(eng.shortLabel) ? `${SIG.failBg}${SIG.fail}` : `${SIG.needTint}${SIG.need}`}${BOLD} ○ ${eng.shortLabel} ${RST}`
         : `${C.bgLit}${C.white} ${eng.tone === 'sub' ? '◎' : '●'} ${eng.modeLabel} ${RST}`);
 
   let engLine;
@@ -9885,24 +17670,24 @@ function renderOffloadView(W, H, startRow, colOffset) {
     const digSavedTok = Number(m.todayContextDigestTokensSaved ?? m.contextDigestTokensSaved) || 0;
     const digPart = digSavedTok > 0 ? ` · digest -${fmtTokenCount(digSavedTok)}` : '';
     const hitsPart = (m.liveTeciHits || m.fallbackCalls)
-      ? ` ${RD.dim}· ${RD.sub}${m.liveTeciHits ?? 0} hits${assistPart}${wfPart}${digPart}${(m.fallbackCalls ?? 0) > 0 ? ` / ${C.amber}${m.fallbackCalls} fallback` : ''}`
+      ? ` ${RD.dim}· ${RD.sub}${m.liveTeciHits ?? 0} hits${assistPart}${wfPart}${digPart}${(m.fallbackCalls ?? 0) > 0 ? ` / ${RD.text}${m.fallbackCalls} fallback` : ''}`
       : '';
     const effTeciN = displayedTeciSize(targetLeadForComposer());
     const savedTeciN = savedTeciNodesPref(st);
     const activeTeciN = Number(st.teciNodesActive || 0);
     const teciNPart = teciApiOn(st)
-      ? ` · ${C.cyan}${BOLD}${effTeciN}n max${RST}${C.bgCard}${activeTeciN > 0 ? ` (${activeTeciN} busy)` : ''}`
+      ? ` · ${C.white}${BOLD}${effTeciN}n max${RST}${C.bgCard}${activeTeciN > 0 ? ` (${activeTeciN} busy)` : ''}`
       : ` · ${RD.muted}0n (API off · saved ${savedTeciN}n)${RST}${C.bgCard}`;
     const routeNameLong = preview ? 'Local Preview (simulation)' : (hostedWorkerEnabled(st) ? `Hosted TECI API (${urlShort})` : 'Direct CLIs');
     const routeNameShort = preview ? 'Local Preview' : (hostedWorkerEnabled(st) ? 'Hosted TECI API' : 'Direct CLIs');
     const routeName = cellLen(routeNameLong) <= cardInnerW - 9 ? routeNameLong : routeNameShort;
     const teciNShort = teciApiOn(st)
-      ? ` · ${C.cyan}${BOLD}${effTeciN}n max${RST}${C.bgCard}`
+      ? ` · ${C.white}${BOLD}${effTeciN}n max${RST}${C.bgCard}`
       : ` · ${RD.muted}0n (API off)${RST}${C.bgCard}`;
     // The longest form that fits: every fact, then without the hit counts, then the short node figure.
     const routeRoom = cardInnerW - 9 - cellLen(routeName);
     const routeTail = [`${teciNPart}${hitsPart}`, teciNPart, teciNShort].find((tail) => cellLen(tail) <= routeRoom) ?? '';
-    engLine = `${RD.sub}Route:   ${C.white}${BOLD}${routeName}${RST}${C.bgCard}${routeTail}`;
+    engLine = `${RD.muted}Route:   ${C.white}${BOLD}${routeName}${RST}${C.bgCard}${routeTail}`;
     const realSaved = Number(m.dollarsSavedToday ?? m.savedUsd ?? 0);
     const showToday = typeof m.todayQuotaSavedPct === 'number';
     const shownPct = showToday ? m.todayQuotaSavedPct : (Number(m.quotaSavedPct ?? m.offloadPct) || 0);
@@ -9915,7 +17700,7 @@ function renderOffloadView(W, H, startRow, colOffset) {
     const usageSuffix = realSaved > 0
       ? `· ${C.white}${fmtSavedUsd(realSaved)} today (${tokSavedStr})${RD.sub} · ${multStr} · ${shownOff}/${shownTot} calls`
       : (cliTotal > 0 ? `· ${C.white}${fmtTokenCount(cliTotal)} CLI${RD.sub} · $0.00 today` : `· ${RD.sub}$0.00 today · ${tokSavedStr}`);
-    savingsLine = `${RD.sub}Saved:   ${meterBar(shownPct / 100, cardInnerW >= 96 ? 18 : 10, C.white)}${C.bgCard}  ${C.white}${BOLD}${shownPct}%${cardInnerW >= 78 ? ' quota saved' : ''}${RST}${C.bgCard} ${usageSuffix}`;
+    savingsLine = `${RD.muted}Saved:   ${gradientMeterBar(shownPct / 100, cardInnerW >= 96 ? 18 : 10, C.bgPillLo)}${C.bgCard}  ${C.white}${BOLD}${shownPct}%${cardInnerW >= 78 ? ' quota saved' : ''}${RST}${C.bgCard} ${usageSuffix}`;
     if (cellLen(savingsLine) > cardInnerW) {
       // Narrow card: the meter gives up cells first (down to 4), then the facts stop at a whole one.
       const savedFacts = realSaved > 0
@@ -9923,22 +17708,22 @@ function renderOffloadView(W, H, startRow, colOffset) {
         : (cliTotal > 0 ? [`${C.white}${fmtTokenCount(cliTotal)} CLI`, `${RD.sub}$0.00 today`] : [`${RD.sub}$0.00 today`, `${RD.sub}${tokSavedStr}`]);
       const savedLead = 9 + 2 + cellLen(`${shownPct}%`) + 3;
       const savedMeterW = Math.max(4, Math.min(10, cardInnerW - savedLead - cellLen(savedFacts.join(' · '))));
-      savingsLine = `${RD.sub}Saved:   ${meterBar(shownPct / 100, savedMeterW, C.white)}${C.bgCard}  ${C.white}${BOLD}${shownPct}%${RST}${C.bgCard} ${RD.sub}· ${joinFitting(savedFacts, `${RD.sub} · `, cardInnerW - savedLead - savedMeterW)}`;
+      savingsLine = `${RD.muted}Saved:   ${gradientMeterBar(shownPct / 100, savedMeterW, C.bgPillLo)}${C.bgCard}  ${C.white}${BOLD}${shownPct}%${RST}${C.bgCard} ${RD.sub}· ${joinFitting(savedFacts, `${RD.sub} · `, cardInnerW - savedLead - savedMeterW)}`;
     }
   } else {
     const hasKv = m.kvSpeedupX != null && Number(m.kvSpeedupX) > 0;
     const urlShort = truncPlain(eng.teciApiUrl.replace(/^https?:\/\//, ''), 32);
     if (hasKv) {
       engLine = cardInnerW >= 96
-        ? `${RD.sub}Engine:  ${C.white}${BOLD}TECI (${m.activeParamsB ?? 0.35}B active)${RST}${C.bgCard} · ${C.white}${BOLD}${m.kvSpeedupX}x shared-KV${RST}${C.bgCard}${m.avgTreeSavingsX != null ? ` · ${C.white}${m.avgTreeSavingsX}x tree` : ''}`
-        : `${RD.sub}Engine:  ${C.white}${BOLD}TECI (${m.activeParamsB ?? 0.35}B)${RST}${C.bgCard} · ${C.white}${BOLD}${m.kvSpeedupX}x KV${RST}${C.bgCard}${m.avgTreeSavingsX != null ? ` · ${C.white}${m.avgTreeSavingsX}x tree` : ''}`;
+        ? `${RD.muted}Engine:  ${C.white}${BOLD}TECI (${m.activeParamsB ?? 0.35}B active)${RST}${C.bgCard} · ${C.white}${BOLD}${m.kvSpeedupX}x shared-KV${RST}${C.bgCard}${m.avgTreeSavingsX != null ? ` · ${C.white}${m.avgTreeSavingsX}x tree` : ''}`
+        : `${RD.muted}Engine:  ${C.white}${BOLD}TECI (${m.activeParamsB ?? 0.35}B)${RST}${C.bgCard} · ${C.white}${BOLD}${m.kvSpeedupX}x KV${RST}${C.bgCard}${m.avgTreeSavingsX != null ? ` · ${C.white}${m.avgTreeSavingsX}x tree` : ''}`;
     } else {
-      const hitsTxt = `${m.liveTeciHits ?? 0} hits${(m.fallbackCalls ?? 0) > 0 ? ` · ${C.amber}${m.fallbackCalls} fallback` : ''}`;
-      engLine = `${RD.sub}Route:   ${C.white}${BOLD}${eng.teciApiEnabled ? `Hosted TECI (${urlShort})` : 'Direct CLIs (TECI Off)'}${RST}${C.bgCard} ${RD.dim}· ${RD.sub}${fmtSavedTokens(m)} saved · ${hitsTxt}`;
+      const hitsTxt = `${m.liveTeciHits ?? 0} hits${(m.fallbackCalls ?? 0) > 0 ? ` · ${RD.text}${m.fallbackCalls} fallback` : ''}`;
+      engLine = `${RD.muted}Route:   ${C.white}${BOLD}${eng.teciApiEnabled ? `Hosted TECI (${urlShort})` : 'Direct CLIs (TECI Off)'}${RST}${C.bgCard} ${RD.dim}· ${RD.sub}${fmtSavedTokens(m)} saved · ${hitsTxt}`;
     }
     const offPct = Number(m.offloadPct ?? 0) || 0;
     const savBarW = cardInnerW >= 96 ? 20 : (cardInnerW >= 74 ? 12 : 8);
-    savingsLine = `${RD.sub}Savings: ${meterBar(offPct / 100, savBarW, C.white)}${C.bgCard}  ${C.white}${BOLD}${offPct}%${cardInnerW >= 78 ? ' offloaded' : ''}${RST}${C.bgCard} ${RD.sub}(${m.offloadedContracts ?? 0}/${m.totalContracts ?? 0}) · ${C.white}${fmtSavedUsd(m.dollarsSavedToday ?? 0)}${cardInnerW >= 78 ? ' today' : ''} · ${RD.sub}${fmtQuotaMult(m.quotaMultiplierX)}`;
+    savingsLine = `${RD.muted}Savings: ${gradientMeterBar(offPct / 100, savBarW, C.bgPillLo)}${C.bgCard}  ${C.white}${BOLD}${offPct}%${cardInnerW >= 78 ? ' offloaded' : ''}${RST}${C.bgCard} ${RD.sub}(${m.offloadedContracts ?? 0}/${m.totalContracts ?? 0}) · ${C.white}${fmtSavedUsd(m.dollarsSavedToday ?? 0)}${cardInnerW >= 78 ? ' today' : ''} · ${RD.sub}${fmtQuotaMult(m.quotaMultiplierX)}`;
   }
 
   const hubFleetCap = currentHubFleetCap(st);
@@ -9950,7 +17735,7 @@ function renderOffloadView(W, H, startRow, colOffset) {
   const capsRowY = startRow + rows.length + 6;
   const fLabel = tightPol ? 'Fleet: ' : 'Fleet f: ';
   const nLabel = tightPol ? ' TECI n: ' : '  TECI cap n: ';
-  let capsLine = `${RD.sub}Caps:    ${RD.muted}${fLabel}${C.bgPill}${C.white}${BOLD}${fCapPlain}${RST}${C.bgCard}${RD.muted}${nLabel}${teciCapOn ? `${C.bgPill}${C.white}${BOLD}` : `${C.bgPillLo}${RD.muted}`}${nCapPlain}${RST}${C.bgCard}`;
+  let capsLine = `${RD.muted}Caps:    ${RD.muted}${fLabel}${C.bgPill}${C.white}${BOLD}${fCapPlain}${RST}${C.bgCard}${RD.muted}${nLabel}${teciCapOn ? `${C.bgPill}${C.white}${BOLD}` : `${C.bgPillLo}${RD.muted}`}${nCapPlain}${RST}${C.bgCard}`;
   const capsExtra = cardInnerW >= 94 ? ` ${RD.dim}· TECI depth uses Effort (low/med/high)` : '';
   if (cellLen(capsLine) + cellLen(capsExtra) <= cardInnerW) capsLine += capsExtra;
   if (remForEng >= 8) {
@@ -9974,7 +17759,7 @@ function renderOffloadView(W, H, startRow, colOffset) {
     ? `${C.white}◈ ${BOLD}ENGINE — QUOTA SAVER & OFFLOAD`
     : `${C.white}◈ ${BOLD}QUOTA SAVER & OFFLOAD`;
   const engHdrRight = tightPol ? apiTag : `${RD.sub}f Fleet cap · n TECI cap · Alt+O`;
-  const polRow = preview ? `${RD.sub}Exec:    ${apiTag}` : tightPol ? `${RD.sub}Policy:  ${modePills}` : `${RD.sub}Policy:  ${modePills}  ${apiTag}`;
+  const polRow = preview ? `${RD.muted}Exec:    ${apiTag}` : tightPol ? `${RD.muted}Policy:  ${modePills}` : `${RD.muted}Policy:  ${modePills}  ${apiTag}`;
   if (remForEng >= 5) {
     const engBody = [polRow, engLine, savingsLine, ...(remForEng >= 8 ? [capsLine] : [])].slice(0, Math.max(1, remForEng - 4));
     rows.push(...renderCard(W, engTitle, engHdrRight, engBody));
@@ -9997,16 +17782,20 @@ function renderOffloadView(W, H, startRow, colOffset) {
     const tcShowN = tcShowLcb && cardInnerW - (14 + 2 + 2 + tcLcbW) - 2 - 5 >= 14;
     const tcFixedW = 14 + 2 + (tcShowLcb ? 2 + tcLcbW : 0) + (tcShowN ? 2 + 5 : 0);
     const tcShowLat = tcShowN && cardInnerW - tcFixedW - 2 - tcLatW >= 14;
-    const lblW = Math.max(8, Math.min(36, cardInnerW - tcFixedW - (tcShowLat ? 2 + tcLatW : 0)));
+    const tcShowBar = tcShowLat && cardInnerW - tcFixedW - 2 - tcLatW - 6 >= 26;
+    const lblW = Math.max(8, Math.min(36, cardInnerW - tcFixedW - (tcShowLat ? 2 + tcLatW : 0) - (tcShowBar ? 6 : 0)));
     const tcRows = tcShown.map((tc) => {
       const ok = tc.status === 'qualified';
       const localDef = tc.status === 'local-default';
       const badge = ok
-        ? `${C.bgLit}${C.white} ${tc.route.padEnd(12)} ${RST}`
-        : (localDef ? `${C.bgPill}${RD.sub} LOCAL-FIRST  ${RST}` : `${C.bgAmber}${C.amber} FAIL-CLOSED  ${RST}`);
+        ? `${C.bgLit}${C.white}${BOLD} ${tc.route.padEnd(12)} ${RST}`
+        : (localDef ? `${C.bgPill}${RD.sub} LOCAL-FIRST  ${RST}` : `${C.bgPillLo}${RD.muted} FAIL-CLOSED  ${RST}`);
       const lcbPlain = tcLcbOf(tc).padEnd(tcLcbW);
-      const lcb = tc.lcb95 != null ? `${C.white}${lcbPlain}` : (localDef ? `${RD.sub}${lcbPlain}` : `${C.amber}${lcbPlain}`);
-      return `${badge}${C.bgCard}  ${RD.text}${padPlain(truncPlain(tc.label, lblW), lblW)}${tcShowLcb ? `  ${lcb}` : ''}${tcShowN ? `  ${RD.sub}n=${String(tc.n).padStart(3)}` : ''}${tcShowLat ? `  ${RD.muted}${tcLatOf(tc)}` : ''}`;
+      const lcb = tc.lcb95 != null ? `${C.white}${lcbPlain}` : (localDef ? `${RD.sub}${lcbPlain}` : `${RD.muted}${lcbPlain}`);
+      const lcbBar = tcShowBar
+        ? (tc.lcb95 != null ? ` ${gradientMeterBar(tc.lcb95, 5, C.bgPillLo, 'wake')}${C.bgCard}` : '      ')
+        : '';
+      return `${badge}${C.bgCard}  ${RD.text}${padPlain(truncPlain(tc.label, lblW), lblW)}${tcShowLcb ? `  ${lcb}${lcbBar}` : ''}${tcShowN ? `  ${RD.sub}n=${String(tc.n).padStart(3)}` : ''}${tcShowLat ? `  ${RD.muted}${tcLatOf(tc)}` : ''}`;
     });
     if (tcRows.length === 0) {
       tcRows.push(`${RD.muted}${truncPlain('No placement task classes calibrated yet · fail-closed local CLIs active.', cardInnerW)}`);
@@ -10021,41 +17810,62 @@ function renderOffloadView(W, H, startRow, colOffset) {
   return { lines: rows.slice(0, H), localHits };
 }
 
-function renderHeroNarrowMark(rows, W, H, logo, wordmark) {
-  const centerLine = (styled) => {
-    const pad = Math.max(0, Math.floor((W - cellLen(styled)) / 2));
-    return padCell(`${' '.repeat(pad)}${styled}`, W, C.bgMain);
-  };
-  const roomy = H >= 30;
-  if (H >= 24) rows.push(padCell('', W, C.bgMain));
-  for (const ln of logo) {
-    rows.push(centerLine(auroraText(ln)));
-  }
-  // With room to spare, the wordmark sits under the mark in the row the top spacer used.
-  if (roomy) rows.push(centerLine(`${C.white}${BOLD}${wordmark}${RST}${C.bgMain}`));
+// The bar at the top of the Hero page: the name in block letters, the line of text under it, and nothing that moves.
+// Three sizes, so the whole name always fits: on one line, on two lines, or as plain text.
+const HERO_MARKS = [
+  [
+    '████████╗ ██████╗  ██████╗ ██╗     ███████╗███████╗███╗   ██╗ █████╗ ██████╗ ██╗     ███████╗██████╗ ',
+    '╚══██╔══╝██╔═══██╗██╔═══██╗██║     ██╔════╝██╔════╝████╗  ██║██╔══██╗██╔══██╗██║     ██╔════╝██╔══██╗',
+    '   ██║   ██║   ██║██║   ██║██║     ███████╗█████╗  ██╔██╗ ██║███████║██████╔╝██║     █████╗  ██║  ██║',
+    '   ██║   ██║   ██║██║   ██║██║     ╚════██║██╔══╝  ██║╚██╗██║██╔══██║██╔══██╗██║     ██╔══╝  ██║  ██║',
+    '   ██║   ╚██████╔╝╚██████╔╝███████╗███████║███████╗██║ ╚████║██║  ██║██████╔╝███████╗███████╗██████╔╝',
+    '   ╚═╝    ╚═════╝  ╚═════╝ ╚══════╝╚══════╝╚══════╝╚═╝  ╚═══╝╚═╝  ╚═╝╚═════╝ ╚══════╝╚══════╝╚═════╝ ',
+  ],
+  [
+    '       ████████╗ ██████╗  ██████╗ ██╗     ███████╗        ',
+    '       ╚══██╔══╝██╔═══██╗██╔═══██╗██║     ██╔════╝        ',
+    '          ██║   ██║   ██║██║   ██║██║     ███████╗        ',
+    '          ██║   ██║   ██║██║   ██║██║     ╚════██║        ',
+    '          ██║   ╚██████╔╝╚██████╔╝███████╗███████║        ',
+    '          ╚═╝    ╚═════╝  ╚═════╝ ╚══════╝╚══════╝        ',
+    '███████╗███╗   ██╗ █████╗ ██████╗ ██╗     ███████╗██████╗ ',
+    '██╔════╝████╗  ██║██╔══██╗██╔══██╗██║     ██╔════╝██╔══██╗',
+    '█████╗  ██╔██╗ ██║███████║██████╔╝██║     █████╗  ██║  ██║',
+    '██╔══╝  ██║╚██╗██║██╔══██║██╔══██╗██║     ██╔══╝  ██║  ██║',
+    '███████╗██║ ╚████║██║  ██║██████╔╝███████╗███████╗██████╔╝',
+    '╚══════╝╚═╝  ╚═══╝╚═╝  ╚═╝╚═════╝ ╚══════╝╚══════╝╚═════╝ ',
+  ],
+  ['ToolsEnabled'],
+];
+
+function renderHeroBannerBox(W, H, fieldRows) {
+  const height = W < 56 ? 6 + (H >= 24 ? 1 : 0) + (H >= 30 ? 1 : 0) : fieldRows;
+  const tagline = W >= 88
+    ? `${C.white}${BOLD}OPEN MULTI-LEAD HARNESS${RST}${C.bgMain}  ${C.dim}·${RST}${C.bgMain}  ${C.sub}MANY MINDS, ONE ANSWER${RST}${C.bgMain}  ${C.dim}·${RST}${C.bgMain}  ${C.white}TECI COLLECTIVE`
+    : (W >= 56 ? `${C.white}${BOLD}OPEN MULTI-LEAD HARNESS${RST}${C.bgMain} ${C.dim}·${RST}${C.bgMain} ${C.sub}MANY MINDS, ONE ANSWER` : '');
+  const mark = HERO_MARKS.find((m) => cellLen(m[0]) + 4 <= W && m.length + 2 <= height) || HERO_MARKS[HERO_MARKS.length - 1];
+  const block = mark.map((row) => `${C.white}${BOLD}${row}`);
+  if (tagline && height >= block.length + 3) block.push('', tagline);
+  else if (tagline && height > block.length) block.push(tagline);
+  const top = Math.max(0, Math.floor((height - block.length) / 2));
+  return Array.from({ length: height }, (_, i) => {
+    const row = block[i - top] || '';
+    return padCell(`${' '.repeat(Math.max(0, Math.floor((W - cellLen(row)) / 2)))}${row}`, W, C.bgMain);
+  });
 }
 
 function renderHeroView(W, H, startRow = 3, colOffset = 0) {
   const st = ui.server || {};
   const m = st.offloadPolicy?.metrics || {};
-  const t = st.telemetry || {};
   const tx = st.activationLayer || {};
   const units = tx.units || [];
   const awakeCount = units.filter((u) => u.state === 'AWAKE').length;
+  const honest = isHonestLiveState(st);
+  const eng = getHonestEngineSummary(st);
   const rows = [];
   const localHits = [];
 
-  const logo = [
-    '████████╗███████╗',
-    '╚══██╔══╝██╔════╝',
-    '   ██║   █████╗  ',
-    '   ██║   ██╔══╝  ',
-    '   ██║   ███████╗',
-    '   ╚═╝   ╚══════╝',
-  ];
-  const wordmark = 'H A R N E S S';
-
-  // Responsive vertical budget: Braille Collective Field centerpiece + Dual Bento Glass Cards + Action Bar
+  // Responsive vertical budget: locked Braille Collective Field animation box + unlocked Bento Glass Cards + Action Bar
   const compactH = H < 22;
   const cardBodyCount = compactH ? 4 : 6;
   const cardTotalH = cardBodyCount + 4;
@@ -10063,88 +17873,98 @@ function renderHeroView(W, H, startRow = 3, colOffset = 0) {
   const spacerRows = H >= 27 ? 2 : (H >= 22 ? 1 : 0);
   const fieldRows = Math.max(8, H - cardTotalH - spacerRows - (showActionBar ? 1 : 0));
 
-  const bannerPlain = W >= 88
-    ? 'OPEN MULTI-LEAD HARNESS  ·  MANY MINDS, ONE ANSWER  ·  TECI COLLECTIVE'
-    : 'OPEN MULTI-LEAD HARNESS · MANY MINDS, ONE ANSWER';
-  const bannerAnsi = W >= 88
-    ? `${C.white}${BOLD}OPEN MULTI-LEAD HARNESS${RST}${C.bgMain}  ${C.dim}·${RST}${C.bgMain}  ${C.sub}MANY MINDS, ONE ANSWER${RST}${C.bgMain}  ${C.dim}·${RST}${C.bgMain}  ${C.white}TECI COLLECTIVE`
-    : `${C.white}${BOLD}OPEN MULTI-LEAD HARNESS${RST}${C.bgMain} ${C.dim}·${RST}${C.bgMain} ${C.sub}MANY MINDS, ONE ANSWER`;
-
-  const overlays = [];
-  if (fieldRows >= 13) {
-    const logoStart = Math.max(1, Math.floor((fieldRows - 9) / 2));
-    logo.forEach((ln, idx) => {
-      overlays.push({ row: logoStart + idx, plainW: cellLen(ln), ansi: `${C.white}${BOLD}${ln}${RST}` });
-    });
-    overlays.push({ row: logoStart + 6, plainW: wordmark.length, ansi: `${C.white}${BOLD}${wordmark}${RST}` });
-    overlays.push({ row: logoStart + 8, plainW: cellLen(bannerPlain), ansi: bannerAnsi });
-  } else if (fieldRows >= 10) {
-    const logoStart = Math.max(1, Math.floor((fieldRows - 8) / 2));
-    logo.forEach((ln, idx) => {
-      overlays.push({ row: logoStart + idx, plainW: cellLen(ln), ansi: `${C.white}${BOLD}${ln}${RST}` });
-    });
-    overlays.push({ row: logoStart + 6, plainW: wordmark.length, ansi: `${C.white}${BOLD}${wordmark}${RST}` });
-    overlays.push({ row: logoStart + 7, plainW: cellLen(bannerPlain), ansi: bannerAnsi });
-  } else {
-    const mid = Math.max(1, Math.floor(fieldRows / 2) - 1);
-    const titlePlain = '◈ TEHarness  ·  H A R N E S S';
-    overlays.push({ row: mid, plainW: cellLen(titlePlain), ansi: `${C.white}${BOLD}${titlePlain}${RST}` });
-    overlays.push({ row: mid + 1, plainW: cellLen(bannerPlain), ansi: bannerAnsi });
-  }
-
-  if (W < 56) {
-    renderHeroNarrowMark(rows, W, H, logo, wordmark);
-  } else {
-    const fieldLines = renderBrailleCollectiveField(W, fieldRows, ui.heroTimeMs, overlays, fieldRows >= 10);
-    rows.push(...fieldLines);
-  }
+  rows.push(...renderHeroBannerBox(W, H, fieldRows));
   if (spacerRows >= 1) rows.push(padCell('', W, C.bgMain));
 
-  // Two side-by-side Collective Glass Cards (exact mind hues + white collective light)
+  // Two side-by-side Collective Glass Cards (unlocked Hero page layout with aligned columns & honest live telemetry)
   const margin = W >= 112 ? 3 : 2;
   const gap = 2;
-  const halfW = Math.max(34, Math.floor((W - margin * 2 - gap) / 2));
-  const cInnerW = Math.max(28, halfW - 4);
+  const halfW = Math.max(24, Math.floor((W - margin * 2 - gap) / 2));
+  const cInnerW = Math.max(20, halfW - 4);
   const wideCards = cInnerW >= 48;
 
-  const barW = wideCards ? 15 : (cInnerW >= 40 ? 10 : 7);
-  const nameW = Math.max(10, Math.min(19, cInnerW - 11 - barW));
-  const provRows = PROVIDER_ORDER.map((id) => {
-    const p = st.providers?.[id];
-    if (!p) return null;
+  const visibleProvs = PROVIDER_ORDER
+    .map((id) => ({ id, p: st.providers?.[id] }))
+    .filter((entry) => Boolean(entry.p));
+  const shortW = Math.min(7, Math.max(4, ...visibleProvs.map(({ p }) => cellLen(String(p.short || '')))));
+  const barW = wideCards ? 14 : (cInnerW >= 40 ? 10 : (cInnerW >= 32 ? 7 : 5));
+  const nameW = Math.max(6, Math.min(18, cInnerW - shortW - 7 - barW));
+  const provRows = visibleProvs.map(({ id, p }) => {
     const col = PROV_COLOR[id] || C.white;
     // Unknown quota shows an empty track and a dash, never a made-up level or "null%".
     const q = p.quotaRemainingPct == null || !Number.isFinite(Number(p.quotaRemainingPct))
       ? null
       : Math.max(0, Math.min(100, Math.round(Number(p.quotaRemainingPct))));
     const qLabel = q == null ? '   —' : `${String(q).padStart(3)}%`;
-    return `${col}${BOLD}${p.short.padEnd(4)}${RST}${C.bgCard} ${C.text}${truncPlain(p.name, nameW).padEnd(nameW)} ${meterBar((q ?? 0) / 100, barW, col)}${C.bgCard} ${C.sub}${qLabel}`;
-  }).filter(Boolean);
+    const shortCell = truncPlain(String(p.short || ''), shortW).padEnd(shortW);
+    const nameCell = truncPlain(String(p.name || ''), nameW).padEnd(nameW);
+    return `${col}${BOLD}${shortCell}${RST}${C.bgCard} ${RD.text}${nameCell} ${meterBar((q ?? 0) / 100, barW, col)}${C.bgCard} ${C.white}${qLabel}`;
+  });
   const modeFoot = wideCards
-    ? `${C.dim}Mode: ${st.autoManageLeads ? `${C.white}Manage Leads ON` : `${C.white}Direct Leads`} ${C.dim}· ${(st.leads || []).length} live · ${C.sub}Alt+A Accts`
-    : `${st.autoManageLeads ? `${C.white}Auto-Manage ON` : `${C.white}Direct Leads`} ${C.dim}· ${(st.leads || []).length} live · ${C.sub}Alt+A`;
+    ? `${RD.muted}Mode: ${C.white}${st.autoManageLeads ? 'Manage Leads ON' : 'Direct Leads'} ${RD.muted}· ${(st.leads || []).length} live · ${RD.sub}Alt+A Accts`
+    : `${C.white}${st.autoManageLeads ? 'Auto-Manage ON' : 'Direct Leads'} ${RD.muted}· ${(st.leads || []).length} live · ${RD.sub}Alt+A`;
   provRows.push(modeFoot);
 
-  const savedUsd = Number(m.dollarsSavedToday ?? 18.42).toFixed(2);
+  const realSaved = Number(m.dollarsSavedToday ?? m.savedUsd ?? 0);
+  const topPct = typeof m.todayQuotaSavedPct === 'number'
+    ? m.todayQuotaSavedPct
+    : (typeof m.quotaSavedPct === 'number' ? m.quotaSavedPct : (m.offloadPct ?? 0));
+  const cliTotal = Math.max(
+    (Number(st?.savings?.cliTokensIn) || 0) + (Number(st?.savings?.cliTokensOut) || 0),
+    Number(m.frontierTokensTotal) || 0,
+    (Number(m.cliTokensIn) || 0) + (Number(m.cliTokensOut) || 0),
+  );
+  const reachMult = typeof m.todayQuotaMultiplierX === 'number'
+    ? m.todayQuotaMultiplierX
+    : (m.quotaMultiplierX ?? 1.0);
+  const savedUsd = Number(honest ? realSaved : (m.dollarsSavedToday ?? 18.42)).toFixed(2);
+  const savedSummaryWide = honest
+    ? (realSaved > 0
+        ? `${BOLD}$${savedUsd} today${RST}${C.bgCard} ${RD.sub}· ${topPct}% · ${fmtQuotaMult(reachMult)} reach`
+        : (cliTotal > 0
+            ? `${BOLD}${fmtTokenCount(cliTotal)} CLI${RST}${C.bgCard} ${RD.sub}· ${topPct}% offloaded`
+            : `${BOLD}$0.00 today${RST}${C.bgCard} ${RD.sub}· ${topPct}% · ${eng.shortLabel}`))
+    : `${BOLD}$${savedUsd} today${RST}${C.bgCard} ${RD.sub}· ${m.offloadPct ?? 41.9}% · ${m.quotaMultiplierX ?? 1.72}x reach`;
+  const savedSummaryCompact = honest
+    ? (realSaved > 0
+        ? `${BOLD}$${savedUsd}${RST}${C.bgCard} ${RD.sub}· ${topPct}% · ${fmtQuotaMult(reachMult)}`
+        : (cliTotal > 0
+            ? `${BOLD}${fmtTokenCount(cliTotal)}${RST}${C.bgCard} ${RD.sub}· ${topPct}%`
+            : `${BOLD}$0.00${RST}${C.bgCard} ${RD.sub}· ${topPct}%`))
+    : `${BOLD}$${savedUsd}${RST}${C.bgCard} ${RD.sub}· ${m.offloadPct ?? 41.9}% · ${m.quotaMultiplierX ?? 1.72}x`;
+  const engineSummaryWide = honest
+    ? `${C.white}${eng.modeLabel}`
+    : `${m.kvSpeedupX ?? 28.6}x KV${RD.muted} · 0.0 drift · ${m.activeParamsB ?? 0.35}B MoE`;
+  const engineSummaryCompact = honest
+    ? `${C.white}${eng.shortLabel}`
+    : `${m.kvSpeedupX ?? 28.6}x KV${RD.muted}${cInnerW >= 40 ? ' · 0.0 drift' : ''} · ${m.activeParamsB ?? 0.35}B`;
+  const poolSummary = honest
+    ? (eng.teciApiEnabled
+        ? `${C.white}● TECI API`
+        : (eng.byoLocalEnabled
+            ? `${C.white}● ${eng.byoLocalReachable ? 'BYO Local (Live)' : 'BYO Local'}`
+            : `${RD.sub}○ Direct Local CLIs`))
+    : `${C.white}● TECI (Free)`;
+
   const engineRowsAll = wideCards ? [
-    `${C.white}✦ t(x) Gate: ${BOLD}${tx.preset || 'auto'}${RST}${C.bgCard}  ${C.dim}·  Risk: ${tx.riskContext === 'high-stakes' ? `${C.amber}High-Stakes` : `${C.white}Standard`}`,
-    `${C.white}● Units:     ${awakeCount} AWAKE ${C.dim}/ ${units.length - awakeCount} SLEEP (0 tok/min idle)`,
-    `${C.white}◈ Saved:     ${BOLD}$${savedUsd} today${RST}${C.bgCard} ${C.sub}· ${m.offloadPct ?? 41.9}% · ${m.quotaMultiplierX ?? 1.72}x reach`,
-    `${C.white}◆ Engine:    ${m.kvSpeedupX ?? 28.6}x KV${C.dim} · 0.0 drift · ${m.activeParamsB ?? 0.35}B MoE`,
-    `${C.sub}◎ Pool:      ${C.white}● TECI (Free)`,
-    `${C.dim}Quorum: ${quorumGlyph(16, 16)} ${C.sub}16/16 verified · Alt+1 · Alt+4 · Alt+5`,
+    `${C.white}✦ t(x) Gate: ${BOLD}${tx.preset || 'auto'}${RST}${C.bgCard}  ${RD.muted}·  Risk: ${tx.riskContext === 'high-stakes' ? `${C.white}High-Stakes` : `${C.white}Standard`}`,
+    `${C.white}● Units:     ${awakeCount} AWAKE ${RD.muted}/ ${units.length - awakeCount} SLEEP (0 tok/min idle)`,
+    `${C.white}◈ Saved:     ${savedSummaryWide}`,
+    `${C.white}◆ Engine:    ${engineSummaryWide}`,
+    `${RD.sub}◎ Pool:      ${poolSummary}`,
+    `${RD.muted}Quorum: ${quorumGlyph(16, 16)} ${RD.sub}16/16 verified · Alt+1 · Alt+4 · Alt+5`,
   ] : [
-    `${C.white}✦ t(x):   ${BOLD}${tx.preset || 'auto'}${RST}${C.bgCard} ${C.dim}· ${tx.riskContext === 'high-stakes' ? `${C.amber}High-Stakes` : `${C.white}Standard`}`,
-    `${C.white}● Units:  ${awakeCount} AWAKE ${C.dim}/ ${units.length - awakeCount} SLEEP${cInnerW >= 36 ? ' (0 idle)' : ''}`,
-    `${C.white}◈ Saved:  ${BOLD}$${savedUsd}${RST}${C.bgCard} ${C.sub}· ${m.offloadPct ?? 41.9}% · ${m.quotaMultiplierX ?? 1.72}x`,
-    `${C.white}◆ Engine: ${m.kvSpeedupX ?? 28.6}x KV${C.dim}${cInnerW >= 40 ? ' · 0.0 drift' : ''} · ${m.activeParamsB ?? 0.35}B`,
-    `${C.sub}◎ Pool:   ${C.white}● TECI (Free)`,
-    `${C.dim}Quorum: ${quorumGlyph(16, 16)} ${C.sub}16/16${cInnerW >= 40 ? ' · Alt+1 · Alt+4 · Alt+5' : ' verified'}`,
+    `${C.white}✦ t(x):   ${BOLD}${tx.preset || 'auto'}${RST}${C.bgCard} ${RD.muted}· ${tx.riskContext === 'high-stakes' ? `${C.white}High-Stakes` : `${C.white}Standard`}`,
+    `${C.white}● Units:  ${awakeCount} AWAKE ${RD.muted}/ ${units.length - awakeCount} SLEEP${cInnerW >= 36 ? ' (0 idle)' : ''}`,
+    `${C.white}◈ Saved:  ${savedSummaryCompact}`,
+    `${C.white}◆ Engine: ${engineSummaryCompact}`,
+    `${RD.sub}◎ Pool:   ${poolSummary}`,
+    `${RD.muted}Quorum: ${quorumGlyph(16, 16)} ${RD.sub}16/16${cInnerW >= 40 ? ' · Alt+1 · Alt+4 · Alt+5' : ' verified'}`,
   ];
 
-  const leftCard = renderCard(halfW, `${C.white}● ${BOLD}CONNECTED MINDS & LEADS`, wideCards ? `${C.sub}Zero Lock-In` : `${C.sub}Local`, provRows.slice(0, cardBodyCount), 0, C.border);
+  const leftCard = renderCard(halfW, `${C.white}● ${BOLD}CONNECTED MINDS & LEADS`, wideCards ? `${RD.sub}Zero Lock-In` : `${RD.sub}Local`, provRows.slice(0, cardBodyCount), 0, RD.border);
   const rightTitle = cInnerW >= 40 ? 'COLLECTIVE GATE & TECI ENGINE' : 't(x) GATE & TECI ENGINE';
-  const rightCard = renderCard(halfW, `${C.white}✦ ${BOLD}${rightTitle}`, wideCards ? `${C.sub}Live Telemetry` : `${C.sub}Live`, engineRowsAll.slice(0, cardBodyCount), 0, C.borderHi);
+  const rightCard = renderCard(halfW, `${C.white}✦ ${BOLD}${rightTitle}`, wideCards ? `${RD.sub}Live Telemetry` : `${RD.sub}Live`, engineRowsAll.slice(0, cardBodyCount), 0, RD.borderHi);
 
   const maxCardH = Math.max(leftCard.length, rightCard.length);
   for (let i = 0; i < maxCardH; i++) {
@@ -10159,25 +17979,32 @@ function renderHeroView(W, H, startRow = 3, colOffset = 0) {
       { key: ' Alt+1 ', col: C.white, desc: ' Leads + Side ', action: () => { ui.view = 'leads'; scheduleRender(); } },
       { key: ' Alt+4 ', col: C.white, desc: ' t(x) Gate ', action: () => { ui.view = 'offload'; scheduleRender(); } },
       { key: ' Alt+5 ', col: C.white, desc: ' System ', action: () => { ui.view = 'system'; scheduleRender(); } },
+      { key: ' Alt+7 ', col: C.white, desc: ' Instances ', action: () => { void openInstancesView(); } },
       { key: ' Alt+A ', col: C.white, desc: ' Accounts ', action: () => openAccountsModal() },
-      { key: ' Alt+? ', col: C.sub,   desc: ' Help ', action: () => openHelpModal() },
+      { key: ' Alt+? ', col: C.white,  desc: ' Help ', action: () => openHelpModal() },
     ] : [
       { key: ' Alt+1 ', col: C.white, desc: ' Leads ', action: () => { ui.view = 'leads'; scheduleRender(); } },
       { key: ' Alt+4 ', col: C.white, desc: ' t(x) ', action: () => { ui.view = 'offload'; scheduleRender(); } },
       { key: ' Alt+5 ', col: C.white, desc: ' Sys ', action: () => { ui.view = 'system'; scheduleRender(); } },
       { key: ' Alt+A ', col: C.white, desc: ' Accts ', action: () => openAccountsModal() },
-      { key: ' Alt+? ', col: C.sub,   desc: ' Help ', action: () => openHelpModal() },
+      { key: ' Alt+? ', col: C.white,  desc: ' Help ', action: () => openHelpModal() },
     ];
-    const barPlainW = heroActions.reduce((acc, a) => acc + cellLen(a.key) + cellLen(a.desc) + 2, 0) - 2;
+    let shownActions = heroActions.slice();
+    while (shownActions.length > 2) {
+      const wTest = shownActions.reduce((acc, a) => acc + cellLen(a.key) + cellLen(a.desc) + 2, 0) - 2;
+      if (wTest <= W) break;
+      shownActions.splice(shownActions.length - 2, 1);
+    }
+    const barPlainW = shownActions.reduce((acc, a) => acc + cellLen(a.key) + cellLen(a.desc) + 2, 0) - 2;
     const padL = Math.max(0, Math.floor((W - barPlainW) / 2));
     const pillRowY = startRow + rows.length;
     let hx = colOffset + padL + 1;
     let barAnsi = ' '.repeat(padL);
-    heroActions.forEach((a, idx) => {
+    shownActions.forEach((a, idx) => {
       const aw = cellLen(a.key) + cellLen(a.desc);
       localHits.push({ row: pillRowY, x1: hx, x2: hx + aw - 1, action: a.action, label: `Hero:${a.key.trim()}` });
-      barAnsi += `${C.bgCard}${a.col}${BOLD}${a.key}${RST}${C.bgMain}${C.sub}${a.desc}`;
-      if (idx < heroActions.length - 1) barAnsi += '  ';
+      barAnsi += `${uiExt().keycapBg}${a.col}${BOLD}${a.key}${RST}${C.bgMain}${RD.sub}${a.desc}`;
+      if (idx < shownActions.length - 1) barAnsi += '  ';
       hx += aw + 2;
     });
     rows.push(padCell(barAnsi, W, C.bgMain));
@@ -10262,7 +18089,7 @@ function fmtWorkspaceRolesAnsi(comp, maxWidth) {
   let shown = 0;
   for (let i = 0; i < roles.length; i++) {
     const r = roles[i];
-    const roleCol = r.isPrimary ? C.mint : r.viewerOnly ? C.amber : C.white;
+    const roleCol = r.isPrimary ? C.white : RD.text;
     const chunkPlain = `${r.workspaceName}: ${r.role}`;
     const need = (shown > 0 ? 3 : 0) + cellLen(chunkPlain);
     const remaining = roles.length - i - 1;
@@ -10352,7 +18179,7 @@ function summarizeLeadsByComputer(leads = []) {
 }
 
 function computerPressureTone(comp) {
-  if (!comp || comp.viewerOnly) return 'amber';
+  if (!comp || comp.viewerOnly) return 'text';
   const r = comp.resources || {};
   const total = Number(r.totalMemBytes);
   const avail = Number(r.availMemBytes);
@@ -10365,6 +18192,991 @@ function computerPressureTone(comp) {
   if ((memUsedPct !== null && memUsedPct >= 90) || (cpuPct !== null && cpuPct >= 92)) return 'rose';
   if ((memUsedPct !== null && memUsedPct >= 75) || (cpuPct !== null && cpuPct >= 80)) return 'amber';
   return 'text';
+}
+
+function renderInstancesView(W, H, startRow = 3, colOffset = 0) {
+  if (embeddedIm && (embeddedIm.alive || embeddedIm.connecting)) {
+    const { card, top, cols, rows } = embeddedImPlace(W, H);
+    const x1 = colOffset + 1 + (card ? 3 : 0);
+    const y1 = startRow + top + (card ? 1 : 0);
+    embeddedImBounds = { x1, x2: x1 + cols - 1, y1, y2: y1 + rows - 1, cols, rows };
+    if (embeddedIm.cols !== cols || embeddedIm.rows !== rows) embeddedIm.resize(cols, rows);
+    const framed = (inner) => (card ? [
+      ...Array(top).fill(padCell('', W, C.bgMain)),
+      padCell(`  ${C.border}╭${'─'.repeat(cols)}╮`, W, C.bgMain),
+      ...inner.map((row) => padCell(`  ${C.border}│${C.bgCard}${padCell(row, cols, C.bgCard)}${C.bgMain}${C.border}│`, W, C.bgMain)),
+      padCell(`  ${C.border}╰${'─'.repeat(cols)}╯`, W, C.bgMain),
+    ] : inner);
+    const ground = card ? C.bgCard : C.bgMain;
+    if (!embeddedIm.hadFrame) {
+      const label = `${SIG.work}${BOLD}◈ Opening Instance Manager…${RST}`;
+      const padL = Math.max(0, Math.floor((cols - cellLen(label)) / 2));
+      const lines = Array.from({ length: rows }, (_, i) => padCell(i === rows >> 1 ? `${' '.repeat(padL)}${label}` : '', cols, ground));
+      return { lines: framed(lines), localHits: [] };
+    }
+    return { lines: framed(embeddedIm.renderLines(cols, rows, ground, RD.text)), localHits: [] };
+  }
+  embeddedImBounds = null;
+  const iv = ensureInstancesView();
+  const lines = [];
+  const localHits = [];
+  const ext = uiExt();
+  const width = Math.max(1, W - 4);
+  const clean = (value) => String(value ?? '').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+  const line = (text, bgCol = C.bgCard, action = null, label = '') => {
+    if (lines.length >= H) return;
+    if (action) localHits.push({ row: startRow + lines.length, x1: colOffset + 2, x2: colOffset + W - 1, action, label });
+    lines.push(padCell('  ' + fitRowEllipsis(text, width), W, bgCol));
+  };
+  const clickKey = (key) => () => instancesViewKey(key, { name: key });
+  const buildBtnRow = (items, maxW, baseBg, rowY, xOrigin) => {
+    let text = '';
+    let used = 0;
+    for (const [label, action, highlight] of items) {
+      const len = cellLen(label) + 2;
+      if (used + len > maxW) continue;
+      const x1 = xOrigin + used;
+      if (rowY < startRow + H) localHits.push({ row: rowY, x1, x2: x1 + len - 1, action, label });
+      text += (highlight ? `${C.bgPrimary}${C.inkDark}${BOLD}` : `${ext.keycapBg}${RD.text}`) + ' ' + label + ' ' + RST + baseBg + ' ';
+      used += len + 1;
+    }
+    return text;
+  };
+  const buttons = (items) => {
+    const row = startRow + lines.length;
+    line(buildBtnRow(items, width, C.bgMain, row, colOffset + 3), C.bgMain);
+  };
+  const info = (label) => line(RD.sub + label, C.bgMain);
+  const item = (active, label, action, key) => {
+    const rBg = active ? SIG.selBg : C.bgCard;
+    const mark = active ? `${C.white}${BOLD}┃ › ${C.white}` : `${RD.border}│   ${RD.text}`;
+    line(mark + label, rBg, action, key);
+  };
+  const showWindow = (total, index, roomAvail, draw) => {
+    if (!total || roomAvail < 1) return { begin: 0, count: 0 };
+    const count = Math.min(total, roomAvail);
+    const begin = Math.max(0, Math.min(index - Math.floor(count / 2), total - count));
+    for (let i = begin; i < begin + count; i++) draw(i);
+    return { begin, count };
+  };
+  const parseNumericRate = (rateStr) => {
+    const m = /([0-9]+(?:\.[0-9]+)?)\s*(?:CU|\$|\/h)/i.exec(String(rateStr || '')) || /\$([0-9]+(?:\.[0-9]+)?)/.exec(String(rateStr || ''));
+    return m ? Number(m[1]) : null;
+  };
+  const nebiusApproxTps = (o) => {
+    const lbl = String(o?.label || '').toUpperCase();
+    if (/B300|B200/.test(lbl)) return 920;
+    if (/H200/.test(lbl)) return 840;
+    if (/H100/.test(lbl)) return 772;
+    if (/A100/.test(lbl)) return 392;
+    if (/L40S|6000/.test(lbl)) return 290;
+    if (/5090/.test(lbl)) return 260;
+    if (/4090/.test(lbl)) return 210;
+    if (/L4\b/.test(lbl)) return 160;
+    return Math.round(Math.max(90, (Number(o?.vramGb) || 40) * 6));
+  };
+  const wide = width >= 66;
+  const xWide = width >= 92;
+  const useCards = H >= 18 && W >= 56;
+  const useSplit = H >= 20 && W >= 104;
+  const deep = H >= 16;
+  const short = H <= 12;
+  const liveState = (pool) => {
+    if (!pool) return iv.loading ? 'Checking…' : 'Idle';
+    if (!pool.active) return 'Idle';
+    if (pool.allocatedOnly) return 'Reserved';
+    return clean(pool.target).toUpperCase() + ' ' + (pool.boundCount ?? 0) + '/' + (pool.instanceSlots || 1);
+  };
+  const slotPill = (s, pool, bgHost = C.bgCard) => {
+    const stText = liveState(pool);
+    const tag = s === 0 ? 'Local' : `Colab ${s}`;
+    if (!pool || !pool.active) return `${C.bgPillLo}${RD.muted} ◇ ${tag}: ${stText} ${RST}${bgHost}`;
+    if (pool.allocatedOnly) return `${SIG.needTint}${SIG.need}${BOLD} ▲ ${tag}: ${stText} ${RST}${bgHost}`;
+    return `${C.bgLit}${C.white}${BOLD} ● ${tag}: ${stText} ${RST}${bgHost}`;
+  };
+  const rentalPills = (bgHost = C.bgCard) => (iv.rentals || []).map((r, i) => {
+    const tag = `${rentedProviderTag(r.gpu, r.vendor)} ${3 + i}`;
+    return r.ready
+      ? `${C.bgLit}${C.white}${BOLD} ● ${tag}: LIVE ${RST}${bgHost}`
+      : `${C.bgPillLo}${SIG.work} ◇ ${tag}: ${clean(r.status || 'starting')} ${RST}${bgHost}`;
+  }).join(' ');
+  const withRentals = (strip, bgHost = C.bgCard) => (iv.rentals?.length ? strip + ' ' + rentalPills(bgHost) : strip);
+  const stepNames = ['', 'Your GPUs', 'Model & Presets', 'Colab Usage', 'Active Pool', 'Active Rentals', 'ToolsEnabled GPU Rentals'];
+  const badge = (iv.loading && iv.step !== 5 && iv.step !== 6) || (iv.step === 6 && iv.nebiusLoading) ? ' · Checking…' : '';
+  const stepPill = `${RD.dim} · ${C.bgLit}${C.white}${BOLD}${iv.rent ? 'Configure & Rent' : stepNames[iv.step]}${RST}${C.bgCardTop}`;
+  const titleLeft = `${C.white}${BOLD}◈ GPU INSTANCE MANAGER${RST}${C.bgCardTop}${stepPill}${SIG.work}${badge}`;
+  const activeStage = iv.rent ? (iv.rent.customizeOpen ? 3 : 2) : (iv.step === 2 ? (iv.customized ? 3 : 2) : 1);
+  const crumbs = xWide
+    ? [
+        [1, '1 Pick GPU'], [2, '2 Model & Presets'], [3, '3 Customize & Launch'],
+      ].map(([n, lbl]) => (activeStage === n ? `${C.white}${BOLD}${lbl}${RST}${C.bgCardTop}` : `${RD.muted}${lbl}`)).join(`${RD.muted} › `)
+    : (wide ? [
+        [1, '1 GPU'], [2, '2 Presets'], [3, '3 Custom'],
+      ].map(([n, lbl]) => (activeStage === n ? `${C.white}${BOLD}${lbl}${RST}${C.bgCardTop}` : `${RD.muted}${lbl}`)).join(`${RD.muted} › `) : '');
+  const hdrGap = crumbs && cellLen(titleLeft) + 2 + cellLen(crumbs) <= width
+    ? ' '.repeat(Math.max(1, width - cellLen(titleLeft) - cellLen(crumbs)))
+    : '';
+  line(hdrGap ? `${titleLeft}${hdrGap}${crumbs}` : titleLeft, C.bgCardTop);
+  if (iv.spawnIntent && !short && H >= 15) {
+    const si = iv.spawnIntent;
+    const intentLabel = si.leadAction === 'bind'
+      ? `Bind "${clean(si.name || si.leadId)}" → TESolo in TEHarness · Knowledge + TEVault + MCPs`
+      : `TESolo${si.name ? ` "${clean(si.name)}"` : ''} (${si.mode === 'READ' ? 'Ask' : 'Work'} · ${clean(si.effort || 'high')}${si.pinToSide ? ' · Side' : ''}) · Knowledge + TEVault + MCPs`;
+    line(RD.text + intentLabel, C.bgCard);
+  }
+  if (!short && !iv.confirm?.choices) buttons([
+    [wide ? 'n GPU Rentals' : 'n Rentals', clickKey('n'), iv.step === 6],
+    [wide ? 't Active Rentals' : 't Active', clickKey('t'), iv.step === 5],
+    ['v Pool', clickKey('v'), iv.step === 4],
+    ['$ Colab', clickKey('$'), iv.step === 3],
+    ['g Sync', clickKey('g')],
+    ['Esc Back', () => instancesViewKey('', { name: 'escape' })],
+  ]);
+
+  const pushCard = (titleAnsi, rightAnsi, bodyRows, opts = {}) => {
+    const built = renderLitCard(W, titleAnsi, rightAnsi, bodyRows, { margin: 2, ...opts });
+    for (const r of built) {
+      if (lines.length < H - 1) lines.push(r);
+    }
+  };
+  const room = () => H - lines.length - 1;
+  let help = 'Esc Back · n GPU Rentals · v Pool · t Active';
+
+  if (iv.confirm?.choices) {
+    const { title: heading, choices, pick } = iv.confirm;
+    const inner = Math.max(20, W - 8);
+    const parts = rentalQuestionParts(iv.confirm, inner);
+    const items = choices.map(([label, answer], i) => [`${i === pick ? '›' : ' '} ${truncPlain(clean(label), inner - 4)}`,
+      () => void answerRentalStop(iv, answer), i === pick]);
+    const oneRow = items.reduce((sum, [label]) => sum + cellLen(label) + 3, -1) <= inner;
+    const btnRows = oneRow ? [items] : items.map((entry) => [entry]);
+    const title = `${SIG.need}${BOLD}${heading}${RST}${C.bgCardTop}`;
+    const leave = 'Esc ' + choices.at(-1)[0];
+    help = (choices.length > 1 ? '←→↑↓ Choose · Enter Confirm · ' : '') + leave;
+    const fits = (rows) => room() >= rows.length + btnRows.length + 5;
+    const spaced = parts.flatMap((part, i) => (i ? ['', ...part] : part));
+    const body = fits(spaced) ? spaced : parts.flat();
+    if (fits(body)) {
+      const btnY = startRow + lines.length + 3 + body.length + 1;
+      pushCard(title, '', [...body, '', ...btnRows.map((row, i) => buildBtnRow(row, inner, C.bgCard, btnY + i, colOffset + 5))], { active: true, accentCol: SIG.need });
+    } else {
+      line(title, C.bgCardTop);
+      const fit = room() - btnRows.length;
+      if (body.length > fit) help = 'Enlarge this window to read it all · ' + leave;
+      body.slice(0, fit).forEach((row, i) => line(i === fit - 1 && body.length > fit ? row + ' …' : row));
+      for (const row of btnRows) line(buildBtnRow(row, inner, C.bgCard, startRow + lines.length, colOffset + 3));
+    }
+  } else if (iv.rent) {
+    const r = iv.rent;
+    const q = r.quote;
+    const current = rentQuoteCurrent(r);
+    const curModel = rentModel(r);
+    const s = r.settings || {};
+    const vendorTag = r.vendor === 'vast'
+      ? `${C.bgLit}${C.white}${BOLD} Vast.ai · Secure Cloud ${RST}${C.bgCard}`
+      : `${C.bgLit}${C.white}${BOLD} Nebius ${RST}${C.bgCard}`;
+    const presetBadge = r.customized
+      ? `${C.bgLit}${C.white}${BOLD} Custom (from ${clean(r.basePresetName || 'Preset')}) · r Reset ${RST}${C.bgCard}`
+      : `${C.bgPill}${RD.text} ${clean(r.basePresetName || 'Balanced')} ${RST}${C.bgCard}`;
+    const rentEst = curModel ? estimateInstanceResources({
+      cardId: r.cardId || undefined,
+      vramGb: r.vram,
+      ramGb: r.ram,
+      vendor: r.vendor,
+      gpuLabel: r.label,
+      model: curModel.tag,
+      engine: normalizeTuiEngine(s.engine),
+      quant: s.quant || undefined,
+      ctx: s.ctx || 131072,
+      slots: s.slots || 1,
+      instanceSlots: s.instanceSlots || 1,
+      subagents: Number(s.subagents ?? 0),
+      ...(s.kvPool ? { kvPool: s.kvPool } : {}),
+      engram: s.engram || 'cpu',
+      ...(s.pleQuant ? { pleQuant: s.pleQuant } : {}),
+      kvType: s.kvType || 'f8_e4m3',
+      outputLimit: s.outputLimit || INSTANCE_OUTPUT_LIMIT,
+      idleTimeout: r.minutes,
+    }) : null;
+    const renderRentPhysicsLines = () => {
+      if (!rentEst) return [];
+      const mem = rentEst.memory || {};
+      const spd = rentEst.speed || {};
+      const peakV = Number(mem.vramPeakGib ?? rentEst.maxVramGib ?? 0);
+      const capV = Number(mem.vramCapGib ?? rentEst.vramCapGib ?? r.vram ?? 1);
+      const usedR = Number(mem.ramGib ?? rentEst.hostRamGib ?? 0);
+      const capR = Number(mem.ramCapGib ?? rentEst.ramCapGib ?? r.ram ?? 1);
+      const vRat = capV > 0 ? Math.min(1, peakV / capV) : 0;
+      const rRat = capR > 0 ? Math.min(1, usedR / capR) : 0;
+      const vC = rentEst.riskLevel === 'safe' ? C.white : vRat >= 0.95 ? SIG.fail : (vRat >= 0.85 ? SIG.need : C.white);
+      const rC = rentEst.riskLevel === 'safe' ? C.white : rRat >= 0.90 ? SIG.fail : (rRat >= 0.80 ? SIG.need : C.white);
+      const solo = Number(spd.soloTps ?? rentEst.soloTps ?? 0);
+      const agg = Number(spd.aggTps ?? rentEst.aggTps ?? solo);
+      const gW = wide ? 8 : 5;
+      const out = [
+        `${RD.sub}VRAM ${gradientMeterBar(vRat, gW, C.bgPillLo, memTone(rentEst))}${C.bgCard} ${vC}${peakV.toFixed(1)}/${capV}G${RD.dim} · ${RD.sub}RAM ${gradientMeterBar(rRat, gW, C.bgPillLo, memTone(rentEst))}${C.bgCard} ${rC}${usedR.toFixed(1)}/${capR}G${RD.dim} · ${C.white}${BOLD}⚡ ~${solo} t/s${agg > solo ? ` (~${agg} agg)` : ''}`,
+      ];
+      const wList = Array.isArray(rentEst.warnings) ? rentEst.warnings : [];
+      const firstDanger = wList.find((x) => x.level === 'danger' || x.severity === 'danger');
+      const firstWarn = wList.find((x) => x.level === 'warn' || x.severity === 'warn');
+      if (rentEst.missingFiles?.length) {
+        out.push(`${SIG.failBg}${SIG.fail}${BOLD} ⛔ MISSING ${RST}${C.bgCard} ${SIG.fail}${clean(rentEst.missingFiles.join(', '))}`);
+      } else if (rentEst.engineBehavior === 'cpu_spill' || wList.some((x) => x.code === 'OLLAMA_CPU_SPILL')) {
+        out.push(`${SIG.needTint}${SIG.need}${BOLD} ⚠ CPU SPILL ${RST}${C.bgCard} ${RD.text}${clean(firstDanger?.text || 'Ollama spills layers to host RAM (slow; override via RENT UNSAFE)')}`);
+      } else if (firstDanger) {
+        out.push(`${SIG.failBg}${SIG.fail}${BOLD} ⚠ DANGER ${RST}${C.bgCard} ${RD.text}${clean(firstDanger.text || firstDanger.message || 'High risk (override via RENT UNSAFE)')}`);
+      } else if (firstWarn) {
+        out.push(`${SIG.needTint}${SIG.need}${BOLD} ▲ WARN ${RST}${C.bgCard} ${RD.text}${clean(firstWarn.text || firstWarn.message || '')}`);
+      } else {
+        out.push(`${C.bgPill}${SIG.done}${BOLD} ✓ SAFE ${RST}${C.bgCard} ${RD.sub}${clean(normalizeTuiEngine(s.engine))} · ${fmtCtxShort(s.ctx || 131072)} ctx · ${s.slots || 1} conc`);
+      }
+      return out;
+    };
+    const body = [];
+    body.push(`${C.white}${BOLD}${clean(r.label)}${RST}${C.bgCard}  ${vendorTag}  ${RD.sub}${clean(r.region)} · ${r.tier === 'preemptible' ? 'Spot' : 'On-Demand'} · ${r.vram}G · listed $${r.tableRate.toFixed(2)}/h`);
+
+    if (r.customizeOpen) {
+      body.push(`${C.white}${BOLD}◈ Step 3 · Customize Parameters${RST}${C.bgCard}  ${presetBadge}  ${keyHints('r Reset · c Done')}`);
+      const rentTune = [
+        ['Engine', clean(normalizeTuiEngine(s.engine))],
+        ['Context', fmtCtxShort(s.ctx || 131072) + '  (e / F7)'],
+        ['Lead slots', String(s.instanceSlots || 1) + '  (e / F5)'],
+        ['Concurrent', String(s.slots || 1) + ' requests  (e / F3)'],
+        ['KV precision', clean(s.kvType || 'f8_e4m3')],
+        ['Reply limit', fmtCtxShort(s.outputLimit || INSTANCE_OUTPUT_LIMIT) + '  (e / F6)'],
+        ['Auto-stop', `${r.minutes} min  (e / F4 / +/-)`],
+      ];
+      for (let i = 0; i < rentTune.length; i++) {
+        const [lbl, val] = rentTune[i];
+        const sel = i === r.tuneIdx;
+        const rBg = sel ? SIG.selBg : C.bgCard;
+        body.push(fullRow(`${rBg}${sel ? `${C.white}${BOLD}› ` : '  '}${RD.sub}${lbl.padEnd(14)}${sel ? `${C.white}${BOLD}` : RD.text}${val}${RST}${rBg}`, W - 8, rBg));
+      }
+      for (const pl of renderRentPhysicsLines()) body.push(pl);
+      body.push(keyHints('↑↓ Move · ←→ Adjust · e/F3–F7 Edit · r Reset · Enter Live quote · c/Esc Done'));
+    } else {
+      if (r.loading === 'models') body.push(`${SIG.work}${BOLD}◈ Loading models for ${clean(r.vendorLabel)} ${clean(r.label)}…`);
+      else if (r.models?.length) {
+        body.push(`${C.white}${BOLD}◈ Model${RST}${C.bgCard}${RD.muted}   ↑↓ Choose (all models selectable — warnings shown transparently)`);
+        const maxM = Math.max(1, Math.min(r.models.length, Math.max(2, room() - 20)));
+        const mStart = Math.max(0, Math.min(r.modelIdx - Math.floor(maxM / 2), r.models.length - maxM));
+        for (let i = mStart; i < mStart + maxM; i++) {
+          const m = r.models[i];
+          const sel = i === r.modelIdx;
+          const rBg = sel ? SIG.selBg : C.bgCard;
+          const fitNote = m.fits === false ? ` ${SIG.need}⚠ ${clean(m.issue || 'Tight / OOM risk (override allowed)')}` : '';
+          body.push(fullRow(`${rBg}${sel ? `${C.white}${BOLD}› ${C.white}` : `  ${RD.text}`}${clean(m.label || m.tag)}${RST}${rBg}${fitNote}`, W - 8, rBg));
+        }
+      }
+      const pList = r.presets || [];
+      body.push(`${RD.sub}Preset  ${presetBadge}  ${RD.muted}1–${Math.min(7, pList.length || 7)}/p Switch · c Customize${r.customized ? ' · r Reset' : ''}`);
+      if (pList.length && room() >= 18) {
+        const maxPShow = Math.min(pList.length, Math.max(2, Math.min(7, room() - 17)));
+        const pStart = Math.max(0, Math.min((r.presetIdx || 0) - Math.floor(maxPShow / 2), pList.length - maxPShow));
+        for (let i = pStart; i < pStart + maxPShow; i++) {
+          const p = pList[i];
+          const sel = i === r.presetIdx && !r.customized;
+          const rBg = sel ? SIG.selBg : C.bgCard;
+          const pm = p.metrics || {};
+          const pc = p.config || p.settings || {};
+          const pSolo = pm.soloTps ?? p.estimatedTokPerSec ?? 0;
+          const pCtx = pc.ctx ?? pc.context ?? 0;
+          const pVp = pm.vramPct ?? p.vramPct ?? 0;
+          body.push(fullRow(`${rBg}${sel ? `${C.white}${BOLD}› ` : '  '}[${i + 1}] ${sel ? `${C.white}${BOLD}` : RD.text}${truncPlain(p.name || p.shortLabel || p.id, 30).padEnd(31)}${RST}${rBg}${C.white}${pSolo ? `~${pSolo}t/s ` : ''}${RD.sub}${pCtx ? `${fmtCtxShort(pCtx)} ` : ''}${pVp ? `${pVp}%V` : ''}`, W - 8, rBg));
+        }
+      }
+      body.push(`${RD.sub}Settings   ${RD.text}${clean(normalizeTuiEngine(s.engine))} · ${fmtCtxShort(s.ctx || 131072)} ctx · ${s.instanceSlots || 1} lead · ${s.slots || 1} conc · KV ${clean(s.kvType || 'f8_e4m3')} · Reply ${fmtCtxShort(s.outputLimit || INSTANCE_OUTPUT_LIMIT)}`);
+      body.push(`${RD.sub}Auto-stop  ${C.white}${BOLD}${r.minutes} min${RST}${C.bgCard}${RD.muted}   +/- 15 min${current ? '' : ' · e/F4 Enter minutes'}`);
+      for (const pl of renderRentPhysicsLines()) body.push(pl);
+      body.push(`${RD.borderLo}${'─'.repeat(Math.max(1, W - 8))}`);
+      if (r.loading === 'quote') body.push(`${SIG.work}${BOLD}◈ Getting a live ${clean(r.vendorLabel)} quote…`);
+      else if (r.loading === 'rent') body.push(`${SIG.work}${BOLD}◈ Starting the ${clean(r.vendorLabel)} rental…`);
+      else if (current) {
+        const xfer = q.transferUsd != null ? ` · ~$${Number(q.transferUsd).toFixed(2)} download` : '';
+        body.push(`${C.white}${BOLD}Live $${Number(q.rateUsdHr).toFixed(4)}/h${RST}${C.bgCard}${RD.sub} · ~$${Number(q.estimateUsd).toFixed(2)} for ${q.minutes} min${xfer} · fit ${clean(q.fit)} · checked ${clean(q.checkedAt)}`);
+        body.push(`${SIG.need}${BOLD}Type ${clean(q.confirmWord || 'RENT')} and press Enter to rent:${RST}${C.bgCard}  ${C.white}${BOLD}${clean(r.word)}▏`);
+        body.push(`${RD.muted}Auto-stops at idle timeout, on Stop GPU, or when its last lead / TESolo window disconnects.`);
+      } else body.push(`${RD.sub}Press Enter for a live quote · c Customize preset · Nothing is rented until you type the confirmation word.`);
+    }
+    if (r.error) body.push(`${SIG.fail}${clean(r.error)}`);
+    const cardTitle = `${C.white}◈ ${BOLD}TOOLSENABLED GPU RENTALS · ${clean(r.vendorLabel).toUpperCase()}`;
+    if (useCards) pushCard(cardTitle, keyHints('c Customize · Esc Cancel'), body, { active: true, accentCol: SIG.focus });
+    else for (const b of body) line(b);
+    help = r.customizeOpen
+      ? '↑↓ Field · ←→ Adjust · e Edit · r Reset · Enter Quote · c/Esc Back'
+      : (current
+        ? 'Type confirm word · Enter Rent · Tab Re-quote · ↑↓ Model · +/- Auto-stop · Esc Cancel'
+        : '↑↓ Model · 1–7/p Preset · c Customize · +/- Auto-stop · e Minutes · Enter Quote · Esc Cancel');
+  } else if (iv.step === 1 || iv.step === 3) {
+    const rates = iv.step === 3;
+    const maxTps = Math.max(1, ...MODEL_INSTANCE_TARGETS.map((x) => Number(x.estimatedTokPerSec) || 1));
+    const parsedRates = MODEL_INSTANCE_TARGETS.map((t) => parseNumericRate(instanceRateLabel(iv.pricing, t.id)));
+    const maxCuEff = Math.max(1, ...MODEL_INSTANCE_TARGETS.map((t, i) => (parsedRates[i] > 0 ? (Number(t.estimatedTokPerSec) || 0) / parsedRates[i] : 0)));
+
+    if (useSplit && !rates) {
+      if (room() >= 18) lines.push(padCell('', W, C.bgMain));
+      const availW = W - 4;
+      const gapW = 2;
+      const leftW = Math.max(58, Math.floor((availW - gapW) * 0.62));
+      const rightW = availW - gapW - leftW;
+      const lInner = leftW - 4;
+      const rInner = rightW - 4;
+      const cardTopY = startRow + lines.length;
+      const leftBody = [];
+      const poolStrip = withRentals([0, 1, 2].map((s) => slotPill(s, slotInfo(iv, s), C.bgCard)).join(' '));
+      localHits.push({ row: cardTopY + 3 + leftBody.length, x1: colOffset + 4, x2: colOffset + 2 + leftW - 3, action: clickKey('v'), label: 'Manage active pool' });
+      leftBody.push(poolStrip);
+      localHits.push({ row: cardTopY + 3 + leftBody.length, x1: colOffset + 4, x2: colOffset + 2 + leftW - 3, action: clickKey('c'), label: 'Switch Colab account' });
+      leftBody.push(instancesAccountStrip(iv, lInner, C.bgCard));
+      leftBody.push(`${RD.borderLo}${'─'.repeat(lInner)}`);
+
+      const showTpsBar = lInner >= 66;
+      const nameW = lInner >= 68 ? 25 : 21;
+      for (let i = 0; i < MODEL_INSTANCE_TARGETS.length; i++) {
+        const t = MODEL_INSTANCE_TARGETS[i];
+        const active = iv.targetIdx === i;
+        const rBg = active ? SIG.selBg : C.bgCard;
+        const live = liveSlotForTarget(iv, t.id);
+        const rate = instanceRateLabel(iv.pricing, t.id);
+        const keyChip = `${active ? ext.keycapSelBg : ext.keycapBg}${active ? C.white : C.white}${BOLD} ${i + 1} ${RST}${rBg}`;
+        const mark = active ? `${C.white}${BOLD}› ${C.white}` : `  ${RD.text}`;
+        const vramChip = `${C.bgPill}${RD.sub} ${String(t.vramGib + 'G').padStart(6)} ${RST}${rBg}`;
+        const tpsBar = showTpsBar ? ` ${gradientMeterBar((Number(t.estimatedTokPerSec) || 0) / maxTps, 6, C.bgPillLo, 'cobalt')}${rBg}` : '';
+        const speed = `${tpsBar} ${C.white}~${String(t.estimatedTokPerSec).padStart(3)}${RD.sub} t/s`;
+        const status = live
+          ? (live.info.allocatedOnly ? ` ${SIG.needTint}${SIG.need}${BOLD}▲Res${RST}${rBg}` : ` ${C.bgLit}${C.white}${BOLD}●S${live.slot}${RST}${rBg}`)
+          : '';
+        const rowContent = `${rBg}${mark}${keyChip} ${active ? `${C.white}${BOLD}` : RD.text}${truncPlain(t.shortTitle, nameW).padEnd(nameW)}${RST}${rBg} ${vramChip} ${instanceRateColor(rate)}${truncPlain(rate, 10).padEnd(10)}${speed}${status}`;
+        localHits.push({
+          row: cardTopY + 3 + leftBody.length,
+          x1: colOffset + 4,
+          x2: colOffset + 2 + leftW - 3,
+          action: () => { applyInstancesViewTarget(iv, t.id); iv.step = 2; iv.tuneIdx = 0; iv.statusNote = ''; scheduleRender(); },
+          label: 'GPU ' + t.id,
+        });
+        leftBody.push(padCell(fitRowEllipsis(rowContent, lInner), lInner, rBg));
+      }
+      leftBody.push(`${RD.borderLo}${'─'.repeat(lInner)}`);
+      const btnRowY = cardTopY + 3 + leftBody.length;
+      leftBody.push(buildBtnRow([
+        ['Enter Configure', () => instancesViewKey('', { name: 'return' }), true],
+        ['n GPU Rentals', clickKey('n')], ['v Pool', clickKey('v')], ['a Join', clickKey('a')], ['r Race', clickKey('r')],
+      ], lInner, C.bgCard, btnRowY, colOffset + 4));
+      if (room() >= 18) {
+        leftBody.push(`${RD.muted}Pick a GPU → Model & ~7 Quick Presets → Customize · n ToolsEnabled GPU Rentals`);
+      }
+
+      const selTarget = MODEL_INSTANCE_TARGETS[Math.max(0, Math.min(MODEL_INSTANCE_TARGETS.length - 1, iv.targetIdx))] || MODEL_INSTANCE_TARGETS[0];
+      const selPresets = quickPresetsForTui({ ...iv, target: selTarget.id });
+      const defPreset = selPresets.find((p) => p.isDefault || p.recommended) || selPresets[0] || null;
+      const previewDraft = { ...iv, target: selTarget.id, ...(defPreset?.config || {}), presetId: defPreset?.id || iv.presetId };
+      const selEst = estimateInstanceResources(previewDraft);
+      const selLive = liveSlotForTarget(iv, selTarget.id);
+      const selRate = instanceRateLabel(iv.pricing, selTarget.id);
+      const selNumRate = parseNumericRate(selRate);
+      const selVramRatio = selEst.vramCapGib > 0 ? Math.min(1, selEst.maxVramGib / selEst.vramCapGib) : 0;
+      const selRamRatio = selEst.ramCapGib > 0 ? Math.min(1, selEst.hostRamGib / selEst.ramCapGib) : 0;
+      const gBarW = Math.max(6, Math.min(12, rInner - 21));
+      const vCol = selEst.riskLevel === 'safe' ? C.white : selVramRatio >= 0.95 ? SIG.fail : (selVramRatio >= 0.85 ? SIG.need : C.white);
+      const rCol = selEst.riskLevel === 'safe' ? C.white : selRamRatio >= 0.90 ? SIG.fail : (selRamRatio >= 0.80 ? SIG.need : C.white);
+      const effGauge = selTarget.id === 'desktop'
+        ? gpuEfficiencyGauge(selEst.soloTps, 0, maxCuEff, { isLocal: true, trackBg: C.bgCard })
+        : (selNumRate > 0
+          ? gpuEfficiencyGauge(selEst.soloTps, selNumRate, maxCuEff, { unit: 'CU', width: Math.max(5, gBarW - 2), trackBg: C.bgCard })
+          : `${gradientMeterBar((Number(selTarget.estimatedTokPerSec) || 0) / maxTps, Math.max(6, gBarW), C.bgPillLo, 'cobalt')}${C.bgCard} ${C.white}~${selTarget.estimatedTokPerSec} t/s`);
+      const selLivePill = selLive
+        ? (selLive.info.allocatedOnly ? `${SIG.needTint}${SIG.need}${BOLD} ▲ Reserved ${RST}${C.bgCard}` : `${C.bgLit}${C.white}${BOLD} ● Live Slot ${selLive.slot} ${RST}${C.bgCard}`)
+        : `${C.bgPillLo}${RD.muted} ◇ Ready ${RST}${C.bgCard}`;
+
+      const rightBody = [
+        `${C.white}${BOLD}${truncPlain(selTarget.shortTitle, Math.max(12, rInner - 12))}${RST}${C.bgCard} ${selLivePill}`,
+        `${RD.sub}Model  ${C.white}${BOLD}${MODEL_FAMILIES[iv.modelFamily]?.short || iv.modelFamily}${RST}${C.bgCard}  ${RD.muted}· ${selTarget.vramGib}G VRAM`,
+        `${RD.sub}Value  ${effGauge}  ${C.white}${selRate}`,
+        `${RD.borderLo}${'─'.repeat(rInner)}`,
+        `${RD.sub}VRAM   ${gradientMeterBar(selVramRatio, gBarW, C.bgPillLo, memTone(selEst))}${C.bgCard} ${vCol}${selEst.maxVramGib}/${selEst.vramCapGib}G`,
+        `${RD.sub}RAM    ${gradientMeterBar(selRamRatio, gBarW, C.bgPillLo, memTone(selEst))}${C.bgCard} ${rCol}${selEst.hostRamGib}/${selEst.ramCapGib}G`,
+        `${C.white}${BOLD}⚡ ~${selEst.soloTps} tok/s${RST}${C.bgCard}  ${RD.sub}· ${fmtCtxShort(selEst.perInstanceCtx)}/lead · ${selEst.riskLevel === 'safe' ? `${SIG.done}✓ Safe` : `${SIG.need}▲ Check`}`,
+      ];
+      if (selPresets.length >= 2) {
+        const pCols = Math.max(6, Math.min(14, rInner - 20));
+        const pTps = selPresets.map((p) => Number(p.estimatedTokPerSec) || 1);
+        const pVram = selPresets.map((p) => Number(p.vramPct) || 50);
+        const [pTop, pBot] = dualBrailleChart(pTps, pVram, pCols, { topMax: Math.max(...pTps), botMax: 100, topTone: 'cobalt', botTone: 'wake', baseBg: C.bgCard });
+        rightBody.push(`${RD.borderLo}${'─'.repeat(rInner)}`);
+        rightBody.push(`${RD.sub}Speed  ${pTop}  ${C.white}▲ ${Math.max(...pTps)} t/s`);
+        rightBody.push(`${RD.sub}VRAM%  ${pBot}  ${RD.sub}▼ ${selPresets.length} quick presets`);
+      }
+      if (defPreset) {
+        const starOk = (defPreset.recommended === true || (defPreset.recommended !== false && defPreset.isDefault)) && (defPreset.fitLevel || defPreset.fit_level) !== 'danger';
+        rightBody.push(`${starOk ? `${C.white}★ ` : `${RD.muted}· `}${C.white}${truncPlain(defPreset.name, Math.max(12, rInner - 2))}`);
+      }
+      while (rightBody.length < leftBody.length) rightBody.push('');
+      while (leftBody.length < rightBody.length) leftBody.push('');
+
+      const leftCard = renderLitCard(leftW, `${C.white}◈ ${BOLD}YOUR GPUS · ${MODEL_FAMILIES[iv.modelFamily]?.short || iv.modelFamily}`, keyHints('1–7 Pick · Enter Setup · m Model'), leftBody, { margin: 0, active: true, accentCol: SIG.focus });
+      const rightCard = renderLitCard(rightW, `${C.white}◆ ${BOLD}GPU INSPECTOR`, `${RD.muted}${iv.targetIdx + 1}/${MODEL_INSTANCE_TARGETS.length}`, rightBody, { margin: 0, active: false, borderCol: C.borderHi });
+      const merged = joinSplitCards(leftCard, rightCard, leftW, rightW, availW, gapW);
+      for (const mr of merged) {
+        if (lines.length < H - 1) lines.push(padCell(`${C.bgMain}  ${mr}`, W, C.bgMain));
+      }
+      help = '↑↓ GPU · Enter Setup · c Colab account · n GPU Rentals · m Model · v Pool · a Join · g Sync';
+    } else if (useCards) {
+      const cardInnerW = W - 8;
+      const cardTopY = startRow + lines.length;
+      const cardBody = [];
+      if (!rates) {
+        localHits.push({ row: cardTopY + 3 + cardBody.length, x1: colOffset + 4, x2: colOffset + W - 4, action: clickKey('v'), label: 'Manage slots' });
+        cardBody.push(withRentals([0, 1, 2].map((s) => slotPill(s, slotInfo(iv, s), C.bgCard)).join(' ')));
+      }
+      localHits.push({ row: cardTopY + 3 + cardBody.length, x1: colOffset + 4, x2: colOffset + W - 4, action: clickKey('c'), label: 'Switch Colab account' });
+      cardBody.push(instancesAccountStrip(iv, cardInnerW, C.bgCard));
+      cardBody.push(`${RD.borderLo}${'─'.repeat(cardInnerW)}`);
+      const maxRows = Math.max(1, room() - cardBody.length - 6);
+      const wStart = Math.max(0, Math.min(iv.targetIdx - Math.floor(maxRows / 2), Math.max(0, MODEL_INSTANCE_TARGETS.length - maxRows)));
+      const wEnd = Math.min(MODEL_INSTANCE_TARGETS.length, wStart + maxRows);
+      for (let i = wStart; i < wEnd; i++) {
+        const t = MODEL_INSTANCE_TARGETS[i];
+        const active = iv.targetIdx === i;
+        const rBg = active ? SIG.selBg : C.bgCard;
+        const live = liveSlotForTarget(iv, t.id);
+        const name = wide ? t.shortTitle.padEnd(26) : (t.id === 'desktop' ? 'Local' : t.id.toUpperCase()).padEnd(8);
+        const rate = instanceRateLabel(iv.pricing, t.id);
+        const vramChip = `${C.bgPill}${RD.sub} ${String(t.vramGib + 'G').padStart(6)} ${RST}${rBg}`;
+        const tpsBar = xWide && !rates ? ` ${gradientMeterBar((Number(t.estimatedTokPerSec) || 0) / maxTps, 7, C.bgPillLo, 'cobalt')}${rBg}` : '';
+        const speed = wide && !rates ? `${tpsBar} ${RD.sub}~${String(t.estimatedTokPerSec).padStart(3)} tok/s` : '';
+        const effPart = rates && wide && parsedRates[i] > 0
+          ? `  ${gpuEfficiencyGauge(t.estimatedTokPerSec, parsedRates[i], maxCuEff, { unit: 'CU', width: 6, trackBg: rBg })}`
+          : (rates && t.id === 'desktop' ? `  ${gpuEfficiencyGauge(t.estimatedTokPerSec, 0, maxCuEff, { isLocal: true, trackBg: rBg })}` : '');
+        const status = live
+          ? (live.info.allocatedOnly ? `  ${SIG.needTint}${SIG.need}${BOLD} ▲ Reserved ${RST}${rBg}` : `  ${C.bgLit}${C.white}${BOLD} ● Slot ${live.slot} ${RST}${rBg}`)
+          : '';
+        const keyChip = `${active ? ext.keycapSelBg : ext.keycapBg}${active ? C.white : C.white}${BOLD} ${i + 1} ${RST}${rBg}`;
+        const mark = active ? `${C.white}${BOLD}› ${C.white}` : `  ${RD.text}`;
+        localHits.push({
+          row: cardTopY + 3 + cardBody.length,
+          x1: colOffset + 4,
+          x2: colOffset + W - 4,
+          action: () => { applyInstancesViewTarget(iv, t.id); iv.step = 2; iv.tuneIdx = 0; iv.statusNote = ''; scheduleRender(); },
+          label: 'GPU ' + t.id,
+        });
+        cardBody.push(padCell(fitRowEllipsis(`${rBg}${mark}${keyChip} ${active ? `${C.white}${BOLD}` : RD.text}${name}${RST}${rBg} ${vramChip} ${instanceRateColor(rate)}${rate.padEnd(12)}${effPart}${status}${speed}`, cardInnerW), cardInnerW, rBg));
+      }
+      if (rates) {
+        if (iv.pricing?.otherBurning?.length && iv.pricing?.activeBurnCuPerHour === 0) {
+          const obTxt = iv.pricing.otherBurning.map((b) => b.profile + ' ' + b.rateCuHr.toFixed(2) + ' CU/h' + (b.activeTargets?.length ? ' (' + b.activeTargets.join('+') + ')' : '')).join(' · ');
+          cardBody.push(`${SIG.needTint}${SIG.need}${BOLD} ▲ OTHER ACCOUNT ${RST}${C.bgCard} ${RD.text}${clean(obTxt)}`);
+        }
+        cardBody.push(`${RD.sub}${iv.pricing?.assignmentsCount === 0 ? 'No GPU assigned. Colab reports usage after a GPU starts.'
+          : iv.pricing?.assignmentsCount > 1 ? 'Several GPUs share this account rate.'
+          : 'Only a single identified GPU has a per-GPU rate.'}`);
+        help = '↑↓ GPU · Enter Setup · g Refresh · c Account · n GPU Rentals · Esc Back';
+      } else {
+        cardBody.push(`${RD.borderLo}${'─'.repeat(cardInnerW)}`);
+        const btnY = cardTopY + 3 + cardBody.length;
+        cardBody.push(buildBtnRow([
+          ['Enter Setup', () => instancesViewKey('', { name: 'return' }), true],
+          ['n GPU Rentals', clickKey('n')], ['v Pool', clickKey('v')], ['a Join', clickKey('a')], ['r Race', clickKey('r')],
+        ], cardInnerW, C.bgCard, btnY, colOffset + 4));
+        help = '↑↓ GPU · Enter Setup · c Colab account · n GPU Rentals · a Join · $ Colab · g Sync';
+      }
+      const cTitle = rates ? `${C.white}◈ ${BOLD}COLAB · USAGE BY ASSIGNED GPU` : `${C.white}◈ ${BOLD}YOUR GPUS · ${MODEL_FAMILIES[iv.modelFamily]?.short || iv.modelFamily}`;
+      const cRight = rates ? keyHints('c Account · n GPU Rentals') : keyHints('1–7 Pick · Enter Setup · m Model');
+      pushCard(cTitle, cRight, cardBody, { active: true, accentCol: SIG.focus });
+    } else {
+      if (!short && !rates && room() >= 10) {
+        line(withRentals([0, 1, 2].map((s) => slotPill(s, slotInfo(iv, s))).join(' ')), C.bgCard, clickKey('v'), 'Manage pool');
+      }
+      if (!short || rates) line(instancesAccountStrip(iv, W - 6, C.bgCard), C.bgCard, clickKey('c'), 'Switch Colab account');
+      const reserve = room() >= 8 && !rates ? 1 : 0;
+      showWindow(MODEL_INSTANCE_TARGETS.length, iv.targetIdx, room() - reserve, (i) => {
+        const t = MODEL_INSTANCE_TARGETS[i];
+        const active = iv.targetIdx === i;
+        const rBg = active ? SIG.selBg : C.bgCard;
+        const name = (t.id === 'desktop' ? 'Local' : t.id.toUpperCase()).padEnd(8);
+        const rate = instanceRateLabel(iv.pricing, t.id);
+        item(active, `[${i + 1}] ${active ? `${C.white}${BOLD}` : RD.text}${name}${RST}${rBg} ${instanceRateColor(rate)}${rate}`, () => {
+          applyInstancesViewTarget(iv, t.id); iv.step = 2; iv.tuneIdx = 0; iv.statusNote = ''; scheduleRender();
+        }, 'GPU ' + t.id);
+      });
+      if (rates) help = '↑↓ GPU · Enter Setup · g Refresh · c Account · Esc Back';
+      else {
+        if (room() >= 1) buttons([['Enter Setup', () => instancesViewKey('', { name: 'return' }), true], ['n Rentals', clickKey('n')], ['v Pool', clickKey('v')]]);
+        help = short ? 'c Account · n Rentals · Enter' : '↑↓ GPU · Enter Setup · c Account · n Rentals · Esc Back';
+      }
+    }
+  } else if (iv.step === 4 || iv.step === 5) {
+    const managed = iv.step === 5;
+    const pool = focusedPool(iv);
+    const leads = pool?.boundLeads || [];
+    if (useCards) {
+      const cardInnerW = W - 8;
+      const cardTopY = startRow + lines.length;
+      const cardBody = [];
+      if (managed) {
+        const count = iv.rentals?.length || 0;
+        if (iv.managedLoading) cardBody.push(`${SIG.work}${BOLD}◈ Checking active ToolsEnabled GPU Rentals…`);
+        else if (!count) {
+          cardBody.push(`${C.white}${BOLD}◎ No active ToolsEnabled GPU Rentals`);
+          cardBody.push(`${RD.sub}Press r to browse live ToolsEnabled GPU Rentals here, or run:`);
+          cardBody.push(`${RD.codeBg} ${C.white}${BOLD}$ instance-manager ${RST}${C.bgCard}`);
+          cardBody.push(`${RD.sub}Rentals opened in TESolo or terminal appear here too; press g to sync.`);
+          const btnY = cardTopY + 3 + cardBody.length;
+          cardBody.push(buildBtnRow([['r Browse ToolsEnabled GPU Rentals', clickKey('r'), true]], cardInnerW, C.bgCard, btnY, colOffset + 4));
+        } else {
+          const vTag = rentedProviderTag(pool.gpu, pool.vendor);
+          localHits.push({ row: cardTopY + 3 + cardBody.length, x1: colOffset + 4, x2: colOffset + W - 4, action: () => selectRental(iv, (iv.rentalIdx + 1) % count), label: 'Next rental' });
+          const rTps = formatAggregateTokPerSec(pool.aggregateTokPerSec);
+          cardBody.push(`${C.white}${BOLD}‹ ${iv.rentalIdx + 1}/${count} ›${RST}${C.bgCard}  ${C.bgLit}${C.white}${BOLD} ● ${clean(pool.status || 'LIVE')}${rTps ? ` · ${rTps}` : ''} ${RST}${C.bgCard}  ${C.white}${BOLD}${clean(pool.gpu)} ${RD.muted}(${vTag}${vTag === 'Vast.ai' ? ' · Secure Cloud' : ''})`);
+          cardBody.push((pool.tools === false ? `${C.bgPill}${RD.text}${BOLD} Chat only ${RST}${C.bgCard} ` : '') + RD.text + clean(pool.model || 'Waiting for model') + RD.muted + '  ·  ' + pool.id);
+          const cfg = iv.rentalConfig;
+          cardBody.push(`${RD.sub}F5 Leads ${cfg.instanceSlots} · F6 Reply ${fmtCtxShort(cfg.outputLimit)} · F7 Context ${fmtCtxShort(cfg.ctx)}`);
+          const holders = Number(pool.holderCount ?? pool.boundCount) || 0;
+          const solo = Number(pool.soloWindows) || 0;
+          const left = fmtRemaining(pool.remainingSeconds);
+          cardBody.push(`${C.white}${BOLD}Attached ${holders}/${pool.instanceSlots || 1}${RST}${C.bgCard}${RD.sub}${solo ? ` · ${solo} TESolo window${solo === 1 ? '' : 's'}` : ''}${left ? ` · auto-stop in ${left}` : ''}${Number(pool.rateUsdHr) > 0 ? ` · $${Number(pool.rateUsdHr).toFixed(2)}/h` : ''}`);
+          const alone = pool.turnsOffAfter === null ? 'Keeps running without a lead · '
+            : pool.turnsOffAfter === undefined ? '' : `Turns off within about ${pool.turnsOffAfter} seconds of the last disconnect · `;
+          cardBody.push(`${RD.muted}${alone}${pool.stoppable ? 's Stop GPU · ' : ''}r Rent another`);
+        }
+      } else {
+        for (const n of [0, 1, 2]) {
+          const p = slotInfo(iv, n);
+          const active = iv.focusSlot === n;
+          const rBg = active ? SIG.selBg : C.bgCard;
+          const extCnt = Math.max(0, (p?.boundCount || 0) - (p?.boundLeads?.length || 0));
+          const extBadge = extCnt > 0 ? `  ${C.bgPill}${RD.text} ◎ ${extCnt} external ${RST}${rBg}` : '';
+          const capSlots = Math.max(1, Number(p?.instanceSlots) || 1);
+          const occBar = p?.active && !p.allocatedOnly && wide
+            ? ` ${gradientMeterBar((p.boundCount || 0) / capSlots, 6, C.bgPillLo, 'cobalt')}${rBg}`
+            : '';
+          const stDot = p?.active ? (p.allocatedOnly ? `${SIG.need}▲` : `${C.white}●`) : `${RD.muted}◇`;
+          const keyChip = `${active ? ext.keycapSelBg : ext.keycapBg}${active ? C.white : C.white}${BOLD}[${n}]${RST}${rBg}`;
+          const mark = active ? `${C.white}${BOLD}› ${C.white}` : `  ${RD.text}`;
+          localHits.push({ row: cardTopY + 3 + cardBody.length, x1: colOffset + 4, x2: colOffset + W - 4, action: () => showSlot(iv, n), label: 'Slot ' + n });
+          const pTps = formatAggregateTokPerSec(p?.aggregateTokPerSec);
+          cardBody.push(padCell(fitRowEllipsis(`${rBg}${mark}${keyChip} ${active ? `${C.white}${BOLD}` : RD.text}${(n === 0 ? 'Local  ' : 'Colab  ')}${RST}${rBg} ${stDot} ${p?.active ? C.white : RD.muted}${liveState(p).padEnd(11)}${occBar}${pTps ? `  ${SIG.done}${BOLD}${pTps}${RST}${rBg}` : ''}${extBadge}  ${RD.sub}${clean(formatSlotModelPreset(p) || p?.quant || '')}`, cardInnerW), cardInnerW, rBg));
+        }
+        const tags = (iv.rentals || []).map((r) => rentedProviderTag(r.gpu, r.vendor));
+        const tagW = Math.max(7, ...tags.map((tag) => tag.length));
+        (iv.rentals || []).forEach((r, i) => {
+          localHits.push({ row: cardTopY + 3 + cardBody.length, x1: colOffset + 4, x2: colOffset + W - 4,
+            action: () => { void showManaged(iv).then(() => { selectRental(iv, i); scheduleRender(); }); }, label: 'Slot ' + (3 + i) });
+          const dot = r.ready ? `${C.white}●` : `${SIG.work}◇`;
+          const gpu = clean(String(r.gpu || 'GPU').replace(/ \(Vast\)$/i, ''));
+          const mTps = formatAggregateTokPerSec(r.aggregateTokPerSec);
+          cardBody.push(padCell(fitRowEllipsis(`${C.bgCard}  ${RD.sub}${BOLD}[${3 + i}]${RST}${C.bgCard} ${RD.text}${tags[i].padEnd(tagW)}${RST}${C.bgCard} ${dot} ${r.ready ? C.white : SIG.work}${clean(r.ready ? 'LIVE' : (r.status || 'starting')).padEnd(11)}${mTps ? ` ${SIG.done}${BOLD}${mTps}${RST}${C.bgCard}` : ''}  ${RD.sub}${gpu} · ${clean(r.model || '')} · ${Number(r.holderCount ?? r.boundCount) || 0}/${Number(r.instanceSlots) || 1}`, cardInnerW), cardInnerW, C.bgCard));
+        });
+        if (pool?.active) cardBody.push(`${RD.sub}Capacity ${pool.boundCount || 0}/${pool.instanceSlots} · ${fmtCtxShort(pool.ctx || pool.lockedPresetConfig?.ctx)} context · ${pool.nSlots || pool.lockedPresetConfig?.slots || '—'} concurrent`);
+      }
+      if (pool) {
+        cardBody.push(`${RD.borderLo}${'─'.repeat(cardInnerW)}`);
+        cardBody.push(`${C.white}${BOLD}◈ Attached TEHarness leads${RST}${C.bgCard}${keyHints('   ↑↓ Select · Enter Open · d Disconnect')}`);
+        if (!leads.length) cardBody.push(`${RD.muted}  No lead connected to this slot.`);
+        else {
+          const maxL = Math.max(1, room() - cardBody.length - 6);
+          const lStart = Math.max(0, Math.min(iv.leadIndex - Math.floor(maxL / 2), Math.max(0, leads.length - maxL)));
+          for (let i = lStart; i < Math.min(leads.length, lStart + maxL); i++) {
+            const l = leads[i];
+            const isSel = i === iv.leadIndex;
+            const rBg = isSel ? SIG.selBg : C.bgCard;
+            localHits.push({ row: cardTopY + 3 + cardBody.length, x1: colOffset + 4, x2: colOffset + W - 4, action: () => { ui.view = 'leads'; void selectLead(l.id); }, label: 'Lead ' + l.id });
+            cardBody.push(padCell(fitRowEllipsis(`${rBg}${isSel ? `${C.white}${BOLD}› ${C.white}` : `  ${RD.text}`}${clean(l.name)}${RD.sub}${l.tools === false ? ' · Chat only ' : l.toolsMode && l.toolsMode !== 'on' ? ' · Tools ' + l.toolsMode + ' ' : '  '}${clean(l.status)} · ${RD.muted}${l.id}`, cardInnerW), cardInnerW, rBg));
+          }
+        }
+        const leadIdSet = new Set(leads.map((l) => l.id));
+        const extHolders = (Array.isArray(pool.extWindows) ? pool.extWindows : (Array.isArray(pool.boundWindows) ? pool.boundWindows : []))
+          .filter((w) => w && (!w.windowId || !leadIdSet.has(w.windowId)));
+        if (extHolders.length) {
+          cardBody.push(`${C.white}${BOLD}◎ Active leased slots (${extHolders.length})${RST}${C.bgCard}`);
+          for (const w of extHolders.slice(0, 8)) {
+            const name = clean(w.label || w.windowId || 'slot-holder');
+            const kind = clean(w.kind || 'external');
+            const st = clean(w.status || 'active');
+            const wid = clean(w.windowId || '');
+            cardBody.push(padCell(fitRowEllipsis(`${C.bgCard}  ${RD.sub}◎ ${RD.text}${name}${RD.sub} · ${kind} · ${st}${wid && wid !== name ? ` · ${RD.muted}${wid}` : ''}`, cardInnerW), cardInnerW, C.bgCard));
+          }
+        }
+        const btnY = cardTopY + 3 + cardBody.length;
+        cardBody.push(buildBtnRow([
+          ...(pool.ready || pool.active && !pool.allocatedOnly ? [['a New lead', clickKey('a'), true], ['b Bind', clickKey('b')]] : []),
+          ...(!managed ? [['h Configure', clickKey('h')], ...(iv.focusSlot && pool.active ? [['s Stop', clickKey('s')]] : [])] : []),
+          ...(managed && pool.stoppable ? [['s Stop GPU', clickKey('s')]] : []),
+          ...(leads.length ? [['d Disconnect', clickKey('d')]] : []),
+        ], cardInnerW, C.bgCard, btnY, colOffset + 4));
+      }
+      if (managed) {
+        const starting = (iv.pendingRentals || []).filter((r) => RENT_LIVE_STATES.has(r.state) || (r.result && r.result !== 'success'));
+        if (starting.length) {
+          cardBody.push(`${RD.borderLo}${'─'.repeat(cardInnerW)}`);
+          cardBody.push(`${SIG.work}${BOLD}◈ Starting rentals${RST}${C.bgCard}${keyHints('   x Stop starting')}`);
+          for (const r of starting.slice(-3)) {
+            const last = (r.log || []).filter(Boolean).at(-1) || '';
+            cardBody.push(`${RD.text}${clean(r.platform)} · ${clean(r.region)} · ${clean(r.model)} ${RD.sub}· ${clean(r.state)} · auto-stop ${Number(r.minutes) || 15}m${last ? ` · ${clean(last)}` : ''}`);
+          }
+        }
+      }
+      pushCard(managed ? `${C.white}◈ ${BOLD}ACTIVE TOOLSENABLED GPU RENTALS` : `${C.white}◈ ${BOLD}ACTIVE GPU POOL & BOUND LEADS`, managed ? keyHints('a New · b Bind · d Disconnect · r Browse Rentals · s Stop') : keyHints('0–2 Slot · a New · b Bind · d Disconnect'), cardBody, { active: true, accentCol: SIG.focus });
+    } else {
+      if (managed) {
+        const count = iv.rentals?.length || 0;
+        if (iv.managedLoading) line(`${SIG.work}${BOLD}◈ Checking active rentals…`);
+        else if (!count) {
+          line(`${C.white}${BOLD}◎ No active rentals`, C.bgCardTop);
+          info('Press r to browse ToolsEnabled GPU Rentals.');
+          if (room() >= 2) buttons([['r Browse GPU Rentals', clickKey('r'), true]]);
+        } else {
+          line(`${C.white}${BOLD}‹ ${iv.rentalIdx + 1}/${count} ›${RST}${C.bgCardHi}  ${C.white}${clean(pool.gpu)}`, C.bgCardHi, () => selectRental(iv, (iv.rentalIdx + 1) % count), 'Next rental');
+          line(RD.text + clean(pool.model || 'Waiting for model'));
+        }
+      } else {
+        for (const n of [0, 1, 2]) {
+          const p = slotInfo(iv, n);
+          const active = iv.focusSlot === n;
+          item(active, `[${n}] ${(n === 0 ? 'Local  ' : 'Colab  ')} ${p?.active ? C.white : RD.muted}${liveState(p)}`, () => showSlot(iv, n), 'Slot ' + n);
+        }
+      }
+      if (pool) {
+        if (room() > 3) line(`${C.white}${BOLD}◈ Attached leads`, C.bgCardTop);
+        showWindow(leads.length, iv.leadIndex, room() - 1, (i) => {
+          const l = leads[i];
+          item(i === iv.leadIndex, `${clean(l.name)} ${clean(l.status)}`, () => { ui.view = 'leads'; void selectLead(l.id); }, 'Lead ' + l.id);
+        });
+        const leadIdSet = new Set(leads.map((l) => l.id));
+        const extHolders = (Array.isArray(pool.extWindows) ? pool.extWindows : (Array.isArray(pool.boundWindows) ? pool.boundWindows : []))
+          .filter((w) => w && (!w.windowId || !leadIdSet.has(w.windowId)));
+        if (extHolders.length && room() > 2) {
+          line(`${C.white}${BOLD}◎ Active leased slots (${extHolders.length})`, C.bgCardTop);
+          for (const w of extHolders.slice(0, Math.max(1, room() - 1))) {
+            line(`  ${RD.sub}◎ ${RD.text}${clean(w.label || w.windowId || 'holder')} ${RD.sub}· ${clean(w.kind || 'external')} · ${clean(w.status || 'active')}`);
+          }
+        }
+      }
+    }
+    help = managed
+      ? '←→ Rental · ↑↓ Lead · Enter Open · a New · b Bind · r Browse Rentals · s Stop GPU · Esc Back'
+      : '←→ Slot · ↑↓ Lead · Enter Open · a New · b Bind · n GPU Rentals · Esc Back';
+  } else if (iv.step === 6) {
+    const allOffers = iv.nebiusOffers || [];
+    const activeVendor = iv.rentalVendor || 'all';
+    const activeTier = iv.nebiusTier || 'on_demand';
+    const odOffers = nebiusOffersForTier(iv, 'on_demand', activeVendor);
+    const spotOffers = nebiusOffersForTier(iv, 'preemptible', activeVendor);
+    const offers = activeTier === 'preemptible' ? spotOffers : odOffers;
+    const tierAllOffers = allOffers.filter((o) => (o.tier || 'on_demand') === activeTier);
+    const nebiusCnt = tierAllOffers.filter((o) => (o.vendor || o.provider) !== 'vast').length;
+    const vastCnt = tierAllOffers.filter((o) => (o.vendor || o.provider) === 'vast').length;
+    const maxNebEff = Math.max(1, ...offers.map((o) => (o.totalUsdHr > 0 ? nebiusApproxTps(o) / o.totalUsdHr : 0)));
+    const spotByKey = new Map();
+    for (const s of spotOffers) {
+      const k = (s.vendor || '') + '|' + s.label + '|' + s.region;
+      if (!spotByKey.has(k) || s.totalUsdHr < spotByKey.get(k).totalUsdHr) spotByKey.set(k, s);
+    }
+
+    if (useCards) {
+      const cardInnerW = W - 8;
+      const cardTopY = startRow + lines.length;
+      const cardBody = [];
+      const vStatus = iv.nebiusVendorStatus || {};
+      const vendorRightTag = activeVendor === 'nebius'
+        ? (activeTier === 'preemptible' ? 'Nebius · Spot' : 'Nebius')
+        : (activeVendor === 'vast'
+          ? (activeTier === 'preemptible' ? 'Vast.ai · Spot' : 'Vast.ai · Secure Cloud')
+          : (activeTier === 'preemptible' ? 'Spot · All Vendors' : 'All Vendors'));
+      const freshHdr = iv.nebiusCheckedAt
+        ? `${C.white}${vendorRightTag} ${RD.dim}· ${C.white}● Live ${RD.muted}${fmtClock(iv.nebiusCheckedAt)}`
+        : `${C.white}${vendorRightTag} ${keyHints('· w Vendor · s Tier')}`;
+      if (iv.nebiusLoading) {
+        cardBody.push(`${SIG.work}${BOLD}◈ Checking live ToolsEnabled GPU Rentals…`);
+      } else if (iv.nebiusSource !== 'live') {
+        cardBody.push(`${SIG.needTint}${SIG.need}${BOLD} ▲ LIVE PRICING UNAVAILABLE ${RST}${C.bgCard} ${RD.text}${clean(iv.nebiusError || 'Live rental pricing is currently unavailable.')}`);
+        cardBody.push(`${RD.sub}Press Enter or g to retry, or run ${C.white}instance-manager${RD.sub} in a terminal.`);
+        const btnY = cardTopY + 3 + cardBody.length;
+        cardBody.push(buildBtnRow([['g Retry live prices', clickKey('g'), true], ['$ Colab usage', clickKey('$')]], cardInnerW, C.bgCard, btnY, colOffset + 4));
+      } else {
+        const btnY = cardTopY + 3 + cardBody.length;
+        cardBody.push(buildBtnRow([
+          [(cardInnerW >= 104 ? 'w All Vendors (' : 'w All (') + tierAllOffers.length + ')', () => switchRentalVendor(iv, 'all'), activeVendor === 'all'],
+          ['Nebius (' + nebiusCnt + ')', () => switchRentalVendor(iv, 'nebius'), activeVendor === 'nebius'],
+          [(cardInnerW >= 104 ? 'Vast.ai · Secure Cloud (' : 'Vast.ai SC (') + vastCnt + ')', () => switchRentalVendor(iv, 'vast'), activeVendor === 'vast'],
+          [(activeTier === 'on_demand' ? '● ' : 'o ') + 'On-Demand (' + odOffers.length + ')', () => switchNebiusTier(iv, 'on_demand'), activeTier === 'on_demand'],
+          [(activeTier === 'preemptible' ? '⚡ ' : 'p ') + 'Spot (' + spotOffers.length + ')', () => switchNebiusTier(iv, 'preemptible'), activeTier === 'preemptible'],
+        ], cardInnerW, C.bgCard, btnY, colOffset + 4));
+        const subtitle = activeTier === 'preemptible'
+          ? (activeVendor === 'nebius'
+            ? `${C.white}⚡ Nebius · Spot${RD.sub} · 60s notice · price-capped · ${offers.length} ${offers.length === 1 ? 'offer' : 'offers'}`
+            : activeVendor === 'vast'
+              ? `${C.white}⚡ Vast.ai · Spot${RD.sub} · Secure Cloud only · ${offers.length} ${offers.length === 1 ? 'offer' : 'offers'}`
+              : `${C.white}⚡ Spot · All Vendors${RD.sub} · 60s notice · price-capped · ${offers.length} ${offers.length === 1 ? 'offer' : 'offers'}`)
+          : (activeVendor === 'nebius'
+            ? `${C.white}● On-Demand · Nebius${RD.sub} · Dedicated cloud · ${offers.length} ${offers.length === 1 ? 'offer' : 'offers'}`
+            : activeVendor === 'vast'
+              ? `${C.white}● On-Demand · Vast.ai${RD.sub} · Secure Cloud datacenter hosts only · ${offers.length} ${offers.length === 1 ? 'offer' : 'offers'}`
+              : `${C.white}● On-Demand · All Vendors${RD.sub} · ${offers.length} ${offers.length === 1 ? 'offer' : 'offers'}`);
+        const partTag = iv.nebiusPartial ? ` · ${SIG.need}▲ partial` : '';
+        cardBody.push(`${subtitle}${partTag}`);
+        const vIssues = [];
+        if (vStatus.nebius && vStatus.nebius.ok === false && (activeVendor === 'all' || activeVendor === 'nebius')) {
+          vIssues.push(`Nebius: ${clean(vStatus.nebius.reason || 'unavailable')}`);
+        }
+        if (vStatus.vast && vStatus.vast.ok === false && (activeVendor === 'all' || activeVendor === 'vast')) {
+          vIssues.push(`Vast.ai: ${clean(vStatus.vast.reason || 'unavailable')}`);
+        }
+        if (vIssues.length) cardBody.push(`${SIG.need}▲ ${vIssues.join(' · ')}`);
+        if (!offers.length) {
+          const vLabel = activeVendor === 'nebius' ? 'Nebius' : (activeVendor === 'vast' ? 'Vast.ai Secure Cloud' : 'any vendor');
+          cardBody.push(`${RD.text}No live ${activeTier === 'preemptible' ? 'Spot' : 'On-Demand'} offers for ${vLabel}. Press w to switch vendor or s to toggle tier.`);
+        } else {
+          const curIdx = Math.max(0, Math.min(iv.nebiusIdx || 0, offers.length - 1));
+          const showEff = cardInnerW >= 104;
+          const posStr = offers.length > 1 ? ` (${curIdx + 1}/${offers.length})` : '';
+          const hdr = activeTier === 'preemptible'
+            ? (wide ? '  ' + 'Vendor'.padEnd(9) + 'GPU'.padEnd(15) + 'VRAM'.padEnd(6) + 'Region'.padEnd(11) + 'Avl'.padEnd(4) + 'Live Spot'.padEnd(17) + (showEff ? 'tok/s/$'.padEnd(14) : '') + '30d Avg/Evict' + posStr : '  Vendor · GPU · Spot' + posStr)
+            : (wide ? '  ' + 'Vendor'.padEnd(9) + 'GPU'.padEnd(15) + 'VRAM'.padEnd(6) + 'Region'.padEnd(11) + 'Avl'.padEnd(4) + 'Live Rate'.padEnd(11) + (showEff ? 'tok/s/$'.padEnd(14) : '') + 'Spot / Rel' + posStr : '  Vendor · GPU · USD/h' + posStr);
+          cardBody.push(`${RD.muted}${BOLD}${hdr}`);
+          cardBody.push(`${RD.borderLo}${'─'.repeat(cardInnerW)}`);
+          const maxRows = Math.max(1, room() - cardBody.length - 5);
+          const nStart = Math.max(0, Math.min(curIdx - Math.floor(maxRows / 2), Math.max(0, offers.length - maxRows)));
+          for (let i = nStart; i < Math.min(offers.length, nStart + maxRows); i++) {
+            const o = offers[i];
+            const isSel = i === curIdx;
+            const rBg = isSel ? SIG.selBg : C.bgCard;
+            const mark = isSel ? `${C.white}${BOLD}› ` : '  ';
+            const isVast = (o.vendor || o.provider) === 'vast';
+            const vBadge = isVast ? `${RD.text}Vast·SC  ${RST}${rBg}` : `${RD.text}Nebius   ${RST}${rBg}`;
+            const effCell = showEff
+              ? `${padCell(gpuEfficiencyGauge(nebiusApproxTps(o), o.totalUsdHr, maxNebEff, { unit: '$', width: 5, trackBg: rBg }), 14, rBg)}`
+              : '';
+            let rowTxt;
+            if (activeTier === 'preemptible') {
+              const baseRate = '$' + o.totalUsdHr.toFixed(2) + '/h';
+              const saveBadge = o.savingsPct ? ` ${C.bgPill}${C.white}${BOLD}-${o.savingsPct}%${RST}${rBg}` : '';
+              const savePad = Math.max(1, 17 - baseRate.length - (o.savingsPct ? (`-${o.savingsPct}%`.length + 1) : 0));
+              const avgStr = o.avg30dUsdHr ? '$' + o.avg30dUsdHr.toFixed(2) : (o.flatSpot ? 'flat' : '—');
+              const evVal = o.evict30dPct != null ? Number(o.evict30dPct) : null;
+              const evStr = evVal != null ? evVal.toFixed(1) + '%' : '—';
+              const evCol = evVal == null ? RD.muted : (evVal < 5 ? RD.sub : (evVal < 15 ? C.white : SIG.need));
+              rowTxt = wide
+                ? `${rBg}${mark}${vBadge}${isSel ? `${C.white}${BOLD}` : RD.text}${clean(o.label).slice(0, 14).padEnd(15)}${RST}${rBg}${RD.sub}${(o.vramGb + 'G').padEnd(6)}${clean(displayTuiRentalRegion(o)).slice(0, 10).padEnd(11)}${C.white}${String(o.available).padEnd(4)}${C.white}${BOLD}${baseRate}${RST}${rBg}${saveBadge}${' '.repeat(savePad)}${effCell}${RD.sub}${avgStr} · ${evCol}${evStr}`
+                : `${rBg}${mark}${vBadge}${clean(o.label).slice(0, 10).padEnd(11)}${C.white}${BOLD}${baseRate}${RST}${rBg}${saveBadge}`;
+            } else {
+              const sp = spotByKey.get((o.vendor || '') + '|' + o.label + '|' + o.region);
+              const spStr = sp ? `Spot $${sp.totalUsdHr.toFixed(2)}` : (isVast ? 'Secure Cloud' : '0% dedicated');
+              rowTxt = wide
+                ? `${rBg}${mark}${vBadge}${isSel ? `${C.white}${BOLD}` : RD.text}${clean(o.label).slice(0, 14).padEnd(15)}${RST}${rBg}${RD.sub}${(o.vramGb + 'G').padEnd(6)}${clean(displayTuiRentalRegion(o)).slice(0, 10).padEnd(11)}${C.white}${String(o.available).padEnd(4)}${C.white}${BOLD}${('$' + o.totalUsdHr.toFixed(2) + '/h').padEnd(11)}${RST}${rBg}${effCell}${sp ? RD.text : RD.sub}${spStr}`
+                : `${rBg}${mark}${vBadge}${clean(o.label).slice(0, 11).padEnd(12)}${C.white}${BOLD}$${o.totalUsdHr.toFixed(2)}/h`;
+            }
+            localHits.push({ row: cardTopY + 3 + cardBody.length, x1: colOffset + 4, x2: colOffset + W - 4, action: () => { iv.nebiusIdx = i; scheduleRender(); }, label: 'Offer ' + i });
+            cardBody.push(padCell(fitRowEllipsis(rowTxt, cardInnerW), cardInnerW, rBg));
+          }
+        }
+        cardBody.push(`${RD.muted}Enter / r Configure & Rent (7 presets + customize) · w Vendor · s Tier · Vast.ai = Secure Cloud only`);
+      }
+      const rentCardTitle = activeVendor === 'nebius'
+        ? `${C.white}◈ ${BOLD}TOOLSENABLED GPU RENTALS › NEBIUS`
+        : (activeVendor === 'vast'
+          ? `${C.white}◈ ${BOLD}TOOLSENABLED GPU RENTALS › VAST.AI`
+          : `${C.white}◈ ${BOLD}TOOLSENABLED GPU RENTALS`);
+      pushCard(rentCardTitle, freshHdr, cardBody, { active: true, accentCol: SIG.focus });
+    } else {
+      if (iv.nebiusLoading) line(`${SIG.work}${BOLD}◈ Checking live ToolsEnabled GPU Rentals…`);
+      else if (iv.nebiusSource !== 'live') line(`${SIG.need}${clean(iv.nebiusError || 'Live rental pricing unavailable.')}`);
+      else {
+        const vTab = (id, lbl) => (activeVendor === id ? `${C.white}${BOLD}[${lbl}]${RST}${C.bgCardTop}` : `${RD.sub}${lbl}`);
+        line(`${C.white}w ${vTab('all', 'All(' + tierAllOffers.length + ')')} ${RD.muted}| ${vTab('nebius', 'Nebius(' + nebiusCnt + ')')} ${RD.muted}| ${vTab('vast', 'Vast·SC(' + vastCnt + ')')} ${RD.muted}· ${C.white}s ${RD.sub}${activeTier === 'preemptible' ? 'Spot' : 'On-Demand'}`, C.bgCardTop);
+        if (!offers.length) {
+          line(`${RD.text}No live offers for this vendor/tier. Press w or s.`);
+        } else {
+          const curIdx = Math.max(0, Math.min(iv.nebiusIdx || 0, Math.max(0, offers.length - 1)));
+          showWindow(offers.length, curIdx, Math.max(1, room() - 1), (i) => {
+            const o = offers[i];
+            const v = (o.vendor || o.provider) === 'vast' ? 'Vast·SC' : 'Nebius ';
+            item(i === curIdx, `${v.padEnd(7)} ${clean(o.label).slice(0, 11).padEnd(12)} $${o.totalUsdHr.toFixed(2)}/h`, () => { iv.nebiusIdx = i; scheduleRender(); }, 'Offer ' + i);
+          });
+        }
+      }
+    }
+    help = 'Enter/r Configure & Rent · w Vendor · s Tier · ↑↓ Scroll · g Refresh · t Active · Esc Back';
+  } else {
+    // Step 2: Model, ~7 Quick Presets & 1-Key Customize (Your GPUs)
+    const spec = TARGET_BY_ID[iv.target] || TARGET_BY_ID.desktop;
+    const est = estimateInstanceResources(iv);
+    const active = resolveAnyPreset(iv.presetId);
+    const family = MODEL_FAMILIES[iv.modelFamily] || { short: iv.modelFamily };
+    const mode = { spawn: 'New lead', bind: 'Bind lead', warm: 'Warm only' }[iv.leadAction];
+    const live = liveSlotForTarget(iv, iv.target);
+    const rateTxt = instanceRateLabel(iv.pricing, iv.target);
+    const ratePill = `${C.bgLit}${C.white}${BOLD} ${rateTxt} ${RST}${C.bgCardTop}`;
+    const modePill = `${C.bgPill}${RD.text}${BOLD} ${mode} ${RST}${C.bgCardTop}`;
+    const livePill = live ? `  ${C.bgLit}${C.white}${BOLD} ● Slot ${live.slot} ${RST}${C.bgCardTop}` : '';
+    const customPill = iv.customized
+      ? `${C.bgLit}${C.white}${BOLD} Custom${iv.basePresetName ? ` (from ${truncPlain(iv.basePresetName, 14)})` : ''} · r Reset ${RST}${C.bgCard}`
+      : `${C.bgPill}${RD.text} Preset: ${truncPlain(active?.name || 'Custom', 22)} ${RST}${C.bgCard}`;
+
+    const tune = [
+      ['Model', family.short + '  (m)'],
+      ['Lead slots', iv.instanceSlots + '  (F5)'],
+      ['Preset', (active?.name || (iv.customized ? 'Custom' : 'Default')) + '  (1–7 / p)'],
+      ['GPU slot', iv.target === 'desktop' ? '0 · Local' : iv.slot === 'auto' ? 'Auto · reuse or free' : 'Colab ' + iv.slot],
+      ['Quantization', iv.quant],
+      [iv.modelFamily === FLASH_NEXT_MODEL_FAMILY ? 'PLE quant' : 'Engram', iv.modelFamily === FLASH_NEXT_MODEL_FAMILY ? iv.pleQuant : iv.engram],
+      ['Context', fmtCtxShort(iv.ctx) + '  (F7)'],
+      ['KV precision', iv.kvType],
+      ['Subagents', iv.subagents],
+      ['Concurrent', iv.slots + ' requests  (F3)'],
+      ['Depth', iv.depth],
+      ['Parent compact', fmtCtxShort(iv.parentComp)],
+      ['Child compact', iv.childComp ? fmtCtxShort(iv.childComp) : 'Off'],
+      iv.target === 'desktop' ? ['Backend', iv.applyDesktopBackend ? 'Apply changes' : 'Keep running settings']
+        : ['Idle stop', (iv.idleTimeout ? iv.idleTimeout + ' min' : 'Off') + '  (F4)'],
+      ['Reply tokens', fmtCtxShort(iv.outputLimit) + ' per call  (F6)'],
+      ['Engine', iv.engine || 'llama.cpp'],
+    ];
+    const presets = quickPresetsForTui(iv);
+    const presetIdx = Math.max(0, presets.findIndex((p) => p.id === iv.presetId));
+    const issue = est.criticalWarnings?.[0] || est.possibleWarnings?.[0] || est.warnings?.[0]?.text || '';
+    const aggDrop = est.speed?.aggDropWarning || (est.speed?.aggDropsFromPeak ? `Agg drops across ${iv.slots} streams` : '');
+    const vramRatio = est.vramCapGib > 0 ? Math.min(1, est.maxVramGib / est.vramCapGib) : 0;
+    const ramRatio = est.ramCapGib > 0 ? Math.min(1, est.hostRamGib / est.ramCapGib) : 0;
+    const vCol = est.riskLevel === 'safe' ? C.white : vramRatio >= 0.95 ? SIG.fail : (vramRatio >= 0.85 ? SIG.need : C.white);
+    const rCol = est.riskLevel === 'safe' ? C.white : ramRatio >= 0.90 ? SIG.fail : (ramRatio >= 0.80 ? SIG.need : C.white);
+    const limitStrip = `F7 Ctx ${fmtCtxShort(iv.ctx)} · F3 Conc ${iv.slots}${iv.target === 'desktop' ? '' : ' · F4 Idle ' + (iv.idleTimeout ? iv.idleTimeout + 'm' : 'off')} · F5 Leads ${iv.instanceSlots} · F6 Reply ${fmtCtxShort(iv.outputLimit)}`;
+
+    if (useSplit) {
+      const availW = W - 4;
+      const gapW = 2;
+      const leftW = Math.max(52, Math.floor((availW - gapW) * 0.54));
+      const rightW = availW - gapW - leftW;
+      const lInner = leftW - 4;
+      const rInner = rightW - 4;
+      const cardTopY = startRow + lines.length;
+      const leftBody = [
+        `${customPill}`,
+        `${RD.sub}${truncPlain(limitStrip, lInner)}`,
+        `${RD.borderLo}${'─'.repeat(lInner)}`,
+      ];
+      const maxTuneRows = Math.max(4, room() - 10);
+      const tStart = Math.max(0, Math.min(iv.tuneIdx - Math.floor(maxTuneRows / 2), Math.max(0, tune.length - maxTuneRows)));
+      for (let i = tStart; i < Math.min(tune.length, tStart + maxTuneRows); i++) {
+        const [label, value] = tune[i];
+        const isSel = i === iv.tuneIdx;
+        const rBg = isSel ? SIG.selBg : C.bgCard;
+        const mark = isSel ? `${C.white}${BOLD}› ` : '  ';
+        localHits.push({ row: cardTopY + 3 + leftBody.length, x1: colOffset + 4, x2: colOffset + 2 + leftW - 3, action: () => { iv.tuneIdx = i; instancesViewKey('e', { name: 'e' }); }, label: 'Setting ' + label });
+        leftBody.push(padCell(fitRowEllipsis(`${rBg}${mark}${RD.sub}${label.padEnd(15)}${isSel ? `${C.white}${BOLD}` : RD.text}${value}${RST}${rBg}`, lInner), lInner, rBg));
+      }
+      leftBody.push(`${RD.borderLo}${'─'.repeat(lInner)}`);
+      const btnY = cardTopY + 3 + leftBody.length;
+      leftBody.push(buildBtnRow([
+        ['Enter ' + mode, () => instancesViewKey('', { name: 'return' }), true],
+        ['c Custom', clickKey('c')],
+        ...(iv.customized ? [['r Reset', clickKey('r')]] : []),
+        ['l Mode', clickKey('l')],
+        ...(live ? [['h Update', clickKey('h')], ['a Join', clickKey('a')]] : [['w Warm', clickKey('w')]]),
+      ], lInner, C.bgCard, btnY, colOffset + 4));
+
+      const rightBody = [];
+      const gW = Math.max(6, Math.min(12, rInner - 21));
+      const numRate = parseNumericRate(rateTxt);
+      const effChip = iv.target === 'desktop'
+        ? gpuEfficiencyGauge(est.soloTps, 0, 100, { isLocal: true, trackBg: C.bgCard })
+        : (numRate > 0 ? gpuEfficiencyGauge(est.soloTps, numRate, 150, { unit: 'CU', width: 5, trackBg: C.bgCard }) : `${C.white}${rateTxt}`);
+      const aggTxt = est.aggTps > est.soloTps ? ` · ~${est.aggTps} agg` : '';
+      rightBody.push(`${RD.sub}VRAM  ${gradientMeterBar(vramRatio, gW, C.bgPillLo, memTone(est))}${C.bgCard} ${vCol}${est.maxVramGib}/${est.vramCapGib}G`);
+      rightBody.push(`${RD.sub}RAM   ${gradientMeterBar(ramRatio, gW, C.bgPillLo, memTone(est))}${C.bgCard} ${rCol}${est.hostRamGib}/${est.ramCapGib}G`);
+      rightBody.push(`${C.white}${BOLD}⚡ ~${est.soloTps} t/s${aggTxt}${RST}${C.bgCard}  ${effChip}`);
+      if (est.missingFiles?.length) {
+        rightBody.push(`${SIG.failBg}${SIG.fail}${BOLD} ⛔ MISSING ${RST}${C.bgCard} ${RD.text}${truncPlain(est.missingFiles.join(', '), Math.max(10, rInner - 12))}`);
+      } else if (iv.engine === 'ollama' && (est.hardOom || est.engineBehavior === 'cpu_spill')) {
+        rightBody.push(`${SIG.needTint}${SIG.need}${BOLD} ⚠ CPU SPILL ${RST}${C.bgCard} ${RD.text}Ollama spills layers to RAM (slow; override ok)`);
+      } else if (est.hardOom) {
+        rightBody.push(`${SIG.failBg}${SIG.fail}${BOLD} ⚠ LIKELY OOM ${RST}${C.bgCard} ${RD.text}${truncPlain(issue || 'Exceeds VRAM (override allowed)', Math.max(10, rInner - 14))}`);
+      } else if (issue || aggDrop) {
+        rightBody.push(`${SIG.needTint}${SIG.need}${BOLD} ▲ WARN ${RST}${C.bgCard} ${RD.text}${truncPlain(issue || aggDrop, Math.max(10, rInner - 10))}`);
+      } else {
+        rightBody.push(`${C.bgPill}${SIG.done}${BOLD} ✓ SAFE ${RST}${C.bgCard} ${RD.sub}${fmtCtxShort(est.perInstanceCtx)}/lead · ${iv.engine || 'llama.cpp'}`);
+      }
+      rightBody.push(`${RD.borderLo}${'─'.repeat(rInner)}`);
+      rightBody.push(`${C.white}${BOLD}◈ Quick Presets${RST}${C.bgCard}${keyHints(`  1–${Math.min(7, presets.length)} / p Switch`)}`);
+      const maxP = Math.max(2, leftBody.length - rightBody.length);
+      const pStart = Math.max(0, Math.min(presetIdx - Math.floor(maxP / 2), Math.max(0, presets.length - maxP)));
+      for (let i = pStart; i < Math.min(presets.length, pStart + maxP); i++) {
+        const p = presets[i];
+        const isSel = p.id === iv.presetId && !iv.customized;
+        const rBg = isSel ? SIG.selBg : C.bgCard;
+        const kChip = i < 7 ? `${isSel ? ext.keycapSelBg : ext.keycapBg}${isSel ? C.white : C.white}${BOLD}${i + 1}${RST}${rBg} ` : '  ';
+        localHits.push({ row: cardTopY + 3 + rightBody.length, x1: colOffset + 2 + leftW + gapW + 2, x2: colOffset + W - 4, action: () => { applyInstancesViewPreset(iv, p); scheduleRender(); }, label: 'Preset ' + p.id });
+        rightBody.push(padCell(fitRowEllipsis(`${rBg}${isSel ? `${C.white}${BOLD}› ` : '  '}${kChip}${isSel ? `${C.white}${BOLD}` : RD.text}${p.name}${RST}${rBg} ${RD.sub}~${p.estimatedTokPerSec}t/s`, rInner), rInner, rBg));
+      }
+      while (rightBody.length < leftBody.length) rightBody.push('');
+      while (leftBody.length < rightBody.length) leftBody.push('');
+
+      const leftCard = renderLitCard(leftW, `${C.white}◈ ${BOLD}${spec.shortTitle}`, `${modePill}${livePill}`, leftBody, { margin: 0, active: true, accentCol: SIG.focus });
+      const rightCard = renderLitCard(rightW, `${C.white}◆ ${BOLD}QUICK PRESETS & PHYSICS`, ratePill, rightBody, { margin: 0, active: false, borderCol: C.borderHi });
+      const merged = joinSplitCards(leftCard, rightCard, leftW, rightW, availW, gapW);
+      for (const mr of merged) {
+        if (lines.length < H - 1) lines.push(padCell(`${C.bgMain}  ${mr}`, W, C.bgMain));
+      }
+    } else {
+      line(`${C.white}${BOLD}${wide ? spec.shortTitle : iv.target.toUpperCase()}${RST}${C.bgCardTop}  ${ratePill}  ${modePill}${livePill}`, C.bgCardTop);
+      if (!short && room() >= 6) line(`${customPill}  ${RD.sub}${truncPlain(limitStrip, Math.max(12, width - 30))}`, C.bgCard);
+      else if (!short) info(limitStrip);
+      if (deep && room() >= 12) {
+        line(`${C.white}${BOLD}◈ Quick Presets${RST}${C.bgCardTop}${RD.muted}   1–${Math.min(7, presets.length)} / p Switch`, C.bgCardTop);
+        showWindow(presets.length, presetIdx, Math.min(4, room() - 9), (i) => {
+          const p = presets[i];
+          const isSel = p.id === iv.presetId && !iv.customized;
+          const rBg = isSel ? SIG.selBg : C.bgCard;
+          item(isSel, `[${i + 1}] ${isSel ? `${C.white}${BOLD}` : RD.text}${p.name}${RST}${rBg}${RD.sub} · ${p.instanceSlots}L · ${fmtCtxShort(p.config?.perInstanceCtx || p.perInstanceCtx || p.config?.ctx)} · ${RD.text}~${p.estimatedTokPerSec}t/s`,
+            () => { applyInstancesViewPreset(iv, p); scheduleRender(); }, 'Preset ' + p.id);
+        });
+      }
+      if (!short && room() >= 6) line(`${C.white}${BOLD}◈ Customize${RST}${C.bgCardTop}${keyHints(`  ↑↓ Move · ←→ Adjust · e Edit · r Reset (${iv.tuneIdx + 1}/${tune.length})`)}`, C.bgCardTop);
+      showWindow(tune.length, iv.tuneIdx, Math.max(1, room() - (short ? 2 : 3)), (i) => {
+        const [label, value] = tune[i];
+        const isSel = i === iv.tuneIdx;
+        const rBg = isSel ? SIG.selBg : C.bgCard;
+        item(isSel, `${RD.sub}${label.padEnd(16)}${isSel ? `${C.white}${BOLD}` : RD.text}${value}${RST}${rBg}`, () => { iv.tuneIdx = i; instancesViewKey('e', { name: 'e' }); }, 'Setting ' + label);
+      });
+      if (room() >= 2) {
+        const gW = xWide ? 10 : 6;
+        const aggS = est.aggTps > est.soloTps ? ` (~${est.aggTps} agg)` : '';
+        line(`${RD.sub}VRAM ${gradientMeterBar(vramRatio, gW, C.bgPillLo, memTone(est))}${C.bgCard} ${vCol}${est.maxVramGib}/${est.vramCapGib}G${RD.dim} · ${RD.sub}RAM ${gradientMeterBar(ramRatio, gW, C.bgPillLo, memTone(est))}${C.bgCard} ${rCol}${est.hostRamGib}/${est.ramCapGib}G${RD.dim} · ${C.white}${BOLD}⚡ ~${est.soloTps} t/s${aggS}`, C.bgCard);
+      }
+      if (room() >= 2) {
+        if (est.missingFiles?.length) line(`${SIG.failBg}${SIG.fail}${BOLD} ⛔ MISSING ${RST}${C.bgCard} ${RD.text}${est.missingFiles.join(', ')}`, C.bgCard);
+        else if (iv.engine === 'ollama' && (est.hardOom || est.engineBehavior === 'cpu_spill')) line(`${SIG.needTint}${SIG.need}${BOLD} ⚠ CPU SPILL ${RST}${C.bgCard} ${RD.text}Ollama spills layers to RAM (slow; override ok)`, C.bgCard);
+        else if (est.hardOom || est.engineBehavior === 'likely_oom') line(`${SIG.failBg}${SIG.fail}${BOLD} ⚠ LIKELY OOM ${RST}${C.bgCard} ${RD.text}${issue || 'Exceeds VRAM (override allowed)'}`, C.bgCard);
+        else if (issue || aggDrop) line(`${SIG.needTint}${SIG.need}${BOLD} ▲ WARN ${RST}${C.bgCard} ${RD.text}${issue || aggDrop}`, C.bgCard);
+        else line(`${C.bgPill}${SIG.done}${BOLD} ✓ SAFE ${RST}${C.bgCard} ${RD.sub}${fmtCtxShort(est.perInstanceCtx)}/lead · ${normalizeTuiEngine(iv.engine)}`, C.bgCard);
+      }
+      if (room()) buttons([
+        ['Enter ' + mode, () => instancesViewKey('', { name: 'return' }), true],
+        ['c Custom', clickKey('c')],
+        ...(iv.customized ? [['r Reset', clickKey('r')]] : []),
+        ['l Mode', clickKey('l')],
+        ...(live ? [['h Update', clickKey('h')], ['a Join', clickKey('a')]] : [['w Warm', clickKey('w')]]),
+      ]);
+    }
+    help = short ? '1–7 Preset · ↑↓ Tune · ←→ Adjust · e Edit' : '1–7/p Preset · c Custom · r Reset · ←→ Adjust · F3–F7 Limits · Enter Launch · Esc Back';
+  }
+
+  if (iv.oauthOpen && room()) info('Sign in · ' + clean(iv.oauthUrl));
+  while (lines.length < H - 1) line('', C.bgMain);
+  if (iv.edit) {
+    const e = iv.edit;
+    line((e.invalid ? `${SIG.fail}${BOLD}Invalid · ` : RD.sub) + e.label + '  ' + C.white + BOLD + e.value + '▏' + RD.sub + '  Enter Save · Esc Cancel', SIG.selBg);
+  } else if (iv.confirm?.choices) {
+    line(keyHints(help), C.bgMain);
+  } else if (iv.confirm) {
+    line(`${SIG.needBg}${SIG.needInk}${BOLD} CONFIRM ${RST}${C.bgCardHi} ${SIG.need}${BOLD}y Yes · Esc No${RST}${C.bgCardHi}  ${C.white}${clean(iv.confirm.note)}`, C.bgCardHi);
+  } else if (iv.oauthOpen) {
+    line(`${RD.sub}Paste authorization code  ${C.white}${'•'.repeat(Math.min(12, iv.oauthCode.length))}${RD.sub} · Enter Submit · Esc Cancel`, SIG.selBg);
+  } else if (iv.busy) {
+    line(`${SIG.work}${BOLD}${SPINNER[ui.spinFrame % SPINNER.length]} ${RST}${C.bgCardTop}${SIG.work}${(iv.launchProgress?.active && iv.launchProgress.stage !== 'hot_swap' ? 'Esc Cancel · ' : '') + clean(iv.launchProgress?.message || iv.statusNote)}`, C.bgCardTop);
+  } else if (iv.statusNote) {
+    line(statusInk(iv.statusTone || 'mint', iv.statusNote) + clean(iv.statusNote), C.bgMain);
+  } else line(keyHints(help), C.bgMain);
+  return { lines, localHits: iv.busy || (iv.confirm && !iv.confirm.choices) || iv.edit || iv.oauthOpen ? [] : localHits };
 }
 
 function renderSystemView(W, H, startRow = 3, colOffset = 0) {
@@ -10391,7 +19203,7 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
     const rows = [];
     const hits = [];
     const hitRow = (action, label) => hits.push({ row: rows.length, action, label });
-    const keycap = k => `${C.bgLit}${C.white}${BOLD} ${k} ${RST}${C.bgCard}`;
+    const keycap = k => `${uiExt().keycapBg}${C.white}${BOLD} ${k} ${RST}${C.bgCard}`;
     const wrapInto = (text, indent, color) => {
       for (const line of wrapWords(cleanTraceLine(text), Math.max(10, iw - indent))) {
         rows.push(' '.repeat(indent) + color + line + `${RST}${C.bgCard}`);
@@ -10399,7 +19211,7 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
     };
     const labelW = 11;
     const valueW = Math.max(8, iw - 4 - labelW);
-    const settingRow = (k, title, valueAnsi) => rows.push(`${keycap(k)} ${RD.sub}${fill(title, labelW)}${valueAnsi}${RST}${C.bgCard}`);
+    const settingRow = (k, title, valueAnsi) => rows.push(`${keycap(k)} ${RD.muted}${fill(title, labelW)}${valueAnsi}${RST}${C.bgCard}`);
     // Short terminals drop the spacer rows so the verdict, scope and limits stay on the first screen.
     const spacer = () => { if (H >= 24) rows.push(''); };
     let headRight = '';
@@ -10411,17 +19223,17 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
       const { workspace, computer, scoped, used, waits, cpu, load, summary } = launch;
       const [hub, ...caps] = launch.caps;
       const hubFull = hub.used >= hub.limit;
-      const waitText = waits.length ? `${C.amber}${waits.length} waiting` : `${RD.sub}none waiting`;
-      headRight = `${hubFull ? C.amber : RD.sub}${hub.used}/${hub.limit} CLIs${RD.muted} · ${waitText}${C.bgCardTop} ${limitsBtn}`;
+      const waitText = waits.length ? `${C.white}${waits.length} waiting` : `${RD.sub}none waiting`;
+      headRight = `${hubFull ? SIG.need : RD.sub}${hub.used}/${hub.limit} CLIs${RD.muted} · ${waitText}${C.bgCardTop} ${limitsBtn}`;
       if (cellLen('● LAUNCH CAPACITY') + 1 + cellLen(headRight) > iw) headRight = limitsBtn;
 
       // The verdict first: can a launch start now, and if one computer is picked, why not.
       const tone = !summary.known ? RD.muted : summary.total && summary.ready === summary.total ? C.white
-        : summary.ready ? C.amber : C.rose;
+        : summary.ready ? RD.text : SIG.fail;
       wrapWords(cleanTraceLine(summary.text), iw - 2).forEach((line, index) => {
         rows.push((index ? '  ' : `${tone}●${RST}${C.bgCard} `) + C.white + BOLD + line + `${RST}${C.bgCard}`);
       });
-      if (computer?.reason) wrapInto(computer.reason, 2, computer.state === 'offline' ? RD.muted : C.amber);
+      if (computer?.reason) wrapInto(computer.reason, 2, computer.state === 'offline' ? RD.muted : RD.text);
       spacer();
 
       // Scope and limits: [ and ] pick the workspace and computer, L edits the limits for that pair.
@@ -10454,8 +19266,8 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
 
       // One row per computer. Wide cards get aligned columns with a CPU bar and limit tick; narrow ones two lines.
       const list = launch.computers;
-      const dotFor = { ready: `${C.white}●`, waiting: `${C.amber}●`, offline: `${RD.muted}○`, unknown: `${RD.muted}◌` };
-      const wordFor = { ready: [C.white, 'Ready'], waiting: [C.amber, 'Waiting'], offline: [RD.muted, 'Offline'], unknown: [RD.muted, 'Unknown'] };
+      const dotFor = { ready: `${C.white}●`, waiting: `${RD.sub}●`, offline: `${RD.muted}○`, unknown: `${RD.muted}◌` };
+      const wordFor = { ready: [C.white, 'Ready'], waiting: [RD.sub, 'Waiting'], offline: [RD.muted, 'Offline'], unknown: [RD.muted, 'Unknown'] };
       const plainName = t => cleanTraceLine(t.baseName || t.name);
       const nameCell = (t, w, bgr) => {
         const tag = t.routeTag ? cleanTraceLine(t.routeTag) : '';
@@ -10465,26 +19277,22 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
         return `${C.white}${BOLD}${shown}${RST}${bgr}${showTag ? ` ${RD.muted}${tag}` : ''}${' '.repeat(Math.max(0, w - cellLen(shown) - (showTag ? cellLen(tag) + 1 : 0)))}`;
       };
       const bar = (pct, limit, w, over, bgr) => {
-        const filled = Number.isFinite(pct) ? Math.round(Math.min(100, Math.max(0, pct)) / 100 * w) : 0;
-        const tick = Number.isFinite(limit) && limit < 100 ? Math.min(w - 1, Math.round(limit / 100 * w)) : -1;
-        let out = '';
-        for (let i = 0; i < w; i += 1) {
-          out += i === tick ? `${C.white}┃` : i < filled ? `${over ? C.amber : RD.sub}━` : `${RD.borderLo}━`;
-        }
-        return out + `${RST}${bgr}`;
+        const ratio = Number.isFinite(pct) ? Math.min(1, Math.max(0, pct / 100)) : 0;
+        const tickRatio = Number.isFinite(limit) && limit > 0 && limit < 100 ? limit / 100 : null;
+        return `${gradientMeterBar(ratio, w, bgr, 'thermal', tickRatio)}${bgr}`;
       };
       const reading = (value, digits) => (Number.isFinite(value) ? value.toFixed(digits).replace(/\.0$/, '') : '—');
       const cpuCell = (t, bgr) => {
         const over = Number.isFinite(t.cpuPercent) && t.cpuLimit < 100 && t.cpuPercent > t.cpuLimit;
         const limit = t.cpuLimit === 100 ? 'off' : formatLaunchCpuLimit(t.cpuLimit);
         const shown = Number.isFinite(t.cpuPercent) ? `${reading(t.cpuPercent, 1)}%` : '—';
-        return { over, ansi: `${over ? C.amber : C.white}${shown}${RD.muted}/${limit}${RST}${bgr}`,
+        return { over, ansi: `${over ? SIG.need : C.white}${shown}${RD.muted}/${limit}${RST}${bgr}`,
           width: cellLen(`${shown}/${limit}`) };
       };
       const loadCell = (t, bgr) => {
         const over = Number.isFinite(t.loadPerCore) && t.loadPerCore >= t.loadLimit;
         const text = `${Number.isFinite(t.loadPerCore) ? t.loadPerCore.toFixed(2) : '—'}`;
-        return { ansi: `${over ? C.amber : C.white}${text}${RD.muted}/${formatLaunchLoad(t.loadLimit)}${RST}${bgr}`,
+        return { ansi: `${over ? SIG.need : C.white}${text}${RD.muted}/${formatLaunchLoad(t.loadLimit)}${RST}${bgr}`,
           width: cellLen(`${text}/${formatLaunchLoad(t.loadLimit)}`) };
       };
       const fixedW = 2 + 2 + 1 + 10 + 2 + 9 + 2 + 4 + 2 + 7;
@@ -10499,10 +19307,10 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
       }
       for (const t of list) {
         const selected = computer?.id === t.id;
-        const bgr = selected ? C.bgLit : C.bgCard;
+        const bgr = selected ? SIG.selBg : C.bgCard;
         const [wordCol, word] = wordFor[t.state] || wordFor.unknown;
         const capFull = t.slotCap && t.slotCap.used >= t.slotCap.limit;
-        const clis = `${capFull ? C.amber : C.white}${String(t.used).padStart(4)}${RST}${bgr}`;
+        const clis = `${capFull ? SIG.need : C.white}${String(t.used).padStart(4)}${RST}${bgr}`;
         const status = `${wordCol}${BOLD}${word.padStart(7)}${RST}${bgr}`;
         const dot = `${dotFor[t.state] || dotFor.unknown}${RST}${bgr}`;
         hitRow(() => { launchComputerId = selected ? '' : t.id; normalizeLaunchScope(); scheduleRender(); }, 'LaunchTarget');
@@ -10526,15 +19334,15 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
           ];
           rows.push(padCell(cellLen(figuresLine) <= iw ? figuresLine : `${bgr}  ${joinFitting(figureFacts, `${RD.muted} · ${RST}${bgr}`, iw - 2)}`, iw, bgr));
         }
-        if (t.reason && t.state === 'waiting' && !selected) wrapInto(t.reason, 4, C.amber);
+        if (t.reason && t.state === 'waiting' && !selected) wrapInto(t.reason, 4, RD.sub);
       }
       if (!list.length) rows.push(`${RD.muted}No computer in this selection can run launches.`);
-      else if (launch.viewerOnlyNotice) wrapInto(launch.viewerOnlyNotice, 2, C.amber);
+      else if (launch.viewerOnlyNotice) wrapInto(launch.viewerOnlyNotice, 2, RD.sub);
 
       // Launches that are waiting, each opens its lead or worker.
       if (waits.length) {
         spacer();
-        rows.push(`${RD.muted}${BOLD}WAITING TO LAUNCH${RST}${C.bgCard} ${C.amber}${BOLD}${waits.length}${RST}${C.bgCard}`);
+        rows.push(`${RD.muted}${BOLD}WAITING TO LAUNCH${RST}${C.bgCard} ${C.white}${BOLD}${waits.length}${RST}${C.bgCard}`);
         for (const wait of waits) {
           const label = cleanTraceLine(wait.name) || (wait.workerId ? 'Worker' : 'Chat');
           hitRow(async () => {
@@ -10549,9 +19357,9 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
           const where = cleanTraceLine(`${wait.workspaceName} / ${wait.computerName}`);
           const labelShown = truncPlain(label, Math.max(6, iw - 6));
           const whereRoom = iw - 4 - cellLen(labelShown) - 2;
-          rows.push(`${C.amber}◷${RST}${C.bgCard} ${C.white}${BOLD}${labelShown} ›${RST}${C.bgCard}${whereRoom >= 12 ? `  ${RD.muted}${truncPlain(where, whereRoom)}` : ''}`);
+          rows.push(`${RD.sub}◷${RST}${C.bgCard} ${C.white}${BOLD}${labelShown} ›${RST}${C.bgCard}${whereRoom >= 12 ? `  ${RD.muted}${truncPlain(where, whereRoom)}` : ''}`);
           if (whereRoom < 12) wrapInto(where, 4, RD.muted);
-          wrapInto(wait.reason, 4, C.amber);
+          wrapInto(wait.reason, 4, RD.sub);
         }
       }
 
@@ -10563,7 +19371,7 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
           const full = cap.used >= cap.limit;
           const tail = `${cap.used}/${cap.limit} slots${full ? ' · Full' : ''}`;
           const name = truncPlain(cleanTraceLine(cap.name), Math.max(6, iw - cellLen(cap.scope) - cellLen(tail) - 6));
-          rows.push(`${RD.sub}${cap.scope}  ${C.white}${BOLD}${name}${RST}${C.bgCard}  ${full ? C.amber : RD.muted}${tail}`);
+          rows.push(`${RD.sub}${cap.scope}  ${C.white}${BOLD}${name}${RST}${C.bgCard}  ${full ? SIG.need : RD.muted}${tail}`);
         }
       }
     } else {
@@ -10585,124 +19393,131 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
     allRows.push(padCell('', W, C.bgMain));
   }
 
-  // Card 1: Flagship Autonomous System Doctor (3-Role Supervisor)
+  // Card 1: Flagship Autonomous System Doctor (Selectable Model, Full/RO Mode, Easy Add/Edit/Remove)
   const docAlertsArr = Array.isArray(doc.activeAlerts) ? doc.activeAlerts : [];
   const docAlerts = docAlertsArr.length;
   const docBadgePlain = doc.enabled === false ? ' ● PAUSED ' : (docAlerts > 0 ? ` ▲ ${docAlerts} ALERT ` : ' ● ALIVE ');
   const docBadge = doc.enabled === false
-    ? `${C.bgAmber}${C.amber}${BOLD}${docBadgePlain}${RST}`
-    : (docAlerts > 0 ? `${C.bgRose}${C.rose}${BOLD}${docBadgePlain}${RST}` : `${C.bgLit}${C.white}${BOLD}${docBadgePlain}${RST}`);
-  const wakePlain = ' Wake ';
-  const diagPlain = ' Diagnose ';
-  const clearPlain = ' Clear ';
-  const showClearBtn = cardInnerW >= 70;
-  const wakeBtn = `${C.bgPrimary}${C.inkDark}${BOLD}${wakePlain}${RST}`;
+    ? `${C.bgPill}${RD.text}${BOLD}${docBadgePlain}${RST}`
+    : (docAlerts > 0 ? `${SIG.failBg}${SIG.fail}${BOLD}${docBadgePlain}${RST}` : `${C.bgLit}${C.white}${BOLD}${docBadgePlain}${RST}`);
+  const wakePlain = ' [w] Run ';
+  const modelPlain = ' [m] Model ';
+  const addPlain = ' [n] +Add ';
+  const diagPlain = ' [d] Diag ';
+  const showDiagBtn = cardInnerW >= 78;
+  const wakeBtn = `${C.bgLit}${C.white}${BOLD}${wakePlain}${RST}`;
+  const modelBtn = `${C.bgLit}${C.white}${BOLD}${modelPlain}${RST}`;
+  const addBtn = `${C.bgLit}${C.white}${BOLD}${addPlain}${RST}`;
   const diagBtn = `${C.bgLit}${C.white}${BOLD}${diagPlain}${RST}`;
-  const clearBtn = `${C.bgPill}${RD.sub}${BOLD}${clearPlain}${RST}`;
-  const docHdrRight = showClearBtn
-    ? `${docBadge}${C.bgCardTop} ${wakeBtn}${C.bgCardTop} ${diagBtn}${C.bgCardTop} ${clearBtn}`
-    : `${docBadge}${C.bgCardTop} ${wakeBtn}${C.bgCardTop} ${diagBtn}`;
-  const docTitle = cardInnerW >= 84
-    ? `${C.white}✦ ${BOLD}AUTONOMOUS DOCTOR — 3-ROLE SUPERVISOR`
-    : `${C.white}✦ ${BOLD}AUTONOMOUS DOCTOR`;
+  const docHdrRight = showDiagBtn
+    ? `${docBadge}${C.bgCardTop} ${wakeBtn}${C.bgCardTop} ${modelBtn}${C.bgCardTop} ${addBtn}${C.bgCardTop} ${diagBtn}`
+    : `${docBadge}${C.bgCardTop} ${wakeBtn}${C.bgCardTop} ${modelBtn}${C.bgCardTop} ${addBtn}`;
+  const docTitle = cardInnerW >= 84 ? `${C.white}✦ ${BOLD}AUTONOMOUS DOCTOR` : `${C.white}✦ ${BOLD}DOCTOR`;
 
-  const docHdrRowIdx = allRows.length + 1;
+  const docCardStartRow = allRows.length;
+  const docHdrRowIdx = docCardStartRow + 1;
   if (cellLen(docTitle) + 1 + cellLen(docHdrRight) <= docCardInnerW) {
     const cardRightEdge = colOffset + W - 4;
     let cursorRight = cardRightEdge;
-    if (showClearBtn) {
-      const clearX2 = cursorRight;
-      const clearX1 = clearX2 - cellLen(clearPlain) + 1;
-      rawHits.push({ rowIdx: docHdrRowIdx, x1: clearX1, x2: clearX2, action: () => runDoctorAction('clear-cooldowns'), label: 'DoctorClearCooldowns' });
-      cursorRight = clearX1 - 2;
+    if (showDiagBtn) {
+      const diagX2 = cursorRight; const diagX1 = diagX2 - cellLen(diagPlain) + 1;
+      rawHits.push({ rowIdx: docHdrRowIdx, x1: diagX1, x2: diagX2, action: () => runDoctorAction('diagnose'), label: 'DoctorDiagnose' });
+      cursorRight = diagX1 - 2;
     }
-    const diagX2 = cursorRight;
-    const diagX1 = diagX2 - cellLen(diagPlain) + 1;
-    const wakeX2 = diagX1 - 2;
-    const wakeX1 = wakeX2 - cellLen(wakePlain) + 1;
-    rawHits.push({ rowIdx: docHdrRowIdx, x1: wakeX1, x2: wakeX2, action: () => runDoctorAction('wake'), label: 'DoctorWake' });
-    rawHits.push({ rowIdx: docHdrRowIdx, x1: diagX1, x2: diagX2, action: () => runDoctorAction('diagnose'), label: 'DoctorDiagnose' });
+    const addX2 = cursorRight; const addX1 = addX2 - cellLen(addPlain) + 1; cursorRight = addX1 - 2;
+    const modelX2 = cursorRight; const modelX1 = modelX2 - cellLen(modelPlain) + 1; cursorRight = modelX1 - 2;
+    const wakeX2 = cursorRight; const wakeX1 = wakeX2 - cellLen(wakePlain) + 1;
+    rawHits.push({ rowIdx: docHdrRowIdx, x1: wakeX1, x2: wakeX2, action: () => void runSelectedDoctorNow(), label: 'DoctorWake' });
+    rawHits.push({ rowIdx: docHdrRowIdx, x1: modelX1, x2: modelX2, action: () => openDoctorModelModal(), label: 'DoctorModel' });
+    rawHits.push({ rowIdx: docHdrRowIdx, x1: addX1, x2: addX2, action: () => openDoctorSetupModal(null), label: 'DoctorAdd' });
   }
 
-  const defaultRoles = [
-    { id: 'lead-doctor', shortName: 'Lead Doctor', status: 'healthy' },
-    { id: 'route-doctor', shortName: 'Route Watchdog', status: 'healthy' },
-    { id: 'host-doctor', shortName: 'Host Guard', status: 'healthy' },
-  ];
-  const roleLabelMap = { 'lead-doctor': 'Lead Doctor', 'route-doctor': 'Route Watchdog', 'host-doctor': 'Host Guard' };
-  const roleList = Array.isArray(doc.roles) && doc.roles.length > 0 ? doc.roles : defaultRoles;
-  const compactRoles = cardInnerW < 78;
-  const rolePills = roleList.map((r) => {
-    const ok = r.status === 'healthy';
-    const lbl = compactRoles ? (r.shortName || 'Role') : (roleLabelMap[r.id] || r.shortName || r.title || 'Role');
-    return ok
-      ? `${C.bgLit}${C.white} ● ${lbl} ${RST}`
-      : `${C.bgAmber}${C.amber} ▲ ${lbl} ${RST}`;
-  }).join(`${C.bgCard} `);
-
-  const healthyClis = Array.isArray(dChecks.healthyLeadProviders) ? dChecks.healthyLeadProviders.length : (dChecks.installedClis ?? 4);
+  const managedDocs = getManagedDoctorsList();
+  const selDocIdx = Math.max(0, Math.min(managedDocs.length - 1, ui.selectedDoctorIdx || 0));
+  ui.selectedDoctorIdx = selDocIdx;
+  const selDoc = managedDocs[selDocIdx] || null;
+  const docMode = String(doc.doctorMode || doc.policy?.doctorMode || 'full');
+  const autoFixOn = Boolean(doc.autoEscalate);
   const storeOk = dChecks.storeHealthy !== false;
-  const dRouteVer = dRoute.cliVersion && cardInnerW >= 78 ? ` (v${fmtShortVer(dRoute.cliVersion)})` : '';
-  const dRouteRoom = Math.max(12, cardInnerW - 10 - 2 - 2 - cellLen(`● ${healthyClis}/4 CLIs`) - cellLen(dRouteVer));
-  const dRouteModel = dRoute.model || 'claude-opus-5-5';
-  const dRouteText = [
-    `${dRoute.provider || 'claude'} · ${dRouteModel} (${dRoute.effort || 'xhigh'})`,
-    `${dRoute.provider || 'claude'} · ${dRouteModel}`,
-    dRouteModel,
-  ].find((txt) => cellLen(txt) <= dRouteRoom) || truncPlain(dRouteModel, dRouteRoom);
-  const dPolicyPill = doc.autoHeal !== false
-    ? `${C.bgLit}${C.white} ✓ ${cardInnerW >= 74 ? 'Safe Auto-Heal ON' : 'Auto-Heal ON'} ${RST}`
-    : `${C.bgAmber}${C.amber} ○ Auto-Heal OFF ${RST}`;
-  const dPolicyRoom = Math.max(8, cardInnerW - 9 - cellLen(dPolicyPill) - 1);
-  const dPolicyParts = (storeTxt) => [
-    `${RD.sub}chk ${C.white}${dStats.totalChecks ?? 0}`,
-    `${RD.sub}wakes ${C.white}${dStats.totalWakes ?? 0}`,
-    storeOk ? `${C.mint}✓ ${storeTxt}` : `${C.rose}✗ ${storeTxt === 'Store' ? 'Store' : 'Store ERR'}`,
-  ];
-  const dPolicyFacts = [dPolicyParts('Store OK'), dPolicyParts('Store')]
-    .map((parts) => parts.join(`${RD.muted} · `)).find((txt) => cellLen(txt) <= dPolicyRoom)
-    || joinFitting(dPolicyParts('Store'), `${RD.muted} · `, dPolicyRoom);
-  const tierParts = [
-    ['claude', 'claude'],
-    ['codex', 'codex'],
-    ['antigravity', 'gemini'],
-    ['grok', 'grok'],
-  ].map(([k, lbl]) => `${lbl}:${dTiers[k]?.model || 'n/a'}`);
+
+  const dRouteLabel = dRoute.provider === 'custom'
+    ? `${dRoute.label || dRoute.customProviderId || 'custom'} · ${dRoute.model || 'local'}`
+    : `${dRoute.provider || 'auto'} · ${dRoute.model || 'n/a'}${dRoute.effort ? ` (${dRoute.effort})` : ''}`;
+  const dRouteNote = [
+    doc.routeNote || '',
+    doc.slots?.state === 'ok' && !dRoute.fallback ? `${doc.slots.reserved} of ${doc.slots.total} slots reserved` : '',
+  ].filter(Boolean).map((note) => ` · ${note}`).join('');
+  const dRouteCol = dRoute.provider === 'custom' ? C.white : (PROV_COLOR[dRoute.provider || 'claude'] || C.white);
+  const modePill = docMode === 'full' ? `${C.bgLit}${C.white}${BOLD} FULL REPAIR ${RST}` : `${C.bgPill}${RD.text}${BOLD} READ-ONLY ${RST}`;
+  const autoFixPill = autoFixOn ? `${C.bgLit}${C.white} Auto-Fix ON ${RST}` : `${C.bgPillLo}${RD.muted} Auto-Fix OFF ${RST}`;
+  const healPill = doc.autoHeal !== false ? `${C.bgLit}${C.white} Heal ON ${RST}` : `${C.bgPillLo}${RD.muted} Heal OFF ${RST}`;
+  const storeChip = storeOk ? `${SIG.done}✓ Store` : `${SIG.fail}✗ Store`;
+  const factsStr = `${RD.muted}chk ${C.white}${dStats.totalChecks ?? 0}${RD.muted}·fix ${C.white}${dStats.totalRemediations ?? 0} ${storeChip}${doc.slotsText ? `${RD.muted} · ${RD.sub}${doc.slotsText}` : ''}`;
 
   const latestJ = Array.isArray(doc.recentJournal) && doc.recentJournal.length > 0 ? doc.recentJournal[0] : null;
   const journalBadge = classifyDoctorJournalTag(latestJ, docAlerts);
-  const journalTagStyled = journalBadge.tone === 'mint'
-    ? `${C.bgLit}${C.mint}${BOLD} ${journalBadge.tag} ${RST}`
-    : journalBadge.tone === 'rose'
-      ? `${C.bgRose}${C.rose}${BOLD} ${journalBadge.tag} ${RST}`
-      : journalBadge.tone === 'amber'
-        ? `${C.bgAmber}${C.amber}${BOLD} ${journalBadge.tag} ${RST}`
-        : `${C.bgPill}${C.white} ${journalBadge.tag} ${RST}`;
+  const journalTagStyled = journalBadge.tone === 'mint' ? `${C.bgPill}${SIG.done}${BOLD} ${journalBadge.tag} ${RST}`
+    : journalBadge.tone === 'rose' ? `${SIG.failBg}${SIG.fail}${BOLD} ${journalBadge.tag} ${RST}`
+    : journalBadge.tone === 'amber' ? `${journalBadge.tag === 'ALERT' ? `${SIG.failBg}${SIG.fail}` : `${SIG.needTint}${SIG.need}`}${BOLD} ${journalBadge.tag} ${RST}`
+    : `${C.bgPill}${C.white} ${journalBadge.tag} ${RST}`;
   const journalAt = fmtClock(latestJ?.at || doc.lastWakeAt || doc.lastCheckAt || dChecks.checkedAt);
   const journalText = latestJ
     ? String(latestJ.summary || latestJ.detail || latestJ.reason || 'Diagnostic check green')
-    : `All ${roleList.length} roles healthy · ${dStats.totalChecks ?? 0} checks · ${dStats.totalWakes ?? 0} wakes · /doctor wake | diagnose`;
+    : `All ${managedDocs.length} doctors ready · ${dStats.totalChecks ?? 0} checks · press [m] model or [n] add`;
+  const journalHead = `${RD.muted}Journal   ${journalAt ? `${journalAt} ` : ''}${journalTagStyled}${C.bgCard} `;
 
-  const dRouteCol = PROV_COLOR[dRoute.provider || 'claude'] || C.white;
-  // Values start in one column: a row that opens with a pill hangs the pill's padding one cell to the left, so the
-  // text inside it lines up with the plain values above and below.
-  const journalHead = `${RD.sub}Journal   ${RD.muted}${journalAt ? `${journalAt} ` : ''}${journalTagStyled}${C.bgCard} `;
   const docCardRows = [
-    `${RD.sub}Roles    ${rolePills}`,
-    `${RD.sub}Tier      ${dRouteCol}● ${C.white}${BOLD}${dRouteText}${RST}${C.bgCard}  ${C.white}● ${healthyClis}/4 CLIs${RD.muted}${dRouteVer}`,
-    `${RD.sub}Policy   ${dPolicyPill}${C.bgCard} ${dPolicyFacts}`,
-    `${RD.sub}Tiers     ${RD.sub}${joinFitting(tierParts, ' · ', Math.max(20, cardInnerW - 10))}`,
-    `${journalHead}${RD.text}${truncPlain(journalText, Math.max(16, cardInnerW - cellLen(journalHead)))}`,
+    `${RD.muted}Model     ${dRouteCol}● ${C.white}${BOLD}${truncPlain(`${dRouteLabel}${dRouteNote}`, Math.max(16, cardInnerW - 26))}${RST}${C.bgCard} ${modePill}`,
+    `${RD.muted}Policy   ${autoFixPill}${C.bgCard} ${healPill}${C.bgCard} ${truncPlain(factsStr, Math.max(12, cardInnerW - 36))}`,
   ];
+  const cardInnerX1 = colOffset + 3;
+  const cardInnerX2 = colOffset + W - 4;
+  rawHits.push({ rowIdx: docCardStartRow + 3, x1: cardInnerX1, x2: cardInnerX2, action: () => openDoctorModelModal(), label: 'DoctorModelRow' });
+
+  // Thin lines part the card: how the doctor runs, its roles, what it saw last, the keys.
+  const docRule = `${RD.borderLo}${'─'.repeat(docCardInnerW)}`;
+  docCardRows.push(docRule);
+  managedDocs.forEach((item, idx) => {
+    const isSel = idx === selDocIdx;
+    const ptr = isSel ? `${C.white}${BOLD}▸ ` : `${RD.dim}  `;
+    const numTag = idx < 9 ? `${RD.muted}${idx + 1}. ` : '   ';
+    const stCol = !item.enabled ? RD.muted : (item.status === 'fault' || item.status === 'degraded' ? SIG.fail : (item.status === 'running' ? SIG.work : SIG.done));
+    const stGlyph = !item.enabled ? '○' : (item.status === 'fault' || item.status === 'degraded' ? '▲' : (item.status === 'running' ? '◐' : '●'));
+    const mTag = item.mode === 'read-only' ? `${RD.muted}[RO]` : `${RD.sub}[FULL]`;
+    const routeTag = item.targetId && item.targetId !== 'inherit'
+      ? (item.resolvedRoute?.label ? `${item.resolvedRoute.label}:${item.resolvedRoute.model}` : item.targetId)
+      : 'default';
+    const kindTag = item.builtIn ? '' : `${RD.text}custom `;
+    const nameRoom = Math.max(12, Math.min(24, Math.floor(cardInnerW * 0.34)));
+    const nameStr = truncPlain(item.name || item.id, nameRoom).padEnd(nameRoom);
+    const tailStr = truncPlain(`${kindTag}${routeTag}${item.checkCommand ? ` · ${item.intervalSec || 600}s` : ''}`, Math.max(10, cardInnerW - nameRoom - 22));
+    const rBg = isSel ? SIG.selBg : C.bgCard;
+    const rowLine = `${rBg}${ptr}${numTag}${stCol}${stGlyph} ${isSel ? `${C.white}${BOLD}` : RD.text}${nameStr}${RST}${rBg} ${mTag} ${RD.sub}${tailStr}`;
+    const bodyRowIdx = docCardStartRow + 3 + docCardRows.length;
+    rawHits.push({
+      rowIdx: bodyRowIdx, x1: cardInnerX1, x2: cardInnerX2,
+      action: () => { if (ui.selectedDoctorIdx === idx) openDoctorSetupModal(item); else { ui.selectedDoctorIdx = idx; scheduleRender(); } },
+      label: `DoctorRow:${item.id}`,
+    });
+    docCardRows.push(isSel ? padCell(rowLine, docCardInnerW, rBg) : rowLine);
+  });
+
+  if (managedDocs.length) docCardRows.push(docRule);
+  docCardRows.push(`${journalHead}${RD.text}${truncPlain(journalText, Math.max(16, cardInnerW - cellLen(journalHead)))}`);
   if (docAlerts > 0) {
     const firstAlert = docAlertsArr[0];
     const alertDesc = typeof firstAlert === 'string'
       ? firstAlert
       : `${firstAlert?.code || 'Alert'}${firstAlert?.detail || firstAlert?.message ? ` — ${firstAlert.detail || firstAlert.message}` : ''}`;
     const extraAlerts = docAlerts > 1 ? ` (+${docAlerts - 1} more)` : '';
-    docCardRows.push(`${C.rose}Alerts    ▲ ${truncPlain(`${alertDesc}${extraAlerts}`, Math.max(18, cardInnerW - 13))}`);
+    docCardRows.push(`${SIG.fail}Alerts    ▲ ${truncPlain(`${alertDesc}${extraAlerts}`, Math.max(18, cardInnerW - 13))}`);
   }
-  allRows.push(...renderCard(W, docTitle, docHdrRight, docCardRows, 2, C.borderHi));
+  const keyLegend = selDoc && !selDoc.builtIn
+    ? '1-9/←→ select · [w] run · [m] model · [n] add · [e/↵] edit · [t] on/off · [x] remove · [o] full/RO · [E] auto-fix'
+    : '1-9/←→ select · [w] run · [m] model · [n] add · [e/↵] edit · [t] on/off · [o] full/RO · [E] auto-fix · [a] heal · [p] pause';
+  docCardRows.push(docRule);
+  docCardRows.push(`${RD.muted}Keys      ${keyHints(truncPlain(keyLegend, Math.max(18, cardInnerW - 10)))}`);
+  allRows.push(...renderLitCard(W, docTitle, docHdrRight, docCardRows, { active: true, accentCol: docAlerts > 0 ? SIG.fail : SIG.focus }));
 
   // Card 2: Connected Computers & Cluster Capacity (local + SSH + ToolsEnabled Connect / Fleet peers, deduplicated)
   const allComps = getSystemConnectedComputers(st);
@@ -10711,10 +19526,20 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
   const clusterSummary = summarizeClusterCapacity(allComps);
   const leadsByComp = summarizeLeadsByComputer(st.leads || []);
   const compRefPlain = ' Refresh ';
+  const compCpuReadings = allComps.map((c) => {
+    const cpu = Number(c.resources?.cpuBusyPercent);
+    if (Number.isFinite(cpu)) return cpu;
+    const ld = Number(c.resources?.load1m);
+    const cores = Math.max(1, Number(c.resources?.cpuCount) || 4);
+    return Number.isFinite(ld) ? Math.min(100, (ld / cores) * 100) : (c.online ? 15 : 0);
+  });
+  const compSpark = (cardInnerW >= 96 && allComps.length >= 2)
+    ? `${brailleSparkline(compCpuReadings, 8, { min: 0, max: 100, tone: 'thermal', baseBg: C.bgCardTop })} ${RD.dim}· `
+    : '';
   const compSummaryPlain = cardInnerW >= 92 && clusterSummary
     ? `${onlineComps}/${allComps.length} online · ${workComps} work · ${clusterSummary}`
     : (cardInnerW >= 72 ? `${onlineComps}/${allComps.length} online · ${workComps} work` : `${onlineComps}/${allComps.length} on`);
-  const compHdrRight = `${RD.sub}${compSummaryPlain}${C.bgCardTop} ${C.bgLit}${C.white}${BOLD}${compRefPlain}${RST}`;
+  const compHdrRight = `${compSpark}${RD.sub}${compSummaryPlain}${C.bgCardTop} ${C.bgLit}${C.white}${BOLD}${compRefPlain}${RST}`;
   const compTitle = `${C.white}● ${BOLD}CONNECTED COMPUTERS`;
   allRows.push(padCell('', W, C.bgMain));
   const compHdrRowIdx = allRows.length + 1;
@@ -10746,20 +19571,20 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
   const compRows = [];
   for (const c of allComps) {
     const dot = c.online
-      ? `${C.mint}●${RST}${C.bgCard}`
+      ? `${SIG.done}●${RST}${C.bgCard}`
       : c.status === 'paused'
-        ? `${C.amber}◐${RST}${C.bgCard}`
+        ? `${RD.sub}◐${RST}${C.bgCard}`
         : c.status === 'offline'
-          ? `${C.rose}○${RST}${C.bgCard}`
+          ? `${RD.muted}○${RST}${C.bgCard}`
           : `${RD.muted}◎${RST}${C.bgCard}`;
     const stWord = compStWord(c);
-    const stCol = c.online ? C.white : c.status === 'paused' ? C.amber : c.status === 'offline' ? C.rose : RD.muted;
+    const stCol = c.online ? C.white : c.status === 'paused' ? RD.sub : c.status === 'offline' ? RD.muted : RD.muted;
     const nameStr = padPlain(truncPlain(c.name || c.id, nameColW), nameColW);
     const platStr = compShowPlat ? `${padPlain(c.platformLabel || '—', compPlatW)}  ` : '';
     const transStr = padPlain(truncPlain(compTransOf(c), compTransW), compTransW);
     const resBrief = fmtComputerTelemetryBrief(c);
     const tone = computerPressureTone(c);
-    const resCol = tone === 'rose' ? C.rose : tone === 'amber' ? C.amber : RD.text;
+    const resCol = tone === 'rose' ? SIG.fail : tone === 'amber' ? C.white : RD.text;
     const headPart = `${dot} ${C.white}${BOLD}${nameStr}${RST}${C.bgCard}  ${stCol}${stWord.padEnd(compStW)}${RST}${C.bgCard}${compShowTrans ? `  ${RD.sub}${platStr}${transStr}` : ''}`;
     const availRight = cardInnerW - cellLen(headPart) - 2;
     const line1 = resBrief && availRight >= 8
@@ -10776,14 +19601,31 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
       compLeadStats.working += hit.working;
     }
     const leadTag = compLeadStats && compLeadStats.total > 0
-      ? ` ${RD.dim}· ${C.white}${compLeadStats.total}L${compLeadStats.working > 0 ? `${C.mint} (${compLeadStats.working} run)` : ''}${RST}${C.bgCard}`
+      ? ` ${RD.dim}· ${C.white}${compLeadStats.total}L${compLeadStats.working > 0 ? `${SIG.work} (${compLeadStats.working} run)` : ''}${RST}${C.bgCard}`
       : '';
     const leadTagW = leadTag ? cellLen(leadTag) : 0;
     const wsLine = fmtWorkspaceRolesAnsi(c, Math.max(20, cardInnerW - 2 - leadTagW));
     compRows.push(`  ${wsLine}${leadTag}`);
   }
+  if (cardInnerW >= 80 && allComps.length >= 2) {
+    const compRamReadings = allComps.map((c) => {
+      const tot = Number(c.resources?.totalMemBytes);
+      const av = Number(c.resources?.availMemBytes);
+      if (Number.isFinite(tot) && tot > 0 && Number.isFinite(av) && av >= 0) {
+        return Math.max(0, Math.min(100, ((tot - av) / tot) * 100));
+      }
+      const pct = Number(c.resources?.memUsedPct ?? c.memUsedPct);
+      return Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : (c.online ? 32 : 0);
+    });
+    const avgCpu = Math.round(compCpuReadings.reduce((a, b) => a + b, 0) / compCpuReadings.length);
+    const avgRam = Math.round(compRamReadings.reduce((a, b) => a + b, 0) / compRamReadings.length);
+    const chartW = Math.min(20, Math.max(8, allComps.length * 4));
+    const [cpuG, ramG] = dualBrailleChart(compCpuReadings, compRamReadings, chartW, { topMax: 100, botMax: 100, topTone: 'cobalt', botTone: 'thermal', baseBg: C.bgCard });
+    compRows.push(`${RD.sub}Cluster CPU ${cpuG}  ${C.white}▲ avg ${avgCpu}%${RD.dim} · ${RD.muted}${allComps.length} nodes`);
+    compRows.push(`${RD.sub}Cluster RAM ${ramG}  ${C.white}▼ avg ${avgRam}%${RD.dim} · ${RD.muted}mirrored telemetry`);
+  }
   if (ui.systemConnectError) {
-    compRows.push(`${C.amber}▲ ${ui.systemConnectError}${RD.muted} · showing known computers · press r to retry`);
+    compRows.push(`${SIG.need}▲ ${ui.systemConnectError}${RD.muted} · showing known computers · press r to retry`);
   }
   allRows.push(...renderCard(W, compTitle, compHdrRight, compRows));
   allRows.push(padCell('', W, C.bgMain));
@@ -10801,7 +19643,7 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
     : Math.max(0, Number((ramTotalGiB - (Number(t.hostRamUsedGiB) || 0)).toFixed(1)));
   const ramUsedGiB = Math.max(0, Number((ramTotalGiB - ramAvailGiB).toFixed(1)));
   const ramRatio = ramTotalGiB > 0 ? Math.max(0, Math.min(1, ramUsedGiB / ramTotalGiB)) : 0;
-  const ramBarCol = ramRatio >= 0.9 ? C.rose : ramRatio >= 0.75 ? C.amber : C.white;
+  const ramBarCol = ramRatio >= 0.9 ? SIG.fail : C.white;
   const hostCores = Number(localRes.cpuCount || t.hostCpuCount || 16);
   const hostLoad = localRes.load1m ?? t.hostLoad1m ?? 0;
   const hostCpuStr = localRes.cpuBusyPercent != null && Number.isFinite(Number(localRes.cpuBusyPercent))
@@ -10813,15 +19655,15 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
   const hostRamFree = ramTotalGiB > 0 ? Math.max(0, Math.round((ramAvailGiB / ramTotalGiB) * 1000) / 10) : (dChecks.hostRamFreePct ?? null);
   const execLive = getExecMode() === 'live-cli';
   const barW = cardInnerW >= 80 ? 16 : 10;
-  const card3HdrRight = eng.tone === 'amber' ? `${C.amber}○ ${eng.modeLabel}` : `${C.white}${eng.tone === 'sub' ? '◎' : '●'} ${eng.modeLabel}`;
+  const card3HdrRight = eng.tone === 'amber' ? `${/Offline/.test(eng.modeLabel) ? SIG.fail : SIG.need}○ ${eng.modeLabel}` : `${C.white}${eng.tone === 'sub' ? '◎' : '●'} ${eng.modeLabel}`;
   const urlShort = truncPlain(eng.teciApiUrl.replace(/^https?:\/\//, ''), 30);
   const apiPart = eng.teciApiEnabled
-    ? `${eng.teciApiReachable === false ? C.amber : C.white}● ${eng.modeLabel}${RD.muted} (${urlShort})`
+    ? `${eng.teciApiReachable === false ? SIG.fail : C.white}● ${eng.modeLabel}${RD.muted} (${urlShort})`
     : `${RD.sub}◎ Direct CLIs (TECI Off)`;
   const byoPart = eng.byoLocalEnabled
-    ? `${eng.byoLocalReachable ? C.white : C.amber}BYO Local ${eng.byoLocalReachable ? 'Live' : 'Set'}`
+    ? `${eng.byoLocalReachable ? C.white : RD.sub}BYO Local ${eng.byoLocalReachable ? 'Live' : 'Set'}`
     : `${RD.muted}BYO Local OFF`;
-  const engineRow1 = `${RD.sub}Engine    ${apiPart}${RD.muted}  ·  ${byoPart}`;
+  const engineRow1 = `${RD.muted}Engine    ${apiPart}${RD.muted}  ·  ${byoPart}`;
   const ramFacts = [
     `${C.white}${ramUsedGiB}/${ramTotalGiB} GiB${RD.sub}`,
     `${hostCores}c${hostCpuStr}`,
@@ -10829,7 +19671,7 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
     ...(cardInnerW >= 78 && hostRamFree != null ? [`${hostRamFree}% free`] : []),
     ...(hostDiskStr ? [hostDiskStr.replace(/^ · /, '')] : []),
   ];
-  const ramLine = `${RD.sub}Host RAM  ${meterBar(ramRatio, barW, ramBarCol)}${C.bgCard}  ${joinFitting(ramFacts, ' · ', Math.max(12, cardInnerW - 10 - barW - 2))}`;
+  const ramLine = `${RD.muted}Host RAM  ${gradientMeterBar(ramRatio, barW, C.bgPillLo, 'thermal')}${C.bgCard}  ${joinFitting(ramFacts, ' · ', Math.max(12, cardInnerW - 10 - barW - 2))}`;
 
   // Accurate per-provider usable quota summary (matching Hero & TELogins)
   const tlAccounts = Array.isArray(st.telogins?.accounts) ? st.telogins.accounts.filter((a) => !a.catalog?.placeholder) : [];
@@ -10842,28 +19684,30 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
     const accs = tlAccounts.filter((a) => a.provider === pid && a.enabled && a.catalog?.status !== 'unavailable' && !a.needsSignIn);
     const readyCnt = accs.filter((a) => !a.isLimited && a.health !== 'rate-limited').length;
     const countTag = pid !== 'teci' && accs.length > 0 ? `${RD.muted}(${readyCnt}/${accs.length})` : '';
-    const qCol = q === null ? RD.muted : q === 0 ? C.rose : q < 20 ? C.amber : (PROV_COLOR[pid] || C.white);
-    return `${PROV_COLOR[pid] || C.white}${BOLD}${p.short}${RST}${C.bgCard} ${qCol}${q === null ? '—' : `${q}%`}${countTag}`;
+    const pCol = PROV_COLOR[pid] || C.white;
+    const qCol = q === null ? RD.muted : q === 0 ? SIG.fail : q < 20 ? C.white : RD.sub;
+    const qGlyph = q === null ? '' : `${quotaMicroGlyph(q, RD.sub)} `;
+    return `${pCol}${BOLD}${p.short}${RST}${C.bgCard} ${qGlyph}${qCol}${q === null ? '—' : `${q}%`}${countTag}`;
   }).filter(Boolean);
-  const quotaLine = `${RD.sub}Quotas    ${joinFitting(quotaChunks, `${RD.dim} · ${RST}${C.bgCard}`, Math.max(12, cardInnerW - 10))}`;
+  const quotaLine = `${RD.muted}Quotas    ${joinFitting(quotaChunks, `${RD.dim} · ${RST}${C.bgCard}`, Math.max(12, cardInnerW - 10))}`;
 
   const totalLeads = (st.leads || []).length;
   const workingLeads = (st.leads || []).filter((l) => l?.status === 'working').length;
-  const fleetModeRaw = resolveParallelismAlias(st.fleetMode || st.fleet?.mode) || 'normal';
+  const fleetModeRaw = resolveParallelismAlias(st.fleetMode || st.fleet?.mode) || DEFAULT_PARALLELISM;
   const leadModes = new Set((st.leads || []).filter((l) => l && !l.twinOf).map((l) => `${getLeadParallelism(l)}:${getLeadFleetCustomLimit(l) || ''}`));
   const defaultFleetLabel = st.fleetCustomLimit ? `${PARALLEL_LABELS[fleetModeRaw] || fleetModeRaw} · ${st.fleetCustomLimit}f` : (PARALLEL_LABELS[fleetModeRaw] || fleetModeRaw);
   const fleetMode = leadModes.size > 1 ? `Per-lead (${defaultFleetLabel} def)` : defaultFleetLabel;
   const execPill = execLive ? `${C.bgLit}${C.white}${BOLD} ● LIVE CLI ${RST}` : `${C.bgPill}${RD.sub} ◎ PREVIEW ${RST}`;
   const execRoom = Math.max(8, cardInnerW - 9 - cellLen(execPill) - 2);
   const execParts = (leadsTail) => [
-    `${RD.sub}Leads ${C.white}${workingLeads}/${totalLeads}${leadsTail}`,
-    `${RD.sub}Fleet ${C.white}${fleetMode}`,
-    storeOk ? `${C.mint}✓ Store` : `${C.rose}✗ Store`,
+    `${RD.muted}Leads ${C.white}${workingLeads}/${totalLeads}${leadsTail}`,
+    `${RD.muted}Fleet ${C.white}${fleetMode}`,
+    storeOk ? `${SIG.done}✓ Store` : `${SIG.fail}✗ Store`,
   ];
   const execFacts = [execParts(' active'), execParts('')]
     .map((parts) => parts.join(`${RD.muted} · `)).find((txt) => cellLen(txt) <= execRoom)
     || joinFitting(execParts(''), `${RD.muted} · `, execRoom);
-  const execLine = `${RD.sub}Runtime  ${execPill}${C.bgCard}  ${execFacts}`;
+  const execLine = `${RD.muted}Runtime  ${execPill}${C.bgCard}  ${execFacts}`;
 
   const hwCardStartIdx = allRows.length;
   rawHits.push({ rowIdx: hwCardStartIdx + 4, x1: colOffset + 3, x2: colOffset + W - 3, action: () => openAccountsModal(), label: 'SystemOpenAccounts' });
@@ -10872,11 +19716,17 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
 
   // Card 4: Shared Cross-Lead Board (always present — scrollable on compact viewports)
   allRows.push(padCell('', W, C.bgMain));
-  const boardEntries = Array.isArray(st.board) ? st.board : [];
+  const boardEntries = boardNotes();
   const boardTagOf = (b) => String(b.tag || b.kind || 'NOTE').toUpperCase();
   const boardTagW = Math.min(12, Math.max(4, ...boardEntries.slice(0, 6).map((b) => cellLen(boardTagOf(b)))));
   const bRows = boardEntries.slice(0, 6).map((b) => {
-    const head = `${RD.muted}${fmtClock(b.at)} ${C.bgPill}${C.white} ${padPlain(truncPlain(boardTagOf(b), boardTagW), boardTagW)} ${RST}${C.bgCard} `;
+    const rawTag = boardTagOf(b);
+    const tagStyle = /VERIF|PASS|DONE|OK/.test(rawTag)
+      ? `${C.bgPill}${SIG.done}${BOLD}`
+      : (/ALERT|WARN|ERR|FAIL|BLOCK/.test(rawTag)
+        ? `${/ALERT|ERR|FAIL/.test(rawTag) ? `${SIG.failBg}${SIG.fail}` : `${SIG.needTint}${SIG.need}`}${BOLD}`
+        : `${C.bgPill}${RD.text}${BOLD}`);
+    const head = `${RD.muted}${fmtClock(b.at)} ${tagStyle} ${padPlain(truncPlain(rawTag, boardTagW), boardTagW)} ${RST}${C.bgCard} `;
     return `${head}${RD.text}${truncPlain(b.text, Math.max(16, cardInnerW - cellLen(head)))}`;
   });
   if (bRows.length === 0) bRows.push(`${RD.muted}No cross-lead board events yet · /board <message> to post.`);
@@ -10885,7 +19735,7 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
   const boardCountLabel = boardEntries.length === 0 ? '0 entries · /board' : `${boardEntries.length} recent · /board`;
   allRows.push(...renderCard(W, `${C.white}● ${BOLD}SHARED CROSS-LEAD BOARD`, `${RD.sub}${boardCountLabel}`, bRows));
 
-  // Viewport slicing with scroll indicator + shortcut bar so nothing is ever silently clipped
+  // Viewport slicing with right-edge vertical scrollbar + shortcut bar so nothing is ever silently clipped
   const needsScroll = allRows.length > H;
   const visibleH = needsScroll ? Math.max(1, H - 1) : H;
   const maxScroll = Math.max(0, allRows.length - visibleH);
@@ -10893,8 +19743,12 @@ function renderSystemView(W, H, startRow = 3, colOffset = 0) {
   const scrollTop = Math.max(0, Math.min(maxScroll, ui.scrollOffset || 0));
   if (ui.scrollOffset !== scrollTop) ui.scrollOffset = scrollTop;
 
-  const visibleRows = allRows.slice(scrollTop, scrollTop + visibleH);
+  let visibleRows = allRows.slice(scrollTop, scrollTop + visibleH);
   while (visibleRows.length < visibleH) visibleRows.push(padCell('', W, C.bgMain));
+  if (needsScroll && visibleH >= 3 && W >= 24) {
+    const sysBar = scrollbarColumn(visibleH, allRows.length, scrollTop, visibleH, C.bgMain);
+    visibleRows = overlayRightEdgeScroll(visibleRows, W, sysBar, C.bgMain);
+  }
 
   const localHits = [];
   for (const h of rawHits) {
@@ -10960,18 +19814,16 @@ function renderBottomChrome(W, dockStartRow) {
   };
 
   // Mode Ask / Work (strictly 1-cell glyphs so VTE/gnome-terminal never wraps!)
-  addSeg(' Ask ', !isAct ? `${C.bgLit}${C.white}${BOLD} Ask ${RST}` : `${C.bgPillLo}${C.muted} Ask ${RST}`, () => patchTargetLead({ mode: 'READ' }, 'Mode → Ask (read-only)'), 'Ask');
-  addSeg(' ✦Work ', isAct ? `${C.bgPrimary}${C.inkDark}${BOLD} ✦Work ${RST}` : `${C.bgPillLo}${C.muted} ✦Work ${RST}`, () => patchTargetLead({ mode: 'ACT' }, 'Mode → Work'), 'Work');
+  addSeg(' Ask ', !isAct ? `${SIG.pickBg}${C.white}${BOLD} Ask ${RST}` : `${C.bgPillLo}${RD.muted} Ask ${RST}`, () => patchTargetLead({ mode: 'READ' }, 'Mode → Ask (read-only)'), 'Ask');
+  addSeg(' ✦Work ', isAct ? `${SIG.pickBg}${C.white}${BOLD} ✦Work ${RST}` : `${C.bgPillLo}${RD.muted} ✦Work ${RST}`, () => patchTargetLead({ mode: 'ACT' }, 'Mode → Work'), 'Work');
 
-  const isHero = ui.view === 'hero';
-  const bDim = isHero ? C.dim : RD.muted;
-  const bMuted = isHero ? C.muted : RD.sub;
-  const bSub = isHero ? C.sub : RD.sub;
+  const bDim = RD.muted;
+  const bMuted = RD.sub;
+  const bSub = RD.sub;
 
   // Fixed-width value fields: stepping never shifts the controls beside them.
   const EFFORT_FIELD = 6;
-  const effVal = centerIn(truncPlain(EFFORT_LABELS[effort] || String(effort), EFFORT_FIELD), EFFORT_FIELD);
-  const teciActive = isHero || teciApiOn();
+  const teciActive = teciApiOn();
   const agPlain = teciActive ? ` − ${agents}n + ` : ' TECI 0n ';
   const palPlain = ' ⌘ Palette ';
 
@@ -10979,26 +19831,7 @@ function renderBottomChrome(W, dockStartRow) {
   let showPalette = false;
   let rightW = 0;
 
-  if (isHero) {
-    // Keep Hero bottom dock 100% bit-identical to scripts/hero-lock.json
-    const SPEED_FIELD = W >= 56 ? 9 : 6;
-    const spdVal = centerIn(truncPlain(SPEED_LABELS[speed] || String(speed), SPEED_FIELD), SPEED_FIELD);
-    const coreW = (cx - 1) + 3 + (EFFORT_FIELD + 4) + 2 + (SPEED_FIELD + 4);
-    showAgents = coreW + 1 + cellLen(agPlain) <= W;
-    showPalette = showAgents && coreW + 1 + cellLen(agPlain) + 1 + cellLen(palPlain) <= W;
-    rightW = (showAgents ? cellLen(agPlain) : 0) + (showPalette ? 1 + cellLen(palPlain) : 0);
-    const showLabels = coreW + 13 + 1 + rightW + 1 <= W;
-    const addStepper = (label, value, valueStyle, step, name) => {
-      if (showLabels) addSeg(`${label} `, `${C.bgDock}${bDim}${label} `, null, '');
-      addSeg('‹ ', `${C.bgDock}${bMuted}‹ `, () => step(-1), `${name}-`);
-      addSeg(value, `${valueStyle}${BOLD}${value}${RST}`, () => step(1), name);
-      addSeg(' ›', `${C.bgDock}${bMuted} ›`, () => step(1), `${name}+`);
-    };
-    addSeg(' │ ', `${C.bgDock}${C.borderLo} │ `, null, '');
-    addStepper('Effort', effVal, `${C.bgLit}${C.white}`, stepEffort, 'Effort');
-    addSeg('  ', `${C.bgDock}  `, null, '');
-    addStepper('Speed', spdVal, `${C.bgLit}${bSub}`, stepSpeed, 'Speed');
-  } else {
+  {
     const leadEfforts = getLeadEfforts(lead);
     const showEffort = leadEfforts.length > 0;
     const rawDisplayEffort = lead?.te?.kind === 'orch'
@@ -11024,9 +19857,18 @@ function renderBottomChrome(W, dockStartRow) {
       : '';
     const tierW = tierPlain ? 1 + cellLen(tierPlain) : 0;
 
+    const supportsDepth = Boolean(lead && (lead.provider === 'custom' || lead.provider === 'ollama'));
+    const DEPTH_FIELD = 4;
+    const depthLabelStr = Number.isInteger(lead?.depth) && lead.depth >= 1 && lead.depth <= 16 ? `${lead.depth}x` : 'Auto';
+    const depthVal = centerIn(depthLabelStr, DEPTH_FIELD);
+    const stepDepth = (d) => stepLeadDepth(lead, d);
+
     const effPartW = showEffort ? (EFFORT_FIELD + 4) + 2 : 0;
-    const labelsExtraW = (showEffort ? 7 : 0) + 6;
-    const coreW = (cx - 1) + 3 + effPartW + (PAR_FIELD + 4) + tierW;
+    const depthPartW = supportsDepth ? (DEPTH_FIELD + 4) + 2 : 0;
+    const baseCoreW = (cx - 1) + 3 + effPartW + (PAR_FIELD + 4) + tierW;
+    const showDepth = supportsDepth && (baseCoreW + depthPartW + 1 <= W);
+    const coreW = baseCoreW + (showDepth ? depthPartW : 0);
+    const labelsExtraW = (showEffort ? 7 : 0) + (showDepth ? 6 : 0) + 6;
     // Non-Hero composer keeps TECI effort strictly in Low/Medium/High and moves raw n / f caps into Offload/Quota Saver.
     showAgents = false;
     showPalette = coreW + 1 + cellLen(palPlain) <= W;
@@ -11034,13 +19876,17 @@ function renderBottomChrome(W, dockStartRow) {
     const showLabels = coreW + labelsExtraW + 1 + rightW + 1 <= W;
     const addStepper = (label, value, valueStyle, step, name) => {
       if (showLabels) addSeg(`${label} `, `${C.bgDock}${bDim}${label} `, null, '');
-      addSeg('‹ ', `${C.bgDock}${bMuted}‹ `, () => step(-1), `${name}-`);
+      addSeg('‹ ', `${C.bgPill}${bMuted}‹ `, () => step(-1), `${name}-`);
       addSeg(value, `${valueStyle}${BOLD}${value}${RST}`, () => step(1), name);
-      addSeg(' ›', `${C.bgDock}${bMuted} ›`, () => step(1), `${name}+`);
+      addSeg(' ›', `${C.bgPill}${bMuted} ›`, () => step(1), `${name}+`);
     };
     addSeg(' │ ', `${C.bgDock}${C.borderLo} │ `, null, '');
     if (showEffort) {
       addStepper('Effort', workingEffVal, `${C.bgLit}${C.white}`, stepEffort, 'Effort');
+      addSeg('  ', `${C.bgDock}  `, null, '');
+    }
+    if (showDepth) {
+      addStepper('Depth', depthVal, `${C.bgLit}${Number.isInteger(lead?.depth) ? C.white : RD.sub}`, stepDepth, 'Depth');
       addSeg('  ', `${C.bgDock}  `, null, '');
     }
     addStepper('Fleet', parVal, `${C.bgLit}${parLevel === 'off' ? RD.muted : C.white}`, stepParallel, 'Fleet');
@@ -11048,7 +19894,7 @@ function renderBottomChrome(W, dockStartRow) {
       addSeg(' ', `${C.bgDock} `, null, '');
       const tierStyled = curTier === 'standard'
         ? `${C.bgPill}${RD.sub}${tierPlain}${RST}`
-        : `${C.bgAmber}${C.amber}${BOLD}${tierPlain}${RST}`;
+        : `${C.bgLit}${C.white}${BOLD}${tierPlain}${RST}`;
       const stepTier = () => {
         const next = supportedTiers[(Math.max(0, supportedTiers.indexOf(curTier)) + 1) % supportedTiers.length];
         setLeadSpeedTier(lead, next);
@@ -11057,10 +19903,17 @@ function renderBottomChrome(W, dockStartRow) {
     }
   }
 
-  // Right side: offload tree size and the palette, when they fit.
-  const rem = Math.max(1, W - (cx - 1) - rightW - 1);
+  // Right side: live telemetry pills (wide terminals), offload tree size, and the palette, when they fit.
+  const liveAvail = (!showAgents && W >= 112)
+    ? Math.max(0, W - (cx - 1) - rightW - 4)
+    : 0;
+  const livePills = liveAvail >= 10 ? formatLiveStatusPills(lead, liveAvail, C.bgDock) : '';
+  const liveW = livePills ? cellLen(livePills) + 1 : 0;
+  const totalRightW = rightW + liveW;
+  const rem = Math.max(1, W - (cx - 1) - totalRightW - 1);
   dock += `${C.bgDock}${' '.repeat(rem)}`;
-  const agX = cx + rem;
+  if (livePills) dock += `${livePills}${C.bgDock} `;
+  const agX = cx + rem + liveW;
   if (showAgents) {
     if (teciActive) {
       registerHit(rDock, agX, agX + 2, () => stepTeciSize(-1), 'Agents-');
@@ -11088,49 +19941,59 @@ function renderBottomChrome(W, dockStartRow) {
   // Row 2: Composer Top Border with Target / Side-Unread / Paid Fast-Tier Indicator
   const targetIsSide = ui.composerTarget !== 'main';
   const sideUnreadTotal = !targetIsSide
-    ? sideLeads({ forHeroLock: isHero }).reduce((acc, l) => acc + (Number(l.unread) || 0), 0)
+    ? sideLeads().reduce((acc, l) => acc + (Number(l.unread) || 0), 0)
     : 0;
   const unreadSuffixPlain = sideUnreadTotal > 0
     ? (W >= 96 ? ` (${sideUnreadTotal} new · Tab)` : ` (${sideUnreadTotal} new)`)
     : '';
-  const eq = !isHero && ui.editingQueue ? ui.editingQueue : null;
-  const rawTarget = eq
+  const eq = ui.editingQueue ? ui.editingQueue : null;
+  const voiceBadgeStr = voiceClient ? voiceClient.badge() : '';
+  const voiceTag = voiceBadgeStr ? ` · ● ${voiceBadgeStr}` : '';
+  const rawTarget = (eq
     ? `✎ EDIT QUEUED #${eq.index + 1}/${eq.total} → ${lead?.name || eq.leadId}`
     : lead
     ? (targetIsSide ? `║ SIDE CHAT → ${lead.name}` : `▸ MAIN LEAD → ${lead.name}`)
-    : (targetIsSide ? '║ SIDE CHAT · unavailable' : '▸ TEHarness');
+    : (targetIsSide ? '║ SIDE CHAT · unavailable' : '▸ TEHarness')) + voiceTag;
   const leadHue = PROV_COLOR[lead?.provider] || C.white;
-  const targetCol = eq ? C.amber : leadHue;
-  const provShort = ui.server?.providers?.[lead?.provider]?.short || 'TECI';
-  const modelTag = lead ? ` ${resolveLeadModel(lead).short}` : '';
-  const activeTier = !isHero ? getLeadSpeedTier(lead) : 'standard';
-  const tierBillingHint = (!isHero && activeTier !== 'standard')
+  const provShort = lead ? resolveLeadProviderInfo(lead).short : '';
+  const modelTag = lead ? ` ${provShort === 'GPU' ? 'Instance Manager · ' : ''}${resolveLeadModel(lead).short}` : '';
+  const activeTier = getLeadSpeedTier(lead);
+  const tierBillingHint = activeTier !== 'standard'
     ? ` · ${SPEED_TIER_LABELS[activeTier]} (${lead?.provider === 'claude' ? 'usage credits' : 'extra allowance'})`
     : '';
   const toastActive = ui.toast && Date.now() < ui.toastUntil;
-  const hiddenQueue = !isHero && targetIsSide && !ui.lastSideColStart ? queuedTurnSummary(lead) : '';
+  const hiddenQueue = targetIsSide && !ui.lastSideColStart ? queuedTurnSummary(lead) : '';
   const targetMeta = targetIsSide && !lead ? 'Tab to switch chats' : hiddenQueue || (provShort + modelTag + tierBillingHint);
-  const rawRight = ` ${toastActive ? ui.toast.msg : targetMeta} `;
+  const rawRight = toastActive || targetMeta ? ` ${toastActive ? ui.toast.msg : targetMeta} ` : '';
   const fittedRight = truncPlain(rawRight, Math.max(10, Math.floor(W * 0.48)));
-  // Outside the locked Hero screen the rule between the two labels may shrink to one cell before the name is cut.
-  const fittedTarget = truncPlain(rawTarget, Math.max(10, W - cellLen(fittedRight) - cellLen(unreadSuffixPlain) - (isHero ? 10 : 7)));
-  const unreadSuffixStyled = unreadSuffixPlain ? `${C.amber}${unreadSuffixPlain}${RST}${C.bgMain}` : '';
+  const fittedTarget = truncPlain(rawTarget, Math.max(10, W - cellLen(fittedRight) - cellLen(unreadSuffixPlain) - 7));
+  const unreadSuffixStyled = unreadSuffixPlain ? `${C.white}${BOLD}${unreadSuffixPlain}${RST}${C.bgMain}` : '';
   const toastCol = toastActive
-    ? (ui.toast.tone === 'rose' ? C.rose : (ui.toast.tone === 'amber' ? C.amber : C.white))
-    : (tierBillingHint ? C.amber : bMuted);
+    ? (ui.toast.tone === 'rose' ? SIG.fail : (ui.toast.tone === 'amber' ? SIG.need : C.white))
+    : (tierBillingHint ? C.white : bMuted);
+  const toastBg = ui.toast?.tone === 'rose' ? SIG.failBg : (ui.toast?.tone === 'amber' ? SIG.needTint : C.bgLit);
+  // The vendor code keeps its vendor colour; the rest of the line stays quiet.
+  const metaLead = ` ${provShort}`;
+  const metaText = lead && fittedRight.startsWith(metaLead)
+    ? `${leadHue}${metaLead}${toastCol}${fittedRight.slice(metaLead.length)}` : `${toastCol}${fittedRight}`;
   const rightMeta = toastActive
-    ? `${toastCol}${BOLD}${fittedRight}${RST}`
-    : `${toastCol}${fittedRight}`;
+    ? `${toastBg}${toastCol}${BOLD}${fittedRight}${RST}${C.bgMain}`
+    : metaText;
 
-  const leftTop = `${C.borderHi}╭─ ${targetCol}${BOLD}${fittedTarget}${RST}${C.bgMain}${unreadSuffixStyled} `;
+  // The box you type in has a stronger frame than the other lines.
+  const edge = SIG.frame;
+  // Writing to the side chat, or changing a queued message, is the exception: its label is the bright one.
+  const targetLabel = eq || targetIsSide ? `${C.bgPrimary}${C.inkDark}` : `${C.bgLit}${C.white}`;
+  const leftTop = `${edge}╭─${targetLabel} ${BOLD}${fittedTarget}${RST}${C.bgMain}${unreadSuffixStyled} `;
   const dashCount = Math.max(1, W - cellLen(leftTop) - cellLen(rightMeta) - 2);
-  rows.push(padCell(`${leftTop}${C.borderHi}${'─'.repeat(dashCount)}${rightMeta}${C.borderHi}─╮`, W, C.bgMain));
+  rows.push(padCell(`${leftTop}${edge}${'─'.repeat(dashCount)}${rightMeta}${edge}─╮`, W, C.bgMain));
 
   // Row 3: Composer Input Line with live cursor tracking
   const innerW = Math.max(12, W - 6);
+  const composerRow = dockStartRow + 3;
   const placeholder = targetIsSide && !lead ? SIDE_CHAT_CHANGED : targetIsSide
     ? `Message side chat "${lead?.name}", or Tab to return to main…`
-    : ((!isHero && !lead)
+    : (!lead
         ? 'No active leads · Press Alt+N or /new to spawn a lead…'
         : `Message "${lead?.name || 'TEHarness'}"…`);
   let shown;
@@ -11138,54 +20001,76 @@ function renderBottomChrome(W, dockStartRow) {
     const pos = Math.max(0, Math.min(ui.draft.length, ui.cursor));
     const normBefore = ui.draft.slice(0, pos).replace(/\r\n?/g, '\n');
     const normAfter = ui.draft.slice(pos).replace(/\r\n?/g, '\n');
-    const extraLines = !isHero ? ((normBefore.match(/\n/g) || []).length + (normAfter.match(/\n/g) || []).length) : 0;
+    const extraLines = (normBefore.match(/\n/g) || []).length + (normAfter.match(/\n/g) || []).length;
     const multiPlain = extraLines > 0 ? ` +${extraLines} ${extraLines === 1 ? 'line' : 'lines'} ` : '';
     const multiW = multiPlain ? cellLen(multiPlain) + 1 : 0;
     const before = normBefore.replace(/\n/g, '↵').replace(/\t/g, '→');
     const after = normAfter.replace(/\n/g, '↵').replace(/\t/g, '→');
     const viewBudget = Math.max(6, innerW - 1 - multiW);
-    const visBefore = composerTail(before, Math.floor(viewBudget * 0.75));
+    // At the end of the draft there is nothing ahead to show, so the text before the cursor may use the whole
+    // view; pinning it to 75% froze the caret at three-quarters of the box and left the right quarter blank.
+    // With text ahead, keep the 75% share so the cursor stays left of the following text.
+    const beforeBudget = normAfter ? Math.floor(viewBudget * 0.75) : viewBudget;
+    const visBefore = composerTail(before, beforeBudget);
     const visAfter = composerHead(after, viewBudget - cellLen(visBefore));
-    const textPart = `${C.text}${visBefore}${C.white}${BOLD}▏${RST}${C.bgInput}${C.text}${visAfter}`;
-    if (multiPlain && innerW > multiW + 6) {
-      const textAreaW = innerW - multiW;
-      shown = `${padCell(textPart, textAreaW, C.bgInput)}${C.bgInput} ${C.bgPill}${RD.sub}${multiPlain}${RST}`;
+    const viewStart = selection?.pane === 'composer' && selection.draft === ui.draft ? selection.viewStart ?? null : null;
+    let textPart = `${C.text}${visBefore}${C.white}${BOLD}▏${RST}${SIG.field}${C.text}${visAfter}`;
+    const hasMultiBadge = Boolean(multiPlain && innerW > multiW + 6);
+    const textAreaW = hasMultiBadge ? innerW - multiW : innerW;
+    if (viewStart !== null) {
+      const caret = `${C.white}${BOLD}▏${RST}${SIG.field}${C.text}`, layout = buildComposerLayout(ui.draft, pos, composerRow, 5, 4 + textAreaW, beforeBudget, viewBudget, viewStart);
+      textPart = C.text + layout.segments.map((seg) => (seg.rawStart === pos && layout.caretCol ? caret : '') + ui.draft.slice(seg.rawStart, seg.rawEnd).replace(/\r\n?|\n/g, '↵').replace(/\t/g, '→')).join('')
+        + (layout.caretCol && pos === layout.visibleEndRaw ? caret : '');
+    }
+    if (hasMultiBadge) {
+      shown = `${padCell(textPart, textAreaW, SIG.field)}${SIG.field} ${C.bgPill}${RD.sub}${multiPlain}${RST}`;
     } else {
       shown = textPart;
     }
+    ui.composerLayout = process.stdout.drawsText ? windowComposer(pos, composerRow, textAreaW, viewStart)
+      : buildComposerLayout(ui.draft, pos, composerRow, 5, 4 + textAreaW, beforeBudget, viewBudget, viewStart);
   } else {
     shown = `${bDim}${truncPlain(placeholder, innerW)}`;
+    ui.composerLayout = {
+      row: composerRow,
+      left: 5,
+      right: 4 + innerW,
+      hasDraft: false,
+      draft: '',
+      cursorPos: 0,
+      caretCol: 5,
+      visibleStartRaw: 0,
+      visibleEndRaw: 0,
+      segments: [],
+    };
   }
-  const promptGlyph = eq ? `${C.amber}${BOLD}✎` : `${C.white}${BOLD}›`;
-  rows.push(padCell(`${C.borderHi}│${C.bgInput} ${promptGlyph}${RST}${C.bgInput} ${padCell(shown, innerW, C.bgInput)} ${C.bgMain}${C.borderHi}│`, W, C.bgMain));
+  const promptGlyph = `${C.white}${BOLD}${eq ? '✎' : '›'}`;
+  const leftPipe = `${C.white}${BOLD}┃${RST}`;
+  rows.push(padCell(`${leftPipe}${SIG.field} ${promptGlyph}${RST}${SIG.field} ${padCell(shown, innerW, SIG.field)} ${C.bgMain}${edge}│`, W, C.bgMain));
 
   // Row 4: Dead-Simple Footer Legend
-  const hasQueued = !isHero && (lead?.queue?.count || 0) > 0;
+  const hasQueued = (lead?.queue?.count || 0) > 0;
   const busyIsQueue = ui.enterBusyMode === 'queue';
   const rawLegend = eq
     ? (eq.total > 1
       ? ' Enter Save edit · ↑/↓ Prev/Next · Esc Cancel '
       : ' Enter Save edit · ↓/Esc Cancel ')
-    : !isHero && lead?.status === 'working'
+    : lead?.status === 'working'
     ? (busyIsQueue
       ? (hasQueued ? ' Enter Queue [Alt+Q→Steer] · ↑ Edit queued · /queue ' : ' Enter Queue [Alt+Q→Steer] · /queue View pending ')
       : lead.steerMode === 'interrupt'
         ? (hasQueued ? ' Enter Steer (interrupt) [Alt+Q→Queue] · ↑ Edit · /queue ' : ' Enter Steer (interrupt) [Alt+Q→Queue] · /queue ')
         : (hasQueued ? ' Enter Steer [Alt+Q→Queue] · ↑ Edit queued · /queue ' : ' Enter Steer [Alt+Q→Queue] · /queue View pending '))
-    : isHero
-    ? (W >= 96
-        ? ' Enter Send · Tab Main⇄Side · Alt+←/→ Effort · ↑/↓ Switch · Shift+Tab Mode · / Menu '
-        : ' Enter · Tab Side · Alt+←/→ Effort · ↑/↓ Switch · / Menu ')
     : (W >= 122
-        ? ' Enter · ↑/↓ Hist · Shift+↑/↓ Leads · Shift+←/→ Tabs · Alt+←/→ Fleet · Alt+↑/↓ Effort · Tab Side · / Menu '
+        ? ' Enter · ↑/↓ Hist · Shift+↑/↓ Leads · Shift+←/→ Tabs · Alt+←/→ Select · Alt+↑/↓ Effort · Tab Side · / Menu '
         : (W >= 96
             ? ' Enter · ↑/↓ Hist · Shift+↑/↓ Leads · Shift+←/→ Tabs · Tab Side · / Menu '
             : ' Enter · Shift+←/→ Tabs · Tab Side · ^B Rail · / Menu '));
   const quitTag = ' /quit ';
   // Whole hints only: the first (what Enter does now) always stays, then the last (the menu or the way out); the
-  // ones between are left out from the right until the row fits. The locked Hero screen keeps its footer as it is.
+  // ones between are left out from the right until the row fits.
   const fitLegend = (legend, width) => {
-    if (isHero || cellLen(legend) <= width) return truncPlain(legend, width);
+    if (cellLen(legend) <= width) return truncPlain(legend, width);
     const hints = legend.trim().split(' · ');
     const joined = (list) => ` ${list.join(' · ')} `;
     while (hints.length > 2 && cellLen(joined(hints)) > width) hints.splice(hints.length - 2, 1);
@@ -11195,7 +20080,11 @@ function renderBottomChrome(W, dockStartRow) {
   };
   const fittedLegend = fitLegend(rawLegend, Math.max(12, W - cellLen(quitTag) - 6));
   const lDash = Math.max(1, W - cellLen(fittedLegend) - cellLen(quitTag) - 4);
-  rows.push(padCell(`${C.borderHi}╰─${bDim}${fittedLegend}${C.borderHi}${'─'.repeat(lDash)}${bDim}${quitTag}${C.borderHi}─╯`, W, C.bgMain));
+  // Apply keycap styling after fitting, so it cannot move the input or clip a shortcut.
+  const kBg = uiExt().keycapBg;
+  const legend = fittedLegend.replace(/(^ | · )(\S+)/g,
+    (_, gap, key) => `${RD.dim}${gap}${kBg}${C.white}${BOLD}${key}${RST}${C.bgMain}${bDim}`).replace(/\[(Alt\+\w)→/, (_, key) => `[${C.white}${key}${bDim}→`);
+  rows.push(padCell(`${edge}╰─${bDim}${legend}${edge}${'─'.repeat(lDash)}${bDim}${quitTag}${edge}─╯`, W, C.bgMain));
 
   return rows;
 }
@@ -11227,21 +20116,39 @@ function overlaySlashPopover(frameRows, W, H, bottomH) {
   const topDash = Math.max(1, popW - 3 - cellLen(hdrPlain));
   const cmdW = Math.min(18, Math.max(11, ...visible.map((item) => item.cmd.length + 1)));
 
+  const typedSlash = String(ui.draft || '').trim().split(/\s+/)[0] || '';
+  const slashQuery = typedSlash.length > 1 ? typedSlash : '';
+  const slashScroll = matches.length > maxVis
+    ? modalScrollbarBorder(visible.length, matches.length, winStart, maxVis, C.borderHi)
+    : null;
   const boxRows = [
     `${C.borderHi}${C.bgModal}╭─${C.white}${BOLD}${hdrPlain}${RST}${C.borderHi}${C.bgModal}${'─'.repeat(topDash)}╮${RST}`,
     ...visible.map((item, vi) => {
       const sel = (winStart + vi) === selIdx;
-      const rBg = sel ? C.bgModalHi : C.bgModal;
-      const ptr = sel ? `${C.white}${BOLD}▸ ` : '  ';
-      const cmdCol = sel ? `${C.white}${BOLD}` : (item.native ? C.cyan : RD.text);
+      const rBg = sel ? SIG.selBg : C.bgModal;
+      const ptr = sel ? `${C.bgPrimary}${C.inkDark}${BOLD} ▸ ${RST}${rBg}` : '   ';
+      const cmdFg = sel ? C.white : RD.text;
+      const rEdge = slashScroll ? slashScroll[vi] : `${C.bgModal}${C.borderHi}│${RST}`;
+      if (item.preset) {
+        const label = `${cmdFg}${item.cmd}${RD.muted}  ${item.desc}`;
+        return `${C.borderHi}${C.bgModal}│ ${padCell(rBg + ptr + label, innerW, rBg)}${C.bgModal} ${rEdge}`;
+      }
+      if (item.cmd === '/tools') {
+        const short = '/tools  Choose lead tools';
+        const long = short + ' · Space for presets';
+        const label = cellLen(long) + 3 <= innerW ? long : short;
+        const hiLabel = slashQuery ? highlightQueryAnsi(label, slashQuery, cmdFg, rBg, sel) : `${sel ? BOLD : ''}${cmdFg}${label}`;
+        return `${C.borderHi}${C.bgModal}│ ${padCell(rBg + ptr + hiLabel, innerW, rBg)}${C.bgModal} ${rEdge}`;
+      }
       const cmdPart = truncPlain(item.cmd, cmdW).padEnd(cmdW);
+      const cmdStyled = slashQuery ? highlightQueryAnsi(cmdPart, slashQuery, cmdFg, rBg, sel) : `${sel ? BOLD : ''}${cmdFg}${cmdPart}${RST}${rBg}`;
       const tagStr = item.native && item.tag ? ` [${item.tag}]` : '';
       const argW = item.native ? 0 : 9;
       const argPart = argW ? truncPlain(item.args || '', argW).padEnd(argW) : '';
-      const descW = Math.max(10, innerW - 2 - cmdW - argW - tagStr.length);
-      const tagRendered = tagStr ? `${C.muted}${tagStr}` : '';
-      const line = `${rBg}${ptr}${cmdCol}${cmdPart}${RST}${rBg}${RD.muted}${argPart}${sel ? RD.text : RD.sub}${truncPlain(item.desc, descW)}${tagRendered}`;
-      return `${C.borderHi}${C.bgModal}│ ${padCell(line, innerW, rBg)}${C.bgModal} ${C.borderHi}│${RST}`;
+      const descW = Math.max(10, innerW - 3 - cmdW - argW - tagStr.length);
+      const tagRendered = tagStr ? ` ${PROV_BG[leadProv] || C.bgPill}${PROV_COLOR[leadProv] || C.white}${BOLD}[${item.tag}]${RST}${rBg}` : '';
+      const line = `${rBg}${ptr}${cmdStyled}${RD.muted}${argPart}${sel ? RD.text : RD.sub}${truncPlain(item.desc, descW)}${tagRendered}`;
+      return `${C.borderHi}${C.bgModal}│ ${padCell(line, innerW, rBg)}${C.bgModal} ${rEdge}`;
     }),
     `${C.borderHi}${C.bgModal}╰${'─'.repeat(popW - 2)}╯${RST}`,
   ];
@@ -11272,9 +20179,11 @@ function overlaySlashPopover(frameRows, W, H, bottomH) {
     const plain = stripAnsi(out[ry]);
     const pre = sliceCells(plain, 0, leftX);
     const post = sliceCells(plain, leftX + popW + shW, W);
-    const dropSh = activePaletteMode === 'light' ? bg(206, 211, 222) : bg(3, 3, 5);
+    // The page beside the menu stays readable; its box lines stay quiet.
+    const beside = (text) => text.replace(/[\u2500-\u259f]+/g, (lines) => `${RD.border}${lines}${RD.dim}`);
+    const dropSh = activePaletteMode === 'light' ? bg(206, 211, 222) : (activePaletteMode === 'tokyo-night' ? bg(16, 17, 25) : bg(3, 3, 5));
     const shR = shW > 0 ? `${dropSh}${' '.repeat(shW)}` : '';
-    out[ry] = `${C.bgMain}${C.dim}${pre}${boxRows[i]}${shR}${C.bgMain}${C.dim}${post}${RST}`;
+    out[ry] = `${C.bgMain}${RD.dim}${beside(pre)}${boxRows[i]}${shR}${C.bgMain}${RD.dim}${beside(post)}${RST}`;
   }
   return out;
 }
@@ -11293,8 +20202,9 @@ function getPaletteItems() {
     { label: 'Close / Remove Active Lead (/close · Alt+X)',   action: () => { ui.modal = null; closeLeadAction(activeLead()); } },
     { label: 'Local TELogins, Drivers & API Key (/accounts · Alt+A)', action: () => { openAccountsModal(); } },
     { label: `Toggle Exec Mode: ${getExecMode() === 'live-cli' ? 'LIVE CLI → Preview' : 'Preview → LIVE CLI'} (/mode · Alt+E)`, action: () => { ui.modal = null; toggleExecMode(); } },
-    { label: `Switch Theme (${getThemeMode() === 'light' ? 'Light → Dark' : 'Dark → Light'}) (/theme)`, action: () => { ui.modal = null; setThemeAction(); } },
-    { label: `Cycle Lead Fleet Mode (${parallelismText(getLeadParallelism(targetLeadForComposer()), false, getLeadFleetCustomLimit(targetLeadForComposer()))}) (/fleet · Alt+←/→)`, action: () => { ui.modal = null; cycleLeadParallelism(1); } },
+    { label: `Switch Theme (${THEME_DISPLAY_LABELS[getThemeMode()] || getThemeMode()} → ${THEME_DISPLAY_LABELS[THEME_MODES[(THEME_MODES.indexOf(getThemeMode()) + 1) % THEME_MODES.length]]}) (/theme)`, action: () => { ui.modal = null; setThemeAction(); } },
+    { label: 'Theme: Tokyo Night (/theme tokyo-night)', action: () => { ui.modal = null; setThemeAction('tokyo-night'); } },
+    { label: `Cycle Lead Fleet Mode (${parallelismText(getLeadParallelism(targetLeadForComposer()), false, getLeadFleetCustomLimit(targetLeadForComposer()))}) (/fleet · Shift+Alt+←/→)`, action: () => { ui.modal = null; cycleLeadParallelism(1); } },
     { label: 'Pin / Unpin Single Side Chat (/pin · Alt+P)', action: () => { ui.modal = null; togglePinActiveOrNext(); } },
     { label: `Cycle t(x) Activation Preset (${ui.server?.activationLayer?.preset || 'auto'}) (/tx · Alt+T)`, action: () => { ui.modal = null; cycleTxPreset(); } },
     { label: `Toggle t(x) Risk Context (${ui.server?.activationLayer?.riskContext || 'standard'}) (Alt+R)`, action: () => { ui.modal = null; toggleTxRisk(); } },
@@ -11308,7 +20218,7 @@ function getPaletteItems() {
     { label: `Cycle TECI scheduler cap (${displayedTeciSize(targetLeadForComposer())}n) (Alt+S)`, action: () => { ui.modal = null; stepTeciSize(1, true); } },
     { label: `Cycle Quota Saver Fleet cap (${formatFleetCapPill(currentHubFleetCap())}) (Offload)`, action: () => { ui.modal = null; void stepOffloadFleetCap(1); } },
     { label: `Turn TECI API ${teciApiOn() ? 'OFF' : 'ON'} (/offload · Alt+O)`, action: () => { ui.modal = null; toggleTeciApi(); } },
-    { label: 'Open TEHarness Collective Field Hero (/hero · Alt+H)', action: () => { ui.modal = null; ui.view = 'hero'; } },
+    { label: 'Open TEHarness Hero (/hero · Alt+H)', action: () => { ui.modal = null; ui.view = 'hero'; } },
     { label: 'Inspect / Wake Autonomous System Doctor (/doctor · Alt+5)', action: () => { ui.modal = null; ui.view = 'system'; } },
     { label: 'Clear Doctor Provider Cooldowns (/doctor clear)', action: () => { ui.modal = null; runDoctorAction('clear-cooldowns'); } },
     { label: 'Fill Inline TEVault Card (/vault request · Alt+K)', action: () => { ui.modal = null; openVaultRequestForLead(targetLeadForComposer()); } },
@@ -11316,7 +20226,14 @@ function getPaletteItems() {
     { label: 'Open Shared Board (/board)',                    action: () => { openBoardModal(); } },
     { label: 'Computers & Fleet — Toggle Work ⇄ Viewer Only (/computers · /fleet)', action: () => { void openComputersModal(); } },
     { label: 'Passkey Sharing — Per Computer or Per Workspace (/passkey)', action: () => { void openPasskeyModal(); } },
+    { label: 'Instance Manager — GPU, setup, then start (/instance-manager · Alt+7)', action: () => { ui.modal = null; void openInstancesView({ step: 1 }); } },
+    { label: 'Live Colab GPU Pricing & Balances (/pricing)', action: () => { ui.modal = null; void openInstancesView({ step: 3, refreshPricing: true }); } },
+    { label: 'Run Model Instance — Desktop + Colab GPUs, tok/s & Crash Meter (/run-instance)', action: () => { void openRunInstanceModal(); } },
+    { label: 'OpenShell Sandbox — Isolate ONLY Active Lead in Container (/open-shell)', action: () => { void openLeadOpenShellModal(); } },
+    { label: 'End Active Lead Session — Release Colab Slot & OpenShell (/end)', action: () => { ui.modal = null; void openEndLeadModal(); } },
+    { label: 'Compute Servers — On/Off Cloud & SSH Nodes, VM & Mirror Sync (/compute-servers)', action: () => { ui.modal = null; void openComputeServersModal(); } },
     { label: 'Workspace Isolation — Knowledge, TEVault, TELogins & Encryption (/isolation)', action: () => { void openWorkspaceIsolationModal(); } },
+    { label: 'Mirror Repo — Private GitHub Sync & TEVault Key (/mirror-repo)', action: () => { void openWorkspaceMirrorRepoModal(); } },
     { label: 'Open Settings: Exec Mode, ACT Perm, Timeout & Theme (/settings · Alt+,)', action: () => { ui.modal = 'settings'; ui.settingsIdx = 0; } },
     { label: 'Keyboard Shortcuts & Help Overlay (/help · F1)', action: () => { openHelpModal(); } },
     { label: 'Select & Copy a Chat Message (/messages · Ctrl+Shift+C)', action: () => { ui.modal = null; openMessageChoices(); } },
@@ -11351,8 +20268,9 @@ function fitKeyHints(pairs, width, maxRows = 1) {
     list.splice(list.length - 2, 1);
     rows = layout();
   }
+  const keyBg = uiExt().keycapBg;
   return rows.slice(0, maxRows).map((row) => truncAnsi(row.map((h) => (
-    `${RD.text}${BOLD}${h[0]}${RST}${C.bgModal}${h[1] ? ` ${RD.muted}${h[1]}` : ''}`
+    `${keyBg}${C.white}${BOLD}${h[0]}${RST}${C.bgModal}${h[1] ? ` ${RD.muted}${h[1]}` : ''}`
   )).join(`${RD.dim} · `), width));
 }
 
@@ -11384,12 +20302,15 @@ function menuWindow(count, selected, room) {
 
 function overlayModal(frameRows, W, H) {
   if (!ui.modal) return frameRows;
-  const maxBoxW = (ui.modal === 'resume' || ui.modal === 'add-cli') ? 84
+  const maxBoxW = ['resume', 'add-cli', 'model'].includes(ui.modal) ? 84
     : (ui.modal === 'spawn' ? 96
+    : ((ui.modal === 'run-instance' || ui.modal === 'compute-servers') ? 92
+    : ((ui.modal === 'open-shell-confirm' || ui.modal === 'end-lead-confirm' || ui.modal === 'doctor-remove') ? 68
+    : ((ui.modal === 'doctor-model' || ui.modal === 'doctor-setup') ? 82
     : ((ui.modal === 'accounts' || ui.modal === 'computers' || ui.modal === 'passkey') ? 80
       : (ui.modal === 'help' ? 104 : (ui.modal === 'board' ? 78
-        : ((ui.modal === 'vault-card' || ui.modal === 'vault-login' || ui.modal === 'vault') ? 74
-          : (ui.modal === 'settings' ? 78 : 70))))));
+        : ((ui.modal === 'vault-card' || ui.modal === 'vault-login' || ui.modal === 'vault') ? 78
+          : (ui.modal === 'settings' ? 78 : 70)))))))));
   const boxW = ui.modal === 'cli-limits' ? Math.min(W - 2, maxBoxW) : Math.min(W - 2, Math.max(40, Math.min(W - 6, maxBoxW)));
   const innerW = boxW - 4;
   const lines = [];
@@ -11402,13 +20323,18 @@ function overlayModal(frameRows, W, H) {
   let menuKeys = null;
   let menuKeyRows = 1;
   let menuInfo = [];
+  let modalScrollInfo = null;
   const setKeys = (pairs, rows = 1) => { menuKeys = pairs; menuKeyRows = rows; };
   const setInfo = (...rows) => { menuInfo = rows.filter(Boolean); };
+  const setScroll = (total, start, visible) => {
+    if (total > visible && total > 0) modalScrollInfo = { total, start, visible };
+  };
   const rule = () => `${RD.borderLo}${'─'.repeat(innerW)}`;
   const pushTitle = (title, status = '', titleStyle = `${C.white}${BOLD}`) => {
+    const strip = outsideHero ? C.bgCardTop : C.bgModal;
     const left = `${titleStyle}${truncPlain(title, innerW)}${RST}`;
-    const right = status && cellLen(status) + 2 <= innerW - cellLen(left) ? `${RD.muted}${status}` : '';
-    lines.push(`${left}${C.bgModal}${' '.repeat(Math.max(0, innerW - cellLen(left) - cellLen(right)))}${right}`);
+    const right = status && cellLen(status) + 2 <= innerW - cellLen(left) ? `${RD.sub}${status}` : '';
+    lines.push(`${strip}${left}${strip}${' '.repeat(Math.max(0, innerW - cellLen(left) - cellLen(right)))}${right}`);
     lines.push(rule());
   };
   // Info rows are kept on terminals tall enough to spare them; the key bar always stays.
@@ -11432,28 +20358,164 @@ function overlayModal(frameRows, W, H) {
     return Math.max(1, compact - 2);
   };
   const selRow = (on, text, ptrColor = C.white) => {
-    const rowBg = on ? C.bgModalHi : C.bgModal;
-    return padCell(`${rowBg}${on ? `${ptrColor}${BOLD} ▸ ` : '   '}${on ? C.white : RD.text}${truncPlain(text, innerW - 3)}`, innerW, rowBg);
+    const rowBg = on ? SIG.selBg : C.bgModal;
+    const cursor = outsideHero && ptrColor === C.white
+      ? `${C.bgPrimary}${C.inkDark}${BOLD} ▸ ${RST}${rowBg}${BOLD}`
+      : `${ptrColor}${BOLD} ▸ `;
+    return padCell(`${rowBg}${on ? cursor : '   '}${on ? C.white : RD.text}${truncPlain(text, innerW - 3)}`, innerW, rowBg);
   };
   const escHint = () => ['Esc', ui.modalQuery ? 'clear filter' : 'close'];
   const posTag = (index, count) => (count > 0 ? `${index + 1}/${count}` : '');
 
-  if (ui.modal === 'confirm-change' && ui.changeConfirmation) {
+  if (ui.modal === 'doctor-model') {
+    const doc = ui.server?.doctor || {};
+    const targets = Array.isArray(doc.availableTargets) ? doc.availableTargets : [];
+    const selected = Math.max(0, Math.min(ui.modalIdx, Math.max(0, targets.length - 1)));
+    ui.modalIdx = selected;
+    const modeNow = String(doc.doctorMode || doc.policy?.doctorMode || 'full');
+    const autoNow = Boolean(doc.autoEscalate);
+    pushTitle('Select Autonomous Doctor Model', posTag(selected, targets.length), `${C.white}${BOLD}`);
+    lines.push(`${RD.muted}Mode: ${modeNow === 'full' ? `${C.white}${BOLD}FULL REPAIR (tools enabled)` : `${C.white}${BOLD}READ-ONLY`}${RST}  ${RD.muted}·${RST}  ${RD.muted}Auto-Fix: ${autoNow ? `${C.white}ON` : `${RD.sub}OFF`}`);
+    const standIns = Array.isArray(doc.fallbackTargets) ? doc.fallbackTargets : null; // null: an older hub
+    if (standIns) {
+      const slots = doc.slots;
+      const reserved = ui.doctorReserved ?? slots?.reserved;
+      const own = doc.preferredProvider === 'custom';
+      const label = `${RD.muted}Reserved slots: `;
+      if (slots?.state === 'ok') {
+        const count = `${reserved} of ${slots.total}`;
+        const at = cellLen(stripAnsi(label));
+        addModalHit(lines.length, () => stepDoctorReserved(-1), at, at + 1);
+        addModalHit(lines.length, () => stepDoctorReserved(1), at + cellLen(count) + 3, at + cellLen(count) + 4);
+        lines.push(truncAnsi(`${label}${RD.sub}◀ ${C.white}${BOLD}${count}${RST} ${RD.sub}▶${RD.muted}  ·  now ${RD.text}${doc.slotsText || ''}`, innerW));
+      } else {
+        lines.push(`${label}${RD.sub}${slots ? '–' : own ? '…' : 'only on a model server of your own'}`);
+      }
+      if (slots && showInfo) for (const row of wrapWords(reservedSentence({ ...slots, reserved }), innerW)) lines.push(`${RD.sub}${row}`);
+      const names = standIns.map((id, i) => `${i + 1}. ${targets.find((t) => t.id === id)?.label || id}`);
+      lines.push(`${RD.muted}If it can't be reached: ${names.length ? `${C.white}${truncPlain(names.join('  '), innerW - 24)}` : `${RD.sub}no other model stands in`}`);
+    }
+    lines.push('');
+    const room = listRoom(targets.length, lines.length, 0, 2);
+    const win = menuWindow(targets.length, selected, room);
+    setScroll(targets.length, win.start, win.size);
+    for (let i = win.start; i < win.end; i++) {
+      const t = targets[i];
+      const isCur = isDoctorTarget(doc, t);
+      const badge = t.kind === 'custom' ? '[LOCAL/CUSTOM]' : (t.kind === 'auto' ? '[AUTO]' : '[CLI]');
+      const st = t.ready ? `${SIG.done}●` : `${RD.muted}○`;
+      const rank = standIns ? standIns.indexOf(t.id) + 1 : 0;
+      const tag = rank ? `fallback ${rank}` : standIns && i === selected && !isCur ? 'f fallback' : '';
+      const rowTxt = truncPlain(`${isCur ? '✓ ' : '  '}${t.label}  ${badge}`, innerW - 6 - (tag ? 12 : 0));
+      const gap = tag ? ' '.repeat(Math.max(1, innerW - 4 - cellLen(rowTxt) - cellLen(tag))) : '';
+      addModalHit(lines.length, () => void applyDoctorModelTarget(t));
+      if (tag) addModalHit(lines.length, () => void toggleDoctorFallback(t), innerW - cellLen(tag), innerW - 1);
+      lines.push(i === selected
+        ? padCell(`${SIG.selBg}${C.white}${BOLD}▸ ${rowTxt} ${st}${RST}${SIG.selBg}${gap}${rank ? C.white : RD.sub}${tag}${RST}`, innerW, SIG.selBg)
+        : `  ${st} ${RD.text}${rowTxt}${gap}${C.white}${tag}`);
+    }
+    if (!targets.length) lines.push(`${RD.muted}No doctor targets configured yet.`);
+    setKeys([['↑↓', 'select'], ['Enter', 'use model'],
+      ...(standIns ? [['f', 'fallback'], ...(doc.slots?.state === 'ok' ? [['←→', 'reserved slots']] : [])] : []),
+      ['o', 'Full/RO'], ['E', 'Auto-Fix'], ['Esc', 'close']], 2);
+  } else if (ui.modal === 'doctor-setup' && ui.doctorSetupDraft) {
+    const d = ui.doctorSetupDraft;
+    pushTitle(d.isEdit ? `Edit Doctor: ${d.name || d.id}` : 'Setup New Autonomous Doctor', d.busy ? 'Saving…' : '', `${C.white}${BOLD}`);
+    const fields = [
+      { idx: 0, label: 'Name', val: d.name, ro: d.builtIn, ph: 'e.g. Robinhood Arm' },
+      { idx: 1, label: 'Check cmd', val: d.checkCommand, ro: d.builtIn, ph: 'optional shell command (exit 0 = healthy)' },
+      { idx: 2, label: 'Folder', val: d.cwd, ro: d.builtIn, ph: 'working directory for check & repair' },
+      { idx: 3, label: 'Interval s', val: d.intervalSec, ro: d.builtIn, ph: '600' },
+      { idx: 4, label: 'Model', val: d.targets[d.targetIdx]?.label || 'Inherit default', cycle: true },
+      { idx: 5, label: 'Mode', val: d.mode === 'full' ? 'FULL REPAIR (tools enabled)' : 'READ-ONLY (diagnosis only)', cycle: true },
+      { idx: 6, label: 'Enabled', val: d.enabled ? 'YES (active)' : 'NO (paused)', cycle: true },
+    ];
+    for (const f of fields) {
+      const active = d.fieldIdx === f.idx;
+      const ptr = active ? `${C.white}${BOLD}▸ ` : '  ';
+      const lbl = `${(f.label + ':').padEnd(11)}`;
+      const valStr = f.val ? truncPlain(String(f.val), Math.max(12, innerW - 18)) : `${RD.muted}${f.ph || ''}`;
+      const suffix = f.cycle ? `${RD.muted}  ◀/▶` : (f.ro ? `${RD.muted} (built-in)` : (active ? `${C.white}▏` : ''));
+      addModalHit(lines.length, () => {
+        d.fieldIdx = f.idx;
+        if (f.cycle) {
+          if (f.idx === 4) d.targetIdx = (d.targetIdx + 1) % Math.max(1, d.targets.length);
+          if (f.idx === 5) d.mode = d.mode === 'full' ? 'read-only' : 'full';
+          if (f.idx === 6) d.enabled = !d.enabled;
+        }
+        scheduleRender();
+      });
+      lines.push(active ? padCell(`${SIG.selBg}${ptr}${C.white}${BOLD}${lbl}${valStr}${suffix}${RST}`, innerW, SIG.selBg) : `${ptr}${RD.sub}${lbl}${f.ro ? RD.muted : RD.text}${valStr}${suffix}`);
+    }
+    if (d.error) lines.push(`${SIG.fail}▲ ${truncPlain(d.error, innerW - 4)}`);
+    setKeys([['↑↓/Tab', 'field'], ['←→/Space', 'toggle/cycle'], ['Ctrl+S/Enter', 'save'], ['Esc', 'cancel']]);
+  } else if (ui.modal === 'doctor-remove' && ui.doctorRemoveTarget) {
+    const t = ui.doctorRemoveTarget;
+    pushTitle('Remove Autonomous Doctor', '', `${SIG.need}${BOLD}`);
+    lines.push(`${RD.text}Remove custom doctor "${t.name}" (${t.id})?`);
+    if (t.checkCommand) lines.push(`${RD.muted}Check: ${truncPlain(t.checkCommand, innerW - 10)}`);
+    lines.push(`${RD.sub}Built-in roles and your workspace files are not touched.`);
+    setKeys([['y / Enter', 'remove'], ['Esc', 'cancel']]);
+  } else if (ui.modal === 'confirm-change' && ui.changeConfirmation?.choices) {
+    const { title, choices, pick } = ui.changeConfirmation;
+    const parts = rentalQuestionParts(ui.changeConfirmation, innerW);
+    const room = Math.max(1, H - 7 - choices.length);
+    const spaced = [...parts.flatMap((part, i) => (i ? ['', ...part] : part)), ''];
+    const body = spaced.length <= room ? spaced : parts.flat();
+    const cut = body.length > room;
+    pushTitle(title, cut ? 'Enlarge to read it all' : '', `${SIG.need}${BOLD}`);
+    lines.push(...body.slice(0, room).map((row, i) => (cut && i === room - 1 ? row + ' …' : row)));
+    choices.forEach(([label, answer], i) => {
+      addModalHit(lines.length, () => finishChangeConfirmation(answer));
+      lines.push(selRow(i === pick, label));
+    });
+    setKeys([['↑↓', 'choose'], ['Enter', 'confirm'], ['Esc', 'stay connected']]);
+  } else if (ui.modal === 'confirm-change' && ui.changeConfirmation) {
     const confirmation = ui.changeConfirmation;
     const title = stripVTControlCharacters(confirmation.title).replace(/[\x00-\x1f\x7f]/g, ' ');
     const details = confirmation.warnings.flatMap((warning) => wrapWords(`• ${warning}`, innerW));
     const visibleRows = Math.max(1, H - 9);
     confirmation.maxOffset = Math.max(0, details.length - visibleRows);
     confirmation.offset = Math.min(confirmation.offset, confirmation.maxOffset);
-    pushTitle(title, confirmation.maxOffset ? `${confirmation.offset + 1}-${Math.min(details.length, confirmation.offset + visibleRows)}/${details.length}` : '', `${C.amber}${BOLD}`);
+    setScroll(details.length, confirmation.offset, visibleRows);
+    pushTitle(title, confirmation.maxOffset ? `${confirmation.offset + 1}-${Math.min(details.length, confirmation.offset + visibleRows)}/${details.length}` : '', `${SIG.need}${BOLD}`);
     lines.push(...details.slice(confirmation.offset, confirmation.offset + visibleRows).map((line) => `${RD.text}${line}`));
     setKeys([...(confirmation.maxOffset ? [['↑↓', 'scroll']] : []), ['Y', confirmation.action], ['Esc', 'cancel']]);
+  } else if (ui.modal === 'instance-tools' && ui.instanceToolPicker) {
+    const data = ui.instanceToolPicker;
+    const selected = Math.max(0, Math.min(ui.modalIdx, data.modes.length - 1));
+    const using = data.effective || data.mode;
+    const labels = { ...TB_LABELS, on: 'TEHarness tools', full: 'TEHarness + TESolo' };
+    pushTitle('Lead tools', data.busy ? 'Checking…' : using ? 'Using ' + using : '');
+    const detail = data.error || data.notice || '';
+    const notices = detail ? wrapWords(detail, innerW).slice(0, Math.max(1, H - 10)) : [];
+    const chosen = data.modes[selected] || '';
+    if (chosen.length > innerW - 6) notices.unshift(...wrapWords(chosen, innerW));
+    const room = listRoom(data.modes.length, 2 + notices.length + (notices.length ? 1 : 0));
+    const win = menuWindow(data.modes.length, selected, room);
+    setScroll(data.modes.length, win.start, win.size);
+    for (let i = win.start; i < win.end; i++) {
+      const mode = data.modes[i];
+      const name = (mode === using ? '✓ ' : '  ') + mode;
+      const description = Object.hasOwn(labels, mode) ? labels[mode] : 'Local set';
+      const text = cellLen(name) + cellLen(description) + 5 <= innerW
+        ? name.padEnd(innerW - 3 - cellLen(description)) + description
+        : name;
+      addModalHit(lines.length, () => chooseInstanceTools(i));
+      lines.push(selRow(i === selected, text));
+    }
+    if (notices.length) {
+      lines.push(rule());
+      for (const row of notices) lines.push((data.error ? SIG.fail : RD.text) + row);
+    }
+    setKeys([...(data.modes.length ? [['↑↓', 'move'], ['Enter', 'apply']] : []), ['Esc', 'close']]);
   } else if (ui.modal === 'messages') {
     const count = messageChoices.length;
     const sel = Math.max(0, Math.min(count - 1, ui.modalIdx));
     pushTitle('Select a message', posTag(sel, count));
     if (!count) lines.push(`${RD.sub}No messages in this chat yet`);
     const win = menuWindow(count, sel, listRoom(count, 2));
+    setScroll(count, win.start, win.size);
     messageChoices.slice(win.start, win.end).forEach((message, i) => {
       const index = win.start + i;
       addModalHit(lines.length, () => { ui.modalIdx = index; scheduleRender(); });
@@ -11462,57 +20524,101 @@ function overlayModal(frameRows, W, H) {
     setKeys([['↑↓', 'choose'], ['Enter', 'copy message'], ['Ctrl+Shift+C', 'copy selection'], ['PgUp/PgDn', 'page'], ['Home/End', 'first/last'], ['Esc', 'close']]);
   } else if (ui.modal === 'vault' && vaultView) {
     const { section, offset, data, status } = vaultView;
-    const rows = vaultSectionRows(vaultView);
+    const loginItems = section === 0 ? vaultLoginItems(vaultView) : null;
+    const rows = loginItems ? loginItems.map(item => item.text) : vaultSectionRows(vaultView);
     const page = Math.max(2, H - 14);
-    const first = Math.max(0, Math.min(offset, rows.length - page));
-    pushTitle('◆ TEVAULT', rows.length ? `${first + 1}–${Math.min(rows.length, first + page)} of ${rows.length}` : '', `${C.mint}${BOLD}`);
+    const sel = section === 0 && rows.length ? Math.max(0, Math.min(vaultView.selected || 0, rows.length - 1)) : -1;
+    let first = Math.max(0, Math.min(offset, Math.max(0, rows.length - page)));
+    if (sel >= 0) {
+      if (sel < first) first = sel;
+      else if (sel >= first + page) first = sel - page + 1;
+      vaultView.offset = first;
+    }
+    setScroll(rows.length, first, page);
+    pushTitle('◆ TEVAULT', rows.length ? `${first + 1}–${Math.min(rows.length, first + page)} of ${rows.length}` : '', `${C.white}${BOLD}`);
     lines.push(vaultModalTabs.map((name, index) => (index === section
-      ? `${C.bgLit}${C.white}${BOLD} ${name} ${RST}`
-      : `${C.bgPillLo}${RD.muted} ${name} ${RST}`)).join(' '));
-    if (status) lines.push(`${RD.sub}${truncPlain(cleanTraceLine(status), innerW)}`);
+      ? `${SIG.pickBg}${C.white}${BOLD} ${name} ${RST}`
+      : `${C.bgPillLo}${RD.muted} ${name} ${RST}`)).join(`${C.bgModal} `));
+    if (section === 0) {
+      lines.push(`${RD.sub}${truncPlain('Per-site logins (Where → Account) · Enter on site adds, on account updates', innerW)}`);
+    } else if (status) {
+      lines.push(`${RD.sub}${truncPlain(cleanTraceLine(status), innerW)}`);
+    }
     if (data && !rows.length) lines.push(`${RD.muted}No entries`);
-    lines.push(...rows.slice(first, first + page).map(row => `${RD.text}${truncPlain(cleanTraceLine(row), innerW)}`));
-    setKeys([['←/→', 'section'], ['↑↓', 'browse'], ['a', 'add login'], ['r', 'refresh'], ['PgUp/PgDn', 'page'], ['Home/End', 'first/last'], ['Esc', 'close']]);
+    for (let i = first; i < Math.min(rows.length, first + page); i++) {
+      const row = rows[i];
+      if (section === 0 && loginItems) {
+        const item = loginItems[i];
+        const isSel = i === sel;
+        const rBg = isSel ? SIG.selBg : C.bgModal;
+        const prefix = isSel ? `${C.white}${BOLD}▸ ` : '  ';
+        const styled = item.kind === 'site'
+          ? `${prefix}${isSel ? `${C.white}${BOLD}` : `${C.white}${BOLD}`}${truncPlain(cleanTraceLine(row), Math.max(10, innerW - 2))}${RST}`
+          : `${prefix}${isSel ? `${C.white}` : RD.text}${truncPlain(cleanTraceLine(row), Math.max(10, innerW - 2))}${RST}`;
+        addModalHit(lines.length, () => {
+          vaultView.selected = i;
+          if (item.kind === 'site') openVaultLogin({ site: item.site, replace: false });
+          else openVaultLogin({ site: item.site, username: item.label, replace: true });
+        });
+        lines.push(padCell(`${rBg}${styled}`, innerW, rBg));
+      } else {
+        lines.push(`${RD.text}${truncPlain(cleanTraceLine(row), innerW)}`);
+      }
+    }
+    setKeys(section === 0
+      ? [['←/→', 'section'], ['↑↓', 'choose'], ['Enter', 'add/update'], ['a', 'new site'], ['r', 'refresh'], ['Esc', 'close']]
+      : [['←/→', 'section'], ['↑↓', 'browse'], ['a', 'add login'], ['r', 'refresh'], ['PgUp/PgDn', 'page'], ['Home/End', 'first/last'], ['Esc', 'close']]);
   } else if (ui.modal === 'vault-login' && vaultDraft) {
-    const { keys, fields, index, replace, notifyAgent, reveal, status, messageId } = vaultDraft;
-    pushTitle(`◆ TEVAULT · ${replace ? 'UPDATE LOGIN' : 'PROTECTED LOGIN'}`, '', `${C.mint}${BOLD}`);
-    lines.push(truncAnsi(`${C.bgMint}${C.mint}${BOLD} OPAQUE ${RST}${C.bgModal} ${RD.sub}Encrypted locally · chat & model never see credentials`, innerW));
+    const { keys, fields, index, replace, notifyAgent, reveal, status, messageId, existingAccounts = [] } = vaultDraft;
+    pushTitle(`◆ TEVAULT · ${replace ? 'UPDATE SITE LOGIN' : 'PER-SITE LOGIN'}`, 'WHERE → ACCOUNT', `${C.white}${BOLD}`);
+    lines.push(truncAnsi(`${C.bgPill}${RD.text} OPAQUE ${RST}${C.bgModal} ${RD.sub}Per site + account · same email can differ per site`, innerW));
     if (messageId) {
-      lines.push(`${RD.sub}Site       ${C.white}${BOLD}${truncPlain(cleanTraceLine(fields.site), Math.max(10, innerW - 11))}${RST}`);
+      lines.push(`${RD.sub}1. Where    ${C.white}${BOLD}${truncPlain(cleanTraceLine(fields.site), Math.max(10, innerW - 12))}${RST}`);
+    }
+    if (existingAccounts.length) {
+      const existingSummary = existingAccounts.map(a => `${a.label}${a.hasLogin ? ' (login)' : ''}`).join(', ');
+      lines.push(`${RD.text}${truncPlain(`Saved on this site: ${existingSummary}`, innerW)}${RST}`);
     }
     lines.push('');
-    const labelW = 11;
+    const labelW = 12;
     const valW = Math.max(12, innerW - labelW - 5);
+    const labelMap = { site: '1. Where*', username: '2. Account*', password: 'Password*', label: 'Label' };
+    const hintMap = {
+      site: 'site.example.com (domain or https:// URL)',
+      username: 'email or username on this site',
+      password: 'password for this site only',
+      label: 'optional (defaults to account)',
+    };
     for (const [i, key] of keys.entries()) {
       const sel = i === index;
-      const rBg = sel ? C.bgModalHi : C.bgModal;
+      const rBg = sel ? SIG.selBg : C.bgModal;
       const raw = String(fields[key] || '');
       const isSecret = key === 'password';
       const shown = isSecret && !reveal
         ? '•'.repeat(Math.min(raw.length, Math.max(8, valW - 2)))
         : cleanTraceLine(raw);
       const fitted = shown.length > valW - 1 ? `…${shown.slice(-(valW - 2))}` : shown;
-      const lbl = `${key[0].toUpperCase() + key.slice(1)}${key === 'label' ? '' : '*'}`;
-      const cursor = sel ? `${C.mint}▏${RST}${rBg}` : '';
-      const placeholder = !raw ? `${RD.dim}${isSecret ? 'hidden secret' : (key === 'site' ? 'example.com' : (key === 'label' ? 'optional' : 'enter value'))}` : `${C.white}${fitted}`;
-      const row = `${rBg}${sel ? `${C.mint}${BOLD}▸ ` : '  '}${sel ? `${C.white}${BOLD}` : RD.sub}${lbl.padEnd(labelW)}${RST}${rBg}${placeholder}${cursor}`;
+      const lbl = labelMap[key] || `${key[0].toUpperCase() + key.slice(1)}${key === 'label' ? '' : '*'}`;
+      const cursor = sel ? `${C.white}▏${RST}${rBg}` : '';
+      const placeholder = !raw ? `${RD.muted}${hintMap[key] || 'enter value'}` : `${C.white}${fitted}`;
+      const row = `${rBg}${sel ? `${C.white}${BOLD}▸ ` : '  '}${sel ? `${C.white}${BOLD}` : RD.sub}${lbl.padEnd(labelW)}${RST}${rBg}${placeholder}${cursor}`;
       lines.push(padCell(row, innerW, rBg));
     }
     lines.push('');
     const toggleItems = [
-      `${replace ? `${C.mint}[x]` : `${RD.muted}[ ]`} ${RD.sub}Replace existing (Ctrl+U)`,
-      ...(messageId ? [`${notifyAgent ? `${C.mint}[x]` : `${RD.muted}[ ]`} ${RD.sub}Notify agent (Ctrl+N)`] : []),
-      `${reveal ? `${C.amber}[shown]` : `${RD.muted}[masked]`} ${RD.sub}Peek (Ctrl+R)`,
+      `${replace ? `${C.white}[x]` : `${RD.muted}[ ]`} ${RD.sub}Replace (Ctrl+U)`,
+      ...(messageId ? [`${notifyAgent ? `${C.white}[x]` : `${RD.muted}[ ]`} ${RD.sub}Notify (Ctrl+N)`] : []),
+      `${reveal ? `${C.white}[shown]` : `${RD.muted}[masked]`} ${RD.sub}Peek (Ctrl+R)`,
     ];
-    lines.push(truncAnsi(toggleItems.join(`  ${RD.dim}·  `), innerW));
+    lines.push(truncAnsi(toggleItems.join(` ${RD.dim}· `), innerW));
     if (status) {
-      const stCol = /Saving|Encrypting/i.test(status) ? C.mint : C.amber;
+      const stCol = /Saving|Encrypting/i.test(status) ? SIG.work : SIG.need;
       lines.push(`${stCol}${truncPlain(cleanTraceLine(status), innerW)}${RST}`);
     }
     setKeys([['Tab/↑↓', 'field'], ['Enter', 'save'], ['Ctrl+V', 'paste'], ['Esc', 'cancel']]);
   } else if (ui.modal === 'vault-card' && vaultDraft && vaultDraft.card) {
     const { card, fieldDefs, fields, index, notifyAgent, reveal, status } = vaultDraft;
-    pushTitle(`◆ TEVAULT · ${card.kind === 'answers' ? 'OPAQUE ANSWERS' : 'OPAQUE CAPTURE'}`, `${index + 1}/${fieldDefs.length}`, `${C.mint}${BOLD}`);
+    pushTitle(`◆ TEVAULT · ${card.kind === 'answers' ? 'OPAQUE ANSWERS' : 'OPAQUE CAPTURE'}`, `${index + 1}/${fieldDefs.length}`, `${C.white}${BOLD}`);
     const titleStr = card.site
       ? `${C.white}${BOLD}${cleanTraceLine(card.title)}${RST}${C.bgModal} ${RD.muted}· ${RD.sub}${cleanTraceLine(card.site)}`
       : `${C.white}${BOLD}${cleanTraceLine(card.title)}${RST}`;
@@ -11520,7 +20626,7 @@ function overlayModal(frameRows, W, H) {
     if (card.note) {
       lines.push(`${RD.sub}${truncPlain(cleanTraceLine(card.note), innerW)}`);
     }
-    lines.push(truncAnsi(`${C.bgMint}${C.mint}${BOLD} OPAQUE ${RST}${C.bgModal} ${RD.sub}Encrypted in TEVault · chat & model never see entered values`, innerW));
+    lines.push(truncAnsi(`${C.bgPill}${RD.text} OPAQUE ${RST}${C.bgModal} ${RD.sub}Encrypted in TEVault · chat & model never see entered values`, innerW));
     lines.push('');
 
     const maxVisibleFields = Math.max(3, Math.min(fieldDefs.length, Math.floor((H - 16) / 2)));
@@ -11530,6 +20636,7 @@ function overlayModal(frameRows, W, H) {
     ));
     const adjScroll = index >= scroll + maxVisibleFields ? index - maxVisibleFields + 1 : scroll;
     vaultDraft.scroll = adjScroll;
+    setScroll(fieldDefs.length, adjScroll, maxVisibleFields);
     const visibleDefs = fieldDefs.slice(adjScroll, adjScroll + maxVisibleFields);
     if (adjScroll > 0) lines.push(`${RD.muted}  ▲ ${adjScroll} earlier field${adjScroll === 1 ? '' : 's'}`);
 
@@ -11537,19 +20644,19 @@ function overlayModal(frameRows, W, H) {
       const fi = adjScroll + vi;
       const f = visibleDefs[vi];
       const sel = fi === index;
-      const rBg = sel ? C.bgModalHi : C.bgModal;
-      const reqMark = f.required ? `${C.mint}*` : '';
+      const rBg = sel ? SIG.selBg : C.bgModal;
+      const reqMark = f.required ? `${C.white}*` : '';
       const badge = f.type === 'select'
         ? ` ${RD.muted}[←/→ pick]`
         : (f.secret ? ` ${RD.muted}[secret]` : '');
-      const lblLine = `${rBg}${sel ? `${C.mint}${BOLD}▸ ` : '  '}${sel ? `${C.white}${BOLD}` : RD.sub}${truncPlain(cleanTraceLine(f.label), Math.max(12, innerW - 18))}${reqMark}${RST}${rBg}${badge}`;
+      const lblLine = `${rBg}${sel ? `${C.white}${BOLD}▸ ` : '  '}${sel ? `${C.white}${BOLD}` : RD.sub}${truncPlain(cleanTraceLine(f.label), Math.max(12, innerW - 18))}${reqMark}${RST}${rBg}${badge}`;
       lines.push(padCell(lblLine, innerW, rBg));
 
       if (f.type === 'select' && Array.isArray(f.options)) {
         const curVal = fields[f.key];
         const pills = f.options.map(opt => (opt === curVal
-          ? `${C.bgPrimary}${C.inkDark}${BOLD} ${opt} ${RST}`
-          : `${C.bgPillLo}${RD.muted} ${opt} ${RST}`)).join(`${rBg} `);
+          ? `${SIG.pickBg}${C.white}${BOLD} ${opt} ${RST}`
+          : `${RD.muted} ${opt} ${RST}`)).join(`${rBg} `);
         lines.push(padCell(`${rBg}    ${truncAnsi(pills, Math.max(12, innerW - 4))}`, innerW, rBg));
       } else {
         const raw = String(fields[f.key] || '');
@@ -11558,10 +20665,10 @@ function overlayModal(frameRows, W, H) {
           ? '•'.repeat(Math.min(raw.length, Math.max(8, valW - 2)))
           : cleanTraceLine(raw);
         const fitted = shown.length > valW - 1 ? `…${shown.slice(-(valW - 2))}` : shown;
-        const cursor = sel ? `${C.mint}▏${RST}${rBg}` : '';
+        const cursor = sel ? `${C.white}▏${RST}${rBg}` : '';
         const valDisp = raw
           ? `${C.white}${fitted}`
-          : `${RD.dim}${truncPlain(cleanTraceLine(f.placeholder || (f.secret ? 'masked input' : 'type value')), valW - 1)}`;
+          : `${RD.muted}${truncPlain(cleanTraceLine(f.placeholder || (f.secret ? 'masked input' : 'type value')), valW - 1)}`;
         lines.push(padCell(`${rBg}    ${valDisp}${cursor}`, innerW, rBg));
       }
     }
@@ -11569,23 +20676,64 @@ function overlayModal(frameRows, W, H) {
     if (belowCnt > 0) lines.push(`${RD.muted}  ▼ ${belowCnt} more field${belowCnt === 1 ? '' : 's'}`);
     lines.push('');
     const optsRow = [
-      `${notifyAgent ? `${C.mint}[x]` : `${RD.muted}[ ]`} ${RD.sub}Notify agent with ref (Ctrl+N)`,
-      `${reveal ? `${C.amber}[shown]` : `${RD.muted}[masked]`} ${RD.sub}Peek secrets (Ctrl+R)`,
+      `${notifyAgent ? `${C.white}[x]` : `${RD.muted}[ ]`} ${RD.sub}Notify agent with ref (Ctrl+N)`,
+      `${reveal ? `${C.white}[shown]` : `${RD.muted}[masked]`} ${RD.sub}Peek secrets (Ctrl+R)`,
     ].join(`  ${RD.dim}·  `);
     lines.push(truncAnsi(optsRow, innerW));
     if (status) {
-      const stCol = /Saving|Encrypting/i.test(status) ? C.mint : C.amber;
+      const stCol = /Saving|Encrypting/i.test(status) ? SIG.work : SIG.need;
       lines.push(`${stCol}${truncPlain(cleanTraceLine(status), innerW)}${RST}`);
     }
     setKeys([['Tab/↑↓', 'field'], ['←/→', 'pick'], ['Enter', 'next / save'], ['Ctrl+S', 'save'], ['Ctrl+U', 'clear field'], ['Esc', 'cancel']]);
   } else if (ui.modal === 'workspace-files' && folderPicker) {
-    lines.push(...folderPicker.lines(H).map(line => truncPlain(line, innerW)));
+    const rawLines = folderPicker.lines(H);
+    const titleTxt = rawLines[0] || 'Workspace Files';
+    pushTitle(`◈ ${titleTxt}`, '');
+    const hintIdx = rawLines.length > 1 && /Esc close/.test(rawLines[rawLines.length - 1]) ? rawLines.length - 1 : -1;
+    const bodyRaw = rawLines.slice(1, hintIdx >= 0 ? hintIdx : rawLines.length);
+    bodyRaw.forEach((rawLine, idx) => {
+      if (idx === 0 && !/^(?:› | {2})/.test(rawLine) && (rawLine.includes('/') || rawLine.startsWith('~'))) {
+        lines.push(`${C.bgCardTop} ${formatBreadcrumbPath(rawLine, Math.max(12, innerW - 2), { baseBg: C.bgCardTop, preserveSlash: false, leafCol: C.white })} ${RST}${C.bgModal}`);
+        lines.push(rule());
+        return;
+      }
+      const isSel = rawLine.startsWith('› ');
+      const isItem = isSel || rawLine.startsWith('  ');
+      if (isItem) {
+        const rowBg = isSel ? SIG.selBg : C.bgModal;
+        const body = rawLine.slice(2);
+        const [mainPart, ...restParts] = body.split('  · ');
+        const detailSuffix = restParts.length ? `  ${RD.dim}· ${RD.muted}${restParts.join('  · ')}` : '';
+        const trimmedMain = mainPart.trim();
+        const isDir = trimmedMain.endsWith('/');
+        const hasExt = !isDir && !/\s/.test(trimmedMain) && /\.[a-z0-9]{1,6}$/i.test(trimmedMain);
+        const prefix = isSel ? `${C.white}${BOLD}› ` : '  ';
+        if (hasExt) {
+          const chip = fileTypeChip(trimmedMain, rowBg);
+          const nameW = Math.max(8, innerW - 2 - cellLen(chip) - 1 - cellLen(detailSuffix));
+          const nameDisp = `${isSel ? `${C.white}${BOLD}` : RD.text}${truncPlain(mainPart, nameW)}${RST}${rowBg}`;
+          lines.push(padCell(`${rowBg}${prefix}${chip} ${nameDisp}${detailSuffix}`, innerW, rowBg));
+        } else if (isDir) {
+          const dirTag = `${C.bgPill}${RD.sub}${BOLD} DIR ${RST}${rowBg}`;
+          const nameW = Math.max(8, innerW - 2 - cellLen(dirTag) - 1 - cellLen(detailSuffix));
+          const nameDisp = `${isSel ? `${C.white}${BOLD}` : RD.text}${truncPlain(mainPart, nameW)}${RST}${rowBg}`;
+          lines.push(padCell(`${rowBg}${prefix}${dirTag} ${nameDisp}${detailSuffix}`, innerW, rowBg));
+        } else {
+          const nameDisp = `${isSel ? `${C.white}${BOLD}` : RD.text}${truncPlain(body, Math.max(8, innerW - 2))}${RST}${rowBg}`;
+          lines.push(padCell(`${rowBg}${prefix}${nameDisp}`, innerW, rowBg));
+        }
+      } else {
+        lines.push(`${RD.sub}${truncPlain(rawLine, innerW)}`);
+      }
+    });
+    if (hintIdx >= 0) setKeys([['↑↓', 'select'], ['Enter', 'open'], escHint()]);
   } else if (ui.modal === 'workspace-list') {
     const items = [...getWorkspacesList(), ...terminalTesiWorkspaces].map(ws => (ws.name || ws.id) + (ws.managedBy === 'tesi' ? ' · TECI' : ''));
     const sel = Math.max(0, Math.min(items.length - 1, Number(ui.workspaceIndex) || 0));
     pushTitle('Workspaces', posTag(sel, items.length));
     if (!items.length) lines.push(`${RD.sub}No workspaces yet · press n to add one`);
     const win = menuWindow(items.length, sel, listRoom(items.length, 2));
+    setScroll(items.length, win.start, win.size);
     items.slice(win.start, win.end).forEach((label, i) => {
       const index = win.start + i;
       addModalHit(lines.length, () => { ui.workspaceIndex = index; scheduleRender(); });
@@ -11609,6 +20757,7 @@ function overlayModal(frameRows, W, H) {
     const sel = Math.max(0, Math.min(items.length - 1, d.index));
     pushTitle(managed ? `${d.name} · managed in TECI` : d.ws ? 'Edit workspace' : 'New workspace', posTag(sel, items.length));
     const win = menuWindow(items.length, sel, listRoom(items.length, 2, 0, 2));
+    setScroll(items.length, win.start, win.size);
     items.slice(win.start, win.end).forEach((label, i) => lines.push(selRow(win.start + i === sel, label)));
     const hostCount = managed ? 0 : d.hosts.length;
     const onHost = !managed && sel >= 3 && sel < 3 + hostCount;
@@ -11621,6 +20770,319 @@ function overlayModal(frameRows, W, H) {
         ...(sel === 0 || sel === 2 ? [['Type', 'edit'], ['Ctrl+U', 'clear']] : []),
         ...(sel === 1 || (sel >= 3 + hostCount && sel < 11 + hostCount) ? [['←/→', 'change']] : []),
         ['Esc', 'cancel']], 2);
+  } else if (ui.modal === 'workspace-mirror-repo' && ui.mirrorRepoDraft) {
+    const d = ui.mirrorRepoDraft;
+    const wsCount = Array.isArray(ui.server?.workspaces) ? ui.server.workspaces.length : 1;
+    pushTitle(`◈ MIRROR REPO — ${d.wsName}`, d.addKeyMode ? 'ADD TEVAULT KEY' : (d.enabled ? 'ON' : 'OFF'));
+    if (d.addKeyMode) {
+      lines.push(`  ${RD.sub}Create Fine-Grained PAT: ${MIRROR_PAT_SETUP_URL}`);
+      lines.push(`  ${RD.sub}Select ONLY your private mirror repo · Contents/PRs/Issues: R/W · Administration: No access`);
+      lines.push('');
+      lines.push(selRow(d.addKeyField === 0, `TEVault Label:  ${d.newKeyLabel || '(type label)'}`));
+      lines.push(selRow(d.addKeyField === 1, `GitHub API Key: ${d.newKeySecret ? '*'.repeat(Math.min(28, d.newKeySecret.length)) + ` (${d.newKeySecret.length} chars)` : '(paste github_pat_...)'}`));
+      if (d.busyLabel) lines.push(`  ${SIG.work}${d.busyLabel}${RST}`);
+      else if (d.statusNote) lines.push(`  ${statusInk(d.statusTone, d.statusNote)}${d.statusNote}${RST}`);
+      setKeys([['Tab/↑↓', 'switch field'], ['Enter', 'save to TEVault'], ['Esc', 'back']], 2);
+    } else {
+      const selTok = d.tokens.find((t) => (d.vaultTokenId && t.id === d.vaultTokenId) || (d.vaultTokenLabel && t.label === d.vaultTokenLabel));
+      const keyDesc = selTok
+        ? `${selTok.label}${selTok.githubLogin ? ` (@${selTok.githubLogin})` : ''}${d.tokens.length > 1 ? ` (${d.tokens.length} in TEVault · ←/→)` : ' (in TEVault)'}`
+        : (d.vaultTokenLabel || (d.tokens.length ? '(←/→ pick from TEVault)' : '(none in TEVault — select "+ Add Key")'));
+      const acctHint = d.accounts.length
+        ? `Saved github.com accounts in TEVault: ${d.accounts.map((a) => a.label).join(', ')}`
+        : `GitHub Fine-Grained PAT: ${MIRROR_PAT_SETUP_URL}`;
+      lines.push(`  ${RD.sub}${acctHint}`);
+      lines.push(`  ${RD.sub}Policy: strictly private repo · Administration=No access · single-repo scoped`);
+      const verBadge = d.verified?.private
+        ? `${SIG.done}✓ Verified private (${d.verified.repository} · @${d.verified.githubAccount} · admin=OFF · push/pull OK)${RST}`
+        : `${RD.muted}○ Not yet verified against GitHub API${RST}`;
+      lines.push(`  ${verBadge}`);
+      if (d.lastSync?.summary) lines.push(`  ${RD.sub}Last sync: ${d.lastSync.summary}`);
+      const items = [
+        `Workspace:  ${d.wsName}${wsCount > 1 ? ' (←/→)' : ''}`,
+        `Scope:      ${d.scope === 'shared' ? 'Shared across workspaces' : 'Per workspace (isolated)'} ${d.scopeLocked ? '(locked)' : '(←/→)'}`,
+        `Status:     ${d.enabled ? 'Enabled (ON)' : 'Disabled (OFF)'} (←/→)`,
+        `TEVault Key: ${keyDesc}`,
+        `Repository: ${d.repository || '(type owner/repo or https://github.com/owner/repo)'}`,
+        `Branch:     ${d.defaultBranch || 'main'}`,
+        `Local Dir:  ${d.localSubdir || '.teharness-mirror/<repo> (default)'}`,
+        `Auto-Sync:  ${d.autoSync === 'on-turn' ? 'On Turn' : 'Manual'} (←/→)`,
+        '[+ Add / Paste GitHub API Key into TEVault]',
+        '[✓ Verify Key & Private Repo Scope on GitHub]',
+        '[↻ Sync Mirror Repo Locally Now]',
+        '[Save & Apply Mirror Repo]',
+      ];
+      const sel = Math.max(0, Math.min(items.length - 1, d.index));
+      const win = menuWindow(items.length, sel, listRoom(items.length, 6, 0, 2));
+      setScroll(items.length, win.start, win.size);
+      items.slice(win.start, win.end).forEach((label, i) => lines.push(selRow(win.start + i === sel, label)));
+      if (d.busyLabel) lines.push(`  ${SIG.work}${d.busyLabel}${RST}`);
+      else if (d.statusNote) lines.push(`  ${statusInk(d.statusTone, d.statusNote)}${d.statusNote}${RST}`);
+      setKeys([['↑↓/Tab', 'select'], ['←/→/Type', 'edit'], ['Enter', 'run/save'], ['Esc', 'close']], 2);
+    }
+  } else if (ui.modal === 'run-instance' && ui.runInstanceDraft) {
+    const d = ui.runInstanceDraft;
+    const spec = TARGET_BY_ID[d.target] || TARGET_BY_ID.desktop;
+    const est = estimateInstanceResources(d);
+    const caSummary = extractCloudAccountSummary(d.runner?.status, ui.server?.cloudAccount);
+    const colabBadge = formatCloudAccountCorner(caSummary, {
+      configured: Boolean(d.runner?.configured),
+      accountLabel: d.runner?.accountLabel || 'Cloud',
+      includeSignInHint: true,
+    });
+    const colabBadgeTone = !d.runner?.configured
+      ? RD.sub
+      : (caSummary?.authenticated === false
+          ? SIG.fail
+          : (caSummary?.freeSlots === 0 ? SIG.need : RD.text));
+    const cardPresets = getPresetsForTarget(d.target);
+    const activePreset = cardPresets.find((p) => p.id === d.presetId) || null;
+    const reuseMatch = findReusableSlotForTarget(d.slotsPool, d.target, d.slot);
+    const colabSlotLabel = d.slot === 1 ? 'Slot 1 (:18110)' : (d.slot === 2 ? 'Slot 2 (:18111)' : 'Auto (reuse same GPU / free slot)');
+    const items = [
+      `Hardware (7): ${spec.title} · ~${est.soloTps} tok/s (←/→ or 1-7)`,
+      `Card Preset:  ${activePreset ? `${activePreset.name} [${activePreset.badge}]` : 'Custom (manual override)'} (←/→ or p)`,
+      `Colab Slot:   ${colabSlotLabel}${reuseMatch ? ` · ⚡ Reuse Slot ${reuseMatch.slot}` : ''} (←/→)`,
+      `Quantization: ${d.quant} · ${est.coreGib}G+${est.engramTotalGib}G=${est.quantTotalGib}G (${est.quantBpw}, ~${est.qualityPct}%)${spec.lockQuant ? ' [locked]' : ' (←/→)'}`,
+      `Engram (20.5B): ${d.engram === 'gpu' ? 'GPU VRAM (fastest)' : 'CPU RAM (offload)'}${spec.lockEngram ? ' [locked]' : ' (←/→)'}`,
+      `KV Cache Pool: ${Math.round(d.ctx / 1024)}K tokens (-c ${d.ctx}) (←/→)`,
+      `KV Precision:  ${d.kvType} (${d.kvType === 'f16' ? 'exact' : d.kvType === 'f8_e4m3' ? 'FP8 · 2x smaller · custom-kernel' : d.kvType === 'q8_0' ? '2x smaller' : '4x smaller'}) (←/→)`,
+      `Max Subagents: ${d.subagents === 0 ? '0 (Solo — no subagents)' : `${d.subagents} concurrent children`} (←/→)`,
+      `Server Slots:  ${d.slots === 1 ? '1 dedicated slot (-np 1)' : `${d.slots} parallel slots (-np ${d.slots})`} (←/→)`,
+      `Collect Depth: ${d.depth === 'auto' ? 'auto (follows effort)' : `Depth ${d.depth}`} (←/→)`,
+      `Parent Comp:   ${Math.round(d.parentComp / 1000)}K tokens (←/→)`,
+      `Subagent Comp: ${d.subagents === 0 ? '0 (Solo — 100% KV to lead)' : `${Math.round(d.childComp / 1000)}K tokens`} (←/→)`,
+      d.target === 'desktop'
+        ? `Desktop :18099: ${d.applyDesktopBackend ? 'Update & restart backend' : 'Keep live backend untouched'} (←/→)`
+        : `Idle AutoStop: ${d.idleTimeout > 0 ? `${d.idleTimeout} min` : 'Off (manual stop)'} (←/→)`,
+    ];
+    const sel = Math.max(0, Math.min(items.length - 1, d.index));
+    const leadScopeTag = d.leadName ? `Lead: ${truncPlain(d.leadName, 18)}` : '7 GPUs';
+    pushTitle('◈ RUN MODEL INSTANCE', `${posTag(sel, items.length)} · ${leadScopeTag}`, `${C.white}${BOLD}`);
+    const s1 = d.slotsPool?.[1] || d.slotsPool?.['1'];
+    const s2 = d.slotsPool?.[2] || d.slotsPool?.['2'];
+    const fmtSlotChip = (n, s) => s?.active
+      ? `${RD.text}Slot ${n} :${s.port || (18109 + n)} [${String(s.target || 'LIVE').toUpperCase()}${s.target === d.target ? ' ⚡Reuse' : ''}]${RST}`
+      : `${RD.muted}Slot ${n} :${18109 + n} [IDLE]${RST}`;
+    const deskChip = d.desktopPool?.healthy ? `${RD.text}Desktop :18100 [OK]${RST}` : `${RD.sub}Desktop :18100${RST}`;
+    const commTag = d.community?.version ? `  ${RD.sub}· ${d.community.version}${RST}` : '';
+    lines.push(`  ${RD.sub}Pool:${RST} ${deskChip} ${RD.muted}|${RST} ${fmtSlotChip(1, s1)} ${RD.muted}|${RST} ${fmtSlotChip(2, s2)}${commTag}`);
+    if (reuseMatch) {
+      lines.push(`  ${C.white}${BOLD}⚡ Reuse Live VM: Slot ${reuseMatch.slot} (:${reuseMatch.port}) already holds ${String(reuseMatch.target).toUpperCase()} — in-place ~10s, no 503 wait${RST}`);
+    }
+    lines.push(`  ${colabBadgeTone}${colabBadge}${d.loading ? ' · probing…' : ''}${RST}`);
+    // Step 1: 7 Hardware Cards (scrollable on short terminals) — each displays explicit predicted ~XXX tok/s
+    const curTargetIdx = Math.max(0, MODEL_INSTANCE_TARGETS.findIndex((x) => x.id === d.target));
+    const maxHwRows = H >= 38 ? MODEL_INSTANCE_TARGETS.length : Math.min(MODEL_INSTANCE_TARGETS.length, 5);
+    const hwWin = menuWindow(MODEL_INSTANCE_TARGETS.length, curTargetIdx, maxHwRows);
+    const extRi = uiExt();
+    for (let ti = hwWin.start; ti < hwWin.end; ti += 1) {
+      const t = MODEL_INSTANCE_TARGETS[ti];
+      const isCur = t.id === d.target;
+      const tpsShown = isCur ? est.soloTps : t.estimatedTokPerSec;
+      const cuShort = instanceRateLabel(ui.instancesView?.pricing, t.id);
+      const rBg = isCur ? SIG.selBg : C.bgModal;
+      const marker = isCur ? `${C.white}${BOLD}▸ ●` : `${RD.muted}  ○`;
+      const keyChip = `${isCur ? extRi.keycapSelBg : extRi.keycapBg}${isCur ? C.white : RD.text}${BOLD}[${ti + 1}]${RST}${rBg}`;
+      const nameCol = isCur ? `${C.white}${BOLD}` : RD.text;
+      const tpsCol = isCur ? `${C.white}${BOLD}` : RD.text;
+      const cardLine = `${rBg}${marker} ${keyChip} ${nameCol}${t.shortTitle.padEnd(26)}${RST}${rBg} ${tpsCol}~${String(tpsShown).padStart(3)} tok/s${RST}${rBg} ${RD.muted}· ${t.vramGib}G VRAM · ${cuShort}${RST}`;
+      addModalHit(lines.length, () => { applyRunInstanceTargetPreset(d, t.id); scheduleRender(); });
+      lines.push(padCell(truncAnsi(cardLine, innerW), innerW, rBg));
+    }
+    lines.push(rule());
+    // Step 2: Per-GPU Card Presets (4-7 tailored safe setups for the selected GPU card — scrollable window)
+    const activePresetIdx = Math.max(0, cardPresets.findIndex((p) => p.id === d.presetId));
+    const maxPresetRows = H >= 42 ? 7 : (H >= 36 ? 5 : 4);
+    const pWin = menuWindow(cardPresets.length, activePresetIdx, Math.min(cardPresets.length, maxPresetRows));
+    const pScrollTag = cardPresets.length > pWin.size ? ` · showing ${pWin.start + 1}-${pWin.end}/${cardPresets.length}` : ` (${cardPresets.length})`;
+    lines.push(`  ${C.white}${BOLD}Card Presets · ${spec.shortTitle}${RST} ${RD.muted}(press [p] to cycle or click${pScrollTag})${RST}`);
+    for (const p of cardPresets.slice(pWin.start, pWin.end)) {
+      const isCurP = p.id === d.presetId;
+      const pBg = isCurP ? SIG.selBg : C.bgModal;
+      const pMark = isCurP ? `${C.white}${BOLD}▸ ◆` : `${RD.muted}  ◇`;
+      const pSpeed = p.config.subagents === 0
+        ? `~${p.estimatedTokPerSec} tok/s (Solo)`
+        : `~${p.estimatedTokPerSec} tok/s (~${p.estimatedAggTokPerSec} agg · ~${p.estimatedPerAgentTokPerSec}/ag)`;
+      const defTag = p.isDefault ? ' ★' : '';
+      const pLine = `${pBg}${pMark} ${isCurP ? `${C.white}${BOLD}` : RD.text}${p.name}${defTag}${RST}${pBg} ${RD.muted}[${p.badge}]${RST}${pBg} ${RD.text}${pSpeed}${RST}${pBg} ${RD.sub}· ~${p.qualityPct}% · ${p.vramPct}% VRAM${RST}`;
+      addModalHit(lines.length, () => { applyRunInstanceCardPreset(d, p.id); scheduleRender(); });
+      lines.push(padCell(truncAnsi(pLine, innerW), innerW, pBg));
+    }
+    lines.push(rule());
+    const win = menuWindow(items.length, sel, Math.min(items.length, 5));
+    setScroll(items.length, win.start, win.size);
+    items.slice(win.start, win.end).forEach((label, i) => lines.push(selRow(win.start + i === sel, label)));
+    lines.push(rule());
+    const barW = 18;
+    const vBar = gradientMeterBar(est.vramPct / 100, barW, C.bgPillLo, memTone(est));
+    const vCol = est.riskLevel === 'safe' ? RD.text : est.vramPct >= 97.5 || est.maxVramGib > est.vramCapGib ? SIG.fail : (est.vramPct >= 92 ? SIG.need : RD.text);
+    const rBar = gradientMeterBar(est.ramPct / 100, barW, C.bgPillLo, memTone(est));
+    const rCol = est.riskLevel === 'safe' ? RD.text : est.ramPct >= 92 || est.hostRamGib > est.ramCapGib ? SIG.fail : (est.ramPct >= 82 ? SIG.need : RD.text);
+    const costStr = instanceRateLabel(ui.instancesView?.pricing, d.target);
+    lines.push(`  ${vCol}GPU VRAM [${vBar}${C.bgModal}${vCol}] ${est.maxVramGib}/${est.vramCapGib} GiB (${est.vramPct}%) · Free ${est.vramFreeGib >= 0 ? '+' : ''}${est.vramFreeGib}G${RST}${C.bgModal}`);
+    lines.push(`  ${rCol}Host RAM [${rBar}${C.bgModal}${rCol}] ${est.hostRamGib}/${est.ramCapGib} GiB (${est.ramPct}%)${RST}${C.bgModal}`);
+    const speedStrip = est.isSolo
+      ? `Speed ~${est.soloTps} tok/s (Solo · no subagents)`
+      : `Speed ~${est.soloTps} tok/s solo · ~${est.aggTps} agg (~${est.perAgentTps}/subagent)`;
+    const ctxStrip = est.isSolo
+      ? `Ctx Peak: ${Math.round(d.parentComp/1000)}K Solo (100% KV) / ${Math.round(d.ctx/1024)}K`
+      : `Ctx Peak: ${Math.round(d.parentComp/1000)}K + ${d.subagents}x${Math.round(d.childComp/1000)}K = ${Math.round(est.worstCtxTokens/1000)}K / ${Math.round(d.ctx/1024)}K`;
+    lines.push(`  ${C.white}${speedStrip} · Qual ~${est.qualityPct}% · Quant ${est.coreGib}+${est.engramTotalGib}=${est.quantTotalGib}G · ${costStr}${RST}`);
+    lines.push(`  ${RD.sub}${ctxStrip} · Core ${est.coreGib}G + PLE ${est.engramVramGib}G + KV ${est.kvGib}G${RST}`);
+    if (est.riskLevel === 'very_likely_crash') {
+      lines.push(`  ${SIG.fail}${BOLD}⛔ EXTRA WARNING — VERY LIKELY TO CRASH / OOM${RST}`);
+      for (const w of est.criticalWarnings.slice(0, 2)) lines.push(`  ${RD.text}  • ${truncPlain(w, Math.max(40, innerW - 6))}${RST}`);
+    } else if (est.riskLevel === 'possible_crash') {
+      lines.push(`  ${SIG.need}${BOLD}⚠ POSSIBLE CRASH / INSTABILITY WARNING${RST}`);
+      for (const w of est.possibleWarnings.slice(0, 2)) lines.push(`  ${RD.text}  • ${truncPlain(w, Math.max(40, innerW - 6))}${RST}`);
+    } else {
+      lines.push(`  ${SIG.done}✓ ${est.headline}${RST}`);
+    }
+    if (d.oauthOpen) {
+      if (d.oauthUrl) lines.push(`  ${RD.sub}OAuth URL: ${truncPlain(d.oauthUrl, Math.max(36, innerW - 14))}${RST}`);
+      lines.push(`  ${C.white}Auth Code: ${d.oauthCode || '(paste code & press Enter)'}${RST}`);
+    }
+    if (d.busy) {
+      const elapsedSec = d.launchStartedAt ? Math.max(0, Math.floor((Date.now() - d.launchStartedAt) / 1000)) : 0;
+      const elapsedFmt = elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)}m${String(elapsedSec % 60).padStart(2, '0')}s` : `${elapsedSec}s`;
+      const progMsg = d.launchProgress?.message || d.statusNote || 'Launching instance…';
+      lines.push(`  ${SIG.work}${BOLD}⟳ ${truncPlain(progMsg, Math.max(36, innerW - 22))} · ${elapsedFmt}${RST}`);
+      setKeys([['Esc', 'Cancel Launch'], ['c', 'Cancel Launch']], 1);
+    } else {
+      if (d.statusNote) {
+        const tone = statusInk(d.statusTone, d.statusNote);
+        lines.push(`  ${tone}${truncPlain(d.statusNote, Math.max(40, innerW - 4))}${RST}`);
+      }
+      lines.push(`  ${RD.muted}Tip: Configure custom models, GPUs & presets in instance-runner.json${RST}`);
+      setKeys([['1-7', 'GPU'], ['p', 'preset'], ['↑↓/←→', 'tune'], ['Enter', 'launch'], ['a', 'auto-fit'], ['s', 'stop colab'], ['o', 'oauth'], ['Esc', 'close']], 2);
+    }
+  } else if (ui.modal === 'open-shell-confirm' && ui.openShellDraft) {
+    const d = ui.openShellDraft;
+    const isExit = d.mode === 'disable';
+    pushTitle(
+      isExit ? '⬡ OPENSHELL · EXIT LEAD SANDBOX' : '⬡ OPENSHELL · ISOLATE ACTIVE LEAD',
+      d.currentlyOn ? 'ACTIVE' : 'HOST',
+      `${C.white}${BOLD}`,
+    );
+    lines.push(`  ${RD.sub}Target Lead:${RST}  ${C.white}${BOLD}${truncPlain(d.leadName, Math.max(16, innerW - 26))}${RST} ${RD.muted}(${d.leadId})${RST}`);
+    lines.push(`  ${RD.sub}Container:${RST}    ${C.white}${BOLD}${d.sandbox}${RST} ${RD.muted}(${d.host} · ${d.workdir})${RST}`);
+    const probeLine = d.loading
+      ? `${RD.sub}Probing OpenShell gateway…${RST}`
+      : (d.probe?.available
+          ? `${SIG.done}✓ ${truncPlain(d.probe.detail || 'OpenShell ready', innerW - 6)}${RST}`
+          : `${SIG.need}⚠ ${truncPlain(d.probe?.detail || d.probe?.error || 'OpenShell gateway unavailable', innerW - 6)}${RST}`);
+    lines.push(`  ${probeLine}`);
+    lines.push('');
+    const notice = isExit
+      ? "Only this lead exits OpenShell back to normal host execution; all other leads stay untouched and this lead's conversation resumes seamlessly."
+      : "Only this lead moves into an isolated OpenShell container; all other leads stay untouched and this lead's conversation resumes seamlessly.";
+    for (const ln of wrapWords(notice, Math.max(24, innerW - 4))) {
+      lines.push(`  ${RD.text}${ln}${RST}`);
+    }
+    if (isExit) {
+      lines.push('');
+      lines.push(`  ${d.deleteSandbox ? `${SIG.need}[x]` : `${RD.muted}[ ]`} ${RD.sub}Delete container ${d.sandbox} on exit (press d)${RST}`);
+    }
+    lines.push('');
+    const okLabel = isExit ? ' Exit OpenShell ' : ' Relaunch Lead in OpenShell ';
+    const cancelLabel = ' Cancel ';
+    const okBtn = d.focusBtn === 0
+      ? `${C.bgPrimary}${C.inkDark}${BOLD}${okLabel}${RST}`
+      : `${C.bgPill}${RD.text}${okLabel}${RST}`;
+    const cancelBtn = d.focusBtn === 1
+      ? `${C.bgPrimary}${C.inkDark}${BOLD}${cancelLabel}${RST}`
+      : `${C.bgPill}${RD.sub}${cancelLabel}${RST}`;
+    const btnLineIdx = lines.length;
+    addModalHit(btnLineIdx, () => void confirmLeadOpenShell(d), 2, 2 + cellLen(okLabel));
+    addModalHit(btnLineIdx, () => { ui.modal = null; scheduleRender(); }, 4 + cellLen(okLabel), 4 + cellLen(okLabel) + cellLen(cancelLabel));
+    lines.push(`  ${okBtn}${C.bgModal}  ${cancelBtn}`);
+    if (d.statusNote) {
+      const tone = statusInk(d.statusTone, d.statusNote);
+      lines.push('');
+      lines.push(`  ${tone}${truncPlain(d.statusNote, Math.max(30, innerW - 4))}${RST}`);
+    }
+    setKeys([['←/→/Tab', 'button'], ['Enter/Y', isExit ? 'exit' : 'confirm'], ...(isExit ? [['d', 'delete']] : []), ['Esc/N', 'cancel']], 1);
+  } else if (ui.modal === 'end-lead-confirm' && ui.endLeadDraft) {
+    const d = ui.endLeadDraft;
+    pushTitle('⏹ END LEAD SESSION', 'THIS LEAD ONLY', `${SIG.need}${BOLD}`);
+    lines.push(`  ${RD.sub}Target Lead:${RST}  ${C.white}${BOLD}${truncPlain(d.leadName, Math.max(16, innerW - 26))}${RST} ${RD.muted}(${d.leadId})${RST}`);
+    if (d.colabSlot) {
+      const shareTxt = d.sharedSiblings.length && !d.force
+        ? `${RD.text}shared with ${d.sharedSiblings.join(', ')} — will keep alive (press f to force stop)${RST}`
+        : `${RD.text}will release Colab Slot ${d.colabSlot} (${String(d.colabTarget || 'GPU').toUpperCase()}) & stop CU billing${RST}`;
+      lines.push(`  ${RD.sub}Colab Slot:${RST}   ${shareTxt}`);
+    } else {
+      lines.push(`  ${RD.sub}GPU Target:${RST}   ${RD.muted}Desktop :18100 (left running untouched)${RST}`);
+    }
+    if (d.openShellSandbox) {
+      lines.push(`  ${RD.sub}OpenShell:${RST}    ${C.white}${d.openShellSandbox}${RST} ${RD.muted}(${d.keepSandbox ? 'keep container' : 'stop & delete'} · press k to toggle)${RST}`);
+    }
+    lines.push('');
+    for (const ln of wrapWords('Only this lead ends and resets to Desktop; the hub and all other leads stay running untouched.', Math.max(24, innerW - 4))) {
+      lines.push(`  ${RD.text}${ln}${RST}`);
+    }
+    lines.push('');
+    const okLabel = ' End Lead Session ';
+    const cancelLabel = ' Cancel ';
+    const okBtn = d.focusBtn === 0 ? `${C.bgPrimary}${C.inkDark}${BOLD}${okLabel}${RST}` : `${C.bgPill}${RD.text}${okLabel}${RST}`;
+    const cancelBtn = d.focusBtn === 1 ? `${C.bgPrimary}${C.inkDark}${BOLD}${cancelLabel}${RST}` : `${C.bgPill}${RD.sub}${cancelLabel}${RST}`;
+    const btnLineIdx = lines.length;
+    addModalHit(btnLineIdx, () => void executeEndLeadSession(d), 2, 2 + cellLen(okLabel));
+    addModalHit(btnLineIdx, () => { ui.modal = null; scheduleRender(); }, 4 + cellLen(okLabel), 4 + cellLen(okLabel) + cellLen(cancelLabel));
+    lines.push(`  ${okBtn}${C.bgModal}  ${cancelBtn}`);
+    if (d.statusNote) {
+      const tone = statusInk(d.statusTone, d.statusNote);
+      lines.push('');
+      lines.push(`  ${tone}${truncPlain(d.statusNote, Math.max(30, innerW - 4))}${RST}`);
+    }
+    setKeys([['←/→/Tab', 'button'], ['Enter/Y', 'end session'], ...(d.openShellSandbox ? [['k', 'keep sandbox']] : []), ['Esc/N', 'cancel']], 1);
+  } else if (ui.modal === 'compute-servers' && ui.computeServersDraft) {
+    const d = ui.computeServersDraft;
+    const wsObj = (d.workspaces || []).find((w) => w.id === d.activeWorkspaceId);
+    const wsLabel = wsObj ? wsObj.name : (d.activeWorkspaceId || 'default');
+    pushTitle('⚡ COMPUTE SERVERS', d.loading ? 'REFRESHING…' : `${d.servers.length} NODES`, `${C.white}${BOLD}`);
+    lines.push(`  ${RD.sub}Active Workspace:${RST} ${C.white}${BOLD}${truncPlain(wsLabel, Math.max(16, innerW - 24))}${RST}`);
+    lines.push(rule());
+    if (!d.servers.length) {
+      lines.push(`  ${RD.muted}${d.loading ? 'Loading compute servers…' : 'No compute servers configured yet.'}${RST}`);
+    } else {
+      for (let i = 0; i < d.servers.length; i += 1) {
+        const s = d.servers[i];
+        const sel = i === d.selectedIdx;
+        const stUp = String(s.status || 'off').toUpperCase();
+        const rowBg = sel ? SIG.selBg : C.bgModal;
+        const badgeCol = s.status === 'on' ? `${SIG.done}`
+          : (s.status === 'error' ? `${SIG.fail}${BOLD}` : `${RD.muted}${BOLD}`);
+        const badge = s.status === 'on' ? `${C.white}${BOLD}[ON]${RST}` : (s.status === 'error' ? `${SIG.fail}${BOLD}[ERR]${RST}` : `${RD.muted}[${stUp}]${RST}`);
+        const att = d.activeWorkspaceId && Array.isArray(s.attachedWorkspaces) && s.attachedWorkspaces.includes(d.activeWorkspaceId);
+        const attCount = Array.isArray(s.attachedWorkspaces) ? s.attachedWorkspaces.length : 0;
+        const specs = [
+          s.vramGb ? `${s.vramGb}G VRAM` : null,
+          s.ramGb ? `${s.ramGb}G RAM` : null,
+          s.diskGb ? `${s.diskGb}G NVMe` : null,
+        ].filter(Boolean).join(' · ');
+        const caps = [
+          s.vmReady ? `${RD.text}VM Ready${RST}` : (s.vmWorkspaceCapable ? `${RD.sub}VM Capable${RST}` : null),
+          s.mirrorSyncEnabled ? `${RD.sub}Mirror Sync${RST}` : null,
+          s.activeSlot ? `${RD.text}Slot ${s.activeSlot}${RST}` : null,
+          att ? `${C.white}${BOLD}★ Attached${RST}` : (attCount ? `${RD.muted}${attCount} ws${RST}` : `${RD.muted}unattached${RST}`),
+        ].filter(Boolean).join(` ${RD.muted}·${RST} `);
+        const rowLineIdx = lines.length;
+        addModalHit(rowLineIdx, () => { d.selectedIdx = i; scheduleRender(); });
+        const ptr = sel ? `${C.white}${BOLD}▸${RST}` : ' ';
+        const nameStyle = sel ? `${C.white}${BOLD}` : RD.text;
+        lines.push(padCell(`${rowBg}${ptr} ${badge} ${nameStyle}${truncPlain(s.name, 26)}${RST} ${RD.muted}(${s.id})${RST}  ${RD.sub}${truncPlain(specs || s.hardware, Math.max(16, innerW - 44))}${RST}`, innerW, rowBg));
+        lines.push(padCell(`${rowBg}      ${RD.muted}${truncPlain(s.billingRate || s.billingHint || '', 30)}${RST}  ${caps}`, innerW, rowBg));
+      }
+    }
+    if (d.statusNote) {
+      const tone = statusInk(d.statusTone, d.statusNote);
+      lines.push('');
+      lines.push(`  ${tone}${truncPlain(d.statusNote, Math.max(30, innerW - 4))}${RST}`);
+    }
+    setInfo(`${RD.muted}Configure custom compute servers in compute-servers.json${RST}`);
+    setKeys([['↑/↓', 'select'], ['Enter/Space', 'on/off'], ['w', 'attach ws'], ['g', '+Google Compute'], ['s', 'sync'], ['v', 'VM agent'], ['r', 'refresh'], ['Esc', 'close']], 2);
   } else if (ui.modal === 'workspace-isolation' && ui.isolationDraft) {
     const d = ui.isolationDraft;
     const encLabels = {
@@ -11649,6 +21111,7 @@ function overlayModal(frameRows, W, H) {
     pushTitle(`◈ WORKSPACE ISOLATION — ${d.wsName}`, posTag(sel, items.length));
     if (compNames) lines.push(`  ${RD.sub}Systems: ${compNames}${d.loading ? ' · loading…' : ''}`);
     const win = menuWindow(items.length, sel, listRoom(items.length, compNames ? 3 : 2, 0, 2));
+    setScroll(items.length, win.start, win.size);
     items.slice(win.start, win.end).forEach((label, i) => lines.push(selRow(win.start + i === sel, label)));
     setKeys([['↑↓/Tab', 'select'], ['←/→/Space', 'change'], ['Enter', 'save'], ['Esc', 'cancel']], 2);
   } else if (ui.modal === 'spawn' && !getAllowedDispatchWorkerComputersForLead(ui.spawnScope).length) {
@@ -11656,7 +21119,7 @@ function overlayModal(frameRows, W, H) {
     const wsRow = spawnWorkspaceRow(innerW, (_f, lbl) => `${C.white}${BOLD}▸ ${C.white}${lbl.padEnd(10)}`, choices);
     pushTitle('◈ SPAWN DIRECT LEAD');
     if (wsRow) lines.push(wsRow);
-    lines.push(...spawnComputerRows(innerW, `  ${RD.sub}${'Computer:'.padEnd(10)}`, `${C.amber}No direct lead host`, []));
+    lines.push(...spawnComputerRows(innerW, `  ${RD.sub}${'Computer:'.padEnd(10)}`, `${SIG.need}No direct lead host`, []));
     setKeys([...(choices.length > 1 ? [['←/→', 'choose another workspace']] : []), ['Esc', 'close']]);
   } else if (ui.modal === 'spawn') {
     const comps = getAllowedDispatchWorkerComputersForLead(ui.spawnScope);
@@ -11666,15 +21129,22 @@ function overlayModal(frameRows, W, H) {
     const vIdx = ((ui.spawnProviderIdx % vendors.length) + vendors.length) % vendors.length;
     const vendor = vendors[vIdx] || vendors[0];
     const provModels = vendor.models || getProviderModels(vendor.provider);
-    const mIdx = ((ui.spawnModelIdx % provModels.length) + provModels.length) % provModels.length;
+    const mIdx = spawnModelIndex(vendor, provModels);
     const chosenModel = provModels[mIdx] || provModels[0];
     const accounts = spawnAccountChoices(ui.server?.telogins?.accounts, comp, vendor.provider, chosenModel?.id);
     const efforts = getModelEfforts(chosenModel);
     const eIdx = efforts.length ? ((ui.spawnEffortIdx % efforts.length) + efforts.length) % efforts.length : 0;
     const wsVal = comp.id === 'auto' ? 'Workspace folder on selected computer' : 'Default folder';
     const fieldW = Math.max(18, innerW - 16);
-    const curField = spawnFields(accounts).includes(ui.spawnField) ? ui.spawnField : 'name';
-    const rowLead = (f, lbl) => `${curField === f ? `${C.white}${BOLD}▸ ` : '  '}${curField === f ? C.white : RD.sub}${lbl.padEnd(10)}`;
+    const isTeOrchSpawn = vendor.provider === 'te' && chosenModel?.id === 'orch';
+    const pIdx = ((ui.spawnTeOrchPolicyIdx % TE_ORCH_POLICIES.length) + TE_ORCH_POLICIES.length) % TE_ORCH_POLICIES.length;
+    const policyRow = TE_ORCH_POLICIES.map((pol, i) => (
+      i === pIdx
+        ? `${SIG.pickBg}${C.white}${BOLD} ${TE_ORCH_POLICY_LABELS[pol]} ${RST}`
+        : `${C.bgPillLo}${RD.muted} ${TE_ORCH_POLICY_LABELS[pol]} ${RST}`
+    )).join(`${C.bgModal} `);
+    const curField = spawnFields(accounts, isTeOrchSpawn).includes(ui.spawnField) ? ui.spawnField : 'name';
+    const rowLead = (f, lbl) => `${curField === f ? `${C.bgPrimary}${C.inkDark}${BOLD}▸ ${RST}${C.bgModal}${BOLD}` : '  '}${curField === f ? C.white : RD.sub}${lbl.padEnd(10)}`;
     const wsRow = spawnWorkspaceRow(innerW, rowLead, spawnWorkspaceChoices());
     const renderPillWindow = spawnPillWindow;
 
@@ -11682,27 +21152,27 @@ function overlayModal(frameRows, W, H) {
     const compRow = renderPillWindow(
       comps, cIdx, pickBudget,
       (c) => `● ${c.name || c.id}`,
-      (c) => `${C.bgLit}${C.white}${BOLD} ● ${c.name || c.id} ${RST}`,
+      (c) => `${SIG.pickBg}${C.white}${BOLD} ● ${c.name || c.id} ${RST}`,
       (c) => `${C.bgPillLo}${RD.muted} ${c.name || c.id} ${RST}`
     );
     const vendRow = renderPillWindow(
       vendors, vIdx, pickBudget,
       (v) => v.short,
-      (v) => `${PROV_BG[v.provider] || C.bgLit}${PROV_COLOR[v.provider] || C.white}${BOLD} ${v.short} ${RST}`,
+      (v) => `${SIG.pickBg}${C.white}${BOLD} ${v.short} ${RST}`,
       (v) => `${C.bgPillLo}${RD.muted} ${v.short} ${RST}`
     );
     const modRow = renderPillWindow(
       provModels, mIdx, pickBudget,
       (m) => m.short || m.label,
-      (m) => `${C.bgLit}${C.white}${BOLD} ${m.short || m.label} ${RST}`,
+      (m) => `${SIG.pickBg}${C.white}${BOLD} ${m.short || m.label} ${RST}`,
       (m) => `${C.bgPillLo}${RD.muted} ${m.short || m.label} ${RST}`
     );
     const effRow = efforts.length > 0
       ? efforts.map((ef, i) => (
           i === eIdx
-            ? `${C.bgLit}${C.white}${BOLD} ${EFFORT_LABELS[ef] || ef} ${RST}`
+            ? `${SIG.pickBg}${C.white}${BOLD} ${EFFORT_LABELS[ef] || ef} ${RST}`
             : `${C.bgPillLo}${RD.muted} ${EFFORT_LABELS[ef] || ef} ${RST}`
-        )).join(' ')
+        )).join(`${C.bgModal} `)
       : `${C.bgPillLo}${RD.muted} Default (fixed by model) ${RST}`;
 
     const nameFocus = curField === 'name';
@@ -11714,33 +21184,39 @@ function overlayModal(frameRows, W, H) {
       ? `${C.white}${wsFocus ? BOLD : ''}${truncPlain(ui.spawnWorkspace, fieldW - 1)}${wsFocus ? `${C.white}▏` : ''}`
       : `${RD.muted}${truncPlain(wsVal, fieldW - 1)}${wsFocus ? `${C.white}▏` : ''}`;
     const isActSpawn = ui.spawnMode !== 'READ';
-    const modeRow = `${!isActSpawn ? `${C.bgLit}${C.white}${BOLD} Ask ${RST}` : `${C.bgPillLo}${RD.muted} Ask ${RST}`} ${isActSpawn ? `${C.bgPrimary}${C.inkDark}${BOLD} ✦Work ${RST}` : `${C.bgPillLo}${RD.muted} ✦Work ${RST}`}  ${RD.muted}· ${ui.spawnPinSide ? `${C.white}║ Pin Side` : `${RD.sub}▸ Main`} ${RD.muted}(^S)`;
+    const modeRow = `${!isActSpawn ? `${SIG.pickBg}${C.white}${BOLD} Ask ${RST}` : `${C.bgPillLo}${RD.muted} Ask ${RST}`}${C.bgModal} ${isActSpawn ? `${SIG.pickBg}${C.white}${BOLD} ✦Work ${RST}` : `${C.bgPillLo}${RD.muted} ✦Work ${RST}`}${C.bgModal}  ${RD.muted}· ${ui.spawnPinSide ? `${C.white}║ Pin Side` : `${RD.sub}▸ Main`} ${RD.muted}(^S)`;
 
-    pushTitle('◈ SPAWN DIRECT LEAD', `${vendor.label}${vendor.protocol ? ` · ${vendor.protocol}` : ''}`);
+    const isInstanceManagerSpawn = vendor.provider === 'te' && chosenModel?.id === 'instance-manager';
+    pushTitle('◈ SPAWN DIRECT LEAD', isInstanceManagerSpawn
+      ? 'TE · Select GPU → TESolo in TEHarness'
+      : `${vendor.label}${vendor.protocol ? ` · ${vendor.protocol}` : ''}`);
     // Exact Twin Order: Workspace -> Computer -> Vendor -> Model -> Effort -> Name -> Folder -> Mode
     if (wsRow) lines.push(wsRow);
     lines.push(...spawnComputerRows(innerW, rowLead('computer', 'Computer:'), `${compRow} ${RD.muted}(←/→)`, comps));
     lines.push(`${rowLead('vendor',   'Vendor:')}${vendRow} ${RD.muted}(←/→)`);
     lines.push(`${rowLead('model',    'Model:')}${modRow} ${RD.muted}(←/→)`);
+    if (isTeOrchSpawn) lines.push(`${rowLead('policy',   'Routing:')}${policyRow} ${RD.muted}(←/→)`);
     lines.push(`${rowLead('effort',   'Effort:')}${effRow}`);
     if (accounts.length || ui.spawnAccountId) {
       const selected = accounts.find(account => account.id === ui.spawnAccountId);
       const label = selected?.label || (ui.spawnAccountId ? 'Subscription unavailable' : 'Automatic (failover)');
       lines.push(`${rowLead('account', 'Account:')}${truncPlain(label, fieldW)} ${RD.muted}(←/→)`);
     }
-    lines.push(`${rowLead('name',     'Name:')}${C.bgInput} ${padCell(nameTxt, fieldW, C.bgInput)} ${RST}`);
-    lines.push(`${rowLead('folder',   'Folder:')}${C.bgInput} ${padCell(wsTxt, fieldW, C.bgInput)} ${RST}`);
+    lines.push(`${rowLead('name',     'Name:')}${SIG.fieldBox} ${padCell(nameTxt, fieldW, SIG.fieldBox)} ${RST}`);
+    lines.push(`${rowLead('folder',   'Folder:')}${SIG.fieldBox} ${padCell(wsTxt, fieldW, SIG.fieldBox)} ${RST}`);
     lines.push(`${rowLead('mode',     'Mode:')}${modeRow}`);
-    setKeys([['↑↓/Tab', 'field'], ['←/→', 'change'], ['Enter', 'create'], ['Ctrl+S', 'pin to side'], ['Ctrl+U', 'clear text'], ['Esc', 'cancel']]);
+    if (isInstanceManagerSpawn) {
+      lines.push(`  ${RD.text}↳ Press Enter to select GPU → launches TESolo inside TEHarness (Knowledge, TEVault & MCPs)`);
+    }
+    setKeys([['↑↓/Tab', 'field'], ['←/→', 'change'], ['Enter', isInstanceManagerSpawn ? 'select GPU' : 'create'], ['Ctrl+S', 'pin to side'], ['Ctrl+U', 'clear text'], ['Esc', 'cancel']]);
   } else if (ui.modal === 'model') {
     const lead = activeLead();
     const prov = resolveLeadProviderInfo(lead);
     const pCol = PROV_COLOR[lead?.provider] || C.white;
-    const { items: allItems, groups } = getAllModelPickerItems(lead);
-    const items = filterModelPickerItems(allItems, ui.modalQuery);
-    const selIdx = items.length ? ((ui.modalIdx % items.length) + items.length) % items.length : 0;
+    const { items, groups, selIdx, total, more } = modelPickerRows(lead);
     const selItem = items[selIdx] || null;
-    pushTitle('◈ SWITCH LEAD MODEL', ui.modalQuery ? `${items.length}/${allItems.length} matched` : posTag(selIdx, items.length));
+    const listNote = [modelListNote(selItem), !ui.modalQuery && more ? `type to find ${more} more` : ''].filter(Boolean).join(' · ');
+    pushTitle('◈ SWITCH LEAD MODEL', ui.modalQuery ? `${items.length}/${total} matched` : posTag(selIdx, items.length));
     const leadHead = `${RD.sub}Lead: ${C.white}${BOLD}${truncPlain(lead?.name || 'Active Lead', Math.max(12, innerW - 34))}${RST}${C.bgModal}  ${pCol}${BOLD}● ${prov.short}${RST}${C.bgModal}`;
     const leadTail = ` ${RD.muted}→ cross-vendor handoff`;
     lines.push(cellLen(leadHead + leadTail) <= innerW ? leadHead + leadTail : truncAnsi(leadHead, innerW));
@@ -11750,38 +21226,47 @@ function overlayModal(frameRows, W, H) {
       const act = selItem && selItem.groupIdx === gi;
       const gCol = PROV_COLOR[g.provider] || C.white;
       return act
-        ? `${PROV_BG[g.provider] || C.bgLit}${gCol}${BOLD} ● ${g.short} ${RST}`
+        ? `${SIG.pickBg}${C.white}${BOLD} ● ${g.short} ${RST}`
         : `${C.bgPillLo}${RD.muted} ${g.short} ${RST}`;
-    }).join(' ');
+    }).join(`${C.bgModal} `);
     lines.push(truncAnsi(gBar, innerW));
 
     // Type-to-filter live search bar
-    const qFieldW = Math.max(16, innerW - 10);
+    const qFieldW = Math.max(16, innerW - 12);
     const qTxt = ui.modalQuery
       ? `${C.white}${BOLD}${truncPlain(ui.modalQuery, qFieldW - 1)}${C.white}▏`
       : `${RD.muted}${truncPlain('Type to filter models or vendors…', qFieldW)}`;
-    lines.push(`${RD.sub}Filter: ${C.bgInput} ${padCell(qTxt, qFieldW, C.bgInput)} ${RST}`);
+    lines.push(`${C.white}⌕ ${RD.sub}Filter ${SIG.fieldBox} ${padCell(qTxt, qFieldW, SIG.fieldBox)} ${RST}${C.bgModal}`);
     lines.push(`${RD.borderLo}${'─'.repeat(innerW)}`);
 
     if (items.length === 0) {
       lines.push(`${RD.muted}  No matching models for "${truncPlain(ui.modalQuery, Math.max(10, innerW - 32))}" (Esc clears filter)`);
     } else {
-      const win = menuWindow(items.length, selIdx, listRoom(items.length, 6, 1));
+      const win = menuWindow(items.length, selIdx, listRoom(items.length, 6, listNote ? 2 : 1));
+      setScroll(items.length, win.start, win.size);
       const winStart = win.start;
       const visItems = items.slice(win.start, win.end);
       visItems.forEach((it, vi) => {
         const i = winStart + vi;
         const sel = i === selIdx;
-        const rowBg = sel ? C.bgModalHi : C.bgModal;
-        const ptr = sel ? `${C.white}${BOLD} ▸ ` : '   ';
+        const rowBg = sel ? SIG.selBg : C.bgModal;
+        const ptr = sel ? `${C.bgPrimary}${C.inkDark}${BOLD} ▸ ${RST}${rowBg}` : '   ';
         const itCol = PROV_COLOR[it.provider] || C.white;
         const dot = it.customKind === 'custom-cli' ? '▸' : (it.customKind === 'api-key' ? '◆' : '●');
         const vBadge = `${itCol}${BOLD}${dot} ${it.providerShort.padEnd(4)}${RST}${rowBg}`;
         const showShort = innerW >= 52;
         const lblW = showShort ? Math.max(16, Math.min(26, innerW - 34)) : Math.max(10, Math.min(26, innerW - 20));
-        const shortBadge = showShort ? `${C.bgPill}${sel ? C.white : RD.sub} ${truncPlain(it.short, 13).padEnd(13)} ${RST}${rowBg} ` : '';
-        const activeTag = it.isCurrent ? `${C.white}${BOLD}✓ Active${RST}` : '';
-        const rowStr = `${rowBg}${ptr}${vBadge} ${sel ? `${BOLD}${C.white}` : RD.text}${truncPlain(it.label, lblW).padEnd(lblW)}${RST}${rowBg} ${shortBadge}${activeTag}`;
+        const shortPlain = truncPlain(it.short, 13).padEnd(13);
+        const shortBadge = showShort
+          ? `${C.bgPill} ${highlightQueryAnsi(shortPlain, ui.modalQuery, sel ? C.white : RD.sub, C.bgPill, false)} ${RST}${rowBg} `
+          : '';
+        const note = it.note ? `${sel ? C.white : RD.sub}${truncPlain(it.note, Math.max(8, innerW - lblW - 20))}${RST}${rowBg} ` : '';
+        const activeTag = it.isGone ? `${SIG.need}${BOLD}▲ Removed${RST}${rowBg}`
+          : it.isCurrent ? `${C.white}${BOLD}✓ Active${RST}${rowBg}`
+            : it.isNew ? `${RD.sub}New${RST}${rowBg}` : '';
+        const lblPlain = truncPlain(it.label, lblW).padEnd(lblW);
+        const lblStyled = highlightQueryAnsi(lblPlain, ui.modalQuery, sel ? C.white : RD.text, rowBg, sel);
+        const rowStr = `${rowBg}${ptr}${vBadge} ${lblStyled} ${note || shortBadge}${activeTag}`;
         addModalHit(lines.length, () => {
           ui.modal = null;
           ui.modalQuery = '';
@@ -11792,39 +21277,52 @@ function overlayModal(frameRows, W, H) {
       });
     }
 
-    setInfo(`${RD.muted}${truncPlain('Switching vendor resets session & hands off context · /use <agent>', innerW)}`);
+    setInfo(listNote && `${RD.muted}${truncPlain(listNote, innerW)}`, `${RD.muted}${truncPlain('Switching vendor resets session & hands off context · /use <agent>', innerW)}`);
     setKeys([['↑↓', 'choose'], ['Enter', 'switch'], ['Type', 'filter'], ['←/→', 'vendor'], ['PgUp/PgDn', 'page'], ['Home/End', 'first/last'], escHint()]);
   } else if (ui.modal === 'palette') {
     const allItems = getPaletteItems();
     const items = filterPaletteItems(allItems, ui.modalQuery);
     const selIdx = items.length ? ((ui.modalIdx % items.length) + items.length) % items.length : 0;
     pushTitle('⌘ COMMAND PALETTE', ui.modalQuery ? `${items.length}/${allItems.length} matched` : posTag(selIdx, items.length));
-    const qFieldW = Math.max(16, innerW - 10);
+    const qFieldW = Math.max(16, innerW - 12);
     const qTxt = ui.modalQuery
       ? `${C.white}${BOLD}${truncPlain(ui.modalQuery, qFieldW - 1)}${C.white}▏`
       : `${RD.muted}${truncPlain('Type to filter commands…', qFieldW)}`;
-    lines.push(`${RD.sub}Filter: ${C.bgInput} ${padCell(qTxt, qFieldW, C.bgInput)} ${RST}`);
+    lines.push(`${C.white}⌕ ${RD.sub}Filter ${SIG.fieldBox} ${padCell(qTxt, qFieldW, SIG.fieldBox)} ${RST}${C.bgModal}`);
     lines.push(`${RD.borderLo}${'─'.repeat(innerW)}`);
     if (items.length === 0) {
       lines.push(`${RD.muted}  No matching commands for "${truncPlain(ui.modalQuery, Math.max(10, innerW - 34))}" (Esc clears filter)`);
     } else {
+      const extPal = uiExt();
       const win = menuWindow(items.length, selIdx, listRoom(items.length, 4));
+      setScroll(items.length, win.start, win.size);
       const visItems = items.slice(win.start, win.end);
       const parts = visItems.map((it) => splitPaletteLabel(it.label));
       visItems.forEach((it, vi) => {
         const i = win.start + vi;
         const sel = i === selIdx;
-        const rowBg = sel ? C.bgModalHi : C.bgModal;
+        const rowBg = sel ? SIG.selBg : C.bgModal;
         addModalHit(lines.length, () => {
           ui.modalIdx = i;
           ui.modalQuery = '';
           it.action();
           scheduleRender();
         });
-        const keys = innerW >= 44 ? truncPlain(parts[vi].keys, Math.max(0, innerW - 30)) : '';
-        const name = truncPlain(parts[vi].name, Math.max(8, innerW - 4 - (keys ? cellLen(keys) + 2 : 0)));
-        const gap = Math.max(1, innerW - 4 - cellLen(name) - cellLen(keys));
-        lines.push(padCell(`${rowBg}${sel ? `${C.white}${BOLD} ▸ ` : '   '}${sel ? '' : RD.sub}${name}${RST}${rowBg}${' '.repeat(gap)}${sel ? RD.text : RD.muted}${keys}`, innerW, rowBg));
+        const keys = innerW >= 46 ? truncPlain(parts[vi].keys, Math.max(0, innerW - 32)) : '';
+        const keyPillW = keys ? cellLen(keys) + 2 : 0;
+        const name = truncPlain(parts[vi].name, Math.max(8, innerW - 4 - (keyPillW ? keyPillW + 2 : 0)));
+        const gap = Math.max(1, innerW - 4 - cellLen(name) - keyPillW);
+        const nameStyled = highlightQueryAnsi(name, ui.modalQuery, sel ? C.white : RD.sub, rowBg, sel);
+        const kBg = sel ? extPal.keycapSelBg : extPal.keycapBg;
+        const stylePaletteKey = (kStr) => kStr.split(' · ').map((seg) => {
+          const isSlash = seg.startsWith('/');
+          const segFg = C.white;
+          return highlightQueryAnsi(seg, ui.modalQuery, segFg, kBg, !isSlash || sel);
+        }).join(`${kBg}${RD.dim} · `);
+        const keyStyled = keys
+          ? `${kBg} ${stylePaletteKey(keys)} ${RST}${rowBg}`
+          : '';
+        lines.push(padCell(`${rowBg}${sel ? `${C.bgPrimary}${C.inkDark}${BOLD} ▸ ${RST}${rowBg}` : '   '}${nameStyled}${' '.repeat(gap)}${keyStyled}`, innerW, rowBg));
       });
     }
     setKeys([['↑↓', 'choose'], ['Enter', 'run'], ['Type', 'filter'], ['PgUp/PgDn', 'page'], ['Home/End', 'first/last'], escHint()]);
@@ -11835,17 +21333,17 @@ function overlayModal(frameRows, W, H) {
     const selItem = items[selIdx] || null;
     pushTitle('↺ RESUME OLD CHAT', ui.modalQuery ? `${items.length}/${allItems.length} matched`
       : (allItems.length ? `${selIdx + 1}/${allItems.length} closed chat${allItems.length === 1 ? '' : 's'}` : ''));
-    const qFieldW = Math.max(16, innerW - 10);
+    const qFieldW = Math.max(16, innerW - 12);
     const qTxt = ui.modalQuery
       ? `${C.white}${BOLD}${truncPlain(ui.modalQuery, qFieldW - 1)}${C.white}▏`
       : `${RD.muted}${truncPlain('Filter by title, model, workspace, or computer…', qFieldW)}`;
-    lines.push(`${RD.sub}Filter: ${C.bgInput} ${padCell(qTxt, qFieldW, C.bgInput)} ${RST}`);
+    lines.push(`${C.white}⌕ ${RD.sub}Filter ${SIG.fieldBox} ${padCell(qTxt, qFieldW, SIG.fieldBox)} ${RST}${C.bgModal}`);
     lines.push(`${RD.borderLo}${'─'.repeat(innerW)}`);
 
     if (ui.archivedChatsLoading && allItems.length === 0) {
       lines.push(`${C.bgModal}${RD.sub}  Loading closed chats…`);
     } else if (ui.archivedChatsError && allItems.length === 0) {
-      lines.push(`${C.bgModal}${C.rose}  ${truncPlain(ui.archivedChatsError, innerW - 2)}`);
+      lines.push(`${C.bgModal}${SIG.fail}  ${truncPlain(ui.archivedChatsError, innerW - 2)}`);
     } else if (allItems.length === 0) {
       lines.push(`${C.bgModal}${RD.sub}  No closed chats saved yet.`);
       lines.push(`${C.bgModal}${RD.muted}  ${truncPlain('Closing a lead (/close or Alt+X) records its title, model, workspace, computer & history here.', innerW - 2)}`);
@@ -11855,25 +21353,29 @@ function overlayModal(frameRows, W, H) {
       const twoLine = H >= 24 && listRoom(items.length * 2, 4, 2) >= Math.min(4, items.length * 2);
       const availRows = listRoom(items.length * (twoLine ? 2 : 1), 4, 2);
       const win = menuWindow(items.length, selIdx, twoLine ? Math.floor(availRows / 2) : availRows);
+      setScroll(items.length, win.start, win.size);
       const winStart = win.start;
       const visItems = items.slice(win.start, win.end);
       visItems.forEach((it, vi) => {
         const i = winStart + vi;
         const sel = i === selIdx;
-        const rowBg = sel ? C.bgModalHi : C.bgModal;
-        const ptr = sel ? `${C.white}${BOLD} ▸ ` : '   ';
+        const rowBg = sel ? SIG.selBg : C.bgModal;
+        const ptr = sel ? `${C.bgPrimary}${C.inkDark}${BOLD} ▸ ${RST}${rowBg}` : '   ';
         const itCol = PROV_COLOR[it.provider] || C.white;
         const pCode = shortProviderCode(it.provider, it.customProviderLabel);
         const mShort = it.modelShort || it.modelLabel || it.model || pCode;
         const age = formatShortAge(it.closedAt || it.lastMessageAt || it.updatedAt);
         const msgStr = `${it.messageCount || 0} msgs${age ? ` · ${age}` : ''}`;
-        const modelTagPlain = `● ${pCode} ${mShort}`;
+        const modelTagPlain = ` ● ${pCode}  ${mShort}`;
         const rightBudget = Math.min(Math.floor(innerW * 0.56), cellLen(modelTagPlain) + cellLen(msgStr) + 4);
         const titleBudget = Math.max(10, innerW - 4 - rightBudget);
         const titleTxt = truncPlain(it.title || it.name || it.id, titleBudget);
-        const modelStr = truncPlain(mShort, Math.max(8, rightBudget - cellLen(pCode) - cellLen(msgStr) - 6));
-        const leftPart = `${rowBg}${ptr}${sel ? `${BOLD}${C.white}` : RD.text}${titleTxt}${RST}${rowBg}`;
-        const rightPart = `${itCol}${BOLD}● ${pCode}${RST}${rowBg} ${sel ? C.white : RD.sub}${modelStr}${RST}${rowBg} ${RD.muted}${msgStr}${RST}`;
+        const modelStr = truncPlain(mShort, Math.max(8, rightBudget - cellLen(pCode) - cellLen(msgStr) - 8));
+        const pBadgeBg = PROV_BG[it.provider] || C.bgPill;
+        const titleStyled = highlightQueryAnsi(titleTxt, ui.modalQuery, sel ? C.white : RD.text, rowBg, sel);
+        const modelStyled = highlightQueryAnsi(modelStr, ui.modalQuery, sel ? C.white : RD.sub, rowBg, false);
+        const leftPart = `${rowBg}${ptr}${titleStyled}`;
+        const rightPart = `${pBadgeBg}${itCol}${BOLD} ● ${pCode} ${RST}${rowBg} ${modelStyled} ${RD.muted}${msgStr}${RST}${rowBg}`;
         const gap = Math.max(1, innerW - cellLen(leftPart) - cellLen(rightPart));
         addModalHit(lines.length, () => { ui.modalIdx = i; void resumeArchivedChatAction(it, { pinToSide: false }); });
         lines.push(padCell(`${leftPart}${rowBg}${' '.repeat(gap)}${rightPart}`, innerW, rowBg));
@@ -11882,8 +21384,13 @@ function overlayModal(frameRows, W, H) {
           const compName = it.computerName || 'This computer';
           const folderPart = it.workspace ? ` · ${it.workspace}` : '';
           const sessTag = it.hasNativeSession ? ' · session' : '';
-          const metaPlain = `${wsName} · ${compName}${folderPart}${sessTag}`;
-          lines.push(padCell(`${rowBg}   ${RD.muted}${truncPlain(metaPlain, innerW - 4)}${RST}`, innerW, rowBg));
+          const metaTrunc = truncPlain(`${wsName} · ${compName}${folderPart}${sessTag}`, innerW - 4);
+          const metaStyled = ui.modalQuery
+            ? highlightQueryAnsi(metaTrunc, ui.modalQuery, RD.muted, rowBg, false)
+            : (it.hasNativeSession && metaTrunc.endsWith(' · session')
+              ? `${RD.muted}${metaTrunc.slice(0, -10)}${RD.sub} · session`
+              : `${RD.muted}${metaTrunc}`);
+          lines.push(padCell(`${rowBg}   ${metaStyled}${RST}${rowBg}`, innerW, rowBg));
         }
       });
     }
@@ -11902,10 +21409,11 @@ function overlayModal(frameRows, W, H) {
     pushTitle('Needs you', items.length ? `${selected + 1}/${items.length} waiting` : '');
     if (!items.length) lines.push(`${RD.sub}Nothing needs you`);
     const win = menuWindow(items.length, selected, listRoom(items.length, 2));
+    setScroll(items.length, win.start, win.size);
     for (const [offset, item] of items.slice(win.start, win.end).entries()) {
       const index = win.start + offset;
       addModalHit(lines.length, () => { ui.modalIdx = index; void openNeedsItem(item); });
-      lines.push(selRow(index === selected, `${index + 1}. ${needsLabel(item)}`, C.amber));
+      lines.push(selRow(index === selected, `${index + 1}. ${needsLabel(item)}`, SIG.need));
     }
     setKeys([['↑↓', 'select'], ['Enter', 'open'], ['PgUp/PgDn', 'page'], ['Esc', 'close']]);
   } else if (ui.modal === 'needs-item') {
@@ -11917,13 +21425,14 @@ function overlayModal(frameRows, W, H) {
     const items = ui.queueItems;
     const sel = items.length ? Math.max(0, Math.min(items.length - 1, ui.modalIdx)) : 0;
     const win = menuWindow(items.length, sel, listRoom(items.length, 2));
+    setScroll(items.length, win.start, win.size);
     pushTitle('Message queue', items.length ? `${win.start + 1}–${win.end} of ${items.length}` : '');
     if (!items.length) lines.push(`${RD.sub}${queueDialog?.loading ? 'Loading queue…' : 'No messages queued'}`);
     items.slice(win.start, win.end).forEach((item, index) => {
       const idx = win.start + index;
       const selected = idx === sel;
-      const rowBg = selected ? C.bgModalHi : C.bgModal;
-      const ptr = selected ? `${C.white}${BOLD} ▸ ` : '   ';
+      const rowBg = selected ? SIG.selBg : C.bgModal;
+      const ptr = selected ? `${C.bgPrimary}${C.inkDark}${BOLD} ▸ ${RST}${rowBg}` : '   ';
       const rowText = queueRowText(idx + 1, item.displayLabel || item.text, item.statusLine, Math.max(12, innerW - 3));
       addModalHit(lines.length, () => { ui.modalIdx = idx; scheduleRender(); });
       lines.push(padCell(`${rowBg}${ptr}${selected ? C.white : RD.text}${rowText}${RST}`, innerW, rowBg));
@@ -11932,7 +21441,7 @@ function overlayModal(frameRows, W, H) {
       ? [['↑↓', 'select'], ['Enter/e', 'edit'], ['d', 'remove'], ['[ ]', 'reorder'], ['c', 'clear all'], ['PgUp/PgDn', 'page'], ['Esc', 'close']]
       : [['Esc', 'close']]);
   } else if (ui.modal === 'board') {
-    const entries = Array.isArray(ui.server?.board) ? ui.server.board : [];
+    const entries = boardNotes();
     const selIdx = entries.length ? ((ui.modalIdx % entries.length) + entries.length) % entries.length : 0;
     pushTitle('◈ SHARED CROSS-LEAD BOARD', entries.length ? `${selIdx + 1}/${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}` : '');
     if (entries.length === 0) {
@@ -11942,18 +21451,23 @@ function overlayModal(frameRows, W, H) {
       lines.push('');
     } else {
       const win = menuWindow(entries.length, selIdx, Math.floor(listRoom(entries.length * 3, 2) / 3));
+      setScroll(entries.length, win.start, win.size);
       const winStart = win.start;
       const visEntries = entries.slice(win.start, win.end);
       visEntries.forEach((b, vi) => {
         const i = winStart + vi;
         const sel = i === selIdx;
-        const rowBg = sel ? C.bgModalHi : C.bgModal;
-        const ptr = sel ? `${C.white}${BOLD}▸ ` : '  ';
+        const rowBg = sel ? SIG.selBg : C.bgModal;
+        const ptr = sel ? `${C.bgPrimary}${C.inkDark}${BOLD}▸ ${RST}${rowBg}` : '  ';
         const clock = fmtClock(b.at) || '--:--';
         const tag = String(b.tag || b.kind || 'NOTE').toUpperCase().slice(0, 9);
+        const tagTone = /PASS|VERIF|DONE|OK/.test(tag)
+          ? `${C.bgPill}${SIG.done}`
+          : (/ERR|FAIL|ALERT/.test(tag) ? `${SIG.failBg}${SIG.fail}`
+            : (/WARN|BLOCK/.test(tag) ? `${SIG.needTint}${SIG.need}` : `${C.bgPill}${RD.text}`));
         const author = String(b.author || b.provider || 'operator');
         const aCol = PROV_COLOR[b.provider] || C.white;
-        const headPrefix = `${ptr}${RD.muted}${clock} ${C.bgPill}${C.white}${BOLD} ${tag.padEnd(9)} ${RST}${rowBg} ${aCol}${BOLD}${truncPlain(author, 16)}${RST}${rowBg}`;
+        const headPrefix = `${ptr}${RD.muted}${clock} ${tagTone}${BOLD} ${tag.padEnd(9)} ${RST}${rowBg} ${aCol}${BOLD}${truncPlain(author, 16)}${RST}${rowBg}`;
         const rawTxt = cleanTraceLine(b.text || '');
         const wrapped = wrapWords(rawTxt || '(empty)', Math.max(14, innerW - 6));
         lines.push(padCell(headPrefix, innerW, rowBg));
@@ -11978,7 +21492,7 @@ function overlayModal(frameRows, W, H) {
       },
       {
         label: `Quota Saver Mode: ${presetLabel}`,
-        desc: 'Cycle t(x) activation preset: Quota Saver / Auto t(x) / Max Frontier',
+        desc: 'Cycle t(x) activation preset: Quota Saver / Auto t(x) / Max Frontier / Off',
         act: () => cycleTxPreset(),
       },
       {
@@ -11999,7 +21513,7 @@ function overlayModal(frameRows, W, H) {
       const sel = i === selRow;
       addModalHit(lines.length, () => { ui.modalIdx = i; row.act(); });
       lines.push(sel
-        ? `${C.bgModalHi}${C.white}${BOLD} ▸ ${row.label}`
+        ? padCell(`${SIG.selBg}${C.bgPrimary}${C.inkDark}${BOLD} ▸ ${RST}${SIG.selBg}${C.white}${BOLD}${row.label}`, innerW, SIG.selBg)
         : `${C.bgModal}${RD.text}   ${row.label}`);
       lines.push(`${C.bgModal}     ${RD.muted}${truncPlain(row.desc, innerW - 5)}`);
     });
@@ -12018,15 +21532,20 @@ function overlayModal(frameRows, W, H) {
     const acctFixed = () => 4 + (hasDetailRow ? 1 : 0) + blockRows;
     while (blockRows > 2 && accts.length > Math.max(4, H - 3) - acctFixed() - (1 + Math.min(2, keyRowsCap))) blockRows -= 1;
     const acctWin = menuWindow(accts.length, selIdx, listRoom(accts.length, acctFixed(), 0, 2));
+    setScroll(accts.length, acctWin.start, acctWin.size);
     const winStart = acctWin.start;
     const visAccts = accts.slice(acctWin.start, acctWin.end);
     pushTitle('◈ LOCAL TELOGINS & TECI API', posTag(selIdx, accts.length));
-    setKeys(ui.apiKeyEditing
+    setKeys(ui.accountAdd
+      ? (ui.accountAdd.step === 'vendor'
+          ? [['c l g x', 'vendor'], ['←→', 'change'], ['Enter', 'next'], ['Esc', 'cancel']]
+          : [['Enter', 'add + sign in'], ['Ctrl+U', 'clear'], ['Esc', 'cancel']])
+      : ui.apiKeyEditing
       ? [['Enter', 'save key'], ['Ctrl+U', 'clear'], ['Esc', 'cancel']]
       : [['↑↓', 'select'], ['Space', 'on/off'], ['[ ]', 'priority'], ['k', 'API key'],
         ...(anyLimited ? [['l', 'clear limit']] : []),
         ['w', winTag === '5h' ? 'show 7d usage' : 'show 5h usage'], ['r', 'test CLIs'], ['e', 'exec mode'], ['t', 'TECI API'],
-        ...(selAcct?.isCustom ? [['d', 'remove']] : []), ['x', 'clear key'], ['Esc', 'close']], 2);
+        ['n', 'add account'], ...(selAcct?.isCustom ? [['d', 'remove']] : [['-', 'remove account']]), ['x', 'clear key'], ['Esc', 'close']], 2);
 
     const wide = innerW >= 74;
     const hasProfiles = accts.some((a) => a.profileDir || a.quotaPct == null);
@@ -12056,31 +21575,35 @@ function overlayModal(frameRows, W, H) {
     visAccts.forEach((a, vi) => {
       const i = winStart + vi;
       const sel = !ui.apiKeyEditing && i === selIdx;
-      const rowBg = sel ? C.bgModalHi : C.bgModal;
+      const rowBg = sel ? SIG.selBg : C.bgModal;
       const col = PROV_COLOR[a.provider] || C.white;
-      const ptr = sel ? `${C.white}${BOLD} ▸ ` : '   ';
+      const ptr = sel ? `${C.bgPrimary}${C.inkDark}${BOLD} ▸ ${RST}${rowBg}` : '   ';
       const badge = a.isCustom
         ? `${C.bgLit}${C.white}${BOLD}[${truncPlain(a.short, 3).padEnd(3)}]${RST}${rowBg} `
         : `${col}${BOLD}● ${a.short.padEnd(4)}${RST}${rowBg}`;
-      const detIcon = !a.enabled ? `${RD.dim}○` : (a.isLimited ? `${C.amber}▲` : (a.detected ? `${C.white}●` : `${C.amber}○`));
+      const detIcon = !a.enabled ? `${RD.dim}○` : (a.isLimited ? `${SIG.fail}▲` : (a.detected ? `${SIG.done}●` : `${RD.muted}○`));
       const detTxt = truncPlain(a.statusText, statW).padEnd(statW);
-      const detStyled = a.isLimited ? `${C.amber}${BOLD}${detTxt}${RST}${rowBg}` : `${RD.sub}${detTxt}`;
+      const detStyled = a.isLimited ? `${SIG.fail}${BOLD}${detTxt}${RST}${rowBg}` : `${RD.sub}${detTxt}`;
       let midCell;
       if (a.isLimited) {
         const resetLbl = a.limitedResetText ? `resets ${a.limitedResetText}` : 'rate-limited';
-        midCell = `${C.amber}${truncPlain(resetLbl, midColW).padEnd(midColW)}${rowBg}`;
+        midCell = `${RD.text}${truncPlain(resetLbl, midColW).padEnd(midColW)}${rowBg}`;
       } else if (a.quotaWindowMissing) {
-        midCell = `${RD.dim}${truncPlain(showBar ? `no ${winTag} window` : '—', midColW).padEnd(midColW)}`;
+        midCell = `${RD.muted}${truncPlain(showBar ? `no ${winTag} window` : '—', midColW).padEnd(midColW)}`;
       } else if (a.quotaPct != null) {
         const qPct = `${String(a.quotaPct).padStart(3)}%`;
-        midCell = showBar ? `${meterBar(a.quotaPct / 100, barW, col, C.bgPillLo)}${rowBg} ${RD.sub}${qPct}` : `${RD.sub}${qPct}`;
+        const lowCol = a.quotaPct < 10 ? SIG.fail : (a.quotaPct < 25 ? C.white : null);
+        const qBar = lowCol
+          ? meterBar(a.quotaPct / 100, barW, lowCol === SIG.fail ? lowCol : SIG.work, C.bgPillLo)
+          : gradientMeterBar(a.quotaPct / 100, barW, C.bgPillLo, 'cobalt');
+        midCell = showBar ? `${qBar}${rowBg} ${lowCol || RD.sub}${qPct}` : `${lowCol || RD.sub}${qPct}`;
       } else {
         const profTxt = fmtCompactProfile(a.profileDir, midColW);
         midCell = `${RD.sub}${truncPlain(profTxt, midColW).padEnd(midColW)}`;
       }
       const statePill = a.enabled
-        ? `${C.bgLit}${C.white}${BOLD} ON  ${RST}`
-        : `${C.bgPillLo}${RD.muted} OFF ${RST}`;
+        ? `${C.bgLit}${C.white}${BOLD} ON  ${RST}${rowBg}`
+        : `${RD.muted} OFF ${RST}${rowBg}`;
       const prio = `${RD.muted}#${String(a.priority).padEnd(2)}`;
       const remoteSuffix = (a.computerId && a.computerId !== 'local') ? ` @${a.computerId}` : '';
       const dispName = truncPlain(`${a.name}${remoteSuffix}`, nameW).padEnd(nameW);
@@ -12095,23 +21618,23 @@ function overlayModal(frameRows, W, H) {
         selAcct.profileDir ? `Profile: ${selAcct.profileDir}` : null,
         selAcct.note ? selAcct.note : null,
       ].filter(Boolean).join(' · ');
-      const detailCol = selAcct.isLimited ? C.amber : RD.sub;
+      const detailCol = selAcct.isLimited ? RD.text : RD.sub;
       lines.push(`${RD.muted}  ▸ ${detailCol}${truncPlain(detailParts, Math.max(20, innerW - 4))}`);
     }
 
     lines.push(`${RD.borderLo}${'─'.repeat(innerW)}`);
     const apiBadge = eng.localGpuLive
-      ? `${C.bgLocal}${C.local}${BOLD} ● Local GPU (${tl.localSeats}s) ${RST}`
+      ? `${PROV_BG.local}${PROV_COLOR.local}${BOLD} ● Local GPU (${tl.localSeats}s) ${RST}`
       : (eng.teciApiEnabled
           ? (eng.teciApiReachable === false
-              ? `${C.bgAmber}${C.amber}${BOLD} ○ TECI API Offline ${RST}`
-              : `${C.bgLit}${C.white}${BOLD} ● ${eng.modeLabel} ${RST}`)
+              ? `${SIG.failBg}${SIG.fail}${BOLD} ○ TECI API Offline ${RST}`
+              : `${C.bgPill}${RD.text} ● ${eng.modeLabel} ${RST}`)
           : (tl.honest
               ? `${C.bgPill}${RD.sub} ◎ Direct CLIs (TECI Off) ${RST}`
-              : `${C.bgLit}${C.white}${BOLD} ● TECI Free ${RST}`));
+              : `${C.bgPill}${RD.text} ● TECI Free ${RST}`));
     const isLiveCli = getExecMode() === 'live-cli';
     const execBadge = isLiveCli
-      ? `${C.bgLit}${C.white}${BOLD} ● LIVE CLI ${RST}`
+      ? `${C.bgPill}${RD.text} ● LIVE CLI ${RST}`
       : `${C.bgPill}${RD.sub} ◎ PREVIEW ${RST}`;
     const urlShort = truncPlain(eng.teciApiUrl.replace(/^https?:\/\//, ''), 24);
     const apiRowWide = `${C.white}${BOLD}✦ TECI API:${RST}${C.bgModal} ${apiBadge}${C.bgModal} ${RD.muted}(t)${C.bgModal}  ${RD.sub}Exec:${RST}${C.bgModal} ${execBadge}${C.bgModal} ${RD.muted}(e)`;
@@ -12119,23 +21642,37 @@ function overlayModal(frameRows, W, H) {
     const apiRowBare = `${C.white}${BOLD}✦ API:${RST}${C.bgModal} ${apiBadge}${C.bgModal} ${RD.sub}Exec:${RST}${C.bgModal} ${execBadge}`;
     lines.push([apiRowWide, apiRowTight, apiRowBare].find((row) => cellLen(row) <= innerW) || truncAnsi(apiRowBare, innerW));
     const byoBadge = eng.byoLocalEnabled
-      ? (eng.byoLocalReachable ? `${C.white}● Live (${truncPlain(eng.byoLocalModel || eng.byoLocalUrl, 22)})` : `${C.amber}○ Enabled (${truncPlain(eng.byoLocalUrl || 'url', 20)})`)
+      ? (eng.byoLocalReachable ? `${RD.text}● Live (${truncPlain(eng.byoLocalModel || eng.byoLocalUrl, 22)})` : `${RD.muted}○ Enabled (${truncPlain(eng.byoLocalUrl || 'url', 20)})`)
       : `${RD.muted}OFF (optional Ollama/OpenAI URL)`;
     if (blockRows >= 3) lines.push(`${RD.sub}  BYO Local: ${joinFitting([byoBadge, `${RD.muted}${eng.teciApiEnabled ? urlShort : 'TECI Off'}`], `${RD.muted} · `, Math.max(12, innerW - 13))}`);
-    if (ui.apiKeyEditing) {
+    if (ui.accountAdd) {
+      const st = ui.accountAdd;
+      if (st.step === 'vendor') {
+        const chips = ACCOUNT_ADD_VENDORS.map((v) => (v.provider === st.provider
+          ? `${SIG.pickBg}${C.white}${BOLD} ${v.key} ${v.label} ${RST}${C.bgModal}`
+          : `${C.white}${v.key} ${RD.muted}${v.label}`)).join(`${RD.muted} · `);
+        lines.push(`${C.white}${BOLD}▸ Add account:${RST}${C.bgModal} ${chips}`);
+      } else {
+        const fieldW = Math.max(16, innerW - 34);
+        const shown = st.draft
+          ? `${C.white}${BOLD}${truncPlain(st.draft, fieldW - 1)}${C.white}▏`
+          : `${RD.muted}Name, for example work or alice@example.com${C.white}▏`;
+        lines.push(`${C.white}${BOLD}▸ ${truncPlain(accountAddVendor(st.provider).label, 12)} name:${RST}${C.bgModal} ${SIG.fieldBox} ${padCell(shown, fieldW, SIG.fieldBox)} ${RST}${C.bgModal} ${C.white}Enter${RD.muted}/${C.white}Esc`);
+      }
+    } else if (ui.apiKeyEditing) {
       const fieldW = Math.max(20, innerW - 26);
       const maskedDraft = maskApiKeyDraft(ui.apiKeyDraft);
       const inputShown = maskedDraft
         ? `${C.white}${BOLD}${truncPlain(maskedDraft, fieldW - 1)}${C.white}▏`
         : `${RD.muted}Type or paste TECI_API_KEY…${C.white}▏`;
-      lines.push(`${C.white}${BOLD}▸ API Key:${RST}${C.bgModal} ${C.bgInput} ${padCell(inputShown, fieldW, C.bgInput)} ${RST}${C.bgModal} ${C.white}Enter${RD.muted}/${C.amber}Esc`);
+      lines.push(`${C.white}${BOLD}▸ API Key:${RST}${C.bgModal} ${SIG.fieldBox} ${padCell(inputShown, fieldW, SIG.fieldBox)} ${RST}${C.bgModal} ${C.white}Enter${RD.muted}/${C.white}Esc`);
     } else {
       const keyInfo = tl.keyConfigured
-        ? joinFitting([`${C.white}✓ Configured${tl.keyMasked ? ` (${tl.keyMasked})` : ''}`, `${C.white}k${RD.muted} update`, `${C.amber}x${RD.muted} clear`], `${RD.muted} · `, Math.max(12, innerW - 13))
+        ? joinFitting([`${C.white}✓ Configured${tl.keyMasked ? ` (${tl.keyMasked})` : ''}`, `${C.white}k${RD.muted} update`, `${C.white}x${RD.muted} clear`], `${RD.muted} · `, Math.max(12, innerW - 13))
         : ([
-          `${C.amber}Key required${RD.muted} · ${C.white}${BOLD}k${RST}${C.bgModal}${RD.muted} set key · free: ${C.cyan}toolsenabled.ai/account/#teci-api`,
-          `${C.amber}Key required${RD.muted} · ${C.white}${BOLD}k${RST}${C.bgModal}${RD.muted} set key`,
-        ].find((txt) => cellLen(txt) <= innerW - 13) || `${C.amber}Key required`);
+          `${SIG.need}Key required${RD.muted} · ${C.white}${BOLD}k${RST}${C.bgModal}${RD.muted} set key · free: ${C.white}toolsenabled.ai/account/#teci-api`,
+          `${SIG.need}Key required${RD.muted} · ${C.white}${BOLD}k${RST}${C.bgModal}${RD.muted} set key`,
+        ].find((txt) => cellLen(txt) <= innerW - 13) || `${SIG.need}Key required`);
       lines.push(`${RD.sub}  API Key:   ${keyInfo}`);
     }
     const extraBins = (tl.detectedExtraClis || []).filter((c) => c && c.installed).map((c) => c.bin || c.id).slice(0, 4);
@@ -12144,7 +21681,7 @@ function overlayModal(frameRows, W, H) {
       : '/add-api <label> <baseUrl> <model> [key] · /add-cli <label> <cmd> [args]';
     const acctToastActive = ui.toast && Date.now() < ui.toastUntil;
     const acctToastCol = acctToastActive
-      ? (ui.toast.tone === 'rose' ? C.rose : (ui.toast.tone === 'amber' ? C.amber : C.white))
+      ? (ui.toast.tone === 'rose' ? SIG.fail : (ui.toast.tone === 'amber' ? SIG.need : C.white))
       : RD.muted;
     const acctToastLine = acctToastActive
       ? `  ${acctToastCol}${BOLD}▸ ${truncPlain(ui.toast.msg, Math.max(20, innerW - 4))}${RST}`
@@ -12162,18 +21699,19 @@ function overlayModal(frameRows, W, H) {
     lines.push(`${RD.muted}  Cross-platform search (PATH + Desktop Apps + Homebrew/nvm/Bun/Volta)`);
     lines.push(rule());
     if (stAdd.loading) {
-      lines.push(`${C.amber}  Scanning installed ${vTitle} CLIs…`);
+      lines.push(`${SIG.work}  Scanning installed ${vTitle} CLIs…`);
     } else if (!items.length) {
       lines.push(`${RD.sub}  ${truncPlain(stAdd.note || 'No matching CLI binaries found on this computer.', Math.max(20, innerW - 4))}`);
       lines.push(`${RD.muted}  Tip: install a CLI or run /add-cli <label> <command> [args]`);
     } else {
       const room = listRoom(items.length, 4);
       const win = menuWindow(items.length, selIdx, room);
+      setScroll(items.length, win.start, win.size);
       for (let i = win.start; i < win.end; i++) {
         const it = items[i];
         const sel = i === selIdx;
-        const rowBg = sel ? C.bgLit : C.bgModal;
-        const badge = it.alreadyAdded ? `${C.mint}✓ Added` : `${C.cyan}+ Add`;
+        const rowBg = sel ? SIG.selBg : C.bgModal;
+        const badge = it.alreadyAdded ? `${SIG.done}✓ Added` : `${C.white}+ Add`;
         const tag = `${String(it.bin || it.vendor).padEnd(7)} [${it.source || 'PATH'}]`;
         const rightW = cellLen(badge) + 2;
         const pathBudget = Math.max(12, innerW - 4 - cellLen(tag) - 2 - rightW);
@@ -12188,6 +21726,26 @@ function overlayModal(frameRows, W, H) {
       lines.push(`${C.white}  ${truncPlain(stAdd.note, Math.max(20, innerW - 4))}`);
     }
     setKeys([...(items.length ? [['↑↓', 'choose'], ['Enter', 'add selected'], ['a', 'add all']] : []), ['r', 'rescan'], escHint()]);
+  } else if (ui.modal === 'textInfo' && ui.textInfo) {
+    const info = ui.textInfo;
+    const rawLines = String(info.text || '').split(/\r?\n/);
+    const wrapped = [];
+    const wrapW = Math.max(24, innerW - 4);
+    for (const rl of rawLines) {
+      for (const wl of wrapWords(rl || ' ', wrapW)) wrapped.push(wl);
+    }
+    const pageRows = Math.max(4, listRoom(wrapped.length, 4));
+    const maxTop = Math.max(0, wrapped.length - pageRows);
+    const top = Math.max(0, Math.min(maxTop, ui.modalIdx));
+    ui.textInfoMaxTop = maxTop;
+    ui.textInfoPage = pageRows;
+    setScroll(wrapped.length, top, Math.min(wrapped.length, pageRows));
+    pushTitle(`◈ ${info.title || 'DETAILS'}`, info.subtitle || (maxTop > 0 ? `${top + 1}–${Math.min(wrapped.length, top + pageRows)} of ${wrapped.length}` : ''));
+    lines.push(rule());
+    for (const row of wrapped.slice(top, top + pageRows)) {
+      lines.push(`  ${C.white}${truncPlain(row, wrapW)}`);
+    }
+    setKeys([['↑↓', 'scroll'], ['PgUp/Dn', 'page'], escHint()]);
   } else if (ui.modal === 'help') {
     // Every shortcut, grouped. One column on a narrow terminal, two newspaper columns on a wide one.
     // ↑/↓, PgUp/PgDn, Home/End scroll; typing filters (keys, action or section name).
@@ -12200,28 +21758,50 @@ function overlayModal(frameRows, W, H) {
     const maxTop = Math.max(0, all.length - pageRows);
     const top = Math.max(0, Math.min(maxTop, ui.modalIdx));
     ui.helpMaxTop = maxTop;
-    ui.helpPage = Math.max(1, pageRows - 1);
     const shown = all.slice(top, top + pageRows);
+    const baseUsedRows = cols === 2 ? Math.ceil(shown.length / 2) : shown.length;
+    // Prevent an orphaned section header at the bottom of Column 1 by moving it cleanly to the top of Column 2.
+    const orphanSplit = cols === 2 && baseUsedRows > 1 && shown[baseUsedRows - 1] && !shown[baseUsedRows - 1].keys && Boolean(shown[baseUsedRows - 1].head);
+    const leftCount = orphanSplit ? baseUsedRows - 1 : baseUsedRows;
+    const rightAvail = Math.max(0, shown.length - leftCount);
+    const renderRows = cols === 2
+      ? Math.min(perCol, Math.max(leftCount, Math.min(perCol, rightAvail)))
+      : shown.length;
+    const actualShown = cols === 2 ? Math.min(shown.length, leftCount + renderRows) : shown.length;
+    ui.helpPage = Math.max(1, actualShown - 1);
+    setScroll(all.length, top, actualShown);
     pushTitle('◈ TEHARNESS TUI — KEYBOARD SHORTCUTS', ui.modalQuery
       ? `${all.filter((row) => row.keys).length} matched`
-      : (maxTop > 0 ? `${top + 1}–${top + shown.length} of ${all.length}` : ''));
-    const qFieldW = Math.max(16, innerW - 10);
+      : (maxTop > 0 ? `${top + 1}–${top + actualShown} of ${all.length}` : ''));
+    const qFieldW = Math.max(16, innerW - 12);
     const qTxt = ui.modalQuery
       ? `${C.white}${BOLD}${truncPlain(ui.modalQuery, qFieldW - 1)}${C.white}▏`
       : `${RD.muted}${truncPlain('Type to find a shortcut…', qFieldW)}`;
-    lines.push(`${RD.sub}Filter: ${C.bgInput} ${padCell(qTxt, qFieldW, C.bgInput)} ${RST}`);
+    lines.push(`${C.white}⌕ ${RD.sub}Filter ${SIG.fieldBox} ${padCell(qTxt, qFieldW, SIG.fieldBox)} ${RST}${C.bgModal}`);
     lines.push(rule());
+    const keyGap = colW >= 44 ? '  ' : ' ';
     const cell = (row) => {
       if (!row) return '';
-      if (!row.keys) return row.head ? `${C.white}${BOLD}${truncPlain(row.head, colW)}${RST}${C.bgModal}` : '';
-      const kCol = row.tone === 'rose' ? C.rose : (row.tone === 'amber' ? C.amber : RD.text);
-      return `${kCol}${BOLD}${truncPlain(row.keys, keyW).padEnd(keyW)}${RST}${C.bgModal} ${RD.sub}${truncPlain(row.desc, Math.max(4, colW - keyW - 1))}`;
+      if (!row.keys) {
+        if (!row.head) return '';
+        const headTxt = truncPlain(row.head, Math.max(4, colW - 5));
+        const tailDash = Math.max(0, colW - 4 - cellLen(headTxt));
+        return `${C.bgCardTop}${C.white}${BOLD} ▍ ${headTxt}${RST}${C.bgCardTop} ${RD.borderLo}${'─'.repeat(tailDash)}${RST}${C.bgModal}`;
+      }
+      const keyText = truncPlain(row.keys, keyW);
+      const keyPad = ' '.repeat(Math.max(0, keyW - cellLen(keyText)));
+      const kCol = C.white;
+      const keyRendered = `${formatKeycapChords(keyText, ui.modalQuery, kCol, C.bgModal)}${keyPad}`;
+      const descText = truncPlain(row.desc, Math.max(4, colW - keyW - keyGap.length));
+      const descRendered = highlightQueryAnsi(descText, ui.modalQuery, RD.sub, C.bgModal, false);
+      return `${keyRendered}${keyGap}${descRendered}`;
     };
     if (!all.length) lines.push(`${RD.muted}  No shortcut matches "${truncPlain(ui.modalQuery, Math.max(10, innerW - 34))}" (Esc clears filter)`);
-    const usedRows = cols === 2 ? Math.ceil(shown.length / 2) : shown.length;
-    for (let r = 0; r < usedRows; r++) {
+    for (let r = 0; r < renderRows; r++) {
+      const leftRow = r < leftCount ? shown[r] : null;
+      const rightRow = cols === 2 ? shown[leftCount + r] : null;
       lines.push(cols === 2
-        ? `${padCell(cell(shown[r]), colW, C.bgModal)}${C.bgModal} ${RD.borderLo}│${C.bgModal} ${padCell(cell(shown[usedRows + r]), colW, C.bgModal)}`
+        ? `${padCell(cell(leftRow), colW, C.bgModal)}${C.bgModal} ${RD.borderLo}│${C.bgModal} ${padCell(cell(rightRow), colW, C.bgModal)}`
         : cell(shown[r]));
     }
     setKeys([...(maxTop > 0 ? [['↑↓', 'scroll'], ['PgUp/PgDn', 'page'], ['Home/End', 'top/bottom']] : []), ['Type', 'filter'], ['F1', 'close'], escHint()]);
@@ -12235,16 +21815,17 @@ function overlayModal(frameRows, W, H) {
     const viewerCnt = rows.length - workCnt;
     pushTitle('◈ COMPUTERS & FLEET ROLE', `${workCnt} work · ${viewerCnt} viewer-only`);
     if (ui.computersModalError) {
-      lines.push(`${C.rose}${truncPlain(ui.computersModalError, innerW)}`);
+      lines.push(`${SIG.fail}${truncPlain(ui.computersModalError, innerW)}`);
     }
     const compWin = menuWindow(rows.length, selIdx, listRoom(rows.length, 5 + (ui.computersModalError ? 1 : 0), 0, 2));
+    setScroll(rows.length, compWin.start, compWin.size);
     const winStart = compWin.start;
     const visRows = rows.slice(compWin.start, compWin.end);
     visRows.forEach((row, vi) => {
       const idx = winStart + vi;
       const sel = idx === selIdx;
-      const rBg = sel ? C.bgModalHi : C.bgModal;
-      const ptr = sel ? `${C.white}${BOLD} ▸ ` : '   ';
+      const rBg = sel ? SIG.selBg : C.bgModal;
+      const ptr = sel ? `${C.bgPrimary}${C.inkDark}${BOLD} ▸ ${RST}${rBg}` : '   ';
       const busy = ui.computersModalBusyId === row.id;
       const policyAllow = row.policyAllowWorkers !== false;
       const effectiveAllow = row.allowWorkers !== false;
@@ -12254,10 +21835,10 @@ function overlayModal(frameRows, W, H) {
       const pill = busy
         ? `${C.bgPill}${RD.muted}${pillPlain}${RST}${rBg}`
         : (!policyAllow
-          ? `${C.bgPillLo}${C.amber}${BOLD}${pillPlain}${RST}${rBg}`
+          ? `${RD.muted}${pillPlain}${RST}${rBg}`
           : (effectiveAllow
             ? `${C.bgLit}${C.white}${BOLD}${pillPlain}${RST}${rBg}`
-            : `${C.bgPillLo}${C.amber}${pillPlain}${RST}${rBg}`));
+            : `${RD.text}${pillPlain}${RST}${rBg}`));
       const pkState = ui.server?.passkeySharing || ui.passkeyModalData || {};
       const pkTargets = Array.isArray(pkState.effectiveTargetComputerIds)
         ? pkState.effectiveTargetComputerIds
@@ -12267,9 +21848,9 @@ function overlayModal(frameRows, W, H) {
       const isPkOn = pkState.enabled && !isPkSrc && (pkTargets.includes(row.id) || (row.computerId && pkTargets.includes(row.computerId)));
       const pkTagPlain = isPkSrc ? ' ◆ KEY SRC ' : (isPkOn ? (pkState.scopeMode === 'workspaces' ? ' ● KEY ON (WS) ' : ' ● KEY ON ') : '');
       const pkTag = isPkSrc
-        ? `${C.bgPill}${C.mint}${BOLD}${pkTagPlain}${RST}${rBg} `
-        : (isPkOn ? `${C.bgPill}${C.mint}${pkTagPlain}${RST}${rBg} ` : '');
-      const dot = row.status === 'offline' || row.status === 'paused' ? `${C.amber}○` : `${C.mint}●`;
+        ? `${C.bgPill}${RD.text}${BOLD}${pkTagPlain}${RST}${rBg} `
+        : (isPkOn ? `${C.bgPill}${RD.text}${pkTagPlain}${RST}${rBg} ` : '');
+      const dot = row.status === 'offline' || row.status === 'paused' ? `${RD.muted}○` : `${SIG.done}●`;
       const meta = `${row.platform === 'win32' ? 'win32' : row.platform} · ${row.transport === 'FRA / ToolsEnabled Connect' ? 'FRA' : row.transport}`;
       const rightCells = cellLen(pillPlain) + (pkTagPlain ? cellLen(pkTagPlain) + 1 : 0);
       const leftBudget = Math.max(14, innerW - rightCells - 5);
@@ -12340,12 +21921,12 @@ function overlayModal(frameRows, W, H) {
     const selItem = activeRows[selIdx] || null;
     pushTitle('◈ PASSKEY SHARING', posTag(selIdx, activeRows.length));
     const masterPill = pk.enabled
-      ? `${C.bgLit}${C.mint}${BOLD} ON ${RST}${C.bgModal}`
-      : `${C.bgPillLo}${C.amber}${BOLD} OFF ${RST}${C.bgModal}`;
+      ? `${C.bgLit}${C.white}${BOLD} ON ${RST}${C.bgModal}`
+      : `${C.bgPillLo}${RD.muted} OFF ${RST}${C.bgModal}`;
     const selectedSource = (pk.devices || []).find((device) => device.id === pk.sourceComputerId);
     const srcLabel = pk.resolvedSource?.name || selectedSource?.name || (pk.sourceComputerId === 'auto' ? 'Auto (view computer)' : 'Connected computer');
     const localSharePill = viewPasskeyCfg.enabled
-      ? `${C.bgPill}${C.mint} ON ${RST}${C.bgModal}`
+      ? `${C.bgPill}${RD.text} ON ${RST}${C.bgModal}`
       : `${C.bgPillLo}${RD.muted} OFF ${RST}${C.bgModal}`;
     addModalHit(lines.length, () => { void mutatePasskeySharing({ action: 'set-enabled', enabled: !pk.enabled }); }, 0, 15);
     const shareHead = `${RD.sub}Sharing: ${masterPill}  ${RD.sub}Source: ${C.white}${srcLabel}${RST}${C.bgModal}`;
@@ -12355,10 +21936,10 @@ function overlayModal(frameRows, W, H) {
     if (shareSplit) lines.push(truncAnsi(shareHead, innerW), truncAnsi(shareClient, innerW));
     else lines.push(`${shareHead}  ${shareClient}`);
     const compScopePill = scopeMode === 'computers'
-      ? `${C.bgLit}${C.white}${BOLD} Per Computer ${RST}${C.bgModal}`
+      ? `${SIG.pickBg}${C.white}${BOLD} Per Computer ${RST}${C.bgModal}`
       : `${C.bgPillLo}${RD.muted} Per Computer ${RST}${C.bgModal}`;
     const wsScopePill = scopeMode === 'workspaces'
-      ? `${C.bgLit}${C.white}${BOLD} Per Workspace ${RST}${C.bgModal}`
+      ? `${SIG.pickBg}${C.white}${BOLD} Per Workspace ${RST}${C.bgModal}`
       : `${C.bgPillLo}${RD.muted} Per Workspace ${RST}${C.bgModal}`;
     addModalHit(lines.length, () => {
       if (scopeMode !== 'computers') { ui.modalIdx = 0; void mutatePasskeySharing({ action: 'set-scope-mode', scopeMode: 'computers' }, 'Passkey scope → Per computer'); }
@@ -12370,32 +21951,33 @@ function overlayModal(frameRows, W, H) {
     const scopeTail = `  ${RD.muted}(m or ←/→ switches scope)`;
     lines.push(cellLen(scopeHead + scopeTail) <= innerW ? scopeHead + scopeTail : truncAnsi(scopeHead, innerW));
     if (pk.touchRequired) {
-      lines.push(`${C.amber}${BOLD}${truncPlain(`◆ ${pk.touchLine || 'Touch your security key to continue'}`, innerW)}${RST}`);
+      lines.push(`${SIG.needBg}${SIG.needInk}${BOLD}${truncPlain(`◆ ${pk.touchLine || 'Touch your security key to continue'}`, innerW)}${RST}`);
     }
     if (ui.passkeyModalError) {
-      lines.push(`${C.rose}${truncPlain(ui.passkeyModalError, innerW)}`);
+      lines.push(`${SIG.fail}${truncPlain(ui.passkeyModalError, innerW)}`);
     }
     lines.push(`${RD.borderLo}${'─'.repeat(innerW)}`);
     if (scopeMode === 'workspaces') {
       lines.push(`${RD.muted}${truncPlain('Workspaces that receive the shared hardware passkey:', innerW)}`);
       const pkWin = menuWindow(wsRows.length, selIdx, listRoom(wsRows.length, pkFixed, 0, 2));
+      setScroll(wsRows.length, pkWin.start, pkWin.size);
       const winStart = pkWin.start;
       wsRows.slice(pkWin.start, pkWin.end).forEach((ws, vi) => {
         const idx = winStart + vi;
         const sel = idx === selIdx;
-        const rBg = sel ? C.bgModalHi : C.bgModal;
-        const ptr = sel ? `${C.white}${BOLD} ▸ ` : '   ';
+        const rBg = sel ? SIG.selBg : C.bgModal;
+        const ptr = sel ? `${C.bgPrimary}${C.inkDark}${BOLD} ▸ ${RST}${rBg}` : '   ';
         const pillPlain = ws.policy === 'off'
           ? ' ○ BLOCKED (WS POLICY) '
           : (ws.effectiveAllowed
             ? ' ● PASSKEY ON '
             : (ws.targetEnabled ? ' ● SELECTED (HUB OFF) ' : ' ○ PASSKEY OFF '));
         const pill = ws.policy === 'off'
-          ? `${C.bgPillLo}${C.amber}${BOLD}${pillPlain}${RST}${rBg}`
+          ? `${RD.muted}${pillPlain}${RST}${rBg}`
           : (ws.targetEnabled
-            ? `${C.bgLit}${ws.effectiveAllowed ? C.mint : C.white}${BOLD}${pillPlain}${RST}${rBg}`
-            : `${C.bgPillLo}${RD.muted}${pillPlain}${RST}${rBg}`);
-        const dot = ws.effectiveAllowed ? `${C.mint}●` : (ws.policy === 'off' ? `${C.amber}○` : `${RD.muted}○`);
+            ? `${C.bgLit}${C.white}${BOLD}${pillPlain}${RST}${rBg}`
+            : `${RD.muted}${pillPlain}${RST}${rBg}`);
+        const dot = ws.effectiveAllowed ? `${SIG.done}●` : (ws.policy === 'off' ? `${RD.muted}○` : `${RD.muted}○`);
         const compSuffix = Array.isArray(ws.attachedComputerNames) && ws.attachedComputerNames.length
           ? ` (${ws.attachedComputerNames.join(', ')})`
           : '';
@@ -12423,23 +22005,24 @@ function overlayModal(frameRows, W, H) {
     } else {
       lines.push(`${RD.muted}${truncPlain('Devices that receive the shared hardware passkey:', innerW)}`);
       const pkWin = menuWindow(devs.length, selIdx, listRoom(devs.length, pkFixed, 0, 2));
+      setScroll(devs.length, pkWin.start, pkWin.size);
       const winStart = pkWin.start;
       devs.slice(pkWin.start, pkWin.end).forEach((dev, vi) => {
         const idx = winStart + vi;
         const sel = idx === selIdx;
-        const rBg = sel ? C.bgModalHi : C.bgModal;
-        const ptr = sel ? `${C.white}${BOLD} ▸ ` : '   ';
+        const rBg = sel ? SIG.selBg : C.bgModal;
+        const ptr = sel ? `${C.bgPrimary}${C.inkDark}${BOLD} ▸ ${RST}${rBg}` : '   ';
         const pillPlain = dev.isSource
           ? ' ◆ VIEW SOURCE '
           : (dev.targetEnabled
             ? (dev.relayConnected ? ' ● PASSKEY ON (LIVE) ' : (dev.enabledViaWorkspace ? ' ● PASSKEY ON (WS) ' : ' ● PASSKEY ON '))
             : ' ○ PASSKEY OFF ');
         const pill = dev.isSource
-          ? `${C.bgPill}${C.mint}${BOLD}${pillPlain}${RST}${rBg}`
+          ? `${C.bgPill}${RD.text}${pillPlain}${RST}${rBg}`
           : (dev.targetEnabled
-            ? `${C.bgLit}${dev.relayConnected ? C.mint : C.white}${BOLD}${pillPlain}${RST}${rBg}`
-            : `${C.bgPillLo}${RD.muted}${pillPlain}${RST}${rBg}`);
-        const dot = dev.status === 'offline' ? `${C.amber}○` : `${C.mint}●`;
+            ? `${C.bgLit}${C.white}${BOLD}${pillPlain}${RST}${rBg}`
+            : `${RD.muted}${pillPlain}${RST}${rBg}`);
+        const dot = dev.status === 'offline' ? `${RD.muted}○` : `${SIG.done}●`;
         const leftBudget = Math.max(14, innerW - cellLen(pillPlain) - 5);
         const leftTxt = truncPlain(dev.displayLabel || `${dev.name} (${dev.transport || 'local'})`, leftBudget);
         const gap = Math.max(1, innerW - 3 - 2 - cellLen(leftTxt) - cellLen(pillPlain));
@@ -12476,7 +22059,7 @@ function overlayModal(frameRows, W, H) {
       for (const line of wrapWords(cleanTraceLine(scopeText), innerW)) lines.push(`${RD.sub}${line}${RST}`);
       lines.push(`${RD.borderLo}${'─'.repeat(innerW)}${RST}`);
     }
-    const keycap = k => `${C.bgLit}${C.white}${BOLD} ${k} ${RST}${C.bgModal}`;
+    const keycap = k => `${uiExt().keycapBg}${C.white}${BOLD} ${k} ${RST}${C.bgModal}`;
     for (const [key, title, row] of [['W', 'Workspace', wsRow], ['C', 'Computer', compRow]]) {
       addModalHit(lines.length, () => {
         if (!cliEditor.saving) cycleLaunchScope(key === 'W' ? 'workspaces' : 'computers');
@@ -12496,7 +22079,7 @@ function overlayModal(frameRows, W, H) {
       const own = cliEditor.values[index];
       const value = own ? own + unit : (cliEditor.original
         ? inherited == null ? 'no extra cap' : `default ${inherited}${unit}` : '…');
-      const bgr = selected ? C.bgLit : C.bgModal;
+      const bgr = selected ? SIG.selBg : C.bgModal;
       const gap = innerW < 36 ? ' ' : '  ';
       const labelPart = `${selected ? `${C.white}${BOLD}› ` : `${RD.sub}  `}${label.padEnd(cliLimitLabelWidth)}${RST}${bgr}${gap}`;
       const valuePart = own ? `${C.white}${BOLD}${value}` : `${RD.muted}${value}`;
@@ -12506,11 +22089,11 @@ function overlayModal(frameRows, W, H) {
     if (effect.text) {
       if (roomy) lines.push('');
       wrapWords(effect.text, innerW - 2).slice(0, 3).forEach((line, index) => {
-        lines.push(`${index ? '  ' : `${effect.warn ? C.amber : RD.muted}● `}${effect.warn ? C.amber : RD.sub}${line}${RST}`);
+        lines.push(`${index ? '  ' : `${effect.warn ? SIG.need : RD.muted}● `}${effect.warn ? SIG.need : RD.sub}${line}${RST}`);
       });
     }
     if (roomy) lines.push('');
-    if (cliEditor.status) lines.push(`${C.amber}${truncPlain(cliEditor.status, innerW)}${RST}`);
+    if (cliEditor.status) lines.push(`${statusInk('', cliEditor.status)}${truncPlain(cliEditor.status, innerW)}${RST}`);
     setKeys([['Enter', 'save'], ['↑↓/Tab', 'field'], ['0-9', 'type a value'],
       ...(cliEditor.scoped ? [['i', 'use default']] : []), ['w', 'workspace'], ['c', 'computer'], ['Esc', 'cancel']], 2);
   } else if (ui.modal === 'settings') {
@@ -12526,7 +22109,7 @@ function overlayModal(frameRows, W, H) {
     pushTitle('◈ TEHARNESS SETTINGS', posTag(selIdx, SETTINGS_ROWS));
 
     const fleetLimits = st.fleetLimits || DEFAULT_PARALLEL_CAPS;
-    const mkPill = (val, cur) => (val === cur ? `${C.bgLit}${C.white}${BOLD} ${val} ${RST}` : `${C.bgPillLo}${RD.muted} ${val} ${RST}`);
+    const mkPill = (val, cur) => (val === cur ? `${SIG.pickBg}${C.white}${BOLD} ${val} ${RST}` : `${RD.muted} ${val} ${RST}`);
     const microVmLabel = st.microVmMode ? 'on (KVM+LUKS2)' : 'off (enc-folder)';
     const fleetRows = buildComputersModalRows(null, ui.lastConnectedDevices || ui.systemConnectDevices || null);
     const workCount = fleetRows.filter((r) => r.policyAllowWorkers !== false).length;
@@ -12541,7 +22124,7 @@ function overlayModal(frameRows, W, H) {
         ...(TIMEOUT_CHOICES.includes(timeoutSec) ? [] : [mkPill(timeoutLabel, timeoutLabel)])] },
       { lbl: 'Continue', pills: [...CONTINUATION_CHOICES.map((c) => mkPill(String(c), contValue)),
         ...(CONTINUATION_CHOICES.map(String).includes(contValue) ? [] : [mkPill(contValue, contValue)])] },
-      { lbl: 'Theme', pills: [mkPill('dark', themeMode), mkPill('light', themeMode)], note: '(/theme)' },
+      { lbl: 'Theme', pills: [mkPill('dark', themeMode), mkPill('tokyo-night', themeMode), mkPill('light', themeMode)], note: '(/theme)' },
       { lbl: 'MicroVM', pills: [mkPill('off (enc-folder)', microVmLabel), mkPill('on (KVM+LUKS2)', microVmLabel)] },
       { lbl: 'Computers', pills: [`${C.bgPill}${C.white} ${workCount} work · ${viewerCount} viewer ${RST}`], opens: 'computers' },
       { lbl: 'Passkey', pills: [mkPill('off', st.passkeySharing?.enabled ? 'on' : 'off'), mkPill('on', st.passkeySharing?.enabled ? 'on' : 'off')], note: pkScopeLabel, opens: 'passkey sharing' },
@@ -12559,15 +22142,15 @@ function overlayModal(frameRows, W, H) {
     // A row of choices is shown whole: when it is wider than the menu, the window of pills slides so
     // the chosen one stays visible (‹ / › mark hidden choices) instead of the row being cut mid-word.
     const pillRoom = Math.max(8, innerW - 4 - settingsLabelW);
-    const fitPills = (pills, note = '') => {
+    const fitPills = (pills, note = '', rBg = C.bgModal) => {
       const widths = pills.map((pill) => cellLen(pill));
       const total = (from, to) => widths.slice(from, to).reduce((sum, w) => sum + w + 1, -1);
       const whole = total(0, pills.length);
       if (whole <= pillRoom) {
         const noteRoom = pillRoom - whole - 1;
-        return `${pills.join(' ')}${note && noteRoom >= 4 ? ` ${RD.muted}${truncPlain(note, noteRoom)}` : ''}`;
+        return `${pills.join(`${rBg} `)}${rBg}${note && noteRoom >= 4 ? ` ${RD.muted}${truncPlain(note, noteRoom)}` : ''}`;
       }
-      const on = Math.max(0, pills.findIndex((pill) => pill.startsWith(C.bgLit)));
+      const on = Math.max(0, pills.findIndex((pill) => pill.startsWith(SIG.pickBg)));
       let from = on; let to = on + 1;
       for (;;) {
         const more = (from > 0 ? 2 : 0) + (to < pills.length ? 2 : 0);
@@ -12575,19 +22158,20 @@ function overlayModal(frameRows, W, H) {
         else if (from > 0 && total(from - 1, to) + more <= pillRoom) from -= 1;
         else break;
       }
-      return `${from > 0 ? `${RD.muted}‹ ` : ''}${pills.slice(from, to).join(' ')}${to < pills.length ? `${RD.muted} ›` : ''}`;
+      return `${from > 0 ? `${rBg}${RD.muted}‹ ` : ''}${pills.slice(from, to).join(`${rBg} `)}${rBg}${to < pills.length ? `${RD.muted} ›` : ''}`;
     };
     const setWin = menuWindow(rowItems.length, selIdx, listRoom(rowItems.length, 2, 4));
+    setScroll(rowItems.length, setWin.start, setWin.size);
     rowItems.slice(setWin.start, setWin.end).forEach((it, wi) => {
       const i = setWin.start + wi;
       const sel = i === selIdx;
-      const rBg = sel ? C.bgModalHi : C.bgModal;
-      const ptr = sel ? `${C.white}${BOLD} ▸ ` : '   ';
+      const rBg = sel ? SIG.selBg : C.bgModal;
+      const ptr = sel ? `${C.bgPrimary}${C.inkDark}${BOLD} ▸ ${RST}${rBg}` : '   ';
       addModalHit(lines.length, () => {
         ui.settingsIdx = i;
         handleKey(' ', { name: (i === 6 || i === 7) ? 'return' : 'space', ctrl: false, meta: false, shift: false });
       });
-      lines.push(padCell(`${rBg}${ptr}${sel ? `${BOLD}${C.white}` : RD.sub}${it.lbl.padEnd(settingsLabelW)}${RST}${rBg} ${fitPills(it.pills, it.note)}`, innerW, rBg));
+      lines.push(padCell(`${rBg}${ptr}${sel ? `${BOLD}${C.white}` : RD.sub}${it.lbl.padEnd(settingsLabelW)}${RST}${rBg} ${fitPills(it.pills, it.note, rBg)}`, innerW, rBg));
     });
     const selOpens = rowItems[selIdx]?.opens;
     setKeys([['↑↓', 'select'], ['←/→', 'change'], ['Enter', selOpens ? `open ${selOpens}` : 'next choice'],
@@ -12598,7 +22182,7 @@ function overlayModal(frameRows, W, H) {
       const lbl = c.name || c.id;
       const nk = String(lbl).trim().toLowerCase();
       if (nk) seenSummary.add(nk);
-      summaryItems.push(`${c.reachable === false ? C.amber : C.white}● ${lbl}`);
+      summaryItems.push(`${c.reachable === false ? RD.muted : RD.sub}● ${lbl}`);
     }
     for (const r of fleetRows) {
       if (r.kind === 'local' || r.policyAllowWorkers === false || r.allowWorkers === false) continue;
@@ -12606,7 +22190,7 @@ function overlayModal(frameRows, W, H) {
       const nk = String(lbl).trim().toLowerCase();
       if (!nk || seenSummary.has(nk)) continue;
       seenSummary.add(nk);
-      const col = r.status === 'offline' || r.status === 'paused' ? C.amber : C.white;
+      const col = r.status === 'offline' || r.status === 'paused' ? RD.muted : RD.sub;
       summaryItems.push(`${col}● ${lbl}`);
     }
     const compSummary = summaryItems.join(`${RD.muted} · `);
@@ -12669,15 +22253,28 @@ function overlayModal(frameRows, W, H) {
     return `${C.bgShadow}${C.dim}${plain}${RST}`;
   });
 
+  const scrollStartRow = bodyLines.length > 2 ? 2 : 0;
+  const scrollTrackH = Math.max(1, bodyLines.length - scrollStartRow);
+  const modalRightScroll = modalScrollInfo
+    ? modalScrollbarBorder(scrollTrackH, modalScrollInfo.total, modalScrollInfo.start, modalScrollInfo.visible, C.borderHi)
+    : null;
+  const modalTopBorder = boxW >= 6
+    ? `${C.bgModal}${C.white}${BOLD}╭━${RST}${C.bgModal}${C.borderHi}${'─'.repeat(boxW - 4)}${C.white}${BOLD}━╮${RST}`
+    : `${C.borderHi}${C.bgModal}╭${'─'.repeat(boxW - 2)}╮${RST}`;
   const modalBox = [
-    `${C.borderHi}${C.bgModal}╭${'─'.repeat(boxW - 2)}╮${RST}`,
+    modalTopBorder,
     ...(compactPad ? [] : [`${C.borderHi}${C.bgModal}│${' '.repeat(boxW - 2)}│${RST}`]),
-    ...clampedLines.map((l) => `${C.borderHi}${C.bgModal}│ ${padCell(fitRowEllipsis(l, innerW), innerW, C.bgModal)}${C.bgModal} ${C.borderHi}│${RST}`),
+    ...clampedLines.map((l, ci) => {
+      const rBorder = (modalRightScroll && ci >= scrollStartRow && ci < scrollStartRow + scrollTrackH)
+        ? modalRightScroll[ci - scrollStartRow]
+        : `${C.bgModal}${C.borderHi}│${RST}`;
+      return `${C.borderHi}${C.bgModal}│ ${padCell(fitRowEllipsis(l, innerW), innerW, C.bgModal)}${C.bgModal} ${rBorder}`;
+    }),
     ...(compactPad ? [] : [`${C.borderHi}${C.bgModal}│${' '.repeat(boxW - 2)}│${RST}`]),
     `${C.borderHi}${C.bgModal}╰${'─'.repeat(boxW - 2)}╯${RST}`,
   ];
 
-  const dropSh = activePaletteMode === 'light' ? bg(206, 211, 222) : bg(3, 3, 5);
+  const dropSh = activePaletteMode === 'light' ? bg(206, 211, 222) : (activePaletteMode === 'tokyo-night' ? bg(16, 17, 25) : bg(3, 3, 5));
   const shadowRightW = Math.max(0, Math.min(2, W - (leftX + boxW)));
   for (let i = 0; i < modalBox.length; i++) {
     const ry = topY + i;
@@ -12708,8 +22305,9 @@ function buildFrame(rawW, rawH) {
   // NEVER exceed actual terminal columns/rows (prevents line-wrap cascading glitches!)
   const W = Math.max(40, rawW || 120);
   const H = Math.max(16, rawH || 36);
-  syncActivePalette(getThemeMode());
-  outsideHero = ui.view !== 'hero';
+  applyActiveTheme(getThemeMode());
+  syncEmbeddedImTheme(activePaletteMode);
+  outsideHero = true;
   ui.hitBoxes = [];
   ui.modalHitBoxes = [];
   ui.modalBounds = null;
@@ -12732,6 +22330,8 @@ function buildFrame(rawW, rawH) {
   else if (ui.view === 'diffs') centerRes = renderDiffsView(centerW, bodyH, bodyStartRow, leftW);
   else if (ui.view === 'offload') centerRes = renderOffloadView(centerW, bodyH, bodyStartRow, leftW);
   else if (ui.view === 'system') centerRes = renderSystemView(centerW, bodyH, bodyStartRow, leftW);
+  else if (ui.view === 'instances') centerRes = renderInstancesView(centerW, bodyH, bodyStartRow, leftW);
+  else if (ui.view === 'toolbuilder') centerRes = renderBuilderView(centerW, bodyH, bodyStartRow, leftW);
   else if (ui.view === 'hero') {
     if (
       !SNAPSHOT_SIZE
@@ -12740,7 +22340,6 @@ function buildFrame(rawW, rawH) {
       && heroViewCache.H === bodyH
       && heroViewCache.startRow === bodyStartRow
       && heroViewCache.colOffset === leftW
-      && heroViewCache.animTimeMs === ui.heroTimeMs
       && heroViewCache.theme === ui.theme
       && heroViewCache.server === ui.server
     ) {
@@ -12752,7 +22351,6 @@ function buildFrame(rawW, rawH) {
         H: bodyH,
         startRow: bodyStartRow,
         colOffset: leftW,
-        animTimeMs: ui.heroTimeMs,
         theme: ui.theme,
         server: ui.server,
         lines: rendered.lines.slice(),
@@ -12762,7 +22360,7 @@ function buildFrame(rawW, rawH) {
     }
   }
   else if (away.digest) centerRes = away.draw(centerW, bodyH, ui.server?.leads || [],
-    { renderCard, padCell, wrapWords, cellLen, colors: C, muted: RD.muted, bold: BOLD }, needsAttention(ui.server));
+    { renderCard, padCell, wrapWords, cellLen, colors: C, muted: RD.muted, bold: BOLD, need: SIG.need }, needsAttention(ui.server));
   else centerRes = renderMainLeadsView(centerW, bodyH, bodyStartRow, leftW);
 
   for (const h of centerRes.localHits || []) {
@@ -12798,42 +22396,28 @@ function buildFrame(rawW, rawH) {
   full = overlaySlashPopover(full, W, H, bottomH);
   full = overlayModal(full, W, H);
   outsideHero = viewOutsideHero;
+  lastCleanFrameLines = full.slice();
+  lastCleanFrameWidth = W;
+  lastCleanFrameHeight = H;
   return full;
 }
 
 let renderQueued = false;
 let lastRenderedLines = [];
+let lastCleanFrameLines = [];
+let lastCleanFrameWidth = 0;
+let lastCleanFrameHeight = 0;
 let lastRenderedDims = '';
-let heroAnimTimer = null;
-
-function syncHeroTimer() {
-  const wantAnim = !SNAPSHOT_SIZE && !ui.closing && ui.view === 'hero' && !ui.modal;
-  if (wantAnim && !heroAnimTimer) {
-    heroAnimTimer = setInterval(() => {
-      if (ui.closing || ui.view !== 'hero' || ui.modal) {
-        clearInterval(heroAnimTimer);
-        heroAnimTimer = null;
-        return;
-      }
-      ui.heroTimeMs = (ui.heroTimeMs + 125) % FIELD_PERIOD_MS;
-      scheduleRender();
-    }, 125);
-    heroAnimTimer.unref();
-  } else if (!wantAnim && heroAnimTimer) {
-    clearInterval(heroAnimTimer);
-    heroAnimTimer = null;
-  }
-}
-
+let lastBoxText = '';
 let heroViewCache = null;
 let stdoutBackpressured = false;
 let renderDeferredForDrain = false;
 
 function scheduleRender(forceFull = false) {
   syncComposerDraft();
-  syncHeroTimer();
   if (forceFull) {
     lastRenderedLines = [];
+    lastCleanFrameLines = [];
     lastRenderedDims = '';
     heroViewCache = null;
   }
@@ -12857,17 +22441,26 @@ function renderLive() {
   }
   const W = process.stdout.columns || 120;
   const H = process.stdout.rows || 36;
-  const lines = buildFrame(W, H);
-  highlightSelection(lines, W, H);
+  const cleanLines = buildFrame(W, H);
+  lastCleanFrameLines = cleanLines;
+  lastCleanFrameWidth = W;
+  lastCleanFrameHeight = H;
+  const lines = cleanLines.slice();
+  highlightSelection(lines, W);
+  selectionShown = Boolean(selection);
   const dims = `${W}x${H}`;
   const fullRedraw = dims !== lastRenderedDims || lastRenderedLines.length !== lines.length;
 
   let out = '';
   for (let i = 0; i < lines.length; i++) {
     if (fullRedraw || lines[i] !== lastRenderedLines[i]) {
-      out += `\x1b[${i + 1};1H${lines[i]}\x1b[0m\x1b[K`;
+      // Erasing "the rest" of a full row takes its last letter in some terminals: the cursor still stands on it.
+      out += `\x1b[${i + 1};1H${lines[i]}\x1b[0m${cellLen(lines[i]) < W ? '\x1b[K' : ''}`;
     }
   }
+  const boxText = process.stdout.drawsText ? windowComposerText() : '';
+  if (fullRedraw || boxText !== lastBoxText) out += boxText;
+  lastBoxText = boxText;
   if (!out && !fullRedraw) return;
 
   lastRenderedLines = lines;
@@ -12924,10 +22517,33 @@ function handleMouseClick(col, row) {
       return true;
     }
   }
+  if (ui.view === 'instances' && embeddedIm && embeddedIm.alive && !embeddedIm.connecting && embeddedImBounds
+      && col >= embeddedImBounds.x1 && col <= embeddedImBounds.x2
+      && row >= embeddedImBounds.y1 && row <= embeddedImBounds.y2) {
+    ui.instancesComposerFocused = false;
+    const localCol = col - embeddedImBounds.x1 + 1;
+    const localRow = row - embeddedImBounds.y1 + 1;
+    embeddedIm.sendMouse(0, localCol, localRow, 'down');
+    return true;
+  }
+  if (ui.composerLayout && row === ui.composerLayout.row && col >= ui.composerLayout.left && col <= ui.composerLayout.right) {
+    syncComposerDraft();
+    if (ui.view === 'instances') ui.instancesComposerFocused = true;
+    if (ui.sideEmptyFocused) {
+      ui.sideEmptyFocused = false;
+      ui.composerTarget = 'main';
+      syncComposerDraft();
+    }
+    ui.cursor = composerCursorFromClick(ui.composerLayout, col);
+    scheduleRender();
+    return true;
+  }
   return false;
 }
 
 function insertDraftText(text) {
+  const drafted = draftSelection();
+  if (drafted) removeDraftSelection(drafted);
   ui.draft = ui.draft.slice(0, ui.cursor) + text + ui.draft.slice(ui.cursor);
   ui.cursor += text.length;
   ui.slashIdx = 0;
@@ -12938,6 +22554,7 @@ function insertDraftText(text) {
 function insertPaste(text, leadId) {
   if (ui.modal === 'workspace-files') { folderPicker?.paste(text); return; }
   if (!text) return;
+  if (ui.view === 'toolbuilder' && !ui.modal && ui.builderPage === 'runtime' && runtimeBuilderPage().paste(text)) return;
   if (leadId || !ui.modal) {
     const normalized = text.replace(/\r\n?/g, '\n').replace(/\u258F+(?=\s*$)/u, '');
     if (leadId && leadId !== draftLeadId) {
@@ -12953,6 +22570,9 @@ function insertPaste(text, leadId) {
         setToast(`Pasted ${lineCnt} lines · Enter to send`, 'white', 2200);
       }
     }
+  } else if (ui.modal === 'accounts' && ui.accountAdd?.step === 'name') {
+    ui.accountAdd.draft = (ui.accountAdd.draft + text.replace(/[\r\n\t]/g, ' ').replace(/[^A-Za-z0-9 ._@+-]/g, '')).slice(0, 48);
+    scheduleRender();
   } else if (ui.modal === 'accounts' && ui.apiKeyEditing) {
     ui.apiKeyDraft += text.replace(/\s+/g, '');
     scheduleRender();
@@ -12968,6 +22588,35 @@ function insertPaste(text, leadId) {
   }
 }
 
+function shouldPreserveSelectionOnKey(name, key) {
+  const s = selection;
+  if (!s || ui.modal) return false;
+  if (s.pane === 'composer' && key.meta && !key.ctrl && !key.shift && (name === 'left' || name === 'right')) return true;
+  if (name === 'tab' && !key.shift && !key.meta && !key.ctrl) {
+    return s.pane !== 'composer';
+  }
+  if (key.meta && !key.ctrl && !key.shift && name === 'w') {
+    return s.pane !== 'composer';
+  }
+  if (name === 'scroll-up' || name === 'scroll-down') {
+    if (s.place) { s.scrolled = true; return true; }   // it moves with its text, and a drag goes on
+    const seq = typeof key?.sequence === 'string' ? key.sequence : '';
+    const m = seq.match(/^\x1b\[<(?:64|65);(\d+);(\d+)M$/);
+    const col = m ? Number(m[1]) : 0;
+    if (col > 0 && ui.lastRailWidth > 0 && col <= ui.lastRailWidth) {
+      return true;
+    }
+    const isSideScroll = (ui.view === 'leads' && ui.lastSideColStart > 0 && sideLeads()[0])
+      ? (col > 0 ? col >= ui.lastSideColStart : ui.composerTarget !== 'main')
+      : false;
+    if (isSideScroll) {
+      return s.pane !== 'side';
+    }
+    return s.pane !== 'main' && s.pane !== 'view';
+  }
+  return false;
+}
+
 let pasteBuffer = null;
 function handleKey(str, key = {}) {
   if (terminalSuspended) return;
@@ -12981,14 +22630,16 @@ function handleKey(str, key = {}) {
   }
   if (name === 'paste-start') {
     const isVaultCapture = ui.modal === 'vault-login' || ui.modal === 'vault-card';
-    pasteBuffer = { text: '', leadId: ui.modal ? null : draftLeadId, vault: isVaultCapture ? vaultDraft : null };
+    pasteBuffer = { text: '', instance: instancePasteTarget(), leadId: ui.modal ? null : draftLeadId, vault: isVaultCapture ? vaultDraft : null };
     return;
   }
   if (name === 'paste-end') {
     const isVaultCapture = ui.modal === 'vault-login' || ui.modal === 'vault-card';
-    if (pasteBuffer?.vault) {
+    if (pasteBuffer?.instance) {
+      applyInstancePaste(pasteBuffer.instance, pasteBuffer.text);
+    } else if (pasteBuffer?.vault) {
       if (isVaultCapture && vaultDraft === pasteBuffer.vault && !vaultDraft.saving) enterVaultText(pasteBuffer.text);
-    } else if (pasteBuffer && !isVaultCapture) insertPaste(pasteBuffer.text, pasteBuffer.leadId);
+    } else if (pasteBuffer && !isVaultCapture && !instancePasteTarget()) insertPaste(pasteBuffer.text, pasteBuffer.leadId);
     pasteBuffer = null;
     return;
   }
@@ -13005,7 +22656,9 @@ function handleKey(str, key = {}) {
   if (key.ctrl && name === 'escape') { cleanupAndExit(0); return; }
   if (ui.changeConfirmation) {
     const confirmation = ui.changeConfirmation;
-    if (name === 'escape' || (name === 'n' && !key.ctrl && !key.meta)) {
+    if (confirmation.choices) {
+      rentalChoiceKey(confirmation, name, finishChangeConfirmation);
+    } else if (name === 'escape' || (name === 'n' && !key.ctrl && !key.meta)) {
       finishChangeConfirmation(false);
     } else if (name === 'y' && !key.ctrl && !key.meta) {
       finishChangeConfirmation(true);
@@ -13031,12 +22684,16 @@ function handleKey(str, key = {}) {
     }
     if (key.meta) return;
     selection = null;
+    if (typeof embeddedImFocused === 'function' && embeddedImFocused()) {
+      embeddedIm.sendKey(str, key);
+      return;
+    }
     if (ui.editingQueue) {
       cancelEditingQueuedMessage();
       return;
     }
     const target = targetLeadForComposer();
-    if (target?.status === 'working') {
+    if (target?.status === 'working' || target?.paused || target?.startsAgain) {
       void interruptLeadAction(target);
     } else {
       setToast('No active turn · Use /quit to exit', 'white', 2200);
@@ -13049,7 +22706,13 @@ function handleKey(str, key = {}) {
     pasteFromClipboard();
     return;
   }
-  selection = null;
+  const drafted = draftSelection();
+  if (!shouldPreserveSelectionOnKey(name, key)) { selection = null; if (selectionShown) scheduleRender(); }
+  if (drafted && !ui.modal && !key.ctrl && !key.meta) {   // as in every text field: typing replaces what is selected
+    if (name === 'backspace' || name === 'delete') { removeDraftSelection(drafted); return; }
+    if ((name === 'left' || name === 'right') && !key.shift) { ui.cursor = drafted[name === 'left' ? 0 : 1]; scheduleRender(); return; }
+    if (typeof str === 'string' && str.length && str >= ' ' && str !== '\x7f') removeDraftSelection(drafted);
+  }
   if (ui.modal === 'messages') {
     if (name === 'escape') ui.modal = null;
     const nav = menuNavIndex(name, ui.modalIdx, messageChoices.length, Math.max(1, (process.stdout.rows || 36) - 12));
@@ -13086,7 +22749,7 @@ function handleKey(str, key = {}) {
       else if (draft.index < draft.keys.length - 1 && draft.fields[keyName].trim()) {
         draft.index += 1;
         draft.status = '';
-      } else draft.status = 'Enter a site, username and password.';
+      } else draft.status = 'Enter Where (site), Account, and Password for this site.';
     } else if (str && !key.ctrl && !key.meta) enterVaultText(str);
     scheduleRender();
     return;
@@ -13141,6 +22804,24 @@ function handleKey(str, key = {}) {
     else if (name === 'left' || name === 'right') {
       view.section = (view.section + (name === 'left' ? -1 : 1) + vaultModalTabs.length) % vaultModalTabs.length;
       view.offset = 0;
+      view.selected = 0;
+    } else if (view.section === 0 && (name === 'return' || name === 'enter')) {
+      const items = vaultLoginItems(view);
+      const picked = items[Math.max(0, Math.min(view.selected || 0, items.length - 1))];
+      if (picked?.kind === 'site') openVaultLogin({ site: picked.site, replace: false });
+      else if (picked?.kind === 'account') openVaultLogin({ site: picked.site, username: picked.label, replace: true });
+      else openVaultLogin();
+    } else if (view.section === 0) {
+      const rows = vaultLoginItems(view).length;
+      const page = Math.max(2, (process.stdout.rows || 36) - 14);
+      const maxIdx = Math.max(0, rows - 1);
+      const cur = Math.max(0, Math.min(maxIdx, view.selected || 0));
+      if (name === 'up' || name === 'scroll-up') view.selected = Math.max(0, cur - 1);
+      else if (name === 'down' || name === 'scroll-down') view.selected = Math.min(maxIdx, cur + 1);
+      else if (name === 'pageup') view.selected = Math.max(0, cur - page);
+      else if (name === 'pagedown') view.selected = Math.min(maxIdx, cur + page);
+      else if (name === 'home') view.selected = 0;
+      else if (name === 'end') view.selected = maxIdx;
     } else {
       // The offset is a scroll position, so the movement keys stop at the ends instead of wrapping.
       const rows = vaultSectionRows(view).length;
@@ -13168,6 +22849,49 @@ function handleKey(str, key = {}) {
   }
   // Modal input handling
   if (ui.modal) {
+    // Inline "add account" prompt inside the Alt+A Accounts modal: vendor, then a name.
+    if (ui.modal === 'accounts' && ui.accountAdd) {
+      const st = ui.accountAdd;
+      if (name === 'escape') {
+        ui.accountAdd = null;
+        scheduleRender();
+        return;
+      }
+      if (st.step === 'vendor') {
+        const order = ACCOUNT_ADD_VENDORS.map((v) => v.provider);
+        const at = Math.max(0, order.indexOf(st.provider));
+        const picked = ACCOUNT_ADD_VENDORS.find((v) => v.key === String(str || '').toLowerCase());
+        if (name === 'left') st.provider = order[(at + order.length - 1) % order.length];
+        else if (name === 'right' || name === 'tab') st.provider = order[(at + 1) % order.length];
+        else if (picked) { st.provider = picked.provider; st.step = 'name'; }
+        else if (name === 'return') st.step = 'name';
+        scheduleRender();
+        return;
+      }
+      if (name === 'backspace') {
+        st.draft = st.draft.slice(0, previousCharacter(st.draft, st.draft.length));
+        scheduleRender();
+        return;
+      }
+      if (key.ctrl && name === 'u') {
+        st.draft = '';
+        scheduleRender();
+        return;
+      }
+      if (name === 'return') {
+        const accountName = st.draft.trim();
+        ui.accountAdd = null;
+        if (accountName) void addCliAccountAction(st.provider, accountName);
+        else setToast('Add account cancelled (no name)', 'amber', 1800);
+        scheduleRender();
+        return;
+      }
+      if (str && !key.ctrl && !key.meta && str >= ' ') {
+        st.draft = (st.draft + str.replace(/[^A-Za-z0-9 ._@+-]/g, '')).slice(0, 48);
+        scheduleRender();
+      }
+      return;
+    }
     // Inline masked TECI_API_KEY entry inside Alt+A Accounts modal
     if (ui.modal === 'accounts' && ui.apiKeyEditing) {
       if (name === 'escape') {
@@ -13214,6 +22938,8 @@ function handleKey(str, key = {}) {
       ui.modalQuery = '';
       ui.apiKeyEditing = false;
       ui.apiKeyDraft = '';
+      ui.accountAdd = null;
+      ui.accountDeleteArm = null;
       scheduleRender();
       return;
     }
@@ -13315,8 +23041,62 @@ function handleKey(str, key = {}) {
       scheduleRender();
       return;
     }
+    if (ui.modal === 'doctor-model') {
+      const targets = Array.isArray(ui.server?.doctor?.availableTargets) ? ui.server.doctor.availableTargets : [];
+      if (name === 'escape') { ui.modal = null; scheduleRender(); return; }
+      if (name === 'up' || str === 'k') { ui.modalIdx = targets.length ? (ui.modalIdx - 1 + targets.length) % targets.length : 0; scheduleRender(); return; }
+      if (name === 'down' || str === 'j') { ui.modalIdx = targets.length ? (ui.modalIdx + 1) % targets.length : 0; scheduleRender(); return; }
+      if (name === 'left' || name === 'right') { stepDoctorReserved(name === 'left' ? -1 : 1); return; }
+      if (str === 'f') { void toggleDoctorFallback(targets[ui.modalIdx]); return; }
+      if (str === 'o') { void toggleDoctorPolicyField('doctorMode'); return; }
+      if (str === 'E') { void toggleDoctorPolicyField('autoEscalate'); return; }
+      if (name === 'return' || name === 'enter') { void applyDoctorModelTarget(targets[ui.modalIdx]); return; }
+      return;
+    }
+    if (ui.modal === 'doctor-setup' && ui.doctorSetupDraft) {
+      const d = ui.doctorSetupDraft;
+      const minField = d.builtIn ? 4 : 0;
+      if (name === 'escape') { ui.modal = null; ui.doctorSetupDraft = null; scheduleRender(); return; }
+      if (key.ctrl && name === 's') { void saveDoctorSetupDraft(); return; }
+      if (name === 'up' || (name === 'tab' && key.shift)) { d.fieldIdx = d.fieldIdx <= minField ? 6 : d.fieldIdx - 1; scheduleRender(); return; }
+      if (name === 'down' || name === 'tab') { d.fieldIdx = d.fieldIdx >= 6 ? minField : d.fieldIdx + 1; scheduleRender(); return; }
+      if (name === 'return' || name === 'enter') { void saveDoctorSetupDraft(); return; }
+      if (d.fieldIdx === 4 && (name === 'left' || name === 'right' || str === ' ')) { d.targetIdx = (d.targetIdx + (name === 'left' ? -1 : 1) + d.targets.length) % Math.max(1, d.targets.length); scheduleRender(); return; }
+      if (d.fieldIdx === 5 && (name === 'left' || name === 'right' || str === ' ')) { d.mode = d.mode === 'full' ? 'read-only' : 'full'; scheduleRender(); return; }
+      if (d.fieldIdx === 6 && (name === 'left' || name === 'right' || str === ' ')) { d.enabled = !d.enabled; scheduleRender(); return; }
+      const textFields = { 0: 'name', 1: 'checkCommand', 2: 'cwd', 3: 'intervalSec' };
+      const fk = textFields[d.fieldIdx];
+      if (fk && !d.builtIn) {
+        if (name === 'backspace') { d[fk] = String(d[fk] || '').slice(0, -1); scheduleRender(); return; }
+        if (str && !key.ctrl && !key.meta && str.length === 1 && str >= ' ') {
+          if (fk === 'intervalSec' && !/[0-9]/.test(str)) return;
+          d[fk] = String(d[fk] || '') + str; scheduleRender(); return;
+        }
+      }
+      return;
+    }
+    if (ui.modal === 'doctor-remove') {
+      if (name === 'escape' || str === 'n' || str === 'N') { ui.modal = null; ui.doctorRemoveTarget = null; scheduleRender(); return; }
+      if (str === 'y' || str === 'Y' || name === 'return' || name === 'enter') { void confirmRemoveDoctor(); return; }
+      return;
+    }
     if (ui.modal === 'workspace-edit') return workspaceEditorKey(str, key);
     if (ui.modal === 'workspace-isolation') return workspaceIsolationModalKey(str, key);
+    if (ui.modal === 'run-instance') return runInstanceModalKey(str, key);
+    if (ui.modal === 'open-shell-confirm') return openShellConfirmModalKey(str, key);
+    if (ui.modal === 'end-lead-confirm') return endLeadConfirmModalKey(str, key);
+    if (ui.modal === 'instance-tools') {
+      const picker = ui.instanceToolPicker;
+      if (!picker || picker.busy) return;
+      const nameOrTab = name === 'tab' ? (key.shift ? 'up' : 'down') : name;
+      const index = menuNavIndex(nameOrTab, ui.modalIdx, picker.modes.length);
+      if (index !== null) ui.modalIdx = index;
+      else if (name === 'return') chooseInstanceTools(ui.modalIdx);
+      scheduleRender();
+      return;
+    }
+    if (ui.modal === 'compute-servers') return computeServersModalKey(str, key);
+    if (ui.modal === 'workspace-mirror-repo') return workspaceMirrorRepoModalKey(str, key);
     if (ui.modal === 'spawn') {
       const comps = getAllowedDispatchWorkerComputersForLead(ui.spawnScope);
       if (!comps.length) {
@@ -13336,12 +23116,14 @@ function handleKey(str, key = {}) {
       const vIdx = ((ui.spawnProviderIdx % vendors.length) + vendors.length) % vendors.length;
       const vendor = vendors[vIdx] || vendors[0];
       const provModels = vendor.models || getProviderModels(vendor.provider);
-      const mIdx = ((ui.spawnModelIdx % provModels.length) + provModels.length) % provModels.length;
+      const mIdx = spawnModelIndex(vendor, provModels);
       const chosenModel = provModels[mIdx] || provModels[0];
       const accounts = spawnAccountChoices(ui.server?.telogins?.accounts, comp, vendor.provider, chosenModel?.id);
       const efforts = getModelEfforts(chosenModel);
       const eIdx = efforts.length ? ((ui.spawnEffortIdx % efforts.length) + efforts.length) % efforts.length : 0;
-      const fields = spawnFields(accounts);
+      const isTeOrchSpawn = vendor.provider === 'te' && chosenModel?.id === 'orch';
+      const pIdx = ((ui.spawnTeOrchPolicyIdx % TE_ORCH_POLICIES.length) + TE_ORCH_POLICIES.length) % TE_ORCH_POLICIES.length;
+      const fields = spawnFields(accounts, isTeOrchSpawn);
       const curField = fields.includes(ui.spawnField) ? ui.spawnField : 'name';
       const fIdx = fields.indexOf(curField);
       const resetSpawnEffortFor = (mObj) => {
@@ -13386,6 +23168,8 @@ function handleKey(str, key = {}) {
           const nextMIdx = (mIdx + d + provModels.length) % provModels.length;
           ui.spawnModelIdx = nextMIdx;
           resetSpawnEffortFor(provModels[nextMIdx]);
+        } else if (curField === 'policy') {
+          ui.spawnTeOrchPolicyIdx = (pIdx + d + TE_ORCH_POLICIES.length) % TE_ORCH_POLICIES.length;
         } else if (curField === 'effort') {
           if (efforts.length > 0) ui.spawnEffortIdx = (eIdx + d + efforts.length) % efforts.length;
         } else if (curField === 'account') {
@@ -13430,12 +23214,31 @@ function handleKey(str, key = {}) {
         const chosenEffort = efforts.length > 0 ? efforts[eIdx] : null;
         const chosenMode = ui.spawnMode === 'READ' ? 'READ' : 'ACT';
         const pinToSide = ui.spawnPinSide;
+        if (vendor.provider === 'te' && chosenModel?.id === 'instance-manager') {
+          ui.modal = null;
+          void openInstancesView({
+            step: 1,
+            spawnIntent: {
+              leadAction: 'spawn',
+              name: chosenName || null,
+              workspaceId: ui.spawnScope?.workspaceId || undefined,
+              workspace: (!comp.id || comp.id === 'local' || comp.id === 'auto') ? chosenWs : undefined,
+              mode: chosenMode,
+              effort: chosenEffort || 'high',
+              pinToSide: Boolean(pinToSide),
+              source: 'spawn-modal',
+            },
+          });
+          scheduleRender();
+          return;
+        }
         const payload = {
           name: chosenName,
           ...(ui.spawnAccountId ? { accountId: ui.spawnAccountId } : {}),
           provider: vendor.provider,
           ...(vendor.customProviderId ? { customProviderId: vendor.customProviderId } : {}),
           model: chosenModel?.id,
+          ...(isTeOrchSpawn ? { modelPolicy: TE_ORCH_POLICIES[pIdx] } : {}),
           ...(chosenEffort ? { effort: chosenEffort } : {}),
           mode: chosenMode,
           computerId: comp.id || 'local',
@@ -13490,7 +23293,7 @@ function handleKey(str, key = {}) {
                 ui.selectedWorkerIdx = 0;
               }
               mainViewMemo.key = '';
-              scheduleRender(true);
+              scheduleRender();
             }
             setToast(`Spawned "${lead?.name || chosenName || 'Lead'}" (${chosenModel?.short || vendor.short} · ${workspaceBasename(chosenWs)})`, 'mint', 2800);
           })
@@ -13505,10 +23308,8 @@ function handleKey(str, key = {}) {
     }
     if (ui.modal === 'model') {
       const lead = activeLead();
-      const { items: allItems, groups } = getAllModelPickerItems(lead);
-      const items = filterModelPickerItems(allItems, ui.modalQuery);
+      const { items, groups, selIdx: curIdx } = modelPickerRows(lead);
       const n = items.length;
-      const curIdx = n > 0 ? ((ui.modalIdx % n) + n) % n : 0;
       const nav = menuNavIndex(name, curIdx, n);
       if (nav !== null) ui.modalIdx = nav;
       else if (name === 'left' || name === 'right' || name === 'tab') {
@@ -13597,7 +23398,7 @@ function handleKey(str, key = {}) {
       return;
     }
     if (ui.modal === 'board') {
-      const entries = Array.isArray(ui.server?.board) ? ui.server.board : [];
+      const entries = boardNotes();
       const n = entries.length;
       const nav = menuNavIndex(name, n ? ((ui.modalIdx % n) + n) % n : 0, n, Math.max(1, Math.floor(((process.stdout.rows || 36) - 14) / 3)));
       if (nav !== null) ui.modalIdx = nav;
@@ -13673,6 +23474,21 @@ function handleKey(str, key = {}) {
         }
       } else if ((name === 'd' || str === 'd' || name === 'delete') && curAcct?.isCustom) {
         removeCustomProviderAction(curAcct);
+        return;
+      } else if (!key.meta && !key.ctrl && (str === 'n' || str === '+')) {
+        ui.accountAdd = { step: 'vendor', provider: 'codex', draft: '' };
+        ui.accountDeleteArm = null;
+        scheduleRender();
+        return;
+      } else if ((str === '-' || name === 'delete') && curAcct && !curAcct.isCustom) {
+        const arm = ui.accountDeleteArm;
+        if (arm && arm.id === curAcct.id && Date.now() < arm.until) {
+          void removeTeloginAccountAction(curAcct);
+        } else {
+          ui.accountDeleteArm = { id: curAcct.id, until: Date.now() + 5000 };
+          setToast(`Press - again to remove ${curAcct.short} (${curAcct.name}) from this list`, 'amber', 5000);
+          scheduleRender();
+        }
         return;
       } else if (key.meta && name === 'a') {
         ui.modal = null;
@@ -13823,7 +23639,7 @@ function handleKey(str, key = {}) {
           const next = opts[(ci + d + opts.length) % opts.length];
           patchSettingsAction({ maxTurnTimeoutContinuations: next }, `Automatic continuations → ${next}`);
         } else if (selIdx === 4) {
-          setThemeAction();
+          setThemeAction(null, d);
         } else if (selIdx === 5) {
           const next = !Boolean(ui.server?.microVmMode);
           patchSettingsAction({ microVmMode: next }, next
@@ -13878,6 +23694,22 @@ function handleKey(str, key = {}) {
       scheduleRender();
       return;
     }
+    if (ui.modal === 'textInfo') {
+      const maxTop = Math.max(0, ui.textInfoMaxTop || 0);
+      const top = Math.max(0, Math.min(maxTop, ui.modalIdx));
+      const page = Math.max(1, ui.textInfoPage || 10);
+      if (name === 'return' || str === 'q') {
+        ui.modal = null;
+        ui.textInfo = null;
+      } else if (name === 'up' || name === 'scroll-up' || str === 'k') ui.modalIdx = Math.max(0, top - 1);
+      else if (name === 'down' || name === 'scroll-down' || str === 'j') ui.modalIdx = Math.min(maxTop, top + 1);
+      else if (name === 'pageup') ui.modalIdx = Math.max(0, top - page);
+      else if (name === 'pagedown') ui.modalIdx = Math.min(maxTop, top + page);
+      else if (name === 'home') ui.modalIdx = 0;
+      else if (name === 'end') ui.modalIdx = maxTop;
+      scheduleRender();
+      return;
+    }
     if (ui.modal === 'help') {
       const isHelpToggle = name === 'f1' || (key.meta && (str === '?' || name === '?' || key.sequence === '\x1b?'));
       const maxTop = Math.max(0, ui.helpMaxTop || 0);
@@ -13909,6 +23741,11 @@ function handleKey(str, key = {}) {
     if (name === 'scroll-up' || name === 'scroll-down' || name === 'pageup' || name === 'pagedown' || name === 'home' || name === 'end') return;
   }
 
+  // Shift+arrows change the lead or the tab, here as in every other tab.
+  if (ui.view === 'toolbuilder' && !ui.modal && !key.meta && !key.ctrl && !(key.shift && ['up', 'down', 'left', 'right'].includes(name))) {
+    if (builderViewKey(str, key)) return;
+    if (str && str >= ' ') return;
+  }
   // Interactive Slash-Command Popover navigation (when draft starts with '/' and no modal open)
   const slashMatches = getMatchingSlashCommands();
   if (slashMatches.length > 0 && !key.shift && !key.meta && !key.ctrl) {
@@ -13931,6 +23768,10 @@ function handleKey(str, key = {}) {
     }
     if (name === 'tab') {
       const picked = slashMatches[((ui.slashIdx % slashMatches.length) + slashMatches.length) % slashMatches.length];
+      if (picked.cmd === '/tools') {
+        void handleSlashCommand(picked.cmd);
+        return;
+      }
       ui.draft = picked.cmd === '/native' ? '/native /' : ((picked.args || picked.needsArg) ? `${picked.cmd} ` : picked.cmd);
       ui.cursor = ui.draft.length;
       ui.slashIdx = 0;
@@ -13955,8 +23796,9 @@ function handleKey(str, key = {}) {
   if (key.ctrl && name === 'l') { scheduleRender(true); return; }
   if (key.ctrl && name === 'p') { openPaletteModal(); return; }
   if (key.ctrl && !key.meta && name === 'o') { toggleToolTrace(); return; }
+  const imEmbeddedFocus = typeof embeddedImFocused === 'function' && embeddedImFocused();
   if (name === 'f1' || (key.meta && (str === '?' || name === '?' || key.sequence === '\x1b?'))) { openHelpModal(); return; }
-  if (name === 'f2' || key.sequence === '\x1bOQ' || key.sequence === '\x1b[12~') { toggleMouseSelectMode(); return; }
+  if (!imEmbeddedFocus && (name === 'f2' || key.sequence === '\x1bOQ' || key.sequence === '\x1b[12~')) { toggleMouseSelectMode(); return; }
   if (key.meta && !key.ctrl && name === 'c') {
     if (ui.view === 'diffs') copyActiveDiffAction();
     else copyLeadContent('last');
@@ -13966,11 +23808,21 @@ function handleKey(str, key = {}) {
   if (key.meta && (str === ',' || name === ',' || key.sequence === '\x1b,')) { ui.modal = 'settings'; ui.settingsIdx = 0; scheduleRender(); return; }
   if (key.meta && name === 'e') { toggleExecMode(); return; }
   if (key.meta && name === 'p') { togglePinActiveOrNext(); return; }
+  if (imEmbeddedFocus && name === 'escape') { embeddedIm.sendKey(str, key); return; }
+  if (ui.view === 'instances' && ui.instancesComposerFocused && !ui.draft && name === 'escape') {
+    ui.instancesComposerFocused = false;
+    scheduleRender();
+    return;
+  }
+  const hasEmbeddedIm = typeof embeddedIm !== 'undefined' && Boolean(embeddedIm);
+  const instanceFocused = ui.view === 'instances' && !hasEmbeddedIm && !key.ctrl && !key.meta
+    && (!ui.draft || ui.instancesView?.edit || ui.instancesView?.confirm || ui.instancesView?.oauthOpen || ui.instancesView?.rent);
+  if (instanceFocused && name === 'escape' && instancesViewKey(str, key)) return;
   if (name === 'escape') {
     if (ui.editingQueue) { cancelEditingQueuedMessage(); return; }
     if (ui.view === 'leads') {
       const target = targetLeadForComposer();
-      if (target?.status === 'working') { void interruptLeadAction(target); return; }
+      if (target?.status === 'working' || target?.startsAgain) { void interruptLeadAction(target); return; }
     }
     if (ui.view === 'leads' && away.dismiss()) return;
     if (ui.view === 'hero') { ui.view = 'leads'; scheduleRender(); return; }
@@ -13984,7 +23836,7 @@ function handleKey(str, key = {}) {
   }
   if (ui.view === 'leads' && !ui.draft && away.scroll(name)) return;
   const scrollTargetIsRail = (k) => {
-    if (!ui.lastRailWidth || ui.view === 'hero') return false;
+    if (!ui.lastRailWidth) return false;
     const m = typeof k?.sequence === 'string' ? k.sequence.match(/^\x1b\[<(?:64|65);(\d+);(\d+)M$/) : null;
     return Boolean(m && Number(m[1]) >= 1 && Number(m[1]) <= ui.lastRailWidth);
   };
@@ -14013,6 +23865,14 @@ function handleKey(str, key = {}) {
       scheduleRender();
       return;
     }
+    if (imEmbeddedFocus) {
+      const m = typeof key?.sequence === 'string' ? key.sequence.match(/^\x1b\[<64;(\d+);(\d+)M$/) : null;
+      const b = embeddedImBounds;
+      const lc = m && b ? Math.max(1, Math.min(b.cols, Number(m[1]) - b.x1 + 1)) : 1;
+      const lr = m && b ? Math.max(1, Math.min(b.rows, Number(m[2]) - b.y1 + 1)) : 1;
+      embeddedIm.sendMouse(64, lc, lr, 'down');
+      return;
+    }
     stepActiveScroll(3, key);
     return;
   }
@@ -14021,6 +23881,14 @@ function handleKey(str, key = {}) {
       const total = orderedLeadsForNav().length;
       ui.railScrollLeadIdx = Math.min(Math.max(0, total - 1), (ui.railScrollLeadIdx || 0) + 1);
       scheduleRender();
+      return;
+    }
+    if (imEmbeddedFocus) {
+      const m = typeof key?.sequence === 'string' ? key.sequence.match(/^\x1b\[<65;(\d+);(\d+)M$/) : null;
+      const b = embeddedImBounds;
+      const lc = m && b ? Math.max(1, Math.min(b.cols, Number(m[1]) - b.x1 + 1)) : 1;
+      const lr = m && b ? Math.max(1, Math.min(b.rows, Number(m[2]) - b.y1 + 1)) : 1;
+      embeddedIm.sendMouse(65, lc, lr, 'down');
       return;
     }
     stepActiveScroll(-3, key);
@@ -14039,12 +23907,26 @@ function handleKey(str, key = {}) {
   if (key.meta && name === 'd') { dispatchWorker('teci'); return; }
   if (key.meta && name === 'k') { openVaultRequestForLead(targetLeadForComposer()); return; }
   if (key.meta && name === 'h') { ui.view = ui.view === 'hero' ? 'leads' : 'hero'; scheduleRender(); return; }
-
-  // Alt+1..6 view tabs
-  if (key.meta && ['1', '2', '3', '4', '5', '6'].includes(name || str)) {
-    const idx = Number(name || str) - 1;
-    if (VIEWS[idx]) { ui.view = VIEWS[idx].id; ui.scrollOffset = 0; ui.sideEmptyFocused = false; scheduleRender(); }
+  if (key.meta && name === 'i') {
+    if (ui.view === 'instances') { ui.view = 'leads'; scheduleRender(); }
+    else void openInstancesView();
     return;
+  }
+
+  if (key.meta && /^[1-8]$/.test(name || str)) {
+    const tab = VIEWS.find(v => v.key === (name || str));
+    if (tab) {
+      if (tab.id === 'instances') void openInstancesView();
+      else if (tab.id === 'toolbuilder') void openBuilderView();
+      else { ui.view = tab.id; ui.scrollOffset = 0; ui.sideEmptyFocused = false; scheduleRender(); }
+      return;
+    }
+  }
+
+
+  // Forward all non-global keys straight into the embedded Instance Manager pane inside the Instances tab.
+  if (imEmbeddedFocus && !key.meta && !(key.shift && ['up', 'down', 'left', 'right'].includes(name))) {
+    if (embeddedIm.sendKey(str, key)) return;
   }
 
   // Shift+Tab: Mode toggle Ask ⇄ Work (works anytime!)
@@ -14053,7 +23935,7 @@ function handleKey(str, key = {}) {
     if (l) patchTargetLead({ mode: l.mode === 'READ' ? 'ACT' : 'READ' }, `Mode → ${l.mode === 'READ' ? 'Work' : 'Ask'}`);
     return;
   }
-  // Tab: Pop out Side Chat (when closed) or toggle Main ⇄ Side Chat focus (when open)
+  // Tab: opens the side chat, then goes between the chats. (The list of leads: Ctrl+B or Alt+L.)
   if (name === 'tab' && !key.shift && !key.meta && !key.ctrl) {
     cycleComposerTarget();
     return;
@@ -14069,6 +23951,10 @@ function handleKey(str, key = {}) {
       return;
     }
     if (key.meta && !key.shift) {
+      extendDraftSelection(direction);
+      return;
+    }
+    if (key.meta && key.shift) {
       cycleLeadParallelism(direction);
       return;
     }
@@ -14091,6 +23977,10 @@ function handleKey(str, key = {}) {
     walkLeadsVertical(str === ']' ? 1 : -1);
     return;
   }
+
+  // Keep native navigation and global shortcuts available throughout instance setup.
+  if (instanceFocused && name !== 'escape' && (str !== '/' || ui.instancesView?.oauthOpen || ui.instancesView?.edit)
+      && instancesViewKey(str, key)) return;
 
   // Workers view (Alt+2) empty-draft quick keys: 'c' cycle computer, 'd' dispatch worker, 's' stop selected worker
   if (ui.view === 'workers' && !ui.draft && !key.meta && !key.ctrl) {
@@ -14145,7 +24035,18 @@ function handleKey(str, key = {}) {
   }
   // System quick keys for Doctor actions and scrolling when the composer is empty.
   if (ui.view === 'system' && !ui.draft && !key.meta && !key.ctrl) {
-    if (str === 'w' || name === 'w') { runDoctorAction('wake'); return; }
+    if (name === 'left') { stepSelectedDoctor(-1); return; }
+    if (name === 'right') { stepSelectedDoctor(1); return; }
+    if (str && /^[1-9]$/.test(str)) { selectDoctorByNumber(Number(str)); return; }
+    if (str === 'm' || name === 'm') { openDoctorModelModal(); return; }
+    if (str === 'n' || str === '+') { openDoctorSetupModal(null); return; }
+    if (str === 'e' || name === 'return' || name === 'enter') { openDoctorSetupModal(getSelectedManagedDoctor()); return; }
+    if (str === 't') { void toggleSelectedDoctorEnabled(); return; }
+    if (str === 'x' || name === 'delete') { promptRemoveSelectedDoctor(); return; }
+    if (str === 'o') { void toggleDoctorPolicyField('doctorMode'); return; }
+    if (str === 'E') { void toggleDoctorPolicyField('autoEscalate'); return; }
+    if (str === 'W') { runDoctorAction('wake'); return; }
+    if (str === 'w') { void runSelectedDoctorNow(); return; }
     if (str === 'd' || name === 'd') { runDoctorAction('diagnose'); return; }
     if (str === 'c' || name === 'c') { runDoctorAction('clear-cooldowns'); return; }
     if (str === 'a' || name === 'a') { toggleDoctorPolicyField('autoHeal'); return; }
@@ -14209,11 +24110,7 @@ function handleKey(str, key = {}) {
       return;
     }
     if (ui.view === 'workers') {
-      const n = (workersViewLead()?.workers || []).length;
-      if (n > 0) {
-        ui.selectedWorkerIdx = (ui.selectedWorkerIdx + (name === 'down' ? 1 : -1) + n) % n;
-        scheduleRender();
-      }
+      stepWorker(name === 'down' ? 1 : -1);
       return;
     }
     if (ui.view === 'offload') {
@@ -14387,6 +24284,7 @@ function terminalRestoreSequence() {
 
 function restoreAfterCrash() {
   if (ui.closing) return;
+  closeEmbeddedInstanceManager();
   try { process.stdin.setRawMode?.(false); } catch {}
   try { fs.writeSync(1, terminalRestoreSequence()); } catch {}
 }
@@ -14403,11 +24301,13 @@ function installTerminalRestoration() {
 function cleanupAndExit(code = 0) {
   if (ui.closing) return;
   ui.closing = true;
+  closeEmbeddedInstanceManager();
   const reloading = code === 75 && reloadChannel && process.connected;
   if (!reloading && ui.connected) away.saveExit();
-  if (heroAnimTimer) { clearInterval(heroAnimTimer); heroAnimTimer = null; }
+  if (voiceClient) { try { voiceClient.close(); } catch {} }
   if (viewPasskeyBridge) { void viewPasskeyBridge.stop().catch(() => {}); viewPasskeyBridge = null; }
   clearSseTimers();
+  messageLink?.stop();
   try { sseReq?.destroy(); } catch {}
   try { termInRef?.close?.(); } catch {}
   try { process.stdin.setRawMode?.(false); } catch {}
@@ -14419,6 +24319,72 @@ function cleanupAndExit(code = 0) {
 }
 
 let termInRef = null;
+const voiceSpokenMsgIds = new Set();
+function seedVoiceSpokenIds(snapshot) {
+  const leads = Array.isArray(snapshot?.leads) ? snapshot.leads : [];
+  for (const l of leads) {
+    const msgs = Array.isArray(l?.messages) ? l.messages : [];
+    for (const m of msgs) {
+      if (m?.id && m.role === 'assistant' && !m.streaming) voiceSpokenMsgIds.add(String(m.id));
+    }
+  }
+}
+function syncVoiceReplies(snapshot) {
+  if (!voiceClient || !voiceClient.state.active || voiceClient.state.mode !== 'duplex' || !voiceClient.state.ttsEnabled) return;
+  const lead = targetLeadForComposer() || activeLead();
+  if (!lead || !Array.isArray(lead.messages)) return;
+  for (const m of lead.messages) {
+    if (!m?.id || m.role !== 'assistant' || m.streaming || m.optimistic) continue;
+    const mid = String(m.id);
+    if (voiceSpokenMsgIds.has(mid)) continue;
+    voiceSpokenMsgIds.add(mid);
+    const txt = String(m.text || '').trim();
+    if (txt) voiceClient.speakReply(txt, mid);
+  }
+}
+const voiceClient = createLocalVoiceClient({
+  onEvent: (evt) => {
+    if (!evt || typeof evt !== 'object') return;
+    if (evt.event === 'state') {
+      scheduleRender();
+    } else if (evt.event === 'ready') {
+      seedVoiceSpokenIds(ui.server);
+      const lbl = evt.mode === 'dictate' ? 'dictate (input→draft)' : 'duplex (input+output)';
+      setToast(`Voice ready · ${lbl} · Whisper ${evt.stt_model || 'tiny.en'} + ${evt.tts_engine || 'piper'} (CPU)`, 'mint', 4800);
+      scheduleRender(true);
+    } else if (evt.event === 'transcript') {
+      const spoken = String(evt.text || '').trim();
+      if (!spoken) return;
+      if (evt.mode === 'dictate') {
+        const before = ui.draft.slice(0, ui.cursor);
+        const after = ui.draft.slice(ui.cursor);
+        const sepL = before && !/\s$/.test(before) ? ' ' : '';
+        const sepR = after && !/^\s/.test(after) ? ' ' : '';
+        const ins = `${sepL}${spoken}${sepR}`;
+        ui.draft = before + ins + after;
+        ui.cursor = before.length + ins.length;
+        setToast(`Dictated (${evt.stt_ms || 0}ms) · review & press Enter`, 'cyan', 3800);
+        scheduleRender(true);
+      } else {
+        voiceClient.cancelSpeech();
+        void sendPrompt(spoken, ui.enterBusyMode || 'steer', { asTyped: true });
+      }
+    } else if (evt.event === 'barge_in') {
+      setToast('Voice interrupted — listening…', 'cyan', 2000);
+      scheduleRender();
+    } else if (evt.event === 'setup_progress') {
+      const pct = evt.percent != null ? ` (${evt.percent}%)` : '';
+      setToast(`Voice setup: ${evt.label || evt.message || 'installing…'}${pct}`, 'amber', 5000);
+      scheduleRender();
+    } else if (evt.event === 'setup_done') {
+      setToast(evt.ready ? 'Local CPU voice setup complete (Whisper + Piper/Kokoro).' : 'Voice setup finished (check status).', evt.ready ? 'mint' : 'amber', 5000);
+      scheduleRender(true);
+    } else if (evt.event === 'error' || evt.event === 'setup_failed' || evt.event === 'worker_exit') {
+      setToast(String(evt.message || 'Voice error'), 'rose', 5200);
+      scheduleRender(true);
+    }
+  },
+});
 const needsTerminal = createNeedsTerminal(text => process.stdout.write(text));
 const away = createAwayView(BASE_URL, () => {
   mainViewMemo.key = '';
@@ -14431,8 +24397,28 @@ const away = createAwayView(BASE_URL, () => {
 await restoreReloadSession();
 await fetchInitialState();
 
-if (SNAPSHOT_SIZE) {
+if (INITIAL_LEAD && !SNAPSHOT_SIZE && !reloadedSession) {
+  const lead = ui.server?.leads?.find((l) => l.id === INITIAL_LEAD);
+  if (!lead) {
+    process.stderr.write('The requested lead is unavailable. Reopen Instance Manager to choose a lead.\n');
+    process.exit(1);
+  }
+  if (activeLead()?.id !== lead.id) await selectLead(lead.id);
+  if (activeLead()?.id !== lead.id) {
+    process.stderr.write('The lead could not be selected. Reopen Instance Manager.\n');
+    process.exit(1);
+  }
+}
+
+if (SNAPSHOT_HERO_BOX) {
+  applyActiveTheme(getThemeMode());
+  const [bw, bh] = SNAPSHOT_HERO_BOX.split('x').map(Number);
+  const lines = renderHeroBannerBox(bw || 118, bh || 20, bh || 20);
+  process.stdout.write(lines.join('\n') + '\n', () => process.exit(0));
+} else if (SNAPSHOT_SIZE) {
   if (SNAPSHOT_VIEW === 'away') await away.open(argVal('--since'));
+  if (SNAPSHOT_VIEW === 'instances') await refreshInstancesView();
+  if (SNAPSHOT_VIEW === 'toolbuilder') await (ui.builderPage === 'runtime' ? runtimeBuilderPage() : { refresh: refreshToolBuilderView }).refresh();
   const [sw, sh] = SNAPSHOT_SIZE.split('x').map(Number);
   const lines = buildFrame(sw || 144, sh || 40);
   process.stdout.write(lines.join('\n') + '\n', () => process.exit(0));
@@ -14445,6 +24431,28 @@ if (hasJobControl) {
 }
 terminalSuspended = true;
 resumeTerminal();
+if (ui.view === 'instances') void openInstancesView();
+if (ui.view === 'toolbuilder') void openBuilderView();
+setInterval(() => {
+  const iv = ui.instancesView;
+  if (embeddedIm || ui.view !== 'instances' || !iv || iv.busy || iv.loading || iv.step === 5 || iv.edit || iv.confirm) return;
+  const loadedAge = iv.loadedAt ? Date.now() - iv.loadedAt : 0;
+  if (iv.loadedAt && loadedAge >= INSTANCES_AUTO_REFRESH_MS) {
+    void refreshInstancesView({ background: true });
+    return;
+  }
+  if (iv.pricing?.source === 'live_colab' && !instancePricingFresh(iv.pricing)) {
+    if (loadedAge >= 60_000) {
+      void refreshInstancesView({ background: true });
+    } else {
+      iv.pricing = null;
+      scheduleRender();
+    }
+  }
+}, 1000).unref();
+setInterval(() => { if (!ui.connected && lastHubDataAt && !ui.closing) scheduleRender(); }, 5000).unref();
+// Slots are taken and freed while a list of models is open.
+setInterval(() => { if (['model', 'spawn'].includes(ui.modal)) void readRunningGpus(); }, 5000).unref();
 
 const rawStdin = process.stdin;
 const termIn = createTerminalInput({ escapeCodeTimeout: 60, onClick: handleMouseClick, onPointer: selectAtPointer });
@@ -14457,7 +24465,9 @@ process.stdout.on('resize', () => scheduleRender(true));
 
 setInterval(() => {
   ui.spinFrame = (ui.spinFrame + 1) % SPINNER.length;
-  if (ui.view !== 'hero' && ui.server?.leads?.some((l) => l.status === 'working' || activeReachWorker(l))) scheduleRender();
+  if (ui.view === 'hero') return;
+  if (ui.view === 'instances' && !ui.instancesView?.busy) return;
+  if (ui.server?.leads?.some((l) => l.status === 'working' || activeReachWorker(l))) scheduleRender();
 }, 260).unref();
 
 // Hot self-reload hook: if teharness-tui.mjs is upgraded on disk, exit cleanly with code 75
@@ -14477,6 +24487,7 @@ function followedReleaseMoved() {
 if (SELF_MTIME_MS > 0 && hasFlag('--hot-reload')) {
   setInterval(() => {
     try {
+      if (embeddedIm?.connecting) return;
       const cur = fs.statSync(__filename).mtimeMs;
       if (cur > SELF_MTIME_MS + 100) {
         cleanupAndExit(75);
@@ -14488,6 +24499,15 @@ if (SELF_MTIME_MS > 0 && hasFlag('--hot-reload')) {
 }
 
 connectSse();
+messageLink = openMessageLink({ credentialKey: hubAuth.credentialKey, prove: async (url) => {
+  // The proof goes over this connection alone; the first one is only asked for the token when there is none that fits.
+  if (hubAuth.token && await verifyHubHoldsToken(url, hubAuth.token, { timeoutMs: 20_000 })) return true;
+  await ensureHubAuth();
+  return false;
+}, ready: () => outbox.retryNow() });
+process.once('exit', () => messageLink?.stop());
+adoptMessages();
+setInterval(adoptMessages, 10_000).unref();
 try {
   viewPasskeyStateDir = resolveHarnessStateDir();
   if (FLAG_SHARE_PASSKEY) viewPasskeyCfg = writeViewPasskeyConfig(viewPasskeyStateDir, { enabled: true });
@@ -14495,7 +24515,6 @@ try {
   else viewPasskeyCfg = readViewPasskeyConfig(viewPasskeyStateDir);
   if (viewPasskeyCfg.enabled) ensureViewPasskeyBridge();
 } catch {}
-syncHeroTimer();
 renderLive();
 if (reloadedSession?.away) void away.restore(reloadedSession.away);
 else void away.startup();

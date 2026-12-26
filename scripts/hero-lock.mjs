@@ -1,19 +1,23 @@
 #!/usr/bin/env node
-// hero-lock.mjs — keeps the approved terminal Hero exactly as it was approved.
+// hero-lock.mjs — keeps the approved terminal Hero banner bar exactly as approved.
 //
-// The Hero view (the Braille Collective Field, its layout and its 8 fps motion) is approved work.
-// This check fails when any of it changes:
-//   1. source  — the Hero's code regions in tui/teharness-tui.mjs must hash to the approved values;
-//   2. frames  — the Hero rendered from a frozen state at fixed terminal sizes must hash to the
-//                approved values (this also catches a change made elsewhere, such as a colour constant).
+// Scope (per owner directive 2026-12-20): ONLY the Hero banner animation and what is inside the
+// box (the name ToolsEnabled in block letters and the line under it, without colours, circles or movement;
+// owner directive 2026-12-23) and the quorum glyph are locked. Everything else on the Hero page — top tabs, chrome,
+// left rail, Hero cards, action bar, and bottom dock — is permanently unlocked.
+//
+// This check fails when anything inside the bar changes:
+//   1. source — the Hero bar code regions in tui/teharness-tui.mjs must hash to the approved values;
+//   2. boxes  — the Hero banner bar rendered via --snapshot-hero-box from a frozen state at fixed
+//               box sizes (dark & light) must hash to the approved values (catching indirect palette/color edits).
 //
 // Usage:
 //   node scripts/hero-lock.mjs                 check (exit 0 = unchanged, 1 = changed, 2 = could not be checked)
 //   node scripts/hero-lock.mjs --source-only   check 1 only (no rendering)
-//   node scripts/hero-lock.mjs --approve "why" record the current Hero as the approved one
+//   node scripts/hero-lock.mjs --approve "why" record the current Hero bar as the approved one
 //   --root <dir>                               check another copy of the tree
 //
-// A change to the Hero needs a new approval from the product owner. Do not run --approve to make a
+// A change to the Hero bar needs a new approval from the product owner. Do not run --approve to make a
 // failing gate pass.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -28,18 +32,22 @@ const ROOT = path.resolve(argAfter('--root') || path.join(path.dirname(fileURLTo
 const TUI = path.join(ROOT, 'tui/teharness-tui.mjs');
 const LOCK = path.join(ROOT, 'scripts/hero-lock.json');
 const STATE = path.join(ROOT, 'scripts/hero-lock.state.json');
-const SIZES = ['144x40', '120x34', '100x28', '96x30', '80x24'];
+// Each entry pairs a canonical terminal size label with its exact Hero bar dimensions (centerW x fieldRows).
+const BOX_SPECS = [
+  ['144x40', '118x20'],
+  ['120x34', '94x14'],
+  ['100x28', '78x12'],
+  ['96x30',  '74x11'],
+  ['80x24',  '80x9'],
+];
 
 // Each region runs from its first line to the closing brace of the named top-level function.
+// Note: renderHeroView (Hero cards, action bar, page layout) is intentionally NOT locked.
 const REGIONS = [
   { name: 'quorum glyph', from: /^\/\/ 4x4 Quorum Glyph/, endOf: /^function quorumGlyph\(/ },
-  { name: 'collective field', from: /^\/\/ Braille Collective Wave-Interference Field/, endOf: /^function renderBrailleCollectiveField\(/ },
-  { name: 'hero view', from: /^function renderHeroNarrowMark\(/, endOf: /^function renderHeroView\(/ },
-  { name: 'hero animation', from: /^let heroAnimTimer = null;/, endOf: /^function syncHeroTimer\(/ },
+  { name: 'hero banner box', from: /^const HERO_MARKS = \[/, endOf: /^function renderHeroBannerBox\(/ },
 ];
-const SINGLE_LINES = [
-  { name: 'snapshot frame time', match: /^\s*heroTimeMs:/ },
-];
+const SINGLE_LINES = [];
 
 const sha = (text) => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 
@@ -61,16 +69,17 @@ function readSourceHashes() {
   return out;
 }
 
-const brailleCount = (line) => { let n = 0; for (const ch of line) { const c = ch.codePointAt(0); if (c >= 0x2800 && c <= 0x28ff) n += 1; } return n; };
+const plainText = (line) => line.replace(/\x1b\[[0-9;]*m/g, '');
+const hasName = (rows) => rows.some((line) => /█{8}╗|ToolsEnabled/.test(plainText(line)));
 
-function renderOnce(url, size, theme) {
+function runSnapshot(args, label) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [TUI, '--url', url, '--snapshot-ansi', size, '--view', 'hero', '--theme', theme], {
+    const child = spawn(process.execPath, [TUI, ...args], {
       cwd: ROOT, env: { ...process.env, TZ: 'UTC', NO_COLOR: '' }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     const outChunks = [];
     const errChunks = [];
-    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`rendering ${size} took longer than 30 s`)); }, 30000);
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`rendering ${label} took longer than 30 s`)); }, 30000);
     child.stdout.on('data', (c) => { outChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)); });
     child.stderr.on('data', (c) => { errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)); });
     child.on('error', (e) => { clearTimeout(timer); reject(e); });
@@ -78,7 +87,7 @@ function renderOnce(url, size, theme) {
       clearTimeout(timer);
       const out = Buffer.concat(outChunks).toString('utf8');
       const err = Buffer.concat(errChunks).toString('utf8');
-      if (code !== 0 || !out) reject(new Error(`rendering ${size} failed (exit ${code}): ${err.trim().split('\n').pop() || 'no output'}`));
+      if (code !== 0 || !out) reject(new Error(`rendering ${label} failed (exit ${code}): ${err.trim().split('\n').pop() || 'no output'}`));
       else resolve(out);
     });
   });
@@ -97,19 +106,24 @@ async function readFrameHashes() {
   const url = `http://127.0.0.1:${server.address().port}`;
   const out = {};
   try {
-    for (const size of SIZES) {
+    for (const [size, boxSize] of BOX_SPECS) {
       for (const theme of ['dark', 'light']) {
-        const frame = await renderOnce(url, size, theme);
-        const fieldRows = frame.split('\n').filter((line) => brailleCount(line) >= 12);
-        if (fieldRows.length < 4) throw new Error(`the ${size} ${theme} Hero has no Collective Field`);
+        const raw = await runSnapshot(['--url', url, '--snapshot-hero-box', boxSize, '--theme', theme], `${size} (${boxSize}) ${theme}`);
+        const boxRows = raw.replace(/\n$/, '').split('\n');
+        if (!hasName(boxRows)) throw new Error(`the ${size} ${theme} Hero bar does not show the name`);
+        if (boxRows.some((line) => /[\u2800-\u28ff●]/.test(line))) throw new Error(`the ${size} ${theme} Hero bar has circles or dots`);
         const canvas = theme === 'light' ? '\x1b[48;2;248;249;251m' : '\x1b[48;2;7;7;9m';
-        if (!fieldRows.every(line => line.includes(canvas))) throw new Error(`wrong ${theme} Hero background at ${size}`);
-        const plain = frame.replace(/\x1b\[[0-9;]*m/g, '');
-        if (/[◎✦] Manage (?:My )?Leads: (?:OFF|ON)/.test(plain)) throw new Error(`retired leads button visible at ${size}`);
+        if (!boxRows.every((line) => line.includes(canvas))) throw new Error(`wrong ${theme} Hero bar background at ${size}`);
         const key = theme === 'dark' ? size : `${size}-light`;
-        out[key] = { fieldRows: fieldRows.length, field: sha(fieldRows.join('\n')), frame: sha(frame) };
+        out[key] = { boxSize, rows: boxRows.length, box: sha(boxRows.join('\n')) };
       }
     }
+    // Sanity-check that the unlocked Hero view shows the bar, the cards and the keys, without re-introducing retired controls.
+    const mounted = await runSnapshot(['--url', url, '--snapshot-ansi', '144x40', '--view', 'hero', '--theme', 'dark'], '144x40 mount');
+    if (!hasName(mounted.split('\n'))) throw new Error('Hero view at 144x40 does not show the bar');
+    if (!mounted.includes('CONNECTED MINDS') || !mounted.includes('Alt+7')) throw new Error('the cards or the keys under the bar are missing');
+    const plain = mounted.replace(/\x1b\[[0-9;]*m/g, '');
+    if (/[◎✦] Manage (?:My )?Leads: (?:OFF|ON)/.test(plain)) throw new Error('retired leads button visible on Hero');
   } finally {
     server.close();
   }
@@ -141,8 +155,8 @@ async function main() {
       console.error('hero-lock: --approve needs a reason and a full check (not --source-only)');
       process.exit(2);
     }
-    fs.writeFileSync(LOCK, `${JSON.stringify({ approvedAt: new Date().toISOString(), why, source, frames }, null, 2)}\n`);
-    console.log(`hero-lock: approved — ${Object.keys(source).length} source regions, ${Object.keys(frames).length} frame sizes`);
+    fs.writeFileSync(LOCK, `${JSON.stringify({ approvedAt: new Date().toISOString(), why, scope: 'bar-only', source, frames }, null, 2)}\n`);
+    console.log(`hero-lock: approved — ${Object.keys(source).length} source regions, ${Object.keys(frames).length} bar sizes`);
     return;
   }
 
@@ -151,14 +165,14 @@ async function main() {
     console.error(`hero-lock: could not be checked — scripts/hero-lock.json is missing or unreadable (${err.code || err.name})`);
     process.exit(2);
   }
-  const changed = [...compare('source', lock.source, source), ...(frames ? compare('frame', lock.frames, frames) : [])];
+  const changed = [...compare('source', lock.source, source), ...(frames ? compare('box', lock.frames, frames) : [])];
   if (changed.length) {
-    console.error('hero-lock: FAILED — the approved terminal Hero has changed:');
+    console.error('hero-lock: FAILED — the approved Hero bar has changed:');
     for (const item of changed) console.error(`  - ${item}`);
-    console.error('The Hero is approved work. Restore it, or get a new approval from the product owner before changing it.');
+    console.error('The Hero banner bar is approved work. Restore it, or get a new approval from the product owner before changing it.');
     process.exit(1);
   }
-  console.log(`hero-lock: unchanged (${Object.keys(source).length} source regions${frames ? `, ${Object.keys(frames).length} frame sizes` : ', source only'}; approved ${lock.approvedAt})`);
+  console.log(`hero-lock: unchanged (${Object.keys(source).length} source regions${frames ? `, ${Object.keys(frames).length} bar sizes` : ', source only'}; approved ${lock.approvedAt})`);
 }
 
 main();

@@ -8,6 +8,7 @@
  * API (`/api/leads/:id/worker-command`) and revokes automatically when the hub clears
  * `run.workerRunToken` at turn end.
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -28,7 +29,9 @@ const MODULE_PATH = resolveStableReleasePath(fileURLToPath(import.meta.url));
 export const REMOTE_WORKERS_MCP_SERVER_NAME = 'teharness-workers';
 export const REMOTE_WORKERS_MCP_VERSION = '1.0.0';
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_START_REQUEST_TIMEOUT_MS = 90_000;
+const IDEMPOTENCY_HEADER = 'x-teharness-idempotency-key';
 const DEFAULT_WAIT_TIMEOUT_MS = 300_000;
 const MAX_WAIT_TIMEOUT_MS = 1_800_000;
 const MIN_WAIT_TIMEOUT_MS = 1_000;
@@ -255,20 +258,32 @@ export function createRemoteWorkersHandler({
       throw new Error('Worker capability is not configured for this turn.');
     }
     const endpoint = `${hub}/api/leads/${leadId}/worker-command${suffix}`;
+    const effectiveTimeoutMs = (body && requestTimeoutMs === DEFAULT_REQUEST_TIMEOUT_MS)
+      ? DEFAULT_START_REQUEST_TIMEOUT_MS
+      : requestTimeoutMs;
+    const idempotencyKey = body ? `wstart_${crypto.randomBytes(12).toString('hex')}` : null;
+    const retryDelays = [0, 300, 800];
     let response;
-    try {
-      response = await fetchImpl(endpoint, {
-        method: body ? 'POST' : 'GET',
-        redirect: 'error',
-        headers: {
-          [RUN_TOKEN_HEADER]: token,
-          ...(body ? { 'content-type': 'application/json' } : {}),
-        },
-        body: body ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(requestTimeoutMs),
-      });
-    } catch {
-      throw new Error('Could not reach the hub worker command endpoint. Check worker_status before retrying worker_start.');
+    for (let attempt = 0; attempt < retryDelays.length; attempt += 1) {
+      if (retryDelays[attempt] > 0) await sleepImpl(retryDelays[attempt]);
+      try {
+        response = await fetchImpl(endpoint, {
+          method: body ? 'POST' : 'GET',
+          redirect: 'error',
+          headers: {
+            [RUN_TOKEN_HEADER]: token,
+            ...(idempotencyKey ? { [IDEMPOTENCY_HEADER]: idempotencyKey } : {}),
+            ...(body ? { 'content-type': 'application/json' } : {}),
+          },
+          body: body ? JSON.stringify(body) : undefined,
+          signal: AbortSignal.timeout(effectiveTimeoutMs),
+        });
+        break;
+      } catch {
+        if (attempt === retryDelays.length - 1) {
+          throw new Error('Could not reach the hub worker command endpoint. Check worker_status before retrying worker_start.');
+        }
+      }
     }
     const data = await response.json().catch(() => ({}));
     if (!response.ok || data.ok !== true) {

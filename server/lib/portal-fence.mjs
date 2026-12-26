@@ -75,7 +75,16 @@ function resolveCommandOnPath(command, env = process.env) {
 
 export function findBwrapBinary(env = process.env) {
   if (process.platform !== 'linux') return null;
-  for (const cand of [env.TEHARNESS_BWRAP_BIN, '/usr/bin/bwrap', '/bin/bwrap'].filter(Boolean)) {
+  if (typeof env?.TEHARNESS_BWRAP_BIN === 'string' && env.TEHARNESS_BWRAP_BIN.trim()) {
+    const explicit = env.TEHARNESS_BWRAP_BIN.trim();
+    if (['none', 'off', 'false', '0'].includes(explicit.toLowerCase())) return null;
+    try {
+      return fs.statSync(explicit).isFile() ? explicit : null;
+    } catch {
+      return null;
+    }
+  }
+  for (const cand of ['/usr/bin/bwrap', '/bin/bwrap']) {
     try {
       if (fs.statSync(cand).isFile()) return cand;
     } catch { /* absent */ }

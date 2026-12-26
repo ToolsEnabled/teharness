@@ -1566,7 +1566,10 @@ function createFleetControl({ document, persist, history, rootSessionId, command
       return next.tasks[nodeId];
     });
   }
-  function recordStopEvidence(events) { return serial(()=>commit(value=>{value.stopHistory=[...(value.stopHistory||[]),...events.map(event=>({...event,controlRevision:state().revision+1}))];})); }
+  // The host calls this while it ends a worker, also while a queued start or resume makes room for
+  // another one. Waiting for the queue there would wait for itself and block every later write, so the
+  // record is saved at once: it is a single synchronous commit that only adds to the history.
+  async function recordStopEvidence(events) { commit(value=>{value.stopHistory=[...(value.stopHistory||[]),...events.map(event=>({...event,controlRevision:state().revision+1}))];}); }
   function permissionProfiles() { return require('./action-permission-profiles').normalize(state().permissionProfiles || { v: 1, activeProfileId: 'default', profiles: [{ id: 'default', name: 'Default', parentId: null, actions: { agentResume: 'automatic' } }] }); }
   const startupMaintenanceNotices = [];
   // Reconcile the one crash window in which native pause committed but its

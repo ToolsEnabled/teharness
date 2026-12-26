@@ -1,6 +1,6 @@
 // Owner, 2026-12-05: "whenever a user enters /sign-in, TEHarness itself shows a TEVault card or a
 // Computer card, every time, whatever the model does, on every provider, every model and every
-// computer" ... "THIS CAN NEVER FUCKING HAPPEN TO A CUSTOMER".
+// computer" — a sign-in refusal or manual loop must never happen to a customer.
 //
 // Every engine below ignores the /sign-in rails and answers with a link (as GPT-6.2 Astra did in the
 // incident). The matrix covers Claude, Codex, Antigravity, Grok and a custom CLI on the local
@@ -190,12 +190,13 @@ const PAIRS = {
   'pair-windows': 'pair-22222222222222222222222222222222',
 };
 const caps = { claude: true, codex: true, grok: true, gemini: true, antigravity: true, agy: true };
+const reverseMcpCaps = { claude: true, codex: true, grok: true, gemini: true, antigravity: true };
 const resources = { cpuCount: 8, cpuBusyPercent: 5, totalMemBytes: 32e9, availMemBytes: 24e9, freeDiskBytes: 200e9 };
 const devices = {
   [PAIRS['pair-linux']]: { pairId: PAIRS['pair-linux'], name: 'LINUX-PAIR', state: 'connected', allowWorkers: true, workAllowed: true,
-    folder: '/srv/work', platform: 'linux', arch: 'x64', cliCapabilities: caps, resources },
+    folder: '/srv/work', platform: 'linux', arch: 'x64', cliCapabilities: caps, reverseMcpCapabilities: reverseMcpCaps, resources },
   [PAIRS['pair-windows']]: { pairId: PAIRS['pair-windows'], name: 'WIN-PAIR', state: 'connected', allowWorkers: true, workAllowed: true,
-    folder: 'C:\\Work\\fixture\\Work', platform: 'win32', arch: 'x64', cliCapabilities: caps, resources },
+    folder: 'C:\\Work\\fixture\\Work', platform: 'win32', arch: 'x64', cliCapabilities: caps, reverseMcpCapabilities: reverseMcpCaps, resources },
 };
 const brokerCalls = [];
 const contracts = new Map();
@@ -247,7 +248,7 @@ after(async () => {
 const PROVIDERS = ['claude', 'codex', 'antigravity', 'grok', 'custom'];
 const COMPUTERS = ['local', 'store', 'pair-linux', 'pair-windows'];
 const INCIDENT_1 = '/sign-in we need to get the npm release out\u258F';
-const INCIDENT_3 = '/sign-in YOU FUCKING BITCH WTF';
+const INCIDENT_3 = '/sign-in urgent account login required now';
 const LOOP = /Enter \/sign-in|Use \/sign-in|type \/sign-in|enter \/sign-in/;
 const CREDENTIAL_KEYS = /pass|secret|cookie|token|otp|totp/i;
 
@@ -469,7 +470,8 @@ test('every /sign-in on every provider, model, effort, Fleet mode and computer g
     const dump = process.env.SIGNIN_MATRIX_ONLY ? await getLead(leads.find(l => l.provider + '@' + l.computer === process.env.SIGNIN_MATRIX_ONLY).id) : null;
     fs.writeFileSync(process.env.SIGNIN_MATRIX_OUT, JSON.stringify({ leads, refused, results, failures, dump }, null, 2));
   }
-  assert.ok(results.length >= leads.length * 9 || failures.length > 60, 'matrix ran: ' + results.length + ' inputs');
+  const activeMatrixLeadCount = process.env.SIGNIN_MATRIX_ONLY ? 1 : leads.length;
+  assert.ok(results.length >= activeMatrixLeadCount * 9 || failures.length > 60, 'matrix ran: ' + results.length + ' inputs');
   assert.deepEqual(failures, [], failures.length + ' failures across ' + results.length + ' /sign-in inputs:\n' + failures.slice(0, 40).join('\n'));
   // TEVault was only asked for names and kinds.
   const vaultTools = new Set(fs.readFileSync(vaultLog, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line).name));

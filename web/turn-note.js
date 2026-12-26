@@ -25,3 +25,6 @@ export function emptyReplyNote(message) {
 export function isDoneNote(message) {
   return !message?.streaming && !message?.turnFailed && /^Done\b/.test(emptyReplyNote(message));
 }
+
+/** Titles of the messages in a chat that neither the user nor the lead has written. */
+export const NOTE_TITLES = Object.freeze({ 'worker-result': 'Worker result', 'model-gone': 'Model' });

@@ -432,6 +432,10 @@ async function main(argv) {
 
   record({ phase: 'starting', hubPid: null });
   logger.writeLine(`[teharness] Fleet hub supervisor ${process.pid} starting (${base.isolation}${base.unit ? ` ${base.unit}` : ''})`);
+  const suppressedFlushTimer = setInterval(() => {
+    try { logger.flushSuppressed?.(); } catch {}
+  }, 60_000);
+  suppressedFlushTimer.unref?.();
 
   let lastCode = null;
   let lastSignal = null;
@@ -440,9 +444,13 @@ async function main(argv) {
 
   for (;;) {
     const launchAt = Date.now();
+    const hubEnv = {
+      ...process.env,
+      ...(process.env.TOOLSENABLED_WIDTH_CEILING ? {} : { TOOLSENABLED_WIDTH_CEILING: '512' }),
+    };
     const hub = spawn(spec.nodePath, [spec.fleetCli, ...spec.args], {
       cwd: spec.cwd,
-      env: process.env,
+      env: hubEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
       windowsHide: true,
@@ -517,6 +525,7 @@ async function main(argv) {
     if (stopSignal) break;
   }
 
+  clearInterval(suppressedFlushTimer);
   logger.close();
   // Keep the record only while it is still ours: a newer supervisor may already have replaced it.
   if (readPrivateJson(spec.recordFile)?.pid === process.pid) {

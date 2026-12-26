@@ -29,6 +29,11 @@ function requestPath(req) {
   }
 }
 
+/** The address of a hub that listens on this host name and port. */
+export function formatHubUrl(host, port) {
+  return `http://${net.isIPv6(host) ? `[${host}]` : host}:${port}`;
+}
+
 /** Refuse re-pointed Host names, and requests a page from another site makes. */
 export function isTrustedLocalRequest(req, boundHost) {
   const hostHeader = String(req.headers.host || '').trim().toLowerCase();

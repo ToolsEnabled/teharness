@@ -23,7 +23,7 @@ html[data-standalone-zoom="true"] #screen canvas{max-width:none;max-height:none}
 #tesi-standalone-bar button{min-width:44px;height:44px;padding:0 12px;border:0;border-radius:999px;background:transparent;color:#1d1d1f;font:500 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;cursor:pointer;touch-action:manipulation}
 #tesi-standalone-bar button[aria-pressed="true"]{background:#e8f1fb;color:#0066cc}
 #tesi-standalone-keys{position:fixed;left:0;top:0;width:1px;height:1px;margin:0;padding:0;border:0;outline:0;opacity:0;resize:none;overflow:hidden;background:transparent;color:transparent;caret-color:transparent;font-size:16px;pointer-events:none}
-</style><div id="screen"></div><div id="tesi-touch-overlay" aria-hidden="true"><svg id="tesi-touch-cursor" viewBox="0 0 22 22"><path d="M2.5 2L17.5 10.2L10.6 11.8L13.8 18.4L11.1 19.7L7.9 13.1L2.5 17.5Z" fill="#1d1d1f" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/></svg><div id="tesi-touch-ripple"></div></div><div id="tesi-standalone-bar" role="toolbar" aria-label="Mobile computer controls"><button type="button" data-sa="mode" aria-pressed="false">Direct</button><button type="button" data-sa="zoom" aria-pressed="false">Zoom</button><button type="button" data-sa="keys" aria-pressed="false">Keyboard</button></div><textarea id="tesi-standalone-keys" rows="1" aria-label="Type on your computer" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" inputmode="text" enterkeyhint="enter" tabindex="-1"></textarea><div id="notice" role="status">Connecting to your computer…</div><script type="module">
+</style><div id="screen"></div><div id="tesi-touch-overlay" aria-hidden="true"><svg id="tesi-touch-cursor" viewBox="0 0 22 22"><path d="M2.5 2L17.5 10.2L10.6 11.8L13.8 18.4L11.1 19.7L7.9 13.1L2.5 17.5Z" fill="#1d1d1f" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/></svg><div id="tesi-touch-ripple"></div></div><div id="tesi-standalone-bar" role="toolbar" aria-label="Mobile computer controls"><button type="button" data-sa="mode" aria-pressed="false">Direct</button><button type="button" data-sa="zoom" aria-pressed="false">Zoom</button><button type="button" data-sa="keys" aria-pressed="false">Keyboard</button></div><textarea id="tesi-standalone-keys" rows="1" aria-label="Type on your computer" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" inputmode="text" enterkeyhint="enter" tabindex="-1"></textarea><div id="notice" role="status">Preparing your computer…</div><script type="module">
 import RFB from './core/rfb.js';
 const notice=document.querySelector('#notice'),encoder=new TextEncoder(),limit=65536;
 const bounded=text=>typeof text==='string'&&text.length<=limit&&encoder.encode(text).byteLength<=limit;
@@ -524,7 +524,8 @@ const finishTouch=e=>{
 screenBox.addEventListener('touchend',finishTouch,{passive:false});
 screenBox.addEventListener('touchcancel',finishTouch,{passive:false});
 
-const RETRY_MS=[1000,2000,4000,8000,15000,15000,15000,15000,15000];
+const RETRY_MS=[400,800,1500,2500,4000,8000,15000,15000,15000,15000];
+let everConnected=false;
 function open(){
  clearTimeout(retryTimer);
  screenBox.replaceChildren();
@@ -538,7 +539,7 @@ function open(){
  r.addEventListener('connect',()=>{
   if(rfb!==r)return;
   if(coarsePointer())r._gestures?.detach();
-  const again=attempt>0;connected=true;attempt=0;claimedAt=Date.now();notice.dataset.kind='';notice.textContent='';
+  const again=attempt>0;connected=true;everConnected=true;attempt=0;claimedAt=Date.now();notice.dataset.kind='';notice.textContent='';
   later();reportDesktopSize(true);syncStandaloneBar();syncCursorVisual(true);
   tell({type:'tesi-display-connected'});clipboardReady();
   if(!pageKeyboard&&document.activeElement!==saKeys)r.focus();
@@ -547,9 +548,14 @@ function open(){
  r.addEventListener('disconnect',()=>{
   if(rfb!==r)return;const was=connected;connected=false;clearTimeout(noteTimer);clearTimeout(settle);clearTimeout(sizeTimer);notice.dataset.kind='';
   syncStandaloneBar();syncCursorVisual();
-  if(was||attempt===0)tell({type:'tesi-display-disconnected'});
-  if(attempt<RETRY_MS.length){notice.textContent='Connection lost. Reconnecting to your computer…';retryTimer=setTimeout(open,RETRY_MS[attempt++]);}
-  else notice.textContent='Connection closed. Use Reconnect to return to your computer.';
+  if(was)tell({type:'tesi-display-disconnected'});
+  if(attempt<RETRY_MS.length){
+   notice.textContent=everConnected?'Connection lost. Reconnecting to your computer…':'Preparing your computer…';
+   retryTimer=setTimeout(open,RETRY_MS[attempt++]);
+  }else{
+   if(!everConnected)tell({type:'tesi-display-disconnected'});
+   notice.textContent='Connection closed. Use Reconnect to return to your computer.';
+  }
  });
  r.addEventListener('securityfailure',()=>{if(rfb!==r)return;connected=false;attempt=RETRY_MS.length;syncStandaloneBar();tell({type:'tesi-display-disconnected'});notice.textContent='The computer connection could not be authenticated.';});
  r.addEventListener('clipboard',event=>{if(rfb===r&&connected&&bounded(event.detail?.text))tell({type:'tesi-clipboard-received',text:event.detail.text});});

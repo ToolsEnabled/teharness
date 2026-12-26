@@ -396,6 +396,7 @@ test('hub: Connect direct Antigravity lead (gemini-4-neon xhigh) and Connect wor
       provider: 'antigravity',
       model: 'gemini-4-neon',
       effort: 'xhigh',
+      parallelism: 'normal',
     }),
   });
   assert.equal(spawnRes.status, 201, await spawnRes.clone().text());

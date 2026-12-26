@@ -18,6 +18,16 @@ export const REGISTRY_VERSION = 1;
 export const ISOLATION_MODES = Object.freeze(['standard', 'encrypted-folder', 'microvm-luks2']);
 const ISOLATION_RANK = Object.freeze({ standard: 0, 'encrypted-folder': 1, 'microvm-luks2': 2 });
 
+export const MICROVM_CONTAINMENT_ERROR = 'microvm_containment_required';
+export const MICROVM_REMOTE_SPAWN_BLOCKED_ERROR = 'microvm_remote_spawn_blocked';
+export const MICROVM_MODE_OFF_ERROR = 'microvm_mode_off';
+export const MICROVM_NOT_RUNNING_ERROR = 'microvm_not_running';
+export const MICROVM_FENCE_REQUIRED_ERROR = 'microvm_fence_required';
+
+export function isMicroVmWorkspace(wsObj) {
+  return Boolean(wsObj && typeof wsObj === 'object' && wsObj.isolationMode === 'microvm-luks2');
+}
+
 const IMAGE_VERIFY_CACHE = new Map();
 
 function findBin(candidates) {
@@ -145,7 +155,12 @@ export function probeMicroVmHost(env = process.env, stateDir = null) {
   const firecracker = findBin([env.TEHARNESS_FIRECRACKER_BIN, '/usr/local/bin/firecracker', '/usr/bin/firecracker']);
   const qemu = findBin([env.TEHARNESS_QEMU_BIN, '/usr/bin/qemu-system-x86_64', '/usr/local/bin/qemu-system-x86_64']);
   const cryptsetup = findBin([env.TEHARNESS_CRYPTSETUP_BIN, '/sbin/cryptsetup', '/usr/sbin/cryptsetup', '/usr/bin/cryptsetup']);
-  const bwrap = findBin([env.TEHARNESS_BWRAP_BIN, '/usr/bin/bwrap', '/bin/bwrap']);
+  const explicitBwrap = typeof env?.TEHARNESS_BWRAP_BIN === 'string' && env.TEHARNESS_BWRAP_BIN.trim()
+    ? env.TEHARNESS_BWRAP_BIN.trim()
+    : '';
+  const bwrap = explicitBwrap
+    ? (['none', 'off', 'false', '0'].includes(explicitBwrap.toLowerCase()) ? null : findBin([explicitBwrap]))
+    : findBin(['/usr/bin/bwrap', '/bin/bwrap']);
   const mksquashfs = findBin(['/usr/bin/mksquashfs', '/sbin/mksquashfs']);
 
   const hardwareAes = cpuFlags.has('aes') || cpuFlags.has('vaes');
@@ -232,6 +247,72 @@ export function workspaceMicroVmDir(stateDir, workspaceId) {
     throw Object.assign(new Error('microvm_path_escape'), { code: 'microvm_path_escape', status: 400 });
   }
   return dir;
+}
+
+// Empty host stub directory (<stateDir>/microvms/<wsId>/agent-sandbox, mode 0700) used as the
+// sole bwrap allowedRoot and cwd for local agent processes in a microvm-luks2 workspace.
+// Strictly an empty sandbox directory — never the host workspace path.
+export function workspaceMicroVmAgentSandboxDir(stateDir, workspaceId, { ensure = true } = {}) {
+  const vmDir = workspaceMicroVmDir(stateDir, workspaceId);
+  const sandboxDir = path.join(vmDir, 'agent-sandbox');
+  if (ensure) {
+    fs.mkdirSync(sandboxDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(sandboxDir, 0o700); } catch { /* best-effort */ }
+    }
+  }
+  return sandboxDir;
+}
+
+export function assertMicroVmExecutionTarget({
+  wsObj,
+  computerId = 'local',
+  isRemote = false,
+  microVmMode = false,
+  vmStatus = null,
+  requireRunningVm = false,
+  requireLinuxBwrap = false,
+  bwrapAvailable = true,
+} = {}) {
+  if (!isMicroVmWorkspace(wsObj)) {
+    return { ok: true, microVmContained: false };
+  }
+  const normComputerId = typeof computerId === 'string' ? computerId.trim() : '';
+  if (isRemote || (normComputerId && normComputerId !== 'local')) {
+    throw Object.assign(
+      new Error('Workspace is in MicroVM (LUKS2) mode; agents cannot spawn on remote or paired computers outside the workspace MicroVM.'),
+      { code: MICROVM_REMOTE_SPAWN_BLOCKED_ERROR, error: MICROVM_REMOTE_SPAWN_BLOCKED_ERROR, status: 409 }
+    );
+  }
+  if (!microVmMode) {
+    throw Object.assign(
+      new Error('Workspace is in MicroVM (LUKS2) mode, but MicroVM Mode is off in Settings; refusing to spawn agent outside the MicroVM.'),
+      { code: MICROVM_MODE_OFF_ERROR, error: MICROVM_MODE_OFF_ERROR, status: 409 }
+    );
+  }
+  if (requireRunningVm) {
+    const portalReady = Boolean(
+      vmStatus
+      && vmStatus.running
+      && vmStatus.luksUnlocked
+      && typeof vmStatus.portalSocketPath === 'string'
+      && vmStatus.portalSocketPath
+      && fs.existsSync(vmStatus.portalSocketPath)
+    );
+    if (!portalReady) {
+      throw Object.assign(
+        new Error('Workspace MicroVM (LUKS2) is not running and unlocked; refusing to spawn agent outside the MicroVM.'),
+        { code: MICROVM_NOT_RUNNING_ERROR, error: MICROVM_NOT_RUNNING_ERROR, status: 503 }
+      );
+    }
+  }
+  if (requireLinuxBwrap && (process.platform !== 'linux' || !bwrapAvailable)) {
+    throw Object.assign(
+      new Error('Linux bubblewrap (bwrap) containment is required to run agents strictly inside a MicroVM (LUKS2) workspace; refusing unfenced host spawn.'),
+      { code: MICROVM_FENCE_REQUIRED_ERROR, error: MICROVM_FENCE_REQUIRED_ERROR, status: 503 }
+    );
+  }
+  return { ok: true, microVmContained: true };
 }
 
 // Authoritative REM-3 mode binding: 3-tier hierarchy (standard < encrypted-folder < microvm-luks2).

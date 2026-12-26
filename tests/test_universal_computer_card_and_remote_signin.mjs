@@ -478,11 +478,13 @@ test('hub-bridged computer MCP over mcp-reverse-mux lets remote Connect leads la
   const listed = await rpc(2, 'tools/list', {});
   const toolNames = (listed.result?.tools || []).map((tool) => tool.name).sort();
   assert.deepEqual(toolNames, [
+    'computer_choose',
     'computer_close',
     'computer_fill',
     'computer_inspect',
     'computer_navigate',
     'computer_open',
+    'computer_pdf',
     'computer_screenshot',
     'computer_sign_in',
     'computer_status',
@@ -1200,20 +1202,4 @@ rl.on('line', (line) => {
   assert.equal(parsed.s2, 200, 'follow-up check_only computer_sign_in MUST return 200: ' + JSON.stringify(parsed));
   assert.equal(parsed.b2?.state, 'signed_in', JSON.stringify(parsed));
   assert.ok(observedSignIns >= 2);
-});
-
-test('Web GUI index.html and app.js mount inline Computer Card dock outside chat-transcript', () => {
-  const html = fs.readFileSync(path.join(ROOT, 'web', 'index.html'), 'utf8');
-  assert.match(html, /<section id="chat-computer-dock" class="chat-computer-dock"/);
-  const transcriptIdx = html.indexOf('id="chat-transcript"');
-  const dockIdx = html.indexOf('id="chat-computer-dock"');
-  const composerIdx = html.indexOf('id="main-composer"');
-  assert.ok(transcriptIdx > 0 && dockIdx > transcriptIdx && composerIdx > dockIdx, 'dock sits between transcript and composer');
-
-  const appJs = fs.readFileSync(path.join(ROOT, 'web', 'app.js'), 'utf8');
-  assert.match(appJs, /async function openInlineComputerCard/);
-  assert.match(appJs, /\/api\/computer\/viewer-ticket/);
-  assert.match(appJs, /chat-computer-dock-frame/);
-  assert.match(appJs, /data-computer-dock-popout/);
-  assert.match(appJs, /data-computer-dock-close/);
 });

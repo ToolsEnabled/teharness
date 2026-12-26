@@ -1,0 +1,7 @@
+@font-face { font-family: "TE Mono"; src: url(mono.woff2) format("woff2"); font-weight: 100 900; }
+@font-face { font-family: "TE Sans"; src: url(sans.woff2) format("woff2"); font-weight: 100 900; }
+html, body { position: fixed; inset: 0; margin: 0; overflow: hidden; background: #0b0c0f; touch-action: none; overscroll-behavior: none; }
+canvas { position: absolute; }
+/* Takes the typing. It is seen only while an input method (Chinese, Japanese, …) is putting a word together. */
+textarea { position: absolute; width: 1px; height: 1px; margin: 0; border: 0; padding: 0; outline: 0; opacity: 0; resize: none; overflow: hidden; white-space: pre; font-size: 16px; }
+textarea.composing { opacity: 1; width: 50%; }

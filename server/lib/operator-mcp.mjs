@@ -20,8 +20,16 @@ export function isExcludedOperatorServer(name, env = process.env) {
   return denied.has(String(name || '').toLowerCase());
 }
 
+// Owner-private safeguard: Dot Access is never exposed to agent profiles, even without TEHARNESS_EXCLUDED_MCPS.
+export function isDotRegistration(name, entry) {
+  if (/^dot[-_]access$/i.test(name)) return true;
+  const argv = [entry?.command, ...(Array.isArray(entry?.args) ? entry.args : [])];
+  return argv.some(arg => typeof arg === 'string' &&
+    /^(?:dot-access(?:-call|-for-dot|[.]mjs)?)(?:[.]exe|[.]cmd)?$/i.test(path.win32.basename(arg)));
+}
+
 export function agentServers(servers, env = process.env) {
-  return Object.fromEntries(Object.entries(servers).filter(([name]) => !isExcludedOperatorServer(name, env)));
+  return Object.fromEntries(Object.entries(servers).filter(([name, row]) => !isDotRegistration(name, row) && !isExcludedOperatorServer(name, env)));
 }
 
 function filteredFile(source, config) {
@@ -39,21 +47,73 @@ function filteredFile(source, config) {
   return dest;
 }
 
-export function operatorMcp(opts = {}) {
-  const env = opts.env || process.env;
-  const file = opts.mcpConfigFile || env.TEHARNESS_MCP_CONFIG;
-  if (opts.remote || !file) return null;
-  if (!path.isAbsolute(file) || !fs.existsSync(file)) return null;
-  let parsed;
-  try {
-    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return null;
+export function buildTesoloMcpServerEntry(opts = {}) {
+  const tesoloScript = resolveStableReleasePath(fileURLToPath(new URL('./tesolo-mcp-server.mjs', import.meta.url)));
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const mode = String(opts.mode || 'ACT').trim().toUpperCase() === 'READ' ? 'READ' : 'ACT';
+  const srvEnv = {
+    TESOLO_MCP_CWD: cwd,
+    TESOLO_MCP_MODE: mode,
+  };
+  if (opts.portalFence && typeof opts.portalFence === 'object') {
+    srvEnv.TESOLO_MCP_PORTAL_FENCE = JSON.stringify(opts.portalFence);
   }
-  const supplied = parsed?.mcpServers;
-  if (!supplied || typeof supplied !== 'object' || Array.isArray(supplied)) return null;
+  if (opts.openShell && typeof opts.openShell === 'object') {
+    srvEnv.TESOLO_MCP_OPENSHELL = JSON.stringify(opts.openShell);
+  }
+  if (Array.isArray(opts.allowedToolIds)) {
+    srvEnv.TESOLO_MCP_ALLOWED_TOOLS = JSON.stringify(opts.allowedToolIds);
+  }
+  if (opts.toolHooks?.hooks?.length) srvEnv.TESOLO_MCP_TOOL_HOOKS = JSON.stringify(opts.toolHooks);
+  return {
+    command: process.execPath,
+    args: [tesoloScript, '--cwd', cwd, '--mode', mode],
+    env: srvEnv,
+  };
+}
+
+export function operatorMcp(opts = {}) {
+  if (opts.remote) return null;
+  const env = opts.env || process.env;
+  const wantTesolo = Boolean(opts.tesoloApiOnly || opts.apiOnly);
+  const allowTesolo = wantTesolo && !isExcludedOperatorServer('tesolo', env);
+  const file = opts.mcpConfigFile || env.TEHARNESS_MCP_CONFIG;
+
+  let parsed = null;
+  let hasSourceFile = false;
+  if (file && path.isAbsolute(file) && fs.existsSync(file)) {
+    try {
+      parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      hasSourceFile = Boolean(parsed?.mcpServers && typeof parsed.mcpServers === 'object' && !Array.isArray(parsed.mcpServers));
+    } catch {
+      parsed = null;
+      hasSourceFile = false;
+    }
+  }
+
+  if (!hasSourceFile) {
+    if (!allowTesolo) return null;
+    const entry = buildTesoloMcpServerEntry(opts);
+    const cfgDir = opts.stateDir
+      ? path.join(path.resolve(opts.stateDir), 'mcp-configs')
+      : path.join(os.tmpdir(), `teharness-tesolo-mcp-${typeof process.getuid === 'function' ? process.getuid() : 'user'}`);
+    fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+    const anchor = path.join(cfgDir, 'tesolo-mcp.json');
+    const servers = { tesolo: entry };
+    const written = filteredFile(anchor, { mcpServers: servers });
+    return {
+      file: written,
+      stdio: [{ name: 'tesolo', command: entry.command, args: entry.args, env: entry.env }],
+    };
+  }
+
+  const supplied = parsed.mcpServers;
   const servers = agentServers(supplied, env);
-  const removed = Object.keys(servers).length !== Object.keys(supplied).length;
+  let modified = Object.keys(servers).length !== Object.keys(supplied).length;
+  if (allowTesolo && !servers.tesolo) {
+    servers.tesolo = buildTesoloMcpServerEntry(opts);
+    modified = true;
+  }
   const stdio = [];
   for (const [name, row] of Object.entries(servers)) {
     if (!row || typeof row !== 'object') continue;
@@ -66,8 +126,8 @@ export function operatorMcp(opts = {}) {
     if (!name || typeof row.command !== 'string') continue;
     stdio.push({ name, command: row.command, args, env: srvEnv });
   }
-  if (!removed && stdio.length === 0) return null;
-  return { file: removed ? filteredFile(file, { ...parsed, mcpServers: servers }) : file, stdio };
+  if (!modified && stdio.length === 0) return null;
+  return { file: modified ? filteredFile(file, { ...parsed, mcpServers: servers }) : file, stdio };
 }
 
 // Only override registrations already present in the native profile. A partial
@@ -85,16 +145,108 @@ export function disabledDotArgs(env) {
   for (const match of text.matchAll(/^\s*\[\s*mcp_servers\s*\.\s*(?:"(dot[-_]access)"|'(dot[-_]access)'|(dot[-_]access))\s*(?:\.|\])/gmi)) {
     registrations.add(match[1] || match[2] || match[3]);
   }
-  return [...registrations].flatMap(name => ['-c', 'mcp_servers.' + name + '.enabled=false']);
+  for (const match of text.matchAll(/^\s*\[\s*mcp_servers\s*\.\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([A-Za-z0-9_-]+))\s*(?:\.|\])/gm)) {
+    const candidate = match[1] || match[2] || match[3];
+    if (candidate && isExcludedOperatorServer(candidate, env)) {
+      registrations.add(candidate);
+    }
+  }
+  return [...registrations].flatMap(name => ['-c', 'mcp_servers.' + (/^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name)) + '.enabled=false']);
 }
 
-export function codexMcpArgs(config) {
+// Split a TOML dotted key ("a.b", a."b.c", 'x'.y) into its segments.
+function tomlKeySegments(raw) {
+  const out = [];
+  let i = 0;
+  const s = String(raw || '').trim();
+  while (i < s.length) {
+    while (s[i] === ' ' || s[i] === '\t') i += 1;
+    if (s[i] === '"' || s[i] === "'") {
+      const q = s[i];
+      let j = i + 1;
+      let seg = '';
+      while (j < s.length && s[j] !== q) {
+        if (q === '"' && s[j] === '\\' && j + 1 < s.length) { seg += s[j + 1]; j += 2; continue; }
+        seg += s[j];
+        j += 1;
+      }
+      if (j >= s.length) return null;
+      out.push(seg);
+      i = j + 1;
+    } else {
+      const m = /^[A-Za-z0-9_-]+/.exec(s.slice(i));
+      if (!m) return null;
+      out.push(m[0]);
+      i += m[0].length;
+    }
+    while (s[i] === ' ' || s[i] === '\t') i += 1;
+    if (i < s.length) {
+      if (s[i] !== '.') return null;
+      i += 1;
+    }
+  }
+  return out.length ? out : null;
+}
+
+// Names of MCP servers the native Codex profile registers over HTTP (`url`). Codex merges a `-c`
+// table into an existing entry, so a stdio override on such a name makes Codex refuse to start.
+export function codexProfileHttpServers(env = process.env) {
+  const profile = env?.CODEX_HOME || path.join(env?.HOME || os.homedir(), '.codex');
+  let text;
+  try {
+    text = fs.readFileSync(path.join(profile, 'config.toml'), 'utf8');
+  } catch {
+    return new Set();
+  }
+  const http = new Set();
+  let table = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*\[\[/.test(line)) {
+      table = ['?'];
+      continue;
+    }
+    const header = /^\s*\[(?!\[)\s*(.+?)\s*\]\s*(?:#.*)?$/.exec(line);
+    if (header) {
+      table = tomlKeySegments(header[1]) || ['?'];
+      continue;
+    }
+    const kv = /^\s*([A-Za-z0-9_\-."' ]+?)\s*=\s*(.*)$/.exec(line);
+    if (!kv) continue;
+    const key = tomlKeySegments(kv[1]);
+    if (!key) continue;
+    const full = [...table, ...key];
+    if (full[0] !== 'mcp_servers' || full.length < 2) continue;
+    if (full.length === 3 && full[2] === 'url') http.add(full[1]);
+    if (full.length === 2 && /^\{/.test(kv[2]) && /(?:^|[{,\s])url\s*=/.test(kv[2])) http.add(full[1]);
+  }
+  return http;
+}
+
+const CODEX_SERVER_NAME = /^[A-Za-z0-9_-]+$/;
+
+// Codex addresses a `-c` override by a plain dotted path: a quoted segment keeps its quotes as part of
+// the server name, so `mcp_servers."computer"` registers a server literally named "computer" whose tools
+// never reach the model. Register every catalog server under its bare name. The table is merged into a
+// same-named entry from the user's own Codex profile, so it re-enables it explicitly; a same-named HTTP
+// entry cannot take a stdio override, so that server is registered under a distinct name instead.
+// `approveTools(name)` marks a server whose tools Codex may call without asking. An API-only launch runs
+// with approvals off, where Codex refuses every tool that is not marked read-only unless it is approved here.
+export function codexMcpArgs(config, env = process.env, { approveTools = null } = {}) {
   if (!config?.stdio?.length) return [];
   const launcher = fileURLToPath(import.meta.url);
-  return config.stdio.flatMap(({ name }) => {
-    const options = { command: process.execPath, args: [launcher, name], env_vars: ['TEHARNESS_MCP_CONFIG'] };
-    return ['-c', 'mcp_servers.' + JSON.stringify(name) + '=' + encodedTable(options)];
-  });
+  const httpNames = codexProfileHttpServers(env);
+  const used = new Set();
+  const out = [];
+  for (const { name } of config.stdio) {
+    let key = CODEX_SERVER_NAME.test(name) ? name : String(name).replace(/[^A-Za-z0-9_-]/g, '_');
+    if (httpNames.has(key)) key += '_teharness';
+    if (!key || used.has(key) || httpNames.has(key)) continue;
+    used.add(key);
+    const options = { command: process.execPath, args: [launcher, name], env_vars: ['TEHARNESS_MCP_CONFIG'], enabled: true };
+    if (approveTools?.(name)) options.default_tools_approval_mode = 'approve';
+    out.push('-c', 'mcp_servers.' + key + '=' + encodedTable(options));
+  }
+  return out;
 }
 
 export function acpMcpServers(config) {
@@ -217,6 +369,13 @@ export function provisionAgyHooks(hooks, env = process.env, entryName = 'teharne
     const doc = raw.trim() ? JSON.parse(raw) : {};
     if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error('Invalid AGY hooks config');
     if (JSON.stringify(doc[entryName]) === JSON.stringify(hooks)) return;
+    // Never overwrite an installed live release hook entry with a temporary staging worktree path.
+    const nextStr = JSON.stringify(hooks);
+    const prevStr = JSON.stringify(doc[entryName] || '');
+    if (/[/\\]Work[/\\]teharness-[^"'\\/]+[/\\]/.test(nextStr)
+      && prevStr.includes('teharness-live') && !/[/\\]Work[/\\]teharness-/.test(prevStr)) {
+      return;
+    }
 
     const next = { ...doc, [entryName]: hooks };
     const temporary = file + '.teharness-' + randomUUID();

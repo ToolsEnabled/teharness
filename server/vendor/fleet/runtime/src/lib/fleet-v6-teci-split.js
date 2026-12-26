@@ -130,6 +130,7 @@ const STRUCTURED_ENVELOPE_RE = /"schema"\s*:\s*"(?:teci|tesi)\.(?:localize_conte
 
 function normalizePreset(raw) {
   const s = String(raw || 'auto').trim().toLowerCase();
+  if (s === 'off' || s === 'disabled' || s === 'none') return 'off';
   if (s === 'quota-saver' || s === 'quota_saver' || s === 'saver') return 'saver';
   if (s === 'frontier' || s === 'max-frontier') return 'frontier';
   return 'auto';
@@ -179,6 +180,22 @@ function classifyFleetNodeForTeci(nodeOrTask = {}, opts = {}) {
   const touchedFiles = Array.isArray(nodeOrTask.touchedFiles) ? nodeOrTask.touchedFiles.filter(Boolean) : [];
   const tags = Array.isArray(nodeOrTask.tags) ? nodeOrTask.tags.filter(Boolean) : [];
   const explicitRoute = String(nodeOrTask.route || nodeOrTask.routing?.target || '').trim().toLowerCase();
+  const modelPolicy = String(opts.modelPolicy || nodeOrTask?.modelPolicy || '').trim().toLowerCase();
+
+  if (modelPolicy === 'local') {
+    return {
+      eligible: false,
+      route: 'local',
+      kind: null,
+      taskClass: 'local-only',
+      failClosed: false,
+      failClosedReason: null,
+      fallbackToFrontier: false,
+      reason: 'model_policy_local',
+      requiresLocalPackaging: false,
+      score: 0,
+    };
+  }
 
   if (!teciApiEnabled || effectiveTeciNodes <= 0) {
     return {
@@ -194,7 +211,7 @@ function classifyFleetNodeForTeci(nodeOrTask = {}, opts = {}) {
     };
   }
 
-  if (preset === 'frontier' && explicitRoute !== 'teci' && explicitRoute !== 'teci-api') {
+  if (preset === 'off' || (preset === 'frontier' && explicitRoute !== 'teci' && explicitRoute !== 'teci-api')) {
     return {
       eligible: false,
       route: 'frontier',
@@ -202,7 +219,7 @@ function classifyFleetNodeForTeci(nodeOrTask = {}, opts = {}) {
       taskClass: 'frontier-only',
       failClosed: false,
       failClosedReason: null,
-      reason: 'frontier_preset',
+      reason: preset === 'off' ? 'tx_off' : 'frontier_preset',
       requiresLocalPackaging: false,
       score: 0,
     };
@@ -782,9 +799,15 @@ function planQuotaSaverContractSplit(input = {}, opts = {}) {
     }
   }
 
+  const planModelPolicy = String(opts.modelPolicy || input?.modelPolicy || '').trim().toLowerCase() || null;
+  const localOnlyPlan = planModelPolicy === 'local';
   const classifiedNodes = rawNodes.map((node) => {
+    const nodeId = localOnlyPlan && node.id === 'frontier-core' ? 'local-core' : node.id;
+    const nodeDeps = localOnlyPlan
+      ? (node.dependsOn || []).map((d) => (d === 'frontier-core' ? 'local-core' : d))
+      : node.dependsOn;
     const cls = classifyFn({
-      id: node.id,
+      id: nodeId,
       title: node.title,
       objective: node.objective,
       mode: node.mode,
@@ -792,11 +815,35 @@ function planQuotaSaverContractSplit(input = {}, opts = {}) {
       touchedFiles: node.touchedFiles,
       checks: node.checks,
       tags: node.tags,
-      route: node.routeHint,
-    }, classifyOpts);
+      route: localOnlyPlan ? 'local' : node.routeHint,
+      ...(planModelPolicy ? { modelPolicy: planModelPolicy } : {}),
+    }, { ...classifyOpts, ...(planModelPolicy ? { modelPolicy: planModelPolicy } : {}) });
+    if (localOnlyPlan) {
+      return {
+        id: nodeId,
+        title: node.title,
+        objective: node.objective,
+        mode: node.mode,
+        scope: node.scope,
+        touchedFiles: node.touchedFiles,
+        ...(node.targetFile ? { targetFile: node.targetFile } : {}),
+        checks: node.checks,
+        tags: node.tags,
+        dependsOn: nodeDeps,
+        route: 'local',
+        teciKind: null,
+        taskClass: 'local-only',
+        requiresLocalPackaging: false,
+        failClosed: false,
+        failClosedReason: null,
+        reason: 'model_policy_local',
+        score: 0,
+        fallbackToFrontier: false,
+      };
+    }
     const eligible = Boolean(cls?.eligible && teciApiEnabled && effectiveTeciNodes > 0 && !cls?.failClosed);
     return {
-      id: node.id,
+      id: nodeId,
       title: node.title,
       objective: node.objective,
       mode: node.mode,
@@ -805,7 +852,7 @@ function planQuotaSaverContractSplit(input = {}, opts = {}) {
       ...(node.targetFile ? { targetFile: node.targetFile } : {}),
       checks: node.checks,
       tags: node.tags,
-      dependsOn: node.dependsOn,
+      dependsOn: nodeDeps,
       route: eligible ? 'teci' : 'frontier',
       teciKind: eligible ? (node.teciKindHint || cls.kind || cls.offloadKind || 'read-verify') : null,
       taskClass: cls?.taskClass || (eligible ? 'verify-draft' : 'frontier-general'),
@@ -818,25 +865,28 @@ function planQuotaSaverContractSplit(input = {}, opts = {}) {
     };
   });
 
-  const waves = buildWaves(classifiedNodes, effectiveTeciNodes);
+  const waves = buildWaves(classifiedNodes, localOnlyPlan ? 0 : effectiveTeciNodes);
   const teciCount = classifiedNodes.filter((n) => n.route === 'teci').length;
-  const frontierCount = classifiedNodes.length - teciCount;
+  const localCount = classifiedNodes.filter((n) => n.route === 'local').length;
+  const frontierCount = classifiedNodes.length - teciCount - localCount;
   const teciSharePct = classifiedNodes.length > 0 ? Math.round((teciCount / classifiedNodes.length) * 100) : 0;
 
   return {
     schema: 'teharness.fleet.quota_saver_split.v1',
     mode,
     preset,
+    ...(planModelPolicy ? { modelPolicy: planModelPolicy } : {}),
     tesiWorkflow,
-    teciApiEnabled,
-    effectiveTeciNodes,
-    quotaSaverActive,
+    teciApiEnabled: localOnlyPlan ? false : teciApiEnabled,
+    effectiveTeciNodes: localOnlyPlan ? 0 : effectiveTeciNodes,
+    quotaSaverActive: localOnlyPlan ? false : quotaSaverActive,
     nodes: classifiedNodes,
     waves,
     summary: {
       totalNodes: classifiedNodes.length,
       teciNodesCount: teciCount,
       frontierNodesCount: frontierCount,
+      ...(localOnlyPlan ? { localNodesCount: localCount } : {}),
       teciSharePct,
       maxConcurrentTeciNodes: effectiveTeciNodes,
     },

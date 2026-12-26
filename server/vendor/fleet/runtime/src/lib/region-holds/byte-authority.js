@@ -578,8 +578,8 @@ class ByteAuthority {
       if (!snapshot || !snapshot.present) continue;
       const bytes = snapshot.bytes;
       const actual = bytes.subarray(Math.min(row.start_byte, bytes.length), Math.min(row.end_byte, bytes.length));
-      const reason = row.stale_reason || (row.expires_ms <= at ? 'OBSERVATION_EXPIRED'
-        : row.end_byte > bytes.length || hash(actual) !== hash(Buffer.from(row.observed)) ? 'OBSERVED_BYTES_CHANGED' : null);
+      const reason = row.stale_reason
+        || (row.end_byte > bytes.length || hash(actual) !== hash(Buffer.from(row.observed)) ? 'OBSERVED_BYTES_CHANGED' : null);
       if (reason) stale.push({
         resource: row.resource, receiptRef: row.receipt_ref, reason,
         startByte: row.start_byte, endByte: row.end_byte,
@@ -589,8 +589,11 @@ class ByteAuthority {
         currentFileSha256: hash(bytes),
         requiresWholeFileRead: ['UNMEDIATED_CHANGE', 'WHOLE_FILE_WRITE'].includes(reason)
       });
+      // The bytes were just compared under the lock, so an old read of them is as good as a new one. A worker on a slow
+      // model reads for minutes; refusing its write because time passed would make it read again and expire again.
+      else if (row.expires_ms <= at) db.prepare('UPDATE reads SET expires_ms=? WHERE id=?').run(at + CONTENDED_LEASE_MS, row.id);
     }
-    if (stale.length) refuse('BYTE_READ_SET_STALE', 'Files read by this scope changed or their observations expired; read the indicated regions and reconcile the write. An absent dependency needs restoration and a real reread; absence is not an acknowledged byte read.', { repairs: stale });
+    if (stale.length) refuse('BYTE_READ_SET_STALE', 'Files read by this scope changed; read the indicated regions and reconcile the write. An absent dependency needs restoration and a real reread; absence is not an acknowledged byte read.', { repairs: stale });
   }
 
   _selectReceipt(db, binding, resource, receiptRef, start, end) {
@@ -962,7 +965,7 @@ class ByteAuthority {
   }
 
   // Replacing an existing file must not overwrite bytes this scope never saw.
-  // _validateReadSet has already refused any stale, expired or changed row, so
+  // _validateReadSet has already refused any stale or changed row, so
   // every remaining row is current; together they must cover the whole file.
   _assertWholeObservation(db, binding, resource, length) {
     const rows = db.prepare('SELECT start_byte,end_byte,stale_reason,expires_ms FROM reads WHERE scope_id=? AND resource=? ORDER BY start_byte,end_byte')

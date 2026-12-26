@@ -55,89 +55,25 @@ def _lock_ex(lock_file):
         pass
 
 
-FIREFOX_USER_JS_PREFS = (
-    ('datareporting.policy.firstRunURL', '""'),
-    ('browser.aboutwelcome.enabled', 'false'),
-    ('trailhead.firstrun.didSeeAboutWelcome', 'true'),
-    ('browser.startup.homepage_override.mstone', '"ignore"'),
-    ('browser.shell.checkDefaultBrowser', 'false'),
-    ('browser.tabs.warnOnClose', 'false'),
-    # Keep file choosers, URI handoffs, print dialogs, and notifications inside the
-    # private display instead of escaping through host xdg-desktop-portal on Wayland.
-    ('widget.use-xdg-desktop-portal.file-picker', '0'),
-    ('widget.use-xdg-desktop-portal.mime-handler', '0'),
-    ('widget.use-xdg-desktop-portal.open-uri', '0'),
-    ('widget.use-xdg-desktop-portal.settings', '0'),
-    ('widget.use-xdg-desktop-portal.location', '0'),
-    ('widget.use-xdg-desktop-portal.native-messaging', '0'),
-    ('alerts.useSystemBackend', 'false'),
-    ('print.prefer_system_dialog', 'false'),
-)
+def card_browser_env(env):
+    """Environment for the card's Chromium: no desktop portals, no inherited host or accessibility bus.
 
-
-def write_firefox_user_js(profile_path):
-    profile_path = Path(profile_path)
-    user_js = profile_path / 'user.js'
-    current = user_js.read_text(encoding='utf-8', errors='replace') if user_js.exists() else ''
-    missing = [
-        f'user_pref("{name}", {value});\n'
-        for name, value in FIREFOX_USER_JS_PREFS
-        if f'"{name}"' not in current
-    ]
-    if missing or not user_js.exists():
-        prefix = current if (not current or current.endswith('\n')) else current + '\n'
-        user_js.write_text(prefix + ''.join(missing), encoding='utf-8')
-        try:
-            os.chmod(user_js, 0o600)
-        except OSError:
-            pass
-
-
-def is_snap_firefox(firefox_bin=None, snap_bin='/snap/bin/firefox'):
-    snap_path = Path(snap_bin)
-    if not snap_path.exists():
-        return False
-    resolved_bin = firefox_bin or shutil.which('firefox')
-    if not resolved_bin:
-        return True
-    try:
-        real = str(Path(resolved_bin).resolve())
-        if real.startswith('/snap/') or Path(resolved_bin) == snap_path:
-            return True
-    except OSError:
-        pass
-    try:
-        head = Path(resolved_bin).read_bytes()[:4096]
-        if b'/snap/bin/firefox' in head or b'snap run firefox' in head:
-            return True
-    except OSError:
-        pass
-    return False
-
-
-def firefox_browser_env(env, is_chrome, is_snap=None, host_bus_path=None):
+    Computer Cards run only isolated Chromium inside the private display (global D152); the browser
+    stays on dbus-run-session's private bus so dialogs and notifications never reach the host desktop.
+    """
     browser_env = dict(env)
     browser_env['GTK_USE_PORTAL'] = '0'
     browser_env['GIO_USE_PORTALS'] = '0'
     browser_env['GDK_DEBUG'] = 'no-portals'
     for key in ('DBUS_STARTER_ADDRESS', 'DBUS_STARTER_BUS_TYPE', 'AT_SPI_BUS_ADDRESS'):
         browser_env.pop(key, None)
-    if is_chrome:
-        return browser_env
-    use_snap = is_snap_firefox() if is_snap is None else bool(is_snap)
-    # Native Firefox stays on dbus-run-session's isolated private bus (never the host bus).
-    # Confined Snap Firefox needs the user systemd bus to spawn its snap cgroup scope,
-    # while portal env vars + user.js prefs prevent dialogs/notifications escaping to host.
-    if use_snap:
-        bus_path = host_bus_path if host_bus_path is not None else (BASE.parent / 'bus')
-        browser_env['DBUS_SESSION_BUS_ADDRESS'] = 'unix:path=' + str(bus_path)
     return browser_env
 
 
 def xauth_path(session):
     # Snap/AppArmor X11 profiles (<abstractions/X> and snapd's x11 interface) allow
     # `owner /run/user/[0-9]*/xauth_* r`, whereas nested subdirs under /run/user/<uid>/
-    # trigger AppArmor DENIED for confined browsers such as Ubuntu snap Firefox.
+    # trigger AppArmor DENIED for confined (snap) browsers.
     return BASE.parent / ('xauth_teharness_' + session)
 
 
@@ -169,10 +105,136 @@ def wait_for(check, process, timeout=25):
     raise RuntimeError('Timed out waiting for computer')
 
 
-def chromium_profile_for(workspace, url):
-    profile_root = Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share') / 'teharness/sign-in'
-    key = workspace + '\0' + urlsplit(url).netloc
-    return profile_root / hashlib.sha256(key.encode()).hexdigest()
+SHARED_PROFILE_KEY = '\0shared-browser-profile'
+# Not copied when a profile is seeded: caches rebuild themselves, and lock files belong to a running browser.
+PROFILE_COPY_SKIP = {'Cache', 'Code Cache', 'GPUCache', 'GrShaderCache', 'ShaderCache', 'DawnCache',
+                     'DawnGraphiteCache', 'DawnWebGPUCache', 'GraphiteDawnCache', 'Crashpad', 'Crash Reports', 'lockfile'}
+COOKIE_DBS = ('Default/Network/Cookies', 'Default/Cookies')
+PROFILE_DBS = COOKIE_DBS + ('Default/Login Data', 'Default/Web Data', 'Default/History')
+
+
+def sign_in_profile_root():
+    return Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share') / 'teharness/sign-in'
+
+
+def chromium_profile_for(workspace, url=None):
+    """The workspace's one saved browser profile, shared by every site (owner, 2026-12-16). A sign-in made in one card
+    is present in every later card, and sessions and caches stay on disk across cards and restarts. url is accepted
+    for existing callers and does not change the profile."""
+    return sign_in_profile_root() / hashlib.sha256((workspace + SHARED_PROFILE_KEY).encode()).hexdigest()
+
+
+def legacy_site_profile(workspace, site_host):
+    """The per-site profile used before 2026-12-17 (workspace + host)."""
+    return sign_in_profile_root() / hashlib.sha256((workspace + '\0' + site_host).encode()).hexdigest()
+
+
+def profile_in_use(profile):
+    """True when a running Chromium holds this profile (its SingletonLock names a live process)."""
+    try:
+        target = os.readlink(Path(profile) / 'SingletonLock')
+    except OSError:
+        return False
+    return _pid_alive(target.rsplit('-', 1)[-1])
+
+
+def _copy_profile(src, dest):
+    """Copy a Chromium profile into a new folder dest, leaving out caches and lock files. Databases are copied with
+    SQLite's online backup when possible, so a copy of a profile that is open is still consistent. src is only read."""
+    import sqlite3
+    src, dest = Path(src), Path(dest)
+    tmp = dest.with_name(dest.name + '.seed-' + secrets.token_hex(4))
+
+    def skip(_directory, names):
+        return {n for n in names if n in PROFILE_COPY_SKIP or n.startswith('Singleton')
+                or n.endswith(('-journal', '-wal', '-shm'))}
+
+    shutil.copytree(src, tmp, ignore=skip, symlinks=True)
+    for rel in PROFILE_DBS:
+        source_db, copy_db = src / rel, tmp / rel
+        if not source_db.is_file():
+            continue
+        backup = copy_db.with_name(copy_db.name + '.backup')
+        try:
+            with sqlite3.connect('file:' + str(source_db) + '?mode=ro', uri=True, timeout=2) as a, \
+                    sqlite3.connect(str(backup)) as b:
+                a.backup(b)
+            os.replace(backup, copy_db)
+        except sqlite3.Error:
+            backup.unlink(missing_ok=True)  # the plain file copy made by copytree stays in place
+    os.chmod(tmp, 0o700)
+    os.replace(tmp, dest)
+
+
+def ensure_browser_profile(profile, workspace):
+    """Create a card's browser profile on first use and return it. The shared workspace profile starts as a copy of
+    the workspace's Google profile from before 2026-12-17; a card that has to run beside a card holding the shared
+    profile starts as a copy of the shared profile, so it is signed in too. Sources are only read; nothing is moved or
+    removed."""
+    profile = Path(profile)
+    if profile.exists():
+        return profile
+    shared = chromium_profile_for(workspace)
+    source = shared if profile != shared and shared.is_dir() else legacy_site_profile(workspace, 'accounts.google.com')
+    profile.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if source.is_dir() and source != profile:
+        try:
+            _copy_profile(source, profile)
+        except (OSError, shutil.Error):
+            pass
+    profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return profile
+
+
+def merge_cookies_back(profile, workspace):
+    """After a card ran on its own copy of the shared profile, carry its newer cookies into the shared profile, so a
+    sign-in made there is kept. Skipped while either profile is open in a browser. Returns the rows written."""
+    import sqlite3
+    profile, shared = Path(profile), chromium_profile_for(workspace)
+    if (profile == shared or not profile.name.startswith(shared.name + '-') or not shared.is_dir()
+            or profile_in_use(shared) or profile_in_use(profile)):
+        return 0
+    written = 0
+    for rel in COOKIE_DBS:
+        card_db, shared_db = profile / rel, shared / rel
+        if not (card_db.is_file() and shared_db.is_file()):
+            continue
+        with sqlite3.connect(str(shared_db), timeout=2) as db:
+            db.execute('ATTACH DATABASE ? AS card', (str(card_db),))
+            cols = [r[1] for r in db.execute('PRAGMA main.table_info(cookies)')]
+            if not cols or cols != [r[1] for r in db.execute('PRAGMA card.table_info(cookies)')]:
+                continue
+            stamp = 'last_update_utc' if 'last_update_utc' in cols else 'creation_utc'
+            keys = [c for c in ('host_key', 'top_frame_site_key', 'name', 'path') if c in cols]
+            same = ' AND '.join(f'm."{k}" = c."{k}"' for k in keys)
+            names = ', '.join(f'"{c}"' for c in cols)
+            picked = ', '.join(f'c."{c}"' for c in cols)
+            cur = db.execute(f'INSERT OR REPLACE INTO main.cookies ({names}) SELECT {picked} FROM card.cookies c '
+                             f'WHERE NOT EXISTS (SELECT 1 FROM main.cookies m WHERE {same} AND m."{stamp}" >= c."{stamp}")')
+            written += max(cur.rowcount, 0)
+            db.commit()
+    return written
+
+
+def profile_held_by_live_card(workspace, profile, except_hosts=()):
+    """True when an open managed card of this workspace runs on profile, other than cards for except_hosts."""
+    want = Path(profile).resolve()
+    for candidate in BASE.glob('[0-9a-f]' * 32):
+        try:
+            if (candidate / 'closed').exists() or (candidate / 'browser-exited').exists():
+                continue
+            old = json.loads((candidate / 'request.json').read_text())
+            if old.get('workspace') != workspace or not (old.get('assisted') or old.get('form')):
+                continue
+            if old.get('backend') == 'microvm':  # MicroVM cards use the saved browser VM, not a host profile
+                continue
+            if urlsplit(old['url']).netloc in except_hosts:
+                continue
+            if Path(old.get('chromeProfileDir') or chromium_profile_for(workspace, old['url'])).resolve() == want:
+                return True
+        except (OSError, ValueError, KeyError):
+            continue
+    return False
 
 
 def close_session(session):
@@ -198,28 +260,42 @@ def close_session(session):
                 except OSError:
                     pass
         pid_file = runtime / 'pid'
+        req_backend = 'host-isolated'
+        try:
+            req_backend = json.loads((runtime / 'request.json').read_text()).get('backend') or 'host-isolated'
+        except Exception:
+            pass
         if pid_file.is_file():
             try:
-                pgid = int(pid_file.read_text().strip())
-                try:
-                    os.killpg(pgid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                target_pid = int(pid_file.read_text().strip())
+                for killer in (lambda s: os.killpg(target_pid, s), lambda s: os.kill(target_pid, s)):
+                    try:
+                        killer(signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
                 deadline = time.monotonic() + 3
                 while time.monotonic() < deadline:
                     try:
-                        os.killpg(pgid, 0)
+                        os.kill(target_pid, 0)
                         time.sleep(.05)
                     except ProcessLookupError:
                         break
-                try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                for killer in (lambda s: os.killpg(target_pid, s), lambda s: os.kill(target_pid, s)):
+                    try:
+                        killer(signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
             except (OSError, ValueError):
                 pass
             pid_file.unlink(missing_ok=True)
-        elif (runtime / 'rfb').is_socket() and (BASE.parent / 'bus').is_socket():
+        if req_backend == 'microvm':
+            if (BASE.parent / 'bus').is_socket() and shutil.which('systemctl'):
+                unit = 'teharness-computer-' + session
+                manager = dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(BASE.parent/'bus'))
+                subprocess.run(['systemctl', '--user', 'stop', unit], capture_output=True, env=manager)
+            for stale_name in ('rfb', 'ready', 'form.sock', 'form.pid'):
+                (runtime / stale_name).unlink(missing_ok=True)
+        elif not pid_file.is_file() and (runtime / 'rfb').is_socket() and (BASE.parent / 'bus').is_socket():
             unit = 'teharness-computer-' + session
             manager = dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(BASE.parent/'bus'))
             stopped = subprocess.run(['systemctl', '--user', 'stop', unit], capture_output=True, env=manager)
@@ -230,7 +306,7 @@ def close_session(session):
                 if not (runtime / 'browser-exited').exists() or inactive not in ('inactive', 'failed', 'unknown'):
                     stopped.check_returncode()
         xauth_path(session).unlink(missing_ok=True)
-        for base_dir in (Path.home()/'snap/firefox/common/teharness-browser', Path.home()/'.local/share/teharness/browser-profile'):
+        for base_dir in (Path.home()/'.local/share/teharness/browser-profile',):
             staged = base_dir / ('card-' + session)
             if staged.is_dir():
                 shutil.rmtree(staged, ignore_errors=True)
@@ -245,7 +321,7 @@ def start(session, url, profile, assisted=False, profile_dir=None, form=False, c
             twin = str(installed)
     if not twin:
         raise RuntimeError('Install tigervnc-standalone-server or set TEHARNESS_XVNC')
-    for binary in ('xfwm4', 'xfce4-panel', 'xfsettingsd', 'xauth', 'firefox', 'xdpyinfo', 'xprop', 'wmctrl', 'xhost', 'xsetroot', 'socat'):
+    for binary in ('xfwm4', 'xfce4-panel', 'xfsettingsd', 'xauth', 'xdpyinfo', 'xprop', 'wmctrl', 'xhost', 'xsetroot', 'socat'):
         if not shutil.which(binary):
             raise RuntimeError('Missing executable ' + binary)
     auth = xauth_path(session)
@@ -284,60 +360,43 @@ def _start_with_auth(session, runtime, twin, auth, url, profile, assisted, profi
                          '-rfbunixpath',str(runtime/'rfb'),'-rfbunixmode','0600',
                          '-SecurityTypes','None','-geometry','1440x900','-depth','24','-desktop','TEHarness Computer')
         wait_for(lambda:xread('xdpyinfo').returncode == 0,xserver)
+    helper_procs = [xserver]
     config = runtime/'config/xfce4/xfconf/xfce-perchannel-xml'
     shutil.copytree(HERE/'theme', config, dirs_exist_ok=True)
-    launch('xfsettingsd','--no-daemon')
+    helper_procs.append(launch('xfsettingsd','--no-daemon'))
     wm = launch('xfwm4','--compositor=off')
+    helper_procs.append(wm)
     wait_for(lambda:b'window id #' in xread('xprop','-root','_NET_SUPPORTING_WM_CHECK').stdout,wm)
-    launch('xfce4-panel')
+    helper_procs.append(launch('xfce4-panel'))
     xread('xsetroot','-solid','#142230')
 
-    is_chrome = assisted or form
+    # All Computer Card sessions use isolated Chromium inside the private Xvfb display.
+    is_chrome = True
     staged_profile = None
-    if is_chrome:
-        workspace = os.environ.get('TEHARNESS_WORKSPACE_ID', 'local')
-        browser_profile = Path(chrome_profile_dir) if chrome_profile_dir else chromium_profile_for(workspace, url)
-        browser_profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+    workspace = os.environ.get('TEHARNESS_WORKSPACE_ID', 'local')
+    if chrome_profile_dir:
+        browser_profile = Path(chrome_profile_dir)
     elif profile_dir:
         src = Path(profile_dir)
-        cookies = src / 'cookies.sqlite'
-        if not src.is_dir() or not cookies.is_file():
+        if not src.is_dir():
             raise RuntimeError('Exported browser profile is unavailable')
-        base_dir = Path.home()/'snap/firefox/common/teharness-browser' if Path('/snap/bin/firefox').exists() else Path.home()/'.local/share/teharness/browser-profile'
-        stage = base_dir / ('card-' + session)
-        stage.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(stage, 0o700)
-        shutil.copy2(cookies, stage / 'cookies.sqlite')
-        os.chmod(stage / 'cookies.sqlite', 0o600)
-        write_firefox_user_js(stage)
-        staged_profile = stage
-        selection = ['-profile', str(stage)]
-    elif profile:
-        selection = ['-P',profile]
+        browser_profile = chromium_profile_for(workspace, url)
     else:
-        # A persistent normal browser profile survives the lifetime of the display.
-        path = Path.home()/'snap/firefox/common/teharness-browser' if Path('/snap/bin/firefox').exists() else Path.home()/'.local/share/teharness/browser-profile'
-        path = path / hashlib.sha256(os.environ.get('TEHARNESS_WORKSPACE_ID', 'local').encode()).hexdigest()[:20]
-        path.mkdir(parents=True,exist_ok=True,mode=0o700)
-        write_firefox_user_js(path)
-        selection = ['-profile',str(path)]
-    # Confined Firefox can connect as its own Unix peer without exporting the X cookie.
+        browser_profile = chromium_profile_for(workspace, url)
+    ensure_browser_profile(browser_profile, workspace)
     local_user = pwd.getpwuid(os.getuid()).pw_name if (pwd is not None and hasattr(os, 'getuid')) else (os.environ.get('USER') or os.environ.get('USERNAME') or 'user')
     subprocess.run(['xhost','+SI:localuser:'+local_user],env=env,check=True,stdout=subprocess.DEVNULL)
-    browser_env = firefox_browser_env(env, is_chrome=is_chrome)
+    browser_env = card_browser_env(env)
     sock_name = 'form.sock' if form else 'sign-in.sock'
     pid_name = 'form.pid' if form else 'sign-in.pid'
-    if is_chrome:
-        node = os.environ.get('TEHARNESS_COMPUTER_NODE') or shutil.which('node')
-        if not node:
-            raise RuntimeError('Node is required for the managed browser')
-        script_name = 'form-card.mjs' if form else 'sign-in-card.mjs'
-        command = [node, str(HERE/script_name), str(runtime), str(browser_profile)]
-    else:
-        command = ['firefox','--no-remote',*selection,'-url',url]
+    node = os.environ.get('TEHARNESS_COMPUTER_NODE') or shutil.which('node')
+    if not node:
+        raise RuntimeError('Node is required for the managed browser')
+    script_name = 'form-card.mjs' if form else 'sign-in-card.mjs'
+    command = [node, str(HERE/script_name), str(runtime), str(browser_profile)]
     try:
         browser = subprocess.Popen(command, env=browser_env, stdin=subprocess.DEVNULL)
-        # A profile-in-use dialog is not a prepared Firefox page.
+        # A profile-in-use dialog is not a prepared browser page.
         win_id = None
         def mapped():
             nonlocal win_id
@@ -345,9 +404,8 @@ def _start_with_auth(session, runtime, twin, auth, url, profile, assisted, profi
                 col=row.split(None,4)
                 if len(col) != 5:
                     continue
-                is_page = ((runtime/sock_name).is_socket() if is_chrome
-                           else 'Mozilla Firefox' in col[4] and 'Close Firefox' not in col[4])
-                if is_page and (not is_chrome or ((runtime/pid_name).is_file() and col[2] == (runtime/pid_name).read_text().strip())):
+                is_page = (runtime/sock_name).is_socket()
+                if is_page and ((runtime/pid_name).is_file() and col[2] == (runtime/pid_name).read_text().strip()):
                     win_id = col[0]
                     return True
             return False
@@ -355,15 +413,49 @@ def _start_with_auth(session, runtime, twin, auth, url, profile, assisted, profi
         if win_id:
             xread('wmctrl','-i','-r',win_id,'-b','add,maximized_vert,maximized_horz')
         (runtime/'ready').write_text(display+'\n')
-        browser.wait()
+        try:
+            max_life = int(os.environ.get('TEHARNESS_COMPUTER_MAX_LIFETIME_SEC', '21600'))
+        except ValueError:
+            max_life = 21600
+        if max_life > 0:
+            try:
+                browser.wait(timeout=max_life)
+            except subprocess.TimeoutExpired:
+                for sname in ('form.sock', 'sign-in.sock'):
+                    if (runtime / sname).is_socket():
+                        try:
+                            with socket.socket(socket.AF_UNIX) as conn:
+                                conn.settimeout(3)
+                                conn.connect(str(runtime / sname))
+                                conn.sendall(b'{"action":"close"}\n')
+                                conn.recv(256)
+                        except OSError:
+                            pass
+                _terminate_proc(browser, grace=3.0)
+        else:
+            browser.wait()
         if is_chrome:
             (runtime/'closed').touch(mode=0o600)
     finally:
+        _terminate_proc(browser, grace=2.0)
+        for proc in reversed(helper_procs):
+            _terminate_proc(proc, grace=1.5)
+        if is_chrome:
+            try:
+                merge_cookies_back(browser_profile, workspace)
+            except Exception:
+                pass
+        for stale_sock in ('rfb', 'sign-in.sock', 'form.sock'):
+            (runtime / stale_sock).unlink(missing_ok=True)
         if staged_profile:
             shutil.rmtree(staged_profile, ignore_errors=True)
 
 
 def prepare(url, profile, profile_dir=None, form=False, from_card=None, backend='host-isolated', state_dir=None):
+    try:
+        prune_stale_sessions()
+    except Exception:
+        pass
     parsed = urlsplit(url)
     if (parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None
             or parsed.password is not None or any(ord(char) < 32 for char in url)):
@@ -383,6 +475,61 @@ def prepare(url, profile, profile_dir=None, form=False, from_card=None, backend=
                 raise ValueError('Source computer card belongs to another workspace')
             if not (src_req.get('assisted') or src_req.get('form')):
                 raise ValueError('Source computer card does not have a managed browser profile')
+            # When inheriting a live host-isolated sign-in card, promote its running
+            # Chromium session one-way from sign-in.sock to form.sock in place so
+            # session-only cookies (e.g. CAS/SAML SSO tickets) survive without restart
+            # or exporting cookies outside Chromium.
+            if (backend == 'host-isolated' and src_req.get('assisted') is True
+                    and (src_req.get('backend') or 'host-isolated') == 'host-isolated'
+                    and not (src_dir / 'closed').exists()
+                    and not (src_dir / 'browser-exited').exists()
+                    and (src_dir / 'ready').exists()
+                    and (src_dir / 'rfb').is_socket()
+                    and (src_dir / 'sign-in.sock').is_socket()):
+                with (BASE / 'assisted-cards.lock').open('a') as lock:
+                    _lock_ex(lock)
+                    promote_file = src_dir / 'promote-form.json'
+                    promoted_ok = False
+                    try:
+                        fd = os.open(promote_file, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+                        with os.fdopen(fd, 'w', encoding='utf-8') as pf:
+                            json.dump({'url': url}, pf)
+                        with socket.socket(socket.AF_UNIX) as sock:
+                            sock.settimeout(25)
+                            sock.connect(str(src_dir / 'sign-in.sock'))
+                            sock.sendall(b'{"action":"promote_form"}\n')
+                            chunks = []
+                            while True:
+                                chunk = sock.recv(4096)
+                                if not chunk:
+                                    break
+                                chunks.append(chunk)
+                                if b'\n' in chunk:
+                                    break
+                        reply = json.loads(b''.join(chunks).decode('utf-8', errors='replace').strip() or '{}')
+                        if reply.get('state') == 'promoted':
+                            until = time.monotonic() + 5
+                            while time.monotonic() < until and not (src_dir / 'form.sock').is_socket():
+                                time.sleep(0.05)
+                            if (src_dir / 'form.sock').is_socket():
+                                updated = dict(src_req)
+                                updated['url'] = url
+                                updated['form'] = True
+                                updated['assisted'] = False
+                                updated['promotedFromSignIn'] = True
+                                tmp_req = src_dir / 'request.json.tmp'
+                                fd_req = os.open(tmp_req, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+                                with os.fdopen(fd_req, 'w', encoding='utf-8') as rf:
+                                    json.dump(updated, rf)
+                                os.replace(tmp_req, src_req_path)
+                                promoted_ok = True
+                    except (OSError, ValueError, KeyError):
+                        promoted_ok = False
+                    finally:
+                        promote_file.unlink(missing_ok=True)
+                    if promoted_ok:
+                        print('[TEHarness computer: ' + from_card + ']')
+                        return
             chrome_profile_dir = src_req.get('chromeProfileDir') or str(chromium_profile_for(workspace, src_req['url']))
             if not (src_dir / 'closed').exists():
                 close_session(from_card)
@@ -393,8 +540,11 @@ def prepare(url, profile, profile_dir=None, form=False, from_card=None, backend=
             chrome_profile_dir = str(resolved)
         else:
             chrome_profile_dir = str(chromium_profile_for(workspace, url))
-        # Release any active managed Chromium card sharing this persistent profile so
+        # Release any active managed Chromium card for the same site sharing this persistent profile so
         # cookies flush cleanly and Chromium does not collide on its profile lock.
+        close_hosts = {parsed.netloc}
+        if from_card:
+            close_hosts.add(urlsplit(src_req['url']).netloc)
         with (BASE / 'assisted-cards.lock').open('a') as lock:
             _lock_ex(lock)
             for candidate in BASE.glob('[0-9a-f]' * 32):
@@ -405,11 +555,14 @@ def prepare(url, profile, profile_dir=None, form=False, from_card=None, backend=
                     if old.get('workspace') != workspace or not (old.get('assisted') or old.get('form')):
                         continue
                     old_prof = old.get('chromeProfileDir') or str(chromium_profile_for(workspace, old['url']))
-                    if old_prof == chrome_profile_dir:
+                    if old_prof == chrome_profile_dir and urlsplit(old['url']).netloc in close_hosts:
                         close_session(candidate.name)
                 except (OSError, ValueError, KeyError):
                     continue
             session = secrets.token_hex(16)
+            if backend != 'microvm' and chrome_profile_dir == str(chromium_profile_for(workspace)) and (
+                    profile_held_by_live_card(workspace, chrome_profile_dir) or profile_in_use(chrome_profile_dir)):
+                chrome_profile_dir = chrome_profile_dir + '-' + session
             runtime = BASE / session
             runtime.mkdir(mode=0o700)
             request = {
@@ -431,7 +584,7 @@ def prepare(url, profile, profile_dir=None, form=False, from_card=None, backend=
     if profile_dir:
         resolved = Path(profile_dir).resolve(strict=True)
         if not resolved.is_dir() or not (resolved / 'cookies.sqlite').is_file():
-            raise ValueError('Provide an exported Firefox profile directory containing cookies.sqlite')
+            raise ValueError('Provide an exported browser profile directory containing cookies.sqlite')
         profile_dir = str(resolved)
         profile = None
     config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config') / 'teharness'
@@ -486,12 +639,124 @@ def prepare(url, profile, profile_dir=None, form=False, from_card=None, backend=
         if assisted:
             request['assisted'] = True
             profile = chromium_profile_for(workspace, url)
-            if profile.resolve() in form_profiles:
+            if backend != 'microvm' and (profile.resolve() in form_profiles or profile_held_by_live_card(workspace, profile)
+                    or profile_in_use(profile)):
                 request['chromeProfileDir'] = str(profile.with_name(profile.name + '-' + session))
         with (runtime / 'request.json').open('x') as out:
             json.dump(request, out)
         print('[TEHarness computer: ' + session + ']')
 
+
+
+def _pid_alive(pid_val):
+    try:
+        p = int(pid_val)
+        if p <= 1:
+            return False
+        os.kill(p, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _terminate_proc(proc, grace=2.0):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+        proc.terminate()
+    except OSError:
+        return
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.05)
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except OSError:
+        pass
+
+
+def _socket_connectable(sock_path, timeout=0.2):
+    if not sock_path.is_socket():
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(timeout)
+            probe.connect(str(sock_path))
+        return True
+    except OSError:
+        return False
+
+
+def prune_stale_sessions(max_age_sec=86400, now=None):
+    """Remove dead/closed card runtime directories older than max_age_sec.
+    Active sessions (live socket or live pid) and recent directories are never touched.
+    """
+    if not BASE.is_dir():
+        return 0
+    ts_now = time.time() if now is None else float(now)
+    removed = 0
+    for candidate in BASE.glob('[0-9a-f]' * 32):
+        try:
+            if not candidate.is_dir():
+                continue
+            age = ts_now - candidate.stat().st_mtime
+            if age < max_age_sec:
+                continue
+            alive = False
+            for sname in ('rfb', 'form.sock', 'sign-in.sock'):
+                if _socket_connectable(candidate / sname, timeout=0.15):
+                    alive = True
+                    break
+            if not alive and (candidate / 'pid').is_file():
+                try:
+                    if _pid_alive(int((candidate / 'pid').read_text().strip())):
+                        alive = True
+                except (OSError, ValueError):
+                    pass
+            if alive:
+                continue
+            shutil.rmtree(candidate, ignore_errors=True)
+            xauth_path(candidate.name).unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _is_microvm_alive(runtime):
+    if (runtime / 'closed').exists() or not (runtime / 'ready').exists() or not (runtime / 'rfb').is_socket():
+        return False
+    runner_pid = 0
+    qemu_pid = 0
+    try:
+        if (runtime / 'pid').is_file():
+            runner_pid = int((runtime / 'pid').read_text().strip())
+    except Exception:
+        runner_pid = 0
+    try:
+        req = json.loads((runtime / 'request.json').read_text())
+        qemu_pid = int((req.get('microvm') or {}).get('qemuPid') or 0)
+    except Exception:
+        qemu_pid = 0
+    if runner_pid > 1 and qemu_pid > 1 and _pid_alive(runner_pid) and _pid_alive(qemu_pid):
+        return True
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.6)
+            probe.connect(str(runtime / 'rfb'))
+            banner = probe.recv(12)
+            return banner.startswith(b'RFB ')
+    except OSError:
+        return False
 
 
 def ensure_open(session, assisted_only=False, form_only=False):
@@ -505,29 +770,38 @@ def ensure_open(session, assisted_only=False, form_only=False):
         raise ValueError('This computer was not prepared for form completion')
     with (runtime / 'launch.lock').open('a') as lock:
         _lock_ex(lock)
+        if (runtime / 'closed').exists():
+            raise ValueError('This computer has closed')
+        request = json.loads((runtime / 'request.json').read_text())
+        if request.get('backend') == 'microvm':
+            if _is_microvm_alive(runtime):
+                return runtime
+            node = os.environ.get('TEHARNESS_COMPUTER_NODE') or shutil.which('node')
+            if not node:
+                for cand in ('/usr/local/bin/node', '/usr/bin/node'):
+                    if os.access(cand, os.X_OK):
+                        node = cand
+                        break
+            if not node:
+                raise RuntimeError('Node.js is required to launch a MicroVM Computer card.')
+            microvm_script = HERE.parent.parent / 'server' / 'lib' / 'computer-card-microvm.mjs'
+            st_dir = request.get('stateDir') or os.environ.get('TEHARNESS_STATE_DIR') or ''
+            child_env = dict(os.environ, TEHARNESS_WORKSPACE_ID=request['workspace'], XDG_RUNTIME_DIR=str(BASE.parent))
+            if st_dir:
+                child_env['TEHARNESS_STATE_DIR'] = st_dir
+            res = subprocess.run(
+                [node, str(microvm_script), 'ensure-open', session, str(BASE), st_dir],
+                capture_output=True, text=True, env=child_env, timeout=65
+            )
+            if res.returncode != 0 or not (runtime / 'ready').exists():
+                detail = (res.stderr or res.stdout or '').strip()
+                raise RuntimeError(detail or 'MicroVM Computer card could not open.')
+            if (runtime / 'closed').exists():
+                raise ValueError('This computer has closed')
+            return runtime
         if not (runtime / 'rfb').is_socket() or not (runtime / 'ready').exists():
             if (runtime / 'closed').exists() or (runtime / 'ready').exists():
                 raise ValueError('This computer has closed')
-            request = json.loads((runtime / 'request.json').read_text())
-            if request.get('backend') == 'microvm':
-                node = os.environ.get('TEHARNESS_COMPUTER_NODE') or shutil.which('node')
-                if not node:
-                    raise RuntimeError('Node.js is required to launch a MicroVM Computer card.')
-                microvm_script = HERE.parent.parent / 'server' / 'lib' / 'computer-card-microvm.mjs'
-                st_dir = request.get('stateDir') or os.environ.get('TEHARNESS_STATE_DIR') or ''
-                child_env = dict(os.environ, TEHARNESS_WORKSPACE_ID=request['workspace'], XDG_RUNTIME_DIR=str(BASE.parent))
-                if st_dir:
-                    child_env['TEHARNESS_STATE_DIR'] = st_dir
-                res = subprocess.run(
-                    [node, str(microvm_script), 'ensure-open', session, str(BASE), st_dir],
-                    capture_output=True, text=True, env=child_env, timeout=65
-                )
-                if res.returncode != 0 or not (runtime / 'ready').exists():
-                    detail = (res.stderr or res.stdout or '').strip()
-                    raise RuntimeError(detail or 'MicroVM Computer card could not open.')
-                if (runtime / 'closed').exists():
-                    raise ValueError('This computer has closed')
-                return runtime
             has_user_bus = (BASE.parent / 'bus').is_socket() and bool(shutil.which('systemd-run'))
             if has_user_bus:
                 unit = 'teharness-computer-' + session
@@ -549,7 +823,7 @@ def ensure_open(session, assisted_only=False, form_only=False):
                     state = subprocess.run(['systemctl', '--user', 'is-active', unit], capture_output=True, text=True, env=manager)
                     if time.monotonic() >= until or state.stdout.strip() not in ('active', 'activating'):
                         subprocess.run(['systemctl', '--user', 'stop', unit], capture_output=True, env=manager)
-                        browser_label = 'Chromium' if (request.get('assisted') or request.get('form')) else 'Firefox'
+                        browser_label = 'Chromium'
                         raise RuntimeError(browser_label + ' could not open. Check the host display tools and browser profile.')
                     time.sleep(.2)
             else:
@@ -576,7 +850,7 @@ def ensure_open(session, assisted_only=False, form_only=False):
                             os.killpg(proc.pid, signal.SIGTERM)
                         except ProcessLookupError:
                             pass
-                        browser_label = 'Chromium' if (request.get('assisted') or request.get('form')) else 'Firefox'
+                        browser_label = 'Chromium'
                         raise RuntimeError(browser_label + ' could not open. Check the host display tools and browser profile.')
                     time.sleep(.2)
         if (runtime / 'closed').exists():

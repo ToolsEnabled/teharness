@@ -149,22 +149,71 @@ export function createGuestDeviceAdapter({
   };
 }
 
+const IGNORED_MCP_PIPE_CODES = new Set([
+  'EPIPE',
+  'ERR_STREAM_DESTROYED',
+  'ERR_STREAM_WRITE_AFTER_END',
+  'ECONNRESET',
+]);
+
 export function serveGuestMcp(adapter, input = process.stdin, output = process.stdout) {
-  let pending = Buffer.alloc(0), work = Promise.resolve();
-  const send = (id, value) => output.write(JSON.stringify({jsonrpc: '2.0', id, result: value}) + '\n');
+  let pending = Buffer.alloc(0), work = Promise.resolve(), outputClosed = false, frames = null;
+  const stopInput = () => {
+    outputClosed = true;
+    pending = Buffer.alloc(0);
+    if (frames) {
+      try { input.unpipe(frames); } catch {}
+    }
+    try { input.destroy(); } catch {}
+  };
+  if (output && typeof output.on === 'function') {
+    const onOutputError = (err) => {
+      stopInput();
+      if (IGNORED_MCP_PIPE_CODES.has(err?.code)) return;
+      const listeners = typeof output.listeners === 'function' ? output.listeners('error') : [];
+      const hasExternal = listeners.some((fn) => !fn?.__teharnessPipeGuard);
+      const guards = listeners.filter((fn) => fn?.__teharnessPipeGuard);
+      if (!hasExternal && (guards.length === 0 || guards[guards.length - 1] === onOutputError)) {
+        throw err;
+      }
+    };
+    onOutputError.__teharnessPipeGuard = true;
+    output.on('error', onOutputError);
+  }
+  const writeOut = (line) => {
+    if (outputClosed || !output || output.destroyed || output.writableEnded || output.writable === false) {
+      stopInput();
+      return;
+    }
+    try {
+      output.write(line);
+    } catch (err) {
+      stopInput();
+      if (!IGNORED_MCP_PIPE_CODES.has(err?.code)) throw err;
+    }
+  };
+  const send = (id, value) => writeOut(JSON.stringify({jsonrpc: '2.0', id, result: value}) + '\n');
   async function handle(raw) {
+    if (outputClosed || !output || output.destroyed || output.writableEnded || output.writable === false) {
+      stopInput();
+      return;
+    }
     let message;
-    try { message = JSON.parse(raw); } catch { output.write(JSON.stringify({jsonrpc: '2.0', id: null, error: {code: -32700, message: 'Invalid JSON'}}) + '\n'); return; }
+    try { message = JSON.parse(raw); } catch { writeOut(JSON.stringify({jsonrpc: '2.0', id: null, error: {code: -32700, message: 'Invalid JSON'}}) + '\n'); return; }
     if (!message || message.id === undefined) return;
     const {id, method, params = {}} = message;
     if (method === 'initialize') return send(id, {protocolVersion: '2024-11-05', capabilities: {tools: {}}, serverInfo: {name: 'tesi-connected-computer', version: '2.0.0'}});
     if (method === 'ping') return send(id, {});
     if (method === 'tools/list') return send(id, {tools: adapter.tools});
     if (method === 'tools/call' && typeof params.name === 'string') return send(id, await adapter.call(params.name, params.arguments));
-    output.write(JSON.stringify({jsonrpc: '2.0', id, error: {code: -32601, message: 'Method not available'}}) + '\n');
+    writeOut(JSON.stringify({jsonrpc: '2.0', id, error: {code: -32601, message: 'Method not available'}}) + '\n');
   }
-  const frames = new Writable({
+  frames = new Writable({
     write(chunk, _encoding, done) {
+      if (outputClosed) {
+        stopInput();
+        return done();
+      }
       pending = Buffer.concat([pending, chunk]);
       const lines = [];
       for (;;) {
@@ -175,11 +224,16 @@ export function serveGuestMcp(adapter, input = process.stdin, output = process.s
         pending = pending.subarray(newline + 1);
       }
       if (pending.length > MAX_INPUT) return done(Error('request_size'));
-      work = work.then(async () => { for (const line of lines) await handle(line); });
+      work = work.then(async () => {
+        for (const line of lines) {
+          if (outputClosed) break;
+          await handle(line);
+        }
+      });
       work.then(() => done(), done);
     },
   });
-  frames.on('error', () => { input.unpipe(frames); input.destroy(); });
+  frames.on('error', () => { stopInput(); });
   input.pipe(frames);
   return () => work;
 }

@@ -6,6 +6,7 @@
 // existing loopback worker command with the turn's own run token, so the hub applies the same placement checks as
 // any Connect worker (designated workstations of the lead's workspace only; viewer-only computers refused)
 // and records each step in the lead's history. The token dies with the turn.
+import crypto from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createInterface } from 'node:readline';
 
@@ -14,8 +15,15 @@ import {
 } from '../server/lib/worker-delegation.mjs';
 import { REACH_ROSTER_ENV, resolveReachTarget, runCommandObjective } from '../server/lib/workstation-reach.mjs';
 
-const WAIT_MS = Number(process.env.TEHARNESS_REACH_WAIT_MS) > 0 ? Number(process.env.TEHARNESS_REACH_WAIT_MS) : 50_000;
+const WAIT_MS = Number(process.env.TEHARNESS_REACH_WAIT_MS) > 0 ? Number(process.env.TEHARNESS_REACH_WAIT_MS) : 90_000;
+const START_TIMEOUT_MS = Number(process.env.TEHARNESS_REACH_START_TIMEOUT_MS) > 0
+  ? Number(process.env.TEHARNESS_REACH_START_TIMEOUT_MS)
+  : 90_000;
+const POLL_TIMEOUT_MS = Number(process.env.TEHARNESS_REACH_POLL_TIMEOUT_MS) > 0
+  ? Number(process.env.TEHARNESS_REACH_POLL_TIMEOUT_MS)
+  : 30_000;
 const OUTPUT_LIMIT = 24_000;
+const IDEMPOTENCY_HEADER = 'x-teharness-idempotency-key';
 
 const hub = normalizeWorkerHubUrl(process.env.TEHARNESS_HUB_URL);
 const leadId = process.env.TEHARNESS_LEAD_ID || '';
@@ -26,6 +34,8 @@ try {
   if (Array.isArray(parsed)) roster = parsed.filter((row) => row && typeof row.id === 'string' && typeof row.name === 'string');
 } catch {}
 
+import { formatDirectExecOutput } from '../server/lib/workstation-exec.mjs';
+
 const TOOLS = [
   {
     name: 'workstations_list',
@@ -34,10 +44,15 @@ const TOOLS = [
   },
   {
     name: 'workstation_run',
-    description: 'Run one shell command in another workstation\'s work folder (Windows: cmd; Linux/macOS: POSIX shell) and return its exit code and output. Use the hub computer for the hub\'s npm configuration, files or browser.',
+    description: 'Run one shell command directly in another workstation\'s work folder in 0 LLM tokens (no AI worker spawned; Windows: cmd; Linux/macOS: POSIX shell) and return its exact exit code, stdout, and stderr. Use workstation_task only when you need a full AI agent.',
     inputSchema: {
       type: 'object',
-      properties: { computer: { type: 'string', description: 'Workstation name or id from workstations_list' }, command: { type: 'string' } },
+      properties: {
+        computer: { type: 'string', description: 'Workstation name or id from workstations_list' },
+        command: { type: 'string', description: 'Exact shell command to execute directly' },
+        cwd: { type: 'string', description: 'Optional working directory on the target workstation (inside its workspace folder)' },
+        timeoutSec: { type: 'number', description: 'Optional command timeout in seconds (1-300, default 120)' },
+      },
       required: ['computer', 'command'], additionalProperties: false,
     },
   },
@@ -66,21 +81,34 @@ function rosterText() {
   return roster.map((row) => `- ${row.name} (id ${row.id}; ${row.platform || 'unknown OS'}; folder ${row.folder || 'not set'}; ${row.online ? 'online' : (row.status || 'offline')}${row.hub ? '; hub computer' : ''})`).join('\n');
 }
 
-async function request(suffix, body, timeoutMs = 20_000) {
+async function request(suffix, body, timeoutMs = body ? START_TIMEOUT_MS : POLL_TIMEOUT_MS) {
   if (!hub || !RESOURCE_ID.test(leadId) || !RUN_TOKEN_PATTERN.test(token)) {
     throw new Error('This lead turn has no reach token (the turn ended or the hub did not attach reach).');
   }
-  let response;
-  try {
-    response = await fetch(`${hub}/api/leads/${leadId}/worker-command${suffix}`, {
-      method: body ? 'POST' : 'GET',
-      redirect: 'error',
-      headers: { [RUN_TOKEN_HEADER]: token, ...(body ? { 'content-type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch {
-    throw new Error('Could not reach the TEHarness hub worker command.');
+  const idempotencyKey = body ? `reach_${crypto.randomBytes(12).toString('hex')}` : null;
+  const retryDelays = [0, 350, 900, 1800];
+  let response = null;
+  for (let attempt = 0; attempt < retryDelays.length; attempt += 1) {
+    if (retryDelays[attempt] > 0) await delay(retryDelays[attempt]);
+    try {
+      response = await fetch(`${hub}/api/leads/${leadId}/worker-command${suffix}`, {
+        method: body ? 'POST' : 'GET',
+        redirect: 'error',
+        headers: {
+          [RUN_TOKEN_HEADER]: token,
+          'x-teharness-reach': '1',
+          ...(idempotencyKey ? { [IDEMPOTENCY_HEADER]: idempotencyKey } : {}),
+          ...(body ? { 'content-type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      break;
+    } catch {
+      if (attempt === retryDelays.length - 1) {
+        throw new Error('Could not reach the TEHarness hub worker command.');
+      }
+    }
   }
   const data = await response.json().catch(() => ({}));
   if (!response.ok || data.ok !== true) throw new Error(data.message || data.error || `Hub refused the step (HTTP ${response.status}).`);
@@ -121,13 +149,46 @@ async function startStep(computerRef, task, provider) {
   return waitFor(id, target.name);
 }
 
+async function runDirectExec(computerRef, command, { folder, timeoutSec } = {}) {
+  if (!hub || !RESOURCE_ID.test(leadId) || !RUN_TOKEN_PATTERN.test(token)) {
+    throw new Error('This lead turn has no reach token (the turn ended or the hub did not attach reach).');
+  }
+  const target = resolveReachTarget(computerRef, roster);
+  if (!target) {
+    throw new Error(`"${computerRef}" is not a designated workstation of this workspace. Designated workstations:\n${rosterText()}`);
+  }
+  const reqTimeoutSec = Number.isFinite(Number(timeoutSec)) ? Math.min(300, Math.max(1, Math.round(Number(timeoutSec)))) : 120;
+  const payload = {
+    computerId: target.id,
+    command,
+    ...(typeof folder === 'string' && folder.trim() ? { folder: folder.trim() } : {}),
+    timeoutSec: reqTimeoutSec,
+  };
+  let response;
+  try {
+    response = await fetch(`${hub}/api/leads/${leadId}/workstation-exec`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: { [RUN_TOKEN_HEADER]: token, 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout((reqTimeoutSec + 15) * 1000),
+    });
+  } catch {
+    throw new Error('Could not reach the TEHarness hub direct exec endpoint.');
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.ok !== true) {
+    throw new Error(data.message || data.error || `Hub refused direct exec (HTTP ${response.status}).`);
+  }
+  return { ok: true, text: formatDirectExecOutput(data.exec) };
+}
+
 async function callTool(name, args = {}) {
   if (name === 'workstations_list') return { ok: true, text: rosterText() };
   if (name === 'workstation_run') {
-    const target = resolveReachTarget(args.computer, roster);
     const command = String(args.command || '').trim();
     if (!command) throw new Error('command is required.');
-    return startStep(args.computer, runCommandObjective({ command, folder: target?.folder, platform: target?.platform }), 'auto');
+    return runDirectExec(args.computer, command, { folder: args.cwd, timeoutSec: args.timeoutSec });
   }
   if (name === 'workstation_task') {
     const task = String(args.task || '').trim();
@@ -146,12 +207,16 @@ function send(message) {
 }
 
 const rl = createInterface({ input: process.stdin });
+let inFlight = 0;
+let stdinClosed = false;
+const maybeExit = () => { if (stdinClosed && inFlight === 0) process.exit(0); };
 rl.on('line', async (line) => {
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
   if (!msg || typeof msg !== 'object') return;
   const { id, method, params } = msg;
   if (id === undefined || id === null) return;
+  inFlight += 1;
   try {
     if (method === 'initialize') {
       send({ jsonrpc: '2.0', id, result: {
@@ -177,6 +242,9 @@ rl.on('line', async (line) => {
     }
   } catch (err) {
     send({ jsonrpc: '2.0', id, error: { code: -32603, message: String(err?.message || err) } });
+  } finally {
+    inFlight -= 1;
+    maybeExit();
   }
 });
-rl.on('close', () => process.exit(0));
+rl.on('close', () => { stdinClosed = true; maybeExit(); });

@@ -76,13 +76,17 @@ export function createResourceGuard({ measure, getMaxClis, getLoadPerCore = () =
     return { ok: true };
   }
 
-  function check(scope, { allowUnmeasured = false } = {}) {
+  // skipLoad skips only the CPU-usage and load-average gates (used for a turn that already held a slot before a hub
+  // restart, and for a lead turn starved past the Doctor stall threshold). Memory and slot limits still apply.
+  function check(scope, { allowUnmeasured = false, skipLoad = false } = {}) {
     const { computerId } = scope;
     const name = displayName(computerId);
     const result = (code, label) => ({ ok: false, code, message: `Waiting for ${label} on ${name}` });
     const r = measure(computerId);
-    const cpu = checkCpu(scope, r ?? null);
-    if (!cpu.ok) return cpu;
+    if (!skipLoad) {
+      const cpu = checkCpu(scope, r ?? null);
+      if (!cpu.ok) return cpu;
+    }
     if (!r) {
       if (!allowUnmeasured) return result('resources_unverified', 'resource readings');
     } else {
@@ -91,7 +95,7 @@ export function createResourceGuard({ measure, getMaxClis, getLoadPerCore = () =
         return result('memory', 'memory');
       }
       const loadLimit = getLoadPerCore(scope) * r.cores;
-      if (r.load1m >= loadLimit) {
+      if (!skipLoad && r.load1m >= loadLimit) {
         return { ok: false, code: 'load', message: `Waiting for system load on ${name} to fall below ${round(loadLimit, 2)} (1-minute average: ${round(r.load1m, 2)})` };
       }
     }
@@ -111,9 +115,11 @@ export function createResourceGuard({ measure, getMaxClis, getLoadPerCore = () =
     return [...active.values()].filter(slot => launchScopeMatches(scope, slot)).length;
   }
 
-  function admit({ computerId, workspaceId, kind, allowUnmeasured = false }) {
-    const result = check({ computerId, workspaceId }, { allowUnmeasured });
-    if (!result.ok) return result;
+  function admit({ computerId, workspaceId, kind, allowUnmeasured = false, force = false, skipLoad = false }) {
+    if (!force) {
+      const result = check({ computerId, workspaceId }, { allowUnmeasured, skipLoad });
+      if (!result.ok) return result;
+    }
     const slot = { computerId, workspaceId, kind };
     active.set(slot, slot);
     return {

@@ -1,9 +1,16 @@
-// Observe only the disposable hub's normal GUI request paths and coarse browser family.
+// Observe only the disposable hub's normal window request paths, the coarse browser family, and the TUI the hub starts for it.
 const { subscribe } = require('node:diagnostics_channel');
 const { appendFileSync } = require('node:fs');
 const { basename } = require('node:path');
-const paths = new Set(['/', '/app.js', '/api/state', '/api/events']);
+const paths = new Set(['/', '/window.js', '/vt-screen.mjs']);
 const receipts = new Set();
+let newest = null;
+
+function receipt(browser, path) {
+  if (!process.env.TEHARNESS_BROWSER_RECEIPT || !browser || receipts.has(browser + path)) return;
+  receipts.add(browser + path);
+  appendFileSync(process.env.TEHARNESS_BROWSER_RECEIPT, JSON.stringify({ browser, path }) + '\n');
+}
 
 if (process.env.TEHARNESS_LAUNCH_RECEIPT) {
   subscribe('child_process', ({ process: child }) => {
@@ -29,7 +36,10 @@ subscribe('http.server.request.start', ({ request }) => {
   if (request.method !== 'GET' || !paths.has(path) || !agent.startsWith('Mozilla/')) return;
   const browser = agent.includes('Edg/') ? 'Edge' : agent.includes('Chrome/') ? 'Chromium'
     : agent.includes('Firefox/') ? 'Firefox' : agent.includes('Safari/') ? 'Safari' : null;
-  if (!browser || receipts.has(browser + path)) return;
-  receipts.add(browser + path);
-  appendFileSync(process.env.TEHARNESS_BROWSER_RECEIPT, JSON.stringify({ browser, path }) + '\n');
+  receipt(newest = browser, path);
+});
+
+// The page's connection for its window makes the hub start one TUI. The page is the only browser on this hub.
+subscribe('child_process', ({ process: child }) => {
+  child.once('spawn', () => { if (child.spawnargs.some(arg => arg.endsWith('/window-terminal.mjs'))) receipt(newest, 'the TUI'); });
 });

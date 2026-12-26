@@ -164,7 +164,16 @@ function atCapacity(agents) {
  * localComputerId is a candidate and last-resort fallback ONLY when it is
  * permitted by allowedComputerIds (or when allowedComputerIds is not set).
  */
-function choosePlacementCore({ computers, localComputerId, demand, nowMs = Date.now(), excluded = [], allowedComputerIds = null } = {}, enforceCompatiblePlatforms = true, attachedFindings = null) {
+const LINUX_RUNTIME_MODES = Object.freeze(new Set(['native', 'wsl2', 'vz']));
+
+function rowHasLinuxRuntime(row) {
+  if (!plain(row)) return false;
+  if (row.linuxRuntimeReady === true) return true;
+  const rawMode = row.linuxRuntime ?? row.capabilities?.linuxRuntime ?? row.resources?.capabilities?.linuxRuntime ?? '';
+  return LINUX_RUNTIME_MODES.has(String(rawMode || '').trim().toLowerCase());
+}
+
+function choosePlacementCore({ computers, localComputerId, demand, nowMs = Date.now(), excluded = [], allowedComputerIds = null, localityPenalties = null } = {}, enforceCompatiblePlatforms = true, attachedFindings = null) {
   const skip = new Map();
   const rows = Array.isArray(computers) ? computers : [];
   const exclude = new Set(Array.isArray(excluded) ? excluded : []);
@@ -175,10 +184,12 @@ function choosePlacementCore({ computers, localComputerId, demand, nowMs = Date.
   const compatiblePlatformsList = enforceCompatiblePlatforms && plain(demand) && Array.isArray(demand.compatiblePlatforms) ? demand.compatiblePlatforms : null;
   const compatiblePlatforms = compatiblePlatformsList !== null ? new Set(compatiblePlatformsList) : null;
   const rowPlatformOf = row => osAwareCheck.inferPlatformFromComputer(row);
+  const rowById = new Map();
   const readings = [];
   for (const row of rows) {
     const id = plain(row) && typeof row.computerId === 'string' && row.computerId ? row.computerId : null;
     if (id === null) continue;
+    rowById.set(id, row);
     if (effectiveAllowed !== null && !effectiveAllowed.has(id) && !(typeof row.connectedPairId === 'string' && effectiveAllowed.has(row.connectedPairId))) { skip.set(id, 'OUTSIDE_WORKSPACE'); continue; }
     if (exclude.has(id)) { skip.set(id, 'EXCLUDED_BY_CALLER'); continue; } // PROTECTION:excluded
     if (row.enrolled === false) { skip.set(id, 'NOT_ENROLLED'); continue; } // PROTECTION:enrolled
@@ -187,7 +198,8 @@ function choosePlacementCore({ computers, localComputerId, demand, nowMs = Date.
     if (row.qualified === false) { skip.set(id, typeof row.refusal === 'string' && row.refusal ? row.refusal : 'NOT_QUALIFIED'); continue; } // PROTECTION:qualified
     if (compatiblePlatforms !== null) {
       const rowPlatform = rowPlatformOf(row);
-      if (rowPlatform !== null && !compatiblePlatforms.has(rowPlatform)) { skip.set(id, 'PLATFORM_INCOMPATIBLE'); continue; }
+      const linuxVmSatisfies = compatiblePlatforms.has('linux') && rowHasLinuxRuntime(row);
+      if (rowPlatform !== null && !compatiblePlatforms.has(rowPlatform) && !linuxVmSatisfies) { skip.set(id, 'PLATFORM_INCOMPATIBLE'); continue; }
     }
     readings.push(readingFromFleetResources(id, row.resources, nowMs));
   }
@@ -202,18 +214,52 @@ function choosePlacementCore({ computers, localComputerId, demand, nowMs = Date.
   const candidates = open.length ? open : eligible;
   const spilledFrom = eligible.filter(a => !candidates.includes(a)).map(a => a.endpointId);
   for (const id of spilledFrom) skip.set(id, 'AT_CAPACITY');
-  const ranked = [...candidates].sort(heavy ? compareCapacity : compare);
+  const rawPenalties = plain(localityPenalties) ? localityPenalties : null;
+  const penaltyOf = (id) => {
+    if (!rawPenalties || !id) return 0;
+    const raw = rawPenalties[id];
+    if (!finite(raw) || raw <= 0) return 0;
+    return Math.min(200, Math.round(raw * 100) / 100);
+  };
+  const hasLocalityPenalties = rawPenalties !== null && candidates.some(c => penaltyOf(c.endpointId) > 0);
+  const effectiveIdleOf = (a) => Math.round((a.idleProcessors - (penaltyOf(a.endpointId) / 100) * Math.max(1, a.logicalProcessors)) * 100) / 100;
+  const compareLocality = (a, b) => {
+    const aScore = a.cpuBusyPercent + penaltyOf(a.endpointId);
+    const bScore = b.cpuBusyPercent + penaltyOf(b.endpointId);
+    if (aScore !== bScore) return aScore - bScore;
+    if (a.physicalAvailableBytes !== b.physicalAvailableBytes) return b.physicalAvailableBytes - a.physicalAvailableBytes;
+    return byteCompare(a.endpointId, b.endpointId);
+  };
+  const compareCapacityLocality = (a, b) => {
+    const aEff = effectiveIdleOf(a);
+    const bEff = effectiveIdleOf(b);
+    if (aEff !== bEff) return bEff - aEff;
+    if (a.physicalAvailableBytes !== b.physicalAvailableBytes) return b.physicalAvailableBytes - a.physicalAvailableBytes;
+    const aScore = a.cpuBusyPercent + penaltyOf(a.endpointId);
+    const bScore = b.cpuBusyPercent + penaltyOf(b.endpointId);
+    if (aScore !== bScore) return aScore - bScore;
+    return byteCompare(a.endpointId, b.endpointId);
+  };
+  const baseRanked = [...candidates].sort(heavy ? compareCapacity : compare);
+  const ranked = hasLocalityPenalties
+    ? [...candidates].sort(heavy ? compareCapacityLocality : compareLocality)
+    : baseRanked;
   const considered = rows
     .map(row => plain(row) && typeof row.computerId === 'string' ? row.computerId : null)
     .filter(Boolean)
     .map(id => {
       const a = assessments.find(row => row.endpointId === id);
-      const agents = rows.find(row => plain(row) && row.computerId === id)?.agents;
+      const rowObj = rowById.get(id);
+      const agents = rowObj?.agents;
+      const pen = penaltyOf(id);
+      const hasLinuxVm = rowHasLinuxRuntime(rowObj);
       return Object.freeze({ computerId: id, eligible: Boolean(a && a.eligible),
         ...(plain(agents) && Number.isSafeInteger(agents.running) && Number.isSafeInteger(agents.capacity)
           ? { agentsRunning: agents.running, agentsCapacity: agents.capacity, atCapacity: full.has(id) } : {}),
         ...(a && a.eligible ? { cpuBusyPercent: a.cpuBusyPercent, idleProcessors: a.idleProcessors,
           physicalAvailableBytes: a.physicalAvailableBytes } : {}),
+        ...(pen > 0 ? { localityPenalty: pen } : {}),
+        ...(hasLinuxVm ? { linuxRuntimeReady: true } : {}),
         ...(skip.has(id) ? { reason: skip.get(id) } : {}) });
     });
   const record = (computerId, code, detail) => Object.freeze({ computerId, code, reason: detail,
@@ -229,7 +275,8 @@ function choosePlacementCore({ computers, localComputerId, demand, nowMs = Date.
     const localRow = rows.find(row => plain(row) && row.computerId === localComputerId);
     const localWorkersAllowed = !localRow || localRow.allowWorkers !== false;
     const localPlatform = localRow ? rowPlatformOf(localRow) : null;
-    const localPlatformCompatible = compatiblePlatforms === null || localPlatform === null || compatiblePlatforms.has(localPlatform);
+    const localPlatformCompatible = compatiblePlatforms === null || localPlatform === null || compatiblePlatforms.has(localPlatform)
+      || (compatiblePlatforms.has('linux') && rowHasLinuxRuntime(localRow));
     if (localAllowed && localWorkersAllowed && localPlatformCompatible && typeof localComputerId === 'string' && localComputerId && !exclude.has(localComputerId)) // PROTECTION:local-fallback
       return record(localComputerId, 'FALLBACK_LOCAL',
         localRow ? `No computer met the measured requirement (${skip.get(localComputerId) || 'NO_ELIGIBLE_READING'}); this computer runs the work.`
@@ -241,9 +288,12 @@ function choosePlacementCore({ computers, localComputerId, demand, nowMs = Date.
     return record(null, 'NO_PLACEMENT', 'No computer met the measured requirement and no local computer was supplied.');
   }
   const [win, next] = ranked;
+  const localityShifted = hasLocalityPenalties && baseRanked[0] && baseRanked[0].endpointId !== win.endpointId;
   let code = 'ONLY_ELIGIBLE_COMPUTER';
   if (next) {
-    if (heavy) {
+    if (localityShifted) {
+      code = 'LOCALITY_AFFINITY_PREFERRED';
+    } else if (heavy) {
       code = win.idleProcessors !== next.idleProcessors ? 'MOST_IDLE_PROCESSORS'
         : win.physicalAvailableBytes !== next.physicalAvailableBytes ? 'CAPACITY_TIE_MORE_PHYSICAL_AVAILABLE'
           : win.cpuBusyPercent !== next.cpuBusyPercent ? 'CAPACITY_TIE_LOWEST_CPU_BUSY_PERCENT'
@@ -254,10 +304,13 @@ function choosePlacementCore({ computers, localComputerId, demand, nowMs = Date.
           : 'CPU_AND_MEMORY_TIE_COMPUTER_ID_BYTE_ORDER';
     }
   }
-  const detail = heavy
+  const baseDetail = heavy
     ? `${demand.heavyReason === 'RESOURCE_CLASS' ? 'CPU-heavy work' : demand.heavyReason === 'FREE_ROOM' ? 'Work spread across computers' : `Effort ${demand.productEffort}`} chose the strongest idle computer: `
       + `${win.idleProcessors} idle of ${win.logicalProcessors} processors, ${win.physicalAvailableBytes} bytes free.`
     : `Ordinary work chose the least busy computer: ${win.cpuBusyPercent}% busy, ${win.physicalAvailableBytes} bytes free.`;
+  const detail = localityShifted
+    ? `${baseDetail} Preferred for repo/OS locality (penalized remote peer by +${penaltyOf(baseRanked[0].endpointId)}).`
+    : baseDetail;
   // A computerId is the identity a machine reports for itself, not a name a person chose; the registry stores no
   // display name on purpose (fleet-computer-registry.js). Every other placement message names no computer either,
   // so this one counts them instead. The ids stay in the record's own fields (computerId, spilledFrom and
@@ -276,7 +329,7 @@ function choosePlacement(opts = {}) {
       const rawPlat = chosen?.platform || chosen?.os || chosen?.resources?.host?.platform || '';
       const norm = String(rawPlat).trim().toLowerCase();
       const plat = norm.startsWith('win') ? 'win32' : (norm === 'macos' || norm === 'mac' || norm === 'darwin' ? 'darwin' : (norm ? 'linux' : null));
-      return Boolean(plat && demand.compatiblePlatforms.includes(plat));
+      return Boolean((plat && demand.compatiblePlatforms.includes(plat)) || (demand.compatiblePlatforms.includes('linux') && rowHasLinuxRuntime(chosen)));
     })();
   const firstAtCapacity = first.computerId !== null && Array.isArray(first.considered)
     && first.considered.find(c => c.computerId === first.computerId)?.atCapacity === true;

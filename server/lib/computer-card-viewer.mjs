@@ -30,12 +30,16 @@ const BRIDGE_ID_RE = /^[a-f0-9]{32}$/;
 
 const MAX_TICKETS = 64;
 const MAX_SESSIONS = 32;
-const MAX_BRIDGES = 8;
+const MAX_BRIDGES = 16;
 const DEFAULT_TICKET_TTL_MS = 90_000;
 const SESSION_IDLE_MS = 30 * 60_000;
-const BRIDGE_IDLE_MS = 90_000;
+const ACTIVITY_PERSIST_INTERVAL_MS = 60_000;
+const BRIDGE_IDLE_MS = 5 * 60_000;
 const MAX_BRIDGE_WRITE_BYTES = 256 * 1024;
-const MAX_BRIDGE_BUFFER_BYTES = 2 * 1024 * 1024;
+const MAX_BRIDGE_IO_RETURN_BYTES = 512 * 1024;
+const BRIDGE_HIGH_WATER_BYTES = 2 * 1024 * 1024;
+const BRIDGE_LOW_WATER_BYTES = 512 * 1024;
+const MAX_BRIDGE_HARD_CAP_BYTES = 16 * 1024 * 1024;
 
 const FIXED_ASSETS = Object.freeze({
   '/': 'frame.html',
@@ -116,6 +120,8 @@ export function readCardRequestMeta(cardId, { env = process.env } = {}) {
 
 export function createComputerCardViewer({
   rootDir,
+  stateDir = null,
+  accessPath = (file) => file,
   env = process.env,
   spawnImpl = spawn,
   cardExists = null,
@@ -127,6 +133,7 @@ export function createComputerCardViewer({
   const resolvedPython = pythonBin || env?.TEHARNESS_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
   const wsMod = require(path.join(computerDir, 'ws', 'index.js'));
   const wss = new wsMod.WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
+  const sessionsFile = typeof stateDir === 'string' && stateDir ? path.join(stateDir, 'computer-viewer-sessions.json') : null;
 
   const tickets = new Map();  // openToken -> ticket
   const sessions = new Map(); // mountId -> session
@@ -138,6 +145,89 @@ export function createComputerCardViewer({
     if (typeof cardExists === 'function') return Boolean(cardExists(cardId));
     return defaultCardExists(cardId, env);
   };
+
+  function persistSessions() {
+    if (!sessionsFile) return;
+    let tmp = null;
+    try {
+      const rows = [];
+      for (const s of sessions.values()) {
+        rows.push({
+          cardId: s.cardId,
+          mountId: s.mountId,
+          cookiePair: s.cookiePair,
+          workspaceId: s.workspaceId ?? null,
+          createdAt: s.createdAt,
+          lastActiveAt: s.lastActiveAt,
+        });
+      }
+      // The state-folder guard refuses (throws) when the folder was moved or replaced: nothing is written then.
+      const target = accessPath(sessionsFile);
+      tmp = `${target}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+      fs.writeFileSync(tmp, JSON.stringify({ sessions: rows }) + '\n', { mode: 0o600, flag: 'wx' });
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, target);
+      tmp = null;
+      try { fs.chmodSync(target, 0o600); } catch {}
+      for (const s of sessions.values()) {
+        s.lastPersistedAt = s.lastActiveAt;
+      }
+    } catch {
+      if (tmp) {
+        try {
+          const st = fs.lstatSync(tmp);
+          if (st.isFile() || st.isSymbolicLink()) fs.unlinkSync(tmp);
+        } catch {}
+      }
+    }
+  }
+
+  function touchSession(session) {
+    const now = Date.now();
+    session.lastActiveAt = now;
+    if (now - (session.lastPersistedAt || 0) >= ACTIVITY_PERSIST_INTERVAL_MS) {
+      persistSessions();
+    }
+  }
+
+  if (sessionsFile) {
+    try {
+      const source = accessPath(sessionsFile);
+      if (fs.existsSync(source) && fs.statSync(source).isFile()) {
+        const parsed = JSON.parse(fs.readFileSync(source, 'utf8'));
+        const now = Date.now();
+        for (const row of Array.isArray(parsed?.sessions) ? parsed.sessions : []) {
+          if (!row || !CARD_ID_RE.test(String(row.cardId || '')) || !/^[a-f0-9]{48}$/.test(String(row.mountId || ''))) continue;
+          if (typeof row.cookiePair !== 'string' || !/^teharness_comp_[a-f0-9]{16}=[a-f0-9]{64}$/.test(row.cookiePair)) continue;
+          const lastActiveAt = typeof row.lastActiveAt === 'number'
+            ? row.lastActiveAt
+            : (typeof row.lastActiveAt === 'string' && row.lastActiveAt.trim() !== '' ? Number(row.lastActiveAt) : NaN);
+          if (!Number.isFinite(lastActiveAt) || lastActiveAt <= 0 || lastActiveAt > now || now - lastActiveAt > SESSION_IDLE_MS) continue;
+          if (!isCardAvailable(row.cardId)) continue;
+          if (sessions.size >= MAX_SESSIONS) break;
+          const rawCreatedAt = typeof row.createdAt === 'number'
+            ? row.createdAt
+            : (typeof row.createdAt === 'string' && row.createdAt.trim() !== '' ? Number(row.createdAt) : NaN);
+          const createdAt = Number.isFinite(rawCreatedAt) && rawCreatedAt > 0 && rawCreatedAt <= lastActiveAt
+            ? rawCreatedAt
+            : lastActiveAt;
+          sessions.set(row.mountId, {
+            cardId: row.cardId,
+            mountId: row.mountId,
+            cookiePair: row.cookiePair,
+            workspaceId: row.workspaceId ?? null,
+            createdAt,
+            lastActiveAt,
+            lastPersistedAt: lastActiveAt,
+            sockets: new Set(),
+            children: new Set(),
+          });
+        }
+      }
+    } catch {
+      // Ignore corrupt or unreadable viewer session cache.
+    }
+  }
 
   const spawnCardStream = (cardId) => {
     if (typeof streamSpawner === 'function') {
@@ -156,11 +246,14 @@ export function createComputerCardViewer({
     for (const [token, ticket] of tickets) {
       if (ticket.expiresAt <= now) tickets.delete(token);
     }
+    let removedSession = false;
     for (const [mountId, session] of sessions) {
       if (session.sockets.size === 0 && now - session.lastActiveAt > SESSION_IDLE_MS) {
         sessions.delete(mountId);
+        removedSession = true;
       }
     }
+    if (removedSession) persistSessions();
     for (const [bridgeId, bridge] of bridges) {
       if (now - bridge.lastActiveAt > BRIDGE_IDLE_MS) {
         closeBridge(bridgeId);
@@ -209,10 +302,25 @@ export function createComputerCardViewer({
     };
   }
 
+  function getUsableSession(req, mountId) {
+    if (closed) return null;
+    pruneStale();
+    const session = sessions.get(mountId);
+    if (!session || !hasCookiePair(req, session.cookiePair)) return null;
+    if (Date.now() - session.lastActiveAt > SESSION_IDLE_MS) return null;
+    if (!isCardAvailable(session.cardId)) return null;
+    return session;
+  }
+
   function handleHttp(req, res, pathname) {
     const openMatch = OPEN_TOKEN_RE.exec(pathname);
     if (openMatch) {
       setViewerHeaders(res);
+      if (closed) {
+        res.writeHead(403);
+        res.end();
+        return true;
+      }
       if (req.method !== 'GET') {
         res.writeHead(405);
         res.end();
@@ -251,9 +359,11 @@ export function createComputerCardViewer({
         workspaceId: ticket.workspaceId,
         createdAt: now,
         lastActiveAt: now,
+        lastPersistedAt: now,
         sockets: new Set(),
         children: new Set(),
       });
+      persistSessions();
       const mount = `/computer/v/${ticket.mountId}`;
       res.setHeader('Set-Cookie', `${ticket.cookiePair}; Path=${mount}/; HttpOnly; SameSite=Strict`);
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -266,13 +376,12 @@ export function createComputerCardViewer({
     setViewerHeaders(res);
     const mountId = viewMatch[1];
     const subRoute = viewMatch[2];
-    const session = sessions.get(mountId);
-    if (!session || !hasCookiePair(req, session.cookiePair)) {
+    const session = getUsableSession(req, mountId);
+    if (!session) {
       res.writeHead(403);
       res.end();
       return true;
     }
-    session.lastActiveAt = Date.now();
 
     if (req.method === 'POST' && subRoute === '/ready') {
       const expectedOrigin = `http://${req.headers.host}`;
@@ -281,6 +390,7 @@ export function createComputerCardViewer({
         res.end();
         return true;
       }
+      touchSession(session);
       res.writeHead(204);
       res.end();
       return true;
@@ -291,6 +401,8 @@ export function createComputerCardViewer({
       res.end();
       return true;
     }
+
+    touchSession(session);
 
     const relAsset = Object.hasOwn(FIXED_ASSETS, subRoute)
       ? FIXED_ASSETS[subRoute]
@@ -336,32 +448,51 @@ export function createComputerCardViewer({
       || req.headers['x-forwarded-host'] || req.headers['x-forwarded-proto']);
     const expectedOrigin = `http://${req.headers.host}`;
     const mountId = match[1];
-    const session = sessions.get(mountId);
+    const session = getUsableSession(req, mountId);
     if (!isLoopbackAddress(remoteAddr) || forwarded || !req.headers.host
         || req.headers.origin !== expectedOrigin
-        || !session || !hasCookiePair(req, session.cookiePair)
-        || !isCardAvailable(session.cardId)) {
+        || !session) {
       try { socket.destroy(); } catch {}
       return true;
     }
 
     wss.handleUpgrade(req, socket, head, (client) => {
-      session.lastActiveAt = Date.now();
+      touchSession(session);
       session.sockets.add(client);
       let child = null;
       let stream = null;
       let tornDown = false;
+      const pingTimer = setInterval(() => {
+        if (tornDown) return;
+        if (!isCardAvailable(session.cardId)) {
+          teardown();
+          return;
+        }
+        touchSession(session);
+        try {
+          if (client.readyState === 1) client.ping();
+        } catch {}
+      }, 25_000);
+      pingTimer.unref?.();
       const teardown = () => {
         if (tornDown) return;
         tornDown = true;
+        clearInterval(pingTimer);
         session.sockets.delete(client);
-        session.lastActiveAt = Date.now();
+        if (!closed && sessions.has(session.mountId) && isCardAvailable(session.cardId)) {
+          touchSession(session);
+        }
         if (child) {
           session.children.delete(child);
           try { child.kill(); } catch {}
         }
         try { client.terminate(); } catch {}
       };
+      client.on('message', () => {
+        if (!tornDown && !closed && isCardAvailable(session.cardId)) {
+          touchSession(session);
+        }
+      });
       try {
         stream = wsMod.createWebSocketStream(client);
         child = spawnCardStream(session.cardId);
@@ -413,6 +544,11 @@ export function createComputerCardViewer({
       child,
       chunks: [],
       bufferedBytes: 0,
+      stdoutPaused: false,
+      readSeq: 0,
+      lastSentSeq: 0,
+      lastSentBuf: null,
+      lastWriteSeq: 0,
       waiters: new Set(),
       ended: false,
       lastActiveAt: Date.now(),
@@ -423,14 +559,18 @@ export function createComputerCardViewer({
     };
     child.stdout?.on('data', (chunk) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      if (bridge.bufferedBytes + buf.length > MAX_BRIDGE_BUFFER_BYTES) {
-        while (bridge.chunks.length && bridge.bufferedBytes + buf.length > MAX_BRIDGE_BUFFER_BYTES) {
-          const dropped = bridge.chunks.shift();
-          bridge.bufferedBytes -= dropped.length;
-        }
+      if (bridge.bufferedBytes + buf.length > MAX_BRIDGE_HARD_CAP_BYTES) {
+        bridge.ended = true;
+        try { child.kill(); } catch {}
+        wakeAll();
+        return;
       }
       bridge.chunks.push(buf);
       bridge.bufferedBytes += buf.length;
+      if (!bridge.stdoutPaused && bridge.bufferedBytes >= BRIDGE_HIGH_WATER_BYTES) {
+        bridge.stdoutPaused = true;
+        try { child.stdout.pause(); } catch {}
+      }
       bridge.lastActiveAt = Date.now();
       wakeAll();
     });
@@ -440,12 +580,37 @@ export function createComputerCardViewer({
     };
     child.once('error', onEnd);
     child.once('exit', onEnd);
+    child.stdout?.once('end', onEnd);
     child.stdin?.on('error', onEnd);
     bridges.set(bridgeId, bridge);
     return { ok: true, bridgeId, cardId: id };
   }
 
-  async function ioBridge(bridgeId, { writeB64 = '', waitMs = 1500 } = {}) {
+  function drainBridgeSlice(bridge, maxBytes) {
+    if (!bridge.chunks.length) return Buffer.alloc(0);
+    const picked = [];
+    let total = 0;
+    while (bridge.chunks.length && total < maxBytes) {
+      const head = bridge.chunks[0];
+      const room = maxBytes - total;
+      if (head.length <= room) {
+        picked.push(bridge.chunks.shift());
+        total += head.length;
+      } else {
+        picked.push(head.subarray(0, room));
+        bridge.chunks[0] = head.subarray(room);
+        total += room;
+      }
+    }
+    bridge.bufferedBytes = Math.max(0, bridge.bufferedBytes - total);
+    if (bridge.stdoutPaused && bridge.bufferedBytes <= BRIDGE_LOW_WATER_BYTES && !bridge.ended) {
+      bridge.stdoutPaused = false;
+      try { bridge.child?.stdout?.resume(); } catch {}
+    }
+    return picked.length === 1 ? picked[0] : Buffer.concat(picked, total);
+  }
+
+  async function ioBridge(bridgeId, { writeB64 = '', writeSeq = null, ackSeq = null, waitMs = 1500 } = {}) {
     pruneStale();
     if (!BRIDGE_ID_RE.test(String(bridgeId || ''))) {
       return { ok: false, status: 400, error: 'invalid_bridge_id', message: 'Invalid bridge ID.' };
@@ -456,14 +621,30 @@ export function createComputerCardViewer({
     }
     bridge.lastActiveAt = Date.now();
     if (typeof writeB64 === 'string' && writeB64.length > 0) {
-      const buf = Buffer.from(writeB64, 'base64');
-      if (buf.length > MAX_BRIDGE_WRITE_BYTES) {
-        return { ok: false, status: 413, error: 'chunk_too_large', message: 'Bridge write chunk too large.' };
-      }
-      if (!bridge.ended && bridge.child?.stdin?.writable) {
-        try { bridge.child.stdin.write(buf); } catch { bridge.ended = true; }
+      const hasSeq = Number.isInteger(writeSeq) && writeSeq > 0;
+      if (!hasSeq || writeSeq > bridge.lastWriteSeq) {
+        const buf = Buffer.from(writeB64, 'base64');
+        if (buf.length > MAX_BRIDGE_WRITE_BYTES) {
+          return { ok: false, status: 413, error: 'chunk_too_large', message: 'Bridge write chunk too large.' };
+        }
+        if (hasSeq) bridge.lastWriteSeq = writeSeq;
+        if (!bridge.ended && bridge.child?.stdin?.writable) {
+          try { bridge.child.stdin.write(buf); } catch { bridge.ended = true; }
+        }
       }
     }
+
+    const useAck = Number.isInteger(ackSeq) && ackSeq >= 0;
+    if (useAck && ackSeq < bridge.lastSentSeq && bridge.lastSentBuf) {
+      const replay = bridge.lastSentBuf;
+      const hasMore = bridge.bufferedBytes > 0;
+      const ended = Boolean(bridge.ended) && !hasMore;
+      return { ok: true, bridgeId, seq: bridge.lastSentSeq, dataB64: replay.toString('base64'), hasMore, ended };
+    }
+    if (useAck && ackSeq >= bridge.lastSentSeq) {
+      bridge.lastSentBuf = null;
+    }
+
     const boundedWait = Math.max(0, Math.min(10_000, Number(waitMs) || 0));
     if (bridge.chunks.length === 0 && !bridge.ended && boundedWait > 0) {
       await new Promise((resolve) => {
@@ -480,13 +661,18 @@ export function createComputerCardViewer({
         bridge.waiters.add(done);
       });
     }
-    const out = bridge.chunks.length ? Buffer.concat(bridge.chunks) : Buffer.alloc(0);
-    bridge.chunks = [];
-    bridge.bufferedBytes = 0;
+    const out = drainBridgeSlice(bridge, MAX_BRIDGE_IO_RETURN_BYTES);
     bridge.lastActiveAt = Date.now();
-    const ended = Boolean(bridge.ended);
-    if (ended) closeBridge(bridgeId);
-    return { ok: true, bridgeId, dataB64: out.toString('base64'), ended };
+    let seq = bridge.lastSentSeq;
+    if (out.length > 0) {
+      seq = ++bridge.readSeq;
+      bridge.lastSentSeq = seq;
+      bridge.lastSentBuf = useAck ? out : null;
+    }
+    const hasMore = bridge.bufferedBytes > 0;
+    const ended = Boolean(bridge.ended) && !hasMore;
+    if (ended && (!useAck || out.length === 0)) closeBridge(bridgeId);
+    return { ok: true, bridgeId, seq, dataB64: out.toString('base64'), hasMore, ended };
   }
 
   function closeBridge(bridgeId) {
@@ -501,6 +687,15 @@ export function createComputerCardViewer({
   }
 
   function closeAll() {
+    if (closed) return;
+    pruneStale();
+    const now = Date.now();
+    for (const session of sessions.values()) {
+      if (session.sockets.size > 0 && isCardAvailable(session.cardId)) {
+        session.lastActiveAt = now;
+      }
+    }
+    persistSessions();
     closed = true;
     tickets.clear();
     for (const session of sessions.values()) {

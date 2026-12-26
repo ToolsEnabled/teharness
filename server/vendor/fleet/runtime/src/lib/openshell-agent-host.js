@@ -272,7 +272,7 @@ function measureSlotBounds({ env = process.env, occupied = 0, folder, workers = 
   } catch {}
   // Unlimited contracts and Auto choices lift saved width/depth settings up to the computer capacity ceiling, governed strictly by live host CPU/RAM/disk capacity.
   const treeWidthLib = require('./fleet-tree-width');
-  const dynamicCeiling = unlimited ? treeWidthLib.CAPACITY_CEILING : SLOT_SETTING_LIMITS.maxChildren;
+  const dynamicCeiling = unlimited ? treeWidthLib.capacityCeilingFrom(env) : SLOT_SETTING_LIMITS.maxChildren;
   const effectiveSetting = unlimited ? dynamicCeiling : saved.maxChildren;
   const effectiveExplicit = unlimited ? false : explicit;
   const effectiveDepth = unlimited ? SLOT_SETTING_LIMITS.maxDepth : saved.maxDepth;
@@ -612,6 +612,10 @@ function createOpenShellAgentHost({
   // A finished contract's idle worker keeps its session but not its slot.
   const finishedIdle = child => document.fleetControl?.tasks?.[child.nodeId]?.status === 'completed'
     && child.turn === 'idle' && !child.queue?.length;
+  // A worker whose turn failed for good and that nothing continues: its conversation is saved, so its session (and
+  // with it its slot) is given back after the same short wait as a finished one. Resume starts it again.
+  const failedIdle = child => child.state === 'failed' && child.turn === 'idle' && Boolean(child.threadId)
+    && child.accountContinuation?.state !== 'waiting';
   // In every mode, a stopped worker and a finished idle one keep their place
   // and history but never count against the tree width.
   const releasedSlot = child => child.state === 'stopped' || finishedIdle(child);
@@ -632,7 +636,7 @@ function createOpenShellAgentHost({
     state.completedIdleSince = null;
   };
   const isCompletedIdleReapable = node => {
-    if (!fleetV2 || closing || !node || !running(node) || !finishedIdle(node)) return false;
+    if (!fleetV2 || closing || !node || !(running(node) && finishedIdle(node) || failedIdle(node))) return false;
     const state = live.get(node.nodeId);
     if (!state || !state.session || state.activeTurnId || state.submission || state.retiringSession || state.pauseRequested) return false;
     if (node.waitingForApproval) return false;
@@ -657,8 +661,10 @@ function createOpenShellAgentHost({
       return await serial(node, async () => {
         if (!isCompletedIdleReapable(node)) return false;
         clearCompletedIdleReap(node);
+        const failed = failedIdle(node);
         node.idleReleased = true;
-        await endSession(node, { state: 'paused', note: 'Completed work idle; session released to free memory.' });
+        await endSession(node, failed ? { state: 'failed', note: 'Failed work idle; session released, conversation kept. Resume continues it.' }
+          : { state: 'paused', note: 'Completed work idle; session released to free memory.' });
         return true;
       });
     } catch {
@@ -689,23 +695,32 @@ function createOpenShellAgentHost({
   }
   async function reapCompletedIdleWorkers({ excludeNodeId = null, force = false } = {}) {
     if (completedWorkerIdleGraceMs < 0) return 0;
-    let reaped = 0;
     const candidates = [...document.nodes].filter(candidate => candidate.nodeId !== excludeNodeId && isCompletedIdleReapable(candidate));
-    for (const candidate of candidates) {
+    // Side by side: a new worker waits for this, and every close takes a moment.
+    const released = await Promise.all(candidates.map(candidate => {
       const state = liveOf(candidate);
       if (!state.completedIdleSince) state.completedIdleSince = Date.now();
       const elapsed = Date.now() - state.completedIdleSince;
-      if (!force && elapsed < completedWorkerIdleGraceMs) continue;
-      if (await releaseCompletedIdleWorker(candidate)) reaped += 1;
-    }
-    return reaped;
+      return !force && elapsed < completedWorkerIdleGraceMs ? false : releaseCompletedIdleWorker(candidate);
+    }));
+    return released.filter(Boolean).length;
   }
   // Measured for each admission; fixed test bounds win.
   const treeHome = typeof nodeFolder === 'function' ? path.dirname(path.dirname(nodeFolder('tree'))) : null;
+  // What one more agent is expected to cost this computer. The standing figure is a whole CLI agent with its servers
+  // (384 MiB). A worker on a GPU connection of this computer is one small program that waits for the GPU: measured
+  // 2026-12-25 at 90 MiB with its supervisor. While every running worker is of that kind it is charged 128 MiB; one
+  // CLI worker among them brings the standing figure back. A figure set by the person always wins.
+  const widthEnv = (workers = document.nodes.filter(occupiesSlot)) => {
+    if (Object.hasOwn(env, 'TOOLSENABLED_WIDTH_WORKER_MEMORY_MB') || !workers.length) return env;
+    const tiers = activeTiers();
+    return workers.every(node => tiers?.[node.tier]?.adapter === 'model-api' && tiers[node.tier].connection?.source === 'local')
+      ? { ...env, TOOLSENABLED_WIDTH_WORKER_MEMORY_MB: '128' } : env;
+  };
   const measureBounds = ({ unlimited = false, maxShip = false } = {}) => {
     if (slotBounds) return { bounds: slotBounds, measured: null };
     const workers = document.nodes.filter(occupiesSlot);
-    return measureSlotBounds({ env, folder: workspaceRoot, occupied: workers.length, workers, document, hubIdentity: treeHome, unlimited,
+    return measureSlotBounds({ env: widthEnv(workers), folder: workspaceRoot, occupied: workers.length, workers, document, hubIdentity: treeHome, unlimited,
       readHeadroom: readComputerHeadroom, ...(maxShip ? { maxShip: true } : {}) });
   };
   const currentBounds = () => measureBounds().bounds;
@@ -748,7 +763,7 @@ function createOpenShellAgentHost({
     const effectiveMaxAgents = hubPolicy
       ? (Number.isSafeInteger(hubPolicy.maxAgents) && hubPolicy.maxAgents >= 1 ? hubPolicy.maxAgents : null)
       : (scope?.maxAgents ?? null);
-    const decision = computerLedgerLib.admitAgent({ ledger: ledgerOfComputer(), env, folder: workspaceRoot,
+    const decision = computerLedgerLib.admitAgent({ ledger: ledgerOfComputer(), env: widthEnv(), folder: workspaceRoot,
       choice: scope?.effortChoice ?? null, requestRunning: scope?.requestKey ? requestAgentsNow(scope, except) : 0,
       fleetLevel: scope?.fleetLevel ?? (isMaxShip ? 'max' : undefined),
       maxAgents: effectiveMaxAgents,
@@ -770,7 +785,7 @@ function createOpenShellAgentHost({
   function computerUse() {
     if (slotBounds) return null;
     const seen = ledgerOfComputer().snapshot();
-    const measured = require('./fleet-tree-width').measuredComputerCapacity({ env, folder: workspaceRoot, running: seen.running,
+    const measured = require('./fleet-tree-width').measuredComputerCapacity({ env: widthEnv(), folder: workspaceRoot, running: seen.running,
       recent: seen.recent, ...(typeof readComputerHeadroom === 'function' ? { readHeadroom: readComputerHeadroom } : {}) });
     return { running: seen.running, capacity: measured.capacity, limitedBy: measured.limitedBy };
   }
@@ -1288,11 +1303,13 @@ function createOpenShellAgentHost({
   }
 
   let resolvedTiers = suppliedTiers;
-  const activeTiers = () => (resolvedTiers === undefined ? (resolvedTiers = defaultTiers(env)) : resolvedTiers);
+  const activeTiers = () => (suppliedTiers !== undefined ? resolvedTiers : defaultTiers(env));
   let resolvedLimits = suppliedLimits;
   const activeLimits = () => {
     if (typeof resolvedLimits === 'function') return resolvedLimits();
-    if (resolvedLimits === undefined) resolvedLimits = rootLimits(env, activeTiers());
+    // Read the saved connections again for each check: a GPU added after this hub started must be usable without a
+    // restart, and activeTiers() already lists it. A limit kept from the start would refuse every worker on it.
+    if (resolvedLimits === undefined) return rootLimits(env, activeTiers());
     return resolvedLimits;
   };
 
@@ -2505,7 +2522,7 @@ function createOpenShellAgentHost({
         observation = launchPolicy.host.beginLaunch(node.nodeId);
         state.launchPolicy = observation;
       }
-      if (fleetV2) {
+      if (fleetV2 && tiers?.[node.tier]?.adapter !== 'model-api') {
         await require('./fleet-v3-accounts').bindAccountRouteForLaunch(document, node, accountService, () => {
           if (state.generation !== generation || closing || state.pauseRequested)
             throw refusal('OPENSHELL_AGENT_START_UNAVAILABLE', 'The worker was stopped while its account was being selected.');
@@ -4224,7 +4241,7 @@ function createOpenShellAgentHost({
         }
         // V3: a completed worker whose idle session was gracefully released resumes transparently
         // with its preserved threadId when its lane is amended/reopened.
-        if (reopenedLane && node.idleReleased === true && node.state === 'paused' && (node.turn === 'none' || node.turn === 'idle')
+        if (reopenedLane && node.idleReleased === true && ['paused', 'failed'].includes(node.state) && (node.turn === 'none' || node.turn === 'idle')
           && !state.session && !state.pauseRequested && !state.retiringSession && !state.submission && !state.activeTurnId) {
           delete node.idleReleased;
           await startSession(node, { resume: true });

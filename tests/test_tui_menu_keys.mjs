@@ -315,3 +315,19 @@ test('no view, slash popup or top bar runs past the edge of a narrow terminal', 
     assert.match(frame.map(tui.stripAnsi).join('\n'), /\/spawn/, `slash popup at ${width}x${height} lists commands`);
   }
 });
+
+test('Hero follows Instances and Builder while Alt+6 still opens Hero', () => {
+  const tui = makeTui();
+  const bar = tui.buildFrame(180, 40).slice(0,2).map(tui.stripAnsi).join(' ');
+  assert.match(bar, /System.*Instances.*Builder.*Hero/);
+  tui.handleKey('6', { name: '6', meta: true });
+  assert.equal(tui.ui.view, 'hero');
+});
+
+test('numeric tab shortcuts stay assigned to their original views after reordering', () => {
+  for (const [key, view] of Object.entries({1:'leads',2:'workers',3:'diffs',4:'offload',5:'system',6:'hero'})) {
+    const tui = makeTui();
+    tui.handleKey(key, {name:key, meta:true});
+    assert.equal(tui.ui.view, view);
+  }
+});

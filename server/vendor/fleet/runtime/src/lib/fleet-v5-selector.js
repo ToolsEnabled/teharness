@@ -59,6 +59,23 @@ function compareEconomical(a, b) {
   return ra.id.localeCompare(rb.id);
 }
 
+/**
+ * Speed-first comparator used in Max-Ship (`fxSelectionProfile === 'speed-first'`).
+ * Prioritizes stronger capability tiers (tier 3 frontier -> tier 2 standard -> tier 1 economy)
+ * and higher reliable effort tiers rather than stepping down to the cheapest candidate.
+ */
+function compareSpeedFirst(a, b) {
+  const ra = rankEconomical(a);
+  const rb = rankEconomical(b);
+  if (ra.tier !== rb.tier) {
+    return rb.tier - ra.tier;
+  }
+  if (ra.effortTier !== rb.effortTier) {
+    return rb.effortTier - ra.effortTier;
+  }
+  return ra.id.localeCompare(rb.id);
+}
+
 const MIN_VENDOR_EFFORT_TIER_BY_PRODUCT_EFFORT = Object.freeze({
   low: 0,
   medium: 1,
@@ -287,40 +304,57 @@ function selectConfiguration({ task, policy, candidates, observations = [], elig
   const isAutomatic = Boolean(task?.automaticModelSelection
     || (process.env.FLEET_AUTOMATIC_MODEL_SELECTION === '1' || process.env.FLEET_AUTOMATIC_MODEL_SELECTION === 'true'
     || process.env.TESI_AUTOMATIC_MODEL_SELECTION === '1' || process.env.TESI_AUTOMATIC_MODEL_SELECTION === 'true'));
+  const selectionProfile = String(task?.fxSelectionProfile || policy?.selectionProfile || '').trim().toLowerCase();
+  const isSpeedFirst = selectionProfile === 'speed-first';
   let chosen, rationale, uncertainty;
-  if (target !== undefined && comparable.length) {
+  if (!isSpeedFirst && target !== undefined && comparable.length) {
     const dimensions = Object.keys(weights).sort();
     const scores = new Map(comparable.map(row => [row,
       exact.sum(dimensions.map(key => exact.multiply(row.exactCosts[key], exact.fromNumber(weights[key]))))]));
     chosen = stableMinimum(comparable, (a, b) => exact.compare(scores.get(a), scores.get(b)) || a.candidate.id.localeCompare(b.candidate.id));
     rationale = 'lowest-observed-total-cost-among-evidence-qualified';
     uncertainty = 'observed-checked-sample; explicit weighted declared dimensions; no independence or population-rate claim';
-  } else if (isAutomatic) {
+  } else if (isAutomatic || isSpeedFirst) {
     const viable = summaries.filter(row => row.evidence.checkedTrials === 0 || (target !== undefined ? meetsTarget(row) : row.evidence.accepted > 0));
     const disqualified = summaries.filter(row => row.evidence.checkedTrials > 0 && (target !== undefined ? !meetsTarget(row) : row.evidence.accepted === 0));
 
     if (viable.length > 0) {
-      // A standard product effort (low..ultra) places the choice along the economical order of the eligible
-      // configurations: low takes the most economical, ultra the most capable. Higher product efforts enforce
-      // a minimum vendor reasoning effort floor (medium -> >=medium; high/xhigh/max/ultra -> >=high) when
-      // eligible configurations at or above that floor exist, so crossing a model tier boundary never
-      // silently drops a high/max request onto --effort low. Other labels keep the economical choice.
       const effortLevel = standardEffort(task.productEffort);
-      chosen = effortLevel
-        ? pickByEffort([...filterViableForEffort(viable, effortLevel)].sort((a, b) => compareEconomical(a.candidate, b.candidate)), effortLevel)
-        : stableMinimum(viable, (a, b) => compareEconomical(a.candidate, b.candidate));
-      if (chosen.evidence.checkedTrials > 0 && qualified.length > 0) {
-        rationale = 'evidence-qualified-satisfying-reliability-target';
-      } else if (disqualified.length > 0) {
-        rationale = 'next-eligible-candidate-after-checked-failure';
+      if (isSpeedFirst) {
+        const pool = effortLevel ? filterViableForEffort(viable, effortLevel) : viable;
+        chosen = stableMinimum(pool, (a, b) => compareSpeedFirst(a.candidate, b.candidate));
+        if (chosen.evidence.checkedTrials > 0 && qualified.length > 0) {
+          rationale = 'speed-first-evidence-qualified-stronger-tier';
+        } else if (disqualified.length > 0) {
+          rationale = 'speed-first-next-strongest-after-checked-failure';
+        } else {
+          rationale = 'speed-first-stronger-tier-baseline';
+        }
+        uncertainty = summaries.some(row => row.evidence.checkedTrials === 0)
+          ? 'cold-start-or-unknown-estimates-preserved' : 'insufficient-cost-or-reliability-evidence';
+        if (effortLevel) rationale += `; product-effort-${effortLevel}-floor`;
       } else {
-        rationale = 'economical-baseline-insufficient-comparable-evidence';
+        // A standard product effort (low..ultra) places the choice along the economical order of the eligible
+        // configurations: low takes the most economical, ultra the most capable. Higher product efforts enforce
+        // a minimum vendor reasoning effort floor (medium -> >=medium; high/xhigh/max/ultra -> >=high) when
+        // eligible configurations at or above that floor exist, so crossing a model tier boundary never
+        // silently drops a high/max request onto --effort low. Other labels keep the economical choice.
+        chosen = effortLevel
+          ? pickByEffort([...filterViableForEffort(viable, effortLevel)].sort((a, b) => compareEconomical(a.candidate, b.candidate)), effortLevel)
+          : stableMinimum(viable, (a, b) => compareEconomical(a.candidate, b.candidate));
+        if (chosen.evidence.checkedTrials > 0 && qualified.length > 0) {
+          rationale = 'evidence-qualified-satisfying-reliability-target';
+        } else if (disqualified.length > 0) {
+          rationale = 'next-eligible-candidate-after-checked-failure';
+        } else {
+          rationale = 'economical-baseline-insufficient-comparable-evidence';
+        }
+        uncertainty = summaries.some(row => row.evidence.checkedTrials === 0)
+          ? 'cold-start-or-unknown-estimates-preserved' : 'insufficient-cost-or-reliability-evidence';
+        if (effortLevel) rationale += `; product-effort-${effortLevel}-position`;
       }
-      uncertainty = summaries.some(row => row.evidence.checkedTrials === 0)
-        ? 'cold-start-or-unknown-estimates-preserved' : 'insufficient-cost-or-reliability-evidence';
-      if (effortLevel) rationale += `; product-effort-${effortLevel}-position`;
     } else {
-      chosen = stableMinimum(summaries, (a, b) => exact.compare(rate(b), rate(a)) || compareEconomical(a.candidate, b.candidate));
+      chosen = stableMinimum(summaries, (a, b) => exact.compare(rate(b), rate(a)) || (isSpeedFirst ? compareSpeedFirst(a.candidate, b.candidate) : compareEconomical(a.candidate, b.candidate)));
       rationale = 'best-available-after-all-candidates-failed';
       uncertainty = 'all-candidates-have-checked-failures';
     }
@@ -353,4 +387,4 @@ function selectConfiguration({ task, policy, candidates, observations = [], elig
   return Object.freeze({ selection: structuredClone(chosen.candidate.configuration), receipt });
 }
 
-module.exports = Object.freeze({ selectConfiguration, operationalSupplyMetadata, selectEconomicalBaseline, compareEconomical, rankEconomical });
+module.exports = Object.freeze({ selectConfiguration, operationalSupplyMetadata, selectEconomicalBaseline, compareEconomical, compareSpeedFirst, rankEconomical });

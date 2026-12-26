@@ -222,7 +222,7 @@ export function launchDisplayPath(launch) {
  * - Windows (win32): skips ALL fallback dirs when `USERPROFILE`, `LOCALAPPDATA`, and `APPDATA`
  *   are all absent.
  */
-const ISOLATED_SEAT_HOME_RE = /[\\/](?:\.local[\\/]share[\\/][A-Za-z0-9._-]+[\\/]homes|\.telogins[\\/](?:accounts|seats))(?:[\\/]|$)/;
+const ISOLATED_SEAT_HOME_RE = /[\\/](?:\.local[\\/]share[\\/](?:surface-terminal|telogins|teharness)[\\/]homes|\.telogins[\\/](?:accounts|seats))(?:[\\/]|$)/;
 
 function isFencedSandboxPath(env, homeDir) {
   if (!homeDir || !env || typeof env !== 'object') return false;

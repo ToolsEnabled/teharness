@@ -1,28 +1,31 @@
 /**
- * model-catalog.mjs — the models and effort levels each vendor's CLI is offered with.
+ * model-catalog.mjs — what a model entry looks like, and how model and effort reach each vendor's CLI.
  *
- * The built-in list below ships with TEHarness. To replace it without changing code, put a
- * models.json in the harness state folder (see docs/COMPUTERS.md, "Model list"):
+ * Which models exist is not written here. The hub asks the vendors' own programs (model-lists.mjs); until one has
+ * answered, the last good lists that came with the release fill the menu (model-seed.v1.json).
  *
- *   { "claude": [ { "id": "claude-opus-5-5", "label": "Claude Opus 5.5", "efforts": ["low", "high"] } ] }
+ * To fix a vendor's list yourself, put a models.json in the harness state folder (see docs/COMPUTERS.md, "Model
+ * list"). It is an object keyed by vendor; every entry has "id" and may have "label", "short", "efforts",
+ * "defaultEffort" and "speeds". A vendor named there keeps exactly that list; the others follow their programs.
+ * The file is read at start and on POST /api/models/reload. An invalid file changes nothing and its problem is
+ * reported.
  *
- * A vendor named in models.json replaces that vendor's built-in list; vendors not named keep theirs.
- * The file is read at start and on POST /api/models/reload. An invalid file changes nothing and its
- * problem is reported.
+ * Effort is passed to each CLI its own way: claude --effort, grok --reasoning-effort, codex as the turn's "effort".
+ * Antigravity model IDs carry the effort in the name ("<model>-high"), so those entries set "effortInModelId": true
+ * and the launched ID is "<id>-<effort>".
  *
- * Effort is passed to each CLI its own way: claude --effort, grok --reasoning-effort, codex as the
- * turn's "effort". Antigravity model ids carry the effort in the name (gemini-4-neon-high), so
- * those entries set "effortInModelId": true and the launched id is "<id>-<effort>".
- *
- * "speeds" lists the provider's own faster tiers for that model ("fast", "ultrafast"); Standard
- * is always available. Codex receives the tier as its service tier (Fast = "priority"); Claude Code
- * receives fast mode through --settings. A tier the model does not list falls back to Standard.
+ * "speeds" lists the provider's own faster tiers for that model ("fast", "ultrafast"); Standard is always available.
+ * Codex receives the tier as its service tier (Fast = "priority"); Claude Code receives fast mode through
+ * --settings. A tier the model does not list falls back to Standard.
  */
 import fs from 'node:fs';
 import { parseLocalJson } from './local-json.mjs';
 import path from 'node:path';
+import { meantModel, modelNames, modelVersion, newerVersion, offeredModel } from '../../web/model-names.js';
 
-export const KNOWN_EFFORTS = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+export { meantModel, modelNames, modelVersion, newerVersion, offeredModel };
+
+export const KNOWN_EFFORTS = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 export const TECI_EFFORTS = Object.freeze(['low', 'medium', 'high']);
 export const TECI_DEFAULT_EFFORT = 'medium';
 export const TECI_EFFORT_NODE_BUDGET = Object.freeze({
@@ -95,41 +98,63 @@ export const SPEED_NOTES = Object.freeze({
   }),
 });
 
-const LOW_TO_MAX = ['low', 'medium', 'high', 'xhigh', 'max'];
-const LOW_TO_ULTRA = [...LOW_TO_MAX, 'ultra'];
+/** Examples for a private model server. Its real models are read from the server itself. */
+const LOCAL_EXAMPLES = [
+  { id: 'llama3.2', label: 'Ollama / OpenAI-Compatible (BYO)', short: 'BYO Local', efforts: [], defaultEffort: null },
+  { id: 'qwen2.5-coder', label: 'Qwen 2.5 Coder (BYO)', short: 'Qwen Coder', efforts: [], defaultEffort: null },
+  { id: 'deepseek-r1', label: 'DeepSeek R1 (BYO)', short: 'DeepSeek R1', efforts: [], defaultEffort: null },
+];
 
-const BUILTIN = {
-  claude: [
-    { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', short: 'Opus 5.5', efforts: LOW_TO_MAX, defaultEffort: 'high', speeds: ['fast'] },
-    { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', short: 'Sonnet 5.5', efforts: LOW_TO_MAX, defaultEffort: 'high' },
-    { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5', short: 'Haiku 5.5', efforts: LOW_TO_MAX, defaultEffort: 'medium' },
-    { id: 'claude-fable-5-2', label: 'Claude Fable 5.2', short: 'Fable 5.2', efforts: LOW_TO_MAX, defaultEffort: 'high', speeds: ['fast'] },
-  ],
-  codex: [
-    { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', short: 'GPT-6.2 Sol', efforts: LOW_TO_ULTRA, defaultEffort: 'high', speeds: ['fast', 'ultrafast'] },
-    { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', short: 'GPT-6.2 Astra', efforts: LOW_TO_ULTRA, defaultEffort: 'high', speeds: ['fast'] },
-    { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra', short: 'GPT-6.1 Terra', efforts: LOW_TO_ULTRA, defaultEffort: 'high', speeds: ['fast'] },
-    { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', short: 'GPT-6.1 Sol', efforts: LOW_TO_ULTRA, defaultEffort: 'high', speeds: ['fast'] },
-  ],
-  antigravity: [
-    { id: 'gemini-4-neon', label: 'Gemini 4 Neon', short: 'Gem 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', effortInModelId: true },
-    { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', short: 'Gem 4 Carbon', efforts: ['low', 'medium', 'high'], defaultEffort: 'high', effortInModelId: true },
-    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', short: 'Gem 4 Hydro', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', effortInModelId: true },
-    { id: 'gemini-pro-orchestrator-neon', label: 'Gemini Orchestrator Neon', short: 'Gem Orch Neon', efforts: [], defaultEffort: null },
-    { id: 'gemini-pro-orchestrator', label: 'Gemini Orchestrator Carbon', short: 'Gem Orch Carbon', efforts: [], defaultEffort: null },
-    { id: 'gemini-pro-orchestrator-argon', label: 'Gemini Orchestrator Argon', short: 'Gem Orch Argon', efforts: [], defaultEffort: null },
-  ],
-  grok: [
-    { id: 'grok-4.7', label: 'Grok 4.7', short: 'Grok 4.7', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
-    { id: 'grok-4.7-build-fast', label: 'Grok 4.7 Fast', short: 'Grok Fast', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
-    { id: 'grok-4.6', label: 'Grok 4.6', short: 'Grok 4.6', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
-  ],
-  ollama: [
-    { id: 'llama3.2', label: 'Ollama / OpenAI-Compatible (BYO)', short: 'BYO Local', efforts: [], defaultEffort: null },
-    { id: 'qwen2.5-coder', label: 'Qwen 2.5 Coder (BYO)', short: 'Qwen Coder', efforts: [], defaultEffort: null },
-    { id: 'deepseek-r1', label: 'DeepSeek R1 (BYO)', short: 'DeepSeek R1', efforts: [], defaultEffort: null },
-  ],
-};
+/**
+ * The last good lists when this release was made, written by scripts/refresh-model-seed.mjs. They only fill the
+ * menu until the vendor's program on this computer has answered (model-lists.mjs). Never edit the file by hand.
+ */
+export const MODEL_SEED = Object.freeze(JSON.parse(fs.readFileSync(new URL('./model-seed.v1.json', import.meta.url), 'utf8')));
+
+// The families that may lead without being asked for, a vendor's strongest first; the small and fast ones are for
+// workers. Versions do not belong here: the newest one that is offered is taken. A family that has no place here is
+// in the menu like every other one, it is only not chosen by itself.
+const LEADING_FAMILIES = Object.freeze({
+  claude: Object.freeze(['claude-opus', 'claude-fable']),
+  codex: Object.freeze(['gpt-sol', 'gpt-astra']),
+  antigravity: Object.freeze(['gemini-neon', 'gemini-carbon']),
+  grok: Object.freeze(['grok']),
+});
+const WORKER_FAMILY = Object.freeze({ claude: 'claude-sonnet' });
+
+/** The newest offered model of a family, or null. */
+export function newestModel(rows, family) {
+  let best = null;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const found = modelVersion(row?.id);
+    if (found.family === family && (!best || newerVersion(found.version, best.version))) best = { row, version: found.version };
+  }
+  return best?.row || null;
+}
+
+/** The vendor's strongest offered models, best first. A vendor without a known family gives its own first model. */
+export function leadingModels(vendor, rows) {
+  const found = (LEADING_FAMILIES[vendor] || []).map((family) => newestModel(rows, family)).filter(Boolean);
+  return found.length ? found : (Array.isArray(rows) ? rows : []).slice(0, 1);
+}
+
+/** The model for a worker that was given to a vendor without naming a model. */
+export function workerModel(vendor, rows) {
+  return newestModel(rows, WORKER_FAMILY[vendor]) || leadingModels(vendor, rows)[0] || null;
+}
+
+/** Whether a model may lead without being asked for: a leading family, and no older version than `rows` has. */
+export function mayLead(vendor, id, rows) {
+  const { family, version } = modelVersion(parseAgyModelEffortSuffix(id)?.base || id);
+  if (!LEADING_FAMILIES[vendor]?.includes(family)) return false;
+  const newest = newestModel(rows, family);
+  return !newest || !newerVersion(modelVersion(newest.id).version, version);
+}
+
+/** The high effort that suits long unattended work, or null when the model has no levels. */
+export function strongEffort(row) {
+  return ['xhigh', 'high'].find((level) => row?.efforts?.includes(level)) || row?.defaultEffort || null;
+}
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$/;
 
@@ -156,8 +181,29 @@ function normalizeEntry(raw, where) {
   return { id, label, short, efforts: uniq, defaultEffort, effortInModelId: raw.effortInModelId === true, speeds: [...new Set(speeds)] };
 }
 
+/** Validate provider metadata at ingestion. A bad entry cannot remove other models. */
+export function codexSubscriptionOptions(raw) {
+  const options = new Map();
+  for (const row of Array.isArray(raw) ? raw.slice(0, 256) : []) {
+    if (!/^gpt-[0-9]+(?:\.[0-9]+)?-[a-z]+$/.test(row?.id || '')) continue;
+    try {
+      if (!Array.isArray(row.efforts)) continue;
+      // The native catalog can introduce an effort or service tier before this client does.
+      // Keep the model and the choices this client can actually send.
+      const efforts = row.efforts.filter(effort => KNOWN_EFFORTS.includes(effort));
+      const speeds = (Array.isArray(row.speeds) ? row.speeds : []).filter(speed => speed === 'fast' || speed === 'ultrafast');
+      const option = normalizeEntry({ ...row, efforts, speeds,
+        defaultEffort: efforts.includes(row.defaultEffort) ? row.defaultEffort : null }, 'Codex subscription');
+      options.set(option.id, option);
+    } catch { continue; }
+  }
+  return [...options.values()];
+}
+
+/** The lists that came with this release. The hub replaces them with what the vendors' programs answer. */
 export function builtinCatalog() {
-  return Object.fromEntries(Object.entries(BUILTIN).map(([k, list]) => [k, list.map((m) => normalizeEntry(m, `built-in ${k}`))]));
+  return Object.fromEntries(Object.entries({ ...MODEL_SEED.vendors, ollama: LOCAL_EXAMPLES })
+    .map(([k, list]) => [k, list.map((m) => normalizeEntry(m, `built-in ${k}`))]));
 }
 
 /** Validates a parsed models.json. Throws with a readable message; never returns half a catalog. */
@@ -242,7 +288,7 @@ export function launchModelId(model, effort) {
 
 export const AGY_MODEL_EFFORT_SUFFIX_RE = /^(.+)-(minimal|low|medium|high|xhigh|max|ultra)$/i;
 
-/** Parse an effort suffix from an Antigravity model id ("gemini-4-neon-xhigh" -> { base, effort }). */
+/** Parse an effort suffix from an Antigravity model ID ("<model>-xhigh" -> { base, effort }). */
 export function parseAgyModelEffortSuffix(modelId) {
   const text = typeof modelId === 'string' ? modelId.trim() : '';
   if (!text) return null;
@@ -254,12 +300,12 @@ export function parseAgyModelEffortSuffix(modelId) {
 /**
  * Normalize (model, effort) for outbound Connect contract payloads.
  *
- * Antigravity (`agy`) advertises effort-suffixed seat ids ("gemini-4-neon-xhigh"). Sending the exact
+ * Antigravity (`agy`) advertises effort-suffixed seat ids ("<model>-xhigh"). Sending the exact
  * suffixed seat id preserves compatibility with Connect 2.1.25+ devices (which check exact model id
  * membership), while ALSO sending the matching effort as `vendorEffort` prevents older Connect runtimes
  * from defaulting missing `vendorEffort` to "medium" (which makes `agy` reject
- * `--model gemini-4-neon-xhigh --effort medium` with a conflict error).
- * Models without effort variants (e.g. `gemini-pro-orchestrator-neon`) emit `effort: null`.
+ * `--model <model>-xhigh --effort medium` with a conflict error).
+ * Models without effort variants (the orchestrators) emit `effort: null`.
  */
 export function normalizeConnectLaunchModel(catalog, provider, requestedModel, requestedEffort, { resolveEntry } = {}) {
   const prov = String(provider || '').trim().toLowerCase();

@@ -56,6 +56,7 @@
 const crypto = require('node:crypto');
 const { connectOnlineFraRelay } = require('./online-fra-relay-client');
 const { createEndpoint, MAX_PLAINTEXT_BYTES } = require('./online-fra-e2e-session');
+const { createDirectRoad } = require('./online-fra-direct-road');
 const { connectionState, DEVICE_CREDENTIAL_VAULT_KEY } = require('./online-fra-device-claim');
 const { DEVICE_IDENTITY_VAULT_KEY, peerPublicKeyFromWire } = require('./online-fra-device-identity');
 const { createPeerIntroductionClient } = require('./online-fra-peer-introduction');
@@ -239,6 +240,9 @@ const RENEW_ABANDON_LEAD_MS = 2_000;   // stop offering this close to the offer'
    life, so draining can only ever SHORTEN a key's life, never extend it. */
 const DRAIN_MS = 10_000;
 const DRAIN_GUARD_MS = 250;            // never hand a frame to a session this close to its own expiry
+const MAX_HELD_FRAMES = 512;           // peer frames that wait for an earlier one still on the other road
+const MAX_HELD_BYTES = 4 * 1024 * 1024;
+const HELD_GAP_MS = 20_000;            // after this the missing frame is lost and the leg makes a new session
 const MAX_SESSIONS_PER_LEG = 2;        // the live one and at most one draining
 /* A 404 from /v1/relay/web-peer is the ordinary "no browser is waiting", and a
    browser retries its hello every second, so asking again on every hello is a
@@ -395,6 +399,7 @@ function createRelayShell(options = {}) {
     leaseTtlMs, renewLeadMs = RENEW_LEAD_MS, renewRetryMs = RENEW_RETRY_MS,
     renewAbandonLeadMs = RENEW_ABANDON_LEAD_MS, drainMs = DRAIN_MS, webPeerRetryMs = WEB_PEER_RETRY_MS,
     authorityMaxAgeMs, authorityTimeoutMs, monotonicClock, accountTimeoutMs = ACCOUNT_TIMEOUT_MS,
+    direct,                                // { iceServers, webRtc } switches the direct road on; absent means relay only
     allowInsecureLoopback = false
   } = options;
   let accountUrl;
@@ -603,6 +608,13 @@ function createRelayShell(options = {}) {
       ? [['web-client', makeLeg('web-client')]]
       : [[peerRole, makeLeg(peerRole)], ['web-client', makeLeg('web-client')]]);
     const pending = new Map(); // id -> { resolve, reject, timer }
+    /* THE DIRECT ROAD, machine to machine only. Hellos and the browser leg stay on the relay. */
+    const road = solo || !direct ? null : createDirectRoad({
+      ...direct, role: ownRole, emit,
+      sendSignal: ({ a, d }) => sealTo(peerRole, { t: 'sig', a, d }),
+      sendRelay: bytes => connection.send(bytes, { to: peerRole }),
+      deliver: bytes => onFrame(bytes, { from: peerRole, direct: true })
+    });
     const webRequests = new Set();
     let connectionEnded = false;
 
@@ -660,7 +672,8 @@ function createRelayShell(options = {}) {
       let frameBytes;
       try { frameBytes = encodePlainJson(frame, { maxBytes:256 * 1024, maxDepth:8, maxValues:32 }); }
       catch { fail('RELAY_SHELL_FRAME_INVALID', 'A sealed frame is not safe JSON.'); }
-      connection.send(frameBytes, { to: leg.name });
+      if (road && leg.name === peerRole) road.send(frameBytes, `${frame.transcriptHash}|${frame.sequence}`);
+      else connection.send(frameBytes, { to: leg.name });
     }
 
     /* WHICH SESSION A FRAME BELONGS TO IS READ OFF THE FRAME, NEVER GUESSED.
@@ -1164,6 +1177,7 @@ function createRelayShell(options = {}) {
             if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
             emit('online_fra_shell_session_open', { role: ownRole });
             settleHandshake.resolve(session);
+            road?.start();
           }
         }
       } finally {
@@ -1175,13 +1189,15 @@ function createRelayShell(options = {}) {
       return typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{2,63}$/.test(error.code) ? error.code : 'unknown';
     }
 
-    function onFrame(bytes, { from }) {
+    // For a frame from the direct road the return value is the key to confirm, or null when it was not taken.
+    function onFrame(bytes, { from, direct: viaDirect = false }) {
       // The legs this socket holds are the legs it answers: peer + browser on
       // a pair, browser alone on a solo socket. Anything else is not ours.
       const leg = legs.get(from);
       if (!leg) { sayOnce('frame_dropped', String(from), DROP.LEG_NOT_OURS); return; }
       const buffer = Buffer.from(bytes);
       const theirs = decodeHello(buffer);
+      if (theirs && viaDirect) return null; // hellos belong to the relay road
       if (connectionEnded) { sayOnce(theirs ? 'hello_dropped' : 'frame_dropped', from, DROP.SOCKET_CLOSED); return; }
       if (theirs) {
         /* THE TAG IS THE ONLY DISCRIMINATOR AND THAT IS DELIBERATE. No sealed
@@ -1204,8 +1220,54 @@ function createRelayShell(options = {}) {
            here; so does anything a relay invents. The request behind it times
            out and is retryable, which is the whole cost. */
         emit('online_fra_shell_frame_unrouted', { leg: from });
-        return;
+        return viaDirect && typeof frame?.transcriptHash === 'string' ? `${frame.transcriptHash}|${frame.sequence}` : null;
       }
+      if (from !== peerRole) { openFrame(leg, from, session, frame); return; }
+      /* TWO ROADS, ONE ORDER. A frame that overtook an earlier one waits for it, and one that came by both
+         roads counts once. open() still checks the sequence and the seal of every frame. */
+      const key = `${frame.transcriptHash}|${frame.sequence}`;
+      const entry = leg.byHash.get(frame.transcriptHash);
+      if (typeof frame.sequence !== 'string' || !/^(?:0|[1-9]\d{0,19})$/.test(frame.sequence)) { openFrame(leg, from, session, frame); return null; }
+      const sequence = BigInt(frame.sequence);
+      entry.next ??= 0n;
+      entry.held ??= new Map();
+      entry.heldBytes ??= 0;
+      if (sequence < entry.next || entry.held.has(sequence)) return key;
+      if (sequence > entry.next) {
+        if (entry.held.size >= MAX_HELD_FRAMES || entry.heldBytes + buffer.length > MAX_HELD_BYTES) return null;
+        entry.held.set(sequence, { frame, bytes: buffer.length });
+        entry.heldBytes += buffer.length;
+        watchGap(leg, entry);
+        return key;
+      }
+      let current = frame;
+      while (current) {
+        entry.next += 1n;
+        openFrame(leg, from, session, current);
+        if (session.closed) return key;
+        const following = entry.held.get(entry.next);
+        if (following) { entry.held.delete(entry.next); entry.heldBytes -= following.bytes; }
+        current = following?.frame;
+      }
+      return key;
+    }
+
+    function watchGap(leg, entry) {
+      if (entry.gapTimer) return;
+      const waitingFor = entry.next;
+      entry.gapTimer = setTimeout(() => {
+        entry.gapTimer = null;
+        if (entry.session.closed || entry.held.size === 0) return;
+        if (entry.next !== waitingFor) { watchGap(leg, entry); return; }
+        // The missing frame is not coming. The renewal tick makes a new session, as after any refused frame.
+        emit('online_fra_shell_frame_rejected', { reason: 'gap', leg: leg.name, sequence: String(waitingFor) });
+        forget(leg, entry.session);
+        if (leg.sending === entry.session) leg.sending = null;
+      }, HELD_GAP_MS);
+      entry.gapTimer.unref?.();
+    }
+
+    function openFrame(leg, from, session, frame) {
       let plaintext;
       try { plaintext = session.open(frame); }
       catch (error) {
@@ -1239,6 +1301,12 @@ function createRelayShell(options = {}) {
       }
       if (message.t === 'rnw-ack') {
         if (!exactKeys(message, ['t'])) sayOnce('frame_dropped', from, DROP.PLAINTEXT_INVALID);
+        return;
+      }
+      if (message.t === 'sig') {
+        if (from !== peerRole || !exactKeys(message, ['t', 'a', 'd']) || !validRequestId(message.a)
+            || typeof message.d !== 'string' || message.d.length > 32 * 1024) { sayOnce('frame_dropped', from, DROP.PLAINTEXT_INVALID); return; }
+        road?.onSignal(message);
         return;
       }
       // serve() seals its own error answers; what reaches this catch is a seal
@@ -1482,6 +1550,7 @@ function createRelayShell(options = {}) {
 
     connection.closed.then((info) => {
       connectionEnded = true;
+      road?.close();
       browserAuthority.close();
       if (helloTimer) clearInterval(helloTimer);
       if (handshakeTimer) clearTimeout(handshakeTimer);
@@ -1565,6 +1634,7 @@ function createRelayShell(options = {}) {
     const handle = {
       role: ownRole,
       peerRole: solo ? null : peerRole,
+      get path() { return road?.isOpen() ? 'direct' : 'relay'; }, // the road that carries peer traffic right now
       solo,                 // true: one computer in this connection; the socket carries the browser leg only
       lease,
       relayCapabilities,    // what the account server said this relay can do, e.g. { renewal: 'in-place' }

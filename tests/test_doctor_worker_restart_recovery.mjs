@@ -525,6 +525,7 @@ test('Connect workers reattach live remote contracts and harvest finished contra
     name: 'ConnectLead',
     workspaceId: wsId,
     workspace: localWorkDir,
+    parallelism: 'normal',
   }, 201);
   const leadId = leadRes.lead.id;
 

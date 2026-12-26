@@ -33,4 +33,4 @@ Local state keyfiles (such as TEVault `vault.key` beside `vault.enc` and `.host-
    teharness microvm build-image
    ```
    If `/boot/vmlinuz-$(uname -r)` is root-only on your distribution, pass `--kernel <path> --initrd <path>` (or set `TEHARNESS_KERNEL_SRC` and `TEHARNESS_INITRD_SRC`).
-3. Turn on **MicroVM Mode** in **Settings** (GUI or TUI) and set any workspace's **Isolation** mode to **MicroVM + LUKS2** (or start via `POST /api/workspaces/<id>/runtime/start`).
+3. Turn on **MicroVM Mode** in **Settings** and set any workspace's **Isolation** mode to **MicroVM + LUKS2** (or start via `POST /api/workspaces/<id>/runtime/start`).

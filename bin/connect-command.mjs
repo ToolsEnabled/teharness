@@ -95,8 +95,44 @@ function openBrowser(url) {
   try { spawn(cmd, args, { stdio: 'ignore', detached: true }).on('error', () => {}).unref(); } catch { /* the link is printed */ }
 }
 
+const IGNORED_PIPE_CODES = new Set([
+  'EPIPE',
+  'ERR_STREAM_DESTROYED',
+  'ERR_STREAM_WRITE_AFTER_END',
+  'ECONNRESET',
+]);
+
+export function guardBrokenPipeStream(stream) {
+  if (!stream || typeof stream.on !== 'function' || stream.__teharnessPipeGuarded) return;
+  Object.defineProperty(stream, '__teharnessPipeGuarded', { value: true, enumerable: false, configurable: true });
+  const onStreamError = (err) => {
+    if (IGNORED_PIPE_CODES.has(err?.code)) return;
+    const listeners = typeof stream.listeners === 'function' ? stream.listeners('error') : [];
+    const hasExternal = listeners.some((fn) => !fn?.__teharnessPipeGuard);
+    const guards = listeners.filter((fn) => fn?.__teharnessPipeGuard);
+    if (!hasExternal && (guards.length === 0 || guards[guards.length - 1] === onStreamError)) {
+      throw err;
+    }
+  };
+  onStreamError.__teharnessPipeGuard = true;
+  stream.on('error', onStreamError);
+}
+
+function safeStreamWrite(stream, text) {
+  if (!stream || stream.destroyed || stream.writableEnded || stream.writable === false) return false;
+  try {
+    stream.write(text);
+    return true;
+  } catch (err) {
+    if (IGNORED_PIPE_CODES.has(err?.code)) return false;
+    throw err;
+  }
+}
+
 export async function runConnectCommand(argv, { stdout = process.stdout, stderr = process.stderr, launchTui = null,
-  tunnelOperatorToken = null } = {}) {
+  tunnelOperatorToken = null, createConnectHostImpl = null, createMachineBridgeImpl = null } = {}) {
+  guardBrokenPipeStream(stdout);
+  guardBrokenPipeStream(stderr);
   if (argv[0] === 'network') {
     const { runConnectNetworkCommand } = await import('./connect-network-command.mjs');
     return runConnectNetworkCommand(argv.slice(1), { stdout, stderr });
@@ -179,7 +215,7 @@ export async function runConnectCommand(argv, { stdout = process.stdout, stderr 
 
   let grant = readGrant({ stateDir });
   if (grant && grant.origin !== origin) {
-    stderr.write(`This computer is connected to ${grant.origin}, not ${origin}. Run \`teharness connect --disconnect\` first to switch.\n`);
+    safeStreamWrite(stderr, `This computer is connected to ${grant.origin}, not ${origin}. Run \`teharness connect --disconnect\` first to switch.\n`);
     return 1;
   }
   if (!grant) {
@@ -199,7 +235,7 @@ export async function runConnectCommand(argv, { stdout = process.stdout, stderr 
     grant = outcome.grant;
     stdout.write(`  Connected "${grant.name}"${grant.account ? ` to ${grant.account}` : ''}.\n`);
   } else {
-    stdout.write(`"${grant.name}" is already connected${grant.account ? ` to ${grant.account}` : ''}.\n`);
+    safeStreamWrite(stdout, `"${grant.name}" is already connected${grant.account ? ` to ${grant.account}` : ''}.\n`);
   }
   // Automatically configure local-TUI-over-Connect on client computers (without overwriting an explicit SSH/URL hub).
   const existingRemote = readRemoteHubConfig(harnessStateDir);
@@ -217,15 +253,26 @@ export async function runConnectCommand(argv, { stdout = process.stdout, stderr 
   if (opts.pairOnly) return 0;
 
   // Stay connected. Imported lazily so pairing works on any supported Node; the relay transport needs Node 22+.
-  const { createConnectHost, createMachineBridge } = await import('../server/lib/connect-relay.mjs');
-  const bridge = createMachineBridge({
+  // createConnectHost supervises its own peer-list polling, lease renewal, and per-session reconnect backoff.
+  const relayMod = (!createConnectHostImpl || !createMachineBridgeImpl)
+    ? await import('../server/lib/connect-relay.mjs')
+    : null;
+  const makeHost = createConnectHostImpl || relayMod.createConnectHost;
+  const makeBridge = createMachineBridgeImpl || relayMod.createMachineBridge;
+  const logLine = (line) => { safeStreamWrite(stderr, `[connect] ${line}\n`); };
+  const bridge = makeBridge({
     allowWork: Boolean(opts.allowWork),
     folder: opts.folder,
     name: grant.name,
     passkeyShare: () => readViewPasskeyConfig(stateDir),
   });
-  const host = createConnectHost({ stateDir, accountOrigin: origin, relayUrl: opts.relay ? relaySocketUrl(opts.relay) : undefined,
-    bridge, log: line => stderr.write(`[connect] ${line}\n`) });
+  const host = makeHost({
+    stateDir,
+    accountOrigin: origin,
+    relayUrl: opts.relay ? relaySocketUrl(opts.relay) : undefined,
+    bridge,
+    log: logLine,
+  });
   await host.start();
   if (opts.tui) {
     if (typeof launchTui !== 'function') {
@@ -242,12 +289,32 @@ export async function runConnectCommand(argv, { stdout = process.stdout, stderr 
       await host.stop().catch(() => {});
     }
   }
+
   const pkCfg = readViewPasskeyConfig(stateDir);
-  stdout.write(`  Staying connected through ${host.self.relayUrl}${opts.allowWork ? ` · work allowed in ${opts.folder}` : ' · work not allowed (probe only)'}${pkCfg.enabled ? ' · sharing hardware passkey' : ''}. Ctrl+C to stop.\n`);
-  await new Promise(resolve => {
-    const stop = () => resolve();
-    process.once('SIGINT', stop); process.once('SIGTERM', stop);
-  });
-  await host.stop();
+  safeStreamWrite(stdout, `  Staying connected through ${host.self.relayUrl}${opts.allowWork ? ` · work allowed in ${opts.folder}` : ' · work not allowed (probe only)'}${pkCfg.enabled ? ' · sharing hardware passkey' : ''}. Ctrl+C to stop.\n`);
+
+  let stopping = false;
+  let wakeStop = null;
+  const onStopSignal = () => {
+    stopping = true;
+    if (wakeStop) {
+      const fn = wakeStop;
+      wakeStop = null;
+      fn();
+    }
+  };
+  process.on('SIGINT', onStopSignal);
+  process.on('SIGTERM', onStopSignal);
+  try {
+    await new Promise((resolve) => {
+      wakeStop = resolve;
+      if (stopping) resolve();
+    });
+  } finally {
+    wakeStop = null;
+    process.off('SIGINT', onStopSignal);
+    process.off('SIGTERM', onStopSignal);
+    await Promise.resolve(host.stop()).catch(() => {});
+  }
   return 0;
 }

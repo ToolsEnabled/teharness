@@ -33,6 +33,7 @@ const BLOCKED_POLICY_MODES = new Set(['frontier-only', 'local-only', 'teci-local
 
 function normalizePreset(raw) {
   const s = String(raw || 'auto').trim().toLowerCase();
+  if (s === 'off' || s === 'disabled' || s === 'none') return 'off';
   if (s === 'quota-saver' || s === 'quota_saver' || s === 'saver') return 'saver';
   if (s === 'frontier' || s === 'max-frontier') return 'frontier';
   return 'auto';
@@ -86,6 +87,20 @@ export function resolveTesiTeciPolicy({
       effectivePreset: normPreset,
       workflowMode: 'frontier-only',
       reason: `policy_${normPolicy}`,
+      enableDirectOffload: false,
+      enableContextDigest: false,
+      enableMultiShardPreWork: false,
+      enableEffortCascade: false,
+      enablePostVerify: false,
+    };
+  }
+  if (normPreset === 'off') {
+    return {
+      active: false,
+      effectiveTeciNodes: 0,
+      effectivePreset: 'off',
+      workflowMode: 'tx-off',
+      reason: 'tx_off',
       enableDirectOffload: false,
       enableContextDigest: false,
       enableMultiShardPreWork: false,

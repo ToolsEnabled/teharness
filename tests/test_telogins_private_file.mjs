@@ -78,3 +78,47 @@ test('the account store refuses a loose settings file, never overwrites it, and 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const action of ['clear_sign_in', 'set_rotation']) {
+  test(action + ' commits once and fails cleanly if the commit cannot be synced', (t) => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-settings-'));
+    const store = createLocalTeloginsStore({ stateDir, deferCliDiscovery: true });
+    try {
+      const baseline = { action: 'set_rotation', rotation: 'strict' };
+      assert.equal(store.applyMutation(baseline).ok, true);
+      const file = path.join(stateDir, 'telogins-local.json');
+      const id = JSON.parse(fs.readFileSync(file, 'utf8')).accounts.find(a => a.authKind === 'local-cli').id;
+      assert.equal(store.markAccountNeedsSignIn(id), true);
+      const first = fs.readFileSync(file, 'utf8');
+      const body = action === 'clear_sign_in' ? { action, id } : { action, rotation: 'weighted' };
+      const sync = t.mock.method(fs, 'fsyncSync');
+      sync.mock.mockImplementationOnce(() => { throw new Error('fsync failed'); });
+      assert.equal(store.applyMutation(body).error, 'account_settings_not_saved');
+      assert.equal(fs.readFileSync(file, 'utf8'), first);
+      const snapshot = store.getPublicSnapshot();
+      assert.equal(snapshot.rotation, 'strict');
+      assert.equal(snapshot.accounts.find(a => a.id === id).needsSignIn, true);
+      sync.mock.resetCalls();
+      assert.equal(store.applyMutation(body).ok, true);
+      assert.equal(sync.mock.callCount(), 1);
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (action === 'clear_sign_in') assert.equal(saved.accounts.find(a => a.id === id).needsSignIn, false);
+      else assert.equal(saved.rotation, 'weighted');
+    } finally { store.close?.(); }
+  });
+}
+
+test('diagnostic sign-in observations never write settings', () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-diagnostic-'));
+  const normal = createLocalTeloginsStore({ stateDir, deferCliDiscovery: true });
+  assert.equal(normal.applyMutation({ action: 'set_rotation', rotation: 'strict' }).ok, true);
+  normal.close?.();
+  const file = path.join(stateDir, 'telogins-local.json');
+  const original = fs.readFileSync(file, 'utf8');
+  const id = JSON.parse(original).accounts.find(a => a.authKind === 'local-cli').id;
+  const diagnostic = createLocalTeloginsStore({ stateDir, deferCliDiscovery: true, readOnly: true });
+  try {
+    assert.equal(diagnostic.markAccountNeedsSignIn(id), false);
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+  } finally { diagnostic.close?.(); }
+});

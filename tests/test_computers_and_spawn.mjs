@@ -959,3 +959,46 @@ test('legacy automatic folder rows merge once and retain cwd, thread and narrow 
   migrateWorkspaces(copy, {});
   assert.deepEqual(copy, state);
 });
+
+test('slow computer status flushes yield, preserve edits and reject superseded probes', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-write-'));
+  const store = createComputersStore({ stateDir, runImpl: async () => ({ error: new Error('offline') }) });
+  for (const name of ['First', 'Second']) assert.equal(store.upsert({ name, sshTarget: name.toLowerCase() }).ok, true);
+  const open = fs.promises.open;
+  let edit, flushes = 0;
+  const sync = fs.fsyncSync;
+  let syncWrites = 0;
+  t.mock.method(fs, 'fsyncSync', fd => { syncWrites++; return sync(fd); });
+  t.mock.method(fs.promises, 'open', async (...args) => {
+    const file = await open(...args);
+    const flush = file.sync.bind(file);
+    file.sync = async () => {
+      flushes++;
+      const action = edit;
+      edit = null;
+      action?.();
+      await flush();
+    };
+    return file;
+  });
+  assert.equal((await store.probe('first')).ok, true);
+  assert.equal(syncWrites, 0);
+  assert.equal(flushes, 1);
+  edit = () => store.setAllowWorkers('second', false);
+  const results = await Promise.all(['first', 'second'].map(id => store.probe(id)));
+  assert.ok(results.every(row => row.ok));
+  const check = () => createComputersStore({ stateDir });
+  assert.equal(check().get('second').allowWorkers, false);
+  assert.ok(check().get('second').probe.at);
+  edit = () => store.upsert({ id: 'first', name: 'New', sshTarget: 'another-target' });
+  assert.equal((await store.probe('first')).error, 'computer_probe_superseded');
+  assert.equal(check().get('first').sshTarget, 'another-target');
+  assert.equal(check().get('first').probe, null);
+  edit = () => { throw Object.assign(new Error('test'), { code: 'EIO' }); };
+  const failed = await store.probe('second');
+  assert.equal(failed.status, 503);
+  assert.equal(failed.error, 'EIO');
+  assert.equal(store.isProbing('second'), false);
+  assert.ok((await store.probe('second')).ok);
+  assert.equal(fs.readdirSync(stateDir).some(name => name.includes('.tmp.')), false);
+});

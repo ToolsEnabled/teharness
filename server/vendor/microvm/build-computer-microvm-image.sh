@@ -67,15 +67,29 @@ for bin in mksquashfs cpio gzip busybox ldd python3; do
   fi
 done
 
+REAL_USER_HOME="${TEHARNESS_REAL_HOME:-$(getent passwd "$(id -un)" 2>/dev/null | awk -F: '{print $6; exit}')}"
+if [ -z "${HOME:-}" ] && [ -n "$REAL_USER_HOME" ]; then
+  HOME="$REAL_USER_HOME"
+  export HOME
+fi
+REAL_STATE_HOME="${REAL_USER_HOME:-$HOME}/.local/state"
+
 # Auto-discover readable x86_64 vmlinuz kernel (prefer existing MicroVM image dir first)
 if [ -z "$KERNEL_SRC" ]; then
   for cand in \
     "$OUT_DIR/vmlinuz" \
     "$OUT_DIR/computer-vmlinuz" \
+    "${TEHARNESS_STATE_DIR:+$TEHARNESS_STATE_DIR/microvm-images/vmlinuz}" \
+    "${TEHARNESS_STATE_DIR:+$TEHARNESS_STATE_DIR/microvm-images/computer-vmlinuz}" \
     "$DEFAULT_STATE_HOME/teharness/microvm-images/vmlinuz" \
+    "$DEFAULT_STATE_HOME/teharness/microvm-images/computer-vmlinuz" \
+    "$REAL_STATE_HOME/teharness/microvm-images/vmlinuz" \
+    "$REAL_STATE_HOME/teharness/microvm-images/computer-vmlinuz" \
+    "$REAL_STATE_HOME/teharness-live/microvm-images/vmlinuz" \
+    "$REAL_STATE_HOME/teharness-live/microvm-images/computer-vmlinuz" \
     "/boot/vmlinuz-$(uname -r)" \
     "/boot/vmlinuz"; do
-    if [ -r "$cand" ] && [ -f "$cand" ]; then
+    if [ -n "$cand" ] && [ -r "$cand" ] && [ -f "$cand" ]; then
       KERNEL_SRC="$cand"
       break
     fi
@@ -93,7 +107,8 @@ XTIGERVNC_BIN="${TEHARNESS_XVNC:-}"
 if [ -z "$XTIGERVNC_BIN" ]; then
   for cand in \
     "$(command -v Xtigervnc 2>/dev/null || true)" \
-    "$HOME/.local/lib/teharness-computer/Xtigervnc"; do
+    "$HOME/.local/lib/teharness-computer/Xtigervnc" \
+    "${REAL_USER_HOME:-$HOME}/.local/lib/teharness-computer/Xtigervnc"; do
     if [ -n "$cand" ] && [ -x "$cand" ] && [ -f "$cand" ]; then
       XTIGERVNC_BIN="$cand"
       break
@@ -187,7 +202,7 @@ if [ -n "$XKBCOMP_BIN" ] && [ -x "$XKBCOMP_BIN" ]; then
   chmod 0755 "$ROOT/usr/bin/xkbcomp"
   BINARIES_FOR_LDD+=("$ROOT/usr/bin/xkbcomp")
 fi
-# Optional lightweight window manager if available (keeps Chrome cleanly fullscreened)
+# Window manager, X11 geometry helpers, and guest loopback CDP relay (socat)
 for wm in openbox fluxbox; do
   wm_path="$(command -v "$wm" 2>/dev/null || true)"
   if [ -n "$wm_path" ] && [ -x "$wm_path" ]; then
@@ -195,6 +210,14 @@ for wm in openbox fluxbox; do
     chmod 0755 "$ROOT/usr/bin/$wm"
     BINARIES_FOR_LDD+=("$ROOT/usr/bin/$wm")
     break
+  fi
+done
+for xtool in xsetroot xrandr wmctrl socat; do
+  xt_path="$(command -v "$xtool" 2>/dev/null || true)"
+  if [ -n "$xt_path" ] && [ -x "$xt_path" ]; then
+    cp -L "$xt_path" "$ROOT/usr/bin/$xtool"
+    chmod 0755 "$ROOT/usr/bin/$xtool"
+    BINARIES_FOR_LDD+=("$ROOT/usr/bin/$xtool")
   fi
 done
 
@@ -216,9 +239,25 @@ extra_globs = [
     '/usr/lib/x86_64-linux-gnu/libnss_dns.so*',
     '/usr/lib/x86_64-linux-gnu/libnss_files.so*',
     '/usr/lib/x86_64-linux-gnu/libresolv.so*',
-    '/usr/lib/x86_64-linux-gnu/nss/libsoftokn3.so*',
-    '/usr/lib/x86_64-linux-gnu/nss/libfreeblpriv3.so*',
+    '/usr/lib/x86_64-linux-gnu/nss/libsoftokn3.*',
+    '/usr/lib/x86_64-linux-gnu/nss/libfreebl*',
     '/usr/lib/x86_64-linux-gnu/nss/libnssckbi.so*',
+    '/usr/lib/x86_64-linux-gnu/nss/libnssdbm3.*',
+    '/usr/lib/x86_64-linux-gnu/libsoftokn3.*',
+    '/usr/lib/x86_64-linux-gnu/libfreebl*',
+    '/usr/lib/x86_64-linux-gnu/libnssckbi.so*',
+    '/usr/lib/x86_64-linux-gnu/libnssdbm3.*',
+    '/usr/lib/x86_64-linux-gnu/libsqlite3.so*',
+    '/lib/x86_64-linux-gnu/libsoftokn3.*',
+    '/lib/x86_64-linux-gnu/libfreebl*',
+    '/lib/x86_64-linux-gnu/libnssckbi.so*',
+    '/lib/x86_64-linux-gnu/libnssdbm3.*',
+    '/lib/x86_64-linux-gnu/libsqlite3.so*',
+    '/usr/lib64/libsoftokn3.*',
+    '/usr/lib64/libfreebl*',
+    '/usr/lib64/libnssckbi.so*',
+    '/usr/lib64/libnssdbm3.*',
+    '/usr/lib64/libsqlite3.so*',
     '/usr/lib/x86_64-linux-gnu/libnss3.so*',
     '/usr/lib/x86_64-linux-gnu/libnssutil3.so*',
     '/usr/lib/x86_64-linux-gnu/libsmime3.so*',
@@ -368,6 +407,13 @@ export FONTCONFIG_PATH=/etc/fonts
 export LD_LIBRARY_PATH=/opt/browser:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu
 
 mkdir -p "\$HOME/.config" "\$HOME/profile" "\$XDG_CACHE_HOME" "\$XDG_RUNTIME_DIR" /tmp/.X11-unix
+# Saved profile (encrypted disk mounted at \$HOME): caches stay with it, and lock files from the last run are
+# cleared because only this VM can hold the profile.
+if [ -f /run/profile-persistent ]; then
+  export XDG_CACHE_HOME="\$HOME/.cache"
+  mkdir -p "\$XDG_CACHE_HOME"
+  rm -f "\$HOME/profile/SingletonLock" "\$HOME/profile/SingletonSocket" "\$HOME/profile/SingletonCookie"
+fi
 chmod 1777 /tmp /tmp/.X11-unix /dev/shm
 
 CFG=/run/card-config.json
@@ -389,31 +435,76 @@ HEIGHT="\$(printf '%s' "\$GEOM" | cut -dx -f2)"
 
 VNC_MODE="$VNC_MODE"
 if [ "\$VNC_MODE" = "xtigervnc" ]; then
-  /usr/bin/Xtigervnc :99 -rfbport 5900 -SecurityTypes None -AlwaysShared -geometry "\${WIDTH}x\${HEIGHT}" -depth 24 -desktop "TEHarness MicroVM Computer" -nolisten tcp >/run/vnc.log 2>&1 &
+  /usr/bin/Xtigervnc :99 \\
+    -rfbport 5900 \\
+    -SecurityTypes None \\
+    -UseBlacklist 0 \\
+    -AlwaysShared \\
+    -IdleTimeout 0 \\
+    -AcceptSetDesktopSize 1 \\
+    -FrameRate 60 \\
+    -CompareFB 2 \\
+    -ZlibLevel 1 \\
+    -dpi 96 \\
+    -AcceptCutText 1 \\
+    -SendCutText 1 \\
+    -MaxCutText 131073 \\
+    -geometry "\${WIDTH}x\${HEIGHT}" \\
+    -depth 24 \\
+    -desktop "TEHarness MicroVM Computer" \\
+    -nolisten tcp >/run/vnc.log 2>&1 &
   VNC_PID=\$!
 else
   /usr/bin/Xvfb :99 -screen 0 "\${WIDTH}x\${HEIGHT}x24" -ac -nolisten tcp >/run/xvfb.log 2>&1 &
-  sleep 0.4
+  sleep 0.2
   /usr/bin/x11vnc -display :99 -forever -shared -rfbport 5900 -nopw -noxdamage >/run/vnc.log 2>&1 &
   VNC_PID=\$!
 fi
 
-# Wait for X11 socket
 i=0
-while [ "\$i" -lt 80 ]; do
+while [ "\$i" -lt 300 ]; do
   [ -S /tmp/.X11-unix/X99 ] && break
-  usleep 50000 2>/dev/null || sleep 0.1
+  usleep 10000 2>/dev/null || sleep 0.02
   i=\$((i + 1))
 done
 
-# Launch browser inside isolated KVM guest (no-sandbox required because rootless guest init runs as UID 0 inside dedicated hardware VM)
+[ -x /usr/bin/xsetroot ] && /usr/bin/xsetroot -solid '#142230' >/dev/null 2>&1 || true
+if [ -x /usr/bin/openbox ]; then
+  /usr/bin/openbox >/run/wm.log 2>&1 &
+elif [ -x /usr/bin/fluxbox ]; then
+  /usr/bin/fluxbox >/run/wm.log 2>&1 &
+fi
+
+if [ -x /usr/bin/xrandr ] && [ -x /usr/bin/wmctrl ]; then
+  (
+    LAST_DIM=""
+    while true; do
+      CUR_DIM="\$(/usr/bin/xrandr 2>/dev/null | sed -n 's/.*current \([0-9][0-9]*\) x \([0-9][0-9]*\).*/\1,\2/p' | head -n 1 || true)"
+      if [ -n "\$CUR_DIM" ] && [ "\$CUR_DIM" != "\$LAST_DIM" ]; then
+        LAST_DIM="\$CUR_DIM"
+        /usr/bin/wmctrl -r :ACTIVE: -b add,maximized_vert,maximized_horz >/dev/null 2>&1 || true
+        /usr/bin/wmctrl -r :ACTIVE: -e "0,0,0,\$CUR_DIM" >/dev/null 2>&1 || true
+      fi
+      sleep 0.4
+    done
+  ) &
+fi
+
 CDP_ARGS=""
-if [ "\$MODE" = "form" ] || [ "\$MODE" = "assisted" ]; then
-  CDP_ARGS="--remote-debugging-address=0.0.0.0 --remote-debugging-port=9222"
+CDP_PROXY_PID=""
+if [ "\$MODE" = "form" ] || [ "\$MODE" = "assisted" ] || grep -q '"cdp"[[:space:]]*:[[:space:]]*true' "\$CFG" 2>/dev/null; then
+  if [ -x /usr/bin/socat ]; then
+    CDP_ARGS="--remote-debugging-port=9223 --remote-allow-origins=*"
+    /usr/bin/socat TCP-LISTEN:9222,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:9223 >/run/cdp-proxy.log 2>&1 &
+    CDP_PROXY_PID=\$!
+  else
+    CDP_ARGS="--remote-debugging-address=0.0.0.0 --remote-debugging-port=9222 --remote-allow-origins=*"
+  fi
 fi
 
 /opt/browser/$BROWSER_BIN \\
   --no-sandbox \\
+  --disable-infobars \\
   --disable-gpu \\
   --disable-software-rasterizer \\
   --disable-dev-shm-usage \\
@@ -423,15 +514,23 @@ fi
   --disable-sync \\
   --disable-background-networking \\
   --disable-session-crashed-bubble \\
+  --start-maximized \\
   --window-position=0,0 \\
   --window-size="\${WIDTH},\${HEIGHT}" \\
   --user-data-dir="\$HOME/profile" \\
   \$CDP_ARGS \\
   "\$URL" >/run/browser.log 2>&1 &
 BROWSER_PID=\$!
+echo "\$BROWSER_PID" > /run/browser.pid
 
 echo "COMPUTER_MICROVM_READY vnc=\$VNC_MODE mode=\$MODE"
-wait "\$BROWSER_PID" || true
+BROWSER_RC=0
+wait "\$BROWSER_PID" || BROWSER_RC=\$?
+if [ "\$BROWSER_RC" -ne 0 ] && [ -f /run/browser.log ]; then
+  echo "COMPUTER_MICROVM_BROWSER_RC=\$BROWSER_RC"
+  tail -n 25 /run/browser.log 2>/dev/null || true
+fi
+[ -n "\$CDP_PROXY_PID" ] && kill "\$CDP_PROXY_PID" 2>/dev/null || true
 kill "\$VNC_PID" 2>/dev/null || true
 echo "COMPUTER_MICROVM_BROWSER_EXITED"
 SESSION
@@ -445,6 +544,33 @@ for cmd in sh mount umount mkdir chmod cat cp head tr ip route udhcpc sleep usle
   ln -sf /bin/busybox "$INITRD_ROOT/bin/$cmd"
 done
 
+# Saved browser profile support: dm-crypt modules, cryptsetup and e2fsprogs from the workspace MicroVM
+# initramfs built for this same kernel (matched by digest). Without it the image still works, with an
+# ephemeral profile, and the manifest says so.
+PERSISTENT_PROFILE=0
+CRYPTO_INITRD="${TEHARNESS_COMPUTER_CRYPTO_INITRD:-}"
+KERNEL_SHA="$(sha256sum "$KERNEL_SRC" | cut -d' ' -f1)"
+if [ -z "$CRYPTO_INITRD" ]; then
+  for dir in "$(dirname "$KERNEL_SRC")" "$OUT_DIR" "${TEHARNESS_STATE_DIR:+$TEHARNESS_STATE_DIR/microvm-images}" \
+      "$DEFAULT_STATE_HOME/teharness/microvm-images" "$REAL_STATE_HOME/teharness/microvm-images" "$REAL_STATE_HOME/teharness-live/microvm-images"; do
+    [ -n "$dir" ] || continue
+    if [ -r "$dir/initramfs-microvm.cpio.gz" ] && [ -r "$dir/vmlinuz" ] && [ "$(sha256sum "$dir/vmlinuz" | cut -d' ' -f1)" = "$KERNEL_SHA" ]; then
+      CRYPTO_INITRD="$dir/initramfs-microvm.cpio.gz"
+      break
+    fi
+  done
+fi
+if [ -n "$CRYPTO_INITRD" ] && [ -r "$CRYPTO_INITRD" ]; then
+  (cd "$INITRD_ROOT" && gzip -dc "$CRYPTO_INITRD" | cpio -idm --quiet 'lib/modules/*' 'usr/sbin/cryptsetup' 'usr/sbin/mke2fs' 'usr/sbin/e2fsck' \
+    'lib/x86_64-linux-gnu/*' 'usr/lib/x86_64-linux-gnu/*' 'lib64/*') || true
+  if [ -x "$INITRD_ROOT/usr/sbin/cryptsetup" ] && [ -x "$INITRD_ROOT/usr/sbin/mke2fs" ] && [ -f "$INITRD_ROOT/lib/modules/dm-crypt.ko" ]; then
+    PERSISTENT_PROFILE=1
+    echo "[computer-microvm] Saved profile support from $CRYPTO_INITRD"
+  fi
+fi
+[ "$PERSISTENT_PROFILE" = "1" ] || echo "[computer-microvm] No matching workspace MicroVM initramfs: cards keep an ephemeral profile."
+printf '%s\n' "$BROWSER_BIN" > "$INITRD_ROOT/browser-name"
+
 cat > "$INITRD_ROOT/init" <<'INIT'
 #!/bin/busybox sh
 set -eu
@@ -454,38 +580,20 @@ set -eu
 /bin/busybox mkdir -p /dev/pts /dev/shm /sysroot /run
 /bin/busybox mount -t devpts devpts /dev/pts || true
 
-# Configure loopback + outbound-only guest network via QEMU user-mode DHCP
+# Configure loopback + instant 0 ms QEMU user-mode static IP (10.0.2.15/24, gw 10.0.2.2, dns 10.0.2.3)
 /bin/busybox ip link set lo up || true
 if [ -d /sys/class/net/eth0 ]; then
   /bin/busybox ip link set eth0 up || true
-  cat > /run/dhcp.sh <<'DHCP'
-#!/bin/busybox sh
-case "$1" in
-  bound|renew)
-    /bin/busybox ip addr flush dev "$interface" 2>/dev/null || true
-    /bin/busybox ip addr add "$ip/$mask" dev "$interface" || true
-    if [ -n "${router:-}" ]; then
-      for r in $router; do
-        /bin/busybox ip route replace default via "$r" dev "$interface" || true
-        break
-      done
-    fi
-    : > /run/resolv.conf
-    for d in ${dns:-}; do
-      /bin/busybox echo "nameserver $d" >> /run/resolv.conf
-    done
-    ;;
-esac
-DHCP
-  /bin/busybox chmod 0755 /run/dhcp.sh
-  /bin/busybox udhcpc -q -n -t 5 -T 1 -i eth0 -s /run/dhcp.sh >/dev/null 2>&1 || true
+  /bin/busybox ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
+  /bin/busybox ip route replace default via 10.0.2.2 dev eth0 2>/dev/null || true
+  /bin/busybox echo "nameserver 10.0.2.3" > /run/resolv.conf
 fi
 
-# Wait briefly for /dev/vda (read-only SquashFS rootfs)
+# Wait briefly for /dev/vda (read-only SquashFS rootfs, 10 ms poll)
 i=0
-while [ "$i" -lt 60 ]; do
+while [ "$i" -lt 300 ]; do
   [ -b /dev/vda ] && break
-  /bin/busybox usleep 50000 2>/dev/null || /bin/busybox sleep 0.1
+  /bin/busybox usleep 10000 2>/dev/null || /bin/busybox sleep 0.02
   i=$((i + 1))
 done
 if [ ! -b /dev/vda ]; then
@@ -500,7 +608,82 @@ fi
 /bin/busybox mount -t tmpfs -o mode=0755,size=128M tmpfs /sysroot/run
 /bin/busybox mount -t tmpfs -o mode=1777,size=128M tmpfs /sysroot/var/tmp
 /bin/busybox mount -t tmpfs -o mode=1777,size=256M tmpfs /sysroot/dev/shm
-/bin/busybox mount -t tmpfs -o mode=0700,size=256M tmpfs /sysroot/var/lib/browser
+# Saved browser profile: the encrypted LUKS2 disk /dev/vdc, unlocked with a key the host sends once over the
+# te.profile-key port. A new disk is formatted only when the host says it is new and it holds no filesystem.
+PROFILE_OK=0
+if [ -b /dev/vdc ] && [ -x /usr/sbin/cryptsetup ]; then
+  for m in cryptd crypto_simd aesni-intel sha256-ssse3 af_alg algif_hash algif_skcipher dm-crypt; do
+    [ -f "/lib/modules/$m.ko" ] && /bin/busybox insmod "/lib/modules/$m.ko" 2>/dev/null || true
+  done
+  /bin/busybox mkdir -p /dev/mapper /run/cryptsetup
+  KEYDEV=""
+  i=0
+  while [ "$i" -lt 200 ]; do
+    for p in /sys/class/virtio-ports/vport*; do
+      [ -f "$p/name" ] || continue
+      if [ "$(/bin/busybox cat "$p/name")" = "te.profile-key" ]; then KEYDEV="/dev/$(/bin/busybox basename "$p")"; fi
+    done
+    if [ -n "$KEYDEV" ] && [ -c "$KEYDEV" ]; then break; fi
+    KEYDEV=""
+    /bin/busybox usleep 25000 2>/dev/null || /bin/busybox sleep 1
+    i=$((i + 1))
+  done
+  if [ -n "$KEYDEV" ]; then
+    exec 3<>"$KEYDEV"
+    /bin/busybox echo READY_FOR_UNLOCK >&3
+    VERB=""
+    KEYHEX=""
+    read -r VERB KEYHEX <&3 || true
+    if [ "$VERB" = "UNLOCK" ] && [ -n "$KEYHEX" ] && /bin/busybox printf '%s' "$KEYHEX" | /usr/sbin/cryptsetup open --type luks2 --key-file - /dev/vdc teprofile; then
+      KEYHEX=""
+      /bin/busybox echo UNLOCK_OK >&3
+      MAGIC="$(/bin/busybox dd if=/dev/mapper/teprofile bs=1 skip=1080 count=2 2>/dev/null | /bin/busybox od -An -tx1 | /bin/busybox tr -d ' \n')"
+      FRESH=0
+      if /bin/busybox head -c 4096 /dev/vdb 2>/dev/null | /bin/busybox tr -d '\000' | /bin/busybox grep -q '"profileFresh"[[:space:]]*:[[:space:]]*true'; then FRESH=1; fi
+      if [ "$MAGIC" != "53ef" ] && [ "$FRESH" = "1" ]; then
+        /usr/sbin/mke2fs -q -t ext4 -L teprofile -E lazy_itable_init=1,lazy_journal_init=1 /dev/mapper/teprofile || true
+      elif [ "$MAGIC" = "53ef" ]; then
+        /usr/sbin/e2fsck -p /dev/mapper/teprofile >/dev/null 2>&1 || true
+      fi
+      if /bin/busybox mount -t ext4 -o noatime /dev/mapper/teprofile /sysroot/var/lib/browser; then
+        /bin/busybox chmod 0700 /sysroot/var/lib/browser
+        /bin/busybox touch /sysroot/run/profile-persistent
+        PROFILE_OK=1
+        /bin/busybox echo "COMPUTER_MICROVM_PROFILE_READY"
+      else
+        /bin/busybox echo "COMPUTER_MICROVM_PROFILE_ERROR mount"
+        /usr/sbin/cryptsetup close teprofile 2>/dev/null || true
+      fi
+    else
+      KEYHEX=""
+      /bin/busybox echo UNLOCK_ERR >&3
+      /bin/busybox echo "COMPUTER_MICROVM_PROFILE_ERROR unlock"
+    fi
+    exec 3>&-
+  fi
+fi
+if [ "$PROFILE_OK" != "1" ]; then
+  /bin/busybox mount -t tmpfs -o mode=0700,size=256M tmpfs /sysroot/var/lib/browser
+fi
+
+# Host requests on the te.control port: "shutdown" closes the browser so it saves its profile.
+CTLDEV=""
+for p in /sys/class/virtio-ports/vport*; do
+  [ -f "$p/name" ] || continue
+  if [ "$(/bin/busybox cat "$p/name")" = "te.control" ]; then CTLDEV="/dev/$(/bin/busybox basename "$p")"; fi
+done
+if [ -n "$CTLDEV" ]; then
+  (
+    while true; do
+      while read -r CMD; do
+        if [ "$CMD" = "shutdown" ] && [ -f /sysroot/run/browser.pid ]; then
+          /bin/busybox kill -TERM "$(/bin/busybox cat /sysroot/run/browser.pid)" 2>/dev/null || true
+        fi
+      done < "$CTLDEV" || true
+      /bin/busybox sleep 1
+    done
+  ) &
+fi
 /bin/busybox mount --bind /dev /sysroot/dev
 /bin/busybox mount --bind /proc /sysroot/proc
 /bin/busybox mount --bind /sys /sysroot/sys
@@ -512,6 +695,24 @@ if [ -b /dev/vdb ]; then
 fi
 
 /bin/busybox chroot /sysroot /usr/local/bin/computer-vm-session.sh || true
+/bin/busybox sync
+if [ "$PROFILE_OK" = "1" ]; then
+  # Let every browser process finish writing the profile (cookies are committed by a helper process).
+  BROWSER_NAME="$(/bin/busybox cat /browser-name 2>/dev/null || echo chrome)"
+  i=0
+  while [ "$i" -lt 150 ] && [ -n "$(/bin/busybox pidof "$BROWSER_NAME" 2>/dev/null || true)" ]; do
+    /bin/busybox usleep 100000 2>/dev/null || /bin/busybox sleep 1
+    i=$((i + 1))
+  done
+  /bin/busybox sync
+  /bin/busybox kill -TERM -1 2>/dev/null || true
+  /bin/busybox usleep 500000 2>/dev/null || /bin/busybox sleep 1
+  /bin/busybox kill -KILL -1 2>/dev/null || true
+  /bin/busybox sync
+  /bin/busybox umount /sysroot/var/lib/browser 2>/dev/null || /bin/busybox umount -l /sysroot/var/lib/browser 2>/dev/null || true
+  /usr/sbin/cryptsetup close teprofile 2>/dev/null || true
+  /bin/busybox echo "COMPUTER_MICROVM_PROFILE_CLOSED"
+fi
 /bin/busybox poweroff -f
 INIT
 chmod 0755 "$INITRD_ROOT/init"
@@ -531,13 +732,14 @@ mv -f "$OUT_DIR/computer-vmlinuz.tmp" "$OUT_DIR/computer-vmlinuz"
 mv -f "$OUT_DIR/initramfs-computer.cpio.gz.tmp" "$OUT_DIR/initramfs-computer.cpio.gz"
 mv -f "$OUT_DIR/computer-rootfs.sqsh.tmp" "$OUT_DIR/computer-rootfs.sqsh"
 
-python3 - "$OUT_DIR" "$VNC_MODE" "$BROWSER_KIND" "$BROWSER_BIN" <<'PY'
+python3 - "$OUT_DIR" "$VNC_MODE" "$BROWSER_KIND" "$BROWSER_BIN" "$PERSISTENT_PROFILE" <<'PY'
 import hashlib, json, sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 out = Path(sys.argv[1])
 vnc_mode, browser_kind, browser_bin = sys.argv[2:5]
+persistent_profile = len(sys.argv) > 5 and sys.argv[5] == '1'
 
 def entry(name):
     p = out / name
@@ -565,6 +767,10 @@ manifest = {
         'zeroHostX11': True,
         'zeroHostDbus': True,
         'outboundOnlySlirpNat': True,
+    },
+    'features': {
+        'persistentProfile': persistent_profile,
+        'profileEncryption': 'luks2-guest' if persistent_profile else None,
     },
 }
 tmp = out / 'computer-manifest.json.tmp'

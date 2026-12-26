@@ -75,7 +75,10 @@ test('Windows npm launchers preserve argv in paths with spaces and reject unreco
 });
 
 async function startMockServer(handler) {
-  const srv = http.createServer(handler);
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/v1/auth/session') { req.resume(); res.writeHead(404, { 'content-type': 'application/json' }); res.end('{"error":"not_found"}'); return; }
+    return handler(req, res);
+  });
   srv.keepAliveTimeout = 30_000;
   srv.headersTimeout = 35_000;
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
@@ -130,8 +133,9 @@ test('current-gen model catalog & backward-compatible legacy aliases resolve cle
   assert.deepEqual(resolveProviderModel('claude', 'claude-opus-5-5').efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
 
   assert.equal(resolveProviderModel('codex', 'gpt-5.3-codex').id, 'gpt-6.2-sol');
-  assert.equal(resolveProviderModel('codex', 'gpt-5.3-codex-spark').id, 'gpt-6.2-astra');
-  assert.equal(resolveProviderModel('codex', 'gpt-5.2-codex').id, 'gpt-6.1-sol');
+  assert.equal(resolveProviderModel('codex', 'gpt-5.3-codex-spark').id, 'gpt-6.3-astra', 'an old name means the newest model of its family');
+  assert.equal(resolveProviderModel('codex', 'gpt-5.2-codex').id, 'gpt-6.2-sol');
+  assert.equal(resolveProviderModel('codex', 'gpt-6.1-sol').id, 'gpt-6.1-sol', 'a version that is offered stays');
   assert.deepEqual(resolveProviderModel('codex', 'gpt-6.2-sol').efforts, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
   assert.equal(resolveProviderModel('codex', 'gpt-6.1-terra').id, 'gpt-6.1-terra');
 

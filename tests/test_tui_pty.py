@@ -7,7 +7,7 @@ Proves:
      (6 views + 5 modals + accounts-key + slash-popup = 52 frames).
   2. Zero flicker/wrap glitches (explicit DECAWM + cursor addressing + synchronized output).
   3. Live 1-tap empty-draft controls (Left/Right Effort, Up/Down Switch Lead/Worker/Offload,
-     Tab Main<->Side + clearUnread, Shift+Tab Ask<->Work), non-empty draft Left/Right cursor
+     Alt+W Main<->Side + clearUnread, Shift+Tab Ask<->Work), non-empty draft Left/Right cursor
      isolation, Alt+E / 'e' execMode toggle + driverVersion in Alt+A Accounts modal, inline 'k'
      masked API key save / 'x' clear, '/' unified Action Menu, Alt+B broadcast, Alt+? Help,
      Alt+4/T/R/H, SGR mouse (zero leak), resize 144x40 -> 120x34 -> 80x24, and Ctrl+Esc exit 0.
@@ -81,7 +81,7 @@ def _operator_auth_headers():
 
 def api_get(path: str):
     req = urllib.request.Request(f"{BASE_URL}{path}", headers=_operator_auth_headers())
-    with urllib.request.urlopen(req, timeout=15) as r:
+    with urllib.request.urlopen(req, timeout=3) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -92,7 +92,7 @@ def api_post(path: str, payload: dict):
         headers={"content-type": "application/json", **_operator_auth_headers()},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=15) as r:
+    with urllib.request.urlopen(req, timeout=3) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -149,17 +149,11 @@ for (w, h) in SIZES:
     for v in VIEWS:
         raw_out, plain_out = check_frame(w, h, f"view={v}", ["--view", v])
         if v == "hero":
-            bc = count_braille(plain_out)
-            hero_braille_counts[f"{w}x{h}"] = bc
-            min_braille = 400 if w >= 144 else 150
-            if bc < min_braille:
-                errors.append(f"Hero {w}x{h} Braille Collective Field too sparse ({bc} < {min_braille})")
-            if "H A R N E S S" not in plain_out:
-                errors.append(f"Hero {w}x{h} missing H A R N E S S emblem")
-            if w >= 120:
-                for emitter in ("CLD", "AGY", "CDX", "GRK"):
-                    if emitter not in plain_out:
-                        errors.append(f"Hero {w}x{h} missing mind emitter label: {emitter}")
+            hero_braille_counts[f"{w}x{h}"] = count_braille(plain_out)
+            if not re.search("█{8}╗|ToolsEnabled", plain_out):
+                errors.append(f"Hero {w}x{h} does not show the name")
+            if "⣿⣿⣿" in plain_out:
+                errors.append(f"Hero {w}x{h} still draws circles of dots")
             if (w, h) == (144, 40):
                 raw_out_2, _ = check_frame(w, h, "view=hero(determinism)", ["--view", "hero"])
                 if raw_out_2 != raw_out:
@@ -391,12 +385,12 @@ try:
     st_pin = api_get("/api/state")
     if st_pin.get("sideLeadIds") != ["lead-ui"]:
         errors.append(f"/pin Harness did not replace single sideLeadIds with ['lead-ui'] (got {st_pin.get('sideLeadIds')})")
-    send(b"\t", 0.35)  # Focus single Side Chat (lead-ui) -> clears unread
+    send(b"\x1bw", 0.35)  # Focus single Side Chat (lead-ui) -> clears unread
     st_unread = api_get("/api/state")
     lead_ui = next((l for l in st_unread.get("leads", []) if l.get("id") == "lead-ui"), None)
     if not lead_ui or lead_ui.get("unread", 1) != 0:
-        errors.append(f"Empty-draft Tab to single Side Chat (lead-ui) did not clear unread (got {lead_ui.get('unread') if lead_ui else None})")
-    send(b"\t", 0.25)  # back to Main
+        errors.append(f"Empty-draft Alt+W to single Side Chat (lead-ui) did not clear unread (got {lead_ui.get('unread') if lead_ui else None})")
+    send(b"\x1bw", 0.25)  # back to Main
     out_unpin = send(b"/unpin\r", 0.35)
     if api_get("/api/state").get("sideLeadIds") != []:
         errors.append(f"/unpin did not clear sideLeadIds to [] (got {api_get('/api/state').get('sideLeadIds')})")
@@ -429,8 +423,7 @@ try:
     if "api.toolsenabled.ai" in plain_accts:
         errors.append("Stale api.toolsenabled.ai URL still displayed in Alt+A Accounts modal")
 
-    send(b"e", 0.25)
-    send(b"y", 0.35)
+    send(b"e", 0.35)
     if api_get("/api/state").get("execMode") != "live-cli":
         errors.append("Pressing 'e' in Accounts modal did not toggle execMode to live-cli")
     send(b"e", 0.35)
@@ -471,8 +464,7 @@ try:
         errors.append("Esc did not close Accounts/TELogins modal cleanly")
 
     # 5. Alt+E direct execMode toggle
-    send(b"\x1be", 0.25)
-    send(b"y", 0.35)
+    send(b"\x1be", 0.35)
     if api_get("/api/state").get("execMode") != "live-cli":
         errors.append("Alt+E did not toggle execMode to live-cli")
     send(b"\x1be", 0.35)
@@ -605,7 +597,7 @@ try:
     r22_fork_and_altx_ok = fork_ok and altx_ok
 
     # 8b3. Round 23 (#149-#151, #156, #159): Direct CLIs copy, TECI 0n pill, Shift+Up/Down leads,
-    #      Tab pops out closed Side Chat, Alt+Right/Left walks Main<->Side<->Workers, Alt+C & /copy OSC-52, F2 mouse-select toggle
+    #      Alt+W pops out closed Side Chat, Alt+Right/Left walks Main<->Side<->Workers, Alt+C & /copy OSC-52, F2 mouse-select toggle
     tui_src = open(TUI_PATH, "r", encoding="utf-8").read()
     r23_no_local_only_0_net = ("Local Only (0 net)" not in plain_init) and ("Local Only (0 net)" not in tui_src) and ("Direct CLIs" in tui_src)
     if not r23_no_local_only_0_net:
@@ -632,12 +624,12 @@ try:
         errors.append(f"Round 23 Shift+Down/Up did not walk leads cleanly ({lead_s0} -> {lead_s1} -> {lead_s2})")
 
     out_hide_side = send(b"\x1bv", 0.30)  # Alt+V hides Side Chat
-    out_tab_pop = send(b"\t", 0.35)       # Tab pops Side Chat back OUT
+    out_tab_pop = send(b"\x1bw", 0.35)     # Alt+W pops Side Chat back OUT
     plain_tab_pop = ANSI_RE.sub("", out_tab_pop)
     r23_tab_popout_side_ok = ("side chat" in plain_tab_pop.lower()) or ("SIDE CHAT" in plain_tab_pop)
     if not r23_tab_popout_side_ok:
-        errors.append("Round 23 Tab did not pop out closed Side Chat")
-    send(b"\t", 0.25)  # return focus to Main (leads:main)
+        errors.append("Round 23 Alt+W did not pop out closed Side Chat")
+    send(b"\x1bw", 0.25)  # return focus to Main (leads:main)
 
     out_sr1 = send(b"\x1b[1;2C", 0.30)  # Shift+Right: leads:main -> leads:side
     out_sr2 = send(b"\x1b[1;2C", 0.35)  # Shift+Right: leads:side -> workers
@@ -913,23 +905,15 @@ try:
     plain_hero = ANSI_RE.sub("", out_hero)
     if "OPEN MULTI-LEAD HARNESS" not in plain_hero:
         errors.append("Alt+H did not open Hero overview")
-    if count_braille(plain_hero) < 100:
-        errors.append(f"Alt+H live Hero view missing Braille Collective Field (glyphs={count_braille(plain_hero)})")
-    # Verify ~8 fps live animation ticks while Hero is open, then halts cleanly on Esc
-    hero_anim_out = read_all(0.50)
-    hero_anim_syncs = hero_anim_out.count("\x1b[?2026h")
-    if hero_anim_syncs < 2 or count_braille(ANSI_RE.sub("", hero_anim_out)) < 100:
-        errors.append(f"Hero live 8fps Braille animation did not tick as expected (syncs={hero_anim_syncs})")
+    # Nothing on the page moves by itself.
+    hero_still = read_all(0.50).count("\x1b[?2026h")
+    if hero_still > 2:
+        errors.append(f"Hero keeps drawing while nothing happens (frames={hero_still})")
     out_back = send(b"\x1b", 0.45)
     if "SIDE CHAT" not in ANSI_RE.sub("", out_back):
         out_back += read_all(0.80)
     if "SIDE CHAT" not in ANSI_RE.sub("", out_back):
         errors.append("Esc from Hero did not return to Leads view with single Side Chat")
-    idle_after_esc = read_all(0.40)
-    idle_braille = count_braille(ANSI_RE.sub("", idle_after_esc))
-    if idle_braille >= 100:
-        errors.append(f"Hero 8fps Braille animation kept firing after Esc back to Leads (braille={idle_braille})")
-
     # 11. Live resize 144x40 -> 120x34 -> 80x24 + Ctrl+Esc clean exit 0
     fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 120, 0, 0))
     os.kill(child.pid, signal.SIGWINCH)

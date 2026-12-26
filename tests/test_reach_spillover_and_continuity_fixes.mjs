@@ -66,20 +66,8 @@ test('1. REMOTE_LEASE_WRAPPER captures real CLI exit status and engine-drivers r
   // Verify real bash execution emits TEHARNESS_REMOTE_EXIT=<token>\t<rc>
   const token = 'a'.repeat(32);
   let stderr = '';
-  const wrapperScript = process.platform === 'linux'
-    ? REMOTE_LEASE_WRAPPER
-    : `
-      cat() {
-        if [[ $1 == /proc/sys/kernel/random/boot_id ]]; then printf '11111111-1111-4111-8111-111111111111\\n';
-        else printf '%s (bash) S 1 %s %s 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 400\\n' "$$" "$$" "$$"; fi
-      }
-      readlink() { printf '/bin/bash\\n'; }
-      stat() { date +%s; }
-      ${REMOTE_LEASE_WRAPPER}
-    `;
   try {
-    const pyBin = process.platform === 'win32' ? 'python' : 'python3';
-    execFileSync(pyBin, ['-c', 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])', 'bash', '-lc', wrapperScript, 'teharness-lease', token, 'bash', '-lc', 'exit 42'], {
+    execFileSync('setsid', ['bash', '-lc', REMOTE_LEASE_WRAPPER, 'teharness-lease', token, 'bash', '-lc', 'exit 42'], {
       input: 'TEHARNESS_HEARTBEAT\n',
       encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -185,6 +173,14 @@ test('2. Antigravity corrupted tool-call session resets once to a fresh conversa
   assert.equal((await readLead()).cliSession?.threadId, 'conv-3');
 });
 
+// The saved dispatch of a waiting worker is internal state. The public worker status does not carry it,
+// so it is read from the saved state file once the hub has written it.
+async function savedWorker(hub, stateDir, workerId) {
+  await hub.store.flush();
+  const saved = JSON.parse(fs.readFileSync(path.join(stateDir, 'harness-state.json'), 'utf8'));
+  return saved.leads.flatMap((lead) => lead.workers || []).find((worker) => worker.id === workerId) || null;
+}
+
 test('3. Cross-computer reach step targeting overloaded local hub NEVER spills back to Connect workstation (no fork-bomb)', async (t) => {
   const stateDir = temp('teharness-reach-nospill-');
   const localFolder = path.join(stateDir, 'hub-work');
@@ -285,10 +281,11 @@ test('3. Cross-computer reach step targeting overloaded local hub NEVER spills b
   assert.equal(parked.reachRouted, true);
   assert.equal(parked.reachRound, 1);
   assert.equal(parked.pinComputer, true);
-  assert.equal(parked.restartDispatch?.body?.reach, true);
-  assert.equal(parked.restartDispatch?.body?.reachRouted, true);
-  assert.equal(parked.restartDispatch?.body?.reachRound, 1);
-  assert.equal(parked.restartDispatch?.body?.pinComputer, true);
+  const parkedSaved = await savedWorker(hub, stateDir, parked.id);
+  assert.equal(parkedSaved.restartDispatch?.body?.reach, true);
+  assert.equal(parkedSaved.restartDispatch?.body?.reachRouted, true);
+  assert.equal(parkedSaved.restartDispatch?.body?.reachRound, 1);
+  assert.equal(parkedSaved.restartDispatch?.body?.pinComputer, true);
   assert.equal(connectSubmits.length, 0, 'pinned reach worker must never spill to another Connect computer');
 
   // Unblock local CPU and verify it runs on local (not spilled)
@@ -374,8 +371,9 @@ test('5. Fleet-Off reach worker waits when local hub is overloaded, resumes on l
   });
   assert.equal(dispatched.status, 202, JSON.stringify(dispatched.json));
   assert.equal(dispatched.json.worker.status, 'waiting-for-resources');
-  assert.equal(dispatched.json.worker.restartDispatch?.body?.reach, true);
-  assert.equal(dispatched.json.worker.restartDispatch?.body?.reachRouted, true);
+  const waitingSaved = await savedWorker(hub, stateDir, dispatched.json.worker.id);
+  assert.equal(waitingSaved.restartDispatch?.body?.reach, true);
+  assert.equal(waitingSaved.restartDispatch?.body?.reachRouted, true);
 
   // Also verify startRouted has real error handling (no silent .catch(() => {}) and round < REACH_MAX_ROUNDS wakeup)
   const srvSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/teharness-server.mjs'), 'utf8');

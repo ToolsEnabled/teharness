@@ -548,7 +548,17 @@ function processorReadings({ platform, busy, loadAverage }) {
 /* -------------------------------------------------- the whole computer -- */
 
 const CAPACITY_CEILING = 128;
+const MAX_CAPACITY_CEILING = 1024;
+const CEILING_ENV = 'TOOLSENABLED_WIDTH_CEILING';
 const RECENT_ADMISSION_MS = 15000;
+
+function capacityCeilingFrom(env = {}) {
+  const raw = env && typeof env === 'object' ? env[CEILING_ENV] : undefined;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return CAPACITY_CEILING;
+  const parsed = Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) return CAPACITY_CEILING;
+  return Math.min(MAX_CAPACITY_CEILING, parsed);
+}
 
 /**
  * M: how many agents this computer can carry now. `running` is every agent of every conversation and every TESI
@@ -615,17 +625,18 @@ function computerRoom({ headroom = {}, costs = costsFrom(), running = 0, ceiling
  * answers 1 or what is already running. `env` is read for the reserves only: nothing in it that names an account, or
  * the program that lists accounts, is read here.
  */
-function measuredComputerCapacity({ env = process.env, folder, running = 0, recent = 0, ceiling = CAPACITY_CEILING,
+function measuredComputerCapacity({ env = process.env, folder, running = 0, recent = 0, ceiling = undefined,
   readHeadroom = readHostHeadroom, nowMs = Date.now(), maxShip = false } = {}) {
+  const effectiveCeiling = ceiling === undefined ? capacityCeilingFrom(env) : ceiling;
   try {
     const headroom = readHeadroom({ folder });
     const costs = costsFrom(env, nowMs);
     const floor = floorState(env, nowMs);
     const mode = maxShip ? { maxShip: true } : {};
-    return { ...computerCapacity({ headroom, costs, running, recent, ceiling, ...mode }), room: computerRoom({ headroom, costs, running, ceiling, ...mode }),
+    return { ...computerCapacity({ headroom, costs, running, recent, ceiling: effectiveCeiling, ...mode }), room: computerRoom({ headroom, costs, running, ceiling: effectiveCeiling, ...mode }),
       headroom, costs, ...(floor.active ? { floorUntil: floor.until } : {}) };
   } catch {
-    return { capacity: Math.max(1, whole(running)), room: Math.max(1, whole(running)), limitedBy: ['error'], terms: {}, ceiling,
+    return { capacity: Math.max(1, whole(running)), room: Math.max(1, whole(running)), limitedBy: ['error'], terms: {}, ceiling: effectiveCeiling,
       running: whole(running), recent: whole(recent), unreadable: ['memory', 'processor', 'disk'] };
   }
 }
@@ -1137,6 +1148,9 @@ module.exports = {
   floorUntilMs,
   floorState,
   CAPACITY_CEILING,
+  MAX_CAPACITY_CEILING,
+  CEILING_ENV,
+  capacityCeilingFrom,
   RECENT_ADMISSION_MS,
   computerCapacity,
   MAX_SHIP_MEMORY_PRESSURE,

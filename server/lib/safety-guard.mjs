@@ -144,6 +144,8 @@ export const SECRET_PATTERNS = Object.freeze([
   { name: 'openai-key', regex: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g },
   { name: 'xai-key', regex: /\bxai-[A-Za-z0-9_-]{20,}\b/g },
   { name: 'teci-key', regex: /\bteci_(?:live|test|free)_[A-Za-z0-9_-]{12,}\b/g },
+  // The keys of our own API: a prefix and 48 hex digits. In JSON text a key can follow the n of an escaped line break.
+  { name: 'te-api-key', regex: /(?:\b|(?<=\\[nrt]))te(?:ci)?_[0-9a-f]{48,}/g },
   { name: 'github-token', regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g },
   { name: 'teharness-run-token', regex: WORKER_RUN_TOKEN_RE },
   { name: 'teharness-operator-token', regex: OPERATOR_TOKEN_RE },

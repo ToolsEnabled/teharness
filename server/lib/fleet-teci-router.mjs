@@ -26,6 +26,7 @@ const fleetSplit = require('../vendor/fleet/runtime/src/lib/fleet-v6-teci-split.
 
 function normalizePreset(raw) {
   const s = String(raw || 'auto').trim().toLowerCase();
+  if (s === 'off' || s === 'disabled' || s === 'none') return 'off';
   if (s === 'quota-saver' || s === 'quota_saver' || s === 'saver') return 'saver';
   if (s === 'frontier' || s === 'max-frontier') return 'frontier';
   return 'auto';
@@ -44,13 +45,29 @@ function resolveEffectiveTeciNodes(opts = {}) {
  * `fleet-v6-teci-split.js`'s Fleet-level write/architecture/high-stakes guards.
  */
 export function classifySubtaskWithFx(subtask = {}, opts = {}) {
+  const modelPolicy = String(opts.modelPolicy ?? subtask?.modelPolicy ?? '').trim().toLowerCase();
+  if (modelPolicy === 'local') {
+    return {
+      eligible: false,
+      route: 'local',
+      kind: null,
+      taskClass: 'local-only',
+      failClosed: false,
+      failClosedReason: null,
+      fallbackToFrontier: false,
+      reason: 'model_policy_local',
+      requiresLocalPackaging: false,
+      hostedPrompt: null,
+      score: 0,
+    };
+  }
   const rawPreset = normalizePreset(opts.preset ?? opts.activationPreset ?? 'auto');
   const teciApiEnabled = Boolean(opts.teciApiEnabled === true);
   const effectiveTeciNodes = resolveEffectiveTeciNodes({ ...opts, teciApiEnabled });
   const tesiWorkflow = Boolean(opts.tesiWorkflow === true);
   const preset = (tesiWorkflow && rawPreset === 'auto' && teciApiEnabled && effectiveTeciNodes > 0) ? 'saver' : rawPreset;
 
-  if (!teciApiEnabled || effectiveTeciNodes <= 0) {
+  if (!teciApiEnabled || effectiveTeciNodes <= 0 || rawPreset === 'off') {
     return {
       eligible: false,
       route: 'frontier',
@@ -58,7 +75,7 @@ export function classifySubtaskWithFx(subtask = {}, opts = {}) {
       taskClass: 'frontier-only',
       failClosed: false,
       failClosedReason: null,
-      reason: 'teci_api_off_0n',
+      reason: rawPreset === 'off' ? 'tx_off' : 'teci_api_off_0n',
       requiresLocalPackaging: false,
       hostedPrompt: null,
       score: 0,
@@ -390,6 +407,8 @@ export async function executeQuotaSaverSplitPlan({
   fleetBudget = null,
   getEffectiveTeciNodes = () => plan?.effectiveTeciNodes ?? 0,
   executeFrontierNode,
+  executeLocalNode = null,
+  modelPolicy = null,
   verifySubtaskChecks = null,
   recordRealOffloadOutcome = null,
   onTeciEscalation = null,
@@ -403,7 +422,9 @@ export async function executeQuotaSaverSplitPlan({
   if (!plan || !Array.isArray(plan.nodes)) {
     throw new Error('executeQuotaSaverSplitPlan requires a valid split plan with nodes.');
   }
-  if (typeof executeFrontierNode !== 'function') {
+  const effectiveModelPolicy = String(modelPolicy ?? plan?.modelPolicy ?? '').trim().toLowerCase();
+  const localOnly = effectiveModelPolicy === 'local';
+  if (!localOnly && typeof executeFrontierNode !== 'function') {
     throw new Error('executeQuotaSaverSplitPlan requires executeFrontierNode for frontier work and fail-closed fallback.');
   }
 
@@ -606,11 +627,55 @@ export async function executeQuotaSaverSplitPlan({
     }
   };
 
+  const runLocal = async (node, depOutputs) => {
+    if (typeof executeLocalNode !== 'function') {
+      return {
+        id: node.id,
+        title: node.title,
+        plannedRoute: node.route,
+        actualRoute: 'local',
+        fallbackFrom: null,
+        fallbackReason: 'local_wait_no_capacity',
+        ok: false,
+        wait: true,
+        reason: 'local_wait_no_capacity',
+        output: '',
+        usage: null,
+        error: 'Waiting for an open local GPU slot (TE Orch Local never falls back to Frontier).',
+        checks: [],
+      };
+    }
+    const lRes = await executeLocalNode({
+      node,
+      cwd: node.scope?.folder || cwd,
+      dependencyOutputs: depOutputs,
+      signal,
+    });
+    return {
+      id: node.id,
+      title: node.title,
+      plannedRoute: node.route,
+      actualRoute: 'local',
+      fallbackFrom: null,
+      fallbackReason: lRes?.wait ? (lRes?.reason || 'local_wait_no_capacity') : null,
+      ok: lRes?.ok !== false && !lRes?.wait,
+      ...(lRes?.wait ? { wait: true, reason: lRes?.reason || 'local_wait_no_capacity' } : {}),
+      output: scrubSecrets(String(lRes?.output ?? lRes?.text ?? '')),
+      usage: lRes?.usage || null,
+      error: lRes?.error || null,
+      checks: lRes?.checks || [],
+    };
+  };
+
   const runNode = async (node) => {
     const depOutputs = (node.dependsOn || [])
       .map((depId) => results.get(depId))
       .filter(Boolean)
       .map((r) => ({ id: r.id, route: r.actualRoute, output: r.output }));
+
+    if (localOnly || node.route === 'local') {
+      return runLocal(node, depOutputs);
+    }
 
     const currentLimit = Number(getEffectiveTeciNodes());
     const wantTeci = node.route === 'teci' && !node.failClosed && currentLimit > 0 && Boolean(apiClient);

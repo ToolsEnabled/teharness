@@ -1,7 +1,7 @@
+import { turnOutcome } from '../web/turn-timeline.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { doneNote, emptyReplyNote, isDoneNote } from '../web/turn-note.js';
-import { vaultRequestSlot } from '../web/vault-chat.js';
 import { loadFunctions, loadTui } from './ui-vm.mjs';
 
 test('a completed turn with no text reads as done, counting only its tool steps', () => {
@@ -42,23 +42,6 @@ test('both clients show a finished turn without text as a quiet done note, and a
     { id: 'a3', role: 'assistant', text: '', turnFailed: true, at: '2026-01-01T12:02:00Z' },
   ];
   const lead = { id: 'lead-a', name: 'Note fixture', provider: 'claude', mode: 'ACT', status: 'ready', messages };
-  const { renderSingleMessageHtml, buildSideWindowElement } = loadFunctions('web/app.js',
-    ['esc', 'chatHistory', 'computerCardIdFromMessage', 'stripComputerCardDirective', 'renderComputerCardSlot', 'renderSingleMessageHtml', 'renderTurnTimeline', 'renderTurnFooter', 'buildSideWindowElement'], {
-      vaultRequestSlot, emptyReplyNote, isDoneNote, olderMessagesByLead: new Map(), expandedStepMsgs: new Set(),
-      document: { createElement: () => ({ dataset: {}, querySelector: () => null }) },
-      getProviderDisplayMeta: () => ({ name: 'Claude', short: 'Claude' }),
-      resolveLeadModel: () => ({ label: 'Fixture' }), buildGroupedModelOptionsHtml: () => '',
-      fmtTime: () => '', renderMd: text => text, renderLiveStatusLine: () => '',
-      renderMessageSubscriptionBanner: () => '', renderStepsRibbon: () => '', renderThinkingDropdown: () => '',
-      renderToolEventsDropdown: () => '', parseContractQuorum: () => null, renderQuorumGlyph: () => '',
-      renderSideToolBadge: () => '', getLeadModelSelectValue: () => '',
-    });
-  assert.match(renderSingleMessageHtml(lead, messages[1], true), /<p class="msg-done-note">✓ Done · worked in 2 tool steps<\/p>/);
-  assert.match(renderSingleMessageHtml(lead, messages[2], true), /<p class="msg-done-note">✓ Done<\/p>/);
-  assert.match(renderSingleMessageHtml(lead, messages[3], true), /<em>The turn ended without a reply\.<\/em>/);
-  const side = buildSideWindowElement(lead, false).innerHTML;
-  assert.match(side, /<span class="msg-done-note">✓ Done · worked in 2 tool steps<\/span>/);
-  assert.doesNotMatch(side, /without a written reply|No written reply/);
 
   const tui = loadTui();
   tui.ui.connected = true;

@@ -10,7 +10,7 @@ TEHarness is intentionally structured around a clean boundary between the **sour
 
 | Layer | License / Location | Components | Responsibilities |
 | --- | --- | --- | --- |
-| **TEHarness (Local)** | `FSL-1.1-MIT` (converts to MIT after 2 years; bundled ToolsEngine remains MIT) | `bin/teharness.mjs`, `desktop/teharness-window.js`, `server/teharness-server.mjs`, `server/lib/*`, `server/vendor/fleet/*`, `server/vendor/connectors/*`, `web/` (incl. `web/collective-field.js`, `web/state-stream.js`), `tui/teharness-tui.mjs` | Native desktop launcher (`teharness app` with dynamic light/dark GTK title bar), **TEHarness GUI** & **TEHarness TUI** (Collective Intelligence theme, rich Markdown tables/links), ONE full-height Side Chat, deduplicated live CLI tool-call & thinking traces, real conversation forking, real measured savings accounting (`$0.00 / 0% / 1.00×` baseline), Team Size (`Off \| Auto \| Extra \| Max \| Native`), bundled Fleet V6 Hub + FRA bridge, TEVault & ToolsEngine connectors, crash-safe atomic store, 3-Role Autonomous Doctor supervisor, local-only TELogins (priority drag-reorder, load balancing, Custom CLI & BYOK API keys, `Direct CLIs` zero-phone-home default), unified multi-computer SSH workspaces, guarded git worktrees & live diffs, `TEAA`/`f(x)` checked contract client, and pluggable offload API hooks. |
+| **TEHarness (Local)** | `FSL-1.1-MIT` (converts to MIT after 2 years; bundled ToolsEngine remains MIT) | `bin/teharness.mjs`, `desktop/teharness-window.js`, `server/teharness-server.mjs`, `server/lib/*`, `server/vendor/fleet/*`, `server/vendor/connectors/*`, `web/` (incl. `web/collective-field.js`, `web/state-stream.js`), `tui/teharness-tui.mjs` | **TEHarness TUI**, in a terminal or in a window (`teharness app`, a browser tab), with the Collective Intelligence theme and rich Markdown tables/links, ONE full-height Side Chat, deduplicated live CLI tool-call & thinking traces, real conversation forking, real measured savings accounting (`$0.00 / 0% / 1.00×` baseline), Team Size (`Off \| Auto \| Extra \| Max \| Native`), bundled Fleet V6 Hub + FRA bridge, TEVault & ToolsEngine connectors, crash-safe atomic store, 3-Role Autonomous Doctor supervisor, local-only TELogins (priority drag-reorder, load balancing, Custom CLI & BYOK API keys, `Direct CLIs` zero-phone-home default), unified multi-computer SSH workspaces, guarded git worktrees & live diffs, `TEAA`/`f(x)` checked contract client, and pluggable offload API hooks. |
 | **Optional Hosted Model API** | Proprietary Service (`https://toolsenabled.ai/api/v1/teci`) | `TECI` (ToolsEnabled Collective Intelligence) hosted model API | Opt-in model API (`/complete`, `/place-worker`, `/health`) accessed with a free ToolsEnabled account API key (`https://toolsenabled.ai/account/#teci-api`) so developers can measure real frontier quota savings without exposing model weights or server-side internals. |
 
 > Proprietary model weights, training recipes, and internal placement/activation solver implementations remain behind the `https://toolsenabled.ai/api/v1/teci` service boundary. The local harness defaults to **`Direct CLIs (Hosted TECI Off)`** (zero ToolsEnabled phone-home) and communicates with the hosted TECI API strictly when opted in via documented REST hooks.
@@ -22,7 +22,7 @@ flowchart LR
     subgraph Local["Developer Machine (TEHarness · FSL-1.1-MIT)"]
         CLI["CLI & One-Shot Runner (bin/teharness.mjs)"]
         APP["Native Desktop Window (desktop/teharness-window.js)"]
-        WEB["TEHarness GUI (web/ · collective-field.js · state-stream.js)"]
+        WEB["Window page: draws the TUI (web/window.js)"]
         TUI["TEHarness TUI (tui/teharness-tui.mjs)"]
 
         subgraph Server["Shared Local State Server (127.0.0.1:45280 · teharness-preview.service)"]
@@ -51,7 +51,7 @@ flowchart LR
     CLI --> APP
     CLI --> TUI
     APP --> WEB
-    WEB <-->|"REST + SSE (/api/events)"| API
+    WEB <-->|"screen and keys (/api/window)"| TUI
     TUI <-->|"REST + SSE (/api/events)"| API
     API --> DOC
     API --> TL
@@ -71,26 +71,27 @@ flowchart LR
 
 ## 3. Core Subsystems
 
-### 3.1 Dual-UI Real-Time Synchronization & Desktop Launcher
+### 3.1 One Interface, in a Terminal and in a Window
 
-Both **TEHarness GUI** (`web/`, Collective Intelligence dark `#050506` & light `#fbfbfc` themes) and **TEHarness TUI** (`tui/teharness-tui.mjs`, locked Obsidian Dark & Porcelain Light ANSI) are reactive clients connected to the same local server (`server/teharness-server.mjs`, preview unit `teharness-preview.service`):
+**TEHarness TUI** (`tui/teharness-tui.mjs`, locked Obsidian Dark & Porcelain Light ANSI) is the one interface. It is a reactive client of the local server (`server/teharness-server.mjs`, preview unit `teharness-preview.service`). A window shows the same program:
 
-- `teharness app` (`server/lib/app-launcher.mjs` + `desktop/teharness-window.js`) opens TEHarness in its own native desktop window (dynamic dark/light `Gtk.HeaderBar` on Linux tracking the active theme, Chromium/WebKit/browser fallback via `TEHARNESS_APP`) and starts a local hub automatically if none answers.
-- On connect, both clients subscribe to `GET /api/events` via incremental state-diff streaming (`server/lib/state-diff.mjs` + `web/state-stream.js`), receiving full snapshots plus compact deltas and 15-second `: ping` keepalives.
-- HTTP snapshots and streamed states carry `snapshotVersion`. Its `instance` identifies the running hub and its `sequence` increases each time that hub captures a snapshot. The GUI uses these fields to discard a delayed update after it has displayed newer state. Stream patches also carry `base` and `seq` to identify the exact frame they modify.
-- GUI protects active text selections during SSE updates (deferring DOM repaint until copy/selection finishes); TUI renders at low steady-state bandwidth (`~1.6 KiB/s`) with cross-SSH OSC-52 clipboard support (`Alt+C` / `/copy`) and `F2` / `/select` native selection mode.
+- `server/lib/tui-window.mjs` runs one TUI for each window and carries its screen, keys, mouse and size over one web socket (`/api/window`). `web/window.js` draws that screen, with lines, corners and bars as real shapes. `tui/lib/window-terminal.mjs` takes the place of the terminal. The TUI ends with its window; after a lost connection it waits up to ten minutes for the page.
+- `teharness app` (`server/lib/app-launcher.mjs` + `desktop/teharness-window.js`) opens it in its own desktop window (`Gtk.HeaderBar` on Linux, Chromium/WebKit/browser fallback via `TEHARNESS_APP`) and starts a local hub automatically if none answers. With a hub on another computer the TUI runs on this one (`server/lib/window-host.mjs`).
+- On connect, the TUI subscribes to `GET /api/events` via incremental state-diff streaming (`server/lib/state-diff.mjs` + `web/state-stream.js`), receiving full snapshots plus compact deltas and 15-second `: ping` keepalives.
+- HTTP snapshots and streamed states carry `snapshotVersion`. Its `instance` identifies the running hub and its `sequence` increases each time that hub captures a snapshot. Clients can use these fields to discard a delayed update after they have displayed newer state. Stream patches also carry `base` and `seq` to identify the exact frame they modify.
+- The TUI renders at low steady-state bandwidth (`~1.6 KiB/s`) with cross-SSH OSC-52 clipboard support (`Alt+C` / `/copy`) and `F2` / `/select` native selection mode.
 
 ### 3.2 Direct Multi-Lead Mode, Full-Height Side Chat, Forking, Rich Markdown & Tool Traces
 
-- **Direct Multi-Lead Mode (Default):** Users organize leads by real local or remote workspaces (`#lead-search` filter, collapsible groups) and can pop **ONE full-height Side Chat** (`Tab` in TUI, `Alt+S` persisted in GUI) alongside Main Chat to steer two leads side-by-side cleanly.
-- **Rich Markdown & Deduped Live CLI Tool-Call / Thinking Traces:** Both GUI and TUI render structured Markdown tables, clickable/labeled links, lists, and fenced code blocks. Streaming turns emit structured `thinking` and `toolEvents[]` across Claude (`stream-json`), Codex (`app-server`), Antigravity (`stream-json`), and Grok (`acp stdio`) — rendered as deduplicated collapsible dropdowns with Input/Output Copy in GUI and `Ctrl+O` / `/trace` inline expansion in TUI.
+- **Direct Multi-Lead Mode (Default):** Users organize leads by real local or remote workspaces (collapsible groups) and can pop **ONE full-height Side Chat** (`Tab`) alongside Main Chat to steer two leads side-by-side cleanly.
+- **Rich Markdown & Deduped Live CLI Tool-Call / Thinking Traces:** The TUI renders structured Markdown tables, clickable/labeled links, lists, and fenced code blocks. Streaming turns emit structured `thinking` and `toolEvents[]` across Claude (`stream-json`), Codex (`app-server`), Antigravity (`stream-json`), and Grok (`acp stdio`) — rendered once each, with `Ctrl+O` / `/trace` inline expansion.
 - **Real Conversation Forking (`POST /api/leads/:id/fork`):** Clones a lead's conversation history cleanly into a new lead (Main or Side Chat via `/fork --side`, with optional cross-vendor handoff to switch providers mid-thread).
-- **Team Size, Provider Fast Tiers & Dynamic Model Catalog:** `server/lib/parallelism.mjs` controls worker fan-out (`Off | Auto | Extra | Max | Native`; Native tells the lead to use its CLI's own subagents for parallel work, with one TEHarness worker at a time); `server/lib/model-catalog.mjs` defines current-gen models (`Opus 5.5`, `Sonnet 5.5`, `Haiku 5.5`, `Fable 5.2`, `GPT-6.2 Sol`, `GPT-6.2 Astra`, `GPT-6.1 Sol`, `Gemini 4 Neon`, `Gemini 4 Carbon`, `Grok 4.7`, `TECI 1`, plus Any OpenAI/Anthropic API Key & Any Custom CLI), vendor-accurate efforts, and conditional `Fast` / `Ultrafast` provider tiers (overridable via `models.json`).
+- **Team Size, Provider Fast Tiers & Dynamic Model Catalog:** `server/lib/parallelism.mjs` controls worker fan-out (`Off | Auto | Extra | Max | Native`; Native tells the lead to use its CLI's own subagents for parallel work, with one TEHarness worker at a time); `server/lib/model-lists.mjs` keeps the one list of models, which it asks the vendors' own programs for (`server/lib/model-discovery.mjs`), per account; `server/lib/model-catalog.mjs` holds vendor-accurate efforts and conditional `Fast` / `Ultrafast` provider tiers (overridable via `models.json`).
 
 ### 3.3 Local-Only TELogins (`Direct CLIs`), Real CLI Drivers & Multi-Computer SSH
 
 - **`Direct CLIs (Hosted TECI Off)` Default:** Out of the box, TEHarness makes zero ToolsEnabled phone-home calls — local CLIs talk directly to their own providers. Opt in to hosted TECI offload anytime via TELogins or `--teci-api`.
-- **Local TELogins (`server/lib/telogins-local.mjs`, `server/lib/subscription-limits.mjs`):** Detects local CLIs via `PATH` + read-only `--version` without inspecting vendor OAuth token stores; supports drag-to-reorder priority (`[/]` in TUI), load balancing, Any OpenAI/Anthropic API Key, and Any Custom CLI. Persists locally in `state/telogins-local.json` (`0600` POSIX / user ACL Windows) with strict read masking.
+- **Local TELogins (`server/lib/telogins-local.mjs`, `server/lib/subscription-limits.mjs`):** Detects local CLIs via `PATH` + read-only `--version` without inspecting vendor OAuth token stores; supports reordering by priority (`[` and `]`), load balancing, Any OpenAI/Anthropic API Key, and Any Custom CLI. Persists locally in `state/telogins-local.json` (`0600` POSIX / user ACL Windows) with strict read masking.
 - **Execution Modes (`execMode`):** Safe `"preview"` default vs. `"live-cli"` (`--live`, `TEHARNESS_EXEC_MODE=live`, `Alt+E`). In `live-cli` mode, `server/lib/engine-drivers.mjs` + `server/lib/safety-guard.mjs` launch CLIs with `shell: false`, scrubbed environment, workspace checks, provider safety refusal detection, and secret scrubbing.
 - **Unified Multi-Computer Workspaces (`server/lib/computers.mjs`, `server/lib/connected-computers.mjs`, `server/lib/remote-shell.mjs`):** Connects remote machines via `ssh -T -o BatchMode=yes -o ForwardAgent=no` with strict `shellQuote` escaping and zero credential copying (full contract in [docs/COMPUTERS.md](COMPUTERS.md)).
 
@@ -104,26 +105,26 @@ Both **TEHarness GUI** (`web/`, Collective Intelligence dark `#050506` & light `
 
 - **`server/lib/fx-contract.mjs`:** Grounded in published preprints (`TEAA`, Zenodo `23757776`; `f(x)`, Zenodo `23757785`). Runs preflight validation, enforces fail-closed high-stakes markers (deployments, authentication, billing, secrets/credentials, wide multi-file refactors), and emits structured `teaa.fx.receipt.v1` receipts.
 - **`server/lib/api-client.mjs` & Real Measured Savings Accounting:** Opt-in client targeting `TECI_API_URL` (default **`https://toolsenabled.ai/api/v1/teci`** with `/complete`, `/place-worker`, `/health`) authenticated with a free ToolsEnabled account `TECI_API_KEY` (Free Research Preview), plus optional local GPU / Ollama `/health` probing when explicitly configured via `TECI_LOCAL_URL` / `--llm-url` (off by default). `offloadPolicy.metrics` starts honestly at zero (`measured: true`, `$0.00 / 0% / 1.00× / 0 tok`, migrating any legacy unmeasured state on load with UTC `dayKey` rollover) and records savings strictly from real live `/api/v1/teci` responses and real frontier CLI token usage — simulated preview turns and fallbacks never inflate savings.
-- **`server/lib/doctor-engine.mjs`:** Always-on 3-role Autonomous Doctor (`lead-doctor`, `route-doctor`, `host-doctor`) with no-false-kill progress inactivity checks (`lastActivityAt`), strong current-gen tier enforcement (`claude-opus-5-5`, `gpt-6.2-sol`, `gemini-4-neon-xhigh`, `grok-4.7`), zero silent downgrades, limit-aware cooldown failover, and persisted journal.
+- **`server/lib/doctor-engine.mjs`:** Always-on 3-role Autonomous Doctor (`lead-doctor`, `route-doctor`, `host-doctor`) with no-false-kill progress inactivity checks (`lastActivityAt`), strong current-gen tier enforcement (the newest leading model that each vendor offers), zero silent downgrades, limit-aware cooldown failover, and persisted journal.
 - **`server/lib/store.mjs`:** Serialized atomic-write queue (`tmp -> fsync -> 0600 -> rename`), automatic corrupt-JSON recovery backups, and secret-scrubbed bounded `state/events.jsonl` audit log.
 - A running hub holds a claim in `.teharness-writers/` inside its state directory. Exclude this runtime directory when making a portable backup. A same-machine copy can distinguish its own physical directory from the source. A hub that finds a foreign-machine claim on a shared filesystem preserves that claim.
-- **Release & Site Automation (`scripts/refresh-site-shots.mjs`, `scripts/stage-release.sh`):** `npm run site:shots` captures current-build GUI/TUI/Hero PNGs and checksummed `site-preview/assets/shots/shots-manifest.json`; `scripts/stage-release.sh` gates on syntax/locks/rebrand/preflight, packs the zero-dep tarball + `SHA256SUMS.txt` + `RELEASE-MANIFEST.json`, and runs an offline clean-room global install + `teharness run` smoke test.
+- **Release & Site Automation (`scripts/refresh-site-shots.mjs`, `scripts/stage-release.sh`):** `npm run site:shots` captures current-build window/TUI/Hero PNGs and checksummed `site-preview/assets/shots/shots-manifest.json`; `scripts/stage-release.sh` gates on syntax/locks/rebrand/preflight, packs the zero-dep tarball + `SHA256SUMS.txt` + `RELEASE-MANIFEST.json`, and runs an offline clean-room global install + `teharness run` smoke test.
 
 ### 3.6 Design: Collective Intelligence
 
-TEHarness enforces one visual rule across **TEHarness GUI**, **TEHarness TUI**, and the launch site:
+TEHarness enforces one visual rule across **TEHarness TUI** and the launch site:
 
 > **A hue is one mind; white light (dark) / black ink (light) is the collective.**
 
 - **Mind Hues & Status Colors:** Five individual hues identify model families — Claude (`#ff9254`/`#d9622b`), Codex (`#48e09e`/`#0f9d6b`), Antigravity (`#569cff`/`#2b6fe0`), Grok (`#b67cff`/`#7c3aed`), and Local GPU (`#ff6eaa`/`#d6367f`). **TECI** is their white (`#ffffff`) / black-ink (`#0c0c0e`) sum, not a fifth hue. Only **amber** ("needs you") and **rose** ("failed") carry status color; passed checks and verified receipts render white (lit) in dark mode / black ink in light mode.
-- **Zero-Dep Collective Field & Braille Hero:** `web/collective-field.js` mounts a zero-dependency 2D canvas wave-interference lattice in the left-rail Collective Card (`fps: 9`, pauses off-screen, in hidden tabs, and under `prefers-reduced-motion`). In `tui/teharness-tui.mjs`, the Hero view (`Alt+6`) renders the same math in Unicode Braille (`2×4` dots per cell, `wcwidth = 1`, guarded by `scripts/hero-lock.mjs`) only while Hero is active.
-- **4×4 Quorum Glyph, Top-Lit Glass & Strict Scales:** Verified TECI receipts display a 4×4 quorum verifier dot grid (`16 of 16 checks passed`). Surfaces use top-lit glass gradients without `backdrop-filter` in the app, unified `56px` topbars, and strict scales for typography, weights, radii, and spacing.
+- **Zero-Dep Collective Field & Braille Hero:** `web/collective-field.js` mounts a zero-dependency 2D canvas wave-interference lattice on the launch site (`fps: 9`, pauses off-screen, in hidden tabs, and under `prefers-reduced-motion`). In `tui/teharness-tui.mjs`, the Hero view (`Alt+6`) renders the same math in Unicode Braille (`2×4` dots per cell, `wcwidth = 1`, guarded by `scripts/hero-lock.mjs`) only while Hero is active.
+- **4×4 Quorum Glyph, Top-Lit Glass & Strict Scales:** Verified TECI receipts display a 4×4 quorum verifier dot grid (`16 of 16 checks passed`). The launch site uses strict scales for typography, weights, radii, and spacing.
 
 ## 4. Request & Offload Lifecycle
 
 ```mermaid
 sequenceDiagram
-    participant User as Developer (GUI, TUI, or teharness run)
+    participant User as Developer (TUI or teharness run)
     participant Server as Local Harness Server
     participant FX as TEAA / f(x) Contract Client
     participant API as Opt-In TECI API (toolsenabled.ai/api/v1/teci)
@@ -175,7 +176,8 @@ All local endpoints are served from `http://127.0.0.1:45280` by default.
 | `POST` | `/api/broadcast` | Accept a prompt for all target leads in one durable write. |
 | `GET` / `POST` | `/api/doctor` & `/api/doctor/{diagnose,wake,policy,clear-cooldowns}` | Inspect or control the 3-Role Autonomous Doctor supervisor. |
 | `POST` / `PATCH` | `/api/tx` & `/api/activations/:id` | Update `t(x)` activation preset (`saver`, `auto`, `frontier`), `riskContext`, or manual unit threshold. |
-| `GET` / `HEAD` | `/*` | Serves static TEHarness GUI assets from `web/`. |
+| `GET` (web socket) | `/api/window?id=&cols=&rows=` | One TUI in a window: its screen to the page, keys, mouse and size back. |
+| `GET` / `HEAD` | `/*` | Serves the page of the window and its files from `web/`. |
 
 Direct sends and broadcasts accept an optional `requestId`. Generate a fresh UUID for each intended send. If the connection drops, retry the same request body with the same ID. The hub returns the original recipients with `replayed: true`, including after a restart. A direct send also returns the original user and assistant message IDs. Reusing the ID with different text, recipients or options returns HTTP 409. Requests without an ID create a new turn on every POST.
 

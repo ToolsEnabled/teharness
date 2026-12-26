@@ -92,7 +92,7 @@ export function createAwayView(baseUrl, render, showError) {
       render();
       return true;
     },
-    draw(width, height, leads, { renderCard, padCell, wrapWords, cellLen, colors, muted, bold }, needs = []) {
+    draw(width, height, leads, { renderCard, padCell, wrapWords, cellLen, colors, muted, bold, need = '' }, needs = []) {
       const names = new Map(leads.map(({ id, name }) => [id, terminalText(name)]));
       const totals = awayPhrases(digest.totals);
       const innerWidth = width - 6;
@@ -103,8 +103,8 @@ export function createAwayView(baseUrl, render, showError) {
         ...digest.recent.slice(0, 5).map((event) =>
           `${awayEventTime(event.at)} · ${awayEventLabel(event)} · ${awayLeadName(names, event.leadId)}`),
       ].flatMap(line => wrapWords(line, innerWidth));
-      const attention = needs.flatMap(item => wrapWords(`Needs you · ${item.leadName} · ${item.text}`, innerWidth));
-      const lines = [...attention, ...summaries, ...details];
+      const attention = needs.flatMap(item => wrapWords(`Needs you · ${item.leadName} · ${item.text}`, innerWidth)).map(row => `${need}${row}`);
+      const lines = [...attention, ...summaries.map(row => `${colors.white}${row}`), ...details];
       visibleRows = Math.max(1, height - 4);
       maxOffset = Math.max(0, lines.length - visibleRows);
       offset = Math.min(offset, maxOffset);

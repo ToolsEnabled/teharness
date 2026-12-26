@@ -29,7 +29,7 @@ export const CONNECT_HANDOFF_OPTS = Object.freeze({
 });
 
 const LEADING_SWITCH_BANNER_RE = /^(?:>\s*Switched from \*\*[^\n]*\*\*[^\n]*\.?\s*\n*)+/i;
-const RESTART_BOILERPLATE_RE = /(?:\n+|\s+)?The hub restarted during this turn \(not completed\)\.(?:\s+(?:Queued to continue once\.|Automatic restart recovery is off\.|Recovery was interrupted repeatedly\. Automatic retry has ended\.|The old process could not be confirmed stopped\. Automatic recovery was skipped\.|No safely replayable request was retained\.|The outstanding approval expired\. This turn was not retried\.|The watchdog continuation had already been claimed\. It was not repeated after restart\.))?/gi;
+const RESTART_BOILERPLATE_RE = /(?:\n+|\s+)?The hub restarted during this turn \(not completed\)\.(?:\s+(?:Queued to continue once\.|Superseded by newer steer\.|Automatic restart recovery is off\.|Recovery was interrupted repeatedly\. Automatic retry has ended\.|The old process could not be confirmed stopped\. Automatic recovery was skipped\.|No safely replayable request was retained\.|The outstanding approval expired\. This turn was not retried\.|The watchdog continuation had already been claimed\. It was not repeated after restart\.))?(?:\s*\(×\d+\))?/gi;
 const PURE_NOISE_PATTERNS = [
   /^The saved conversation is unavailable on its original route\.\s*Automatic recovery stopped\.$/i,
   /^Waiting for an eligible subscription\.\s*This turn will resume automatically\.$/i,
@@ -37,6 +37,7 @@ const PURE_NOISE_PATTERNS = [
   /^The hub restarted during this turn \(not completed\)\./i,
   /^Stopped by operator\.?$/i,
   /^Steered by newer message\.?$/i,
+  /^Superseded by newer steer\.?$/i,
   /^No response requested\.?$/i,
 ];
 
@@ -182,7 +183,7 @@ export function buildConversationHandoff(
 
   const cleanedEntries = [];
   for (const m of lead.messages) {
-    if (!m || m.kind === 'handoff') continue;
+    if (!m || m.kind === 'handoff' || m.kind === 'gpu-model') continue;
     if (m.steering && m.steering !== 'steered') continue;
     let stripped = typeof m.text === 'string' && m.text.trim() ? stripHandoffBoilerplate(m.text) : '';
     if (!stripped && String(m.role || '').toLowerCase() === 'assistant') {
@@ -210,6 +211,13 @@ export function buildConversationHandoff(
     if (lead.goal?.status === 'active') metaParts.push('active /goal');
     if (lead.loop?.status === 'active') metaParts.push('active /loop');
     if (lead.scheduler?.status === 'active') metaParts.push('active /scheduler');
+    if (lead.hillclimb?.status === 'active') metaParts.push('active /hillclimb');
+    if (lead.ownerPlan && ['planning', 'armed', 'active'].includes(lead.ownerPlan.status)) {
+      const opKind = lead.ownerPlan.kind || 'task-owner';
+      const opVer = lead.ownerPlan.plan?.version || 1;
+      const trigCnt = (lead.ownerPlan.triggers || []).filter((t) => t && t.enabled).length;
+      metaParts.push(`active /${opKind} (plan v${opVer}${trigCnt ? `, ${trigCnt} event trigger${trigCnt === 1 ? '' : 's'}` : ''}${lead.ownerPlan.schedule?.nextWakeAt ? ', scheduled wake' : ''})`);
+    }
   }
   const metaLine = metaParts.length ? `(${metaParts.join(' · ')})\n` : '';
   const header = `[Context handoff from ${fromProviderLabel} on lead "${lead.name || lead.id}" (${lead.branch || 'main'})]\n${metaLine}`;
@@ -270,4 +278,34 @@ export function buildConversationHandoff(
   }
   const full = `${header}${body}${footer}`;
   return full.length > maxChars ? full.slice(0, maxChars) : full;
+}
+
+export function isUncommittedAssistantMessage(msg) {
+  if (!msg || String(msg.role || '').toLowerCase() !== 'assistant') return false;
+  if (msg.streaming || msg.turnFailed) return true;
+  return typeof msg.turnStatus === 'string' && /^(?:interrupted|waiting-|stopped:)/i.test(msg.turnStatus.trim());
+}
+
+export function findUncommittedSessionStartIndex(messages, cliSession, candidateStart = -1) {
+  const list = Array.isArray(messages) ? messages : [];
+  if (Number.isInteger(cliSession?.lastMessageCount) && cliSession.lastMessageCount >= 0 && cliSession.lastMessageCount <= list.length) {
+    return Math.max(0, Math.min(cliSession.lastMessageCount, list.length));
+  }
+  let idx = Number.isInteger(candidateStart) && candidateStart >= 0 && candidateStart <= list.length
+    ? candidateStart
+    : list.length;
+  while (idx > 0) {
+    const tail = list[idx - 1];
+    if (isUncommittedAssistantMessage(tail)) {
+      idx -= 1;
+      while (idx > 0 && String(list[idx - 1]?.role || '').toLowerCase() !== 'assistant') {
+        idx -= 1;
+      }
+    } else if (tail && String(tail.role || '').toLowerCase() !== 'assistant') {
+      idx -= 1;
+    } else {
+      break;
+    }
+  }
+  return idx;
 }

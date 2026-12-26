@@ -225,7 +225,7 @@ test('hub: global TECI n syncs across all leads, flips 0n <-> saved on API toggl
     assert.equal(savedWhileOff.json.state.teciNodes, 0);
 
     // Turning TECI API ON restores saved preference (2n) globally across ALL leads!
-    const turnedOn = await reqJson('/api/settings', 'POST', { offloadMode: 'auto', teciApiEnabled: true });
+    const turnedOn = await reqJson('/api/settings', 'POST', { fleetMode: 'normal', offloadMode: 'auto', teciApiEnabled: true });
     assert.equal(turnedOn.status, 200);
     assert.equal(turnedOn.json.state.teciApiActive, true);
     assert.equal(turnedOn.json.state.teciNodes, 2);
@@ -694,67 +694,4 @@ test('POST /api/fleet plan-split and submit-split work end-to-end on the TEHarne
   assert.ok(executed.metrics.teciCompleted >= 2, `expected >=2 TECI sub-tasks completed, got ${executed.metrics.teciCompleted}`);
   assert.ok(executed.metrics.peakTeciConcurrent <= 8);
   assert.ok(executed.state.offloadPolicy.metrics.offloadedContracts >= 2, 'real offloaded contracts recorded honestly');
-});
-
-test('Web GUI global TECI n helpers show 0n when API is off, step optimistically across leads, and save via /api/settings', async () => {
-  const apiCalls = [];
-  const toasts = [];
-  const globals = {
-    state: {
-      teciApiActive: false,
-      teciApiEnabled: false,
-      teciNodes: 0,
-      teciNodesSaved: 16,
-      offloadPolicy: { mode: 'frontier-only' },
-    },
-    pendingTeciNodesWeb: null,
-    currentView: 'leads',
-    renderTopbar() {},
-    renderOffloadView() {},
-    showToast(msg) { toasts.push(msg); },
-    api: async (route, method, body) => {
-      apiCalls.push({ route, method, body });
-      if (body?.teciNodes !== undefined) {
-        globals.state.teciNodesSaved = body.teciNodes;
-        if (globals.state.teciApiActive) globals.state.teciNodes = body.teciNodes;
-      }
-      return { ok: true };
-    },
-  };
-  const web = loadFunctions('web/app.js', [
-    'isTeciApiActiveWeb',
-    'savedTeciNodesWeb',
-    'displayedTeciNodesWeb',
-    'saveTeciNodesWeb',
-    'stepTeciNodesWeb',
-    'setTeciNodesSelectionWeb',
-  ], globals);
-
-  assert.equal(web.isTeciApiActiveWeb(), false);
-  assert.equal(web.displayedTeciNodesWeb(), 0, 'Web GUI shows 0n when TECI API is OFF');
-  assert.equal(web.savedTeciNodesWeb(), 16, 'Web GUI retains saved 16n preference while OFF');
-  web.stepTeciNodesWeb(1, true);
-  assert.equal(apiCalls.length, 0, 'stepping while API is OFF does not dispatch a live node write');
-  assert.match(toasts.at(-1) || '', /0n/);
-
-  // Turn TECI API ON -> immediately displays saved 16n, steps 16n -> 32n via POST /api/settings
-  globals.state.teciApiActive = true;
-  globals.state.teciApiEnabled = true;
-  globals.state.offloadPolicy = { mode: 'auto' };
-  globals.state.teciNodes = 16;
-  assert.equal(web.displayedTeciNodesWeb(), 16);
-  web.stepTeciNodesWeb(1, true);
-  assert.equal(web.displayedTeciNodesWeb(), 32, 'optimistic immediate update to 32n');
-  await new Promise((r) => setImmediate(r));
-  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0])), { route: '/api/settings', method: 'POST', body: { teciNodes: 32 } });
-
-  // Slash command /teci 64n writes global teciNodes=64
-  web.setTeciNodesSelectionWeb('64n');
-  await new Promise((r) => setImmediate(r));
-  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[1])), { route: '/api/settings', method: 'POST', body: { teciNodes: 64 } });
-
-  // Slash command /teci off flips API off
-  web.setTeciNodesSelectionWeb('off');
-  await new Promise((r) => setImmediate(r));
-  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[2])), { route: '/api/settings', method: 'POST', body: { offloadMode: 'frontier-only', teciApiEnabled: false } });
 });

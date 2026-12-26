@@ -545,6 +545,25 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     return sid;
   }
 
+  /** A browser's sign-in, /?login=<one-time code>: a valid code becomes an HttpOnly SameSite=Strict session cookie. The code
+   *  is removed from the address either way. False when the request carries none. */
+  function signIn(req, res, url) {
+    if (!['GET', 'HEAD'].includes(req.method) || url.pathname.startsWith('/api/') || !url.searchParams.has('login')) return false;
+    const sid = redeemLoginCode(url.searchParams.get('login'));
+    url.searchParams.delete('login');
+    // Collapse leading slashes/backslashes so crafted paths like /.//evil.example/?login=x can never produce a protocol-relative redirect.
+    const location = `/${url.pathname.replace(/^[\\/]+/, '')}${url.search}`;
+    res.writeHead(302, { location, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', ...(sid ? { 'set-cookie': sessionCookie(sid) } : {}) });
+    res.end();
+    return true;
+  }
+
+  /** A new one-time address that signs a browser in. */
+  function loginLink(req) {
+    const { code, expiresInSec } = createLoginCode();
+    return { ok: true, code, expiresInSec, url: `http://${req.headers.host || `127.0.0.1:${port}`}/?login=${code}` };
+  }
+
   function sessionCookie(sid) {
     return `${cookieName()}=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.round(SESSION_IDLE_MS / 1000)}`;
   }
@@ -628,7 +647,7 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     get port() { return port; },
     fingerprint,
     tokenForInternalUse: () => token,
-    check, createLoginCode, redeemLoginCode, sessionCookie, clearedCookie, hasValidSession, revokeSession,
+    check, createLoginCode, redeemLoginCode, signIn, loginLink, sessionCookie, clearedCookie, hasValidSession, revokeSession,
     enforce, status, publicStatus, setPort, close, cookieName, teciTokenFor, checkTeciToken, proofFor,
   });
 }

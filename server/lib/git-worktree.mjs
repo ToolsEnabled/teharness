@@ -357,6 +357,99 @@ export async function getGitDiffs(workspace, { maxFiles = 32, maxHunkChars = 16_
   };
 }
 
+export const REMOTE_GIT_DIFF_PROBE_SCRIPT = [
+  'git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { printf "__TEH_NOT_GIT__\n"; exit 0; }',
+  'printf "__TEH_BRANCH__\n"',
+  'git rev-parse --abbrev-ref HEAD 2>/dev/null || printf "HEAD\n"',
+  'printf "__TEH_STATUS__\n"',
+  'git status --porcelain=v1 --untracked-files=all 2>/dev/null || true',
+  'printf "__TEH_DIFF__\n"',
+  'git diff --no-color -U3 HEAD 2>/dev/null || git diff --no-color -U3 2>/dev/null || true',
+].join('; ');
+
+function splitUnifiedDiffByFile(rawDiff) {
+  const byFile = new Map();
+  let currentFile = null;
+  let currentLines = [];
+  const flush = () => {
+    if (currentFile) byFile.set(currentFile, currentLines.join('\n'));
+    currentFile = null;
+    currentLines = [];
+  };
+  for (const line of String(rawDiff || '').split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      flush();
+      const m = line.match(/^diff --git a\/.+ b\/(.+)$/);
+      currentFile = m ? m[1].trim() : null;
+      if (currentFile && currentFile.startsWith('"') && currentFile.endsWith('"')) {
+        currentFile = currentFile.slice(1, -1);
+      }
+      currentLines.push(line);
+    } else if (currentFile) {
+      currentLines.push(line);
+    }
+  }
+  flush();
+  return byFile;
+}
+
+export function parseRemoteGitDiffProbeOutput(stdout, { maxFiles = 32, maxHunkChars = 16_000 } = {}) {
+  const raw = String(stdout || '');
+  if (!raw.trim() || raw.includes('__TEH_NOT_GIT__')) {
+    return { ok: true, isGitRepo: false, fallback: false, branch: null, diffs: [], excludedCredentials: [] };
+  }
+  const branchIdx = raw.indexOf('__TEH_BRANCH__');
+  const statusIdx = raw.indexOf('__TEH_STATUS__');
+  const diffIdx = raw.indexOf('__TEH_DIFF__');
+  if (branchIdx < 0 || statusIdx < 0 || diffIdx < 0 || statusIdx <= branchIdx || diffIdx <= statusIdx) {
+    return { ok: false, isGitRepo: false, fallback: true, branch: null, diffs: [], excludedCredentials: [] };
+  }
+  const branchText = raw.slice(branchIdx + '__TEH_BRANCH__'.length, statusIdx).trim();
+  const branch = branchText.split(/\r?\n/)[0]?.trim() || 'HEAD';
+  const statusText = raw.slice(statusIdx + '__TEH_STATUS__'.length, diffIdx);
+  const diffText = raw.slice(diffIdx + '__TEH_DIFF__'.length);
+  const diffMap = splitUnifiedDiffByFile(diffText);
+
+  const diffs = [];
+  const excludedCredentials = [];
+  for (const rawLine of statusText.split(/\r?\n/)) {
+    if (!rawLine || rawLine.length < 4) continue;
+    const xy = rawLine.slice(0, 2);
+    let filePath = rawLine.slice(3).trim();
+    if (filePath.includes(' -> ')) filePath = filePath.split(' -> ').pop().trim();
+    if (filePath.startsWith('"') && filePath.endsWith('"')) filePath = filePath.slice(1, -1);
+    if (!filePath) continue;
+
+    const credReason = credentialMaterialReason(filePath, '');
+    if (credReason) {
+      excludedCredentials.push({ file: filePath, reason: credReason });
+      continue;
+    }
+
+    let status = 'modified';
+    if (xy === '??' || xy.includes('A')) status = 'added';
+    else if (xy.includes('D')) status = 'deleted';
+    else if (xy.includes('R')) status = 'renamed';
+
+    const rawFileDiff = diffMap.get(filePath) || '';
+    const hunk = rawFileDiff
+      ? extractUnifiedHunk(rawFileDiff, maxHunkChars)
+      : (xy === '??' ? '@@ -0,0 +1,1 @@\n+[untracked file on remote computer]' : '');
+    const { added, removed } = countHunkLines(hunk);
+    diffs.push({ file: filePath, added, removed, status, hunk });
+    if (diffs.length >= maxFiles) break;
+  }
+
+  return {
+    ok: true,
+    isGitRepo: true,
+    fallback: false,
+    branch,
+    diffs,
+    excludedCredentials,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Guarded worktree creation & 4-check safe removal
 // ---------------------------------------------------------------------------

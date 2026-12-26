@@ -1,16 +1,21 @@
+import { createRuntimeBuilderPage } from '../tui/runtime-builder.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { stripVTControlCharacters } from 'node:util';
 import * as workspaces from '../web/workspaces.js';
-import { parseFleetLimitValue, parseFleetSelection, resolveParallelismAlias, stepTeciNodesValue, parseTeciNodesSelection, parseTeciNodesValue, normalizeTeciNodes } from '../server/lib/parallelism.mjs';
+import { DEFAULT_PARALLELISM, parseFleetLimitValue, parseFleetSelection, resolveParallelismAlias, stepTeciNodesValue, parseTeciNodesSelection, parseTeciNodesValue, normalizeTeciNodes } from '../server/lib/parallelism.mjs';
 import { createSnapshotOrder } from '../web/state-stream.js';
 import { requestChangeConfirmation } from '../web/change-confirmation.js';
 import { needsAttention, needsDetails, needsLabel, needsApprovalEndpoint } from '../web/needs.js';
 import { messageSubscriptionWait, subscriptionWake, workerSubscriptionWait } from '../web/subscription-wait.js';
+import { createOutbox } from '../tui/lib/outbox.mjs';
 import { createNeedsTerminal } from '../tui/lib/needs-terminal.mjs';
-import { emptyReplyNote, isDoneNote } from '../web/turn-note.js';
+import { createEmbeddedInstanceManager, embeddedPtyAvailable } from '../tui/lib/embedded-im.mjs';
+import { NOTE_TITLES, emptyReplyNote, isDoneNote } from '../web/turn-note.js';
+import * as modelNameHelpers from '../web/model-names.js';
+import { builtinCatalog } from '../server/lib/model-catalog.mjs';
 import * as turnTimeline from '../web/turn-timeline.js';
 import * as launchCapacityHelpers from '../web/launch-capacity.js';
 import { createViewPasskeyClientBridge, readViewPasskeyConfig, writeViewPasskeyConfig } from '../server/lib/passkey-sharing.mjs';
@@ -20,6 +25,12 @@ import { candidateOperatorTokens, chooseOperatorToken, OPERATOR_TOKEN_ENV, saveH
 import { fetchRemoteOperatorToken } from '../server/lib/remote-tui.mjs';
 import { parseTurnTimeoutSec, parseMaxContinuations, formatDurationSec } from '../server/lib/turn-defaults.mjs';
 import { resolveWorkspaceIsolation, parseIsolationCommandArgs, formatWorkspaceIsolationSummary } from '../server/lib/workspace-isolation.mjs';
+import * as modelInstancesHelpers from '../server/lib/model-instances.mjs';
+import * as runningGpusHelpers from '../server/lib/running-gpus.mjs';
+import * as doctorSlotsHelpers from '../server/lib/doctor-slots.mjs';
+import * as leadOpenShellHelpers from '../server/lib/lead-openshell.mjs';
+import * as computeServersHelpers from '../server/lib/compute-servers.mjs';
+import { createLocalVoiceClient } from '../server/lib/local-voice.mjs';
 
 export function readSource(file) {
   return readFileSync(new URL('../' + file, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -36,11 +47,11 @@ export function functionSource(source, name) {
 
 export function loadFunctions(file, names, globals) {
   const source = readSource(file);
-  // The web client's module imports (turn-timeline.js, launch-capacity.js) are available to every loaded function.
+  // The web client's module imports (turn-timeline.js, launch-capacity.js, model-names.js) are available to every loaded function.
   return vm.runInNewContext([
     ...names.map(name => functionSource(source, name)),
     '({' + names.join(', ') + '})',
-  ].join('\n'), Object.assign(globals ?? {}, { ...turnTimeline, ...launchCapacityHelpers, ...globals }));
+  ].join('\n'), Object.assign(globals ?? {}, { ...turnTimeline, ...launchCapacityHelpers, ...modelNameHelpers, NOTE_TITLES, ...globals }));
 }
 
 export function loadTui({ fetch, createAwayView = () => ({ banner: null, dismiss() {}, saveExit() {} }), globals = {} } = {}) {
@@ -51,9 +62,12 @@ export function loadTui({ fetch, createAwayView = () => ({ banner: null, dismiss
     fs: { statSync: () => ({ mtimeMs: 0 }) },
     path: { dirname: () => '/fixture' },
     process: { argv: ['node', 'tui', '--url', 'http://fixture.invalid'], env: {}, stdin: {}, stdout: {} },
-    parseFleetLimitValue, parseFleetSelection, resolveParallelismAlias, stepTeciNodesValue, parseTeciNodesSelection, parseTeciNodesValue, normalizeTeciNodes, createSnapshotOrder, createAwayView, fetch, stripVTControlCharacters, randomUUID, ...workspaces,
+    DEFAULT_PARALLELISM, parseFleetLimitValue, parseFleetSelection, resolveParallelismAlias, stepTeciNodesValue, parseTeciNodesSelection, parseTeciNodesValue, normalizeTeciNodes, createSnapshotOrder, createAwayView, createRuntimeBuilderPage, fetch, stripVTControlCharacters, randomUUID, ...workspaces,
     needsAttention, needsDetails, needsLabel, needsApprovalEndpoint, createNeedsTerminal, readNeedsBell: () => false,
-    messageSubscriptionWait, subscriptionWake, workerSubscriptionWait, emptyReplyNote, isDoneNote,
+    createOutbox: (options) => createOutbox({ ...options, folder: null }),
+    createEmbeddedInstanceManager, embeddedPtyAvailable,
+    messageSubscriptionWait, subscriptionWake, workerSubscriptionWait, NOTE_TITLES, emptyReplyNote, isDoneNote,
+    ...modelNameHelpers, builtinCatalog,
     ...turnTimeline,
     ...launchCapacityHelpers,
     createViewPasskeyClientBridge, readViewPasskeyConfig, writeViewPasskeyConfig, resolveHarnessStateDir,
@@ -61,9 +75,10 @@ export function loadTui({ fetch, createAwayView = () => ({ banner: null, dismiss
     candidateOperatorTokens, chooseOperatorToken, OPERATOR_TOKEN_ENV, saveHubCredential, tokenFingerprint, verifyHubHoldsToken,
     fetchRemoteOperatorToken, parseTurnTimeoutSec, parseMaxContinuations, formatDurationSec,
     resolveWorkspaceIsolation, parseIsolationCommandArgs, formatWorkspaceIsolationSummary, requestChangeConfirmation,
-    setImmediate() {}, clearInterval() {}, ...globals,
+    ...modelInstancesHelpers, ...runningGpusHelpers, ...doctorSlotsHelpers, ...leadOpenShellHelpers, ...computeServersHelpers, createLocalVoiceClient,
+    setImmediate() {}, clearInterval() {}, setTimeout: () => ({ unref() {} }), clearTimeout() {}, ...globals,
   };
   return vm.runInNewContext(source.slice(0, end).replace(/^import .*;\n/gm, '')
     .replace('fileURLToPath(import.meta.url)', '"/fixture/teharness-tui.mjs"')
-    + '\nhubAuth.missUntil = Infinity;\n({ ui, away, buildFrame, cellLen, stripAnsi, handleKey, handleSlashCommand, applyHubState, getSpawnVendorsForComputer, installTerminalRestoration, cleanupAndExit, copyableRenderedLine, get memoKey() { return mainViewMemo.key; } })', context);
+    + '\nhubAuth.missUntil = Infinity;\n({ ui, away, buildFrame, cellLen, stripAnsi, handleKey, handleMouseClick, handleSlashCommand, applyHubState, getSpawnVendorsForComputer, getAllModelPickerItems, ensureInstancesView, connectSharedPick, attachInstancesView, installTerminalRestoration, cleanupAndExit, copyableRenderedLine, windowComposerText, get embeddedIm() { return embeddedIm; }, get terminalSuspended() { return terminalSuspended; }, get memoKey() { return mainViewMemo.key; }, selection: { point: selectAtPointer, text: currentSelectionText, paint: highlightSelection } })', context);
 }

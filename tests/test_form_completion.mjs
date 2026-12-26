@@ -15,7 +15,6 @@ const execFileAsync = promisify(execFile);
 import { createHarnessServer } from '../server/teharness-server.mjs';
 import { buildFormCompletionWorkflowPrompt, formSignInBlocker, isFormCompletion } from '../server/lib/website-sign-in.mjs';
 import { vaultResponse } from '../server/lib/vault-ui.mjs';
-import { vaultRequestSlot } from '../web/vault-chat.js';
 import { healthyResources } from './fixture-resources.mjs';
 import { loadFunctions, loadTui } from './ui-vm.mjs';
 
@@ -249,9 +248,6 @@ test('manual form login retains the advanced form and paired cards; touching the
     assert.match(message.text, new RegExp(flow.cardId));
     assert.equal(message.vaultLoginSite, site);
 
-    const web = loadFunctions('web/app.js', ['computerCardIdFromMessage', 'renderComputerCardSlot'], { esc: s => String(s) });
-    assert.match(web.renderComputerCardSlot(message), new RegExp('data-open-computer="' + flow.cardId + '"'));
-    assert.match(vaultRequestSlot(waiting, message), /data-vault-kind="login"/);
     const tui = loadTui();
     tui.ui.server = { leads: [{ ...waiting, messages: [message] }], activeLeadId: lead.id, sideLeadIds: [],
       execMode: 'live-cli', providers: { claude: { id: 'claude', name: 'Claude' } } };
@@ -298,7 +294,7 @@ test('assisted sign-in preserves the open form holding the same Chromium profile
   assert.ok(!isOpen(auth));
 });
 
-test('/form-completion never goes to hosted TECI API, rejects broadcast, and /api/computer/open launches viewer locally', async t => {
+test('/form-completion never goes to hosted TECI API, and rejects broadcast', async t => {
   const tmp = await fixture(t);
   const seen = [];
   const teci = http.createServer((req, res) => {
@@ -324,20 +320,12 @@ test('/form-completion never goes to hosted TECI API, rejects broadcast, and /ap
 
     const bc = await r.post('/api/broadcast', { text: '/form-completion fill out the grant form' });
     assert.equal(bc.status, 400);
-
-    assert.equal((await r.post('/api/computer/open', { cardId: 'not-a-card' })).status, 400);
-    const cardId = 'd'.repeat(32);
-    const opened = await r.post('/api/computer/open', { cardId });
-    assert.equal(opened.status, 200);
-    assert.equal(r.viewerLaunches.length, 1);
-    assert.equal(path.basename(r.viewerLaunches[0].args[0]), 'viewer.mjs');
-    assert.equal(r.viewerLaunches[0].args[1], cardId);
   } finally {
     await r.hub.close();
   }
 });
 
-test('TUI and Web discover /form-completion, send raw prompts intact, and render review-ready Computer cards', async () => {
+test('TUI discovers /form-completion, sends raw prompts intact, and renders review-ready Computer cards', async () => {
   const calls = [];
   const leads = ['main-lead', 'side-lead'].map(id => ({
     id, name: id, provider: 'codex', status: 'ready', mode: 'READ', effort: 'high',
@@ -369,49 +357,6 @@ test('TUI and Web discover /form-completion, send raw prompts intact, and render
     at: new Date().toISOString(), text: `Form is prepared.\n[TEHarness computer: ${'e'.repeat(32)}]`,
   }];
   assert.match(tui.buildFrame(140, 34).map(tui.stripAnsi).join('\n'), /Review filled form & submit · click or \/computer/);
-
-  // Web composer + Computer card slot
-  calls.length = 0;
-  const messages = [];
-  const inputs = leads.map(lead => ({ value: '', dataset: { draftKey: lead.id }, focus() {} }));
-  const globals = {
-    calls, state: { leads, activeLeadId: leads[0].id, sideLeadIds: [leads[1].id], autoManageLeads: true },
-    fetch: fetchMock, $: () => inputs[0], activeLead: () => leads[0], chatHistory: lead => lead,
-    mainQueueEdit: null, userSentTurn: false, getQueueEditState: () => null, enterBusyMode: 'steer',
-    isBroadcastComposer: () => false, showToast: m => messages.push(m),
-    drafts: new Map(), pendingDrafts: new Map(), draftRequests: new Map(),
-    saveDrafts() {}, recordDraft() {}, newRequestId: () => 'fc-id',
-    document: { querySelectorAll: () => inputs }, bindDraft: el => { el.value = ''; },
-    runLeadAction: (_ids, send) => send(), closeSlashPopover() {}, renderSlashPopover() {},
-    slashMatches: [], slashIdx: 0, slashOpen: false,
-    NATIVE_CLI_PROVIDER_BADGES: { codex: 'Codex' }, nativeCommandsByProvider: {},
-    esc: s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])),
-    toggleSidePane() {}, openSettingsModal() {}, toggleTheme() {}, openLeadRename() {},
-    openTeloginsModal() {}, openShortcutsModal() {}, quitAppWindow() {},
-  };
-  const webFns = loadFunctions('web/app.js', [
-    'submitMainComposer', 'submitSideComposer', 'tryHandleSlashSubmit', 'submitSignIn',
-    'sendLeadMessage', 'sendDraft', 'api', 'showSignInUsage', 'getSlashCommands',
-    'updateSlashPopover', 'executeSlashSelection',
-    'computerCardIdFromMessage', 'stripComputerCardDirective', 'renderComputerCardSlot',
-  ], globals);
-  inputs[0].value = '/form-comp';
-  webFns.updateSlashPopover();
-  assert.equal(globals.slashMatches[0].cmd, '/form-completion');
-  webFns.executeSlashSelection(0);
-  assert.equal(inputs[0].value, '/form-completion ');
-  assert.match(messages.at(-1), /Use \/form-completion <your request>/);
-
-  inputs[0].value = '/form-completion prepare startup form';
-  await webFns.submitMainComposer({ preventDefault() {} });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].body.text, '/form-completion prepare startup form');
-  assert.equal(calls[0].body.allowAutoRoute, false);
-
-  const slotHtml = webFns.renderComputerCardSlot(leads[0].messages[0]);
-  assert.match(slotHtml, /data-open-computer="e{32}"/);
-  assert.match(slotHtml, /Review &amp; Submit/);
-  assert.equal(webFns.stripComputerCardDirective(leads[0].messages[0]), 'Form is prepared.');
 });
 
 test('host.py --form prepares persistent Chromium profile, hands off --from-card, and CLI form socket commands obey fail-closed submit guard', async t => {

@@ -159,12 +159,14 @@ function smartSliceFileContent(cleanText, maxFileBytes, terms) {
 
 export function collectSafeWorkspaceFiles(
   cwd,
-  { maxFiles = 32, maxFileBytes = 24_000, maxTotalBytes = 100_000, maxDepth = 4, query = '' } = {},
+  { maxFiles = 32, maxFileBytes = 24_000, maxTotalBytes = 100_000, maxDepth = 4, query = '', deadlineMs = 200 } = {},
 ) {
   const root = path.resolve(String(cwd || ''));
   if (!root || !fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
     return { files: {}, scannedFiles: 0, totalBytes: 0 };
   }
+  const budgetMs = Math.max(50, Math.min(2000, Number(deadlineMs) || 200));
+  const deadlineAt = Date.now() + budgetMs;
   const terms = extractQueryTerms(query);
   const candidates = [];
   const seenFull = new Set();
@@ -172,7 +174,7 @@ export function collectSafeWorkspaceFiles(
   const MAX_CANDIDATES = Math.max(maxFiles * 6, 400);
 
   const addFileCandidate = (full) => {
-    if (seenFull.has(full)) return;
+    if (seenFull.has(full) || Date.now() >= deadlineAt) return;
     const rel = path.relative(root, full).replace(/\\/g, '/');
     if (!isSafeWorkspaceRelPath(rel)) return;
     // Resolve links: a file reached through a symlink that leaves the folder is not workspace evidence.
@@ -205,12 +207,13 @@ export function collectSafeWorkspaceFiles(
   }
 
   const walk = (dir, depth) => {
-    if (depth > maxDepth || candidates.length >= MAX_CANDIDATES) return;
+    if (depth > maxDepth || candidates.length >= MAX_CANDIDATES || Date.now() >= deadlineAt) return;
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
 
     const subdirs = [];
     for (const ent of entries) {
+      if (Date.now() >= deadlineAt || candidates.length >= MAX_CANDIDATES) break;
       if (ent.isSymbolicLink()) continue;
       const name = ent.name;
       if (ent.isDirectory()) {
@@ -228,7 +231,7 @@ export function collectSafeWorkspaceFiles(
     subdirs.sort((a, b) => (b.termScore - a.termScore) || (b.mtimeMs - a.mtimeMs));
     const dirCap = depth === 0 ? 40 : 14;
     for (const sd of subdirs.slice(0, dirCap)) {
-      if (candidates.length >= MAX_CANDIDATES) break;
+      if (candidates.length >= MAX_CANDIDATES || Date.now() >= deadlineAt) break;
       walk(sd.fullDir, depth + 1);
     }
   };
@@ -241,7 +244,7 @@ export function collectSafeWorkspaceFiles(
   let totalBytes = 0;
   let scannedFiles = 0;
   for (const item of candidates) {
-    if (scannedFiles >= maxFiles || totalBytes >= maxTotalBytes) break;
+    if (scannedFiles >= maxFiles || totalBytes >= maxTotalBytes || (scannedFiles >= 4 && Date.now() >= deadlineAt)) break;
     let raw;
     try { raw = fs.readFileSync(item.full, 'utf8'); } catch { continue; }
     if (looksBinaryContent(raw)) continue;
@@ -259,16 +262,19 @@ export function collectSafeWorkspaceFiles(
 }
 
 export function buildPreTurnLocalizationEnvelope(query, cwd, { maxTokens = null, preset = 'auto' } = {}) {
+  const normPreset = String(preset || 'auto').trim().toLowerCase();
+  if (normPreset === 'off' || normPreset === 'disabled' || normPreset === 'none' || normPreset === 'frontier') return null;
   const q = stripHubVaultGuidancePrefix(query).trim();
   if (!q || q.length < 10) return null;
   if (/<worker-result\b|<\/worker-result>|^\s*\[Hub notice\b/i.test(q)) return null;
   if (detectStrictSecretOrAuthRisk({ text: q }).failClosed) return null;
-  const isSaver = preset === 'saver' || preset === 'quota-saver';
+  const isSaver = normPreset === 'saver' || normPreset === 'quota-saver';
   const collected = collectSafeWorkspaceFiles(cwd, {
     query: q,
     maxFiles: isSaver ? 96 : 56,
     maxFileBytes: isSaver ? 28_000 : 24_000,
     maxTotalBytes: isSaver ? 320_000 : 180_000,
+    deadlineMs: isSaver ? 220 : 160,
   });
   if (collected.scannedFiles < 2) return null;
   const cleanQuery = scrubSecrets(q).slice(0, 4000);
@@ -320,6 +326,8 @@ export function formatLocalizationHint(apiOutput, { scannedFiles = 0, latencyMs 
 }
 
 export function buildPreTurnDigestRequest(promptText, cwd, { maxChars = 140_000, includeDirtyGitDiff = false, preset = 'auto' } = {}) {
+  const normPreset = String(preset || 'auto').trim().toLowerCase();
+  if (normPreset === 'off' || normPreset === 'disabled' || normPreset === 'none' || normPreset === 'frontier') return null;
   const raw = stripHubVaultGuidancePrefix(promptText).trim();
   if (!raw || raw.length < 24) return null;
   if (/<worker-result\b|<\/worker-result>|^\s*\[Hub notice\b/i.test(raw)) return null;
@@ -358,10 +366,15 @@ export function buildPreTurnDigestRequest(promptText, cwd, { maxChars = 140_000,
     };
   }
 
-  // 3. Prompt asks about git diff / uncommitted / staged changes / code review (or Saver mode in a dirty local git repo)
+  // 3. Prompt asks about git diff / uncommitted / staged changes / code review (or Saver mode in a direct dirty local git repo)
   const asksDiff = /\b(?:git\s+diff|uncommitted|staged\s+changes|what\s+changed|review\s+(?:my|our|the|these)\s+changes|diff\s+summary|check\s+the\s+diff)\b/i.test(raw);
-  if (asksDiff || includeDirtyGitDiff) {
-    const diff = readSafeLocalGitDiff(cwd, { maxChars, includeStagedFallback: asksDiff, query: raw });
+  if (asksDiff || (includeDirtyGitDiff && cwd && fs.existsSync(path.join(path.resolve(String(cwd)), '.git')))) {
+    const diff = readSafeLocalGitDiff(cwd, {
+      maxChars,
+      includeStagedFallback: asksDiff,
+      query: raw,
+      deadlineMs: asksDiff ? 500 : 250,
+    });
     if (diff && diff.length >= 80) {
       return {
         kind: asksDiff ? 'git-diff' : 'workspace-git-diff',
@@ -482,6 +495,8 @@ function resolveMentionedFile(cleanPath, cwd, { maxChars = 64_000, knownFiles = 
 }
 
 export function buildPreTurnInspectRequests(promptText, cwd, { maxChars = 64_000, maxFiles = 3, knownFiles = null, preset = 'auto' } = {}) {
+  const normPreset = String(preset || 'auto').trim().toLowerCase();
+  if (normPreset === 'off' || normPreset === 'disabled' || normPreset === 'none' || normPreset === 'frontier') return [];
   const raw = stripHubVaultGuidancePrefix(promptText).trim();
   if (!raw || raw.length < 12 || !cwd) return [];
   if (/<worker-result\b|<\/worker-result>|^\s*\[Hub notice\b/i.test(raw)) return [];
@@ -808,7 +823,8 @@ export function buildDirectSaverWorkspaceOffload(promptText, cwd) {
  * secret-scrubbed, returns null for ACT mode, frontier preset, missing workspace, or unsafe prompts.
  */
 export function prepareLocalReadWorkerOffload(objective, cwd, { mode = 'READ', preset = 'saver' } = {}) {
-  if (mode !== 'READ' || preset === 'frontier' || !cwd) return null;
+  const normPreset = String(preset || 'saver').trim().toLowerCase();
+  if (mode !== 'READ' || normPreset === 'frontier' || normPreset === 'off' || normPreset === 'disabled' || normPreset === 'none' || !cwd) return null;
   const root = path.resolve(String(cwd || ''));
   if (!root || !fs.existsSync(root)) return null;
   return buildDirectSaverWorkspaceOffload(objective, root);
@@ -848,6 +864,8 @@ export function parseRouteEffortHint(apiOutput) {
 }
 
 export function buildPostTurnVerifyEnvelope(promptText, replyText, { preset = 'auto' } = {}) {
+  const normPreset = String(preset || 'auto').trim().toLowerCase();
+  if (normPreset === 'off' || normPreset === 'disabled' || normPreset === 'none' || normPreset === 'frontier') return null;
   const resp = String(replyText || '').trim();
   if (!resp || resp.length < 60) return null;
   const cleanPrompt = stripHubVaultGuidancePrefix(promptText).trim();

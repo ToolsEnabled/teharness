@@ -47,11 +47,12 @@ test('vendor fairness: claude, codex, antigravity, and grok all receive the exac
     const claudeSpec = buildDriverLaunchSpec('claude', { cwd: tmp, mcpConfigFile: catalog });
     assert.equal(claudeSpec.args[claudeSpec.args.indexOf('--mcp-config') + 1], catalog);
 
-    const codexSpec = buildDriverLaunchSpec('codex', { cwd: tmp, mcpConfigFile: catalog });
-    const codexArgsStr = codexSpec.args.join(' ');
+    // An empty Codex profile: every server registers under its bare name (Codex would keep quotes as part of it).
+    const codexSpec = buildDriverLaunchSpec('codex', { cwd: tmp, configDir: tmp, mcpConfigFile: catalog });
     for (const name of toolkit) {
-      assert.ok(codexArgsStr.includes(`mcp_servers.${JSON.stringify(name)}=`), `codex missing MCP ${name}`);
+      assert.ok(codexSpec.args.some((a) => a.startsWith(`mcp_servers.${name}=`)), `codex missing MCP ${name}`);
     }
+    assert.ok(!codexSpec.args.some((a) => a.startsWith('mcp_servers."')), 'codex MCP names must not be quoted');
 
     const grokSpec = buildDriverLaunchSpec('grok', { cwd: tmp, mcpConfigFile: catalog });
     assert.deepEqual(grokSpec.mcpServers.map((s) => s.name).sort(), [...toolkit].sort());

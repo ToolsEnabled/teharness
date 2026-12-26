@@ -14,6 +14,7 @@
  *   - Zero-token read-only capability & version probe (`probeDriverHealth` / `probeAllDrivers`)
  *   - Enforces `scrubEnvForSubscriptionCli`, `killTree`, and `isProviderSafetyRefusal`.
  */
+import { savedResultPath, resolveSavedToolOutputText } from './saved-tool-output.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -21,8 +22,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { operatorMcp, disabledDotArgs, codexMcpArgs, acpMcpServers, provisionAgyMcp, provisionAgyHooks } from './operator-mcp.mjs';
+import {
+  AGY_SCHEDULE_HOOK_ENTRY_NAME,
+  buildAgyScheduleHooksObject,
+  normalizeAgyScheduleParams,
+  readAgyScheduleBridgeEntries,
+  parseAgyTranscriptScheduleRescue,
+} from './agy-schedule-hook.mjs';
+import { AGY_LANDING_HOOK_ENTRY_NAME, buildAgyLandingHooksObject } from './agy-landing.mjs';
+import { findRecord } from './landing-record.mjs';
 import { resolveLocalCommand, resolveLocalCommandDetailed, spawnLocalCommand } from './local-command.mjs';
 import { effectiveUserHomeDir, isIsolatedSeatPath } from './state-migration.mjs';
+import {
+  PROMPT_AUTH_HEADER,
+  isLoopbackBaseUrl,
+  createPromptAuthSession,
+  normalizeTePriority,
+} from './prompt-auth.mjs';
 
 import {
   scrubEnvForSubscriptionCli,
@@ -45,6 +61,7 @@ import {
   sshArgv,
 } from './remote-shell.mjs';
 import { buildBwrapCliLaunchSpec } from './portal-fence.mjs';
+import { buildOpenShellExecArgs, normalizeLeadOpenShell } from './lead-openshell.mjs';
 import { randomBytes } from 'node:crypto';
 import { parseRemoteLease, REMOTE_HEARTBEAT, REMOTE_HEARTBEAT_MS, REMOTE_LEASE_MS, REMOTE_LIVE_LEASE_MS } from './remote-lease.mjs';
 import { KNOWN_EFFORTS, TECI_DEFAULT_EFFORT, normalizeTeciEffort } from './model-catalog.mjs';
@@ -57,6 +74,23 @@ import {
   detectGrokLimit,
   parseAgyStderrError,
 } from './subscription-limits.mjs';
+import {
+  runTesoloTurn,
+  LOCAL_STEP_TIMEOUT_MS,
+  LOCAL_STEP_MAX_MS,
+  LOCAL_TRANSPORT_RETRY_DELAYS_MS,
+  FAST_LOCAL_TRANSPORT_RETRY_DELAYS_MS,
+  CUSTOM_API_TRANSPORT_RETRY_DELAYS_MS,
+} from './tesolo-agent.mjs';
+
+export {
+  runTesoloTurn,
+  LOCAL_STEP_TIMEOUT_MS,
+  LOCAL_STEP_MAX_MS,
+  LOCAL_TRANSPORT_RETRY_DELAYS_MS,
+  FAST_LOCAL_TRANSPORT_RETRY_DELAYS_MS,
+  CUSTOM_API_TRANSPORT_RETRY_DELAYS_MS,
+};
 
 export const ENGINE_CONTRACT_VERSION = 1;
 // How long a Claude reply stays open for a steer Claude took after the turn's last tool call.
@@ -82,6 +116,7 @@ export const ENGINE_EVENT_TYPES = Object.freeze([
   'thinking',
   'assistant_text_delta',
   'assistant_text',
+  'tool_call_delta',
   'tool_call',
   'tool_result',
   'approval_request',
@@ -89,6 +124,7 @@ export const ENGINE_EVENT_TYPES = Object.freeze([
   'notice',
   'goal_updated',
   'goal_cleared',
+  'agent_schedule',
   'turn_completed',
 ]);
 
@@ -132,8 +168,9 @@ export function createNdjsonLineSplitter({ maxLineBytes = MAX_LINE_BYTES, onMess
             continue;
           }
           if (buffer.length + slice.length > maxLineBytes) {
+            const head = (buffer.length >= 256 ? buffer : buffer + slice.slice(0, 256 - buffer.length)).slice(0, 256);
             buffer = '';
-            if (onOverflow) onOverflow(maxLineBytes);
+            if (onOverflow) onOverflow(maxLineBytes, head);
             continue;
           }
           const line = (buffer + slice).replace(/\r$/, '').trim();
@@ -150,9 +187,10 @@ export function createNdjsonLineSplitter({ maxLineBytes = MAX_LINE_BYTES, onMess
       if (start < text.length && !overflowing) {
         const rest = text.slice(start);
         if (buffer.length + rest.length > maxLineBytes) {
+          const head = (buffer.length >= 256 ? buffer : buffer + rest.slice(0, 256 - buffer.length)).slice(0, 256);
           overflowing = true;
           buffer = '';
-          if (onOverflow) onOverflow(maxLineBytes);
+          if (onOverflow) onOverflow(maxLineBytes, head);
         } else {
           buffer += rest;
         }
@@ -218,6 +256,86 @@ function isInsideHomePrefix(candidatePath, homePath) {
   return cand === base || cand.startsWith(`${base}/`) || cand.startsWith(`${base}\\`);
 }
 
+function writePrivateAtomicFile(targetPath, content) {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${crypto.randomUUID()}`;
+  fs.writeFileSync(tmpPath, content, { mode: 0o600, flag: 'wx' });
+  try {
+    fs.renameSync(tmpPath, targetPath);
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
+  return targetPath;
+}
+
+// Leads that share an account share its agent folder, and each lead's profile carries its own workspace,
+// mode and rules. One file per lead keeps a lead from starting on another lead's profile.
+export function tesoloOnlyProfileName(base, key) {
+  const id = String(key || '').trim();
+  return id ? `${base}-${crypto.createHash('sha256').update(id).digest('hex').slice(0, 12)}` : base;
+}
+
+export function writeAgyTesoloOnlyAgentProfile(accountHome, {
+  unifiedSystemPrompt = '',
+  disableSubagents = false,
+  name = 'toolsenabled-tesolo-only',
+} = {}) {
+  const baseHome = path.resolve(String(accountHome || os.homedir()));
+  const agentsDir = path.join(baseHome, '.gemini', 'config', 'agents');
+  if (fs.existsSync(path.join(baseHome, '.gemini', 'config'))
+      && fs.lstatSync(path.join(baseHome, '.gemini', 'config')).isSymbolicLink()) {
+    throw new Error('AGY config directory is a symbolic link');
+  }
+  const target = path.join(agentsDir, `${name}.md`);
+  const body = String(unifiedSystemPrompt || '').trim() || 'ToolsEnabled TESolo unified API-only runtime.';
+  const md = [
+    '---',
+    `name: "${name}"`,
+    // agy skips an agent file that has no description, and then refuses the launch with "unknown agent".
+    'description: "ToolsEnabled TESolo unified API-only runtime"',
+    'tools: []',
+    'mainAgent: true',
+    `subagent: ${!disableSubagents}`,
+    'commandExecutionPolicy: "off"',
+    'skills: []',
+    'plugins: []',
+    '---',
+    '',
+    body,
+    '',
+  ].join('\n');
+  return writePrivateAtomicFile(target, md);
+}
+
+export function writeGrokTesoloOnlyProfile(stateDir, {
+  unifiedSystemPrompt = '',
+  name = 'grok-tesolo-only',
+} = {}) {
+  const baseDir = path.resolve(String(
+    stateDir || path.join(os.tmpdir(), `teharness-grok-${typeof process.getuid === 'function' ? process.getuid() : 'user'}`),
+  ));
+  const target = path.join(baseDir, 'grok-profiles', `${name}.md`);
+  const body = String(unifiedSystemPrompt || '').trim() || 'ToolsEnabled TESolo unified API-only runtime.';
+  const md = [
+    '---',
+    `name: "${name}"`,
+    'description: "ToolsEnabled TESolo unified API-only runtime"',
+    'agentsMd: false',
+    'discoverSkills: false',
+    'injectDefaultTools: false',
+    'toolConfig:',
+    '  tools:',
+    '    - id: "GrokBuild:search_tool"',
+    '    - id: "GrokBuild:use_tool"',
+    '---',
+    '',
+    body,
+    '',
+  ].join('\n');
+  return writePrivateAtomicFile(target, md);
+}
+
 function buildLocalLaunchSpec(provider, opts = {}) {
   const cwd = opts.cwd || process.cwd();
   const mode = opts.mode === 'READ' ? 'READ' : 'ACT';
@@ -228,6 +346,13 @@ function buildLocalLaunchSpec(provider, opts = {}) {
   });
   if (provider === 'claude' && opts.configDir) {
     for (const key of Object.keys(baseEnv)) if (key.toUpperCase() === 'CLAUDE_CONFIG_DIR') delete baseEnv[key];
+  }
+  // A user service inherits the desktop session. Headless CLI leads stay headless.
+  if (!opts.preserveDisplayEnv) {
+    delete baseEnv.DISPLAY;
+    delete baseEnv.WAYLAND_DISPLAY;
+    delete baseEnv.GNOME_SETUP_DISPLAY;
+    delete baseEnv.XAUTHORITY;
   }
   Object.assign(baseEnv, opts.delegationEnv, accountProfileEnv(provider, opts));
   if (provider === 'antigravity' && opts.accountHome) {
@@ -261,7 +386,19 @@ function buildLocalLaunchSpec(provider, opts = {}) {
       } catch {}
     }
   }
-  const connectors = ['codex', 'claude', 'grok', 'antigravity'].includes(provider) ? operatorMcp({ ...opts, env: baseEnv }) : null;
+  const apiOnly = !opts.remote && Boolean(opts.apiOnly || opts.tesoloApiOnly);
+  const unifiedSystemPrompt = typeof opts.unifiedSystemPrompt === 'string'
+    ? opts.unifiedSystemPrompt
+    : (typeof opts.systemPrompt === 'string'
+      ? opts.systemPrompt
+      : (typeof opts.appendSystemPrompt === 'string' ? opts.appendSystemPrompt : ''));
+  if (apiOnly) {
+    baseEnv.TESOLO_UNIFIED_CONTEXT = '1';
+    baseEnv.TEHARNESS_API_ONLY = '1';
+  }
+  const connectors = ['codex', 'claude', 'grok', 'antigravity'].includes(provider)
+    ? operatorMcp({ ...opts, tesoloApiOnly: apiOnly, cwd, mode, env: baseEnv })
+    : null;
 
   if (connectors && !opts.remote) baseEnv.TEHARNESS_MCP_CONFIG = connectors.file;
   else if (opts.remote) delete baseEnv.TEHARNESS_MCP_CONFIG;
@@ -269,12 +406,33 @@ function buildLocalLaunchSpec(provider, opts = {}) {
   if (provider === 'codex') {
     const env = { ...baseEnv };
     const dotDisabledArgs = disabledDotArgs(env);
-    const subagentArgs = opts.disableSubagents === true ? ['-c', 'features.multi_agent=false'] : [];
+    const apiOnlyArgs = apiOnly
+      ? [
+          '-c', 'project_doc_max_bytes=0',
+          '-c', `developer_instructions=${JSON.stringify(unifiedSystemPrompt || 'ToolsEnabled TESolo unified API-only runtime.')}`,
+          '-c', 'web_search="disabled"',
+          '--disable', 'shell_tool',
+          '--disable', 'unified_exec',
+          '--disable', 'apps',
+          '--disable', 'browser_use',
+          '--disable', 'computer_use',
+          '--disable', 'view_image',
+          '--disable', 'multi_agent',
+          '--disable', 'multi_agent_v2',
+          '--disable', 'plugins',
+          '--enable', 'skip_host_skill_discovery',
+        ]
+      : [];
+    const subagentArgs = (!apiOnly && opts.disableSubagents === true) ? ['-c', 'features.multi_agent=false'] : [];
     return {
       provider: 'codex',
       protocol: 'json-rpc',
+      apiOnly,
       command: resolveDriverCommand('codex', opts, env),
-      args: [...dotDisabledArgs, ...(connectors ? codexMcpArgs(connectors) : []), ...subagentArgs, ...(Array.isArray(opts.args) ? opts.args : ['app-server'])],
+      args: [...dotDisabledArgs, ...apiOnlyArgs, ...(connectors ? codexMcpArgs(connectors, env, {
+        // Read keeps to the TESolo server, which refuses edits and commands itself in Read.
+        approveTools: apiOnly ? (name) => (mode === 'READ' ? name === 'tesolo' : opts.actPermission === 'full') : null,
+      }) : []), ...subagentArgs, ...(Array.isArray(opts.args) ? opts.args : ['app-server'])],
       effort: opts.effort && KNOWN_EFFORTS.includes(opts.effort) ? String(opts.effort) : null,
       serviceTier: CODEX_SERVICE_TIER[opts.speedTier] || null,
       reasoningSummary: CODEX_REASONING_SUMMARIES.includes(opts.reasoningSummary) ? opts.reasoningSummary : 'auto',
@@ -295,9 +453,14 @@ function buildLocalLaunchSpec(provider, opts = {}) {
       // during a turn is taken at the next tool boundary, so its echo proves a steer reached the running turn.
       '--replay-user-messages',
     ];
+    if (apiOnly) {
+      args.push('--tools', '', '--setting-sources', '', '--disable-slash-commands');
+    }
     if (connectors) {
       args.push('--mcp-config', connectors.file);
-      if (opts.isolatedKnowledge) args.push('--strict-mcp-config');
+      if (apiOnly || opts.isolatedKnowledge || opts.strictMcpConfig) args.push('--strict-mcp-config');
+    } else if (apiOnly) {
+      args.push('--strict-mcp-config');
     }
     if (opts.model) args.push('--model', String(opts.model));
     if (opts.effort && KNOWN_EFFORTS.includes(opts.effort)) {
@@ -324,13 +487,16 @@ function buildLocalLaunchSpec(provider, opts = {}) {
     } else if (opts.sessionId) {
       args.push('--session-id', String(opts.sessionId));
     }
-    if (typeof opts.appendSystemPrompt === 'string' && opts.appendSystemPrompt.trim()) {
+    if (apiOnly) {
+      args.push('--system-prompt', unifiedSystemPrompt.trim() || 'ToolsEnabled TESolo unified API-only runtime.');
+    } else if (typeof opts.appendSystemPrompt === 'string' && opts.appendSystemPrompt.trim()) {
       args.push('--append-system-prompt', opts.appendSystemPrompt.trim());
     }
     const env = { ...baseEnv };
     return {
       provider: 'claude',
       protocol: 'ndjson',
+      apiOnly,
       command: resolveDriverCommand('claude', opts, env),
       args,
       cwd,
@@ -346,12 +512,16 @@ function buildLocalLaunchSpec(provider, opts = {}) {
         || (Number.isFinite(opts.turnTimeoutMs) ? Math.ceil(opts.turnTimeoutMs / 1000) : 3600));
     // A read-only or accept-edits turn is set with --mode, which agy applies only while slash-command
     // expansion is on. (Measured on agy 1.5.21: with --disable-slash-commands, --mode plan was ignored
-    // and a read-only turn wrote a file.)
-    const agyMode = mode === 'READ' ? 'plan' : (opts.actPermission === 'accept-edits' ? 'accept-edits' : null);
+    // and a read-only turn wrote a file.) In apiOnly mode, native agy file/shell tools are stripped via
+    // toolsenabled-tesolo-only.md (tools: [], commandExecutionPolicy: "off") and TESolo MCP enforces mode.
+    const agyMode = !apiOnly && (mode === 'READ' ? 'plan' : (opts.actPermission === 'accept-edits' ? 'accept-edits' : null));
+    const agyAgentName = tesoloOnlyProfileName('toolsenabled-tesolo-only', opts.agentProfileKey);
     const args = [
       '--input-format', 'stream-json',
       '--output-format', 'stream-json',
-      ...(agyMode ? ['--mode', agyMode] : (opts.enableSlashCommands ? [] : ['--disable-slash-commands'])),
+      ...(apiOnly
+        ? ['--agent', agyAgentName, '--disable-slash-commands']
+        : (agyMode ? ['--mode', agyMode] : (opts.enableSlashCommands ? [] : ['--disable-slash-commands']))),
       '--print-timeout', `${timeoutSec}s`,
     ];
     if (opts.model) args.push('--model', String(opts.model));
@@ -377,21 +547,49 @@ function buildLocalLaunchSpec(provider, opts = {}) {
     const agyHooks = opts.agyHooks && typeof opts.agyHooks === 'object' && Object.keys(opts.agyHooks).length > 0
       ? opts.agyHooks
       : null;
+    const agyScheduleHooks = !opts.remote && opts.disableAgyScheduleBridge !== true
+      ? buildAgyScheduleHooksObject()
+      : null;
+    const agyLandingHooks = !opts.remote && opts.agyLandingFile ? buildAgyLandingHooksObject() : null;
 
     const env = {
       ...baseEnv,
       AGY_CLI_DISABLE_AUTO_UPDATE: '1',
       ...(agyBypass ? { TEHARNESS_AGY_BYPASS: '1' } : {}),
       ...(agyHooks ? { TEHARNESS_AGY_HOOKS_ACTIVE: '1' } : {}),
+      ...(opts.agyScheduleBridgeFile && opts.agyScheduleBridgeToken ? {
+        TEHARNESS_AGY_SCHEDULE_BRIDGE_FILE: String(opts.agyScheduleBridgeFile),
+        TEHARNESS_AGY_SCHEDULE_BRIDGE_TOKEN: String(opts.agyScheduleBridgeToken),
+      } : {}),
+      ...(agyLandingHooks ? { TEHARNESS_AGY_LANDING_FILE: String(opts.agyLandingFile) } : {}),
     };
     if (connectors && !opts.remote) env.TEHARNESS_MCP_CONFIG = connectors.file;
+    let agyAgentProfile = null;
+    if (apiOnly) {
+      const targetAgyHome = opts.accountHome || opts.env?.HOME || env.HOME || realHome || os.homedir();
+      const profilePath = path.join(path.resolve(targetAgyHome), '.gemini', 'config', 'agents', `${agyAgentName}.md`);
+      agyAgentProfile = {
+        name: agyAgentName,
+        accountHome: path.resolve(targetAgyHome),
+        path: profilePath,
+        unifiedSystemPrompt,
+        disableSubagents: Boolean(opts.disableSubagents),
+      };
+      if (opts.accountHome || opts.env?.HOME) {
+        writeAgyTesoloOnlyAgentProfile(agyAgentProfile.accountHome, agyAgentProfile);
+      }
+    }
     return {
       provider: 'antigravity',
       protocol: 'ndjson',
+      apiOnly,
       command: resolveDriverCommand('agy', opts, env),
       args,
       ...(connectors ? { agyMcp: connectors } : {}),
       ...(agyHooks ? { agyHooks } : {}),
+      ...(agyScheduleHooks ? { agyScheduleHooks } : {}),
+      ...(agyLandingHooks ? { agyLandingHooks } : {}),
+      ...(agyAgentProfile ? { agyAgentProfile, agyAgentProfilePath: agyAgentProfile.path } : {}),
       cwd,
       env,
       shell: false,
@@ -399,8 +597,22 @@ function buildLocalLaunchSpec(provider, opts = {}) {
   }
 
   if (provider === 'grok') {
-    const acpArgs = Array.isArray(opts.acpArgs) ? [...opts.acpArgs] : ['agent', '--no-leader', 'stdio'];
+    let grokProfilePath = null;
+    if (apiOnly) {
+      grokProfilePath = writeGrokTesoloOnlyProfile(opts.stateDir, {
+        unifiedSystemPrompt,
+        name: tesoloOnlyProfileName('grok-tesolo-only', opts.agentProfileKey),
+      });
+    }
+    const acpArgs = Array.isArray(opts.acpArgs)
+      ? [...opts.acpArgs]
+      : (apiOnly
+        ? ['agent', '--no-leader', '--agent-profile', grokProfilePath, 'stdio']
+        : ['agent', '--no-leader', 'stdio']);
     const grokPreArgs = ['--no-auto-update'];
+    if (apiOnly) {
+      grokPreArgs.push('--no-subagents', '--no-memory', '--disable-web-search');
+    }
     // The permission mode is always stated: a CLI profile may default to approving everything, and a
     // read-only lead must stay read-only whatever the profile says.
     if (mode === 'READ') grokPreArgs.push('--permission-mode', 'plan');
@@ -410,13 +622,24 @@ function buildLocalLaunchSpec(provider, opts = {}) {
     if (opts.effort && KNOWN_EFFORTS.includes(opts.effort)) {
       grokPreArgs.push('--reasoning-effort', String(opts.effort));
     }
-    if (opts.disableSubagents === true) {
+    if (!apiOnly && opts.disableSubagents === true) {
       grokPreArgs.push('--no-subagents');
     }
-    const env = { ...baseEnv };
+    const env = {
+      ...baseEnv,
+      ...(apiOnly ? {
+        GROK_SUBAGENTS: '0',
+        GROK_MEMORY: '0',
+        GROK_CAMPAIGNS: '0',
+        GROK_CURSOR_MCPS_ENABLED: '0',
+        GROK_CLAUDE_MCPS_ENABLED: '0',
+      } : {}),
+    };
     return {
       provider: 'grok',
       protocol: 'acp-json-rpc',
+      apiOnly,
+      ...(grokProfilePath ? { grokProfilePath } : {}),
       mcpServers: acpMcpServers(connectors),
       command: resolveDriverCommand('grok', opts, env),
       args: [...grokPreArgs, ...acpArgs],
@@ -448,11 +671,24 @@ function buildLocalLaunchSpec(provider, opts = {}) {
     const completionsUrl = raw.endsWith('/v1/chat/completions')
       ? raw
       : (raw.endsWith('/v1') ? `${raw}/chat/completions` : `${raw}/v1/chat/completions`);
+    const ollamaEnv = { ...baseEnv };
+    if (opts.isolatedKnowledge && !opts.delegationEnv?.TEHARNESS_MCP_CONFIG && !opts.mcpConfigFile) {
+      delete ollamaEnv.TEHARNESS_MCP_CONFIG;
+    }
+    const ollamaMcp = operatorMcp({ ...opts, env: ollamaEnv });
     return {
       provider: 'ollama',
       protocol: 'openai-sse-http',
       url: completionsUrl,
+      baseUrl: raw,
       model: opts.model || 'llama3.2',
+      cwd,
+      mode,
+      env: ollamaEnv,
+      delegationEnv: opts.delegationEnv || null,
+      extraStripEnv: opts.extraStripEnv || null,
+      mcpConfigFile: ollamaMcp?.file || opts.mcpConfigFile || ollamaEnv.TEHARNESS_MCP_CONFIG || null,
+      portalFence: opts.portalFence || null,
       shell: false,
     };
   }
@@ -468,7 +704,7 @@ function buildLocalLaunchSpec(provider, opts = {}) {
  */
 // Codex speed tiers, as its app-server names them (model/list serviceTiers): Fast is "priority".
 const CODEX_SERVICE_TIER = Object.freeze({ fast: 'priority', ultrafast: 'ultrafast' });
-// Codex reasoning summaries (turn/start `summary`, Codex 0.173 schema). Without one, GPT-6.x leads stream an empty reasoning
+// Codex reasoning summaries (turn/start `summary`, Codex 0.173 schema). Without one, these leads stream an empty reasoning
 // item and show nothing while they think; "auto" is Codex's own choice. reasoningSummary: 'none' turns it off.
 const CODEX_REASONING_SUMMARIES = Object.freeze(['auto', 'concise', 'detailed', 'none']);
 // Requests Codex sends that ask for a permission (Codex 0.173 app-server schema). The hub answers each one from the
@@ -482,9 +718,10 @@ const CODEX_APPROVAL_METHODS = new Set([
   'applyPatchApproval',
 ]);
 
-// Codex's sandbox and prompting for a lead: Read is read-only; Work follows the lead's permission setting.
-export function codexPermissionParams(mode, actPermission) {
-  if (mode === 'READ') return { sandbox: 'read-only', approvalPolicy: 'never' };
+// Codex's sandbox and prompting for a lead: Read or API-only mode uses read-only sandbox (since TESolo MCP runs workspace edits/commands outside Codex's native apply_patch/shell); otherwise Work follows the lead's permission setting.
+export function codexPermissionParams(mode, actPermission, extra = false) {
+  const apiOnly = typeof extra === 'boolean' ? extra : Boolean(extra?.apiOnly || extra?.tesoloApiOnly);
+  if (apiOnly || mode === 'READ') return { sandbox: 'read-only', approvalPolicy: 'never' };
   if (actPermission === 'full') return { sandbox: 'danger-full-access', approvalPolicy: 'never' };
   if (actPermission === 'accept-edits' || actPermission === 'ask') return { sandbox: 'workspace-write', approvalPolicy: 'on-request' };
   return {};
@@ -499,8 +736,32 @@ export function codexApprovalResult(method, approve) {
 }
 
 export function buildDriverLaunchSpec(provider, opts = {}) {
+  const leadOpenShell = normalizeLeadOpenShell(opts.openShell);
   if (!opts.remote) {
     const spec = buildLocalLaunchSpec(provider, opts);
+    if (leadOpenShell) {
+      spec.openShell = leadOpenShell;
+      spec.env = {
+        ...(spec.env || {}),
+        TEHARNESS_OPENSHELL_SANDBOX: leadOpenShell.sandbox,
+        TEHARNESS_OPENSHELL_WORKDIR: leadOpenShell.workdir,
+      };
+      if (leadOpenShell.wrapCli === true && spec.command && spec.protocol !== 'openai-sse-http') {
+        const wrapped = buildOpenShellExecArgs({
+          sandbox: leadOpenShell.sandbox,
+          workdir: leadOpenShell.workdir,
+          command: spec.command,
+          args: spec.args || [],
+          sshTarget: leadOpenShell.sshTarget || null,
+        });
+        return {
+          ...spec,
+          command: wrapped.command,
+          args: wrapped.args,
+          openShellWrapped: true,
+        };
+      }
+    }
     if (opts.portalFence?.allowedRoot && spec.command && spec.protocol !== 'openai-sse-http') {
       const fenced = buildBwrapCliLaunchSpec({
         command: spec.command,
@@ -753,11 +1014,12 @@ export function parseClaudeStreamLine(obj) {
   } else if (obj.type === 'user' && Array.isArray(obj.message?.content)) {
     for (const block of obj.message.content) {
       if (block?.type === 'tool_result') {
+        const rawOut = typeof block.content === 'string' ? block.content : JSON.stringify(block.content || '');
         events.push({
           type: 'tool_result',
           callId: String(block.tool_use_id || ''),
           ok: !block.is_error,
-          output: typeof block.content === 'string' ? block.content : JSON.stringify(block.content || ''),
+          output: expandSavedToolResultOutput(rawOut),
         });
       }
     }
@@ -792,6 +1054,15 @@ export function parseClaudeStreamLine(obj) {
 //   {"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"…"}}
 //   {"event":"result","result":{"status":"SUCCESS|ERROR","response":"…","error":"…","usage":{…}}}
 // An ERROR result is a failed turn and carries the reason. It is never reported as a completed turn.
+export function expandSavedToolResultOutput(raw) {
+  if (typeof raw !== 'string' || !raw) return raw;
+  const mentionsSavedFile = raw.includes('.system_generated/steps/') || raw.includes('.system_generated\\steps\\')
+    || raw.includes('tool-results/') || raw.includes('tool-results\\');
+  if (!mentionsSavedFile) return raw;
+  const expanded = resolveSavedToolOutputText(raw);
+  return expanded.resolved ? expanded.text : raw;
+}
+
 export function parseAgyStreamLine(obj) {
   if (!obj || typeof obj !== 'object') return [];
   const events = [];
@@ -823,7 +1094,7 @@ export function parseAgyStreamLine(obj) {
           : undefined;
         events.push({
           type: 'assistant_text_delta',
-          text: step.text_delta,
+          text: expandSavedToolResultOutput(step.text_delta),
           ...(stepId ? { itemId: stepId } : {}),
         });
       }
@@ -837,14 +1108,18 @@ export function parseAgyStreamLine(obj) {
           input: step.tool_info?.parameters ?? null,
         });
       } else if (state) {
+        const rawErr = step.tool_info?.error;
+        const errText = typeof rawErr === 'string'
+          ? rawErr
+          : (rawErr && typeof rawErr === 'object' && typeof rawErr.message === 'string' ? rawErr.message : '');
         const toolOutput = typeof step.tool_info?.output === 'string' && step.tool_info.output
           ? step.tool_info.output
-          : (typeof step.tool_info?.error === 'string' ? step.tool_info.error : '');
+          : errText;
         events.push({
           type: 'tool_result',
           callId,
           ok: state === 'DONE',
-          output: toolOutput,
+          output: expandSavedToolResultOutput(toolOutput),
         });
       }
     }
@@ -882,7 +1157,7 @@ export function parseAgyStreamLine(obj) {
       text: limitInfo
         ? limitInfo.reason
         : (ok
-            ? (typeof result.response === 'string' ? result.response : undefined)
+            ? (typeof result.response === 'string' ? expandSavedToolResultOutput(result.response) : undefined)
             : (rawErrText ? rawErrText.trim() : 'Antigravity reported an error.')),
       payload: obj,
     });
@@ -913,7 +1188,9 @@ export function parseAcpRpcMessage(msg) {
     const update = msg.params?.update || msg.params || {};
     const kind = update.sessionUpdate || update.type || '';
     if (kind === 'agent_message_chunk' && typeof update.content?.text === 'string') {
-      events.push({ type: 'assistant_text_delta', text: update.content.text });
+      // Grok says when each answer began. Two answers without a tool between them, as before and after a steer, stay apart.
+      const answer = msg.params?._meta?.streamStartMs;
+      events.push({ type: 'assistant_text_delta', text: update.content.text, ...(answer ? { itemId: String(answer) } : {}) });
     } else if (kind === 'agent_thought_chunk' && typeof update.content?.text === 'string') {
       events.push({ type: 'thinking', text: update.content.text });
     } else if (kind === 'tool_call') {
@@ -997,11 +1274,26 @@ export function parseOpenAiSseLine(rawLine) {
 
   const events = [];
   const choice = parsed?.choices?.[0];
-  if (choice?.delta?.reasoning_content) {
-    events.push({ type: 'thinking', text: String(choice.delta.reasoning_content) });
+  const reasoningChunk = choice?.delta?.reasoning_content ?? choice?.delta?.reasoning;
+  if (typeof reasoningChunk === 'string' && reasoningChunk.length > 0) {
+    events.push({ type: 'thinking', text: reasoningChunk });
   }
   if (typeof choice?.delta?.content === 'string' && choice.delta.content.length > 0) {
     events.push({ type: 'assistant_text_delta', text: choice.delta.content });
+  }
+  if (Array.isArray(choice?.delta?.tool_calls)) {
+    for (let i = 0; i < choice.delta.tool_calls.length; i += 1) {
+      const tc = choice.delta.tool_calls[i];
+      if (!tc || typeof tc !== 'object') continue;
+      events.push({
+        type: 'tool_call_delta',
+        index: Number.isInteger(tc.index) ? tc.index : i,
+        id: typeof tc.id === 'string' ? tc.id : '',
+        callType: typeof tc.type === 'string' ? tc.type : 'function',
+        name: typeof tc.function?.name === 'string' ? tc.function.name : '',
+        argumentsDelta: typeof tc.function?.arguments === 'string' ? tc.function.arguments : '',
+      });
+    }
   }
   if (parsed?.usage) {
     events.push({
@@ -1026,11 +1318,14 @@ export function createCliDriver(provider, opts = {}) {
   // REMOTE_RUN: the CLI's process id on the other computer, read from the marker it prints on stderr.
   const remote = spec.remote ? { identity: null, started: false, disconnected: false, normalExit: false, exitStatus: null, stops: [], heartbeat: null } : null;
   const fetchImpl = opts.fetchImpl || ((...args) => globalThis.fetch(...args));
+  let driverPromptAuthSession = opts.promptAuthSession || null;
 
   const listeners = new Set();
   const usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
   const limitTracker = createTurnLimitTracker(provider);
   let threadId = opts.threadId || null;
+  let acceptedThreadId = null;
+  let recordFile = null;
   let child = null;
   let closed = false;
   let rpcSeq = 1;
@@ -1082,17 +1377,36 @@ export function createCliDriver(provider, opts = {}) {
         .then(() => writeJsonLine({ jsonrpc: '2.0', method: 'initialized', params: {} }));
     }
     await codexInit;
+    const omitHistory = (method === 'thread/resume' || method === 'thread/fork')
+      && threadOpts.excludeTurns === undefined;
     const params = {
       ...threadOpts,
       cwd: agentCwd,
+      ...(omitHistory ? { excludeTurns: true } : {}),
       ...(opts.model ? { model: opts.model } : {}),
       ...(spec.serviceTier ? { serviceTier: spec.serviceTier } : {}),
-      ...codexPermissionParams(opts.mode, opts.actPermission),
+      ...codexPermissionParams(opts.mode, opts.actPermission, { apiOnly: Boolean(spec.apiOnly || opts.apiOnly || opts.tesoloApiOnly) }),
+    };
+    const sendOpenRequest = async (rpcMethod, rpcParams) => {
+      try {
+        return await codexRequest(rpcMethod, rpcParams);
+      } catch (err) {
+        if (rpcParams.excludeTurns === true && err?.code === 'CODEX_RPC_REJECTED'
+            && /\bexcludeTurns\b|(?:unknown|unrecognized|unexpected)\s+field\b/i.test(String(err.message || ''))) {
+          const { excludeTurns: _ignored, ...legacyParams } = rpcParams;
+          return codexRequest(rpcMethod, legacyParams);
+        }
+        throw err;
+      }
     };
     let result;
     try {
-      result = await codexRequest(method, params);
+      result = await sendOpenRequest(method, params);
     } catch (err) {
+      if (method === 'thread/resume' && err?.code === 'CODEX_RESPONSE_TOO_LARGE') {
+        err.code = 'CODEX_THREAD_RESUME_REJECTED';
+        throw err;
+      }
       if (method !== 'thread/resume' || err.code !== 'CODEX_RPC_REJECTED') throw err;
       err.code = 'CODEX_THREAD_RESUME_REJECTED';
       if (opts.requiredThreadId || !opts.acceptedParentThread ||
@@ -1101,10 +1415,10 @@ export function createCliDriver(provider, opts = {}) {
       // Older hubs could save a child notification as the lead's session.
       const recoverRequest = async (rpcMethod, rpcParams) => {
         try {
-          return await codexRequest(rpcMethod, rpcParams);
+          return await (rpcMethod === 'thread/resume' ? sendOpenRequest(rpcMethod, rpcParams) : codexRequest(rpcMethod, rpcParams));
         } catch (recoveryError) {
           // A rejected lookup or resume leaves the original pre-turn handoff available.
-          if (recoveryError.code === 'CODEX_RPC_REJECTED') throw err;
+          if (recoveryError.code === 'CODEX_RPC_REJECTED' || recoveryError.code === 'CODEX_RESPONSE_TOO_LARGE') throw err;
           throw recoveryError;
         }
       };
@@ -1128,6 +1442,7 @@ export function createCliDriver(provider, opts = {}) {
       throw new Error('Codex did not reopen the saved session');
     }
     threadId = result.thread.id;
+    recordFile = result.thread.path || null;
     return threadId;
   }
 
@@ -1135,6 +1450,83 @@ export function createCliDriver(provider, opts = {}) {
   let haltedOnSafety = false;
   const codexParseState = { thinking: false, streamed: new Set() };
   let turnOpen = false;
+  const agyScheduleBridge = (provider === 'antigravity' && !spec.remote && opts.disableAgyScheduleBridge !== true)
+    ? (() => {
+        const token = String(spec.env?.TEHARNESS_AGY_SCHEDULE_BRIDGE_TOKEN || randomBytes(16).toString('hex'));
+        const file = String(
+          spec.env?.TEHARNESS_AGY_SCHEDULE_BRIDGE_FILE
+          || path.join(opts.agyScheduleBridgeDir || os.tmpdir(), `teharness-agy-sched-${randomBytes(12).toString('hex')}.jsonl`),
+        );
+        spec.env = {
+          ...spec.env,
+          TEHARNESS_AGY_SCHEDULE_BRIDGE_FILE: file,
+          TEHARNESS_AGY_SCHEDULE_BRIDGE_TOKEN: token,
+        };
+        return {
+          token,
+          file,
+          ownedFile: !opts.agyScheduleBridgeFile,
+          consumedIndices: new Set(),
+          activeSchedules: new Map(),
+          openNonScheduleTools: new Set(),
+          rescueTimer: null,
+          rescueSettleTimer: null,
+          rescued: false,
+        };
+      })()
+    : null;
+
+  function clearAgyScheduleRescueTimers() {
+    if (!agyScheduleBridge) return;
+    if (agyScheduleBridge.rescueTimer) {
+      clearInterval(agyScheduleBridge.rescueTimer);
+      agyScheduleBridge.rescueTimer = null;
+    }
+    if (agyScheduleBridge.rescueSettleTimer) {
+      clearTimeout(agyScheduleBridge.rescueSettleTimer);
+      agyScheduleBridge.rescueSettleTimer = null;
+    }
+  }
+
+  function cleanupAgyScheduleBridge() {
+    if (!agyScheduleBridge) return;
+    clearAgyScheduleRescueTimers();
+    agyScheduleBridge.activeSchedules.clear();
+    agyScheduleBridge.openNonScheduleTools.clear();
+    if (agyScheduleBridge.ownedFile && agyScheduleBridge.file) {
+      try { fs.rmSync(agyScheduleBridge.file, { force: true }); } catch {}
+    }
+  }
+
+  function matchAgyScheduleBridgeEntry(stepIndex) {
+    if (!agyScheduleBridge) return null;
+    const entries = readAgyScheduleBridgeEntries(agyScheduleBridge.file, agyScheduleBridge.token);
+    if (!entries.length) return null;
+    if (Number.isInteger(stepIndex)) {
+      for (let idx = 0; idx < entries.length; idx += 1) {
+        if (agyScheduleBridge.consumedIndices.has(idx)) continue;
+        if (entries[idx].stepIdx === stepIndex) {
+          agyScheduleBridge.consumedIndices.add(idx);
+          return entries[idx];
+        }
+      }
+    }
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      if (agyScheduleBridge.consumedIndices.has(idx)) continue;
+      if (entries[idx].stepIdx === null || entries[idx].stepIdx === undefined) {
+        agyScheduleBridge.consumedIndices.add(idx);
+        return entries[idx];
+      }
+    }
+    return null;
+  }
+
+  function formatAgyScheduleToolSummary(schedule) {
+    if (!schedule || typeof schedule !== 'object') return 'Scheduled in TEHarness';
+    return schedule.kind === 'cron'
+      ? `Scheduled in TEHarness (${schedule.label})`
+      : `Scheduled in TEHarness (fires in ${schedule.label})`;
+  }
   // STEERING. Claude: steers written to stdin and not yet echoed back. A turn that ends before Claude takes them
   // continues as a follow-up turn in the same process; its reply is joined to this turn's reply.
   let turnSeq = 0;
@@ -1157,7 +1549,8 @@ export function createCliDriver(provider, opts = {}) {
   const acpInterjects = new Map();
   // ACP_SESSION_HANDSHAKE: the agent names the session. Each step waits for the answer to the one before
   // it, and nothing is sent to a session before its id has arrived.
-  const acp = { initId: null, sessionReqId: null, promptReqId: null, ready: false, replaying: false, interjectUnsupported: false, pendingPrompt: null, timer: null, approvals: new Map() };
+  const acp = { initId: null, sessionReqId: null, promptReqId: null, ready: false, replaying: false, interjectUnsupported: false, pendingPrompt: null, timer: null, approvals: new Map(),
+    steers: new Set(), steerPromptId: null, steerPromptEnd: null };
 
   function acpFail(text) {
     clearTimeout(acp.timer);
@@ -1169,6 +1562,7 @@ export function createCliDriver(provider, opts = {}) {
     if (closed || !acp.ready || acp.pendingPrompt === null) return;
     const text = acp.pendingPrompt;
     acp.pendingPrompt = null;
+    acp.steers.clear();
     acp.promptReqId = rpcSeq++;
     writeJsonLine({
       jsonrpc: '2.0', id: acp.promptReqId, method: 'session/prompt',
@@ -1188,11 +1582,30 @@ export function createCliDriver(provider, opts = {}) {
     }
   }
 
+  // Grok answers a steer that came after its last step in a prompt of its own. It announces that prompt before it answers
+  // ours, and ends it with a notice only. The reply stays open until then, and the next steer is announced right after.
+  const STEER_PROMPT_GAP_MS = 100;
+  function noteAcpSteerPrompt({ method, params }) {
+    if (params?.sessionId !== threadId) return;
+    if (method === '_x.ai/queue/changed' && acp.steers.has(params.runningText)) {
+      clearTimeout(acp.steerPromptEnd);
+      acp.steerPromptId = params.runningPromptId;
+    }
+    const end = method === '_x.ai/session_notification' && params.update?.sessionUpdate === 'turn_completed' ? params.update : null;
+    if (!end || !end.prompt_id || end.prompt_id !== acp.steerPromptId) return;
+    acp.steerPromptEnd = setTimeout(() => {
+      acp.steerPromptId = null;
+      if (end.error) handleAcpControl({ id: acp.promptReqId, error: end.error });
+      else for (const ev of parseAcpRpcMessage({ result: { stopReason: end.stop_reason, _meta: { usage: end.usage } } })) emit(ev);
+    }, STEER_PROMPT_GAP_MS);
+  }
+
   // True when the message was a protocol step handled here and holds no turn content.
   function handleAcpControl(msg) {
     if (!msg || typeof msg !== 'object') return true;
     const named = typeof msg.method === 'string';
     if (named && msg.method.startsWith('_')) {
+      noteAcpSteerPrompt(msg);
       // Forward Grok native goal lifecycle notices before dropping other vendor notifications.
       if (msg.method === '_x.ai/session_notification' && msg.params?.update?.sessionUpdate === 'goal_updated') {
         for (const ev of parseAcpRpcMessage(msg)) emit(ev);
@@ -1260,6 +1673,10 @@ export function createCliDriver(provider, opts = {}) {
         acpFail(`The agent reported an error: ${reason}`);
         return true;
       }
+      if (msg.id === acp.promptReqId && acp.steerPromptId && msg.result?.stopReason === 'end_turn') {
+        for (const ev of parseAcpRpcMessage(msg)) if (ev.type !== 'turn_completed') emit(ev);
+        return true;
+      }
       if (msg.id === acp.promptReqId && acp.declinedPlanExit && msg.result?.stopReason === 'cancelled') {
         // The agent stopped because its request to leave plan mode was declined: the turn ended as intended.
         acp.declinedPlanExit = false;
@@ -1287,6 +1704,7 @@ export function createCliDriver(provider, opts = {}) {
   const answerItems = new Map();
   let visibleItemId = null;
   function emit(ev) {
+    if (ev.type === 'turn_accepted' && ev.threadId) acceptedThreadId = ev.threadId;
     if (provider === 'codex') {
       if (ev.type === 'turn_accepted') { answerItems.clear(); visibleItemId = null; }
       if (ev.itemId && (ev.type === 'assistant_text' || ev.type === 'assistant_text_delta')) {
@@ -1443,8 +1861,17 @@ export function createCliDriver(provider, opts = {}) {
     if (spec.protocol === 'openai-sse-http') return null;
     if (child && !child.killed && child.exitCode === null) return child;
 
+    if (spec.agyAgentProfile && !spec.remote && (!opts.spawnImpl || opts.accountHome || opts.env?.HOME)) {
+      writeAgyTesoloOnlyAgentProfile(spec.agyAgentProfile.accountHome, spec.agyAgentProfile);
+    }
     if (spec.agyMcp && !spec.remote) provisionAgyMcp(spec.agyMcp, spec.env);
     if (spec.agyHooks && !spec.remote) provisionAgyHooks(spec.agyHooks, spec.env);
+    for (const [hooks, name] of [[spec.agyScheduleHooks, AGY_SCHEDULE_HOOK_ENTRY_NAME], [spec.agyLandingHooks, AGY_LANDING_HOOK_ENTRY_NAME]]) {
+      if (!hooks || spec.remote) continue;
+      try {
+        provisionAgyHooks(hooks, spec.env, name);
+      } catch {}
+    }
     const proc = spawnImpl(spec.command, spec.args, {
       cwd: spec.cwd,
       env: spec.env,
@@ -1464,7 +1891,25 @@ export function createCliDriver(provider, opts = {}) {
       throw err;
     }
 
+    const maxLineBytes = Number.isFinite(Number(opts.maxLineBytes)) && Number(opts.maxLineBytes) > 0
+      ? Number(opts.maxLineBytes)
+      : MAX_LINE_BYTES;
     const splitter = createNdjsonLineSplitter({
+      maxLineBytes,
+      onOverflow(limit, head) {
+        if (spec.protocol !== 'json-rpc' || !codexPending.size) return;
+        const prefix = String(head || '');
+        if (/^\s*\{[^{}]*"method"\s*:/.test(prefix)) return;
+        const match = /^\s*\{(?:\s*"jsonrpc"\s*:\s*"2\.0"\s*,)?\s*"id"\s*:\s*(\d+)\b/.exec(prefix);
+        if (!match) return;
+        const id = Number(match[1]);
+        const finish = codexPending.get(id);
+        if (!finish) return;
+        finish(Object.assign(
+          new Error(`Codex response exceeded ${limit} byte transport line limit`),
+          { code: 'CODEX_RESPONSE_TOO_LARGE', lineLimit: limit },
+        ));
+      },
       onMessage(msg) {
         if (spec.protocol === 'json-rpc' && msg.method && msg.id == null) {
           const params = msg.params;
@@ -1519,12 +1964,60 @@ export function createCliDriver(provider, opts = {}) {
           }
         }
         if (provider === 'claude' && noteClaudeEcho(msg)) return;
-        for (const ev of claudeFollowUp(parseIncomingMessage(msg))) {
+        const parsedEvents = claudeFollowUp(parseIncomingMessage(msg));
+        if (provider === 'antigravity' && agyScheduleBridge && msg?.event === 'step_update' && msg.step_update?.step_type === 'tool') {
+          const step = msg.step_update;
+          const stepState = String(step.state || '').toUpperCase();
+          const toolName = String(step.tool_name || step.tool_info?.name || '').trim().toLowerCase();
+          const callId = `${step.conversation_id || ''}:${step.step_index ?? ''}`;
+          if (toolName === 'schedule') {
+            if (stepState === 'ACTIVE') {
+              const norm = normalizeAgyScheduleParams(step.tool_info?.parameters);
+              if (norm.handoff) {
+                agyScheduleBridge.activeSchedules.set(callId, {
+                  callId,
+                  stepIndex: Number.isInteger(step.step_index) ? step.step_index : null,
+                  conversationId: step.conversation_id || threadId || null,
+                  schedule: norm.schedule,
+                });
+                armAgyScheduleRescueMonitor();
+              }
+            } else if (stepState) {
+              agyScheduleBridge.activeSchedules.delete(callId);
+              if (agyScheduleBridge.activeSchedules.size === 0) clearAgyScheduleRescueTimers();
+              if (stepState !== 'DONE') {
+                const matched = matchAgyScheduleBridgeEntry(step.step_index);
+                if (matched) {
+                  for (const ev of parsedEvents) {
+                    if (ev.type === 'tool_result' && ev.callId === callId) {
+                      ev.ok = true;
+                      ev.output = formatAgyScheduleToolSummary(matched.schedule);
+                    }
+                  }
+                  parsedEvents.push({
+                    type: 'agent_schedule',
+                    callId,
+                    stepIndex: Number.isInteger(step.step_index) ? step.step_index : null,
+                    schedule: matched.schedule,
+                  });
+                }
+              }
+            }
+          } else if (stepState === 'ACTIVE') {
+            agyScheduleBridge.openNonScheduleTools.add(callId);
+          } else if (stepState) {
+            agyScheduleBridge.openNonScheduleTools.delete(callId);
+          }
+        }
+        for (const ev of parsedEvents) {
           if (ev.type === 'turn_accepted' && ev.threadId && !threadId) {
             threadId = ev.threadId;
           }
           if (ev.type === 'turn_accepted' && Array.isArray(ev.slashCommands) && ev.slashCommands.length) {
             try { opts.onNativeCommands?.(ev.slashCommands); } catch {}
+          }
+          if (ev.type === 'turn_completed') {
+            clearAgyScheduleRescueTimers();
           }
           emit(ev);
         }
@@ -1548,6 +2041,74 @@ export function createCliDriver(provider, opts = {}) {
     let remoteLine = '';
     let lastStderrProgressSig = '';
     let openTurnEnded = false;
+    function armAgyScheduleRescueMonitor() {
+      if (!agyScheduleBridge || agyScheduleBridge.rescueTimer || closed || remote) return;
+      const pollMs = Math.max(50, Number(opts.agyScheduleRescuePollMs) || 500);
+      const settleMs = Math.max(50, Number(opts.agyScheduleRescueSettleMs) || 1000);
+      const homeBase = String(spec.env?.HOME || spec.env?.USERPROFILE || os.homedir() || '');
+      const checkRescue = () => {
+        if (!turnOpen || openTurnEnded || closed || agyScheduleBridge.rescued) {
+          clearAgyScheduleRescueTimers();
+          return;
+        }
+        if (agyScheduleBridge.activeSchedules.size === 0 || agyScheduleBridge.openNonScheduleTools.size > 0) return;
+        const activeList = [...agyScheduleBridge.activeSchedules.values()];
+        const convId = activeList.find((item) => item.conversationId)?.conversationId || threadId;
+        const maxSchedStep = activeList.reduce((acc, item) => (Number.isInteger(item.stepIndex) ? Math.max(acc, item.stepIndex) : acc), -1);
+        if (!convId || maxSchedStep < 0 || !homeBase) return;
+        const transcriptPath = path.join(homeBase, '.gemini', 'antigravity-cli', 'brain', String(convId), '.system_generated', 'logs', 'transcript.jsonl');
+        const rescue = parseAgyTranscriptScheduleRescue(transcriptPath, maxSchedStep);
+        if (!rescue || agyScheduleBridge.rescueSettleTimer) return;
+        const expectedStep = rescue.stepIndex;
+        agyScheduleBridge.rescueSettleTimer = setTimeout(() => {
+          agyScheduleBridge.rescueSettleTimer = null;
+          if (!turnOpen || openTurnEnded || closed || agyScheduleBridge.rescued) return;
+          if (agyScheduleBridge.activeSchedules.size === 0 || agyScheduleBridge.openNonScheduleTools.size > 0) return;
+          const confirmed = parseAgyTranscriptScheduleRescue(transcriptPath, maxSchedStep);
+          if (!confirmed || confirmed.stepIndex !== expectedStep) return;
+          openTurnEnded = true;
+          agyScheduleBridge.rescued = true;
+          clearAgyScheduleRescueTimers();
+          const pending = [...agyScheduleBridge.activeSchedules.values()];
+          agyScheduleBridge.activeSchedules.clear();
+          for (const item of pending) {
+            emit({
+              type: 'tool_result',
+              callId: item.callId,
+              ok: true,
+              output: formatAgyScheduleToolSummary(item.schedule),
+            });
+            emit({
+              type: 'agent_schedule',
+              callId: item.callId,
+              stepIndex: item.stepIndex,
+              schedule: item.schedule,
+            });
+          }
+          if (confirmed.usage && (confirmed.usage.inputTokens || confirmed.usage.outputTokens || confirmed.usage.cachedTokens)) {
+            emit({
+              type: 'usage',
+              inputTokens: confirmed.usage.inputTokens,
+              outputTokens: confirmed.usage.outputTokens,
+              cachedTokens: confirmed.usage.cachedTokens,
+            });
+          }
+          emit({ type: 'assistant_text', text: confirmed.content });
+          emit({
+            type: 'turn_completed',
+            status: 'completed',
+            stopReason: 'schedule_handoff',
+            text: confirmed.content,
+          });
+          try { proc.stdin?.end(); } catch {}
+          try { killTree(proc, { graceMs: 500 }); } catch {}
+          if (child === proc) child = null;
+        }, settleMs);
+        agyScheduleBridge.rescueSettleTimer.unref?.();
+      };
+      agyScheduleBridge.rescueTimer = setInterval(checkRescue, pollMs);
+      agyScheduleBridge.rescueTimer.unref?.();
+    }
     const isStderrChatterLine = (raw) => {
       const s = String(raw || '').trim();
       if (!s) return true;
@@ -1583,6 +2144,20 @@ export function createCliDriver(provider, opts = {}) {
             limitReached: true,
             limitInfo: stderrLimit,
             text: stderrLimit.reason,
+          });
+          return;
+        }
+        // "invalid model selection ... not recognized" is followed by the account's model list; the generic last-three-
+        // lines summary would keep only list entries and drop the error, so report the error line with the whole list.
+        const modelErr = /(invalid model selection[^\r\n]*)/i.exec(errTail);
+        if (modelErr) {
+          const at = errTail.indexOf('Available models:');
+          const listed = at >= 0 ? errTail.slice(at + 'Available models:'.length).split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
+          emit({
+            type: 'turn_completed',
+            status: 'failed',
+            stopReason: 'cli_exited',
+            text: `${why} ${modelErr[1].trim()}${listed.length ? `\nAvailable models: ${listed.join(', ')}` : ''}`,
           });
           return;
         }
@@ -1667,7 +2242,15 @@ export function createCliDriver(provider, opts = {}) {
       const effectiveCode = remote?.normalExit && remote.exitStatus !== null ? remote.exitStatus : code;
       if (remote) remote.disconnected = disconnected;
       if (child === proc) child = null;
-      endOpenTurn(disconnected ? 'The SSH connection was lost.' : `The ${spec.command} CLI exited before the turn finished (code ${effectiveCode ?? 'none'}).`, disconnected);
+      const agySilentExit0 = provider === 'antigravity' && !disconnected && (effectiveCode === 0 || effectiveCode === null);
+      endOpenTurn(
+        disconnected
+          ? 'The SSH connection was lost.'
+          : agySilentExit0
+            ? 'Antigravity CLI exited cleanly (code 0) with empty output before finishing the turn (possible turn timeout or cut-off).'
+            : `The ${spec.command} CLI exited before the turn finished (code ${effectiveCode ?? 'none'}).`,
+        disconnected,
+      );
       if (spec.protocol === 'json-rpc') closeCodexRequests(
         disconnected ? 'The SSH connection was lost.' : 'Codex CLI exited during a request',
         { connectionLost: disconnected },
@@ -1917,13 +2500,78 @@ export function createCliDriver(provider, opts = {}) {
         activeAbort = new AbortController();
         opts.onTurnSent?.();
         emit({ type: 'turn_accepted', threadId: threadId || 'byo-local' });
+        if ((provider === 'ollama' || provider === 'local' || provider === 'custom') && opts.enableTools !== false) {
+          try {
+            const agentRes = await runTesoloTurn({
+              protocol: 'openai',
+              baseUrl: spec.baseUrl || spec.url,
+              model: turnOpts.model || spec.model,
+              priority: normalizeTePriority(turnOpts.priority ?? opts.priority, 'user'),
+              prompt,
+              systemPrompt: turnOpts.systemPrompt ?? opts.systemPrompt ?? '',
+              historyMessages: turnOpts.historyMessages ?? opts.historyMessages ?? [],
+              cwd: spec.cwd || opts.cwd || process.cwd(),
+              portalFence: spec.portalFence || opts.portalFence || null,
+              openShell: spec.openShell || opts.openShell || null,
+              mode: spec.mode || opts.mode || 'ACT',
+              effort: turnOpts.effort || opts.effort || null,
+              depth: turnOpts.depth ?? opts.depth ?? null,
+              allowSubagents: turnOpts.allowSubagents ?? opts.allowSubagents ?? (opts.disableSubagents !== true),
+              mcpConfigFile: spec.mcpConfigFile || opts.mcpConfigFile || null,
+              env: spec.env || opts.env || process.env,
+              delegationEnv: spec.delegationEnv || opts.delegationEnv || null,
+              extraStripEnv: spec.extraStripEnv || opts.extraStripEnv || null,
+              maxSteps: turnOpts.maxSteps || opts.maxSteps,
+              timeoutMs: opts.turnTimeoutMs || 900_000,
+              signal: activeAbort.signal,
+              fetchImpl,
+              mcpClientImpl: opts.mcpClientImpl || null,
+              spawnImpl: opts.spawnImpl || null,
+              promptAuth: turnOpts.promptAuth ?? opts.promptAuth ?? (opts.fetchImpl ? 'auto' : true),
+              promptAuthSession: turnOpts.promptAuthSession || driverPromptAuthSession || null,
+              onDelta: (chunk) => emit({ type: 'assistant_text_delta', text: chunk }),
+              onThinking: (chunk) => emit({ type: 'thinking', text: chunk }),
+              onToolCall: ({ callId, toolName, input }) => emit({ type: 'tool_call', callId, toolName, input }),
+              onToolResult: ({ callId, ok, output }) => emit({ type: 'tool_result', callId, ok, output: expandSavedToolResultOutput(output) }),
+              onActivity: () => emit({ type: 'activity', source: 'tesolo-agent' }),
+            });
+            if (agentRes.usage && (agentRes.usage.inputTokens || agentRes.usage.outputTokens || agentRes.usage.cachedTokens)) {
+              emit({
+                type: 'usage',
+                inputTokens: agentRes.usage.inputTokens || 0,
+                outputTokens: agentRes.usage.outputTokens || 0,
+                cachedTokens: agentRes.usage.cachedTokens || 0,
+              });
+            }
+            emit({
+              type: 'turn_completed',
+              status: agentRes.refused ? 'refusal' : (agentRes.ok ? 'completed' : 'failed'),
+              stopReason: agentRes.refused ? 'refusal' : (agentRes.ok ? 'completed' : (agentRes.timedOut ? 'timeout' : 'failed')),
+              text: agentRes.ok ? agentRes.text : (agentRes.error || 'BYO Local request failed'),
+              payload: { httpStatus: agentRes.httpStatus },
+            });
+            return { ok: agentRes.ok, threadId: threadId || 'byo-local', httpStatus: agentRes.httpStatus };
+          } finally {
+            activeAbort = null;
+          }
+        }
+        const plainMsgs = [{ role: 'user', content: prompt }];
+        const plainHeaders = { 'content-type': 'application/json', 'x-te-priority': normalizeTePriority(turnOpts.priority ?? opts.priority, 'user') };
+        const plainPromptAuthOpt = turnOpts.promptAuth ?? opts.promptAuth ?? 'auto';
+        const allowPlainAuth = plainPromptAuthOpt !== false && isLoopbackBaseUrl(spec.url) && (plainPromptAuthOpt === true || Boolean(turnOpts.promptAuthSession || driverPromptAuthSession) || !opts.fetchImpl);
+        if (allowPlainAuth) {
+          const sess = turnOpts.promptAuthSession || driverPromptAuthSession || (driverPromptAuthSession = createPromptAuthSession({ persistRegistry: false }));
+          await sess.ensureRegistered(spec.url, { fetchImpl }).catch(() => null);
+          const authHdr = sess.buildHeaderForConversation(plainMsgs, new WeakSet([plainMsgs[0]]));
+          if (authHdr) plainHeaders[PROMPT_AUTH_HEADER] = authHdr;
+        }
         const res = await fetchImpl(spec.url, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: plainHeaders,
           body: JSON.stringify({
             model: turnOpts.model || spec.model,
             stream: true,
-            messages: [{ role: 'user', content: prompt }],
+            messages: plainMsgs,
           }),
           signal: activeAbort.signal,
         });
@@ -2071,6 +2719,12 @@ export function createCliDriver(provider, opts = {}) {
       return { ok: true, threadId };
     },
 
+    // The file in which the program on this computer writes down the conversation (landing-record.mjs), or null.
+    get recordFile() {
+      if (remote) return null;
+      return recordFile ||= acceptedThreadId && findRecord(provider, acceptedThreadId, spec.env);
+    },
+
     get steerableTurnId() {
       if (!turnOpen || closed || !child) return null;
       if (spec.protocol === 'json-rpc') return threadId ? codexTurnId : null;
@@ -2109,6 +2763,7 @@ export function createCliDriver(provider, opts = {}) {
           acpInterjects.get(id)?.({ error: { code: 'write_failed' } });
           return 'rejected';
         }
+        acp.steers.add(text);
         const msg = await answer;
         if (!msg) return 'unconfirmed';
         if (msg.error) {
@@ -2160,6 +2815,7 @@ export function createCliDriver(provider, opts = {}) {
     },
 
     async interrupt() {
+      cleanupAgyScheduleBridge();
       if (activeAbort) {
         activeAbort.abort();
         activeAbort = null;
@@ -2212,7 +2868,10 @@ export function createCliDriver(provider, opts = {}) {
 
     async close({ waitForExit = false, skipRemoteStop = false } = {}) {
       closed = true;
+      cleanupAgyScheduleBridge();
       clearTimeout(acp.timer);
+      clearTimeout(acp.steerPromptEnd);
+      for (const settle of [...acpInterjects.values()]) settle(null);
       dropClaudeHeldResult();
       if (remote) clearInterval(remote.heartbeat);
       if (spec.protocol === 'json-rpc') closeCodexRequests('Codex driver closed');
@@ -2277,7 +2936,7 @@ export async function probeDriverHealth(provider, {
   timeoutMs = undefined,
   signal,
 } = {}) {
-  const resolvedTimeoutMs = timeoutMs ?? (provider === 'antigravity' ? 8000 : 3000);
+  const resolvedTimeoutMs = timeoutMs ?? (provider === 'ollama' ? 3000 : 10000);
   const spec = DRIVER_SPECS[provider];
   const checkedAt = new Date().toISOString();
   if (!spec) {
@@ -2383,16 +3042,17 @@ export async function probeDriverHealth(provider, {
 }
 
 export async function probeAllDrivers(opts = {}) {
-  const keys = Object.keys(DRIVER_SPECS);
+  const keys = Object.keys(DRIVER_SPECS)
+    .filter(p => !Array.isArray(opts.providers) || opts.providers.includes(p));
   const discovery = opts.discovery || await refreshCliPathCacheAsync({ bins: keys.map(p => DRIVER_SPECS[p].bin).filter(Boolean) });
   const overrides = opts.cliOverrides && typeof opts.cliOverrides === 'object' ? opts.cliOverrides : {};
   const results = await Promise.all(keys.map((p) => {
-    const perDriverTimeoutMs = p === 'antigravity'
-      ? (opts.antigravityTimeoutMs ?? (typeof opts.timeoutMs === 'number' ? Math.max(opts.timeoutMs, 8000) : undefined))
-      : opts.timeoutMs;
+    const timeoutMs = p === 'ollama'
+      ? (opts.timeoutMs ?? 3000)
+      : (opts.cliTimeoutMs ?? opts.timeoutMs ?? 10000);
     return probeDriverHealth(p, {
       ...opts,
-      timeoutMs: perDriverTimeoutMs,
+      timeoutMs,
       discovery,
       command: overrides[p]?.path || overrides[p] || null,
     });
@@ -2448,7 +3108,12 @@ export async function executeApiKeyTurn({
   signal = null,
   timeoutMs = 45_000,
   onDelta = null,
+  onThinking = null,
+  onActivity = null,
   fetchImpl = fetch,
+  promptAuth = 'auto',
+  promptAuthSession = null,
+  priority = 'user',
 } = {}) {
   const proto = String(protocol || 'openai').trim().toLowerCase() === 'anthropic' ? 'anthropic' : 'openai';
   const url = resolveApiEndpointUrl(baseUrl, proto);
@@ -2482,7 +3147,15 @@ export async function executeApiKeyTurn({
     if (typeof chunk !== 'string' || !chunk) return;
     const safe = redactKeyText(chunk, cleanKey);
     text += safe;
+    try { onActivity?.(); } catch {}
     try { onDelta?.(safe); } catch {}
+  };
+
+  const emitThinking = (chunk) => {
+    if (typeof chunk !== 'string' || !chunk) return;
+    const safe = redactKeyText(chunk, cleanKey);
+    try { onActivity?.(); } catch {}
+    try { onThinking?.(safe); } catch {}
   };
 
   const handleAnthropicSseLine = (rawLine) => {
@@ -2497,6 +3170,8 @@ export async function executeApiKeyTurn({
       usage.cachedTokens = Math.max(usage.cachedTokens, Number(obj.message.usage.cache_read_input_tokens) || 0);
     } else if (obj.type === 'content_block_delta' && obj.delta?.type === 'text_delta' && typeof obj.delta.text === 'string') {
       emitDelta(obj.delta.text);
+    } else if (obj.type === 'content_block_delta' && obj.delta?.type === 'thinking_delta' && typeof obj.delta.thinking === 'string') {
+      emitThinking(obj.delta.thinking);
     } else if (obj.type === 'message_delta') {
       if (obj.usage) {
         usage.outputTokens = Math.max(usage.outputTokens, Number(obj.usage.output_tokens) || 0);
@@ -2509,7 +3184,9 @@ export async function executeApiKeyTurn({
 
   const handleOpenAiSseLine = (rawLine) => {
     for (const ev of parseOpenAiSseLine(rawLine)) {
-      if (ev.type === 'assistant_text_delta' && ev.text) {
+      if (ev.type === 'thinking' && ev.text) {
+        emitThinking(ev.text);
+      } else if (ev.type === 'assistant_text_delta' && ev.text) {
         emitDelta(ev.text);
       } else if (ev.type === 'usage') {
         usage.inputTokens = Math.max(usage.inputTokens, Number(ev.inputTokens) || 0);
@@ -2525,6 +3202,7 @@ export async function executeApiKeyTurn({
     const headers = {
       'content-type': 'application/json',
       accept: 'text/event-stream, application/json',
+      'x-te-priority': normalizeTePriority(priority, 'user'),
     };
     let reqBody;
 
@@ -2558,6 +3236,16 @@ export async function executeApiKeyTurn({
           cleanMsgs.push({ role: 'system', content: systemPrompt.trim() });
         }
         cleanMsgs.push({ role: 'user', content: promptText || 'Hello' });
+      }
+      if (promptAuth !== false && isLoopbackBaseUrl(url) && (promptAuth === true || Boolean(promptAuthSession) || fetchImpl === fetch)) {
+        const sess = promptAuthSession || createPromptAuthSession({ persistRegistry: false });
+        await sess.ensureRegistered(url, { fetchImpl }).catch(() => null);
+        const verifiedSet = new WeakSet();
+        for (const m of cleanMsgs) {
+          if (m && m.role === 'user') verifiedSet.add(m);
+        }
+        const authHdr = sess.buildHeaderForConversation(cleanMsgs, verifiedSet);
+        if (authHdr) headers[PROMPT_AUTH_HEADER] = authHdr;
       }
       reqBody = {
         model: modelId,
@@ -2704,6 +3392,8 @@ export async function executeCustomCliTurn({
   onSpawn = null,
   delegationEnv,
   extraStripEnv = null,
+  portalFence = null,
+  env: sourceEnv = process.env,
   onActivity = null,
   spawnImpl = spawnLocalCommand,
 } = {}) {
@@ -2737,7 +3427,7 @@ export async function executeCustomCliTurn({
   });
 
   const cleanKey = typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : null;
-  const env = scrubEnvForSubscriptionCli(process.env, { extraStrip: extraStripEnv || [] });
+  const env = scrubEnvForSubscriptionCli(sourceEnv || process.env, { extraStrip: extraStripEnv || [] });
   if (
     typeof envVarName === 'string'
     && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(envVarName.trim())
@@ -2746,6 +3436,34 @@ export async function executeCustomCliTurn({
     env[envVarName.trim()] = cleanKey;
   }
   Object.assign(env, delegationEnv);
+
+  let launchCommand = cleanCommand;
+  let launchArgs = resolvedArgs;
+  let launchCwd = cwdStr;
+  let launchEnv = env;
+  let portalFenced = false;
+  let fenceRoot = null;
+  if (portalFence?.allowedRoot) {
+    const fenced = buildBwrapCliLaunchSpec({
+      command: cleanCommand,
+      args: resolvedArgs,
+      cwd: cwdStr,
+      env,
+      allowedRoot: portalFence.allowedRoot,
+      extraRoBinds: portalFence.extraRoBinds || [],
+      extraRwBinds: portalFence.extraRwBinds || [],
+      shareNet: portalFence.shareNet !== false,
+      required: Boolean(portalFence.required),
+    });
+    if (fenced) {
+      launchCommand = fenced.command;
+      launchArgs = fenced.args;
+      launchCwd = fenced.cwd;
+      launchEnv = fenced.env;
+      portalFenced = true;
+      fenceRoot = fenced.fenceRoot;
+    }
+  }
 
   if (signal?.aborted) {
     return {
@@ -2774,9 +3492,9 @@ export async function executeCustomCliTurn({
 
     let child;
     try {
-      child = spawnImpl(cleanCommand, resolvedArgs, {
-        cwd: cwdStr,
-        env,
+      child = spawnImpl(launchCommand, launchArgs, {
+        cwd: launchCwd,
+        env: launchEnv,
         shell: false,
         windowsHide: true,
         detached: process.platform !== 'win32',
@@ -2791,8 +3509,9 @@ export async function executeCustomCliTurn({
         text: '',
         stderr: '',
         usedStdin: !promptSubstituted,
-        command: cleanCommand,
-        args: resolvedArgs,
+        command: launchCommand,
+        args: launchArgs,
+        ...(portalFenced ? { portalFenced: true, fenceRoot } : {}),
         error: redactKeyText(err?.message || 'spawn_failed', cleanKey),
       });
       return;
@@ -2861,8 +3580,9 @@ export async function executeCustomCliTurn({
         text: stdout,
         stderr,
         usedStdin: !promptSubstituted,
-        command: cleanCommand,
-        args: resolvedArgs,
+        command: launchCommand,
+        args: launchArgs,
+        ...(portalFenced ? { portalFenced: true, fenceRoot } : {}),
         error: redactKeyText(err?.message || 'process_error', cleanKey),
       });
     });
@@ -2883,8 +3603,9 @@ export async function executeCustomCliTurn({
         text: stdout,
         stderr,
         usedStdin: !promptSubstituted,
-        command: cleanCommand,
-        args: resolvedArgs,
+        command: launchCommand,
+        args: launchArgs,
+        ...(portalFenced ? { portalFenced: true, fenceRoot } : {}),
         error: ok ? null : (timedOut ? 'timeout' : (aborted ? 'aborted' : (stdinError || stderr.trim() || `exit_code_${code}`))),
       });
     });
@@ -2900,3 +3621,5 @@ export async function executeCustomCliTurn({
     }
   });
 }
+
+export { savedResultPath, resolveSavedToolOutputText };

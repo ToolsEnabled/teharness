@@ -47,6 +47,7 @@ export function buildRemoteTurnMcpCatalog({
   computerCardCapability = null,
   vaultScope = null,
   microVmPortalSocket = null,
+  teciCapability = null,
   nodePath = process.execPath,
   teharnessCli = BUNDLED_TEHARNESS_CLI,
   knowledgePy = BUNDLED_KNOWLEDGE_PY,
@@ -94,6 +95,23 @@ export function buildRemoteTurnMcpCatalog({
       env: {
         ...(vaultDir ? { TEVAULT_DIR: vaultDir, TEVAULT_HOME: vaultDir, TEAA_VAULT_HOME: vaultDir } : {}),
         ...(vaultScope.passkeyAllowed === false ? { TEVAULT_HARDWARE_SECURITY_KEY: '0' } : {}),
+        ...(wsId ? { TEHARNESS_WORKSPACE_ID: String(wsId) } : {}),
+      },
+    };
+  }
+  if (teciCapability && typeof teciCapability === 'object' && teciCapability.hubUrl && teciCapability.teciToken && !isolated) {
+    // Hub-hosted TECI Quota-Saver MCP over reverse-MCP: hubUrl & per-lead teciToken never leave the hub.
+    const teciCwd = typeof teciCapability.cwd === 'string' && teciCapability.cwd.trim() ? teciCapability.cwd.trim() : os.tmpdir();
+    catalog.teci = {
+      command: nodePath,
+      args: [teharnessCli, 'connector', 'teci', teciCwd],
+      env: {
+        TEHARNESS_HUB_URL: String(teciCapability.hubUrl),
+        TEHARNESS_LEAD_ID: String(teciCapability.leadId || ''),
+        TEHARNESS_TECI_TOKEN: String(teciCapability.teciToken),
+        TEHARNESS_TECI_CWD: teciCwd,
+        TEHARNESS_TECI_NODES: String(Number(teciCapability.teciNodes) || 0),
+        TEHARNESS_ACTIVATION_PRESET: String(teciCapability.activationPreset || 'auto'),
         ...(wsId ? { TEHARNESS_WORKSPACE_ID: String(wsId) } : {}),
       },
     };

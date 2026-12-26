@@ -393,11 +393,22 @@ function preflightContract(contract, options = {}) {
     const trustOnlyCount = Array.isArray(view.trustOnly) ? view.trustOnly.length : 0;
     reviewSummary = { openCount, undeclaredChoices, trustOnlyCount };
 
-    const allowOpen = typeof options.allowOpenReason === 'string' && options.allowOpenReason.trim().length > 0;
+    const envFleetLevel = String(options.fleetLevel || process.env.TEHARNESS_FLEET_LEVEL || '').trim().toLowerCase();
+    const allowOpenByMode = options.allowOpenPoints === true
+      || process.env.TEHARNESS_ALLOW_OPEN_POINTS === '1'
+      || envFleetLevel === 'max';
+    const allowOpen = (typeof options.allowOpenReason === 'string' && options.allowOpenReason.trim().length > 0)
+      || allowOpenByMode;
     if (!allowOpen && (openCount > 0 || undeclaredChoices > 0)) {
       errors.push({
         code: 'REVIEW_OPEN_POINTS',
         message: `Pre-submit review found ${openCount} open point(s) and ${undeclaredChoices} undeclared choice(s). Resolve them with checks/intentions or supply allowOpenReason.`,
+        openPoints: (view.openPoints || []).slice(0, 10).map((p) => ({ why: p.why, text: p.text, task: p.task })),
+      });
+    } else if (allowOpenByMode && (openCount > 0 || undeclaredChoices > 0)) {
+      warnings.push({
+        code: 'REVIEW_OPEN_POINTS_ADVISORY',
+        message: `Lightened f(x) advisory: ${openCount} open point(s) and ${undeclaredChoices} undeclared choice(s) noted without blocking submit (hard safety/scope/check gates still enforced).`,
         openPoints: (view.openPoints || []).slice(0, 10).map((p) => ({ why: p.why, text: p.text, task: p.task })),
       });
     }

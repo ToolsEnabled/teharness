@@ -218,6 +218,8 @@ export function buildArchivedRecord(lead, {
   const lastMessageAt = msgSummary.lastMessageAt || createdAt;
   const compId = typeof lead?.computerId === 'string' && lead.computerId.trim() ? lead.computerId.trim() : 'local';
   const compName = cleanSnippet(computerName || lead?.computerName || (compId === 'local' ? 'This computer' : compId), 80);
+  // A lead on the desktop's GPU or on a model server of the person's own finds it again by its address.
+  const gpu = lead?.provider === 'custom' && ['desktop', 'server'].includes(lead.modelInstance?.target) ? lead.modelInstance.endpointUrl : null;
 
   return {
     id: String(lead.id),
@@ -227,6 +229,7 @@ export function buildArchivedRecord(lead, {
     providerLabel: cleanSnippet(providerLabel || lead?.customProviderLabel || lead?.provider || 'Antigravity', 64),
     customProviderId: typeof lead?.customProviderId === 'string' && lead.customProviderId.trim() ? lead.customProviderId.trim() : null,
     customProviderLabel: typeof lead?.customProviderLabel === 'string' && lead.customProviderLabel.trim() ? lead.customProviderLabel.trim() : null,
+    ...(typeof gpu === 'string' && gpu ? { modelServer: gpu } : {}),
     model: typeof lead?.model === 'string' && lead.model.trim() ? lead.model.trim() : null,
     modelLabel: cleanSnippet(lead?.modelLabel || lead?.model || '', 80) || null,
     modelShort: cleanSnippet(lead?.modelShort || lead?.modelLabel || lead?.model || '', 48) || null,
@@ -255,7 +258,7 @@ export function buildArchivedRecord(lead, {
     preview: msgSummary.preview,
     lastUserPreview: msgSummary.lastUserPreview,
     mode: lead?.mode === 'READ' ? 'READ' : 'ACT',
-    parallelism: typeof lead?.parallelism === 'string' && lead.parallelism.trim() ? lead.parallelism.trim() : 'normal',
+    parallelism: typeof lead?.parallelism === 'string' && lead.parallelism.trim() ? lead.parallelism.trim() : 'native',
     fleetMode: typeof lead?.fleetMode === 'string' && lead.fleetMode.trim() ? lead.fleetMode.trim() : null,
     fleetModePinned: Boolean(lead?.fleetModePinned),
     fleetCustomLimit: Number.isSafeInteger(lead?.fleetCustomLimit) && lead.fleetCustomLimit > 0 ? lead.fleetCustomLimit : null,

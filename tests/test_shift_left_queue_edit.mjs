@@ -255,11 +255,11 @@ test('TUI Shift+Left walks panes even with queued messages, bare Left/Right neve
   tui.ui.server.teciNodesSaved = 8;
   side.agents = 8;
   const firstSettingCall = calls.length;
-  tui.handleKey('', { name: 'right', meta: true });
+  tui.handleKey('', { name: 'right', meta: true, shift: true });
   await settle();
   side.parallelism = 'extra';
   side.fleetMode = 'extra';
-  tui.handleKey('', { name: 'left', meta: true });
+  tui.handleKey('', { name: 'left', meta: true, shift: true });
   await settle();
   side.parallelism = 'normal';
   side.fleetMode = 'normal';
@@ -504,119 +504,4 @@ test('Real TUI process handles Up/Down arrows (ESC[A / ESC[B) to browse and edit
 
   child.stdin.write('\x1b[27;5u');
   assert.deepEqual(await closed, [0, null]);
-});
-
-test('Web UI queue rendering exposes Edit button & Up hint, queue helpers walk/preserve edits/PATCH cleanly, and Alt+Q toggles Enter busy mode', async () => {
-  const queueSection = { dataset: {}, contains: () => false, closest: () => null, hidden: true, innerHTML: '' };
-  const editSection = { dataset: {}, hidden: true, innerHTML: '' };
-  const busyModeClasses = new Set();
-  const busyModeBtn = {
-    textContent: 'Enter: Steer',
-    title: '',
-    attrs: {},
-    setAttribute(k, v) { this.attrs[k] = String(v); },
-    classList: { toggle(cls, on) { if (on) busyModeClasses.add(cls); else busyModeClasses.delete(cls); } },
-  };
-  const input = { value: 'prior draft', focus() {}, setSelectionRange() {} };
-  const calls = [];
-  const toasts = [];
-  const lead = {
-    id: 'l-web',
-    name: 'Web Lead',
-    queue: {
-      count: 2,
-      previews: [
-        { id: 'wq1', preview: 'Alpha queued' },
-        { id: 'wq2', preview: 'Beta queued' },
-      ],
-    },
-  };
-  const renderCache = { chatQueue: '', chatQueueEdit: '' };
-
-  const fns = loadFunctions('web/app.js', [
-    'esc', 'leadQueueSignature', 'renderChatQueue', 'renderChatQueueEdit',
-    'getQueueEditState', 'setQueueEditState', 'openQueueEditForLead',
-    'cancelQueueEditForLead', 'saveQueueEditForLead',
-    'updateEnterBusyModeUi', 'toggleEnterBusyMode',
-  ], {
-    $: (sel) => sel === '#chat-queue'
-      ? queueSection
-      : (sel === '#chat-queue-edit'
-        ? editSection
-        : (sel === '#main-input'
-          ? input
-          : (sel === '#btn-busy-mode' ? busyModeBtn : null))),
-    $$: () => [],
-    renderCache,
-    document: { activeElement: null },
-    scheduleStreamScrollBottom() {},
-    activeLead: () => lead,
-    sideWindowCache: new Map(),
-    sideQueueEdits: new Map(),
-    mainQueueEdit: null,
-    queueEditReqSeq: 0,
-    enterBusyMode: 'steer',
-    recordDraft() {},
-    showToast: (msg) => toasts.push(msg),
-    renderSideQueueEditBanner() {},
-    api: async (route, method = 'GET', body) => {
-      calls.push({ route, method, body });
-      if (method === 'GET') {
-        return { items: [{ id: 'wq1', text: 'Alpha queued full' }, { id: 'wq2', text: 'Beta queued full' }] };
-      }
-      return { ok: true };
-    },
-  });
-
-  fns.renderChatQueue(lead, { scrollHeight: 0, scrollTop: 0, clientHeight: 100 });
-  assert.match(queueSection.innerHTML, /↑ to edit/);
-  assert.match(queueSection.innerHTML, /data-edit-queue="wq1"/);
-  assert.match(queueSection.innerHTML, /data-remove-queue="wq1"/);
-
-  await fns.openQueueEditForLead('l-web', { inputEl: input });
-  assert.equal(input.value, 'Beta queued full');
-  assert.equal(editSection.hidden, false);
-  assert.match(editSection.innerHTML, /Editing queued #2\/2/);
-
-  // Modify #2 in progress, step Up to #1/2, verify clamp, step Down to #2/2 keeping partial edit, then Down past #2/2 to exit
-  input.value = 'Beta queued WIP';
-  await fns.openQueueEditForLead('l-web', { delta: -1, inputEl: input });
-  assert.equal(input.value, 'Alpha queued full');
-  assert.match(editSection.innerHTML, /Editing queued #1\/2/);
-
-  await fns.openQueueEditForLead('l-web', { delta: -1, inputEl: input });
-  assert.equal(input.value, 'Alpha queued full');
-  assert.match(editSection.innerHTML, /Editing queued #1\/2/);
-
-  await fns.openQueueEditForLead('l-web', { delta: 1, inputEl: input });
-  assert.equal(input.value, 'Beta queued WIP');
-  assert.match(editSection.innerHTML, /Editing queued #2\/2/);
-
-  await fns.openQueueEditForLead('l-web', { delta: 1, inputEl: input });
-  assert.equal(input.value, 'prior draft');
-  assert.equal(editSection.hidden, true);
-
-  // Re-open, step to #1/2, edit and save via PATCH
-  await fns.openQueueEditForLead('l-web', { inputEl: input });
-  await fns.openQueueEditForLead('l-web', { delta: -1, inputEl: input });
-  input.value = 'Alpha queued updated';
-  await fns.saveQueueEditForLead('l-web', input);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))), {
-    route: '/api/leads/l-web/queue/wq1',
-    method: 'PATCH',
-    body: { text: 'Alpha queued updated' },
-  });
-  assert.equal(input.value, 'prior draft');
-  assert.equal(editSection.hidden, true);
-  assert.ok(toasts.some((t) => /Updated queued message #1/.test(t)));
-
-  // Alt+Q helper toggles Enter busy mode between Steer and Queue
-  fns.toggleEnterBusyMode();
-  assert.equal(busyModeBtn.textContent, 'Enter: Queue');
-  assert.equal(busyModeBtn.attrs['aria-pressed'], 'true');
-  assert.match(busyModeBtn.title, /Alt\+Q to switch to Steer/);
-  fns.toggleEnterBusyMode();
-  assert.equal(busyModeBtn.textContent, 'Enter: Steer');
-  assert.equal(busyModeBtn.attrs['aria-pressed'], 'false');
-  assert.match(busyModeBtn.title, /Alt\+Q to switch to Queue/);
 });

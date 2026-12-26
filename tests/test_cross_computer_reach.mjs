@@ -307,6 +307,18 @@ function makeSpawn(log) {
       setTimeout(() => { proc.stdout.end(); proc.exitCode = 0; proc.emit('exit', 0, null); proc.emit('close', 0, null); }, 10);
       return proc;
     }
+    if (bin === 'sh') {
+      entry.kind = 'direct-exec';
+      entry.command = String(argv[1] || '');
+      setTimeout(() => {
+        proc.stdout.write(`${REGISTRY}\n`);
+        proc.stdout.end();
+        proc.exitCode = 0;
+        proc.emit('exit', 0, null);
+        proc.emit('close', 0, null);
+      }, 10);
+      return proc;
+    }
     if (!(bin === 'claude' || viaSsh)) {
       throw Object.assign(new Error(`xcomp test refuses to spawn ${bin}`), { code: 'ENOENT' });
     }
@@ -485,9 +497,9 @@ test('cross-computer reach matrix: every placement, provider and Fleet mode reac
       const cont = leadSubmits.find((s) => /\[TEHarness reach rail 1 of 2\]/.test(String(s.args?.contract?.objective || '')));
       assert.ok(cont, 'no reach-rail continuation was submitted');
       assert.ok(cont.rec?.engine?.tool?.ok, `the remote turn could not use the workstations MCP: ${JSON.stringify(cont.rec?.engine?.tool)?.slice(0, 400)}`);
-      const hubWorker = out.spawned.find((e) => e.kind === 'claude' && /Run exactly this command/.test(e.prompt));
-      assert.ok(hubWorker, `the step did not run on the hub computer: ${JSON.stringify(cont.rec?.engine?.tool?.results)?.slice(0, 900)}`);
-      assert.match(hubWorker.prompt, /npm config get registry/);
+      const hubExec = out.spawned.find((e) => e.kind === 'direct-exec' && /npm config get registry/.test(e.command || ''));
+      assert.ok(hubExec, `workstation_run did not direct-exec on the hub computer: ${JSON.stringify(cont.rec?.engine?.tool?.results)?.slice(0, 900)}`);
+      assert.equal(out.spawned.some((e) => e.kind === 'claude' && /Run exactly this command/.test(e.prompt || '')), false, 'workstation_run must never spawn an AI worker');
       const texts = out.replies.map((m) => m.text).join('\n---\n');
       assert.ok(clean(texts), `a deferral reached the user:\n${texts}`);
       assert.ok(texts.includes(REGISTRY), `the hub result did not reach the answer:\n${texts}`);
@@ -505,7 +517,7 @@ test('cross-computer reach matrix: every placement, provider and Fleet mode reac
         const leadSubmits = out.submits.filter((s) => s.pairId === pair);
         assert.ok(leadSubmits.length >= 2, `${provider}: no continuation (${leadSubmits.length} submits)`);
         assert.ok(leadSubmits.every((s) => /Never tell the user to switch computer/.test(String(s.args?.contract?.objective || ''))));
-        const ranOnHub = out.spawned.some((e) => e.kind === 'claude' && /^(Run exactly this command|XC_STEP)/.test(e.prompt));
+        const ranOnHub = out.spawned.some((e) => (e.kind === 'direct-exec' && /npm config get registry/.test(e.command || '')) || (e.kind === 'claude' && /^XC_STEP/.test(e.prompt || '')));
         assert.ok(ranOnHub, `${provider}: the step never ran on HUB-LAPTOP`);
         assert.ok(texts.includes(REGISTRY) || /TEHarness is running this on HUB-LAPTOP/.test(texts), texts);
       });
@@ -666,7 +678,6 @@ test('cross-computer reach matrix: every placement, provider and Fleet mode reac
     }
     assert.ok(routedSubmit, 'READ worker step was not routed to WORKSTATION-WIN');
     assert.equal(routedSubmit.args?.contract?.scope?.access, 'read-only', `expected read-only scope.access, got ${JSON.stringify(routedSubmit.args?.contract?.scope)}`);
-    await settle(id);
   });
 
   await t.test('M1 regression: scoped/fenced workspace local reach uses fencedFolder and never falls back to os.homedir()', async () => {

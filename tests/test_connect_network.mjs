@@ -192,15 +192,14 @@ test('join: without a Connect credential it explains `teharness connect` and ask
   assert.deepEqual(fx.argvLog(), [], 'tailscale must not run');
 });
 
-test('join: a missing Tailscale client prints the install message and never burns a join key', { skip }, async () => {
+test('join --system-tailscale: a missing Tailscale client is explained and never burns a join key', { skip }, async () => {
   const account = await startFakeAccount();
   try {
     const fx = fixture({ account });
-    const run = await runCli(['join'], fx.env); // no --tailscale, PATH has no tailscale
+    const run = await runCli(['join', '--system-tailscale'], fx.env); // PATH has no tailscale
     assert.equal(run.code, 1);
-    assert.match(run.stderr, /Tailscale is not installed/);
-    assert.match(run.stderr, /tailscale\.com\/download/);
-    assert.match(run.stderr, /do not need a Tailscale account/);
+    assert.match(run.stderr, /no Tailscale client was found/);
+    assert.match(run.stderr, /built-in network client and needs nothing else installed/);
     assert.equal(account.calls.length, 0, 'no single-use key may be requested when the client is missing');
   } finally {
     await account.close();
@@ -309,11 +308,37 @@ test('leave: runs tailscale logout and explains the fresh-key rejoin', { skip },
   assert.match(run.stdout, /fresh single-use key/);
 });
 
-test('leave: a missing Tailscale client prints the install message', { skip }, async () => {
+test('leave --system-tailscale: a missing Tailscale client is explained', { skip }, async () => {
   const fx = fixture();
-  const run = await runCli(['leave'], fx.env);
+  const run = await runCli(['leave', '--system-tailscale'], fx.env);
   assert.equal(run.code, 1);
-  assert.match(run.stderr, /Tailscale is not installed/);
+  assert.match(run.stderr, /no Tailscale client was found/);
+});
+
+test('built-in client: join never asks for a Tailscale install and burns no key when the client cannot be downloaded', { skip }, async () => {
+  const account = await startFakeAccount();
+  const downloads = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+  await new Promise(done => downloads.listen(0, '127.0.0.1', done));
+  try {
+    const fx = fixture({ account });
+    const run = await runCli(['join'], { ...fx.env, TEHARNESS_NET_DOWNLOAD_ORIGIN: `http://127.0.0.1:${downloads.address().port}` });
+    assert.equal(run.code, 1);
+    assert.doesNotMatch(run.stdout + run.stderr, /Tailscale is not installed|tailscale\.com\/download/);
+    assert.equal(account.calls.length, 0, 'no single-use key may be requested before the client is verified and running');
+  } finally {
+    await account.close();
+    await new Promise(done => downloads.close(done));
+  }
+});
+
+test('built-in client: leave and status on a computer that never joined say so plainly', { skip }, async () => {
+  const fx = fixture();
+  const left = await runCli(['leave'], fx.env);
+  assert.equal(left.code, 0, left.stderr);
+  assert.match(left.stdout, /not on the private network/);
+  const status = await runCli(['status', '--json'], fx.env);
+  assert.equal(status.code, 1);
+  assert.equal(JSON.parse(status.stdout).reason, 'not_joined');
 });
 
 test('help and dispatch: `teharness connect network --help` documents join, status, leave and the default server', { skip }, async () => {

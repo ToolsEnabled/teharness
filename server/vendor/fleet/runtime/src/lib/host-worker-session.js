@@ -311,18 +311,18 @@ function createHostWorkerLauncher({ env = process.env, config, workspaceRoot, so
       throw refusal('FLEET_WINDOWS_PROVIDER_IPC_UNQUALIFIED', 'The native folder boundary is implemented, but provider IPC under it has not passed qualification; no bypass worker was started.');
     if (launchObservation !== null && typeof launchObservation !== 'function')
       throw refusal('HOST_WORKER_POLICY_OBSERVER_INVALID', 'A private launch observation function is required.');
-    if (spec.fleetV2 && spec.fleetV2Security === 'inherited-environment' && !spec.accountRoute) {
-      const required = typeof accountService?.requiresExplicitRoute === 'function'
-        ? await accountService.requiresExplicitRoute() : accountService?.requiresExplicitRoute;
-      if (required === true) throw refusal('FLEET_ACCOUNT_ROUTE_REQUIRED',
-        'The configured account service requires an explicit retained account route. This thread was not launched or retargeted; preserve its history and establish a verified route before resuming.');
-    }
     const agents = require('./agents/registry');
     const known = agents.activeRegistry(env);
     agents.assertWorkerAvailable(known, spec.provider);
     const agent = known.get(spec.provider);
     const driver = agent ? agent.worker.driver : null;
     const connection = agent ? null : require('./openshell-model-connections').workerConnection(spec, env);
+    if (!connection && spec.fleetV2 && spec.fleetV2Security === 'inherited-environment' && !spec.accountRoute) {
+      const required = typeof accountService?.requiresExplicitRoute === 'function'
+        ? await accountService.requiresExplicitRoute() : accountService?.requiresExplicitRoute;
+      if (required === true) throw refusal('FLEET_ACCOUNT_ROUTE_REQUIRED',
+        'The configured account service requires an explicit retained account route. This thread was not launched or retargeted; preserve its history and establish a verified route before resuming.');
+    }
     if (agent && !agents.WORKER_DRIVERS.includes(driver)) {
       throw refusal('HOST_WORKER_PROVIDER_UNSUPPORTED', `This build cannot start "${spec.provider}" as a host worker. Host workers can be: ${agents.workerAgentIds(known).join(', ')}.`);
     }

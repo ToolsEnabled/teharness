@@ -4,9 +4,13 @@
  * Includes the open deterministic hooks from the single-lead-to-Fleet workflow
  * (open-core client hooks only; proprietary hosted routing stays server-side):
  *   1. PreToolUse contract-preflight hook (`server/vendor/fleet/runtime/tools/contract-preflight.js`)
- *      validating Fleet contract/graph submits & amends before they execute.
+ *      validating Fleet contract/graph submits & amends before they execute (Contract-First tiers
+ *      `extra` / `max` only — stripped for TEHarness Fleet Standard `normal` / `twin` direct workers).
  *   2. SessionStart(compact) hook (`server/lib/fleet-compact-hook.mjs`) re-delivering the lead's
  *      active Fleet mode, f(x) ceiling signal, and workflow guidance after mid-turn compaction.
+ *
+ * NOTE: TEHarness Fleet Standard is integrated directly inside TEHarness; NEVER modify the canonical
+ * external Fleet V4 repository.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -44,16 +48,20 @@ function shellQuote(value) {
 export function buildCompactHookEntry({
   nodePath = process.execPath,
   compactHookPath = FLEET_COMPACT_HOOK,
+  parts = 6,
 } = {}) {
   if (!compactHookPath || !fs.existsSync(compactHookPath)) return null;
   const resolvedCompact = resolveStableReleasePath(compactHookPath);
+  const count = Number.isInteger(parts) && parts >= 1 ? parts : 1;
   return {
     matcher: 'compact',
-    hooks: [{
+    hooks: Array.from({ length: count }, (_, idx) => ({
       type: 'command',
-      command: `${shellQuote(nodePath)} ${shellQuote(resolvedCompact)}`,
+      command: count > 1
+        ? `${shellQuote(nodePath)} ${shellQuote(resolvedCompact)} --part ${idx + 1}/${count}`
+        : `${shellQuote(nodePath)} ${shellQuote(resolvedCompact)}`,
       timeout: 10,
-    }],
+    })),
   };
 }
 
@@ -66,13 +74,14 @@ export function buildFleetHooksObject({
   nodePath = process.execPath,
   contractPreflightPath = CONTRACT_PREFLIGHT_HOOK,
   compactHookPath = FLEET_COMPACT_HOOK,
+  includeContractPreflight = true,
   includeCompactHook = true,
 } = {}) {
   const normProv = String(provider || '').trim().toLowerCase();
   const hookProvider = normProv === 'antigravity' || normProv === 'agy' || normProv === 'gemini' ? 'agy' : 'claude';
   const hooks = {};
 
-  if (contractPreflightPath && fs.existsSync(contractPreflightPath)) {
+  if (includeContractPreflight && contractPreflightPath && fs.existsSync(contractPreflightPath)) {
     const resolvedPreflight = resolveStableReleasePath(contractPreflightPath);
     hooks.PreToolUse = [{
       matcher: hookProvider === 'agy' ? PRETOOL_FLEET_MATCHER_AGY : PRETOOL_FLEET_MATCHER,

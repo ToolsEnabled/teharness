@@ -39,6 +39,21 @@ const STRICT_PATENT_RE = /(?:^|[^A-Za-z0-9])(patent|filing)(?:[^A-Za-z0-9]|$)/i;
 const STRICT_SIGNIN_FLOW_RE = /(?:^|\s)\/(?:sign-in|reset-password)\b|(?:^|[^A-Za-z0-9])(?:vault_capture|vault_ensure_auth|tevault-card)(?:[^A-Za-z0-9]|$)|\[TEHarness sign-in:/i;
 
 export const FX_OFFLOAD_PROFILES = Object.freeze({
+  off: Object.freeze({
+    preset: 'off',
+    minEligibilityScore: 1.01,
+    enablePreLocalize: false,
+    enablePreDigest: false,
+    enablePreInspect: false,
+    enableRouteEffort: false,
+    enablePostVerify: false,
+    enableLocalReadWorkerOffload: false,
+    enableFleetSubtaskSplit: false,
+    maxWorkspaceFiles: 0,
+    maxWorkspaceBytes: 0,
+    minInlineDigestChars: 999_999,
+    preAssistTimeoutMs: 0,
+  }),
   saver: Object.freeze({
     preset: 'saver',
     minEligibilityScore: 0.45,
@@ -52,7 +67,7 @@ export const FX_OFFLOAD_PROFILES = Object.freeze({
     maxWorkspaceFiles: 96,
     maxWorkspaceBytes: 320_000,
     minInlineDigestChars: 100,
-    preAssistTimeoutMs: 10500,
+    preAssistTimeoutMs: 2500,
   }),
   auto: Object.freeze({
     preset: 'auto',
@@ -67,7 +82,7 @@ export const FX_OFFLOAD_PROFILES = Object.freeze({
     maxWorkspaceFiles: 56,
     maxWorkspaceBytes: 180_000,
     minInlineDigestChars: 200,
-    preAssistTimeoutMs: 7500,
+    preAssistTimeoutMs: 1800,
   }),
   frontier: Object.freeze({
     preset: 'frontier',
@@ -88,8 +103,9 @@ export const FX_OFFLOAD_PROFILES = Object.freeze({
 
 export function getFxOffloadProfile(preset = 'auto') {
   const key = String(preset || 'auto').trim().toLowerCase();
+  if (key === 'off' || key === 'disabled' || key === 'none') return FX_OFFLOAD_PROFILES.off;
   if (key === 'quota-saver' || key === 'saver') return FX_OFFLOAD_PROFILES.saver;
-  if (key === 'frontier') return FX_OFFLOAD_PROFILES.frontier;
+  if (key === 'frontier' || key === 'max-frontier') return FX_OFFLOAD_PROFILES.frontier;
   return FX_OFFLOAD_PROFILES.auto;
 }
 
@@ -617,8 +633,25 @@ export function classifyTaskPlacement(promptText, opts = {}) {
   });
 
   const taskClass = classifyCheckableTaskClass(promptText, mode);
+  const normPreset = getFxOffloadProfile(opts.preset).preset;
+  const txBypassed = (normPreset === 'off' || normPreset === 'frontier') && opts.explicitTeciApi !== true;
   const localOnlyPolicy = policyMode === 'local-only' || policyMode === 'frontier-only' || policyMode === 'teci-local';
   const zeroTeciNodes = opts.teciNodes !== undefined && opts.teciNodes !== null && Number(opts.teciNodes) <= 0;
+  if (txBypassed) {
+    return {
+      offloaded: false,
+      eligibleForOffload: false,
+      failClosed: false,
+      failClosedReason: null,
+      txBypassed: true,
+      taskClass,
+      routeLabel: normPreset === 'off' ? 'Direct CLI (t(x) off)' : 'Direct CLI (Max Frontier)',
+      nodes: 1,
+      savedTokensK: 0,
+      savedUsd: 0,
+      preflight,
+    };
+  }
   const envelopeSchema = preflight.touchedFiles.length === 0 ? isStructuredTeciEnvelope(promptText) : null;
 
   // Read-only structured V3.11 TECI envelopes (localize_context, verify_output, repair_output,
@@ -827,8 +860,8 @@ export function classifySubtaskForTeci(subtask = {}, opts = {}) {
   });
 
   if (!promptText) return deny('empty_objective');
-  if (!teciApiEnabled || localOnlyPolicy || profile.preset === 'frontier' || teciNodes === 0) {
-    return deny('teci_disabled_or_zero_nodes');
+  if (!teciApiEnabled || localOnlyPolicy || profile.preset === 'frontier' || profile.preset === 'off' || teciNodes === 0) {
+    return deny(profile.preset === 'off' ? 'tx_off' : 'teci_disabled_or_zero_nodes');
   }
   if (/<worker-result\b|<\/worker-result>|^\s*\[Hub notice\b/i.test(promptText)) {
     return deny('hub_internal_notice');

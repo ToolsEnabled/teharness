@@ -317,6 +317,12 @@ test('the worker CLI dispatches authorized Connect targets and reads both termin
   const { workers: [running] } = await jsonCommand('status');
   assert.equal(running.status, 'running');
   assert.equal(running.computerId, target.pairId);
+  {
+    const current = (await f.getLead(id)).workers.find(w => w.id === running.id);
+    assert.equal(current.status, 'running');
+    const start = Date.parse(current.runStartedAt);
+    assert.ok(start > 0 && start <= Date.now(), 'current worker exposes its start to the GUI');
+  }
   assert.equal(running.parentReplyId, replyId);
   assert.equal(running.dispatchSource, 'lead');
   assert.equal((await jsonCommand('status', running.id)).worker.status, 'running');
@@ -449,6 +455,12 @@ test('a fake Work CLI starts a worker through the actual CLI, reads its full res
   const listed = JSON.parse((await runCli(parent, 'status')).stdout).workers;
   assert.equal(listed.length, 1);
   const [row] = listed;
+  {
+    const current = (await f.getLead(id)).workers.find(w => w.id === row.id);
+    assert.equal(current.status, 'running');
+    const start = Date.parse(current.runStartedAt);
+    assert.ok(start > 0 && start <= Date.now(), 'current worker exposes its start to the GUI');
+  }
   assert.equal(row.parentLeadId, id);
   assert.equal(row.parentReplyId, replyId);
   assert.equal(row.dispatchSource, 'lead');
@@ -691,7 +703,7 @@ test('failed, stopped and successful results survive restart, including an archi
 test('subscription waits have no per-turn limit and every parked worker resumes together', async (t) => {
   const f = await fixture(t);
   // The removed limits are ignored: they used to refuse the third start and hold the second until the first ended.
-  assert.equal((await f.request('/api/settings', { maxWorkersPerLead: 1, maxWorkersPerTurn: 2 })).status, 200);
+  assert.equal((await f.request('/api/settings', { fleetMode: 'normal', maxWorkersPerLead: 1, maxWorkersPerTurn: 2 })).status, 200);
   const id = await f.addLead();
   const replyId = await f.chat(id, 'Hold the lead through quota recovery');
   const parent = await f.attemptFor('Hold the lead through quota recovery');

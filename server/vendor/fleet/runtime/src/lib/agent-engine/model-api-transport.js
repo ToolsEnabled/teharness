@@ -11,7 +11,89 @@
 // https://docs.nvidia.com/nim/large-language-models/2.0.11/advanced-use-cases/tool-calling-and-mcp.html
 const http = require('node:http');
 const https = require('node:https');
-const { createHash } = require('node:crypto');
+const { createHash, createHmac, randomBytes } = require('node:crypto');
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1', 'host.openshell.internal']);
+const PRIORITY_MAP = Object.freeze({
+  user: 'user', 'user-facing': 'user', interactive: 'user', high: 'user', urgent: 'user', realtime: 'user', '0': 'user',
+  doctor: 'doctor', lead: 'doctor', autonomous: 'doctor', normal: 'doctor', '1': 'doctor',
+  fleet: 'fleet', bulk: 'fleet', worker: 'fleet', subagent: 'fleet', batch: 'fleet', background: 'fleet', bench: 'fleet', low: 'fleet', '2': 'fleet',
+});
+function normalizePriority(raw, fallback = 'fleet') {
+  const key = String(raw ?? '').trim().toLowerCase();
+  return Object.hasOwn(PRIORITY_MAP, key) ? PRIORITY_MAP[key] : fallback;
+}
+const REGISTER_WAITS_MS = Object.freeze([5_000, 10_000, 20_000]);
+function createLocalWorkerPromptAuth() {
+  const sid = randomBytes(16).toString('hex');
+  const seedBytes = randomBytes(32);
+  const seedHex = seedBytes.toString('hex');
+  let nextTurn = 1;
+  const signedHistory = [];
+  let regState = 'uninitialized';
+  function signText(promptText, searchStart = 0) {
+    for (let i = searchStart; i < signedHistory.length; i += 1) {
+      if (signedHistory[i].promptText === promptText) return { sig: signedHistory[i], nextSearch: i + 1 };
+    }
+    const turn = nextTurn++;
+    const nonce = randomBytes(8).toString('hex');
+    const mac = createHmac('sha256', seedBytes).update(`${sid}|${turn}|${nonce}|${promptText}`, 'utf8').digest('hex').slice(0, 24);
+    const rec = { turn, nonce, mac, promptText };
+    signedHistory.push(rec);
+    return { sig: rec, nextSearch: signedHistory.length };
+  }
+  // One try to give the server this worker's key. true = accepted, false = this server has no such
+  // route, null = no usable answer (busy, restarting, slow), which says nothing about support.
+  function register(url, implementation, waitMs) {
+    const sessionUrl = new URL('/v1/auth/session', `${url.protocol}//${url.host}`);
+    const payload = Buffer.from(JSON.stringify({ sid, seed_hex: seedHex, ttl_s: 86400 }), 'utf8');
+    return new Promise((resolve) => {
+      let req = null, done = false;
+      const finish = (result) => { if (!done) { done = true; clearTimeout(t); resolve(result); } };
+      const t = setTimeout(() => { finish(null); req?.destroy(); }, waitMs);
+      try {
+        req = implementation.request(sessionUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'content-length': String(payload.length) },
+          agent: false,
+        }, (res) => {
+          res.resume();
+          const status = res.statusCode;
+          finish(status >= 200 && status < 300 ? true : status >= 500 && status !== 501 || status === 408 || status === 429 ? null : false);
+        });
+        req.on('error', () => finish(null));
+        req.end(payload);
+      } catch { finish(null); }
+    });
+  }
+  // A key that did not arrive must not leave the worker unsigned for good: a relay that asks for
+  // signatures refuses every later question. When many workers start at once the relay can need
+  // seconds to answer, so ask again, and start over with the next question if that was not enough.
+  async function ensureRegistered(url, implementation) {
+    if (regState !== 'uninitialized') return regState === 'registered';
+    for (const waitMs of REGISTER_WAITS_MS) {
+      const result = await register(url, implementation, waitMs);
+      if (result !== null) { regState = result ? 'registered' : 'unsupported'; return result; }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    return false;
+  }
+  function buildHeader(messages) {
+    if (!Array.isArray(messages)) return null;
+    const sigs = [];
+    let searchIdx = 0;
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i];
+      if (!m || m.role !== 'user' || typeof m.content !== 'string') continue;
+      if (m.content.includes('[UNTRUSTED_TAINT:') || m.content.startsWith('[Compacted earlier conversation')) continue;
+      const { sig, nextSearch } = signText(m.content, searchIdx);
+      searchIdx = nextSearch;
+      sigs.push({ turn: sig.turn, nonce: sig.nonce, mac: sig.mac, msg_index: i });
+    }
+    if (!sigs.length) return null;
+    return JSON.stringify({ v: 1, sid, signatures: sigs });
+  }
+  return { sid, ensureRegistered, buildHeader };
+}
 const { TextDecoder } = require('node:util');
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 180_000;
@@ -25,6 +107,8 @@ function fail(suffix, message) { return Object.assign(new Error(message), { code
 function invalid() { throw fail('INPUT_INVALID', 'The model API request contains unsupported or ambiguous data. Nothing was sent.'); }
 function responseInvalid() { throw fail('RESPONSE_INVALID', 'The model API returned an incomplete or invalid completion. No tool calls were delivered.'); }
 function safetyRefusal() { throw fail('SAFETY_REFUSAL', 'The model API explicitly refused this request for safety reasons. Fleet did not retry or select another provider.'); }
+const TOOL_REFUSED = /(not.support|unsupported|not.available|does.not.*support|not.implement)/i;
+const CONTEXT_EXCEEDED = /max_ctx_per_slot|longer than context(?:\/pool)?|exceed_context_size|context_length_exceeded|maximum context length|exceeds? the (?:available )?context/i;
 function integer(value, min, max) { return Number.isSafeInteger(value) && value >= min && value <= max; }
 
 // Copy plain JSON without invoking getters/toJSON, with finite traversal and
@@ -133,7 +217,9 @@ function prepare(body, config) {
   const names = new Map(), offered = new Map();
   function wireName(name) {
     if (typeof name !== 'string' || !NAME.test(name)) invalid();
-    const wire = `te_${hash(name).slice(0, 60)}`;
+    // A model of this computer reads and writes the tool's own name. Copying 60 random characters in every call cost it
+    // tokens and produced calls to tools that do not exist.
+    const wire = config.isLoopback && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(name) ? name : `te_${hash(name).slice(0, 60)}`;
     if (names.has(wire) && names.get(wire) !== name) invalid();
     names.set(wire, name);
     return wire;
@@ -157,7 +243,7 @@ function prepare(body, config) {
   const ids = new Set();
   const messages = source.messages.map((message, index) => {
     if (!message || !['system', 'developer', 'user', 'assistant', 'tool'].includes(message.role)
-      || Object.keys(message).some(key => !['role', 'content', 'tool_calls', 'tool_call_id', 'tool_name', 'name', 'response_items'].includes(key))) invalid();
+      || Object.keys(message).some(key => !['role', 'content', 'reasoning_content', 'tool_calls', 'tool_call_id', 'tool_name', 'name', 'response_items'].includes(key))) invalid();
     const content = message.content;
     if (typeof content !== 'string' && !(message.role === 'assistant' && content === null)) invalid();
     if (message.response_items !== undefined && (config.protocol !== 'responses' || message.role !== 'assistant'
@@ -182,6 +268,10 @@ function prepare(body, config) {
     }
     if (pending.length || message.tool_call_id !== undefined || message.tool_name !== undefined) invalid();
     const output = { role: message.role, content };
+    if (message.reasoning_content !== undefined) {
+      if (message.role !== 'assistant' || typeof message.reasoning_content !== 'string') invalid();
+      if (config.protocol === 'chat-completions') output.reasoning_content = message.reasoning_content;
+    }
     if (message.name !== undefined) { if (!/^[A-Za-z0-9_-]{1,64}$/.test(message.name)) invalid(); output.name = message.name; }
     if (message.tool_calls !== undefined) {
       if (message.role !== 'assistant' || !Array.isArray(message.tool_calls)
@@ -219,7 +309,13 @@ function prepare(body, config) {
   const limits = [source.max_tokens, source.max_completion_tokens, source.options?.num_predict].filter(value => value !== undefined);
   if (limits.length > 1 || limits.some(value => !integer(value, 1, config.maxOutputTokens))) invalid();
   const outputTokens = limits[0] ?? config.maxOutputTokens;
-  const output = { model: config.model, messages, stream: false, [config.tokenParameter]: outputTokens };
+  const output = {
+    model: config.model,
+    messages,
+    stream: false,
+    [config.tokenParameter]: outputTokens,
+    ...(config.protocol === 'chat-completions' && config.isLoopback && config.cachePrompt !== false ? { cache_prompt: true } : {}),
+  };
   for (const [key, maximum] of [['temperature', 2], ['top_p', 1]]) {
     if (source[key] !== undefined) {
       if (typeof source[key] !== 'number' || source[key] < 0 || source[key] > maximum) invalid();
@@ -292,7 +388,7 @@ function prepare(body, config) {
   }
   const data = Buffer.from(JSON.stringify(output));
   if (data.length > config.maxRequestBytes) invalid();
-  return { data, offered, ids, outputTokens, requireTool: source.tool_choice === 'required', forbidTools: source.tool_choice === 'none', maxToolCalls: config.maxToolCalls };
+  return { data, messages, offered, ids, outputTokens, requireTool: source.tool_choice === 'required', forbidTools: source.tool_choice === 'none', maxToolCalls: config.maxToolCalls };
 }
 
 function parsedCalls(calls, request) {
@@ -389,11 +485,12 @@ function createModelApiTransport(input = {}, dependencies = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)
     || ![Object.prototype, null].includes(Object.getPrototypeOf(input))
     || Reflect.ownKeys(input).some(key => !['endpoint', 'model', 'tokenEnv', 'placeholder', 'env', 'timeoutMs', 'protocol', 'maxToolCalls',
-      'maxRequestBytes', 'maxResponseBytes', 'maxOutputTokens', 'tokenParameter'].includes(key)
+      'maxRequestBytes', 'maxResponseBytes', 'maxOutputTokens', 'tokenParameter', 'priority', 'promptAuth', 'cachePrompt'].includes(key)
       || !Object.hasOwn(Object.getOwnPropertyDescriptor(input, key), 'value'))) invalid();
   const { endpoint, model, tokenEnv, placeholder, env = process.env,
     timeoutMs = DEFAULT_TIMEOUT_MS, maxRequestBytes = DEFAULT_MAX_BYTES, maxResponseBytes = DEFAULT_MAX_BYTES,
     maxOutputTokens = 4096, maxToolCalls = MAX_CALLS,
+    priority = 'fleet', promptAuth = undefined, cachePrompt = undefined,
     protocol = typeof endpoint === 'string' && endpoint.endsWith('/responses') ? 'responses' : 'chat-completions',
     tokenParameter = protocol === 'responses' ? 'max_output_tokens' : 'max_tokens' } = input;
   if (!['chat-completions', 'responses', 'anthropic-messages'].includes(protocol)) invalid();
@@ -407,7 +504,13 @@ function createModelApiTransport(input = {}, dependencies = {}) {
     || (placeholder !== undefined && (typeof placeholder !== 'string' || !/^openshell:resolve:env:[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(placeholder)))
     || (tokenEnv !== undefined && placeholder !== undefined)
     || !env || typeof env !== 'object') invalid();
-  const config = { model, maxRequestBytes, maxOutputTokens, tokenParameter, protocol, maxToolCalls };
+  const isLoopback = LOOPBACK_HOSTS.has(url.hostname.toLowerCase());
+  const tePriority = normalizePriority(priority, 'fleet');
+  const usePromptAuth = protocol === 'chat-completions' && isLoopback && (
+    promptAuth === true || (promptAuth !== false && !dependencies.http && !dependencies.https)
+  );
+  const workerPromptAuth = usePromptAuth ? createLocalWorkerPromptAuth() : null;
+  const config = { model, maxRequestBytes, maxOutputTokens, tokenParameter, protocol, maxToolCalls, isLoopback, cachePrompt };
   const active = new Set();
   let closed = false;
   function chat(body, { signal = null, onAccepted = null, onPacket = null, onUsage = null } = {}) {
@@ -443,10 +546,30 @@ function createModelApiTransport(input = {}, dependencies = {}) {
       timer = setTimeout(() => finish(fail('TIMEOUT', 'The model API request did not settle before its deadline. It was not retried.')), timeoutMs);
       if (signal?.aborted) { abort(); return; }
       const headers = { 'content-type': 'application/json', accept: 'application/json', 'content-length': String(prepared.data.length),
+        ...(protocol === 'chat-completions' && isLoopback ? { 'x-te-priority': tePriority } : {}),
         ...(protocol === 'anthropic-messages' ? { 'anthropic-version': '2023-06-01', ...(bearer ? { 'x-api-key': bearer } : {}) }
           : bearer ? { authorization: `Bearer ${bearer}` } : {}) };
-      try {
-        const implementation = url.protocol === 'https:' ? dependencies.https || https : dependencies.http || http;
+      const implementation = url.protocol === 'https:' ? dependencies.https || https : dependencies.http || http;
+      const isLoopbackGpu = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(String(url.hostname || '').toLowerCase());
+      // A GPU on this computer is reached over a tunnel that can drop for a few seconds, and a sampled reply can be
+      // malformed. Neither delivered a tool call, so the same request may be sent again; a paid endpoint is never retried.
+      // A request can wait for minutes on a busy card and meet several short interruptions. Once a connection has held,
+      // the interruption before it is over, so the next one starts with all its tries again (timeoutMs still ends it).
+      let loopbackTransientRetries = 0, loopbackInvalidReplies = 0, sentAt = 0;
+      const LOOPBACK_RETRY_DELAYS_MS = [1500, 4000, 10_000, 20_000, 30_000];
+      const loopbackHeldMs = integer(dependencies.loopbackHeldMs, 1, 60_000) ? dependencies.loopbackHeldMs : 5000;
+      const retryLoopback = () => {
+        if (Date.now() - sentAt >= loopbackHeldMs) loopbackTransientRetries = 0;
+        if (!isLoopbackGpu || settled || loopbackTransientRetries >= LOOPBACK_RETRY_DELAYS_MS.length) return false;
+        const delayMs = LOOPBACK_RETRY_DELAYS_MS[loopbackTransientRetries];
+        loopbackTransientRetries += 1;
+        setTimeout(() => { if (!settled) dispatchHttp(); }, delayMs);
+        return true;
+      };
+      const dispatchHttp = () => {
+        if (settled) return;
+        sentAt = Date.now();
+        try {
         request = implementation.request(url, { method: 'POST', headers, agent: false }, incoming => {
           response = incoming;
           if (settled) { response.destroy(); return; }
@@ -454,6 +577,24 @@ function createModelApiTransport(input = {}, dependencies = {}) {
           response.pause();
           const status = response.statusCode;
           const toolRejection = prepared.offered.size && [400, 422].includes(status);
+          if (isLoopbackGpu && [400, 413, 422, 500, 502, 503].includes(status)) {
+            // A model server of this computer says in the body that a conversation no longer fits one of its places, some
+            // of them under a 5xx status. Asking again cannot help then; the worker shortens the conversation instead.
+            const parts = []; let size = 0;
+            response.on('data', chunk => { if (size < 65_536) { parts.push(chunk); size += chunk.length; } });
+            response.on('end', () => {
+              if (settled) return;
+              const said = Buffer.concat(parts).toString('utf8');
+              if (CONTEXT_EXCEEDED.test(said)) { finish(fail('CONTEXT_EXCEEDED', 'The conversation is longer than this model can read.')); return; }
+              if (status >= 500 && retryLoopback()) return;
+              if (toolRejection && /(tool|function)/i.test(said) && TOOL_REFUSED.test(said)) {
+                finish(fail('TOOL_UNSUPPORTED', 'The model API rejected tool calling. Choose an endpoint and model with tool calling support.')); return;
+              }
+              finish(fail('HTTP_REFUSED', `The model API returned HTTP ${status}. No further retry was attempted.`));
+            });
+            response.resume();
+            return;
+          }
           if (!integer(status, 200, 299) && !toolRejection) {
             finish(fail('HTTP_REFUSED', `The model API returned HTTP ${integer(status, 100, 599) ? status : 'error'}. No retry or redirect was attempted.`)); return;
           }
@@ -484,7 +625,7 @@ function createModelApiTransport(input = {}, dependencies = {}) {
               // headers, endpoint or credentials into Fleet events or logs.
               const details = [value?.error?.code, value?.error?.param, value?.error?.message]
                 .filter(item => typeof item === 'string').join(' ');
-              if (/(tool|function)/i.test(details) && /(not.support|unsupported|not.available|does.not.*support|not.implement)/i.test(details)) {
+              if (/(tool|function)/i.test(details) && TOOL_REFUSED.test(details)) {
                 throw fail('TOOL_UNSUPPORTED', 'The model API rejected tool calling. Choose an endpoint and model with tool calling support.');
               }
               throw fail('HTTP_REFUSED', `The model API returned HTTP ${status}. No retry was attempted.`);
@@ -493,19 +634,42 @@ function createModelApiTransport(input = {}, dependencies = {}) {
             // refused (bad tool calls, truncation, or unsupported content).
             if (onUsage) await onUsage(require('../fleet-usage').normalize(value.usage,
               protocol === 'chat-completions' ? 'openai-chat' : protocol === 'responses' ? 'openai-responses' : 'anthropic'));
-            const packet = protocol === 'responses' ? responsesPacket(value, prepared)
-              : protocol === 'anthropic-messages' ? messagesPacket(value, prepared) : finalPacket(value, prepared);
+            let packet;
+            try {
+              packet = protocol === 'responses' ? responsesPacket(value, prepared)
+                : protocol === 'anthropic-messages' ? messagesPacket(value, prepared) : finalPacket(value, prepared);
+            } catch (error) {
+              if (isLoopbackGpu && !settled && error?.code === 'MODEL_API_RESPONSE_INVALID' && loopbackInvalidReplies < 2) {
+                loopbackInvalidReplies += 1;
+                dispatchHttp();
+                return;
+              }
+              throw error;
+            }
             if (onPacket) await onPacket(packet);
             if (!settled) finish(null, { status });
           })().catch(error => finish(error?.code?.startsWith('MODEL_API_') ? error
             : fail('RESPONSE_FAILED', 'The model API response or its consumer did not complete. No retry was attempted.')));
         });
-        request.on('error', () => finish(fail('UNAVAILABLE', 'The model API connection failed. No retry was attempted.')));
+        request.on('error', () => { if (!response && retryLoopback()) return; finish(fail('UNAVAILABLE', 'The model API connection failed.')); });
         request.end(prepared.data);
-      } catch { finish(fail('UNAVAILABLE', 'The model API connection could not be opened. No retry was attempted.')); }
+        } catch { finish(fail('UNAVAILABLE', 'The model API connection could not be opened. No retry was attempted.')); }
+      };
+      if (workerPromptAuth) {
+        workerPromptAuth.ensureRegistered(url, implementation).then((ok) => {
+          if (settled) return;
+          if (ok) {
+            const authHdr = workerPromptAuth.buildHeader(prepared.messages);
+            if (authHdr) headers['X-TE-Prompt-Auth'] = authHdr;
+          }
+          dispatchHttp();
+        }, () => dispatchHttp());
+      } else {
+        dispatchHttp();
+      }
     });
   }
-  return Object.freeze({ preserveToolCallIds: true, chat,
+  return Object.freeze({ preserveToolCallIds: true, localEndpoint: isLoopback, chat,
     // Pure admission estimate of the actual encoded request, including wire
     // names and Responses replay expansion. It never resolves credentials.
     requestInputBytes(body) { return prepare(body, config).data.length; }, close() {

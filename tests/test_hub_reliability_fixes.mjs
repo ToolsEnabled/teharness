@@ -857,7 +857,6 @@ test('8. connectRun exposes cancel to Doctor and stops silently stalled remote C
 
   const winPair = 'pair-55555555555555555555555555555555';
   const cancelledIds = [];
-  let stalledSilently = false;
   const broker = await startFakeConnectBroker({
     devices: {
       [winPair]: {
@@ -880,10 +879,6 @@ test('8. connectRun exposes cancel to Doctor and stops silently stalled remote C
       return true;
     },
     onInspect(params, { respond }) {
-      if (stalledSilently) {
-        respond(503, { ok: false, error: 'device_unreachable' });
-        return true;
-      }
       respond(200, { ok: true, value: { contractId: params.args?.contractId, status: 'in_progress', revision: 1 } });
       return true;
     },
@@ -933,7 +928,6 @@ test('8. connectRun exposes cancel to Doctor and stops silently stalled remote C
     body: JSON.stringify({ text: 'Run stalled remote turn' }),
   });
   await poll(() => broker.calls.some((c) => c.method === 'inspect'), { label: 'connect turn accepted and polling' });
-  stalledSilently = true;
 
   await fetch(`${url}/api/doctor/policy`, {
     method: 'POST', headers: originHeaders,
@@ -946,7 +940,6 @@ test('8. connectRun exposes cancel to Doctor and stops silently stalled remote C
     method: 'POST', headers: originHeaders,
     body: JSON.stringify({ autoHeal: true }),
   });
-  fakeNow += 65_000;
   await fetch(`${url}/api/doctor/diagnose`, { method: 'POST', headers: originHeaders, body: '{}' }).then((r) => r.json());
 
   const settled = await poll(async () => {

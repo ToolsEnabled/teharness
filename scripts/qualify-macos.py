@@ -158,19 +158,32 @@ def _run_safari_session(url, workspace, artifacts, endpoint, info):
                                                        "mode": "READ", "provider": "claude"})["lead"]
             request(url + "/api/settings", "POST", {"activeLeadId": lead["id"], "execMode": "preview"})
             call("/url", "POST", {"url": signed_in(url)})
-            wait_for(lambda: script("return document.querySelector('#stage-lead-title')?.textContent.includes('Safari qualification')"),
-                     "active lead in Safari")
+            # The page is the TUI on a canvas. Its screen is read as rows of text; keys and clicks go in as a person's would.
+            rows = "const rows = teharnessScreen.buf.grid.map(row => row.map(cell => cell.ch || ' ').join(''));"
+
+            def shows(text):
+                return script(f"{rows} return rows.some(row => row.includes({json.dumps(text)}))")
+
+            def press(*keys):
+                call("/actions", "POST", {"actions": [{"type": "key", "id": "keyboard", "actions": [
+                    {"type": kind, "value": key} for key in keys for kind in ("keyDown", "keyUp")]}]})
+
+            wait_for(lambda: shows("Safari qualification"), "active lead in Safari")
             message = "Safari preview verification"
-            call("/element/" + element("#main-input") + "/value", "POST", {"text": message, "value": list(message)})
-            call("/element/" + element("#main-send-btn") + "/click", "POST", {})
-            wait_for(lambda: script("return document.querySelector('#chat-transcript')?.innerText.includes('Safari preview verification')"),
-                     "submitted text in the Safari transcript")
-            rows = request(url + "/api/leads/" + lead["id"] + "/messages?limit=40")["messages"]
-            if sum(row.get("role") == "user" and row.get("text") == message for row in rows) != 1:
+            press(*message)
+            wait_for(lambda: shows(message), "typed text in Safari")
+            press("\ue007")
+            def posted():
+                messages = request(url + "/api/leads/" + lead["id"] + "/messages?limit=40")["messages"]
+                return sum(row.get("role") == "user" and row.get("text") == message for row in messages)
+            wait_for(posted, "the message on the hub")
+            if posted() != 1:
                 raise RuntimeError("Safari submission did not produce exactly one matching user message")
-            call("/element/" + element("button[data-view='workers']") + "/click", "POST", {})
-            wait_for(lambda: script("return document.querySelector('#view-workers')?.getAttribute('aria-hidden') === 'false'"),
-                     "Workers tab in Safari")
+            x, y = script(rows + """ const box = document.querySelector('canvas').getBoundingClientRect(), r = rows.findIndex(row => row.includes('Workers'));
+                return [box.left + (rows[r].indexOf('Workers') + 2) * box.width / rows[r].length, box.top + (r + 0.5) * box.height / rows.length].map(Math.round)""")
+            call("/actions", "POST", {"actions": [{"type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"}, "actions": [
+                {"type": "pointerMove", "duration": 0, "x": x, "y": y}, {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}]}]})
+            wait_for(lambda: not shows("MAIN LEAD"), "Workers tab in Safari")
             result.update(leadSelected=True, messagePostedOnce=True, workersTabOpened=True)
             (artifacts / "safari.json").write_text(json.dumps(result, indent=2) + "\n")
         except Exception:

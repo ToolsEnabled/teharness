@@ -465,7 +465,7 @@ test('discoverVendorClis + Hub /api/telogins/discover-clis & /api/telogins/add-c
   assert.equal(addAllJson.telogins.cliOverrides.grok.path, grokPath);
 });
 
-test('TUI & Web /add-cli [all|vendor] picker and empty-chat 3-step Getting Started walkthrough', async () => {
+test('TUI /add-cli [all|vendor] picker and empty-chat 3-step Getting Started walkthrough', async () => {
   const apiCalls = [];
   const sampleCandidates = [
     { vendor: 'codex', provider: 'codex', bin: 'codex', path: '/Applications/Codex.app/Contents/Resources/codex', source: 'Codex.app', alreadyAdded: false },
@@ -545,17 +545,6 @@ test('TUI & Web /add-cli [all|vendor] picker and empty-chat 3-step Getting Start
   // 4. /add-cli all adds all discovered CLIs in 1 step
   await tui.handleSlashCommand('/add-cli all');
   assert.ok(apiCalls.some((c) => c.url.includes('/api/telogins/add-cli') && c.body?.addAll === true));
-
-  // 5. Web UI source hygiene: /add-cli slash entry, modal markup, Getting Started, and esc(...) escaping
-  const webJs = readSource('web/app.js');
-  const webHtml = readSource('web/index.html');
-  assert.match(webJs, /cmd:\s*'\/add-cli'/);
-  assert.match(webJs, /renderGettingStartedCardHtml/);
-  assert.match(webJs, /toolsenabled\.ai\/account\/#teci-api/);
-  assert.match(webJs, /esc\(c\.path/);
-  assert.match(webJs, /esc\(c\.source/);
-  assert.match(webHtml, /id="add-cli-backdrop"/);
-  assert.match(webHtml, /id="add-cli-add-all"/);
 });
 
 test('packaging/install.sh: safe idempotent PATH append, --no-modify-path, TEHARNESS_NO_MODIFY_PATH=1, and unwritable HOME', {

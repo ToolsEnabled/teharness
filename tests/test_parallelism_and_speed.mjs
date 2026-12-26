@@ -81,7 +81,7 @@ test('Fleet modes define 5 f(x)-tuned modes: Off, Native, Standard, Efficient-Fa
   assert.equal(normalizeParallelism(undefined, 'normal'), 'normal');
   assert.equal(normalizeParallelism(undefined, 'fast'), 'extra');
   assert.equal(normalizeParallelism(undefined, 'ultrafast'), 'max');
-  assert.equal(normalizeParallelism('bogus', 'bogus'), 'normal');
+  assert.equal(normalizeParallelism('bogus', 'bogus'), 'native');
   assert.equal(legacySpeedFor('max'), 'ultrafast');
   assert.equal(legacySpeedFor('unlimited'), 'ultrafast');
   assert.equal(legacySpeedFor('off'), 'normal');
@@ -114,6 +114,8 @@ test('Fleet guidance & f(x) signals cover Off, Native, Standard (auto), Efficien
   assert.match(nativeParallelGuidance('codex'), /multi-agent tools \(Codex subagents\)/);
   assert.match(nativeParallelGuidance('grok'), /built-in subagents \(Grok\)/);
   assert.match(nativeParallelGuidance('antigravity'), /invoke_subagent/);
+  assert.match(nativeParallelGuidance('custom'), /spawn_subagent/);
+  assert.match(nativeParallelGuidance('ollama'), /spawn_subagent/);
 
   const normSig = fxSignalForFleet('normal', { effort: 'high' });
   assert.equal(normSig.fleetEnabled, true);
@@ -122,12 +124,18 @@ test('Fleet guidance & f(x) signals cover Off, Native, Standard (auto), Efficien
   assert.equal(normSig.maxAgents, null);
   assert.equal(normSig.widthMode, 'auto');
   assert.equal(normSig.effortChoice, 'high-normal');
+  assert.equal(normSig.executionStyle, 'v4-direct');
+  assert.equal(normSig.fxSelectionProfile, 'direct');
+  assert.equal(normSig.allowOpenPoints, true);
 
   const extraSig = fxSignalForFleet('extra', { effort: 'high' });
   assert.equal(extraSig.agentManaged, true);
   assert.equal(extraSig.maxAgents, null);
   assert.equal(extraSig.widthMode, 'fast');
   assert.equal(extraSig.effortChoice, 'high-fast');
+  assert.equal(extraSig.executionStyle, 'fx-economical');
+  assert.equal(extraSig.fxSelectionProfile, 'economical');
+  assert.equal(extraSig.allowOpenPoints, false);
 
   const maxSig = fxSignalForFleet('max', { effort: 'high', computerCount: 3 });
   assert.equal(maxSig.agentManaged, true);
@@ -135,6 +143,9 @@ test('Fleet guidance & f(x) signals cover Off, Native, Standard (auto), Efficien
   assert.equal(maxSig.maxOutDevices, true);
   assert.equal(maxSig.widthMode, 'ultrafast');
   assert.equal(maxSig.effortChoice, 'high-ultrafast');
+  assert.equal(maxSig.executionStyle, 'fx-frenzy-light');
+  assert.equal(maxSig.fxSelectionProfile, 'speed-first');
+  assert.equal(maxSig.allowOpenPoints, true);
 
   // Legacy 'auto' -> normal, 'unlimited' -> max
   assert.equal(fxSignalForFleet('auto', { effort: 'high' }).fleetLevel, 'normal');
@@ -147,13 +158,20 @@ test('Fleet guidance & f(x) signals cover Off, Native, Standard (auto), Efficien
   assert.equal(offSig.nativeSubagentsAllowed, false);
   assert.equal(offSig.maxAgents, 0);
 
+  // 3-tier split: TEHarness Fleet Standard = native direct parallel workers; Efficient-Fast = strict economical f(x) Contract-First; Max-Ship = frenzy + lightened f(x).
   const stdText = fleetWorkflowGuidance({ level: 'normal', maxAgents: null, widthMode: 'auto', hooksActive: true, fleetMcpEnabled: true });
-  assert.match(stdText, /Fleet is Standard/);
-  assert.match(stdText, /live capacity and available model usage/);
-  assert.match(stdText, /not required to use up to the max/);
-  assert.match(stdText, /Deterministic Fleet hooks are active/);
-  // Closed-core functions are strictly excluded from TEHarness guidance (D148/D168).
+  assert.match(stdText, /Fleet is Standard.*TEHarness Fleet Standard/);
+  assert.doesNotMatch(stdText, /Contract-First Mode/, 'Standard uses V4-direct parallel workers rather than contract-first ceremony');
   assert.doesNotMatch(stdText, /\bg\(x\)|\bm\(x\)|\br\(x\)|gamma\(x\)/);
+
+  const effText = fleetWorkflowGuidance({ level: 'extra', maxAgents: null, widthMode: 'fast', hooksActive: true, fleetMcpEnabled: true });
+  assert.match(effText, /Contract-First Mode \(Fleet is ON\) — Efficient-Fast Economical f\(x\)/);
+  assert.match(effText, /fleet_contract_review.*openPoints=0/);
+  assert.match(effText, /fleet_contract_submit/);
+  assert.match(effText, /Doctor oversight/);
+  assert.doesNotMatch(effText, /waiting_capacity|widthMode|teharness worker/, 'Efficient-Fast contract-first leads must not see Fleet internals or manual worker polling');
+  // Closed-core functions are strictly excluded from TEHarness guidance (D148/D168).
+  assert.doesNotMatch(effText, /\bg\(x\)|\bm\(x\)|\br\(x\)|gamma\(x\)/);
   assert.match(fleetWorkflowGuidance({ level: 'extra', maxAgents: null, widthMode: 'fast' }), /Fleet is Efficient-Fast/);
   assert.match(fleetWorkflowGuidance({ level: 'max', maxAgents: null, widthMode: 'ultrafast' }), /Fleet is Max-Ship.*frenzy mode/);
 });
@@ -370,7 +388,7 @@ test('hub: 5 Fleet modes enforce Off=0, Native=1, f(x) dynamic defaults, custom 
     assert.equal(added.ok, true, JSON.stringify(added).slice(0, 300));
     const leadId = added.lead.id;
     const st0 = await j('/api/state');
-    assert.equal(st0.fleetMode, 'normal');
+    assert.equal(st0.fleetMode, 'native');
     assert.deepEqual(st0.fleetLimits, { normal: null, extra: null, max: null });
     assert.deepEqual(st0.parallelismLevels, { off: 0, native: 1, normal: null, extra: null, max: null, twin: null });
     assert.ok(st0.speedNotes?.codex?.fast, 'speedNotes in state');
@@ -424,7 +442,7 @@ test('hub: 5 Fleet modes enforce Off=0, Native=1, f(x) dynamic defaults, custom 
 
     // Explicit per-lead Fleet mode on POST /api/leads is respected without altering other leads; unpinned leads inherit hub default.
     const other = await j('/api/leads', 'POST', { name: 'Second Fleet fixture', provider: 'claude', workspace: stateDir });
-    assert.equal(other.lead.parallelism, 'normal', 'new lead without explicit parallelism inherits hub default');
+    assert.equal(other.lead.parallelism, 'native', 'new lead without explicit parallelism inherits hub default');
     const otherId = other.lead.id;
     await j(`/api/leads/${leadId}`, 'PATCH', { parallelism: 'normal' });
     await j('/api/settings', 'POST', { fleetMode: 'normal' });

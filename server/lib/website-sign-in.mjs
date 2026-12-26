@@ -38,6 +38,30 @@ function isOwnerWorkspace(scope) {
   return raw.split(',').map(item => item.trim()).filter(Boolean).includes(scope.workspaceId);
 }
 
+export function normalizeSignInTargetUrl(rawUrl, fallbackSite = '') {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return rawUrl;
+  try {
+    const u = new URL(rawUrl.trim());
+    const p = u.pathname.toLowerCase();
+    const looksOAuth = /(?:^|\/)(?:o\/oauth2|oauth2?\/authorize|authorize|oidc\/auth|connect\/authorize)(?:\/|$)/.test(p)
+      || (u.searchParams.has('client_id') && u.searchParams.has('redirect_uri'));
+    if (looksOAuth) {
+      const redir = u.searchParams.get('redirect_uri');
+      if (redir) {
+        try {
+          const ru = new URL(redir);
+          if (/^https?:$/.test(ru.protocol) && ru.hostname && ru.hostname !== 'localhost' && ru.hostname !== '127.0.0.1') {
+            return `https://${ru.hostname}/`;
+          }
+        } catch {}
+      }
+      if (fallbackSite) return `https://${fallbackSite}/`;
+      return `${u.origin}/`;
+    }
+  } catch {}
+  return rawUrl;
+}
+
 function destination(word) {
   if (!word || /[\\?#@\s]/.test(word)) return null;
   const address = aliases.get(word.toLowerCase()) || word;
@@ -102,13 +126,25 @@ function parseSignInSpec(spec) {
   return { url: inferred, account: null, task: safeTask };
 }
 
+async function signInCardBackend(scope) {
+  const policy = String(scope?.computerCardIsolation || 'auto');
+  if (policy === 'host-isolated' || policy === 'off') return 'host-isolated';
+  try {
+    const { persistentMicroVmReady } = await import('./computer-card-microvm.mjs');
+    if (persistentMicroVmReady(process.env, process.env.TEHARNESS_STATE_DIR || null)) return 'microvm';
+  } catch {}
+  return 'host-isolated';
+}
+
 async function prepare(flow, scope, { assisted = false } = {}) {
   const env = { ...process.env, TEHARNESS_WORKSPACE_ID: scope.workspaceId || 'local' };
   delete env.TEHARNESS_COMPUTER_SIGN_IN;
   if (assisted) env.TEHARNESS_COMPUTER_SIGN_IN = '1';
   if (scope.vaultDir) env.XDG_CONFIG_HOME = path.join(scope.vaultDir, 'config');
   const cli = fileURLToPath(new URL('../../bin/teharness.mjs', import.meta.url));
-  const { stdout } = await run(process.execPath, [cli, 'computer', 'prepare', flow.url], { env, timeout: 25_000, maxBuffer: 4096 });
+  const backend = await signInCardBackend(scope);
+  const { stdout } = await run(process.execPath, [cli, 'computer', 'prepare', flow.url, '--backend', backend],
+    { env, timeout: 25_000, maxBuffer: 4096 });
   const id = /^\[TEHarness computer: ([a-f0-9]{32})\]$/.exec(stdout.trim())?.[1];
   if (!id) throw new Error('Could not prepare Firefox');
   return id;
@@ -816,7 +852,7 @@ export function browserSignInMessage(flow, receipt) {
     passkey_unavailable: receipt?.passkey?.allowed === false
       ? 'This site requires a security key, but /passkey sharing is off for this workspace. Enable it with /passkey or complete verification in the browser.'
       : 'This site requires a security key. Enable /passkey sharing on your view computer or complete verification in the browser.',
-    challenge: 'Complete the verification shown in the browser (click/complete the required human verification in the Computer card below).',
+    challenge: 'A check needs your click. Complete the verification shown in the browser (the human check in the Computer card below); the sign-in continues automatically once it passes.',
     wrong_account: 'The browser is showing a different account. Select ' + (flow.account || 'the intended account') + ' there.',
     unavailable: 'I couldn’t reach the workspace browser. Try sign-in again.',
     unverified: 'I couldn’t confirm the signed-in account. Open the account menu in the browser so I can check it.',

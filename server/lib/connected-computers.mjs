@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { effectiveUserHomeDir } from './state-migration.mjs';
+import { scrubSecrets } from './safety-guard.mjs';
 
 const enrollmentUrl = 'https://toolsenabled.ai/connect/';
 const managementUrl = enrollmentUrl + '#connected-computers';
@@ -49,6 +50,34 @@ export function sanitizeProviderHealth(raw) {
   return Object.keys(out).length ? out : null;
 }
 
+const CREDENTIAL_SEAT_PREFIX_RE = /^(?:Bearer|sk-|rk_|ya29\.|eyJ|1\/\/|dt_[A-Za-z0-9_-]{20,}|glpat-|hf_[A-Za-z0-9]{20,}|xox[baprs]-)/i;
+
+// A seat key is an opaque label for one account seat on a computer; anything that looks like a credential is refused.
+export function sanitizeSeatKey(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  if (!trimmed || /\s/.test(trimmed) || scrubSecrets(trimmed) !== trimmed) return null;
+  const clean = trimmed.slice(0, 120);
+  if (!clean || CREDENTIAL_SEAT_PREFIX_RE.test(clean) || scrubSecrets(clean) !== clean) return null;
+  return clean;
+}
+
+export function sanitizeProviderSeats(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const provider = HOLD_PROVIDER_NAMES[String(key).toLowerCase()];
+    if (!provider) continue;
+    const rawSeat = typeof value === 'string'
+      ? value
+      : (value && typeof value === 'object' ? (value.seatKey ?? value.seatId ?? value.id ?? '') : '');
+    const clean = sanitizeSeatKey(rawSeat);
+    if (!clean) continue;
+    out[provider] = clean;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 // What the computer's runtime says it can carry over reverse-MCP, per provider (Connect work runtime 2.1.27+
 // reports { gemini: true } on Windows). Only literal true values are kept; anything else means "not carried".
 export function sanitizeReverseMcpCapabilities(raw) {
@@ -59,6 +88,31 @@ export function sanitizeReverseMcpCapabilities(raw) {
     if (value === true && /^[a-z][a-z0-9_-]{0,31}$/.test(name)) out[name] = true;
   }
   return Object.keys(out).length ? out : null;
+}
+
+const VALID_LINUX_RUNTIMES = new Set(['native', 'wsl2', 'vz', 'none']);
+
+export function sanitizeRuntimeCapabilities(raw, fallbackPlatform = null) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+  const rawLr = typeof src?.linuxRuntime === 'string' ? src.linuxRuntime.trim().toLowerCase() : '';
+  const linuxRuntime = VALID_LINUX_RUNTIMES.has(rawLr)
+    ? rawLr
+    : (fallbackPlatform === 'linux' ? 'native' : null);
+  const linuxRuntimeReady = src?.linuxRuntimeReady === true
+    || (linuxRuntime !== null && linuxRuntime !== 'none');
+  const mirrorWorktrees = src?.mirrorWorktrees === true || linuxRuntime === 'native';
+  const directExec = src?.directExec === true;
+  if (!linuxRuntime && !linuxRuntimeReady && !mirrorWorktrees && !directExec) return null;
+  const doctorTip = typeof src?.linuxRuntimeDoctorTip === 'string'
+    ? src.linuxRuntimeDoctorTip.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 240)
+    : '';
+  return {
+    ...(linuxRuntime ? { linuxRuntime } : {}),
+    linuxRuntimeReady,
+    mirrorWorktrees,
+    directExec,
+    ...(doctorTip ? { linuxRuntimeDoctorTip: doctorTip } : {}),
+  };
 }
 
 const VALID_CONNECT_STATES = new Set([
@@ -352,6 +406,13 @@ function extractPeerResources(raw) {
   const freeDiskBytes = Number.isFinite(Number(raw.freeDiskBytes)) && Number(raw.freeDiskBytes) >= 0
     ? Number(raw.freeDiskBytes) : null;
   if (cpuCount === null && totalMemBytes === null && freeDiskBytes === null) return null;
+  const nowMs = Date.now();
+  const rawMeasured = (typeof raw.measuredAtMs === 'number' || (typeof raw.measuredAtMs === 'string' && raw.measuredAtMs.trim() !== ''))
+    ? Number(raw.measuredAtMs)
+    : NaN;
+  const measuredAtMs = Number.isFinite(rawMeasured) && rawMeasured > 0
+    ? Math.min(rawMeasured, nowMs)
+    : nowMs;
   return {
     cpuCount,
     cpuBusyPercent,
@@ -359,7 +420,7 @@ function extractPeerResources(raw) {
     totalMemBytes,
     availMemBytes,
     freeDiskBytes,
-    measuredAtMs: Number.isFinite(Number(raw.measuredAtMs)) ? Number(raw.measuredAtMs) : Date.now(),
+    measuredAtMs,
   };
 }
 
@@ -374,6 +435,12 @@ export async function probeConnectedComputerResources(config = {}, {
   const probedAt = new Date().toISOString();
   const localRes = pairId ? {} : await readLocalHostResources({ diskPath });
   const localAllowWorkers = config?.localAllowWorkers !== false;
+  const localCapabilities = sanitizeRuntimeCapabilities({
+    linuxRuntime: localRes.platform === 'linux' ? 'native' : 'none',
+    linuxRuntimeReady: localRes.platform === 'linux',
+    mirrorWorktrees: true,
+    directExec: true,
+  }, localRes.platform);
   const localDevice = {
     id: 'local',
     name: config.localName || os.hostname(),
@@ -383,6 +450,7 @@ export async function probeConnectedComputerResources(config = {}, {
     workAllowed: localAllowWorkers,
     platform: localRes.platform,
     arch: localRes.arch,
+    ...(localCapabilities ? { capabilities: localCapabilities } : {}),
     resources: localRes,
   };
   const devices = pairId ? [] : [localDevice];
@@ -450,26 +518,36 @@ export async function probeConnectedComputerResources(config = {}, {
         const clis = val?.cliCapabilities && typeof val.cliCapabilities === 'object'
           ? Object.entries(val.cliCapabilities).filter(([, ok]) => ok === true).map(([k]) => (k === 'gemini' ? 'agy' : k))
           : [];
-        const ids = [base.id, typeof val?.computerId === 'string' ? val.computerId : null].filter(Boolean);
+        const peerComputerId = typeof val?.computerId === 'string' && val.computerId.trim() ? val.computerId.trim() : null;
+        const ids = [base.id, peerComputerId].filter(Boolean);
         const providerHealth = sanitizeProviderHealth(val?.providerHealth);
+        const providerSeats = sanitizeProviderSeats(val?.providerSeats || val?.activeSeats || val?.seats);
         const reverseMcpCapabilities = sanitizeReverseMcpCapabilities(val?.reverseMcpCapabilities);
+        const capabilities = sanitizeRuntimeCapabilities(val?.capabilities, platform);
         const enrichedRes = {
           ...(resources || {}),
           ...(platform ? { platform } : {}),
           ...(arch ? { arch } : {}),
           ...(clis.length ? { clis } : {}),
           ...(providerHealth ? { providerHealth } : {}),
+          ...(providerSeats ? { providerSeats } : {}),
           ...(reverseMcpCapabilities ? { reverseMcpCapabilities } : {}),
+          ...(capabilities ? { capabilities } : {}),
           ...(!resources ? { resourceNote: 'Probe unavailable' } : {}),
         };
         return {
           device: {
             ...peerEntry,
+            connectedPairId: base.id,
+            ...(peerComputerId ? { computerId: peerComputerId } : {}),
             ...(platform ? { platform } : {}),
             ...(arch ? { arch } : {}),
             ...(clis.length ? { clis } : {}),
+            ...(val?.cliCapabilities && typeof val.cliCapabilities === 'object' ? { cliCapabilities: val.cliCapabilities } : {}),
             ...(providerHealth ? { providerHealth } : {}),
+            ...(providerSeats ? { providerSeats } : {}),
             ...(reverseMcpCapabilities ? { reverseMcpCapabilities } : {}),
+            ...(capabilities ? { capabilities } : {}),
             ...(resources ? { resources } : { resourceNote: 'Probe unavailable' }),
           },
           ids,

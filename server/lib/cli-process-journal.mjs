@@ -81,20 +81,19 @@ export function createCliProcessJournal(stateDir) {
     }
     const identity = readProcessIdentity(child?.pid);
     if (!bootId || !owner || !identity || identity.parent !== process.pid) return;
-    const created = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const id = randomUUID();
     const tmp = path.join(dir, `${id}.tmp`);
     const file = path.join(dir, `${id}.json`);
     const fd = fs.openSync(tmp, 'wx', 0o600);
     try {
       fs.writeFileSync(fd, JSON.stringify({ ...identity, bootId, owner, runId, stateDir }));
-      fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
     fs.renameSync(tmp, file);
-    syncDirectory(dir);
-    if (created) syncDirectory(stateDir);
+    // Boot-scoped journal entries are discarded on reboot (bootId mismatch), so atomic page-cache
+    // visibility survives hub SIGKILL without stalling the event loop in synchronous fsync/jbd2.
     child.once('exit', () => remove(file));
   }
 

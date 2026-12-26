@@ -11,14 +11,26 @@
 import { TECI_API_SIGNUP_URL } from '../api-client.mjs';
 import {
   DEFAULT_TE_ORCH_TIMEOUT_MS,
+  TE_ORCH_MODEL_POLICIES,
   deriveTeOrchBaseUrl,
+  normalizeTeOrchModelPolicy,
   requestTeOrchDecision,
+  validateTeOrchModelPolicy,
 } from './client.mjs';
+
+export {
+  TE_ORCH_MODEL_POLICIES,
+  normalizeTeOrchModelPolicy,
+  validateTeOrchModelPolicy,
+};
 
 export const TE_VENDOR_LABEL = 'TE';
 export const TE_ORCH_CHOICE_ID = 'orch';
 export const TE_ORCH_LABEL = 'TE Orch';
 export const TE_ORCH_DISPLAY_NAME = 'TE Orchestrator';
+export const TE_INSTANCE_MANAGER_CHOICE_ID = 'instance-manager';
+export const TE_INSTANCE_MANAGER_LABEL = 'TE Instance Manager';
+export const TE_INSTANCE_MANAGER_EFFORTS = Object.freeze(['off', 'low', 'medium', 'high', 'xhigh']);
 export const TE_ORCH_EFFORTS = Object.freeze(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 export const TE_ORCH_VENDORS = Object.freeze(['claude', 'codex', 'antigravity', 'grok']);
 export const TE_ORCH_VENDOR_SET = new Set(TE_ORCH_VENDORS);
@@ -45,12 +57,14 @@ export function validateTeOrchEffort(raw) {
   return { ok: true, effort };
 }
 
-export function createLeadTeState(effort = 'auto', { nowIso = () => new Date().toISOString(), rotations = 0, last = null } = {}) {
+export function createLeadTeState(effort = 'auto', { modelPolicy = 'frontier', nowIso = () => new Date().toISOString(), rotations = 0, last = null } = {}) {
   const norm = normalizeTeOrchEffort(effort) || 'auto';
+  const normPolicy = normalizeTeOrchModelPolicy(modelPolicy) || 'frontier';
   return {
     v: 1,
     kind: TE_ORCH_CHOICE_ID,
     effort: norm,
+    modelPolicy: normPolicy,
     session: {
       startedAt: nowIso(),
       turns: 0,
@@ -80,13 +94,15 @@ export function resetLeadTeSession(te, { nowIso = () => new Date().toISOString()
 
 export function cloneLeadTeForFork(te, { nowIso = () => new Date().toISOString() } = {}) {
   if (!te || te.kind !== TE_ORCH_CHOICE_ID) return null;
-  return createLeadTeState(te.effort || 'auto', { nowIso, rotations: 0, last: null });
+  return createLeadTeState(te.effort || 'auto', { modelPolicy: te.modelPolicy || 'frontier', nowIso, rotations: 0, last: null });
 }
 
 export function createLeadOrchestrator({
   teloginsStore,
   resolveModel,
   installedVendors = () => TE_ORCH_VENDORS,
+  localModels = null,
+  gpuRoom = null,
   teOrchApiUrl = '',
   timeoutMs = DEFAULT_TE_ORCH_TIMEOUT_MS,
   fetchImpl = globalThis.fetch,
@@ -131,40 +147,105 @@ export function createLeadOrchestrator({
     return { apiUrl, apiKey };
   }
 
-  function available(computerId = 'local', { installedOverride = null } = {}) {
-    if (!teloginsStore || typeof teloginsStore.presentAvailableModels !== 'function') {
-      return [];
-    }
-    const installed = installedOverride !== null ? resolveInstalledSet(installedOverride) : resolveInstalledSet(computerId);
-    const presented = teloginsStore.presentAvailableModels({ role: 'lead', computerId, nowMs: now() }) || [];
-    const priority = typeof teloginsStore.providerPriority === 'function'
-      ? teloginsStore.providerPriority()
-      : [...TE_ORCH_VENDORS];
-    const priorityRank = (provider) => {
-      const idx = priority.indexOf(provider);
-      return idx >= 0 ? idx : 999;
-    };
+  function isTwinFleetMode(fleetMode) {
+    const norm = String(fleetMode || '').trim().toLowerCase();
+    return norm === 'twin' || norm === 'twins';
+  }
 
-    const deduped = new Map();
-    for (const row of presented) {
-      const rowProv = normalizeTeOrchProviderAlias(row?.provider);
-      if (!row || !TE_ORCH_VENDOR_SET.has(rowProv)) continue;
-      if (!installed.has(rowProv)) continue;
-      const resolved = typeof resolveModel === 'function' ? resolveModel(rowProv, row.model) : null;
-      if (!resolved || !Array.isArray(resolved.efforts) || resolved.efforts.length === 0) continue;
-      const key = `${rowProv}::${resolved.id}`;
-      if (deduped.has(key)) continue;
-      deduped.set(key, {
-        provider: rowProv,
-        model: resolved.id,
-        efforts: [...resolved.efforts],
+  function resolveLocalEntries(computerId = 'local', { pin = null } = {}) {
+    if (typeof localModels !== 'function') return [];
+    let raw;
+    try {
+      raw = localModels(computerId, pin ? { pin } : {});
+    } catch {
+      raw = [];
+    }
+    if (!Array.isArray(raw) || !raw.length) return [];
+    const seen = new Set();
+    const out = [];
+    for (const row of raw) {
+      if (!row || typeof row !== 'object') continue;
+      const model = String(row.model || '').trim().slice(0, 80);
+      if (!model || seen.has(model)) continue;
+      seen.add(model);
+      const efforts = Array.isArray(row.efforts) && row.efforts.length
+        ? [...row.efforts]
+        : ['low', 'medium', 'high', 'xhigh'];
+      out.push({
+        provider: 'local',
+        model,
+        efforts,
+        tier: 'local',
+        local: true,
+        ...(Number.isFinite(Number(row.maxContextTokens)) && Number(row.maxContextTokens) >= 1000
+          ? { maxContextTokens: Math.floor(Number(row.maxContextTokens)) }
+          : {}),
+        ...(row.freeSlots !== undefined && row.freeSlots !== null && Number.isFinite(Number(row.freeSlots))
+          ? { freeSlots: Math.max(0, Math.floor(Number(row.freeSlots))) }
+          : {}),
+        ...(row.kvFreeRatio !== undefined && row.kvFreeRatio !== null && Number.isFinite(Number(row.kvFreeRatio))
+          ? { kvFreeRatio: Math.max(0, Math.min(1, Number(row.kvFreeRatio))) }
+          : {}),
       });
     }
+    return out;
+  }
 
-    const ordered = [...deduped.values()].sort((a, b) => priorityRank(a.provider) - priorityRank(b.provider));
+  function readGpuRoom(computerId = 'local', pin = null) {
+    if (typeof gpuRoom !== 'function') return null;
+    try {
+      const r = gpuRoom(computerId, pin ? { pin } : {});
+      return r && typeof r === 'object' ? r : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // A lead set up as TE Orch on one GPU in Instance Manager keeps to that GPU.
+  function leadGpuPin(lead) {
+    const url = lead?.te?.gpu?.endpointUrl;
+    return typeof url === 'string' && url.trim() ? url.trim() : null;
+  }
+
+  function available(computerId = 'local', { installedOverride = null, excludeTeci = false, modelPolicy = 'frontier', pin = null } = {}) {
+    const policy = normalizeTeOrchModelPolicy(modelPolicy) || 'frontier';
+    if (policy === 'local') {
+      return resolveLocalEntries(computerId, { pin });
+    }
+    const localEntries = policy === 'mixed' ? resolveLocalEntries(computerId, { pin }) : [];
+    const ordered = [];
+    if (teloginsStore && typeof teloginsStore.presentAvailableModels === 'function') {
+      const installed = installedOverride !== null ? resolveInstalledSet(installedOverride) : resolveInstalledSet(computerId);
+      const presented = teloginsStore.presentAvailableModels({ role: 'lead', computerId, nowMs: now() }) || [];
+      const priority = typeof teloginsStore.providerPriority === 'function'
+        ? teloginsStore.providerPriority()
+        : [...TE_ORCH_VENDORS];
+      const priorityRank = (provider) => {
+        const idx = priority.indexOf(provider);
+        return idx >= 0 ? idx : 999;
+      };
+
+      const deduped = new Map();
+      for (const row of presented) {
+        const rowProv = normalizeTeOrchProviderAlias(row?.provider);
+        if (!row || !TE_ORCH_VENDOR_SET.has(rowProv)) continue;
+        if (!installed.has(rowProv)) continue;
+        const resolved = typeof resolveModel === 'function' ? resolveModel(rowProv, row.model) : null;
+        if (!resolved || !Array.isArray(resolved.efforts) || resolved.efforts.length === 0) continue;
+        const key = `${rowProv}::${resolved.id}`;
+        if (deduped.has(key)) continue;
+        deduped.set(key, {
+          provider: rowProv,
+          model: resolved.id,
+          efforts: [...resolved.efforts],
+          ...(policy === 'mixed' ? { tier: 'frontier', local: false } : {}),
+        });
+      }
+      ordered.push(...[...deduped.values()].sort((a, b) => priorityRank(a.provider) - priorityRank(b.provider)));
+    }
     const { apiKey } = getApiConfig();
     const hasTeciApiKey = Boolean(String(apiKey || '').trim());
-    if (hasTeciApiKey) {
+    if (hasTeciApiKey && !excludeTeci) {
       const resolvedTeci = typeof resolveModel === 'function' ? resolveModel('teci', 'teci-preview') : null;
       const teciEfforts = Array.isArray(resolvedTeci?.efforts) && resolvedTeci.efforts.length
         ? [...resolvedTeci.efforts]
@@ -173,17 +254,23 @@ export function createLeadOrchestrator({
         provider: 'teci',
         model: resolvedTeci?.id || 'teci-preview',
         efforts: teciEfforts,
+        ...(policy === 'mixed' ? { tier: 'frontier', local: false } : {}),
       });
+    }
+    if (policy === 'mixed' && localEntries.length) {
+      ordered.push(...localEntries);
     }
     return ordered;
   }
 
   function buildStateTe({ computerId = 'local', apiOn = false, installedOverride = null } = {}) {
-    const avail = available(computerId, { installedOverride });
+    const avail = available(computerId, { installedOverride, modelPolicy: 'frontier' });
+    const localAvail = resolveLocalEntries(computerId);
     const hasSub = avail.length > 0;
+    const hasLocal = localAvail.length > 0;
     const { apiUrl, apiKey } = getApiConfig();
     const hasKey = Boolean(String(apiKey || '').trim());
-    const isAvailable = hasSub || hasKey;
+    const isAvailable = hasSub || hasKey || hasLocal;
     const endpoint = deriveTeOrchBaseUrl(apiUrl, teOrchApiUrl);
     const choices = [
       {
@@ -194,6 +281,9 @@ export function createLeadOrchestrator({
         unavailableReason: isAvailable ? null : 'Add a ToolsEnabled API key (/accounts) or sign in to a CLI',
         efforts: [...TE_ORCH_EFFORTS],
         defaultEffort: 'auto',
+        modelPolicies: [...TE_ORCH_MODEL_POLICIES],
+        defaultModelPolicy: 'frontier',
+        hasLocalGpu: hasLocal,
         localOnly: false,
         hostedReady: Boolean(hasKey && endpoint),
         apiKeyMissing: !hasKey,
@@ -218,6 +308,18 @@ export function createLeadOrchestrator({
         apiOn: Boolean(apiOn),
         localOnly: false,
       },
+      {
+        id: TE_INSTANCE_MANAGER_CHOICE_ID,
+        label: TE_INSTANCE_MANAGER_LABEL,
+        displayName: TE_INSTANCE_MANAGER_LABEL,
+        provider: 'te',
+        model: TE_INSTANCE_MANAGER_CHOICE_ID,
+        efforts: [...TE_INSTANCE_MANAGER_EFFORTS],
+        defaultEffort: 'high',
+        available: true,
+        localOnly: false,
+        launchFlow: 'instances',
+      },
     ];
     return { label: TE_VENDOR_LABEL, choices };
   }
@@ -236,37 +338,58 @@ export function createLeadOrchestrator({
     return res;
   }
 
-  async function start(computerId = 'local', { mode = 'ACT', effort = 'auto', fleetMode = 'standard', textLength = 0, installedOverride = null } = {}) {
+  async function start(computerId = 'local', { mode = 'ACT', effort = 'auto', modelPolicy = 'frontier', fleetMode = 'native', textLength = 0, installedOverride = null } = {}) {
     const effCheck = validateTeOrchEffort(effort);
     if (!effCheck.ok) return effCheck;
-    const avail = available(computerId, { installedOverride });
+    const polCheck = validateTeOrchModelPolicy(modelPolicy);
+    if (!polCheck.ok) return polCheck;
+    const activePolicy = polCheck.modelPolicy;
+    const twinMode = isTwinFleetMode(fleetMode);
+    const avail = available(computerId, { installedOverride, excludeTeci: twinMode, modelPolicy: activePolicy });
     if (!avail.length) {
+      if (activePolicy === 'local') {
+        return {
+          ok: false,
+          error: 'te_orch_no_local_gpu',
+          message: `${TE_ORCH_LABEL} (Local) needs a running local or managed GPU. It never falls back to a frontier model.`,
+        };
+      }
       return {
         ok: false,
         error: 'te_orch_no_subscription',
-        message: `${TE_ORCH_LABEL} needs a ToolsEnabled API key (/accounts) or an installed CLI subscription (Claude, Codex, Antigravity, or Grok).`,
+        message: twinMode
+          ? `TECI cannot be used as a Twin. ${TE_ORCH_LABEL} in Twin mode needs an installed frontier CLI subscription (Claude, Codex, Antigravity, or Grok).`
+          : `${TE_ORCH_LABEL} needs a ToolsEnabled API key (/accounts) or an installed CLI subscription (Claude, Codex, Antigravity, or Grok).`,
       };
     }
+    const room = activePolicy === 'frontier' ? null : readGpuRoom(computerId);
     const res = await decideRemote({
       operation: 'start',
       available: avail,
       mode: mode === 'READ' ? 'READ' : 'ACT',
       teEffort: effCheck.effort,
+      modelPolicy: activePolicy,
+      ...(room ? { gpuRoom: room } : {}),
       textLength,
       fleetMode,
     });
     const d = res.decision;
-    if (!d) {
+    if (!d || (activePolicy === 'local' && d.provider !== 'local') || (activePolicy === 'frontier' && d.provider === 'local') || (twinMode && String(d.provider || '').toLowerCase() === 'teci')) {
       return {
         ok: false,
-        error: 'te_orch_no_subscription',
-        message: `${TE_ORCH_LABEL} found no eligible CLI subscription.`,
+        error: activePolicy === 'local' ? 'te_orch_no_local_gpu' : 'te_orch_no_subscription',
+        message: activePolicy === 'local'
+          ? `${TE_ORCH_LABEL} (Local) found no eligible local GPU and will never fall back to a frontier model.`
+          : (twinMode
+            ? `TECI cannot be used as a Twin. ${TE_ORCH_LABEL} found no eligible frontier CLI subscription.`
+            : `${TE_ORCH_LABEL} found no eligible CLI subscription.`),
       };
     }
     return {
       ok: true,
       route: { provider: d.provider, model: d.model, effort: d.effort },
       te: createLeadTeState(effCheck.effort, {
+        modelPolicy: activePolicy,
         nowIso,
         last: {
           at: nowIso(),
@@ -277,18 +400,24 @@ export function createLeadOrchestrator({
       }),
       source: res.source,
       reason: d.reasonCode,
+      ...(d.wait ? { wait: true } : {}),
       authNotice: res.authNotice || null,
     };
   }
 
-  async function beforeTurn(lead, { text = '', mode = 'ACT', effort = null, fleetMode = 'standard', blockers = {} } = {}) {
+  async function beforeTurn(lead, { text = '', mode = 'ACT', effort = null, modelPolicy = null, fleetMode = 'native', blockers = {} } = {}) {
     if (!lead?.te || lead.te.kind !== TE_ORCH_CHOICE_ID) {
       return { action: 'stay', reason: 'not-te-orch' };
     }
     const computerId = lead.computerId || 'local';
-    const avail = available(computerId);
+    const twinMode = isTwinFleetMode(fleetMode);
+    const activePolicy = normalizeTeOrchModelPolicy(modelPolicy ?? lead.te.modelPolicy) || 'frontier';
+    const pin = leadGpuPin(lead);
+    const avail = available(computerId, { excludeTeci: twinMode, modelPolicy: activePolicy, pin });
     if (!avail.length) {
-      return { action: 'wait', reason: 'no-available-account' };
+      return activePolicy === 'local'
+        ? { action: 'wait', reason: 'local-gpu-unavailable', message: 'Waiting for a local GPU (TE Orch Local never falls back to Frontier).' }
+        : { action: 'wait', reason: 'no-available-account' };
     }
 
     const activeTeEffort = normalizeTeOrchEffort(effort ?? lead.te.effort) || 'auto';
@@ -299,22 +428,26 @@ export function createLeadOrchestrator({
     const idleMs = Number.isFinite(lastEndMs) ? Math.max(0, now() - lastEndMs) : 0;
     const isFollowUp = Boolean(lead.cliSession?.threadId || (sess.turns || 0) > 0);
     const effortChanged = Boolean(effort && effort !== lead.te.effort);
+    const currentProvNormalized = lead.provider === 'custom' ? 'local' : lead.provider;
+    const room = activePolicy === 'frontier' ? null : readGpuRoom(computerId, pin);
 
     const res = await decideRemote({
       operation: 'turn',
       available: avail,
       mode: turnMode,
       teEffort: activeTeEffort,
+      modelPolicy: activePolicy,
+      ...(room ? { gpuRoom: room } : {}),
       textLength,
       fleetMode,
       effortChanged,
       followUp: isFollowUp,
       priorRotations: lead.te.rotations || 0,
       session: {
-        currentProvider: lead.provider,
+        currentProvider: currentProvNormalized,
         currentModel: lead.model,
         currentEffort: lead.effort,
-        hasSession: Boolean(lead.cliSession?.threadId),
+        hasSession: Boolean(lead.cliSession?.threadId || currentProvNormalized === 'local'),
         turns: Number(sess.turns) || 0,
         chars: Number(sess.chars) || 0,
         lastInputTokens: Number(sess.lastInputTokens) || 0,
@@ -332,11 +465,31 @@ export function createLeadOrchestrator({
 
     const d = res.decision;
     if (!d) {
-      return { action: 'stay', reason: 'fallback-stay', source: res.source, authNotice: res.authNotice || null };
+      return activePolicy === 'local'
+        ? { action: 'wait', reason: 'local-gpu-unavailable', message: 'Waiting for a local GPU (TE Orch Local never falls back to Frontier).', source: res.source, authNotice: res.authNotice || null }
+        : { action: 'stay', reason: 'fallback-stay', source: res.source, authNotice: res.authNotice || null };
+    }
+    if (activePolicy === 'local') {
+      if (d.provider !== 'local') {
+        return { action: 'wait', reason: 'local-policy-frontier-blocked', message: 'Waiting for a local GPU (TE Orch Local never falls back to Frontier).', source: res.source, authNotice: res.authNotice || null };
+      }
+      if (d.wait || d.reasonCode === 'local_wait_no_capacity' || d.reasonCode === 'local_wait_no_room') {
+        return { action: 'wait', reason: d.reasonCode || 'local_wait_no_capacity', message: 'Waiting for an open local GPU slot (TE Orch Local never falls back to Frontier).', source: res.source, authNotice: res.authNotice || null };
+      }
+      // Keep local-policy routes strictly on an available local GPU model ID (never a frontier model string on rollover/retune).
+      if (avail.length && (!d.model || !avail.some((e) => e.model === d.model))) {
+        d.model = avail[0].model;
+      }
+    }
+    if (activePolicy === 'frontier' && d.provider === 'local') {
+      return { action: 'stay', reason: 'frontier-policy-local-blocked', source: res.source, authNotice: res.authNotice || null };
+    }
+    if (twinMode && String(d.provider || '').toLowerCase() === 'teci') {
+      return { action: 'stay', reason: 'teci-twin-not-allowed', source: res.source, authNotice: res.authNotice || null };
     }
 
-    if (d.provider !== lead.provider) {
-      const currentStillAvailable = avail.some((e) => e.provider === lead.provider);
+    if (d.provider !== currentProvNormalized) {
+      const currentStillAvailable = avail.some((e) => e.provider === currentProvNormalized);
       if (currentStillAvailable && (blockers.nativeGoal || blockers.hasActiveWork || blockers.hasOtherOpen)) {
         return { action: 'stay', reason: 'voluntary-move-blocked', source: res.source, authNotice: res.authNotice || null };
       }
@@ -377,10 +530,16 @@ export function createLeadOrchestrator({
     };
   }
 
-  async function onLimit(lead, picked, { mode = 'ACT', effort = null, fleetMode = 'standard' } = {}) {
+  async function onLimit(lead, picked, { mode = 'ACT', effort = null, modelPolicy = null, fleetMode = 'native' } = {}) {
     if (!picked?.provider) return null;
+    const activePolicy = normalizeTeOrchModelPolicy(modelPolicy ?? lead?.te?.modelPolicy) || 'frontier';
+    const pickedProv = String(picked.provider || '').trim().toLowerCase() === 'custom' ? 'local' : String(picked.provider || '').trim().toLowerCase();
+    if (activePolicy === 'local' && pickedProv !== 'local') return null;
+    if (activePolicy === 'frontier' && pickedProv === 'local') return null;
+    const twinMode = isTwinFleetMode(fleetMode);
+    if (twinMode && pickedProv === 'teci') return null;
     const computerId = lead?.computerId || 'local';
-    const allAvail = available(computerId).filter((e) => e.provider === picked.provider);
+    const allAvail = available(computerId, { excludeTeci: twinMode, modelPolicy: activePolicy, pin: leadGpuPin(lead) }).filter((e) => e.provider === pickedProv);
     const fallbackModel = typeof resolveModel === 'function' ? resolveModel(picked.provider, null) : null;
     const pool = allAvail.length
       ? allAvail
@@ -390,11 +549,14 @@ export function createLeadOrchestrator({
     if (!pool.length) return null;
 
     const activeTeEffort = normalizeTeOrchEffort(effort ?? lead?.te?.effort) || 'auto';
+    const room = activePolicy === 'frontier' ? null : readGpuRoom(computerId, leadGpuPin(lead));
     const res = await decideRemote({
       operation: 'limit',
       available: pool,
       mode: mode === 'READ' ? 'READ' : 'ACT',
       teEffort: activeTeEffort,
+      modelPolicy: activePolicy,
+      ...(room ? { gpuRoom: room } : {}),
       textLength: 0,
       fleetMode,
     });
@@ -409,22 +571,27 @@ export function createLeadOrchestrator({
     };
   }
 
-  async function onStall(lead, { mode = 'READ', nativeVerified = false, mutationReconciled = false, stallFreshUsed = false } = {}) {
+  async function onStall(lead, { mode = 'READ', fleetMode = 'native', nativeVerified = false, mutationReconciled = false, stallFreshUsed = false } = {}) {
     if (!lead?.te || lead.te.kind !== TE_ORCH_CHOICE_ID) return 'inspect';
     if (stallFreshUsed || mode !== 'READ') return 'inspect';
     const computerId = lead.computerId || 'local';
-    const avail = available(computerId);
+    const activePolicy = normalizeTeOrchModelPolicy(lead.te.modelPolicy) || 'frontier';
+    const avail = available(computerId, { excludeTeci: isTwinFleetMode(fleetMode), modelPolicy: activePolicy, pin: leadGpuPin(lead) });
     if (!avail.length) return 'inspect';
+    const room = activePolicy === 'frontier' ? null : readGpuRoom(computerId, leadGpuPin(lead));
+    const curProv = lead.provider === 'custom' ? 'local' : lead.provider;
     const res = await decideRemote({
       operation: 'stall',
       available: avail,
       mode: 'READ',
       teEffort: normalizeTeOrchEffort(lead.te.effort) || 'auto',
+      modelPolicy: activePolicy,
+      ...(room ? { gpuRoom: room } : {}),
       session: {
-        currentProvider: lead.provider,
+        currentProvider: curProv,
         currentModel: lead.model,
         currentEffort: lead.effort,
-        hasSession: Boolean(lead.cliSession?.threadId),
+        hasSession: Boolean(lead.cliSession?.threadId || curProv === 'local'),
       },
       stallContext: {
         nativeVerified: Boolean(nativeVerified),

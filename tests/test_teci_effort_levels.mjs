@@ -267,7 +267,7 @@ test('hub E2E: TECI exposes strictly low|medium|high, clamps legacy requests & p
   assert.equal(wireCalls[0].effort, 'high');
 });
 
-test('TUI and Web expose strictly [low, medium, high] for TECI and clamp legacy values while keeping TE Orch separate', async () => {
+test('the TUI exposes strictly [low, medium, high] for TECI and clamps legacy values while keeping TE Orch separate', async () => {
   // 1. Real full TUI VM via loadTui({ fetch }): test /effort on TECI vs TE Orch + bottom dock rendering
   const tuiCalls = [];
   const tui = loadTui({
@@ -315,56 +315,4 @@ test('TUI and Web expose strictly [low, medium, high] for TECI and clamp legacy 
     method: 'PATCH', pathname: '/api/leads/l-orch', body: { effort: 'ultra' },
   });
 
-  // 2. Web VM: strictly [low, medium, high] for TECI, optimistic switch clamps xhigh -> high, TE Orch separate
-  const webState = {
-    activeLeadId: 'l-claude',
-    providers: tui.ui.server.providers,
-    te: tui.ui.server.te,
-    leads: [
-      { id: 'l-claude', provider: 'claude', model: 'claude-opus-5-5', effort: 'xhigh', workspaceId: 'ws-1' },
-      { ...teciLead },
-      { ...orchLead },
-    ],
-  };
-  const web = loadFunctions('web/app.js', [
-    'normalizeTeciEffortWeb', 'isDirectTeciLeadWeb',
-    'getCustomProviders', 'findCustomProvider',
-    'getProviderDisplayMeta', 'getTeChoices', 'getProviderModels', 'resolveLeadModel',
-    'getLeadEfforts', 'parseModelSelectValue', 'switchLeadModelOrProvider',
-  ], {
-    state: webState,
-    TECI_EFFORTS: Object.freeze(['low', 'medium', 'high']),
-    TECI_EFFORT_CLAMP_WEB: Object.freeze({
-      low: 'low', minimal: 'low', min: 'low', quick: 'low', fast: 'low',
-      medium: 'medium', med: 'medium', balanced: 'medium', normal: 'medium', standard: 'medium', default: 'medium', auto: 'medium',
-      high: 'high', xhigh: 'high', 'extra-high': 'high', extra_high: 'high', extrahigh: 'high', max: 'high', maximum: 'high', ultra: 'high', unlimited: 'high', thorough: 'high',
-    }),
-    DEFAULT_PROVIDER_MODELS: {
-      claude: [{ id: 'claude-opus-5-5', label: 'Claude Opus 5.5', short: 'Opus 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', speeds: ['fast'] }],
-      teci: [{ id: 'teci-preview', label: 'TECI 1', short: 'TECI 1', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', speeds: [] }],
-      antigravity: [],
-    },
-    MODEL_ALIASES: { 'teci-2b-moe-v2.6': 'teci-preview' },
-    $: () => null,
-    renderCache: { topbar: '', leads: '' },
-    renderLeftRail: () => {},
-    renderTopBar: () => {},
-    renderSideDock: () => {},
-    showToast: () => {},
-    api: () => Promise.resolve({ ok: true }),
-  });
-
-  assert.deepEqual(JSON.parse(JSON.stringify(web.getLeadEfforts(webState.leads[1]))), ['low', 'medium', 'high']);
-  assert.deepEqual(JSON.parse(JSON.stringify(web.getProviderModels('teci')[0].efforts)), ['low', 'medium', 'high']);
-  assert.equal(web.getProviderModels('teci')[0].defaultEffort, 'high');
-  const teModels = web.getProviderModels('te');
-  assert.deepEqual(JSON.parse(JSON.stringify(teModels.find((m) => m.id === 'teci-preview').efforts)), ['low', 'medium', 'high']);
-  assert.deepEqual(JSON.parse(JSON.stringify(teModels.find((m) => m.id === 'orch').efforts)), ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-  assert.deepEqual(JSON.parse(JSON.stringify(web.getLeadEfforts(webState.leads[2]))), ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-
-  // Optimistic Web switch from Claude (xhigh) -> TE > TECI 1 clamps immediately on frame 1
-  web.switchLeadModelOrProvider('l-claude', 'te::teci-preview');
-  assert.equal(webState.leads[0].provider, 'teci');
-  assert.equal(webState.leads[0].effort, 'high');
-  assert.deepEqual(JSON.parse(JSON.stringify(webState.leads[0].modelEfforts)), ['low', 'medium', 'high']);
 });

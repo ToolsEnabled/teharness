@@ -8,7 +8,6 @@ import { promisify } from 'node:util';
 
 import { inventoryChanges, lockArguments, peakFramesPerSecond, summarizeIdleStream, typeErrors, validateWindow } from '../scripts/feature-lock.mjs';
 import { inspectSources, routesFrom } from '../scripts/lib/feature-lock-inventory.mjs';
-import { measureGuiIdle } from '../scripts/lib/feature-lock-gui.mjs';
 import {
   cliPath, jsonRequest, LOCAL_TEST_URL, previewEnv, settings, temporaryState, waitFor, withPreview,
 } from '../scripts/lib/feature-lock-preview.mjs';
@@ -22,7 +21,7 @@ async function runCli(dir, args, env) {
   return exec(process.execPath, argv(args), { cwd: dir, env: previewEnv(dir, env), timeout: 22000 });
 }
 
-test('source inventory preserves the routes and client controls in the baseline', async () => {
+test('source inventory preserves the routes and controls in the baseline', async () => {
   const baseline = JSON.parse(await fs.readFile(BASELINE, 'utf8'));
   await temporaryState(async dir => {
     const { stdout } = await runCli(dir, ['--help']);
@@ -37,9 +36,6 @@ test('the baseline locks the shipped queue and away routes, commands and control
   for (const [section, requirements] of Object.entries({
     routes: ['GET /api/away', 'GET /api/leads/:id/queue', 'DELETE /api/leads/:id/queue/:queueId',
       'POST /api/leads/:id/queue/clear'],
-    guiIds: ['chat-queue', 'away-panel', 'away-heading'],
-    guiDataAttributes: ['data-remove-queue'],
-    guiButtonClasses: ['away-dismiss', 'away-event'],
     tuiSlashCommands: ['/queue', '/queue remove', '/queue clear', '/away'],
     tuiSlashDispatch: ['/queue', '/queue remove', '/queue clear', '/away'],
   })) {
@@ -64,11 +60,6 @@ test('source inventory catches method changes, removed controls and missing clie
       await fs.writeFile(filename, source.replace(oldText, newText));
     }
     await cut('server/teharness-server.mjs', "req.method === 'POST' && sub === 'fork'", "req.method === 'PUT' && sub === 'fork'");
-    await cut('web/index.html', '<button id="btn-palette"', '<!-- <button id="btn-palette"></button> --><button id="renamed-palette" data-id="btn-palette" data-action="added-action"');
-    await cut('web/index.html', 'data-mode="ACT"', 'data-mode="OTHER"');
-    await cut('web/app.js', "{ cmd: '/fork', desc:", "{ cmd: '/fork-renamed', desc:");
-    await cut('web/app.js', "label: 'Next Active Lead'", "label: 'Renamed Next Action'");
-    await cut('web/app.js', "if (k === 'f')", "if (k === 'j')");
     await cut('tui/teharness-tui.mjs', "key.meta && name === 'f'", "key.meta && name === 'j'");
     await cut('tui/teharness-tui.mjs',
       "if (key.meta && name === 'a') { openAccountsModal(); return; }",
@@ -76,20 +67,17 @@ test('source inventory catches method changes, removed controls and missing clie
     await cut('tui/teharness-tui.mjs', "cmd === '/hero'", "cmd === '/renamed-hero'");
     await cut('bin/teharness.mjs', "command === 'doctor'", "command === 'diagnostic'");
     const { inventory, errors } = inspectSources(dir, stdout.replace('--open ', '--renamed-open '));
-    assert.ok(errors.includes('GUI references missing id #btn-palette'));
-    assert.ok(errors.includes('GUI requests missing server route POST /api/leads/:id/fork'));
+    assert.ok(errors.includes('TUI requests missing server route POST /api/leads/:id/fork'));
     assert.ok(errors.includes('TUI command /hero has no dispatch branch'));
     const changes = inventoryChanges(original, inventory);
     for (const removed of [
-      'routes: POST /api/leads/:id/fork', 'guiIds: btn-palette', 'guiSlashCommands: /fork', 'guiDataValues: data-mode=ACT',
-      'guiPalette: Next Active Lead', "tuiKeys: key.meta, name === 'f'", "tuiGlobalKeys: key.meta, name === 'a'",
-      "guiKeys: e.altKey && !e.ctrlKey && !e.metaKey: f", 'cliCommands: doctor', 'cliHelpFlags: --open',
+      'routes: POST /api/leads/:id/fork', "tuiKeys: key.meta, name === 'f'", "tuiGlobalKeys: key.meta, name === 'a'",
+      'cliCommands: doctor', 'cliHelpFlags: --open',
     ]) {
       assert.ok(changes.removed.includes(removed), `Expected to detect ${removed}`);
     }
     assert.ok(!changes.removed.includes("tuiKeys: key.meta, name === 'a'"), 'modal copies must not hide a missing global binding');
     assert.ok(changes.added.includes('routes: PUT /api/leads/:id/fork'));
-    assert.ok(changes.added.includes('guiDataValues: data-action=added-action'));
   });
 });
 
@@ -169,25 +157,6 @@ test('idle stream accounting ends at its own deadline even when another probe is
   assert.deepEqual(summarizeIdleStream({ frames, chunks }, 100, 20_100), { events: 2, bytes: 413 });
 });
 
-test('GUI performance probe skips absent dependencies before opening a browser', async () => {
-  await temporaryState(async dir => {
-    const playwrightPath = path.join(dir, 'playwright.mjs');
-    const executablePath = path.join(dir, 'missing-chromium');
-    const options = { playwrightPath, executablePath };
-    const check = () => measureGuiIdle(LOCAL_TEST_URL, previewEnv(dir), options);
-    assert.deepEqual(await check(), { unavailable: 'Playwright entry file is missing' });
-    await fs.writeFile(playwrightPath, `export const chromium = {
-      launch({ executablePath }) {
-        if (executablePath) throw new Error('unexpected launch of explicit executable');
-        throw new Error("browserType.launch: Executable doesn't exist at /fixture/headless-shell");
-      },
-    };`);
-    assert.deepEqual(await check(), { unavailable: 'Chromium executable is missing' });
-    assert.deepEqual(await measureGuiIdle(LOCAL_TEST_URL, previewEnv(dir), { playwrightPath }),
-      { unavailable: 'Playwright Chromium executable is missing' });
-  });
-});
-
 // Identify only the detached process owned by this invocation, using its unique
 // working directory, exact CLI and the stdout file the app attached.
 async function ownedAppPids(dir) {
@@ -230,8 +199,8 @@ test('app starts a real private hub without a display and --url reuses it', {
       });
       const owned = await ownedAppPids(dir);
       assert.equal(owned.length, 1, 'app starts one detached process in the private state directory');
-      t.diagnostic(`Owned app preview PID ${owned[0]} at ${url}`);
-      assert.equal((await jsonRequest(url, '/health')).json.execMode, 'preview');
+      t.diagnostic(`Owned app hub PID ${owned[0]} at ${url}`);
+      assert.equal((await jsonRequest(url, '/health')).json.execMode, 'live-cli', 'like plain teharness');
       assert.ok((await fs.stat(path.join(dir, 'app-hub.log'))).isFile());
       await headlessApp(dir, ['--url', url]);
       assert.deepEqual(await ownedAppPids(dir), owned, 'connecting to an existing hub must not start a second hub');
@@ -336,21 +305,5 @@ test('real state window returns the last 40 messages with an exact earlier-page 
       assert.equal(older.status, 200);
       assert.deepEqual(older.json.messages.map(message => message.id), ['fixture-0', 'fixture-1', 'fixture-2', 'fixture-3', 'fixture-4']);
     }, config);
-  });
-});
-
-test('a non-modifier guard on the Alt-shortcut gate (an IME isComposing check) is not a removed shortcut', async () => {
-  await temporaryState(async dir => {
-    const { stdout } = await runCli(dir, ['--help']);
-    const { inventory: original } = inspectSources(ROOT, stdout);
-    for (const sub of ['bin', 'server', 'web', 'tui']) await fs.cp(path.join(ROOT, sub), path.join(dir, sub), { recursive: true });
-    const file = path.join(dir, 'web/app.js');
-    const source = await fs.readFile(file, 'utf8');
-    const gate = /if \((e\.altKey && !e\.ctrlKey && !e\.metaKey)( && !e\.isComposing)?\) \{/;
-    assert.match(source, gate);
-    await fs.writeFile(file, source.replace(gate, (_m, mods, ime) => `if (${mods}${ime ? '' : ' && !e.isComposing'}) {`));
-    const { inventory } = inspectSources(dir, stdout);
-    assert.deepEqual(inventoryChanges(original, inventory).removed.filter(item => item.startsWith('guiKeys:')), []);
-    assert.ok(inventory.guiKeys.includes('e.altKey && !e.ctrlKey && !e.metaKey: f'));
   });
 });

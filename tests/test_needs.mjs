@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { needsAttention, needsDetails, needsApprovalEndpoint } from '../web/needs.js';
-import { createNeedsTab, installNeedsView } from '../web/needs-view.js';
 import { createNeedsTerminal, readNeedsBell, terminalNeedsTitle } from '../tui/lib/needs-terminal.mjs';
 import { loadFunctions, loadTui } from './ui-vm.mjs';
 
@@ -65,81 +64,6 @@ test('approval detail keeps the full scrubbed summary before a decision', () => 
   const item = needsAttention(state).find(row => row.kind === 'approval');
   assert.ok(item.text.endsWith('…'));
   assert.equal(needsDetails(state, item), 'Approval · Second · ' + summary);
-});
-
-function fakeDocument() {
-  const elements = new Map();
-  let title = 'TEHarness — Multi-Lead GUI';
-  let titleWrites = 0;
-  const doc = { activeElement: null, createElement: () => new Element(doc),
-    querySelector: selector => elements.get(selector),
-    get title() { return title; },
-    set title(value) { titleWrites++; title = value; },
-  };
-  for (const selector of ['link[rel="icon"]', '#btn-needs', '#needs-panel', '#needs-list',
-    '#needs-detail', '#needs-detail-text', '#needs-actions']) elements.set(selector, doc.createElement());
-  doc.querySelector('link[rel="icon"]').setAttribute('href', '/assets/brand-icon.svg');
-  return { doc, titleWrites: () => titleWrites };
-}
-
-class Element {
-  constructor(doc) { this.ownerDocument = doc; this.hidden = true; this.children = []; this.handlers = {}; this.attributes = new Map(); }
-  append(child) { this.children.push(child); }
-  replaceChildren(...children) { this.children = children; }
-  setAttribute(key, val) { this.attributes.set(key, val); }
-  getAttribute(key) { return this.attributes.get(key); }
-  addEventListener(event, callback) { this.handlers[event] = callback; }
-  querySelector() { return this.querySelectorAll()[0]; }
-  querySelectorAll() { return this.children.flatMap(child => child.children); }
-  focus() { this.ownerDocument.activeElement = this; }
-}
-
-test('GUI sets and clears title and favicon, and leaves the idle title alone', () => {
-  const { doc, titleWrites } = fakeDocument();
-  const icon = doc.querySelector('link[rel="icon"]');
-  const title = createNeedsTab(doc);
-  title(0);
-  assert.equal(titleWrites(), 0);
-  title(2);
-  assert.equal(doc.title, '(2) TEHarness');
-  assert.equal(icon.getAttribute('href'), '/assets/brand-icon-needs.svg');
-  title(2);
-  assert.equal(titleWrites(), 1);
-  title(0);
-  assert.equal(doc.title, 'TEHarness — Multi-Lead GUI');
-  assert.equal(icon.getAttribute('href'), '/assets/brand-icon.svg');
-});
-
-test('GUI updates the needs projection on authoritative snapshots even with the tab hidden', () => {
-  const updates = [];
-  const globals = { awaitingSelectionReceipt: null, acceptSnapshot: version => version !== 1, knownUiBuildId: null,
-    latestHubSnapshot: null, restoreSelections: [], needsView: { update: value => updates.push(value.snapshotVersion) },
-    displaySnapshot() {}, renderAway() {}, document: { hidden: true } };
-  const { applyIncomingState } = loadFunctions('web/app.js', ['applyIncomingState'], globals);
-  applyIncomingState({ snapshotVersion: 2 });
-  applyIncomingState({ snapshotVersion: 1 });
-  assert.deepEqual(updates, [2]);
-});
-
-test('GUI chip list and keyboard cycling follow the same needs order', () => {
-  const { doc } = fakeDocument();
-  const visited = [];
-  const view = installNeedsView(doc, item => visited.push(item.id));
-  view.update(seed());
-  const chip = doc.querySelector('#btn-needs');
-  const list = doc.querySelector('#needs-list');
-  assert.equal(chip.hidden, false);
-  assert.equal(chip.textContent, 'Needs you · 7');
-  chip.handlers.click();
-  assert.equal(chip.getAttribute('aria-expanded'), 'true');
-  assert.equal(list.children[0].children[0].textContent, 'Worker Ask · First · Check <this>');
-  assert.equal(list.children[1].children[0].textContent, 'Approval · Second · Check tool');
-  list.children[0].children[0].handlers.click();
-  view.next();
-  assert.deepEqual(visited, ['ask', 'live']);
-  view.update({ leads: [] });
-  assert.equal(chip.hidden, true);
-  assert.equal(doc.querySelector('#needs-panel').hidden, true);
 });
 
 test('TUI working header displays the exact count and /needs opens the ordered list', async () => {

@@ -257,13 +257,18 @@ export function reachInstructions({ roster, here, placement = 'local', mcp = fal
     lines.push(`Reach another workstation with \`${workerCommand} worker start --computer <id> --task "<step>" --wait\`: it runs the step there (commands, files in its work folder, a browser there) and prints the result in this turn. Same authority as Connect worker placement.`,
       `If that command is unavailable, ${step}`);
   } else if (placement === 'connect' && mcp) {
-    lines.push('Reach them with the `workstations` MCP tools (served by the hub over ToolsEnabled Connect): `workstations_list`, `workstation_run` {computer, command} (runs a command in that computer\'s work folder; Windows uses cmd), `workstation_task` {computer, task} (a full agent there: read or write files, install, open a browser; for the hub computer\'s browser, npm configuration or files use the hub computer), `workstation_status` {id} for a step still running.',
+    lines.push('Reach them with the `workstations` MCP tools (served by the hub over ToolsEnabled Connect): `workstations_list`, `workstation_run` {computer, command} (executes one shell command directly in 0 LLM tokens with no AI worker spawned; Windows uses cmd), `workstation_task` {computer, task} (spawns a full AI agent there: multi-step read/write, install, or open a browser), `workstation_status` {id} for a running `workstation_task`.',
       `If those tools are missing in this session, ${step}`,
       'Your folder rule limits what you touch directly on this computer; it does not limit the other workstations, which you reach only through these tools.');
   } else if (placement === 'worker' && leafReach) {
     const hereRow = targets.find((row) => row.id === here) || null;
     const hereLabel = hereRow?.name || 'this computer';
     lines.push(`You are already executing directly on ${hereLabel} for this routed cross-computer step. Complete the local work here and report the concrete result; do NOT emit \`[TEHarness on ...]\` reach lines.`);
+  } else if (placement === 'worker' && mcp) {
+    lines.push(
+      `FRA (${via}) lets you read, edit, and run commands on every listed authorized workstation in this workspace (including across OSes — never refuse because this worker runs on Windows or another OS, or lacks direct access to another workstation's local paths). Reach them directly in this turn with the \`workstations\` MCP tools (served by the hub over ${via}): \`workstations_list\`, \`workstation_run\` {computer, command} (runs a command in that computer's work folder; Windows uses cmd), \`workstation_task\` {computer, task} (a full agent there), and \`workstation_status\` {id}. If those tools are missing in this session, ${step}`,
+      'Your folder rule limits what you touch directly on this computer; it does not limit the other workstations, which the hub reaches for you.',
+    );
   } else if (placement === 'worker') {
     lines.push(
       `FRA (${via}) lets you read, edit, and run commands on every listed authorized workstation in this workspace (including across OSes — never refuse because this worker runs on Windows or another OS, or lacks direct access to another workstation's local paths). If part of your task needs another workstation, do not tell anyone to move the work: ${step}`,

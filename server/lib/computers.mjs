@@ -12,7 +12,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseLocalJson, replacePrivateFile } from './local-json.mjs';
+import { parseLocalJson, replacePrivateFile, replacePrivateFileIfCurrent } from './local-json.mjs';
 
 import { runProcess, RUN_OUTCOME, scrubEnvForSubscriptionCli } from './safety-guard.mjs';
 import {
@@ -38,7 +38,7 @@ export const VENDOR_TO_BIN = Object.freeze({
   grok: 'grok',
   claude: 'claude',
 });
-const VENDOR_ORDER = Object.freeze(['antigravity', 'codex', 'grok', 'claude']);
+const VENDOR_ORDER = Object.freeze(['antigravity', 'claude', 'codex', 'grok']);
 
 export function vendorsFromClis(clis) {
   if (!clis || typeof clis !== 'object') return [];
@@ -86,6 +86,10 @@ export function createComputersStore({
   let computers = [];
   let loadError = null;
   const pendingProbes = new Map();
+  // Bumped when a computer's address changes or it is removed: earlier checks no longer describe it.
+  const targetEpochs = new Map();
+  const bumpTarget = (id) => targetEpochs.set(id, (targetEpochs.get(id) || 0) + 1);
+  let probeWrites = Promise.resolve();
 
   function load() {
     loadError = null;
@@ -127,6 +131,7 @@ export function createComputersStore({
         loaded.push({ id: c.id, name, sshTarget: v.target, addedAt: c.addedAt || null, allowWorkers: c.allowWorkers !== false, probe: publicProbe(c.probe) });
       }
       computers = loaded;
+      return raw;
     } catch {
       loadError = { ok: false, status: 409, error: 'computers_file_invalid',
         message: 'computers.json does not contain a valid computer list. Restore the file and retry.' };
@@ -183,7 +188,7 @@ export function createComputersStore({
       const allowWorkers = typeof body.allowWorkers === 'boolean' ? body.allowWorkers : existing.allowWorkers !== false;
       const changed = { ...existing, name, sshTarget: v.target, allowWorkers, probe: targetChanged ? null : existing.probe };
       save(computers.map(c => c === existing ? changed : c));
-      if (targetChanged) pendingProbes.delete(existing.id);
+      if (targetChanged) { pendingProbes.delete(existing.id); bumpTarget(existing.id); }
       return { ok: true, computer: { ...changed } };
     }
     if (computers.length >= MAX_COMPUTERS) return { ok: false, status: 409, error: 'too_many_computers', message: `At most ${MAX_COMPUTERS} computers.` };
@@ -222,10 +227,11 @@ export function createComputersStore({
     }
     save(computers.filter(c => c.id !== id));
     pendingProbes.delete(id);
+    bumpTarget(id);
     return { ok: true, removedId: id };
   }
 
-  async function probe(id, { folder = null } = {}) {
+  async function probe(id, { folder = null, recheck = false } = {}) {
     load();
     if (loadError) return loadError;
     const computer = get(id);
@@ -234,6 +240,8 @@ export function createComputersStore({
     pendingProbes.set(id, request);
     const started = Date.now();
     const target = computer.sshTarget;
+    const epoch = targetEpochs.get(id) || 0;
+    const sameTarget = (c) => Boolean(c) && c.sshTarget === target && c.addedAt === computer.addedAt && (targetEpochs.get(id) || 0) === epoch;
     const env = scrubEnvForSubscriptionCli(process.env);
     let res;
     try {
@@ -275,25 +283,64 @@ export function createComputersStore({
         elapsedMs,
       };
     }
-    if (pendingProbes.get(id) !== request) {
-      return { ok: false, status: 409, error: 'computer_probe_superseded',
+    // Run network checks concurrently, serialize only commits to the shared
+    // registry. Manual edits and later checks stay live during a slow flush.
+    const commit = async () => {
+      const superseded = { ok: false, status: 409, error: 'computer_probe_superseded',
         message: 'The computer changed or a newer check started. Refresh to see its current status.' };
-    }
-    pendingProbes.delete(id);
-    load();
-    if (loadError) return loadError;
-    const current = get(id);
-    if (!current || current.sshTarget !== target || current.addedAt !== computer.addedAt) {
-      return { ok: false, status: 409, error: 'computer_probe_superseded',
-        message: 'The computer changed while the check was running. Refresh to see its current status.' };
-    }
-    const updated = { ...current, probe: publicProbe(result) };
+      // A status saved at or after this check started is at least as current as this check.
+      const savedSince = (c) => Boolean(c?.probe?.at && Date.parse(c.probe.at) >= started);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const ownsStatus = pendingProbes.get(id) === request;
+        if (!ownsStatus) {
+          // A newer check of the same computer is running. Unless the computer itself changed, this check is
+          // still a fresh answer for its own caller (its folder may differ).
+          load();
+          if (loadError) return loadError;
+          const now = get(id);
+          if (!sameTarget(now)) return superseded;
+          if (savedSince(now)) {
+            // The newer check already saved. Prefer its reachable answer over this check's failure.
+            // The newer check saw it reachable but did not check this folder: check once more.
+            if (!result.reachable && now.probe.reachable && folder && now.probe.folder !== folder && !recheck) return { recheck: true };
+            const useSaved = !result.reachable && now.probe.reachable && (!folder || now.probe.folder === folder);
+            return { ok: true, computer: { ...now }, probe: useSaved ? now.probe : publicProbe(result), saved: false };
+          }
+          // Nothing newer is saved yet: save this answer so the status is never empty; the newer check replaces it.
+        }
+        const before = load();
+        if (loadError) return loadError;
+        const current = get(id);
+        if (!before || !sameTarget(current)) return superseded;
+        if (!ownsStatus && savedSince(current)) continue;
+        const updated = { ...current, probe: publicProbe(result) };
+        const next = computers.map(c => c === current ? updated : c);
+        const path = filePath;
+        try {
+          const contents = JSON.stringify({ version: 1, computers: next }, null, 2) + '\n';
+          const saved = await replacePrivateFileIfCurrent(path, contents, accessPath, () => {
+            if (ownsStatus && pendingProbes.get(id) !== request) return false;
+            const latest = load();
+            return path === filePath && latest?.equals(before);
+          }, () => { computers = next; });
+          if (!saved) continue;
+          return { ok: true, computer: { ...updated }, probe: updated.probe };
+        } catch (err) {
+          return { ok: false, status: 503, error: err.code || 'computers_file_not_saved',
+            message: 'Could not save the computer list. Check the state folder and retry.' };
+        }
+      }
+      return loadError || superseded;
+    };
+    const saved = probeWrites.then(commit);
+    probeWrites = saved.catch(() => {});
+    let out;
     try {
-      save(computers.map(c => c === current ? updated : c));
-    } catch (err) {
-      return { ok: false, status: err.status, error: err.code, message: err.message };
+      out = await saved;
+    } finally {
+      if (pendingProbes.get(id) === request) pendingProbes.delete(id);
     }
-    return { ok: true, computer: { ...updated }, probe: updated.probe };
+    return out?.recheck ? probe(id, { folder, recheck: true }) : out;
   }
 
   function isProbing(id) {

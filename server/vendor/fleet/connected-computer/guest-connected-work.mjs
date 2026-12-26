@@ -15,6 +15,14 @@ import {scopeRelativePath} from './guest-connected-computer.mjs';
 import {serveGuestMcp} from './guest-connected-computer.mjs';
 
 const requireFromHere = createRequire(import.meta.url);
+const DIRECT_WORK_METHODS = new Set([
+  'exec',
+  'linuxRuntimeProbe',
+  'linuxWorktreeSync',
+  'linuxWorktreeExec',
+  'linuxWorktreeExport',
+  'linuxWorktreeCleanup',
+]);
 const WORKER_MCP_METHODS = new Set(['submit', 'resume', 'amend', 'answer']);
 const IDEMPOTENT_WORK_METHODS = new Set(['options', 'inspect', 'events', 'determinacy', 'review', 'library']);
 
@@ -190,9 +198,44 @@ export function knowledgeUnavailableMessage(reason, where = 'the connected compu
     + 'was not started. Remote turns never run without Knowledge unless TEHARNESS_REMOTE_KNOWLEDGE=notice is set.';
 }
 
-function reportKnowledgeMiss({ pairId, method, reason, policy }) {
+const IGNORED_STDIO_PIPE_CODES = new Set([
+  'EPIPE',
+  'ERR_STREAM_DESTROYED',
+  'ERR_STREAM_WRITE_AFTER_END',
+  'ECONNRESET',
+]);
+
+export function guardStdioBrokenPipe(stream) {
+  if (!stream || typeof stream.on !== 'function' || stream.__tesiBrokenPipeGuarded) return;
+  Object.defineProperty(stream, '__tesiBrokenPipeGuarded', { value: true, enumerable: false, configurable: true });
+  const onStreamError = (err) => {
+    if (IGNORED_STDIO_PIPE_CODES.has(err?.code)) return;
+    const listeners = typeof stream.listeners === 'function' ? stream.listeners('error') : [];
+    const hasExternal = listeners.some((fn) => !fn?.__teharnessPipeGuard);
+    const guards = listeners.filter((fn) => fn?.__teharnessPipeGuard);
+    if (!hasExternal && (guards.length === 0 || guards[guards.length - 1] === onStreamError)) {
+      throw err;
+    }
+  };
+  onStreamError.__teharnessPipeGuard = true;
+  stream.on('error', onStreamError);
+}
+
+function safeStdioWrite(stream, text) {
+  if (!stream || stream.destroyed || stream.writableEnded || stream.writable === false) return false;
   try {
-    process.stderr.write(JSON.stringify({ event: 'knowledge_attach_failed', at: new Date().toISOString(), pairId, method, reason, policy }) + '\n');
+    stream.write(text);
+    return true;
+  } catch (err) {
+    if (IGNORED_STDIO_PIPE_CODES.has(err?.code)) return false;
+    throw err;
+  }
+}
+
+function reportKnowledgeMiss({ pairId, method, reason, policy }) {
+  guardStdioBrokenPipe(process.stderr);
+  try {
+    safeStdioWrite(process.stderr, JSON.stringify({ event: 'knowledge_attach_failed', at: new Date().toISOString(), pairId, method, reason, policy }) + '\n');
   } catch { /* logging never blocks dispatch */ }
 }
 
@@ -426,6 +469,10 @@ export async function runWorkerMcpMux({
 
   return {
     close: () => stop('manual_close'),
+    reapLocalBackends: (timeoutMs = 800) => {
+      try { mux.closeAll('handover_reap'); } catch {}
+      return typeof mux.waitForReap === 'function' ? mux.waitForReap(timeoutMs) : Promise.resolve(true);
+    },
     done,
     report: () => ({ runId, adoptOrphanChannels, stopReason, ...(typeof mux.stats === 'function' ? mux.stats() : {}) }),
   };
@@ -1336,7 +1383,7 @@ export function createGuestWorkTransport({
   ]);
 
   // Single attempt to start a detached reverse-MCP mux child and wait for {"ready":true}.
-  async function spawnDetachedWorkerMuxOnce({ pairId, runId, spaceIdOverride, accountIdOverride, fence, instanceRootOverride = null, catalog = null, scope = null, adopt = false, maxLifetimeMs = null, ownerPid = null, reportDir = null }, readyTimeoutMs) {
+  async function spawnDetachedWorkerMuxOnce({ pairId, runId, spaceIdOverride, accountIdOverride, fence, instanceRootOverride = null, catalog = null, scope = null, adopt = false, maxLifetimeMs = null, ownerPid = null, reportDir = null, allowSystemdScope = true }, readyTimeoutMs) {
     let catalogFile = null;
     let catalogDir = null;
     const cleanupCatalogDir = () => {
@@ -1383,12 +1430,51 @@ export function createGuestWorkTransport({
       ...(explicitToken ? { TESI_CONNECTED_COMPUTER_TOKEN: explicitToken } : {}),
       ...(pairAllow ? { TESI_ALLOWED_PAIR_IDS: [...pairAllow].join(',') } : {}),
     };
+    const buildScopedMuxLaunch = () => {
+      if (!allowSystemdScope) return null;
+      if (process.platform !== 'linux') return null;
+      if (spawnImpl !== spawn) return null;
+      const forceSystemd = process.env.TEHARNESS_MCP_MUX_FORCE_SYSTEMD === '1';
+      if (process.env.NODE_TEST_CONTEXT && !forceSystemd) return null;
+      if (process.env.TEHARNESS_MCP_MUX_SYSTEMD === '0') return null;
+      let systemdRun = null;
+      for (const dir of String(childEnv.PATH || '/usr/bin:/bin').split(':')) {
+        if (!dir) continue;
+        const cand = path.join(dir, 'systemd-run');
+        try { if (fs.existsSync(cand)) { systemdRun = cand; break; } } catch {}
+      }
+      if (!systemdRun) return null;
+      const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+      const defaultSystemRuntimeDir = uid !== null ? `/run/user/${uid}` : '';
+      const runtimeDir = childEnv.XDG_RUNTIME_DIR || defaultSystemRuntimeDir;
+      if (!runtimeDir) return null;
+      // Never point systemd-run --user at a synthetic /tmp runtime dir holding a non-D-Bus test socket.
+      if (!forceSystemd && defaultSystemRuntimeDir && path.resolve(runtimeDir) !== defaultSystemRuntimeDir) return null;
+      const busPath = path.join(runtimeDir, 'bus');
+      try { if (!fs.statSync(busPath).isSocket()) return null; } catch { return null; }
+      const origBus = childEnv.DBUS_SESSION_BUS_ADDRESS;
+      const safeRun = String(runId || 'mux').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 48);
+      const unitName = `teharness-mcp-mux-${safeRun}-${Date.now().toString(36).slice(-5)}`;
+      const scopeArgs = [
+        '--user', '--scope', '--quiet', '--collect',
+        `--unit=${unitName}`,
+        '--description=TEHarness Connect reverse-MCP mux (independent of TEHarness service)',
+      ];
+      if (origBus) scopeArgs.push(`--setenv=DBUS_SESSION_BUS_ADDRESS=${origBus}`);
+      scopeArgs.push('--', command, ...muxArgs);
+      return {
+        bin: systemdRun,
+        args: scopeArgs,
+        env: { ...childEnv, XDG_RUNTIME_DIR: runtimeDir, DBUS_SESSION_BUS_ADDRESS: `unix:path=${busPath}` },
+      };
+    };
+    const scopedLaunch = buildScopedMuxLaunch();
     let child;
     try {
-      child = spawnImpl(command, muxArgs, {
+      child = spawnImpl(scopedLaunch ? scopedLaunch.bin : command, scopedLaunch ? scopedLaunch.args : muxArgs, {
         detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: childEnv,
+        env: scopedLaunch ? scopedLaunch.env : childEnv,
         windowsHide: true,
       });
     } catch (err) {
@@ -1435,7 +1521,7 @@ export function createGuestWorkTransport({
         const errCode = errBuf.trim().split(/\s+/)[0] || '';
         const detail = failReason || errCode || (timedOut ? `timeout_${readyTimeoutMs}ms` : 'exited_before_ready');
         const retryable = !NON_RETRYABLE_MUX_ERRORS.has(errCode);
-        resolve({ ready: false, retryable, timedOut, detail });
+        resolve({ ready: false, retryable, timedOut, detail, usedSystemdScope: Boolean(scopedLaunch) });
       };
       const onExit = () => finish(false);
       const onErr = (chunk) => {
@@ -1491,7 +1577,7 @@ export function createGuestWorkTransport({
     const retryTimeoutMs = first.timedOut
       ? Math.max(3000, Math.min(effectiveMuxReadyTimeoutMs, 6000))
       : effectiveMuxReadyTimeoutMs;
-    const second = await spawnDetachedWorkerMuxOnce(opts, retryTimeoutMs);
+    const second = await spawnDetachedWorkerMuxOnce(first.usedSystemdScope ? { ...opts, allowSystemdScope: false } : opts, retryTimeoutMs);
     return second.ready ? { ready: true, pid: second.pid } : false;
   }
 
@@ -1804,9 +1890,12 @@ export function createGuestWorkTransport({
             return false;
           }
         })();
+      const hasInjectedCatalog = Boolean(
+        workerMcpCatalog && typeof workerMcpCatalog === 'object' && Object.keys(workerMcpCatalog).length > 0
+      );
       if (WORKER_MCP_METHODS.has(method) && !callerChoseRun) {
         if (callerSuppressed) knowledgeMiss = 'caller_suppressed_mcp';
-        else if (knowledgeUnavailableReason) knowledgeMiss = String(knowledgeUnavailableReason);
+        else if (knowledgeUnavailableReason && !hasInjectedCatalog) knowledgeMiss = String(knowledgeUnavailableReason);
         else if (isWin32GeminiSubmit) knowledgeMiss = 'win32_gemini_mcp_unsupported';
         else {
           const support = await loadWorkerMcpSupport();
@@ -1924,8 +2013,11 @@ export function createGuestWorkTransport({
               knowledgeMiss = 'workspace_knowledge_catalog_missing';
             }
             const names = catalog ? Object.keys(catalog) : [];
-            if (!knowledgeMiss && !names.includes('knowledge')) knowledgeMiss = 'knowledge_config_not_resolved';
-            if (names.length > 0) {
+            if (!knowledgeMiss && !names.includes('knowledge')) {
+              knowledgeMiss = knowledgeUnavailableReason ? String(knowledgeUnavailableReason) : 'knowledge_config_not_resolved';
+            }
+            const effectiveMcpPolicy = remoteKnowledgePolicy(callPolicy ?? knowledgePolicy);
+            if (names.length > 0 && (names.includes('knowledge') || effectiveMcpPolicy === 'notice')) {
               mcpServers = names;
               mcpRunId = (typeof requestedMcpRunId === 'string' && requestedMcpRunId.trim())
                 ? requestedMcpRunId.trim()
@@ -2014,6 +2106,18 @@ export function createGuestWorkTransport({
       }
       return res;
     },
+    async directWork(pairId, method, args = {}, { spaceIdOverride, accountIdOverride, timeoutMs } = {}) {
+      if (!PAIR_RE.test(pairId || '') || !DIRECT_WORK_METHODS.has(method)) fail('work_request_invalid');
+      if (pairAllow && !pairAllow.has(pairId)) fail('device_workspace_not_attached');
+      return request('work', { method, args: args && typeof args === 'object' ? args : {} }, pairId, {
+        spaceIdOverride,
+        accountIdOverride,
+        timeoutMs,
+      });
+    },
+    async directExec(pairId, args = {}, opts = {}) {
+      return transportApi.directWork(pairId, 'exec', args, opts);
+    },
   };
   return transportApi;
 }
@@ -2088,6 +2192,8 @@ export function createGuestWorkAdapter(transport) {
 }
 
 if (isCliEntrypoint(process.argv[1], import.meta.url)) {
+  guardStdioBrokenPipe(process.stdout);
+  guardStdioBrokenPipe(process.stderr);
   const argv = process.argv.slice(2), get = key => argv[argv.indexOf(key) + 1];
   const isDispatch = argv.includes('--dispatch');
   const rawAllowed = process.env.TESI_ALLOWED_PAIR_IDS !== undefined
@@ -2172,13 +2278,23 @@ if (isCliEntrypoint(process.argv[1], import.meta.url)) {
         // Owner gone, or replaced by a new mux for the same run (handover): leave the run's channels open
         // on the computer so the next mux can adopt them; closing them would end the CLI's Knowledge
         // session. Backends see their stdin close and exit with this process.
+        let leavingChannelsOpen = false;
         const leaveChannelsOpen = (reason) => {
+          if (leavingChannelsOpen) return;
           if (!handle) {
             pendingSignalAction = reason;
             return;
           }
+          leavingChannelsOpen = true;
           writeReport(reason);
-          process.exit(0);
+          const doneTimer = setTimeout(() => process.exit(0), 900);
+          doneTimer.unref?.();
+          Promise.resolve(handle.reapLocalBackends?.(750))
+            .catch(() => {})
+            .finally(() => {
+              clearTimeout(doneTimer);
+              process.exit(0);
+            });
         };
         // Register signal handlers BEFORE onReady announces {"ready":true} so an immediate SIGTERM/SIGUSR2
         // from the hub can never hit Node's default signal handler before stopMux is installed.
@@ -2295,9 +2411,9 @@ if (isCliEntrypoint(process.argv[1], import.meta.url)) {
     if (isDispatch && !isTransportFailureCode(rawCode)) {
       const upperCode = rawCode.toUpperCase().replace(/[^A-Z0-9_]/g, '_').replace(/^[^A-Z]+/, 'ERR_') || 'DEVICE_ERROR';
       const safeCode = upperCode.length < 2 ? `${upperCode}_ERR` : upperCode.slice(0, 128);
-      process.stderr.write(JSON.stringify({error: {code: safeCode, message: String(e?.message || safeCode)}}) + '\n');
+      safeStdioWrite(process.stderr, JSON.stringify({error: {code: safeCode, message: String(e?.message || safeCode)}}) + '\n');
     } else {
-      process.stderr.write(rawCode + '\n');
+      safeStdioWrite(process.stderr, rawCode + '\n');
     }
     process.exitCode = 1;
   }

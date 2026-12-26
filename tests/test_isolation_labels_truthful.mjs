@@ -16,10 +16,9 @@ test('no user-facing label claims Tier 2 encrypts files while folder sealing is 
   const server = read('server/teharness-server.mjs');
   const sealingWired = /\b(?:sealWorkspaceFolder|unlockWorkspaceFolder|runWithUnlockedFencedWorkspace)\b/.test(server);
   if (sealingWired) return; // Sealing is wired: this guard no longer applies (update the labels and this test).
-  for (const file of ['web/index.html', 'web/app.js', 'tui/teharness-tui.mjs', 'server/teharness-server.mjs']) {
+  for (const file of ['tui/teharness-tui.mjs', 'server/teharness-server.mjs']) {
     assert.doesNotMatch(read(file), /Encrypted Folders?\b|encrypt folders with/i, `${file} still claims folder encryption`);
   }
-  assert.match(read('web/index.html'), /value="encrypted-folder">[^<]*not yet encrypted on disk/);
   const doc = read('docs/WORKSPACE-ISOLATION.md');
   const tier2 = doc.split('\n').find(line => line.includes('**Tier 2**')) || '';
   assert.match(tier2, /not yet encrypted on disk/);

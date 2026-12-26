@@ -6,9 +6,8 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { completionTimestamp } from '../web/turn-timeline.js';
+import { completionTimestamp, turnOutcome } from '../web/turn-timeline.js';
 import { emptyReplyNote, isDoneNote } from '../web/turn-note.js';
-import { vaultRequestSlot } from '../web/vault-chat.js';
 import { loadFunctions, loadTui } from './ui-vm.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
 import { healthyResources } from './fixture-resources.mjs';
@@ -28,91 +27,6 @@ test('completionTimestamp returns null while streaming, prefers completedAt/stop
     '2026-01-01T12:03:05.000Z'
   );
   assert.equal(completionTimestamp({ at: '2026-01-01T12:00:00.000Z' }), '2026-01-01T12:00:00.000Z');
-});
-
-test('web main and side chats show agent completion timestamps at the bottom, never in the top header', () => {
-  const fmt = (iso) => (iso ? iso.slice(11, 16) : '');
-  const lead = {
-    id: 'lead-ts',
-    name: 'Timestamps',
-    provider: 'claude',
-    mode: 'ACT',
-    status: 'ready',
-    messages: [
-      { id: 'u1', role: 'user', text: 'Check this', at: '2026-01-01T09:10:00.000Z' },
-      {
-        id: 'a1',
-        role: 'assistant',
-        text: 'All done.',
-        at: '2026-01-01T09:10:01.000Z',
-        completedAt: '2026-01-01T09:14:22.000Z',
-        elapsedSec: 261,
-        steps: [{ label: 'Done', status: 'done' }],
-      },
-      {
-        id: 'a2',
-        role: 'assistant',
-        streaming: true,
-        text: 'Still working…',
-        at: '2026-01-01T09:15:00.000Z',
-      },
-      {
-        id: 'a3',
-        role: 'assistant',
-        text: '',
-        statusLine: 'Done · worked in 1 tool step',
-        at: '2026-01-01T09:16:00.000Z',
-        completedAt: '2026-01-01T09:18:00.000Z',
-      },
-    ],
-  };
-
-  const gui = loadFunctions('web/app.js', [
-    'esc', 'chatHistory', 'renderSingleMessageHtml', 'renderTurnTimeline', 'renderTurnFooter', 'buildSideWindowElement',
-  ], {
-    vaultRequestSlot, emptyReplyNote, isDoneNote, olderMessagesByLead: new Map(), expandedStepMsgs: new Set(),
-    document: { createElement: () => ({ dataset: {}, querySelector: () => null }) },
-    getProviderDisplayMeta: () => ({ name: 'Claude', short: 'Claude' }),
-    resolveLeadModel: () => ({ label: 'Fixture' }), buildGroupedModelOptionsHtml: () => '',
-    fmtTime: fmt, renderMd: (t) => `<p>${t}</p>`, renderLiveStatusLine: () => '',
-    renderMessageSubscriptionBanner: () => '', renderStepsRibbon: () => '', renderThinkingDropdown: () => '',
-    renderToolEventsDropdown: () => '', parseContractQuorum: () => ({ passedNodes: 0, totalNodes: 0, checks: [] }),
-    renderQuorumGlyph: () => '', renderSideToolBadge: () => '', getLeadModelSelectValue: () => '',
-  });
-
-  // User message keeps timestamp in top header.
-  const userHtml = gui.renderSingleMessageHtml(lead, lead.messages[0], true);
-  const userHead = userHtml.match(/<div class="msg-head">([\s\S]*?)<\/div>/)?.[1] || '';
-  assert.match(userHead, /09:10/);
-
-  // Completed assistant message: NO timestamp in top header, completion time at bottom inside turn-footer.
-  const doneHtml = gui.renderSingleMessageHtml(lead, lead.messages[1], true);
-  const doneHead = doneHtml.match(/<div class="msg-head">([\s\S]*?)<\/div>/)?.[1] || '';
-  assert.doesNotMatch(doneHead, /09:10|09:14/, 'assistant top header must not contain timestamp');
-  assert.match(doneHtml, /<div class="turn-footer is-done">[\s\S]*<time class="turn-footer-time"[^>]*>09:14<\/time>/);
-  assert.ok(doneHtml.indexOf('All done.') < doneHtml.indexOf('09:14'), 'completion timestamp appears after response body');
-
-  // Streaming assistant message: no completion timestamp anywhere yet.
-  const liveHtml = gui.renderSingleMessageHtml(lead, lead.messages[2], true);
-  assert.doesNotMatch(liveHtml, /09:15/, 'streaming assistant reply shows no completion timestamp');
-
-  // Empty-text completed assistant message (no turn-footer): completion timestamp at bottom via .msg-completed-at.
-  const noteHtml = gui.renderSingleMessageHtml(lead, lead.messages[3], true);
-  const noteHead = noteHtml.match(/<div class="msg-head">([\s\S]*?)<\/div>/)?.[1] || '';
-  assert.doesNotMatch(noteHead, /09:16|09:18/);
-  assert.match(noteHtml, /<div class="msg-completed-at"><time class="turn-footer-time"[^>]*>09:18<\/time><\/div>/);
-
-  // Side chat: user keeps top timestamp; completed agent moves completion timestamp to bottom (.side-msg-foot); streaming shows none.
-  const sideHtml = gui.buildSideWindowElement(lead, false).innerHTML;
-  const sideCards = [...sideHtml.matchAll(/<div class="side-msg [\s\S]*?(?=<div class="side-msg |$)/g)].map((m) => m[0]);
-  assert.equal(sideCards.length, 4);
-  assert.match(sideCards[0].match(/<div class="side-msg-meta">([\s\S]*?)<\/div>/)?.[1] || '', /09:10/);
-  const sideDoneHead = sideCards[1].match(/<div class="side-msg-meta">([\s\S]*?)<\/div>/)?.[1] || '';
-  assert.doesNotMatch(sideDoneHead, /09:10|09:14/, 'side chat assistant header must not contain timestamp');
-  assert.match(sideCards[1], /<div class="side-msg-foot"><time class="side-msg-time"[^>]*>09:14<\/time>/);
-  assert.ok(sideCards[1].indexOf('All done.') < sideCards[1].indexOf('09:14'));
-  assert.doesNotMatch(sideCards[2], /09:15/);
-  assert.match(sideCards[3], /<div class="side-msg-foot"><time class="side-msg-time"[^>]*>09:18<\/time>/);
 });
 
 test('terminal main and side chats render agent completion timestamps at the bottom, not the top header', () => {

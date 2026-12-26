@@ -1,20 +1,28 @@
 /**
  * parallelism.mjs — Fleet execution mode, hub-wide concurrency policy, and per-turn f(x) signaling.
  *
- * The hub has 5 Fleet modes — every Fleet mode is inherently auto-managed and tunes f(x):
+ * The hub has 5 Fleet modes + Twin:
  *   - off:    Off — NO subagents, NO TEHarness workers, NO Fleet contracts.
- *   - native: Native — Provider's own built-in subagents only (Claude Agent tool, Codex multi-agent,
- *             Grok subagents, Antigravity invoke_subagent); no Fleet MCP workflow/hooks; at most 1
- *             TEHarness worker only if a task explicitly needs another vendor or computer.
- *   - normal: Standard (default) — Everyday f(x)-managed Fleet workflow + hooks:
- *             widthMode='auto' (min(M, 4) per request, solo 1-part default, local-first placement).
- *   - extra:  Efficient-Fast — Pushing noticeably faster with clean parallel work, without waste:
- *             widthMode='fast' (min(M, max(8, ceil(0.65 * M))), adaptive workforce, FREE_ROOM
- *             cross-computer placement across connected work computers).
- *   - max:    Max-Ship — Full frenzy mode across all eligible connected devices (absorbs Unlimited):
- *             widthMode='ultrafast' (full live hardware headroom M, adaptive fan-out, all-device
- *             FREE_ROOM placement).
- *   - twin:   Twin — Standard f(x) sizing, plus a hidden twin lead per lead that works on each operator request
+ *   - native: Native (default) — Provider's own built-in subagents only (Claude Agent tool, Codex multi-agent,
+ *             Grok subagents, Antigravity invoke_subagent, custom/local spawn_subagent); no Fleet MCP
+ *             workflow/hooks; at most 1 TEHarness worker only if a task explicitly needs another vendor or computer.
+ *   - normal: TEHarness Fleet Standard — TEHarness's native stripped/integrated direct parallel worker
+ *             tier (executionStyle='v4-direct', fxSelectionProfile='direct'): uses TEHarness's own worker
+ *             runner (`teharness worker start`) and local `spawn_subagent` directly with existing TEHarness
+ *             leads, workspaces, Knowledge, TEVault, Computer Cards, OpenShell, and connected computers —
+ *             NO standalone Fleet hub daemon, NO Fleet Contract-First MCP/preflight bloat, and NO heavy
+ *             openPoints=0 contract ceremony.
+ *             (NOTE: TEHarness Fleet Standard is owned strictly inside TEHarness — NEVER modify the
+ *             canonical external Fleet V4 repository.)
+ *   - extra:  Efficient-Fast — Strengthened economical f(x) Contract-First (executionStyle='fx-economical',
+ *             fxSelectionProfile='economical', allowOpenPoints=false): strict openPoints=0 contract review +
+ *             economical f(x) model selection enabling weaker/cheaper/local agents reliably at 65% M + Quota Saver,
+ *             with Doctor oversight.
+ *   - max:    Max-Ship — Full frenzy + lightened f(x) (executionStyle='fx-frenzy-light',
+ *             fxSelectionProfile='speed-first', allowOpenPoints=true): full live hardware headroom M across all
+ *             eligible connected devices, speed-first stronger-tier f(x) model selection, and 1-shot submit keeping
+ *             hard safety/scope/tests checks without blocking on minor openPoints warnings, with Doctor oversight.
+ *   - twin:   Twin — Standard V4-direct sizing, plus a hidden twin lead per lead that works on each operator request
  *             alongside it (read-only) and checks the finished answer (server/lib/fleet-twin.mjs).
  *
  * All three Fleet modes default to dynamic f(x) sizing (no static ceiling). Users may optionally
@@ -29,6 +37,9 @@ export const PARALLELISM_LEVELS = Object.freeze([
   'max',
   'twin',
 ]);
+
+export const DEFAULT_PARALLELISM = 'native';
+export const FLEET_STANDARD_BRAND = 'TEHarness Fleet Standard';
 
 export const PARALLELISM_LABELS = Object.freeze({
   off: 'Off',
@@ -134,7 +145,7 @@ export function normalizeParallelism(value, legacySpeed = null) {
   if (typeof legacySpeed === 'string' && Object.prototype.hasOwnProperty.call(FROM_LEGACY_SPEED, legacySpeed)) {
     return FROM_LEGACY_SPEED[legacySpeed];
   }
-  return 'normal';
+  return DEFAULT_PARALLELISM;
 }
 
 /** The old "speed" value for clients built before Fleet/Parallelism. */
@@ -246,7 +257,7 @@ export function parallelismLevels(usableSubscriptions = 1, customLimits = null) 
   };
 }
 
-/** Restore one hub setting from a legacy session, or use Standard ('normal') for a fresh hub. */
+/** Restore one hub setting from a legacy session, or use Native ('native') for a fresh hub. */
 export function fleetPolicy(state, { migrate = true } = {}) {
   const legacyLead = migrate && !state.fleetMode ? state.leads?.find(lead => lead.id === state.activeLeadId) : null;
   const mode = normalizeParallelism(state.fleetMode ?? legacyLead?.parallelism, legacyLead?.speed);
@@ -257,11 +268,14 @@ export function fleetPolicy(state, { migrate = true } = {}) {
 
 const MODE_PERMISSIVENESS = Object.freeze({ off: 0, native: 1, normal: 2, twin: 2, extra: 3, max: 4 });
 
+import { isTwinProviderAllowed } from './fleet-twin.mjs';
+
 /**
  * Resolve the effective Fleet policy for a single lead.
  * Each lead owns its own persisted Fleet mode (`lead.parallelism`) and optional per-lead cap
  * (`lead.fleetCustomLimit`). A lead that has not been explicitly pinned per-lead (`!lead.fleetModePinned`)
  * inherits the hub default (`state.fleetMode` / `state.fleetCustomLimit`).
+ * TECI is never allowed to run in Twin mode; any inherited or legacy `'twin'` mode on a TECI lead clamps to `'normal'`.
  */
 export function leadFleetPolicy(lead, state = {}, { migrate = true } = {}) {
   const defaultPol = fleetPolicy(state || {}, { migrate });
@@ -274,9 +288,10 @@ export function leadFleetPolicy(lead, state = {}, { migrate = true } = {}) {
       || (lead.fleetModePinned === undefined && !state?.fleetMode && hasLeadValue)
     ),
   );
-  const mode = useLeadOwn && hasLeadValue
+  const rawMode = useLeadOwn && hasLeadValue
     ? normalizeParallelism(lead.parallelism, lead.speed)
     : defaultPol.mode;
+  const mode = rawMode === 'twin' && lead && !isTwinProviderAllowed(lead) ? 'normal' : rawMode;
   const rawCustom = useLeadOwn ? lead.fleetCustomLimit : defaultPol.customLimit;
   const customLimit = isFleetMode(mode) && Number.isSafeInteger(rawCustom) && rawCustom > 0
     ? rawCustom : null;
@@ -332,7 +347,7 @@ export function effectiveHubFleetPolicy(state = {}, { migrate = true } = {}) {
  * Named modes/aliases reset any custom `<N>f` cap; `<N>f` preserves the current Fleet mode's f(x) tuning
  * (or defaults to `'normal'` / Standard when coming from Off or Native).
  */
-export function parseFleetSelection(value, currentMode = 'normal') {
+export function parseFleetSelection(value, currentMode = DEFAULT_PARALLELISM) {
   const input = typeof value === 'string' ? value.trim().toLowerCase() : '';
   const aliased = resolveParallelismAlias(input);
   if (aliased) return { fleetMode: aliased, fleetCustomLimit: null };
@@ -445,6 +460,9 @@ export function fxSignalForFleet(level, {
   if (norm === 'off') {
     return Object.freeze({
       fleetLevel: 'off',
+      executionStyle: 'single',
+      fxSelectionProfile: 'none',
+      allowOpenPoints: true,
       fleetEnabled: false,
       hooksEnabled: false,
       nativeSubagentsAllowed: false,
@@ -460,6 +478,9 @@ export function fxSignalForFleet(level, {
   if (norm === 'native') {
     return Object.freeze({
       fleetLevel: 'native',
+      executionStyle: 'native-subagents',
+      fxSelectionProfile: 'none',
+      allowOpenPoints: true,
       fleetEnabled: false,
       hooksEnabled: false,
       nativeSubagentsAllowed: true,
@@ -480,6 +501,19 @@ export function fxSignalForFleet(level, {
     : norm === 'max'
       ? 'ultrafast'
       : 'auto';
+  const executionStyle = norm === 'extra'
+    ? 'fx-economical'
+    : norm === 'max'
+      ? 'fx-frenzy-light'
+      : 'v4-direct';
+  const fxSelectionProfile = norm === 'extra'
+    ? 'economical'
+    : norm === 'max'
+      ? 'speed-first'
+      : 'direct';
+  const isContractFirstTier = norm === 'extra' || norm === 'max';
+  const fleetBrand = (norm === 'normal' || norm === 'twin') ? FLEET_STANDARD_BRAND : null;
+  const allowOpenPoints = norm !== 'extra';
   const effNorm = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
   let effortChoice;
   if (STANDARD_FLEET_EFFORTS.has(effNorm)) {
@@ -491,6 +525,11 @@ export function fxSignalForFleet(level, {
 
   return Object.freeze({
     fleetLevel: norm,
+    fleetBrand,
+    isContractFirstTier,
+    executionStyle,
+    fxSelectionProfile,
+    allowOpenPoints,
     fleetEnabled: true,
     hooksEnabled: true,
     nativeSubagentsAllowed: true,
@@ -504,12 +543,14 @@ export function fxSignalForFleet(level, {
   });
 }
 
-// The built-in subagents of each lead CLI, as the lead's own tool names them.
+// The built-in subagents of each lead CLI / API harness, as the lead's own tool names them.
 const NATIVE_SUBAGENTS = Object.freeze({
   claude: 'your Agent tool (Claude Code subagents; start independent subagents in the same message so they run at the same time)',
   codex: 'your built-in multi-agent tools (Codex subagents)',
   grok: 'your built-in subagents (Grok)',
   antigravity: 'your built-in invoke_subagent tool (Antigravity subagents)',
+  custom: 'your built-in spawn_subagent tool (start up to 4 independent subagents in the same message so they run in parallel)',
+  ollama: 'your built-in spawn_subagent tool (start up to 4 independent subagents in the same message so they run in parallel)',
 });
 
 /** Lead-prompt guidance when Fleet is Off: strictly no subagents, workers, or Fleet contracts. */
@@ -528,9 +569,10 @@ export function nativeParallelGuidance(provider) {
 }
 
 /**
- * Lead-prompt guidance for the 3 f(x)-tuned Fleet modes (Standard, Efficient-Fast, Max-Ship).
- * Delivers the single-lead-to-Fleet checked-contract workflow (without proprietary closed-core
- * functions, WITH deterministic hooks) and signals f(x) with the mode, widthMode, and optional cap.
+ * Lead-prompt guidance when Fleet is ON (Standard, Efficient-Fast, Twin, Max-Ship).
+ * When Fleet MCP is attached, keeps leads strictly focused on contract authoring & immediate
+ * delivery (check Knowledge if needed -> write contract -> review openPoints=0 -> submit -> stop),
+ * hiding Fleet internals and leaving runtime execution/recovery to automated Doctor oversight.
  */
 export function fleetWorkflowGuidance({
   level = 'normal',
@@ -545,47 +587,69 @@ export function fleetWorkflowGuidance({
 } = {}) {
   const norm = normalizeParallelism(level);
   const label = PARALLELISM_LABELS[norm] || 'Standard';
+  const effectiveTeciN = teciApiEnabled && Number.isSafeInteger(teciNodes) && teciNodes > 0 ? teciNodes : 0;
+
+  let quotaSaverNote = '';
+  if (activationPreset === 'saver' && effectiveTeciN > 0) {
+    quotaSaverNote = `Quota Saver + TECI Contract Splitting (global max ${effectiveTeciN}n concurrent TECI nodes): include \`pack-quota-saver-split\` in \`compose\` or split fine-grained read/inspect/digest/verify sub-tasks in \`fleet_graph_submit\` so checkable subtasks route cleanly while frontier handles synthesis/edits.`;
+  } else if (activationPreset === 'saver' && effectiveTeciN === 0) {
+    quotaSaverNote = 'Quota Saver is selected, but TECI API is OFF (0n global TECI nodes).';
+  }
+
+  // 3-Tier Fleet Workflow Guidance:
+  //   - TEHarness Fleet Standard ('normal') & Twin ('twin'): TEHarness's native stripped/integrated
+  //     direct parallel workers (`teharness worker start` or `spawn_subagent`), auto-continuation,
+  //     basic scope/checks, predictable model/effort, NO standalone Fleet hub / openPoints=0 ceremony.
+  //     (Owned inside TEHarness — NEVER modify canonical external Fleet V4 repo.)
+  //   - Efficient-Fast ('extra', MCP attached): Strengthened economical f(x) Contract-First — strict
+  //     openPoints=0 contract review + economical f(x) model selection enabling weaker/cheaper/local
+  //     agents reliably, Doctor oversees execution.
+  //   - Max-Ship ('max', MCP attached): Full frenzy + lightened f(x) Contract-First — full hardware
+  //     headroom across all devices, speed-first stronger-tier f(x) model selection, 1-shot submit
+  //     keeping hard safety/scope/tests checks without blocking on minor openPoints warnings, Doctor oversees.
+  if (fleetMcpEnabled && (norm === 'extra' || norm === 'max')) {
+    if (norm === 'max') {
+      const frenzyRole = 'Contract-First Mode (Fleet is ON) — Max-Ship Lightened f(x): treat this turn as high-speed contract delivery — do NOT implement files manually or inspect/debug execution infrastructure. '
+        + '1) Orient lightly ONLY if needed (check Knowledge or the minimum files required to ground exact paths, rules, and acceptance checks). '
+        + '2) Immediately author concise, self-contained contract(s) with explicit `scope: {"mode":"folder","access":"read-write","folder":"...","prompt":"..."}`, exact facts/constraints, and hard safety/scope/test completion checks (`compose`: `pack-base-safety`, `scope-only` or `non-git-scope-only`, `no-secrets`, `tests-pass`). '
+        + '3) Submit directly in one shot via `fleet_contract_submit` or `fleet_graph_submit` (speed-first stronger-tier f(x) selection is active; hard safety/scope/test gates stay enforced without stalling on extra minor openPoints wording loops). '
+        + '4) Stop right after submission: report the submitted contract ID(s) concisely and end your turn — automated Doctor oversight handles execution, retries, and any runtime issues, and results are delivered back to you automatically.';
+      const splitHint = 'Fleet is Max-Ship (frenzy mode): split and submit every independently deliverable contract or graph part immediately; do not hold contracts back, ration them, or ask before submitting.';
+      return [frenzyRole, splitHint, quotaSaverNote].filter(Boolean).join(' ');
+    }
+    const economicalRole = 'Contract-First Mode (Fleet is ON) — Efficient-Fast Economical f(x): treat this turn strictly as a contract-authoring specification task — do NOT implement, edit files, run work directly, or inspect/debug execution infrastructure. '
+      + '1) Orient lightly ONLY if needed (check Knowledge or the minimum files required to ground exact paths, rules, and acceptance checks). '
+      + '2) Immediately author a self-contained contract with explicit `scope: {"mode":"folder","access":"read-write","folder":"...","prompt":"..."}`, exact facts/constraints, and concrete completion checks (`compose`: `pack-base-safety`, `scope-only` or `non-git-scope-only`, `no-secrets`, `tests-pass`; use `fleet_contract_options` with `detail:false` only if you need schema choices) so economical f(x) selection can run weaker/cheaper/local agents reliably. '
+      + '3) Run `fleet_contract_review` until `openPoints=0`, then immediately finalize delivery via `fleet_contract_submit` or `fleet_graph_submit`. '
+      + '4) Stop right after submission: report the submitted contract ID(s) concisely and end your turn — automated Doctor oversight handles execution, retries, and any runtime issues, and results are delivered back to you automatically.';
+    const splitHint = 'Fleet is Efficient-Fast: split clean, non-overlapping parallel contracts or graph parts and submit them immediately, avoiding redundant work.';
+    return [economicalRole, splitHint, quotaSaverNote].filter(Boolean).join(' ');
+  }
+
+  // Standard ('normal'), Twin ('twin'), or non-MCP fallback (MicroVM containment / direct-worker mode):
   const devices = Math.max(1, Math.floor(Number(computerCount) || 1));
   const devicePhrase = devices > 1 ? `across ${devices} connected computers` : 'on this computer (and any connected computers)';
   const capPhrase = Number.isSafeInteger(maxAgents)
     ? `hard hub-wide cap ${maxAgents} concurrent agents`
     : 'f(x)-managed from live hardware headroom';
-
   let modeSummary;
   if (norm === 'max') {
-    modeSummary = `Fleet is ${label} (frenzy mode · ${capPhrase}, f(x) signal: widthMode=${widthMode}): maximize safe parallel decomposition, verification, and wide fan-out ${devicePhrase} using full live CPU/RAM headroom across all eligible worker devices (note: burns usage quickly).`;
+    modeSummary = `Fleet is ${label} (frenzy mode · ${capPhrase}, f(x) signal: widthMode=${widthMode}): maximize safe parallel decomposition, verification, and wide fan-out ${devicePhrase}.`;
   } else if (norm === 'extra') {
-    modeSummary = `Fleet is ${label} (high-throughput parallel mode · ${capPhrase}, f(x) signal: widthMode=${widthMode}): push noticeably faster with clean, non-overlapping parallel contracts/graphs spread ${devicePhrase}, avoiding redundant or speculative work.`;
+    modeSummary = `Fleet is ${label} (high-throughput parallel mode · ${capPhrase}, f(x) signal: widthMode=${widthMode}): decompose clean non-overlapping parallel work ${devicePhrase}.`;
   } else if (norm === 'twin') {
-    modeSummary = `Fleet is ${label} (Standard f(x) sizing plus a twin · ${capPhrase}, f(x) signal: widthMode=${widthMode}): every operator request also goes to a twin lead with the same model, which works on it alongside the lead in read-only mode and then checks the lead's finished answer. When the twin reports problems, the lead checks each one itself and fixes the ones that hold. Size the team with f(x) as in Standard ${devicePhrase}.`;
+    modeSummary = `Fleet is ${label} (${FLEET_STANDARD_BRAND} direct parallel workers plus a twin · ${capPhrase}): every operator request also goes to a twin lead with the same model, which works on it alongside the lead in read-only mode and then checks the lead's finished answer.`;
   } else {
-    modeSummary = `Fleet is ${label} (standard auto workflow · ${capPhrase}, f(x) signal: widthMode=${widthMode}): size the team with f(x) to match the task, live capacity and available model usage. Do small or sequential tasks directly and use checked Fleet contracts for independent work that benefits from parallel execution ${devicePhrase}.`;
+    modeSummary = `Fleet is ${label} (${FLEET_STANDARD_BRAND} — native direct parallel workers · ${capPhrase}): explicitly spawn direct parallel workers with clear task scope, basic completion checks, predictable model/effort, and auto-continuation ${devicePhrase} — no standalone Fleet hub or heavy openPoints=0 contract ceremony required.`;
   }
-
-  // Max-Ship is the "fill Fleet with contracts" workflow standalone Fleet hubs ran for days: Fleet
-  // holds a submit refused only for width as waiting_capacity and admits the queue oldest first as
-  // capacity frees (vendor/fleet/runtime/src/lib/fleet-v5-contracts.js admitWaiting).
-  const sizingNote = norm === 'max' && !fleetMcpEnabled
+  const sizingNote = norm === 'max'
     ? 'Max-Ship: delegate every independently deliverable part now, as many as the work has. Do not hold work back, ration it, or ask before delegating; keep only genuinely sequential steps together and give each delegated task its facts, scope and completion checks.'
-    : norm === 'max'
-    ? 'Max-Ship queues work: submit every independently deliverable contract or graph part now, as many as the work has; Fleet admits them as live capacity frees across eligible computers and holds width-limited contracts as waiting_capacity (check the submit disposition: queued contracts are accepted, while budget or determinacy checks can still refuse). Do not hold contracts back, ration them, or ask before delegating. Keep only genuinely sequential steps together, and write each contract self-contained with its facts, scope and completion checks so its worker need not ask.'
-    : 'You are not required to use up to the max — keep sequential work together and split only independently deliverable parts; the mode tunes f(x) width, placement, and Fleet V6 admission.';
-  const restartNote = norm === 'max' && fleetMcpEnabled
-    ? 'Prefer Fleet contracts and graphs for delegated work: they queue and keep running across TEHarness restarts, while a TEHarness restart interrupts `teharness worker` runs.'
+    : 'You are not required to use up to the max — keep sequential work together and split only independently deliverable parts.';
+  const workflowNote = (norm === 'normal' || norm === 'twin')
+    ? 'Direct parallel workflow: launch independent workers directly (`teharness worker start` or `spawn_subagent` for local models), track status/results cleanly, and verify every worker result before reporting done.'
+    : 'Single-lead workflow: decompose independent work cleanly with explicit completion checks and verify every worker result before reporting done.';
+  const hooksNote = hooksActive && (norm === 'extra' || norm === 'max')
+    ? 'Deterministic Fleet hooks are active (`PreToolUse` contract-preflight checks submits/amends/graphs before execution; compaction hook preserves this workflow context).'
     : '';
-  const workflowNote = fleetMcpEnabled
-    ? 'Single-lead-to-Fleet workflow: use `fleet_contract_options` (detail:false) when needed, author checked contracts with explicit `scope: {"mode":"folder","access":"read-write","folder":"...","prompt":"..."}` and built-in `compose` packs/checks (`pack-base-safety`, `scope-only` or `non-git-scope-only`, `no-secrets`, `tests-pass`), pass `fleet_contract_review` with openPoints=0 before `fleet_contract_submit` or `fleet_graph_submit`, then verify every check and artifact via `fleet_contract_inspect` before reporting done.'
-    : 'Single-lead-to-Fleet workflow: decompose independent work cleanly with explicit completion checks and verify every worker result before reporting done.';
-  const effectiveTeciN = teciApiEnabled && Number.isSafeInteger(teciNodes) && teciNodes > 0 ? teciNodes : 0;
-  let quotaSaverNote = '';
-  if (activationPreset === 'saver' && effectiveTeciN > 0) {
-    quotaSaverNote = `Quota Saver + TECI Contract Splitting (global max ${effectiveTeciN}n concurrent TECI nodes; TECI only, never caps frontier Fleet workers): decompose multi-step jobs into fine-grained task snippets (include \`pack-quota-saver-split\` in \`compose\` or separate read/verify nodes in \`fleet_graph_submit\`) so eligible sub-tasks — workspace localization, symbol/syntax code inspection, config linting, diff & test-log digestion, output verification/repair, and exact eval — route to TECI across up to ${effectiveTeciN}n parallel TECI nodes ($0 free via \`teci_*\` MCP tools, \`teharness worker start --teci-api\`, or Fleet split execution), reserving frontier models strictly for architecture, complex multi-file synthesis, and high-stakes/external side-effect steps with automatic fail-closed fallback to frontier if TECI abstains or fails checks.`;
-  } else if (activationPreset === 'saver' && effectiveTeciN === 0) {
-    quotaSaverNote = 'Quota Saver is selected, but TECI API is OFF (0n global TECI nodes — 0 TECI nodes admitted; frontier Fleet workers remain uncapped by n).';
-  }
-  const hooksNote = hooksActive
-    ? 'Deterministic Fleet hooks are active (`PreToolUse` contract-preflight checks submits/amends/graphs before execution; compaction hook preserves this Fleet workflow context).'
-    : '';
-
-  return [modeSummary, sizingNote, restartNote, workflowNote, quotaSaverNote, hooksNote].filter(Boolean).join(' ');
+  return [modeSummary, sizingNote, workflowNote, quotaSaverNote, hooksNote].filter(Boolean).join(' ');
 }
