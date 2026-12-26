@@ -202,7 +202,7 @@ function offeredChoices(room) {
  * from a lead turn the engine started with no request behind it: what such a turn wrote is not read at all, so a
  * lead can never set a depth by hand. With neither, a written standard value is honoured (a job another computer
  * sent, or a direct caller), a non-standard label keeps its existing meaning, and a job with nothing written is
- * auto inside TESI (`automatic`) and unchanged outside it. `sizing` carries an earlier sizing of the same job (a
+ * auto inside TEHarness (`automatic`) and unchanged outside it. `sizing` carries an earlier sizing of the same job (a
  * resubmit after waiting for room, or a step up) so a job is never sized down.
  */
 function resolveJobEffort({ written, stamped = null, leadTurn = false, automatic = false, facts = null, sizing = null } = {}) {

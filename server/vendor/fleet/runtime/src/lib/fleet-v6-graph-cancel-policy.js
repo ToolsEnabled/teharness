@@ -15,11 +15,11 @@
 // Fleet asks the native service to cancel it, or waits while a cancellation it
 // already asked for is still in progress.
 //
-// Before this policy (2026-12-02, owner TESI conversation), a cancelled graph
+// Before this policy (2026-12-02, owner TEHarness conversation), a cancelled graph
 // whose parts had already completed natively without passing their guards
 // mapped those parts to `unknown` on every inspection, and a part whose submit
 // outcome was unknown stayed `unknown` forever, so the graph never left
-// `cancellation-unknown` and TESI kept telling the owner it was checking work
+// `cancellation-unknown` and TEHarness kept telling the owner it was checking work
 // that no agent was doing.
 
 // Native contract states in which no further work happens without a new native

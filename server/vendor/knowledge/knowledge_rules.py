@@ -412,7 +412,7 @@ def first_run_card():
         "single-call state + newest entries; default view=\"current\" gives every active owner rule, state note and newest "
         "entries; view=\"document\" is everything). For a specific current question use project_search then project_entry. "
         "scope_packet supplies every applicable owner rule.\n"
-        "2. Declare your active briefs with knowledge_scope. TESI puts their rules, inherited parent rules "
+        "2. Declare your active briefs with knowledge_scope. TEHarness puts their rules, inherited parent rules "
         "and entries in your prompt. Workers receive their task's rules verbatim from their lead.\n"
         "3. Before storage, credential, publishing, payment, laptop or account-routing actions, call "
         "action_query with the intended action. A hold means change the action.\n"

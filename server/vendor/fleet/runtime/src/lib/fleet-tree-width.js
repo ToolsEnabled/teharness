@@ -39,7 +39,7 @@
 // bounds the width, so only the cap and headroom decide.
 //
 // The whole computer (computerCapacity below, EFFORT-SPEC 3.2). The tree width above counts one job tree. What the
-// computer can carry now, M, counts every agent of every conversation and every TESI on it:
+// computer can carry now, M, counts every agent of every conversation and every TEHarness on it:
 //
 //   memory    = running + floor((free memory - memory reserve) / worker memory)
 //   processor = running + floor((processors - processor reserve - busy processors) / worker processor)
@@ -561,7 +561,7 @@ function capacityCeilingFrom(env = {}) {
 }
 
 /**
- * M: how many agents this computer can carry now. `running` is every agent of every conversation and every TESI
+ * M: how many agents this computer can carry now. `running` is every agent of every conversation and every TEHarness
  * on it; `recent` is how many of those were admitted in the last 90 seconds and are charged at the formula's cost
  * because their memory and load are not in the readings yet. Never below 1, and never below `running` while that
  * is within the ceiling: a measurement never takes away work in progress, it only delays new agents. Processor,
@@ -687,7 +687,7 @@ function connectedComputerCapacity(peer, { costs = costsFrom(), ceiling = CAPACI
 }
 
 /**
- * Aggregate workspace M and idle room across the local TESI computer (when included) and any reachable,
+ * Aggregate workspace M and idle room across the local TEHarness computer (when included) and any reachable,
  * deduplicated connected computers attached to the workspace.
  */
 function workspaceComputerCapacity({ local = null, includeLocal = true, localComputerId = null, peers = [],

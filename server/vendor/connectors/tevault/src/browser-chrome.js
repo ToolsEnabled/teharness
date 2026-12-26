@@ -2,7 +2,7 @@ import { runDomProvisionFlow } from './provision.js';
 import { CARD_FILL_SCRIPT } from './card-page.js';
 // Chrome/Chromium/Edge fallback driver over loopback CDP (zero dependencies;
 // uses Node 22+ built-in WebSocket). Used automatically when Firefox is absent
-// (such as TESI customer VMs shipping /opt/tesi/chrome/chrome) or when
+// (such as TEHarness customer VMs shipping a bundled Chromium binary) or when
 // TEAA_VAULT_DRIVER=chrome. Never attaches to the person's everyday browser:
 // always spawns a dedicated vault-owned ephemeral profile on 127.0.0.1.
 import fs from 'node:fs/promises';
@@ -222,7 +222,7 @@ function validateLoopbackCdpDoc(doc, filePath) {
 // Strictly respects env.HOME when set so isolated tests never touch owner desktop state.
 export function readInlineBrowserCdpFile(env = process.env, { explicitFile = null } = {}) {
   // Owner direction 2026-11-28: TEVault uses its own hidden Firefox/Chrome (shown through TigerVNC only for a
-  // person-required step). It never takes over the TESI desktop browser unless a caller asks for it explicitly
+  // person-required step). It never takes over the TEHarness desktop browser unless a caller asks for it explicitly
   // (cdpFile, TESI_INLINE_BROWSER_CDP_FILE and the like) or sets TESI_INLINE_CDP_AUTODISCOVERY=1.
   const autodiscover = env?.TESI_INLINE_CDP_AUTODISCOVERY === '1'
     && env?.TESI_DISABLE_INLINE_CDP_AUTODISCOVERY !== '1' && env?.TEVAULT_HEADLESS_ONLY !== '1';

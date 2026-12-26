@@ -286,7 +286,7 @@ function resetScopes() { scopes.clear(); safetySlices.clear(); loader = null; }
  * at all (a lead on another computer, a direct caller; whatever effort it wrote) follows the hub's own saved Fleet
  * mode, which only the hosting application writes (`<stateRoot>.budget/hub-budget-policy.json`). A request stamped
  * with any other level, or by an engine that stamps no level (a requestId with no fleetLevel), is not Max-Ship.
- * TESI's engine stamps no level and writes no hub policy, so a customer computer is never Max-Ship by this test.
+ * TEHarness's engine stamps no level and writes no hub policy, so a customer computer is never Max-Ship by this test.
  * `hubMode` may be a function; it is then read only for a job with no request stamp.
  */
 function isMaxShip(scope, hubMode = null) {

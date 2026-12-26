@@ -188,7 +188,7 @@ export async function runEnsureAuth({
       } else if (args.sso_site) {
         steps.push('preflight:sso_bootstrap');
       } else if (canPersonCapture) {
-        // 2) Person capture: an empty window on this TESI desktop; the person signs in there.
+        // 2) Person capture: an empty window on this TEHarness desktop; the person signs in there.
         personCapture = true;
         if (!steps.includes('preflight:no_record')) steps.push('preflight:no_record');
         steps.push('person_capture:window');

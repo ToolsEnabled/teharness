@@ -194,7 +194,7 @@ def restrict_folders(scope):
             for root in scope[key]:
                 # Walk from a retained / descriptor, refusing every symlink.
                 # realpath-then-open alone permits a folder-swap escape.
-                fd = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+                fd = os.open("/", os.O_PATH | getattr(os, 'O_DIRECTORY', 0) | os.O_CLOEXEC)
                 try:
                     for component in root.split("/"):
                         if not component:

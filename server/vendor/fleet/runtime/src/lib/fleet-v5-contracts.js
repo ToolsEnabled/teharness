@@ -355,7 +355,7 @@ function mapPolicyObservationStorage(record, direction) {
 // every one proven by a genuine shipped build, none damaged). Such a
 // legacy row is accepted when its key is the former key of the same stored
 // inputs under one of LEGACY_PROOF_BUILDS, the analysis digests of the Fleet
-// builds TESI shipped while that form was written (each release tree's lib
+// builds TEHarness shipped while that form was written (each release tree's lib
 // directory under Node v22.23.4). It is then re-keyed in the current form with
 // that build as its provenance. A legacy row that matches none of them is a
 // cache miss, as any other, and the full re-derivation runs.
@@ -985,7 +985,7 @@ function cleanupLifecycleView(workers, nodeId) {
   return { status, source: 'Fleet worker snapshot', workerState: state, turn,
     remainingProcesses: null, remainingTokens: null };
 }
-// Lead-readable contract records carry no account identity (owner rule: TESI
+// Lead-readable contract records carry no account identity (owner rule: TEHarness
 // receives only models and availability). Fleet's native account-read and the
 // private account service keep the identity; records keep provider, model,
 // worker state and usage windows only.
@@ -4057,7 +4057,7 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     if ((patch.productEffort !== undefined || patch.userEffort !== undefined) && effortOriginFor(caller)) {
       const { productEffort: _level, userEffort: _alias, ...rest } = patch;
       if (!Object.values(rest).some(value => value !== undefined))
-        error('FLEET_V6_EFFORT_UPDATE_REFUSED', 'TESI sets the effort of a job from its request by itself; an amendment from a lead turn cannot change it. Amend the objective, scope, rules, inputs, outputs, checks or requirements instead.');
+        error('FLEET_V6_EFFORT_UPDATE_REFUSED', 'TEHarness sets the effort of a job from its request by itself; an amendment from a lead turn cannot change it. Amend the objective, scope, rules, inputs, outputs, checks or requirements instead.');
       patch = rest;
     }
     const patchKeys = ['productEffort', 'userEffort', 'objective', 'scope', 'rules', 'requirements', 'inputs', 'outputs', 'checks', 'persistChecks', 'definitionOfDone', 'ownerDecisionClasses'];

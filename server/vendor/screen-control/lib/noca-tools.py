@@ -6,12 +6,17 @@ import tempfile
 import uuid
 
 sys.path.insert(0, sys.prefix)
-from PIL import Image
-from computer_controller.contracts.scalars import MouseButton
-from computer_controller.contracts.scheduler import PhysicalInputAcquire
-from computer_controller.core.physical_input import physical_input_authority, resolve_desktop_resource_key
-from computer_controller.platforms.linux.x11 import X11VisualNative
-from computer_controller.services import input_controller as noca
+try:
+    from PIL import Image
+    from computer_controller.contracts.scalars import MouseButton
+    from computer_controller.contracts.scheduler import PhysicalInputAcquire
+    from computer_controller.core.physical_input import physical_input_authority, resolve_desktop_resource_key
+    from computer_controller.platforms.linux.x11 import X11VisualNative
+    from computer_controller.services import input_controller as noca
+except ImportError:
+    Image = MouseButton = PhysicalInputAcquire = None
+    physical_input_authority = resolve_desktop_resource_key = None
+    X11VisualNative = noca = None
 
 
 def screenshot(maxSide=1280):

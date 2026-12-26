@@ -5,7 +5,10 @@ Same-user processes can read or alter these files; this is not tamper-proof.
 Kernel flock serializes Fleet clients and descriptors reject links/unsafe modes.
 Only closed codes cross stdout on failure, never paths or record contents.
 """
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import json
 import os
 import secrets
@@ -45,10 +48,10 @@ class Store:
         if (not isinstance(root, str) or not root.startswith('/') or root == '/'
                 or os.path.normpath(root) != root or len(root) > 4096):
             refuse()
-        self.chain.append((os.open('/', os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW), '', None))
+        self.chain.append((os.open('/', os.O_PATH | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW), '', None))
         self.chain[0] = (self.chain[0][0], '', identity(os.fstat(self.chain[0][0])))
         for name in root.strip('/').split('/'):
-            descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.chain[-1][0])
+            descriptor = os.open(name, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW, dir_fd=self.chain[-1][0])
             info = os.fstat(descriptor)
             self.chain.append((descriptor, name, identity(info)))
             sticky_root = info.st_uid == 0 and info.st_mode & stat.S_ISVTX
@@ -58,7 +61,7 @@ class Store:
         if os.listxattr(self.chain[-1][0]):
             refuse()
         try:
-            descriptor = os.open('audit-keys', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.chain[-1][0])
+            descriptor = os.open('audit-keys', os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW, dir_fd=self.chain[-1][0])
         except FileNotFoundError:
             if not create:
                 return
@@ -66,7 +69,7 @@ class Store:
                 os.mkdir('audit-keys', 0o700, dir_fd=self.chain[-1][0])
             except FileExistsError:
                 pass
-            descriptor = os.open('audit-keys', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.chain[-1][0])
+            descriptor = os.open('audit-keys', os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW, dir_fd=self.chain[-1][0])
             os.fsync(self.chain[-1][0])
         self.chain.append((descriptor, 'audit-keys', identity(os.fstat(descriptor))))
         self.fd = descriptor

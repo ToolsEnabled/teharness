@@ -265,7 +265,7 @@ function createRegistry({ file, journal, backlog = LATE_ATTACH_BACKLOG, now = no
   // command is `call`) attaches for one request batch and exits, normally
   // under a fresh per-call name (fleet-lead-call.js default call-<pid>-<hex>,
   // or a caller's random name). Persisting each one kept a durable row per
-  // call forever: the TESI owner hub reached 1.47M rows, 98% of them one-shot
+  // call forever: the TEHarness owner hub reached 1.47M rows, 98% of them one-shot
   // names, growing by 1.5-3 rows/s with two write transactions per call.
   // Such an attachment is held here, in memory, only while it is attached.
   // It is promoted to a durable row the moment it is delivered journal

@@ -2,7 +2,7 @@
 'use strict';
 
 // Parameterized Fleet contract & V6 graph workflow generators.
-// Covers the 5 core archetypes observed across 87.6% of Live TESI contracts
+// Covers the 5 core archetypes observed across 87.6% of Live TEHarness contracts
 // (and 98% of research/desktop contracts), outputting preflight-ready,
 // openPoints=0 contracts and DAGs with composable rule packs and built-in checks.
 //
@@ -55,7 +55,7 @@ function makeTaskAtom(id, text, done, checks, intentions = []) {
 }
 
 /**
- * 1. audit-reconcile (57.2% of Live TESI contracts, 91.0% of research contracts)
+ * 1. audit-reconcile (57.2% of Live TEHarness contracts, 91.0% of research contracts)
  */
 function buildAuditReconcile(params = {}) {
   const folder = reqStr(params, 'folder');
@@ -122,7 +122,7 @@ function buildAuditReconcile(params = {}) {
 }
 
 /**
- * 2. bugfix-regression (12.0% of Live TESI contracts)
+ * 2. bugfix-regression (12.0% of Live TEHarness contracts)
  */
 function buildBugfixRegression(params = {}) {
   const folder = reqStr(params, 'folder');
@@ -189,7 +189,7 @@ function buildBugfixRegression(params = {}) {
 }
 
 /**
- * 3. guarded-release (12.2% of Live TESI contracts)
+ * 3. guarded-release (12.2% of Live TEHarness contracts)
  */
 function buildGuardedRelease(params = {}) {
   const folder = reqStr(params, 'folder');
@@ -255,7 +255,7 @@ function buildGuardedRelease(params = {}) {
 }
 
 /**
- * 4. web-feature (5.7% of Live TESI contracts)
+ * 4. web-feature (5.7% of Live TEHarness contracts)
  */
 function buildWebFeature(params = {}) {
   const folder = reqStr(params, 'folder');
@@ -288,7 +288,7 @@ function buildWebFeature(params = {}) {
 }
 
 /**
- * 5. research-experiment (3.3% of Live TESI contracts; core research/benchmark/Lean lanes)
+ * 5. research-experiment (3.3% of Live TEHarness contracts; core research/benchmark/Lean lanes)
  */
 function buildResearchExperiment(params = {}) {
   const folder = reqStr(params, 'folder');

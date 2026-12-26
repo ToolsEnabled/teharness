@@ -419,7 +419,7 @@ def compact_ids(ids):
 
 REORGANIZE_OPS = ('create','merge','split','move','archive','restore','link','age_out')
 
-# Brief tree (TESI): a child brief inherits every owner rule of its parent briefs, so work scoped to
+# Brief tree (TEHarness): a child brief inherits every owner rule of its parent briefs, so work scoped to
 # migration-desktop gets the migration rules and the desktop rules and nothing else. Parent links live in
 # TREE.json beside INDEX.md; older servers ignore the file, so every build still reads these repositories.
 TREE_FILE = 'TREE.json'
@@ -799,7 +799,7 @@ def budget_facts(size):
 
 
 # project_brief views. "current" is what a reader needs first and can finish: every owner rule in force, the state
-# note, the newest entries in full up to ENTRY_WINDOW_BYTES (the same bound TESI uses for a scoped prompt), what was
+# note, the newest entries in full up to ENTRY_WINDOW_BYTES (the same bound TEHarness uses for a scoped prompt), what was
 # left out by id, and an index of the global notes. "orient" is a single-call orientation packet (state note, verbatim
 # scoped rules + global rule digest, newest entries, tree & section offsets, optionally across several slugs via `also`).
 # "document" is the whole stored document, oldest first.
@@ -1476,7 +1476,7 @@ def render_pending(pending, total):
 
 def render_scope_packet(packet):
     """Deterministic prompt text for a scope packet."""
-    parts = [f'KNOWLEDGE SCOPE {" > ".join(packet["path"])} (revision {packet["revision"][:12]}). TESI put this here; it is the '
+    parts = [f'KNOWLEDGE SCOPE {" > ".join(packet["path"])} (revision {packet["revision"][:12]}). TEHarness put this here; it is the '
              'context this work must follow.', render_rules(packet['rules'], packet['untypedGlobalEntries']),
              render_leaf(packet['leaf'], packet['children']), render_pending(packet['pendingReview'], packet['pendingReviewTotal'])]
     if packet.get('treeError'):
@@ -1489,7 +1489,7 @@ class Knowledge:
         self.config = config
         if check_guard:
             guard(config.interior)
-        # The lead this server was launched for (TESI passes --actor). Its writes are attributed to it and wait for
+        # The lead this server was launched for (TEHarness passes --actor). Its writes are attributed to it and wait for
         # another lead's review; without an actor (an owner session) writes are recorded as reviewed, as before.
         self.actor = None
         self.conversation = None
@@ -3991,7 +3991,7 @@ class Knowledge:
         return self._transact(attempt, 'Reread the briefs before retrying: a reorganization that already landed is visible there '
                                        '(a retry would be refused, never applied twice)')
 
-    # ---- Guardian review, lead records and the scope packet (TESI) ----
+    # ---- Guardian review, lead records and the scope packet (TEHarness) ----
 
     def _documents_by_scope(self, value):
         """[(label, path)] for global and every active project."""
@@ -4112,10 +4112,10 @@ class Knowledge:
         return f'{actor}@{conv}' if conv else actor
 
     def knowledge_scope(self, slugs=None):
-        """Declare (slugs given) or read the briefs this lead is working on. TESI puts their owner rules and entries into
+        """Declare (slugs given) or read the briefs this lead is working on. TEHarness puts their owner rules and entries into
         this lead's prompt from the next turn on, so declare the brief of the work you are doing now."""
         if not self.actor:
-            raise KnowledgeError('LEAD_REQUIRED', 'knowledge_scope belongs to a TESI lead')
+            raise KnowledgeError('LEAD_REQUIRED', 'knowledge_scope belongs to a TEHarness lead')
         if not self.scope_file:
             raise KnowledgeError('UNAVAILABLE', 'Lead scopes are not configured on this host')
         value = self.snapshot()
@@ -4141,7 +4141,7 @@ class Knowledge:
                     _release_file_lock(lock, token)
         declared = self._declared().get(self._scope_key(self.actor)) or {'slugs': [], 'at': None}
         return {'lead': self.actor, 'slugs': [x for x in declared['slugs'] if x in value['projects']], 'declaredAt': declared['at'],
-                'note': 'TESI puts these briefs\' owner rules (and their parents\') and their entries into your prompt every turn.'}
+                'note': 'TEHarness puts these briefs\' owner rules (and their parents\') and their entries into your prompt every turn.'}
 
     def _pending_for_reviewer(self, value, reviewer):
         if not reviewer:
@@ -4157,7 +4157,7 @@ class Knowledge:
         return pending
 
     def lead_context(self, lead=None, slugs=None, leaf_max_bytes=LEAF_MAX_BYTES, conversation=None):
-        """The pieces TESI forces into a lead's prompt: the owner rules of every scoped brief and its parents (deduplicated,
+        """The pieces TEHarness forces into a lead's prompt: the owner rules of every scoped brief and its parents (deduplicated,
         verbatim), each scoped brief's entries with a content hash (so a turn can resend only changed briefs), and the
         lead's guardian duty. Scopes are the configured slugs plus the briefs the lead declared."""
         value = self.snapshot()
@@ -4188,7 +4188,7 @@ class Knowledge:
                 'pendingReviewTotal': first['pendingReviewTotal'], 'record': record, 'treeError': first.get('treeError')}
 
     def scope_packet(self, slug=None, reviewer=None, leaf_max_bytes=LEAF_MAX_BYTES, pending_limit=20, _value=None, _pending_all=None):
-        """What work scoped to `slug` must carry, built by TESI and put into the prompt (never left for an agent to fetch):
+        """What work scoped to `slug` must carry, built by TEHarness and put into the prompt (never left for an agent to fetch):
         every owner rule in force on the path global > ... > slug, verbatim and never cut for size; every CURRENT entry
         of the scoped brief (all of it up to leaf_max_bytes, else the newest, naming what was left out and asking for a
         split); the child briefs; and, for `reviewer`, the other leads' changes waiting for review."""
@@ -4925,7 +4925,7 @@ def main():
     parser.add_argument('--config', required=True)
     parser.add_argument('--owner-launch',action='store_true',help='explicit owner-scoped registration')
     parser.add_argument('--actor',help='the lead this server serves; its writes are attributed and reviewed by other leads')
-    parser.add_argument('--actor-env',action='store_true',help='the lead is named by TESI_LEAD_NAME (TESI sets it for every lead)')
+    parser.add_argument('--actor-env',action='store_true',help='the lead is named by TEHARNESS_LEAD_NAME (TEHarness sets it for every lead)')
     args = parser.parse_args()
     try:
         if not args.owner_launch:
@@ -4934,8 +4934,8 @@ def main():
         guard(config.interior)
         actor = args.actor
         if args.actor_env and actor is None:
-            # A TESI lead launch: an unnamed lead still gets attributed writes that wait for review.
-            actor = os.environ.get('TESI_LEAD_NAME') or 'unidentified-lead'
+            # A TEHarness lead launch: an unnamed lead still gets attributed writes that wait for review.
+            actor = os.environ.get('TEHARNESS_LEAD_NAME') or os.environ.get('TESI_LEAD_NAME') or 'unidentified-lead'
         if actor is not None and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', actor):
             raise KnowledgeError('CONFIG_INVALID','--actor must be a lead name')
         knowledge = Knowledge(config)

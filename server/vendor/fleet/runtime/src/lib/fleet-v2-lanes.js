@@ -556,7 +556,7 @@ function createLanes({ historyPage, state, commit, nodes, now, stamp, measure, a
       item.textOnlyNoProgress = hadToolActivity ? 0 : (item.textOnlyNoProgress || 0) + 1;
       if (limit !== null && item.textOnlyNoProgress >= limit) {
         const at = now();
-        const reason = `Automatic continuation paused after ${item.textOnlyNoProgress} consecutive turns without tool calls or recorded progress. Any partial results were saved in your workspace; send a message to tell TESI how to proceed.`;
+        const reason = `Automatic continuation paused after ${item.textOnlyNoProgress} consecutive turns without tool calls or recorded progress. Any partial results were saved in your workspace; send a message to tell TEHarness how to proceed.`;
         const report = { status: 'unfinished', code: 'no_progress', reason, at, taskRevision: task.taskRevision || 1, source: 'Fleet' };
         task.workStatus = report; task.workStatusHistory ||= []; task.workStatusHistory.push(report);
         item.holdReasonCode = 'no_progress';
