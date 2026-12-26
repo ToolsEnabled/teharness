@@ -352,12 +352,18 @@ test('End-to-end Hub API: /monitor, /hooks, /workflows, /retry, /compact, /clear
   const scStatus0 = await jsonReq(baseUrl, 'POST', `/api/leads/${leadId}/screen-control`, { command: '/screen-control status' }, tok);
   assert.equal(scStatus0.status, 200);
   assert.equal(scStatus0.data.action, 'status');
-  const scGrant = await jsonReq(baseUrl, 'POST', `/api/leads/${leadId}/screen-control`, { command: '/screen-control grant session' }, tok);
-  assert.equal(scGrant.status, 200);
-  assert.equal(scGrant.data.screenControlEnabled, true);
-  const scGrantRem = await jsonReq(baseUrl, 'POST', `/api/leads/${leadId}/screen-control`, { command: '/screen-control grant remember' }, tok);
-  assert.equal(scGrantRem.status, 200);
-  assert.equal(scGrantRem.data.lifetime, 'remember');
+  if (scStatus0.data?.result?.supported !== false) {
+    const scGrant = await jsonReq(baseUrl, 'POST', `/api/leads/${leadId}/screen-control`, { command: '/screen-control grant session' }, tok);
+    assert.equal(scGrant.status, 200);
+    assert.equal(scGrant.data.screenControlEnabled, true);
+    const scGrantRem = await jsonReq(baseUrl, 'POST', `/api/leads/${leadId}/screen-control`, { command: '/screen-control grant remember' }, tok);
+    assert.equal(scGrantRem.status, 200);
+    assert.equal(scGrantRem.data.lifetime, 'remember');
+  } else {
+    const scGrant = await jsonReq(baseUrl, 'POST', `/api/leads/${leadId}/screen-control`, { command: '/screen-control grant session' }, tok);
+    assert.equal(scGrant.status, 400);
+    assert.equal(scGrant.data.error, 'screen_control_error');
+  }
   const scRevoke = await jsonReq(baseUrl, 'POST', `/api/leads/${leadId}/screen-control`, { command: '/screen-control revoke session' }, tok);
   assert.equal(scRevoke.status, 200);
   assert.equal(scRevoke.data.screenControlEnabled, false);

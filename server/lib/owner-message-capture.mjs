@@ -29,7 +29,19 @@ export function isControlSlashCommand(text) {
 function realOrResolved(p) {
   if (!p || typeof p !== 'string') return null;
   const abs = path.resolve(p);
-  try { return fs.realpathSync(abs); } catch { return abs; }
+  try { return fs.realpathSync(abs); } catch {}
+  const suffix = [];
+  let cursor = abs;
+  while (true) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) return abs;
+    suffix.push(path.basename(cursor));
+    cursor = parent;
+    try {
+      const realParent = fs.realpathSync(cursor);
+      return path.join(realParent, ...suffix.reverse());
+    } catch {}
+  }
 }
 
 function isInsideDir(targetPath, parentDir) {

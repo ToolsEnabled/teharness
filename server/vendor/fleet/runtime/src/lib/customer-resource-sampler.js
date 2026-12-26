@@ -4,6 +4,7 @@
 // deliberately independent of provider/account selection and never starts a
 // subprocess.  Every filesystem and clock dependency is injectable so the
 // native caller can be qualified with bounded offline fixtures.
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -47,6 +48,40 @@ function parseMeminfo(text) {
   const total = values.MemTotal;
   return safeBytes(available) && safeBytes(total) && total > 0 && available <= total
     ? { availableBytes: available, totalBytes: total, source: 'linux:/proc/meminfo' } : null;
+}
+
+function parseDarwinVmStat(text, totalBytes = null) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const pageMatch = /page size of (\d+) bytes/i.exec(text);
+  const pageSize = pageMatch ? Number(pageMatch[1]) : 4096;
+  if (!Number.isSafeInteger(pageSize) || pageSize <= 0) return null;
+  const readPages = label => {
+    const match = new RegExp('^' + label + ':\\s+(\\d+)\\.?\\s*$', 'im').exec(text);
+    return match ? Number(match[1]) : 0;
+  };
+  const free = readPages('Pages free');
+  const inactive = readPages('Pages inactive');
+  const speculative = readPages('Pages speculative');
+  const purgeable = readPages('Pages purgeable');
+  if (![free, inactive, speculative, purgeable].every(safeBytes)) return null;
+  const raw = (free + inactive + speculative + purgeable) * pageSize;
+  if (raw <= 0 || !safeBytes(raw)) return null;
+  const availableBytes = safeBytes(totalBytes) && totalBytes > 0 ? Math.min(totalBytes, raw) : raw;
+  return { availableBytes, source: 'darwin:vm_stat' };
+}
+
+function readDarwinVmStat({ execute = execFileSync, totalBytes = null } = {}) {
+  try {
+    const text = String(execute('/usr/bin/vm_stat', [], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: { LC_ALL: 'C', PATH: '/usr/bin:/bin' },
+    }) || '');
+    return parseDarwinVmStat(text, totalBytes);
+  } catch {
+    return null;
+  }
 }
 
 function parsePsi(text) {
@@ -453,11 +488,24 @@ function cgroupControlPaths({ platform = process.platform, procRoot = '/proc', c
 }
 
 function cpuSnapshot({ platform = process.platform, readFile = fs.readFileSync, cpus = os.cpus } = {}) {
-  let logicalProcessors;
-  try { logicalProcessors = cpus()?.length; } catch { logicalProcessors = null; }
+  let cores;
+  try { cores = cpus(); } catch { cores = null; }
+  const logicalProcessors = Array.isArray(cores) ? cores.length : null;
   if (!Number.isInteger(logicalProcessors) || logicalProcessors < 1 || logicalProcessors > 4096) return null;
   if (platform === 'linux') return parseCpuStat(boundedRead(readFile, '/proc/stat'), logicalProcessors);
-  return null;
+  let user = 0, nice = 0, sys = 0, idle = 0, irq = 0;
+  for (const core of cores) {
+    const t = core?.times;
+    if (!t || ![t.user, t.nice, t.sys, t.idle, t.irq].every(safeBytes)) return null;
+    user += t.user;
+    nice += t.nice;
+    sys += t.sys;
+    idle += t.idle;
+    irq += t.irq;
+  }
+  const counters = [user, nice, sys, idle, 0, irq];
+  if (!counters.every(safeBytes)) return null;
+  return { counters, total: user + nice + sys + idle + irq, idle, iowait: 0, logicalProcessors, source: 'node:os.cpus' };
 }
 
 function cpuDelta(previous, current, windowMs) {
@@ -598,6 +646,7 @@ function sampleGuestResources({
   cpus = os.cpus,
   freeMemory = os.freemem,
   totalMemory = os.totalmem,
+  readDarwinMemory = null,
   folder = process.cwd(),
   procRoot = '/proc',
   cgroupRoot = '/sys/fs/cgroup',
@@ -620,6 +669,19 @@ function sampleGuestResources({
   let physicalAvailableBytes = memInfo?.availableBytes ?? null;
   if (physicalTotalBytes === null) {
     try { physicalTotalBytes = totalMemory(); } catch { physicalTotalBytes = null; }
+  }
+  let darwinMem = null;
+  if (physicalAvailableBytes === null && platform === 'darwin') {
+    if (typeof readDarwinMemory === 'function') {
+      try { darwinMem = readDarwinMemory(physicalTotalBytes); } catch { darwinMem = null; }
+    } else if (freeMemory === os.freemem) {
+      darwinMem = readDarwinVmStat({ totalBytes: physicalTotalBytes });
+    }
+    if (darwinMem && safeBytes(darwinMem.availableBytes)) {
+      physicalAvailableBytes = safeBytes(physicalTotalBytes) && physicalTotalBytes > 0
+        ? Math.min(physicalTotalBytes, darwinMem.availableBytes)
+        : darwinMem.availableBytes;
+    }
   }
   if (physicalAvailableBytes === null) {
     try { physicalAvailableBytes = freeMemory(); } catch { physicalAvailableBytes = null; }
@@ -682,7 +744,7 @@ function sampleGuestResources({
       effectiveAvailableBytes, effectiveTotalBytes, physicalAvailableBytes, physicalTotalBytes,
       cgroup: cgroup ? { limitBytes: cgroup.limitBytes, currentBytes: cgroup.currentBytes,
         availableBytes: cgroupAvailable, source: cgroup.source } : null,
-      source: memInfo?.source || 'node:os', reason: null,
+      source: memInfo?.source || darwinMem?.source || 'node:os', reason: null,
     },
     cpu, pressure, disk: disk ? { ...disk, reason: null } : { freeBytes: null, totalBytes: null, source: null, reason: 'disk-unavailable' },
     ownedFootprint: footprint,
@@ -722,7 +784,7 @@ function createGuestResourceSampler(options = {}) {
 
 module.exports = Object.freeze({
   MIB, MAX_AGE_MS, MIN_CPU_WINDOW_MS, MAX_CPU_WINDOW_MS, MAX_OWNED_PROCESSES, MAX_OWNED_DEPTH,
-  parseMeminfo, parsePsi, parseCpuStat, parseCpuQuota, parseCpuSet, parseLimit, parseUsage,
+  parseMeminfo, parseDarwinVmStat, readDarwinVmStat, parsePsi, parseCpuStat, parseCpuQuota, parseCpuSet, parseLimit, parseUsage,
   normalizePid, parsePidList, parseProcessStatus, readOwnedFootprint,
   readCgroup, cgroupControlPaths, cpuSnapshot, cpuDelta, pressureSnapshot, diskSnapshot, hostIdentity,
   unknownOwnedFootprint, normalizeOwnedFootprint, unknownResources, normalizeResources, sampleGuestResources, createGuestResourceSampler,

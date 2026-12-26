@@ -28,6 +28,7 @@
 // Linux process groups or retained native Windows Job Objects. Windows cleanup
 // uses a control helper bound to the recorded wrapper generation.
 
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -51,8 +52,45 @@ function parseStat(text) {
   return Object.freeze({ pid, ppid, pgid, state, startTime });
 }
 
-/** Every live process /proc lists, keyed by pid. Zombies are kept: they still hold a pid. */
-function readProcessTable({ procRoot = '/proc', fileSystem = fs } = {}) {
+function parseDarwinPsLine(line) {
+  const match = /^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(String(line || '').trim());
+  if (!match) return null;
+  const pid = Number.parseInt(match[1], 10);
+  const ppid = Number.parseInt(match[2], 10);
+  const pgid = Number.parseInt(match[3], 10);
+  const state = match[4][0];
+  const started = match[5].trim().replace(/\s+/g, '_');
+  if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(ppid) || !Number.isSafeInteger(pgid) || !started) return null;
+  return Object.freeze({ pid, ppid, pgid, state, startTime: `darwin:${started}` });
+}
+
+function readDarwinProcessTable({ execute = execFileSync } = {}) {
+  const table = new Map();
+  let output;
+  try {
+    output = String(execute('/bin/ps', ['-ww', '-eo', 'pid=,ppid=,pgid=,stat=,lstart='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+      maxBuffer: 4 * 1024 * 1024,
+      env: { LC_ALL: 'C', TZ: 'UTC', PATH: '/bin:/usr/bin' },
+    }) || '');
+  } catch {
+    return table;
+  }
+  for (const line of output.split(/\r?\n/)) {
+    const row = parseDarwinPsLine(line);
+    if (row) table.set(row.pid, row);
+  }
+  return table;
+}
+
+/** Every live process /proc (or macOS /bin/ps) lists, keyed by pid. Zombies are kept: they still hold a pid. */
+function readProcessTable(options = {}) {
+  if (process.platform === 'darwin' && !options.fileSystem && !options.procRoot) {
+    return readDarwinProcessTable(options);
+  }
+  const { procRoot = '/proc', fileSystem = fs } = options;
   const table = new Map();
   let entries;
   try { entries = fileSystem.readdirSync(procRoot); } catch { return table; }
@@ -181,6 +219,10 @@ async function terminateProcessTree({ pid, startTime = null } = {}, {
 }
 
 function safeOwnGroup() {
+  if (process.platform === 'darwin') {
+    const row = readDarwinProcessTable().get(process.pid);
+    return row ? row.pgid : null;
+  }
   const row = parseStat(safeRead(`/proc/${process.pid}/stat`));
   return row ? row.pgid : null;
 }
@@ -192,6 +234,8 @@ function safeRead(file) {
 module.exports = Object.freeze({
   DEFAULT_GRACE_MS,
   parseStat,
+  parseDarwinPsLine,
+  readDarwinProcessTable,
   readProcessTable,
   processStartTime,
   sameProcessAlive,

@@ -65,7 +65,7 @@ test('host.py prune_stale_sessions removes old dead card dirs and keeps live and
 });
 
 test('stableMicroVmScriptPath maps release path to sibling current symlink when identical', () => {
-  const tmp = mkTmp('th-mvm-stable-');
+  const tmp = fs.realpathSync(mkTmp('th-mvm-stable-'));
   try {
     const relDir = path.join(tmp, 'releases', '20261208T162516Z', 'server', 'lib');
     fs.mkdirSync(relDir, { recursive: true });
