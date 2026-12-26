@@ -312,9 +312,7 @@ const d330Label = 'D' + '330';
 const d330BannedPhraseRe = /\b(?:teci\s+[h]arness|offload[\s-]+[e]ngine)\b/i;
 const d330BannedSlugRe = /\bteci[_-]+[h]arness\b/i;
 const d330HeroLockWorkspaceRe = /^\s*"workspace":\s*"~\/workspace\/teci-[h]arness"\s*$/;
-// Owner hostnames, accounts, Colab account tuples, and internal Knowledge rule IDs.
-const ownerHostAccountRe = /\b(?:te-lapt[o]p|josh-deskt[o]p|Josh-Deskt[o]p-Linux-0[1]|THEJOY0[1]|JoshM[o]bile|joshm[o]bile-sur[f]ace|toolsenabled-pub[l]ish|toolsenabled-account-[1]|tesi-beta-[1]|jpinck[a]rd\d*|joshacct5[5]|jpinc00[5]|amanda\.pinck[a]rd)\b/i;
-const ownerColabTupleRe = /\(\s*['"]te['"]\s*,\s*['"]21['"]\s*,\s*['"]95['"]\s*,\s*['"]96['"]\s*\)|\[\s*['"]te['"]\s*,\s*['"]21['"]\s*,\s*['"]95['"]\s*,\s*['"]96['"]\s*\]/;
+// Internal Knowledge rule IDs (never belong in public files; personal terms live in PREFLIGHT_DENYLIST_FILE).
 const internalRuleIdRe = /\b(?:glob[a]l|tehar[n]ess(?:-[a-z-]+)?|tes[o]lo(?:-[a-z-]+)?|teg[p]u(?:-[a-z-]+)?|te-rele[a]ses|tesi-hillcl[i]mb|webs[i]te(?:-deploys)?|f[r]a):D\d+\b/;
 // Shipped-code scope where hardcoded internal/local-GPU ports and Linux-only getuid paths are banned.
 const SHIPPED_CODE_PREFIXES = ['bin/', 'server/', 'tui/', 'web/', 'packaging/', 'docs/', 'tesolo/', 'instance-manager/'];
@@ -458,12 +456,6 @@ function walk(dir) {
       }
       if (d330BannedSlugRe.test(line) && !(relPosix === 'scripts/hero-lock.state.json' && d330HeroLockWorkspaceRe.test(line))) {
         violations.push(`${relPosix}:${lineNo}: ${d330Label} banned public slug leaked ("${line.match(d330BannedSlugRe)[0]}")`);
-      }
-      if (ownerHostAccountRe.test(line)) {
-        violations.push(`${relPosix}:${lineNo}: private host or account identifier leaked ("${line.match(ownerHostAccountRe)[0]}")`);
-      }
-      if (ownerColabTupleRe.test(line)) {
-        violations.push(`${relPosix}:${lineNo}: private account tuple leaked`);
       }
       if (internalRuleIdRe.test(line)) {
         violations.push(`${relPosix}:${lineNo}: internal rule reference leaked ("${line.match(internalRuleIdRe)[0]}")`);

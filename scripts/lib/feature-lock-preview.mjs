@@ -22,6 +22,7 @@ export function previewEnv(dir, extra = {}) {
     TEMP: dir,
     TMP: dir,
     NO_PROXY: '127.0.0.1',
+    PYTHONDONTWRITEBYTECODE: '1',
     TEHARNESS_STATE_DIR: dir,
     TECI_LOCAL_URL: LOCAL_TEST_URL,
     TECI_API_URL: `${LOCAL_TEST_URL}/api/v1/teci`,
