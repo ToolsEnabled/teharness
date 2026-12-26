@@ -213,6 +213,13 @@ test('Instance Manager spawn honors Alt+N intent (name, folder, mode, effort, pi
     },
   }, null, 2));
 
+  // Ensure deterministic host-knowledge scope even under an empty cleanroom HOME so
+  // options.mcpConfigFile is mounted directly without depending on host ~/.config/knowledge.
+  const hostKbCfg = path.join(stateDir, 'host-knowledge-config.json');
+  fs.writeFileSync(hostKbCfg, JSON.stringify({ repo: stateDir }), 'utf8');
+  const prevHostKbCfg = process.env.TEHARNESS_HOST_KNOWLEDGE_CONFIG;
+  process.env.TEHARNESS_HOST_KNOWLEDGE_CONFIG = hostKbCfg;
+
   const srv = createHarnessServer({
     stateDir,
     workspaceDir: workDir,
@@ -224,6 +231,8 @@ test('Instance Manager spawn honors Alt+N intent (name, folder, mode, effort, pi
   });
   await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
   t.after(async () => {
+    if (prevHostKbCfg === undefined) delete process.env.TEHARNESS_HOST_KNOWLEDGE_CONFIG;
+    else process.env.TEHARNESS_HOST_KNOWLEDGE_CONFIG = prevHostKbCfg;
     await srv.close();
     await new Promise((r) => mockLlm.close(r));
     fs.rmSync(stateDir, { recursive: true, force: true });
