@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { connectStateDir } from './connect-pairing.mjs';
 import { scrubSecrets } from './safety-guard.mjs';
+import { effectiveUserHomeDir } from './state-migration.mjs';
 
 const enrollmentUrl = 'https://toolsenabled.ai/connect/';
 const managementUrl = enrollmentUrl + '#connected-computers';

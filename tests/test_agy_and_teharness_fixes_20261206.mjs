@@ -258,7 +258,7 @@ test('Hub Twin check never offloads to TECI chat, workstation_run kind=exec runs
           inBuf = '';
           setImmediate(async () => {
             proc.stdout.write(JSON.stringify({ event: 'init', conversation_id: 'conv-twin-1', init: { model: 'gemini-4-neon-xhigh' } }) + '\n');
-            const isReadOnlyMode = args.includes('plan');
+            const isReadOnlyMode = args.includes('plan') || !args.includes('--dangerously-skip-permissions');
             if (!isReadOnlyMode && capturedExecEnv?.TEHARNESS_HUB_URL && capturedExecEnv?.TEHARNESS_RUN_TOKEN && capturedExecEnv?.TEHARNESS_LEAD_ID) {
               const wStart = await (await fetch(`${capturedExecEnv.TEHARNESS_HUB_URL}/api/leads/${capturedExecEnv.TEHARNESS_LEAD_ID}/worker-command`, {
                 method: 'POST',

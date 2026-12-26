@@ -187,7 +187,7 @@ test('source guards: exhausted vendors fail over in Alt+A order, stale Connect s
   assert.match(serverSource, /const claudeGoalRunEnded = goalTurn\.providerStyle === 'claude' && lead\.provider === 'claude' && ok === true && !refused/);
   assert.match(serverSource, /assistantMsg\.goalOutcome = 'unconfirmed';/);
   const achievedWrites = serverSource.match(/goal\.status = 'achieved';/g) || [];
-  assert.equal(achievedWrites.length, 2, 'one for the harness marker, one for a confirmed vendor goal');
+  assert.equal(achievedWrites.length, 3, 'harness goal marker, confirmed vendor goal, and active-goal follow-up marker');
 });
 
 test('source guards: Computer cards per lead, Fleet per lead, copy picks the newest request and the real reply', () => {
@@ -217,7 +217,7 @@ test('source guards: an agent-started sign-in card is watched, and account-store
 });
 
 test('source guards: parked turns wake across available vendors, recovered Connect contracts reattach, and goals are settled by how they were delivered', () => {
-  assert.match(serverSource, /function pickParkedSubscription\(wait\) \{/);
+  assert.match(serverSource, /function pickParkedSubscription\(wait(?:,\s*lead = null)?\) \{/);
   assert.match(serverSource, /const providers = availableSubscriptionVendors\(wait\.computerId\);/);
   const callers = serverSource.match(/pickParkedSubscription\([^\n]*\)/g) || [];
   assert.equal(callers.length, 3, 'the definition and its two callers');
@@ -249,9 +249,9 @@ test('source guards: tool sign-in waits, computer names in events, and the clien
 test('source guards: sign-in waits hold automation, empty Connect queues refuse cleanly after recovery checks, defaults follow the account priority', () => {
   // A sign-in the agent opened with its Computer tool holds a goal, loop, scheduler, hillclimb or
   // owner plan exactly like a sign-in blocker in the reply does.
-  assert.match(serverSource, /toolSignInWait = false \} = \{\}\) \{/);
+  assert.match(serverSource, /toolSignInWait = false(?:,[^}]+)? \} = \{\}\) \{/);
   assert.match(serverSource, /const signInHold = Boolean\(assistantMsg\.signInBlocker\) \|\| Boolean\(toolSignInWait\);/);
-  assert.equal(serverSource.split('if (signInHold) {').length - 1, 6, 'every automation checks the hold');
+  assert.equal(serverSource.split('if (signInHold) {').length - 1, 7, 'every automation checks the hold');
   assert.equal(serverSource.split('if (assistantMsg.signInBlocker) {').length - 1, 0);
   assert.match(serverSource, /toolSignInWait: waitingForSignIn && !signInBlocker,/);
   // Recovered Connect contracts are allowed to reattach even if all providers are currently held; if

@@ -517,11 +517,14 @@ test('live-cli Twin under Quota Saver never offloads to TECI, never injects TECI
   const twinMcpHasTeci = [];
 
   const spawnImpl = (_cmd, args, spawnOpts = {}) => {
-    const isTwinReadOnly = args.includes('plan');
     const mcpPath = spawnOpts?.env?.TEHARNESS_MCP_CONFIG;
-    if (isTwinReadOnly && mcpPath && fs.existsSync(mcpPath)) {
-      const doc = JSON.parse(fs.readFileSync(mcpPath, 'utf8'));
-      const names = (doc?.stdio || []).map((s) => s?.name);
+    const mcpDoc = mcpPath && fs.existsSync(mcpPath) ? JSON.parse(fs.readFileSync(mcpPath, 'utf8')) : null;
+    const isTwinReadOnly = args.includes('plan') || mcpDoc?.mcpServers?.tesolo?.env?.TESOLO_MCP_MODE === 'READ';
+    if (isTwinReadOnly && mcpDoc) {
+      const names = [
+        ...(mcpDoc?.stdio || []).map((s) => s?.name),
+        ...Object.keys(mcpDoc?.mcpServers || {}),
+      ];
       twinMcpHasTeci.push(names.includes('teci'));
     }
     const proc = new EventEmitter();

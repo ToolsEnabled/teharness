@@ -3050,9 +3050,12 @@ export async function probeAllDrivers(opts = {}) {
   const discovery = opts.discovery || await refreshCliPathCacheAsync({ bins: keys.map(p => DRIVER_SPECS[p].bin).filter(Boolean) });
   const overrides = opts.cliOverrides && typeof opts.cliOverrides === 'object' ? opts.cliOverrides : {};
   const results = await Promise.all(keys.map((p) => {
-    const timeoutMs = p === 'ollama'
+    const baseTimeoutMs = p === 'ollama'
       ? (opts.timeoutMs ?? 3000)
       : (opts.cliTimeoutMs ?? opts.timeoutMs ?? 10000);
+    const timeoutMs = p === 'antigravity'
+      ? Math.max(8000, Number(baseTimeoutMs) || 0)
+      : baseTimeoutMs;
     return probeDriverHealth(p, {
       ...opts,
       timeoutMs,

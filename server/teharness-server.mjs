@@ -33721,10 +33721,20 @@ function createOwnedServer(options, stateDir, owner) {
           const dupKey = `${lead.id}\u0000${dedupMode}\u0000${text}`;
           if (!isSlashMsg && !request?.id && body.allowDuplicate !== true) {
             const prevSend = recentMessageSends.get(dupKey);
-            if (prevSend && (Date.now() - prevSend.atMs) <= RAPID_DUP_SEND_WINDOW_MS) {
+            const curMsgLen = Array.isArray(lead.messages) ? lead.messages.length : 0;
+            const lastLeadMsg = curMsgLen > 0 ? lead.messages[curMsgLen - 1] : null;
+            const prevReplyDone = Boolean(
+              prevSend
+              && !leadIsBusy(lead)
+              && (!Array.isArray(lead.queue) || lead.queue.length === 0)
+              && curMsgLen > (prevSend.msgCount || 0)
+              && lastLeadMsg?.role === 'assistant'
+              && !lastLeadMsg.streaming
+            );
+            if (prevSend && !prevReplyDone && (Date.now() - prevSend.atMs) <= RAPID_DUP_SEND_WINDOW_MS) {
               return sendJson(res, prevSend.status || 200, { ...prevSend.body, ok: true, duplicate: true, deduped: true });
             }
-            recentMessageSends.set(dupKey, { atMs: Date.now(), status: 200, body: { ok: true, leadId: lead.id, duplicate: true, deduped: true } });
+            recentMessageSends.set(dupKey, { atMs: Date.now(), msgCount: curMsgLen + 1, status: 200, body: { ok: true, leadId: lead.id, duplicate: true, deduped: true } });
             if (recentMessageSends.size > 256) {
               const cutoff = Date.now() - RAPID_DUP_SEND_WINDOW_MS;
               for (const [k, v] of recentMessageSends) if (v.atMs < cutoff) recentMessageSends.delete(k);
