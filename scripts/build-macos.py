@@ -1,8 +1,9 @@
 """Build reproducible standalone macOS (Apple Silicon arm64 & Intel x64) archives from npm's actual release payload.
 
-Each archive bundles the pinned, Apple-notarized OpenJS Foundation Node.js runtime together with a
-POSIX shell launcher (`bin/teharness`) and Terminal launcher (`TEHarness.command`) so macOS users
-get a zero-prerequisite install (including Node >= 22.19 for bundled Fleet V6) without introducing
+Each archive bundles the pinned, Apple-notarized OpenJS Foundation Node.js runtime together with
+POSIX shell launchers (`bin/teharness`, `bin/tesolo`, `bin/instance-manager`, `bin/te-instance-manager`)
+and Terminal launcher (`TEHarness.command`) so macOS users get a zero-prerequisite install (including
+Node >= 22.19 for bundled Fleet V6, plus bundled TESolo and Instance Manager) without introducing
 unsigned Mach-O executables.
 """
 import argparse
@@ -35,7 +36,33 @@ NODE_ARCHS = {
     },
 }
 
-LAUNCHER_SH = """#!/bin/sh
+EXEC_APP_PATHS = {
+    "bin/teharness.mjs",
+    "bin/tesolo.mjs",
+    "bin/instance-manager.mjs",
+    "tui/computer/viewer.mjs",
+    "tesolo/tesolo_native.py",
+    "instance-manager/cli/te-instance-manager",
+}
+
+REQUIRED_APP_PATHS = (
+    "bin/teharness.mjs",
+    "bin/tesolo.mjs",
+    "bin/instance-manager.mjs",
+    "tesolo/tesolo_native.py",
+    "instance-manager/cli/te-instance-manager",
+)
+
+POSIX_LAUNCHERS = (
+    ("bin/teharness", "app/bin/teharness.mjs"),
+    ("bin/tesolo", "app/bin/tesolo.mjs"),
+    ("bin/instance-manager", "app/bin/instance-manager.mjs"),
+    ("bin/te-instance-manager", "app/bin/instance-manager.mjs"),
+)
+
+
+def make_launcher(app_entry_rel: str) -> str:
+    return f"""#!/bin/sh
 # Standalone TEHarness POSIX launcher (resolves symlinks cleanly on BSD/macOS and Linux).
 set -eu
 TARGET="$0"
@@ -50,13 +77,15 @@ done
 BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$TARGET")" && pwd -P)
 ROOT_DIR=$(CDPATH= cd -- "$BIN_DIR/.." && pwd -P)
 NODE_BIN="$ROOT_DIR/runtime/bin/node"
-APP_ENTRY="$ROOT_DIR/app/bin/teharness.mjs"
+APP_ENTRY="$ROOT_DIR/{app_entry_rel}"
 if [ ! -x "$NODE_BIN" ]; then
   echo "TEHarness runtime missing or not executable: $NODE_BIN" >&2
   exit 1
 fi
+export TEHARNESS_BUNDLE_ROOT="$ROOT_DIR"
 exec "$NODE_BIN" "$APP_ENTRY" "$@"
 """
+
 
 MACOS_COMMAND = """#!/bin/sh
 # Double-clickable macOS Terminal launcher for standalone TEHarness.
@@ -110,9 +139,12 @@ def pack_app(scratch: Path):
                 raise ValueError(f"Forbidden backup or merge artifact in npm payload: {name}")
             rel = "app/" + name
             files[rel] = tar.extractfile(member).read()
-            modes[rel] = 0o755 if name in ("bin/teharness.mjs", "tui/computer/viewer.mjs") else 0o644
+            modes[rel] = 0o755 if name in EXEC_APP_PATHS else 0o644
     if {f["path"] for f in meta["files"]} != {n[4:] for n in files}:
         raise ValueError("npm inventory differs from packed files")
+    missing = [req for req in REQUIRED_APP_PATHS if ("app/" + req) not in files]
+    if missing:
+        raise ValueError(f"npm payload missing required bundled entrypoints: {missing}")
     return files, modes, meta["version"]
 
 
@@ -194,8 +226,9 @@ def build_one(arch: str, app_files: dict[str, bytes], app_modes: dict[str, int],
     if not (found_node and found_lic):
         raise ValueError(f"Missing expected runtime members in {node_tar}")
 
-    files["bin/teharness"] = LAUNCHER_SH.encode("utf-8")
-    modes["bin/teharness"] = 0o755
+    for bin_rel, app_entry in POSIX_LAUNCHERS:
+        files[bin_rel] = make_launcher(app_entry).encode("utf-8")
+        modes[bin_rel] = 0o755
     files["TEHarness.command"] = MACOS_COMMAND.encode("utf-8")
     modes["TEHarness.command"] = 0o755
     files["MACOS.md"] = (ROOT / "docs/MACOS.md").read_bytes()
