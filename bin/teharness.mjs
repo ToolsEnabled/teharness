@@ -29,7 +29,15 @@ import { runProcess, RUN_OUTCOME, scrubSecrets } from '../server/lib/safety-guar
 import { normalizeAppUrl, openAppWindow } from '../server/lib/app-launcher.mjs';
 import { migrateStateDirectory } from '../server/lib/state-migration.mjs';
 import { buildSavingsSnapshot, formatCliSavingsStatus } from '../server/lib/real-savings-meter.mjs';
-import { formatSelfUpdateOutput, runSelfUpdate } from '../server/lib/self-update.mjs';
+import {
+  checkForUpdateCached,
+  formatSelfUpdateOutput,
+  formatUpdateBannerNotice,
+  isUpdateCheckDisabled,
+  readUpdateCheckCache,
+  runSelfUpdate,
+} from '../server/lib/self-update.mjs';
+import { connectStateDir, readGrant } from '../server/lib/connect-pairing.mjs';
 import {
   healthFailure, hubBaseUrl, openRemoteHubTransport, operatorTokenFor, probeUrlHealth, readRemoteHubConfig, resolveExplicitRemoteSpec, tunnelOperatorToken, writeRemoteHubConfig,
 } from '../server/lib/remote-tui.mjs';
@@ -169,6 +177,7 @@ Usage:
   teharness computer form <cmd>    Prepare/inspect/fill/screenshot a live form card (never submits)
   teharness passkey [options]  Share a hardware passkey across selected connected devices (see passkey --help)
   teharness auth <cmd>         Hub sign-in: status, login-url (sign a browser in), enforce (end the transition), token
+  teharness login [options]    Sign in to ToolsEnabled Connect and local AI CLIs (connect, codex, claude, gemini, grok, status)
   teharness connect            Connect this computer to your ToolsEnabled account (short code; see connect --help)
   teharness instance-manager [cmd]   First-class GPU Instance Manager (aliases: im, instances; 168 presets, pricing, join, race, hot-swap)
   teharness worker --help      Show worker commands for a running Work lead turn
@@ -231,6 +240,7 @@ Environment:
   TEHARNESS_STATE_DIR          Override the per-user or existing source state folder
   TEHARNESS_TURN_TIMEOUT_SEC   Turn time limit until one is saved in Settings (default 1800)
   TEHARNESS_ACT_PERMISSION     ask | accept-edits | full, until one is saved in Settings (default accept-edits)
+  TEHARNESS_NO_UPDATE_CHECK    Set to 1 to disable the 24h-cached background startup update check
   TEHARNESS_APP                Window for \`teharness app\`: chromium | webkit | browser (default: best available)
                                webkit opens Safari on macOS and WebKitGTK on Linux.`);
 }
@@ -256,9 +266,35 @@ async function signedInUrl(url, token) {
   return url;
 }
 
+function cachedStartupUpdateInfo(meta) {
+  if (isUpdateCheckDisabled(process.env)) return null;
+  const cached = readUpdateCheckCache({
+    stateDir: resolveHarnessStateDir(),
+    currentVersion: meta?.version,
+  });
+  return cached?.updateAvailable ? cached : null;
+}
+
+function scheduleBackgroundUpdateCheck(meta, { preview = false } = {}) {
+  if (isUpdateCheckDisabled(process.env)) return;
+  if (preview && !String(process.env.TEHARNESS_UPDATE_BASE_URL || '').trim()) return;
+  void checkForUpdateCached({
+    currentVersion: meta?.version,
+    stateDir: resolveHarnessStateDir(),
+    env: process.env,
+    timeoutMs: 3000,
+  }).catch(() => {});
+}
+
 async function launchTuiProcess(url, extraArgs = [], hub = {}) {
   const hotReload = extraArgs.includes('--hot-reload');
-  const childEnv = tuiEnv(hub);
+  const meta = readPackageMeta();
+  const cachedUpdate = cachedStartupUpdateInfo(meta);
+  const childEnv = {
+    ...tuiEnv(hub),
+    TEHARNESS_CURRENT_VERSION: meta.version,
+    ...(cachedUpdate?.latestVersion ? { TEHARNESS_UPDATE_AVAILABLE: cachedUpdate.latestVersion } : {}),
+  };
   let session = null;
   let exiting = false;
   const launch = () => new Promise((resolve) => {
@@ -320,6 +356,261 @@ async function runUpdate(flags, meta) {
     }
     process.exitCode = 1;
   }
+}
+
+function spawnInteractiveCli(binPath, args) {
+  return new Promise((resolve) => {
+    const isWinWrapper = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(String(binPath || ''));
+    const [cmd, cmdArgs] = isWinWrapper
+      ? ['cmd.exe', ['/d', '/s', '/c', binPath, ...args]]
+      : [binPath, args];
+    const child = spawn(cmd, cmdArgs, { stdio: 'inherit', shell: false });
+    child.once('error', (err) => {
+      console.error(`[teharness login] Could not start ${binPath}: ${err.message}`);
+      resolve(1);
+    });
+    child.once('close', (code) => resolve(typeof code === 'number' ? code : 0));
+  });
+}
+
+function buildLoginOverview({ stateDir, remoteSession, deviceAuth }) {
+  let grant = null;
+  try { grant = readGrant({ stateDir: connectStateDir() }); } catch { grant = null; }
+  const telogins = createLocalTeloginsStore({ stateDir, readOnly: true });
+  const snap = telogins.getPublicSnapshot();
+  const clisMap = snap.detectedClis || {};
+  const specs = [
+    {
+      id: 'codex',
+      aliases: ['codex', 'openai'],
+      label: 'Codex CLI',
+      bin: 'codex',
+      args: deviceAuth ? ['login', '--device-auth'] : ['login'],
+      installHint: 'npm install -g @openai/codex',
+      detected: clisMap.codex || null,
+    },
+    {
+      id: 'claude',
+      aliases: ['claude', 'anthropic'],
+      label: 'Claude Code',
+      bin: 'claude',
+      args: ['auth', 'login'],
+      installHint: 'npm install -g @anthropic-ai/claude-code',
+      detected: clisMap.claude || null,
+    },
+    {
+      id: 'antigravity',
+      aliases: ['agy', 'antigravity'],
+      label: 'Antigravity (Gemini)',
+      bin: 'agy',
+      args: [],
+      installHint: 'Install Antigravity / Gemini CLI (`agy` or `gemini`)',
+      detected: clisMap.antigravity || null,
+    },
+    {
+      id: 'gemini',
+      aliases: ['gemini', 'google'],
+      label: 'Gemini CLI',
+      bin: 'gemini',
+      args: [],
+      installHint: 'npm install -g @google/gemini-cli',
+      detected: clisMap.gemini || null,
+    },
+    {
+      id: 'grok',
+      aliases: ['grok', 'xai'],
+      label: 'Grok CLI',
+      bin: 'grok',
+      args: ['login'],
+      installHint: 'Install Grok CLI (`grok`)',
+      detected: clisMap.grok || null,
+    },
+  ];
+  const clis = specs.map((spec) => {
+    const installed = Boolean(spec.detected?.installed);
+    const binPath = spec.detected?.path || spec.bin;
+    const commandLine = [spec.bin, ...spec.args].join(' ').trim();
+    return {
+      id: spec.id,
+      aliases: spec.aliases,
+      label: spec.label,
+      bin: spec.bin,
+      binPath,
+      args: spec.args,
+      commandLine,
+      installed,
+      version: spec.detected?.version || null,
+      installHint: spec.installHint,
+    };
+  });
+  return {
+    connect: {
+      paired: Boolean(grant),
+      deviceName: grant?.name || null,
+      account: grant?.account || null,
+      enabled: Boolean(snap.connect?.enabled),
+      mode: snap.connect?.mode || 'managed',
+    },
+    teciApiKey: {
+      configured: Boolean(snap.teciApiKey?.configured),
+      signupUrl: TECI_API_SIGNUP_URL,
+    },
+    remoteSession,
+    deviceAuth,
+    clis,
+  };
+}
+
+function printLoginStatusText(overview) {
+  console.log('TEHarness Sign-In');
+  console.log('');
+  const c = overview.connect;
+  const connectLine = c.paired
+    ? `paired (${c.deviceName || 'this computer'}${c.account ? ` · ${c.account}` : ''}) · relay ${c.enabled ? `on (${c.mode})` : 'off — run /connect on or Alt+A c'}`
+    : 'not paired — run `teharness login connect` or `/connect` in TUI';
+  console.log(`  ToolsEnabled Connect:  ${connectLine}`);
+  console.log(`  Free TECI API Key:     ${overview.teciApiKey.configured ? 'configured' : `optional (${overview.teciApiKey.signupUrl})`}`);
+  console.log('');
+  console.log('  Local AI CLIs:');
+  for (const cli of overview.clis) {
+    const stateTag = cli.installed
+      ? `installed${cli.version ? ` (${cli.version})` : ''} — \`${cli.commandLine}\``
+      : `not installed (${cli.installHint})`;
+    console.log(`    ${cli.label.padEnd(22)} ${stateTag}`);
+  }
+  console.log('');
+  console.log('  Quick commands:');
+  console.log('    teharness login connect               Pair this computer with your ToolsEnabled account');
+  console.log(`    teharness login codex                 Sign in to Codex CLI${overview.remoteSession ? ' (auto --device-auth over SSH)' : ''}`);
+  console.log('    teharness login claude                Sign in to Claude Code');
+  console.log('    teharness login gemini | agy | grok   Sign in to Gemini / Antigravity / Grok CLI');
+  console.log('    In TUI: /login, /connect, or Alt+A -> L (re-login) / n (add account) / c (Connect relay)');
+}
+
+async function runLogin(flags, passthrough) {
+  const remoteSession = Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY || process.env.SSH_CLIENT);
+  const deviceAuth = passthrough.includes('--device-auth') || remoteSession;
+  const noOpen = passthrough.includes('--no-open');
+  const positional = passthrough.filter((tok) => !tok.startsWith('-'));
+  const unknownFlag = passthrough.find((tok) => tok.startsWith('-') && !['--device-auth', '--no-open'].includes(tok));
+  if (unknownFlag) {
+    console.error(`[teharness login] Unknown option: ${unknownFlag}\nUsage: teharness login [connect|codex|claude|gemini|agy|grok|teci|status] [--device-auth] [--no-open] [--json]`);
+    process.exitCode = 2;
+    return;
+  }
+  const stateDir = resolveHarnessStateDir();
+  const overview = buildLoginOverview({ stateDir, remoteSession, deviceAuth });
+  let target = String(positional[0] || '').trim().toLowerCase();
+
+  if (!target && (flags.json || !process.stdin.isTTY || !process.stdout.isTTY)) {
+    target = 'status';
+  }
+
+  if (!target) {
+    printLoginStatusText(overview);
+    console.log('');
+    console.log('Choose what to sign in to:');
+    console.log(`  1. ToolsEnabled Connect (${overview.connect.paired ? 'paired' : 'pair this computer'})`);
+    console.log(`  2. Codex CLI (${overview.clis[0].installed ? overview.clis[0].commandLine : 'not installed'})`);
+    console.log(`  3. Claude Code (${overview.clis[1].installed ? overview.clis[1].commandLine : 'not installed'})`);
+    console.log(`  4. Antigravity / Gemini (${overview.clis[2].installed ? 'agy' : overview.clis[3].installed ? 'gemini' : 'not installed'})`);
+    console.log(`  5. Grok CLI (${overview.clis[4].installed ? overview.clis[4].commandLine : 'not installed'})`);
+    console.log('  6. Free TECI API Key URL');
+    console.log('  q. Quit');
+    const rl = (await import('node:readline/promises')).createInterface({ input: process.stdin, output: process.stdout });
+    let answer = '';
+    try {
+      answer = String(await rl.question('Selection [1-6, q]: ')).trim().toLowerCase();
+    } catch {
+      answer = 'q';
+    } finally {
+      rl.close();
+    }
+    const pickMap = {
+      '1': 'connect',
+      '2': 'codex',
+      '3': 'claude',
+      '4': overview.clis[2].installed ? 'antigravity' : 'gemini',
+      '5': 'grok',
+      '6': 'teci',
+    };
+    if (!answer || answer === 'q' || answer === 'quit' || answer === 'exit') return;
+    target = pickMap[answer] || answer;
+  }
+
+  if (target === 'status') {
+    if (flags.json) {
+      console.log(JSON.stringify({
+        ok: true,
+        connect: overview.connect,
+        teciApiKey: overview.teciApiKey,
+        remoteSession: overview.remoteSession,
+        deviceAuth: overview.deviceAuth,
+        clis: overview.clis.map(({ aliases, binPath, ...rest }) => rest),
+      }, null, 2));
+    } else {
+      printLoginStatusText(overview);
+    }
+    return;
+  }
+
+  if (target === 'connect' || target === 'toolsenabled') {
+    if (overview.connect.paired && !flags.force) {
+      if (flags.json) {
+        console.log(JSON.stringify({ ok: true, target: 'connect', alreadyPaired: true, connect: overview.connect }, null, 2));
+      } else {
+        console.log(`"${overview.connect.deviceName || 'This computer'}" is already paired with ToolsEnabled Connect.`);
+        console.log(`Relay status: ${overview.connect.enabled ? `on (${overview.connect.mode})` : 'off — enable with `/connect on` or press `c` in Alt+A Accounts'}.`);
+      }
+      return;
+    }
+    const { runConnectCommand } = await import('./connect-command.mjs');
+    const connectArgs = ['--pair-only', ...(noOpen ? ['--no-open'] : []), ...(flags.json ? ['--json'] : [])];
+    process.exitCode = await runConnectCommand(connectArgs, { launchTui: launchTuiProcess, tunnelOperatorToken });
+    return;
+  }
+
+  if (target === 'teci' || target === 'api') {
+    if (flags.json) {
+      console.log(JSON.stringify({ ok: true, target: 'teci', teciApiKey: overview.teciApiKey }, null, 2));
+    } else {
+      console.log(`Free Hosted TECI API Key: ${overview.teciApiKey.signupUrl}`);
+      console.log('Paste it in TEHarness TUI via Alt+A -> k, or export TECI_API_KEY=<key>.');
+    }
+    return;
+  }
+
+  const cli = overview.clis.find((c) => c.id === target || c.aliases.includes(target));
+  if (!cli) {
+    console.error(`[teharness login] Unknown login target: ${target}\nValid targets: connect, codex, claude, gemini, agy, grok, teci, status`);
+    process.exitCode = 2;
+    return;
+  }
+
+  if (flags.json) {
+    console.log(JSON.stringify({
+      ok: cli.installed,
+      target: cli.id,
+      label: cli.label,
+      installed: cli.installed,
+      command: cli.commandLine,
+      deviceAuth,
+      ...(cli.installed ? {} : { installHint: cli.installHint }),
+    }, null, 2));
+    if (!cli.installed) process.exitCode = 1;
+    return;
+  }
+
+  if (!cli.installed) {
+    console.error(`[teharness login] ${cli.label} (\`${cli.bin}\`) is not installed on PATH.`);
+    console.error(`Install it first: ${cli.installHint}`);
+    console.error(`Then run: ${cli.commandLine}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  console.log(`[teharness login] Launching \`${cli.commandLine}\`...`);
+  process.exitCode = await spawnInteractiveCli(cli.binPath, cli.args);
 }
 
 async function runSavings(flags) {
@@ -788,8 +1079,12 @@ async function runServe(flags, { withTui = false, passthrough = [], defaultExecM
     if (flags.open) await showWindow(bound.url, instance.operatorAuth.tokenForInternalUse());
     if (localLlmUrl) await instance.apiClient.probeLocalHealth({ timeoutMs: 2500 }).catch(() => {});
     const apiStatus = instance.apiClient.getApiStatus();
+    const pkgMeta = readPackageMeta();
+    const cachedNotice = !flags.preview ? formatUpdateBannerNotice(cachedStartupUpdateInfo(pkgMeta)) : null;
+    scheduleBackgroundUpdateCheck(pkgMeta, { preview: Boolean(flags.preview) });
     if (!withTui) {
       console.log(`TEHarness running:`);
+      if (cachedNotice) console.log(`  Update:           ${cachedNotice}`);
       console.log(`  TEHarness TUI: teharness tui --url ${bound.url}`);
       console.log(`  Execution Mode:   ${execMode}`);
       console.log(`  API Status:       ${apiStatus}`);
@@ -898,6 +1193,7 @@ async function runApp(flags) {
 }
 
 async function runTui(flags, passthrough) {
+  scheduleBackgroundUpdateCheck(readPackageMeta(), { preview: Boolean(flags.preview) });
   if (flags.lead) passthrough = [...passthrough, '--lead', flags.lead];
   if (flags.url) {
     if (flags.saveRemote) {
@@ -1513,6 +1809,29 @@ async function main() {
   const meta = readPackageMeta();
   const { command, flags, passthrough } = parseArgs(process.argv.slice(2));
 
+  if (flags.help && command === 'login') {
+    console.log(`TEHarness Sign-In (v${meta.version})
+
+Usage:
+  teharness login [target] [options]
+
+Targets:
+  (none)       Interactive sign-in menu (or status checklist in non-TTY)
+  status       Show ToolsEnabled Connect, AI CLI, and TECI API key status
+  connect      Pair this computer with your ToolsEnabled account
+  codex        Sign in to Codex CLI (uses --device-auth over SSH or with --device-auth)
+  claude       Sign in to Claude Code
+  gemini|agy   Sign in to Gemini / Antigravity CLI
+  grok         Sign in to Grok CLI
+  teci         Show free Hosted TECI API key setup URL
+
+Options:
+  --device-auth   Use device-code auth flow for supported CLIs (e.g. Codex)
+  --no-open       Print approval links instead of opening a browser
+  --json          Output machine-readable JSON
+  --help, -h      Show this help message`);
+    process.exit(0);
+  }
   if (flags.help || command === 'help') {
     printHelp(meta);
     process.exit(0);
@@ -1544,6 +1863,8 @@ async function main() {
     const result = migrateStateDirectory(paths['--from'], paths['--to']);
     if (flags.json) console.log(JSON.stringify(result));
     else console.log(`${result.action}: ${result.source} → ${result.destination}`);
+  } else if (command === 'login') {
+    await runLogin(flags, passthrough);
   } else if (command === 'doctor') {
     await runDoctor(flags, meta);
   } else if (command === 'savings') {

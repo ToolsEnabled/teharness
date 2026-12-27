@@ -787,3 +787,197 @@ export function formatSelfUpdateOutput(result, { json = false } = {}) {
   }
   return String(result?.message || '');
 }
+
+export const UPDATE_CHECK_CACHE_FILE = 'update-check.json';
+export const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_BACKGROUND_CHECK_TIMEOUT_MS = 3500;
+
+function isTruthyEnvFlag(value) {
+  return /^(?:1|true|yes|on)$/i.test(String(value ?? '').trim());
+}
+
+/**
+ * Determine whether automatic background update checks should be skipped.
+ * Always respects `TEHARNESS_NO_UPDATE_CHECK=1` and `TEHARNESS_OFFLINE=1`.
+ * Skips live external network checks in offline/test/preview modes unless an explicit
+ * `TEHARNESS_UPDATE_BASE_URL` test server override is provided.
+ */
+export function isUpdateCheckDisabled(env = process.env) {
+  if (!env || typeof env !== 'object') return false;
+  if (isTruthyEnvFlag(env.TEHARNESS_NO_UPDATE_CHECK)) return true;
+  if (isTruthyEnvFlag(env.TEHARNESS_OFFLINE)) return true;
+  const hasExplicitBase = Boolean(String(env.TEHARNESS_UPDATE_BASE_URL || '').trim());
+  if (!hasExplicitBase) {
+    if (String(env.NODE_ENV || '').trim().toLowerCase() === 'test') return true;
+    if (isTruthyEnvFlag(env.TEHARNESS_TEST)) return true;
+    if (String(env.NODE_TEST_CONTEXT || '').trim()) return true;
+    if (isTruthyEnvFlag(env.CI)) return true;
+    if (String(env.TEHARNESS_EXEC_MODE || '').trim().toLowerCase() === 'preview') return true;
+  }
+  return false;
+}
+
+export function updateCheckCachePath(stateDir) {
+  return path.join(stateDir, UPDATE_CHECK_CACHE_FILE);
+}
+
+export function formatUpdateBannerNotice(info) {
+  const latest = typeof info?.latestVersion === 'string' ? info.latestVersion.trim() : '';
+  if (!info?.updateAvailable || !parseStrictSemver(latest)) return null;
+  return `Update v${latest} available — run teharness update`;
+}
+
+export function readUpdateCheckCache({
+  stateDir,
+  currentVersion,
+  now = Date.now(),
+  ttlMs = UPDATE_CHECK_TTL_MS,
+  fsImpl = fs,
+} = {}) {
+  if (!stateDir || typeof stateDir !== 'string') return null;
+  try {
+    const filePath = updateCheckCachePath(stateDir);
+    if (!fsImpl.existsSync(filePath)) return null;
+    const parsed = JSON.parse(fsImpl.readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return null;
+    const latestVersion = typeof parsed.latestVersion === 'string' ? parsed.latestVersion.trim() : '';
+    const checkedAt = Number(parsed.checkedAt);
+    if (!parseStrictSemver(latestVersion) || !Number.isFinite(checkedAt)) return null;
+    const age = Number.isFinite(now) ? (now - checkedAt) : Infinity;
+    const fresh = age >= 0 && age < ttlMs;
+    const installed = typeof currentVersion === 'string' ? currentVersion.trim() : '';
+    const updateAvailable = Boolean(parseStrictSemver(installed) && compareSemver(installed, latestVersion) < 0);
+    return {
+      checkedAt,
+      latestVersion,
+      currentVersion: installed || null,
+      updateAvailable,
+      fresh,
+      source: 'cache',
+      notice: formatUpdateBannerNotice({ updateAvailable, latestVersion }),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeUpdateCheckCache({
+  stateDir,
+  latestVersion,
+  checkedAt = Date.now(),
+  fsImpl = fs,
+} = {}) {
+  if (!stateDir || typeof stateDir !== 'string') return false;
+  const cleanVersion = typeof latestVersion === 'string' ? latestVersion.trim() : '';
+  if (!parseStrictSemver(cleanVersion) || !Number.isFinite(checkedAt)) return false;
+  try {
+    fsImpl.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const filePath = updateCheckCachePath(stateDir);
+    const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const payload = JSON.stringify({ checkedAt, latestVersion: cleanVersion }, null, 2) + '\n';
+    fsImpl.writeFileSync(tmpPath, payload, { mode: 0o600 });
+    fsImpl.renameSync(tmpPath, filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Non-blocking 24h-cached background update check against `https://toolsenabled.ai/download/teharness/latest.json`.
+ * Never throws, never mutates the install, and performs zero network requests when disabled or cache is fresh.
+ */
+export async function checkForUpdateCached({
+  currentVersion,
+  stateDir,
+  env = process.env,
+  baseUrl,
+  fetchImpl = fetch,
+  fsImpl = fs,
+  now = () => Date.now(),
+  ttlMs = UPDATE_CHECK_TTL_MS,
+  timeoutMs = DEFAULT_BACKGROUND_CHECK_TIMEOUT_MS,
+  force = false,
+} = {}) {
+  const installed = typeof currentVersion === 'string' ? currentVersion.trim() : '';
+  if (!parseStrictSemver(installed)) {
+    return {
+      ok: false,
+      skipped: true,
+      reason: 'invalid_version',
+      currentVersion: installed || null,
+      latestVersion: null,
+      updateAvailable: false,
+      fromCache: false,
+      checkedAt: null,
+      notice: null,
+    };
+  }
+
+  if (isUpdateCheckDisabled(env)) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: 'disabled',
+      currentVersion: installed,
+      latestVersion: null,
+      updateAvailable: false,
+      fromCache: false,
+      checkedAt: null,
+      notice: null,
+    };
+  }
+
+  const currentNow = Number(now());
+  const cached = readUpdateCheckCache({
+    stateDir,
+    currentVersion: installed,
+    now: currentNow,
+    ttlMs,
+    fsImpl,
+  });
+  if (!force && cached?.fresh) {
+    return {
+      ok: true,
+      skipped: false,
+      currentVersion: installed,
+      latestVersion: cached.latestVersion,
+      updateAvailable: cached.updateAvailable,
+      fromCache: true,
+      checkedAt: cached.checkedAt,
+      notice: cached.notice,
+    };
+  }
+
+  try {
+    const rawBaseUrl = baseUrl !== undefined ? baseUrl : env?.TEHARNESS_UPDATE_BASE_URL;
+    const safeBase = resolveSafeUpdateBaseUrl(rawBaseUrl);
+    const release = await fetchLatestRelease({ baseUrl: safeBase, fetchImpl, timeoutMs });
+    const checkedAt = Number(now());
+    writeUpdateCheckCache({ stateDir, latestVersion: release.version, checkedAt, fsImpl });
+    const updateAvailable = compareSemver(installed, release.version) < 0;
+    return {
+      ok: true,
+      skipped: false,
+      currentVersion: installed,
+      latestVersion: release.version,
+      latestSource: release.source,
+      updateAvailable,
+      fromCache: false,
+      checkedAt,
+      notice: formatUpdateBannerNotice({ updateAvailable, latestVersion: release.version }),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      skipped: false,
+      error: err?.code || err?.message || 'check_failed',
+      currentVersion: installed,
+      latestVersion: cached?.latestVersion || null,
+      updateAvailable: Boolean(cached?.updateAvailable),
+      fromCache: Boolean(cached),
+      checkedAt: cached?.checkedAt || null,
+      notice: cached ? cached.notice : null,
+    };
+  }
+}
