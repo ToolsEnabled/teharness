@@ -3,7 +3,7 @@
 
 Single source of truth shared across:
   - Terminal `instance-manager` / `te-instance-manager`
-  - TESolo Instance Manager
+  - TESolo Agent Launcher
   - TEHarness Hub / Server / CLI / TUI / Web GUI (via exported `im-presets-physics.v1.json`)
 
 Strictly generic (zero personal data, private paths, hostnames, emails, or account info).

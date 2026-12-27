@@ -186,7 +186,7 @@ test('Forking a Desktop Qwen lead inherits modelInstance and increments pool bou
   try {
     const { url } = await instance.listen();
 
-    // Attach/spawn a Desktop Qwen lead via Instance Manager
+    // Attach/spawn a Desktop Qwen lead via Agent Launcher
     const attachRes = await fetch(`${url}/api/instances/attach`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

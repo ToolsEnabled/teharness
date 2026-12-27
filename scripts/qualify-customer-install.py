@@ -27,7 +27,7 @@ cli = str(prefix / ("teharness.cmd" if windows else "bin/teharness"))
 version = subprocess.check_output([cli, "--version"], text=True, env=env).strip()
 expected_version = json.loads((Path(__file__).resolve().parents[1] / "package.json").read_text(encoding="utf-8"))["version"]
 assert expected_version in version, (expected_version, version)
-for extra_name in ("tesolo", "instance-manager", "te-instance-manager"):
+for extra_name in ("tesolo", "toolsenabled", "instance-manager", "te-instance-manager"):
     extra_cli = str(prefix / (f"{extra_name}.cmd" if windows else f"bin/{extra_name}"))
     assert Path(extra_cli).exists(), f"Missing installed bundled command: {extra_cli}"
     extra_out = subprocess.check_output([extra_cli, "--help"], text=True, env=env)

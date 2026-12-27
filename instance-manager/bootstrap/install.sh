@@ -7,7 +7,7 @@ else
   here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 fi
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "Instance Manager needs Python 3.10 or later." >&2
+  echo "Agent Launcher needs Python 3.10 or later." >&2
   exit 1
 fi
 exec python3 -ISB "$here/install.py" "$@"

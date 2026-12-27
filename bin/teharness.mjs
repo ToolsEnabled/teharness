@@ -179,7 +179,7 @@ Usage:
   teharness auth <cmd>         Hub sign-in: status, login-url (sign a browser in), enforce (end the transition), token
   teharness login [options]    Sign in to ToolsEnabled Connect and local AI CLIs (connect, codex, claude, gemini, grok, status)
   teharness connect            Connect this computer to your ToolsEnabled account (short code; see connect --help)
-  teharness instance-manager [cmd]   First-class GPU Instance Manager (aliases: im, instances; 168 presets, pricing, join, race, hot-swap)
+  teharness instance-manager [cmd]   First-class GPU Agent Launcher (aliases: im, instances; 168 presets, pricing, join, race, hot-swap)
   teharness worker --help      Show worker commands for a running Work lead turn
   teharness fleet-hub <status|stop>  Show or stop the Fleet hub (it outlives TEHarness restarts)
 
@@ -1801,7 +1801,7 @@ async function main() {
       });
     } catch (err) {
       if (process.argv.slice(3).includes('--json')) {
-        console.log(JSON.stringify({ ok: false, code: err.code || 'INVALID_ARGUMENT', error: err.message || 'Instance Manager request failed.' }));
+        console.log(JSON.stringify({ ok: false, code: err.code || 'INVALID_ARGUMENT', error: err.message || 'Agent Launcher request failed.' }));
       } else console.error(`[teharness instance-manager] ${err.message}`);
       process.exitCode = 1;
     }

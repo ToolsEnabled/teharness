@@ -582,7 +582,7 @@ class Surface:
         self.pair(left, badge, "raised")
         self.rule("raised")
 
-    def header(self, step, section="Instance Manager"):
+    def header(self, step, section="Agent Launcher"):
         p = self.paint
         title = p("◈ ", "teal", True) + p("TESolo", "ink", True)
         if self.room >= 65:

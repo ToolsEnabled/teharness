@@ -1,4 +1,4 @@
-// Embedded Instance Manager controller for TEHarness's Instances tab.
+// Embedded Agent Launcher controller for TEHarness's Instances tab.
 // Runs the shared `te-instance-manager` program inside a real POSIX PTY sized to
 // the Instances tab pane so TEHarness never leaves its terminal or tab chrome.
 import fs from 'node:fs';

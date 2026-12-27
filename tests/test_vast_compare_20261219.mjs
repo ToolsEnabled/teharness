@@ -1,5 +1,5 @@
 // Vast Secure Cloud offers listed beside Nebius and rented by their exact offer number.
-// A stand-in Instance Manager answers; no provider, GPU or network call is made.
+// A stand-in Agent Launcher answers; no provider, GPU or network call is made.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

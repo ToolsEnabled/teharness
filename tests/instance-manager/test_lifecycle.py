@@ -1,4 +1,4 @@
-"""Regressions at the business/Instance Manager boundary. Uses only loopback."""
+"""Regressions at the business/Agent Launcher boundary. Uses only loopback."""
 import sys as _im_sys
 from pathlib import Path as _im_Path
 _IM_ROOT = _im_Path(__file__).resolve().parents[2] / 'instance-manager'

@@ -152,7 +152,7 @@ async function fixture(t, profile = null, options = {}) {
   return { im, request, saveRentals, calls, failure, url, token, home };
 }
 
-test('The source inventory follows the registered Instance Manager routes and tab', async () => {
+test('The source inventory follows the registered Agent Launcher routes and tab', async () => {
   const root = path.resolve(import.meta.dirname, '..');
   const { stdout } = await exec(process.execPath, [cli, '--help']);
   const { inventory, errors } = inspectSources(root, stdout);
@@ -217,7 +217,7 @@ test('A managed lead invokes a workspace tool and reports its result to the same
     endpoint_url: 'http://127.0.0.1:' + server.address().port + '/v1' }]);
   const invalid = await request('instances/managed/join', { id, workspaceId: 'ws-stale' }, 409);
   assert.equal(invalid.code, 'WORKSPACE_NOT_FOUND');
-  assert.equal(fs.existsSync(path.join(home, 'calls.ndjson')), false, 'Reject a stale workspace before calling Instance Manager');
+  assert.equal(fs.existsSync(path.join(home, 'calls.ndjson')), false, 'Reject a stale workspace before calling Agent Launcher');
   const workspaceId = (await request('workspaces')).defaultWorkspaceId;
   const joined = await im('managed', 'join', id, '--workspace-id', workspaceId, '--subagents', '0');
   await request('leads/' + joined.leadId + '/message', { text: 'Read the sample.' }, null);
@@ -543,7 +543,7 @@ test('Personal GGUF keeps chat, never sends tools and rejects unsolicited tool c
   const listed = (await im('managed', 'list')).instances[0];
   assert.equal(listed.tools, false);
   assert.equal(listed.boundLeads[0].tools, false);
-  const frames = await terminal(hub, 108, 34, ['t'], ['GPU INSTANCE MANAGER', 'Chat only'], 'instances');
+  const frames = await terminal(hub, 108, 34, ['t'], ['GPU AGENT LAUNCHER', 'Chat only'], 'instances');
   assert.match(frames[1], /Chat only/);
   const turn = async (leadId, count) => {
     await request('leads/' + leadId + '/message', { text: 'Synthetic chat #' + count }, null);
@@ -559,7 +559,7 @@ test('Personal GGUF keeps chat, never sends tools and rejects unsolicited tool c
     assert.equal(body.model, row.model);
     assert.equal(Object.hasOwn(body, 'tools'), false);
     assert.equal(Object.hasOwn(body, 'tool_choice'), false);
-    assert.doesNotMatch(JSON.stringify(body.messages), /Available workspace tools|Workspace directory:|spawn_subagent|mcp_list_tools|Instance Manager:/);
+    assert.doesNotMatch(JSON.stringify(body.messages), /Available workspace tools|Workspace directory:|spawn_subagent|mcp_list_tools|Agent Launcher:/);
     const msg = lead.messages.at(-1);
     assert.equal(msg.toolEvents?.length || 0, 0);
     return msg.text;
@@ -792,9 +792,9 @@ async function terminal(hub, width, height, events, expected, ...args) {
 test('direct interactive Instances opens a live pool and ToolsEnabled in a narrow terminal', async (t) => {
   const hub = await fixture(t);
   const frames = await terminal(hub, 42, 16, ['t', 'g', 'v', '2', '$', '2', '\x1bOR', '95\r', '\x1bOS', '0\r', [108, 34]],
-    ['GPU INSTANCE MANAGER', 'No active rentals', 'No active rentals', 'Active Pool',
+    ['GPU AGENT LAUNCHER', 'No active rentals', 'No active rentals', 'Active Pool',
       '› [2] Colab', 'Colab', 'Model & Pres', 'Concurrent', '95 requests', 'Idle', 'Off', 'F3 Conc 95'], 'instances');
-  assert.match(frames[0], /GPU INSTANCE MANAGER/);
+  assert.match(frames[0], /GPU AGENT LAUNCHER/);
   assert.match(frames[1], /No active rentals/);
   assert.match(frames[2], /No active rentals/);
   assert.match(frames[3], /Active Pool/);

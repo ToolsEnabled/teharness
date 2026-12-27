@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * What a running GPU serves, how many slots it has, how many are busy and how many conversations it keeps comes from
- * the server itself. TESolo and the terminal Instance Manager check the same table.
+ * the server itself. TESolo and the terminal Agent Launcher check the same table.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';

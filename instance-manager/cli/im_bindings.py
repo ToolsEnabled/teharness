@@ -1,4 +1,4 @@
-"""Read TESolo / Instance Manager window bindings consistently for routing, capacity and release."""
+"""Read TESolo / Agent Launcher window bindings consistently for routing, capacity and release."""
 
 try:
     import fcntl

@@ -128,7 +128,7 @@ class Launcher(unittest.TestCase):
         proc=pexpect.spawn(sys.executable,["-B",str(app.PROGRAM),"launch","--apps"],cwd=str(self.root),
                            env=self.env,dimensions=(24,80),encoding="utf8",timeout=6)
         self.addCleanup(proc.close)
-        proc.expect_exact("Instance Manager")
+        proc.expect_exact("Agent Launcher")
         proc.expect_exact("Install Gemini")
         proc.send("d")
         proc.expect_exact("Light")
@@ -137,7 +137,7 @@ class Launcher(unittest.TestCase):
         self.assertEqual((self.state/"tesolo/tesolo-theme").read_text().strip(),"dark")
         for w,h in ((25,9),(22,7),(80,24)):
             proc.setwinsize(h,w)
-            proc.expect_exact("Instance Manager")
+            proc.expect_exact("Agent Launcher")
         proc.send("\033[F")
         proc.expect_exact("› 9")
         proc.send("5")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify TE Orch 1-window cap + HPCC/TEGPU slots in Instance Manager (unit + real non-simulate PTY).
+"""Verify TE Orch 1-window cap + HPCC/TEGPU slots in Agent Launcher (unit + real non-simulate PTY).
 
 Usage: teorch_hpcc_slots_check.py <lane-dir> [--show]
 """

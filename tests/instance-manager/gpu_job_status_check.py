@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify GPU Status + Job column on Instance Manager's Compute slots screen (unit + real PTY)."""
+"""Verify GPU Status + Job column on Agent Launcher's Compute slots screen (unit + real PTY)."""
 import importlib.machinery
 import importlib.util
 import json

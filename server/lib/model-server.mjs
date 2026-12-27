@@ -2,7 +2,7 @@
 // how many conversations it keeps. Every window takes these facts from here, and nothing here assumes a model: a server
 // that does not say what it serves is an "Unknown model".
 //
-// TESolo and the terminal Instance Manager are Python programs. They hold the same rules in `tesolo_model_server.py`,
+// TESolo and the terminal Agent Launcher are Python programs. They hold the same rules in `tesolo_model_server.py`,
 // and both are checked against the same answers: `tests/fixtures/model-servers.json`.
 
 export const UNKNOWN_MODEL = 'Unknown model';

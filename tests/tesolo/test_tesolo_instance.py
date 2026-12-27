@@ -1,4 +1,4 @@
-"""Loopback-only rental, lifecycle and in-chat Instance Manager checks."""
+"""Loopback-only rental, lifecycle and in-chat Agent Launcher checks."""
 import json
 import os
 from pathlib import Path

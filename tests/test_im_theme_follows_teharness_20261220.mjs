@@ -1,5 +1,5 @@
-// The embedded Instance Manager takes TEHarness's theme. TEHarness gives it a small file that holds the current
-// theme and rewrites that file when the theme changes, so an open Instance Manager follows at once.
+// The embedded Agent Launcher takes TEHarness's theme. TEHarness gives it a small file that holds the current
+// theme and rewrites that file when the theme changes, so an open Agent Launcher follows at once.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -70,7 +70,7 @@ function harness(t, { failThemeWrite = false } = {}) {
   return { tui, spawned, dir, setTheme };
 }
 
-test('the Instance Manager is opened with the TEHarness theme and a theme file beside its result file', async (t) => {
+test('the Agent Launcher is opened with the TEHarness theme and a theme file beside its result file', async (t) => {
   const { tui, spawned, dir, setTheme } = harness(t);
   setTheme('light');
   await tui.handleSlashCommand('/im');
@@ -85,7 +85,7 @@ test('the Instance Manager is opened with the TEHarness theme and a theme file b
   assert.equal(fs.statSync(env.TE_IM_THEME_FILE).mode & 0o077, 0, 'theme file is private');
 });
 
-test('changing the TEHarness theme rewrites the file of the open Instance Manager, both ways', async (t) => {
+test('changing the TEHarness theme rewrites the file of the open Agent Launcher, both ways', async (t) => {
   const { tui, spawned, setTheme } = harness(t);
   setTheme('dark');
   await tui.handleSlashCommand('/im');
@@ -96,11 +96,11 @@ test('changing the TEHarness theme rewrites the file of the open Instance Manage
   setTheme('dark');
   assert.equal(fs.readFileSync(file, 'utf8'), 'dark\n');
   assert.ok(!fs.existsSync(`${file}.tmp`), 'the file is replaced whole, no partial file is left');
-  assert.equal(spawned.length, 1, 'the Instance Manager is not restarted for a theme change');
+  assert.equal(spawned.length, 1, 'the Agent Launcher is not restarted for a theme change');
   assert.equal(tui.embeddedIm?.alive, true);
 });
 
-test('a theme change while another tab is shown still reaches the Instance Manager', async (t) => {
+test('a theme change while another tab is shown still reaches the Agent Launcher', async (t) => {
   const { tui, spawned, setTheme } = harness(t);
   setTheme('dark');
   await tui.handleSlashCommand('/im');
@@ -124,13 +124,13 @@ test('GPU Rentals opened in the Instances tab follows the theme the same way', a
   assert.equal(fs.readFileSync(file, 'utf8'), 'light\n');
 });
 
-test('when the theme file cannot be written the Instance Manager still opens with the launch theme', async (t) => {
+test('when the theme file cannot be written the Agent Launcher still opens with the launch theme', async (t) => {
   const { tui, spawned, setTheme } = harness(t, { failThemeWrite: true });
   setTheme('light');
   await tui.handleSlashCommand('/im');
   assert.equal(spawned.length, 1);
   assert.equal(spawned[0].env.TEHARNESS_THEME, 'light');
-  assert.equal('TE_IM_THEME_FILE' in spawned[0].env, false, 'no path is passed that the Instance Manager could not read');
+  assert.equal('TE_IM_THEME_FILE' in spawned[0].env, false, 'no path is passed that the Agent Launcher could not read');
   setTheme('dark');
   assert.equal(tui.ui.view, 'instances');
 });

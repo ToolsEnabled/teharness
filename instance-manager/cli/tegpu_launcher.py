@@ -59,7 +59,7 @@ def _is_picker_exe(exe) -> bool:
 
 
 def native_manager():
-    """Return the unified Instance Manager picker path (bundled sibling im_picker.py first)."""
+    """Return the unified Agent Launcher picker path (bundled sibling im_picker.py first)."""
     if os.environ.get("TEGPU_NATIVE_DISPATCH") == "1":
         return None
     explicit = os.environ.get("TEGPU_PICKER_BIN", "").strip()
@@ -160,9 +160,9 @@ def frame(d, rows, nav, cursor, status, notice, home):
     count = len({row[1] for row in rows})
     compact = height < len(rows) + count + 4
     if room >= 48:
-        title_styled = p("◈ ", "teal", True) + p("ToolsEnabled", "ink", True) + p("   /   ", "dim") + p("Instance Manager", "ink", True)
+        title_styled = p("◈ ", "teal", True) + p("ToolsEnabled", "ink", True) + p("   /   ", "dim") + p("Agent Launcher", "ink", True)
     elif room >= 16:
-        title_styled = p("Instance Manager", "ink", True)
+        title_styled = p("Agent Launcher", "ink", True)
     else:
         title_styled = p("TE", "ink", True)
     theme = ui.theme_label()
@@ -284,7 +284,7 @@ def choose(rows, status):
     ui = cloud.menu_design()
     lookup = {item[0]: item for item in rows}
     if not ui:
-        print("  ToolsEnabled / Instance Manager")
+        print("  ToolsEnabled / Agent Launcher")
         for number, app, _, name, hint in rows:
             print(f"  {number}  {TITLES[app][0]} · {name}   {status[number] or hint}")
         while True:
@@ -599,7 +599,7 @@ def _public_snapshot(*, retry=False, read=None):
         conn = http.client.HTTPSConnection("toolsenabled.ai", timeout=24)
         conn.request("GET", "/quotes/nebius", headers={
             "Accept": _STREAM + ", application/json", "Cache-Control": "no-cache",
-            "User-Agent": "ToolsEnabled Instance Manager",
+            "User-Agent": "ToolsEnabled Agent Launcher",
         })
         response = conn.getresponse()
         mime = response.getheader("Content-Type", "").split(";")[0].strip().lower()
@@ -846,7 +846,7 @@ def handoff(argv, *, shared_menu=False):
 
 
 def pick(args):
-    """One Instance Manager (owner, 2026-12-20): open the shared Instance Manager in this terminal
+    """One Agent Launcher (owner, 2026-12-20): open the shared Agent Launcher in this terminal
     and write what was chosen to --result-file, so TEHarness can use the same program and runtime as
     the terminal command. Usage: te-instance-manager pick [--for teharness] --result-file FILE."""
     want_for, result_file, rest = "", "", list(args)
@@ -868,7 +868,7 @@ def pick(args):
         raise ValueError("Give --result-file as an absolute path.")
     exe = native_manager()
     if not exe:
-        raise ValueError("Install the native Colab client to open Instance Manager here.")
+        raise ValueError("Install the native Colab client to open Agent Launcher here.")
     tail = [*(["--for", want_for] if want_for else []), "--result-file", result_file]
     if _is_picker_exe(exe):
         env = {key: value for key, value in os.environ.items()

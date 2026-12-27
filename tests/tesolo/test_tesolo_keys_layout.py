@@ -1,4 +1,4 @@
-"""The Instance Manager's keys and screens explain themselves.
+"""The Agent Launcher's keys and screens explain themselves.
 
 Each key has one meaning. The key list is grouped by purpose and only lists keys that work where the screen is
 shown. A roomy first screen gives each provider one row with its keys at the end of the row. The reset screen
@@ -148,7 +148,7 @@ class KeyList(unittest.TestCase):
 
     def test_leaving_is_named_for_where_the_screen_is(self):
         with shown(True):
-            self.assertEqual(dict(listed(False))["Esc"], "Close Instance Manager")
+            self.assertEqual(dict(listed(False))["Esc"], "Close Agent Launcher")
             self.assertEqual(dict(listed(True))["Enter"], "Use this GPU in TEHarness")
         with shown(False):
             self.assertEqual(dict(listed(False))["Esc"], "Quit")

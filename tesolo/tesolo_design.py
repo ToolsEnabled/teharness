@@ -2252,12 +2252,12 @@ class Surface:
         self.pair(left, badge, "raised")
         self.row(p("━" * min(15,self.room), "teal") + p("─" * (self.room-15), "rule"),"raised")
 
-    def header(self, step, section="Instance Manager"):
+    def header(self, step, section="Agent Launcher"):
         p = self.paint
-        # One Instance Manager: TEHarness opens this same screen as its own window (owner, 2026-12-20).
+        # One Agent Launcher: TEHarness opens this same screen as its own window (owner, 2026-12-20).
         app = "TEHarness" if os.getenv("TE_IM_FOR_TEHARNESS") == "1" else "TESolo"
         last = "Lead" if app == "TEHarness" else "Chat"
-        title = p("◈", "teal", True) + p(" " + app, "ink", True)
+        title = p("◈", "teal", True) + p(" ToolsEnabled", "ink", True)
         if self.room >= 65:
             title += p("   /   ", "dim") + p(section, "body", True)
         tabs = []
@@ -2267,11 +2267,11 @@ class Surface:
                         p(prefix + name, "good" if i < step else "dim"))
         nav = p("  ──  " if self.room >= 80 else "  " if self.room >= 44 else " ").join(tabs)
         if cells(title) + cells(nav) + 2 > self.room:
-            title = p("◈ " + app, "ink", True)
+            title = p("◈ ToolsEnabled", "ink", True)
         if cells(title) + cells(nav) + 2 > self.room:
             nav = p(("GPU","Setup",last)[step-1], "blue", True)
         if cells(title) + cells(nav) + 2 > self.room:
-            title = p(app, "ink", True)
+            title = p("ToolsEnabled", "ink", True)
         self.pair(title, nav, "raised")
         if step == 2:
             self.links(("✓ GPU","ESC"))
@@ -2446,7 +2446,7 @@ class Manager(Surface):
         self.toast = state.get("toast") if time.monotonic() < state["toast_until"] else ""
         self.standalone = os.getenv("TE_STANDALONE_IM") == "1"
         self.warm = os.getenv("TE_IM_WARM_ONLY") == "1"
-        self.title = "Instance Manager"
+        self.title = "Agent Launcher"
 
     def help_groups(self, setup):
         """Every key that works on this screen, grouped by what it is for. Each key is listed once."""
@@ -2487,7 +2487,7 @@ class Manager(Surface):
                                                 ("P", "Refresh live Colab usage in CU/hour"), *rent]),
                       ("Stop and reset", stops),
                       ("Move", move),
-                      ("Window", [*window_keys, ("Esc", "Close Instance Manager" if inside else "Quit")])]
+                      ("Window", [*window_keys, ("Esc", "Close Agent Launcher" if inside else "Quit")])]
         return [(title, rows) for title, rows in groups if rows]
 
     def help(self, setup):
@@ -3714,7 +3714,7 @@ class Menu(Surface):
     def __init__(self, cols, rows, mode, title, command):
         super().__init__(pane_width(cols, 104), mode)
         self.cols, self.rows = cols, rows
-        # Instance Manager still names these settings by their old command.
+        # Agent Launcher still names these settings by their old command.
         self.heading(title, "/preset" if command == "/model" else command)
 
     def finish(self):

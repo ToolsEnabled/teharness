@@ -92,7 +92,7 @@ _OPTIONS = {
 }
 _HELP = (
     ("Colab", "/colab-account status lists profiles. /colab-account PROFILE changes the next session. /colab-account free PROFILE SESSION releases a session."),
-    ("Join", "/join-instance lists running GPUs in Instance Manager (Local, Colab & active ToolsEnabled GPU Rentals). /join-instance 1, 2, desktop, auto or tegpu-<id> opens another chat. Leave that chat to return here."),
+    ("Join", "/join-instance lists running GPUs in Agent Launcher (Local, Colab & active ToolsEnabled GPU Rentals). /join-instance 1, 2, desktop, auto or tegpu-<id> opens another chat. Leave that chat to return here."),
     ("Instances", "/run-instance, /gpu, /instance and /im list available GPUs. Use /run-instance pricing, /run-instance rentals (or nebius/vast), or /run-instance join <slot|tegpu-id>. Run instance-manager in a terminal to start a new GPU."),
     ("Pricing", "/pricing checks the current Colab account’s usage, balance and sample time. /rentals, /nebius, or /vast [all|nebius|vast] [spot|on-demand|all] [--region REGION] checks live ToolsEnabled GPU Rentals (Vendors: Nebius, Vast.ai Secure Cloud) USD/hour rates. Neither starts a GPU."),
     ("Remote projects", "/vmproject list shows projects. Use /vmproject use ID, sync, refresh, create, save-env or off. File tools stay in the local workspace."),
@@ -377,7 +377,7 @@ class Services:
         if not c.local or (direct_ep is None and port not in _PORTS):
             port = None
         if c.window and (port is None or direct_ep is not None or int(c.window.slot)!=_PORTS[port]):
-            raise ValueError("The instance changed. Rejoin from Instance Manager.")
+            raise ValueError("The instance changed. Rejoin from Agent Launcher.")
         env = {k:v for k,v in os.environ.items()
                if not k.startswith(("TESOLO_WINDOW_","TESOLO_INSTANCE_","TESOLO_WINDOW_","TE_WINDOW_","QWEN_FLEET_"))
                and k not in ("TESOLO_HOME","TESOLO_OPENSHELL_SANDBOX","TESOLO_OPENSHELL_WORKDIR",
@@ -470,7 +470,7 @@ class Services:
             if response.get("cancelled"):
                 return CommandResult("No change.")
             if code or response.get("ok") is False:
-                return _failure({"shell":"OpenShell","manager":"Instance Manager","vm":"Remote project","fleet":"Fleet"}[key],response)
+                return _failure({"shell":"OpenShell","manager":"Agent Launcher","vm":"Remote project","fleet":"Fleet"}[key],response)
             if c.window:
                 c.window.record()
             return render(response)
@@ -551,7 +551,7 @@ class Services:
             elif not re.fullmatch(r"Vast · [A-Za-z0-9?]{2,4}", region):
                 raise ValueError("Choose a valid Nebius region (e.g. eu-north1) or Vast Secure Cloud region (e.g. 'Vast · US').")
         if not self.manager.is_file():
-            raise ValueError("Instance Manager is unavailable.")
+            raise ValueError("Agent Launcher is unavailable.")
         flags = ["nebius", "--live",
                  *(["--vendor", vendor] if vendor != "all" else []),
                  *(["--tier", tier] if tier != "all" else []),
@@ -667,7 +667,7 @@ class Services:
         if low_s not in ("","refresh","--refresh","-r"):
             raise ValueError("Use /pricing, /pricing rentals, /pricing nebius, or /pricing vast to refresh live prices.")
         def shown(data):
-            # Use exactly the same freshness and assignment rules as Instance Manager.
+            # Use exactly the same freshness and assignment rules as Agent Launcher.
             from tesolo_lens_ui import _design
             reading=_design["colab_reading"](data)
             total=reading["account_rate"]
@@ -749,18 +749,18 @@ class Services:
             words=words[:-1]
         if len(words) == 1 and re.fullmatch(r"tegpu-[a-f0-9]{24}", words[0]) and not replace:
             if not self.manager.is_file():
-                raise ValueError("Instance Manager is unavailable.")
+                raise ValueError("Agent Launcher is unavailable.")
             def returned_rental(code, raw):
-                return CommandResult("Returned to this chat." if not code else "Instance Manager could not finish joining the rental.")
+                return CommandResult("Returned to this chat." if not code else "Agent Launcher could not finish joining the rental.")
             return self.runner([str(self.manager), "join", words[0]], returned_rental,
                                env=self._context(c), interactive=True)
         if len(words)>1 or (words and words[0] not in (*_COLAB_SLOT_STRS,"0","desktop","auto")) or (replace and not words):
             raise ValueError("Use /join-instance [1..8|desktop|auto|tegpu-<id>] [--replace].")
         if not self.manager.is_file():
-            raise ValueError("Instance Manager is unavailable.")
+            raise ValueError("Agent Launcher is unavailable.")
         # A child chat gets its own lease and release lifecycle. This chat retains its binding.
         def returned(code,raw):
-            return CommandResult("Returned to this chat." if not code else "Instance Manager could not finish joining.")
+            return CommandResult("Returned to this chat." if not code else "Agent Launcher could not finish joining.")
         return self.runner([str(self.manager),"join",*words,*(["--replace"] if replace else [])],returned,
                            env=self._context(c),interactive=True)
 

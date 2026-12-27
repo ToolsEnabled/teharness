@@ -18,7 +18,7 @@ function withConfig(fn) {
   try { return fn({ ...process.env, TEGPU_HPCC_CONFIG: file }); } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-test('a job started by Instance Manager is not also an outside job', () => {
+test('a job started by Agent Launcher is not also an outside job', () => {
   assert.deepEqual(parseHpccExternalGpuJobs({ user_jobs: JOBS }, new Set([REGISTERED, LAUNCHED])), []);
 });
 
@@ -35,7 +35,7 @@ test('a server that is still starting is listed once as well', () => withConfig(
   assert.equal(slots.some((s) => s.external), false);
 }));
 
-test('a real outside job, and an Instance Manager job of another server, still show', () => {
+test('a real outside job, and an Agent Launcher job of another server, still show', () => {
   const other = [...JOBS, job('33700001', 'someone-elses-run'), job('33700002', 'tegpu-hpcc-0badcafe')];
   assert.deepEqual(parseHpccExternalGpuJobs({ user_jobs: other }, new Set([REGISTERED, LAUNCHED])).map((j) => j.job_id), ['33700001', '33700002']);
 });

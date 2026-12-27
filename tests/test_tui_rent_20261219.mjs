@@ -20,7 +20,7 @@ function findPython() {
   return null;
 }
 
-// The hub starts rentals through Instance Manager. A stand-in records every call
+// The hub starts rentals through Agent Launcher. A stand-in records every call
 // and answers the live list, models, quote, rental and stop requests.
 async function rentFixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tui-rent-test-'));
@@ -134,7 +134,7 @@ test('TUI rents a live Nebius GPU only after a live quote and the typed confirma
   const hub = await rentFixture(t);
   const frames = await terminal({ ...hub, python }, 140, 44,
     ['n', 'r', '\x1b', 'r', '+', '\r', 'REN', '\r', 'T', '\r', 's', '\x1b[D\r'],
-    ['GPU INSTANCE MANAGER', 'L40S', 'TOOLSENABLED GPU RENTALS · NEBIUS', 'TOOLSENABLED GPU RENTALS', 'Qwen 4 35B everyday agents', '30 min',
+    ['GPU AGENT LAUNCHER', 'L40S', 'TOOLSENABLED GPU RENTALS · NEBIUS', 'TOOLSENABLED GPU RENTALS', 'Qwen 4 35B everyday agents', '30 min',
       'Live $1.8269/h', 'REN▏', 'Type RENT to confirm.', 'RENT▏', 'Renting Nebius L40S at up to $1.8269/h', 'Turn this GPU off?', 'Releasing L40S.']);
   assert.match(frames[1], /Enter\s*\/\s*r Configure & Rent|r\/Enter Configure & Rent/);
   assert.match(frames[2], /Loading models|Qwen 4 35B/);
@@ -145,7 +145,7 @@ test('TUI rents a live Nebius GPU only after a live quote and the typed confirma
   assert.doesNotMatch(frames.join(' '), /undefined|NaN/);
 
   const rent = await waitFor(() => hub.calls().find((a) => a[0] === 'nebius' && a.includes('--confirm')));
-  assert.ok(rent, 'rental call reached Instance Manager');
+  assert.ok(rent, 'rental call reached Agent Launcher');
   const value = (k) => rent[rent.indexOf(k) + 1];
   assert.equal(value('--confirm'), 'RENT');
   assert.equal(value('--max-usd-hr'), '1.8269');
@@ -167,7 +167,7 @@ test('TUI rent sheet refuses an out-of-range auto-stop and warns clearly on a ti
   const hub = await rentFixture(t);
   const frames = await terminal({ ...hub, python }, 140, 44,
     ['n', 'r', 'e', '2\r', '\x7f90\r', '\x1b[B', '\x1b'],
-    ['GPU INSTANCE MANAGER', 'L40S', 'Qwen 4 35B everyday agents', 'Auto-stop minutes', 'Invalid', '90 min', '› Flash-Next 125B', 'TOOLSENABLED GPU RENTALS']);
+    ['GPU AGENT LAUNCHER', 'L40S', 'Qwen 4 35B everyday agents', 'Auto-stop minutes', 'Invalid', '90 min', '› Flash-Next 125B', 'TOOLSENABLED GPU RENTALS']);
   assert.match(frames[5], /Auto-stop minutes · 90/);
   assert.match(frames[6], /Choose H200/);
   assert.equal(hub.calls().filter((a) => a[0] === 'nebius' && (a.includes('--quote') || a.includes('--confirm'))).length, 0);
@@ -196,7 +196,7 @@ test('teharness im managed quote/rent/rentals/stop rent only with a confirmed ra
   assert.equal(quote.code, 0);
   assert.match(quote.out, /Live \$1\.8269\/h · about \$0\.91 for 30 min · fit ok/);
   assert.match(quote.out, /--confirm "?RENT"? --max-usd-hr 1\.8269/);
-  // Refused before reaching Instance Manager: no confirmation, no rate cap, wrong word.
+  // Refused before reaching Agent Launcher: no confirmation, no rate cap, wrong word.
   assert.match((await im('managed', 'rent', ...target)).out, /--confirm RENT --max-usd-hr/);
   assert.match((await im('managed', 'rent', ...target, '--confirm', 'RENT')).out, /--max-usd-hr/);
   assert.match((await im('managed', 'rent', ...target, '--confirm', 'yes', '--max-usd-hr', '2')).out, /--confirm RENT/);
@@ -222,7 +222,7 @@ test('TUI refuses to rent a compare-only Vast row without an offer ID', async (t
   if (!python) return t.skip('python3 is required for the terminal probe');
   const hub = await rentFixture(t);
   const frames = await terminal({ ...hub, python }, 140, 44, ['n', '\x1b[B', 'r'],
-    ['GPU INSTANCE MANAGER', 'RTX 5090', '(2/2)', 'This offer cannot be rented right now']);
+    ['GPU AGENT LAUNCHER', 'RTX 5090', '(2/2)', 'This offer cannot be rented right now']);
   assert.doesNotMatch(frames[3], /TOOLSENABLED GPU RENTALS · VAST/);
   assert.equal(hub.calls().filter((a) => a[0] === 'managed' && a[1] === 'models').length, 0);
 });

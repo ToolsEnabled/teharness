@@ -129,7 +129,7 @@ test('server patches preserve local GPU model on rollover/retune, exclude claime
   const mi = fs.readFileSync(path.resolve('server/lib/managed-instances.mjs'), 'utf8');
   const ir = fs.readFileSync(path.resolve('server/lib/instance-routes.mjs'), 'utf8');
   assert.match(srv, /const localRoute = \(decision\.route\?\.provider === 'local' \|\| lead\.te\?\.modelPolicy === 'local'\)/);
-  assert.match(srv, /GPUs claimed exclusively by a TE Orch lead in Instance Manager are off-limits to unpinned leads/);
+  assert.match(srv, /GPUs claimed exclusively by a TE Orch lead in Agent Launcher are off-limits to unpinned leads/);
   assert.match(mi, /includeEndpointUrl = false/);
   assert.match(ir, /listManagedInstances\(getState\(\)\.leads, \{ includeEndpointUrl: true \}\)/);
 });

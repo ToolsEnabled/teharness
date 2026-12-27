@@ -1,5 +1,5 @@
 {
-  "note": "What model servers answer, and what every window has to read from it. TEHarness (server/lib/model-server.mjs), TESolo and the terminal Instance Manager (tesolo_model_server.py) are checked against this same table. A path that is missing here did not answer.",
+  "note": "What model servers answer, and what every window has to read from it. TEHarness (server/lib/model-server.mjs), TESolo and the terminal Agent Launcher (tesolo_model_server.py) are checked against this same table. A path that is missing here did not answer.",
   "servers": [
     {
       "id": "glimmer",

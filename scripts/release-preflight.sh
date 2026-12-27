@@ -745,7 +745,7 @@ for (const entry of pkg.files) {
   }
 }
 // Budget: 36 MiB unpacked for TEHarness core + vendored Fleet/TEVault/ToolsEngine/FRA/Knowledge
-// plus bundled TESolo single-agent harness (~2.4 MiB) and unified Instance Manager (~2.0 MiB).
+// plus bundled TESolo single-agent harness (~2.4 MiB) and unified Agent Launcher (~2.0 MiB).
 const MAX_UNPACKED_BYTES = 36 * 1024 * 1024;
 if (typeof pkg.unpackedSize === 'number' && pkg.unpackedSize > MAX_UNPACKED_BYTES) {
   errs.push(`unpacked package size too large: ${pkg.unpackedSize} bytes (budget ${MAX_UNPACKED_BYTES})`);

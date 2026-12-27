@@ -101,7 +101,7 @@ test('TE choices include instance-manager and direct POST/PATCH guides caller to
   const st = await (await fetch(`${base}/api/state`, { headers })).json();
   assert.deepEqual(st.te.choices.map((c) => c.id), ['orch', 'teci', TE_INSTANCE_MANAGER_CHOICE_ID]);
   const imChoice = st.te.choices.find((c) => c.id === TE_INSTANCE_MANAGER_CHOICE_ID);
-  assert.equal(imChoice.label, 'TE Instance Manager');
+  assert.equal(imChoice.label, 'Agent Launcher');
   assert.equal(imChoice.launchFlow, 'instances');
   assert.equal(imChoice.defaultEffort, 'high');
   assert.equal(imChoice.localOnly, false);
@@ -130,7 +130,7 @@ test('TE choices include instance-manager and direct POST/PATCH guides caller to
   }
 });
 
-test('Instance Manager spawn honors Alt+N intent (name, folder, mode, effort, pinToSide) and runs TESolo with direct Knowledge/TEVault/Shared-Board MCP calls', async (t) => {
+test('Agent Launcher spawn honors Alt+N intent (name, folder, mode, effort, pinToSide) and runs TESolo with direct Knowledge/TEVault/Shared-Board MCP calls', async (t) => {
   const stateDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-e2e-state-')));
   const workDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teh-im-e2e-work-')));
   const subFolder = path.join(workDir, 'subproj');
@@ -422,7 +422,7 @@ test('TUI live VM Alt+N -> TE -> instance-manager opens GPU selector carrying ex
   assert.ok(!vendors.some((v) => v.provider === 'teci' || v.models.some((m) => m.id === 'teci' || m.id === 'teci-preview')), 'a model of our own is no row of the new-lead form');
   const listed = tui.getAllModelPickerItems(tui.ui.server.leads[0]);
   assert.ok(![...listed.items, ...listed.more].some((item) => /teci/i.test(`${item.provider} ${item.label} ${item.modelId}`)), 'TECI is no row of /model');
-  assert.equal(listed.items.filter((item) => item.modelId === 'instance-manager').length, 1, '/model has one TE Instance Manager');
+  assert.equal(listed.items.filter((item) => item.modelId === 'instance-manager').length, 1, '/model has one Agent Launcher');
 
   tui.ui.spawnProviderIdx = teIdx;
   tui.ui.spawnModelIdx = imIdx;
@@ -433,12 +433,12 @@ test('TUI live VM Alt+N -> TE -> instance-manager opens GPU selector carrying ex
   tui.ui.spawnMode = 'ACT';
   tui.ui.spawnPinSide = true;
 
-  // Verify modal frame renders TE Instance Manager & select GPU prompt cleanly
+  // Verify modal frame renders Agent Launcher & select GPU prompt cleanly
   const spawnFrame = tui.stripAnsi(tui.buildFrame(120, 36));
-  assert.match(spawnFrame, /TE Instance Manager/);
+  assert.match(spawnFrame, /Agent Launcher/);
   assert.match(spawnFrame, /select GPU/);
 
-  // Press Enter -> must NOT POST /api/leads; must transition directly to GPU Instance Manager Step 1 with spawnIntent
+  // Press Enter -> must NOT POST /api/leads; must transition directly to GPU Agent Launcher Step 1 with spawnIntent
   tui.handleKey('\r', { name: 'return' });
   assert.equal(tui.ui.modal, null);
   assert.equal(tui.ui.view, 'instances');
@@ -456,9 +456,9 @@ test('TUI live VM Alt+N -> TE -> instance-manager opens GPU selector carrying ex
   });
   assert.ok(!apiCalls.some((c) => c.url.includes('/api/leads') && c.method === 'POST'), 'Must not POST /api/leads before GPU selection');
 
-  // Verify GPU Instance Manager renders the pending TESolo spawn intent banner cleanly
+  // Verify GPU Agent Launcher renders the pending TESolo spawn intent banner cleanly
   const imFrame = tui.stripAnsi(tui.buildFrame(120, 36));
-  assert.match(imFrame, /GPU INSTANCE MANAGER/);
+  assert.match(imFrame, /GPU AGENT LAUNCHER/);
   assert.match(imFrame, /GPU Solo Test/);
   assert.match(imFrame, /Knowledge \+ TEVault \+ MCPs/);
 });
@@ -492,7 +492,7 @@ test('the TUI exposes the TE -> instance-manager spawn flow cleanly with zero ov
     path.join(ROOT, 'tui/teharness-tui.mjs'), '--url', base, '--snapshot-ansi', '128x38', '--view', 'instances',
   ], { env: { ...process.env, TEHARNESS_OPERATOR_TOKEN: tok } });
   const plain = stdout.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
-  assert.match(plain, /GPU INSTANCE MANAGER/);
+  assert.match(plain, /GPU AGENT LAUNCHER/);
   assert.doesNotMatch(plain, /hermes|caduceus|☤/i);
   const lines = plain.split('\n').filter(Boolean);
   assert.equal(lines.length, 38);

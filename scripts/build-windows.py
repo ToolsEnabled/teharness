@@ -32,6 +32,7 @@ REQUIRED_APP_PATHS = (
 
 CMD_SHIMS = (
     ("tesolo.cmd", "app\\bin\\tesolo.mjs"),
+    ("toolsenabled.cmd", "app\\bin\\instance-manager.mjs"),
     ("instance-manager.cmd", "app\\bin\\instance-manager.mjs"),
     ("te-instance-manager.cmd", "app\\bin\\instance-manager.mjs"),
 )

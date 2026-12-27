@@ -1,4 +1,4 @@
-"""Shown inside TEHarness, the Instance Manager takes TEHarness's theme and offers no theme switch of its own."""
+"""Shown inside TEHarness, the Agent Launcher takes TEHarness's theme and offers no theme switch of its own."""
 import os
 import tempfile
 import unittest

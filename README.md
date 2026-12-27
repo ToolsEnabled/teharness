@@ -1,6 +1,6 @@
 # TEHarness
 
-**Source-Available Multi-Lead Terminal Agent Harness** — launch a native 24-bit Terminal UI (`teharness`) or the matching modern 1:1 desktop/browser app window (`teharness app`) to steer your own frontier CLIs, API keys, and local or rented GPUs side-by-side — with **TESolo** (`tesolo`) and unified **Instance Manager** (`instance-manager` / `te-instance-manager`) built in, live tool-call traces, real conversation forking, bundled Fleet V6 + TEVault + ToolsEngine, multi-computer workspaces, and optional hosted **TE Orchestrator (`TE Orch`)** routing.
+**Source-Available Multi-Lead Terminal Agent Harness** — launch a native 24-bit Terminal UI (`teharness`) or the matching modern 1:1 desktop/browser app window (`teharness app`) to steer your own frontier CLIs, API keys, and local or rented GPUs side-by-side — with **TESolo** (`tesolo`) and unified **Agent Launcher** (`instance-manager` / `te-instance-manager`) built in, live tool-call traces, real conversation forking, bundled Fleet V6 + TEVault + ToolsEngine, multi-computer workspaces, and optional hosted **TE Orchestrator (`TE Orch`)** routing.
 
 [![License: FSL-1.1-MIT](https://img.shields.io/badge/License-FSL--1.1--MIT-blue.svg)](LICENSE)
 [![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
@@ -51,7 +51,7 @@ teharness app
 # Launch the bundled single-folder agent harness (TESolo)
 tesolo
 
-# Launch the unified GPU & compute manager (Instance Manager)
+# Launch the unified GPU & compute manager (Agent Launcher)
 instance-manager
 
 # Try the safe preview sandbox first (seeded demo leads, zero CLI quota spend)
@@ -67,17 +67,17 @@ Direct standalone downloads (with `SHA256SUMS.txt`) are also available for **mac
 - **One-Shot Scripting:** `teharness run "Summarize uncommitted changes" --live` executes a single turn against a running or ephemeral hub (auto-spawning a lead if the hub has none) and prints the answer (supports `--url`, `--lead`, `--provider`, `--model`, `--mode`, `--effort`, `--live`, `--preview`, `--timeout`, `--json`).
 - **Windows x64:** Install the release tarball with `npm.cmd` and run `teharness.cmd`, `tesolo.cmd`, or `instance-manager.cmd`. See the [Windows install instructions](docs/WINDOWS.md).
 
-> **License & release status:** TEHarness (including bundled **TESolo**, **Instance Manager**, **Fleet V6** runtime, **TEVault**, and **Screen Control**) is source-available under [FSL-1.1-MIT](LICENSE) — free for individuals and companies to install, run, modify, and self-host, with a 2-year conversion to MIT; only competing commercial products or hosted services are restricted. Bundled ToolsEngine, Knowledge, and FRA core remain MIT. Find signed Windows launchers, standalone archives, and checksums in [GitHub Releases](https://github.com/ToolsEnabled/teharness/releases).
+> **License & release status:** TEHarness (including bundled **TESolo**, **Agent Launcher**, **Fleet V6** runtime, **TEVault**, and **Screen Control**) is source-available under [FSL-1.1-MIT](LICENSE) — free for individuals and companies to install, run, modify, and self-host, with a 2-year conversion to MIT; only competing commercial products or hosted services are restricted. Bundled ToolsEngine, Knowledge, and FRA core remain MIT. Find signed Windows launchers, standalone archives, and checksums in [GitHub Releases](https://github.com/ToolsEnabled/teharness/releases).
 
 ---
 
 ## Why TEHarness?
 
-**TEHarness** gives you one fast, dependency-free local hub (`server/teharness-server.mjs`) paired with a native 24-bit **TEHarness Terminal UI** (`tui/teharness-tui.mjs`), its matching **modern 1:1 app window** (`teharness app`, `web/window.js`), bundled **TESolo** (`tesolo/`), and unified **Instance Manager** (`instance-manager/`), synced in real time over SSE:
+**TEHarness** gives you one fast, dependency-free local hub (`server/teharness-server.mjs`) paired with a native 24-bit **TEHarness Terminal UI** (`tui/teharness-tui.mjs`), its matching **modern 1:1 app window** (`teharness app`, `web/window.js`), bundled **TESolo** (`tesolo/`), and unified **Agent Launcher** (`instance-manager/`), synced in real time over SSE:
 
 - **TESolo Built In (`tesolo`):** TEHarness and **TESolo** ship as one unified program. Launch `tesolo` for a fast, single-folder local coding agent backed by your own NVIDIA GPU, a rented cloud GPU, or your existing Claude Code, Codex, Gemini, or Grok CLIs — or dock and detach live TESolo sessions straight into TEHarness (`/dock-TEHarness`, `/detach-TEHarness`, `/join-TEHarness`).
-- **Unified Instance Manager Built In (`instance-manager` / `te-instance-manager`):** Manage local GPUs (NVIDIA, AMD ROCm/Vulkan, and Apple Silicon Metal), cloud rentals (Nebius and Vast.ai Secure Cloud with live pricing and safety confirmations before stopping), Colab runtimes, and optional generic HPC/SLURM targets directly inside TEHarness's embedded **Instances** tab or from your terminal (`instance-manager`). Includes RAM KV-cache headroom controls, truthful live model/slot introspection from the running server, and single-window **TE Orch** full-GPU zero-options setup.
-- **Direct Multi-Lead Workspace Sidebar & Dynamic Vendor Model Lists:** Organize leads by real local or remote workspaces with instant filtering and exact Vendor + Model selectors. TEHarness queries your installed vendor CLIs dynamically so new Claude, Codex, Antigravity/Gemini, and Grok models appear automatically alongside **TE Orchestrator (`TE Orch`)**, **TE Instance Manager**, **Any OpenAI/Anthropic API Key**, and **Any Custom CLI** (`models.json` customizable).
+- **Unified Agent Launcher Built In (`instance-manager` / `te-instance-manager`):** Manage local GPUs (NVIDIA, AMD ROCm/Vulkan, and Apple Silicon Metal), cloud rentals (Nebius and Vast.ai Secure Cloud with live pricing and safety confirmations before stopping), Colab runtimes, and optional generic HPC/SLURM targets directly inside TEHarness's embedded **Instances** tab or from your terminal (`instance-manager`). Includes RAM KV-cache headroom controls, truthful live model/slot introspection from the running server, and single-window **TE Orch** full-GPU zero-options setup.
+- **Direct Multi-Lead Workspace Sidebar & Dynamic Vendor Model Lists:** Organize leads by real local or remote workspaces with instant filtering and exact Vendor + Model selectors. TEHarness queries your installed vendor CLIs dynamically so new Claude, Codex, Antigravity/Gemini, and Grok models appear automatically alongside **TE Orchestrator (`TE Orch`)**, **Agent Launcher**, **Any OpenAI/Anthropic API Key**, and **Any Custom CLI** (`models.json` customizable).
 - **ONE Full-Height Side Chat:** Pop any second lead into a dedicated, full-height Side Chat (`Tab` or `Alt+V`) so you can steer two parallel leads side-by-side without losing context or tab-hopping.
 - **Rich Terminal Markdown, Live Tool-Call Traces & Mid-Turn Steering:** Inspect streaming reasoning and tool executions cleanly in your terminal or app window — rich Markdown tables and clickable links, `Ctrl+O` / `/trace` inline tool-call expansion, `Alt+C` / `/copy` OSC-52 clipboard copy across SSH, instant mid-turn steering and queue landing across local models and vendor CLIs, `↑` inline editing of queued follow-up prompts, `/pause` & `/unpause` turn suspension, and `/delay` one-shot scheduled prompts.
 - **Real Conversation Forking (`Alt+F` / `/fork`):** Fork any conversation at any point into Main or Side Chat (`/fork --side`) — including cross-vendor handoff to continue the exact same context on another provider.
@@ -105,7 +105,7 @@ teharness app
 # Launch the bundled single-folder agent harness (TESolo)
 tesolo
 
-# Manage local GPUs, cloud rentals, Colab, and HPC targets (Instance Manager)
+# Manage local GPUs, cloud rentals, Colab, and HPC targets (Agent Launcher)
 instance-manager
 te-instance-manager --help
 
@@ -143,14 +143,14 @@ teharness worker --help
 
 ## Architecture Boundary
 
-TEHarness maintains a strict boundary between the source-available (`FSL-1.1-MIT`) local harness running on your machine (including bundled **TESolo** and **Instance Manager**) and the optional hosted **TE Orchestrator (`TE Orch`)** API behind `https://toolsenabled.ai/api/v1/te-orch`:
+TEHarness maintains a strict boundary between the source-available (`FSL-1.1-MIT`) local harness running on your machine (including bundled **TESolo** and **Agent Launcher**) and the optional hosted **TE Orchestrator (`TE Orch`)** API behind `https://toolsenabled.ai/api/v1/te-orch`:
 
 ```mermaid
 flowchart LR
-    subgraph SourceAvailable["TEHarness + TESolo + Instance Manager (Local · FSL-1.1-MIT)"]
+    subgraph SourceAvailable["TEHarness + TESolo + Agent Launcher (Local · FSL-1.1-MIT)"]
         TUI["TEHarness 24-bit TUI & 1:1 App Window (tui/teharness-tui.mjs · web/window.js)"]
         SOLO["Bundled TESolo Single-Folder Harness (tesolo/)"]
-        IM["Bundled Instance Manager (instance-manager/)"]
+        IM["Bundled Agent Launcher (instance-manager/)"]
         SRV["Local REST + SSE Hub (server/teharness-server.mjs)"]
         DOC["3-Role Autonomous Doctor (doctor-engine.mjs)"]
         TL["Local TELogins (Priority · Load Balance · Custom CLI / BYOK)"]
@@ -177,7 +177,7 @@ flowchart LR
 
 1. **Source-Available TEHarness (this repo, `FSL-1.1-MIT`, converts to MIT after 2 years):**
    - Native 24-bit **TEHarness Terminal UI** (`tui/teharness-tui.mjs`), matching modern 1:1 **App Window** (`teharness app`, `web/window.js`), and local REST + SSE hub (`server/teharness-server.mjs`)
-   - Bundled **TESolo** (`tesolo/`, `bin/tesolo.mjs`) and unified **Instance Manager** (`instance-manager/`, `bin/instance-manager.mjs`)
+   - Bundled **TESolo** (`tesolo/`, `bin/tesolo.mjs`) and unified **Agent Launcher** (`instance-manager/`, `bin/instance-manager.mjs`)
    - Workspace-grouped leads, ONE full-height Side Chat, live tool-call & thinking traces, mid-turn steering & queue landing, `/pause`/`/unpause`, `/delay`, real conversation forking, Fleet V6 (`Off | Native | Twin | Standard | Efficient-Fast | Max-Ship`), and conditional provider Fast/Ultrafast tiers
    - Local-only TELogins (priority reorder, load balancing, Custom CLI & OpenAI/Anthropic BYOK) with zero phone-home default
    - Unified Multi-Computer SSH & Connect workspaces ([docs/COMPUTERS.md](docs/COMPUTERS.md)), guarded git worktrees, crash-safe atomic store (`server/lib/store.mjs`), unattended reliability engine, 3-Role Autonomous Doctor (`server/lib/doctor-engine.mjs`), checked `f(x)` contract client, and thin metadata-only `TE Orch` client (`server/lib/te-orch/`)
@@ -242,7 +242,7 @@ In the chat, type `/sign-in sign me in to Cloudflare` to name a site. If you’r
 | `F2` / `/select` | Toggle mouse-select mode for native terminal text selection |
 | `Alt+X` / `/close` | Close active lead (protects the last remaining lead) |
 | `Alt+A` | Open **Local TELogins** modal (`[/]` reorder priority, load balancing, API keys) |
-| `Alt+M` | Open **Model Picker** (live vendor lists, TE Orch, TE Instance Manager, type-to-filter search) |
+| `Alt+M` | Open **Model Picker** (live vendor lists, TE Orch, Agent Launcher, type-to-filter search) |
 | `Alt+N` | Spawn a new direct lead (choose workspace, computer, vendor, model) |
 | `Alt+O` | Open Quota Saver & Routing settings (TE Orch on/off, `t(x)` preset, Fleet cap `f`) |
 | `Alt+,` | Open **Settings** modal |

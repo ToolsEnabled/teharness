@@ -181,7 +181,7 @@ HELP=(
     ("Chat", "Enter sends. While busy, messages stay visible above the composer and send in order. /queue shows all of them. /queue edit opens an unsent draft. Use the wheel to scroll and End to follow replies. Hold Shift to select text."),
     ("Voice", "/voice toggles local zero-GPU duplex voice (Whisper STT + Piper/Kokoro CPU TTS). /voice dictate inserts speech into the prompt draft. /voice mute | unmute | tts on|off | engine piper|kokoro | voice NAME | speed N | model NAME | barge-in on|off | setup | status."),
     ("Busy Enter", "Alt+Q switches what Enter does while a turn is running: steer sends your message into the current turn immediately, queue holds it for after the reply. /busy shows or sets the mode."),
-    ("Appearance", "/theme light, /theme dark, /theme tokyo night or /theme auto changes chat, the inspector and Instance Manager."),
+    ("Appearance", "/theme light, /theme dark, /theme tokyo night or /theme auto changes chat, the inspector and Agent Launcher."),
     ("Live controls", "/jlens off hides the viewer and stops polling. /jlens on restores it. F2 or /jlens opens the inspector. Alt+J cycles views. Esc or Q returns to chat."),
     ("Thinking", "/thinking on shows thinking text if the model sends it. /thinking off hides and clears it. It stays out of saved chats and the next prompt."),
     ("Steer", "Alt+E or /jlens edit +ocean -forest 3% changes this generation. /jlens clear resets it. Alt+V opens layer tests."),
@@ -621,7 +621,7 @@ COMMAND_CATEGORIES = {
 
 _CARD_RAILS = {
     "Settings": "blue", "Display": "purple", "Tools": "good", "GPU preset": "teal",
-    "Rental preset": "teal", "Local access": "warn", "Instance Manager": "teal",
+    "Rental preset": "teal", "Local access": "warn", "Agent Launcher": "teal",
     "Models": "blue", "API-only": "good", "TEHarness": "teal", "Knowledge": "purple", "Browser": "teal", "Raw": "warn",
     "Workflows": "purple", "Hooks": "purple", "Goal": "warn", "Loop": "warn",
     "Scheduler": "warn", "Hillclimb": "warn", "Continuation": "warn",
@@ -1183,7 +1183,7 @@ class App:
             })
         if self.window:
             self.controls.descriptions["/preset"]="Open the current GPU’s model settings"
-            self.controls.descriptions.setdefault("/gpu","Pick or start a GPU in Instance Manager")
+            self.controls.descriptions.setdefault("/gpu","Pick or start a GPU in Agent Launcher")
             self.controls.descriptions.setdefault("/join-instance","Attach this chat to a running GPU")
             self.controls.descriptions.setdefault("/join-instance status","List running GPUs ready to join")
             self.controls.descriptions.setdefault("/join-instance desktop","Attach this chat to Desktop GPU")
@@ -2608,7 +2608,7 @@ class App:
                     if self.models.joining:self.models.joined(result)
                     else:self.rebind_result(action,result)
                 except (ValueError,OSError,TypeError,KeyError) as exc:
-                    self.add("Instance Manager",safe(str(exc)))
+                    self.add("Agent Launcher",safe(str(exc)))
                     self.follow()
                     self.redraw=True
         self.models.poll()
@@ -2658,7 +2658,7 @@ class App:
                 try:
                     self.preset_result(result)
                 except (ValueError,OSError,TypeError,KeyError) as exc:
-                    self.add("Instance Manager",safe(str(exc)))
+                    self.add("Agent Launcher",safe(str(exc)))
         is_monitor_turn=bool(self.controls.active and self.controls.active.mode=="monitor")
         if self.turn and not self.provider and self.timeout and not is_monitor_turn and not getattr(self,"persistent_effort",False):
             finished=getattr(self.turn,"finished_at",None)
@@ -2682,7 +2682,7 @@ class App:
                 continue
             if kind in ("offline","unready"):
                 if not self.turn:
-                    self.notify("Instance Manager · Waiting for the model to be ready." if kind=="unready" else
+                    self.notify("Agent Launcher · Waiting for the model to be ready." if kind=="unready" else
                                 "Private slot offline. Start it in instance-manager and send again.",10)
                 continue
             if not self.turn or token is not self.token:continue
@@ -3211,7 +3211,7 @@ class App:
                 timer=f"{agent.timeout}s per turn" if agent.timeout else "off"
                 self.notify(f"Timeout  {timer}  ·  /timeout SECONDS or /timeout 0")
         elif name in ("/jlens","/lens","/j"):
-            self.notify("J-Lens needs a compatible GPU running through Instance Manager.")
+            self.notify("J-Lens needs a compatible GPU running through Agent Launcher.")
         elif name in ("/limit","/budget"):
             self.notify(f"{agent.label} controls its token budget. Use /settings for agent controls.")
         else:
@@ -3260,7 +3260,7 @@ class App:
             rows.append(f"This chat   {self.limit:,} tokens per call   ·   Turn timeout   {current}")
         rows.extend(("Try /limit 16K or /timeout 300. /timeout 0 turns the timer off.",
                      "/limit auto and /timeout auto restore the preset.",
-                     "Edit slots, context or idle time in Instance Manager. This may reload the model."))
+                     "Edit slots, context or idle time in Agent Launcher. This may reload the model."))
         self.follow()
         self.add("Rental preset","\n".join(rows))
 
@@ -3336,9 +3336,9 @@ class App:
 
     def rebind_command(self,name,rest):
         if not self.window:
-            raise ValueError("This stopped window has no Instance Manager binding.")
+            raise ValueError("This stopped window has no Agent Launcher binding.")
         if self.rebind_editor:
-            raise ValueError("Instance Manager is already open. Wait or press Ctrl+C.")
+            raise ValueError("Agent Launcher is already open. Wait or press Ctrl+C.")
         try:
             words=[w.lower() for w in shlex.split(rest)]
         except ValueError:
@@ -3410,21 +3410,21 @@ class App:
 
     def rebind_result(self,action,result):
         if result.get("cancelled"):
-            self.notify("Closed Instance Manager. Chat remains stopped.")
+            self.notify("Closed Agent Launcher. Chat remains stopped.")
             return
         if action=="join-status":
-            self.add("Instance Manager",self._join_status_text(result))
+            self.add("Agent Launcher",self._join_status_text(result))
             self.follow()
             self.redraw=True
             return
         if not result.get("ok"):
-            self.add("Instance Manager",safe(str(result.get("error") or "Could not attach to a GPU.")))
+            self.add("Agent Launcher",safe(str(result.get("error") or "Could not attach to a GPU.")))
             self.follow()
             self.redraw=True
             return
         inst=result.get("instance")
         if not isinstance(inst,dict):
-            raise ValueError("Instance Manager did not return a verified GPU binding. Chat remains stopped.")
+            raise ValueError("Agent Launcher did not return a verified GPU binding. Chat remains stopped.")
         candidate=Window.from_record(self.window,inst)
         record=candidate.record()
         alloc=runtime.allocation_key(candidate.port)
@@ -3465,7 +3465,7 @@ class App:
             note+=f"\n{len(self.held_drafts)} held draft(s) kept for review (/queue edit). Nothing was sent automatically."
         self.add("GPU",note)
         if isinstance(inst.get("detach_warning"),str) and inst["detach_warning"].strip():
-            self.add("Instance Manager",safe(inst["detach_warning"]))
+            self.add("Agent Launcher",safe(inst["detach_warning"]))
         self.follow()
         self.redraw=True
 
@@ -3483,7 +3483,7 @@ class App:
 
     def preset_command(self,rest):
         if not self.window:
-            self.notify("Choose a GPU in Instance Manager to edit its preset. /limit changes this chat.",8)
+            self.notify("Choose a GPU in Agent Launcher to edit its preset. /limit changes this chat.",8)
             return
         if self.editor:
             raise ValueError("The preset editor is already open.")
@@ -3498,18 +3498,18 @@ class App:
 
     def preset_result(self,result):
         if result.get("cancelled"):
-            self.notify("Closed Instance Manager.")
+            self.notify("Closed Agent Launcher.")
             return
         if not result.get("ok"):
-            self.add("Instance Manager",safe(result.get("error") or "Could not update the preset."))
+            self.add("Agent Launcher",safe(result.get("error") or "Could not update the preset."))
             return
         if result.get("slot")!=self.window.slot or result.get("target")!=self.window.target:
             raise ValueError("This GPU changed. Check /settings before continuing.")
         if result.get("action")=="model-presets-list":
-            self.add("Instance Manager","\n".join(_design["model_list"](result)[0]))
+            self.add("Agent Launcher","\n".join(_design["model_list"](result)[0]))
             return
         if not result.get("zero_new_allocation") or not isinstance(result.get("instance"),dict):
-            raise ValueError("Instance Manager could not verify this GPU. Check /settings.")
+            raise ValueError("Agent Launcher could not verify this GPU. Check /settings.")
         if result.get("dry_run"):
             self.add("Preview",self.preset_text(result["instance"])+"\nNo changes applied.")
             return
@@ -3519,7 +3519,7 @@ class App:
                 if self.limit_override else "")
         self.add("Settings applied",self.preset_text(record)+suffix)
         for warning in result.get("allocation_warnings") or []:
-            self.add("Instance Manager",safe(str(warning)))
+            self.add("Agent Launcher",safe(str(warning)))
 
     def prepare_hotload(self):
         if not self.local_gpu or self.args.ephemeral:
@@ -3610,7 +3610,7 @@ class App:
                 if self.models.cancel():pass
                 elif self.rebind_editor:
                     self.rebind_editor.cancel()
-                    self.notify("Cancelling Instance Manager…")
+                    self.notify("Cancelling Agent Launcher…")
                 else:
                     self.notify("Agent is already stopped.")
                 return
@@ -3799,7 +3799,7 @@ class App:
             return
         if name=="/preset" and self.rental_settings:
             self.rental_preset()
-            if rest:self.notify("Showing the selected preset. Edit setup in Instance Manager.",7)
+            if rest:self.notify("Showing the selected preset. Edit setup in Agent Launcher.",7)
             return
         if name=="/preset":
             self.preset_command(rest)
@@ -3873,7 +3873,7 @@ class App:
             if self.rental_settings:
                 topics.append(("Rental preset","F2, /settings or /preset shows the launch settings. "
                                "/limit auto and /timeout auto restore the selected preset. "
-                               "Edit capacity, context and GPU idle time in Instance Manager."))
+                               "Edit capacity, context and GPU idle time in Agent Launcher."))
             if self.window:
                 topics.append(("GPU preset","/preset opens the settings of this GPU. /preset list shows its presets. Try /preset --slots 4 --idle-timeout 0 --dry-run to preview changes."))
                 if self.window.target=="desktop":
@@ -5537,7 +5537,7 @@ class App:
 
     def activity(self,w,state):
         if self.rebind_editor:
-            txt = "Instance Manager  ·  Connecting GPU  ·  Ctrl+C cancel"
+            txt = "Agent Launcher  ·  Connecting GPU  ·  Ctrl+C cancel"
             return surface(txt,"accent",w,spans=keycap_spans(txt),rail="blue")
         if self.gpu_error:
             low=self.gpu_stop_reason.lower()
@@ -5558,7 +5558,7 @@ class App:
             txt = self.controls.label+"  ·  Running  ·  Ctrl+C cancel"
             return surface(txt,"accent",w,spans=keycap_spans(txt),rail="blue")
         if self.editor:
-            txt = "Instance Manager  ·  Checking preset settings  ·  Ctrl+C cancel"
+            txt = "Agent Launcher  ·  Checking preset settings  ·  Ctrl+C cancel"
             return surface(txt,"accent",w,spans=keycap_spans(txt),rail="blue")
         if self.approvals:
             number=next(iter(self.approvals))
@@ -5717,7 +5717,7 @@ class App:
         notice=self.status if self.status and time.monotonic()<self.expiry else state.notice
         if self.gpu_error:
             if self.rebind_editor:
-                hint=first_fit(w-2,"Instance Manager  ·  Ctrl+C cancel","Ctrl+C cancel")
+                hint=first_fit(w-2,"Agent Launcher  ·  Ctrl+C cancel","Ctrl+C cancel")
             elif self.window:
                 hint=(first_fit(w-2,"Agent stopped  ·  /join-instance  ·  /gpu  ·  /model  ·  /queue edit N  ·  /exit",
                                 "Agent stopped  ·  /join-instance  ·  /gpu  ·  /model  ·  /exit",
@@ -5955,7 +5955,7 @@ class App:
                 pass
 
 def rental_settings(raw):
-    """Validate the six values supplied by Instance Manager without coercion."""
+    """Validate the six values supplied by Agent Launcher without coercion."""
     capacities=("slots","instance_slots","context","output_limit")
     fields=(*capacities,"timeout","idle_timeout")
     def unique(pairs):
@@ -6038,7 +6038,7 @@ def parser():
     p.add_argument("--preserve-reasoning",action="store_true",help="Preserve intra-turn reasoning_content across tool calls on --direct endpoints")
     p.add_argument("--vision",action="store_true",default=None,help="Force multimodal image attachment delivery on direct/local model endpoints (auto-detected via /props otherwise)")
     p.add_argument("--rental-settings",action="append",type=rental_settings,metavar="JSON",
-                   help="Instance Manager launch settings for this rental. F2 shows the selected preset.")
+                   help="Agent Launcher launch settings for this rental. F2 shows the selected preset.")
     p.add_argument("--chat-only",action="store_true",help="Use a rental without workspace tools")
     p.add_argument("--model",help="Model ID. A CLI uses its own default if omitted")
     p.add_argument("--workspace",type=Path,help="Working directory for CLI agents and ToolsEngine")
@@ -6088,7 +6088,7 @@ def main():
     finally:
         current=window_ref[0]
         if current and not current.release():
-            print("Instance Manager could not confirm release. Check instance-manager status.",file=sys.stderr)
+            print("Agent Launcher could not confirm release. Check instance-manager status.",file=sys.stderr)
 
 def pick_login(provider):
     choices = logins(provider)

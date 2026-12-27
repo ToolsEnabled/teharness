@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native cross-platform local GPU model runner for ToolsEnabled Instance Manager.
+"""Native cross-platform local GPU model runner for ToolsEnabled Agent Launcher.
 
 Runs stock open local inference engines (`llama-server`, `ollama`) or attaches to
 an already-running local OpenAI-compatible server on `127.0.0.1` across Windows,
@@ -658,7 +658,7 @@ def install_guidance(gpu: dict | None = None, *, platform_name: str | None = Non
             },
         ]
         note = (
-            "After installing, re-run `instance-manager local start` (or re-open Instance Manager) — "
+            "After installing, re-run `instance-manager local start` (or re-open Agent Launcher) — "
             "no SSH or Linux systemd required."
         )
     else:

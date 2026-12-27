@@ -3,7 +3,7 @@
 Each archive bundles the pinned, Apple-notarized OpenJS Foundation Node.js runtime together with
 POSIX shell launchers (`bin/teharness`, `bin/tesolo`, `bin/instance-manager`, `bin/te-instance-manager`)
 and Terminal launcher (`TEHarness.command`) so macOS users get a zero-prerequisite install (including
-Node >= 22.19 for bundled Fleet V6, plus bundled TESolo and Instance Manager) without introducing
+Node >= 22.19 for bundled Fleet V6, plus bundled TESolo and Agent Launcher) without introducing
 unsigned Mach-O executables.
 """
 import argparse
@@ -56,6 +56,7 @@ REQUIRED_APP_PATHS = (
 POSIX_LAUNCHERS = (
     ("bin/teharness", "app/bin/teharness.mjs"),
     ("bin/tesolo", "app/bin/tesolo.mjs"),
+    ("bin/toolsenabled", "app/bin/instance-manager.mjs"),
     ("bin/instance-manager", "app/bin/instance-manager.mjs"),
     ("bin/te-instance-manager", "app/bin/instance-manager.mjs"),
 )

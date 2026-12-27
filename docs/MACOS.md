@@ -72,7 +72,7 @@ If another application uses port 45280, run `teharness serve --port 0` and use i
 
 ## macOS Feature Scope
 
-Everything core runs natively on macOS (Apple Silicon & Intel): the 24-bit Terminal UI, matching modern 1:1 app window (`teharness app`), REST+SSE Hub, bundled **TESolo** (`tesolo`), bundled **Instance Manager** (`instance-manager` / `te-instance-manager`, managing remote/cloud GPUs, Colab, and HPC targets), direct CLIs (`claude`, `codex`, `agy`, `grok`, custom CLIs, BYOK keys), bundled Fleet V6, TEVault (login Keychain custody), TELogins, Autonomous Doctor, optional **TE Orch** routing, Safari/Chromium app launcher, LaunchAgent Connect worker, and multi-computer SSH/Connect workspaces.
+Everything core runs natively on macOS (Apple Silicon & Intel): the 24-bit Terminal UI, matching modern 1:1 app window (`teharness app`), REST+SSE Hub, bundled **TESolo** (`tesolo`), bundled **Agent Launcher** (`instance-manager` / `te-instance-manager`, managing remote/cloud GPUs, Colab, and HPC targets), direct CLIs (`claude`, `codex`, `agy`, `grok`, custom CLIs, BYOK keys), bundled Fleet V6, TEVault (login Keychain custody), TELogins, Autonomous Doctor, optional **TE Orch** routing, Safari/Chromium app launcher, LaunchAgent Connect worker, and multi-computer SSH/Connect workspaces.
 
 Two Linux-kernel-specific features (`/computer` isolated Xvfb/TigerVNC cards and `/passkey` virtual `/dev/uhid` target relays) require a Linux host; on macOS, TEHarness opens your native browser locally or attaches seamlessly to remote Linux hosts over SSH / Connect.
 

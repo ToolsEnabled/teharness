@@ -195,7 +195,7 @@ if [ "${CLI_VER}" != "${PKG_VERSION}" ]; then
   exit 1
 fi
 env "${CLEAN_ENV[@]}" "${BIN_TEHARNESS}" --help >/dev/null
-for extra_bin in tesolo instance-manager te-instance-manager; do
+for extra_bin in tesolo toolsenabled instance-manager te-instance-manager; do
   EXTRA_PATH="${TMP_PREFIX}/bin/${extra_bin}"
   if [ ! -x "${EXTRA_PATH}" ]; then
     echo "error: installed bundled CLI missing or not executable: ${EXTRA_PATH}" >&2

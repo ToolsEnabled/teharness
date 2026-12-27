@@ -5,7 +5,7 @@ import { UNKNOWN_MODEL, serverAddress, slotsText } from './model-server.mjs';
 import { MODEL_FAMILIES, formatGpuJobStatus, knownModelFamily, normalizeLeadModelInstance, rentalPlace } from './model-instances.mjs';
 
 /** A lead on any of these GPUs has this provider. It needs no entry that a person would have to keep up to date. */
-export const GPU_PROVIDER = Object.freeze({ id: 'te-instance-manager', label: 'TE Instance Manager' });
+export const GPU_PROVIDER = Object.freeze({ id: 'te-instance-manager', label: 'Agent Launcher' });
 export const GPU_EFFORTS = Object.freeze(['off', 'low', 'medium', 'high', 'xhigh']);
 
 // Where our own engines, llama.cpp, Ollama, LM Studio and vLLM listen unless they are told otherwise.
@@ -33,7 +33,7 @@ export function isLocalEntry(entry) {
 /**
  * Entries for a local model server carry the name of the model that runs there now, and `written` keeps what the person
  * wrote. Several entries for one server are one server: `sameAs` names the entry that stands for all of them. The one
- * for the GPU at `managed` needs no row of its own in a list of models: Instance Manager has it.
+ * for the GPU at `managed` needs no row of its own in a list of models: Agent Launcher has it.
  */
 export function namedByServer(entries, last, managed = null) {
   const first = new Map();
@@ -303,7 +303,7 @@ export function createRunningGpus({ servers, leads, entries, places = () => [], 
     return pool;
   }
 
-  /** What runs now. `pool` is the runner's report about the desktop and Colab, `rentals` that of Instance Manager. */
+  /** What runs now. `pool` is the runner's report about the desktop and Colab, `rentals` that of Agent Launcher. */
   async function list({ pool = null, rentals = [], waitMs = 2500, maxAgeMs = 3000 } = {}) {
     const all = leads().filter(isLead);
     const seen = new Set();

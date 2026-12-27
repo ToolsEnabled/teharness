@@ -326,7 +326,7 @@ class StreamTests(unittest.TestCase):
         self.app.command("held")
         self.drain()
         note=str(self.app.transcript)
-        for part in ("HTTP 400","8,411","8,192","context","/clear","Instance Manager"):
+        for part in ("HTTP 400","8,411","8,192","context","/clear","Agent Launcher"):
             self.assertIn(part,note)
         self.assertNotIn("private details",note)
         self.assertEqual(len(self.posts),1)

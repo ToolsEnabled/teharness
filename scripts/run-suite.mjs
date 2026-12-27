@@ -18,8 +18,8 @@ if (process.platform !== 'win32') {
 // exercise the OS store pass their own policy and a fake or private store.
 process.env.TEVAULT_KEY_STORE ??= 'file';
 
-// Tests drive TEHarness's built-in Instance Manager view. Never open the machine's installed shared
-// Instance Manager (te-instance-manager pick) from a test terminal: it can start real GPUs.
+// Tests drive TEHarness's built-in Agent Launcher view. Never open the machine's installed shared
+// Agent Launcher (te-instance-manager pick) from a test terminal: it can start real GPUs.
 process.env.TEHARNESS_INSTANCE_MANAGER ??= 'builtin';
 
 const DEFAULT_FILE_TIMEOUT_MS = 720_000;

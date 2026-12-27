@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""ToolsEnabled Instance Manager in-terminal TUI modal, 4-Step Cascade & Shared GPU Instance Controller.
+"""ToolsEnabled Agent Launcher in-terminal TUI modal, 4-Step Cascade & Shared GPU Instance Controller.
 
 Provides a native TEHarness-themed floating terminal TUI modal (plus clean
 non-interactive CLI/JSON modes) implementing the 4-step cascade:
@@ -863,7 +863,7 @@ def _simulate_manager_response(
         if stop_if_last and not expected and st.get("allocation_id") and not removed:
             return {"ok": False, "slot": sn, "code": "WINDOW_NOT_ATTACHED",
                     "detached": False, "stopped_slot": False,
-                    "error": "This window is no longer attached. Refresh Instance Manager."}
+                    "error": "This window is no longer attached. Refresh Agent Launcher."}
         if stop_if_last and len(kept) == 0:
             sf.unlink(missing_ok=True)
             stopped_slot = True
@@ -3577,7 +3577,7 @@ def preset_to_locked_config(preset: dict, *, instance_slots_override: int | None
 
 
 # ---------------------------------------------------------------------------
-# Instance Manager Theme Palette
+# Agent Launcher Theme Palette
 # ---------------------------------------------------------------------------
 IM_SKINS: dict[str, dict[str, str]] = {
     "teharness": {
@@ -7614,7 +7614,7 @@ def _gpu_chat_command(cmd: str) -> bool:
 
 
 def _is_live_tesolo_pid(pid: int, exclude_pids: set[int]) -> bool:
-    """Recognize the window before and after Instance Manager opens chat."""
+    """Recognize the window before and after Agent Launcher opens chat."""
     if not isinstance(pid, int) or pid <= 1 or pid in exclude_pids:
         return False
     try:
@@ -8600,7 +8600,7 @@ def _release_window(
             continue
         if not det_wid and pid <= 1:
             stop_details[str(s)] = {"origin": origin, "result": {"ok": False,
-                                    "error": "Could not identify this window. Check Instance Manager."}}
+                                    "error": "Could not identify this window. Check Agent Launcher."}}
             continue
         det_args = ["detach", "--slot", str(s), "--before-binding-ns", str(cutoff_ns)]
         if det_wid:
@@ -9271,7 +9271,7 @@ def execute_attach_flow(
             if isinstance(result, dict) and result.get("ok"):
                 return
         instance["detach_warning"] = (
-            f"Instance Manager could not confirm detaching from Colab {previous}. "
+            f"Agent Launcher could not confirm detaching from Colab {previous}. "
             "The new connection is saved. Check instance-manager status."
         )
 
@@ -9940,7 +9940,7 @@ class _LaunchStamp:
             except (OSError, ValueError):
                 self.active = False
                 return {"ok": False, "code": "WINDOW_SAVE_FAILED",
-                        "error": "Instance Manager could not record the pending launch. Check disk space and permissions."}
+                        "error": "Agent Launcher could not record the pending launch. Check disk space and permissions."}
 
     def _ours(self, rec: dict | None) -> bool:
         if not isinstance(rec, dict):
@@ -9984,7 +9984,7 @@ class _LaunchStamp:
                 result = save_window_instance(home, sid, record, sync_slot=sync_slot, expected_binding=expected)
             except OSError:
                 return {"ok": False, "code": "WINDOW_SAVE_FAILED",
-                        "error": "Instance Manager could not save the GPU connection."}
+                        "error": "Agent Launcher could not save the GPU connection."}
             if result.get("ok"):
                 self._committed_ns = result.get("binding_committed_ns")
                 self.active = False
@@ -10163,7 +10163,7 @@ def cancelled_launch_toast(res: dict | None) -> str:
     if rel.get("source") == "preset":
         if rel.get("confirmed"):
             return f"Cancelled. Released the unused reservation on Instance {s}."
-        return "Cancelled. " + str(rel.get("detail") or "Check Instance Manager before retrying.")
+        return "Cancelled. " + str(rel.get("detail") or "Check Agent Launcher before retrying.")
     if rel.get("source") == "changed":
         return f"Cancelled. Instance {s} changed during cleanup. Its current allocation was left alone."
     if rel.get("confirmed"):
@@ -10207,7 +10207,7 @@ def _reservation_save_failure(failure: dict, provisional: dict) -> dict:
 def _release_preset_reservation(win_slot: int, allocation_id: str, reservation: _LaunchStamp | None) -> dict:
     """Discard a still-unused reservation and restore this window's prior settings."""
     if not allocation_id or win_slot not in COLAB_SLOT_NUMS:
-        return {"ok": False, "error": "Cannot verify this reservation. Refresh Instance Manager to check the slot."}
+        return {"ok": False, "error": "Cannot verify this reservation. Refresh Agent Launcher to check the slot."}
     current = _read_json_file(colab_state_root() / "runtime" / f"colab-slot-{win_slot}.json")
     if (not current or current.get("allocation_id") != allocation_id
             or not current.get("allocated_only") or current.get("attached_windows")):
@@ -10221,7 +10221,7 @@ def _release_preset_reservation(win_slot: int, allocation_id: str, reservation: 
             reservation.restore_reservation(win_slot, allocation_id)
         except (_WindowChanged, OSError):
             return {"ok": False, "released": True,
-                    "error": "GPU released. Could not restore this window's prior settings. Reconnect in Instance Manager."}
+                    "error": "GPU released. Could not restore this window's prior settings. Reconnect in Agent Launcher."}
     return stopped
 
 
@@ -16337,7 +16337,7 @@ def run_model_presets_modal(
                     state["dirty"] = True
             elif k in ("g", "G"):
                 with lock:
-                    state["toast"] = "Instance Manager is standalone — run `instance-manager` in a terminal to switch GPUs."
+                    state["toast"] = "Agent Launcher is standalone — run `instance-manager` in a terminal to switch GPUs."
                     state["toast_until"] = time.monotonic() + 3.5
                     state["dirty"] = True
             elif k in ("ENTER", " "):
@@ -16698,7 +16698,7 @@ def run_join_popup(
                     state["done"] = True
             elif k in ("m", "M"):
                 with lock:
-                    state["toast"] = "Instance Manager is standalone — run `instance-manager` in a terminal to launch GPUs."
+                    state["toast"] = "Agent Launcher is standalone — run `instance-manager` in a terminal to launch GPUs."
                     state["toast_until"] = time.monotonic() + 3.5
                     state["dirty"] = True
             elif k in ("r", "R"):

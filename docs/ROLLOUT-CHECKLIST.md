@@ -11,7 +11,7 @@ Use this step-by-step playbook before making `@toolsenabled/teharness` public on
   npm run check
   ```
   Confirm every `.mjs`/`.js` file passes `node --check`, every shipped `.py` file passes `py_compile` (`-B`), `scripts/hero-lock.mjs` reports `unchanged`, and `scripts/feature-lock.mjs` passes.
-- [ ] **Run the full Node unit test suite (365+ JS suites + Python TESolo/Instance Manager suites)** (must exit `0`, `0` fail):
+- [ ] **Run the full Node unit test suite (365+ JS suites + Python TESolo/Agent Launcher suites)** (must exit `0`, `0` fail):
   ```bash
   npm test
   ```
@@ -56,7 +56,7 @@ Use this step-by-step playbook before making `@toolsenabled/teharness` public on
 
 ## 2. Source-Available IP & Licensing Boundary Check
 
-- [ ] **Verify license & proprietary separation:** Confirm the repository contains ONLY the source-available `FSL-1.1-MIT` harness (Desktop launcher, TUI and its window, local server, bundled TESolo, unified Instance Manager, Fleet V6 runtime, TEVault, Screen Control, MIT ToolsEngine/Knowledge/FRA core, local TELogins router with `Direct CLIs` zero-phone-home default, `TEAA`/`f(x)` contract client, multi-computer SSH & guarded git-worktree helpers, local CLI drivers, Autonomous Doctor, and clean opt-in offload API hooks) — zero model weights, zero training recipes, and zero proprietary hosted routing or model internals.
+- [ ] **Verify license & proprietary separation:** Confirm the repository contains ONLY the source-available `FSL-1.1-MIT` harness (Desktop launcher, TUI and its window, local server, bundled TESolo, unified Agent Launcher, Fleet V6 runtime, TEVault, Screen Control, MIT ToolsEngine/Knowledge/FRA core, local TELogins router with `Direct CLIs` zero-phone-home default, `TEAA`/`f(x)` contract client, multi-computer SSH & guarded git-worktree helpers, local CLI drivers, Autonomous Doctor, and clean opt-in offload API hooks) — zero model weights, zero training recipes, and zero proprietary hosted routing or model internals.
 - [ ] **Verify published preprint citations:** Confirm all Zenodo references are strictly within the published set:
   - `TEAA` (`Zenodo 23757776`)
   - `f(x)` (`Zenodo 23757785`)

@@ -541,7 +541,7 @@ if (sub === 'launch') {
 });
 
 test('Per-Lead GPU binding + 8-slot Colab pool (slot n on :18109+n) + same-GPU reuse + per-slot stop isolate Lead A, B, and C cleanly', async () => {
-  // 1. Unit checks for multi-slot helpers (the shared Instance Manager runtime has 8 Colab slots)
+  // 1. Unit checks for multi-slot helpers (the shared Agent Launcher runtime has 8 Colab slots)
   assert.deepEqual(COLAB_SLOTS, ['auto', 1, 2, 3, 4, 5, 6, 7, 8]);
   assert.equal(normalizeColabSlot('8'), 8);
   assert.equal(normalizeColabSlot(9), null);

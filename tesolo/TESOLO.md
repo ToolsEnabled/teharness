@@ -66,7 +66,7 @@ profiles use `agy`.
 
 ### Choose a login
 
-Open a CLI from Instance Manager or run `tesolo codex`, `tesolo claude`,
+Open a CLI from Agent Launcher or run `tesolo codex`, `tesolo claude`,
 `tesolo gemini` or `tesolo grok`. If several logins are available, choose a
 name or number. To skip the picker, use `tesolo codex NAME` or
 `tesolo --provider codex --account NAME`. Use `cli` for the current local CLI
@@ -127,7 +127,7 @@ preference. CLI chats show the activity the CLI reports. Trace details stay out
 of saved conversations. Use `/thinking` separately to control thinking text.
 
 If the model reports that the prompt is too long, you can shorten the input,
-use `/clear` to start fresh, or increase context in Instance Manager. If the
+use `/clear` to start fresh, or increase context in Agent Launcher. If the
 input fits but the requested output does not, lower `/limit`. A failed request
 leaves your settings unchanged. Check `/settings` for the last model call.
 
@@ -141,14 +141,14 @@ Use `/rename Release review` to give this chat a local name. Type `/resume` for 
 
 `/workspace` shows the current folder. Switch to another existing folder with `/workspace PATH` or return with `/workspace back`. Each switch opens a fresh chat. `/files` lists names in the workspace. Choose a file with the arrow keys and Enter or type `/files #1` to open a folder or insert a file path in your draft. To pick a file while writing, press Ctrl+P, find `/files` and press Enter to insert the command. Press Enter again to browse. Esc restores the draft. Type `/files ..` to go up one level. Browsing never sends file contents.
 
-Instance Manager sets the reply budget for each GPU preset. Use F6 in its setup screen or
+Agent Launcher sets the reply budget for each GPU preset. Use F6 in its setup screen or
 pass `--output-limit 16K`. In this terminal, `/limit` shows the current number,
 `/limit 16K` changes it for this chat and `/limit auto` follows the active preset again.
 The budget includes thinking, text and tool arguments for each model call. Long chats can
 leave less room. A new chat starts from the preset or the launcher's explicit `--limit`.
 `instance-manager status` shows recent runtime errors and subsequent recoveries.
 
-- Use **/theme light**, **/theme dark**, **/theme tokyo night** (also **/theme tokyo-night** or **/theme tokyonight**) or **/theme auto** to change the appearance of chat and the inspector. Type **/theme** to check the current setting. When a desktop profile is present, native TESolo shares this preference with classic TESolo and Instance Manager.
+- Use **/theme light**, **/theme dark**, **/theme tokyo night** (also **/theme tokyo-night** or **/theme tokyonight**) or **/theme auto** to change the appearance of chat and the inspector. Type **/theme** to check the current setting. When a desktop profile is present, native TESolo shares this preference with classic TESolo and Agent Launcher.
 - The panel follows the model through prompt processing, thinking, tool calls and the answer. A sample comes from one decision at the indicated position. The model keeps decoding between samples. Older samples are labeled.
 - Press **F2** or type **/jlens** to expand the panel. **Q** returns to chat. **Alt+J** cycles views. **Alt+E** opens the editor. **0** opens the quick menu. **/** inside the inspector searches actions and explanations.
 - **P** pins tokens, **A** compares them, **K** sets a minimum J-score gap, **Z** samples one decision across layers, **4** reviews the trace, and **O** shows the learning process. **3** opens the layer map. Highlight a layer and press **D** for evidence.
@@ -262,7 +262,7 @@ Use `/messages` to list finished messages and `/messages N` to copy one.
 `/fork undo` takes you back to the original chat.
 
 In a local GPU chat, `/pricing` refreshes Colab usage and `/im` lists instances.
-Choose a new GPU in the standalone Instance Manager. `/size 4f` enables up to
+Choose a new GPU in the standalone Agent Launcher. `/size 4f` enables up to
 four workers in this chat. `/size preset` restores the preset.
 Concurrent GPU requests use `/preset --slots N` and the timer for each turn
 uses `/timeout SECONDS`. Use `/timeout 0` to disable that timer.

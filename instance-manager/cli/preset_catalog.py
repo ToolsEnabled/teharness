@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Canonical 4-Step Preset Catalog for Instance Manager (and /run-instance).
+"""Canonical 4-Step Preset Catalog for Agent Launcher (and /run-instance).
 
 4-Step Selection Flow:
   1. GPU Card (`desktop`, `t4`, `l4`, `a100-40`, `a100`, `g4`, `h100`)
@@ -2758,7 +2758,7 @@ def estimate_manager_vram_gib(
     tight_rs: bool = False,
     inference_engine: str = "gguf",
 ) -> float:
-    """Exact match to Instance Manager estimate_vram_gib() and unified Desktop physics."""
+    """Exact match to Agent Launcher estimate_vram_gib() and unified Desktop physics."""
     mf = normalize_model_family(model_family)
     tgt_lc = str(target or "").strip().lower()
     eng = str(inference_engine or "gguf").strip().lower()

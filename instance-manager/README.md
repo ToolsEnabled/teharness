@@ -1,4 +1,4 @@
-# ToolsEnabled Instance Manager
+# ToolsEnabled Agent Launcher
 
 Run `instance-manager` in your project folder. Choose TESolo for one agent,
 TEHarness for an integrated workspace, or Private API for a model endpoint.
@@ -46,7 +46,7 @@ cancel billing while the rental process is still running.
 
 ## Local GPUs
 
-Instance Manager lists the GPUs in this computer next to Colab and rentals.
+Agent Launcher lists the GPUs in this computer next to Colab and rentals.
 It finds NVIDIA GPUs with `nvidia-smi` (CUDA); AMD GPUs with `amd-smi` or
 `rocm-smi` (ROCm), or on Linux without ROCm from the `amdgpu` driver for
 Vulkan builds of llama.cpp; and Apple Silicon GPUs on macOS (Metal). An Apple
@@ -60,7 +60,7 @@ skipped.
 
 ## Rent a GPU
 
-Start in [Instance Manager](https://toolsenabled.ai/tegpu/) or run
+Start in [Agent Launcher](https://toolsenabled.ai/tegpu/) or run
 `instance-manager solo tools`. Direct rentals use SSH and the signed-in
 Nebius CLI on your computer. Nebius bills your selected project directly.
 Use `instance-manager nebius --live --json` to check prices without allocating.
@@ -96,7 +96,7 @@ confirmation and verifies the copy on the GPU. Actual memory use varies by
 model, runtime and context size. A successful file check cannot guarantee
 runtime compatibility or model behavior.
 
-Before opening a chat, Instance Manager checks tool support. If a personal
+Before opening a chat, Agent Launcher checks tool support. If a personal
 model passes the chat check and fails the tool check, the session shows
 **Chat only** and workspace tools stay off. The runtime uses read-only model
 weights and has outbound network access. The model API stays on loopback,

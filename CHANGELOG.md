@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Onboarding, Connect & Local GPU Reliability
 
+- **Instance Manager is now the ToolsEnabled Agent Launcher:** The same program under a clearer name. Type `toolsenabled` to open it; `instance-manager` and `te-instance-manager` keep working. The one-line installers also add an icon: desktop and Start menu on Windows, Applications and desktop on macOS, app menu and desktop on Linux (`TEHARNESS_NO_ICON=1` leaves it out).
 - **TEHarness Connect auto-enables on pairing (zero hidden second toggle):** Approving `teharness connect` pairing now enables Connect automatically (`enabled: true, mode: managed`) and persists user-disabled intent cleanly; the stale "Turn on TEHarness Connect in Accounts" prompt is gone.
 - **Live Connect peer status & SSE updates:** Surfaces real relay/peer sync errors (`lastPeerError`, `peerCount`, `connectedPeerCount`) via `GET /api/connect/status`, `/health`, and live SSE state snapshots so connected computers appear immediately without restarting.
 - **Background Connect service (`teharness connect --background` / `service`):** Manage persistent Connect daemons across per-user `systemd`, macOS `LaunchAgent`, Windows Scheduled Tasks, and detached POSIX fallback (`install|start|stop|status|uninstall`), persisting `--allow-work --folder <dir>` cleanly across restarts.

@@ -3,7 +3,7 @@
 Bundles the pinned official Node.js 24.22.1 Linux x64 runtime with symlink-safe POSIX launchers
 (`bin/teharness`, `bin/tesolo`, `bin/instance-manager`, `bin/te-instance-manager`) so Linux users
 get a zero-prerequisite install (including Node >= 22.19 for bundled Fleet V6, plus bundled TESolo
-and Instance Manager) matching the standalone macOS and Windows bundles.
+and Agent Launcher) matching the standalone macOS and Windows bundles.
 """
 import argparse
 import gzip
@@ -44,6 +44,7 @@ REQUIRED_APP_PATHS = (
 POSIX_LAUNCHERS = (
     ("bin/teharness", "app/bin/teharness.mjs"),
     ("bin/tesolo", "app/bin/tesolo.mjs"),
+    ("bin/toolsenabled", "app/bin/instance-manager.mjs"),
     ("bin/instance-manager", "app/bin/instance-manager.mjs"),
     ("bin/te-instance-manager", "app/bin/instance-manager.mjs"),
 )

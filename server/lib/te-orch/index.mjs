@@ -29,7 +29,7 @@ export const TE_ORCH_CHOICE_ID = 'orch';
 export const TE_ORCH_LABEL = 'TE Orch';
 export const TE_ORCH_DISPLAY_NAME = 'TE Orchestrator';
 export const TE_INSTANCE_MANAGER_CHOICE_ID = 'instance-manager';
-export const TE_INSTANCE_MANAGER_LABEL = 'TE Instance Manager';
+export const TE_INSTANCE_MANAGER_LABEL = 'Agent Launcher';
 export const TE_INSTANCE_MANAGER_EFFORTS = Object.freeze(['off', 'low', 'medium', 'high', 'xhigh']);
 export const TE_ORCH_EFFORTS = Object.freeze(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 export const TE_ORCH_VENDORS = Object.freeze(['claude', 'codex', 'antigravity', 'grok']);
@@ -201,7 +201,7 @@ export function createLeadOrchestrator({
     }
   }
 
-  // A lead set up as TE Orch on one GPU in Instance Manager keeps to that GPU.
+  // A lead set up as TE Orch on one GPU in Agent Launcher keeps to that GPU.
   function leadGpuPin(lead) {
     const url = lead?.te?.gpu?.endpointUrl;
     return typeof url === 'string' && url.trim() ? url.trim() : null;

@@ -264,7 +264,7 @@ def manager_program():
 
 
 def read_gpus(home=None):
-    """Running GPUs, from Instance Manager's read-only status."""
+    """Running GPUs, from Agent Launcher's read-only status."""
     helper = manager_program()
     with tempfile.TemporaryDirectory(prefix="tesolo-models-") as folder:
         result = Path(folder) / "result.json"
@@ -275,9 +275,9 @@ def read_gpus(home=None):
                            stderr=subprocess.DEVNULL, timeout=45, start_new_session=True)
             data = json.loads(result.read_bytes())
         except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
-            raise Missing("Instance Manager does not answer") from None
+            raise Missing("Agent Launcher does not answer") from None
     if not isinstance(data, dict) or data.get("ok") is False:
-        raise Missing("Instance Manager does not answer")
+        raise Missing("Agent Launcher does not answer")
     return gpu_rows(data)
 
 

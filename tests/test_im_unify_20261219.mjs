@@ -1,4 +1,4 @@
-// End-to-end verification suite for TEHarness Unified Instance Manager (2026-12-19):
+// End-to-end verification suite for TEHarness Unified Agent Launcher (2026-12-19):
 // Covers G1 (Unified IM & privacy boundary), G2 (ToolsEnabled GPU Rentals: Nebius + Vast.ai),
 // G3 (Adversarial Vast.ai Secure Cloud hosting_type===1 && secure_cloud===true gate),
 // G4 (~7 presets/model/card + 1,540-preset Python<->JS physics parity),

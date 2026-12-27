@@ -73,7 +73,7 @@ def smoke(root):
 
         choices = json.loads(run(manager, "launch", "--json"))["choices"]
         if not {"solo", "harness", "api"} <= {row["app"] for row in choices}:
-            raise ValueError("The Instance Manager launcher choices are incomplete.")
+            raise ValueError("The Agent Launcher launcher choices are incomplete.")
         run(manager, "--help")
         if "--model" not in run(manager, "rent", "--help"):
             raise ValueError("The rental command could not load its model selector.")
@@ -208,7 +208,7 @@ class Install:
                       and not (self.dest/"cli"/entry).is_symlink()
                       and (self.dest/"cli/tegpu_nebius.py").is_file()
                       and (self.dest/"server/tegpu_server.py").is_file()
-                      and b"ToolsEnabled Instance Manager" in (self.dest/"cli"/entry).read_bytes()[:512])
+                      and b"ToolsEnabled Agent Launcher" in (self.dest/"cli"/entry).read_bytes()[:512])
             if value is None or legacy:
                 changes.append((name,value,target))
             else:
@@ -217,7 +217,7 @@ class Install:
             self.apply(changes)
         else:
             self.check(launch=False)
-        print("Instance Manager",self.dest/"current/cli/te-instance-manager")
+        print("Agent Launcher",self.dest/"current/cli/te-instance-manager")
         if str(self.bindir) not in os.get_exec_path():
             print("To add these commands to this shell, run")
             print(shell_path(self.bindir))

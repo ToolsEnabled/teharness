@@ -1,5 +1,5 @@
-// One Instance Manager (unified Instance Manager): the terminal `instance-manager` and TEHarness
-// are two windows onto the same Instance Manager and runtime. TEHarness embeds the shared manager
+// One Agent Launcher (unified Agent Launcher): the terminal `instance-manager` and TEHarness
+// are two windows onto the same Agent Launcher and runtime. TEHarness embeds the shared manager
 // (`te-instance-manager pick --for teharness`) INSIDE its Instances tab via a POSIX PTY (never suspending
 // or leaving TEHarness), connects its lead to the GPU chosen there, sees all 8 Colab slots, races the
 // instance-manager way (winner first, then setup) and shows no presets.
@@ -136,11 +136,11 @@ function fakeManager() {
   return { dir, exe };
 }
 
-test('TUI /im embeds the shared Instance Manager inside the Instances tab without leaving TEHarness, then attaches and releases', async (t) => {
+test('TUI /im embeds the shared Agent Launcher inside the Instances tab without leaving TEHarness, then attaches and releases', async (t) => {
   const { dir, exe } = fakeManager();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const calls = [];
-  const sampleFrame = '\x1b[?2026h\x1b[?1049h\x1b[2J\x1b[H\x1b[48;2;15;15;20m\x1b[38;2;245;246;250m  ◈ TEHarness / Instance Manager  Choose a GPU\x1b[0m\x1b[?2026l';
+  const sampleFrame = '\x1b[?2026h\x1b[?1049h\x1b[2J\x1b[H\x1b[48;2;15;15;20m\x1b[38;2;245;246;250m  ◈ TEHarness / Agent Launcher  Choose a GPU\x1b[0m\x1b[?2026l';
   const { tui, spawned, fd1Writes } = tuiWithSharedManager({
     env: { HOME: dir, TEHARNESS_INSTANCE_MANAGER: exe, TMPDIR: dir, PATH: process.env.PATH },
     pickResult: { ok: true, instance: { target: 'l4', slot: 3, allocation_id: 'alloc-3', model_family: 'qwen4-35b' } },
@@ -163,7 +163,7 @@ test('TUI /im embeds the shared Instance Manager inside the Instances tab withou
   const plainRows = frame.map((l) => tui.stripAnsi(l));
   assert.match(plainRows[0], /TEHarness/, 'TEHarness top chrome stays visible');
   assert.match(plainRows[0], /Instances/, 'Instances tab remains visible in top tab bar');
-  assert.ok(plainRows.some((r) => r.includes('Choose a GPU')), 'shared Instance Manager renders inside the Instances tab pane');
+  assert.ok(plainRows.some((r) => r.includes('Choose a GPU')), 'shared Agent Launcher renders inside the Instances tab pane');
   for (let i = 0; i < frame.length; i++) {
     assert.equal(tui.cellLen(frame[i]), 120, `row ${i + 1} width stays strictly 120 cells`);
   }
@@ -216,7 +216,7 @@ test('TUI /im embeds the shared Instance Manager inside the Instances tab withou
   assert.equal(tui.ui.view, 'leads', 'switches to connected lead after attach');
 });
 
-test('Cancelling the embedded Instance Manager connects nothing and returns to Leads', async (t) => {
+test('Cancelling the embedded Agent Launcher connects nothing and returns to Leads', async (t) => {
   const { dir, exe } = fakeManager();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const calls = [];
@@ -233,7 +233,7 @@ test('Cancelling the embedded Instance Manager connects nothing and returns to L
   assert.equal(tui.ui.view, 'leads', 'returns cleanly to Leads tab after cancel');
 });
 
-test('Without the shared Instance Manager (or with TEHARNESS_INSTANCE_MANAGER=builtin) the built-in view opens at once', () => {
+test('Without the shared Agent Launcher (or with TEHARNESS_INSTANCE_MANAGER=builtin) the built-in view opens at once', () => {
   const calls = [];
   const noTty = loadTui({ fetch: async (url) => { calls.push(String(url)); return { ok: true, status: 200, json: async () => ({ ok: true }) }; } });
   noTty.handleSlashCommand('/im');
@@ -331,7 +331,7 @@ test('Real POSIX PTY host embeds interactive TUI with exact winsize, SIGWINCH re
   assert.equal(stage, 3, `mouse event reached PTY child and quit cleanly: ${JSON.stringify(frames)}`);
 });
 
-test('TUI command text no longer advertises presets for Instance Manager', () => {
+test('TUI command text no longer advertises presets for Agent Launcher', () => {
   const src = readSource('tui/teharness-tui.mjs');
   assert.doesNotMatch(src, /168 Presets/);
   assert.match(src, /the same instance-manager as the terminal/);

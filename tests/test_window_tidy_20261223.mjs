@@ -22,7 +22,7 @@ function open({ side = false, rail = true, turns = 40 } = {}) {
   Object.assign(tui.ui, { connected: true, view: 'leads', modal: null, draft: '', cursor: 0, showSideChats: side, showLeftRail: rail, theme: 'dark', themeExplicit: true });
   tui.ui.server = { activeLeadId: 'a', sideLeadIds: side ? ['b'] : [], execMode: 'live-cli', board: [], leads: [lead('a', 'Painter'), lead('b', 'Gardener')],
     cloudAccount: { profile: '95', balanceCu: 0, freeSlots: 0 },
-    providers: { gpu: { id: 'gpu', name: 'TE Instance Manager', short: 'GPU', models: [] } }, telogins: { accounts: [] } };
+    providers: { gpu: { id: 'gpu', name: 'Agent Launcher', short: 'GPU', models: [] } }, telogins: { accounts: [] } };
   const draw = () => tui.buildFrame(W, H).map(tui.stripAnsi);
   const key = (name, more = {}) => tui.handleKey('', { name, shift: false, ctrl: false, meta: false, ...more });
   const type = (text) => { for (const ch of text) tui.handleKey(ch, { name: ch, shift: false, ctrl: false, meta: false }); };
@@ -36,7 +36,7 @@ test('the header names the lead and the model; no account and no balance', () =>
   const head = rows.slice(1, 7).join('\n');
   assert.ok(t.find(rows, 'Painter'));
   assert.doesNotMatch(head, /\bCU\b|\[95/);
-  assert.match(head, /TE Instance Manager/);
+  assert.match(head, /Agent Launcher/);
 });
 
 test('Tab opens the side chat and goes between the chats; Ctrl+B and Alt+L show and hide the list of leads', () => {

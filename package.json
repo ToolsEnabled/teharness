@@ -1,7 +1,7 @@
 {
   "name": "@toolsenabled/teharness",
   "version": "0.4.1",
-  "description": "Source-available multi-lead terminal and desktop agent harness with bundled TESolo single-agent harness, unified Instance Manager, native 24-bit TUI and 1:1 app window, local TELogins BYO-CLI router, bundled Fleet V6 runtime, TEVault, ToolsEngine, f(x) contract checks, and opt-in TE Orchestrator API hooks.",
+  "description": "Source-available multi-lead terminal and desktop agent harness with bundled TESolo single-agent harness, unified Agent Launcher, native 24-bit TUI and 1:1 app window, local TELogins BYO-CLI router, bundled Fleet V6 runtime, TEVault, ToolsEngine, f(x) contract checks, and opt-in TE Orchestrator API hooks.",
   "license": "FSL-1.1-MIT",
   "private": false,
   "type": "module",
@@ -18,6 +18,7 @@
     "teharness": "./bin/teharness.mjs",
     "teharness-view": "./tui/computer/viewer.mjs",
     "tesolo": "./bin/tesolo.mjs",
+    "toolsenabled": "./bin/instance-manager.mjs",
     "instance-manager": "./bin/instance-manager.mjs",
     "te-instance-manager": "./bin/instance-manager.mjs"
   },

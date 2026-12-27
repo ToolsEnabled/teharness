@@ -2253,7 +2253,7 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   /**
-   * A lead on a model server that a person added gets a connection like one that was attached in Instance Manager.
+   * A lead on a model server that a person added gets a connection like one that was attached in Agent Launcher.
    * `viaEntry` keeps it when the session of the lead ends: nobody took a slot for it that could be given back.
    */
   function connectLead(lead, url) {
@@ -2277,7 +2277,7 @@ function createOwnedServer(options, stateDir, owner) {
   function putLeadOnServer(lead, url, model) {
     const binding = lead.modelInstance;
     const there = binding && !binding.detached && serverAddress(binding.endpointUrl) === serverAddress(url);
-    // Colab holds the slot for this lead until it is disconnected in Instance Manager.
+    // Colab holds the slot for this lead until it is disconnected in Agent Launcher.
     if (!there && colabBinding(binding)) return;
     const { id, label } = gpuModelFields(url, model);
     nameGpuLead(lead, { model: id, name: label });
@@ -2477,7 +2477,7 @@ function createOwnedServer(options, stateDir, owner) {
       const args = detachArgs({ slot: leadInstance.slot, allocationId: attached.allocation_id }, leadId);
       if (attached.attachment_id) args.push('--withdraw-attachment', attached.attachment_id);
       const result = await invokeInstanceRunner(stateDir, args, { timeoutMs: 45_000 });
-      if (releaseBlocked(result)) return ' Check the new slot in Instance Manager. The connection may still be held.';
+      if (releaseBlocked(result)) return ' Check the new slot in Agent Launcher. The connection may still be held.';
     };
     changingBindings.add(leadId);
     try {
@@ -12515,7 +12515,7 @@ function createOwnedServer(options, stateDir, owner) {
       });
     }
     if (!pin) {
-      // GPUs claimed exclusively by a TE Orch lead in Instance Manager are off-limits to unpinned leads.
+      // GPUs claimed exclusively by a TE Orch lead in Agent Launcher are off-limits to unpinned leads.
       const claimed = new Set(
         (state.leads || [])
           .filter((l) => l && !l.archived && !l.twinOf && l.te?.kind === TE_ORCH_CHOICE_ID && l.te?.gpu?.endpointUrl)
@@ -12526,7 +12526,7 @@ function createOwnedServer(options, stateDir, owner) {
         ? out.filter((r) => !claimed.has(serverAddress(r.baseUrl) || String(r.baseUrl || '').trim().replace(/\/+$/, '')))
         : out;
     }
-    // A TE Orch lead set up on one GPU in Instance Manager uses that GPU and no other.
+    // A TE Orch lead set up on one GPU in Agent Launcher uses that GPU and no other.
     const pinned = serverAddress(pin) || String(pin).trim().replace(/\/+$/, '');
     return out.filter((r) => (serverAddress(r.baseUrl) || String(r.baseUrl || '').trim().replace(/\/+$/, '')) === pinned);
   }
@@ -19135,7 +19135,7 @@ function createOwnedServer(options, stateDir, owner) {
       const customWorkstationsMcp = (!isMicroVmLead && lead.provider === 'custom' && attachLeadConnectors && workerHubUrl)
         ? reachMcpServer(lead, run, leadLaunchComputer(lead), mode)
         : null;
-      // Instance Manager agents can use their workspace with the Fleet hub off.
+      // Agent Launcher agents can use their workspace with the Fleet hub off.
       // Keep explicit connector opt-outs, custom catalogs and isolation intact.
       const engineOnly = needsInstanceTools && !attachLeadConnectors && options.attachConnectors === undefined
         && !options.mcpConfigFile && !isMicroVmLead;
@@ -21252,7 +21252,7 @@ function createOwnedServer(options, stateDir, owner) {
       const cp = leadCustomProvider(lead, { withKey: true });
       const onGpu = lead.customProviderId === 'tools-enabled-managed' || isGpuLead(lead, teloginsStore.getPublicCustomProviders());
       if (onGpu && (!cp || lead.modelInstance?.detached)) {
-        const text = 'This GPU is disconnected. Open Instance Manager (Alt+7) and bind this lead to a running slot.';
+        const text = 'This GPU is disconnected. Open Agent Launcher (Alt+7) and bind this lead to a running slot.';
         finalizeLive({ ok: false, errorCode: 'instance_detached', fallbackNote: text, text });
         return;
       }
@@ -31319,7 +31319,7 @@ function createOwnedServer(options, stateDir, owner) {
               ok: false,
               error: 'instance_manager_requires_gpu_selection',
               openView: 'instances',
-              message: 'Select a GPU in Instance Manager (/instance-manager) to launch a TESolo lead inside TEHarness.',
+              message: 'Select a GPU in Agent Launcher (/instance-manager) to launch a TESolo lead inside TEHarness.',
             });
           } else if (teChoice === TE_ORCH_CHOICE_ID || teChoice === 'te-orch') {
             if (body.accountId) {
@@ -31750,7 +31750,7 @@ function createOwnedServer(options, stateDir, owner) {
               ok: false,
               error: 'instance_manager_requires_gpu_selection',
               openView: 'instances',
-              message: 'Select a GPU in Instance Manager (/instance-manager) to connect this lead as TESolo inside TEHarness.',
+              message: 'Select a GPU in Agent Launcher (/instance-manager) to connect this lead as TESolo inside TEHarness.',
             });
           }
           const wantsTeTeci = wantsTeGroup && ['teci-preview', 'teci', 'teci-1', 'teci 1', 'teci1'].includes(rawPatchTeModel);
@@ -33680,7 +33680,7 @@ function createOwnedServer(options, stateDir, owner) {
               stopResult: stopRes,
               message: released ? `Colab Slot ${slotNum} released`
                 : names.length ? `Colab Slot ${slotNum} kept alive for sibling lead ${names.join(', ')}`
-                : `Disconnected from Colab Slot ${slotNum}. Refresh Instance Manager to see its current status.`,
+                : `Disconnected from Colab Slot ${slotNum}. Refresh Agent Launcher to see its current status.`,
             };
           }
 

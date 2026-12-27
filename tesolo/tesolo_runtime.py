@@ -1,4 +1,4 @@
-"""Private Instance Manager slot settings and runtime outcomes, materialized for standalone TESolo.
+"""Private Agent Launcher slot settings and runtime outcomes, materialized for standalone TESolo.
 
 No inference, account or chat data is stored here. Each slot has one small receipt.
 """

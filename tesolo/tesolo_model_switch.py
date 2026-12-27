@@ -55,7 +55,7 @@ class Switcher:
         self.app, self.folder = app, folder
         self.catalog = self.window = None
         self.next = None             # (row, effort) that waits for the running answer
-        self.joining = None          # (row, effort, window) while Instance Manager works on it
+        self.joining = None          # (row, effort, window) while Agent Launcher works on it
         self.dropped = False         # the user cancelled that join
         self.ready = None            # a GPU joined while an answer was still running elsewhere
         self.flow = False            # send the queue after the switch
@@ -336,7 +336,7 @@ class Switcher:
             here = self.here()
             seen = self.sources().seen(here)
             if seen.gpus is None:
-                raise ValueError("Instance Manager does not answer.")
+                raise ValueError("Agent Launcher does not answer.")
             now = gpu_row(place, seen, here)
             if now.again and not row.note:       # it filled up in the meantime
                 return self.open(row=replace(row, note=now.note, reason=now.reason, again=True))
@@ -399,7 +399,7 @@ class Switcher:
 
     # -- joining a GPU -----------------------------------------------------
     def _join(self, row, effort, action, flags=()):
-        """Instance Manager binds this window to a GPU. The chat moves when that is confirmed."""
+        """Agent Launcher binds this window to a GPU. The chat moves when that is confirmed."""
         app = self.app
         holder = app.window or self.parked or Window(0, SLOT_PORTS[0], self.token, None, "", "", "", "", None)
         app.rebind_editor = holder.rebind(action, flags, session_id=app.book.id)
@@ -412,7 +412,7 @@ class Switcher:
             self.app.rebind_editor.cancel()
 
     def joined(self, result):
-        """Instance Manager has finished."""
+        """Agent Launcher has finished."""
         try:
             self._joined(result)
         except (ValueError, OSError, TypeError, KeyError) as exc:
@@ -424,7 +424,7 @@ class Switcher:
         dropped, self.dropped = self.dropped, False
         if result.get("cancelled") or dropped and not result.get("ok"):
             if not dropped:
-                app.notify("Closed Instance Manager.")
+                app.notify("Closed Agent Launcher.")
             return self._settled()
         if not result.get("ok"):
             raise ValueError(result.get("error") or "Could not attach to a GPU.")
@@ -435,11 +435,11 @@ class Switcher:
             return self._settled()
         record = result.get("instance")
         if not isinstance(record, dict):
-            raise ValueError("Instance Manager did not return a verified GPU binding.")
+            raise ValueError("Agent Launcher did not return a verified GPU binding.")
         if record.get("window_path"):
             holder = replace(holder, home=Path(record["window_path"]).parent.parent)
         if holder.home is None:
-            raise ValueError("Instance Manager did not name the folder of this window.")
+            raise ValueError("Agent Launcher did not name the folder of this window.")
         window = Window.from_record(holder, record)
         if not app.window:
             self.parked = window                 # given back on exit even if the rest fails
@@ -463,7 +463,7 @@ class Switcher:
                             short=gpu_name(window.slot), model=window.model, target=("gpu", window.slot),
                             label=f"{gpu_name(window.slot)} · {window.model}")
         if record.get("detach_warning"):
-            app.add("Instance Manager", safe(str(record["detach_warning"])))
+            app.add("Agent Launcher", safe(str(record["detach_warning"])))
         if app.turn:
             self.next, self.ready = (entry, effort), window
             app.notify(f"Switched → {entry.title} (context will hand off once current turn finishes)", 8)

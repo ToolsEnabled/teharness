@@ -1,6 +1,6 @@
 #!/bin/sh
 # TEHarness standalone installer for macOS (Apple Silicon & Intel) and Linux (x86-64).
-# Downloads the pinned standalone bundle (includes Node 24.22.1 + TESolo + Instance Manager),
+# Downloads the pinned standalone bundle (includes Node 24.22.1 + TESolo + Agent Launcher),
 # verifies SHA-256 against SHA256SUMS.txt, provisions a SHA-256-verified private Python 3.14
 # runtime only if the host lacks a suitable non-stub Python 3.10+, and installs into ~/.local
 # without sudo or pre-installed Node.js.
@@ -179,14 +179,14 @@ ensure_python_runtime() {
   py_expected=$(python_sha256_for "$PY_KIND")
   py_proto=$(curl_proto_for "$PYTHON_BASE_URL")
   if [ -z "$py_expected" ] || [ -z "$py_proto" ]; then
-    echo "Warning: No suitable Python 3.10+ found; install Python 3.10+ to use TESolo and Instance Manager." >&2
+    echo "Warning: No suitable Python 3.10+ found; install Python 3.10+ to use TESolo and Agent Launcher." >&2
     return 0
   fi
 
   py_url="${PYTHON_BASE_URL}/${PYTHON_RELEASE}/cpython-${PYTHON_VERSION}%2B${PYTHON_RELEASE}-${PY_KIND}-install_only_stripped.tar.gz"
-  echo "No Python 3.10+ detected; downloading private Python ${PYTHON_VERSION} runtime for TESolo & Instance Manager..."
+  echo "No Python 3.10+ detected; downloading private Python ${PYTHON_VERSION} runtime for TESolo & Agent Launcher..."
   if ! curl -fsSL --proto "$py_proto" --proto-redir '=https' -o "$TMP/python.tar.gz" "$py_url"; then
-    echo "Warning: Could not download private Python runtime. Install Python 3.10+ to use TESolo and Instance Manager." >&2
+    echo "Warning: Could not download private Python runtime. Install Python 3.10+ to use TESolo and Agent Launcher." >&2
     return 0
   fi
   py_actual=$(sha256_of "$TMP/python.tar.gz")
@@ -253,7 +253,7 @@ fi
 rm -rf "$BACKUP" "$STAGE"
 
 ln -sf "$DEST/bin/teharness" "$PREFIX/bin/teharness"
-for extra_cmd in tesolo instance-manager te-instance-manager; do
+for extra_cmd in tesolo toolsenabled instance-manager te-instance-manager; do
   if [ -x "$DEST/bin/$extra_cmd" ]; then
     ln -sf "$DEST/bin/$extra_cmd" "$PREFIX/bin/$extra_cmd"
   fi
@@ -264,7 +264,7 @@ ensure_python_runtime "$DEST"
 INSTALLED_VER=$("$PREFIX/bin/teharness" --version)
 echo "Installed ${INSTALLED_VER} to ${PREFIX}/bin/teharness"
 if [ -x "$PREFIX/bin/tesolo" ] && [ -x "$PREFIX/bin/instance-manager" ]; then
-  echo "Included commands: teharness, tesolo, instance-manager, te-instance-manager"
+  echo "Included commands: toolsenabled, teharness, tesolo, instance-manager, te-instance-manager"
 fi
 
 PREFIX="${PREFIX%/}"
@@ -317,6 +317,63 @@ case ":${PATH:-}:" in
     fi
     ;;
 esac
+# The icon people click: Applications and the desktop on a Mac, the app menu and the desktop on Linux.
+# TEHARNESS_NO_ICON=1 leaves it out. A computer without a screen gets none. Nothing here can stop the install.
+add_icon() {
+  case "${TEHARNESS_NO_ICON:-0}" in 1|true|yes) return 1 ;; esac
+  [ -x "$DEST/bin/toolsenabled" ] && [ -n "${HOME:-}" ] && [ -w "$HOME" ] || return 1
+  case "$DEST" in *[!A-Za-z0-9/._+@-]*) return 1 ;; esac
+  ICON_NAME="ToolsEnabled Agent Launcher"
+  if [ "$OS" = "Darwin" ]; then
+    APP="$HOME/Applications/$ICON_NAME.app"
+    mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" || return 1
+    cp "$DEST/app/web/assets/agent-launcher.icns" "$APP/Contents/Resources/icon.icns" || return 1
+    printf '#!/bin/sh\nexec /usr/bin/open -a Terminal "%s"\n' "$DEST/bin/toolsenabled" > "$APP/Contents/MacOS/launch" || return 1
+    chmod 755 "$APP/Contents/MacOS/launch" || return 1
+    cat > "$APP/Contents/Info.plist" <<PLIST || return 1
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>$ICON_NAME</string>
+<key>CFBundleIdentifier</key><string>ai.toolsenabled.agent-launcher</string>
+<key>CFBundleExecutable</key><string>launch</string>
+<key>CFBundleIconFile</key><string>icon</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>$VERSION</string>
+</dict></plist>
+PLIST
+    if [ -d "$HOME/Desktop" ] && { [ -L "$HOME/Desktop/$ICON_NAME" ] || [ ! -e "$HOME/Desktop/$ICON_NAME" ]; }; then
+      ln -sfn "$APP" "$HOME/Desktop/$ICON_NAME" || true
+    fi
+    return 0
+  fi
+  [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 1
+  MENU_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+  mkdir -p "$MENU_DIR" || return 1
+  cat > "$MENU_DIR/toolsenabled-agent-launcher.desktop" <<ENTRY || return 1
+[Desktop Entry]
+Type=Application
+Name=$ICON_NAME
+Comment=Run AI agents on your own GPU, or on one you rent
+Exec=$DEST/bin/toolsenabled
+Icon=$DEST/app/web/assets/agent-launcher.svg
+Terminal=true
+Categories=Development;
+ENTRY
+  DESK_DIR=$(xdg-user-dir DESKTOP 2>/dev/null || true)
+  [ -n "$DESK_DIR" ] || DESK_DIR="$HOME/Desktop"
+  if [ -d "$DESK_DIR" ] && [ "${DESK_DIR%/}" != "${HOME%/}" ]; then
+    DESK_FILE="$DESK_DIR/toolsenabled-agent-launcher.desktop"
+    if cp "$MENU_DIR/toolsenabled-agent-launcher.desktop" "$DESK_FILE"; then
+      chmod 755 "$DESK_FILE" || true
+      # Some desktops ask before they start a new file on the desktop. This is the answer to that question.
+      gio set "$DESK_FILE" metadata::trusted true || true
+    fi
+  fi
+  return 0
+}
+if add_icon 2>/dev/null; then echo "Added the icon: $ICON_NAME"; fi
 echo "Quickstart:"
+echo "  toolsenabled (Agent Launcher: start here)"
 echo "  teharness (teams, TUI & window)        |  tesolo (single-folder agent)"
-echo "  instance-manager (local & cloud GPUs)  |  teharness connect (link a machine)"
+echo "  teharness connect (link a machine)"

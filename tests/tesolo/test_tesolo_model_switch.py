@@ -1,4 +1,4 @@
-"""A chat goes on with another model: fake agents, a fake endpoint and a fake Instance Manager on this computer."""
+"""A chat goes on with another model: fake agents, a fake endpoint and a fake Agent Launcher on this computer."""
 try:
     import fcntl
 except ImportError:
@@ -631,7 +631,7 @@ class GpuTests(Chats):
         with patch("sys.stdout"):
             app.command("/model instance-manager")
             self.wait(app)
-        self.assertEqual((app.port, app.status), (18113, "Closed Instance Manager."))
+        self.assertEqual((app.port, app.status), (18113, "Closed Agent Launcher."))
 
     def test_a_chat_whose_gpu_ended_goes_on_with_another_model(self):
         self.manager()

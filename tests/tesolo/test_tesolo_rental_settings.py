@@ -113,7 +113,7 @@ class RentalSettings(unittest.TestCase):
                 app.command(cmd)
                 self.assertEqual(app.transcript[-1],first)
         for part in ("model slots   7","TEHarness lead capacity   3","131,072","6,144","245s","17 min",
-                     "Instance Manager","reload","/limit 16K","/timeout 300","/timeout 0",
+                     "Agent Launcher","reload","/limit 16K","/timeout 300","/timeout 0",
                      "/limit auto","/timeout auto"):
             self.assertIn(part,first[1])
         for width,height in [(18,8),(31,13),(49,15),(78,22),(120,28)]:

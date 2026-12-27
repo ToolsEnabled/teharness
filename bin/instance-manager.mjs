@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Cross-platform entrypoint for ToolsEnabled Instance Manager (`instance-manager` / `te-instance-manager`).
+// Cross-platform entrypoint for ToolsEnabled Agent Launcher (`instance-manager` / `te-instance-manager`).
 // Invokes the bundled Python CLI (`instance-manager/cli/te-instance-manager`) with shared Python 3.10+
 // resolution and zero external ~/.local/share/{tesolo,tegpu} prerequisite.
 import fs from 'node:fs';
@@ -111,7 +111,7 @@ async function resolvePython() {
       if (!py) {
         const msg = typeof mod.formatMissingPythonError === 'function'
           ? mod.formatMissingPythonError(process.platform)
-          : 'Python 3.10 or newer is required to run Instance Manager.';
+          : 'Python 3.10 or newer is required to run Agent Launcher.';
         throw new Error(msg);
       }
       return py;
@@ -119,7 +119,7 @@ async function resolvePython() {
   }
   const py = fallbackFindPython(process.env, process.platform);
   if (!py) {
-    throw new Error('Python 3.10 or newer is required to run Instance Manager. Install Python 3.10+ or set TEHARNESS_PYTHON.');
+    throw new Error('Python 3.10 or newer is required to run Agent Launcher. Install Python 3.10+ or set TEHARNESS_PYTHON.');
   }
   return py;
 }

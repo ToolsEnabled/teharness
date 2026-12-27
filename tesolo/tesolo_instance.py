@@ -1,4 +1,4 @@
-"""Native chat ownership of one Instance Manager window and standalone model endpoints."""
+"""Native chat ownership of one Agent Launcher window and standalone model endpoints."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -190,7 +190,7 @@ class Window:
         tag = env.get("TE_WINDOW_TAG") or token
         if (raw not in VALID_SLOTS or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", token)
                 or token != tag or not home_raw):
-            raise ValueError("Incomplete Instance Manager binding. Check instance-manager status.")
+            raise ValueError("Incomplete Agent Launcher binding. Check instance-manager status.")
         slot = int(raw)
         port = SLOT_PORTS[slot]
         output = env.get("TESOLO_INSTANCE_OUTPUT_LIMIT") or env.get("TESOLO_INSTANCE_OUTPUT_LIMIT", "")
@@ -257,17 +257,17 @@ class Window:
 
     @classmethod
     def from_record(cls, previous, record):
-        """Build a verified Window binding from an Instance Manager result record."""
+        """Build a verified Window binding from an Agent Launcher result record."""
         if not isinstance(record,dict):
-            raise ValueError("Instance Manager returned an invalid GPU binding.")
+            raise ValueError("Agent Launcher returned an invalid GPU binding.")
         raw_slot=str(record.get("slot") if record.get("slot") is not None else "").strip()
         if raw_slot not in VALID_SLOTS:
-            raise ValueError("Instance Manager returned an invalid GPU slot.")
+            raise ValueError("Agent Launcher returned an invalid GPU slot.")
         slot=int(raw_slot)
         port=SLOT_PORTS[slot]
         target=str(record.get("target") or ("desktop" if slot==0 else "")).strip().lower()
         if not target or (target=="desktop")!=(slot==0):
-            raise ValueError("Instance Manager returned a mismatched GPU target and slot.")
+            raise ValueError("Agent Launcher returned a mismatched GPU target and slot.")
         origin=str(record.get("origin") or ("desktop" if slot==0 else "surface-direct")).strip()
         model=str(record.get("model_id") or record.get("model") or previous.model or "").strip()
         allocation=str(record.get("allocation_id") or "").strip()
@@ -276,7 +276,7 @@ class Window:
         return cls(slot,port,previous.token,previous.home,target,origin,model,allocation,output)
 
     def rebind(self, action, flags=(), *, session_id=""):
-        """Explicitly invoke Instance Manager for this window token/PID (never automatic)."""
+        """Explicitly invoke Agent Launcher for this window token/PID (never automatic)."""
         # A window that never had a GPU has no folder yet. The manager names it in its result.
         home=["--tesolo-home",str(self.home)] if self.home else []
         argv=[sys.executable,"-B",str(self.helper),*home,"--action",action]
@@ -419,8 +419,8 @@ class PresetJob:
             self._release_tty()
             self.directory.cleanup()
         if self.action in ("attach","join-popup","join-status","popup"):
-            return {"ok":False,"error":"Instance Manager could not complete the GPU request. Check /join-instance status."}
-        return {"ok":False,"error":"Instance Manager could not apply those settings. Check /preset list."}
+            return {"ok":False,"error":"Agent Launcher could not complete the GPU request. Check /join-instance status."}
+        return {"ok":False,"error":"Agent Launcher could not apply those settings. Check /preset list."}
 
     def cancel(self):
         if self.process.poll() is None:
@@ -443,7 +443,7 @@ def _validate_model(model, *, message="Specify a valid model ID with --model."):
     return str(model)
 
 
-def _check_model_list(connection, model, *, label="Instance Manager", path="/v1/models", extra_headers=None):
+def _check_model_list(connection, model, *, label="Agent Launcher", path="/v1/models", extra_headers=None):
     hdrs = {"Accept": "application/json", "Connection": "close"}
     if extra_headers:
         hdrs.update(extra_headers)
@@ -874,7 +874,7 @@ class RentalEndpoint:
     def parse(cls, url, model):
         match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})/v1/?", str(url))
         if not match or not 1024 <= int(match[1]) <= 65535:
-            raise ValueError("Use the private http://127.0.0.1:PORT/v1 URL shown by Instance Manager.")
+            raise ValueError("Use the private http://127.0.0.1:PORT/v1 URL shown by Agent Launcher.")
         if not model or len(model)>256 or not _MODEL_ID.fullmatch(model):
             raise ValueError("Specify the selected rental model with --model.")
         return cls(int(match[1]),model)
@@ -885,19 +885,19 @@ class RentalEndpoint:
         connection.request("GET", "/v1/models", headers={"Accept":"application/json","Connection":"close"})
         with connection.getresponse() as response:
             if response.status in (502,503,504):
-                raise ConnectionError("Instance Manager · The rental tunnel is reconnecting.")
+                raise ConnectionError("Agent Launcher · The rental tunnel is reconnecting.")
             if response.status != 200:
-                raise ValueError("Instance Manager · Cannot confirm the rental model. No message was sent.")
+                raise ValueError("Agent Launcher · Cannot confirm the rental model. No message was sent.")
             length=getattr(response,"length",None)
             body = response.read(1024*1024+1)
             try:
                 if len(body)>1024*1024:
                     raise ValueError("Model list too large.")
                 if type(length) is int and length!=len(body):
-                    raise ConnectionError("Instance Manager · Incomplete model list.")
+                    raise ConnectionError("Agent Launcher · Incomplete model list.")
                 entries = json.loads(body)["data"]
                 if any(row.get("id") == self.model for row in entries if isinstance(row,dict)):
                     return
             except (ValueError, KeyError, TypeError):
                 pass
-        raise ValueError("Instance Manager · The selected model is unavailable on this GPU. No message was sent.")
+        raise ValueError("Agent Launcher · The selected model is unavailable on this GPU. No message was sent.")

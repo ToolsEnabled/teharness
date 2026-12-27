@@ -121,12 +121,12 @@ def main():
         expected_version = json.loads((Path(__file__).resolve().parents[1] / "package.json").read_text(encoding="utf-8"))["version"]
         assert expected_version in ver_out, f"Unexpected version output: {ver_out} (expected {expected_version})"
 
-        # Verify bundled TESolo & Instance Manager standalone symlinks and --help
+        # Verify bundled TESolo & Agent Launcher standalone symlinks and --help
         py_env = dict(clean_env)
         for brew_dir in ("/opt/homebrew/bin", "/usr/local/bin"):
             if Path(brew_dir).is_dir() and brew_dir not in py_env["PATH"].split(":"):
                 py_env["PATH"] = f"{brew_dir}:{py_env['PATH']}"
-        for extra_name in ("tesolo", "instance-manager", "te-instance-manager"):
+        for extra_name in ("tesolo", "toolsenabled", "instance-manager", "te-instance-manager"):
             extra_bin = prefix / "bin" / extra_name
             assert extra_bin.is_symlink(), f"Missing standalone symlink: {extra_bin}"
             extra_help = subprocess.check_output([str(extra_bin), "--help"], env=py_env, text=True)

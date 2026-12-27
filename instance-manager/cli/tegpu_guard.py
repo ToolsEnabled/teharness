@@ -36,7 +36,7 @@ CONFIG = Path(os.environ.get("TEGPU_CLOUD_CONFIG") or Path.home() / ".config/teg
 STATE = Path(os.environ.get("TEGPU_GUARD_STATE") or Path.home() / ".local/state/tegpu/guard")
 KEEP_HOURS = 24      # how long unsaved results stay on a stopped server
 UNSEEN = 600         # a lease whose server never appeared ends after this many seconds
-SERVE_HOURS = 168    # the longest time Instance Manager offers for a model server
+SERVE_HOURS = 168    # the longest time Agent Launcher offers for a model server
 GRACE = 300          # the renting program deletes its own server at the end; the guard follows this much later
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{2,62}")
 
@@ -233,7 +233,7 @@ def sweep(*, vast=None, now=None) -> list[dict]:
 
 
 def sweep_nebius(projects, *, now=None, run=subprocess.run) -> list[dict]:
-    """Nebius rentals of Instance Manager carry their own timers and shut themselves down. Anything else is stopped."""
+    """Nebius rentals of Agent Launcher carry their own timers and shut themselves down. Anything else is stopped."""
     now, done, most = now or time.time(), [], SERVE_HOURS * 3600 + GRACE
     cli = (settings() or {}).get("nebius_cli") or "nebius"
     jobs = [(p, subprocess.Popen([cli, "compute", "instance", "list", "--parent-id", p, "--format", "json"], stdin=subprocess.DEVNULL,

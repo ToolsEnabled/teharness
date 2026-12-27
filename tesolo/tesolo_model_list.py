@@ -395,7 +395,7 @@ def build(seen, here):
         rows += found
     te = hub.get("te") or {}
     note, reason = ("", "") if seen.manager else (
-        "not installed", "Instance Manager is not installed on this computer.")
+        "not installed", "Agent Launcher is not installed on this computer.")
     entry = next((c for c in te.get("choices") or () if c.get("id") == "instance-manager"), {})
     groups.append(Group("te", "te", "TE", te.get("label") or "TE", len(rows)))
     rows.append(Choice("te::instance-manager", "te", "TE", "TE", "instance-manager",

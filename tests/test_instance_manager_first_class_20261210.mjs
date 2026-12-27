@@ -367,7 +367,7 @@ test('First-class REST API: /catalog (276 presets), /pricing, /launch (spawn/bin
       path.join(ROOT, 'tui/teharness-tui.mjs'), '--url', base, '--snapshot-ansi', '128x38', '--view', 'instances',
     ], { env: { ...process.env, TEHARNESS_OPERATOR_TOKEN: opToken } });
     const plain = tuiFrame.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
-    assert.match(plain, /GPU INSTANCE MANAGER/);
+    assert.match(plain, /GPU AGENT LAUNCHER/);
     assert.match(plain, /YOUR GPUS|GPU Rentals|276 Presets/);
     assert.match(plain, /Instances/);
     assert.doesNotMatch(plain, /hermes|caduceus|☤/i, 'TUI Instances view must contain zero Hermes logos or branding');

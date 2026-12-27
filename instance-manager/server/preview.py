@@ -259,7 +259,7 @@ def query(path, progress=None):
     argv = QUERIES[path]
     cli = shutil.which(argv[0])
     if not cli:
-        raise ValueError("Install Instance Manager")
+        raise ValueError("Install Agent Launcher")
     env = dict(os.environ)
     for name in (
         "TEGPU_VENDOR",

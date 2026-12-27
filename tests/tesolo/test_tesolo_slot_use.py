@@ -1,4 +1,4 @@
-"""The Instance Manager's first screen shows how full each GPU is.
+"""The Agent Launcher's first screen shows how full each GPU is.
 
 Desktop: requests running now out of its slots, anyone waiting, and who holds it. Live Colab slots: windows
 attached out of windows allowed. A roomy pane gives each provider a row; a short one keeps a strip of chips,

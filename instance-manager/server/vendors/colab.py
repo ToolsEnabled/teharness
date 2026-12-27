@@ -1,6 +1,6 @@
 """Real Colab vendor adapter.
 
-Drives the configured configured Colab manager used by Instance Manager
+Drives the configured configured Colab manager used by Agent Launcher
 (VM allocation, model boot, tunnel/proxy,
 watchdog, cancel/release safety paths). We reuse it instead of reimplementing.
 
@@ -116,7 +116,7 @@ class ColabVendor:
     @property
     def manager_location(self) -> str:
         if self.remote:
-            return f"Instance Manager's Colab manager on {self.remote['ssh_target'].rpartition('@')[2]}"
+            return f"Agent Launcher's Colab manager on {self.remote['ssh_target'].rpartition('@')[2]}"
         return str(self.manager)
 
     # -- plumbing ----------------------------------------------------------

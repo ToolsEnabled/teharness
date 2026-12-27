@@ -6,11 +6,11 @@ For the complete multi-computer, dynamic `models.json` catalog, per-computer sub
 
 ## 1. Source-Available Boundary
 
-TEHarness is intentionally structured around a clean boundary between the **source-available (`FSL-1.1-MIT`) local developer harness** (including bundled **TESolo** and **Instance Manager**) and the **optional hosted TE Orchestrator (`TE Orch`) API (`https://toolsenabled.ai/api/v1/te-orch`)**:
+TEHarness is intentionally structured around a clean boundary between the **source-available (`FSL-1.1-MIT`) local developer harness** (including bundled **TESolo** and **Agent Launcher**) and the **optional hosted TE Orchestrator (`TE Orch`) API (`https://toolsenabled.ai/api/v1/te-orch`)**:
 
 | Layer | License / Location | Components | Responsibilities |
 | --- | --- | --- | --- |
-| **TEHarness + TESolo + Instance Manager (Local)** | `FSL-1.1-MIT` (converts to MIT after 2 years; bundled ToolsEngine, Knowledge, and FRA core remain MIT) | `bin/{teharness,tesolo,instance-manager}.mjs`, `tesolo/`, `instance-manager/`, `desktop/teharness-window.js`, `server/teharness-server.mjs`, `server/lib/*`, `server/vendor/*`, `web/` (incl. `web/window.js`, `web/collective-field.js`, `web/state-stream.js`), `tui/teharness-tui.mjs` | **TEHarness 24-bit TUI** and matching **modern 1:1 app window** (`teharness app`), bundled **TESolo** single-folder agent harness, unified **Instance Manager** (local NVIDIA GPUs, Colab, Nebius & Vast.ai Secure Cloud rentals, optional HPC), ONE full-height Side Chat, deduplicated live CLI tool-call & thinking traces, mid-turn steering & queue landing, `/pause`/`/unpause`, `/delay`, real conversation forking, Fleet V6 (`Off \| Native \| Twin \| Standard \| Efficient-Fast \| Max-Ship`), bundled Fleet V6 Hub + FRA bridge, TEVault & ToolsEngine connectors, crash-safe atomic store, 3-Role Autonomous Doctor supervisor, local-only TELogins (`Direct CLIs` zero-phone-home default), unified multi-computer SSH/Connect workspaces, guarded git worktrees & live diffs, `TEAA`/`f(x)` checked contract client, and opt-in thin `TE Orch` client. |
+| **TEHarness + TESolo + Agent Launcher (Local)** | `FSL-1.1-MIT` (converts to MIT after 2 years; bundled ToolsEngine, Knowledge, and FRA core remain MIT) | `bin/{teharness,tesolo,instance-manager}.mjs`, `tesolo/`, `instance-manager/`, `desktop/teharness-window.js`, `server/teharness-server.mjs`, `server/lib/*`, `server/vendor/*`, `web/` (incl. `web/window.js`, `web/collective-field.js`, `web/state-stream.js`), `tui/teharness-tui.mjs` | **TEHarness 24-bit TUI** and matching **modern 1:1 app window** (`teharness app`), bundled **TESolo** single-folder agent harness, unified **Agent Launcher** (local NVIDIA GPUs, Colab, Nebius & Vast.ai Secure Cloud rentals, optional HPC), ONE full-height Side Chat, deduplicated live CLI tool-call & thinking traces, mid-turn steering & queue landing, `/pause`/`/unpause`, `/delay`, real conversation forking, Fleet V6 (`Off \| Native \| Twin \| Standard \| Efficient-Fast \| Max-Ship`), bundled Fleet V6 Hub + FRA bridge, TEVault & ToolsEngine connectors, crash-safe atomic store, 3-Role Autonomous Doctor supervisor, local-only TELogins (`Direct CLIs` zero-phone-home default), unified multi-computer SSH/Connect workspaces, guarded git worktrees & live diffs, `TEAA`/`f(x)` checked contract client, and opt-in thin `TE Orch` client. |
 | **Optional Hosted TE Orchestrator (`TE Orch`)** | Proprietary Service (`https://toolsenabled.ai/api/v1/te-orch`) | `TE Orch` hosted metadata-only routing API | Opt-in routing API (`/decide`, `/health`) accessed with a ToolsEnabled account API key (`https://toolsenabled.ai/account/`) sending strictly non-sensitive turn metadata (available providers, models, efforts, mode, prompt length — zero prompt text, code, file paths, or account IDs) with a 1.5s bounded timeout and fail-open local fallback. |
 
 > Proprietary model weights, training recipes, and server-side orchestration internals remain behind the `https://toolsenabled.ai/api/v1/te-orch` service boundary. The local harness defaults to **`Direct CLIs`** (zero ToolsEnabled phone-home) and communicates with hosted `TE Orch` strictly when opted in.
@@ -22,7 +22,7 @@ flowchart LR
     subgraph Local["Developer Machine (TEHarness · FSL-1.1-MIT)"]
         CLI["CLI & Bundled Launchers (bin/{teharness,tesolo,instance-manager}.mjs)"]
         SOLO["Bundled TESolo Harness (tesolo/)"]
-        IM["Bundled Instance Manager (instance-manager/)"]
+        IM["Bundled Agent Launcher (instance-manager/)"]
         APP["Modern 1:1 Desktop Window (desktop/teharness-window.js)"]
         WEB["Window page: draws the TUI (web/window.js)"]
         TUI["TEHarness TUI (tui/teharness-tui.mjs)"]
@@ -162,7 +162,7 @@ All local endpoints are served from `http://127.0.0.1:45280` by default.
 | `GET` | `/api/events` | Real-time SSE stream emitting `event: state` / incremental `delta` JSON payloads and 15s `: ping` keepalives. |
 | `GET` / `POST` | `/api/telogins` | Read masked local TELogins status or mutate accounts (`toggle`, `reorder`, `add`, `update`, `remove`, `test`, `set_api_key`, `clear_api_key`, load-balancing / custom CLI / BYOK keys). |
 | `GET` / `POST` | `/api/tesolo/sessions` & `/api/tesolo/dock` | List live bundled TESolo sessions or dock/detach them inside TEHarness. |
-| `GET` / `POST` | `/api/instances/*` | Embedded Instance Manager routes for local GPUs, Colab, cloud rentals, and optional HPC targets. |
+| `GET` / `POST` | `/api/instances/*` | Embedded Agent Launcher routes for local GPUs, Colab, cloud rentals, and optional HPC targets. |
 | `POST` | `/api/teci-api/health` | Probe configured opt-in hosted routing endpoint health. |
 | `POST` | `/api/byo-local/health` | Probe optional local GPU / Ollama OpenAI-compatible endpoint. |
 | `GET` / `POST` | `/api/computers` | List, add, probe, or update local & remote SSH computers ([docs/COMPUTERS.md](COMPUTERS.md)). |

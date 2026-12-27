@@ -1,4 +1,4 @@
-"""Cleanroom empty-HOME, cross-platform AST, license, shared physics, and policy/policy tests for Instance Manager."""
+"""Cleanroom empty-HOME, cross-platform AST, license, shared physics, and policy/policy tests for Agent Launcher."""
 from __future__ import annotations
 
 import ast

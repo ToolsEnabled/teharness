@@ -46,7 +46,7 @@ jobs:
           }
           & $exe --help
           if ($LASTEXITCODE -ne 0) { throw 'TEHarness CLI help failed' }
-          foreach ($shim in @('tesolo.cmd', 'instance-manager.cmd', 'te-instance-manager.cmd')) {
+          foreach ($shim in @('tesolo.cmd', 'toolsenabled.cmd', 'instance-manager.cmd', 'te-instance-manager.cmd')) {
             $shimPath = Join-Path $prefix $shim
             if (-not (Test-Path -LiteralPath $shimPath -PathType Leaf)) {
               throw "Missing bundled Windows launcher shim: $shimPath"
@@ -54,4 +54,4 @@ jobs:
             & cmd.exe /d /c "`"$shimPath`" --help"
             if ($LASTEXITCODE -ne 0) { throw "$shim --help failed" }
           }
-          Write-Host "Verified TEHarness $version (with bundled TESolo and Instance Manager)"
+          Write-Host "Verified TEHarness $version (with bundled TESolo and Agent Launcher)"

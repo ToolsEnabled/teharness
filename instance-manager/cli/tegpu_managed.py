@@ -429,7 +429,7 @@ def receive():
     # One bounded line over the authenticated connection. EOF withdraws this
     # slot, even if the local process or the private relay was interrupted.
     if sys.stdin.isatty():
-        raise ValueError("Start a managed GPU in Instance Manager.")
+        raise ValueError("Start a managed GPU in Agent Launcher.")
     line = sys.stdin.buffer.readline(4097)
     if len(line)>4096 or not line.endswith(b"\n"):
         raise ValueError("Invalid registration.")
@@ -455,7 +455,7 @@ def receive():
 def hold_remote(name):
     """Hold an existing rental for a joining TESolo window until standard input ends."""
     if sys.stdin.isatty():
-        raise ValueError("Join a managed GPU from Instance Manager.")
+        raise ValueError("Join a managed GPU from Agent Launcher.")
     record = active(name)
     if not record:
         raise ValueError("No active managed GPU has this ID.")
@@ -561,7 +561,7 @@ def attached_leads(row, timeout):
 
 
 def hub_read(host, args, timeout):
-    """Read one JSON reply from the hub's Instance Manager, or from this computer."""
+    """Read one JSON reply from the hub's Agent Launcher, or from this computer."""
     if host:
         argv = ["ssh", *SSH_OPTIONS, host, REMOTE_MANAGER + " ".join(args) + " --json"]
     else:
@@ -571,9 +571,9 @@ def hub_read(host, args, timeout):
                                 timeout=timeout, text=True, check=True)
         reply = json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
-        raise ValueError("Could not reach Instance Manager on the TEHarness hub.") from None
+        raise ValueError("Could not reach Agent Launcher on the TEHarness hub.") from None
     if not isinstance(reply, dict) or reply.get("ok") is not True:
-        raise ValueError("Instance Manager on the TEHarness hub did not confirm the rental.")
+        raise ValueError("Agent Launcher on the TEHarness hub did not confirm the rental.")
     return reply
 
 
@@ -1466,7 +1466,7 @@ def solo_client(row, endpoint):
         import tegpu_nebius as cloud
     settings = {key: row[key] for key in SETTINGS if key in row}
     if settings and len(settings) != len(SETTINGS):
-        raise ValueError("Incomplete TESolo rental settings. Reopen the setup in Instance Manager.")
+        raise ValueError("Incomplete TESolo rental settings. Reopen the setup in Agent Launcher.")
     if settings:
         settings.update({key: row[key] for key in INT_FINETUNE if key in row})
     command, env = cloud.solo_command(endpoint, row["model"], tools=row.get("tools", True),
@@ -1763,7 +1763,7 @@ def main(argv):
         if args.json:
             print(json.dumps(snap, indent=2))
         else:
-            print(f"ToolsEnabled Instance Manager · {len(snap['local_gpus'])} local GPU(s) · {len(snap['rentals']['active'])} active rental(s)")
+            print(f"ToolsEnabled Agent Launcher · {len(snap['local_gpus'])} local GPU(s) · {len(snap['rentals']['active'])} active rental(s)")
             for gpu in snap["local_gpus"]:
                 print(f"  {gpu.get('id')}  {describe_local_gpu(gpu)}")
         return 0

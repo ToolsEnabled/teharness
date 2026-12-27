@@ -1,4 +1,4 @@
-// Shared cross-platform Python 3.10+ resolver for bundled TESolo, Instance Manager,
+// Shared cross-platform Python 3.10+ resolver for bundled TESolo, Agent Launcher,
 // embedded PTY host, and connectors. Zero external dependencies.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -234,18 +234,18 @@ export function findPython(opts = {}) {
 export function formatMissingPythonError(platform = process.platform) {
   if (platform === 'darwin') {
     return [
-      'Python 3.10 or newer is required to run TESolo and Instance Manager.',
+      'Python 3.10 or newer is required to run TESolo and Agent Launcher.',
       'Install via Homebrew (`brew install python@3.13`), re-run the TEHarness standalone installer (`curl -fsSL https://toolsenabled.ai/install.sh | sh`), or set TEHARNESS_PYTHON=/path/to/python3.',
     ].join(' ');
   }
   if (platform === 'win32') {
     return [
-      '64-bit Python 3.10 or newer is required to run TESolo and Instance Manager.',
+      '64-bit Python 3.10 or newer is required to run TESolo and Agent Launcher.',
       'Install Python from https://www.python.org/downloads/windows/ (non-Store installer), re-run the TEHarness Windows installer, or set TEHARNESS_PYTHON=C:\\path\\to\\python.exe.',
     ].join(' ');
   }
   return [
-    'Python 3.10 or newer is required to run TESolo and Instance Manager.',
+    'Python 3.10 or newer is required to run TESolo and Agent Launcher.',
     'Install python3 (3.10+), re-run `curl -fsSL https://toolsenabled.ai/install.sh | sh`, or set TEHARNESS_PYTHON=/path/to/python3.',
   ].join(' ');
 }

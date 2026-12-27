@@ -1545,13 +1545,13 @@ const SLASH_COMMANDS = [
   { cmd: '/files', args: '', desc: 'Browse signed-in TECI workspace folders' },
   { cmd: '/workspace', args: '[add ...]', desc: 'List or add unified workspaces' },
   { cmd: '/isolation', args: '[status | knowledge=... tevault=... telogins=... encryption=...]', desc: 'Configure workspace Knowledge, TEVault, TELogins & local encryption' },
-  { cmd: '/instance-manager', args: '[status|pricing|join|race|hot-swap|stop|preset <id>|<gpu>]', desc: 'Open Instance Manager (Alt+7 / Alt+I) · the same instance-manager as the terminal: GPU, setup, then start' },
+  { cmd: '/instance-manager', args: '[status|pricing|join|race|hot-swap|stop|preset <id>|<gpu>]', desc: 'Open Agent Launcher (Alt+7 / Alt+I) · the same instance-manager as the terminal: GPU, setup, then start' },
   { cmd: '/im', args: '[status|pricing|join|race|hot-swap|stop|preset <id>|<gpu>]', desc: 'Alias for /instance-manager (Alt+7 / Alt+I)' },
   { cmd: '/join-instance', args: '[0|1|2|desktop]', desc: 'Open a TEHarness lead on a running GPU' },
   { cmd: '/pricing', args: '[--refresh]', desc: 'Show current Colab usage in CU/h for the selected profile' },
-  { cmd: '/rentals', args: '[all|nebius|vast] [spot|on-demand]', desc: 'Open ToolsEnabled GPU Rentals in Instance Manager' },
-  { cmd: '/nebius', args: '[spot|on-demand|refresh]', desc: 'Open Nebius GPU Rentals in Instance Manager' },
-  { cmd: '/vast', args: '[spot|on-demand|refresh]', desc: 'Open Vast.ai Secure Cloud GPU Rentals in Instance Manager' },
+  { cmd: '/rentals', args: '[all|nebius|vast] [spot|on-demand]', desc: 'Open ToolsEnabled GPU Rentals in Agent Launcher' },
+  { cmd: '/nebius', args: '[spot|on-demand|refresh]', desc: 'Open Nebius GPU Rentals in Agent Launcher' },
+  { cmd: '/vast', args: '[spot|on-demand|refresh]', desc: 'Open Vast.ai Secure Cloud GPU Rentals in Agent Launcher' },
   { cmd: '/tools', args: '[off|minimal|on|full|name]', desc: 'Choose a tool preset for this lead' },
   { cmd: '/builder', args: '', desc: 'Open Builder: tool presets, hooks and workflows' },
   { cmd: '/toolbuilder', args: '', desc: 'Create and edit tool presets' },
@@ -3016,13 +3016,13 @@ function getModelEfforts(modelObj) {
   return ['low', 'medium', 'high', 'xhigh'];
 }
 
-// APIs and CLIs that a person added. A model that runs on a GPU is started and reached through Instance Manager only.
+// APIs and CLIs that a person added. A model that runs on a GPU is started and reached through Agent Launcher only.
 const pickableEntries = () => getCustomProviders().filter((cp) => cp && cp.enabled !== false && !isLocalEntry(cp));
 
-// What runs on the GPUs of Instance Manager now, as the servers said it last.
+// What runs on the GPUs of Agent Launcher now, as the servers said it last.
 const managedGpus = () => (ui.runningGpus || []).filter((row) => row.kind !== 'server');
 
-/** What the row of Instance Manager says beside its name: how busy the GPUs are, never the name of a model. */
+/** What the row of Agent Launcher says beside its name: how busy the GPUs are, never the name of a model. */
 function runningGpusNote() {
   const rows = managedGpus();
   if (!rows.length) return ui.runningGpus ? 'set up a GPU' : '';
@@ -3048,7 +3048,7 @@ function getTeChoicesForComputer(isRemoteComp = false) {
         { id: 'teci', label: 'TECI 1', provider: 'teci', model: 'teci-preview', efforts: [...TECI_EFFORTS], defaultEffort: 'medium', localOnly: false, apiOn: Boolean(ui.server?.teciApiEnabled) },
         { id: 'instance-manager', label: GPU_PROVIDER.label, provider: 'te', model: 'instance-manager', efforts: [...GPU_EFFORTS], defaultEffort: 'high', localOnly: false, launchFlow: 'instances' },
       ];
-  // A model of our own is reached through Instance Manager, never as a row of its own. TE Orch is chosen there too,
+  // A model of our own is reached through Agent Launcher, never as a row of its own. TE Orch is chosen there too,
   // in the Windows row (one window with the whole GPU), so it is no row of the model lists either.
   return raw.filter((c) => c.id !== 'teci' && c.id !== 'orch' && (!isRemoteComp || !c.localOnly));
 }
@@ -5005,7 +5005,7 @@ function helpRows(query = '') {
     ['VIEWS', [
       ['Alt+1 … Alt+5', 'Leads through System'],
       ['Alt+6 / 7 / 8', 'Hero / Instances / Builder'],
-      ['Alt+I', 'GPU Instance Manager (Alt+7)'],
+      ['Alt+I', 'GPU Agent Launcher (Alt+7)'],
       ['Alt+H', 'Hero screen (Esc returns)'],
       ['PgUp / PgDn', 'Scroll the view'],
       ['End', 'Jump to newest output'],
@@ -6482,7 +6482,7 @@ async function setThemeAction(req = null, delta = 1) {
   ui.theme = next;
   ui.themeExplicit = true;
   mainViewMemo.key = '';
-  // Keep embedded Instance Manager matched to TEHarness's active theme live (no restart)
+  // Keep embedded Agent Launcher matched to TEHarness's active theme live (no restart)
   syncEmbeddedImTheme(next);
   scheduleRender(true);
   const label = THEME_DISPLAY_LABELS[next] || next;
@@ -7979,7 +7979,7 @@ async function handleRunInstanceCommand(argText) {
     return;
   }
   if (parsed.action === 'race') {
-    // Race the instance-manager way: mark GPUs in the shared Instance Manager, keep the winner, then set it up.
+    // Race the instance-manager way: mark GPUs in the shared Agent Launcher, keep the winner, then set it up.
     if (await openSharedInstanceManager({})) return;
     const iv = ensureInstancesView();
     if (Array.isArray(parsed.targets) && parsed.targets.length) iv.raceTargets = parsed.targets;
@@ -8020,7 +8020,7 @@ async function handleRunInstanceCommand(argText) {
 }
 
 // ---------------------------------------------------------------------------
-// First-Class GPU Instance Manager View (Alt+7 / Alt+I / /instance-manager)
+// First-Class GPU Agent Launcher View (Alt+7 / Alt+I / /instance-manager)
 // ---------------------------------------------------------------------------
 const fmtCtxShort = formatInstanceTokens;
 
@@ -8321,7 +8321,7 @@ async function refreshInstancesView({ quick = false, refreshPricing = false, bac
   }
 }
 
-// One Instance Manager (owner, 2026-12-20): the terminal `instance-manager` and TEHarness are two
+// One Agent Launcher (owner, 2026-12-20): the terminal `instance-manager` and TEHarness are two
 // windows onto the same program and runtime. TEHarness embeds that program inside its Instances tab
 // pane via a POSIX PTY (never leaving TEHarness or its tab chrome), then binds or spawns the lead on
 // what it returns.
@@ -8370,8 +8370,8 @@ function embeddedImFocused() {
   );
 }
 
-// The embedded Instance Manager takes TEHarness's theme. It re-reads this small file on every frame, so a
-// theme change here reaches an open Instance Manager at once, with no restart.
+// The embedded Agent Launcher takes TEHarness's theme. It re-reads this small file on every frame, so a
+// theme change here reaches an open Agent Launcher at once, with no restart.
 function writeEmbeddedImThemeFile(file, mode) {
   if (!file) return false;
   try {
@@ -8393,7 +8393,7 @@ function syncEmbeddedImTheme(mode) {
   if (writeEmbeddedImThemeFile(session.themeFile, norm)) session.themeMode = norm;
 }
 
-// Where the embedded Instance Manager lies in its page: inside a card with the margins of every other card, and in all of the
+// Where the embedded Agent Launcher lies in its page: inside a card with the margins of every other card, and in all of the
 // page where that is small.
 function embeddedImPlace(W, H) {
   const card = W >= 56 && H >= 18;
@@ -8426,8 +8426,8 @@ function sharedInstanceManagerAvailable() {
   return embeddedPtyAvailable({ platform: process.platform, env: process.env, fsMod: fs, pathMod: path });
 }
 
-// Opens or focuses the shared Instance Manager embedded inside the Instances tab pane.
-// Returns false only when the shared Instance Manager cannot run embedded here (built-in view opens instead).
+// Opens or focuses the shared Agent Launcher embedded inside the Instances tab pane.
+// Returns false only when the shared Agent Launcher cannot run embedded here (built-in view opens instead).
 function openSharedInstanceManager({ spawnIntent = undefined, rentals = false, rentalVendor = null, fallbackOpts = null } = {}) {
   const exe = sharedInstanceManagerProgram();
   if (!exe || !sharedInstanceManagerAvailable()) return false;
@@ -8555,7 +8555,7 @@ function openSharedInstanceManager({ spawnIntent = undefined, rentals = false, r
 async function connectSharedPick(iv, result, leadAction, curLead) {
   if (!result || result.cancelled) return true;
   if (!result.ok) {
-    setToast(result.error || 'Instance Manager could not start the GPU', 'rose', 6000);
+    setToast(result.error || 'Agent Launcher could not start the GPU', 'rose', 6000);
     return true;
   }
   const inst = result.instance && typeof result.instance === 'object' ? result.instance : null;
@@ -8600,7 +8600,7 @@ async function connectSharedPick(iv, result, leadAction, curLead) {
         ...resolveInstanceSpawnFields(iv, leadAction, curLead),
       });
       if (res?.starting) {
-        setToast(res.summary || `${where} submitted; starting in Instance Manager.`, 'cyan', 8000);
+        setToast(res.summary || `${where} submitted; starting in Agent Launcher.`, 'cyan', 8000);
       } else {
         activateInstanceLeadResult(iv, res, res?.summary || `Connected to ${where}`);
       }
@@ -8645,7 +8645,7 @@ async function connectSharedPick(iv, result, leadAction, curLead) {
 }
 
 function openInstancesView(opts = {}) {
-  // Decide synchronously: where the shared Instance Manager is not installed, the built-in view opens at once.
+  // Decide synchronously: where the shared Agent Launcher is not installed, the built-in view opens at once.
   if (!sharedInstanceManagerAvailable()) return openBuiltinInstancesView(opts);
   const step = opts?.step ?? null;
   const rentals = step === 5 || step === 6;
@@ -9315,7 +9315,7 @@ async function askRentalStop(iv, payload, about, note, refresh, done) {
   // The GPU goes on costing money when a stop fails, so the whole reason is shown, also when it is long.
   const failed = (e) => {
     iv.statusNote = '';
-    iv.confirm = { title: 'Could not turn this GPU off', about, text: e.message || 'Instance Manager gave no reason.', pick: 0, choices: [['Close', () => {}]] };
+    iv.confirm = { title: 'Could not turn this GPU off', about, text: e.message || 'Agent Launcher gave no reason.', pick: 0, choices: [['Close', () => {}]] };
     scheduleRender();
   };
   const turnOff = async (yes) => {
@@ -9391,7 +9391,7 @@ async function askAgentToDownload(agent, row, ask) {
     'Files: everything on it except the model itself, for example files I sent, models you made there and conversations kept there.',
     `Save them in a new folder${ask.filesFolder ? ' in ' + ask.filesFolder : ''} on this computer, the one TEHarness runs on. ${ask.downloadCommand
       ? 'This command does it:\n' + ask.downloadCommand
-      : 'This version of Instance Manager has no command for it, so copy them over SSH. Tell me if that does not work.'}`,
+      : 'This version of Agent Launcher has no command for it, so copy them over SSH. Tell me if that does not work.'}`,
     '',
     'Check that all files arrived complete. Then tell me that it is done, which folder they are in, how many files and how much data they are. Do not turn the GPU off.',
   ].join('\n');
@@ -14430,7 +14430,7 @@ async function handleSlashCommand(raw) {
     } catch (e) { setToast(e.message, 'rose', 4200); }
   } else if (cmd === '/limit') {
     const lead = targetLeadForComposer() || activeLead();
-    if (!lead?.modelInstance || lead.modelInstance.detached) return setToast('Connect a GPU in Instance Manager (Alt+7).', 'amber');
+    if (!lead?.modelInstance || lead.modelInstance.detached) return setToast('Connect a GPU in Agent Launcher (Alt+7).', 'amber');
     if (!arg) return setToast('Reply limit · ' + formatInstanceTokens(lead.modelInstance.outputLimit ?? INSTANCE_OUTPUT_LIMIT) + ' tokens per model call. /limit 16K or /limit auto', 'cyan', 5200);
     try {
       const result = await apiCall('/api/instances/limit', 'POST', { leadId: lead.id, outputLimit: arg.toLowerCase() });
@@ -18720,7 +18720,7 @@ function renderInstancesView(W, H, startRow = 3, colOffset = 0) {
     ] : inner);
     const ground = card ? C.bgCard : C.bgMain;
     if (!embeddedIm.hadFrame) {
-      const label = `${SIG.work}${BOLD}◈ Opening Instance Manager…${RST}`;
+      const label = `${SIG.work}${BOLD}◈ Opening Agent Launcher…${RST}`;
       const padL = Math.max(0, Math.floor((cols - cellLen(label)) / 2));
       const lines = Array.from({ length: rows }, (_, i) => padCell(i === rows >> 1 ? `${' '.repeat(padL)}${label}` : '', cols, ground));
       return { lines: framed(lines), localHits: [] };
@@ -18815,7 +18815,7 @@ function renderInstancesView(W, H, startRow = 3, colOffset = 0) {
   const stepNames = ['', 'Your GPUs', 'Model & Presets', 'Colab Usage', 'Active Pool', 'Active Rentals', 'ToolsEnabled GPU Rentals'];
   const badge = (iv.loading && iv.step !== 5 && iv.step !== 6) || (iv.step === 6 && iv.nebiusLoading) ? ' · Checking…' : '';
   const stepPill = `${RD.dim} · ${C.bgLit}${C.white}${BOLD}${iv.rent ? 'Configure & Rent' : stepNames[iv.step]}${RST}${C.bgCardTop}`;
-  const titleLeft = `${C.white}${BOLD}◈ GPU INSTANCE MANAGER${RST}${C.bgCardTop}${stepPill}${SIG.work}${badge}`;
+  const titleLeft = `${C.white}${BOLD}◈ GPU AGENT LAUNCHER${RST}${C.bgCardTop}${stepPill}${SIG.work}${badge}`;
   const activeStage = iv.rent ? (iv.rent.customizeOpen ? 3 : 2) : (iv.step === 2 ? (iv.customized ? 3 : 2) : 1);
   const crumbs = xWide
     ? [
@@ -20470,7 +20470,7 @@ function renderBottomChrome(W, dockStartRow) {
     : (targetIsSide ? '║ SIDE CHAT · unavailable' : '▸ TEHarness')) + voiceTag;
   const leadHue = PROV_COLOR[lead?.provider] || C.white;
   const provShort = lead ? resolveLeadProviderInfo(lead).short : '';
-  const modelTag = lead ? ` ${provShort === 'GPU' ? 'Instance Manager · ' : ''}${resolveLeadModel(lead).short}` : '';
+  const modelTag = lead ? ` ${provShort === 'GPU' ? 'Agent Launcher · ' : ''}${resolveLeadModel(lead).short}` : '';
   const activeTier = getLeadSpeedTier(lead);
   const tierBillingHint = activeTier !== 'standard'
     ? ` · ${SPEED_TIER_LABELS[activeTier]} (${lead?.provider === 'claude' ? 'usage credits' : 'extra allowance'})`
@@ -20740,7 +20740,7 @@ function getPaletteItems() {
     { label: 'Open Shared Board (/board)',                    action: () => { openBoardModal(); } },
     { label: 'Computers & Fleet — Toggle Work ⇄ Viewer Only (/computers · /fleet)', action: () => { void openComputersModal(); } },
     { label: 'Passkey Sharing — Per Computer or Per Workspace (/passkey)', action: () => { void openPasskeyModal(); } },
-    { label: 'Instance Manager — GPU, setup, then start (/instance-manager · Alt+7)', action: () => { ui.modal = null; void openInstancesView({ step: 1 }); } },
+    { label: 'Agent Launcher — GPU, setup, then start (/instance-manager · Alt+7)', action: () => { ui.modal = null; void openInstancesView({ step: 1 }); } },
     { label: 'Live Colab GPU Pricing & Balances (/pricing)', action: () => { ui.modal = null; void openInstancesView({ step: 3, refreshPricing: true }); } },
     { label: 'Run Model Instance — Desktop + Colab GPUs, tok/s & Crash Meter (/run-instance)', action: () => { void openRunInstanceModal(); } },
     { label: 'OpenShell Sandbox — Isolate ONLY Active Lead in Container (/open-shell)', action: () => { void openLeadOpenShellModal(); } },
@@ -24574,7 +24574,7 @@ function handleKey(str, key = {}) {
   }
 
 
-  // Forward all non-global keys straight into the embedded Instance Manager pane inside the Instances tab.
+  // Forward all non-global keys straight into the embedded Agent Launcher pane inside the Instances tab.
   if (imEmbeddedFocus && !key.meta && !(key.shift && ['up', 'down', 'left', 'right'].includes(name))) {
     if (embeddedIm.sendKey(str, key)) return;
   }
@@ -25051,12 +25051,12 @@ await fetchInitialState();
 if (INITIAL_LEAD && !SNAPSHOT_SIZE && !reloadedSession) {
   const lead = ui.server?.leads?.find((l) => l.id === INITIAL_LEAD);
   if (!lead) {
-    process.stderr.write('The requested lead is unavailable. Reopen Instance Manager to choose a lead.\n');
+    process.stderr.write('The requested lead is unavailable. Reopen Agent Launcher to choose a lead.\n');
     process.exit(1);
   }
   if (activeLead()?.id !== lead.id) await selectLead(lead.id);
   if (activeLead()?.id !== lead.id) {
-    process.stderr.write('The lead could not be selected. Reopen Instance Manager.\n');
+    process.stderr.write('The lead could not be selected. Reopen Agent Launcher.\n');
     process.exit(1);
   }
 }

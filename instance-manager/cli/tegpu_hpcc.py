@@ -1,4 +1,4 @@
-"""Generic SLURM / HPCC GPU instance provider for ToolsEnabled Instance Manager.
+"""Generic SLURM / HPCC GPU instance provider for ToolsEnabled Agent Launcher.
 
 Strictly generic public module (zero personal cluster names, usernames, accounts,
 partitions, hostnames, or file paths). Every cluster-specific parameter lives in

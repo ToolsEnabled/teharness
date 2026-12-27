@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * TE Orch is a choice of Instance Manager, never a row of the model lists (owner, 2026-12-25).
+ * TE Orch is a choice of Agent Launcher, never a row of the model lists (owner, 2026-12-25).
  *
  * In GPU setup the Windows row offers TE Orch: one window with the whole GPU. The lead made there runs TE Orch Local
  * on that GPU and no other; no other lead joins that GPU and no launch replaces it; TE Orch joins no GPU that other
@@ -39,7 +39,7 @@ async function desktopGpu(t, { windows = 4 } = {}) {
 
 const attach = (hub, body) => hub.api('/api/instances/attach', { slot: 0, ...body }, { headers: BY_HAND });
 
-test('TE Orch chosen in Instance Manager makes a TE Orch Local lead that has the GPU to itself', async (t) => {
+test('TE Orch chosen in Agent Launcher makes a TE Orch Local lead that has the GPU to itself', async (t) => {
   const { hub, server, workspace } = await desktopGpu(t);
   const made = await attach(hub, { leadAction: 'spawn', teOrch: true, leadName: 'Orch on desktop', workspace });
   assert.equal(made.status, 200, JSON.stringify(made.json).slice(0, 400));
@@ -95,7 +95,7 @@ test('a TE Orch lead set up on one GPU asks TE Orch only about that GPU', async 
   assert.notEqual(d.action, 'move', JSON.stringify(d));
 });
 
-test('the model lists no longer offer TE Orch, and a TE Orch pick in Instance Manager reaches the attach call', async () => {
+test('the model lists no longer offer TE Orch, and a TE Orch pick in Agent Launcher reaches the attach call', async () => {
   const calls = [];
   const tui = loadTui({
     fetch: async (rawUrl, opts = {}) => {
@@ -110,7 +110,7 @@ test('the model lists no longer offer TE Orch, and a TE Orch pick in Instance Ma
       label: 'TE',
       choices: [
         { id: 'orch', label: 'TE Orch', efforts: ['auto', 'high'], defaultEffort: 'auto' },
-        { id: 'instance-manager', label: 'TE Instance Manager', provider: 'te', model: 'instance-manager', efforts: ['high'], defaultEffort: 'high', launchFlow: 'instances' },
+        { id: 'instance-manager', label: 'Agent Launcher', provider: 'te', model: 'instance-manager', efforts: ['high'], defaultEffort: 'high', launchFlow: 'instances' },
       ],
     },
     leads: [],

@@ -1,4 +1,4 @@
-// A running ToolsEnabled GPU Rental belongs to Instance Manager. TEHarness reads
+// A running ToolsEnabled GPU Rental belongs to Agent Launcher. TEHarness reads
 // metadata, quotes live offers from ToolsEnabled GPU Rentals (Nebius & Vast.ai
 // Secure Cloud), launches confirmed rentals in isolated background units, and
 // uses already-open local tunnels. Never rent on join; never allow non-Secure-Cloud Vast.
@@ -300,12 +300,12 @@ async function managerRead(args, { timeout = 20000 } = {}) {
     });
     data = JSON.parse(stdout);
   } catch (err) {
-    if (err.code === 'ENOENT') throw new Error('Install Instance Manager on the TEHarness hub to connect ToolsEnabled GPU Rentals.');
+    if (err.code === 'ENOENT') throw new Error('Install Agent Launcher on the TEHarness hub to connect ToolsEnabled GPU Rentals.');
     let answer = '';
     try { answer = safeText(JSON.parse(err.stdout).error); } catch {}
-    throw Object.assign(new Error('Could not reach Instance Manager. Refresh to reconnect.'), { answer });
+    throw Object.assign(new Error('Could not reach Agent Launcher. Refresh to reconnect.'), { answer });
   }
-  if (data?.ok !== true) throw new Error(safeLabel(data?.error) || 'Instance Manager could not confirm the rental status.');
+  if (data?.ok !== true) throw new Error(safeLabel(data?.error) || 'Agent Launcher could not confirm the rental status.');
   return data;
 }
 
@@ -385,7 +385,7 @@ export function reconcileStaleManagedLeads(leads = [], liveRecords = []) {
 
 export async function listManagedInstances(leads, { includeEndpointUrl = false, onReconciled = null } = {}) {
   const data = await managerRead(['list']);
-  if (!Array.isArray(data.instances)) throw new Error('Instance Manager returned no rental list.');
+  if (!Array.isArray(data.instances)) throw new Error('Agent Launcher returned no rental list.');
   // GPUs that are still starting have no address yet, but they can be turned off.
   const records = [...data.instances, ...(Array.isArray(data.starting) ? data.starting : [])].map(normalizedRecord).filter(Boolean);
   const reconciled = reconcileStaleManagedLeads(leads, records);
@@ -425,7 +425,7 @@ export async function listManagedInstances(leads, { includeEndpointUrl = false, 
     const instanceSlots = teOrch ? 1 : rawInstSlots;
     const holderCount = attached.length + rec.soloWindows;
     const freeInstanceSlots = rec.ready ? Math.max(0, instanceSlots - holderCount) : 0;
-    // boundCount stays TEHarness leads only: Instance Manager compares it with boundLeads.
+    // boundCount stays TEHarness leads only: Agent Launcher compares it with boundLeads.
     return {
       id: rec.id,
       model: rec.model,
@@ -486,7 +486,7 @@ let hpccProbeCache = { at: 0, jobs: [], inflight: null };
 export function parseHpccExternalGpuJobs(raw, activeManagedIds = new Set()) {
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.user_jobs)) return [];
   // Our own servers are never outside jobs. A registered server carries its SLURM number in its id; one started by
-  // Instance Manager has a random id, and its job is named tegpu-hpcc-<first 8 characters of that id>.
+  // Agent Launcher has a random id, and its job is named tegpu-hpcc-<first 8 characters of that id>.
   const managedJobIds = new Set();
   const managedJobNames = new Set();
   for (const id of activeManagedIds) {
@@ -742,7 +742,7 @@ export async function stopHpccInstance(id, { env = process.env } = {}) {
 export async function resolveManagedInstance(id, expectedModel = '') {
   if (!VALID_ID.test(id || '')) throw new Error('Select a valid ToolsEnabled rental.');
   const row = normalizedRecord((await managerRead(['status', id])).instance);
-  if (!row?.ready || row.id !== id) throw new Error('The selected rental is unavailable. Check its status in Instance Manager.');
+  if (!row?.ready || row.id !== id) throw new Error('The selected rental is unavailable. Check its status in Agent Launcher.');
   let models;
   try {
     const res = await fetch(row.endpointUrl + '/models', { redirect: 'error', signal: AbortSignal.timeout(5000) });
@@ -751,7 +751,7 @@ export async function resolveManagedInstance(id, expectedModel = '') {
   if (!models?.length) throw new Error('No model is ready on this rental. Refresh after loading the model.');
   if (!row.model && models.length === 1) row.model = models[0];
   if (!row.model || !models.includes(row.model) || (expectedModel && row.model !== expectedModel)) {
-    throw new Error('The running model differs from the selected model. Reconnect the correct rental in Instance Manager.');
+    throw new Error('The running model differs from the selected model. Reconnect the correct rental in Agent Launcher.');
   }
   return row;
 }
@@ -832,7 +832,7 @@ export async function listRentalOffers(opts = {}) {
     }
   } catch (err) {
     if (err.code === 'ENOENT') {
-      throw new Error('Install Instance Manager on the TEHarness hub to view live ToolsEnabled GPU Rentals.');
+      throw new Error('Install Agent Launcher on the TEHarness hub to view live ToolsEnabled GPU Rentals.');
     }
     throw new Error('Live ToolsEnabled GPU Rentals capacity and prices are currently unavailable.');
   }
@@ -969,7 +969,7 @@ export async function listRentalOffers(opts = {}) {
 export const listNebiusOffers = listRentalOffers;
 
 // ---------------------------------------------------------------------------
-// Renting from TEHarness. Instance Manager owns every rental: TEHarness only
+// Renting from TEHarness. Agent Launcher owns every rental: TEHarness only
 // asks for a live quote, then starts one explicitly confirmed headless rental
 // in its own background service, so restarting this hub never releases a GPU.
 // The rental adds a lead here (its lease) and releases when the last TEHarness
@@ -1028,7 +1028,7 @@ export function extractRentalSettings(body) {
 // Runaway guard for paid rentals (Vast.ai / Nebius): every rental gets a
 // positive idle auto-stop, even when the caller omits it. 0 means "never
 // stop when idle" and is how an unattended card burns the whole balance.
-// The default matches the Instance Manager preset default (15 minutes).
+// The default matches the Agent Launcher preset default (15 minutes).
 export const RENTAL_DEFAULT_IDLE_TIMEOUT_MIN = 15;
 export const RENTAL_MAX_IDLE_TIMEOUT_MIN = 10080; // 7 days, same bound as the hard stop
 
@@ -1366,7 +1366,7 @@ export async function listPendingRentals({ stateDir, recentMs = 6 * 3600 * 1000,
 }
 export const listNebiusRentals = listPendingRentals;
 
-// An older Instance Manager does not know every option of `managed stop`. Its help says which ones it knows.
+// An older Agent Launcher does not know every option of `managed stop`. Its help says which ones it knows.
 async function stopLacks(option) {
   try {
     const { stdout } = await runManaged(['managed', 'stop', '--help'], { timeout: 20000, windowsHide: true });
@@ -1376,7 +1376,7 @@ async function stopLacks(option) {
   }
 }
 
-// Null: this Instance Manager is older than the option, so nothing happened.
+// Null: this Agent Launcher is older than the option, so nothing happened.
 async function managerStop(id, option) {
   try {
     return await managerRead(['stop', id, ...(option ? [option] : [])], { timeout: 60_000 });
@@ -1453,7 +1453,7 @@ export async function leadLeavesRental(lead, others, { stateDir, deleteFiles, au
   const stop = (row && await rentalStopQuestion({ id }, { stateDir }).catch(() => null)) || { id, deletesFiles: true, text: GPU_FILES_WARNING };
   const when = row
     ? `${lead.name} is the last lead or window on this GPU. When it disconnects, the GPU turns off ${soon}.`
-    : `Instance Manager does not answer now. ${lead.name} may be the last lead or window on this GPU, and then the GPU turns off without it.`;
+    : `Agent Launcher does not answer now. ${lead.name} may be the last lead or window on this GPU, and then the GPU turns off without it.`;
   return { question: {
     ...stop, text: [when, stop.text].filter(Boolean).join(' '), gpu, model,
     lead: { id: lead.id, name: lead.name, tools: lead.modelInstance.tools !== false, toolsMode: instanceToolMode(lead.modelInstance) },
@@ -1476,7 +1476,7 @@ export async function stopManagedRental({ id, unit, deleteFiles } = {}, { stateD
   try {
     await run('systemctl', ['--user', 'stop', '--no-block', unit], { timeout: 15000, windowsHide: true });
   } catch {
-    throw new Error('Could not stop this rental service. Stop it in Instance Manager.');
+    throw new Error('Could not stop this rental service. Stop it in Agent Launcher.');
   }
   return { ok: true, unit, stopping: true };
 }

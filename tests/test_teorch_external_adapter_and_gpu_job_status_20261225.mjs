@@ -90,7 +90,7 @@ test('2. external-adapter invokes installed turn-adapter.mjs, spawns pool leads 
     const poolSnapshots = [];
     const out = await host.runTurn({
       lead: { id: 'lead-hpcc-test', workspace: ws },
-      prompt: '1. Check HPCC GPU 2 status?\n2. Verify Lean theorem 183?\n3. Summarize Instance Manager slots?',
+      prompt: '1. Check HPCC GPU 2 status?\n2. Verify Lean theorem 183?\n3. Summarize Agent Launcher slots?',
       mode: 'read',
       workspace: ws,
       readAvailableModels: async () => ([

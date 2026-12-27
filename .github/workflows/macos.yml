@@ -64,7 +64,7 @@ jobs:
       - name: Build and qualify the standalone zero-prerequisite macOS bundle and install.sh
         if: ${{ !cancelled() && (inputs.scope == 'full' || inputs.scope == 'standalone') && steps.native.outcome == 'success' }}
         run: python3 scripts/qualify-standalone-macos.py --arch "${{ matrix.arch }}" --artifacts "$RUNNER_TEMP/teharness-proof/standalone"
-      - name: Verify bundled TESolo and Instance Manager CLI help on native macOS
+      - name: Verify bundled TESolo and Agent Launcher CLI help on native macOS
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
           export HOME=$(mktemp -d "$RUNNER_TEMP/teharness-bundled-cli.XXXXXX")

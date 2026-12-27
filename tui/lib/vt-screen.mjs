@@ -1,5 +1,5 @@
 // Minimal, zero-dependency VT100/ANSI screen emulator. It reads the output of a full-screen terminal
-// program: Instance Manager inside its tab, and the TUI itself in the browser window (web/window.js).
+// program: Agent Launcher inside its tab, and the TUI itself in the browser window (web/window.js).
 
 function charWidth(cp) {
   if (

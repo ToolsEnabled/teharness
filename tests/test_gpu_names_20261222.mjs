@@ -101,7 +101,7 @@ for (const [kind, { name, id, context, slots, request = id }] of Object.entries(
     const { summary } = await attach(hub, { leadAction: 'bind', leadId: lead.id });
     assert.equal(summary, `Attached Painter to ${name} on Desktop`);
     const view = await lead.view();
-    assert.deepEqual(names(view), ['TE Instance Manager', name, id]);
+    assert.deepEqual(names(view), ['Agent Launcher', name, id]);
     assert.deepEqual(view.modelEfforts, [...GPU_EFFORTS]);
     assert.equal(view.effort, 'xhigh', 'the highest effort goes over as the highest one here');
     assert.equal(view.accountLabel, 'Desktop');
@@ -131,8 +131,8 @@ for (const [kind, { name, id, context, slots, request = id }] of Object.entries(
     const reply = done.messages.findLast((message) => message.role === 'assistant');
     assert.equal(reply.text, 'The door is red.');
     assert.deepEqual([reply.providerLabel, reply.modelLabel, reply.routeBadge, reply.contract.placement],
-      ['TE Instance Manager', name, `${name} · Desktop`, `Live · ${name}`]);
-    assert.ok(done.messages.some((message) => message.kind === 'handoff' && message.text === `Switched lead → TE Instance Manager · ${name} (context handed off)`),
+      ['Agent Launcher', name, `${name} · Desktop`, `Live · ${name}`]);
+    assert.ok(done.messages.some((message) => message.kind === 'handoff' && message.text === `Switched lead → Agent Launcher · ${name} (context handed off)`),
       JSON.stringify(done.messages.filter((message) => message.kind === 'handoff')));
     assert.doesNotMatch(seen(done), /Old Model 1|qwen4-35b-stale/, 'nothing about this lead has the name of another model');
   });
@@ -158,7 +158,7 @@ test('every way to attach in the terminal gives the model that runs, whatever th
     await leadApi(hub, lead.id).idle();
     assert.equal(box.server.requests.at(-1).model, 'muse-glimmer-1.5-30b', how);
   };
-  // What the Instance Manager hands back. An older one names the model that the person used there some time ago.
+  // What the Agent Launcher hands back. An older one names the model that the person used there some time ago.
   const picked = { ok: true, shareDesktop: true, instance: { target: 'desktop', slot: 0, model: 'qwen4-35b-stale', model_family: 'qwen4-35b', preset_id: 'desktop-balanced' } };
 
   await newLead(hub, box.workspace, { name: 'From Claude', provider: 'claude' });
@@ -167,12 +167,12 @@ test('every way to attach in the terminal gives the model that runs, whatever th
   const viaModel = tui.ensureInstancesView();
   viaModel.spawnIntent = { leadAction: 'bind', leadId: claude.id, name: claude.name, source: 'model-modal' };
   await tui.connectSharedPick(viaModel, picked, 'bind', claude);
-  await right('From Claude', '/model, then the embedded Instance Manager');
+  await right('From Claude', '/model, then the embedded Agent Launcher');
 
   const viaNew = tui.ensureInstancesView();
   viaNew.spawnIntent = { leadAction: 'spawn', name: 'From New', mode: 'ACT', effort: 'high', workspace: box.workspace, source: 'spawn-modal' };
   await tui.connectSharedPick(viaNew, picked, 'spawn', claude);
-  await right('From New', '+ New, then the embedded Instance Manager');
+  await right('From New', '+ New, then the embedded Agent Launcher');
 
   const tab = tui.ensureInstancesView();
   tab.spawnIntent = { leadAction: 'spawn', name: 'From Tab', workspace: box.workspace };
@@ -212,7 +212,7 @@ test('all leads on one server say the same, whichever entry they came through, a
   leads.push(leadApi(hub, (await attach(hub, { leadAction: 'spawn', leadName: 'attached' })).leadId));
   const views = await Promise.all(leads.map((lead) => lead.view()));
   for (const view of views) {
-    assert.deepEqual(names(view), ['TE Instance Manager', GLIMMER, 'muse-glimmer-1.5-30b'], view.name);
+    assert.deepEqual(names(view), ['Agent Launcher', GLIMMER, 'muse-glimmer-1.5-30b'], view.name);
     assert.deepEqual([view.modelInstance.target, view.modelInstance.instanceSlots, view.modelInstance.perInstanceCtx], ['desktop', 8, 131072], view.name);
     assert.deepEqual([view.accountLabel, view.modelShort], ['Desktop', GLIMMER], view.name);
   }
@@ -230,7 +230,7 @@ test('all leads on one server say the same, whichever entry they came through, a
   await hub.api('/api/telogins', { action: 'toggle_custom_provider', id: NEW.id, enabled: true });
   await hub.api('/api/telogins', { action: 'remove_custom_provider', id: NEW.id });
   assert.deepEqual((await state(hub)).customProviders.map(({ id, label, sameAs }) => [id, label, sameAs]), [[OLD.id, GLIMMER, undefined]]);
-  assert.deepEqual(names(await leads[1].view()), ['TE Instance Manager', GLIMMER, 'muse-glimmer-1.5-30b'], 'a lead needs no entry');
+  assert.deepEqual(names(await leads[1].view()), ['Agent Launcher', GLIMMER, 'muse-glimmer-1.5-30b'], 'a lead needs no entry');
   await leads[1].send('Are you there?');
   await leads[1].idle();
   assert.equal((await leads[1].rows()).at(-1).text, 'Done.');
@@ -311,14 +311,14 @@ test('leads that were saved under the wrong entry are right again when the hub s
   const hub = await openHub(t, box.stateDir, box.workspace);
   const again = leadApi(hub, lead.id);
   const view = await again.view();
-  assert.deepEqual(names(view), ['TE Instance Manager', GLIMMER, 'muse-glimmer-1.5-30b'], 'in the first state that a window gets');
+  assert.deepEqual(names(view), ['Agent Launcher', GLIMMER, 'muse-glimmer-1.5-30b'], 'in the first state that a window gets');
   assert.deepEqual([view.customProviderId, view.modelShort, view.effort, view.accountLabel], [NEW.id, GLIMMER, 'xhigh', 'Desktop']);
   assert.equal(view.modelInstance.maxConcurrentSubagents, 3, 'the person set this');
   assert.deepEqual(view.messages.filter((message) => ['user', 'assistant'].includes(message.role)).map((message) => message.text), said, 'nobody\'s words are changed');
   const reply = view.messages.find((message) => message.id === 'm_a2');
   assert.deepEqual([reply.providerLabel, reply.model, reply.modelLabel, reply.routeBadge, reply.steps[0].label, reply.steps[0].detail, reply.contract.placement, reply.customProviderId],
     [NEW.label, NEW.label, NEW.label, NEW.label, `Execute on ${NEW.label}`, `${NEW.label} (local-model)`, `Live · ${NEW.label}`, NEW.id], 'as the right entry would have named it then');
-  assert.equal(view.messages.find((message) => message.id === 'm_s1').text, `Switched lead → TE Instance Manager · ${GLIMMER} (context handed off)`);
+  assert.equal(view.messages.find((message) => message.id === 'm_s1').text, `Switched lead → Agent Launcher · ${GLIMMER} (context handed off)`);
   assert.deepEqual(view.workers.map((worker) => worker.modelLabel), [NEW.label, OLD.label], 'what another model did keeps its name');
   assert.deepEqual(view.workers[0].logs, [`[t(x)] Bypassed (direct custom provider) — running directly on ${NEW.label}.`, `[local-model] Calling local model "${NEW.label}" (muse-glimmer-1.5-30b)…`, `I looked at ${OLD.label}.`]);
   assert.deepEqual(written(), entries, 'the entries of the person are not touched');
@@ -356,9 +356,9 @@ test('a lead in the middle of its turn goes on after the start that corrects it,
   assert.equal(request.model, 'muse-glimmer-1.5-30b');
   for (const text of ['Remember the number 41.', 'Count the houses.']) assert.ok(JSON.stringify(request.messages).includes(text), text);
   const view = await again.idle();
-  assert.deepEqual([...names(view), view.customProviderId], ['TE Instance Manager', GLIMMER, 'muse-glimmer-1.5-30b', NEW.id]);
+  assert.deepEqual([...names(view), view.customProviderId], ['Agent Launcher', GLIMMER, 'muse-glimmer-1.5-30b', NEW.id]);
   const reply = (await again.rows()).at(-1);
-  assert.deepEqual([reply.providerLabel, reply.modelLabel, reply.customProviderId], ['TE Instance Manager', GLIMMER, NEW.id]);
+  assert.deepEqual([reply.providerLabel, reply.modelLabel, reply.customProviderId], ['Agent Launcher', GLIMMER, NEW.id]);
 });
 
 test('a lead without a connection record gets one, and its server alone says what it runs', async (t) => {
@@ -370,7 +370,7 @@ test('a lead without a connection record gets one, and its server alone says wha
   box.server.answers = answersOf('qwen');
   const hub = await openHub(t, box.stateDir, box.workspace);
   const view = await leadApi(hub, lead.id).view();
-  assert.deepEqual(names(view), ['TE Instance Manager', 'Qwen4-35B-Community', 'qwen4-35b-community']);
+  assert.deepEqual(names(view), ['Agent Launcher', 'Qwen4-35B-Community', 'qwen4-35b-community']);
   assert.deepEqual([view.modelInstance.target, view.modelInstance.instanceSlots, view.modelInstance.perInstanceCtx], ['desktop', 4, 262144]);
 });
 
@@ -383,7 +383,7 @@ test('a copy, a switch by hand and a chat that is opened again say the same', as
   await lead.send('Hello.');
   await lead.idle();
   const same = (view, what) => {
-    assert.deepEqual([view.customProviderLabel, view.modelLabel, view.model], ['TE Instance Manager', GLIMMER, 'muse-glimmer-1.5-30b'], what);
+    assert.deepEqual([view.customProviderLabel, view.modelLabel, view.model], ['Agent Launcher', GLIMMER, 'muse-glimmer-1.5-30b'], what);
     assert.deepEqual([view.modelInstance.target, view.modelInstance.instanceSlots, view.modelInstance.perInstanceCtx], ['desktop', 8, 131072], what);
   };
   const works = async (api, what) => {
@@ -429,8 +429,8 @@ test('a lead that came through an entry stays connected when its session ends, o
     await api.idle();
   }
   assert.equal((await lead.rows()).at(-1).text, 'Done.');
-  assert.deepEqual(names(await lead.view()), ['TE Instance Manager', GLIMMER, 'muse-glimmer-1.5-30b']);
-  assert.match((await attached.rows()).at(-1).text, /This GPU is disconnected\. Open Instance Manager/);
+  assert.deepEqual(names(await lead.view()), ['Agent Launcher', GLIMMER, 'muse-glimmer-1.5-30b']);
+  assert.match((await attached.rows()).at(-1).text, /This GPU is disconnected\. Open Agent Launcher/);
 
   // A copy of a lead without a GPU waits for one too, and takes no slot.
   const { status, json } = await hub.api(`/api/leads/${attached.id}/fork`, { name: 'Copy' });
@@ -489,7 +489,7 @@ test('the hub starts at once when a model server does not answer, and names the 
 
 // ── Lists ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-test('/model and the new-lead form offer Instance Manager by its own name: never a local model, running or saved', async (t) => {
+test('/model and the new-lead form offer Agent Launcher by its own name: never a local model, running or saved', async (t) => {
   const box = await gpu(t, 'glimmer');
   const hub = await box.open();
   await hub.api('/api/telogins', { action: 'add_custom_provider', id: 'own-server', kind: 'api-key', label: 'Own Server', protocol: 'openai', baseUrl: 'http://127.0.0.1:9/v1', model: 'own-1', preset: 'local' });
@@ -503,21 +503,21 @@ test('/model and the new-lead form offer Instance Manager by its own name: never
   tui.applyHubState(shown);
   Object.assign(tui.ui, { activeLeadId: lead.id, connected: true });
   const screen = () => tui.stripAnsi(tui.buildFrame(150, 46).join('\n'));
-  assert.match(screen(), new RegExp(`TE Instance Manager`), 'the header has the provider');
+  assert.match(screen(), new RegExp(`Agent Launcher`), 'the header has the provider');
   assert.match(screen(), new RegExp(`${GLIMMER} ▾`), 'and the model');
   await tui.handleSlashCommand('/model');
   await until(() => tui.ui.runningGpus, 'the running GPUs');
   const { items } = tui.getAllModelPickerItems();
   assert.deepEqual([...items].filter((item) => ['te', 'custom'].includes(item.provider) && item.modelId !== 'orch').map((item) => [item.label, item.note, item.isCurrent]),
-    [['TE Instance Manager', '1 GPU on · 6/8 slots', true], ['Far API · far-1', undefined, false]], 'an API elsewhere keeps its row');
+    [['Agent Launcher', '1 GPU on · 6/8 slots', true], ['Far API · far-1', undefined, false]], 'an API elsewhere keeps its row');
   const popup = screen().split('\n').map((line) => line.split('│').slice(1, -1).join('│'));
-  assert.ok(popup.some((line) => /TE Instance Manager\s+1 GPU on · 6\/8 slots\s+✓ Active/.test(line)), popup.join('\n'));
+  assert.ok(popup.some((line) => /Agent Launcher\s+1 GPU on · 6\/8 slots\s+✓ Active/.test(line)), popup.join('\n'));
   for (const item of items) assert.doesNotMatch(`${item.label} ${item.short} ${item.note ?? ''}`, /Muse|Glimmer|Qwen|Old Model|Own Server|own-1|127\.0\.0\.1/);
   tui.ui.modal = null;
-  assert.match(screen(), /GPU Instance Manager · Muse/, 'the line above the message box says where the model runs');
+  assert.match(screen(), /GPU Agent Launcher · Muse/, 'the line above the message box says where the model runs');
   const vendors = [...tui.getSpawnVendorsForComputer({ id: 'local' })];
   assert.deepEqual(vendors.filter((vendor) => vendor.isCustom).map((vendor) => vendor.label), ['Far API']);
-  assert.ok(vendors.find((vendor) => vendor.key === 'te').models.some((model) => model.label === 'TE Instance Manager · 1 GPU on · 6/8 slots'));
+  assert.ok(vendors.find((vendor) => vendor.key === 'te').models.some((model) => model.label === 'Agent Launcher · 1 GPU on · 6/8 slots'));
 });
 
 test('the doctors have one row for the server, and a choice from before stands for it', async (t) => {

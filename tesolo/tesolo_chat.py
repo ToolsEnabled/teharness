@@ -1051,7 +1051,7 @@ def _overflow_details(error):
 
 def server_error(error,status=None):
     """Map common local and rental failures to actionable, fixed messages."""
-    prefix="Instance Manager · "+(f"HTTP {status}. " if status else "")
+    prefix="Agent Launcher · "+(f"HTTP {status}. " if status else "")
     fields=error if isinstance(error,dict) else {"message":error}
     text=" ".join(val[:1024].lower().replace("_"," ") for key in ("type","code","message","detail")
                   if isinstance((val:=fields.get(key)),str))
@@ -1059,19 +1059,19 @@ def server_error(error,status=None):
     if is_overflow:
         if prompt is not None and window is not None and prompt>window:
             return prefix+f"The prompt needs {prompt:,} tokens. This model's context holds {window:,}. "+(
-                "Shorten the input, start a new chat with /clear or increase context in Instance Manager.")
+                "Shorten the input, start a new chat with /clear or increase context in Agent Launcher.")
         return prefix+("The request exceeds the model's context. Shorten the input, lower /limit "
-                       "to leave room for the prompt or increase context in Instance Manager.")
+                       "to leave room for the prompt or increase context in Agent Launcher.")
     if any(key in text for key in ("does not support tools","doesn't support tools",
             "tool use is not supported","tools are not supported","tool calling is not supported")):
         return prefix+"The model rejected tools. Try /tools off for chat or select a model with tool support."
     if "out of memory" in text or "not enough memory" in text:
-        return prefix+"The model ran out of memory. Check context and concurrent slots in Instance Manager."
+        return prefix+"The model ran out of memory. Check context and concurrent slots in Agent Launcher."
     if status==413:return prefix+"The request is too large. Shorten the input or start a new chat with /clear."
     if status==429:return prefix+"The model server is busy. Wait before retrying."
     if status in (408,504):return prefix+"The model server or tunnel reached its own timeout."
     if status in (502,503):return prefix+"The model server is temporarily unavailable. Check the instance before retrying."
-    if status in (401,403):return prefix+"The model server denied access. Check your connection in Instance Manager."
+    if status in (401,403):return prefix+"The model server denied access. Check your connection in Agent Launcher."
     return prefix+("The model server rejected the request." if status else "Model server interrupted the reply.")
 
 class Delta:
@@ -1539,13 +1539,13 @@ class Turn:
         for index,line in enumerate(lines):
             if not index:line=line.removeprefix(b"\xef\xbb\xbf")
             if len(line)>limit:
-                raise ValueError("Instance Manager · Model response event too large.")
+                raise ValueError("Agent Launcher · Model response event too large.")
             if line.startswith(b"data:"):
                 streamed=True
                 value=line[5:].strip()
                 if pending:
                     if len(pending)+len(value)+1>limit:
-                        raise ValueError("Instance Manager · Model response event too large.")
+                        raise ValueError("Agent Launcher · Model response event too large.")
                     pending.extend(b"\n"+value)
                     continue
                 if value==b"[DONE]":
@@ -1571,9 +1571,9 @@ class Turn:
                 remaining=limit-len(line)
                 expected=resp.length
                 if remaining<0 or (expected is not None and expected>remaining):
-                    raise ValueError("Instance Manager · Model response too large.")
+                    raise ValueError("Agent Launcher · Model response too large.")
                 tail=resp.read(remaining+1)
-                if len(tail)>remaining:raise ValueError("Instance Manager · Model response too large.")
+                if len(tail)>remaining:raise ValueError("Agent Launcher · Model response too large.")
                 if expected is not None and len(tail)!=expected:raise http.client.IncompleteRead(tail)
                 yield line+tail
                 return
@@ -1859,14 +1859,14 @@ class Turn:
                             raise RuntimeError(server_error(packet["error"]))
                         if d.finish and packet.get("choices"):
                             self.report("invalid_stream")
-                            raise RuntimeError("Instance Manager · Unexpected model data after the final choice.")
+                            raise RuntimeError("Agent Launcher · Unexpected model data after the final choice.")
                         d.push(packet)
                     except (ValueError,TypeError,AttributeError,KeyError,RecursionError) as exc:
                         # A truncated optional usage trailer cannot undo a
                         # complete choice. An interrupted choice still fails.
                         if trailer is not None:break
                         self.report("invalid_stream")
-                        raise RuntimeError("Instance Manager · Invalid response from the model server.") from exc
+                        raise RuntimeError("Agent Launcher · Invalid response from the model server.") from exc
                     metrics=dict(d.usage)
                     if d.initial:metrics["received_chars"]=len(d.initial)
                     self.emit("delta",(d.phase,d.reason_chars,d.answer[before:],metrics))
@@ -1879,7 +1879,7 @@ class Turn:
                         trailer_timer=optional_deadline(self.stream_socket,.35)
                 if not self.cancelled.is_set() and not d.finish:
                     self.report("stream")
-                    raise ValueError("Instance Manager · Reply stream ended early.")
+                    raise ValueError("Agent Launcher · Reply stream ended early.")
                 if self.compactor is not None and isinstance(d.usage.get("prompt_tokens"),int):
                     self.compactor.calibrate(self.messages,tools_list,d.usage["prompt_tokens"])
                 return d
@@ -2170,7 +2170,7 @@ class Turn:
                             self.final("done",d.usage)
                             return
                         self.report("empty")
-                        raise ValueError("Instance Manager · No visible reply from the model server.")
+                        raise ValueError("Agent Launcher · No visible reply from the model server.")
                     if self.persistent_mode and not self.monitor_mode:
                         tag_match = _PERSISTENT_TAG.search(d.answer)
                         norm_reply = " ".join(d.answer.split())
@@ -2421,7 +2421,7 @@ class Turn:
                 cause=("timeout" if isinstance(exc,TimeoutError) else
                        "stream" if self.stream_started else "unreachable")
                 self.report(cause)
-                self.final("error","Instance Manager · "+runtime.FAULTS[cause]+".")
+                self.final("error","Agent Launcher · "+runtime.FAULTS[cause]+".")
         except Exception as exc:
             if not self.cancelled.is_set(): self.final("error",str(exc))
         finally:

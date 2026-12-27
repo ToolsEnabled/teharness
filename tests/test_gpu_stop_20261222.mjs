@@ -1,5 +1,5 @@
 // Turning a rented GPU off deletes what is on it, so TEHarness asks first. The same when its last lead leaves and the
-// GPU turns off because of that. A stand-in Instance Manager and a stand-in model answer here. No GPU, no provider and
+// GPU turns off because of that. A stand-in Agent Launcher and a stand-in model answer here. No GPU, no provider and
 // no network outside this computer is used.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -23,7 +23,7 @@ const OTHER = 'tegpu-' + 'b2'.repeat(12);
 const UNIT = 'tegpu-rent-' + '0a'.repeat(8);
 const COMMAND = 'instance-manager managed download ' + ID;
 const WARNING = 'Everything on this GPU server is deleted when it stops. Download what you want to keep first, or ask your agent to do it.';
-// The questions of the rental site, word for word as Instance Manager passes them on.
+// The questions of the rental site, word for word as Agent Launcher passes them on.
 const READY = 'Nothing has been stopped yet. The first hour is charged in full: $2.29. You can still use 41 minutes of it. '
   + 'Everything on this GPU server is deleted when it stops: files you sent, models you made and conversations kept there. '
   + 'Download what you want to keep first, or ask your agent to do it. Then confirm to stop it.';
@@ -173,7 +173,7 @@ test('a model on this computer stops without a warning, because nothing is delet
   assert.deepEqual(at.stopped(), [ID]);
 });
 
-test('an older Instance Manager: the standard warning first, then one call without the option it does not know', async (t) => {
+test('an older Agent Launcher: the standard warning first, then one call without the option it does not know', async (t) => {
   const at = local(t, older);
   const ask = await rentalStopQuestion({ id: ID }, at);
   assert.deepEqual([ask.deletesFiles, ask.text, ask.downloadCommand], [true, WARNING, '']);
@@ -195,7 +195,7 @@ test('any other error is passed on, and there is no second call without the opti
   assert.ok(at.stopCalls().every((call) => call.includes('--ask') || call.includes('--delete-files') || call.includes('--help')), JSON.stringify(at.stopCalls()));
   at.save({ ...older, broken: true });      // Not even the help can be read: nobody knows the version, so nothing is stopped.
   const seen = at.stopCalls().length;
-  await assert.rejects(stopManagedRental({ id: ID, deleteFiles: true }, at), /Could not reach Instance Manager/);
+  await assert.rejects(stopManagedRental({ id: ID, deleteFiles: true }, at), /Could not reach Agent Launcher/);
   assert.deepEqual(at.stopCalls().slice(seen), [[ID, '--delete-files', '--json'], ['--help']]);
   assert.deepEqual(at.stopped(), []);
 });
@@ -301,7 +301,7 @@ function terminal(t, hub, cols = 120, rows = 38) {
   return { screen, flat, over: () => over().join(' ').replace(/\s+/g, ' '), see, press, click };
 }
 async function openRentals(tui, ...texts) {
-  await tui.see('GPU INSTANCE MANAGER');
+  await tui.see('GPU AGENT LAUNCHER');
   tui.press('t');
   await tui.see(...texts, 's Stop GPU');
 }
@@ -463,22 +463,22 @@ test('no question when the GPU goes on, a TESolo window uses it, or it has ended
   assert.equal((await detach(hub, leadId)).status, 409, 'an unknown answer does not mean that the GPU goes on');
 });
 
-test('when Instance Manager does not answer, a person has to decide', async (t) => {
+test('when Agent Launcher does not answer, a person has to decide', async (t) => {
   const llm = await model(t);
   const hub = await hubFor(t, ends({ endpoint_url: llm.url }));
   const leadId = await join(hub);
   hub.save({ ...ends(), silent: true });
   const refused = await detach(hub, leadId);
-  assert.equal(refused.lastDisconnect?.text, 'Instance Manager does not answer now. GPU work may be the last lead or window on this GPU, and then the GPU turns off without it. ' + WARNING);
+  assert.equal(refused.lastDisconnect?.text, 'Agent Launcher does not answer now. GPU work may be the last lead or window on this GPU, and then the GPU turns off without it. ' + WARNING);
   assert.deepEqual([refused.status, refused.lastDisconnect.downloadCommand, await gpuOf(hub, leadId)], [409, undefined, ID]);
   assert.deepEqual([(await detach(hub, leadId, { deleteFiles: true })).status, await gpuOf(hub, leadId)], [200, null]);
 });
 
-test('the command line and an older Instance Manager', async (t) => {
+test('the command line and an older Agent Launcher', async (t) => {
   const llm = await model(t);
   const hub = await hubFor(t, ends({ endpoint_url: llm.url }));
   const leadId = await join(hub);
-  // Its own disconnect says --if-managed. A new Instance Manager never needs the yes there, so an agent cannot use it to get around the question.
+  // Its own disconnect says --if-managed. A new Agent Launcher never needs the yes there, so an agent cannot use it to get around the question.
   for (const args of [['detach', leadId], ['detach', leadId, '--if-managed', ID, '--json']]) {
     const refused = await hub.im(...args);
     assert.notEqual(refused.code, 0);
@@ -505,7 +505,7 @@ test('a rented GPU carries the name of its real provider', async (t) => {
     ['nebius', 'L40S', 'Nebius', 'ToolsEnabled · Nebius'],
     ['vast', 'RTX 4090 (Vast)', 'Vast.ai', 'ToolsEnabled · Vast.ai'],
     ['newcloud', 'H100', 'newcloud', 'ToolsEnabled · newcloud'],
-    [undefined, 'L40S', 'Nebius', 'ToolsEnabled · Nebius'],                // An older Instance Manager names nobody.
+    [undefined, 'L40S', 'Nebius', 'ToolsEnabled · Nebius'],                // An older Agent Launcher names nobody.
     [undefined, 'RTX 4090 (Vast)', 'Vast.ai', 'ToolsEnabled · Vast.ai'],
   ]) {
     at.save({ instances: [row({ provider, vendor: provider, gpu_id: gpu })] });
@@ -618,7 +618,7 @@ test('terminal: a GPU that is starting shows what the stop costs, and "Keep it r
   assert.deepEqual(hub.stopCalls().at(-1), [ID, '--delete-files', '--json']);
 });
 
-test('terminal: an older Instance Manager, and a model on this computer', { skip }, async (t) => {
+test('terminal: an older Agent Launcher, and a model on this computer', { skip }, async (t) => {
   const hub = await hubFor(t, older);
   const tui = terminal(t, hub);
   await openRentals(tui, 'L40S');
@@ -642,7 +642,7 @@ test('terminal: "Stop starting" warns too when that rental already runs', { skip
   const hub = await hubFor(t, { instances: [row({ gpu_id: 'L40S', provider: 'nebius', vendor: 'nebius', unit: UNIT })], questions: { [ID]: asked({ where: 'nebius', message: '' }) } });
   hub.addUnit();
   const tui = terminal(t, hub);
-  await tui.see('GPU INSTANCE MANAGER');
+  await tui.see('GPU AGENT LAUNCHER');
   tui.press('t');
   await tui.see('x Stop starting');
   tui.press('x');
@@ -705,7 +705,7 @@ test('terminal: a small window keeps every choice and says that there is more to
   await join(hub, { name });
   await join(hub, { name: 'Second agent' });
   const tui = terminal(t, hub, 62, 18);
-  await tui.see('GPU INSTANCE MANAGER');
+  await tui.see('GPU AGENT LAUNCHER');
   tui.press('t');
   await tui.see('RTX PRO 6000');
   tui.press('s');
@@ -769,7 +769,7 @@ test('terminal: two leads, so the first one leaves after a plain question', { sk
   assert.equal(await gpuOf(hub, second), ID);
 });
 
-test('terminal: a lead that cannot run commands, and an older Instance Manager', { skip }, async (t) => {
+test('terminal: a lead that cannot run commands, and an older Agent Launcher', { skip }, async (t) => {
   const llm = await model(t);
   const hub = await hubFor(t, ends({ endpoint_url: llm.url, tools: false }));
   const leadId = await join(hub);
@@ -792,7 +792,7 @@ test('terminal: a lead that cannot run commands, and an older Instance Manager',
   assert.equal(await gpuOf(hub, leadId), null);
 });
 
-test('terminal: another GPU, delete, another model, /end and pop-out ask the same, and the bottom line says Instance Manager', { skip }, async (t) => {
+test('terminal: another GPU, delete, another model, /end and pop-out ask the same, and the bottom line says Agent Launcher', { skip }, async (t) => {
   const llm = await model(t);
   const mine = ends({ endpoint_url: llm.url });
   const hub = await hubFor(t, { ...mine, instances: [...mine.instances, row({ id: OTHER, endpoint_url: llm.url })] });
@@ -809,7 +809,7 @@ test('terminal: another GPU, delete, another model, /end and pop-out ask the sam
   tui.press(LEFT);
   await tui.see('L40S (Nebius)', 'Attached 1/4');
   tui.press(ENTER);
-  await tui.see('MAIN LEAD → GPU work', 'GPU Instance Manager · managed-test');
+  await tui.see('MAIN LEAD → GPU work', 'GPU Agent Launcher · managed-test');
   assert.ok(!tui.flat().includes('TECI'), tui.flat());
   for (const keys of ['\x1bx', '/model opus' + ENTER, '/end' + ENTER, '/pop-out' + ENTER]) {
     tui.press(keys);
@@ -852,7 +852,7 @@ test('terminal: the question about the last lead in a small window keeps every c
   const hub = await hubFor(t, ends({ endpoint_url: llm.url }));
   await join(hub);
   const tui = terminal(t, hub, 44, 16);
-  await tui.see('GPU INSTANCE MANAGER');
+  await tui.see('GPU AGENT LAUNCHER');
   tui.press('t');
   await tui.see('L40S');
   tui.press('d');

@@ -1,4 +1,4 @@
-"""End-to-end offline & adversarial verification suite for Unified Instance Manager (Gates G1-G8).
+"""End-to-end offline & adversarial verification suite for Unified Agent Launcher (Gates G1-G8).
 
 ZERO paid cloud spend, ZERO Colab CU burn, ZERO real network calls.
 """

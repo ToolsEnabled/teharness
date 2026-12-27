@@ -1,4 +1,4 @@
-// Every configured Colab account is visible and selectable in the Instance Manager, with what it can
+// Every configured Colab account is visible and selectable in the Agent Launcher, with what it can
 // start right now; no invented slot limits; switching answers at once (2026-12-20).
 import test from 'node:test';
 import assert from 'node:assert/strict';

@@ -128,7 +128,7 @@ test('TUI renders Tokyo Night exact #1A1B26/#1F2233/#C0CAF5 palette across views
   const settingsPlain = settingsAnsi.replace(ANSI_RE, '');
   assert.match(settingsPlain, /Theme.*dark.*tokyo-night.*light/);
 
-  // Verify embedded Instance Manager receives TEHarness's exact theme env (matching IM to TEHarness theme)
+  // Verify embedded Agent Launcher receives TEHarness's exact theme env (matching IM to TEHarness theme)
   const tuiSrc = fs.readFileSync(TUI, 'utf8');
   assert.match(tuiSrc, /TEHARNESS_THEME:\s*themeMode\b/);
   assert.match(tuiSrc, /TE_FORCE_TEHARNESS_THEME:\s*'1'/);
@@ -155,7 +155,7 @@ test('the collective field treats Tokyo Night as a dark theme', () => {
   assert.match(cfJs, /t === 'dark' \|\| t === 'tokyo-night'/);
 });
 
-test('Switching TEHarness to Tokyo Night updates the live embedded Instance Manager theme file without restarting IM', async () => {
+test('Switching TEHarness to Tokyo Night updates the live embedded Agent Launcher theme file without restarting IM', async () => {
   const { EventEmitter } = await import('node:events');
   const dir = makeTempDir('th-tokyo-im-');
   const exe = path.join(dir, 'te-instance-manager');

@@ -183,7 +183,7 @@ export const COMP_CHOICES = Object.freeze([
 ]);
 export const DEPTH_CHOICES = Object.freeze(['auto', '1', '2', '3', '4', '8', '16']);
 export const IDLE_CHOICES = Object.freeze([0, 1, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240]);
-// The shared Instance Manager runtime has 8 Colab slots; local & slot ports are configurable via env.
+// The shared Agent Launcher runtime has 8 Colab slots; local & slot ports are configurable via env.
 export const DEFAULT_LOCAL_GPU_PORT = (() => {
   const n = Number(process.env?.TEGPU_LOCAL_PORT || process.env?.TEHARNESS_LOCAL_GPU_PORT || 19100);
   return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 19100;
@@ -1125,7 +1125,7 @@ export function normalizeInstanceState(raw, catalogOverride = null) {
 const RENTAL_VENDOR_LABELS = { vast: 'Vast.ai', nebius: 'Nebius', hpcc: 'HPCC',
   slurm: 'HPCC', toolsenabled: 'ToolsEnabled', local: 'This computer' };
 
-/** The provider of a rented GPU, as Instance Manager reports it. */
+/** The provider of a rented GPU, as Agent Launcher reports it. */
 export function vendorDisplayLabel(vendor) {
   return RENTAL_VENDOR_LABELS[vendor] || vendor || 'Nebius';
 }

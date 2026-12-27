@@ -1,5 +1,5 @@
 /**
- * model-instance-presets.mjs — Complete 4-Step GPU-First Instance Manager Preset Catalog.
+ * model-instance-presets.mjs — Complete 4-Step GPU-First Agent Launcher Preset Catalog.
  *
  * Strictly generic (zero personal data, host paths, emails, or IPs):
  *   - 2 Model Families: `qwen4-35b` (Qwen4-35B-A3B · Fast · LoRAs · 1M) &

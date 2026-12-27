@@ -2227,7 +2227,7 @@ def show_offers(rows, as_of):
     has_neb = any(getattr(r, "platform", "") != "vast" for r in rows)
     has_vast = any(getattr(r, "platform", "") == "vast" for r in rows)
     v_tag = "Vendors: Nebius, Vast.ai Secure Cloud" if (has_neb and has_vast) else ("Vendor: Vast.ai Secure Cloud" if has_vast else "Vendor: Nebius")
-    print(f"  Instance Manager   /   ToolsEnabled GPU Rentals ({v_tag})   ·   {mode_title}   ·   " + as_of)
+    print(f"  Agent Launcher   /   ToolsEnabled GPU Rentals ({v_tag})   ·   {mode_title}   ·   " + as_of)
     if getattr(rows, "partial", False):
         print("  Some prices unavailable. Showing verified offers only.")
     for i, r in enumerate(rows, 1):
@@ -3134,7 +3134,7 @@ def headless_rental(a, picker, explicit_minutes):
 def run(a, picker):
     global PROFILE
     if a.trial and not TRIAL_MODELS:
-        raise ValueError("Choose a GPU and a model in Instance Manager.")
+        raise ValueError("Choose a GPU and a model in Agent Launcher.")
     if a.trial and a.open == "harness":
         raise ValueError("Use a direct GPU rental for TEHarness.")
     if a.model is not None or a.model_file or a.personal_gguf or a.minutes is not None or picker.rental.has_settings(a):

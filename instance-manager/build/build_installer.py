@@ -1,4 +1,4 @@
-"""Print the offline Instance Manager installer as an ASCII Python script.
+"""Print the offline Agent Launcher installer as an ASCII Python script.
 
 Build with python3 -ISB build/build_installer.py > instance-manager.txt
 Verify with python3 -ISB instance-manager.txt --verify-source
@@ -110,7 +110,7 @@ def bundle(root):
 
 
 INSTALLER = '''#!/usr/bin/env -S python3 -ISB
-"""ToolsEnabled Instance Manager and TESolo. Offline per-user installer.
+"""ToolsEnabled Agent Launcher and TESolo. Offline per-user installer.
 
 Run python3 -ISB instance-manager.txt to install.
 Use --verify-source, --check, --rollback or --env for maintenance.
@@ -200,7 +200,7 @@ def main():
                     if (bindir/alias).is_symlink() and os.readlink(bindir/alias) == str(target):
                         command = bindir/alias
                         break
-                print("Open Instance Manager with", shlex.quote(str(command)))
+                print("Open Agent Launcher with", shlex.quote(str(command)))
             return result.returncode
     except OSError as error:
         raise SystemExit(f"Could not prepare the installer. {error.strerror}.") from None

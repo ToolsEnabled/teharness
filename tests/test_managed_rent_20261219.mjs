@@ -62,7 +62,7 @@ test('rent requests need a typed confirmation and a quoted rate', () => {
   }
 });
 
-test('quote asks Instance Manager for the exact live rate and never sends a confirmation', async () => {
+test('quote asks Agent Launcher for the exact live rate and never sends a confirmation', async () => {
   const q = await quoteNebiusRental(body);
   assert.equal(q.rateUsdHr, 2.75);
   assert.equal(q.estimateUsd, 1.375);
@@ -94,7 +94,7 @@ test('rent starts one headless rental with the confirmed word and rate', async (
   await assert.rejects(startNebiusRental({ ...body, confirm: 'RENT' }, { stateDir, launcher: async () => {} }), /quote/);
 });
 
-test('stop releases through Instance Manager and refuses unknown services', async () => {
+test('stop releases through Agent Launcher and refuses unknown services', async () => {
   const stateDir = fs.mkdtempSync(path.join(tmp, 'state-'));
   await assert.rejects(stopManagedRental({ id: ID }, { stateDir }), { code: 'CONFIRM_DELETE' });
   assert.deepEqual(await stopManagedRental({ id: ID, deleteFiles: true }, { stateDir }), { ok: true, id: ID, stopping: true });

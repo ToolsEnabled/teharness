@@ -4,10 +4,10 @@ Thank you for contributing to **TEHarness**!
 
 ## Repository Scope
 
-This repository contains the source-available (`FSL-1.1-MIT`, converts to MIT after 2 years) local harness, including bundled **TESolo**, **Instance Manager**, **Fleet V6** runtime, **TEVault**, and **Screen Control** (bundled ToolsEngine, Knowledge, and FRA core remain MIT):
+This repository contains the source-available (`FSL-1.1-MIT`, converts to MIT after 2 years) local harness, including bundled **TESolo**, **Agent Launcher**, **Fleet V6** runtime, **TEVault**, and **Screen Control** (bundled ToolsEngine, Knowledge, and FRA core remain MIT):
 
 - **CLI, Bundled Launchers, Desktop Window & Local Server:** `bin/teharness.mjs`, `bin/tesolo.mjs`, `bin/instance-manager.mjs`, `bin/lib/resolve-python.mjs`, `desktop/teharness-window.js`, `server/teharness-server.mjs`, `server/lib/app-launcher.mjs`
-- **Bundled TESolo & Unified Instance Manager:** `tesolo/` (single-folder agent harness) and `instance-manager/` (local GPU, Colab, cloud rental, and optional HPC manager)
+- **Bundled TESolo & Unified Agent Launcher:** `tesolo/` (single-folder agent harness) and `instance-manager/` (local GPU, Colab, cloud rental, and optional HPC manager)
 - **Crash-Safe Store & 3-Role Autonomous Doctor:** `server/lib/store.mjs`, `server/lib/doctor-engine.mjs`
 - **Local TELogins, Model Catalog, Parallelism & CLI Drivers:** `server/lib/telogins-local.mjs`, `server/lib/model-catalog.mjs`, `server/lib/parallelism.mjs`, `server/lib/subscription-limits.mjs`, `server/lib/engine-drivers.mjs`, `server/lib/safety-guard.mjs`, `server/lib/worker-runner.mjs`
 - **Unified Multi-Computer SSH & Guarded Git Worktrees:** `server/lib/computers.mjs`, `server/lib/connected-computers.mjs`, `server/lib/remote-shell.mjs`, `server/lib/git-worktree.mjs` (`docs/COMPUTERS.md`)

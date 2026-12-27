@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ToolsEnabled GPU Rentals (Instance Manager). Rent a GPU directly via Nebius or Vast.ai Secure Cloud.
+"""ToolsEnabled GPU Rentals (Agent Launcher). Rent a GPU directly via Nebius or Vast.ai Secure Cloud.
 
 Pick a GPU and a model here or start with a setup from the website.
 All requests use the CLI/API on this computer. Read-only until explicit confirmation.
@@ -1861,10 +1861,10 @@ def client_for(mode, settings=None):
     if not path.is_file() or not os.access(path, os.X_OK):
         candidate = shutil.which("te-instance-manager")
         if not candidate or not os.path.isabs(candidate):
-            raise ValueError("Install Instance Manager or choose --open api. No GPU requested.")
+            raise ValueError("Install Agent Launcher or choose --open api. No GPU requested.")
         path = Path(candidate)
     if path.parent.resolve() == Path.cwd().resolve() and path.parent != Path.home()/".local/bin":
-        raise ValueError("Use an installed Instance Manager outside this folder or choose --open api.")
+        raise ValueError("Use an installed Agent Launcher outside this folder or choose --open api.")
     prefix = [str(path), "managed"]
     try:
         extra = ["--rental-settings"] if settings is not None else []
@@ -1873,7 +1873,7 @@ def client_for(mode, settings=None):
         if json.loads(check.stdout) != {"ok": True, "open": mode}:
             raise ValueError()
     except (OSError, ValueError, subprocess.SubprocessError):
-        raise ValueError(f"Check Instance Manager and {DESTINATIONS[mode]} or use --open api. No GPU requested.") from None
+        raise ValueError(f"Check Agent Launcher and {DESTINATIONS[mode]} or use --open api. No GPU requested.") from None
 
     def start(endpoint, name, *, rental_id, gpu, expires, tools=True, rate=None, **options):
         row = dict(id=rental_id, endpoint_url=endpoint, gpu_id=gpu, model=name, expires=expires, tools=tools)
@@ -2287,7 +2287,7 @@ def _plan_fit(plan, row=None):
 
 
 def summary(plan, rate=None, *, row=None):
-    print("\n  ToolsEnabled  ·  Instance Manager")
+    print("\n  ToolsEnabled  ·  Agent Launcher")
     tier_label = (
         "Preemptible (Spot)"
         if plan.get("tier") == "preemptible"
@@ -3589,7 +3589,7 @@ def pick_rental(args):
     """Query the customer's own project even when website quotes are unavailable."""
     if not args.quote_only and not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise ValueError(
-            "Open Instance Manager in a terminal or use --quote-only to list prices."
+            "Open Agent Launcher in a terminal or use --quote-only to list prices."
         )
     args.minutes = args.minutes or 60
     if args.model is not None:
@@ -3702,7 +3702,7 @@ def main(argv=None):
     if args.choose or (not args.setup and not SETUP_B64):
         if args.inspect:
             print(
-                "  Instance Manager · Choose a GPU in your Nebius project, then a model or GGUF file."
+                "  Agent Launcher · Choose a GPU in your Nebius project, then a model or GGUF file."
             )
             print("  No saved setup. Use --quote-only for current rates.")
             return 0

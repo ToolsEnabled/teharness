@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ToolsEnabled Instance Manager.
+"""ToolsEnabled Agent Launcher.
 
 End-user flow (the whole product):
   te-instance-manager catalog      pick a GPU
@@ -567,7 +567,7 @@ def main():
             raise ValueError("Local setup command failed.") from error
     ap = argparse.ArgumentParser(
         prog="te-instance-manager",
-        description="ToolsEnabled Instance Manager. Choose TESolo, TEHarness or a private GPU endpoint.",
+        description="ToolsEnabled Agent Launcher. Choose TESolo, TEHarness or a private GPU endpoint.",
     )
     ap.add_argument("--json", action="store_true", default=None,
                     help="machine-readable output")
@@ -588,7 +588,7 @@ def main():
     sub.add_parser("nebius", help="Alias for rentals (ToolsEnabled GPU Rentals picker)")
     sub.add_parser("rent", help="Review a GPU rental from the website (rent --help)")
     sub.add_parser("colab", help="Open native Colab, or use colab pricing for live CU/hour")
-    sub.add_parser("pick", help="Open Instance Manager and write the chosen GPU to --result-file (used by TEHarness)")
+    sub.add_parser("pick", help="Open Agent Launcher and write the chosen GPU to --result-file (used by TEHarness)")
     sub.add_parser("account", help="Show or switch the Colab account: account [status|<key>|auto]")
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS,

@@ -1,4 +1,4 @@
-// End-to-end UI tests for redesigned TEHarness Instance Manager (TUI PTY + Web GUI Playwright).
+// End-to-end UI tests for redesigned TEHarness Agent Launcher (TUI PTY + Web GUI Playwright).
 // Zero paid cloud spend, zero live hub modification, zero personal data.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -154,7 +154,7 @@ test('TUI PTY: ToolsEnabled GPU Rentals (Nebius + Vast Secure Cloud), Vendor fil
   // 120x34 full flow: Your GPUs -> n (GPU Rentals: All Vendors) -> c (guarded) -> w (Nebius) -> w (Vast.ai) -> s (Spot: 0 Vast offers, vendor tabs STAY visible!) -> s (On-Demand) -> Enter (Configure & Rent) -> Enter (Quote Preset 1 directly: must NOT fail kvPool=0!) -> + (30m resets quote) -> - (15m) -> 2 (Solo Max Speed) -> c (Customize) -> Enter (Quote from Customize!) -> Esc
   const frames = await runPty(python, hub, 120, 34,
     ['n', 'c', 'w', 'w', 's', 's', '\r', '\r', '+', '-', '2', 'c', '\r', '\x1b'],
-    ['GPU INSTANCE MANAGER', 'Vast·SC', 'Press Enter or r', 'TOOLSENABLED GPU RENTALS › NEBIUS', 'TOOLSENABLED GPU RENTALS › VAST.AI', 'No live Spot offers for Vast.ai', 'RTX 5090', 'SAFE', 'Type RENT', '30 min', '15 min', 'Solo Max Speed', 'c/Esc Done', 'Type RENT', 'TOOLSENABLED GPU RENTALS']);
+    ['GPU AGENT LAUNCHER', 'Vast·SC', 'Press Enter or r', 'TOOLSENABLED GPU RENTALS › NEBIUS', 'TOOLSENABLED GPU RENTALS › VAST.AI', 'No live Spot offers for Vast.ai', 'RTX 5090', 'SAFE', 'Type RENT', '30 min', '15 min', 'Solo Max Speed', 'c/Esc Done', 'Type RENT', 'TOOLSENABLED GPU RENTALS']);
 
   const SMUSH_RE = /Nebius\s*[·/&]\s*Vast|Vast\s*[·/&]\s*Nebius|Nebius\s+&\s+Vast/i;
   for (const [idx, f] of frames.entries()) {
@@ -189,7 +189,7 @@ test('TUI PTY: ToolsEnabled GPU Rentals (Nebius + Vast Secure Cloud), Vendor fil
   // Step 1 -> \n (LF Enter -> Step 2) -> 2 (Preset 2) -> c (Custom) -> r (Reset) -> Esc (Step 1) -> $ (Step 3 Colab Usage) -> \r (Enter advances to Step 2!) -> Esc -> t (Step 5 empty Active Rentals) -> \r (Enter opens Step 6 GPU Rentals with narrow vendor bar!)
   const smallFrames = await runPty(python, hub, 80, 24,
     ['\n', '2', 'c', 'r', '\x1b', '$', '\r', '\x1b', 't', '\r'],
-    ['GPU INSTANCE MANAGER', 'Balanced Daily (48K', 'Preset 2:', 'Custom mode', 'Reset to preset:', 'Your GPUs', 'Local', 'Model & Presets', 'Your GPUs', 'No active rentals', 'Vast·SC(']);
+    ['GPU AGENT LAUNCHER', 'Balanced Daily (48K', 'Preset 2:', 'Custom mode', 'Reset to preset:', 'Your GPUs', 'Local', 'Model & Presets', 'Your GPUs', 'No active rentals', 'Vast·SC(']);
   for (const [idx, f] of smallFrames.entries()) {
     assert.doesNotMatch(f, SMUSH_RE, `Small frame ${idx} must never smush Nebius and Vast together`);
   }

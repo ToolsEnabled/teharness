@@ -38,7 +38,7 @@ function fixture(extra = {}, draft = '') {
 for (const [label, extra] of Object.entries({ list: {}, editing: {edit:{value:'11'}},
   confirmation: {confirm:{ action: () => assert.fail('unexpected confirmation') }},
   busy: {busy:true}, authorization: {oauthOpen:true,oauthCode:'before'} })) {
-  test('Instance Manager keeps native navigation during ' + label, () => {
+  test('Agent Launcher keeps native navigation during ' + label, () => {
     for (const [key, expected] of [['A','first'],['B','last'],['C','leads'],['D','hero']]) {
       const {send, iv, ui, effects} = fixture(extra);
       const start = JSON.stringify(iv);

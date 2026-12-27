@@ -1,5 +1,5 @@
 # TEHarness standalone installer for Windows (x64).
-# Downloads the pinned standalone bundle (includes Node 24.22.1 + TEHarness.exe + TESolo + Instance Manager),
+# Downloads the pinned standalone bundle (includes Node 24.22.1 + TEHarness.exe + TESolo + Agent Launcher),
 # verifies SHA-256 against SHA256SUMS.txt, and installs into %LOCALAPPDATA%\Programs\TEHarness
 # without Administrator privileges or pre-installed Node.js.
 #
@@ -419,9 +419,9 @@ try {
     }
   }
   Write-Host "Installed $installedVer to $installedExe"
-  $bundledShims = @("tesolo.cmd", "instance-manager.cmd", "te-instance-manager.cmd") | Where-Object { Test-Path -LiteralPath (Join-Path $Prefix $_) -PathType Leaf }
+  $bundledShims = @("tesolo.cmd", "toolsenabled.cmd", "instance-manager.cmd", "te-instance-manager.cmd") | Where-Object { Test-Path -LiteralPath (Join-Path $Prefix $_) -PathType Leaf }
   if ($bundledShims.Count -gt 0) {
-    Write-Host "Included commands: teharness, tesolo, instance-manager, te-instance-manager"
+    Write-Host "Included commands: toolsenabled, teharness, tesolo, instance-manager, te-instance-manager"
   }
 
   # Optional zero-prerequisite private Python 3.14.11 (stored in sibling TEHarness-Python folder so $Prefix remains 100% manifest-pure on upgrades).
@@ -449,7 +449,7 @@ try {
     }
     if (-not $hasPy -and ($pyBase -match "^https://[^@]+$" -or $pyBase -match "^http://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?(?:/.*)?$")) {
       try {
-        Write-Host "No 64-bit Python 3.10+ found; downloading private Python $pyVersion for TESolo & Instance Manager..."
+        Write-Host "No 64-bit Python 3.10+ found; downloading private Python $pyVersion for TESolo & Agent Launcher..."
         $pyZip = Join-Path $tmpRoot "python-$pyVersion-embed-amd64.zip"
         Invoke-WebRequest -UseBasicParsing -Uri "$pyBase/$pyVersion/python-$pyVersion-embed-amd64.zip" -OutFile $pyZip
         $pyHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $pyZip).Hash.ToLowerInvariant()
@@ -465,7 +465,7 @@ try {
         Move-Item -LiteralPath $pyStage -Destination $pyDestDir
         Write-Host "Verified private Python $pyVersion (SHA-256: $pyHash)"
       } catch {
-        Write-Warning "Could not provision private Python runtime: $($_.Exception.Message) Install 64-bit Python 3.10+ from python.org to use TESolo and Instance Manager."
+        Write-Warning "Could not provision private Python runtime: $($_.Exception.Message) Install 64-bit Python 3.10+ from python.org to use TESolo and Agent Launcher."
       }
     }
   }
@@ -542,9 +542,30 @@ public static extern System.IntPtr SendMessageTimeoutW(
     Write-Host "Left your PATH unchanged (-NoModifyPath or TEHARNESS_NO_MODIFY_PATH)."
     Write-Host "Run: & `"$installedExe`""
   }
+  # The icon people click: desktop and Start menu. TEHARNESS_NO_ICON=1 leaves it out. A problem here never stops the install.
+  $iconTarget = Join-Path $Prefix "toolsenabled.cmd"
+  if ($env:OS -eq "Windows_NT" -and -not (@("1", "true", "yes") -contains "$env:TEHARNESS_NO_ICON".Trim().ToLowerInvariant()) -and (Test-Path -LiteralPath $iconTarget -PathType Leaf)) {
+    try {
+      $iconShell = New-Object -ComObject WScript.Shell
+      foreach ($place in @("Desktop", "Programs")) {
+        $placeDir = [Environment]::GetFolderPath($place)
+        if (-not $placeDir -or -not (Test-Path -LiteralPath $placeDir -PathType Container)) { continue }
+        $link = $iconShell.CreateShortcut((Join-Path $placeDir "ToolsEnabled Agent Launcher.lnk"))
+        $link.TargetPath = $iconTarget
+        $link.WorkingDirectory = [Environment]::GetFolderPath("UserProfile")
+        $link.IconLocation = (Join-Path $Prefix "app\web\assets\agent-launcher.ico") + ",0"
+        $link.Description = "Run AI agents on your own GPU, or on one you rent"
+        $link.Save()
+      }
+      Write-Host "Added the icon: ToolsEnabled Agent Launcher"
+    } catch {
+      Write-Warning "Could not add the desktop icon: $($_.Exception.Message)"
+    }
+  }
   Write-Host "Quickstart:"
+  Write-Host "  toolsenabled (Agent Launcher: start here)"
   Write-Host "  teharness (teams, TUI & window)        |  tesolo (single-folder agent)"
-  Write-Host "  instance-manager (local & cloud GPUs)  |  teharness connect (link a machine)"
+  Write-Host "  teharness connect (link a machine)"
 } finally {
   $ProgressPreference = $prevProgress
   if (Test-Path -LiteralPath $tmpRoot) {

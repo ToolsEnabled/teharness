@@ -314,7 +314,7 @@ def model_frame(d, row, nav, cursor, duration, ui, notice, edit=None, snapshot=N
     cols, height = d.size()
     home = cloud.picker_home()
     setup_only = row is None
-    menu = d.Menu(cols, height, d.preference(home), "Instance Manager", "Setup" if setup_only else "Model")
+    menu = d.Menu(cols, height, d.preference(home), "Agent Launcher", "Setup" if setup_only else "Model")
     menu.nav = nav
     p = menu.paint
     active_item = OPTIONS[cursor] if (cursor is not None and 0 <= cursor < len(OPTIONS)) else None
@@ -1375,7 +1375,7 @@ def help_frame(d, state, nav):
     ui = d.Surface(max(12, min(cols - 2, 126)), mode)
     ui.nav = nav
     p, w = ui.paint, ui.room
-    ui.header(2, "Instance Manager › Shortcuts" if w >= 76 else "Instance Manager")
+    ui.header(2, "Agent Launcher › Shortcuts" if w >= 76 else "Agent Launcher")
     groups = [
         ("Model & Limits", "teal", [
             ("M", "Switch model or GGUF"),
@@ -1566,7 +1566,7 @@ def setup_frame(d, state, nav, *, snapshot=None):
         hdr_l = f"{row.label} · {row.vram}G" if not setup_only else "Pre-setup · GPU Rentals"
         ui.pair(p(hdr_l, "blue", True), p("Setup preview" if public_prev else "Setup", "teal", True), "raised")
     else:
-        ui.header(2, section if w >= 68 else "Instance Manager")
+        ui.header(2, section if w >= 68 else "Agent Launcher")
         disk = rental.disk_size(state["model"])
         if setup_only:
             left_t = "Pre-setup GPU Rentals   ·   No GPU allocated yet" if w >= 52 else "Pre-setup Rentals"
@@ -2273,7 +2273,7 @@ SETTING_HINTS = {
 
 def settings_frame(d, nav, data, index, edit, notice, *, row=None, model=None):
     cols, height = d.size()
-    menu = d.Menu(cols, height, d.preference(cloud.picker_home()), "Instance Manager", "Settings")
+    menu = d.Menu(cols, height, d.preference(cloud.picker_home()), "Agent Launcher", "Settings")
     menu.nav = nav
     p = menu.paint
     current = SETTING_ROWS[index]

@@ -172,7 +172,7 @@ test('Hub exposes TE group (orch, teci, instance-manager — zero teci-1q), spaw
   assert.deepEqual(st.te.choices.map((c) => c.id), ['orch', 'teci', 'instance-manager']);
   assert.equal(st.te.choices[1].label, 'TECI 1');
   assert.equal(st.te.choices[1].model, 'teci-preview');
-  assert.equal(st.te.choices[2].label, 'TE Instance Manager');
+  assert.equal(st.te.choices[2].label, 'Agent Launcher');
   assert.equal(st.te.choices[2].launchFlow, 'instances');
 
   // 2. Spawn a lead under provider="te", model="teci-preview"

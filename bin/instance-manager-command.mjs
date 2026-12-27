@@ -1,5 +1,5 @@
 // First-Class CLI: `teharness instance-manager` (aliases: `im`, `instances`)
-// Unified Instance Manager CLI: Your GPUs (Local + Colab), ToolsEnabled GPU Rentals
+// Unified Agent Launcher CLI: Your GPUs (Local + Colab), ToolsEnabled GPU Rentals
 // (Nebius & Vast.ai Secure Cloud), ~7 presets per model per card + custom fine-tune,
 // live preflight/warnings, 1-click Join/Attach, parallel GPU racing, and in-place hot-swap.
 
@@ -36,7 +36,7 @@ import {
 } from '../server/lib/operator-auth.mjs';
 import { resolveHarnessStateDir } from '../server/lib/state-folder.mjs';
 
-const USAGE = `TEHarness Unified GPU Instance Manager
+const USAGE = `TEHarness Agent Launcher
 
 Usage:
   teharness instance-manager                         Open interactive TUI Instances view (TTY) or status
@@ -390,7 +390,7 @@ function printStatusCard(cat, rented = [], pending = []) {
     ? cat.modelFamilies.length
     : Object.keys(cat?.modelFamilies && typeof cat.modelFamilies === 'object' ? cat.modelFamilies : MODEL_FAMILIES).length;
   lines.push(`Catalog: ${CANONICAL_PRESETS.length.toLocaleString('en-US')} canonical presets · ${CANONICAL_CARDS.length} GPUs · ${famCount} model families · Vendors: Nebius, Vast.ai (Secure Cloud)`);
-  console.log(renderBox('TEHarness Unified GPU Instance Manager', lines));
+  console.log(renderBox('TEHarness Agent Launcher', lines));
 }
 
 // Readable table of every Colab account: who is selected, balance, what it can start, GPUs on.
@@ -411,7 +411,7 @@ export function formatCloudAccountsTable(data) {
     const bal = typeof r.balanceCu === 'number' ? `${r.balanceCu.toFixed(1)} CU` : '—';
     out.push(`  ${mark} ${r.key.padEnd(keyW)}  ${(r.account || '').padEnd(mailW)}  ${bal.padStart(9)}  ${can.padEnd(18)}  ${r.running ? `${r.running} GPU${r.running === 1 ? '' : 's'} on` : 'idle'}`);
   }
-  out.push('  Switch: teharness im account <key|auto>   ·   In the TUI Instance Manager press c');
+  out.push('  Switch: teharness im account <key|auto>   ·   In the TUI Agent Launcher press c');
   return out.join('\n');
 }
 
@@ -808,7 +808,7 @@ export async function runInstanceManagerCommand(args, { env = process.env, openT
     const limit = sub === 'limit' ? positional[2] || flags.outputLimit : null;
     if (sub === 'limit' && !limit) throw new Error('Usage: teharness im limit <lead-id> 16K|auto');
     const response = await hubRequest(conn, '/api/instances/' + sub, 'POST', {
-      // Instance Manager uses --if-managed when the window of its lead has closed.
+      // Agent Launcher uses --if-managed when the window of its lead has closed.
       leadId, ...(flags.ifManaged ? { managedId: flags.ifManaged, automatic: true } : {}), ...(limit ? { outputLimit: limit } : {}),
     });
     const result = { ok: true, leadId, outputLimit: response.outputLimit, detached: response.detached };

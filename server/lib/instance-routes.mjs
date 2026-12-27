@@ -203,7 +203,7 @@ export function createInstanceRoutes({
     };
   }
 
-  // The runner and Instance Manager take seconds to answer. The list of models shows what they said last, and asks again
+  // The runner and Agent Launcher take seconds to answer. The list of models shows what they said last, and asks again
   // while it is open.
   const said = {};
   async function lately(who, ask, waitMs = 1500) {
@@ -721,7 +721,7 @@ export function createInstanceRoutes({
         await new Promise((r) => setTimeout(r, 3000));
       }
       if (!record?.ready) {
-        return sendJson(res, 202, { ok: true, launched: true, starting: true, slot: requestedSlot, managedId: started.id, slurmJobId: started.slurm_job_id || null, summary: `HPCC ${requestedSlot} submitted (SLURM ${started.slurm_job_id || started.id}); still starting in Instance Manager.` });
+        return sendJson(res, 202, { ok: true, launched: true, starting: true, slot: requestedSlot, managedId: started.id, slurmJobId: started.slurm_job_id || null, summary: `HPCC ${requestedSlot} submitted (SLURM ${started.slurm_job_id || started.id}); still starting in Agent Launcher.` });
       }
       const leadInstance = normalizeLeadModelInstance({
         target: 'managed', managedId: record.id, vendor: 'hpcc', provider: 'hpcc',
@@ -752,7 +752,7 @@ export function createInstanceRoutes({
       const body = await readJsonBody(req);
       const lead = getState().leads.find((l) => l.id === body?.leadId && !l.twinOf && !l.archived);
       const binding = lead?.modelInstance;
-      if (!binding || binding.detached) return instanceBindingError(res, null, 'First connect this lead to a GPU in Instance Manager.');
+      if (!binding || binding.detached) return instanceBindingError(res, null, 'First connect this lead to a GPU in Agent Launcher.');
       const edit = Object.hasOwn(body, 'mode');
       if (edit && !validToolMode(body.mode)) {
         return instanceBindingError(res, { code: 'INVALID_TOOL_MODE' }, 'Choose off, on, full or an installed tool set.', 400);
@@ -784,7 +784,7 @@ export function createInstanceRoutes({
       const body = await readJsonBody(req);
       const lead = getState().leads.find((l) => l.id === body?.leadId);
       const current = normalizeLeadModelInstance(lead?.modelInstance);
-      if (!current || current.detached) return instanceBindingError(res, null, 'First connect this lead to a GPU in Instance Manager.');
+      if (!current || current.detached) return instanceBindingError(res, null, 'First connect this lead to a GPU in Agent Launcher.');
       const preset = resolveAnyPreset(current.presetId, resolveInstanceCatalog(stateDir));
       const auto = body.outputLimit === 'auto';
       const limit = auto ? (preset?.config?.outputLimit || INSTANCE_OUTPUT_LIMIT) : parseInstanceTokens(body.outputLimit);
@@ -1341,7 +1341,7 @@ export function createInstanceRoutes({
         leadInstance = builtLeadInstance;
         const result = await commitGpuLead({ body, targetLead, leadAction, leadInstance, runner,
           expectedSlot: { allocationId: backendRes?.allocation_id }, summaryLine: `[${slotTag}] ${formattedSummary}` });
-        if (!result.ok) return instanceBindingError(res, result, 'GPU started but lead registration failed. Check Instance Manager.');
+        if (!result.ok) return instanceBindingError(res, result, 'GPU started but lead registration failed. Check Agent Launcher.');
         resultLead = result.lead;
       } else if (leadAction !== 'warm') {
         if (body?.parentCompOverride) nextCfg.parentCompOverride = true;
