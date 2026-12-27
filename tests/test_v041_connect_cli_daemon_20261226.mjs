@@ -134,8 +134,8 @@ test('#3: connectServiceLayout isolates custom stateDir and builds clean service
     stateDir: path.join(root, 'mac&state'),
     env,
     platform: 'darwin',
-    nodeBin: '/Users/u/a&b/node',
-    cliScript: '/Users/u/app/bin/teharness.mjs',
+    nodeBin: '/Users/Shared/a&b/node',
+    cliScript: '/Users/Shared/app/bin/teharness.mjs',
   });
   const plist = connectLaunchdPlistText(macLayout, { env });
   assert.match(plist, /<key>RunAtLoad<\/key>\s*<true\/>/);

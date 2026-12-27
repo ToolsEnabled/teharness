@@ -181,7 +181,7 @@ class LocalGpuRunnerUnitTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.save_state({"port": 19100}, self.state_path)
         with self.assertRaises(ValueError):
-            runner.probe_endpoint(19100, host="192.168.1.50")
+            runner.probe_endpoint(19100, host="198.51.100.50")
 
     # 2. VRAM tier preset selection -------------------------------------------
 
