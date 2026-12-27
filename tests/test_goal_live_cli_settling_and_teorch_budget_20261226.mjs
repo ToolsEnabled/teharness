@@ -312,10 +312,18 @@ test('runtime D60: drainLeadQueue reschedules via notBeforeMs when teOrch.before
     async onStall() { return null; },
     recordOutcome() {},
   };
+  let releaseTurn1 = null;
+  const turn1Released = new Promise((resolve) => { releaseTurn1 = resolve; });
   const { spawnImpl } = createScriptedSpawner(({ cmd, proc, msg }) => {
     if (cmd === 'claude' && msg?.type === 'user') {
       prompts.push(msg.message?.content || '');
-      replyClaudeSlowClose(proc, 'Executed after D60 wait retry.', 'claude-d60-1', prompts.length === 1 ? 80 : 25);
+      if (prompts.length === 1) {
+        Promise.race([turn1Released, new Promise((r) => setTimeout(r, 3000))]).then(() => {
+          replyClaudeSlowClose(proc, 'Executed after D60 wait retry.', 'claude-d60-1', 25);
+        });
+      } else {
+        replyClaudeSlowClose(proc, 'Executed after D60 wait retry.', 'claude-d60-1', 25);
+      }
     }
   });
   const hub = await openHub(t, { spawnImpl, teOrch: fakeTeOrch, modelServerCheckMs: 60 });
@@ -326,11 +334,12 @@ test('runtime D60: drainLeadQueue reschedules via notBeforeMs when teOrch.before
   });
   assert.ok(created.status === 200 || created.status === 201, JSON.stringify(created.data).slice(0, 300));
   const lead = created.data.lead;
-  // Send turn 1 (keeps lead busy briefly), then queue turn 2 so drainLeadQueue runs teBeforeTurn(isQueued=true).
+  // Hold turn 1 open deterministically until turn 2 is queued so drainLeadQueue always runs teBeforeTurn(isQueued=true).
   await hub.req(`/api/leads/${lead.id}/message`, 'POST', { text: 'First turn' });
   await waitFor(async () => prompts.length, (n) => n >= 1, 'turn 1 started');
   const sent = await hub.req(`/api/leads/${lead.id}/message`, 'POST', { text: 'Run queued work after wait', queue: true });
   assert.ok(sent.status === 200 || sent.status === 202, `unexpected status ${sent.status}`);
+  releaseTurn1();
   await waitFor(
     async () => prompts.length,
     (n) => n >= 2,
