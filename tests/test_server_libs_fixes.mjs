@@ -289,7 +289,7 @@ process.exit(0);
   // Cancelling one active contract fetches current revision, cancels, and invalidates its inspect cache entry
   const cancelRes = await bridge.cancelContract({ contractId: 'c-act-1', reason: 'test' });
   assert.equal(cancelRes.ok, true);
-  const callsAfterCancel = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const callsAfterCancel = fs.readFileSync(logFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
   await bridge.getDetailedStatus({ includeOptions: true, refreshLiveContracts: true });
   const calls3 = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const newInspects = calls3.slice(callsAfterCancel.length).filter((c) => c.tool === 'fleet.contract.inspect');
