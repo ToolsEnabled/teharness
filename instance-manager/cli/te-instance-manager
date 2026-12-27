@@ -498,6 +498,9 @@ def main():
     if cmd == "hpcc":
         from tegpu_hpcc import main as hpcc
         return hpcc(sys.argv[2:])
+    if cmd == "local":
+        from tegpu_managed import main as managed
+        return managed(["local", *sys.argv[2:]])
     if cmd == "snapshot":
         from tegpu_managed import main as managed
         return managed(["snapshot", *sys.argv[2:]])
@@ -580,6 +583,7 @@ def main():
     sub.add_parser("job", help="Run a finished job on a rented GPU: job template, check, submit, list, status, stop")
     sub.add_parser("guard", help="Leases of all rented GPU servers: guard list")
     sub.add_parser("hpcc", help="SLURM/HPCC GPU instances (tiered priority, loopback tunnel): hpcc status|start|list|stop|yield-check")
+    sub.add_parser("local", help="Native local GPU model runner (no SSH/systemd): local start|status|stop")
     sub.add_parser("snapshot", help="Unified customer GPU & active rentals snapshot (--json)")
     sub.add_parser("nebius", help="Alias for rentals (ToolsEnabled GPU Rentals picker)")
     sub.add_parser("rent", help="Review a GPU rental from the website (rent --help)")

@@ -113,6 +113,94 @@ COLAB_MANAGER_MODE = (
     else "desktop"
 )
 DESKTOP_REMOTE_MANAGER = str(_LOCAL_CTRL.get("remote_wrapper") or "")
+
+
+def _use_native_local_runner() -> bool:
+    """True when no SSH Desktop controller overlay is configured, so slot 0 uses the native local GPU runner."""
+    return not bool(DESKTOP_SSH_TARGET)
+
+
+def _local_runner_module():
+    if __package__:
+        from . import tegpu_local_runner as _lr
+    else:
+        import tegpu_local_runner as _lr
+    return _lr
+
+
+def _native_local_said(timeout: float = 2.0) -> dict | None:
+    """Inspect a running native local GPU server (llama-server, Ollama, or OpenAI-compatible on 127.0.0.1)."""
+    if is_simulate_mode():
+        return None
+    lr = _local_runner_module()
+    st = lr.load_state()
+    probe_port = None
+    engine = None
+    gpu_obj = None
+    ctx_val = 0
+    slots_val = 0
+    preset_id = ""
+    if isinstance(st, dict) and isinstance(st.get("port"), int):
+        managed = bool(st.get("managed"))
+        pid = st.get("pid")
+        alive = (not managed) or (isinstance(pid, int) and lr.pid_alive(pid))
+        if alive:
+            probe_port = int(st["port"])
+            engine = st.get("engine")
+            gpu_obj = st.get("gpu") if isinstance(st.get("gpu"), dict) else None
+            ctx_val = int(st.get("ctx") or 0)
+            slots_val = int(st.get("slots") or 0)
+            preset_id = str(st.get("preset_id") or "")
+    if probe_port is not None:
+        pr = lr.probe_endpoint(probe_port, timeout=timeout)
+        if pr.get("ok"):
+            models = pr.get("models") or []
+            model_id = (models[0] if models else None) or str((st or {}).get("served_model") or (st or {}).get("model") or "")
+            if model_id:
+                preset = lr.select_local_preset(gpu_obj)
+                eff_slots = max(1, slots_val or int(preset["slots"]))
+                eff_ctx = ctx_val or int(preset["ctx"])
+                return {
+                    "model": model_id,
+                    "model_family": "local",
+                    "model_label": model_id,
+                    "port": probe_port,
+                    "endpoint_url": pr["endpoint_url"],
+                    "engine": engine or "local",
+                    "slots": eff_slots,
+                    "instance_slots": eff_slots,
+                    "ctx": eff_ctx,
+                    "per_instance_ctx": eff_ctx // eff_slots,
+                    "preset_id": preset_id or preset["id"],
+                    "gpu_label": lr.describe_gpu(gpu_obj) if gpu_obj else LOCAL_GPU_COMPACT,
+                    "native_local": True,
+                }
+    running = lr.detect_running_servers(ports=[DESKTOP_PORT, *lr.COMMON_OPENAI_PORTS], timeout=min(timeout, 1.5))
+    for srv in running:
+        models = srv.get("models") or []
+        if not models:
+            continue
+        gpus = lr.detect_local_gpus()
+        primary = lr.select_primary_gpu(gpus)
+        preset = lr.select_local_preset(primary)
+        eff_slots = max(1, int(preset["slots"]))
+        eff_ctx = int(preset["ctx"])
+        return {
+            "model": models[0],
+            "model_family": "local",
+            "model_label": models[0],
+            "port": int(srv["port"]),
+            "endpoint_url": srv["endpoint_url"],
+            "engine": srv.get("engine") or "openai-compatible",
+            "slots": eff_slots,
+            "instance_slots": eff_slots,
+            "ctx": eff_ctx,
+            "per_instance_ctx": eff_ctx // eff_slots,
+            "preset_id": preset["id"],
+            "gpu_label": lr.describe_gpu(primary) if primary else LOCAL_GPU_COMPACT,
+            "native_local": True,
+        }
+    return None
 # Commands that only read; their mirror refresh may be skipped when a refresh happened moments ago.
 _READ_ONLY_MANAGER_COMMANDS = ("status", "pricing", "transport-status")
 # Slot records copied from the Desktop manager (paths relative to the Colab state root).
@@ -5879,7 +5967,7 @@ print(json.dumps({
 
 def desktop_relay_model() -> str | None:
     """The only model the Desktop's relay is set to, "" when it takes any, None when that could not be read."""
-    if is_simulate_mode():
+    if is_simulate_mode() or _use_native_local_runner():
         return ""
     script = _DESKTOP_RELAY_PY + "\nprint('relay:' + _relay_model())\n"
     remote = f"python3 -c 'import base64; exec(base64.b64decode(\"{base64.b64encode(script.encode()).decode()}\").decode())'"
@@ -5900,8 +5988,50 @@ def apply_desktop_backend_preset(
 ) -> dict:
     """Atomically switch local GPU `backend.env` (`QWEN4_MODEL`/`QWEN4_KV_TYPE`/`QWEN4_EXTRA_OT`)
     if differing from current loaded Desktop model, verifying target GGUF exists first and preserving
-    all Wave 3 custom CUDA flags + R3 backup. 100% no-op in simulate mode (#444)."""
+    all Wave 3 custom CUDA flags + R3 backup. When no SSH overlay is configured, launches or attaches
+    to the native local GPU runner (`tegpu_local_runner.py`). 100% no-op in simulate mode (#444)."""
     mf = normalize_model_family(params.get("model_family"))
+    if _use_native_local_runner() and not is_simulate_mode():
+        lr = _local_runner_module()
+        req_port = int(params["local_port"]) if params.get("local_port") else None
+        if req_port is None and DESKTOP_PORT != lr.default_local_port():
+            req_port = int(DESKTOP_PORT)
+        res = lr.start_local_server(
+            engine=str(params.get("local_engine") or "auto"),
+            model=params.get("local_model") or params.get("model_path"),
+            port=req_port,
+            ctx=int(params["local_ctx"]) if params.get("local_ctx") else None,
+            slots=int(params["local_slots"]) if params.get("local_slots") else None,
+            kv_type=params.get("local_kv_type"),
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+        if not res.get("ok"):
+            return res
+        preset_obj = res.get("preset") if isinstance(res.get("preset"), dict) else {}
+        gpu_obj = res.get("gpu") if isinstance(res.get("gpu"), dict) else None
+        return {
+            "ok": True,
+            "native_local": True,
+            "restarted": not bool(res.get("reused")),
+            "reused_allocation": bool(res.get("reused")),
+            "engine": str(res.get("engine") or "local"),
+            "port": int(res.get("port") or DESKTOP_PORT),
+            "endpoint_url": str(res.get("endpoint_url") or f"http://127.0.0.1:{DESKTOP_PORT}/v1"),
+            "model_family": mf,
+            "model": str(res.get("served_model") or res.get("model") or model_id_for_family(mf)),
+            "served_model": str(res.get("served_model") or res.get("model") or ""),
+            "quant": str(preset_obj.get("quant") or params.get("quant") or "Q4_K_M"),
+            "kv_type": str(res.get("kv_type") or preset_obj.get("kv_type") or "f16"),
+            "ctx": int(res.get("ctx") or preset_obj.get("ctx") or 32768),
+            "slots": int(res.get("slots") or preset_obj.get("slots") or 2),
+            "engram": "none",
+            "extra_ot": "",
+            "gpu": gpu_obj,
+            "gpu_live": lr.describe_gpu(gpu_obj) if gpu_obj else LOCAL_GPU_COMPACT,
+            "preset": preset_obj,
+            "message": str(res.get("message") or f"Local GPU server ready at {res.get('endpoint_url')}"),
+        }
     inference_engine = str(params.get("inference_engine") or "gguf").strip()
     if mf == PRIVATE_MODEL_DISABLED:
         return {"ok": False, "code": "DESKTOP_MODEL_KEPT", "restarted": False,
@@ -6119,6 +6249,24 @@ DESKTOP_LOAD_WAIT_S = 300
 
 def wait_for_desktop_server(*, on_progress=None, on_proc=None, cancel_event: threading.Event | None = None) -> dict:
     """Wait for the Desktop's model server; start its service when it is stopped, with the settings it has."""
+    if _use_native_local_runner() and not is_simulate_mode():
+        lr = _local_runner_module()
+        req_port = int(DESKTOP_PORT) if DESKTOP_PORT != lr.default_local_port() else None
+        res = lr.start_local_server(port=req_port, on_progress=on_progress, cancel_event=cancel_event)
+        if not res.get("ok"):
+            return res
+        return {
+            "ok": True,
+            "native_local": True,
+            "started": not bool(res.get("reused")),
+            "restarted": False,
+            "port": int(res.get("port") or DESKTOP_PORT),
+            "endpoint_url": res.get("endpoint_url"),
+            "model": res.get("served_model") or res.get("model"),
+            "model_family": "local",
+            "engine": res.get("engine"),
+            "gpu": res.get("gpu"),
+        }
     script = base64.b64encode(_DESKTOP_WAKE_REMOTE_PY.encode("utf-8")).decode("ascii")
     result = _run_manager_cmd(
         _desktop_ssh_base(close_stdin=False) + [f"python3 -c 'import base64; exec(base64.b64decode(\"{script}\").decode(\"utf-8\"))'"],
@@ -6164,6 +6312,8 @@ def desktop_server_model(health: dict | None, *, patience: float = 6.0) -> dict:
 
 def desktop_server_says(timeout: float = 12.0) -> dict | None:
     """What the Desktop's server serves right now: model, slots and context. None while it does not answer."""
+    if _use_native_local_runner():
+        return _native_local_said(timeout=min(timeout, 4.0))
     health = _desktop_json("/health", timeout)
     if health is None or health.get("ok") is False:
         return None
@@ -6255,6 +6405,10 @@ def _desktop_health(url: str, timeout: float) -> bool:
 def desktop_health_ok(first_timeout: float = 1.5, slow_timeout: float = 6.0) -> bool:
     """Whether the Desktop GPU answers /health. A busy server can answer late: when the short check misses but
     its port takes connections, ask once more with a longer wait instead of calling it off."""
+    if _use_native_local_runner():
+        if is_simulate_mode():
+            return False
+        return _native_local_said(timeout=first_timeout) is not None
     url = f"http://127.0.0.1:{DESKTOP_PORT}/health"
     if _desktop_health(url, first_timeout):
         return True
@@ -6620,7 +6774,7 @@ def find_matching_live_slot(st: dict | None, target_id: str, chosen_slot: str = 
 
 def stop_surface_desktop_tunnel() -> None:
     """Stop Surface's loopback SSH tunnel to Desktop :{DESKTOP_PORT} when no TESolo window holds Desktop."""
-    if is_simulate_mode():
+    if is_simulate_mode() or _use_native_local_runner():
         return
     env = _systemctl_env()
     try:
@@ -6653,6 +6807,30 @@ def stop_desktop_backend(
             "proxy_stopped": True,
             "message": "[SIM] Desktop :(DESKTOP_PORT - 1)/:{DESKTOP_PORT} stopped and model weights unloaded.",
         }
+    if _use_native_local_runner():
+        res = _local_runner_module().stop_local_server()
+        ok = bool(res.get("ok"))
+        stopped = bool(res.get("stopped"))
+        if ok:
+            clear_desktop_slot_state()
+        out = {
+            "ok": ok,
+            "native_local": True,
+            "backend_stopped": stopped,
+            "proxy_stopped": stopped,
+            "already_stopped": bool(res.get("already_stopped")),
+            "detached": bool(res.get("detached")),
+            "managed": bool(res.get("managed")),
+            "engine": res.get("engine"),
+            "port": res.get("port"),
+            "message": str(res.get("message") or res.get("error") or ""),
+        }
+        if stopped:
+            out["stopped"] = True
+        elif not ok:
+            out["stopped"] = False
+            out["error"] = str(res.get("error") or "Local GPU server stop failed.")
+        return out
     _b64_script = base64.b64encode(_DESKTOP_STOP_REMOTE_PY.encode("utf-8")).decode("ascii")
     _b64_cfg = base64.b64encode(json.dumps({
         "respect_leases": bool(respect_leases),
@@ -6811,6 +6989,19 @@ def ensure_surface_tunnel(target_id: str, *, slot: int = 1) -> tuple[bool, int, 
         return True, port, ""
     env = _systemctl_env()
     if target_id == "desktop":
+        if _use_native_local_runner():
+            said = _native_local_said(timeout=4.0)
+            if said is not None:
+                return True, int(said.get("port") or DESKTOP_PORT), ""
+            lr = _local_runner_module()
+            active_port = lr.active_endpoint_port(DESKTOP_PORT)
+            pr = lr.probe_endpoint(active_port, timeout=3.0)
+            if pr.get("ok"):
+                return True, active_port, ""
+            return False, active_port, (
+                f"{LOCAL_GPU_TITLE} (:{active_port}) is not running. "
+                "Start it with `instance-manager local start`, or use Colab / ToolsEnabled GPU Rentals."
+            )
         ok = _http_ok(f"http://127.0.0.1:{DESKTOP_PORT}/health")
         if not ok:
             # A route that takes connections carries the running answers of every window here: a slow server is
@@ -7743,6 +7934,101 @@ def get_desktop_slot_status(state_home: Path) -> dict:
     """Return live Colab-parity status dict for Desktop (`slot 0`), refreshing live bound window leases."""
     st = load_desktop_slot_state()
     live_wins = scan_live_desktop_windows(state_home)
+    if _use_native_local_runner() and not is_simulate_mode():
+        lr = _local_runner_module()
+        nst = lr.local_runner_status(include_engines=True)
+        n_port = int(nst.get("port") or DESKTOP_PORT)
+        n_ep = str(nst.get("endpoint_url") or f"http://127.0.0.1:{n_port}/v1")
+        n_active = bool(nst.get("running") and nst.get("healthy"))
+        if not n_active:
+            return {
+                "slot": 0,
+                "target": "desktop",
+                "port": n_port,
+                "endpoint_url": n_ep,
+                "active": False,
+                "healthy": False,
+                "native_local": True,
+                "engine": nst.get("engine"),
+                "managed": bool(nst.get("managed")),
+                "detected_gpus": nst.get("gpus") or [],
+                "recommended_preset": nst.get("recommended_preset"),
+                "install_guidance": nst.get("install_guidance"),
+                "model_family": "",
+                "ple_quant": "",
+                "model": "",
+                "quant": "",
+                "engram": "",
+                "ctx": 0,
+                "slots": 0,
+                "kv_type": "",
+                "extra_ot": "",
+                "preset_id": "",
+                "locked_preset_id": "",
+                "locked_preset_config": None,
+                "instance_slots": 0,
+                "bound_windows": [],
+                "bound_window_count": 0,
+                "free_instance_slots": 0,
+            }
+        n_slots = max(1, int(nst.get("slots") or 2))
+        n_ctx = int(nst.get("ctx") or 32768)
+        n_model = str(nst.get("model") or "")
+        n_pid = str(nst.get("preset_id") or "local-16gb")
+        n_kv = str(nst.get("kv_type") or "f16")
+        n_rec = nst.get("recommended_preset") if isinstance(nst.get("recommended_preset"), dict) else {}
+        n_locked = {
+            "preset_id": n_pid,
+            "target": "desktop",
+            "model_family": "local",
+            "model": n_model,
+            "quant": str(n_rec.get("quant") or "Q4_K_M"),
+            "engram": "none",
+            "ctx": n_ctx,
+            "slots": n_slots,
+            "instance_slots": n_slots,
+            "per_instance_ctx": n_ctx // n_slots,
+            "kv_type": n_kv,
+            "extra_ot": "",
+        }
+        bound_n = len(live_wins)
+        return {
+            "slot": 0,
+            "target": "desktop",
+            "port": n_port,
+            "endpoint_url": n_ep,
+            "active": True,
+            "healthy": True,
+            "native_local": True,
+            "engine": nst.get("engine"),
+            "managed": bool(nst.get("managed")),
+            "pid": nst.get("pid"),
+            "detected_gpus": nst.get("gpus") or [],
+            "gpu": nst.get("gpu"),
+            "tesolo_window_count": bound_n,
+            "other_system_count": 0,
+            "model_family": "local",
+            "ple_quant": "",
+            "model": n_model,
+            "model_label": n_model or str(n_rec.get("model_label") or "Local Model"),
+            "quant": str(n_rec.get("quant") or "Q4_K_M"),
+            "engram": "none",
+            "ctx": n_ctx,
+            "slots": n_slots,
+            "kv_type": n_kv,
+            "extra_ot": "",
+            "preset_id": n_pid,
+            "locked_preset_id": n_pid,
+            "locked_preset_config": n_locked,
+            "per_instance_ctx": n_ctx // n_slots,
+            "output_limit": 8192,
+            "idle_timeout_min": 0,
+            "custom_modified": False,
+            "instance_slots": n_slots,
+            "bound_windows": live_wins,
+            "bound_window_count": bound_n,
+            "free_instance_slots": max(0, n_slots - bound_n),
+        }
     if is_simulate_mode():
         healthy = bool(st and st.get("active"))
     else:
@@ -7873,34 +8159,37 @@ def maybe_stop_desktop_if_unheld(
             save_desktop_slot_state(st)
         publish_desktop_leases(rem)
         return {"desktop_stopped": False, "desktop_kept_shared": True, "remaining_windows": len(rem)}
-    publish_desktop_leases([])
     own_owner = _desktop_lease_owner()
-    if not is_simulate_mode():
-        registry = fetch_desktop_registry(timeout=2.5)
-        if registry is not None:
-            live = _registry_live_work(registry, own_owner)
-            if live["busy"]:
-                return {
-                    "desktop_stopped": False,
-                    "desktop_kept_shared": True,
-                    "remaining_windows": max(1, len(live["foreign_leases"]) + live["scheduler_busy"] + live["active_sessions"]),
-                    "held_by": live["held_by"],
-                    "scheduler_busy": live["scheduler_busy"],
-                    "active_sessions": live["active_sessions"],
-                }
-        else:
-            # Fail-CLOSED: if Desktop :{DESKTOP_PORT} is reachable/busy and /internal/leases cannot be read,
-            # never stop Desktop under active leads!
-            if _desktop_port_open(timeout=1.0) or desktop_health_ok(first_timeout=1.5, slow_timeout=4.0):
-                return {
-                    "desktop_stopped": False,
-                    "desktop_kept_shared": True,
-                    "remaining_windows": 1,
-                    "registry_unavailable": True,
-                }
-    desk_was_up = verify_stop or bool(st and st.get("active")) or (
-        (not is_simulate_mode()) and _http_ok(f"http://127.0.0.1:{DESKTOP_PORT}/health", timeout=1.2)
-    )
+    if _use_native_local_runner() and not is_simulate_mode():
+        desk_was_up = verify_stop or bool(st and st.get("active")) or bool(_local_runner_module().load_state()) or desktop_health_ok()
+    else:
+        publish_desktop_leases([])
+        if not is_simulate_mode():
+            registry = fetch_desktop_registry(timeout=2.5)
+            if registry is not None:
+                live = _registry_live_work(registry, own_owner)
+                if live["busy"]:
+                    return {
+                        "desktop_stopped": False,
+                        "desktop_kept_shared": True,
+                        "remaining_windows": max(1, len(live["foreign_leases"]) + live["scheduler_busy"] + live["active_sessions"]),
+                        "held_by": live["held_by"],
+                        "scheduler_busy": live["scheduler_busy"],
+                        "active_sessions": live["active_sessions"],
+                    }
+            else:
+                # Fail-CLOSED: if Desktop :{DESKTOP_PORT} is reachable/busy and /internal/leases cannot be read,
+                # never stop Desktop under active leads!
+                if _desktop_port_open(timeout=1.0) or desktop_health_ok(first_timeout=1.5, slow_timeout=4.0):
+                    return {
+                        "desktop_stopped": False,
+                        "desktop_kept_shared": True,
+                        "remaining_windows": 1,
+                        "registry_unavailable": True,
+                    }
+        desk_was_up = verify_stop or bool(st and st.get("active")) or (
+            (not is_simulate_mode()) and _http_ok(f"http://127.0.0.1:{DESKTOP_PORT}/health", timeout=1.2)
+        )
     if not desk_was_up:
         clear_desktop_slot_state()
         return {"desktop_stopped": False, "desktop_kept_shared": False, "remaining_windows": 0}
@@ -7931,7 +8220,7 @@ def maybe_stop_desktop_if_unheld(
 
 def ensure_desktop_watchdog(state_home: Path) -> None:
     """Ensure a single lightweight Desktop slot-0 watchdog is running while Desktop holds weights."""
-    if is_simulate_mode():
+    if is_simulate_mode() or _use_native_local_runner():
         return
     pid_file = colab_state_root() / "runtime" / "desktop-watchdog.pid"
     if pid_file.is_file():
@@ -9086,7 +9375,7 @@ def execute_attach_flow(
             locked_pid = dp["id"]
             if not pref_pid:
                 saved_pref = {}
-        port = DESKTOP_PORT
+        port = int((said or {}).get("port") or (woke or {}).get("port") or DESKTOP_PORT)
         if said is not None:
             reused_d = not woke.get("started")
         else:  # the picker's own simulation: nothing real to ask, the saved setup stands for the server
@@ -9141,7 +9430,7 @@ def execute_attach_flow(
             "child_comp": int(locked_cfg.get("child_comp") if locked_cfg.get("child_comp") is not None else dp["child_comp"]),
             "extra_ot": str(locked_cfg.get("extra_ot") or dp.get("extra_ot") or ""),
             "idle_timeout": _idle_minutes("desktop",locked_cfg),
-            "gpu_live": t_spec["compact_title"],
+            "gpu_live": str((said or {}).get("gpu_label") or t_spec["compact_title"]),
             "session_name": "",
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
@@ -10564,8 +10853,11 @@ def execute_launch_flow(
     if on_progress:
         tun_msg = (
             f"Verifying Surface-direct Instance {assigned_slot} proxy & binding this TESolo window..."
-            if assigned_slot > 0 else
-            "Connecting Surface -> Desktop :{DESKTOP_PORT} tunnel & binding this TESolo window..."
+            if assigned_slot > 0 else (
+                "Verifying native local GPU server & binding this TESolo window..."
+                if _use_native_local_runner() else
+                f"Connecting Surface -> Desktop :{DESKTOP_PORT} tunnel & binding this TESolo window..."
+            )
         )
         try:
             on_progress("surface_tunnel", 95, tun_msg, {"stage": "surface_tunnel", "pct": 95})
@@ -10596,7 +10888,12 @@ def execute_launch_flow(
     preset_id = params.get("preset_id") or match_preset_id(params)
     p_tag = f" · {PRESET_BY_ID[preset_id]['label']}" if preset_id in PRESET_BY_ID else ""
     slot_tag = f" · Instance {assigned_slot}" if assigned_slot > 0 else ""
-    label = f"{mf_spec['short']} ({t_spec['title'].replace(' ★ Best Value', '')}{slot_tag} · {params['quant']}{p_tag})"
+    if res.get("native_local"):
+        _loc_gpu = str(res.get("gpu_live") or LOCAL_GPU_TITLE)
+        _loc_model = str((res.get("preset") or {}).get("model_label") or res.get("served_model") or res.get("model") or mf_spec["short"])
+        label = f"{_loc_model} ({_loc_gpu} · {res.get('engine', 'local')})"
+    else:
+        label = f"{mf_spec['short']} ({t_spec['title'].replace(' ★ Best Value', '')}{slot_tag} · {params['quant']}{p_tag})"
     actual_ctx = int(res.get("ctx", params["ctx"]))
     actual_parent_comp = int(params["parent_comp"])
     saved_payload = {
@@ -10616,7 +10913,7 @@ def execute_launch_flow(
         "extra_ot": res.get("extra_ot", params.get("extra_ot", "")),
         "model_family": mf,
         "ple_quant": pq,
-        "model": model_id,
+        "model": str(res.get("served_model") or res.get("model") or model_id) if res.get("native_local") else model_id,
         "supports_lora": bool(mf_spec["supports_lora"]),
         "provider_label": label,
         "base_url": base_url,
@@ -17268,6 +17565,7 @@ def main() -> None:
         choices=[
             "popup", "join-popup", "join-status", "status", "summary", "pricing", "stop", "cancel", "quick", "preset", "presets", "race",
             "attach", "detach", "ensure-desktop", "desktop-watchdog",
+            "local-start", "local-status", "local-stop",
             "account-status", "account-use", "account-default", "account-free",
             "release-window-pid", "model-presets", "model-popup", "model-presets-list", "model-preset-apply",
             "self-test",
@@ -17535,6 +17833,12 @@ def main() -> None:
         )
     elif args.action == "desktop-watchdog":
         res = run_desktop_watchdog_loop(args.state_home)
+    elif args.action == "local-start":
+        res = _local_runner_module().start_local_server()
+    elif args.action == "local-status":
+        res = _local_runner_module().local_runner_status()
+    elif args.action == "local-stop":
+        res = _local_runner_module().stop_local_server()
     elif args.action == "pricing":
         mgr_args = ["pricing", "--refresh"]
         res = call_local_colab_manager(mgr_args, timeout=25)

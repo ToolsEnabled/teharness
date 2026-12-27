@@ -1362,6 +1362,21 @@ def describe_local_gpu(row: dict) -> str:
     return " · ".join(parts)
 
 
+def _local_runner_module():
+    if __package__:
+        from . import tegpu_local_runner as local_runner
+    else:
+        import tegpu_local_runner as local_runner
+    return local_runner
+
+
+def _local_runner_snapshot_summary() -> dict:
+    try:
+        return _local_runner_module().snapshot_summary()
+    except Exception:
+        return {"running": False, "managed": False, "engine": None, "port": None, "endpoint_url": None, "model": None, "available_engines": []}
+
+
 def _hpcc_snapshot_summary() -> dict:
     try:
         if __package__:
@@ -1405,6 +1420,7 @@ def unified_snapshot() -> dict:
         "schema": 2,
         "roof_label": "ToolsEnabled GPU Rentals",
         "local_gpus": detect_local_gpus(),
+        "local_runner": _local_runner_snapshot_summary(),
         "colab": {"configured": bool(colab_cfg.get("enabled"))},
         "hpcc": _hpcc_snapshot_summary(),
         "rentals": {
@@ -1627,6 +1643,8 @@ def _rental_pins():
 
 
 def main(argv):
+    if argv and argv[0] == "local":
+        return _local_runner_module().main(argv[1:])
     parser = argparse.ArgumentParser(prog="te-instance-manager managed")
     sub = parser.add_subparsers(dest="action", required=True)
     for op in ("list", "status"):
@@ -1676,6 +1694,7 @@ def main(argv):
     ev_cmd.add_argument("--json", action="store_true")
     snap_cmd = sub.add_parser("snapshot", help="Show unified customer GPU and active rentals snapshot")
     snap_cmd.add_argument("--json", action="store_true")
+    sub.add_parser("local", help="Start, inspect, or stop a native local GPU model server: local start|status|stop")
     args = parser.parse_args(argv)
     if args.action == "check":
         if __package__:
