@@ -775,39 +775,29 @@ def _terminate_process(
 
     if _is_windows(platform_name):
         flags = _win_creation_flags(platform_name=platform_name)
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(pid_i), "/T"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=8,
-                creationflags=flags,
-            )
-        except (OSError, subprocess.SubprocessError):
+        def _win_taskkill(force: bool = False) -> None:
+            cmd = ["taskkill", "/PID", str(pid_i), "/T"] + (["/F"] if force else [])
             try:
-                os.kill(pid_i, signal.SIGTERM)
-            except OSError:
-                pass
+                subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                    creationflags=flags,
+                )
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    os.kill(pid_i, signal.SIGTERM)
+                except OSError:
+                    pass
+        _win_taskkill(force=False)
         deadline = time.monotonic() + max(0.2, grace_s)
         while time.monotonic() < deadline:
             if not pid_alive(pid_i, platform_name=platform_name):
                 return True
             time.sleep(0.2)
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(pid_i), "/T", "/F"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=8,
-                creationflags=flags,
-            )
-        except (OSError, subprocess.SubprocessError):
-            try:
-                os.kill(pid_i, signal.SIGTERM)
-            except OSError:
-                pass
+        _win_taskkill(force=True)
         time.sleep(0.25)
         return not pid_alive(pid_i, platform_name=platform_name)
 

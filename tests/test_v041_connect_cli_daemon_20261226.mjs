@@ -59,7 +59,7 @@ function makeTempDir(t, prefix) {
 const FAKE_DEVICE_TOKEN = 'dt_' + 'b'.repeat(48);
 
 function seedGrant(connectDir, { origin = 'https://toolsenabled.ai', name = 'test-box' } = {}) {
-  fs.mkdirSync(connectDir, process.platform === 'win32' ? { recursive: true } : { recursive: true, mode: 0o700 });
+  fs.mkdirSync(connectDir, process.platform !== 'win32' ? { recursive: true, mode: 0o700 } : { recursive: true });
   const id = ensureIdentity({ stateDir: connectDir, name });
   fs.writeFileSync(path.join(connectDir, 'device.json'), JSON.stringify({
     deviceToken: FAKE_DEVICE_TOKEN,
@@ -69,7 +69,7 @@ function seedGrant(connectDir, { origin = 'https://toolsenabled.ai', name = 'tes
     account: 'tester@example.com',
     name,
     claimedAtMs: Date.now(),
-  }, null, 2), process.platform === 'win32' ? undefined : { mode: 0o600 });
+  }, null, 2), process.platform !== 'win32' ? { mode: 0o600 } : undefined);
 }
 
 function makeDummyDaemonScript(dir) {

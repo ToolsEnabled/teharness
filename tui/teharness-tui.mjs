@@ -6443,7 +6443,7 @@ async function fetchTelogins() {
       }
       scheduleRender();
     }
-  } catch {}
+  } catch { /* non-blocking startup update notice failed */ }
 }
 
 let nativeCommandsInflight = null;
@@ -7199,7 +7199,7 @@ function isRemoteHubSession() {
     if (host && host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]' && host !== 'fixture.invalid') {
       return true;
     }
-  } catch {}
+  } catch { /* clipboard/browser helper unavailable */ }
   return false;
 }
 
@@ -7389,7 +7389,7 @@ function showConnectPairing(pairing, { openModal = true, tryOpenBrowser = false 
         try {
           await apiCall('/api/connect', 'POST', { enabled: true, mode: 'managed' });
           await fetchConnectStatus();
-        } catch {}
+        } catch { /* best-effort refresh after toggle */ }
       }
     })();
     scheduleRender();
@@ -25181,7 +25181,7 @@ async function runStartupUpdateCheck() {
       try {
         const pkg = JSON.parse(fs.readFileSync(path.join(path.dirname(__dirname), 'package.json'), 'utf8'));
         currentVersion = String(pkg?.version || '').trim();
-      } catch {}
+      } catch { /* package.json unreadable in isolated env */ }
     }
     if (!currentVersion) return;
     const res = await mod.checkForUpdateCached({

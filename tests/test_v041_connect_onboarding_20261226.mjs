@@ -163,7 +163,7 @@ test("#1 pairing approval auto-enables Connect managed relay, exposes connectHub
   try {
     const origin = await stub.listen();
     process.env.TEHARNESS_CONNECT_STATE_DIR = hubConnectDir;
-    app = createHarnessServer({
+    const makeHub = () => createHarnessServer({
       host: "127.0.0.1",
       port: 0,
       stateDir: hubStateDir,
@@ -172,6 +172,7 @@ test("#1 pairing approval auto-enables Connect managed relay, exposes connectHub
       connectOrigin: origin,
       connectAllowInsecureLoopback: true,
     });
+    app = makeHub();
     const { url } = await app.listen();
     const api = async (route, init) => {
       const r = await fetch(url + route, init);
@@ -231,15 +232,7 @@ test("#1 pairing approval auto-enables Connect managed relay, exposes connectHub
     app = null;
 
     // Restart on the same stateDir + connectStateDir: explicit userDisabled=true must STAY OFF.
-    app = createHarnessServer({
-      host: "127.0.0.1",
-      port: 0,
-      stateDir: hubStateDir,
-      connectConfig: { localName: "Hub" },
-      connectStateDir: hubConnectDir,
-      connectOrigin: origin,
-      connectAllowInsecureLoopback: true,
-    });
+    app = makeHub();
     const restarted = await app.listen();
     await new Promise((r) => setTimeout(r, 250));
     const afterRestart = await (await fetch(restarted.url + "/api/connect/status")).json();
@@ -344,7 +337,7 @@ test("#2 peer-list errors surface via lastPeerError, lastPeerSyncAt, peerCount a
       account: "user@example.com",
       name: "ErrBox",
       claimedAtMs: Date.now(),
-    }), (process.platform === "win32" ? undefined : { mode: 0o600 }));
+    }), (process.platform !== "win32" ? { mode: 0o600 } : undefined));
 
     // Unit-level check on createConnectHost directly.
     const hostEvents = [];
@@ -470,7 +463,7 @@ test("#10 live SSE push broadcasts state automatically when a Connect peer conne
       account: "user@example.com",
       name: "Hub-Linux",
       claimedAtMs: Date.now(),
-    }), (process.platform === "win32" ? undefined : { mode: 0o600 }));
+    }), (process.platform !== "win32" ? { mode: 0o600 } : undefined));
 
     // Wire createHarnessServer with a real createConnectHub backed by our controllable fakeHostFactory,
     // OR test createConnectHub directly + full server SSE via custom connectHub that uses real broadcast wiring.
@@ -552,7 +545,7 @@ test("#10 live SSE push broadcasts state automatically when a Connect peer conne
       account: "user@example.com",
       name: "Hub-Linux",
       claimedAtMs: Date.now(),
-    }), (process.platform === "win32" ? undefined : { mode: 0o600 }));
+    }), (process.platform !== "win32" ? { mode: 0o600 } : undefined));
 
     try {
       app = createHarnessServer({
@@ -647,8 +640,8 @@ test("#10 end-to-end real relay: peer connect and disconnect push live SSE state
     const edgePort = await freePort();
     const controlPort = await freePort();
     const token = crypto.randomBytes(32).toString("hex");
-    fs.writeFileSync(path.join(dir, "authority.pub.pem"), stub.authorityPublicKeyPem, (process.platform === "win32" ? undefined : { mode: 0o600 }));
-    fs.writeFileSync(path.join(dir, "control.token"), token, (process.platform === "win32" ? undefined : { mode: 0o600 }));
+    fs.writeFileSync(path.join(dir, "authority.pub.pem"), stub.authorityPublicKeyPem, (process.platform !== "win32" ? { mode: 0o600 } : undefined));
+    fs.writeFileSync(path.join(dir, "control.token"), token, (process.platform !== "win32" ? { mode: 0o600 } : undefined));
     fs.writeFileSync(path.join(dir, "relay.json"), JSON.stringify({
       accountDbPath,
       leaseStatePath: path.join(dir, "lease-state.db"),
