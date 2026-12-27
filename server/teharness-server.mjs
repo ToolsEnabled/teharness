@@ -2066,8 +2066,43 @@ function createOwnedServer(options, stateDir, owner) {
   }
   // TEHarness Connect: "Connect this computer" pairing and, when this computer is paired AND the Connect
   // switch is on, relay sessions to the account's other computers (server/lib/connect-hub.mjs).
+  let connectPeerRefreshTimer = null;
+  function scheduleConnectPeerResourceRefresh(evt) {
+    if (closing) return;
+    computerResourcesCache = null;
+    broadcast('state');
+    if (!runtimeReady || !connectHub?.host) return;
+    if (evt?.kind === 'peer_sync_error') return;
+    if (connectPeerRefreshTimer) return;
+    connectPeerRefreshTimer = setTimeout(() => {
+      connectPeerRefreshTimer = null;
+      if (closing) return;
+      readAllComputerResources({ force: true }).catch(() => {});
+    }, 150);
+    connectPeerRefreshTimer.unref?.();
+  }
   const connectHub = options.connectHub ?? createConnectHub({
     getConnectConfig: () => teloginsStore.getConnectConfig(),
+    setConnectConfig: (next) => {
+      const mutation = teloginsStore.applyMutation({ action: 'set_connect', ...next }, {
+        localLlmReachable: apiClient.telemetry.localLlmReachable,
+        fast: true,
+      });
+      if (!mutation?.ok) return teloginsStore.getConnectConfig();
+      syncProvidersFromTelogins();
+      saveState();
+      store.appendEvent({
+        type: 'connect_updated',
+        enabled: mutation.result.enabled,
+        mode: mutation.result.mode,
+        autoEnabled: true,
+      });
+      if (!closing) broadcast('state');
+      return mutation.result;
+    },
+    onPeerChange: (evt) => {
+      scheduleConnectPeerResourceRefresh(evt);
+    },
     getHubUrl: () => workerHubUrl,
     // A paired computer of the same account reaches this hub's API through the encrypted relay. The relay
     // bridge presents this hub's operator token on its behalf; the peer itself never receives the token.
@@ -18724,7 +18759,20 @@ function createOwnedServer(options, stateDir, owner) {
       teciApiEnabled: teloginsStore.isTeciApiEnabled(),
       te: teOrch.buildStateTe({ computerId: LOCAL_COMPUTER_ID, apiOn: teloginsStore.isTeciApiEnabled(), installedOverride: localClisMap(telogins) }),
       byoLocal: telogins.byoLocal,
-      connect: telogins.connect,
+      connect: {
+        ...telogins.connect,
+        relay: typeof connectHub?.snapshot === 'function'
+          ? connectHub.snapshot()
+          : {
+              running: Boolean(connectHub?.host),
+              url: connectHub?.host?.self?.relayUrl || null,
+              peerCount: connectHub?.host?.peerCount ?? 0,
+              connectedPeerCount: 0,
+              lastPeerError: connectHub?.host?.lastPeerError ?? null,
+              lastPeerSyncAt: connectHub?.host?.lastPeerSyncAt ?? null,
+              peersRevision: 0,
+            },
+      },
       passkeySharing: passkeySharingManager.getPublicState(),
       fleet: fleetHubBridge.getQuickSummary(),
       computers,
@@ -28394,7 +28442,12 @@ function createOwnedServer(options, stateDir, owner) {
           eventLoop: loopMonitor.snapshot(),
           connect: {
             enabled: Boolean(connectHub?.enabled || connectConfig?.brokerUrl || listOnlineConnectPeersSync().length > 0),
-            onlinePeers: (() => { try { return listOnlineConnectPeersSync().length; } catch { return 0; } })(),
+            onlinePeers: (() => {
+              try {
+                const relayOnline = connectHub?.host?.peers?.().filter((p) => p.state === 'connected').length || 0;
+                return Math.max(listOnlineConnectPeersSync().length, relayOnline);
+              } catch { return 0; }
+            })(),
           },
           telemetry: apiClient.telemetry,
         });
@@ -29144,9 +29197,15 @@ function createOwnedServer(options, stateDir, owner) {
         return sendJson(res, 200, { ok: true, ...result, state: fullSnapshot() });
       }
 
+      if (pathname === '/api/connect/status') {
+        if (!allowsDeviceInventory(req)) return sendJson(res, 403, {error: 'request_refused'});
+        if (req.method !== 'GET') return sendJson(res, 405, {error: 'method_not_allowed'});
+        return sendJson(res, 200, {ok: true, connect: teloginsStore.getConnectConfig(), ...(await connectHub.status())});
+      }
+
       if (req.method === 'GET' && pathname === '/api/connect/this-computer') {
         if (!allowsDeviceInventory(req)) return sendJson(res, 403, {error: 'request_refused'});
-        return sendJson(res, 200, {ok: true, ...(await connectHub.status())});
+        return sendJson(res, 200, {ok: true, connect: teloginsStore.getConnectConfig(), ...(await connectHub.status())});
       }
 
       if (req.method === 'POST' && pathname === '/api/connect/this-computer') {
@@ -36028,6 +36087,7 @@ function createOwnedServer(options, stateDir, owner) {
     clearInterval(resourceTimer);
     clearInterval(remoteProbeTimer);
     clearInterval(modelServerTimer);
+    if (connectPeerRefreshTimer) { clearTimeout(connectPeerRefreshTimer); connectPeerRefreshTimer = null; }
     desktopLeasePublisher.stop();
     for (const timer of restartStaggerTimers.values()) clearTimeout(timer);
     restartStaggerTimers.clear();

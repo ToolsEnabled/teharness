@@ -640,9 +640,20 @@ function decodeJsonBody(reply) {
  * Keeps one relay session per connection this computer is in, and lets the caller ask peers.
  * peers() never invents state: a connection is 'connected' only after the sealed handshake completed.
  */
+function formatPeerListError(err) {
+  const code = typeof err?.code === 'string' && err.code.trim() ? err.code.trim() : '';
+  const msg = typeof err?.message === 'string' && err.message.trim() ? err.message.trim() : '';
+  const scrub = (s) => s
+    .replace(/\b(?:dt|pt)_[A-Za-z0-9_-]+\b/g, '[redacted]')
+    .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+    .slice(0, 200);
+  if (code && msg && msg !== code && !msg.includes(code)) return scrub(`${code}: ${msg}`);
+  return scrub(msg || code || 'PEER_LIST_FAILED');
+}
+
 export function createConnectHost({ stateDir = connectStateDir(), accountOrigin, relayUrl, bridge,
   fetchImpl = globalThis.fetch, WebSocketImpl = globalThis.WebSocket, allowInsecureLoopback = false,
-  log = () => {}, shellOptions = {}, refreshPeersMs = 60_000, minBackoffMs = 2_000, maxBackoffMs = 60_000 } = {}) {
+  log = () => {}, onPeerChange = null, shellOptions = {}, refreshPeersMs = 60_000, minBackoffMs = 2_000, maxBackoffMs = 60_000 } = {}) {
   if (typeof WebSocketImpl !== 'function') fail('CONNECT_NODE_TOO_OLD', 'Connect needs Node 22 or newer (built-in WebSocket).');
   const grant = readGrant({ stateDir });
   if (!grant) fail('CONNECT_NOT_PAIRED', 'This computer is not connected yet. Run `teharness connect` first.');
@@ -660,6 +671,33 @@ export function createConnectHost({ stateDir = connectStateDir(), accountOrigin,
   const sessions = new Map(); // relayPairId -> {state, handle, peerDeviceId, lastError, backoffMs, timer}
   let stopped = false;
   let refreshTimer = null;
+  let lastPeerError = null;
+  let lastPeerSyncAt = null;
+
+  function peerStatus() {
+    let connectedPeerCount = 0;
+    for (const entry of sessions.values()) {
+      if (entry.state === 'connected') connectedPeerCount += 1;
+    }
+    return {
+      lastPeerError,
+      lastPeerSyncAt,
+      peerCount: sessions.size,
+      connectedPeerCount,
+    };
+  }
+
+  function emitPeerChange(kind, extra = {}) {
+    if (typeof onPeerChange !== 'function') return;
+    try {
+      onPeerChange({
+        kind,
+        ...extra,
+        ...peerStatus(),
+        peers: peers(),
+      });
+    } catch {}
+  }
 
   async function listIntroductions() {
     try { return await introduction.fetchPeers({ pairId: credential.pairId }); }
@@ -685,6 +723,12 @@ export function createConnectHost({ stateDir = connectStateDir(), accountOrigin,
         entry.lastError = null;
         entry.backoffMs = minBackoffMs;
         log(`connected ${relayPairId} as ${handle.role}`);
+        emitPeerChange('peer_connected', {
+          relayPairId,
+          peerDeviceId: entry.peerDeviceId,
+          state: entry.state,
+          role: entry.role,
+        });
       } catch (err) {
         if (err.code !== 'RELAY_SHELL_HANDSHAKE_TIMEOUT') throw err;
         entry.state = 'waiting'; // admitted; the other computer has not answered yet. Keep the socket.
@@ -702,13 +746,30 @@ export function createConnectHost({ stateDir = connectStateDir(), accountOrigin,
       scheduleRefresh();
       await handle.closed;
       clearTimeout(refresh);
-      if (entry.state === 'connected' || entry.state === 'solo') entry.backoffMs = minBackoffMs;
+      const prevState = entry.state;
+      if (prevState === 'connected' || prevState === 'solo') entry.backoffMs = minBackoffMs;
       entry.state = 'offline';
+      if (prevState === 'connected' || prevState === 'solo') {
+        emitPeerChange('peer_disconnected', {
+          relayPairId,
+          peerDeviceId: entry.peerDeviceId,
+          state: entry.state,
+        });
+      }
     } catch (err) {
+      const prevState = entry.state;
       entry.state = 'offline';
       entry.lastError = err.code || 'CONNECT_SESSION_FAILED';
       log(`session ${relayPairId} failed: ${entry.lastError}`);
       try { handle?.close(); } catch {}
+      if (prevState === 'connected' || prevState === 'solo') {
+        emitPeerChange('peer_disconnected', {
+          relayPairId,
+          peerDeviceId: entry.peerDeviceId,
+          state: entry.state,
+          error: entry.lastError,
+        });
+      }
     }
     entry.handle = null;
     if (stopped || !sessions.has(relayPairId)) return;
@@ -720,14 +781,28 @@ export function createConnectHost({ stateDir = connectStateDir(), accountOrigin,
 
   async function refreshPeers() {
     let intros;
-    try { intros = await listIntroductions(); }
-    catch (err) { log(`peer list failed: ${err.code || err.message}`); return; }
+    try {
+      intros = await listIntroductions();
+    } catch (err) {
+      const formatted = formatPeerListError(err);
+      const changed = lastPeerError !== formatted;
+      lastPeerError = formatted;
+      log(`peer list failed: ${err.code || err.message}`);
+      if (changed) emitPeerChange('peer_sync_error', { error: lastPeerError });
+      return;
+    }
+    const hadError = lastPeerError !== null;
+    lastPeerError = null;
+    lastPeerSyncAt = new Date().toISOString();
     const seen = new Set();
+    const added = [];
+    const removed = [];
     for (const intro of intros) {
       seen.add(intro.relayPairId);
       if (!sessions.has(intro.relayPairId)) {
         sessions.set(intro.relayPairId, { state: 'connecting', handle: null, peerDeviceId: intro.peerDeviceId,
           lastError: null, backoffMs: minBackoffMs, timer: null, role: null });
+        added.push(intro.relayPairId);
         runSession(intro.relayPairId);
       }
     }
@@ -736,6 +811,11 @@ export function createConnectHost({ stateDir = connectStateDir(), accountOrigin,
       sessions.delete(relayPairId); // removed on the account: stop dialing it
       clearTimeout(entry.timer);
       try { entry.handle?.close(); } catch {}
+      removed.push(relayPairId);
+    }
+    if (added.length || removed.length || hadError) {
+      const kind = added.length ? 'peer_added' : (removed.length ? 'peer_removed' : 'peer_sync_recovered');
+      emitPeerChange(kind, { added, removed });
     }
   }
 
@@ -749,6 +829,7 @@ export function createConnectHost({ stateDir = connectStateDir(), accountOrigin,
   async function stop() {
     stopped = true;
     clearInterval(refreshTimer);
+    const hadPeers = sessions.size > 0;
     const closing = [];
     for (const entry of sessions.values()) {
       clearTimeout(entry.timer);
@@ -756,6 +837,7 @@ export function createConnectHost({ stateDir = connectStateDir(), accountOrigin,
     }
     await Promise.race([Promise.all(closing), new Promise(r => setTimeout(r, 3_000).unref?.())]);
     sessions.clear();
+    if (hadPeers) emitPeerChange('stopped', {});
   }
 
   function peers() {
@@ -796,7 +878,10 @@ export function createConnectHost({ stateDir = connectStateDir(), accountOrigin,
     return { status: reply.status, value: decodeJsonBody(reply) };
   }
 
-  return Object.freeze({ start, stop, peers, request, probe, exec, refreshPeers,
+  return Object.freeze({ start, stop, peers, request, probe, exec, refreshPeers, peerStatus,
+    get lastPeerError() { return lastPeerError; },
+    get lastPeerSyncAt() { return lastPeerSyncAt; },
+    get peerCount() { return sessions.size; },
     self: Object.freeze({ pairId: credential.pairId, deviceId: credential.deviceId, name: credential.name,
       accountOrigin, relayUrl }) });
 }

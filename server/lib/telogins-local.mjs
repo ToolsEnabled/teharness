@@ -787,6 +787,7 @@ function defaultStoreData(apiUrl, detected) {
     },
     connect: {
       enabled: false,
+      userDisabled: false,
       mode: 'self-hosted',
       relayUrl: '',
       updatedAt: null,
@@ -878,6 +879,7 @@ function normalizeLoadedStore(raw, fallbackApiUrl, detected) {
   const relayUrl = isValidHttpUrl(rawConnect.relayUrl) ? rawConnect.relayUrl.trim() : '';
   const connect = {
     enabled: Boolean(rawConnect.enabled),
+    userDisabled: rawConnect.userDisabled === true,
     mode: rawConnect.mode === 'managed' ? 'managed' : 'self-hosted',
     relayUrl,
     updatedAt: typeof rawConnect.updatedAt === 'string' ? rawConnect.updatedAt : null,
@@ -1207,11 +1209,12 @@ export function createLocalTeloginsStore({
   function getConnectConfig() {
     return {
       enabled: Boolean(store.connect?.enabled),
+      userDisabled: store.connect?.userDisabled === true,
       mode: store.connect?.mode === 'managed' ? 'managed' : 'self-hosted',
       relayUrl: store.connect?.relayUrl || '',
-      maxConnections: 6,
-      monthlyPriceUsd: 8,
-      planLabel: 'TEHarness Connect ($8/mo, up to 6 managed connections · self-hosted relay free)',
+      maxConnections: 10,
+      monthlyPriceUsd: 0,
+      planLabel: 'TEHarness Connect (Free up to 10 devices · self-hosted relay free)',
       updatedAt: store.connect?.updatedAt || null,
     };
   }
@@ -1966,10 +1969,8 @@ export function createLocalTeloginsStore({
 
     if (action === 'set_connect' || action === 'set-connect') {
       if (!store.connect || typeof store.connect !== 'object') {
-        store.connect = { enabled: false, mode: 'self-hosted', relayUrl: '', updatedAt: null };
+        store.connect = { enabled: false, userDisabled: false, mode: 'self-hosted', relayUrl: '', updatedAt: null };
       }
-      if (typeof body.enabled === 'boolean') store.connect.enabled = body.enabled;
-      if (body.mode === 'managed' || body.mode === 'self-hosted') store.connect.mode = body.mode;
       if (typeof body.relayUrl === 'string') {
         const trimmed = body.relayUrl.trim();
         if (!trimmed) {
@@ -1979,6 +1980,22 @@ export function createLocalTeloginsStore({
         } else {
           store.connect.relayUrl = trimmed;
         }
+      }
+      if (body.mode === 'managed' || body.mode === 'self-hosted') {
+        store.connect.mode = body.mode;
+      }
+      if (typeof body.enabled === 'boolean') {
+        store.connect.enabled = body.enabled;
+        if (typeof body.userDisabled === 'boolean') {
+          store.connect.userDisabled = body.userDisabled;
+        } else {
+          store.connect.userDisabled = body.enabled === false;
+        }
+        if (body.enabled === true && body.mode === undefined && store.connect.mode !== 'managed' && !store.connect.relayUrl) {
+          store.connect.mode = 'managed';
+        }
+      } else if (typeof body.userDisabled === 'boolean') {
+        store.connect.userDisabled = body.userDisabled;
       }
       store.connect.updatedAt = nowIso();
       return {
