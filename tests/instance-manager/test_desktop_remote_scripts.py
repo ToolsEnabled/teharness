@@ -157,5 +157,42 @@ class TestDesktopRemoteScripts(unittest.TestCase):
         self.assertTrue(any("custom-proxy.service" in c for c in seen_cmds))
 
 
+
+    def test_05_stop_remote_script_fallback_without_backend_port_and_custom_remote_root(self):
+        mod = _load_im_picker_with_env({"TEGPU_LOCAL_GPUS_CONFIG": "/nonexistent/overlay.json"})
+        with tempfile.TemporaryDirectory() as td:
+            seen_urls = []
+            def fake_urlopen(url, timeout=2.0):
+                seen_urls.append(str(url))
+                raise OSError("down")
+            def fake_run(cmd, **kw):
+                r = mock.Mock()
+                r.returncode = 0
+                r.stdout = "inactive\n"
+                return r
+            cfg_b64 = base64.b64encode(json.dumps({
+                "port": 18250,
+                "remote_root": td,
+            }).encode("utf-8")).decode("ascii")
+            out = io.StringIO()
+            old_bp = os.environ.pop("TEGPU_LOCAL_BACKEND_PORT", None)
+            try:
+                with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+                     mock.patch("socket.create_connection", side_effect=OSError("closed")), \
+                     mock.patch("subprocess.run", side_effect=fake_run), \
+                     mock.patch.object(sys, "stdout", out):
+                    exec(
+                        compile(mod._DESKTOP_STOP_REMOTE_PY, "<stop-fallback>", "exec"),
+                        {"__name__": "__main__", "_STOP_CFG_B64": cfg_b64},
+                    )
+            finally:
+                if old_bp is not None:
+                    os.environ["TEGPU_LOCAL_BACKEND_PORT"] = old_bp
+            payload = json.loads(out.getvalue().strip().splitlines()[-1])
+            self.assertTrue(payload["ok"])
+            self.assertTrue(any("18249" in u for u in seen_urls))
+            self.assertIn("_cfg.get(\"remote_root\")", mod._DESKTOP_STOP_REMOTE_PY)
+
+
 if __name__ == "__main__":
     unittest.main()

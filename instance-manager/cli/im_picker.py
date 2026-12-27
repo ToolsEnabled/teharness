@@ -5844,7 +5844,7 @@ except Exception:
 respect_leases = bool(_cfg.get("respect_leases", False))
 exclude_owner = str(_cfg.get("exclude_owner") or "").strip()
 DESKTOP_PORT = int(_cfg.get("port") or os.environ.get("TEGPU_LOCAL_PORT") or 19100)
-BACKEND_PORT = int(_cfg.get("backend_port") or os.environ.get("TEGPU_LOCAL_BACKEND_PORT") or BACKEND_PORT)
+BACKEND_PORT = int(_cfg.get("backend_port") or os.environ.get("TEGPU_LOCAL_BACKEND_PORT") or (DESKTOP_PORT - 1))
 BACKEND_UNIT = str(_cfg.get("backend_unit") or "te-local-backend.service")
 PROXY_UNIT = str(_cfg.get("proxy_unit") or "te-local-proxy.service")
 
@@ -5938,7 +5938,7 @@ if _health_ok(BACKEND_PORT):
 # Keep the active model's clean file pages in reclaimable Linux page cache (MemAvailable) so warm re-open
 # wakes in ~3s instead of 76s SATA reads, while evicting all OTHER inactive .gguf quantizations (strictly 1 weight set).
 keep_inodes = set()
-_stop_root = Path.home() / ".local/share/te-instance-manager/local-server"
+_stop_root = Path(str(_cfg.get("remote_root") or (Path.home() / ".local/share/te-instance-manager/local-server")))
 benv = _stop_root / "service/backend.env"
 if benv.is_file():
     for ln in benv.read_text(encoding="utf-8", errors="ignore").splitlines():
