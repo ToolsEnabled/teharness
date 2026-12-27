@@ -178,7 +178,7 @@ import {
   normalizeTeOrchModelPolicy,
   validateTeOrchModelPolicy,
 } from './lib/te-orch/index.mjs';
-import { createTeOrchExternalAdapter } from './lib/te-orch/external-adapter.mjs';
+import { createTeOrchExternalAdapter, isGpuLocalTeOrchLead } from './lib/te-orch/external-adapter.mjs';
 import { attachLocalFolder, scopedWorkspace, workspaceFolderAllowed, folderName, membership, migrateWorkspaces, newWorkspaceId } from './lib/workspaces.mjs';
 import { allowsDeviceInventory, getConnectedComputers, measureLocalCpuBusyPercent, probeConnectedComputerResources, sanitizeSeatKey } from './lib/connected-computers.mjs';
 import { createConnectHub } from './lib/connect-hub.mjs';
@@ -19654,7 +19654,8 @@ function createOwnedServer(options, stateDir, owner) {
     };
   }
 
-  function leadWorkerCapability(lead, run, mode, localCli, cwd, privateWebsite = false, needsInstanceTools = false) {
+  function leadWorkerCapability(lead, run, mode, localCli, cwd, privateWebsite = false, needsInstanceTools = false, teOrchPool = false) {
+    // Step 1: Resolve workspace isolation, MicroVM/GPU-local policy, and MCP catalog capability.
     run.workerRunToken = null;
     const wsForLead = state.workspaces?.find((w) => w.id === lead.workspaceId) || null;
     const isMicroVmLead = isMicroVmWorkspace(wsForLead);
@@ -19716,6 +19717,7 @@ function createOwnedServer(options, stateDir, owner) {
     const fxSignal = isMicroVmLead
       ? Object.freeze({ ...baseFxSignal, fleetEnabled: false, isContractFirstTier: false })
       : baseFxSignal;
+    const isGpuLocalPool = Boolean(teOrchPool) && isGpuLocalTeOrchLead(lead);
     const disableSubagents = leadParallelism === 'off';
     const knowledgeScope = resolveLeadKnowledgeScope(lead);
     const isolatedKnowledge = Boolean(knowledgeScope?.isolated);
@@ -19762,6 +19764,8 @@ function createOwnedServer(options, stateDir, owner) {
       }
       if (isMicroVmLead) {
         mcpEnv.TEHARNESS_EXCLUDED_MCPS = mergeExcludedMcps(process.env.TEHARNESS_EXCLUDED_MCPS, ['fleet', 'workstations']);
+      } else if (isGpuLocalPool) {
+        mcpEnv.TEHARNESS_EXCLUDED_MCPS = mergeExcludedMcps(process.env.TEHARNESS_EXCLUDED_MCPS, ['fleet']);
       }
       leadPortalFence = buildWorkspacePortalFence({
         wsObj,
@@ -19820,7 +19824,7 @@ function createOwnedServer(options, stateDir, owner) {
             offloadHubUrl: !isTwinLead && !isMicroVmLead && !privateWebsite ? workerHubUrl : null,
             offloadToken: !isTwinLead && !isMicroVmLead && !privateWebsite && workerHubUrl ? operatorGate.offloadTokenFor(lead.id) : null,
             activationPreset,
-            fleetEnabled: isMicroVmLead ? false : Boolean(fxSignal.fleetEnabled && isContractFirstTier),
+            fleetEnabled: (isMicroVmLead || isGpuLocalPool) ? false : Boolean((fxSignal.fleetEnabled && isContractFirstTier) || teOrchPool),
             microVmPortalSocket: vmSock,
             microVmContained: isMicroVmLead,
             computerCardCapability: leadComputerCardCap,
@@ -19974,7 +19978,7 @@ function createOwnedServer(options, stateDir, owner) {
       widthMode: fxSignal.widthMode,
       computerCount,
       hooksActive: Boolean(hooks),
-      fleetMcpEnabled: Boolean(!isMicroVmLead && fleetHubBridge.enabled && isContractFirstTier),
+      fleetMcpEnabled: Boolean(!isMicroVmLead && !isGpuLocalPool && fleetHubBridge.enabled && isContractFirstTier),
       activationPreset,
       teciApiEnabled: fxSignal.teciApiEnabled,
       teciNodes: fxSignal.teciNodes,
@@ -19998,7 +20002,7 @@ function createOwnedServer(options, stateDir, owner) {
         TEHARNESS_ACTIVATION_PRESET: String(activationPreset || 'auto'),
         ...(fleetContextFile ? { TEHARNESS_FLEET_CONTEXT_FILE: fleetContextFile } : {}),
       },
-      promptSuffix: (!isMicroVmLead && fleetHubBridge.enabled && isContractFirstTier
+      promptSuffix: (!isMicroVmLead && !isGpuLocalPool && fleetHubBridge.enabled && isContractFirstTier
         ? `\n\n${workflowText}`
         : ('\n\nTo delegate distinct Work tasks, run '
           + `${workerStartHint}. `
@@ -22184,7 +22188,7 @@ function createOwnedServer(options, stateDir, owner) {
               }
             }
             const delegation = toolsEnabled
-              ? leadWorkerCapability(lead, runRecord, mode, isLocalLead, cwd, Boolean(turn.opts.localWebsiteTask), gpuLead)
+              ? leadWorkerCapability(lead, runRecord, mode, isLocalLead, cwd, Boolean(turn.opts.localWebsiteTask), gpuLead, Boolean(lead.te?.kind === TE_ORCH_CHOICE_ID && teOrchExternalAdapter.enabled))
               : {};
             const historyMessages = buildLeadApiHistory(lead, new Set([userId, assistantMsg.id]), {
               stopAtHandoff: effectivePrompt.includes('[Context handoff'),
@@ -22508,7 +22512,10 @@ function createOwnedServer(options, stateDir, owner) {
                 compactThresholdChars: Math.max(32_000, Number(activeInst.compactThresholdChars) || computeCompactThresholdChars(activeInst.ctx || 65536)),
                 contextTokens: Number(activeInst.perInstanceCtx) || 0,
               } : {}),
-              mcpConfigFile: overrides?.mcpConfigFile ?? apiMcpConfigFile, tesolo,
+              mcpConfigFile: (overrides && Object.prototype.hasOwnProperty.call(overrides, 'mcpConfigFile')) ? overrides.mcpConfigFile : apiMcpConfigFile,
+              disableMcp: overrides?.disableMcp === true || (overrides && Object.prototype.hasOwnProperty.call(overrides, 'mcpConfigFile') && overrides.mcpConfigFile === false),
+              excludeMcpServers: overrides?.excludeMcpServers ?? null,
+              tesolo,
               toolHooks: savedToolHooks(lead, 'custom'),
               ...(effectiveAllowedToolIds !== null ? { allowedToolIds: effectiveAllowedToolIds } : {}),
               toolsDisabledByUser: !effectiveToolsEnabled && activeInst.tools !== false,
@@ -22583,18 +22590,22 @@ function createOwnedServer(options, stateDir, owner) {
                     { provider: 'local', model: effectiveModelId, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
                   ]),
                   executePoolLead: async ({ poolLead, prompt: leadPrompt, historyMessages: leadHistory, sessionKey, signal: leadSignal }) => {
-                    // Surgically refresh ONLY mcpServers.fleet.args[0] so Fleet MCP matches the live serving hub runtime without stripping any connectors.
-                    if (apiMcpConfigFile) {
-                      try { fleetHubBridge?.refreshCatalogFleetEntry?.(apiMcpConfigFile); } catch {}
+                    const isGpuLocalPool = isGpuLocalTeOrchLead(lead);
+                    // Preserve host Knowledge/TEVault MCP servers; for local GPU TE Orch pools, exclude only Fleet MCP.
+                    if (apiMcpConfigFile && !isGpuLocalPool) {
+                      try { fleetHubBridge?.refreshCatalogFleetEntry?.(apiMcpConfigFile); } catch { /* best-effort fleet catalog refresh */ }
                     }
                     const r = await runCustomApiTurn(null, {
                       model: effectiveModelId || poolLead.model,
                       effort: poolLead.effort || effort || lead.effort || null,
                       prompt: leadPrompt,
                       historyMessages: leadHistory,
+                      maxSteps: 160,
+                      softBudgetSec: Math.max(120, Math.round((Number(options.turnTimeoutSec || process.env.TEHARNESS_TURN_TIMEOUT_SEC || 1800) || 1800) * 0.85)),
                       sessionKey,
                       signal: leadSignal || null,
                       mcpConfigFile: apiMcpConfigFile,
+                      excludeMcpServers: isGpuLocalPool ? ['fleet'] : null,
                       onDelta: () => {},
                       onThinking: () => {},
                     });

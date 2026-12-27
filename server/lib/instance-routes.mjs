@@ -72,6 +72,21 @@ import {
 } from './model-instances.mjs';
 import { UNKNOWN_MODEL } from './model-server.mjs';
 
+export function parseAttachSubagents(raw) {
+  let n;
+  if (typeof raw === 'number') {
+    n = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) return null;
+    n = Number(trimmed);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(16, Math.round(n)));
+}
+
 export function createInstanceRoutes({
   getState, stateDir, activeRuns, changingBindings,
   sendJson, readJsonBody, nowIso, saveState, fullSnapshot, publicLead, broadcast,
@@ -1683,7 +1698,8 @@ export function createInstanceRoutes({
       const instSlots = Math.max(1, Number(slotInfo.instanceSlots || lockedCfg?.instance_slots || lockedPreset?.instanceSlots || 1));
       const ctx = Number(slotInfo.ctx || lockedCfg?.ctx || lockedPreset?.config?.ctx || (chosenSlot === 0 ? 98304 : 262144));
       const perInstanceCtx = Number(slotInfo.perInstanceCtx || lockedCfg?.per_instance_ctx || lockedPreset?.config?.perInstanceCtx || Math.floor(ctx / instSlots));
-      const subagents = Number(lockedCfg?.subagents ?? lockedPreset?.config?.subagents ?? (chosenSlot === 0 ? 2 : 4));
+      const reqSubagents = parseAttachSubagents(body?.subagents);
+      const subagents = reqSubagents ?? Number(lockedCfg?.subagents ?? lockedPreset?.config?.subagents ?? (chosenSlot === 0 ? 2 : 4));
       const depth = String(lockedCfg?.depth ?? lockedPreset?.config?.depth ?? '1');
       const quant = slotInfo.quant || lockedCfg?.quant || lockedPreset?.config?.quant || null;
 

@@ -2822,6 +2822,17 @@ async function runBoundedConcurrent(items, limit, worker) {
   return results;
 }
 
+export function computeScaledChildSoftBudgetSec(effectiveSoftBudgetMs = 0, requestedSec = null) {
+  const scaledDefault = Number(effectiveSoftBudgetMs) > 0
+    ? Math.min(MAX_SUBAGENT_SOFT_BUDGET_SEC, Math.max(DEFAULT_SUBAGENT_SOFT_BUDGET_SEC, Math.round((Number(effectiveSoftBudgetMs) / 1000) * 0.35)))
+    : DEFAULT_SUBAGENT_SOFT_BUDGET_SEC;
+  const parsedReq = (requestedSec === null || requestedSec === undefined || requestedSec === '' || typeof requestedSec === 'boolean')
+    ? NaN
+    : Number(requestedSec);
+  const rawSec = Number.isFinite(parsedReq) && parsedReq > 0 ? parsedReq : scaledDefault;
+  return Math.max(60, Math.min(MAX_SUBAGENT_SOFT_BUDGET_SEC, Math.round(rawSec)));
+}
+
 export async function runTesoloTurn({
   protocol = 'openai',
   baseUrl,
@@ -2842,6 +2853,8 @@ export async function runTesoloTurn({
   compactThresholdChars = DEFAULT_COMPACT_THRESHOLD_CHARS,
   contextTokens = 0,
   mcpConfigFile = null,
+  disableMcp = false,
+  excludeMcpServers = null,
   tesolo = null,
   allowedToolIds = null,
   toolsDisabledByUser = false,
@@ -2914,9 +2927,10 @@ export async function runTesoloTurn({
     Object.assign(childEnv, delegationEnv);
   }
 
-  const ownedMcpClient = !mcpClientImpl;
-  const mcpClient = !toolsEnabled ? null : mcpClientImpl || createMcpToolClient({
-    mcpConfigFile, tesolo,
+  const mcpDisabled = Boolean(disableMcp) || mcpConfigFile === false;
+  const ownedMcpClient = !mcpClientImpl && !mcpDisabled;
+  const mcpClient = (!toolsEnabled || mcpDisabled) ? null : mcpClientImpl || createMcpToolClient({
+    mcpConfigFile, excludeServers: excludeMcpServers, tesolo,
     env: baseEnv,
     cwd: resolvedCwd,
     spawnImpl: spawnImpl || spawn,
@@ -3227,10 +3241,7 @@ export async function runTesoloTurn({
           1,
           Math.min(MAX_SUBAGENT_STEPS, Math.round(Number(parsedArgs?.max_steps) || DEFAULT_SUBAGENT_MAX_STEPS)),
         );
-        const requestedChildSoftSec = Math.max(
-          60,
-          Math.min(MAX_SUBAGENT_SOFT_BUDGET_SEC, Math.round(Number(parsedArgs?.time_budget_sec) || DEFAULT_SUBAGENT_SOFT_BUDGET_SEC)),
-        );
+        const requestedChildSoftSec = computeScaledChildSoftBudgetSec(effectiveSoftBudgetMs, parsedArgs?.time_budget_sec);
         let childSoftBudgetMs = requestedChildSoftSec * 1000;
         let childHardCapMs = childSoftBudgetMs + 120_000;
         if (effectiveSoftBudgetMs > 0) {
@@ -3252,8 +3263,8 @@ export async function runTesoloTurn({
         const childPromptAuthSession = (promptAuthRegistered && isLoopbackBaseUrl(url))
           ? createPromptAuthSession({ persistRegistry: false })
           : null;
-        const childSystemPrompt = `You are a focused parallel subagent ("${subName}") launched by the parent agent. Your assigned subtask was delegated by the parent agent rather than typed directly by the owner; complete only that bounded subtask using available tools and return a concise, verified report with exact file paths, measured metrics, and findings. Keep code/scripts concise and modular (~120-240 lines per file; avoid bloated 800-line monoliths that waste generation time) so you write to disk early, execute immediately to produce the actual output artifact(s), test and verify them with real commands/scorers before finishing, and iterate if tests fail or metrics can be improved within your step budget. Never finish with only abstract notes or unexecuted builder scripts when concrete output artifacts were requested. Do not expand scope or attempt to spawn further subagents.`;
-        const childMaxTokens = Number(maxTokens) > 0 ? Math.min(Number(maxTokens), 6144) : 6144;
+        const childSystemPrompt = `You are a focused parallel subagent ("${subName}") launched by the parent agent. Your assigned subtask was delegated by the parent agent rather than typed directly by the owner; complete only that bounded subtask using available tools and return a concise, verified report with exact file paths, measured metrics, and findings. Keep EVERY file or generator script concise and modular (~100-180 lines per file; NEVER write a 500-line single-file monolith that truncates or burns your turn) so your very first write_file call succeeds cleanly on Step 1-2, execute immediately to produce the actual output artifact(s), test and verify them with real commands/scorers before finishing, and iterate if tests fail or metrics can be improved within your step budget. Never finish with only abstract notes or unexecuted builder scripts when concrete output artifacts were requested. Do not expand scope or attempt to spawn further subagents.`;
+        const childMaxTokens = Number(maxTokens) > 0 ? Math.min(Number(maxTokens), 12288) : 12288;
         const childRes = await runTesoloTurn({
           protocol: proto,
           baseUrl,
@@ -3282,6 +3293,8 @@ export async function runTesoloTurn({
           onActivity,
           fetchImpl,
           mcpClientImpl: mcpClient,
+          disableMcp: mcpDisabled,
+          excludeMcpServers,
           spawnImpl,
           preferPureNodeGrep,
           priority: 'fleet',

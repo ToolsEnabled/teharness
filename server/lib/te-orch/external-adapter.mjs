@@ -144,6 +144,10 @@ export function readExternalPoolSnapshot(poolRoot, conversationId) {
   };
 }
 
+export function isGpuLocalTeOrchLead(lead) {
+  return Boolean(lead?.te?.gpu && lead?.te?.modelPolicy === 'local');
+}
+
 export function createTeOrchExternalAdapter({
   stateDir,
   adapterDir = null,
@@ -240,7 +244,7 @@ export function createTeOrchExternalAdapter({
     const routerNotes = path.join(notesDir, 'router.md');
     const productNotes = path.join(notesDir, 'product.md');
     const gpuProductNotes = path.join(notesDir, 'product-gpu.md');
-    const isGpuLocal = Boolean(lead?.te?.gpu && lead?.te?.modelPolicy === 'local');
+    const isGpuLocal = isGpuLocalTeOrchLead(lead);
     if (!fs.existsSync(routerNotes)) {
       fs.writeFileSync(routerNotes, '# Router\nHandles status queries, routing, and fast responses.\n', { mode: 0o600 });
     }
@@ -250,16 +254,16 @@ export function createTeOrchExternalAdapter({
     if (isGpuLocal) {
       const gpuPlaybook = [
         '# Product (TE Orch Multi-Slot GPU Execution)',
-        'You own end-to-end delivery in this workspace with direct file/shell tools AND parallel GPU workers via `spawn_subagent`.',
+        'You own end-to-end delivery in this workspace using direct workspace tools (`read_file`, `write_file`, `edit_file`, `run_command`) AND parallel GPU workers via `spawn_subagent`. Do NOT look for or call external Fleet MCP contract tools.',
         'Follow a disciplined, time-aware 4-step execution loop on every substantive job:',
-        '1. Phase 1 — Shared Baseline ONCE (<=90s): Read workspace specs, input files, and any scorer/tests yourself FIRST, and run ONE quick foreground baseline script to measure all target metrics/thresholds/facts. Save that concise summary to `/tmp/teorch-scratch/baseline_facts.txt` (or embed the exact numbers in every subagent task prompt) so parallel workers do NOT waste time repeating baseline inspection.',
+        '1. Phase 1 — Shared Baseline ONCE (1-2 steps): Batch your initial inspection (`list_dir` + ONE direct foreground Python/shell baseline command) to measure all target metrics/thresholds/facts immediately. Save a concise verified facts summary to `/tmp/teorch-scratch/baseline_facts.txt` (or embed the exact numbers in every subagent prompt) so parallel workers do NOT repeat baseline inspection.',
         '   - Execution rule: NEVER run background `&` processes with `sleep`-polling bash loops (they waste time and trigger loop guards). Always run fast direct foreground Python/shell commands.',
-        '2. Phase 2 — Bounded Parallel Wave 1 (`spawn_subagent`): Emit 3-4 independent `spawn_subagent` calls IN THE SAME ASSISTANT TURN (`max_steps: 24, time_budget_sec: 220` each):',
+        '2. Phase 2 — Bounded Parallel Wave 1 (`spawn_subagent`): Emit 3-4 independent `spawn_subagent` calls IN THE SAME ASSISTANT TURN (`max_steps: 24`, omitting `time_budget_sec` so the runtime scales it to the active job budget):',
         '   - For algorithmic/optimization/craft tasks: pass the exact Phase 1 baseline facts to each subagent and assign each a distinct algorithmic strategy writing ONLY under `/tmp/teorch-scratch/<name>/`. Each subagent MUST write a working standalone candidate early, iterate fast in direct Python (not slow multi-minute subprocess loops) to minimize cost while beating every constraint with tight margins, and return its exact file path and per-case numeric scorecard.',
-        '   - For multi-deliverable, data-analysis, or web-app tasks: save one verified shared facts/schema JSON from the raw inputs FIRST, then split independent deliverables/modules across parallel subagents writing the exact requested workspace filenames directly. Keep every generator script or code file concise and modular (~120-240 lines, never monolithic 800-line single-shot scripts) so each subagent writes, executes, and verifies its real output file on disk well within its budget.',
+        '   - For multi-deliverable, data-analysis, or web-app tasks: save one verified shared facts/schema JSON from the raw inputs FIRST, then split independent deliverables/modules across parallel subagents writing the exact requested workspace filenames directly. Keep EVERY code file or generator script concise and modular (~100-180 lines per file; for web apps split into separate `index.html`, `styles.css`, `calc.js`, `app.js`, and tests — NEVER pack an entire app into one giant 600-line single-file HTML monolith that risks output truncation!) so every subagent writes, executes, and verifies its real output file on disk well within its step budget.',
         '3. Phase 3 — PROMOTE FIRST & Constraint-Slack Hillclimb Wave 2:',
         '   - IMMEDIATELY after Wave 1 returns, copy/write the best passing candidate into the EXACT requested final workspace deliverable file(s) and run the official verification check/scorer ONCE in foreground so a verified passing delivery is ALWAYS secured on disk by mid-job.',
-        '   - Inspect the exact per-case/per-metric gap table from that verified workspace deliverable (where cost/length/score is still high, where constraints have large unused slack that can be tightened/pruned, or where visual/UX/formula checks show flaws). Launch ONE focused parallel Wave 2 (`2-4` subagents, `max_steps: 20, time_budget_sec: 190`) starting from that verified file to push quality much higher. Overwrite the workspace deliverable ONLY when a Wave 2 upgrade strictly improves verified end-to-end checks.',
+        '   - Inspect the exact per-case/per-metric gap table from that verified workspace deliverable (where cost/length/score is still high, where constraints have large unused slack that can be tightened/pruned, or where visual/UX/formula checks show flaws). Launch ONE focused parallel Wave 2 (`2-4` subagents, `max_steps: 20`) starting from that verified file to push quality much higher. Overwrite the workspace deliverable ONLY when a Wave 2 upgrade strictly improves verified end-to-end checks.',
         '4. Phase 4 — Final Verification Gate & Clean Delivery:',
         '   - Run the official end-to-end verification checks fresh on the final workspace files (repeatability/determinism, zero forbidden reads/network calls, raw-data numerical accuracy, rendered visual/layout quality, no stray scratch files in the workspace) and report exact measured outputs concisely.',
       ].join('\n') + '\n';

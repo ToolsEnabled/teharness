@@ -227,6 +227,7 @@ export function fleetConnectionName(actor, configFile) {
 
 export function createMcpToolClient({
   mcpConfigFile = null,
+  excludeServers = null,
   tesolo = null,
   env = process.env,
   cwd = process.cwd(),
@@ -236,17 +237,23 @@ export function createMcpToolClient({
   protocolVersion = DEFAULT_PROTOCOL_VERSION,
 } = {}) {
   const baseEnv = env && typeof env === 'object' ? env : process.env;
+  const excludedSet = new Set(
+    Array.isArray(excludeServers)
+      ? excludeServers.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean)
+      : [],
+  );
   const resolved = operatorMcp({ mcpConfigFile: mcpConfigFile || undefined, env: baseEnv });
   const serverSpecs = new Map();
   if (resolved && Array.isArray(resolved.stdio)) {
     for (const entry of resolved.stdio) {
       if (entry && typeof entry.name === 'string' && entry.name && typeof entry.command === 'string') {
+        if (excludedSet.has(entry.name.trim().toLowerCase())) continue;
         serverSpecs.set(entry.name, entry);
       }
     }
   }
 
-  if (tesolo?.command && !serverSpecs.has('tesolo') && !isExcludedOperatorServer('tesolo', baseEnv)) {
+  if (tesolo?.command && !serverSpecs.has('tesolo') && !excludedSet.has('tesolo') && !isExcludedOperatorServer('tesolo', baseEnv)) {
     serverSpecs.set('tesolo', tesolo);
   }
   const sessions = new Map();
