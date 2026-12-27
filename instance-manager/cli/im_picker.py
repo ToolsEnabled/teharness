@@ -113,6 +113,10 @@ COLAB_MANAGER_MODE = (
     else "desktop"
 )
 DESKTOP_REMOTE_MANAGER = str(_LOCAL_CTRL.get("remote_wrapper") or "")
+DESKTOP_REMOTE_ROOT = str(_LOCAL_CTRL.get("remote_root") or "")
+DESKTOP_BACKEND_UNIT = str(_LOCAL_CTRL.get("backend_unit") or "te-local-backend.service")
+DESKTOP_PROXY_UNIT = str(_LOCAL_CTRL.get("proxy_unit") or "te-local-proxy.service")
+DESKTOP_TUNNEL_UNIT = str(_LOCAL_CTRL.get("tunnel_unit") or "te-local-tunnel.service")
 
 
 def _use_native_local_runner() -> bool:
@@ -937,7 +941,18 @@ def _simulate_manager_response(
 
     return {"ok": True, "simulated": True, "noop": True, "args": list(args)}
 
-DESKTOP_PORT = int(os.environ.get('TEGPU_LOCAL_PORT') or 19100)
+DESKTOP_PORT = int(os.environ.get("TEGPU_LOCAL_PORT") or _LOCAL_GPU_ENTRY.get("port") or 19100)
+DESKTOP_BACKEND_PORT = int(os.environ.get("TEGPU_LOCAL_BACKEND_PORT") or (DESKTOP_PORT - 1))
+
+
+def _desktop_remote_defaults() -> dict:
+    return {
+        "port": int(DESKTOP_PORT),
+        "backend_port": int(DESKTOP_BACKEND_PORT),
+        "remote_root": DESKTOP_REMOTE_ROOT,
+        "backend_unit": DESKTOP_BACKEND_UNIT,
+        "proxy_unit": DESKTOP_PROXY_UNIT,
+    }
 COLAB_PORT = int(os.environ.get('TEGPU_COLAB_PORT_BASE') or 19110)
 # Colab slots (owner, 2026-12-20: more than two, across every account). Slot n is served on
 # 127.0.0.1:((COLAB_PORT-1)+n); slots 1 and 2 keep :{COLAB_PORT} and :{COLAB_PORT + 1}. Matches colab_manager.py.
@@ -5165,10 +5180,10 @@ _DESKTOP_EXTRA_OT_RE = re.compile(r"^[A-Za-z0-9_.\\|()*=,-]{0,256}$")
 # The relay in front of the Desktop's engine can be set to one model. It writes the prompts in that model's way, so
 # another model behind it would only answer nonsense.
 _DESKTOP_RELAY_PY = r"""
-def _relay_model():
+def _relay_model(proxy_unit="te-local-proxy.service"):
     import os, shlex, subprocess
     env = dict(os.environ, XDG_RUNTIME_DIR=os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}" if hasattr(os, "getuid") else ""))
-    said = subprocess.run(["systemctl", "--user", "show", "-p", "Environment", "--value", "te-local-proxy.service"],
+    said = subprocess.run(["systemctl", "--user", "show", "-p", "Environment", "--value", str(proxy_unit or "te-local-proxy.service")],
                           env=env, capture_output=True, text=True, timeout=10).stdout
     for word in shlex.split(said):
         if word.startswith("QWEN_OWNER_MODEL_FAMILY="):
@@ -5184,6 +5199,10 @@ import json, os, shutil, subprocess, sys, time, urllib.request
 from pathlib import Path
 
 req = json.loads(sys.stdin.read())
+DESKTOP_PORT = int(req.get("port") or os.environ.get("TEGPU_LOCAL_PORT") or 19100)
+BACKEND_PORT = int(req.get("backend_port") or os.environ.get("TEGPU_LOCAL_BACKEND_PORT") or (DESKTOP_PORT - 1))
+BACKEND_UNIT = str(req.get("backend_unit") or "te-local-backend.service")
+PROXY_UNIT = str(req.get("proxy_unit") or "te-local-proxy.service")
 model_family = str(req.get("model_family") or "").strip().lower()
 def _invalid_engine(detail, code="INVALID_INFERENCE_ENGINE"):
     print(json.dumps({"ok": False, "code": code, "restarted": False, "error": detail}))
@@ -5218,7 +5237,7 @@ def _keep_present_model():
 
 _keep_present_model()
 try:
-    _relay = _relay_model()
+    _relay = _relay_model(PROXY_UNIT)
 except Exception:
     _invalid_engine("Could not read which model the Desktop's relay is set to. Nothing was changed.", "DESKTOP_MODEL_KEPT")
 if _relay and not _same_kind(_relay, model_family):
@@ -5316,7 +5335,7 @@ if hasattr(os, "getuid"):
 
 def _health_ok(selected=False) -> bool:
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{int(os.environ.get('TEGPU_LOCAL_BACKEND_PORT') or (DESKTOP_PORT - 1))}/health", timeout=2.0) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{BACKEND_PORT}/health", timeout=2.0) as r:
             if not selected or r.status != 200:
                 return r.status == 200
             runtime = json.loads(r.read(4096)).get("runtime", "")
@@ -5337,7 +5356,7 @@ def _ensure_proxy_up() -> bool:
     if _proxy_health_ok():
         return True
     subprocess.run(
-        ["systemctl", "--user", "start", "te-local-proxy.service"],
+        ["systemctl", "--user", "start", PROXY_UNIT],
         env=senv, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     for _ in range(20):
@@ -5428,7 +5447,7 @@ if not needs_switch:
         "requested_extra_ot": extra_ot,
         "ctx": int(cur.get("QWEN4_CTX") or eff_ctx),
         "slots": int(cur.get("QWEN4_SLOTS") or slots),
-        "message": f"Desktop :(DESKTOP_PORT - 1) already loaded with {quant} ({cache_label if packed else cur_kv or kv_type}).",
+        "message": f"Desktop :{BACKEND_PORT} already loaded with {quant} ({cache_label if packed else cur_kv or kv_type}).",
     }))
     raise SystemExit(0)
 
@@ -5437,7 +5456,7 @@ if backend_live and not req.get("reload") and req.get("person_chose_model") is n
     # or in-flight scheduler work when another lead/window attaches or opens.
     _busy_reason = None
     try:
-        with urllib.request.urlopen("http://127.0.0.1:{DESKTOP_PORT}/internal/leases", timeout=2.0) as _lr:
+        with urllib.request.urlopen(f"http://127.0.0.1:{DESKTOP_PORT}/internal/leases", timeout=2.0) as _lr:
             _reg = json.loads(_lr.read().decode("utf-8", "replace"))
         if isinstance(_reg, dict):
             _leases = [x for x in (_reg.get("leases") or []) if isinstance(x, dict)]
@@ -5478,7 +5497,7 @@ if backend_live and not req.get("reload") and req.get("person_chose_model") is n
             "requested_extra_ot": extra_ot,
             "ctx": int(cur.get("QWEN4_CTX") or eff_ctx),
             "slots": int(cur.get("QWEN4_SLOTS") or slots),
-            "message": f"Desktop :(DESKTOP_PORT - 1) kept running for active leads/leases ({_busy_reason}).",
+            "message": f"Desktop :{BACKEND_PORT} kept running for active leads/leases ({_busy_reason}).",
         }))
         raise SystemExit(0)
 
@@ -5493,7 +5512,7 @@ if not packed and "/" in kv_type:
             "ok": False,
             "code": "DESKTOP_RUNTIME_OUTDATED",
             "restarted": False,
-            "error": f"Desktop run_backend.sh does not yet support asymmetric KV ({kv_type}) — keeping current Desktop :(DESKTOP_PORT - 1) state.",
+            "error": f"Desktop run_backend.sh does not yet support asymmetric KV ({kv_type}) — keeping current Desktop :{BACKEND_PORT} state.",
         }))
         raise SystemExit(0)
 
@@ -5502,7 +5521,7 @@ if not packed and req_llama_dir and not (Path(req_llama_dir) / "llama-server").i
         "ok": False,
         "code": "DESKTOP_RUNTIME_MISSING",
         "restarted": False,
-        "error": f"Desktop runtime binary not found at {req_llama_dir}/llama-server — keeping current Desktop :(DESKTOP_PORT - 1) state.",
+        "error": f"Desktop runtime binary not found at {req_llama_dir}/llama-server — keeping current Desktop :{BACKEND_PORT} state.",
     }))
     raise SystemExit(0)
 
@@ -5513,10 +5532,10 @@ if model_family == "qwen3.8-flash-next":
         if p_part.is_file() or not spath.is_file() or spath.stat().st_size < min_bytes:
             if p_part.is_file():
                 gb = p_part.stat().st_size / (1024 ** 3)
-                msg = f"Desktop Qwen3.8-Flash-Next {quant} Shard {idx_s} is still downloading ({gb:.2f} GiB) — keeping current Desktop :(DESKTOP_PORT - 1) state."
+                msg = f"Desktop Qwen3.8-Flash-Next {quant} Shard {idx_s} is still downloading ({gb:.2f} GiB) — keeping current Desktop :{BACKEND_PORT} state."
                 code = "DESKTOP_MODEL_DOWNLOADING"
             else:
-                msg = f"Desktop Qwen3.8-Flash-Next {quant} is not downloaded yet ({spath.name}) — keeping current Desktop :(DESKTOP_PORT - 1) state. Download from unsloth/Qwen3.8-Flash-Next-GGUF or use Colab."
+                msg = f"Desktop Qwen3.8-Flash-Next {quant} is not downloaded yet ({spath.name}) — keeping current Desktop :{BACKEND_PORT} state. Download from unsloth/Qwen3.8-Flash-Next-GGUF or use Colab."
                 code = "DESKTOP_MODEL_MISSING"
             print(json.dumps({"ok": False, "code": code, "restarted": False, "error": msg}))
             raise SystemExit(0)
@@ -5524,10 +5543,10 @@ else:
     if part_file.is_file() or not target_model.is_file() or target_model.stat().st_size < 1_000_000_000:
         if part_file.is_file():
             gb = part_file.stat().st_size / (1024 ** 3)
-            msg = f"Desktop model {quant} Shard 1 is still downloading ({gb:.2f} GiB so far) — keeping current Desktop :(DESKTOP_PORT - 1) state. Retry once download finishes."
+            msg = f"Desktop model {quant} Shard 1 is still downloading ({gb:.2f} GiB so far) — keeping current Desktop :{BACKEND_PORT} state. Retry once download finishes."
             code = "DESKTOP_MODEL_DOWNLOADING"
         else:
-            msg = f"Desktop model {quant} Shard 1 is not present yet ({target_model}) — keeping current Desktop :(DESKTOP_PORT - 1) state."
+            msg = f"Desktop model {quant} Shard 1 is not present yet ({target_model}) — keeping current Desktop :{BACKEND_PORT} state."
             code = "DESKTOP_MODEL_MISSING"
         print(json.dumps({"ok": False, "code": code, "restarted": False, "error": msg}))
         raise SystemExit(0)
@@ -5537,7 +5556,7 @@ else:
             "ok": False,
             "code": "DESKTOP_SHARD2_MISSING",
             "restarted": False,
-            "error": f"Desktop model {quant} Shard 2 (PLE) is missing ({target_shard2}) — keeping current Desktop :(DESKTOP_PORT - 1) state.",
+            "error": f"Desktop model {quant} Shard 2 (PLE) is missing ({target_shard2}) — keeping current Desktop :{BACKEND_PORT} state.",
         }))
         raise SystemExit(0)
 
@@ -5561,7 +5580,7 @@ if packed:
         check = subprocess.run([str(python), "-I", "-B", "-m", "tesolo_inference",
                                 "--check", "--packed-gguf", "--device", "cpu",
                                 "--model", "qwen-personal-1", "--family", model_family,
-                                "--checkpoint", str(target_model), "--port", "(DESKTOP_PORT - 1)",
+                                "--checkpoint", str(target_model), "--port", str(BACKEND_PORT),
                                 "--context", str(eff_ctx), "--slots", str(slots)],
                                capture_output=True, text=True, timeout=30, env=dict(senv, CUDA_VISIBLE_DEVICES=""))
         if check.returncode or json.loads(check.stdout).get("status") != "files-present":
@@ -5646,7 +5665,7 @@ def _gpu_vram_str() -> str:
         return ""
 
 verb = "Restarting" if backend_live else "Starting"
-sys.stderr.write("PROGRESS: " + json.dumps({"stage": "starting_server", "pct": 35, "message": f"{verb} Desktop :(DESKTOP_PORT - 1) with {quant} ({cache_label}, {eff_ctx:,} tokens, {slots} slots)..."}) + "\n")
+sys.stderr.write("PROGRESS: " + json.dumps({"stage": "starting_server", "pct": 35, "message": f"{verb} Desktop :{BACKEND_PORT} with {quant} ({cache_label}, {eff_ctx:,} tokens, {slots} slots)..."}) + "\n")
 sys.stderr.flush()
 def _recover():
     restored = backup.is_file() and (backend_live or packed or cur.get("QWEN4_ENGINE","gguf") != "gguf")
@@ -5654,7 +5673,7 @@ def _recover():
         shutil.copy2(backup, env_path)
     try:
         action = "restart" if restored and backend_live else "stop"
-        result = subprocess.run(["systemctl", "--user", action, "te-local-backend.service"],
+        result = subprocess.run(["systemctl", "--user", action, BACKEND_UNIT],
                                 env=senv, timeout=35, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return restored and result.returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -5663,15 +5682,15 @@ def _recover():
 try:
     # Stop first so strictly 1 set of weights is ever resident in Desktop VRAM/RAM at a time.
     subprocess.run(
-        ["systemctl", "--user", "stop", "te-local-backend.service"],
+        ["systemctl", "--user", "stop", BACKEND_UNIT],
         env=senv, check=True, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     subprocess.run(
-        ["systemctl", "--user", "start", "te-local-backend.service"],
+        ["systemctl", "--user", "start", BACKEND_UNIT],
         env=senv, check=True, timeout=45, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     subprocess.run(
-        ["systemctl", "--user", "start", "te-local-proxy.service"],
+        ["systemctl", "--user", "start", PROXY_UNIT],
         env=senv, check=True, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 except (OSError, subprocess.SubprocessError):
@@ -5682,7 +5701,7 @@ except (OSError, subprocess.SubprocessError):
 def _journal_since(ts: float) -> str:
     try:
         return subprocess.run(
-            ["journalctl", "--user", "-u", "te-local-backend.service", "--since", f"@{int(ts)}", "--no-pager", "-o", "cat"],
+            ["journalctl", "--user", "-u", BACKEND_UNIT, "--since", f"@{int(ts)}", "--no-pager", "-o", "cat"],
             env=senv, capture_output=True, text=True, timeout=10,
         ).stdout or ""
     except Exception:
@@ -5691,7 +5710,7 @@ def _journal_since(ts: float) -> str:
 def _n_restarts() -> int:
     try:
         out = subprocess.run(
-            ["systemctl", "--user", "show", "-p", "NRestarts", "--value", "te-local-backend.service"],
+            ["systemctl", "--user", "show", "-p", "NRestarts", "--value", BACKEND_UNIT],
             env=senv, capture_output=True, text=True, timeout=10,
         ).stdout.strip()
         return int(out or 0)
@@ -5715,7 +5734,7 @@ while time.monotonic() < deadline:
         # The relay can outlive llama-server. Refresh its KV pool and slot
         # count immediately, including when only parallelism changed.
         try:
-            with urllib.request.urlopen("http://127.0.0.1:{DESKTOP_PORT}/v1/admin/refresh-adapters",
+            with urllib.request.urlopen(f"http://127.0.0.1:{DESKTOP_PORT}/v1/admin/refresh-adapters",
                                         data=b"{}", timeout=5) as response:
                 response.read()
         except OSError:
@@ -5753,11 +5772,11 @@ while time.monotonic() < deadline:
             auto_fit_steps += 1
             sys.stderr.write("PROGRESS: " + json.dumps({"stage": "starting_server", "pct": min(90, 40 + 6 * auto_fit_steps), "message": f"{quant} ran out of GPU memory with {len(cur_set)} expert layers on CPU; retrying with {len(new_set)}..."}) + "\n")
             sys.stderr.flush()
-            subprocess.run(["systemctl", "--user", "stop", "te-local-backend.service"], env=senv, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["systemctl", "--user", "stop", BACKEND_UNIT], env=senv, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             _write_env(applied_ot)
             attempt_wall = time.time() - 1
-            subprocess.run(["systemctl", "--user", "reset-failed", "te-local-backend.service"], env=senv, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["systemctl", "--user", "start", "te-local-backend.service"], env=senv, timeout=45, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["systemctl", "--user", "reset-failed", BACKEND_UNIT], env=senv, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["systemctl", "--user", "start", BACKEND_UNIT], env=senv, timeout=45, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             attempt_restarts = _n_restarts()
             deadline = max(deadline, time.monotonic() + 90.0)
             continue
@@ -5785,7 +5804,7 @@ if not healthy:
         "auto_fit_steps": auto_fit_steps,
         "error": (
             f"Desktop could not load {quant}: {fail_detail}" if fail_detail
-            else f"Desktop :(DESKTOP_PORT - 1) did not become healthy on {quant}; cleaned up backend state."
+            else f"Desktop :{BACKEND_PORT} did not become healthy on {quant}; cleaned up backend state."
         ),
     }))
     raise SystemExit(0)
@@ -5805,7 +5824,7 @@ print(json.dumps({
     "requested_extra_ot": extra_ot,
     "auto_fit_steps": auto_fit_steps,
     "message": (
-        f"Desktop :(DESKTOP_PORT - 1) loaded {quant} ({cache_label}, {eff_ctx:,} tokens, {slots} slots)."
+        f"Desktop :{BACKEND_PORT} loaded {quant} ({cache_label}, {eff_ctx:,} tokens, {slots} slots)."
         + (f" Needed {len(_ot_layers(applied_ot) or ())} expert layers on CPU to fit (asked for {len(_req_set or ())})." if auto_fit_steps else "")
     ),
 }))
@@ -5824,6 +5843,10 @@ except Exception:
     _cfg = {}
 respect_leases = bool(_cfg.get("respect_leases", False))
 exclude_owner = str(_cfg.get("exclude_owner") or "").strip()
+DESKTOP_PORT = int(_cfg.get("port") or os.environ.get("TEGPU_LOCAL_PORT") or 19100)
+BACKEND_PORT = int(_cfg.get("backend_port") or os.environ.get("TEGPU_LOCAL_BACKEND_PORT") or BACKEND_PORT)
+BACKEND_UNIT = str(_cfg.get("backend_unit") or "te-local-backend.service")
+PROXY_UNIT = str(_cfg.get("proxy_unit") or "te-local-proxy.service")
 
 senv = os.environ.copy()
 if hasattr(os, "getuid"):
@@ -5844,11 +5867,11 @@ def _health_ok(port: int) -> bool:
     except Exception:
         return False
 
-was_running = _health_ok((DESKTOP_PORT - 1)) or _health_ok(DESKTOP_PORT) or _tcp_open(DESKTOP_PORT) or _tcp_open((DESKTOP_PORT - 1))
+was_running = _health_ok(BACKEND_PORT) or _health_ok(DESKTOP_PORT) or _tcp_open(DESKTOP_PORT) or _tcp_open(BACKEND_PORT)
 if respect_leases and was_running:
     _reg = None
     try:
-        with urllib.request.urlopen("http://127.0.0.1:{DESKTOP_PORT}/internal/leases", timeout=2.5) as _lr:
+        with urllib.request.urlopen(f"http://127.0.0.1:{DESKTOP_PORT}/internal/leases", timeout=2.5) as _lr:
             _parsed = json.loads(_lr.read().decode("utf-8", "replace"))
             if isinstance(_parsed, dict):
                 _reg = _parsed
@@ -5900,16 +5923,16 @@ if respect_leases and was_running:
         raise SystemExit(0)
 
 subprocess.run(
-    ["systemctl", "--user", "stop", "te-local-proxy.service", "te-local-backend.service"],
+    ["systemctl", "--user", "stop", PROXY_UNIT, BACKEND_UNIT],
     env=senv, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
 )
 for _ in range(25):
-    if not _health_ok((DESKTOP_PORT - 1)) and not _health_ok(DESKTOP_PORT):
+    if not _health_ok(BACKEND_PORT) and not _health_ok(DESKTOP_PORT):
         break
     time.sleep(0.2)
 
-if _health_ok((DESKTOP_PORT - 1)):
-    subprocess.run(["pkill", "-f", "(llama-server|te-local-server).*--port (DESKTOP_PORT - 1)"], timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if _health_ok(BACKEND_PORT):
+    subprocess.run(["pkill", "-f", f"(llama-server|te-local-server).*--port {BACKEND_PORT}"], timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(0.4)
 
 # Keep the active model's clean file pages in reclaimable Linux page cache (MemAvailable) so warm re-open
@@ -5945,14 +5968,14 @@ if mdir.is_dir():
         except OSError:
             pass
 
-backend_down = not _health_ok((DESKTOP_PORT - 1))
+backend_down = not _health_ok(BACKEND_PORT)
 proxy_down = not _health_ok(DESKTOP_PORT)
 def _inactive(unit):
     p = subprocess.run(["systemctl","--user","show",unit,"-p","ActiveState","--value"],
                        env=senv, timeout=5, capture_output=True, text=True)
     return p.returncode == 0 and p.stdout.strip() in ("inactive","failed")
-backend_down = backend_down and _inactive("te-local-backend.service")
-proxy_down = proxy_down and _inactive("te-local-proxy.service")
+backend_down = backend_down and _inactive(BACKEND_UNIT)
+proxy_down = proxy_down and _inactive(PROXY_UNIT)
 print(json.dumps({
     "ok": backend_down and proxy_down,
     "stopped": backend_down and proxy_down,
@@ -5969,7 +5992,7 @@ def desktop_relay_model() -> str | None:
     """The only model the Desktop's relay is set to, "" when it takes any, None when that could not be read."""
     if is_simulate_mode() or _use_native_local_runner():
         return ""
-    script = _DESKTOP_RELAY_PY + "\nprint('relay:' + _relay_model())\n"
+    script = _DESKTOP_RELAY_PY + f"\nprint('relay:' + _relay_model({json.dumps(DESKTOP_PROXY_UNIT)}))\n"
     remote = f"python3 -c 'import base64; exec(base64.b64decode(\"{base64.b64encode(script.encode()).decode()}\").decode())'"
     try:
         said = subprocess.run(_desktop_ssh_base() + [remote], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=25).stdout
@@ -6103,6 +6126,7 @@ def apply_desktop_backend_preset(
         "strict_kv": bool(strict_kv),
         "reload": bool(params.get("apply_desktop_backend")),
         "person_chose_model": params.get("person_chose_model") is True,
+        **_desktop_remote_defaults(),
     }
     for _opt in (
         "idx_kv_type", "mtp_kv_type", "batch", "ubatch", "mtp_ubatch", "llama_dir",
@@ -6153,7 +6177,10 @@ limit = float(req.get("wait_s") or 300)
 grace = float(req.get("grace_s") or 12)
 pause = float(req.get("poll_s") or 2)
 root = Path(str(req.get("remote_root") or (Path.home() / ".local/share/te-instance-manager/local-server")))
-BACKEND, PROXY = "te-local-backend.service", "te-local-proxy.service"
+DESKTOP_PORT = int(req.get("port") or os.environ.get("TEGPU_LOCAL_PORT") or 19100)
+BACKEND_PORT = int(req.get("backend_port") or os.environ.get("TEGPU_LOCAL_BACKEND_PORT") or (DESKTOP_PORT - 1))
+BACKEND = str(req.get("backend_unit") or "te-local-backend.service")
+PROXY = str(req.get("proxy_unit") or "te-local-proxy.service")
 env = dict(os.environ)
 env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{os.getuid()}/bus")
@@ -6218,7 +6245,7 @@ down_since = None
 started_at = None
 proxy_asked = False
 while True:
-    if answers(DESKTOP_PORT, 10) and answers((DESKTOP_PORT - 1), 10):
+    if answers(DESKTOP_PORT, 10) and answers(BACKEND_PORT, 10):
         finish(True)
     spent = time.monotonic() - began
     if spent > limit:
@@ -6271,7 +6298,7 @@ def wait_for_desktop_server(*, on_progress=None, on_proc=None, cancel_event: thr
     result = _run_manager_cmd(
         _desktop_ssh_base(close_stdin=False) + [f"python3 -c 'import base64; exec(base64.b64decode(\"{script}\").decode(\"utf-8\"))'"],
         label="Desktop wait",
-        stdin_text=json.dumps({"wait_s": DESKTOP_LOAD_WAIT_S}),
+        stdin_text=json.dumps({**_desktop_remote_defaults(), "wait_s": DESKTOP_LOAD_WAIT_S}),
         timeout=DESKTOP_LOAD_WAIT_S + 45,
         on_progress=on_progress,
         on_proc=on_proc,
@@ -6779,7 +6806,7 @@ def stop_surface_desktop_tunnel() -> None:
     env = _systemctl_env()
     try:
         subprocess.run(
-            ["systemctl", "--user", "stop", "te-local-tunnel.service"],
+            ["systemctl", "--user", "stop", DESKTOP_TUNNEL_UNIT],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -6833,6 +6860,7 @@ def stop_desktop_backend(
         return out
     _b64_script = base64.b64encode(_DESKTOP_STOP_REMOTE_PY.encode("utf-8")).decode("ascii")
     _b64_cfg = base64.b64encode(json.dumps({
+        **_desktop_remote_defaults(),
         "respect_leases": bool(respect_leases),
         "exclude_owner": str(exclude_owner or ""),
     }).encode("utf-8")).decode("ascii")
@@ -7009,7 +7037,7 @@ def ensure_surface_tunnel(target_id: str, *, slot: int = 1) -> tuple[bool, int, 
             if not _desktop_port_open():
                 try:
                     subprocess.run(
-                        ["systemctl", "--user", "start", "te-local-tunnel.service"],
+                        ["systemctl", "--user", "start", DESKTOP_TUNNEL_UNIT],
                         env=env,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
