@@ -25200,7 +25200,7 @@ async function runStartupUpdateCheck() {
         scheduleRender();
       }
     }
-  } catch {}
+  } catch { /* non-blocking startup update notice failed */ }
 }
 
 renderLive();

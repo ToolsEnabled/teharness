@@ -153,12 +153,17 @@ test("#7 telogins-local: updated Connect planLabel (Free up to 10 devices) and u
 // ---------------------------------------------------------------------------
 // #1 Auto-enable on pairing approval, startup auto-enable, userDisabled, connectHub.enabled
 // ---------------------------------------------------------------------------
-test("#1 pairing approval auto-enables Connect managed relay, exposes connectHub.enabled, and avoids stale Accounts switch text", async () => {
-  const dir = tmpDir("th-v041-pair-");
+function initHubFixture(prefix) {
+  const dir = tmpDir(prefix);
   const hubStateDir = path.join(dir, "hub-state");
   const hubConnectDir = path.join(dir, "hub-connect");
   const stub = createStubAccount({ dbPath: path.join(dir, "account.db"), relayControl: { port: 1, token: "x" } });
   const prevConnectDir = process.env.TEHARNESS_CONNECT_STATE_DIR;
+  return { dir, hubStateDir, hubConnectDir, stub, prevConnectDir };
+}
+
+test("#1 pairing approval auto-enables Connect managed relay, exposes connectHub.enabled, and avoids stale Accounts switch text", async () => {
+  const { dir, hubStateDir, hubConnectDir, stub, prevConnectDir } = initHubFixture("th-v041-pair-");
   let app = null;
   try {
     const origin = await stub.listen();
@@ -250,11 +255,7 @@ test("#1 pairing approval auto-enables Connect managed relay, exposes connectHub
 });
 
 test("#1 startup auto-enables Connect when a paired grant already exists (CLI pairing before first hub launch)", async () => {
-  const dir = tmpDir("th-v041-startup-");
-  const hubStateDir = path.join(dir, "hub-state");
-  const hubConnectDir = path.join(dir, "hub-connect");
-  const stub = createStubAccount({ dbPath: path.join(dir, "account.db"), relayControl: { port: 1, token: "x" } });
-  const prevConnectDir = process.env.TEHARNESS_CONNECT_STATE_DIR;
+  const { dir, hubStateDir, hubConnectDir, stub, prevConnectDir } = initHubFixture("th-v041-startup-");
   let app = null;
   try {
     const origin = await stub.listen();
