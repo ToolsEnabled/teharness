@@ -1529,6 +1529,7 @@ const SLASH_COMMANDS = [
   { cmd: '/close',     args: '',         desc: 'Close / remove active lead (Alt+X)' },
   { cmd: '/accounts',  args: '',         desc: 'Local TELogins, custom APIs & CLIs' },
   { cmd: '/logins',    args: '[probe|enroll]', desc: 'Probe or enroll isolated TELogins profiles' },
+  { cmd: '/login',     args: '[connect|codex|claude|gemini|grok|teci|accounts]', desc: 'Sign in to ToolsEnabled Connect and local AI CLIs' },
   { cmd: '/vault',     args: '[add|replace|request|details|search|cards|tokens|policy]', desc: 'Open encrypted TEVault' },
   { cmd: '/settings',  args: '[k] [v]',  desc: 'Exec mode, ACT perm, time limit, continue, fleet caps (fleet standard|fast|max-ship <f(x)|1..512>)' },
   { cmd: '/theme',     args: '[dark|tokyo-night|light]', desc: 'Switch Dark / Tokyo Night / Light theme' },
@@ -1574,7 +1575,7 @@ const SLASH_COMMANDS = [
   { cmd: '/computers', args: '[name] [work|viewer]', desc: 'Manage computers & toggle Work ⇄ Viewer only' },
   { cmd: '/passkey',   args: '[on|off|mode|workspace|target|source|share]', desc: 'Share hardware passkey per computer or workspace (on/off)' },
   { cmd: '/feedback',  args: '<msg>',    desc: 'Save anonymous feedback locally' },
-  { cmd: '/connect',   args: '[status]', desc: 'Connect this computer: show a short code to approve' },
+  { cmd: '/connect',   args: '[on|off|status]', desc: 'Pair this computer, toggle Connect relay (on/off), or inspect status' },
   { cmd: '/pin',       args: '[lead|off]', desc: 'Pin lead to Side Chat (Alt+P)' },
   { cmd: '/unpin',     args: '',         desc: 'Unpin current Side Chat lead' },
   { cmd: '/copy',      args: '[code|all]', desc: 'Copy last reply, code block, or chat (Alt+C)' },
@@ -2802,6 +2803,18 @@ const ui = {
   apiKeyDraft: SNAPSHOT_EDIT_KEY ? 'teci_live_demo0000' : '',
   teloginsData: null,
   pendingAccountToggles: new Map(),
+  connectStatusData: null,
+  connectToggleBusy: false,
+  connectPairingModal: null,
+  connectLastPeersRev: null,
+  updateAvailable: (() => {
+    if (SNAPSHOT_SIZE || SNAPSHOT_HERO_BOX) return null;
+    if (/^(?:1|true|yes|on)$/i.test(String(process.env.TEHARNESS_NO_UPDATE_CHECK || ''))) return null;
+    const v = String(process.env.TEHARNESS_UPDATE_AVAILABLE || '').trim();
+    if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(v)) return null;
+    return { latestVersion: v, notice: `Update v${v} available — run teharness update` };
+  })(),
+  updateCheckDone: false,
   toast: null,
   toastUntil: 0,
   connected: false,
@@ -5711,6 +5724,15 @@ function applyHubState(next) {
   if (next.telogins) {
     ui.teloginsData = { ...next.telogins, apiStatus: next.apiStatus, apiClient: next.apiClient };
   }
+  const incomingPeersRev = next?.connect?.relay?.peersRevision;
+  if (incomingPeersRev !== undefined && incomingPeersRev !== ui.connectLastPeersRev) {
+    const hadPrevRev = ui.connectLastPeersRev !== null;
+    ui.connectLastPeersRev = incomingPeersRev;
+    if (hadPrevRev && !SNAPSHOT_SIZE && !SNAPSHOT_HERO_BOX) {
+      if (ui.view === 'system') void fetchSystemConnectedComputers(true).catch(() => {});
+      if (ui.modal === 'accounts' || ui.modal === 'login') void fetchConnectStatus().catch(() => {});
+    }
+  }
   if (!pendingOptimisticPk) syncPasskeyModalFromState(ui.server);
   if (ui.modal === 'computers' && !ui.computersModalBusyId) {
     ui.computersModalData = buildComputersModalRows(next.fleet || null, ui.lastConnectedDevices || ui.systemConnectDevices || null);
@@ -6482,7 +6504,7 @@ async function fetchInitialState() {
       const l = activeLead();
       if (l) ui.modalIdx = firstModelRow(l);
     }
-    if (ui.modal === 'accounts') await fetchTelogins();
+    if (ui.modal === 'accounts') { await fetchTelogins(); void fetchConnectStatus(); }
     if (ui.modal === 'resume') await fetchArchivedChats();
     if (SNAPSHOT_SIZE && ui.view === 'system') await fetchSystemConnectedComputers(true);
     if (SNAPSHOT_SIZE && SNAPSHOT_DRAFT.startsWith('/')) await fetchNativeCommands();
@@ -7169,39 +7191,266 @@ async function submitFeedbackAction(rawMsg) {
   }
 }
 
-// "Connect this computer" for the TUI: the same hub route the GUI button uses. The code stays on screen
-// (as a long toast) and is re-checked every 2 s until it is approved, declined or expires.
+function isRemoteHubSession() {
+  if (process.env.SSH_CONNECTION || process.env.SSH_TTY || process.env.SSH_CLIENT) return true;
+  if (hubAuth.credentialKey || process.env.TEHARNESS_COMPUTER_HOST) return true;
+  try {
+    const host = new URL(BASE_URL).hostname.toLowerCase();
+    if (host && host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]' && host !== 'fixture.invalid') {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function isHeadlessSession() {
+  if (isRemoteHubSession()) return true;
+  if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return true;
+  return false;
+}
+
+function openExternalUrlInBrowser(rawUrl) {
+  const url = String(rawUrl || '').trim();
+  if (!/^https?:\/\//i.test(url)) return { opened: false, reason: 'invalid_url' };
+  if (SNAPSHOT_SIZE || SNAPSHOT_HERO_BOX || /^(?:1|true|yes|on)$/i.test(String(process.env.TEHARNESS_NO_BROWSER || ''))) {
+    return { opened: false, reason: 'disabled' };
+  }
+  if (isHeadlessSession()) return { opened: false, reason: 'remote_or_headless' };
+  if (typeof spawn !== 'function') return { opened: false, reason: 'no_spawn' };
+  const [bin, args] = process.platform === 'win32'
+    ? ['rundll32.exe', ['url.dll,FileProtocolHandler', url]]
+    : process.platform === 'darwin'
+      ? ['open', [url]]
+      : ['xdg-open', [url]];
+  try {
+    const child = spawn(bin, args, { stdio: 'ignore', detached: true });
+    child.once('error', () => {});
+    child.unref?.();
+    return { opened: true, reason: 'spawned' };
+  } catch {
+    return { opened: false, reason: 'spawn_error' };
+  }
+}
+
+function getConnectSummary() {
+  const teloginsConn = ui.server?.telogins?.connect || ui.teloginsData?.connect || {};
+  const liveRelay = ui.server?.connect?.relay || {};
+  const statusData = ui.connectStatusData || null;
+  const statusRelay = statusData?.relay || {};
+  const thisComp = statusData?.thisComputer || {};
+  const enabled = typeof statusRelay.enabled === 'boolean'
+    ? statusRelay.enabled
+    : (typeof teloginsConn.enabled === 'boolean' ? teloginsConn.enabled : Boolean(liveRelay.running));
+  const mode = statusRelay.mode || teloginsConn.mode || 'managed';
+  const relayUrl = teloginsConn.relayUrl || '';
+  const running = typeof liveRelay.running === 'boolean' ? liveRelay.running : Boolean(statusRelay.running);
+  const url = liveRelay.url || statusRelay.url || null;
+  const needsRelayUrl = Boolean(statusRelay.needsRelayUrl || (enabled && mode !== 'managed' && !relayUrl));
+  const rawPeerCount = liveRelay.connectedPeerCount ?? liveRelay.peerCount
+    ?? statusRelay.connectedPeerCount ?? statusRelay.peerCount
+    ?? statusData?.connectedPeerCount ?? statusData?.peerCount
+    ?? (Array.isArray(statusData?.peers) ? statusData.peers.length : null);
+  const peerCount = Number.isFinite(Number(rawPeerCount)) ? Number(rawPeerCount) : null;
+  const lastPeerError = String(
+    liveRelay.lastPeerError ?? statusRelay.lastPeerError ?? statusData?.lastPeerError ?? ''
+  ).trim() || null;
+  const lastPeerSyncAt = liveRelay.lastPeerSyncAt ?? statusRelay.lastPeerSyncAt ?? statusData?.lastPeerSyncAt ?? null;
+  const thisStatus = thisComp.status || (running ? 'connected' : (statusData?.pairing?.state === 'connected' ? 'connected' : 'unknown'));
+  const paired = thisStatus === 'connected' || running || statusData?.pairing?.state === 'connected';
+  return {
+    paired,
+    enabled,
+    userDisabled: Boolean(statusRelay.userDisabled || teloginsConn.userDisabled),
+    mode,
+    relayUrl,
+    running,
+    url,
+    needsRelayUrl,
+    peerCount,
+    lastPeerError,
+    lastPeerSyncAt,
+    thisStatus,
+  };
+}
+
+async function fetchConnectStatus() {
+  try {
+    const data = await apiCall('/api/connect/this-computer');
+    if (data && typeof data === 'object') {
+      ui.connectStatusData = data;
+      scheduleRender();
+    }
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+async function setConnectRelayAction(nextEnabled, { mode } = {}) {
+  if (ui.connectToggleBusy) return;
+  ui.connectToggleBusy = true;
+  scheduleRender();
+  try {
+    const cur = getConnectSummary();
+    const resolvedMode = mode || (cur.mode === 'self-hosted' && cur.relayUrl ? 'self-hosted' : 'managed');
+    const data = await apiCall('/api/connect', 'POST', {
+      enabled: Boolean(nextEnabled),
+      mode: resolvedMode,
+    });
+    const nextCfg = data?.connect || { enabled: Boolean(nextEnabled), mode: resolvedMode };
+    if (ui.teloginsData) ui.teloginsData = { ...ui.teloginsData, connect: nextCfg };
+    if (ui.server?.telogins) ui.server = { ...ui.server, telogins: { ...ui.server.telogins, connect: nextCfg } };
+    const status = await fetchConnectStatus();
+    const errTxt = String(status?.relay?.lastPeerError || status?.lastPeerError || '').trim();
+    if (nextEnabled) {
+      setToast(
+        errTxt
+          ? `Connect relay → ON (${resolvedMode}) · peer error: ${errTxt}`
+          : `Connect relay → ON (${resolvedMode})`,
+        errTxt ? 'amber' : 'mint',
+        errTxt ? 6000 : 3200,
+      );
+    } else {
+      setToast('Connect relay → OFF', 'amber', 2800);
+    }
+  } catch (e) {
+    setToast(`Connect toggle failed: ${e.message}`, 'rose', 3800);
+  } finally {
+    ui.connectToggleBusy = false;
+    scheduleRender();
+  }
+}
+
+async function toggleConnectRelayAction() {
+  const cur = getConnectSummary();
+  await setConnectRelayAction(!cur.enabled, { mode: 'managed' });
+}
+
+// "Connect this computer" for the TUI: opens the approval URL in the local browser (when local)
+// and displays a persistent copyable modal with URL + pairing code until approved, declined, or expired.
 let connectThisTimer = null;
-function showConnectPairing(pairing) {
+const connectOpenedCodes = new Set();
+function showConnectPairing(pairing, { openModal = true, tryOpenBrowser = false } = {}) {
   clearTimeout(connectThisTimer);
   if (!pairing) return;
-  const code = String(pairing.code || '').replace(/^(.{4})(.{4})$/, '$1-$2');
+  const rawCode = String(pairing.code || '');
+  const code = rawCode.replace(/^(.{4})(.{4})$/, '$1-$2');
+  const approveUrl = String(pairing.approveUrl || '');
   if (pairing.state === 'waiting') {
-    setToast(`Connect: approve code ${code} at ${pairing.approveUrl} (waiting…)`, 'white', 4000);
+    let browserOpened = Boolean(ui.connectPairingModal?.browserOpened && ui.connectPairingModal?.rawCode === rawCode);
+    if (tryOpenBrowser && approveUrl && !connectOpenedCodes.has(rawCode)) {
+      connectOpenedCodes.add(rawCode);
+      const opened = openExternalUrlInBrowser(approveUrl);
+      browserOpened = opened.opened;
+    }
+    ui.connectPairingModal = {
+      rawCode,
+      code,
+      approveUrl,
+      deviceName: pairing.deviceName || null,
+      expiresAtMs: pairing.expiresAtMs || null,
+      state: 'waiting',
+      browserOpened,
+      message: pairing.message || null,
+    };
+    if (openModal) ui.modal = 'connect-pair';
+    scheduleRender();
     connectThisTimer = setTimeout(async () => {
-      try { showConnectPairing((await apiCall('/api/connect/this-computer')).pairing); }
-      catch (e) { setToast(`Connect: could not check the request (${e.message})`, 'amber', 3000); }
+      try {
+        const data = await apiCall('/api/connect/this-computer');
+        if (data && typeof data === 'object') ui.connectStatusData = data;
+        if (data?.pairing) {
+          showConnectPairing(data.pairing, { openModal: ui.modal === 'connect-pair', tryOpenBrowser: false });
+        } else if (data?.thisComputer?.status === 'connected') {
+          showConnectPairing({ ...pairing, state: 'connected' }, { openModal: ui.modal === 'connect-pair', tryOpenBrowser: false });
+        }
+      } catch (e) {
+        if (ui.connectPairingModal) ui.connectPairingModal.pollError = e.message;
+        setToast(`Connect: could not check the request (${e.message})`, 'amber', 3500);
+        scheduleRender();
+      }
     }, 2000);
     connectThisTimer.unref?.();
   } else if (pairing.state === 'connected') {
-    setToast('Connect: this computer is connected. Turn on TEHarness Connect in Accounts to reach your other computers.', 'mint', 5000);
+    const doneMsg = pairing.message || 'Connect: this computer is connected and relay is active (/connect status).';
+    if (ui.connectPairingModal) {
+      ui.connectPairingModal = {
+        ...ui.connectPairingModal,
+        code: code || ui.connectPairingModal.code,
+        approveUrl: approveUrl || ui.connectPairingModal.approveUrl,
+        state: 'connected',
+        message: doneMsg,
+      };
+    }
+    setToast(doneMsg, 'mint', 6000);
+    void (async () => {
+      const status = await fetchConnectStatus();
+      if (status?.relay && status.relay.enabled === false && !status.relay.userDisabled) {
+        try {
+          await apiCall('/api/connect', 'POST', { enabled: true, mode: 'managed' });
+          await fetchConnectStatus();
+        } catch {}
+      }
+    })();
+    scheduleRender();
   } else {
-    setToast(`Connect: ${pairing.state === 'declined' ? 'the request was declined' : 'the code expired'}. Run /connect again.`, 'amber', 4000);
+    const failMsg = `Connect: ${pairing.state === 'declined' ? 'the request was declined' : 'the code expired'}. Run /connect again.`;
+    if (ui.connectPairingModal) {
+      ui.connectPairingModal = {
+        ...ui.connectPairingModal,
+        state: pairing.state || 'expired',
+        message: failMsg,
+      };
+    }
+    setToast(failMsg, 'amber', 4500);
+    scheduleRender();
   }
 }
 
 async function connectThisComputerAction(arg) {
+  const sub = String(arg || '').trim().toLowerCase();
   try {
-    if (String(arg || '').trim() === 'status') {
-      const data = await apiCall('/api/connect/this-computer');
-      const relay = data.relay || {};
-      setToast(`Connect: this computer ${data.thisComputer?.status || 'unknown'} · relay ${relay.running ? `on (${relay.url})` : relay.needsRelayUrl ? 'needs your relay address' : 'off'}`, 'white', 4000);
+    if (sub === 'on' || sub === 'enable') {
+      await setConnectRelayAction(true, { mode: 'managed' });
       return;
     }
-    showConnectPairing((await apiCall('/api/connect/this-computer', 'POST', {})).pairing);
+    if (sub === 'off' || sub === 'disable') {
+      await setConnectRelayAction(false);
+      return;
+    }
+    if (sub === 'status') {
+      const data = await apiCall('/api/connect/this-computer');
+      if (data && typeof data === 'object') ui.connectStatusData = data;
+      const relay = data?.relay || {};
+      const peerCount = relay.connectedPeerCount ?? relay.peerCount ?? data?.connectedPeerCount ?? data?.peerCount ?? null;
+      const lastErr = String(relay.lastPeerError ?? data?.lastPeerError ?? '').trim();
+      const relayLabel = relay.running
+        ? `on (${relay.url || relay.mode || 'managed'})`
+        : (relay.needsRelayUrl ? 'needs relay URL' : (relay.enabled ? 'on (connecting)' : 'off'));
+      const peerPart = peerCount != null ? ` · ${peerCount} ${Number(peerCount) === 1 ? 'peer' : 'peers'}` : '';
+      const errPart = lastErr ? ` · error: ${lastErr}` : '';
+      setToast(
+        `Connect: this computer ${data?.thisComputer?.status || 'unknown'} · relay ${relayLabel}${peerPart}${errPart}`,
+        lastErr ? 'rose' : (relay.running ? 'mint' : 'white'),
+        lastErr ? 7000 : 5000,
+      );
+      scheduleRender();
+      return;
+    }
+    const res = await apiCall('/api/connect/this-computer', 'POST', {});
+    showConnectPairing(res?.pairing, { openModal: true, tryOpenBrowser: true });
   } catch (e) {
-    setToast(e.code === 'already_connected' ? 'Connect: this computer is already connected (/connect status).' : `Connect failed: ${e.message}`,
-      e.code === 'already_connected' ? 'white' : 'rose', 3500);
+    if (e.code === 'already_connected') {
+      const data = await fetchConnectStatus();
+      const relay = data?.relay || {};
+      setToast(
+        `Connect: already paired · relay ${relay.running || relay.enabled ? 'on' : 'off — run /connect on or Alt+A c'}`,
+        'white',
+        4500,
+      );
+    } else {
+      setToast(`Connect failed: ${e.message}`, 'rose', 4000);
+    }
   }
 }
 
@@ -12158,6 +12407,212 @@ function openAccountsModal() {
   ui.accountAdd = null;
   ui.accountDeleteArm = null;
   fetchTelogins();
+  void fetchConnectStatus();
+  scheduleRender();
+}
+
+function buildCliLoginCommand(provider, { remote = false, profileDir = null, command = null, args = null, env = null } = {}) {
+  const norm = String(provider || '').trim().toLowerCase();
+  const defaults = {
+    codex: { bin: 'codex', args: remote ? ['login', '--device-auth'] : ['login'] },
+    claude: { bin: 'claude', args: ['auth', 'login'] },
+    antigravity: { bin: 'agy', args: [] },
+    gemini: { bin: 'gemini', args: [] },
+    grok: { bin: 'grok', args: ['login'] },
+  };
+  const base = defaults[norm] || { bin: command || norm || 'cli', args: [] };
+  const bin = command || base.bin;
+  let finalArgs = Array.isArray(args) ? [...args] : [...base.args];
+  if (norm === 'codex' && remote && finalArgs.includes('login') && !finalArgs.includes('--device-auth')) {
+    finalArgs = [...finalArgs, '--device-auth'];
+  }
+  const envPairs = [];
+  if (env && typeof env === 'object') {
+    for (const [k, v] of Object.entries(env)) {
+      if (v) envPairs.push(`${k}=${JSON.stringify(String(v))}`);
+    }
+  } else if (profileDir) {
+    envPairs.push(`HOME=${JSON.stringify(String(profileDir))}`);
+    if (norm === 'codex') envPairs.push(`CODEX_HOME=${JSON.stringify(`${profileDir}/.codex`)}`);
+    if (norm === 'claude') envPairs.push(`CLAUDE_CONFIG_DIR=${JSON.stringify(String(profileDir))}`);
+  }
+  const cmdStr = [...envPairs, bin, ...finalArgs].join(' ').trim();
+  return { bin, args: finalArgs, cmdStr };
+}
+
+function openLoginInstructionsModal(title, subtitle, linesArr, copyText = '') {
+  ui.textInfo = {
+    title: String(title || 'SIGN IN'),
+    subtitle: String(subtitle || ''),
+    text: linesArr.join('\n'),
+    copyText: copyText || null,
+  };
+  ui.modal = 'textInfo';
+  ui.modalIdx = 0;
+  scheduleRender();
+}
+
+async function loginTeloginAccountAction(acct) {
+  if (!acct) return;
+  if (acct.provider === 'teci') {
+    const signupUrl = 'https://toolsenabled.ai/account/#teci-api';
+    const opened = openExternalUrlInBrowser(signupUrl);
+    openLoginInstructionsModal(
+      'FREE TECI API KEY',
+      opened.opened ? 'Opened in browser' : 'Copy URL',
+      [
+        'Hosted TECI uses a free ToolsEnabled Account API key:',
+        '',
+        `  ${signupUrl}`,
+        '',
+        opened.opened
+          ? 'Opened in your default browser. Copy your key and press k in Accounts (Alt+A) to save it.'
+          : 'Open the URL above on any device, copy your key, then press k in Accounts (Alt+A) to save it.',
+      ],
+      signupUrl,
+    );
+    return;
+  }
+  if (acct.isCustom) {
+    setToast(`Custom provider "${acct.name}" uses its configured API key or local command.`, 'white', 3600);
+    return;
+  }
+  const remote = isRemoteHubSession();
+  try {
+    const out = await apiCall('/api/telogins', 'POST', { action: 'launch_login', id: acct.id, spawn: !remote });
+    const result = out?.result || out || {};
+    const info = buildCliLoginCommand(acct.provider, {
+      remote,
+      profileDir: result.profileDir || acct.profileDir,
+      command: result.command || out?.command,
+      args: result.args || out?.args,
+      env: out?.env || result.env,
+    });
+    if (result.spawned && !remote) {
+      setToast(`Sign-in launched for ${acct.name} (${info.bin}) — finish in your browser.`, 'mint', 6000);
+      scheduleRender();
+      return;
+    }
+    openLoginInstructionsModal(
+      `SIGN IN — ${String(acct.name || acct.provider).toUpperCase()}`,
+      remote ? 'Remote / device-auth' : 'Run command',
+      [
+        remote
+          ? 'Remote session detected — browser login was not opened on the hub host.'
+          : `Run this command to sign in to ${acct.name}:`,
+        '',
+        `  ${info.cmdStr}`,
+        '',
+        ...(acct.provider === 'codex' ? ['Tip: `--device-auth` prints a one-time URL + code you can approve from any device.'] : []),
+        ...(result.profileDir ? [`Isolated profile: ${result.profileDir}`] : []),
+        'Press c to copy the command to your clipboard, then run it in a shell.',
+      ],
+      info.cmdStr,
+    );
+  } catch (err) {
+    const info = buildCliLoginCommand(acct.provider, { remote, profileDir: acct.profileDir });
+    const isDefaultProfile = err?.code === 'profile_not_enrolled' || /profile_not_enrolled/i.test(String(err?.message || ''));
+    openLoginInstructionsModal(
+      `SIGN IN — ${String(acct.name || acct.provider).toUpperCase()}`,
+      isDefaultProfile ? 'Default CLI profile' : 'Sign-in command',
+      [
+        isDefaultProfile
+          ? `${acct.name} uses your standard CLI profile on this computer.`
+          : `Could not launch ${acct.name} login automatically (${err.message}).`,
+        '',
+        'Run this command in your terminal (or run `teharness login` outside the TUI):',
+        `  ${info.cmdStr}`,
+        '',
+        ...(acct.provider === 'codex' && remote ? ['Device-auth mode prints a copyable login URL + code for headless/SSH terminals.'] : []),
+        'Tip: press n in Accounts (Alt+A) to add an extra isolated CLI account.',
+        'Press c to copy the command.',
+      ],
+      info.cmdStr,
+    );
+  }
+}
+
+function buildLoginModalItems() {
+  const tl = getTeloginsModel();
+  const conn = getConnectSummary();
+  const findProv = (prov) => tl.accounts.find((a) => a.provider === prov && !a.isCustom) || null;
+  const connectDetail = conn.paired
+    ? `paired · relay ${conn.running || conn.enabled ? 'ON' : 'OFF'}${conn.peerCount != null ? ` (${conn.peerCount} peers)` : ''}`
+    : 'not paired · opens approval URL + code';
+  const rows = [
+    {
+      id: 'connect',
+      label: 'ToolsEnabled Connect',
+      status: connectDetail,
+      ready: conn.paired && (conn.running || conn.enabled),
+      act: () => {
+        if (!conn.paired) void connectThisComputerAction('');
+        else if (!conn.enabled) void setConnectRelayAction(true, { mode: 'managed' });
+        else void connectThisComputerAction('status');
+      },
+    },
+  ];
+  for (const [prov, label, fallbackCmd] of [
+    ['codex', 'Codex CLI (OpenAI)', 'codex login'],
+    ['claude', 'Claude Code (Anthropic)', 'claude auth login'],
+    ['antigravity', 'Antigravity / Gemini', 'agy'],
+    ['grok', 'Grok CLI (xAI)', 'grok login'],
+  ]) {
+    const acct = findProv(prov);
+    rows.push({
+      id: prov,
+      label,
+      status: acct ? `${acct.detected ? 'detected' : 'not installed'} · ${acct.statusText}` : fallbackCmd,
+      ready: Boolean(acct?.detected && acct?.enabled),
+      act: () => {
+        if (acct) void loginTeloginAccountAction(acct);
+        else {
+          const info = buildCliLoginCommand(prov, { remote: isRemoteHubSession() });
+          openLoginInstructionsModal(`SIGN IN — ${label.toUpperCase()}`, 'CLI command', [`Run:  ${info.cmdStr}`, '', 'Press c to copy.'], info.cmdStr);
+        }
+      },
+    });
+  }
+  rows.push({
+    id: 'teci',
+    label: 'Free Hosted TECI API Key',
+    status: tl.keyConfigured ? `configured (${tl.keyMasked || 'saved'})` : 'optional · toolsenabled.ai/account/#teci-api',
+    ready: Boolean(tl.keyConfigured),
+    act: () => void loginTeloginAccountAction({ provider: 'teci', name: 'TECI API' }),
+  });
+  return rows;
+}
+
+async function handleLoginCommand(arg) {
+  const sub = String(arg || '').trim().toLowerCase();
+  if (sub === 'connect' || sub === 'toolsenabled') {
+    await connectThisComputerAction('');
+    return;
+  }
+  if (sub === 'accounts' || sub === 'cli') {
+    openAccountsModal();
+    setToast('Accounts: press L to sign in/re-login, n to add an account, c to toggle Connect', 'white', 5000);
+    return;
+  }
+  const provAlias = { codex: 'codex', openai: 'codex', claude: 'claude', anthropic: 'claude', agy: 'antigravity', antigravity: 'antigravity', gemini: 'antigravity', grok: 'grok', xai: 'grok', teci: 'teci' }[sub];
+  if (provAlias) {
+    if (provAlias === 'teci') {
+      await loginTeloginAccountAction({ provider: 'teci', name: 'TECI API' });
+      return;
+    }
+    const match = getTeloginsModel().accounts.find((a) => a.provider === provAlias && !a.isCustom);
+    if (match) {
+      await loginTeloginAccountAction(match);
+    } else {
+      const info = buildCliLoginCommand(provAlias, { remote: isRemoteHubSession() });
+      openLoginInstructionsModal(`SIGN IN — ${provAlias.toUpperCase()}`, 'CLI command', [`Run:  ${info.cmdStr}`, '', 'Press c to copy.'], info.cmdStr);
+    }
+    return;
+  }
+  ui.modal = 'login';
+  ui.modalIdx = 0;
+  fetchTelogins();
+  void fetchConnectStatus();
   scheduleRender();
 }
 
@@ -12209,9 +12664,12 @@ async function addCliAccountAction(provider, name) {
     const res = await apiCall('/api/telogins', 'POST', { action: 'enroll_profile', provider: vendor.provider, slug: name, label, userAction: true });
     const id = res?.result?.id;
     if (!id) throw new Error('the account was not created');
+    const remote = isRemoteHubSession();
     let login = null;
+    let loginOut = null;
     try {
-      const out = await apiCall('/api/telogins', 'POST', { action: 'launch_login', id, spawn: true });
+      const out = await apiCall('/api/telogins', 'POST', { action: 'launch_login', id, spawn: !remote });
+      loginOut = out;
       login = out?.result || null;
     } catch (err) {
       login = { spawned: false, error: err.message };
@@ -12220,11 +12678,32 @@ async function addCliAccountAction(provider, name) {
     const accts = getTeloginsModel().accounts;
     const at = accts.findIndex((a) => a.id === id);
     if (at >= 0) ui.modalIdx = at;
-    if (login?.spawned) {
-      setToast(`Added ${label}. Its sign-in opened on the hub computer: finish it in the browser window.`, 'mint', 7000);
+    if (login?.spawned && !remote) {
+      setToast(`Added ${label}. Its sign-in opened in your browser window.`, 'mint', 7000);
     } else {
-      const cmd = login?.command ? `${login.command} ${(login.args || []).join(' ')}`.trim() : vendor.provider;
-      setToast(`Added ${label}. Sign it in with \`${cmd}\` using profile ${res?.result?.profileDir || 'shown below'}`, 'amber', 9000);
+      const info = buildCliLoginCommand(vendor.provider, {
+        remote,
+        profileDir: login?.profileDir || res?.result?.profileDir,
+        command: login?.command || loginOut?.command,
+        args: login?.args || loginOut?.args,
+        env: loginOut?.env || login?.env,
+      });
+      if (remote) {
+        openLoginInstructionsModal(
+          `SIGN IN — ${label.toUpperCase()}`,
+          'Remote / device-auth',
+          [
+            `Added ${label}. Run this command to finish sign-in:`,
+            '',
+            `  ${info.cmdStr}`,
+            '',
+            'Press c to copy the command.',
+          ],
+          info.cmdStr,
+        );
+      } else {
+        setToast(`Added ${label}. Sign it in with \`${info.cmdStr}\``, 'amber', 9000);
+      }
     }
   } catch (err) {
     setToast(`Add account failed: ${err.message}`, 'rose', 4000);
@@ -13354,6 +13833,8 @@ async function handleSlashCommand(raw) {
     await handleVaultCommand(rest);
   } else if (cmd === '/logins') {
     await handleLoginsCommand(rest);
+  } else if (cmd === '/login') {
+    await handleLoginCommand(arg);
   } else if (cmd === '/rename') {
     const lead = activeLead();
     if (!lead || !arg) return setToast(lead ? 'Usage: /rename <name>' : 'Select a lead to rename', 'amber');
@@ -14871,6 +15352,17 @@ function renderTopChrome(W) {
     { plain: spawnPlain, styled: spawnStyled, action: () => openSpawnModal(), label: 'SpawnLead', prio: 1 },
     { plain: statusPlain, styled: statusStyled, action: null, label: 'Status', prio: 2 },
   ];
+  if (ui.updateAvailable?.latestVersion) {
+    const updVer = ui.updateAvailable.latestVersion;
+    const updPlain = ` ↑ v${updVer} `;
+    pieces.push({
+      plain: updPlain,
+      styled: `${C.bgPill}${SIG.need}${BOLD}${updPlain}${RST}`,
+      action: () => setToast(ui.updateAvailable?.notice || `Update v${updVer} available — run teharness update`, 'amber', 6500),
+      label: 'Update',
+      prio: 1.5,
+    });
+  }
   const needsCount = noteWaiting(needsAttention(st)).length;
   const needsPlain = ` Needs you ${needsCount} `;
   if (needsCount) {
@@ -20331,7 +20823,7 @@ function overlayModal(frameRows, W, H) {
     : ((ui.modal === 'doctor-model' || ui.modal === 'doctor-setup') ? 82
     : ((ui.modal === 'accounts' || ui.modal === 'computers' || ui.modal === 'passkey') ? 80
       : (ui.modal === 'help' ? 104 : (ui.modal === 'board' ? 78
-        : ((ui.modal === 'vault-card' || ui.modal === 'vault-login' || ui.modal === 'vault') ? 78
+        : ((ui.modal === 'vault-card' || ui.modal === 'vault-login' || ui.modal === 'vault' || ui.modal === 'connect-pair' || ui.modal === 'login') ? 78
           : (ui.modal === 'settings' ? 78 : 70)))))))));
   const boxW = ui.modal === 'cli-limits' ? Math.min(W - 2, maxBoxW) : Math.min(W - 2, Math.max(40, Math.min(W - 6, maxBoxW)));
   const innerW = boxW - 4;
@@ -21553,7 +22045,7 @@ function overlayModal(frameRows, W, H) {
     const hasDetailRow = Boolean(selAcct && (selAcct.isLimited || selAcct.profileDir || selAcct.note || (selAcct.computerId && selAcct.computerId !== 'local')));
     // On a short terminal the block under the list gives up its optional rows (Security, Add Any,
     // BYO Local) before any account is hidden.
-    let blockRows = 4 + (H > 24 ? 1 : 0);
+    let blockRows = 5 + (H > 24 ? 1 : 0);
     const acctFixed = () => 4 + (hasDetailRow ? 1 : 0) + blockRows;
     while (blockRows > 2 && accts.length > Math.max(4, H - 3) - acctFixed() - (1 + Math.min(2, keyRowsCap))) blockRows -= 1;
     const acctWin = menuWindow(accts.length, selIdx, listRoom(accts.length, acctFixed(), 0, 2));
@@ -21567,10 +22059,11 @@ function overlayModal(frameRows, W, H) {
           : [['Enter', 'add + sign in'], ['Ctrl+U', 'clear'], ['Esc', 'cancel']])
       : ui.apiKeyEditing
       ? [['Enter', 'save key'], ['Ctrl+U', 'clear'], ['Esc', 'cancel']]
-      : [['↑↓', 'select'], ['Space', 'on/off'], ['[ ]', 'priority'], ['k', 'API key'],
+      : [['↑↓', 'sel'], ['Space', 'on/off'], ['n', 'add'], ['L', 'login'], ['c', 'connect'], ['k', 'key'],
+        ['[ ]', 'prio'],
         ...(anyLimited ? [['l', 'clear limit']] : []),
-        ['w', winTag === '5h' ? 'show 7d usage' : 'show 5h usage'], ['r', 'test CLIs'], ['e', 'exec mode'], ['t', 'TECI API'],
-        ['n', 'add account'], ...(selAcct?.isCustom ? [['d', 'remove']] : [['-', 'remove account']]), ['x', 'clear key'], ['Esc', 'close']], 2);
+        ['r', 'test'], ['e', 'exec'], ['t', 'TECI'], ['w', winTag === '5h' ? '7d' : '5h'],
+        ...(selAcct?.isCustom ? [['d', 'rm']] : [['-', 'rm']]), ['x', 'clear'], ['Esc', 'close']], 2);
 
     const wide = innerW >= 74;
     const hasProfiles = accts.some((a) => a.profileDir || a.quotaPct == null);
@@ -21666,10 +22159,33 @@ function overlayModal(frameRows, W, H) {
     const apiRowTight = `${C.white}${BOLD}✦ API:${RST}${C.bgModal} ${apiBadge}${C.bgModal} ${RD.muted}(t)${C.bgModal} ${RD.sub}Exec:${RST}${C.bgModal} ${execBadge}${C.bgModal} ${RD.muted}(e)`;
     const apiRowBare = `${C.white}${BOLD}✦ API:${RST}${C.bgModal} ${apiBadge}${C.bgModal} ${RD.sub}Exec:${RST}${C.bgModal} ${execBadge}`;
     lines.push([apiRowWide, apiRowTight, apiRowBare].find((row) => cellLen(row) <= innerW) || truncAnsi(apiRowBare, innerW));
+    if (blockRows >= 3) {
+      const conn = getConnectSummary();
+      const connState = conn.lastPeerError
+        ? `${SIG.fail}▲ relay ${conn.running || conn.enabled ? 'on' : 'off'}`
+        : conn.running
+          ? `${SIG.done}● relay on`
+          : conn.needsRelayUrl
+            ? `${SIG.need}○ needs relay URL`
+            : conn.enabled
+              ? `${C.white}◎ relay on`
+              : `${RD.muted}○ relay off`;
+      const peerSeg = conn.peerCount != null
+        ? `${RD.sub}${conn.peerCount} ${conn.peerCount === 1 ? 'peer' : 'peers'}`
+        : null;
+      const errBudget = Math.max(10, innerW - 38);
+      const errSeg = conn.lastPeerError
+        ? `${SIG.fail}err: ${truncPlain(conn.lastPeerError, errBudget)}`
+        : null;
+      const toggleHint = `${C.white}c${RD.muted} ${conn.enabled ? 'off' : 'on'}`;
+      const connParts = [connState, peerSeg, errSeg, toggleHint].filter(Boolean);
+      addModalHit(lines.length, () => { void toggleConnectRelayAction(); });
+      lines.push(`${RD.sub}  Connect:   ${joinFitting(connParts, `${RD.muted} · `, Math.max(12, innerW - 13))}`);
+    }
     const byoBadge = eng.byoLocalEnabled
       ? (eng.byoLocalReachable ? `${RD.text}● Live (${truncPlain(eng.byoLocalModel || eng.byoLocalUrl, 22)})` : `${RD.muted}○ Enabled (${truncPlain(eng.byoLocalUrl || 'url', 20)})`)
       : `${RD.muted}OFF (optional Ollama/OpenAI URL)`;
-    if (blockRows >= 3) lines.push(`${RD.sub}  BYO Local: ${joinFitting([byoBadge, `${RD.muted}${eng.teciApiEnabled ? urlShort : 'TECI Off'}`], `${RD.muted} · `, Math.max(12, innerW - 13))}`);
+    if (blockRows >= 4) lines.push(`${RD.sub}  BYO Local: ${joinFitting([byoBadge, `${RD.muted}${eng.teciApiEnabled ? urlShort : 'TECI Off'}`], `${RD.muted} · `, Math.max(12, innerW - 13))}`);
     if (ui.accountAdd) {
       const st = ui.accountAdd;
       if (st.step === 'vendor') {
@@ -21712,9 +22228,9 @@ function overlayModal(frameRows, W, H) {
       ? `  ${acctToastCol}${BOLD}▸ ${truncPlain(ui.toast.msg, Math.max(20, innerW - 4))}${RST}`
       : null;
     const addRow = `${RD.muted}  Add Any:   ${truncPlain(addHint, Math.max(20, innerW - 13))}`;
-    if (blockRows >= 4) lines.push(acctToastLine || addRow);
+    if (blockRows >= 5) lines.push(acctToastLine || addRow);
     else if (acctToastLine && !ui.apiKeyEditing) lines[lines.length - 1] = acctToastLine;
-    if (blockRows >= 5) lines.push(`${RD.muted}  Security:  Local TELogins · zero vendor OAuth token reads.`);
+    if (blockRows >= 6) lines.push(`${RD.muted}  Security:  Local TELogins · zero vendor OAuth token reads.`);
   } else if (ui.modal === 'add-cli') {
     const stAdd = ui.addCliState || { vendor: 'all', loading: false, adding: false, candidates: [], note: '' };
     const items = Array.isArray(stAdd.candidates) ? stAdd.candidates : [];
@@ -21770,7 +22286,61 @@ function overlayModal(frameRows, W, H) {
     for (const row of wrapped.slice(top, top + pageRows)) {
       lines.push(`  ${C.white}${truncPlain(row, wrapW)}`);
     }
-    setKeys([['↑↓', 'scroll'], ['PgUp/Dn', 'page'], escHint()]);
+    setKeys([...(info.copyText ? [['c', 'copy']] : []), ['↑↓', 'scroll'], ['PgUp/Dn', 'page'], escHint()]);
+  } else if (ui.modal === 'connect-pair' && ui.connectPairingModal) {
+    const pm = ui.connectPairingModal;
+    const statusLabel = pm.state === 'connected'
+      ? 'connected ✓'
+      : (pm.state === 'waiting' ? 'waiting for approval…' : String(pm.state || 'stopped'));
+    pushTitle('◈ CONNECT THIS COMPUTER', statusLabel);
+    const wrapW = Math.max(24, innerW - 4);
+    if (pm.state === 'connected') {
+      lines.push(`  ${SIG.done}${BOLD}✓ This computer is linked to your ToolsEnabled account.${RST}`);
+      lines.push(`  ${RD.sub}${truncPlain(pm.message || 'Connect relay is enabled (managed). Run /connect status anytime.', wrapW)}`);
+      lines.push('');
+      lines.push(`  ${RD.muted}Next: run \`teharness connect\` on your other computer to pair it too.`);
+      setKeys([['Enter', 'done'], escHint()]);
+    } else if (pm.state === 'waiting') {
+      lines.push(`  ${C.white}${BOLD}Pairing code:${RST}${C.bgModal}  ${C.bgLit}${C.white}${BOLD} ${pm.code || '----'} ${RST}`);
+      lines.push('');
+      lines.push(`  ${RD.sub}Approve URL (copyable):`);
+      const urlText = String(pm.approveUrl || '');
+      for (let i = 0; i < urlText.length; i += wrapW) {
+        lines.push(`  ${C.white}${urlText.slice(i, i + wrapW)}`);
+      }
+      lines.push('');
+      lines.push(`  ${RD.muted}${truncPlain(pm.browserOpened
+        ? 'Opened in your default browser — approve the code there to link this computer.'
+        : 'Open the URL above on any device and enter the code (checking every 2 s…).', wrapW)}`);
+      if (pm.pollError) {
+        lines.push(`  ${SIG.need}${truncPlain(`Poll retry: ${pm.pollError}`, wrapW)}`);
+      }
+      setKeys([['c', 'copy URL'], ['o', 'open browser'], ['Esc', 'close']]);
+    } else {
+      lines.push(`  ${SIG.need}${truncPlain(pm.message || `Connect pairing ${pm.state}. Run /connect again.`, wrapW)}`);
+      setKeys([['Enter', 'close'], escHint()]);
+    }
+  } else if (ui.modal === 'login') {
+    const items = buildLoginModalItems();
+    const selIdx = items.length ? ((ui.modalIdx % items.length) + items.length) % items.length : 0;
+    pushTitle('◈ SIGN IN & ONBOARDING', posTag(selIdx, items.length));
+    lines.push(`${RD.muted}  ${truncPlain('Sign in to ToolsEnabled Connect and local AI CLIs (or press a for Accounts).', Math.max(20, innerW - 2))}`);
+    lines.push(rule());
+    items.forEach((item, i) => {
+      const sel = i === selIdx;
+      const rowBg = sel ? SIG.selBg : C.bgModal;
+      const ptr = sel ? `${C.bgPrimary}${C.inkDark}${BOLD} ▸ ${RST}${rowBg}` : '   ';
+      const dot = item.ready ? `${SIG.done}●` : `${RD.muted}○`;
+      const lblW = Math.min(26, Math.max(16, Math.floor(innerW * 0.38)));
+      const stW = Math.max(12, innerW - lblW - 8);
+      addModalHit(lines.length, () => { ui.modalIdx = i; item.act(); });
+      lines.push(padCell(
+        `${rowBg}${ptr}${dot} ${sel ? `${BOLD}${C.white}` : RD.text}${truncPlain(item.label, lblW).padEnd(lblW)}${rowBg}  ${RD.sub}${truncPlain(item.status, stW)}`,
+        innerW,
+        rowBg,
+      ));
+    });
+    setKeys([['↑↓', 'select'], ['Enter', 'sign in'], ['a', 'Accounts (Alt+A)'], ['Esc', 'close']]);
   } else if (ui.modal === 'help') {
     // Every shortcut, grouped. One column on a narrow terminal, two newspaper columns on a wide one.
     // ↑/↓, PgUp/PgDn, Home/End scroll; typing filters (keys, action or section name).
@@ -23492,6 +24062,12 @@ function handleKey(str, key = {}) {
         return;
       } else if (name === 'w' || str === 'w') {
         ui.usageWindow = ui.usageWindow === '5h' ? '7d' : '5h';
+      } else if (str === 'L' || (key.shift && name === 'l')) {
+        if (curAcct) void loginTeloginAccountAction(curAcct);
+        return;
+      } else if (!key.ctrl && !key.meta && (str === 'c' || str === 'C')) {
+        void toggleConnectRelayAction();
+        return;
       } else if (name === 'l' || str === 'l') {
         if (curAcct && !curAcct.isCustom) {
           clearTeloginLimit(curAcct);
@@ -23719,11 +24295,60 @@ function handleKey(str, key = {}) {
       scheduleRender();
       return;
     }
+    if (ui.modal === 'connect-pair') {
+      const pm = ui.connectPairingModal;
+      if (str === 'c' || str === 'C') {
+        if (pm?.approveUrl) {
+          copyToTerminalClipboard(pm.approveUrl);
+          setToast(`Copied Connect URL (${pm.code || 'code'}) to clipboard ✓`, 'mint', 3000);
+        }
+      } else if (str === 'o' || str === 'O') {
+        if (pm?.approveUrl) {
+          const opened = openExternalUrlInBrowser(pm.approveUrl);
+          if (opened.opened) {
+            pm.browserOpened = true;
+            setToast('Opened Connect approval URL in your browser', 'mint', 2800);
+          } else {
+            copyToTerminalClipboard(pm.approveUrl);
+            setToast('Remote/headless session — copied approval URL to clipboard', 'amber', 3500);
+          }
+        }
+      } else if (name === 'return') {
+        if (pm?.state !== 'waiting') {
+          ui.modal = null;
+        } else if (pm?.approveUrl) {
+          copyToTerminalClipboard(pm.approveUrl);
+          setToast(`Copied Connect URL (${pm.code || 'code'}) to clipboard ✓`, 'mint', 3000);
+        }
+      }
+      scheduleRender();
+      return;
+    }
+    if (ui.modal === 'login') {
+      const items = buildLoginModalItems();
+      const n = items.length;
+      const selIdx = n ? ((ui.modalIdx % n) + n) % n : 0;
+      const nav = menuNavIndex(name === 'tab' ? (key.shift ? 'up' : 'down') : name, selIdx, n);
+      if (nav !== null) {
+        ui.modalIdx = nav;
+      } else if (name === 'return' || name === 'space' || str === ' ') {
+        if (items[selIdx]) items[selIdx].act();
+        return;
+      } else if (str === 'a' || str === 'A') {
+        openAccountsModal();
+        return;
+      }
+      scheduleRender();
+      return;
+    }
     if (ui.modal === 'textInfo') {
       const maxTop = Math.max(0, ui.textInfoMaxTop || 0);
       const top = Math.max(0, Math.min(maxTop, ui.modalIdx));
       const page = Math.max(1, ui.textInfoPage || 10);
-      if (name === 'return' || str === 'q') {
+      if ((str === 'c' || str === 'C') && ui.textInfo?.copyText) {
+        copyToTerminalClipboard(ui.textInfo.copyText);
+        setToast('Copied to clipboard ✓', 'mint', 2600);
+      } else if (name === 'return' || str === 'q') {
         ui.modal = null;
         ui.textInfo = null;
       } else if (name === 'up' || name === 'scroll-up' || str === 'k') ui.modalIdx = Math.max(0, top - 1);
@@ -24541,7 +25166,48 @@ try {
   else viewPasskeyCfg = readViewPasskeyConfig(viewPasskeyStateDir);
   if (viewPasskeyCfg.enabled) ensureViewPasskeyBridge();
 } catch {}
+async function runStartupUpdateCheck() {
+  if (SNAPSHOT_SIZE || SNAPSHOT_HERO_BOX || ui.updateCheckDone) return;
+  ui.updateCheckDone = true;
+  if (/^(?:1|true|yes|on)$/i.test(String(process.env.TEHARNESS_NO_UPDATE_CHECK || ''))) return;
+  if (/^(?:1|true|yes|on)$/i.test(String(process.env.TEHARNESS_OFFLINE || ''))) return;
+  const hasExplicitBase = Boolean(String(process.env.TEHARNESS_UPDATE_BASE_URL || '').trim());
+  const isPreview = String(process.env.TEHARNESS_EXEC_MODE || '').trim().toLowerCase() === 'preview' || getExecMode() === 'preview';
+  if (isPreview && !hasExplicitBase) return;
+  try {
+    const mod = await import('../server/lib/self-update.mjs');
+    let currentVersion = String(process.env.TEHARNESS_CURRENT_VERSION || '').trim();
+    if (!currentVersion) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(path.join(path.dirname(__dirname), 'package.json'), 'utf8'));
+        currentVersion = String(pkg?.version || '').trim();
+      } catch {}
+    }
+    if (!currentVersion) return;
+    const res = await mod.checkForUpdateCached({
+      currentVersion,
+      stateDir: resolveHarnessStateDir(),
+      env: process.env,
+      timeoutMs: 3500,
+    });
+    if (res?.updateAvailable && res?.latestVersion) {
+      const notice = res.notice || `Update v${res.latestVersion} available — run teharness update`;
+      const changed = ui.updateAvailable?.latestVersion !== res.latestVersion;
+      ui.updateAvailable = { currentVersion: res.currentVersion, latestVersion: res.latestVersion, notice };
+      if (changed && !(ui.toast && Date.now() < ui.toastUntil)) {
+        setToast(notice, 'amber', 6500);
+      } else if (changed) {
+        scheduleRender();
+      }
+    }
+  } catch {}
+}
+
 renderLive();
+if (ui.updateAvailable?.notice && !(ui.toast && Date.now() < ui.toastUntil)) {
+  setToast(ui.updateAvailable.notice, 'amber', 6500);
+}
+setTimeout(() => { void runStartupUpdateCheck().catch(() => {}); }, 800).unref();
 if (reloadedSession?.away) void away.restore(reloadedSession.away);
 else void away.startup();
 if (reloadedSession?.queue) void openQueueDialog(reloadedSession.queue.leadId, reloadedSession.queue.index);
