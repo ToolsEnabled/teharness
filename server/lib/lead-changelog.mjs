@@ -54,7 +54,7 @@ function extractLinesFromMarkdown(text) {
   const raw = String(text || '').replace(/\r\n?/g, '\n');
   const lines = [];
   let inFence = false;
-  for (const rawLine of raw.split('\n')) {
+  for (const rawLine of raw.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (/^`{3,}|^~{3,}/.test(trimmed)) {
       inFence = !inFence;
@@ -75,7 +75,7 @@ function parseToolInput(rawInput) {
   const s = rawInput.trim();
   if (!s) return null;
   if (s.startsWith('{') || s.startsWith('[')) {
-    try { return JSON.parse(s); } catch {}
+    try { return JSON.parse(s); } catch { /* malformed JSON tool input falls back to raw string */ }
   }
   return { _raw: s };
 }

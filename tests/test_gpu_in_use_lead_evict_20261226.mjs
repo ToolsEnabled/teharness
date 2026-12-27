@@ -82,18 +82,24 @@ test('attributeExternalSlurmJobToLead attributes to launcher lead and ignores pa
   }
 });
 
+function writeSampleHpccConfig(dir) {
+  const cfgPath = path.join(dir, 'hpcc.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    max_gpus: 2,
+    gpu_label: 'Test Ada GPU',
+    gpu_vram_gb: 48,
+    mem_gb: 140,
+    default_model: 'model-a',
+    models: { 'model-a': { model_id: 'model-a', slots: 48, ctx: 110000 } },
+  }));
+  if (process.platform !== 'win32') fs.chmodSync(cfgPath, 0o600);
+  return cfgPath;
+}
+
 test('buildHpccSlots exposes launchedByLead for both external SLURM jobs and managed HPCC slots', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-hpcc-slots-'));
-  const cfgPath = path.join(tmpDir, 'hpcc.json');
+  const cfgPath = writeSampleHpccConfig(tmpDir);
   try {
-    fs.writeFileSync(cfgPath, JSON.stringify({
-      max_gpus: 2,
-      gpu_label: 'Test Ada GPU',
-      gpu_vram_gb: 48,
-      mem_gb: 140,
-      default_model: 'model-a',
-      models: { 'model-a': { model_id: 'model-a', slots: 48, ctx: 110000 } },
-    }), { mode: 0o600 });
     const leads = [
       {
         id: 'lead-ext-1',
@@ -181,16 +187,8 @@ test('TEHarness TUI connectSharedPick handles open_lead and CLI forwards --refre
 
 test('buildHpccSlots ranks RUNNING GPU jobs ahead of PENDING dependencies and caps to GPU quota', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-hpcc-order-'));
-  const cfgPath = path.join(tmpDir, 'hpcc.json');
+  const cfgPath = writeSampleHpccConfig(tmpDir);
   try {
-    fs.writeFileSync(cfgPath, JSON.stringify({
-      max_gpus: 2,
-      gpu_label: 'Test Ada GPU',
-      gpu_vram_gb: 48,
-      mem_gb: 140,
-      default_model: 'model-a',
-      models: { 'model-a': { model_id: 'model-a', slots: 48, ctx: 110000 } },
-    }), { mode: 0o600 });
     const slots = buildHpccSlots([], [], {
       env: { ...process.env, TEGPU_HPCC_CONFIG: cfgPath },
       slurmJobs: [

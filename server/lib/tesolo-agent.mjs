@@ -4359,7 +4359,7 @@ export async function runTesoloTurn({
           budgetForceSynthesis = true;
           activeToolDefs = [];
           if (stepsLeft <= 0) stepLimit = step + 2;
-          try { console.error(`[tesolo-budget] SYNTHESIS allowSub=${allowSubagents} elapsed=${Math.round(elapsedTurnMs / 1000)}s/${Math.round(effectiveSoftBudgetMs / 1000)}s step=${step + 1}/${stepLimit}`); } catch {}
+          try { console.error(`[tesolo-budget] SYNTHESIS allowSub=${allowSubagents} elapsed=${Math.round(elapsedTurnMs / 1000)}s/${Math.round(effectiveSoftBudgetMs / 1000)}s step=${step + 1}/${stepLimit}`); } catch { /* ignore stderr write error */ }
           const bNote = allowSubagents
             ? 'Time budget reached: tools are now disabled. Write your concise final delivery report immediately listing exact workspace files produced, verified check outputs, and measured scores.'
             : 'Budget reached: tools are now disabled for this subtask. Write your concise final report immediately (<=300 words) with exact file paths, verified numeric metrics/outputs, and concrete findings from what you already ran.';
@@ -4372,14 +4372,14 @@ export async function runTesoloTurn({
               effectiveSoftBudgetMs = elapsedTurnMs + 150_000;
             }
           }
-          try { console.error(`[tesolo-budget] WRAPUP allowSub=${allowSubagents} elapsed=${Math.round(elapsedTurnMs / 1000)}s/${Math.round(effectiveSoftBudgetMs / 1000)}s step=${step + 1}/${stepLimit} toolsLeft=${activeToolDefs.length}`); } catch {}
+          try { console.error(`[tesolo-budget] WRAPUP allowSub=${allowSubagents} elapsed=${Math.round(elapsedTurnMs / 1000)}s/${Math.round(effectiveSoftBudgetMs / 1000)}s step=${step + 1}/${stepLimit} toolsLeft=${activeToolDefs.length}`); } catch { /* ignore stderr write error */ }
           const wNote = allowSubagents
             ? 'Time budget check (~78% elapsed): `spawn_subagent` is now disabled so you can finalize cleanly. Promote/write your best verified deliverable(s) directly into the exact requested workspace files right now, run the official end-to-end verification checks once in foreground, remove any stray scratch files inside the workspace, and write your concise verified final report.'
             : 'Budget notice (~75% used): Save your best working implementation/artifact cleanly right now, run one fast foreground verification check to confirm exact measured metrics, and return your final report.';
           cycleNote = cycleNote ? `${cycleNote}\n\n${wNote}` : wNote;
         } else if (hitParentMilestone) {
           budgetMilestoneSent = true;
-          try { console.error(`[tesolo-budget] MILESTONE allowSub=${allowSubagents} elapsed=${Math.round(elapsedTurnMs / 1000)}s/${Math.round(effectiveSoftBudgetMs / 1000)}s step=${step + 1}/${stepLimit}`); } catch {}
+          try { console.error(`[tesolo-budget] MILESTONE allowSub=${allowSubagents} elapsed=${Math.round(elapsedTurnMs / 1000)}s/${Math.round(effectiveSoftBudgetMs / 1000)}s step=${step + 1}/${stepLimit}`); } catch { /* ignore stderr write error */ }
           const mNote = 'Milestone check (~45% job time elapsed): Promote your best working candidate/deliverables into the exact final workspace files requested RIGHT NOW and run the official verification check once so a verified passing delivery is secured on disk BEFORE launching any refinement wave.';
           cycleNote = cycleNote ? `${cycleNote}\n\n${mNote}` : mNote;
         }

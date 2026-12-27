@@ -748,6 +748,7 @@ export function readHpccConfig({ env = process.env } = {}) {
 }
 
 export function buildHpccSlots(activeRentals = [], pendingRentals = [], { env = process.env, slurmJobs = null, leads = [], stateDir = null, forceProbe = false, readHistoryTail = null } = {}) {
+  // Step 1: Read HPCC configuration and classify active vs queued SLURM GPU jobs.
   const cfg = readHpccConfig({ env });
   // Only real live/starting/pending HPCC jobs occupy HPCC GPU slots; disconnected ghost records never steal a GPU slot.
   const liveHpcc = [
@@ -885,7 +886,7 @@ async function runHpccJson(args, { env = process.env, timeout = 60_000, maxBuffe
   let parsed = null;
   const idx = text.indexOf('{');
   if (idx >= 0) {
-    try { parsed = JSON.parse(text.slice(idx)); } catch {}
+    try { parsed = JSON.parse(text.slice(idx)); } catch { /* non-JSON CLI output handled by caller */ }
   }
   return { parsed, stdout: text, stderr: String(stderr || '').trim(), errMsg };
 }

@@ -137,6 +137,8 @@ export function createLocalGpuOffloadManager({
   now = Date.now,
   defaultLeaseTtlMs = DEFAULT_OFFLOAD_LEASE_TTL_MS,
 } = {}) {
+  // Step 1: Initialize active offload lease state and idempotency cache.
+
   const leases = new Map(); // leaseId -> record
   const recentEvents = [];
   const MAX_RECENT = 30;

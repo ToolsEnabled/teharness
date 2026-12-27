@@ -752,10 +752,10 @@ test('#9: packaging/install.sh and packaging/install.ps1 print clean 3-line quic
 
   // Verify install.ps1 contains the identical 3-line Quickstart cleanly outside the if/else PATH branch
   const ps1 = fs.readFileSync(INSTALL_PS1, 'utf8');
-  const psQuick = ps1.match(/Write-Host "Quickstart:"\r?\n\s*Write-Host "([^"]+)"\r?\n\s*Write-Host "([^"]+)"/);
-  assert.ok(psQuick, 'install.ps1 must print the 3-line Quickstart block');
-  const psBlock = `Quickstart:\n${psQuick[1]}\n${psQuick[2]}`;
-  for (const token of ['teharness', 'tesolo', 'instance-manager', 'teharness connect']) {
+  const psQuick = ps1.match(/Write-Host "Quickstart:"\r?\n\s*Write-Host "([^"]+)"\r?\n\s*Write-Host "([^"]+)"\r?\n\s*Write-Host "([^"]+)"/);
+  assert.ok(psQuick, 'install.ps1 must print the 4-line Quickstart block');
+  const psBlock = `Quickstart:\n${psQuick[1]}\n${psQuick[2]}\n${psQuick[3]}`;
+  for (const token of ['toolsenabled', 'teharness', 'tesolo', 'teharness connect']) {
     assert.ok(psBlock.includes(token), `install.ps1 quickstart missing ${token}`);
   }
   for (const line of psBlock.split(/\r?\n/)) {
@@ -807,9 +807,10 @@ test('#9: packaging/install.sh and packaging/install.ps1 print clean 3-line quic
     timeout: 30_000,
   });
   const lines = stdout.trimEnd().split(/\r?\n/);
-  const qs = lines.slice(-3);
+  const qs = lines.slice(-4);
   assert.equal(qs[0], 'Quickstart:');
-  assert.match(qs[1], /teharness.*tesolo/);
-  assert.match(qs[2], /instance-manager.*teharness connect/);
+  assert.match(qs[1], /toolsenabled/);
+  assert.match(qs[2], /teharness.*tesolo/);
+  assert.match(qs[3], /teharness connect/);
   for (const line of qs) assert.ok(line.length <= 80, `install.sh quickstart line > 80 cols: ${line}`);
 });

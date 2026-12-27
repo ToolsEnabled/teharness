@@ -100,7 +100,7 @@ export function createLeadFleetWorkers({ stateRoot, treeKey = 'teaa', getLeads, 
         const key = JSON.parse(row.key);
         if (key.length === 5 && key[3] === 'items') {
           let item = null;
-          try { item = JSON.parse(row.body); } catch {}
+          try { item = JSON.parse(row.body); } catch { /* skip malformed lane item row */ }
           if (item && typeof item === 'object') {
             if (key[4] === 0 && typeof item.text === 'string') texts.set(key[2], item.text);
             let sum = itemSummaries.get(key[2]);

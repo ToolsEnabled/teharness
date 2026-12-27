@@ -35,14 +35,14 @@ function readAllIntakeRowsFallback(intakeFile) {
   for (const f of files) {
     let text = '';
     try { text = fs.readFileSync(f, 'utf8'); } catch { continue; }
-    for (const line of text.split('\n')) {
+    for (const line of text.split(/\r?\n/)) {
       const s = line.trim();
       if (!s) continue;
       try {
         const row = JSON.parse(s);
         if (Number.isSafeInteger(row?.seq) && row.seq > maxSeq) maxSeq = row.seq;
         allRows.push(row);
-      } catch {}
+      } catch { /* best-effort adapter/file cleanup */ }
     }
   }
   return { allRows, maxSeq };
@@ -218,7 +218,7 @@ export function createTeOrchExternalAdapter({
     if (source && fs.existsSync(source)) {
       const raw = fs.readFileSync(source, 'utf8');
       let prev = null;
-      try { prev = fs.readFileSync(dest, 'utf8'); } catch {}
+      try { prev = fs.readFileSync(dest, 'utf8'); } catch { /* best-effort adapter/file cleanup */ }
       if (prev !== raw) {
         fs.mkdirSync(kbDir, { recursive: true, mode: 0o700 });
         const tmp = `${dest}.tmp.${process.pid}.${Date.now()}`;
@@ -282,7 +282,7 @@ export function createTeOrchExternalAdapter({
             fs.symlinkSync(targetRoot, localFleetPath);
           }
         } catch {
-          try { fs.symlinkSync(targetRoot, localFleetPath); } catch {}
+          try { fs.symlinkSync(targetRoot, localFleetPath); } catch { /* best-effort adapter/file cleanup */ }
         }
       }
       effectiveFleetRoot = localFleetPath;
@@ -384,10 +384,13 @@ export function createTeOrchExternalAdapter({
       abortControllers: new Set(),
     };
     try {
+      const compatConfigKey = typeof env?.TEHARNESS_ORCH_ADAPTER_CONFIG_KEY === 'string'
+        ? env.TEHARNESS_ORCH_ADAPTER_CONFIG_KEY.trim()
+        : '';
       holder.adapter = await mods.createAdapter({
         kind: 'v3',
         configPath,
-        switchboardConfig: configPath,
+        ...(compatConfigKey && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(compatConfigKey) ? { [compatConfigKey]: configPath } : {}),
         stateDir: adapterStateDir,
         askWake: Boolean(askWake && fleetRoot),
         startupResume: Boolean(startupResume),
@@ -464,7 +467,7 @@ export function createTeOrchExternalAdapter({
     const cleanReason = String(reason || 'Cancelled by operator.').slice(0, 240);
     const existing = adapters.get(key) || null;
     if (existing?.adapter && typeof existing.adapter.chatCancel === 'function') {
-      try { await existing.adapter.chatCancel(key, { reason: cleanReason, cancelFleet: Boolean(cancelFleet) }); } catch {}
+      try { await existing.adapter.chatCancel(key, { reason: cleanReason, cancelFleet: Boolean(cancelFleet) }); } catch { /* best-effort adapter/file cleanup */ }
     }
     const poolRoot = existing?.poolRoot || poolDirForLead(key);
     const stateSubDir = existing?.adapterStateDir || path.join(poolRoot, 'adapter-state');
@@ -475,11 +478,11 @@ export function createTeOrchExternalAdapter({
       try {
         const mods = await loadAdapterModules();
         readIntake = mods?.readIntakeJsonl || null;
-      } catch {}
+      } catch { /* best-effort adapter/file cleanup */ }
     }
     let snap = null;
     if (typeof readIntake === 'function') {
-      try { snap = readIntake(intakeFile, { fullHistory: true, kinds: ['question', 'message'] }); } catch {}
+      try { snap = readIntake(intakeFile, { fullHistory: true, kinds: ['question', 'message'] }); } catch { /* best-effort adapter/file cleanup */ }
     }
     if (!snap) snap = readAllIntakeRowsFallback(intakeFile);
     const rows = Array.isArray(snap?.allRows) ? snap.allRows : [];
@@ -592,10 +595,10 @@ export function createTeOrchExternalAdapter({
       if (grew) {
         const ev = { type: 'progress', text: 'working on the final answer\n' };
         events.push(ev);
-        try { onProgress?.(ev); } catch {}
+        try { onProgress?.(ev); } catch { /* best-effort adapter/file cleanup */ }
       }
       first = false;
-      try { if (isCancelled?.()) return { snapshot, reason: 'cancelled' }; } catch {}
+      try { if (isCancelled?.()) return { snapshot, reason: 'cancelled' }; } catch { /* best-effort adapter/file cleanup */ }
       if (Date.now() >= deadline) return { snapshot, reason: 'timeout' };
       await new Promise((resolve) => setTimeout(resolve, pollMs));
     }
@@ -627,24 +630,24 @@ export function createTeOrchExternalAdapter({
           reason: supersedeReason || 'Superseded by newer /goal.',
           cancelFleet: false,
         });
-      } catch {}
+      } catch { /* best-effort adapter/file cleanup */ }
     }
     const holder = await ensureAdapter(lead, { workspace, knowledgeConfig, liveModel, readAvailableModels, executePoolLead });
     if (!holder?.adapter) return { ok: false, skipped: true, reason: 'external_adapter_unavailable' };
     const turnMode = String(mode || '').toLowerCase() === 'read' ? 'READ' : 'ACT';
     const ackText = holder.ACK_TEXT[turnMode] || holder.ACK_TEXT.ACT;
-    try { onAck?.(ackText); } catch {}
+    try { onAck?.(ackText); } catch { /* best-effort adapter/file cleanup */ }
     const events = [];
     const res = await holder.adapter.run(
       String(lead.id),
       String(prompt || ''),
       (ev) => {
         events.push(ev);
-        try { onProgress?.(ev); } catch {}
+        try { onProgress?.(ev); } catch { /* best-effort adapter/file cleanup */ }
         if (ev?.type === 'progress' && /^(?:route |spawn |working |retire |replace )/.test(String(ev.text || ''))) {
           const snap = readExternalPoolSnapshot(holder.poolRoot, String(lead.id));
           if (snap) {
-            try { onPoolUpdate?.(snap); } catch {}
+            try { onPoolUpdate?.(snap); } catch { /* best-effort adapter/file cleanup */ }
           }
         }
       },
@@ -701,7 +704,7 @@ export function createTeOrchExternalAdapter({
     }
     const snap = readExternalPoolSnapshot(holder.poolRoot, conversationId);
     if (snap) {
-      try { onPoolUpdate?.(snap); } catch {}
+      try { onPoolUpdate?.(snap); } catch { /* best-effort adapter/file cleanup */ }
     }
     const base = { code, events, poolSnapshot: snap, settled: settle ? settle.reason === 'settled' : null };
     if (transportError) return { ...base, ok: false, text, error: transportError };
@@ -732,17 +735,17 @@ export function createTeOrchExternalAdapter({
     if (old) {
       old.closed = true;
       for (const ctrl of old.abortControllers) {
-        try { ctrl.abort(); } catch {}
+        try { ctrl.abort(); } catch { /* best-effort adapter/file cleanup */ }
       }
       old.abortControllers.clear();
-      try { old.adapter?.close?.(); } catch {}
+      try { old.adapter?.close?.(); } catch { /* best-effort adapter/file cleanup */ }
     }
     adapters.delete(key);
     const dir = poolDirForLead(key);
     // Clear only conversation histories and adapter runtime state; preserve
     // operator notes (leads/router.md, leads/product.md) and any fleet/ or knowledge/ paths.
     for (const sub of ['histories', 'adapter-state']) {
-      try { fs.rmSync(path.join(dir, sub), { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(path.join(dir, sub), { recursive: true, force: true }); } catch { /* best-effort adapter/file cleanup */ }
     }
     return true;
   }

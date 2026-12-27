@@ -48,7 +48,7 @@ const FORBIDDEN_EXTENSIONS = new Set([
 ]);
 
 const ALLOWED_BINARY_EXTENSIONS = new Set([
-  '.png', '.jpg', '.jpeg', '.webp', '.ico', '.gif', '.woff', '.woff2', '.ttf', '.otf',
+  '.png', '.jpg', '.jpeg', '.webp', '.ico', '.icns', '.gif', '.woff', '.woff2', '.ttf', '.otf',
 ]);
 
 const FORBIDDEN_PATH_RES = [

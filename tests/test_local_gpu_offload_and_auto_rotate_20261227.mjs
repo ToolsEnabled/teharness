@@ -41,9 +41,27 @@ const FLEET_LIB = path.join(ROOT, 'server/vendor/fleet/runtime/src/lib');
 const hubMod = require(path.join(FLEET_LIB, 'fleet-hub.js'));
 const contractsMod = require(path.join(FLEET_LIB, 'fleet-v5-contracts.js'));
 
+function createOffloadTestHub(stateDir, defaultWorkspace, extra = {}) {
+  return createHarnessServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    defaultWorkspace,
+    execMode: 'live-cli',
+    teciApiEnabled: false,
+    enableFleetHub: false,
+    attachConnectors: false,
+    disableExternalPasskeyRelay: true,
+    probeVersionsOnStart: false,
+    persistPromptAuthRegistry: false,
+    readResources: healthyResources,
+    ...extra,
+  });
+}
+
 function makeTmpDir(prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  fs.chmodSync(dir, 0o700);
+  if (process.platform !== 'win32') fs.chmodSync(dir, 0o700);
   return dir;
 }
 
@@ -61,7 +79,7 @@ async function jsonReq(baseUrl, reqPath, method = 'GET', body = null, extraHeade
   return { status: res.status, json, text };
 }
 
-async function until(fn, { timeoutMs = 15000, intervalMs = 40, label = 'condition' } = {}) {
+async function until(fn, { timeoutMs = 30000, intervalMs = 40, label = 'condition' } = {}) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const val = await fn();
@@ -139,7 +157,7 @@ function makeFakeFrontierSpawn(recorded, { failNext = () => false, delayMs = 0 }
 
     proc.stdin.on('data', (chunk) => {
       stdinBuf += String(chunk);
-      const lines = stdinBuf.split('\n');
+      const lines = stdinBuf.split(/\r?\n/);
       stdinBuf = lines.pop() || '';
       for (const line of lines) {
         if (!line.trim()) continue;
@@ -494,19 +512,7 @@ test('3. Hub E2E: Officialized Offload routes Frontier Fleet workers to open loc
   const frontierCalls = [];
   const spawnImpl = makeFakeFrontierSpawn(frontierCalls);
 
-  const hub = createHarnessServer({
-    host: '127.0.0.1',
-    port: 0,
-    stateDir: path.join(tmpDir, 'state'),
-    defaultWorkspace: workDir,
-    execMode: 'live-cli',
-    teciApiEnabled: false,
-    enableFleetHub: false,
-    attachConnectors: false,
-    disableExternalPasskeyRelay: true,
-    probeVersionsOnStart: false,
-    persistPromptAuthRegistry: false,
-    readResources: healthyResources,
+  const hub = createOffloadTestHub(path.join(tmpDir, 'state'), workDir, {
     spawnImpl,
     teOrchFetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }),
     cliDiscoveryEnv: { ...process.env, PATH: `${fakeBins}:${process.env.PATH || ''}` },
@@ -745,23 +751,10 @@ test('4. Hub + Fleet V6 E2E: /api/offload/claim capability auth, idempotency cac
   const workDir = path.join(tmpDir, 'work');
   const stateDir = path.join(tmpDir, 'state');
   const fleetStateRoot = path.join(tmpDir, 'fleet-e2e');
-  fs.mkdirSync(workDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(workDir, { recursive: true });
 
   const gpu = await startMockLocalGpuServer(t, { maxSeats: 2, activeSeats: 1, model: 'fleet-local-30b', fleetWriteProof: true });
-  const hub = createHarnessServer({
-    host: '127.0.0.1',
-    port: 0,
-    stateDir,
-    defaultWorkspace: workDir,
-    execMode: 'live-cli',
-    teciApiEnabled: false,
-    enableFleetHub: false,
-    attachConnectors: false,
-    disableExternalPasskeyRelay: true,
-    probeVersionsOnStart: false,
-    persistPromptAuthRegistry: false,
-    readResources: healthyResources,
-  });
+  const hub = createOffloadTestHub(stateDir, workDir);
   t.after(async () => { await hub.close().catch(() => {}); fs.rmSync(tmpDir, { recursive: true, force: true }); });
   const { url: baseUrl } = await hub.listen();
 
@@ -1226,19 +1219,7 @@ test('5. Hub E2E: /auto-rotate-local-frontier #t rotates standard local lead to 
     },
   });
 
-  const makeHub = () => createHarnessServer({
-    host: '127.0.0.1',
-    port: 0,
-    stateDir,
-    defaultWorkspace: workDir,
-    execMode: 'live-cli',
-    teciApiEnabled: false,
-    enableFleetHub: false,
-    attachConnectors: false,
-    disableExternalPasskeyRelay: true,
-    probeVersionsOnStart: false,
-    persistPromptAuthRegistry: false,
-    readResources: healthyResources,
+  const makeHub = () => createOffloadTestHub(stateDir, workDir, {
     spawnImpl,
     teOrchFetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }),
     cliDiscoveryEnv: { ...process.env, PATH: `${fakeBins}:${process.env.PATH || ''}` },

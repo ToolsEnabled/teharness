@@ -91,7 +91,8 @@ test('buildHpccSlots keeps RUNNING GPUs on HPCC 1..2 and appends PENDING SLURM q
     mem_gb: 140,
     default_model: 'qwen-4-32b',
     models: { 'qwen-4-32b': { model_id: 'qwen-4-32b', slots: 48, ctx: 110000 } },
-  }), { mode: 0o600 });
+  }));
+  if (process.platform !== 'win32') fs.chmodSync(cfgPath, 0o600);
   const env = { ...process.env, TEGPU_HPCC_CONFIG: cfgPath };
   const leads = [
     { id: 'lead-t', name: 'Trader Lead', status: 'ready', messages: [{ role: 'assistant', text: 'Submitted batch job 33715672 and 33717078' }] },
@@ -267,7 +268,7 @@ test('TUI Changes tab always lists all leads first, navigates into Changelogs (d
   await settle();
   const s1 = tui.buildFrame(120, 36).map(tui.stripAnsi).join('\n');
   assert.match(s1, /\bChanges\b/, 'Top tab bar must show Changes instead of Diffs');
-  assert.ok(!/\bDiffs\b/.test(s1.split('\n')[0]), 'Top tab bar must not say Diffs');
+  assert.ok(!/\bDiffs\b/.test(s1.split(/\r?\n/)[0]), 'Top tab bar must not say Diffs');
   assert.match(s1, /CHANGES — ALL LEADS \(2\)/, 'Opening Changes must always list all leads first');
   assert.match(s1, /Research Alpha/, 'Leads list must include Research Alpha');
   assert.match(s1, /Builder Beta/, 'Leads list must include Builder Beta');

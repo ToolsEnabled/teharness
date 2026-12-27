@@ -22,14 +22,38 @@ const mkTmp = (t, prefix) => {
   return dir;
 };
 
+function seedFakeFleetState(stateDir) {
+  const treeDir = path.join(stateDir, 'fleet', 'workers', 'openshell-tree', 'teaa');
+  fs.mkdirSync(treeDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'fleet-owner.json'), '{}');
+  fs.writeFileSync(path.join(stateDir, 'fleet', 'host-mode.json'), '{"mode":"host"}');
+  fs.writeFileSync(path.join(treeDir, 'hub.json'), JSON.stringify({ pid: process.pid, treeKey: 'teaa' }));
+}
+
+function makeFakeFleetCliScript(callHandlerBody) {
+  return `
+const fs = require('fs');
+const a = process.argv.slice(2);
+if (a[0] === 'hub' && a[1] === 'run') { setInterval(() => {}, 1000); return; }
+if (a[0] === 'hub' && a[1] === 'status') {
+  console.log(JSON.stringify({ ok: true, hub: { pid: process.pid, treeKey: 'teaa' }, workers: [], orchestratorCounts: { attached: 0, oneShotAttached: 0 } }));
+  process.exit(0);
+}
+if (a[0] === 'call') {
+  const toolIdx = a.indexOf('--timeout') >= 0 ? a.indexOf('--timeout') + 2 : a.length - 2;
+  const tool = a[toolIdx];
+  const rawArg = a[toolIdx + 1];
+  const args = JSON.parse(rawArg === '-' ? (fs.readFileSync(0, 'utf8') || '{}') : (rawArg || '{}'));
+${callHandlerBody}
+}
+process.exit(1);
+`;
+}
+
 function makeFakeFleetBridge(t, cliScriptBody) {
   const base = mkTmp(t, 'th-d59-bridge-');
   const stateDir = path.join(base, 'state');
-  const treeDir = path.join(stateDir, 'fleet', 'workers', 'openshell-tree', 'teaa');
-  fs.mkdirSync(treeDir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(stateDir, 'fleet-owner.json'), '{}', { mode: 0o600 });
-  fs.writeFileSync(path.join(stateDir, 'fleet', 'host-mode.json'), '{"mode":"host"}', { mode: 0o600 });
-  fs.writeFileSync(path.join(treeDir, 'hub.json'), JSON.stringify({ pid: process.pid, treeKey: 'teaa' }), { mode: 0o600 });
+  seedFakeFleetState(stateDir);
   const fakeCli = path.join(base, 'rt', 'bin', 'fleetV6.js');
   fs.mkdirSync(path.dirname(fakeCli), { recursive: true });
   fs.writeFileSync(path.join(base, 'rt', 'package.json'), '{"version":"0.0.1"}');
@@ -52,19 +76,7 @@ test('D59 #1a: cancelContract inspects expectedRevision, retries stale revision 
   fs.writeFileSync(revFile, '2');
   t.after(() => fs.rmSync(revFile, { force: true }));
 
-  const { bridge } = makeFakeFleetBridge(t, `
-const fs = require('fs');
-const a = process.argv.slice(2);
-if (a[0] === 'hub' && a[1] === 'run') { setInterval(() => {}, 1000); return; }
-if (a[0] === 'hub' && a[1] === 'status') {
-  console.log(JSON.stringify({ ok: true, hub: { pid: process.pid, treeKey: 'teaa' }, workers: [], orchestratorCounts: { attached: 0, oneShotAttached: 0 } }));
-  process.exit(0);
-}
-if (a[0] === 'call') {
-  const toolIdx = a.indexOf('--timeout') >= 0 ? a.indexOf('--timeout') + 2 : a.length - 2;
-  const tool = a[toolIdx];
-  const rawArg = a[toolIdx + 1];
-  const args = JSON.parse(rawArg === '-' ? (fs.readFileSync(0, 'utf8') || '{}') : (rawArg || '{}'));
+  const { bridge } = makeFakeFleetBridge(t, makeFakeFleetCliScript(`
   fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ tool, args }) + '\\n');
   const rev = Number(fs.readFileSync(${JSON.stringify(revFile)}, 'utf8'));
   if (tool === 'fleet.contract.inspect') {
@@ -90,13 +102,11 @@ if (a[0] === 'call') {
       process.exit(0);
     }
   }
-}
-process.exit(1);
-`);
+`));
 
   const res = await bridge.cancelContract({ contractId: 'fc_11111111111111111111111111111111', reason: 'Operator stop' });
   assert.equal(res.ok, true, `cancel should succeed after stale revision retry: ${JSON.stringify(res)}`);
-  const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const calls = fs.readFileSync(logFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
   const cancels = calls.filter((c) => c.tool === 'fleet.contract.cancel');
   assert.deepEqual(cancels.map((c) => c.args.expectedRevision), [2, 3]);
 
@@ -106,19 +116,7 @@ process.exit(1);
 });
 
 test('D59 #1b: cancelContract surfaces real Fleet error text when cancellation is refused', async (t) => {
-  const { bridge } = makeFakeFleetBridge(t, `
-const fs = require('fs');
-const a = process.argv.slice(2);
-if (a[0] === 'hub' && a[1] === 'run') { setInterval(() => {}, 1000); return; }
-if (a[0] === 'hub' && a[1] === 'status') {
-  console.log(JSON.stringify({ ok: true, hub: { pid: process.pid, treeKey: 'teaa' }, workers: [], orchestratorCounts: { attached: 0, oneShotAttached: 0 } }));
-  process.exit(0);
-}
-if (a[0] === 'call') {
-  const toolIdx = a.indexOf('--timeout') >= 0 ? a.indexOf('--timeout') + 2 : a.length - 2;
-  const tool = a[toolIdx];
-  const rawArg = a[toolIdx + 1];
-  const args = JSON.parse(rawArg === '-' ? (fs.readFileSync(0, 'utf8') || '{}') : (rawArg || '{}'));
+  const { bridge } = makeFakeFleetBridge(t, makeFakeFleetCliScript(`
   if (tool === 'fleet.contract.inspect') {
     console.log(JSON.stringify({ ok: true, contract: { contractId: args.contractId, status: 'in_progress', revision: 7 } }));
     process.exit(0);
@@ -127,9 +125,7 @@ if (a[0] === 'call') {
     console.error(JSON.stringify({ code: 'FLEET_V5_CANCEL_UNAVAILABLE', message: 'No safely cancellable native job state' }));
     process.exit(1);
   }
-}
-process.exit(1);
-`);
+`));
 
   const res = await bridge.cancelContract({ contractId: 'fc_22222222222222222222222222222222' });
   assert.equal(res.ok, false);
@@ -286,13 +282,7 @@ test('Fleet bridge watcher timer does not throw ReferenceError and contractStop 
   const seen = [];
   const base = mkTmp(t, 'th-d59-watch-');
   const stateDir = path.join(base, 'state');
-  const t5Tree = path.join(stateDir, 'fleet', 'workers', 'openshell-tree', 'teaa');
-  fs.mkdirSync(t5Tree, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(stateDir, 'fleet-owner.json'), '{}', { mode: 0o600 });
-  fs.writeFileSync(path.join(stateDir, 'fleet', 'host-mode.json'), '{"mode":"host"}', { mode: 0o600 });
-  fs.writeFileSync(path.join(t5Tree, 'hub.json'), JSON.stringify({ pid: process.pid, treeKey: 'teaa' }), { mode: 0o600 });
-  fs.writeFileSync(path.join(stateDir, 'fleet', 'host-mode.json'), '{"mode":"host"}', { mode: 0o600 });
-  fs.writeFileSync(path.join(t5Tree, 'hub.json'), JSON.stringify({ pid: process.pid, treeKey: 'teaa' }), { mode: 0o600 });
+  seedFakeFleetState(stateDir);
   const fakeCli = path.join(base, 'rt', 'bin', 'fleetV6.js');
   fs.mkdirSync(path.dirname(fakeCli), { recursive: true });
   fs.writeFileSync(path.join(base, 'rt', 'package.json'), '{"version":"0.0.1"}');

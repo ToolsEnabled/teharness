@@ -145,7 +145,7 @@ function extractFleetError(out) {
           if (!message && typeof parsed?.message === 'string' && parsed.message.trim()) message = parsed.message.trim();
           if (!message && typeof parsed?.error === 'string' && parsed.error.trim()) message = parsed.error.trim();
           if (code || message) break;
-        } catch {}
+        } catch { /* non-JSON stderr line; fall back to raw text */ }
       }
       if (!message) {
         message = s.slice(0, 300);
@@ -2666,7 +2666,7 @@ export function createFleetHubBridge({
             if (stop && stop.summary !== entry.toldStop && typeof onContractCompleted === 'function') {
               entry.stops = (entry.stops || 0) + 1;
               const noticeId = `${cid}:stop-${entry.stops}:${crypto.createHash('sha256').update(stop.summary).digest('hex').slice(0, 12)}`;
-              try { await onContractCompleted({ ...entry, ...stop, noticeId, contract: rec }); } catch {}
+              try { await onContractCompleted({ ...entry, ...stop, noticeId, contract: rec }); } catch { /* callback error isolated from watcher poll */ }
             }
             entry.toldStop = stop?.summary || null;
             continue;

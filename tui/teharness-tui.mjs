@@ -1605,7 +1605,7 @@ const SLASH_SUBCOMMANDS_RUN_INSTANCE = [
   { sub: 'race',     desc: 'Race fastest available GPU slot' },
   { sub: 'hot-swap', desc: 'Hot-swap active lead to another running GPU slot' },
   { sub: 'stop',     desc: 'Stop active Colab GPU session(s)' },
-  { sub: 'desktop',  desc: 'Switch active lead to local Desktop GPU (:18100)' },
+  { sub: 'desktop',  desc: 'Switch active lead to local Desktop GPU' },
   { sub: 't4',       desc: 'Launch T4 GPU instance' },
   { sub: 'l4',       desc: 'Launch L4 GPU instance' },
   { sub: 'a100-40',  desc: 'Launch A100 40GB GPU instance' },
@@ -1670,7 +1670,7 @@ const SLASH_SUBCOMMANDS = {
     { sub: '0',       desc: 'Join local Desktop GPU instance (slot 0)' },
     { sub: '1',       desc: 'Join Colab GPU Slot 1' },
     { sub: '2',       desc: 'Join Colab GPU Slot 2' },
-    { sub: 'desktop', desc: 'Join local Desktop GPU (:18100)' },
+    { sub: 'desktop', desc: 'Join local Desktop GPU' },
   ],
   '/fleet': [
     ...SLASH_SUBCOMMANDS_FLEET_BASE,
@@ -18628,6 +18628,8 @@ function renderWorkersView(W, H, startRow, colOffset) {
 }
 
 function renderLeadDiffsSubView(lead, W, H, startRow, colOffset, rows, localHits) {
+  // Step 1: Render per-lead file diff pills and syntax-highlighted hunk viewport.
+
   const diffs = lead?.diffs || [];
   const diffCardInnerW = Math.max(28, W - 4) - 4;
   if (!diffs.length) {
@@ -18713,7 +18715,7 @@ function renderLeadDiffsSubView(lead, W, H, startRow, colOffset, rows, localHits
   const diffInnerW = Math.max(24, W - 8);
   const ext = uiExt();
   const diffRow = (ansi, bgCol) => padCell(fitRowEllipsis(ansi, diffInnerW), diffInnerW, bgCol);
-  const rawHunkLines = String(activeDiff.hunk || '').split('\n');
+  const rawHunkLines = String(activeDiff.hunk || '').split(/\r?\n/);
   const parsedHunk = [];
   let oldLn = 1;
   let newLn = 1;
@@ -18798,6 +18800,8 @@ function renderLeadDiffsSubView(lead, W, H, startRow, colOffset, rows, localHits
 }
 
 function renderLeadChangelogsSubView(lead, W, H, startRow, colOffset, rows, localHits) {
+  // Step 1: Render per-lead newest-first turn changelog entries and activity rows.
+
   const innerW = Math.max(28, W - 8);
   const sig = changesLeadSignature(lead);
   const cached = ui.changesCache.get(lead.id);
@@ -18907,6 +18911,8 @@ function renderLeadChangelogsSubView(lead, W, H, startRow, colOffset, rows, loca
 }
 
 function renderDiffsView(W, H, startRow, colOffset) {
+  // Step 1: Render Changes tab master lead directory or focused subview.
+
   const rows = H > 32 ? [padCell('', W, C.bgMain)] : [];
   const localHits = [];
   const innerW = Math.max(24, W - 8);

@@ -1652,7 +1652,7 @@ async function runAttach(options) {
     if (Array.isArray(res.content)) {
       for (const part of res.content) {
         if (part?.type === 'text' && typeof part.text === 'string') {
-          try { return JSON.parse(part.text); } catch {}
+          try { return JSON.parse(part.text); } catch { /* part text is not JSON */ }
         }
       }
     }
@@ -1721,7 +1721,7 @@ async function runAttach(options) {
     if (parsed && Object.hasOwn(parsed, 'id') && parsed.id !== null) {
       inFlightCalls.delete(JSON.stringify(parsed.id));
     }
-    try { reconcileOffloadResponse(parsed); } catch {}
+    try { reconcileOffloadResponse(parsed); } catch { /* offload telemetry best-effort */ }
     if (useWire) wire.fromHub(line);
     else process.stdout.write(`${line}\n`);
   };

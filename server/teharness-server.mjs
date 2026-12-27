@@ -6107,7 +6107,7 @@ function createOwnedServer(options, stateDir, owner) {
     if (cur.customProviderId) scheduleAllLeadQueues();
     for (const cb of afterClear) {
       setImmediate(() => {
-        try { cb(); } catch {}
+        try { cb(); } catch { /* afterClear callback isolated */ }
       });
     }
   }
@@ -12968,6 +12968,8 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   function prepareAutoRotateBeforeTurn(lead, promptText, opts = {}, retainedTurn = null) {
+    // Step 1: Validate standard local lead eligibility and cadence counter.
+
     const cfg = lead?.autoRotateLocalFrontier;
     if (!cfg || !cfg.enabled) return { rotated: false };
     const isStdLocal = isLeadStandardLocalForAutoRotate(lead);
@@ -28940,7 +28942,7 @@ function createOwnedServer(options, stateDir, owner) {
         res.setHeader('set-cookie', operatorGate.clearedCookie());
         return sendJson(res, 200, { ok: true });
       }
-      if (req.method === 'POST' && pathname === '/api/offload/claim') {
+      if (req.method === 'POST' && (pathname === '/api/offload/claim' || pathname === '/api/offload/release')) {
         if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers.origin !== undefined) {
           return sendJson(res, 403, { ok: false, error: 'loopback_only' });
         }
@@ -28955,35 +28957,20 @@ function createOwnedServer(options, stateDir, owner) {
           const verdict = operatorGate.check(req, pathname);
           if (!verdict.ok) return sendJson(res, 401, { ok: false, error: verdict.error });
         }
-        const lead = leadId ? state.leads.find((l) => l && l.id === leadId) : null;
-        if (!lead) return sendJson(res, 200, { ok: true, offload: false, reason: 'lead_not_found' });
-        const result = await claimLocalGpuOffloadForFrontierLead({
-          lead,
-          kind: typeof body.kind === 'string' && body.kind.trim() ? body.kind.trim() : 'fleet-v6',
-          computerId: typeof body.computerId === 'string' ? body.computerId : LOCAL_COMPUTER_ID,
-          objective: typeof body.objective === 'string' ? body.objective : '',
-          touchedFiles: Array.isArray(body.touchedFiles) ? body.touchedFiles : [],
-          idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : null,
-          explicitFrontierOnly: Boolean(body.explicitFrontierOnly),
-          highStakes: Boolean(body.highStakes),
-        });
-        return sendJson(res, 200, result);
-      }
-
-      if (req.method === 'POST' && pathname === '/api/offload/release') {
-        if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers.origin !== undefined) {
-          return sendJson(res, 403, { ok: false, error: 'loopback_only' });
-        }
-        const body = await readJsonBody(req);
-        const leadId = typeof body.leadId === 'string' ? body.leadId.trim() : '';
-        const shownCap = typeof req.headers[OFFLOAD_TOKEN_HEADER] === 'string' ? req.headers[OFFLOAD_TOKEN_HEADER].trim() : '';
-        const capValid = Boolean(leadId && operatorGate.checkOffloadToken(shownCap, leadId));
-        if (shownCap && !capValid) {
-          return sendJson(res, 401, { ok: false, error: 'offload_token_invalid' });
-        }
-        if (!capValid) {
-          const verdict = operatorGate.check(req, pathname);
-          if (!verdict.ok) return sendJson(res, 401, { ok: false, error: verdict.error });
+        if (pathname === '/api/offload/claim') {
+          const lead = leadId ? state.leads.find((l) => l && l.id === leadId) : null;
+          if (!lead) return sendJson(res, 200, { ok: true, offload: false, reason: 'lead_not_found' });
+          const result = await claimLocalGpuOffloadForFrontierLead({
+            lead,
+            kind: typeof body.kind === 'string' && body.kind.trim() ? body.kind.trim() : 'fleet-v6',
+            computerId: typeof body.computerId === 'string' ? body.computerId : LOCAL_COMPUTER_ID,
+            objective: typeof body.objective === 'string' ? body.objective : '',
+            touchedFiles: Array.isArray(body.touchedFiles) ? body.touchedFiles : [],
+            idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : null,
+            explicitFrontierOnly: Boolean(body.explicitFrontierOnly),
+            highStakes: Boolean(body.highStakes),
+          });
+          return sendJson(res, 200, result);
         }
         const leaseId = typeof body.leaseId === 'string' ? body.leaseId.trim() : '';
         const contractId = typeof body.contractId === 'string' ? body.contractId.trim() : null;

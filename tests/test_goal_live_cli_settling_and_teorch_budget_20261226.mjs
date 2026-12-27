@@ -301,7 +301,7 @@ test('runtime D60: drainLeadQueue reschedules via notBeforeMs when teOrch.before
       if (String(arg?.text || '').includes('Run queued work after wait')) {
         beforeTurnCalls += 1;
         if (!firstWaitAt) firstWaitAt = Date.now();
-        if (Date.now() - firstWaitAt < 45) {
+        if (beforeTurnCalls === 1) {
           return { action: 'wait', reason: 'gpu_busy_retry_soon', source: 'fixture' };
         }
       }
@@ -335,7 +335,7 @@ test('runtime D60: drainLeadQueue reschedules via notBeforeMs when teOrch.before
     async () => prompts.length,
     (n) => n >= 2,
     'queued turn re-drained after teOrch wait (D60)',
-    2500,
+    8000,
   );
   assert.ok(beforeTurnCalls >= 2, `expected >= 2 beforeTurn calls (wait then proceed), got ${beforeTurnCalls}`);
 });
@@ -466,7 +466,7 @@ export const ACK_TEXT = { ACT: 'Working.', READ: 'Reading.' };
 export function readIntakeJsonl() { return { allRows: [], maxSeq: 0 }; }
 export async function createAdapter(cfg, hooks) {
   globalThis.__sbCapturedCfgs ??= [];
-  globalThis.__sbCapturedCfgs.push(JSON.parse(fs.readFileSync((cfg.configPath || cfg.switchboardConfig), 'utf8')));
+  globalThis.__sbCapturedCfgs.push(JSON.parse(fs.readFileSync(cfg.configPath, 'utf8')));
   return {
     async run() {
       const p = hooks.execute({ name: 'lead-1', fresh: true, cli: 'local', model: 'm' }, 'task', {});

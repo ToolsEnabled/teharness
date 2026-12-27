@@ -540,7 +540,7 @@ export function createWorkerRunner({
       const lid = localGpuOffloadLease.leaseId;
       localGpuOffloadLease = null;
       if (typeof releaseLocalGpuOffloadSlot === 'function') {
-        try { releaseLocalGpuOffloadSlot(lid); } catch {}
+        try { releaseLocalGpuOffloadSlot(lid); } catch { /* lease already released or expired */ }
       }
     };
     try {
@@ -1649,7 +1649,7 @@ export function createWorkerRunner({
           saveState();
           broadcast('state');
           if (typeof onWorkerTerminal === 'function') {
-            try { onWorkerTerminal(lead, w); } catch {}
+            try { onWorkerTerminal(lead, w); } catch { /* terminal hook error must not crash fallback */ }
           }
         };
         dispatchWorker(
