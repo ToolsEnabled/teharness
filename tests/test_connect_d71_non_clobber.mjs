@@ -52,7 +52,7 @@ test('resolveConnectRemoteStateDir keeps remote-hub.json under TEHARNESS_CONNECT
   assert.equal(normal, '/tmp/harness-state');
 });
 
-test('teharness connect --pair-only on a computer with local hub state NEVER writes remote-hub.json', async (t) => {
+test('teharness connect --pair-only (and --tui) on a computer with local hub state NEVER writes remote-hub.json', async (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-d71-hubstate-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const hubState = path.join(root, 'hub-state');
@@ -79,7 +79,20 @@ test('teharness connect --pair-only on a computer with local hub state NEVER wri
   assert.equal(code, 0, err.text());
   assert.equal(readRemoteHubConfig(hubState), null, 'hub state must not receive remote-hub.json');
   assert.equal(readRemoteHubConfig(connectDir), null, 'connect state must not auto-configure remote-hub.json on a hub host');
-  assert.match(out.text(), /Local TEHarness hub detected/i);
+
+  // Even when --tui is passed on a hub host, local hub protection prevents silent overwrite.
+  const outTui = makeStream();
+  const errTui = makeStream();
+  const codeTui = await runConnectCommand(['--pair-only', '--tui'], {
+    stdout: outTui,
+    stderr: errTui,
+    env: { ...process.env, TEHARNESS_STATE_DIR: hubState, TEHARNESS_CONNECT_STATE_DIR: connectDir },
+    probeLocalHub: async () => ({ ok: false }),
+  });
+  assert.equal(codeTui, 0, errTui.text());
+  assert.equal(readRemoteHubConfig(hubState), null);
+  assert.equal(readRemoteHubConfig(connectDir), null);
+  assert.match(outTui.text(), /Local TEHarness hub detected/i);
 });
 
 test('teharness connect --pair-only while a local hub is actively listening NEVER writes remote-hub.json', async (t) => {
@@ -122,7 +135,7 @@ test('teharness connect --pair-only while a local hub is actively listening NEVE
   assert.equal(readRemoteHubConfig(connectDir), null);
 });
 
-test('TEHARNESS_CONNECT_STATE_DIR isolates remote-hub.json away from harness state dir on a client computer', async (t) => {
+test('TEHARNESS_CONNECT_STATE_DIR isolates explicit --save-remote remote-hub.json away from harness state dir', async (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-d71-isolated-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const harnessState = path.join(root, 'harness-state');
@@ -137,9 +150,23 @@ test('TEHARNESS_CONNECT_STATE_DIR isolates remote-hub.json away from harness sta
     else process.env.TEHARNESS_STATE_DIR = prevState;
   });
 
+  // Bare --pair-only never writes remote-hub.json even on a fresh client machine.
+  const outBare = makeStream();
+  const errBare = makeStream();
+  const codeBare = await runConnectCommand(['--pair-only'], {
+    stdout: outBare,
+    stderr: errBare,
+    env: { ...process.env, TEHARNESS_STATE_DIR: harnessState, TEHARNESS_CONNECT_STATE_DIR: connectDir },
+    probeLocalHub: async () => ({ ok: false }),
+  });
+  assert.equal(codeBare, 0, errBare.text());
+  assert.equal(readRemoteHubConfig(harnessState), null);
+  assert.equal(readRemoteHubConfig(connectDir), null);
+
+  // Explicit --save-remote isolates remote-hub.json under connectDir when TEHARNESS_CONNECT_STATE_DIR is set.
   const out = makeStream();
   const err = makeStream();
-  const code = await runConnectCommand(['--pair-only'], {
+  const code = await runConnectCommand(['--pair-only', '--save-remote'], {
     stdout: out,
     stderr: err,
     env: { ...process.env, TEHARNESS_STATE_DIR: harnessState, TEHARNESS_CONNECT_STATE_DIR: connectDir },
@@ -152,11 +179,11 @@ test('TEHARNESS_CONNECT_STATE_DIR isolates remote-hub.json away from harness sta
   assert.equal(isolated?.origin, 'https://toolsenabled.ai');
 });
 
-test('clean client computer without local hub auto-configures remote-hub.json and CLI hub host never flips to remote mode', async (t) => {
+test('fresh client machine never auto-writes remote-hub.json without --save-remote/--tui, and CLI hub host stays local', async (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-d71-e2e-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
-  // Part A: clean client auto-configures remote-hub.json in harness state dir
+  // Part A: fresh client machine running bare --pair-only must NOT write remote-hub.json
   const clientHome = path.join(root, 'client-home');
   const clientHarnessState = path.join(root, 'client-harness-state');
   const clientEnv = {
@@ -176,18 +203,30 @@ test('clean client computer without local hub auto-configures remote-hub.json an
     else process.env.TEHARNESS_STATE_DIR = prevState;
   });
 
-  const out = makeStream();
-  const err = makeStream();
-  const code = await runConnectCommand(['--pair-only'], {
-    stdout: out,
-    stderr: err,
+  const outBare = makeStream();
+  const errBare = makeStream();
+  const codeBare = await runConnectCommand(['--pair-only'], {
+    stdout: outBare,
+    stderr: errBare,
     env: clientEnv,
     probeLocalHub: async () => ({ ok: false }),
   });
-  assert.equal(code, 0, err.text());
+  assert.equal(codeBare, 0, errBare.text());
+  assert.equal(readRemoteHubConfig(clientHarnessState), null, 'fresh machine must NOT be hijacked into remote-hub.json on bare connect');
+
+  // Part B: explicit --save-remote writes remote-hub.json into harness state dir on a clean client
+  const outSave = makeStream();
+  const errSave = makeStream();
+  const codeSave = await runConnectCommand(['--pair-only', '--save-remote'], {
+    stdout: outSave,
+    stderr: errSave,
+    env: clientEnv,
+    probeLocalHub: async () => ({ ok: false }),
+  });
+  assert.equal(codeSave, 0, errSave.text());
   assert.equal(readRemoteHubConfig(clientHarnessState)?.transport, 'connect');
 
-  // Part B: real CLI `teharness connect --pair-only` on a hub host leaves remote-hub.json absent so `teharness start` stays local
+  // Part C: real CLI `teharness connect --pair-only` on a hub host leaves remote-hub.json absent so `teharness start` stays local
   const hubHome = path.join(root, 'hub-home');
   const hubState = path.join(root, 'hub-state');
   const hubConnect = path.join(root, 'hub-connect');
@@ -206,7 +245,7 @@ test('clean client computer without local hub auto-configures remote-hub.json an
     },
     timeout: 15000,
   });
-  assert.match(res.stdout, /Local TEHarness hub detected/i);
+  assert.match(res.stdout, /already connected/i);
   assert.equal(readRemoteHubConfig(hubState), null, 'CLI connect on hub host must not write remote-hub.json');
   assert.equal(readRemoteHubConfig(hubConnect), null, 'CLI connect on hub host must not write remote-hub.json in connect dir');
 });

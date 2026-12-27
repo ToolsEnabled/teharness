@@ -476,6 +476,32 @@ function readReqBody(req, maxBytes = 4 * 1024 * 1024) {
  * Local loopback HTTP + SSE proxy backed by an encrypted ToolsEnabled Connect relay peer hub.
  * Lets `teharness-tui.mjs` run 100% locally while only backend API/state traffic crosses Connect.
  */
+export function formatConnectHubUnavailableMessage({
+  peerSelector = null,
+  connectedPeers = 0,
+  totalPeers = 0,
+  onlineHubNames = [],
+  lastPeerError = null,
+  savedRemote = false,
+} = {}) {
+  const prefix = savedRemote ? 'Saved remote hub (remote-hub.json) is unreachable over ToolsEnabled Connect: ' : '';
+  const clearHint = savedRemote
+    ? ' or run `teharness connect --clear-remote` to remove the saved remote hub.'
+    : ' or run `teharness connect --status` to inspect paired computers.';
+  const errNote = lastPeerError ? `; relay error: ${lastPeerError}` : '';
+  if (peerSelector) {
+    const hubDetail = onlineHubNames.length
+      ? `online hub(s): ${onlineHubNames.join(', ')}`
+      : `${connectedPeers} reachable peer(s)${errNote}`;
+    return `${prefix}No connected TEHarness hub matching "${peerSelector}" (${hubDetail}). Run \`teharness --local\` to start a local hub here,${clearHint}`;
+  }
+  if (connectedPeers === 0) {
+    const knownNote = totalPeers > 0 ? `, ${totalPeers} paired offline` : '';
+    return `${prefix}No reachable TEHarness hub (0 reachable peers${knownNote}${errNote}). Run \`teharness --local\` to start a local hub here,${clearHint}`;
+  }
+  return `${prefix}No TEHarness hub is running on your ${connectedPeers} reachable Connect peer(s). Start \`teharness\` on the hub computer, run \`teharness --local\` to start a local hub here,${clearHint}`;
+}
+
 export async function createConnectHubProxy({
   host,
   peerSelector = null,
@@ -483,40 +509,75 @@ export async function createConnectHubProxy({
   pollWorkingMs = 750,
   pollIdleMs = 2500,
   waitPeerMs = 15000,
+  savedRemote = false,
 } = {}) {
   if (!host || typeof host.peers !== 'function' || typeof host.request !== 'function') {
     throw Object.assign(new Error('Connect host is required for Connect hub proxy.'), { code: 'CONNECT_HOST_REQUIRED' });
   }
 
   const wanted = typeof peerSelector === 'string' && peerSelector.trim() ? peerSelector.trim().toLowerCase() : null;
+  let lastConnectedCount = 0;
+  let lastTotalPeers = 0;
+  let lastOnlineHubNames = [];
+  const readLastPeerError = () => {
+    try {
+      if (typeof host.status === 'function') {
+        const st = host.status();
+        if (typeof st?.lastPeerError === 'string' && st.lastPeerError.trim()) return st.lastPeerError.trim();
+      }
+      if (typeof host.lastPeerError === 'string' && host.lastPeerError.trim()) return host.lastPeerError.trim();
+    } catch { /* ignore */ }
+    return null;
+  };
   const findHubPeer = async () => {
-    const list = host.peers().filter((p) => p.state === 'connected');
+    const allPeers = host.peers();
+    const list = allPeers.filter((p) => p.state === 'connected');
+    lastTotalPeers = allPeers.length;
+    lastConnectedCount = list.length;
+    const hubs = [];
     for (const p of list) {
       let info = null;
       try { info = await host.probe(p.relayPairId); } catch { continue; }
       if (!info || info.hasHub !== true) continue;
-      if (!wanted) return { relayPairId: p.relayPairId, peerDeviceId: p.peerDeviceId, name: info.name || p.relayPairId, probe: info };
+      const hubName = info.name || p.relayPairId;
+      hubs.push(hubName);
+      if (!wanted) return { relayPairId: p.relayPairId, peerDeviceId: p.peerDeviceId, name: hubName, probe: info };
       const nameLow = String(info.name || '').toLowerCase();
       if (p.relayPairId.toLowerCase() === wanted || String(p.peerDeviceId || '').toLowerCase() === wanted || nameLow === wanted || nameLow.includes(wanted)) {
-        return { relayPairId: p.relayPairId, peerDeviceId: p.peerDeviceId, name: info.name || p.relayPairId, probe: info };
+        return { relayPairId: p.relayPairId, peerDeviceId: p.peerDeviceId, name: hubName, probe: info };
       }
     }
+    lastOnlineHubNames = hubs;
     return null;
   };
 
   let targetPeer = null;
   const deadline = Date.now() + waitPeerMs;
-  while (Date.now() < deadline) {
+  do {
     targetPeer = await findHubPeer();
     if (targetPeer) break;
-    await new Promise((r) => setTimeout(r, 200));
-  }
+    if (Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  } while (Date.now() < deadline);
   if (!targetPeer) {
+    const lastPeerError = readLastPeerError();
     throw Object.assign(
-      new Error(wanted
-        ? `No connected TEHarness hub matching "${peerSelector}" is online over Connect.`
-        : 'No connected TEHarness hub is online over ToolsEnabled Connect right now.'),
-      { code: 'CONNECT_HUB_NOT_FOUND' },
+      new Error(formatConnectHubUnavailableMessage({
+        peerSelector: wanted ? peerSelector : null,
+        connectedPeers: lastConnectedCount,
+        totalPeers: lastTotalPeers,
+        onlineHubNames: lastOnlineHubNames,
+        lastPeerError,
+        savedRemote: Boolean(savedRemote),
+      })),
+      {
+        code: 'CONNECT_HUB_NOT_FOUND',
+        reachablePeers: lastConnectedCount,
+        totalPeers: lastTotalPeers,
+        onlineHubs: lastOnlineHubNames,
+        lastPeerError,
+        fallbackCommand: 'teharness --local',
+        canFallbackLocal: true,
+      },
     );
   }
 
@@ -960,7 +1021,15 @@ export function resolveExplicitRemoteSpec(flags) {
   return null;
 }
 
-export async function openRemoteHubTransport(spec, { saveRemote = false, waitPeerMs = 15000 } = {}) {
+export async function openRemoteHubTransport(spec, {
+  saveRemote = false,
+  waitPeerMs = 15000,
+  fallbackToLocal = false,
+  stderr = process.stderr,
+  createConnectHostImpl = null,
+  createMachineBridgeImpl = null,
+  readGrantImpl = null,
+} = {}) {
   const stateDir = resolveHarnessStateDir();
   if (spec.transport === 'ssh') {
     const tunnel = await openSshHubTunnel({
@@ -995,24 +1064,71 @@ export async function openRemoteHubTransport(spec, { saveRemote = false, waitPee
     return { url: hubBaseUrl(normalized), close: async () => {}, operatorToken: await operatorTokenFor(hubBaseUrl(normalized), probe.data) };
   }
   if (spec.transport === 'connect') {
+    const isSavedRemote = !spec.explicit;
+    const handleSavedConnectFailure = (err) => {
+      if (fallbackToLocal && isSavedRemote) {
+        try {
+          stderr?.write?.(`[teharness] ${err.message}\n[teharness] Falling back to a local hub (or run \`teharness --local\` directly / \`teharness connect --clear-remote\` to remove saved remote-hub.json).\n`);
+        } catch { /* ignore */ }
+        return {
+          fallback: 'local',
+          reason: err.message,
+          error: err,
+          url: null,
+          operatorToken: null,
+          close: async () => {},
+        };
+      }
+      throw err;
+    };
     const { connectStateDir, readGrant } = await import('./connect-pairing.mjs');
     const cStateDir = connectStateDir();
-    const grant = readGrant({ stateDir: cStateDir });
-    if (!grant) throw new Error('This computer is not paired with ToolsEnabled Connect yet. Run `teharness connect` first.');
-    const { createConnectHost, createMachineBridge } = await import('./connect-relay.mjs');
-    const host = createConnectHost({
+    const grant = typeof readGrantImpl === 'function'
+      ? readGrantImpl({ stateDir: cStateDir })
+      : readGrant({ stateDir: cStateDir });
+    if (!grant) {
+      const err = Object.assign(
+        new Error(isSavedRemote
+          ? 'Saved remote hub (remote-hub.json) requires ToolsEnabled Connect, but this computer is not paired yet. Run `teharness --local` to start a local hub here, `teharness connect` to pair, or `teharness connect --clear-remote` to remove the saved remote hub.'
+          : 'This computer is not paired with ToolsEnabled Connect yet. Run `teharness connect` first, or run `teharness --local` to start a local hub here.'),
+        { code: 'CONNECT_NOT_PAIRED', fallbackCommand: 'teharness --local', canFallbackLocal: true },
+      );
+      return handleSavedConnectFailure(err);
+    }
+    const relayMod = (!createConnectHostImpl || !createMachineBridgeImpl)
+      ? await import('./connect-relay.mjs')
+      : null;
+    const makeHost = createConnectHostImpl || relayMod.createConnectHost;
+    const makeBridge = createMachineBridgeImpl || relayMod.createMachineBridge;
+    const host = makeHost({
       stateDir: cStateDir,
       accountOrigin: spec.origin || grant.origin,
       relayUrl: spec.relayUrl || undefined,
-      bridge: createMachineBridge({ allowWork: false, name: grant.name }),
+      bridge: makeBridge({ allowWork: false, name: grant.name }),
     });
-    await host.start();
     let proxy = null;
     try {
-      proxy = await createConnectHubProxy({ host, peerSelector: spec.peer || null, waitPeerMs });
+      await host.start();
+      proxy = await createConnectHubProxy({
+        host,
+        peerSelector: spec.peer || null,
+        waitPeerMs,
+        savedRemote: isSavedRemote,
+      });
     } catch (err) {
       await host.stop().catch(() => {});
-      throw err;
+      const finalErr = err?.code === 'CONNECT_HUB_NOT_FOUND'
+        ? err
+        : Object.assign(
+          new Error(`${isSavedRemote ? 'Saved remote hub (remote-hub.json) failed to connect: ' : 'Could not connect over ToolsEnabled Connect: '}${err?.message || err}. Run \`teharness --local\` to start a local hub here${isSavedRemote ? ', or run \`teharness connect --clear-remote\` to remove the saved remote hub.' : '.'}`),
+          {
+            code: err?.code || 'CONNECT_REMOTE_FAILED',
+            cause: err,
+            fallbackCommand: 'teharness --local',
+            canFallbackLocal: true,
+          },
+        );
+      return handleSavedConnectFailure(finalErr);
     }
     if (saveRemote) {
       writeRemoteHubConfig(stateDir, {
