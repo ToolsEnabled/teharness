@@ -488,6 +488,7 @@ function printLoginStatusText(overview) {
 }
 
 async function runLogin(flags, passthrough) {
+  // Step 1: Parse login target and dispatch status or provider/Connect flow
   const remoteSession = Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY || process.env.SSH_CLIENT);
   const deviceAuth = passthrough.includes('--device-auth') || remoteSession;
   const noOpen = passthrough.includes('--no-open');

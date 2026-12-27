@@ -696,7 +696,7 @@ export function createConnectHost({ stateDir = connectStateDir(), accountOrigin,
         ...peerStatus(),
         peers: peers(),
       });
-    } catch {}
+    } catch { /* listener error must not break relay loop */ }
   }
 
   async function listIntroductions() {

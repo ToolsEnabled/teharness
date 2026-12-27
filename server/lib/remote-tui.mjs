@@ -1030,6 +1030,7 @@ export async function openRemoteHubTransport(spec, {
   createMachineBridgeImpl = null,
   readGrantImpl = null,
 } = {}) {
+  // Step 1: Open remote hub SSH or Connect transport with actionable failure diagnostics
   const stateDir = resolveHarnessStateDir();
   if (spec.transport === 'ssh') {
     const tunnel = await openSshHubTunnel({

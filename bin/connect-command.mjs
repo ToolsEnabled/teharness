@@ -511,7 +511,7 @@ export function connectServiceState(layout, { env = process.env, runCmd = defaul
   if (kind === 'systemd') {
     const name = `${layout.serviceId}.service`;
     const r = runCmd('systemctl', ['--user', 'show', '-p', 'LoadState,ActiveState,UnitFileState', '--value', name]);
-    const [load, active, file] = String(r?.stdout || '').trim().split('\n');
+    const [load, active, file] = String(r?.stdout || '').trim().split(/\r?\n/);
     return {
       kind,
       name,
@@ -551,7 +551,7 @@ export function connectServiceState(layout, { env = process.env, runCmd = defaul
     };
   }
   let pid = null;
-  try { pid = JSON.parse(fs.readFileSync(layout.pidFile, 'utf8')).pid; } catch {}
+  try { pid = JSON.parse(fs.readFileSync(layout.pidFile, 'utf8')).pid; } catch { /* pid file absent or unreadable */ }
   const active = pidIsOurConnectDaemon(pid, layout);
   return {
     kind,
@@ -567,7 +567,7 @@ export function connectServiceState(layout, { env = process.env, runCmd = defaul
 export function installConnectService(layout, { env = process.env, runCmd = defaultRunCmd, spawnImpl = spawn } = {}) {
   fs.mkdirSync(layout.root, { recursive: true, mode: 0o700 });
   if (layout.platform !== 'win32') {
-    try { fs.chmodSync(layout.root, 0o700); } catch {}
+    try { fs.chmodSync(layout.root, 0o700); } catch { /* best-effort owner-only permissions */ }
   }
   const kind = connectServiceKind(layout, { runCmd });
   if (kind === 'systemd') {
@@ -578,7 +578,7 @@ export function installConnectService(layout, { env = process.env, runCmd = defa
     for (const step of [linkStep, ['enable', name], ['restart', name]]) {
       const r = runCmd('systemctl', ['--user', ...step]);
       if (!r || r.status !== 0) {
-        const detail = String(r?.stderr || '').trim().split('\n').pop() || 'unknown error';
+        const detail = String(r?.stderr || '').trim().split(/\r?\n/).pop() || 'unknown error';
         throw Object.assign(new Error(`Could not start the Connect service (systemctl --user ${step[0]}): ${detail}`), { code: 'CONNECT_SERVICE_FAILED' });
       }
     }
@@ -620,7 +620,7 @@ export function installConnectService(layout, { env = process.env, runCmd = defa
       TEHC_ARGS: connectServiceArgs(layout).map(windowsQuote).join(' '),
     }, { runCmd, env });
     if (!r || r.status !== 0) {
-      const detail = String(r?.stderr || '').trim().split('\n').pop() || 'unknown error';
+      const detail = String(r?.stderr || '').trim().split(/\r?\n/).pop() || 'unknown error';
       throw Object.assign(new Error(`Could not start the Connect service (Task Scheduler): ${detail}`), { code: 'CONNECT_SERVICE_FAILED' });
     }
     return { kind, name, note: null };
@@ -664,7 +664,7 @@ export function startConnectService(layout, { env = process.env, runCmd = defaul
     const name = `${layout.serviceId}.service`;
     const r = runCmd('systemctl', ['--user', restart ? 'restart' : 'start', name]);
     if (!r || r.status !== 0) {
-      const detail = String(r?.stderr || '').trim().split('\n').pop() || 'unknown error';
+      const detail = String(r?.stderr || '').trim().split(/\r?\n/).pop() || 'unknown error';
       throw Object.assign(new Error(`Could not start the Connect service (systemctl --user): ${detail}`), { code: 'CONNECT_SERVICE_FAILED' });
     }
     return { kind: 'systemd', name, note: null };
@@ -702,7 +702,7 @@ export function startConnectService(layout, { env = process.env, runCmd = defaul
     const name = connectWindowsTaskName(layout);
     const r = runPowershell(connectWindowsTaskScript('start'), { TEHC_TASK: name }, { runCmd, env });
     if (!r || r.status !== 0) {
-      const detail = String(r?.stderr || '').trim().split('\n').pop() || 'unknown error';
+      const detail = String(r?.stderr || '').trim().split(/\r?\n/).pop() || 'unknown error';
       throw Object.assign(new Error(`Could not start the Connect service (Task Scheduler): ${detail}`), { code: 'CONNECT_SERVICE_FAILED' });
     }
     return { kind: 'task', name, note: null };
@@ -735,9 +735,9 @@ export function stopConnectService(layout, { env = process.env, runCmd = default
     return { kind, name };
   }
   let pid = null;
-  try { pid = JSON.parse(fs.readFileSync(layout.pidFile, 'utf8')).pid; } catch {}
+  try { pid = JSON.parse(fs.readFileSync(layout.pidFile, 'utf8')).pid; } catch { /* pid file absent or unreadable */ }
   if (pidIsOurConnectDaemon(pid, layout)) {
-    try { process.kill(pid, 'SIGTERM'); } catch {}
+    try { process.kill(pid, 'SIGTERM'); } catch { /* daemon already exited */ }
     const until = Date.now() + 5000;
     while (Date.now() < until && pidAlive(pid)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     if (pidAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} }
@@ -898,6 +898,7 @@ async function runConnectServiceCommand(argv, {
   runServiceCmd = defaultRunCmd,
   spawnServiceImpl = spawn,
 } = {}) {
+  // Step 1: Parse connect service subcommand and validate flags
   const opts = parseServiceArgs(argv);
   if (opts.help || !opts.action) {
     safeStreamWrite(stdout, SERVICE_HELP);

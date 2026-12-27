@@ -59,7 +59,7 @@ function makeTempDir(t, prefix) {
 const FAKE_DEVICE_TOKEN = 'dt_' + 'b'.repeat(48);
 
 function seedGrant(connectDir, { origin = 'https://toolsenabled.ai', name = 'test-box' } = {}) {
-  fs.mkdirSync(connectDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(connectDir, process.platform === 'win32' ? { recursive: true } : { recursive: true, mode: 0o700 });
   const id = ensureIdentity({ stateDir: connectDir, name });
   fs.writeFileSync(path.join(connectDir, 'device.json'), JSON.stringify({
     deviceToken: FAKE_DEVICE_TOKEN,
@@ -69,7 +69,7 @@ function seedGrant(connectDir, { origin = 'https://toolsenabled.ai', name = 'tes
     account: 'tester@example.com',
     name,
     claimedAtMs: Date.now(),
-  }, null, 2), { mode: 0o600 });
+  }, null, 2), process.platform === 'win32' ? undefined : { mode: 0o600 });
 }
 
 function makeDummyDaemonScript(dir) {
@@ -758,7 +758,7 @@ test('#9: packaging/install.sh and packaging/install.ps1 print clean 3-line quic
   for (const token of ['teharness', 'tesolo', 'instance-manager', 'teharness connect']) {
     assert.ok(psBlock.includes(token), `install.ps1 quickstart missing ${token}`);
   }
-  for (const line of psBlock.split('\n')) {
+  for (const line of psBlock.split(/\r?\n/)) {
     assert.ok(line.length <= 80, `install.ps1 quickstart line exceeds 80 cols: ${line}`);
   }
 
@@ -806,7 +806,7 @@ test('#9: packaging/install.sh and packaging/install.ps1 print clean 3-line quic
     encoding: 'utf8',
     timeout: 30_000,
   });
-  const lines = stdout.trimEnd().split('\n');
+  const lines = stdout.trimEnd().split(/\r?\n/);
   const qs = lines.slice(-3);
   assert.equal(qs[0], 'Quickstart:');
   assert.match(qs[1], /teharness.*tesolo/);

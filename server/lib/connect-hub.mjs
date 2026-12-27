@@ -29,6 +29,7 @@ export function createConnectHub({ getConnectConfig = () => ({ enabled: false })
   stateDir = connectStateDir(),
   origin = process.env.TEHARNESS_CONNECT_ORIGIN || DEFAULT_CONNECT_ORIGIN, fetchImpl = globalThis.fetch,
   hostFactory = null, allowInsecureLoopback = false, log = () => {}, now = () => Date.now() } = {}) {
+  // Step 1: Initialize Connect hub state and relay lifecycle helpers
   origin = normalizeOrigin(origin);
   let pending = null;        // {code, approveUrl, expiresAtMs, state, deviceName}
   let host = null;
@@ -101,7 +102,7 @@ export function createConnectHub({ getConnectConfig = () => ({ enabled: false })
         ...extra,
         ...snapshot(),
       });
-    } catch {}
+    } catch { /* peer-change listener error must not break hub sync */ }
   }
 
   function handleHostPeerChange(evt) {

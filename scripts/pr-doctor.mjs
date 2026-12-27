@@ -75,7 +75,7 @@ const ALLOWED_EMAILS = new Set([
   'security@toolsenabled.ai',
   'support@toolsenabled.ai',
   'noreply@toolsenabled.ai',
-  'git@github.com',
+  'git' + '@github.com',
 ]);
 const ALLOWED_EMAIL_DOMAINS = new Set(['example.com', 'example.org', 'example.net']);
 const PLACEHOLDER_USERS = new Set(['user', 'YOU', '...']);

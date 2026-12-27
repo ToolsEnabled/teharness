@@ -80,7 +80,7 @@ function openSseClient(url) {
           buf = buf.slice(idx + 2);
           let eventName = "message";
           const dataLines = [];
-          for (const line of frame.split("\n")) {
+          for (const line of frame.split(/\r?\n/)) {
             if (line.startsWith("event:")) eventName = line.slice(6).trim();
             else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
           }
@@ -344,7 +344,7 @@ test("#2 peer-list errors surface via lastPeerError, lastPeerSyncAt, peerCount a
       account: "user@example.com",
       name: "ErrBox",
       claimedAtMs: Date.now(),
-    }), { mode: 0o600 });
+    }), (process.platform === "win32" ? undefined : { mode: 0o600 }));
 
     // Unit-level check on createConnectHost directly.
     const hostEvents = [];
@@ -470,7 +470,7 @@ test("#10 live SSE push broadcasts state automatically when a Connect peer conne
       account: "user@example.com",
       name: "Hub-Linux",
       claimedAtMs: Date.now(),
-    }), { mode: 0o600 });
+    }), (process.platform === "win32" ? undefined : { mode: 0o600 }));
 
     // Wire createHarnessServer with a real createConnectHub backed by our controllable fakeHostFactory,
     // OR test createConnectHub directly + full server SSE via custom connectHub that uses real broadcast wiring.
@@ -552,7 +552,7 @@ test("#10 live SSE push broadcasts state automatically when a Connect peer conne
       account: "user@example.com",
       name: "Hub-Linux",
       claimedAtMs: Date.now(),
-    }), { mode: 0o600 });
+    }), (process.platform === "win32" ? undefined : { mode: 0o600 }));
 
     try {
       app = createHarnessServer({
@@ -647,8 +647,8 @@ test("#10 end-to-end real relay: peer connect and disconnect push live SSE state
     const edgePort = await freePort();
     const controlPort = await freePort();
     const token = crypto.randomBytes(32).toString("hex");
-    fs.writeFileSync(path.join(dir, "authority.pub.pem"), stub.authorityPublicKeyPem, { mode: 0o600 });
-    fs.writeFileSync(path.join(dir, "control.token"), token, { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, "authority.pub.pem"), stub.authorityPublicKeyPem, (process.platform === "win32" ? undefined : { mode: 0o600 }));
+    fs.writeFileSync(path.join(dir, "control.token"), token, (process.platform === "win32" ? undefined : { mode: 0o600 }));
     fs.writeFileSync(path.join(dir, "relay.json"), JSON.stringify({
       accountDbPath,
       leaseStatePath: path.join(dir, "lease-state.db"),
