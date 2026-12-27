@@ -331,7 +331,9 @@ test('hub: "Connect this computer" shows a code, and a connected computer is lis
     await waitFor(async () => (await api('/api/connect/this-computer')).body.pairing?.state === 'connected', 15_000, 'hub approval');
     const status = (await api('/api/connect/this-computer')).body;
     assert.equal(JSON.stringify(status).includes('dt_'), false, 'the device credential never leaves the hub');
-    assert.equal(status.relay.running, false, 'paired, but nothing dials until the Connect switch is on');
+    assert.equal(status.relay.enabled, true, 'pairing approval auto-enables Connect');
+    assert.equal(status.relay.mode, 'managed', 'pairing approval defaults Connect mode to managed');
+    assert.equal(status.relay.running, true, 'pairing approval starts the managed relay without needing a manual switch');
 
     // A second computer runs `teharness connect --allow-work --folder ...` (same library calls).
     assert.equal((await pairComputer(stub, origin, boxDir, 'Build Box')).outcome.state, 'granted');
@@ -344,6 +346,7 @@ test('hub: "Connect this computer" shows a code, and a connected computer is lis
     // Self-hosted with no relay address dials nothing; giving the address (as Settings stores it, http) starts it.
     assert.equal((await post('/api/connect', { enabled: true, mode: 'self-hosted', relayUrl: '' })).status, 200);
     assert.equal((await api('/api/connect/this-computer')).body.relay.needsRelayUrl, true);
+    await waitFor(async () => !(await api('/api/connect/this-computer')).body.relay.running, 10_000, 'managed host stop on empty self-hosted url');
     assert.equal((await post('/api/connect', { enabled: true, mode: 'self-hosted', relayUrl: `http://127.0.0.1:${relay.edgePort}/` })).status, 200);
     await waitFor(async () => (await api('/api/connect/this-computer')).body.relay.running, 10_000, 'relay host start');
     assert.equal((await api('/api/connect/this-computer')).body.relay.url, `ws://127.0.0.1:${relay.edgePort}/v1/rendezvous`);
