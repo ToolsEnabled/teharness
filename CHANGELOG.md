@@ -5,11 +5,21 @@ All notable changes to **TEHarness** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-27
+
+### Agent Launcher, Frontier CLI Cache Continuity, Local GPU Offload & Changes Tab
+
+- **Instance Manager is now the ToolsEnabled Agent Launcher:** The same program under a clearer name. Type `toolsenabled` to open it; `instance-manager` and `te-instance-manager` keep working. The one-line installers also add an icon: desktop and Start menu on Windows, Applications and desktop on macOS, app menu and desktop on Linux (`TEHARNESS_NO_ICON=1` leaves it out).
+- **Frontier CLI prompt-cache preservation & Connect spillover continuity:** Locks `apiOnly` prompt/tool framing per resumed frontier CLI thread across `/swarm` and `/goal` turns so live prefix caches are never wiped mid-conversation; deduplicates `[Updated Global Rules]` overlay hashing so static rules are not re-injected on every user turn; persists and reuses `connectSessions` per `(computerId, provider, cwd)` on CPU spillover without clobbering the home machine's `cliSession`; adds warm-session home-host affinity for cloud-API CLIs; and propagates token usage metrics back from Connect direct-contract runs.
+- **Official Local GPU Fleet Offload & `/auto-rotate-local-frontier #t`:** Supports routing Fleet workers onto local GPU pools cleanly alongside frontier CLIs, plus `/auto-rotate-local-frontier #t` for automatic local/frontier rotation on rate limits or quota saturation.
+- **GPU-local TE Orch MCP isolation & scaled subagent budgets:** Isolates GPU-local TE Orch worker pools from Fleet MCP side effects and scales subagent budgets cleanly with pool capacity.
+- **Changes tab, lead changelogs & HPCC SLURM queue visibility:** Adds the Changes tab with per-lead changelogs, live HPCC SLURM queue visibility, and clean lead attribution and eviction controls.
+- **Live-CLI `/goal` settling, Fleet worker stop recovery & local cache hygiene:** Fixes live-CLI `/goal` settling races and D60 queue waits, improves Fleet worker stop revision tracking and external-adapter recovery, and tightens local cache/SAM hygiene.
+
 ## [0.4.1] - 2026-12-26
 
 ### Onboarding, Connect & Local GPU Reliability
 
-- **Instance Manager is now the ToolsEnabled Agent Launcher:** The same program under a clearer name. Type `toolsenabled` to open it; `instance-manager` and `te-instance-manager` keep working. The one-line installers also add an icon: desktop and Start menu on Windows, Applications and desktop on macOS, app menu and desktop on Linux (`TEHARNESS_NO_ICON=1` leaves it out).
 - **TEHarness Connect auto-enables on pairing (zero hidden second toggle):** Approving `teharness connect` pairing now enables Connect automatically (`enabled: true, mode: managed`) and persists user-disabled intent cleanly; the stale "Turn on TEHarness Connect in Accounts" prompt is gone.
 - **Live Connect peer status & SSE updates:** Surfaces real relay/peer sync errors (`lastPeerError`, `peerCount`, `connectedPeerCount`) via `GET /api/connect/status`, `/health`, and live SSE state snapshots so connected computers appear immediately without restarting.
 - **Background Connect service (`teharness connect --background` / `service`):** Manage persistent Connect daemons across per-user `systemd`, macOS `LaunchAgent`, Windows Scheduled Tasks, and detached POSIX fallback (`install|start|stop|status|uninstall`), persisting `--allow-work --folder <dir>` cleanly across restarts.
