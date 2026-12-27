@@ -252,20 +252,23 @@ export function createTeOrchExternalAdapter({
       fs.writeFileSync(productNotes, '# Product\nHandles implementation, verification, and Fleet V6 orchestration.\n', { mode: 0o600 });
     }
     if (isGpuLocal) {
+      const scratchDir = path.join(poolRoot, 'scratch');
+      fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
       const gpuPlaybook = [
         '# Product (TE Orch Multi-Slot GPU Execution)',
         'You own end-to-end delivery in this workspace using direct workspace tools (`read_file`, `write_file`, `edit_file`, `run_command`) AND parallel GPU workers via `spawn_subagent`. Do NOT look for or call external Fleet MCP contract tools.',
         'Follow a disciplined, time-aware 4-step execution loop on every substantive job:',
-        '1. Phase 1 — Shared Baseline ONCE (1-2 steps): Batch your initial inspection (`list_dir` + ONE direct foreground Python/shell baseline command) to measure all target metrics/thresholds/facts immediately. Save a concise verified facts summary to `/tmp/teorch-scratch/baseline_facts.txt` (or embed the exact numbers in every subagent prompt) so parallel workers do NOT repeat baseline inspection.',
+        `1. Phase 1 — Shared Baseline ONCE (1-2 steps): Batch your initial inspection (\`list_dir\` + ONE direct foreground Python/shell baseline command) to measure all target metrics/thresholds/facts immediately. Save a concise verified facts summary to \`${scratchDir}/baseline_facts.txt\` (or embed the exact numbers in every subagent prompt) so parallel workers do NOT repeat baseline inspection.`,
         '   - Execution rule: NEVER run background `&` processes with `sleep`-polling bash loops (they waste time and trigger loop guards). Always run fast direct foreground Python/shell commands.',
         '2. Phase 2 — Bounded Parallel Wave 1 (`spawn_subagent`): Emit 3-4 independent `spawn_subagent` calls IN THE SAME ASSISTANT TURN (`max_steps: 24`, omitting `time_budget_sec` so the runtime scales it to the active job budget):',
-        '   - For algorithmic/optimization/craft tasks: pass the exact Phase 1 baseline facts to each subagent and assign each a distinct algorithmic strategy writing ONLY under `/tmp/teorch-scratch/<name>/`. Each subagent MUST write a working standalone candidate early, iterate fast in direct Python (not slow multi-minute subprocess loops) to minimize cost while beating every constraint with tight margins, and return its exact file path and per-case numeric scorecard.',
+        `   - For algorithmic/optimization/craft tasks: pass the exact Phase 1 baseline facts to each subagent and assign each a distinct algorithmic strategy writing ONLY under \`${scratchDir}/<name>/\`. Each subagent MUST write a working standalone candidate early, iterate fast in direct Python (not slow multi-minute subprocess loops) to minimize cost while beating every constraint with tight margins, and return its exact file path and per-case numeric scorecard.`,
         '   - For multi-deliverable, data-analysis, or web-app tasks: save one verified shared facts/schema JSON from the raw inputs FIRST, then split independent deliverables/modules across parallel subagents writing the exact requested workspace filenames directly. Keep EVERY code file or generator script concise and modular (~100-180 lines per file; for web apps split into separate `index.html`, `styles.css`, `calc.js`, `app.js`, and tests — NEVER pack an entire app into one giant 600-line single-file HTML monolith that risks output truncation!) so every subagent writes, executes, and verifies its real output file on disk well within its step budget.',
         '3. Phase 3 — PROMOTE FIRST & Constraint-Slack Hillclimb Wave 2:',
         '   - IMMEDIATELY after Wave 1 returns, copy/write the best passing candidate into the EXACT requested final workspace deliverable file(s) and run the official verification check/scorer ONCE in foreground so a verified passing delivery is ALWAYS secured on disk by mid-job.',
         '   - Inspect the exact per-case/per-metric gap table from that verified workspace deliverable (where cost/length/score is still high, where constraints have large unused slack that can be tightened/pruned, or where visual/UX/formula checks show flaws). Launch ONE focused parallel Wave 2 (`2-4` subagents, `max_steps: 20`) starting from that verified file to push quality much higher. Overwrite the workspace deliverable ONLY when a Wave 2 upgrade strictly improves verified end-to-end checks.',
         '4. Phase 4 — Final Verification Gate & Clean Delivery:',
         '   - Run the official end-to-end verification checks fresh on the final workspace files (repeatability/determinism, zero forbidden reads/network calls, raw-data numerical accuracy, rendered visual/layout quality, no stray scratch files in the workspace) and report exact measured outputs concisely.',
+        '   - Deliver a clean, self-contained executive summary of the verified workspace deliverables and exact results without mentioning internal orchestration mechanics or unavailable internal tools.',
       ].join('\n') + '\n';
       fs.writeFileSync(gpuProductNotes, gpuPlaybook, { mode: 0o600 });
     }
@@ -309,7 +312,7 @@ export function createTeOrchExternalAdapter({
         template: {
           cwd,
           timeoutMs: 3600000,
-          ...(isGpuLocal ? { notes: gpuProductNotes } : {}),
+          ...(isGpuLocal ? { notes: gpuProductNotes, directLocalExecution: true } : {}),
           knowledge: [],
           namePrefix: 'lead',
           timeoutMode: 'observe',
@@ -324,6 +327,7 @@ export function createTeOrchExternalAdapter({
           cwd,
           timeoutMs: 3600000,
           notes: routerNotes,
+          ...(isGpuLocal ? { directLocalExecution: true } : {}),
           knowledge: [],
           timeoutMode: 'observe',
           ...(fleetBinding ? { fleet: fleetBinding } : {}),
@@ -335,6 +339,7 @@ export function createTeOrchExternalAdapter({
           cwd,
           timeoutMs: 3600000,
           notes: activeProductNotes,
+          ...(isGpuLocal ? { directLocalExecution: true } : {}),
           knowledge: [],
           timeoutMode: 'observe',
           ...(fleetBinding ? { fleet: fleetBinding } : {}),
@@ -362,13 +367,23 @@ export function createTeOrchExternalAdapter({
     const mods = await loadAdapterModules();
     if (!mods) return null;
     const key = String(lead.id);
+    const isGpuLocal = isGpuLocalTeOrchLead(lead);
     const existing = adapters.get(key);
-    if (existing) {
+    if (existing && !existing.closed && existing.isGpuLocal === isGpuLocal) {
       ensureAdapterConfig(lead, { poolRoot: existing.poolRoot, workspace, knowledgeConfig });
       existing.liveModel = liveModel || existing.liveModel || null;
       existing.readAvailableModels = readAvailableModels;
       existing.executePoolLead = executePoolLead;
       return existing;
+    }
+    if (existing) {
+      existing.closed = true;
+      for (const ctrl of existing.abortControllers) {
+        try { ctrl.abort(); } catch { /* best-effort adapter/file cleanup */ }
+      }
+      existing.abortControllers.clear();
+      try { await existing.adapter?.close?.(); } catch { /* best-effort adapter/file cleanup */ }
+      adapters.delete(key);
     }
     const poolRoot = poolDirForLead(key);
     const { configPath, adapterStateDir } = ensureAdapterConfig(lead, { poolRoot, workspace, knowledgeConfig });
@@ -378,6 +393,7 @@ export function createTeOrchExternalAdapter({
       poolRoot,
       configPath,
       adapterStateDir,
+      isGpuLocal,
       ACK_TEXT: mods.ACK_TEXT,
       readIntakeJsonl: mods.readIntakeJsonl || null,
       liveModel: liveModel || null,
@@ -396,7 +412,7 @@ export function createTeOrchExternalAdapter({
         configPath,
         ...(compatConfigKey && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(compatConfigKey) ? { [compatConfigKey]: configPath } : {}),
         stateDir: adapterStateDir,
-        askWake: Boolean(askWake && fleetRoot),
+        askWake: Boolean(askWake && fleetRoot && !isGpuLocal),
         startupResume: Boolean(startupResume),
       }, {
         instanceRoot: poolRoot,
@@ -439,7 +455,8 @@ export function createTeOrchExternalAdapter({
           }
           const reply = String(turnRes?.reply ?? turnRes?.text ?? '').trim();
           const ok = turnRes?.status === 'ok' || (turnRes?.ok === true && turnRes?.status !== 'error');
-          if (ok && reply) {
+          const effectiveOk = holder.isGpuLocal ? (ok && Boolean(reply)) : ok;
+          if (effectiveOk && reply) {
             const nextHistory = [
               ...priorHistory,
               { role: 'user', content: String(prompt || '') },
@@ -448,8 +465,8 @@ export function createTeOrchExternalAdapter({
             saveLeadHistory(poolRoot, poolLead.name, nextHistory);
           }
           return {
-            status: ok ? 'ok' : 'error',
-            reply: reply || (ok ? 'Done.' : String(turnRes?.error || 'Lead turn failed.')),
+            status: effectiveOk ? 'ok' : 'error',
+            reply: reply || (effectiveOk ? 'Done.' : String(turnRes?.error || (ok && holder.isGpuLocal ? '' : 'Lead turn failed.'))),
             sessionId: turnRes?.sessionId || (poolLead.sessionId && poolLead.sessionId !== 'pending' ? poolLead.sessionId : `${key}:${poolLead.name}`),
             seconds: (Date.now() - t0) / 1000,
           };

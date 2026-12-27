@@ -693,3 +693,92 @@ test('lead-cache-guard guard: zero lead-cache files or activation present in TEH
   const srv = fs.readFileSync(path.join(REPO_ROOT, 'server', 'teharness-server.mjs'), 'utf8');
   assert.equal(srv.includes('TEHARNESS_LEAD_CACHE'), false);
 });
+
+
+test('T1/T2/T3: GPU-local external adapter sets directLocalExecution=true, private pool scratch dir, never synthesizes Done. on empty reply, and rebuilds cached adapter when policy changes', async () => {
+  const root = tempDir('teorch-direct-local-cfg-');
+  const stateDir = path.join(root, 'state');
+  const wsDir = path.join(root, 'ws');
+  const fakeSbDir = path.join(root, 'sb');
+  const fleetRoot = path.join(root, 'fleet');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.mkdirSync(path.join(fakeSbDir, 'src'), { recursive: true });
+  fs.mkdirSync(fleetRoot, { recursive: true });
+  fs.writeFileSync(path.join(fakeSbDir, 'src', 'chat.mjs'), "export const ACK_TEXT = { ACT: 'Working.', READ: 'Reading.' };\n");
+  fs.writeFileSync(path.join(fakeSbDir, 'src', 'turn-adapter.mjs'), `import fs from 'node:fs';
+export const ACK_TEXT = { ACT: 'Working.', READ: 'Reading.' };
+export function readIntakeJsonl() { return { allRows: [], maxSeq: 0 }; }
+let instanceSeq = 0;
+let closedSeqs = [];
+export function __stats() { return { instanceSeq, closedSeqs }; }
+export async function createAdapter(opts, hooks) {
+  const mySeq = ++instanceSeq;
+  const loadedCfg = JSON.parse(fs.readFileSync(opts.configPath, 'utf8'));
+  return {
+    async run(msg) {
+      const r = await hooks.execute({ name: 'product', fresh: true, cli: 'local', model: 'local-test' }, msg, {});
+      const payload = JSON.stringify({ seq: mySeq, execStatus: r.status, execReply: r.reply, directLocal: loadedCfg.pool.template.directLocalExecution ?? null, hasFleet: Boolean(loadedCfg.pool.template.fleet) });
+      return {
+        code: r.status === 'ok' ? 0 : 1,
+        text: payload,
+        results: [{ status: r.status, reply: payload }],
+      };
+    },
+    close() { closedSeqs.push(mySeq); },
+  };
+}
+`);
+
+  let nextModelResult = { ok: true, reply: 'Verified workspace deliverable.' };
+  const adapter = createTeOrchExternalAdapter({
+    adapterDir: fakeSbDir,
+    stateDir,
+    fleetRoot,
+  });
+
+  const lead = {
+    id: 'lead-gpu-iso-42',
+    provider: 'custom',
+    customProviderId: 'tools-enabled-managed',
+    te: { kind: TE_ORCH_CHOICE_ID, gpu: true, modelPolicy: 'local' },
+    modelInstance: { vendor: 'vast', endpointUrl: 'http://127.0.0.1:57301/v1', model: 'muse-glimmer-1.5' },
+  };
+
+  // 1. Normal GPU-local turn -> directLocalExecution=true, no fleet, private 0o700 scratch inside poolRoot
+  const r1 = await adapter.runTurn({ lead, text: 'hello', mode: 'ACT', workspace: wsDir, executePoolLead: async () => nextModelResult });
+  const d1 = JSON.parse(r1.text ?? r1.reply);
+  assert.equal(d1.seq, 1);
+  assert.equal(d1.directLocal, true);
+  assert.equal(d1.hasFleet, false);
+  assert.equal(d1.execStatus, 'ok');
+  assert.equal(d1.execReply, 'Verified workspace deliverable.');
+
+  const poolDir = path.join(stateDir, 'te-orch-pools', 'lead-gpu-iso-42');
+  const scratchDir = path.join(poolDir, 'scratch');
+  assert.equal(fs.existsSync(scratchDir), true, 'private pool scratch dir must exist');
+  const notes = fs.readFileSync(path.join(poolDir, 'leads', 'product-gpu.md'), 'utf8');
+  assert.ok(notes.includes(path.join(scratchDir, 'baseline_facts.txt')), 'product-gpu.md must use private pool scratch dir');
+  assert.doesNotMatch(notes, /\/tmp\/teorch-scratch/);
+  assert.match(notes, /without mentioning internal orchestration mechanics/i);
+
+  // 2. T1 regression: GPU-local empty model reply must return status='error' and empty reply (NEVER 'Done.')
+  nextModelResult = { ok: true, reply: '   ' };
+  const rEmpty = await adapter.runTurn({ lead, text: 'build it', mode: 'ACT', workspace: wsDir, executePoolLead: async () => nextModelResult });
+  const dEmpty = JSON.parse(rEmpty.text ?? rEmpty.reply);
+  assert.equal(dEmpty.seq, 1, 'same policy reuses adapter');
+  assert.equal(dEmpty.execStatus, 'error', 'empty reply on GPU-local lead must fail closed');
+  assert.equal(dEmpty.execReply, '', 'must not synthesize Done. on empty GPU-local reply');
+
+  // 3. T2 regression: policy change from local -> mixed in same process closes old adapter and rebuilds with Fleet & no directLocalExecution
+  lead.te.modelPolicy = 'mixed';
+  nextModelResult = { ok: true, reply: 'Mixed turn ok.' };
+  const rMixed = await adapter.runTurn({ lead, text: 'continue', mode: 'ACT', workspace: wsDir, executePoolLead: async () => nextModelResult });
+  const dMixed = JSON.parse(rMixed.text ?? rMixed.reply);
+  assert.equal(dMixed.seq, 2, 'policy change must rebuild cached adapter instance');
+  assert.equal(dMixed.directLocal, null, 'rebuilt mixed adapter must not have directLocalExecution');
+  assert.equal(dMixed.hasFleet, true, 'rebuilt mixed adapter must restore Fleet binding');
+  assert.equal(fs.existsSync(path.join(poolDir, 'histories')), true, 'policy change must preserve conversation histories dir');
+
+  fs.rmSync(root, { recursive: true, force: true });
+});
