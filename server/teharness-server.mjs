@@ -6066,6 +6066,7 @@ function createOwnedServer(options, stateDir, owner) {
   function clearLeadRun(leadId, runRecord) {
     const cur = activeRuns.get(leadId);
     if (!cur || (runRecord && cur !== runRecord)) return;
+    const afterClear = Array.isArray(cur.afterClear) ? cur.afterClear.splice(0) : [];
     cur.workerRunToken = null;
     revokeRunComputerCapabilities(cur);
     cur.deadline?.close();
@@ -6077,6 +6078,11 @@ function createOwnedServer(options, stateDir, owner) {
     noteConversationLoaded(leadId);
     cur.releaseCli?.();
     if (cur.customProviderId) scheduleAllLeadQueues();
+    for (const cb of afterClear) {
+      setImmediate(() => {
+        try { cb(); } catch {}
+      });
+    }
   }
 
   function attachLeadHeartbeat(run) {
@@ -6883,8 +6889,20 @@ function createOwnedServer(options, stateDir, owner) {
     if (closing || !runtimeReady) return;
     const lead = state.leads.find((row) => row.id === leadId);
     if (!lead || !lead.goal || lead.goal.id !== goalId || lead.goal.status !== 'active') return;
-    if (leadIsPaused(lead) || !leadIsAvailable(lead) || !leadPlacementAllowed(lead)) return;
-    if (leadIsBusy(lead)) return;
+    if (leadIsPaused(lead) || !leadIsAvailable(lead) || !leadPlacementAllowed(lead) || lead.status === 'waiting-for-sign-in') return;
+    if (leadIsBusy(lead)) {
+      const settlingRun = activeRuns.get(lead.id);
+      if (settlingRun?.settling) {
+        settlingRun.afterClearKeys ??= new Set();
+        const key = `goal:${goalId}`;
+        if (!settlingRun.afterClearKeys.has(key)) {
+          settlingRun.afterClearKeys.add(key);
+          settlingRun.afterClear ??= [];
+          settlingRun.afterClear.push(() => scheduleNextGoalTurn(leadId, goalId));
+        }
+      }
+      return;
+    }
     if ((lead.queue || []).some((item) => item.opts?.goalTurn?.goalId === goalId)) return;
     const goal = lead.goal;
     if (goal.maxTurns && (goal.turnsCompleted || 0) >= goal.maxTurns) {
@@ -8941,7 +8959,7 @@ function createOwnedServer(options, stateDir, owner) {
         });
       }
     }
-    if (interrupted && lead.goal?.status === 'active' && !leadIsBusy(lead) && !(lead.queue || []).length) {
+    if ((interrupted || lead.status === 'ready') && lead.goal?.status === 'active' && !leadIsBusy(lead) && !(lead.queue || []).length) {
       setImmediate(() => scheduleNextGoalTurn(lead.id, lead.goal?.id));
     }
     if (isOwnerPlanRunningState(lead.ownerPlan)) {
@@ -15765,7 +15783,13 @@ function createOwnedServer(options, stateDir, owner) {
           if (!item.wait && !item.attempt) {
             teDecision = await teBeforeTurn(lead, { text: item.text, opts: item.opts || {}, isQueued: true });
           }
-          if (teDecision?.action === 'wait') return;
+          if (teDecision?.action === 'wait') {
+            if (!closing && lead.queue?.[0] === item && leadIsAvailable(lead) && !leadIsBusy(lead)) {
+              item.notBeforeMs = Date.now() + SERVER_CHECK_MS;
+              scheduleLeadQueue(lead);
+            }
+            return;
+          }
           if (closing || lead.queue?.[0] !== item || !leadIsAvailable(lead) || leadIsBusy(lead)) return;
           let prePickedBinding = null;
           if (item.wait) {
@@ -20712,6 +20736,7 @@ function createOwnedServer(options, stateDir, owner) {
       transientError = false,
       exhaustedInTurnRetries = false,
       exhaustedProviderRetry = false,
+      deferAfterFinish = false,
     }) => {
       const browserFlow = turn.opts.browserSignIn && lead.signInWorkflow?.id === turn.opts.browserSignIn
         ? lead.signInWorkflow : null;
@@ -21221,12 +21246,22 @@ function createOwnedServer(options, stateDir, owner) {
         ...(turnMessages.length > 1 ? { toolEvents: turnMessages.flatMap((part) => part.toolEvents || []) } : {}),
       });
       finishLeadTurn(lead, { durable: true });
-      goalLoopFollowup.afterFinish();
-      reachRail?.afterFinish();
-      if (!parked && !stoppedOnLimit && !waitingForSignIn && !refused && !transientRetryPlan.shouldRetry && !reachRail?.hasPendingReach && !closing) {
-        setImmediate(() => void afterTurnHooks(lead, turn, assistantMsg, { ok, reason,
-          toolEvents: turnMessages.length > 1 ? turnMessages.flatMap((part) => part.toolEvents || []) : assistantMsg.toolEvents })
-          .catch((err) => console.error('[hooks] after a turn:', err?.message || err)));
+      let followupsRan = false;
+      const runDeferredFollowups = ({ allowNewTurns = true } = {}) => {
+        if (followupsRan) return;
+        followupsRan = true;
+        reachRail?.afterFinish();
+        if (allowNewTurns && !closing) {
+          goalLoopFollowup.afterFinish();
+          if (!parked && !stoppedOnLimit && !waitingForSignIn && !refused && !transientRetryPlan.shouldRetry && !reachRail?.hasPendingReach) {
+            setImmediate(() => void afterTurnHooks(lead, turn, assistantMsg, { ok, reason,
+              toolEvents: turnMessages.length > 1 ? turnMessages.flatMap((part) => part.toolEvents || []) : assistantMsg.toolEvents })
+              .catch((err) => console.error('[hooks] after a turn:', err?.message || err)));
+          }
+        }
+      };
+      if (!deferAfterFinish) {
+        runDeferredFollowups({ allowNewTurns: true });
       }
       const permanentTurnFailure = !ok && isPermanentTurnFailure({ errorCode, fallbackNote, text: replyText, refused });
       if (!ok && !parked && !stoppedOnLimit && !waitingForSignIn && !refused && !permanentTurnFailure && !exhaustedProviderRetry && !microVmContainedLead && !transientRetryPlan.shouldRetry && !closing && reason !== 'time_limit' && reason !== 'cli_exited') {
@@ -21235,6 +21270,7 @@ function createOwnedServer(options, stateDir, owner) {
       if (autoSignInCard) openBlockerSignInCard(lead, assistantMsg, turn.opts.formCompletionSourceId || userId, { formCompletion: Boolean(turn.opts.formCompletionWorkflow) });
       else if (signInBlocker) void refineBlockerCard(lead, assistantMsg).catch(() => {});
       else if (openComputerDirective) void prepareOpenComputerForMessage(lead, assistantMsg, openComputerDirective).catch(() => {});
+      return { runFollowups: runDeferredFollowups };
     };
 
     if ((turn.opts.browserSignIn || turn.opts.localWebsiteTask) &&
@@ -21899,7 +21935,7 @@ function createOwnedServer(options, stateDir, owner) {
               env: apiEnv,
               delegationEnv: delegation.env || null,
               extraStripEnv: delegation.extraStripEnv || null,
-              signal: abortCtrl.signal,
+              signal: overrides?.signal ? AbortSignal.any([abortCtrl.signal, overrides.signal]) : abortCtrl.signal,
               timeoutMs: timerSafeMs(turnMs),
               ...(isLocalCp ? { stepTimeoutMs: LOCAL_STEP_TIMEOUT_MS, stepActivityExtends: true, stepMaxMs: LOCAL_STEP_MAX_MS } : {}),
               ...(resumeFrom ? {
@@ -21966,7 +22002,7 @@ function createOwnedServer(options, stateDir, owner) {
                   readAvailableModels: async () => ([
                     { provider: 'local', model: effectiveModelId, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
                   ]),
-                  executePoolLead: async ({ poolLead, prompt: leadPrompt, historyMessages: leadHistory, sessionKey }) => {
+                  executePoolLead: async ({ poolLead, prompt: leadPrompt, historyMessages: leadHistory, sessionKey, signal: leadSignal }) => {
                     // Surgically refresh ONLY mcpServers.fleet.args[0] so Fleet MCP matches the live serving hub runtime without stripping any connectors.
                     if (apiMcpConfigFile) {
                       try { fleetHubBridge?.refreshCatalogFleetEntry?.(apiMcpConfigFile); } catch {}
@@ -21977,6 +22013,7 @@ function createOwnedServer(options, stateDir, owner) {
                       prompt: leadPrompt,
                       historyMessages: leadHistory,
                       sessionKey,
+                      signal: leadSignal || null,
                       mcpConfigFile: apiMcpConfigFile,
                       onDelta: () => {},
                       onThinking: () => {},
@@ -23764,8 +23801,10 @@ function createOwnedServer(options, stateDir, owner) {
         catch { /* Workspace changed, or sign-in progress could not be saved. */ }
         if (runRecord.cancelled || closing) return;
       }
-      // Persist the outcome while the active run still owns its slot.
-      finalizeLive(payload);
+      // Persist the outcome while the active run still owns its slot, but defer
+      // continuation followups (/goal, /loop, /scheduler, /hillclimb, reachRail)
+      // until after closeLeadDriver finishes and clearLeadRun releases the slot.
+      const finalized = finalizeLive({ ...payload, deferAfterFinish: true });
       if (payload.ok && !payload.refused && !payload.parked && !payload.stoppedOnLimit
           && Array.isArray(payload.agentSchedules) && payload.agentSchedules.length
           && !runRecord.cancelled && !closing) {
@@ -23774,11 +23813,16 @@ function createOwnedServer(options, stateDir, owner) {
           registerLeadAgentSchedules(lead, payload.agentSchedules);
         }
       }
-      const closed = await closeLeadDriver(runRecord);
-      retainLeadRemoteStop(lead, turn, closed);
-      clearLeadRun(lead.id, runRecord);
-      scheduleLeadQueue(lead);
-      scheduleAllLeadQueues();
+      let closed = null;
+      try {
+        closed = await closeLeadDriver(runRecord);
+        retainLeadRemoteStop(lead, turn, closed);
+      } finally {
+        clearLeadRun(lead.id, runRecord);
+        finalized?.runFollowups?.({ allowNewTurns: !runRecord.cancelled && !closing });
+        scheduleLeadQueue(lead);
+        scheduleAllLeadQueues();
+      }
       return closed;
     };
 
@@ -33071,6 +33115,11 @@ function createOwnedServer(options, stateDir, owner) {
             lead.hillclimb.nextTurnAt = null;
           }
           lead.messages = [];
+          if (lead.te?.kind === TE_ORCH_CHOICE_ID && teOrchExternalAdapter.enabled) {
+            await teOrchExternalAdapter.cancelPendingQuestions(lead.id, { reason: 'Conversation cleared by operator.', cancelFleet: false }).catch(() => null);
+            teOrchExternalAdapter.resetLead?.(lead.id);
+            delete lead.teOrchPool;
+          }
           delete lead.stoppedByRestart;
           delete lead.cliSession;
           lead.cliSessionId = null;

@@ -387,6 +387,7 @@ export function createTeOrchExternalAdapter({
       holder.adapter = await mods.createAdapter({
         kind: 'v3',
         configPath,
+        switchboardConfig: configPath,
         stateDir: adapterStateDir,
         askWake: Boolean(askWake && fleetRoot),
         startupResume: Boolean(startupResume),

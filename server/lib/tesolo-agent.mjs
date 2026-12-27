@@ -47,7 +47,7 @@ import {
 import { argumentsBySchema } from './tool-arguments.mjs';
 import { createToolHooks } from './hook-runner.mjs';
 
-const DEFAULT_MAX_STEPS = 128;
+const DEFAULT_MAX_STEPS = 160;
 const MAX_ALLOWED_STEPS = 256;
 const MAX_CONSECUTIVE_LENGTH_CONTINUATIONS = 8;
 const DEFAULT_MAX_TOKENS = 4096;
@@ -621,15 +621,17 @@ const MAX_GREP_FILE_SIZE = 2 * 1024 * 1024;
 const MAX_GREP_LINE_CHARS = 300;
 const MAX_CMD_OUTPUT_BYTES = 16_000;
 const DEFAULT_CMD_TIMEOUT_SEC = 30;
-const MAX_CMD_TIMEOUT_SEC = 120;
+const MAX_CMD_TIMEOUT_SEC = 240;
 const DEFAULT_HISTORY_MAX_TURNS = 16;
 const DEFAULT_HISTORY_MAX_CHARS = 32_000;
 const MAX_SINGLE_HISTORY_MSG_CHARS = 8_000;
 const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 4;
 const MAX_CONCURRENT_SUBAGENTS = 16;
-const DEFAULT_SUBAGENT_MAX_STEPS = 12;
-const MAX_SUBAGENT_STEPS = 16;
-const MAX_SUBAGENT_OUTPUT_BYTES = 16_000;
+const DEFAULT_SUBAGENT_MAX_STEPS = 24;
+const MAX_SUBAGENT_STEPS = 80;
+const DEFAULT_SUBAGENT_SOFT_BUDGET_SEC = 240;
+const MAX_SUBAGENT_SOFT_BUDGET_SEC = 900;
+const MAX_SUBAGENT_OUTPUT_BYTES = 32_000;
 const DEFAULT_COMPACT_THRESHOLD_CHARS = 209_712;
 const COMPACT_MIN_TOOL_CHARS = 1_400;
 const COMPACT_HEAD_CHARS = 700;
@@ -1708,7 +1710,7 @@ export function getAgentToolDefinitions({
           type: 'object',
           properties: {
             command: { type: 'string', description: 'Shell command to execute.' },
-            timeout_sec: { type: 'integer', description: 'Timeout in seconds (default 30, max 120).' },
+            timeout_sec: { type: 'integer', description: 'Timeout in seconds (default 30, max 240).' },
             cwd: { type: 'string', description: 'Optional working subdirectory.' },
           },
           required: ['command'],
@@ -1736,6 +1738,7 @@ export function getAgentToolDefinitions({
               : 'Always true in READ mode (subagents strictly inherit read-only mode).',
           },
           max_steps: { type: 'integer', description: `Optional tool-step budget for this subagent (1..${MAX_SUBAGENT_STEPS}, default ${DEFAULT_SUBAGENT_MAX_STEPS}).` },
+          time_budget_sec: { type: 'integer', description: `Optional wall-clock soft budget in seconds (60..${MAX_SUBAGENT_SOFT_BUDGET_SEC}, default ${DEFAULT_SUBAGENT_SOFT_BUDGET_SEC}) before graceful final synthesis.` },
           cwd: { type: 'string', description: 'Optional working subdirectory inside the workspace.' },
         },
         required: ['task'],
@@ -1829,7 +1832,7 @@ export function buildAgentSystemPrompt({
     tailLines.push(`Available workspace tools: ${workspaceTools}.`);
     if (allowSubagents) {
       tailLines.push(
-        `Parallel subagents: spawn_subagent is available (emit up to ${Math.max(1, Math.min(MAX_CONCURRENT_SUBAGENTS, Math.round(Number(maxConcurrentSubagents) || DEFAULT_MAX_CONCURRENT_SUBAGENTS)))} independent spawn_subagent calls in the same assistant message to run them concurrently with clean isolated context windows${isAct ? '; set read_only: true for inspection tasks' : '; subagents strictly inherit READ-only mode'}).`,
+        `Parallel subagents: spawn_subagent is available (emit up to ${Math.max(1, Math.min(MAX_CONCURRENT_SUBAGENTS, Math.round(Number(maxConcurrentSubagents) || DEFAULT_MAX_CONCURRENT_SUBAGENTS)))} independent spawn_subagent calls in the same assistant turn to run them concurrently across parallel GPU slots with clean isolated context windows${isAct ? '; for complex tasks, launch 3-6 parallel workers exploring distinct strategies or non-overlapping deliverables in ONE turn rather than working strictly one-at-a-time; set read_only: true for independent verification/QA tasks' : '; subagents strictly inherit READ-only mode'}).`,
       );
     }
     if (Array.isArray(mcpServers) && mcpServers.length > 0) {
@@ -2849,6 +2852,7 @@ export async function runTesoloTurn({
   maxSteps = DEFAULT_MAX_STEPS,
   maxTokens = DEFAULT_MAX_TOKENS,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  softTimeBudgetMs = 0,
   stepTimeoutMs = DEFAULT_STEP_TIMEOUT_MS,
   stepActivityExtends = false,
   stepMaxMs = 0,
@@ -2960,6 +2964,20 @@ export async function runTesoloTurn({
   const toolCallSigs = [];
   let cycleWarningCount = 0;
   let loopGuardForceSynthesis = false;
+  let budgetMilestoneSent = false;
+  let budgetWarningSent = false;
+  let budgetForceSynthesis = false;
+  const turnStartMs = Date.now();
+  const envParentBudgetSec = allowSubagents
+    ? Number(baseEnv?.TEHARNESS_PARENT_SOFT_BUDGET_SEC || process.env.TEHARNESS_PARENT_SOFT_BUDGET_SEC || 0)
+    : 0;
+  const derivedParentBudgetMs = (allowSubagents && envParentBudgetSec <= 0 && overallMs >= 180_000)
+    ? Math.floor(overallMs * 0.82)
+    : 0;
+  const rawSoftBudgetMs = Number(softTimeBudgetMs) > 0
+    ? Number(softTimeBudgetMs)
+    : (envParentBudgetSec > 0 ? envParentBudgetSec * 1000 : derivedParentBudgetMs);
+  let effectiveSoftBudgetMs = rawSoftBudgetMs > 0 ? Math.max(500, rawSoftBudgetMs) : 0;
   const recentStepProse = [];
   let proseRepeatWarningCount = 0;
   let exhaustedInTurnRetries = false;
@@ -3126,9 +3144,18 @@ export async function runTesoloTurn({
       if (toolName === 'list_dir') return toolListDir(parsedArgs, toolCtx);
       if (toolName === 'glob_files') return toolGlobFiles(parsedArgs, toolCtx);
       if (toolName === 'grep_search') return await toolGrepSearch(parsedArgs, toolCtx);
-      if (toolName === 'write_file') return toolWriteFile(parsedArgs, toolCtx);
-      if (toolName === 'edit_file') return toolEditFile(parsedArgs, toolCtx);
-      if (toolName === 'run_command') return await toolRunCommand(parsedArgs, { ...toolCtx, call });
+      if (toolName === 'write_file') return await toolWriteFile(parsedArgs, toolCtx);
+      if (toolName === 'edit_file') return await toolEditFile(parsedArgs, toolCtx);
+      if (toolName === 'run_command') {
+        const rawShellCmd = String(parsedArgs?.command ?? parsedArgs?.cmd ?? '');
+        if (/(?:^|[;&|\n]\s*)sleep\s+(?:1[5-9]|[2-9]\d|\d{3,})\b/.test(rawShellCmd)) {
+          return {
+            ok: false,
+            output: 'Command rejected: do not use long sleep loops (>=15s) to poll background processes. Run commands synchronously in the foreground with timeout_sec (up to 240) instead.',
+          };
+        }
+        return await toolRunCommand(parsedArgs, { ...toolCtx, call });
+      }
       if (toolName === 'mcp_list_tools') {
         if (mcpServers.length === 0) {
           return { ok: false, output: 'No MCP servers are configured for this turn.' };
@@ -3190,17 +3217,43 @@ export async function runTesoloTurn({
         } catch (err) {
           return { ok: false, output: `spawn_subagent error: cannot access cwd "${parsedArgs?.cwd || '.'}" (${err?.code || err?.message}).` };
         }
+        if (budgetWarningSent || budgetForceSynthesis) {
+          return {
+            ok: false,
+            output: 'spawn_subagent is disabled during wrapup/synthesis. Promote and verify your deliverables directly in the workspace right now.',
+          };
+        }
         const childSteps = Math.max(
           1,
           Math.min(MAX_SUBAGENT_STEPS, Math.round(Number(parsedArgs?.max_steps) || DEFAULT_SUBAGENT_MAX_STEPS)),
         );
-        const childTimeoutMs = turnDeadlineAt ? Math.max(5_000, turnDeadlineAt - Date.now()) : overallMs;
+        const requestedChildSoftSec = Math.max(
+          60,
+          Math.min(MAX_SUBAGENT_SOFT_BUDGET_SEC, Math.round(Number(parsedArgs?.time_budget_sec) || DEFAULT_SUBAGENT_SOFT_BUDGET_SEC)),
+        );
+        let childSoftBudgetMs = requestedChildSoftSec * 1000;
+        let childHardCapMs = childSoftBudgetMs + 120_000;
+        if (effectiveSoftBudgetMs > 0) {
+          const parentWrapupAt = turnStartMs + Math.floor(effectiveSoftBudgetMs * 0.78);
+          const parentRemBeforeWrapupMs = Math.max(0, parentWrapupAt - Date.now());
+          if (parentRemBeforeWrapupMs < 45_000) {
+            return {
+              ok: false,
+              output: 'spawn_subagent skipped: fewer than 45s remain before parent wrapup. Promote and verify your deliverables directly in the workspace right now.',
+            };
+          }
+          childSoftBudgetMs = Math.min(childSoftBudgetMs, Math.max(45_000, parentRemBeforeWrapupMs - 15_000));
+          childHardCapMs = Math.min(childSoftBudgetMs + 90_000, Math.max(60_000, parentRemBeforeWrapupMs + 30_000));
+        }
+        const rawChildTimeoutMs = turnDeadlineAt ? Math.max(5_000, turnDeadlineAt - Date.now()) : overallMs;
+        const childTimeoutMs = rawChildTimeoutMs > 0 ? Math.min(rawChildTimeoutMs, childHardCapMs) : childHardCapMs;
         // Use a dedicated isolated ephemeral prompt-auth session for each child subagent
         // on loopback proxies so strict-mode auth succeeds without ever sharing the parent's seed.
         const childPromptAuthSession = (promptAuthRegistered && isLoopbackBaseUrl(url))
           ? createPromptAuthSession({ persistRegistry: false })
           : null;
-        const childSystemPrompt = `You are a focused parallel subagent ("${subName}") launched by the parent agent. Your assigned subtask was delegated by the parent agent rather than typed directly by the owner; complete only that bounded subtask using available tools and return a concise, verified report with exact file paths/line numbers and findings. Do not expand scope or attempt to spawn further subagents.`;
+        const childSystemPrompt = `You are a focused parallel subagent ("${subName}") launched by the parent agent. Your assigned subtask was delegated by the parent agent rather than typed directly by the owner; complete only that bounded subtask using available tools and return a concise, verified report with exact file paths, measured metrics, and findings. Keep code/scripts concise and modular (~120-240 lines per file; avoid bloated 800-line monoliths that waste generation time) so you write to disk early, execute immediately to produce the actual output artifact(s), test and verify them with real commands/scorers before finishing, and iterate if tests fail or metrics can be improved within your step budget. Never finish with only abstract notes or unexecuted builder scripts when concrete output artifacts were requested. Do not expand scope or attempt to spawn further subagents.`;
+        const childMaxTokens = Number(maxTokens) > 0 ? Math.min(Number(maxTokens), 6144) : 6144;
         const childRes = await runTesoloTurn({
           protocol: proto,
           baseUrl,
@@ -3221,8 +3274,9 @@ export async function runTesoloTurn({
           delegationEnv,
           extraStripEnv,
           maxSteps: childSteps,
-          maxTokens,
+          maxTokens: childMaxTokens,
           timeoutMs: childTimeoutMs,
+          softTimeBudgetMs: childSoftBudgetMs,
           stepTimeoutMs,
           signal: toolCtrl.signal,
           onActivity,
@@ -3521,7 +3575,7 @@ export async function runTesoloTurn({
         if (cleanKey) headers['x-api-key'] = cleanKey;
         reqBody = {
           model: modelId,
-          max_tokens: Math.max(1, Number(maxTokens) || DEFAULT_MAX_TOKENS),
+          max_tokens: budgetForceSynthesis ? Math.min(2048, Math.max(1, Number(maxTokens) || DEFAULT_MAX_TOKENS)) : Math.max(1, Number(maxTokens) || DEFAULT_MAX_TOKENS),
           stream: true,
           messages: conversation,
           ...(sysText ? { system: sysText } : {}),
@@ -3535,7 +3589,7 @@ export async function runTesoloTurn({
         }
         reqBody = {
           model: modelId,
-          max_tokens: Math.max(1, Number(maxTokens) || DEFAULT_MAX_TOKENS),
+          max_tokens: budgetForceSynthesis ? Math.min(2048, Math.max(1, Number(maxTokens) || DEFAULT_MAX_TOKENS)) : Math.max(1, Number(maxTokens) || DEFAULT_MAX_TOKENS),
           stream: true,
           ...(isLoopbackBaseUrl(url) ? { cache_prompt: cachePrompt !== false } : (cachePrompt === false ? { cache_prompt: false } : {})),
           ...(includeUsageSupported ? { stream_options: { include_usage: true } } : {}),
@@ -4064,6 +4118,13 @@ export async function runTesoloTurn({
       // Omission of tool schemas alone is insufficient. Some models return
       // unsolicited calls, including after an unsupported-tools retry.
       if (!activeToolDefs.length) {
+        if (budgetForceSynthesis) {
+          if (!(stepResult.text && stepResult.text.trim()) && !(responseAcc.text && responseAcc.text.trim())) {
+            const fallbackSummary = 'Time budget reached; finalized completed work on disk.';
+            responseAcc.pushDelta(fallbackSummary, null);
+          }
+          break;
+        }
         if (loopGuardForceSynthesis) {
           if (stepResult.text && stepResult.text.trim()) {
             break;
@@ -4284,6 +4345,44 @@ export async function runTesoloTurn({
       if (proseLoopWarningThisStep) {
         const proseNote = 'Loop check: you have emitted the same narration text across 3 recent steps without making progress. Do NOT repeat that narration or the same inspection commands again; either perform a new concrete action or present your final answer now (repeating it once more will terminate this turn).';
         cycleNote = cycleNote ? `${cycleNote}\n\n${proseNote}` : proseNote;
+      }
+      if (!budgetForceSynthesis && !loopGuardForceSynthesis && activeToolDefs.length > 0) {
+        const elapsedTurnMs = Date.now() - turnStartMs;
+        const stepsLeft = stepLimit - (step + 1);
+        const hitSoftTime = effectiveSoftBudgetMs > 0 && elapsedTurnMs >= effectiveSoftBudgetMs;
+        const hitFinalStep = stepsLeft <= 1;
+        const nearSoftTime = effectiveSoftBudgetMs > 0 && elapsedTurnMs >= effectiveSoftBudgetMs * (allowSubagents ? 0.78 : 0.72);
+        const nearFinalStep = stepsLeft <= 4 && stepLimit >= 8;
+        const hitParentMilestone = allowSubagents && effectiveSoftBudgetMs > 0 && !budgetMilestoneSent && elapsedTurnMs >= effectiveSoftBudgetMs * 0.45;
+        const needParentWrapupFirst = allowSubagents && !budgetWarningSent && !hitFinalStep;
+        if ((hitSoftTime && !needParentWrapupFirst) || hitFinalStep) {
+          budgetForceSynthesis = true;
+          activeToolDefs = [];
+          if (stepsLeft <= 0) stepLimit = step + 2;
+          try { console.error(`[tesolo-budget] SYNTHESIS allowSub=${allowSubagents} elapsed=${Math.round(elapsedTurnMs / 1000)}s/${Math.round(effectiveSoftBudgetMs / 1000)}s step=${step + 1}/${stepLimit}`); } catch {}
+          const bNote = allowSubagents
+            ? 'Time budget reached: tools are now disabled. Write your concise final delivery report immediately listing exact workspace files produced, verified check outputs, and measured scores.'
+            : 'Budget reached: tools are now disabled for this subtask. Write your concise final report immediately (<=300 words) with exact file paths, verified numeric metrics/outputs, and concrete findings from what you already ran.';
+          cycleNote = cycleNote ? `${cycleNote}\n\n${bNote}` : bNote;
+        } else if (!budgetWarningSent && (hitSoftTime || nearSoftTime || nearFinalStep)) {
+          budgetWarningSent = true;
+          if (allowSubagents) {
+            activeToolDefs = activeToolDefs.filter((t) => t?.name !== 'spawn_subagent');
+            if (hitSoftTime) {
+              effectiveSoftBudgetMs = elapsedTurnMs + 150_000;
+            }
+          }
+          try { console.error(`[tesolo-budget] WRAPUP allowSub=${allowSubagents} elapsed=${Math.round(elapsedTurnMs / 1000)}s/${Math.round(effectiveSoftBudgetMs / 1000)}s step=${step + 1}/${stepLimit} toolsLeft=${activeToolDefs.length}`); } catch {}
+          const wNote = allowSubagents
+            ? 'Time budget check (~78% elapsed): `spawn_subagent` is now disabled so you can finalize cleanly. Promote/write your best verified deliverable(s) directly into the exact requested workspace files right now, run the official end-to-end verification checks once in foreground, remove any stray scratch files inside the workspace, and write your concise verified final report.'
+            : 'Budget notice (~75% used): Save your best working implementation/artifact cleanly right now, run one fast foreground verification check to confirm exact measured metrics, and return your final report.';
+          cycleNote = cycleNote ? `${cycleNote}\n\n${wNote}` : wNote;
+        } else if (hitParentMilestone) {
+          budgetMilestoneSent = true;
+          try { console.error(`[tesolo-budget] MILESTONE allowSub=${allowSubagents} elapsed=${Math.round(elapsedTurnMs / 1000)}s/${Math.round(effectiveSoftBudgetMs / 1000)}s step=${step + 1}/${stepLimit}`); } catch {}
+          const mNote = 'Milestone check (~45% job time elapsed): Promote your best working candidate/deliverables into the exact final workspace files requested RIGHT NOW and run the official verification check once so a verified passing delivery is secured on disk BEFORE launching any refinement wave.';
+          cycleNote = cycleNote ? `${cycleNote}\n\n${mNote}` : mNote;
+        }
       }
       if (proto === 'anthropic') {
         if (cycleNote) anthropicResults.push({ type: 'text', text: cycleNote });
