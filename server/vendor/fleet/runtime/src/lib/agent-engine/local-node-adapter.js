@@ -825,8 +825,8 @@ class LocalNodeAdapter {
       this.emit({ type: 'assistant_text', ...base, text: turn.roundText });
       turn.text = turn.text ? `${turn.text}\n${turn.roundText}` : turn.roundText;
     }
-    if (turn.roundText || toolCalls.length || responseItems.length) {
-      const roundReasoning = typeof turn.roundThinking === 'string' && turn.roundThinking.trim() ? turn.roundThinking : '';
+    const roundReasoning = typeof turn.roundThinking === 'string' && turn.roundThinking.trim() ? turn.roundThinking : '';
+    if (turn.roundText || toolCalls.length || responseItems.length || roundReasoning) {
       turn.roundThinking = '';
       record.messages.push({
         role: 'assistant',

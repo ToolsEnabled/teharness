@@ -51,14 +51,29 @@ function collectSubmitted(lead) {
 // A local model's Fleet connection carries its lead's id (fleetConnectionName in mcp-tool-client.mjs), and Fleet keeps that name with each job.
 const leadOfConnection = (createdBy) => /^[a-z0-9]+-(lead-[0-9a-z]+)(?:-\d+)?$/.exec(String(createdBy || ''))?.[1] || null;
 
-export function fleetRowState({ lane, nodeState, turnStatus }) {
+export function fleetRowState({ lane, nodeState, turnStatus, itemStatus = null, hasReport = null, itemReason = null }) {
   const failure = lane.lastFailure?.reason || lane.reason || '';
+  const cleanItemStatus = typeof itemStatus === 'string' ? itemStatus.toLowerCase() : null;
   if (lane.state === 'running') {
     if (['failed', 'stopped'].includes(nodeState)) return { status: 'failed', error: 'The worker ended early. Fleet holds the job until its lead continues it.' };
     return { status: nodeState === 'running' ? 'running' : 'queued' };
   }
-  if (lane.state === 'idle') return { status: 'done' };
-  if (lane.state === 'closed') return turnStatus === 'completed' ? { status: 'done' } : { status: 'stopped', error: lane.reason || null };
+  if (lane.state === 'idle') {
+    if (cleanItemStatus === 'held' || (cleanItemStatus && cleanItemStatus !== 'done' && hasReport === false)) {
+      return { status: 'stopped', error: itemReason || lane.reason || 'The worker held the task without finishing.' };
+    }
+    return { status: 'done' };
+  }
+  if (lane.state === 'closed') {
+    if (cleanItemStatus === 'held' || (cleanItemStatus && cleanItemStatus !== 'done')) {
+      return { status: 'stopped', error: itemReason || lane.reason || null };
+    }
+    if (cleanItemStatus === 'done') return { status: 'done' };
+    if (hasReport === false || /^closed by\b/i.test(String(lane.reason || '').trim())) {
+      return { status: 'stopped', error: itemReason || lane.reason || null };
+    }
+    return turnStatus === 'completed' ? { status: 'done' } : { status: 'stopped', error: lane.reason || null };
+  }
   if (lane.state === 'paused') return { status: 'failed', error: String(failure).replace(/^.*?Cause:\s*/s, '').slice(0, 240) || 'The worker stopped before it was finished.' };
   return { status: 'queued' };
 }
@@ -79,16 +94,46 @@ export function createLeadFleetWorkers({ stateRoot, treeKey = 'teaa', getLeads, 
         json_extract(json,'$.startedAt') startedAt, json_extract(json,'$.updatedAt') updatedAt,
         json_extract(json,'$.workspaceRoot') folder, json_extract(json,'$.lastTurn.status') turnStatus
         FROM records WHERE key LIKE '["nodes",%' AND kind <> 'array'`).all().filter((row) => row.id).map((row) => [row.id, row]));
-      const jobs = [], texts = new Map();
-      for (const row of db.prepare(`SELECT key, CASE WHEN key LIKE '%"items",%' THEN json_extract(json,'$.text') ELSE json END body
+      const jobs = [], texts = new Map(), itemSummaries = new Map();
+      for (const row of db.prepare(`SELECT key, json AS body
         FROM records WHERE key LIKE '["fleetControl","lanes","fc_%' AND key NOT LIKE '%"rules"%'`).all()) {
         const key = JSON.parse(row.key);
-        if (key.length === 5 && key[3] === 'items' && key[4] === 0) texts.set(key[2], row.body);
+        if (key.length === 5 && key[3] === 'items') {
+          let item = null;
+          try { item = JSON.parse(row.body); } catch {}
+          if (item && typeof item === 'object') {
+            if (key[4] === 0 && typeof item.text === 'string') texts.set(key[2], item.text);
+            let sum = itemSummaries.get(key[2]);
+            if (!sum) {
+              sum = { count: 0, anyHeld: false, allDone: true, anyStatus: false, hasReport: false, heldReason: null };
+              itemSummaries.set(key[2], sum);
+            }
+            sum.count += 1;
+            const ist = typeof item.status === 'string' ? item.status.trim().toLowerCase() : '';
+            if (ist) {
+              sum.anyStatus = true;
+              if (ist === 'held') {
+                sum.anyHeld = true;
+                if (!sum.heldReason && typeof item.reason === 'string' && item.reason.trim()) sum.heldReason = item.reason.trim();
+              }
+              if (ist !== 'done') sum.allDone = false;
+            } else {
+              sum.allDone = false;
+            }
+            if (typeof item.report === 'string' && item.report.trim()) sum.hasReport = true;
+          }
+          continue;
+        }
         if (key.length !== 3) continue;
         const lane = JSON.parse(row.body);
         if (now() - Date.parse(lane.createdAt || 0) < RECENT_MS) jobs.push({ id: key[2], lane, node: nodes.get(lane.nodeId) || null });
       }
-      return jobs.map((job) => ({ ...job, text: texts.get(job.id) || '' }));
+      return jobs.map((job) => {
+        const sum = itemSummaries.get(job.id) || null;
+        const itemStatus = sum?.anyStatus ? (sum.anyHeld ? 'held' : (sum.allDone && sum.count > 0 ? 'done' : 'active')) : null;
+        const hasReport = sum?.anyStatus ? sum.hasReport : null;
+        return { ...job, text: texts.get(job.id) || '', itemStatus, hasReport, itemReason: sum?.heldReason || null };
+      });
     } finally { db.close(); }
   }
 
@@ -110,10 +155,10 @@ export function createLeadFleetWorkers({ stateRoot, treeKey = 'teaa', getLeads, 
     const jobs = readJobs();
     const { owner, names } = ownersOf(jobs, leads);
     const next = new Map();
-    for (const { id, lane, node, text } of jobs) {
+    for (const { id, lane, node, text, itemStatus, hasReport, itemReason } of jobs) {
       const lead = owner.get(id);
       if (!lead) continue;
-      const state = fleetRowState({ lane, nodeState: node?.state, turnStatus: node?.turnStatus });
+      const state = fleetRowState({ lane, nodeState: node?.state, turnStatus: node?.turnStatus, itemStatus, hasReport, itemReason });
       const started = node?.startedAt || lane.createdAt, active = ['running', 'queued'].includes(state.status);
       const ended = active ? null : lane.closedAt || lane.lastFailure?.at || node?.updatedAt || started;
       if (!next.has(lead.id)) next.set(lead.id, []);

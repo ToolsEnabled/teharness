@@ -8065,6 +8065,9 @@ function createOwnedServer(options, stateDir, owner) {
       if (lead.inflight?.opts?.goalTurn || (previous?.status === 'active' && leadIsBusy(lead))) {
         await interruptLead(lead, 'Goal cleared by operator', { silent: true, cause: 'goal_cleared' });
       }
+      if (lead.te?.kind === TE_ORCH_CHOICE_ID && teOrchExternalAdapter.enabled) {
+        await teOrchExternalAdapter.cancelPendingQuestions(lead.id, { reason: 'Goal cleared by operator.', cancelFleet: false }).catch(() => null);
+      }
       if (previous?.mode === 'provider' && lead.cliSession?.provider === 'codex' && lead.cliSession.threadId) {
         lead.pendingGoalClear = { provider: 'codex', threadId: lead.cliSession.threadId };
       }
@@ -8089,6 +8092,9 @@ function createOwnedServer(options, stateDir, owner) {
       stripLeadQueuedKind(lead, (item) => item.opts?.goalTurn?.goalId === lead.goal.id);
       if (leadIsBusy(lead)) {
         await interruptLead(lead, 'Goal paused by operator', { silent: true, cause: 'goal_paused' });
+      }
+      if (lead.te?.kind === TE_ORCH_CHOICE_ID && teOrchExternalAdapter.enabled) {
+        await teOrchExternalAdapter.cancelPendingQuestions(lead.id, { reason: 'Goal paused by operator.', cancelFleet: false }).catch(() => null);
       }
       const summary = `Goal paused: ${lead.goal.objective}`;
       appendLeadControlNotice(lead, 'goal-status', summary);
@@ -8544,6 +8550,9 @@ function createOwnedServer(options, stateDir, owner) {
     lead.goal = goal;
     delete lead.pendingGoalClear;
     snap.recordMutations({ goalRef: goal, pausedHillclimb: pausedHcOnSet });
+    if (lead.te?.kind === TE_ORCH_CHOICE_ID && teOrchExternalAdapter.enabled) {
+      await teOrchExternalAdapter.cancelPendingQuestions(lead.id, { reason: 'Superseded by newer /goal.', cancelFleet: false }).catch(() => null);
+    }
 
     const isNativeSlash = goal.mode === 'provider' && goal.transport === 'slash-prompt';
     const isCodexRpc = goal.mode === 'provider' && goal.transport === 'codex-rpc';
@@ -11533,6 +11542,9 @@ function createOwnedServer(options, stateDir, owner) {
       lead.status = 'ready';
     }
 
+    if (!restart && cause !== 'stall' && cause !== 'steer' && lead.te?.kind === TE_ORCH_CHOICE_ID && teOrchExternalAdapter.enabled) {
+      await teOrchExternalAdapter.cancelPendingQuestions(lead.id, { reason: String(reason || 'Lead interrupted by operator.'), cancelFleet: false }).catch(() => null);
+    }
     if (!restart && cause !== 'stall' && cause !== 'goal_cleared' && cause !== 'goal_paused' && cause !== 'scheduler_stopped' && cause !== 'scheduler_paused' && cause !== 'hillclimb_stopped' && cause !== 'hillclimb_paused' && cause !== 'owner_stopped' && cause !== 'owner_paused' && cause !== 'steer') {
       if (lead.goal?.status === 'active') {
         lead.goal.status = 'paused';
@@ -13015,11 +13027,20 @@ function createOwnedServer(options, stateDir, owner) {
     getLeads: () => state.leads.filter((lead) => !deletingLeads.has(lead.id)),
     onChange: () => broadcast('state'),
   });
+  function watchOwnFleetJobs() {
+    if (teOrchExternalAdapter?.enabled) return;
+    for (const lead of state.leads) {
+      if (lead.te?.kind !== TE_ORCH_CHOICE_ID || lead.te.modelPolicy !== 'local' || deletingLeads.has(lead.id)) continue;
+      for (const row of leadFleetWorkers.rowsFor(lead.id)) {
+        if (!hasFleetContractResult(lead, row.contractId)) fleetHubBridge.watchLeadContract?.({ leadId: lead.id, contractId: row.contractId, title: row.name });
+      }
+    }
+  }
   if (fleetHubEnabled && !process.env.NODE_TEST_CONTEXT) {
     let failed = false;
     const timer = setInterval(() => {
       if (closing) return;
-      try { leadFleetWorkers.refresh(); failed = false; } catch (error) {
+      try { leadFleetWorkers.refresh(); watchOwnFleetJobs(); failed = false; } catch (error) {
         if (!failed) console.error(`[teharness] Fleet workers of the leads could not be read: ${String(error?.message || error).slice(0, 200)}`);
         failed = true;
       }
@@ -19514,12 +19535,12 @@ function createOwnedServer(options, stateDir, owner) {
     if ((lead.messages || []).some((m) =>
       m.id === msgId
       || (Array.isArray(m.fleetContractIds) && m.fleetContractIds.includes(contractId))
-      || (Array.isArray(m.fleetContractResults) && m.fleetContractResults.some((c) => c?.contractId === contractId))
+      || (Array.isArray(m.fleetContractResults) && m.fleetContractResults.some((c) => (c?.noticeId || c?.contractId) === contractId))
     )) return true;
     return (lead.queue || []).some((q) =>
       q.userId === msgId
       || (Array.isArray(q.opts?.fleetContractIds) && q.opts.fleetContractIds.includes(contractId))
-      || (Array.isArray(q.opts?.fleetContractResults) && q.opts.fleetContractResults.some((c) => c?.contractId === contractId))
+      || (Array.isArray(q.opts?.fleetContractResults) && q.opts.fleetContractResults.some((c) => (c?.noticeId || c?.contractId) === contractId))
     );
   }
 
@@ -19862,10 +19883,11 @@ function createOwnedServer(options, stateDir, owner) {
     if (!ev || !ev.leadId || !ev.contractId) return false;
     const lead = state.leads.find((l) => l.id === ev.leadId);
     if (!lead || deletingLeads.has(lead.id)) return false;
-    if (hasFleetContractResult(lead, ev.contractId)) return false;
+    const noteId = ev.noticeId || ev.contractId;
+    if (hasFleetContractResult(lead, noteId)) return false;
     const status = String(ev.status || 'completed');
     const detail = scrubSecrets(String(ev.summary || `Contract ${ev.contractId} reached status ${status}.`)).slice(0, WORKER_SUMMARY_LIMIT);
-    const entry = { contractId: ev.contractId, status, summary: detail, title: ev.title || null };
+    const entry = { contractId: ev.contractId, status, summary: detail, title: ev.title || null, ...(ev.noticeId ? { noticeId: ev.noticeId } : {}) };
     const execMode = state.execMode === 'preview' ? 'preview' : 'live-cli';
     const existing = findCoalescableBatchItem(lead, ev.parentRoute || null, execMode);
     if (existing) {
@@ -19877,10 +19899,10 @@ function createOwnedServer(options, stateDir, owner) {
         : (existing.opts?.fleetContractResult ? [existing.opts.fleetContractResult] : []);
       const cIds = Array.isArray(existing.opts?.fleetContractIds)
         ? existing.opts.fleetContractIds
-        : cList.map((c) => c?.contractId).filter(Boolean);
-      if (!cIds.includes(ev.contractId)) {
+        : cList.map((c) => c?.noticeId || c?.contractId).filter(Boolean);
+      if (!cIds.includes(noteId)) {
         cList.push(entry);
-        cIds.push(ev.contractId);
+        cIds.push(noteId);
       }
       existing.opts = {
         ...existing.opts,
@@ -19894,7 +19916,7 @@ function createOwnedServer(options, stateDir, owner) {
       existing.text = formatAutomationBatchText(wList, cList);
       existing.at = nowIso();
     } else {
-      const msgId = `fleet-contract-${ev.contractId}`;
+      const msgId = `fleet-contract-${noteId}`;
       const text = formatAutomationBatchText([], [entry]);
       lead.queue.push({
         id: msgId,
@@ -19910,7 +19932,7 @@ function createOwnedServer(options, stateDir, owner) {
           ownerAuthority: false,
           fleetContractResult: entry,
           fleetContractResults: [entry],
-          fleetContractIds: [ev.contractId],
+          fleetContractIds: [noteId],
         },
         ...(ev.parentRoute ? { route: ev.parentRoute } : {}),
         execMode,
@@ -21939,6 +21961,8 @@ function createOwnedServer(options, stateDir, owner) {
                   workspace: cwd,
                   knowledgeConfig: kbScope?.configFile || process.env.TEHARNESS_KNOWLEDGE_CONFIG || null,
                   liveModel: effectiveModelId,
+                  supersedePending: Boolean(turn?.opts?.goalTurn?.turnNumber === 1),
+                  supersedeReason: turn?.opts?.goalTurn?.turnNumber === 1 ? 'Superseded by newer /goal.' : null,
                   readAvailableModels: async () => ([
                     { provider: 'local', model: effectiveModelId, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
                   ]),
@@ -34335,9 +34359,18 @@ function createOwnedServer(options, stateDir, owner) {
           const fleetContractId = leadFleetWorkers.contractOf(lead.id, workerId);
           if (fleetContractId) {
             const stopped = await fleetHubBridge.cancelContract({ contractId: fleetContractId, reason });
-            if (!stopped?.ok) return sendJson(res, 502, { ok: false, error: 'fleet_worker_not_stopped', message: 'Fleet did not stop this worker. Nothing was changed.' });
+            if (!stopped?.ok) {
+              const detail = scrubSecrets(String(stopped?.message || stopped?.error || '')).slice(0, 300);
+              return sendJson(res, 502, {
+                ok: false,
+                error: 'fleet_worker_not_stopped',
+                ...(stopped?.code ? { code: stopped.code } : {}),
+                ...(detail ? { detail } : {}),
+                message: detail ? `Fleet did not stop this worker: ${detail}` : 'Fleet did not stop this worker. Nothing was changed.',
+              });
+            }
             try { leadFleetWorkers.refresh(); } catch {}
-            return sendJson(res, 200, { ok: true, stopped: true, workerId, killedPid: null, remoteStop: { contractId: fleetContractId, cancelled: true }, worker: null, state: fullSnapshot() });
+            return sendJson(res, 200, { ok: true, stopped: true, workerId, killedPid: null, remoteStop: { contractId: fleetContractId, cancelled: true, ...(stopped.alreadyTerminal ? { alreadyTerminal: true, status: stopped.status } : {}) }, worker: null, state: fullSnapshot() });
           }
           const parkedLeadWorker = clearParkedLeadTurns(lead, reason, workerId);
           if (parkedLeadWorker === null) return queueSaveError(res);

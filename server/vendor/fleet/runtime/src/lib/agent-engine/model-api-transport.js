@@ -22,6 +22,31 @@ function normalizePriority(raw, fallback = 'fleet') {
   const key = String(raw ?? '').trim().toLowerCase();
   return Object.hasOwn(PRIORITY_MAP, key) ? PRIORITY_MAP[key] : fallback;
 }
+const SAM_DOMAIN_MAP = Object.freeze({
+  coding: 'coding', code: 'coding', swe: 'coding', software: 'coding',
+  math: 'math', lean: 'math', lean4: 'math', proof: 'math', stem: 'math',
+  trading: 'trading', finance: 'trading', market: 'trading', options: 'trading',
+  general: 'general', auto: 'auto',
+});
+function normalizeSamDomain(raw) {
+  const key = String(raw ?? '').trim().toLowerCase();
+  return Object.hasOwn(SAM_DOMAIN_MAP, key) ? SAM_DOMAIN_MAP[key] : '';
+}
+function normalizeCacheDomain(raw) {
+  const clean = String(raw ?? '').replace(/[\r\n\x00-\x1f]+/g, ' ').trim();
+  return clean ? clean.slice(0, 128) : '';
+}
+function inferSamDomain(text) {
+  const s = String(text || '');
+  if (!s.trim()) return '';
+  const mathHits = (s.match(/\b(?:theorem|lemma|corollary|lean\s*4|leanchecker|mathlib|q\.e\.d\.|proof|axiom|induction|bijection|polynomial|eigenvalue|integral)\b|\.lean\b/gi) || []).length;
+  const tradingHits = (s.match(/\b(?:iron condor|straddle|strangle|delta hedging|implied volatility|backtest|sharpe|put\/call|options chain|orderbook|bid-ask|portfolio|candlestick)\b/gi) || []).length;
+  const codingHits = (s.match(/\b(?:typescript|javascript|python|rust|golang|refactor|unit test|endpoint|middleware|webpack|eslint|dockerfile|stack trace|npm test|pytest|git diff|pull request)\b|\.(?:ts|tsx|js|mjs|cjs|py|rs|go|cpp|cu|hpp|java)\b/gi) || []).length;
+  if (mathHits > 0 && mathHits >= codingHits && mathHits >= tradingHits) return 'math';
+  if (tradingHits > 0 && tradingHits > codingHits && tradingHits > mathHits) return 'trading';
+  if (codingHits > 0) return 'coding';
+  return '';
+}
 const REGISTER_WAITS_MS = Object.freeze([5_000, 10_000, 20_000]);
 function createLocalWorkerPromptAuth() {
   const sid = randomBytes(16).toString('hex');
@@ -485,12 +510,12 @@ function createModelApiTransport(input = {}, dependencies = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)
     || ![Object.prototype, null].includes(Object.getPrototypeOf(input))
     || Reflect.ownKeys(input).some(key => !['endpoint', 'model', 'tokenEnv', 'placeholder', 'env', 'timeoutMs', 'protocol', 'maxToolCalls',
-      'maxRequestBytes', 'maxResponseBytes', 'maxOutputTokens', 'tokenParameter', 'priority', 'promptAuth', 'cachePrompt'].includes(key)
+      'maxRequestBytes', 'maxResponseBytes', 'maxOutputTokens', 'tokenParameter', 'priority', 'promptAuth', 'cachePrompt', 'samDomain', 'cacheDomain'].includes(key)
       || !Object.hasOwn(Object.getOwnPropertyDescriptor(input, key), 'value'))) invalid();
   const { endpoint, model, tokenEnv, placeholder, env = process.env,
     timeoutMs = DEFAULT_TIMEOUT_MS, maxRequestBytes = DEFAULT_MAX_BYTES, maxResponseBytes = DEFAULT_MAX_BYTES,
     maxOutputTokens = 4096, maxToolCalls = MAX_CALLS,
-    priority = 'fleet', promptAuth = undefined, cachePrompt = undefined,
+    priority = 'fleet', promptAuth = undefined, cachePrompt = undefined, samDomain = '', cacheDomain = '',
     protocol = typeof endpoint === 'string' && endpoint.endsWith('/responses') ? 'responses' : 'chat-completions',
     tokenParameter = protocol === 'responses' ? 'max_output_tokens' : 'max_tokens' } = input;
   if (!['chat-completions', 'responses', 'anthropic-messages'].includes(protocol)) invalid();
@@ -506,6 +531,8 @@ function createModelApiTransport(input = {}, dependencies = {}) {
     || !env || typeof env !== 'object') invalid();
   const isLoopback = LOOPBACK_HOSTS.has(url.hostname.toLowerCase());
   const tePriority = normalizePriority(priority, 'fleet');
+  const teSamDomain = normalizeSamDomain(samDomain);
+  const teCacheDomain = normalizeCacheDomain(cacheDomain);
   const usePromptAuth = protocol === 'chat-completions' && isLoopback && (
     promptAuth === true || (promptAuth !== false && !dependencies.http && !dependencies.https)
   );
@@ -545,8 +572,15 @@ function createModelApiTransport(input = {}, dependencies = {}) {
       signal?.addEventListener('abort', abort, { once: true });
       timer = setTimeout(() => finish(fail('TIMEOUT', 'The model API request did not settle before its deadline. It was not retried.')), timeoutMs);
       if (signal?.aborted) { abort(); return; }
+      const resolvedSamDomain = teSamDomain === 'auto'
+        ? inferSamDomain((prepared.messages || []).map(m => (typeof m?.content === 'string' ? m.content : '')).join('\n').slice(0, 8192))
+        : teSamDomain;
       const headers = { 'content-type': 'application/json', accept: 'application/json', 'content-length': String(prepared.data.length),
-        ...(protocol === 'chat-completions' && isLoopback ? { 'x-te-priority': tePriority } : {}),
+        ...(protocol === 'chat-completions' && isLoopback ? {
+          'x-te-priority': tePriority,
+          ...(resolvedSamDomain && resolvedSamDomain !== 'auto' ? { 'x-te-sam-domain': resolvedSamDomain } : {}),
+          ...(teCacheDomain ? { 'x-te-cache-domain': teCacheDomain } : {}),
+        } : {}),
         ...(protocol === 'anthropic-messages' ? { 'anthropic-version': '2023-06-01', ...(bearer ? { 'x-api-key': bearer } : {}) }
           : bearer ? { authorization: `Bearer ${bearer}` } : {}) };
       const implementation = url.protocol === 'https:' ? dependencies.https || https : dependencies.http || http;
@@ -669,7 +703,70 @@ function createModelApiTransport(input = {}, dependencies = {}) {
       }
     });
   }
-  return Object.freeze({ preserveToolCallIds: true, localEndpoint: isLoopback, chat,
+  function postLoopbackControl(controlPath, payloadObj, { timeout = 30_000 } = {}) {
+    if (closed || !isLoopback || protocol !== 'chat-completions') {
+      return Promise.resolve({ ok: false, skipped: true, reason: 'loopback_chat_only' });
+    }
+    const targetUrl = new URL(controlPath, `${url.protocol}//${url.host}`);
+    const implementation = targetUrl.protocol === 'https:' ? dependencies.https || https : dependencies.http || http;
+    const bodyObj = { model, ...payloadObj };
+    const data = Buffer.from(JSON.stringify(bodyObj), 'utf8');
+    const resolvedSam = teSamDomain === 'auto'
+      ? inferSamDomain((Array.isArray(bodyObj.messages) ? bodyObj.messages : []).map(m => (typeof m?.content === 'string' ? m.content : '')).join('\n').slice(0, 8192))
+      : teSamDomain;
+    const headers = {
+      'content-type': 'application/json',
+      accept: 'application/json',
+      'content-length': String(data.length),
+      'x-te-priority': tePriority,
+      ...(resolvedSam && resolvedSam !== 'auto' ? { 'x-te-sam-domain': resolvedSam } : {}),
+      ...(teCacheDomain ? { 'x-te-cache-domain': teCacheDomain } : {}),
+    };
+    const send = () => new Promise((resolve) => {
+      let req = null, settled = false;
+      const done = (val) => { if (!settled) { settled = true; clearTimeout(t); resolve(val); } };
+      const t = setTimeout(() => { req?.destroy(); done({ ok: false, error: 'timeout' }); }, Math.max(1000, Number(timeout) || 30_000));
+      try {
+        req = implementation.request(targetUrl, { method: 'POST', headers, agent: false }, (res) => {
+          const chunks = []; let total = 0;
+          res.on('data', (c) => { if (total < 65_536) { chunks.push(c); total += c.length; } });
+          res.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8');
+            let parsed = null;
+            try { parsed = raw ? JSON.parse(raw) : {}; } catch { parsed = { raw: raw.slice(0, 500) }; }
+            done({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, data: parsed });
+          });
+          res.on('error', () => done({ ok: false, error: 'response_error' }));
+        });
+        req.on('error', () => done({ ok: false, error: 'connection_error' }));
+        req.end(data);
+      } catch { done({ ok: false, error: 'request_error' }); }
+    });
+    if (workerPromptAuth && Array.isArray(bodyObj.messages)) {
+      return workerPromptAuth.ensureRegistered(url, implementation).then((ok) => {
+        if (ok) {
+          const authHdr = workerPromptAuth.buildHeader(bodyObj.messages);
+          if (authHdr) headers['X-TE-Prompt-Auth'] = authHdr;
+        }
+        return send();
+      }, () => send());
+    }
+    return send();
+  }
+
+  function prewarmCache({ messages = [], tools = undefined, timeoutMs: ctlTimeout = 60_000 } = {}) {
+    return postLoopbackControl('/v1/cache/prewarm', { messages, ...(tools ? { tools } : {}) }, { timeout: ctlTimeout });
+  }
+
+  function offloadSlot({ slot = undefined, messages = undefined, clearGpu = true, timeoutMs: ctlTimeout = 30_000 } = {}) {
+    return postLoopbackControl('/v1/slots/offload', {
+      ...(Number.isSafeInteger(slot) ? { slot } : {}),
+      ...(Array.isArray(messages) ? { messages } : {}),
+      clear_gpu: Boolean(clearGpu),
+    }, { timeout: ctlTimeout });
+  }
+
+  return Object.freeze({ preserveToolCallIds: true, localEndpoint: isLoopback, chat, prewarmCache, offloadSlot,
     // Pure admission estimate of the actual encoded request, including wire
     // names and Responses replay expansion. It never resolves credentials.
     requestInputBytes(body) { return prepare(body, config).data.length; }, close() {
@@ -677,4 +774,4 @@ function createModelApiTransport(input = {}, dependencies = {}) {
     closed = true; for (const stop of [...active]) stop();
   } });
 }
-module.exports = Object.freeze({ createModelApiTransport, DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT_MS });
+module.exports = Object.freeze({ createModelApiTransport, inferSamDomain, normalizeSamDomain, normalizeCacheDomain, DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT_MS });

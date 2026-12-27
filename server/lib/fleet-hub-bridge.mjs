@@ -125,6 +125,47 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost']);
 // The broker workspace the configured Connect inventory is read from (TEHARNESS_CONNECT_WORKSPACE_ID).
 const BROKER_SPACE_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const TERMINAL_CONTRACT_STATUSES = new Set(['completed', 'verified', 'failed', 'cancelled']);
+const CANCEL_TERMINAL_STATUSES = new Set(['cancelled', 'closed', 'completed', 'verified', 'failed']);
+const STALE_REVISION_CODES = new Set(['FLEET_V5_STALE_REVISION', 'FLEET_CONTROL_STALE_REVISION', 'STALE_REVISION', 'REVISION_CONFLICT']);
+
+/** Extract structured code and message from a Fleet CLI callTool result without swallowing Fleet errors. */
+function extractFleetError(out) {
+  const d = out?.data;
+  let code = typeof d?.code === 'string' && d.code.trim() ? d.code.trim() : null;
+  let message = typeof d?.message === 'string' && d.message.trim() ? d.message.trim() : null;
+  const raw = typeof d?.error === 'string' ? d.error.trim() : (typeof d?.rawStderr === 'string' ? d.rawStderr.trim() : '');
+  if ((!code || !message) && raw) {
+    for (const line of raw.split(/\r?\n/).reverse()) {
+      const s = line.trim();
+      if (!s) continue;
+      if (s.startsWith('{') && s.endsWith('}')) {
+        try {
+          const parsed = JSON.parse(s);
+          if (!code && typeof parsed?.code === 'string' && parsed.code.trim()) code = parsed.code.trim();
+          if (!message && typeof parsed?.message === 'string' && parsed.message.trim()) message = parsed.message.trim();
+          if (!message && typeof parsed?.error === 'string' && parsed.error.trim()) message = parsed.error.trim();
+          if (code || message) break;
+        } catch {}
+      }
+      if (!message) {
+        message = s.slice(0, 300);
+        break;
+      }
+    }
+  }
+  return { code, message: message || code || null };
+}
+
+/** Why an unfinished job does not go on without its lead: an open question, or a hold. Null when it goes on by itself. */
+export function contractStop(rec) {
+  const open = (Array.isArray(rec?.asks) ? rec.asks : []).filter((ask) => ask?.status === 'open');
+  if (open.length) {
+    return { status: 'asks a question', summary: `${open.map((ask) => `Question ${ask.id}: ${ask.question}`).join('\n')}\n\nThe job waits for your answer: fleet_contract_answer.` };
+  }
+  if (String(rec?.status || '').toLowerCase() !== 'held') return null;
+  const said = (rec.reportedOutcome?.items || []).map((item) => item?.workerReport || '').filter(Boolean).join('\n');
+  return { status: 'is on hold', summary: `${said || 'The worker gave no reason.'}\n\nThe job stays on hold until you act. Look at what it wrote. If that is good, use it. If not, send a new contract.` };
+}
 const CONTRACT_INSPECT_TTL_MS = 5_000;
 const OPTIONS_CACHE_TTL_MS = 10_000;
 const RECONCILE_FRESH_MS = 2_000;
@@ -1560,10 +1601,86 @@ export function createFleetHubBridge({
     return out;
   }
 
-  async function cancelContract({ contractId = '', reason = 'Stopped by operator', timeoutSec = 20 } = {}) {
-    if (!contractId) return { ok: false, exitCode: 2, data: { code: 'MISSING_CONTRACT_ID' } };
-    invalidateContractCache(String(contractId), null);
-    return callTool('fleet.contract.cancel', { contractId: String(contractId), reason: String(reason || 'Stopped by operator') }, { timeoutSec });
+  async function cancelContract({ contractId = '', reason = 'Stopped by operator', timeoutSec = 20, expectedRevision = null, expectedControlRevision = null, maxAttempts = 3 } = {}) {
+    const cid = String(contractId || '').trim();
+    if (!cid) return { ok: false, exitCode: 2, code: 'MISSING_CONTRACT_ID', message: 'contractId is required.', error: 'MISSING_CONTRACT_ID', data: { code: 'MISSING_CONTRACT_ID' } };
+    const cleanReason = String(reason || 'Stopped by operator');
+    const attempts = Math.max(1, Math.min(5, Number(maxAttempts) || 3));
+    let nextRev = Number.isSafeInteger(expectedRevision) && expectedRevision >= 1 ? expectedRevision : null;
+    let nextControlRev = Number.isSafeInteger(expectedControlRevision) && expectedControlRevision >= 0 ? expectedControlRevision : null;
+    let lastOut = null;
+
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      invalidateContractCache(cid, null);
+      if (nextRev === null) {
+        const insp = await inspectContract({ contractId: cid, timeoutSec });
+        if (!insp?.ok) {
+          const err = extractFleetError(insp);
+          return {
+            ok: false,
+            exitCode: insp?.exitCode ?? 1,
+            code: err.code || 'FLEET_INSPECT_FAILED',
+            message: err.message || 'Could not inspect Fleet contract before cancellation.',
+            error: err.message || err.code || 'FLEET_INSPECT_FAILED',
+            data: insp?.data || null,
+          };
+        }
+        const rec = unwrapContractRecord(insp.data);
+        const st = String(rec?.status || '').toLowerCase();
+        if (CANCEL_TERMINAL_STATUSES.has(st)) {
+          return { ok: true, alreadyTerminal: true, status: st, data: rec };
+        }
+        if (Number.isSafeInteger(rec?.revision) && rec.revision >= 1) {
+          nextRev = rec.revision;
+        } else {
+          return {
+            ok: false,
+            exitCode: 1,
+            code: 'MISSING_CONTRACT_REVISION',
+            message: `Fleet contract ${cid} did not report a valid revision.`,
+            error: 'MISSING_CONTRACT_REVISION',
+            data: rec || insp.data || null,
+          };
+        }
+      }
+      const args = {
+        contractId: cid,
+        expectedRevision: nextRev,
+        ...(nextControlRev !== null ? { expectedControlRevision: nextControlRev } : {}),
+        reason: cleanReason,
+      };
+      const out = await callTool('fleet.contract.cancel', args, { timeoutSec });
+      lastOut = out;
+      if (out?.ok) {
+        invalidateContractCache(cid, null);
+        return out;
+      }
+      const err = extractFleetError(out);
+      const isConflict = (err.code && STALE_REVISION_CODES.has(err.code))
+        || /stale[_\s-]?revision|changed before cancellation/i.test(String(err.message || ''));
+      if (isConflict && attempt + 1 < attempts) {
+        nextRev = null;
+        nextControlRev = null;
+        continue;
+      }
+      return {
+        ok: false,
+        exitCode: out?.exitCode ?? 1,
+        code: err.code || 'FLEET_CANCEL_FAILED',
+        message: err.message || 'Fleet did not cancel this contract.',
+        error: err.message || err.code || 'FLEET_CANCEL_FAILED',
+        data: out?.data || null,
+      };
+    }
+    const err = extractFleetError(lastOut);
+    return {
+      ok: false,
+      exitCode: lastOut?.exitCode ?? 1,
+      code: err.code || 'FLEET_CANCEL_FAILED',
+      message: err.message || 'Fleet did not cancel this contract after retrying revision conflicts.',
+      error: err.message || err.code || 'FLEET_CANCEL_FAILED',
+      data: lastOut?.data || null,
+    };
   }
 
   function recordPeerCapabilities(devices = []) {
@@ -2459,7 +2576,7 @@ export function createFleetHubBridge({
     };
   }
 
-  return {
+  const bridge = {
     enabled: Boolean(enabled),
     localComputerId,
     fleetStateRoot,
@@ -2498,9 +2615,10 @@ export function createFleetHubBridge({
       const cid = String(contractId || '').trim();
       const lid = String(leadId || '').trim();
       if (!cid || !lid || notifiedLeadContracts.has(cid)) return false;
+      if (watchedLeadContracts.get(cid)?.leadId === lid) return true;
       watchedLeadContracts.set(cid, { leadId: lid, contractId: cid, title: String(title || '').slice(0, 160), parentRoute, addedAt: Date.now() });
       if (!contractWatchTimer && !stopping && typeof onContractCompleted === 'function') {
-        contractWatchTimer = setInterval(() => { if (!stopping) void pollWatchedContracts().catch(() => {}); }, Math.max(500, Number(contractWatchIntervalMs) || 5000));
+        contractWatchTimer = setInterval(() => { if (!stopping) void bridge.pollWatchedContracts().catch(() => {}); }, Math.max(50, Number(contractWatchIntervalMs) || 5000));
         contractWatchTimer.unref?.();
       }
       return true;
@@ -2528,7 +2646,17 @@ export function createFleetHubBridge({
           const insp = await inspectContract({ contractId: cid, timeoutSec: 15 }).catch(() => null);
           const rec = insp?.ok ? unwrapContractRecord(insp.data) : null;
           const status = String(rec?.status || '').toLowerCase();
-          if (!rec || !TERMINAL_CONTRACT_STATUSES.has(status)) continue;
+          if (!rec) continue;
+          if (!TERMINAL_CONTRACT_STATUSES.has(status)) {
+            const stop = contractStop(rec);
+            if (stop && stop.summary !== entry.toldStop && typeof onContractCompleted === 'function') {
+              entry.stops = (entry.stops || 0) + 1;
+              const noticeId = `${cid}:stop-${entry.stops}:${crypto.createHash('sha256').update(stop.summary).digest('hex').slice(0, 12)}`;
+              try { await onContractCompleted({ ...entry, ...stop, noticeId, contract: rec }); } catch {}
+            }
+            entry.toldStop = stop?.summary || null;
+            continue;
+          }
           watchedLeadContracts.delete(cid);
           if (notifiedLeadContracts.has(cid)) continue;
           notifiedLeadContracts.add(cid);
@@ -2598,4 +2726,5 @@ export function createFleetHubBridge({
       return live ? stopServingHub(live, 'explicit stop') : false;
     },
   };
+  return bridge;
 }

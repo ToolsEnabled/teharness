@@ -113,6 +113,8 @@ async function openSession(options = {}, resume = false) {
       ...(connection.auth === 'env' ? { tokenEnv: connection.tokenEnv } : {}),
       ...(connection.auth === 'openshell' ? { placeholder: readOpenShellPlaceholder(env, connection.tokenEnv) } : {}),
       tokenParameter: connection.tokenParameter,
+      ...(typeof env.TEHARNESS_SAM_DOMAIN === 'string' && env.TEHARNESS_SAM_DOMAIN.trim() ? { samDomain: env.TEHARNESS_SAM_DOMAIN.trim() } : {}),
+      ...(typeof env.TEHARNESS_CACHE_DOMAIN === 'string' && env.TEHARNESS_CACHE_DOMAIN.trim() ? { cacheDomain: env.TEHARNESS_CACHE_DOMAIN.trim() } : {}),
       // Liveness for one request, not a work budget: a reply that never comes means a dead endpoint.
       timeoutMs: 30 * 60 * 1000, maxOutputTokens: connection.limits.maxOutputTokens,
     }, { ...dependencies, authorizeCredential });
