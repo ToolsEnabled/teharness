@@ -12518,6 +12518,87 @@ function createOwnedServer(options, stateDir, owner) {
     };
   }
 
+  function normalizeConnectUsageObject(raw, provider) {
+    if (!raw || typeof raw !== 'object') return null;
+    const u = (raw.total && typeof raw.total === 'object') ? raw.total : raw;
+    const num = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    };
+    const hasNormalized = u.inputTokens !== undefined || u.outputTokens !== undefined || u.cachedTokens !== undefined;
+    if (hasNormalized
+        && u.cachedInputTokens === undefined
+        && u.cache_read_input_tokens === undefined
+        && u.cache_read_tokens === undefined) {
+      const inputTokens = num(u.inputTokens);
+      const outputTokens = num(u.outputTokens);
+      const cachedTokens = num(u.cachedTokens ?? u.cachedReadTokens);
+      if (inputTokens || outputTokens || cachedTokens) {
+        return { inputTokens, outputTokens, cachedTokens };
+      }
+    }
+    if (u.cache_read_input_tokens !== undefined || u.cache_creation_input_tokens !== undefined) {
+      const inputTokens = num(u.input_tokens) + num(u.cache_creation_input_tokens);
+      const outputTokens = num(u.output_tokens);
+      const cachedTokens = num(u.cache_read_input_tokens);
+      if (inputTokens || outputTokens || cachedTokens) {
+        return { inputTokens, outputTokens, cachedTokens };
+      }
+    }
+    if (u.cache_read_tokens !== undefined || u.cache_write_tokens !== undefined) {
+      const inputTokens = num(u.input_tokens) + num(u.cache_write_tokens);
+      const outputTokens = num(u.output_tokens);
+      const cachedTokens = num(u.cache_read_tokens);
+      if (inputTokens || outputTokens || cachedTokens) {
+        return { inputTokens, outputTokens, cachedTokens };
+      }
+    }
+    const rawIn = num(u.inputTokens ?? u.input_tokens ?? u.promptTokens ?? u.prompt_tokens);
+    const outputTokens = num(u.outputTokens ?? u.output_tokens ?? u.completionTokens ?? u.completion_tokens);
+    const cachedTokens = num(
+      u.cachedInputTokens
+      ?? u.cached_input_tokens
+      ?? u.cachedReadTokens
+      ?? u.cachedTokens
+      ?? u.cached_tokens
+      ?? u.prompt_tokens_details?.cached_tokens
+      ?? u.input_tokens_details?.cached_tokens
+    );
+    const inclusiveTotal = u.cachedInputTokens !== undefined
+      || u.cached_input_tokens !== undefined
+      || u.cached_tokens !== undefined
+      || u.prompt_tokens !== undefined
+      || u.prompt_tokens_details?.cached_tokens !== undefined
+      || u.input_tokens_details?.cached_tokens !== undefined
+      || provider === 'codex'
+      || provider === 'grok';
+    const inputTokens = (inclusiveTotal && rawIn >= cachedTokens) ? (rawIn - cachedTokens) : rawIn;
+    if (inputTokens || outputTokens || cachedTokens) {
+      return { inputTokens, outputTokens, cachedTokens };
+    }
+    return null;
+  }
+
+  function extractConnectUsage(contractObj, provider) {
+    if (!contractObj || typeof contractObj !== 'object') return null;
+    const candidates = [
+      contractObj.execution?.usage,
+      contractObj.execution?.progress?.usage,
+      contractObj.execution?.result?.usage,
+      contractObj.checkedOutcome?.usage,
+      contractObj.reportedOutcome?.usage,
+      contractObj.outcome?.usage,
+      contractObj.result?.usage,
+      contractObj.operationalObservation?.usage,
+      contractObj.usage,
+    ];
+    for (const c of candidates) {
+      const norm = normalizeConnectUsageObject(c, provider);
+      if (norm) return norm;
+    }
+    return null;
+  }
+
   function collectLocalGpuModelsForTeOrch(computerId = LOCAL_COMPUTER_ID, { pin = null } = {}) {
     if (computerId && computerId !== LOCAL_COMPUTER_ID) return [];
     const seen = new Set();
@@ -15938,6 +16019,46 @@ function createOwnedServer(options, stateDir, owner) {
     return limitMs > 0 && Number.isFinite(since) && Date.now() - since >= limitMs;
   }
 
+  // Cloud-API frontier CLIs (antigravity, claude, codex, grok) spend nearly all turn time on remote
+  // API I/O rather than local CPU. When a lead already has a warm saved thread on its home computer
+  // and home is only held on soft CPU/load pacing (not memory, slot caps, or genuine saturation),
+  // keep the turn on home to preserve its live session and prompt prefix cache instead of cold-spilling.
+  // Brand-new leads without a warm home session, heavy workers, memory/slot pressure, and genuinely
+  // saturated hosts continue spilling normally.
+  const WARM_AFFINITY_CLOUD_PROVIDERS = new Set(['antigravity', 'claude', 'codex', 'grok']);
+  const WARM_AFFINITY_MAX_CPU_PERCENT = 90;
+  function tryAdmitWarmFrontierHomeAffinity(lead, homeGrant, { forceSteer = false } = {}) {
+    if (!homeGrant || homeGrant.ok || (homeGrant.code !== 'cpu' && homeGrant.code !== 'load')) return null;
+    if (state.execMode !== 'live-cli') return null;
+    if (!WARM_AFFINITY_CLOUD_PROVIDERS.has(lead?.provider)) return null;
+    const homeId = leadLaunchComputer(lead);
+    const saved = lead?.cliSession;
+    const hasWarmHomeThread = Boolean(
+      saved
+      && typeof saved.threadId === 'string'
+      && saved.threadId.trim()
+      && (saved.computerId || LOCAL_COMPUTER_ID) === homeId
+      && saved.provider === lead.provider
+    );
+    if (!hasWarmHomeThread) return null;
+    const reading = measure(homeId);
+    if (!reading) return null;
+    if (Number.isFinite(reading.cpuBusyPercent) && reading.cpuBusyPercent >= WARM_AFFINITY_MAX_CPU_PERCENT) {
+      return null;
+    }
+    const limits = resolveLaunchLimits(state, { computerId: homeId, workspaceId: lead.workspaceId });
+    const cores = Number.isFinite(reading.cores) && reading.cores > 0 ? reading.cores : 1;
+    const softLoadPerCore = Number.isFinite(limits?.maxLoadPerCore) && limits.maxLoadPerCore > 0
+      ? limits.maxLoadPerCore
+      : DEFAULT_LOAD_PER_CORE;
+    const hardLoadLimit = Math.max(2.0, softLoadPerCore * 1.5) * cores;
+    if (Number.isFinite(reading.load1m) && reading.load1m >= hardLoadLimit) {
+      return null;
+    }
+    const admitted = admitLeadTurn(lead, { forceSteer, skipLoad: true });
+    return admitted?.ok ? admitted : null;
+  }
+
   // When a lead's home computer is held waiting on CPU/load/memory/slots and Automatic compute management
   // is on, immediately spill that turn onto the least-busy admitted Connect workstation in the same
   // workspace (e.g. an idle Windows workstation at 0% CPU) instead of stalling while peers sit idle.
@@ -16288,8 +16409,13 @@ function createOwnedServer(options, stateDir, owner) {
     const autoRot = prepareAutoRotateBeforeTurn(lead, item.text, turnItem.opts || {}, item);
     let grant = admitLeadTurn(lead, { forceSteer: Boolean(item.forcedSteer || isConnectContractReattach), skipLoad: isRestartContinuation });
     if (!grant.ok && !isRestartContinuation) {
-      const spilled = tryAdmitSpilloverLeadTurn(lead, grant, item.opts);
-      if (spilled?.ok) grant = spilled;
+      const warmHome = tryAdmitWarmFrontierHomeAffinity(lead, grant, { forceSteer: Boolean(item.forcedSteer) });
+      if (warmHome?.ok) {
+        grant = warmHome;
+      } else {
+        const spilled = tryAdmitSpilloverLeadTurn(lead, grant, item.opts);
+        if (spilled?.ok) grant = spilled;
+      }
     }
     if (!grant.ok && starved && LOAD_GATE_CODES.has(grant.code)) {
       const forced = admitLeadTurn(lead, { forceSteer: Boolean(item.forcedSteer), skipLoad: true });
@@ -18156,8 +18282,13 @@ function createOwnedServer(options, stateDir, owner) {
       const autoRot = canTryImmediate ? prepareAutoRotateBeforeTurn(lead, text, opts || {}, null) : { rotated: false };
       let grant = canTryImmediate ? admitLeadTurn(lead, { forceSteer: immediateSteer }) : null;
       if (grant && !grant.ok) {
-        const spilled = tryAdmitSpilloverLeadTurn(lead, grant, opts);
-        if (spilled?.ok) grant = spilled;
+        const warmHome = tryAdmitWarmFrontierHomeAffinity(lead, grant, { forceSteer: immediateSteer });
+        if (warmHome?.ok) {
+          grant = warmHome;
+        } else {
+          const spilled = tryAdmitSpilloverLeadTurn(lead, grant, opts);
+          if (spilled?.ok) grant = spilled;
+        }
       }
       if (!grant?.ok) {
         autoRot.rollback?.();
@@ -22885,35 +23016,40 @@ function createOwnedServer(options, stateDir, owner) {
           && typeof entry.threadId === 'string'
           && entry.threadId.trim()
         );
-        const probedConnectSeatKey = !spillTarget ? connectActiveSeatKey(connectComp, lead.provider) : null;
+        const probedConnectSeatKey = connectActiveSeatKey(connectComp, lead.provider);
         let savedConnectThread = null;
         let savedConnectSeatKey = null;
         let savedConnectMsgCount = priorMsgs.length;
-        if (!spillTarget) {
-          const primarySeat = sanitizeConnectSeatKey(primaryConnectSession?.seatKey);
-          if (probedConnectSeatKey) {
-            if (primaryConnectSession && (!primarySeat || primarySeat === probedConnectSeatKey)) {
-              savedConnectThread = primaryConnectSession.threadId.trim();
-              savedConnectSeatKey = primarySeat || probedConnectSeatKey;
-              const rec = matchingConnectSessions(lead.provider).find((e) => e.threadId.trim() === savedConnectThread);
-              if (Number.isInteger(rec?.lastMessageCount)) savedConnectMsgCount = rec.lastMessageCount;
-            } else {
-              const seatMatch = matchingConnectSessions(lead.provider).find((e) => sanitizeConnectSeatKey(e.seatKey) === probedConnectSeatKey);
-              if (seatMatch) {
-                savedConnectThread = seatMatch.threadId.trim();
-                savedConnectSeatKey = probedConnectSeatKey;
-                savedConnectMsgCount = Number.isInteger(seatMatch.lastMessageCount) ? seatMatch.lastMessageCount : priorMsgs.length;
-              } else {
-                savedConnectThread = null;
-                savedConnectSeatKey = probedConnectSeatKey;
-                savedConnectMsgCount = priorMsgs.length;
-              }
-            }
-          } else if (primaryConnectSession) {
+        const primarySeat = sanitizeConnectSeatKey(primaryConnectSession?.seatKey);
+        if (probedConnectSeatKey) {
+          if (primaryConnectSession && (!primarySeat || primarySeat === probedConnectSeatKey)) {
             savedConnectThread = primaryConnectSession.threadId.trim();
-            savedConnectSeatKey = primarySeat;
+            savedConnectSeatKey = primarySeat || probedConnectSeatKey;
             const rec = matchingConnectSessions(lead.provider).find((e) => e.threadId.trim() === savedConnectThread);
             if (Number.isInteger(rec?.lastMessageCount)) savedConnectMsgCount = rec.lastMessageCount;
+          } else {
+            const seatMatch = matchingConnectSessions(lead.provider).find((e) => sanitizeConnectSeatKey(e.seatKey) === probedConnectSeatKey);
+            if (seatMatch) {
+              savedConnectThread = seatMatch.threadId.trim();
+              savedConnectSeatKey = probedConnectSeatKey;
+              savedConnectMsgCount = Number.isInteger(seatMatch.lastMessageCount) ? seatMatch.lastMessageCount : priorMsgs.length;
+            } else {
+              savedConnectThread = null;
+              savedConnectSeatKey = probedConnectSeatKey;
+              savedConnectMsgCount = priorMsgs.length;
+            }
+          }
+        } else if (primaryConnectSession) {
+          savedConnectThread = primaryConnectSession.threadId.trim();
+          savedConnectSeatKey = primarySeat;
+          const rec = matchingConnectSessions(lead.provider).find((e) => e.threadId.trim() === savedConnectThread);
+          if (Number.isInteger(rec?.lastMessageCount)) savedConnectMsgCount = rec.lastMessageCount;
+        } else if (spillTarget) {
+          const spillMatch = matchingConnectSessions(lead.provider)[0] || null;
+          if (spillMatch) {
+            savedConnectThread = spillMatch.threadId.trim();
+            savedConnectSeatKey = sanitizeConnectSeatKey(spillMatch.seatKey);
+            savedConnectMsgCount = Number.isInteger(spillMatch.lastMessageCount) ? spillMatch.lastMessageCount : priorMsgs.length;
           }
         }
         let retriedCorruptedConnectSession = false;
@@ -23574,11 +23710,76 @@ function createOwnedServer(options, stateDir, owner) {
             let lastConnectBroadcastAt = Date.now();
             let lastLeadMuxHealAt = 0;
             const seenConnectToolIds = new Set((assistantMsg.toolEvents || []).map((e) => e?.id).filter(Boolean));
+            const connectAccountedUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+            const isAgyConnect = activeProvider === 'antigravity';
+            const initialConnectTid = resumeConnectThread?.threadId || savedConnectThread || null;
+            const findConnectSessionRec = (tid) => {
+              if (!tid || !Array.isArray(lead.connectSessions)) return null;
+              return lead.connectSessions.find((entry) =>
+                entry
+                && entry.computerId === computerId
+                && entry.provider === activeProvider
+                && entry.cwd === folder
+                && typeof entry.threadId === 'string'
+                && entry.threadId.trim() === tid
+              ) || null;
+            };
+            const initialConnectRec = findConnectSessionRec(initialConnectTid);
+            const prevAgyConnect = (isAgyConnect && initialConnectTid)
+              ? (initialConnectRec?.agyCumulativeUsage?.threadId === initialConnectTid
+                ? { ...initialConnectRec.agyCumulativeUsage }
+                : (!spillTarget && lead?.agyCumulativeUsage?.threadId === initialConnectTid
+                  ? { ...lead.agyCumulativeUsage }
+                  : null))
+              : null;
+            let agyConnectSubtracted = false;
+            let latestAgyConnectCum = null;
+            const captureConnectUsage = (contractData, reportedSid = null) => {
+              const reported = extractConnectUsage(contractData, activeProvider);
+              if (!reported) return false;
+              const delta = {};
+              for (const key of ['inputTokens', 'outputTokens', 'cachedTokens']) {
+                delta[key] = Number.isFinite(reported[key]) ? Math.max(0, reported[key] - connectAccountedUsage[key]) : 0;
+                connectAccountedUsage[key] += delta[key];
+              }
+              if (!Object.values(delta).some(Boolean)) return false;
+              if (isAgyConnect) {
+                const curTid = (typeof reportedSid === 'string' && reportedSid.trim()) || initialConnectTid || null;
+                if (!agyConnectSubtracted && prevAgyConnect && curTid === prevAgyConnect.threadId) {
+                  const looksCumulative = (prevAgyConnect.outputTokens > 0 || prevAgyConnect.cachedTokens > 0)
+                    && connectAccountedUsage.outputTokens >= prevAgyConnect.outputTokens
+                    && connectAccountedUsage.cachedTokens >= prevAgyConnect.cachedTokens;
+                  if (looksCumulative) {
+                    delta.inputTokens = Math.max(0, delta.inputTokens - (prevAgyConnect.inputTokens || 0));
+                    delta.outputTokens = Math.max(0, delta.outputTokens - (prevAgyConnect.outputTokens || 0));
+                    delta.cachedTokens = Math.max(0, delta.cachedTokens - (prevAgyConnect.cachedTokens || 0));
+                    agyConnectSubtracted = true;
+                  }
+                }
+                if (curTid) {
+                  const sameTid = prevAgyConnect && curTid === prevAgyConnect.threadId;
+                  const nextCum = {
+                    threadId: curTid,
+                    inputTokens: sameTid ? Math.max(prevAgyConnect.inputTokens || 0, connectAccountedUsage.inputTokens) : connectAccountedUsage.inputTokens,
+                    outputTokens: sameTid ? Math.max(prevAgyConnect.outputTokens || 0, connectAccountedUsage.outputTokens) : connectAccountedUsage.outputTokens,
+                    cachedTokens: sameTid ? Math.max(prevAgyConnect.cachedTokens || 0, connectAccountedUsage.cachedTokens) : connectAccountedUsage.cachedTokens,
+                  };
+                  latestAgyConnectCum = nextCum;
+                  const rec = findConnectSessionRec(curTid);
+                  if (rec) rec.agyCumulativeUsage = nextCum;
+                  if (!spillTarget) lead.agyCumulativeUsage = nextCum;
+                }
+                if (!Object.values(delta).some(Boolean)) return false;
+              }
+              addReplyUsage(assistantMsg, delta);
+              recordCliUsage(lead, delta, activeProvider);
+              return true;
+            };
             const persistConnectSession = (rawSid, rawSeatKey = null, { turnCompleted = false } = {}) => {
               const sid = typeof rawSid === 'string' && rawSid.trim() && scrubSecrets(rawSid.trim()) === rawSid.trim()
                 ? rawSid.trim()
                 : null;
-              if (!sid || spillTarget || isFallback) return;
+              if (!sid || isFallback) return;
               const reportedSeat = sanitizeConnectSeatKey(rawSeatKey);
               if (reportedSeat) {
                 recordConnectSingleSeat([computerId, connectComp.connectedPairId, connectComp.computerId], activeProvider, reportedSeat);
@@ -23587,16 +23788,6 @@ function createOwnedServer(options, stateDir, owner) {
                 || connectActiveSeatKey(connectComp, activeProvider)
                 || (savedConnectThread === sid ? savedConnectSeatKey : null)
                 || null;
-              lead.cliSessionId = sid;
-              lead.threadId = sid;
-              lead.cliSession = {
-                computerId,
-                provider: activeProvider,
-                accountId: null,
-                ...(effectiveSeat ? { seatKey: effectiveSeat } : {}),
-                cwd: folder,
-                threadId: sid,
-              };
               const prevList = Array.isArray(lead.connectSessions) ? lead.connectSessions : [];
               const existingEntry = prevList.find((entry) =>
                 entry
@@ -23612,7 +23803,22 @@ function createOwnedServer(options, stateDir, owner) {
               const nextMsgCount = turnCompleted
                 ? completedCount
                 : (Number.isInteger(existingEntry?.lastMessageCount) ? existingEntry.lastMessageCount : fallbackInitialCount);
-              lead.cliSession.lastMessageCount = nextMsgCount;
+              if (!spillTarget) {
+                lead.cliSessionId = sid;
+                lead.threadId = sid;
+                lead.cliSession = {
+                  computerId,
+                  provider: activeProvider,
+                  accountId: null,
+                  ...(effectiveSeat ? { seatKey: effectiveSeat } : {}),
+                  cwd: folder,
+                  threadId: sid,
+                  lastMessageCount: nextMsgCount,
+                };
+              }
+              const preservedAgyCum = (latestAgyConnectCum && latestAgyConnectCum.threadId === sid)
+                ? latestAgyConnectCum
+                : (existingEntry?.agyCumulativeUsage?.threadId === sid ? existingEntry.agyCumulativeUsage : null);
               const nextEntry = {
                 computerId,
                 provider: activeProvider,
@@ -23620,6 +23826,7 @@ function createOwnedServer(options, stateDir, owner) {
                 threadId: sid,
                 seatKey: effectiveSeat || sanitizeConnectSeatKey(existingEntry?.seatKey) || null,
                 lastMessageCount: nextMsgCount,
+                ...(preservedAgyCum ? { agyCumulativeUsage: preservedAgyCum } : {}),
                 updatedAt: nowIso(),
               };
               const filtered = prevList.filter((entry) =>
@@ -23631,6 +23838,7 @@ function createOwnedServer(options, stateDir, owner) {
               );
               lead.connectSessions = [nextEntry, ...filtered].slice(0, 6);
             };
+            captureConnectUsage(cObj, cObj?.execution?.sessionId || cObj?.execution?.progress?.sessionId || cObj?.sessionId || null);
             while (!connectRun.cancelled && !closing) {
               const elapsed = Number(Math.max(0.05, (Date.now() - startedAt) / 1000).toFixed(1));
               workerObj.elapsedSec = elapsed;
@@ -23670,6 +23878,9 @@ function createOwnedServer(options, stateDir, owner) {
                 const liveSid = prog?.sessionId || d.execution?.sessionId || d.sessionId || null;
                 if (liveSid && !['completed', 'failed', 'cancelled', 'paused'].includes(String(d.status || '').toLowerCase())) {
                   persistConnectSession(liveSid, liveSeat);
+                }
+                if (captureConnectUsage(d, liveSid)) {
+                  progressChanged = true;
                 }
                 if (prog) {
                   if (typeof prog.textTail === 'string' && prog.textTail) {
@@ -23796,6 +24007,7 @@ function createOwnedServer(options, stateDir, owner) {
                   }
                   persistConnectSession(finalSid, finalSeat, { turnCompleted: !deferConnectHandoff });
                 }
+                captureConnectUsage(d, finalSid);
                 const reportedText = Array.isArray(d?.reportedOutcome?.items)
                   ? d.reportedOutcome.items.map((it) => String(it?.text || '').trim()).filter(Boolean).join('\n\n')
                   : '';
@@ -23841,11 +24053,13 @@ function createOwnedServer(options, stateDir, owner) {
                   savedConnectThread = null;
                   savedConnectSeatKey = activePeerSeat || null;
                   savedConnectMsgCount = priorMsgs.length;
-                  lead.cliSession = null;
-                  lead.cliSessionId = null;
-                  lead.providerSessionId = null;
-                  lead.threadId = null;
-                  lead.agyCumulativeUsage = null;
+                  if (!spillTarget) {
+                    lead.cliSession = null;
+                    lead.cliSessionId = null;
+                    lead.providerSessionId = null;
+                    lead.threadId = null;
+                    lead.agyCumulativeUsage = null;
+                  }
                   turnObjective = buildConnectObjective(null);
                   workerObj.logs.push(`[connect] ${activeProvMeta.name} reported an unusable saved conversation (${corruptedConnectSession.reason}) on ${remoteName}; starting a fresh conversation with handoff context.`);
                   store.appendEvent({
@@ -23954,14 +24168,20 @@ function createOwnedServer(options, stateDir, owner) {
                   retriedCorruptedConnectSession = true;
                   const failedTid = resumeConnectThread.threadId;
                   triedConnectThreads.add(failedTid);
+                  if (spillTarget && Array.isArray(lead.connectSessions)) {
+                    lead.connectSessions = lead.connectSessions.filter((entry) => entry?.threadId?.trim() !== failedTid);
+                    if (!lead.connectSessions.length) delete lead.connectSessions;
+                  }
                   savedConnectThread = null;
                   savedConnectSeatKey = sanitizeConnectSeatKey(finalSeat) || connectActiveSeatKey(connectComp, activeProvider) || null;
                   savedConnectMsgCount = priorMsgs.length;
-                  lead.cliSession = null;
-                  lead.cliSessionId = null;
-                  lead.providerSessionId = null;
-                  lead.threadId = null;
-                  lead.agyCumulativeUsage = null;
+                  if (!spillTarget) {
+                    lead.cliSession = null;
+                    lead.cliSessionId = null;
+                    lead.providerSessionId = null;
+                    lead.threadId = null;
+                    lead.agyCumulativeUsage = null;
+                  }
                   turnObjective = buildConnectObjective(null);
                   workerObj.logs.push(`[connect] ${activeProvMeta.name} exited (${errDetail}) while resuming saved session ${failedTid} on ${remoteName}; retrying once in a fresh conversation with handoff context before failing over.`);
                   store.appendEvent({
@@ -23986,15 +24206,27 @@ function createOwnedServer(options, stateDir, owner) {
                 }
                 clearLeadRun(lead.id, connectRun);
                 if (spillTarget && ok) {
-                  // Record that the latest turn ran on the spillover workstation so a later turn back on the
-                  // home computer injects fresh conversation handoff instead of resuming a stale local thread.
-                  lead.cliSession = {
-                    computerId,
-                    provider: activeProvider,
-                    accountId: null,
-                    cwd: folder,
-                    threadId: null,
-                  };
+                  // Preserve the home computer's saved cliSession so returning home resumes its warm thread
+                  // instead of cold-starting a brand-new conversation; mark that off-host turns happened so
+                  // the next home turn injects only the missed message delta.
+                  if (lead.cliSession && typeof lead.cliSession.threadId === 'string' && lead.cliSession.threadId.trim()
+                      && (lead.cliSession.computerId || LOCAL_COMPUTER_ID) !== computerId) {
+                    if (!Number.isInteger(lead.cliSession.lastMessageCount)) {
+                      lead.cliSession.lastMessageCount = priorMsgs.length;
+                    }
+                    lead.cliSession.hasMissedOffHostTurns = true;
+                    lead.cliSession.lastOffHostLabel = remoteName;
+                  } else {
+                    // No warm home thread exists yet (e.g. a brand-new lead spilled on Turn 1): record an
+                    // off-host marker with threadId: null so a later turn back on home triggers handoff.
+                    lead.cliSession = {
+                      computerId,
+                      provider: activeProvider,
+                      accountId: null,
+                      cwd: folder,
+                      threadId: null,
+                    };
+                  }
                 }
                 const failoverTag = isFallback ? ` · ${activeProvMeta.name}` : '';
                 const connectFailText = ok ? '' : describeConnectFailure(errDetail, { computer: remoteName, vendor: activeProvMeta.name, model: activeModel?.label || activeModel?.id });
@@ -24456,6 +24688,7 @@ function createOwnedServer(options, stateDir, owner) {
       }
       let attemptPrompt = effectivePrompt;
       let routeHandoffPrepared = false;
+      let offHostReturnDeltaPrepared = false;
       const handoffDeliveryOpts = deliveryHandoffOptsFor(lead, provider);
       const attemptOnLeadRoute = canResume && lead.provider === provider && !lead.customProviderId
         && (lead.computerId || LOCAL_COMPUTER_ID) === computerId
@@ -24543,6 +24776,24 @@ function createOwnedServer(options, stateDir, owner) {
           routeHandoffPrepared = true;
           if (turn.attempt) delete turn.session;
         }
+      } else if (priorThread && saved?.hasMissedOffHostTurns && Number.isInteger(saved?.lastMessageCount)) {
+        const priorHomeMsgs = messagesBeforeReply();
+        const missedOffHost = priorHomeMsgs
+          .slice(Math.max(0, saved.lastMessageCount))
+          .filter((m) => !m?.committedThreadId || m.committedThreadId !== priorThread);
+        if (missedOffHost.length > 0) {
+          const offHostLabel = saved.lastOffHostLabel || 'remote workstation';
+          const context = buildHandoffContext({ ...lead, messages: missedOffHost }, offHostLabel, handoffDeliveryOpts);
+          if (context) {
+            const boardPrefix = unreadBoard?.text ? `${unreadBoard.text}\n\n` : '';
+            attemptPrompt = turn.attempt ? continuationPrompt(activePromptText, context)
+              : `${context}\n\n${boardPrefix}${promptHeading}:\n${activePromptText}`;
+            assistantMsg.handoffInjected = true;
+            routeHandoffPrepared = true;
+            offHostReturnDeltaPrepared = true;
+            workerObj.logs.push(`[handoff] Resuming home thread ${priorThread} with ${missedOffHost.length} missed off-host message(s) from ${offHostLabel}.`);
+          }
+        }
       }
       Object.assign(assistantMsg, {
         provider, providerLabel: attemptProv.name,
@@ -24590,7 +24841,7 @@ function createOwnedServer(options, stateDir, owner) {
         ? nativeCommands.resolveForProvider(provider, promptText, { cwd: (lead.computerId || LOCAL_COMPUTER_ID) === LOCAL_COMPUTER_ID ? cwd : null })
         : null;
       const isNativeSlash = Boolean(nativeInvocation && !nativeInvocation.empty && NATIVE_CLI_PROVIDERS.includes(provider));
-      const hasAttachedSlashHandoff = Boolean(isNativeSlash && (turn.handoffInjected || (routeHandoffPrepared && !turn.recoveryKeptPending)));
+      const hasAttachedSlashHandoff = Boolean(isNativeSlash && (turn.handoffInjected || (routeHandoffPrepared && !offHostReturnDeltaPrepared && !turn.recoveryKeptPending)));
       const isPureNativePassThrough = isNativeSlash && !hasAttachedSlashHandoff && !goalTurnMeta && !recovery && !from && !modelOverride && !replacementPrompt;
 
       // Antigravity's /compact is a CLI subcommand (`agy conversations compact --yes <id>`), not a print-mode prompt skill.
@@ -24790,11 +25041,8 @@ function createOwnedServer(options, stateDir, owner) {
         ? 'If website sign-in blocks this request, end with [TEHarness sign-in: actual.hostname]. Use a private tevault-card for sensitive answers.\n\n'
         : '';
       const openShellPromptHint = buildOpenShellPromptHint(leadOpenShell);
-      const apiOnly = ['codex', 'claude', 'antigravity', 'grok'].includes(provider)
+      const apiOnlyEligible = ['codex', 'claude', 'antigravity', 'grok'].includes(provider)
         && !isRemote
-        && !isNativeSlash
-        && !isLeadingNativeSlash
-        && !isPureNativePassThrough
         && !turn.opts.browserSignIn
         && !turn.opts.signInHubCard
         // The TESolo tool server has no approval prompt, so a Work lead that must ask first keeps the
@@ -24802,6 +25050,35 @@ function createOwnedServer(options, stateDir, owner) {
         && (mode === 'READ' || actPermission === 'full')
         && lead.apiOnly !== false
         && state.settings?.tesoloApiOnly !== false;
+      // Lock apiOnly per saved CLI conversation so mid-conversation /swarm or /goal turns (or normal
+      // follow-ups after a /swarm start) never swap the system prompt or tool schema at token 0 and
+      // wipe the provider's live prefix cache. Explicit /compact still passes through to the CLI.
+      const isExplicitCompactSlash = Boolean(isPureNativePassThrough && nativeInvocation?.name?.toLowerCase() === 'compact');
+      const lockedSessionApiOnly = priorThread
+        ? (typeof saved?.apiOnly === 'boolean'
+          ? saved.apiOnly
+          : (lead.tesoloContextState?.globalHash ? true : null))
+        : null;
+      const apiOnly = apiOnlyEligible && !isExplicitCompactSlash && (
+        lockedSessionApiOnly !== null
+          ? lockedSessionApiOnly
+          : (!isNativeSlash && !isLeadingNativeSlash && !isPureNativePassThrough)
+      );
+      const enableSlashCommandsForAttempt = !apiOnly && Boolean(
+        isNativeSlash
+        || (provider === 'antigravity' && isNativeGoalSlash)
+        || (priorThread && saved?.enableSlashCommands === true)
+      );
+      const deferMissedOffHostDelta = Boolean(
+        priorThread
+        && saved?.hasMissedOffHostTurns
+        && isPureNativePassThrough
+        && (!apiOnly || isExplicitCompactSlash)
+      );
+      if (deferMissedOffHostDelta) {
+        assistantMsg.handoffInjected = false;
+        routeHandoffPrepared = false;
+      }
       const cliUnifiedCtx = apiOnly
         ? buildUnifiedTesoloContext({
             tracker: tesoloContextTracker,
@@ -24886,7 +25163,7 @@ function createOwnedServer(options, stateDir, owner) {
         portalFence: delegation.portalFence,
         openShell: leadOpenShell,
         ...(options.bwrapEnv ? { env: options.bwrapEnv } : {}),
-        enableSlashCommands: Boolean(isNativeSlash || (provider === 'antigravity' && isNativeGoalSlash)),
+        enableSlashCommands: enableSlashCommandsForAttempt,
         onNativeCommands: (cmds) => nativeCommands.recordPassiveCommands(provider, cmds),
         mode,
         model: cliModelId,
@@ -25776,16 +26053,24 @@ function createOwnedServer(options, stateDir, owner) {
         const activeTid = acceptedThread || priorThread;
         if (!activeTid || lead.cliSession.threadId !== activeTid) return;
         if (steeredInAttempt && !postSteerOutputSeen) return;
-        if (turn.handoffDeferred || lead.pendingHandoffContext || lead.pendingHandoffFrom) return;
+        if (turn.handoffDeferred || lead.pendingHandoffContext || lead.pendingHandoffFrom || deferMissedOffHostDelta) return;
         const committedCount = computeCommittedMsgCount();
         const prevCount = Number.isInteger(lead.cliSession.lastMessageCount) ? lead.cliSession.lastMessageCount : 0;
         const nextCount = Math.max(prevCount, committedCount);
+        const hadMissedOffHost = Boolean(lead.cliSession.hasMissedOffHostTurns);
         const sessionChanged = nextCount !== prevCount
+          || hadMissedOffHost
           || Boolean(turn.session && turn.session.threadId === activeTid && !turn.session.committed);
         lead.cliSession.lastMessageCount = nextCount;
+        if (hadMissedOffHost) {
+          delete lead.cliSession.hasMissedOffHostTurns;
+          delete lead.cliSession.lastOffHostLabel;
+        }
         if (turn.session && turn.session.threadId === activeTid) {
           turn.session.lastMessageCount = nextCount;
           turn.session.committed = true;
+          delete turn.session.hasMissedOffHostTurns;
+          delete turn.session.lastOffHostLabel;
         }
         if (sessionChanged) saveState();
       };
@@ -25842,7 +26127,28 @@ function createOwnedServer(options, stateDir, owner) {
                   ? lead.cliSession.lastMessageCount
                   : findUncommittedSessionStartIndex(lead.messages, null))
                 : 0;
-              const nextSession = { computerId, provider, accountId: cliAccount?.id || null, cwd, threadId: nextTid, lastMessageCount };
+              const sessionApiOnly = (prevSameThread && typeof lead.cliSession?.apiOnly === 'boolean')
+                ? lead.cliSession.apiOnly
+                : (prevSameThread && typeof saved?.apiOnly === 'boolean' ? saved.apiOnly : Boolean(apiOnly));
+              const sessionEnableSlash = !sessionApiOnly && Boolean(
+                (prevSameThread && lead.cliSession?.enableSlashCommands === true)
+                || (prevSameThread && saved?.enableSlashCommands === true)
+                || enableSlashCommandsForAttempt
+              );
+              const nextSession = {
+                computerId,
+                provider,
+                accountId: cliAccount?.id || null,
+                cwd,
+                threadId: nextTid,
+                lastMessageCount,
+                apiOnly: sessionApiOnly,
+                ...(sessionEnableSlash ? { enableSlashCommands: true } : {}),
+                ...(prevSameThread && lead.cliSession?.hasMissedOffHostTurns ? {
+                  hasMissedOffHostTurns: true,
+                  ...(lead.cliSession.lastOffHostLabel ? { lastOffHostLabel: lead.cliSession.lastOffHostLabel } : {}),
+                } : {}),
+              };
               if (sessionMatchesLeadRoute) lead.cliSession = nextSession;
               turn.session = { ...nextSession, modelId: resolvedModel.id, effort: eff, speedTier: cliSpeedTier, committed: false };
               trimBoard();
@@ -26158,12 +26464,16 @@ function createOwnedServer(options, stateDir, owner) {
             workerObj.logs.push('[live-cli] The saved conversation could not be continued; the next turn starts a new one.');
           } else if (ev.status === 'completed' && !refused && canResume && lead.cliSession?.threadId
               && lead.cliSession.threadId === (acceptedThread || priorThread)) {
-            if (!turn.handoffDeferred && !lead.pendingHandoffContext && !lead.pendingHandoffFrom) {
+            if (!turn.handoffDeferred && !lead.pendingHandoffContext && !lead.pendingHandoffFrom && !deferMissedOffHostDelta) {
               const committedCount = computeCommittedMsgCount();
               lead.cliSession.lastMessageCount = committedCount;
+              delete lead.cliSession.hasMissedOffHostTurns;
+              delete lead.cliSession.lastOffHostLabel;
               if (turn.session && turn.session.threadId === lead.cliSession.threadId) {
                 turn.session.lastMessageCount = committedCount;
                 turn.session.committed = true;
+                delete turn.session.hasMissedOffHostTurns;
+                delete turn.session.lastOffHostLabel;
               }
               delete lead.pendingHandoffMissingTurns;
             } else {
@@ -26342,7 +26652,8 @@ function createOwnedServer(options, stateDir, owner) {
             }
           }
           const vaultGuidance = vaultGuidanceForAttempt;
-          const agySlashFirst = provider === 'antigravity'
+          const agySlashFirst = !apiOnly
+            && provider === 'antigravity'
             && !isPureNativePassThrough
             && !recovery
             && (isNativeSlash || Boolean(goalTurnMeta?.nativeSlash));
@@ -26371,37 +26682,60 @@ function createOwnedServer(options, stateDir, owner) {
               objective: goalTurnMeta?.objective || String(slashLead || '').replace(/^\/goal\s+/i, ''),
               turnNumber: Number(goalTurnMeta?.turnNumber) || 1,
               overlayAttached,
-              handoffAttached: Boolean(turn.handoffInjected || from || modelOverride || recoveryHandoff),
+              handoffAttached: Boolean(turn.handoffInjected || routeHandoffPrepared || from || modelOverride || recoveryHandoff),
             });
             finalPrompt = agyDelivered.prompt;
             if (goalTurnMeta) goalTurnMeta.deliveryMode = agyDelivered.kind === 'harness' ? 'harness' : 'provider';
-          } else if (apiOnly && !isPureNativePassThrough && !isLeadingNativeSlash && !recovery) {
-            const dynPrefix = overlayTurn?.promptPrefix || runtimeOverlay.staticPromptPrefix || '';
-            const dynSuffix = overlayTurn?.promptSuffix || runtimeOverlay.staticPromptSuffix || '';
-            const hadDynamicOverlayChange = dynPrefix !== (runtimeOverlay.staticPromptPrefix || '')
-              || dynSuffix !== (runtimeOverlay.staticPromptSuffix || '');
-            if (hadDynamicOverlayChange) {
-              const postOverlayCtx = buildUnifiedTesoloContext({
-                tracker: tesoloContextTracker,
-                lead,
-                leadId: lead.id,
-                threadId: acceptedThread || priorThread || 'main',
-                cwd,
-                mode,
-                provider,
-                apiOnly: true,
-                overlayPrefix: dynPrefix,
-                overlaySuffix: dynSuffix,
-                vaultGuidance: vaultGuidanceForAttempt.trim(),
-                delegationSuffix: turn.opts.signInHubCard ? '' : delegation.promptSuffix.trim(),
-                openShellHint: openShellPromptHint || '',
-                userPrompt: nextPrompt,
-                isFirstTurn: false,
-              });
-              finalPrompt = postOverlayCtx.prompt;
-            } else {
-              finalPrompt = [cliUnifiedCtx?.deltaContext || '', nextPrompt].filter(Boolean).join('\n\n');
+          } else if (apiOnly && !recovery) {
+            // Do not call buildUnifiedTesoloContext a second time with dynamic beforeTurn headers:
+            // static global rules are already hashed once against cliUnifiedCtx (at launch) so only
+            // dynamic beforeTurn output and real static-rule deltas enter the user turn.
+            let effectiveApiOnlyPrompt = (isPureNativePassThrough && !routeHandoffPrepared && !assistantMsg.handoffInjected)
+              ? nativeInvocation.passThroughText
+              : nextPrompt;
+            if (goalTurnMeta?.nativeSlash) {
+              const goalLead = `/goal ${goalTurnMeta.objective}`;
+              const trimmedNext = String(nextPrompt || '').trim();
+              const framedGoal = buildHarnessGoalPrompt(
+                { objective: goalTurnMeta.objective, maxTurns: lead.goal?.maxTurns ?? null },
+                Number(goalTurnMeta.turnNumber) || 1,
+                { isContinuation: (Number(goalTurnMeta.turnNumber) || 1) > 1 },
+              );
+              if (trimmedNext === goalLead || trimmedNext === '/goal resume') {
+                effectiveApiOnlyPrompt = framedGoal;
+              } else if (trimmedNext.startsWith(`${goalLead}\n`)) {
+                const trailingGoalContext = trimmedNext.slice(goalLead.length).trim();
+                effectiveApiOnlyPrompt = [framedGoal, trailingGoalContext].filter(Boolean).join('\n\n');
+              } else {
+                const strippedNext = trimmedNext.endsWith(`\n${goalLead}`)
+                  ? trimmedNext.slice(0, -goalLead.length - 1).trim()
+                  : trimmedNext;
+                effectiveApiOnlyPrompt = [strippedNext, framedGoal].filter(Boolean).join('\n\n');
+              }
+              goalTurnMeta.deliveryMode = 'harness';
             }
+            const rawDynPrefix = typeof overlayTurn?.dynamicPromptPrefix === 'string'
+              ? overlayTurn.dynamicPromptPrefix
+              : (() => {
+                  const full = overlayTurn?.promptPrefix || '';
+                  const stat = runtimeOverlay.staticPromptPrefix || '';
+                  if (!full || full === stat) return '';
+                  return stat && full.startsWith(stat) ? full.slice(stat.length).trim() : full;
+                })();
+            const rawDynSuffix = typeof overlayTurn?.dynamicPromptSuffix === 'string'
+              ? overlayTurn.dynamicPromptSuffix
+              : (() => {
+                  const full = overlayTurn?.promptSuffix || '';
+                  const stat = runtimeOverlay.staticPromptSuffix || '';
+                  if (!full || full === stat) return '';
+                  return stat && full.startsWith(stat) ? full.slice(stat.length).trim() : full;
+                })();
+            finalPrompt = [
+              cliUnifiedCtx?.deltaContext || '',
+              rawDynPrefix,
+              effectiveApiOnlyPrompt,
+              rawDynSuffix,
+            ].filter(Boolean).join('\n\n');
           } else {
             const basePrompt = isPureNativePassThrough
               ? nativeInvocation.passThroughText
@@ -26420,7 +26754,7 @@ function createOwnedServer(options, stateDir, owner) {
             : null;
           const sent = driver.sendTurn(finalPrompt, {
             model: cliModelId,
-            ...(isPureNativePassThrough
+            ...(isPureNativePassThrough && !routeHandoffPrepared && !assistantMsg.handoffInjected
               ? { nativeCommand: nativeInvocation }
               : (codexNativeWithHandoff ? { nativeCommand: codexNativeWithHandoff } : {})),
           });

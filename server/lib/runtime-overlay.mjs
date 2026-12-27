@@ -655,10 +655,12 @@ function resolveCachePath(baseDir, rawCacheFile) {
  */
 export async function resolveRuntimeOverlayTurnAsync(prepared, turnContext = {}, { stateDir = null, accessPath = (p) => p, env = process.env } = {}) {
   if (!prepared?.active) {
-    return { promptPrefix: '', promptSuffix: '', compactContext: '', errors: [] };
+    return { promptPrefix: '', promptSuffix: '', dynamicPromptPrefix: '', dynamicPromptSuffix: '', compactContext: '', errors: [] };
   }
   const prefixes = [];
   const suffixes = [];
+  const dynamicPrefixes = [];
+  const dynamicSuffixes = [];
   const compacts = [];
   const errors = [];
 
@@ -693,7 +695,11 @@ export async function resolveRuntimeOverlayTurnAsync(prepared, turnContext = {},
 
   for (const entry of prepared.beforeTurn || []) {
     if (typeof entry.text === 'string') {
-      if (entry.text.trim()) prefixes.push(trimText(entry.text));
+      if (entry.text.trim()) {
+        const t = trimText(entry.text);
+        prefixes.push(t);
+        dynamicPrefixes.push(t);
+      }
       continue;
     }
     const id = String(entry.id || path.basename(String(entry.command[0] || 'hook')));
@@ -706,8 +712,14 @@ export async function resolveRuntimeOverlayTurnAsync(prepared, turnContext = {},
     });
     if (res.ok) {
       const parsed = parseCommandOutput(res.stdout);
-      if (parsed.promptPrefix) prefixes.push(parsed.promptPrefix);
-      if (parsed.promptSuffix) suffixes.push(parsed.promptSuffix);
+      if (parsed.promptPrefix) {
+        prefixes.push(parsed.promptPrefix);
+        dynamicPrefixes.push(parsed.promptPrefix);
+      }
+      if (parsed.promptSuffix) {
+        suffixes.push(parsed.promptSuffix);
+        dynamicSuffixes.push(parsed.promptSuffix);
+      }
       if (parsed.compactContext) compacts.push(parsed.compactContext);
       if (cachePath && (parsed.promptPrefix || parsed.promptSuffix || parsed.compactContext)) {
         const savedAt = Date.now();
@@ -737,11 +749,17 @@ export async function resolveRuntimeOverlayTurnAsync(prepared, turnContext = {},
             ? `[Runtime overlay "${id}" used last-good cached context${ageMs !== null ? ` (${formatAge(ageMs)} old)` : ''}: ${res.error}]`
             : '';
           if (cachedPayload.promptPrefix) {
-            prefixes.push(staleHeader ? `${staleHeader}\n${cachedPayload.promptPrefix}` : cachedPayload.promptPrefix);
+            const stalePrefix = staleHeader ? `${staleHeader}\n${cachedPayload.promptPrefix}` : cachedPayload.promptPrefix;
+            prefixes.push(stalePrefix);
+            dynamicPrefixes.push(stalePrefix);
           } else if (staleHeader) {
             prefixes.push(staleHeader);
+            dynamicPrefixes.push(staleHeader);
           }
-          if (cachedPayload.promptSuffix) suffixes.push(cachedPayload.promptSuffix);
+          if (cachedPayload.promptSuffix) {
+            suffixes.push(cachedPayload.promptSuffix);
+            dynamicSuffixes.push(cachedPayload.promptSuffix);
+          }
           if (cachedPayload.compactContext) compacts.push(cachedPayload.compactContext);
         }
       } catch { /* no usable cache */ }
@@ -750,6 +768,8 @@ export async function resolveRuntimeOverlayTurnAsync(prepared, turnContext = {},
 
   const promptPrefix = trimText(prefixes.join('\n\n'), MAX_PROMPT_BYTES);
   const promptSuffix = trimText(suffixes.join('\n\n'), MAX_PROMPT_BYTES);
+  const dynamicPromptPrefix = trimText(dynamicPrefixes.join('\n\n'), MAX_PROMPT_BYTES);
+  const dynamicPromptSuffix = trimText(dynamicSuffixes.join('\n\n'), MAX_PROMPT_BYTES);
   const compactContext = trimText(compacts.join('\n\n') || promptPrefix, MAX_PROMPT_BYTES);
 
   if (!turnContext.isRemote && prepared.reinjectOnCompact && compactContext && stateDir && turnContext.leadId) {
@@ -758,7 +778,7 @@ export async function resolveRuntimeOverlayTurnAsync(prepared, turnContext = {},
     } catch { /* best-effort */ }
   }
 
-  return { promptPrefix, promptSuffix, compactContext, errors };
+  return { promptPrefix, promptSuffix, dynamicPromptPrefix, dynamicPromptSuffix, compactContext, errors };
 }
 
 export function applyOverlayToPrompt(prompt, overlayTurn) {
