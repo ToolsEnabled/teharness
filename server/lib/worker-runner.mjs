@@ -202,6 +202,8 @@ export function createWorkerRunner({
   resolveCliCommand = null,
   getLeadModelPolicy = null,
   resolveLocalGpuForWorker = null,
+  claimLocalGpuOffloadSlot = null,
+  releaseLocalGpuOffloadSlot = null,
   promptAuthManager = null,
 }) {
   function normalizeWorkerTaint(...items) {
@@ -528,9 +530,20 @@ export function createWorkerRunner({
       ?? ''
     ).trim().toLowerCase();
     const isLocalOnlyPolicy = leadModelPolicy === 'local';
-    const resolvedLocalGpu = isLocalOnlyPolicy && typeof resolveLocalGpuForWorker === 'function'
+    let resolvedLocalGpu = isLocalOnlyPolicy && typeof resolveLocalGpuForWorker === 'function'
       ? resolveLocalGpuForWorker({ lead, computerId: body.computerId || lead.computerId || LOCAL_COMPUTER_ID, requestedModel: body.model || null })
       : null;
+    let localGpuOffloadLease = null;
+    let localGpuOffloadOwned = false;
+    const releaseOffloadLeaseOnce = () => {
+      if (!localGpuOffloadLease?.leaseId) return;
+      const lid = localGpuOffloadLease.leaseId;
+      localGpuOffloadLease = null;
+      if (typeof releaseLocalGpuOffloadSlot === 'function') {
+        try { releaseLocalGpuOffloadSlot(lid); } catch {}
+      }
+    };
+    try {
     if (isLocalOnlyPolicy) {
       const fallbackLocalUrl = teloginsStore.getByoLocalUrl();
       if (resolvedLocalGpu && resolvedLocalGpu.wait === true) {
@@ -552,11 +565,71 @@ export function createWorkerRunner({
         };
       }
     }
-    const vendorChoice = isLocalOnlyPolicy ? 'ollama' : (retained?.vendorChoice || effectiveBodyProvider || lead.provider);
-    const auto = !isLocalOnlyPolicy && vendorChoice === 'auto';
-    const requestedTeciApi = !isLocalOnlyPolicy && body.kind === 'teci-api';
-    const teciApiEnabled = !isLocalOnlyPolicy && teloginsStore.isTeciApiEnabled();
+    const origVendorChoice = isLocalOnlyPolicy ? 'ollama' : (retained?.vendorChoice || effectiveBodyProvider || lead.provider);
     const execMode = getExecMode();
+    const preComputerId = typeof body.computerId === 'string' && body.computerId.trim()
+      ? body.computerId.trim()
+      : (lead.computerId || LOCAL_COMPUTER_ID);
+    const preIsRemote = preComputerId !== LOCAL_COMPUTER_ID;
+    const preIsReach = body.reach === true || body.reachRouted === true || previousWorker?.reach === true || previousWorker?.reachRouted === true;
+    const preLeadWsObj = typeof getLeadWorkspace === 'function' ? getLeadWorkspace(lead) : null;
+    const preIsMicroVm = isMicroVmWorkspace(preLeadWsObj);
+    const explicitNonFrontierProvider = Boolean(
+      effectiveBodyProvider
+      && effectiveBodyProvider !== 'auto'
+      && !['claude', 'codex', 'antigravity', 'grok'].includes(effectiveBodyProvider)
+    );
+    const canTryLocalGpuOffload = Boolean(
+      !isLocalOnlyPolicy
+      && !explicitNonFrontierProvider
+      && !preIsMicroVm
+      && !preIsRemote
+      && !preIsReach
+      && !body._skipLocalGpuOffload
+      && body.explicitFrontierOnly !== true
+      && body.kind !== 'teci-api'
+      && !continuing
+      && !wait
+      && execMode === 'live-cli'
+      && typeof claimLocalGpuOffloadSlot === 'function'
+    );
+    let offloadedToLocalGpu = false;
+    let offloadedFromProvider = null;
+    let localGpuOffloadInfo = null;
+    if (canTryLocalGpuOffload) {
+      const offloadText = [
+        typeof body.title === 'string' ? body.title.trim() : '',
+        typeof body.objective === 'string' && body.objective.trim()
+          ? body.objective.trim()
+          : (typeof body.prompt === 'string' ? body.prompt.trim() : ''),
+      ].filter(Boolean).join('\n');
+      const claim = await claimLocalGpuOffloadSlot({
+        lead,
+        computerId: preComputerId,
+        objective: offloadText,
+        mode: body.mode || lead.mode || 'ACT',
+        touchedFiles: Array.isArray(body.touchedFiles) ? body.touchedFiles : [],
+        checks: Array.isArray(body.checks) ? body.checks : [],
+        explicitFrontierOnly: Boolean(body.explicitFrontierOnly),
+      });
+      if (claim?.offload === true && claim.baseUrl && claim.model) {
+        localGpuOffloadLease = claim;
+        offloadedToLocalGpu = true;
+        offloadedFromProvider = lead.provider;
+        localGpuOffloadInfo = claim;
+        resolvedLocalGpu = {
+          baseUrl: claim.baseUrl,
+          model: claim.model,
+          label: claim.label || claim.model,
+          freeSlots: claim.freeSlotsBefore,
+          totalSlots: claim.totalSlots,
+        };
+      }
+    }
+    const vendorChoice = (isLocalOnlyPolicy || offloadedToLocalGpu) ? 'ollama' : origVendorChoice;
+    const auto = !isLocalOnlyPolicy && !offloadedToLocalGpu && vendorChoice === 'auto';
+    const requestedTeciApi = !isLocalOnlyPolicy && !offloadedToLocalGpu && body.kind === 'teci-api';
+    const teciApiEnabled = !isLocalOnlyPolicy && !offloadedToLocalGpu && teloginsStore.isTeciApiEnabled();
 
     const computerId = typeof body.computerId === 'string' && body.computerId.trim()
       ? body.computerId.trim()
@@ -661,8 +734,8 @@ export function createWorkerRunner({
     const requestedProvider = wait?.requestedProvider || (auto ? (balanced?.provider || lead.provider) : vendorChoice);
     if (auto) body = { ...body, provider: requestedProvider };
 
-    let provider = isLocalOnlyPolicy ? 'ollama' : (inferredModelProvider || lead.provider);
-    if (!isLocalOnlyPolicy && body.provider !== undefined && body.provider !== null && String(body.provider).trim() !== '') {
+    let provider = (isLocalOnlyPolicy || offloadedToLocalGpu) ? 'ollama' : (inferredModelProvider || lead.provider);
+    if (!isLocalOnlyPolicy && !offloadedToLocalGpu && body.provider !== undefined && body.provider !== null && String(body.provider).trim() !== '') {
       const reqProv = (rawBodyProvider === 'auto' && inferredModelProvider)
         ? inferredModelProvider
         : normalizeWorkerVendorAlias(body.provider);
@@ -696,9 +769,11 @@ export function createWorkerRunner({
 
     const sameProviderAsLead = provider === lead.provider;
     const mode = body.mode === 'READ' ? 'READ' : (body.mode === 'ACT' ? 'ACT' : (lead.mode === 'READ' ? 'READ' : 'ACT'));
-    const requestedModel = typeof body.model === 'string' && body.model.trim()
-      ? body.model.trim()
-      : (sameProviderAsLead ? lead.model : null);
+    const requestedModel = offloadedToLocalGpu
+      ? (resolvedLocalGpu?.model || null)
+      : (typeof body.model === 'string' && body.model.trim()
+        ? body.model.trim()
+        : (sameProviderAsLead ? lead.model : null));
     const resolvedModel = resolveModel(provider, requestedModel);
     if (!wait && requestedProvider === 'claude') continuationClaudeModel = resolvedModel.id;
 
@@ -914,7 +989,7 @@ export function createWorkerRunner({
           };
         }
         if (!resumePick && provider === 'ollama' && !auto) {
-          if (!(teloginsStore.isByoLocalEnabled() && byoLocalUrl)) {
+          if (!(resolvedLocalGpu?.baseUrl || (teloginsStore.isByoLocalEnabled() && byoLocalUrl))) {
             return {
               ok: false,
               status: 400,
@@ -1014,10 +1089,13 @@ export function createWorkerRunner({
         : (isPreview ? `preview-worker-${wid.slice(-3)}` : `worker-${computerId}-${wid.slice(-3)}`),
       role: callTeciApi
         ? 'Opt-In TECI API Worker'
-        : (isPreview
-            ? `Preview Worker (${computerName})`
-            : (isRemote ? `Remote Worker (${computerName})` : (routing.failClosed ? 'Fail-Closed Local Worker' : 'Local CLI Worker'))),
-      placement: callTeciApi ? 'teci-api' : (isPreview ? 'preview' : (isRemote ? 'remote' : 'local')),
+        : (offloadedToLocalGpu
+            ? `Local GPU Offload (${localGpuOffloadInfo?.model || resolvedLocalGpu?.model || 'local'})`
+            : (isPreview
+                ? `Preview Worker (${computerName})`
+                : (isRemote ? `Remote Worker (${computerName})` : (routing.failClosed ? 'Fail-Closed Local Worker' : 'Local CLI Worker')))),
+      placement: callTeciApi ? 'teci-api' : (offloadedToLocalGpu ? 'local-gpu-offload' : (isPreview ? 'preview' : (isRemote ? 'remote' : 'local'))),
+      ...(offloadedToLocalGpu ? { offloadedToLocalGpu: true, offloadedFromProvider, localGpuModel: localGpuOffloadInfo?.model || resolvedLocalGpu?.model || null } : {}),
       provider,
       vendorChoice,
       model: resolvedModel.id,
@@ -1036,7 +1114,9 @@ export function createWorkerRunner({
       checks: isPreview ? ['preview-only'] : [...routing.preflight.checks],
       kvSavings: callTeciApi
         ? 'Opt-In TECI API'
-        : (isPreview ? 'Preview only (not executed)' : `${computerName} · ${folder}`),
+        : (offloadedToLocalGpu
+            ? `Local GPU Offload · ${localGpuOffloadInfo?.model || resolvedLocalGpu?.model || 'local'}`
+            : (isPreview ? 'Preview only (not executed)' : `${computerName} · ${folder}`)),
       failClosed: routing.failClosed,
       preview: isPreview,
       output: null,
@@ -1048,9 +1128,11 @@ export function createWorkerRunner({
         `[preflight] f(x) contract validated: ${routing.preflight.openPoints.length} open · ${routing.preflight.compactBytes} B`,
         callTeciApi
           ? `[dispatch] Calling opt-in TECI API endpoint (${teloginsStore.getApiUrl()})…`
-          : (isPreview
-              ? `[preview] Preview mode only — no CLI will run on ${computerName} (${folder}).`
-              : `[dispatch] Starting ${prov.name} (${resolvedModel.short}${effort ? ` · ${effort}` : ''}) on ${computerName} (${folder})…`),
+          : (offloadedToLocalGpu
+              ? `[offload] Offloaded frontier Fleet turn (${offloadedFromProvider}) to open local GPU slot (${localGpuOffloadInfo?.model || resolvedLocalGpu?.model} · ${localGpuOffloadInfo?.freeSlotsBefore ?? 1}/${localGpuOffloadInfo?.totalSlots ?? 1} open).`
+              : (isPreview
+                  ? `[preview] Preview mode only — no CLI will run on ${computerName} (${folder}).`
+                  : `[dispatch] Starting ${prov.name} (${resolvedModel.short}${effort ? ` · ${effort}` : ''}) on ${computerName} (${folder})…`)),
       ],
       receipt: null,
       ...(initialWorkerTaint.tainted ? { taint: initialWorkerTaint } : {}),
@@ -1234,10 +1316,12 @@ export function createWorkerRunner({
         if (typeof onTeciSlotReleased === 'function') onTeciSlotReleased();
       }
     };
+    localGpuOffloadOwned = true;
     const entry = { leadId: lead.id, worker: w, driver: null, timers: new Set(), cancelled: false, startedAt, resourceBound: Boolean(grant?.release), release: () => {
       grant?.release?.();
       if (budget?.admit) fleetBudget.release(slotKey);
       releaseTeciSlot();
+      releaseOffloadLeaseOnce();
     } };
     activeWorkers.set(wid, entry);
     try {
@@ -1511,8 +1595,99 @@ export function createWorkerRunner({
       delete w.restartDispatch;
 
       const elapsedSec = Number(Math.max(0.05, (Date.now() - startedAt) / 1000).toFixed(2));
-      const confirmed = confirmOffloadResult(routing, null);
+      if (offloadedToLocalGpu && !ok && !refused && !stoppedOnLimit && !parked && !entry.cancelled && leadIsCurrent(lead) && !isClosing()) {
+        releaseOffloadLeaseOnce();
+        if (typeof recordRealOffloadOutcome === 'function') {
+          recordRealOffloadOutcome({
+            lead,
+            offloaded: false,
+            fallback: true,
+            isWorkflowSubtask: true,
+            offloadTarget: 'local-gpu',
+            taskClass: 'fleet-local-gpu',
+            latencyMs: Math.round(elapsedSec * 1000),
+          });
+        }
+        w.logs.push(`[offload] Local GPU offload failed (${scrubSecrets(error || 'unavailable')}) — continuing on frontier CLI ($0.00 saved).`);
+        w.placement = 'local';
+        w.offloadedToLocalGpu = false;
+        w.vendorChoice = origVendorChoice;
+        w.provider = offloadedFromProvider || lead.provider;
+        w.role = 'Local CLI Worker';
+        w.status = 'running';
+        const failFallback = (fbReason) => {
+          if (w.status !== 'running') return;
+          const combinedErr = scrubSecrets(`Local GPU offload failed (${error || 'unavailable'}); frontier fallback could not start (${fbReason || 'dispatch_failed'}).`);
+          w.status = 'failed';
+          w.error = combinedErr;
+          w.finishedAt = nowIso();
+          w.checks.push({ name: 'worker-failed', pass: false });
+          w.logs.push(`[failed] ${combinedErr}`);
+          w.receipt = {
+            ...buildContractReceipt({
+              id: `fc_${wid}`,
+              title: w.role,
+              placement: `Live CLI · ${instanceProviders[w.provider]?.name || w.provider} · ${computerName}`,
+              checks: w.checks,
+              offloaded: false,
+              savedTokensK: 0,
+              elapsedSec,
+              failClosed: routing.failClosed,
+              markers: routing.preflight.highStakes.markers,
+              mode,
+              taskClass: routing.taskClass,
+              apiStatus: apiClient.getApiStatus(),
+              openPoints: routing.preflight.openPoints.length,
+            }),
+            status: 'failed',
+            computerId,
+            computerName,
+            folder,
+            usage: w.usage,
+            error: w.error,
+          };
+          saveState();
+          broadcast('state');
+          if (typeof onWorkerTerminal === 'function') {
+            try { onWorkerTerminal(lead, w); } catch {}
+          }
+        };
+        dispatchWorker(
+          lead,
+          { ...body, _skipLocalGpuOffload: true },
+          { fallbackWorker: w, delegation },
+        ).then(
+          (fbOut) => {
+            if (!fbOut || fbOut.ok !== true) {
+              failFallback(fbOut?.message || fbOut?.error || 'frontier fallback refused');
+            }
+          },
+          (fbErr) => {
+            failFallback(fbErr?.message || String(fbErr || 'frontier fallback error'));
+          },
+        );
+        return;
+      }
+      const localOffloadSuccess = Boolean(offloadedToLocalGpu && ok);
+      const localSavedTokK = localOffloadSuccess
+        ? Number((((Number(totalUsage?.inputTokens) || 0) + (Number(totalUsage?.outputTokens) || 0)) / 1000).toFixed(3))
+        : 0;
+      const confirmed = localOffloadSuccess
+        ? { offloaded: true, savedTokensK: localSavedTokK, routeLabel: `Local GPU Offload · ${localGpuOffloadInfo?.model || resolvedLocalGpu?.model || 'local'}` }
+        : confirmOffloadResult(routing, null);
       recordObservedMetrics(lead, confirmed);
+      if (localOffloadSuccess && typeof recordRealOffloadOutcome === 'function') {
+        recordRealOffloadOutcome({
+          lead,
+          offloaded: true,
+          fallback: false,
+          isWorkflowSubtask: true,
+          offloadTarget: 'local-gpu',
+          teciUsage: totalUsage,
+          taskClass: 'fleet-local-gpu',
+          latencyMs: Math.round(elapsedSec * 1000),
+        });
+      }
 
       w.elapsedSec = elapsedSec;
       addUsage(usage);
@@ -1548,8 +1723,8 @@ export function createWorkerRunner({
         w.output = withApprovalNotices(scrubSecrets(output || ''), w);
         w.error = null;
         if (failoverNotice) w.failover = failoverNotice;
-        w.checks.push(isRemote ? 'remote-cli-done' : 'local-cli-done');
-        w.logs.push(`[done] Completed on ${computerName} (${folder}) in ${elapsedSec}s${w.usage ? ` · in=${w.usage.inputTokens} out=${w.usage.outputTokens} tok` : ''}`);
+        w.checks.push(localOffloadSuccess ? 'local-gpu-offload-confirmed ✓' : (isRemote ? 'remote-cli-done' : 'local-cli-done'));
+        w.logs.push(`[done] Completed on ${localOffloadSuccess ? `Local GPU (${localGpuOffloadInfo?.model || resolvedLocalGpu?.model})` : `${computerName} (${folder})`} in ${elapsedSec}s${w.usage ? ` · in=${w.usage.inputTokens} out=${w.usage.outputTokens} tok` : ''}`);
         const outTaint = normalizeWorkerTaint(
           w.taint,
           typeof w.output === 'string' && (w.output.includes('[UNTRUSTED_TAINT:') || w.output.includes('<|te_untrusted_data'))
@@ -1561,10 +1736,12 @@ export function createWorkerRunner({
           ...buildContractReceipt({
             id: `fc_${wid}`,
             title: w.role,
-            placement: `Live CLI · ${instanceProviders[activeProvider].name} · ${computerName}`,
+            placement: localOffloadSuccess
+              ? `Local GPU Offload · ${localGpuOffloadInfo?.model || resolvedLocalGpu?.model || 'local'}`
+              : `Live CLI · ${instanceProviders[activeProvider].name} · ${computerName}`,
             checks: w.checks,
-            offloaded: false,
-            savedTokensK: 0,
+            offloaded: localOffloadSuccess,
+            savedTokensK: localSavedTokK,
             elapsedSec,
             failClosed: routing.failClosed,
             markers: routing.preflight.highStakes.markers,
@@ -1578,6 +1755,7 @@ export function createWorkerRunner({
           computerName,
           folder,
           usage: w.usage,
+          ...(localOffloadSuccess ? { offloadTarget: 'local-gpu', localGpuModel: localGpuOffloadInfo?.model || resolvedLocalGpu?.model || null } : {}),
           ...(outTaint.tainted ? { taint: outTaint } : {}),
         };
       } else {
@@ -2183,6 +2361,9 @@ export function createWorkerRunner({
     }
 
     return { ok: true, status: 201, worker: w, preflight: routing.preflight, state: snap };
+    } finally {
+      if (!localGpuOffloadOwned) releaseOffloadLeaseOnce();
+    }
   }
 
   async function resumeParkedWorkers(lead) {

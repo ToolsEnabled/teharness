@@ -1788,6 +1788,8 @@ export function createFleetHubBridge({
     teciHubUrl = null,
     teciToken = null,
     teciNodes = 0,
+    offloadHubUrl = null,
+    offloadToken = null,
     activationPreset = 'auto',
     fleetEnabled = true,
     microVmPortalSocket = null,
@@ -1979,6 +1981,11 @@ export function createFleetHubBridge({
         ...(modelPolicy ? { TEHARNESS_MODEL_POLICY: String(modelPolicy) } : {}),
         ...(localGpuEndpoint ? { TEHARNESS_LOCAL_GPU_ENDPOINT: String(localGpuEndpoint) } : {}),
         ...(localGpuModel ? { TEHARNESS_LOCAL_GPU_MODEL: String(localGpuModel) } : {}),
+        ...(!microVmContained && modelPolicy !== 'local' && offloadHubUrl && offloadToken ? {
+          TEHARNESS_OFFLOAD_URL: `${String(offloadHubUrl).replace(/\/+$/, '')}/api/offload/claim`,
+          TEHARNESS_OFFLOAD_TOKEN: String(offloadToken),
+          TEHARNESS_OFFLOAD_LEAD_ID: String(leadId || ''),
+        } : {}),
       };
       if (knowledgeScope?.isolated && knowledgeScope.configFile) {
         fleetEnv.TEHARNESS_KNOWLEDGE_ISOLATED = '1';
@@ -2596,6 +2603,13 @@ export function createFleetHubBridge({
     getLastFraSyncMs: () => lastFraSyncMs,
     recordPeerCapabilities,
     ensureLeadMcpCatalog,
+    ensureLocalGpuConnection: ({ endpointUrl, model }) => ensureLocalGpuFleetConnection({
+      fleetStateRoot,
+      fleetCliPath: activeFleetCli(),
+      endpointUrl,
+      model,
+      logger: hubLog,
+    }),
     browserSignInCatalog,
     writeLeadRequestFacts,
     removeLeadRequestFacts,

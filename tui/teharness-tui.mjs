@@ -1477,10 +1477,10 @@ const FALLBACK_PROVIDER_MODELS = {
     { id: 'teci-preview', label: 'TECI 1', short: 'TECI 1', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', speeds: [] },
   ],
 };
-// TECI is hosted and free. There are no local engine options.
+// Official Offload: offload frontier Fleet turns to open local GPU slots (stays on Frontier when full).
 const OFFLOAD_MODES = [
-  { id: 'on',  label: 'TECI API ON',  desc: 'Free TECI takes checkable tasks; t(x) picks which' },
-  { id: 'off', label: 'TECI API OFF', desc: 'Every worker runs on your CLI subscriptions' },
+  { id: 'on',  label: 'Offload ON',  desc: 'Offload frontier Fleet turns to open local GPU slots' },
+  { id: 'off', label: 'Offload OFF', desc: 'Keep frontier Fleet turns on Frontier CLIs' },
 ];
 const SPINNER = ['◇', '◈', '◆', '◈'];
 const METER_SUB = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
@@ -1493,7 +1493,8 @@ const SLASH_COMMANDS = [
   { cmd: '/orch',      args: '[frontier|local|mixed]', desc: 'Set TE Orch routing policy (Frontier / Local / Mixed)' },
   { cmd: '/use',       args: '<agent>',  desc: 'Switch vendor mid-chat with handoff' },
   { cmd: '/changes',   args: '[lead]',   desc: 'Monitor all leads, changelogs & diffs (Alt+3)' },
-  { cmd: '/offload',   args: '[on|off]', desc: 'Quota Saver, Fleet cap (f) & TECI API settings (Alt+O)' },
+  { cmd: '/offload',   args: '[on|off|status|reserve <n>]', desc: 'Offload frontier Fleet turns to open local GPU slots (Alt+O)' },
+  { cmd: '/auto-rotate-local-frontier', args: '[#t|status|off]', desc: 'Rotate standard local lead to 1-time Frontier every #t turns (separate from Offload)' },
   { cmd: '/teci',      args: '[1n..256n|on|off]', desc: 'Set TECI scheduler concurrency cap (n; 0n when off) — TECI effort uses Low/Med/High' },
   { cmd: '/add-api',   args: '<l> <u>',  desc: 'Add any OpenAI/Anthropic API key' },
   { cmd: '/add-cli',   args: '[all|codex|claude|gemini|grok]', desc: 'Search & add installed vendor CLIs (or custom CLI)' },
@@ -1596,6 +1597,474 @@ const SLASH_COMMANDS = [
   { cmd: '/help',      args: '',         desc: 'Open Keyboard Shortcuts overlay' },
   { cmd: '/quit',      args: '',         desc: 'Exit TEHarness cleanly (also Ctrl+Esc where supported)' },
 ];
+
+const SLASH_SUBCOMMANDS_RUN_INSTANCE = [
+  { sub: 'status',   desc: 'Show live GPU slots and Desktop instance status' },
+  { sub: 'pricing',  desc: 'Show current Colab compute unit (CU/h) rates' },
+  { sub: 'join',     args: '[slot]', desc: 'Join an active GPU instance slot (0=Desktop, 1, 2)' },
+  { sub: 'race',     desc: 'Race fastest available GPU slot' },
+  { sub: 'hot-swap', desc: 'Hot-swap active lead to another running GPU slot' },
+  { sub: 'stop',     desc: 'Stop active Colab GPU session(s)' },
+  { sub: 'desktop',  desc: 'Switch active lead to local Desktop GPU (:18100)' },
+  { sub: 't4',       desc: 'Launch T4 GPU instance' },
+  { sub: 'l4',       desc: 'Launch L4 GPU instance' },
+  { sub: 'a100-40',  desc: 'Launch A100 40GB GPU instance' },
+  { sub: 'a100',     desc: 'Launch A100 80GB GPU instance' },
+  { sub: 'g4',       desc: 'Launch G4 GPU instance' },
+  { sub: 'h100',     desc: 'Launch H100 GPU instance' },
+  { sub: 'preset',   args: '<id>', desc: 'Launch a specific GPU card preset by ID', needsArg: true },
+];
+
+const SLASH_SUBCOMMANDS_FLEET_BASE = [
+  { sub: 'off',      desc: 'Disable Fleet workers on this lead (solo lead)' },
+  { sub: 'native',   desc: 'Native Fleet concurrency (provider default)' },
+  { sub: 'standard', desc: 'Standard Fleet parallel worker pool' },
+  { sub: 'fast',     desc: 'Efficient-Fast parallel worker pool' },
+  { sub: 'max-ship', desc: 'Max-Ship high-parallelism worker pool' },
+  { sub: 'twin',     desc: 'Twin paired execution mode' },
+];
+
+const SLASH_SUBCOMMANDS = {
+  '/sandbox': [
+    { sub: 'status',                   desc: 'Show current sandbox mode, network & sharing status' },
+    { sub: 'off',                      desc: 'Turn sandbox off (normal access to your computer)' },
+    { sub: 'folder',                   desc: 'Standard Sandbox (only this folder; offline default, reversible)' },
+    { sub: 'folder --net',             desc: 'Standard Sandbox with network enabled' },
+    { sub: 'folder --offline',         desc: 'Standard Sandbox with network off (recommended)' },
+    { sub: 'network off',              desc: 'Block outbound network in Folder sandbox (recommended)' },
+    { sub: 'network on',               desc: 'Allow outbound network in Folder sandbox' },
+    { sub: 'container',                desc: 'Start or attach OpenShell container (this lead only)' },
+    { sub: 'container status',         desc: 'Check OpenShell container and gateway status' },
+    { sub: 'container run',            args: '<cmd>', desc: 'Run a shell command inside the active container', needsArg: true },
+    { sub: 'container exit',           desc: 'Exit container back to host (keep container)' },
+    { sub: 'container delete',         desc: 'Exit and delete the container' },
+    { sub: 'vm',                       desc: 'Enable VM mode (KVM + encrypted LUKS2 disk, irreversible)' },
+    { sub: 'vm check',                 desc: 'Check KVM, hypervisor, and guest image readiness' },
+    { sub: 'vm build',                 desc: 'Build LUKS2 VM guest image' },
+    { sub: 'vm build-computer',        desc: 'Build Computer Card browser VM image' },
+    { sub: 'vm on',                    desc: 'Turn hub MicroVM Mode on' },
+    { sub: 'vm off',                   desc: 'Turn hub MicroVM Mode off' },
+    { sub: 'cluster check',            desc: 'Check Linux/SLURM cluster sandbox readiness' },
+    { sub: 'cluster run',              args: '<args...>', desc: 'Run a command in a Linux/SLURM cluster sandbox', needsArg: true },
+    { sub: 'share',                    desc: 'Open workspace sharing settings (Knowledge, Vault, Logins, Passkey)' },
+    { sub: 'share knowledge shared',   desc: 'Share host Knowledge store with this workspace' },
+    { sub: 'share knowledge separate', desc: 'Use separate per-workspace Knowledge store' },
+    { sub: 'share vault shared',       desc: 'Share host Vault with this workspace' },
+    { sub: 'share vault separate',     desc: 'Use separate per-workspace Vault' },
+    { sub: 'share logins all',         desc: 'Allow all saved TELogins accounts in this workspace' },
+    { sub: 'share logins selected',    args: '<ids>', desc: 'Restrict workspace to selected TELogins account IDs', needsArg: true },
+    { sub: 'share passkey default',    desc: 'Follow hub passkey sharing policy' },
+    { sub: 'share passkey on',         desc: 'Allow passkey sharing in this workspace' },
+    { sub: 'share passkey off',        desc: 'Block passkey sharing in this workspace' },
+  ],
+  '/workspace': [
+    { sub: 'add', args: '<name> <path> [computer] [new|existing]', desc: 'Create a new workspace or attach a local folder', needsArg: true },
+  ],
+  '/workspaces': [
+    { sub: 'add', args: '<name> <path> [computer] [new|existing]', desc: 'Create a new workspace or attach a local folder', needsArg: true },
+  ],
+  '/instance-manager': SLASH_SUBCOMMANDS_RUN_INSTANCE,
+  '/im': SLASH_SUBCOMMANDS_RUN_INSTANCE,
+  '/run-instance': SLASH_SUBCOMMANDS_RUN_INSTANCE,
+  '/join-instance': [
+    { sub: '0',       desc: 'Join local Desktop GPU instance (slot 0)' },
+    { sub: '1',       desc: 'Join Colab GPU Slot 1' },
+    { sub: '2',       desc: 'Join Colab GPU Slot 2' },
+    { sub: 'desktop', desc: 'Join local Desktop GPU (:18100)' },
+  ],
+  '/fleet': [
+    ...SLASH_SUBCOMMANDS_FLEET_BASE,
+    { sub: 'default', args: '<mode>', desc: 'Set hub default Fleet mode for new leads', needsArg: true },
+    { sub: 'sync',    desc: 'Reconcile and sync Fleet Remote Agents / computers now' },
+  ],
+  '/size': SLASH_SUBCOMMANDS_FLEET_BASE,
+  '/parallel': SLASH_SUBCOMMANDS_FLEET_BASE,
+  '/theme': [
+    { sub: 'dark',        desc: 'Collective Obsidian dark theme' },
+    { sub: 'tokyo-night', desc: 'Tokyo Night blue-slate theme' },
+    { sub: 'light',       desc: 'Porcelain Light theme' },
+  ],
+  '/mode': [
+    { sub: 'preview',  desc: 'Fast simulated turns (zero quota burn)' },
+    { sub: 'live-cli', desc: 'Real local agent CLIs and live git diffs' },
+  ],
+  '/live': [
+    { sub: 'preview',  desc: 'Fast simulated turns (zero quota burn)' },
+    { sub: 'live-cli', desc: 'Real local agent CLIs and live git diffs' },
+  ],
+  '/orch': [
+    { sub: 'frontier', desc: 'Route TE Orch using frontier models only' },
+    { sub: 'local',    desc: 'Route TE Orch using local models only' },
+    { sub: 'mixed',    desc: 'Route TE Orch across frontier and local models' },
+  ],
+  '/use': [
+    { sub: 'claude',      desc: 'Switch lead to Claude Code with handoff' },
+    { sub: 'codex',       desc: 'Switch lead to Codex CLI with handoff' },
+    { sub: 'antigravity', desc: 'Switch lead to Antigravity (Gemini) with handoff' },
+    { sub: 'grok',        desc: 'Switch lead to Grok CLI with handoff' },
+    { sub: 'teci',        desc: 'Switch lead to TECI with handoff' },
+  ],
+  '/offload': [
+    { sub: 'on',      desc: 'Offload frontier Fleet turns to open local GPU slots' },
+    { sub: 'off',     desc: 'Disable local GPU Fleet offload (stay on Frontier)' },
+    { sub: 'status',  desc: 'Show live local GPU offload status and open GPU slots' },
+    { sub: 'reserve', args: '<n>', desc: 'Reserve n local GPU slots for direct leads (default 0)' },
+  ],
+  '/auto-rotate-local-frontier': [
+    { sub: '#5',     desc: 'Rotate standard local lead to 1-time Frontier every 5 turns' },
+    { sub: '#3',     desc: 'Rotate standard local lead to 1-time Frontier every 3 turns' },
+    { sub: 'status', desc: 'Show auto-rotate cadence, turn progress, and saved local route' },
+    { sub: 'off',    desc: 'Disable local→Frontier auto-rotation on this lead' },
+  ],
+  '/teci': [
+    { sub: 'on',  desc: 'Enable TECI scheduler pool' },
+    { sub: 'off', desc: 'Disable TECI scheduler pool (0n)' },
+    { sub: '4n',  desc: 'Set TECI concurrency cap to 4 nodes' },
+    { sub: '8n',  desc: 'Set TECI concurrency cap to 8 nodes' },
+    { sub: '16n', desc: 'Set TECI concurrency cap to 16 nodes' },
+    { sub: '32n', desc: 'Set TECI concurrency cap to 32 nodes' },
+  ],
+  '/add-cli': [
+    { sub: 'all',    desc: 'Detect and add all installed vendor CLIs' },
+    { sub: 'codex',  desc: 'Detect and add Codex CLI' },
+    { sub: 'claude', desc: 'Detect and add Claude Code CLI' },
+    { sub: 'gemini', desc: 'Detect and add Gemini / Antigravity CLI' },
+    { sub: 'grok',   desc: 'Detect and add Grok CLI' },
+  ],
+  '/depth': [
+    { sub: 'auto', desc: 'Follow active model effort automatically' },
+    { sub: '1',    desc: 'Set collective depth to 1 seat' },
+    { sub: '2',    desc: 'Set collective depth to 2 seats' },
+    { sub: '4',    desc: 'Set collective depth to 4 seats' },
+    { sub: '8',    desc: 'Set collective depth to 8 seats' },
+    { sub: '16',   desc: 'Set collective depth to 16 seats' },
+  ],
+  '/fast': [
+    { sub: 'on',  desc: 'Enable Fast speed tier on supported models' },
+    { sub: 'off', desc: 'Return to standard speed tier' },
+  ],
+  '/ultrafast': [
+    { sub: 'on',  desc: 'Enable Ultrafast speed tier on supported Codex models' },
+    { sub: 'off', desc: 'Disable Ultrafast speed tier' },
+  ],
+  '/connect': [
+    { sub: 'status', desc: 'Show connected computers and pairing status' },
+  ],
+  '/goal': [
+    { sub: 'status', desc: 'Show current autonomous goal status' },
+    { sub: 'pause',  desc: 'Pause autonomous goal loop' },
+    { sub: 'resume', desc: 'Resume paused autonomous goal loop' },
+    { sub: 'clear',  desc: 'Clear and stop autonomous goal' },
+  ],
+  '/loop': [
+    { sub: 'status', desc: 'Show current recurring loop status' },
+    { sub: 'pause',  desc: 'Pause recurring loop' },
+    { sub: 'resume', desc: 'Resume paused recurring loop' },
+    { sub: 'stop',   desc: 'Stop recurring loop' },
+  ],
+  '/delay': [
+    { sub: 'status', desc: 'Show pending delayed prompt status' },
+    { sub: 'cancel', desc: 'Cancel pending delayed prompt' },
+  ],
+  '/schedule': [
+    { sub: 'status', desc: 'List durable agent-scheduled timers and crons' },
+    { sub: 'stop',   args: '[id]', desc: 'Cancel a specific or all durable schedules' },
+  ],
+  '/scheduler': [
+    { sub: 'status', desc: 'Show demand-scheduled continuation status' },
+    { sub: 'pause',  desc: 'Pause demand scheduler' },
+    { sub: 'resume', desc: 'Resume paused demand scheduler' },
+    { sub: 'wake',   desc: 'Trigger an immediate scheduler wake turn' },
+    { sub: 'stop',   desc: 'Stop demand scheduler' },
+  ],
+  '/hillclimb': [
+    { sub: 'status', desc: 'Show continuous hillclimb status' },
+    { sub: 'pause',  desc: 'Pause hillclimb loop' },
+    { sub: 'resume', desc: 'Resume paused hillclimb loop' },
+    { sub: 'wake',   desc: 'Trigger an immediate hillclimb step' },
+    { sub: 'edit',   args: '<objective>', desc: 'Update hillclimb objective', needsArg: true },
+    { sub: 'stop',   desc: 'Stop hillclimb loop' },
+  ],
+  '/monitor': [
+    { sub: 'status', desc: 'Show active monitor status' },
+    { sub: 'pause',  desc: 'Pause active monitor' },
+    { sub: 'resume', desc: 'Resume paused monitor' },
+    { sub: 'wake',   desc: 'Trigger an immediate monitor check' },
+    { sub: 'edit',   args: '<objective>', desc: 'Update monitor objective', needsArg: true },
+    { sub: 'stop',   desc: 'Stop active monitor' },
+  ],
+  '/event-owner': [
+    { sub: 'status', desc: 'Show event-owner plan card and status' },
+    { sub: 'pause',  desc: 'Pause event-owner' },
+    { sub: 'resume', desc: 'Resume event-owner' },
+    { sub: 'wake',   desc: 'Wake event-owner immediately' },
+    { sub: 'fire',   desc: 'Manually fire event-owner trigger' },
+    { sub: 'edit',   args: '<objective>', desc: 'Edit event-owner objective', needsArg: true },
+    { sub: 'stop',   desc: 'Stop event-owner' },
+  ],
+  '/task-owner': [
+    { sub: 'status', desc: 'Show task-owner plan card and status' },
+    { sub: 'pause',  desc: 'Pause task-owner' },
+    { sub: 'resume', desc: 'Resume task-owner' },
+    { sub: 'wake',   desc: 'Wake task-owner immediately' },
+    { sub: 'fire',   desc: 'Manually fire task-owner trigger' },
+    { sub: 'edit',   args: '<objective>', desc: 'Edit task-owner objective', needsArg: true },
+    { sub: 'stop',   desc: 'Stop task-owner' },
+  ],
+  '/event-planner': [
+    { sub: 'status', desc: 'Show event-planner triggers and status' },
+    { sub: 'pause',  desc: 'Pause event-planner' },
+    { sub: 'resume', desc: 'Resume event-planner' },
+    { sub: 'fire',   desc: 'Manually fire planned event' },
+    { sub: 'stop',   desc: 'Stop event-planner' },
+  ],
+  '/workflows': [
+    { sub: 'list',    desc: 'List saved workspace workflows' },
+    { sub: 'add',     args: '<name> <step1> => <step2>', desc: 'Add a prompt-sequence workflow', needsArg: true },
+    { sub: 'create',  args: '<name> <desc>', desc: 'Create a hook-set workflow', needsArg: true },
+    { sub: 'run',     args: '<name> [input]', desc: 'Run a workflow by name', needsArg: true },
+    { sub: 'show',    args: '<name>', desc: 'Inspect workflow steps or hooks', needsArg: true },
+    { sub: 'enable',  args: '<name>', desc: 'Enable a workflow', needsArg: true },
+    { sub: 'disable', args: '<name>', desc: 'Disable a workflow', needsArg: true },
+    { sub: 'remove',  args: '<name>', desc: 'Delete a workflow', needsArg: true },
+    { sub: 'help',    desc: 'Show /workflows usage help' },
+  ],
+  '/hooks': [
+    { sub: 'list',    desc: 'List configured workspace lifecycle hooks' },
+    { sub: 'add',     args: '<event> [flags] <action> <msg>', desc: 'Add a lifecycle hook rule', needsArg: true },
+    { sub: 'show',    args: '<id>', desc: 'Inspect a hook by ID', needsArg: true },
+    { sub: 'enable',  args: '<id>', desc: 'Enable a hook by ID', needsArg: true },
+    { sub: 'disable', args: '<id>', desc: 'Disable a hook by ID', needsArg: true },
+    { sub: 'remove',  args: '<id>', desc: 'Remove a hook by ID', needsArg: true },
+    { sub: 'test',    args: '<event>', desc: 'Dry-run hooks for an event', needsArg: true },
+    { sub: 'doctor',  desc: 'Check hook health and syntax' },
+    { sub: 'help',    desc: 'Show /hooks usage help' },
+  ],
+  '/retry': [
+    { sub: 'fresh', desc: 'Retry last prompt in a fresh session' },
+  ],
+  '/busy': [
+    { sub: 'steer',  desc: 'Enter while busy steers the active turn' },
+    { sub: 'queue',  desc: 'Enter while busy queues a follow-up message' },
+    { sub: 'toggle', desc: 'Flip between steer and queue' },
+    { sub: 'status', desc: 'Show current Enter-while-busy mode' },
+  ],
+  '/thinking': [
+    { sub: 'on',     desc: 'Show reasoning text in chat' },
+    { sub: 'off',    desc: 'Hide reasoning text in chat' },
+    { sub: 'toggle', desc: 'Toggle reasoning text visibility' },
+    { sub: 'status', desc: 'Show current reasoning display setting' },
+  ],
+  '/timeout': [
+    { sub: 'status', desc: 'Show current per-turn timeout for this lead' },
+    { sub: 'auto',   desc: 'Reset per-turn timeout to hub default' },
+    { sub: '0',      desc: 'Disable per-turn timeout (unlimited)' },
+    { sub: '120',    desc: 'Set per-turn timeout to 120 seconds (2m)' },
+    { sub: '300',    desc: 'Set per-turn timeout to 300 seconds (5m)' },
+    { sub: '1800',   desc: 'Set per-turn timeout to 1800 seconds (30m)' },
+  ],
+  '/agents.md': [
+    { sub: 'view',        desc: 'View workspace AGENTS.md' },
+    { sub: 'status',      desc: 'Check workspace AGENTS.md presence and hash' },
+    { sub: 'edit',        desc: 'Open workspace AGENTS.md editor' },
+    { sub: 'view home',   desc: 'View home-level AGENTS.md' },
+    { sub: 'status home', desc: 'Check home-level AGENTS.md status' },
+  ],
+  '/queue': [
+    { sub: 'edit',   args: '<n> <text>', desc: 'Edit queued message at position n (or press ↑)', needsArg: true },
+    { sub: 'remove', args: '<n>', desc: 'Remove queued message at position n', needsArg: true },
+    { sub: 'clear',  desc: 'Clear the composer lead’s message queue' },
+  ],
+  '/logins': [
+    { sub: 'probe',  desc: 'Probe saved TELogins accounts and quotas' },
+    { sub: 'enroll', desc: 'Enroll a new isolated TELogins CLI profile' },
+  ],
+  '/vault': [
+    { sub: 'add',     desc: 'Add a new credential to TEVault' },
+    { sub: 'replace', desc: 'Replace an existing TEVault credential' },
+    { sub: 'request', desc: 'Request a login or credential via TEVault' },
+    { sub: 'details', desc: 'Inspect saved TEVault metadata (no secrets printed)' },
+    { sub: 'search',  args: '<query>', desc: 'Search TEVault entries by label or site', needsArg: true },
+    { sub: 'cards',   desc: 'View saved payment cards metadata in TEVault' },
+    { sub: 'tokens',  desc: 'View saved API tokens metadata in TEVault' },
+    { sub: 'policy',  desc: 'Inspect TEVault workspace scoping policy' },
+  ],
+  '/settings': [
+    { sub: 'preview',          desc: 'Switch exec mode to Preview (zero quota burn)' },
+    { sub: 'live-cli',         desc: 'Switch exec mode to Live CLI (real agents)' },
+    { sub: 'act ask',          desc: 'Require approval before ACT edits/commands' },
+    { sub: 'act accept-edits', desc: 'Auto-accept file edits; prompt on risky commands' },
+    { sub: 'act full',         desc: 'Grant full ACT permission without prompts' },
+    { sub: 'timeout',          args: '<45m|3h|unlimited>', desc: 'Set hub default turn time limit', needsArg: true },
+    { sub: 'continue',         args: '<0|1|2|unlimited>', desc: 'Set automatic timeout continuations', needsArg: true },
+    { sub: 'fleet',            args: '<standard|fast|max-ship> <cap|f(x)>', desc: 'Set Fleet tier worker cap', needsArg: true },
+  ],
+  '/pricing': [
+    { sub: '--refresh', desc: 'Fetch fresh Colab CU/h pricing now' },
+  ],
+  '/rentals': [
+    { sub: 'all',             desc: 'Show all GPU rental offers (Nebius + Vast)' },
+    { sub: 'nebius',          desc: 'Open Nebius GPU rentals' },
+    { sub: 'vast',            desc: 'Open Vast.ai Secure Cloud GPU rentals' },
+    { sub: 'nebius spot',     desc: 'Filter Nebius spot GPU offers' },
+    { sub: 'nebius on-demand',desc: 'Filter Nebius on-demand GPU offers' },
+    { sub: 'vast spot',       desc: 'Filter Vast.ai spot GPU offers' },
+    { sub: 'vast on-demand',  desc: 'Filter Vast.ai on-demand GPU offers' },
+  ],
+  '/nebius': [
+    { sub: 'spot',      desc: 'Show Nebius spot GPU offers' },
+    { sub: 'on-demand', desc: 'Show Nebius on-demand GPU offers' },
+    { sub: 'refresh',   desc: 'Refresh live Nebius GPU catalog' },
+  ],
+  '/vast': [
+    { sub: 'spot',      desc: 'Show Vast.ai spot GPU offers' },
+    { sub: 'on-demand', desc: 'Show Vast.ai on-demand GPU offers' },
+    { sub: 'refresh',   desc: 'Refresh live Vast.ai GPU catalog' },
+  ],
+  '/toolsengine': [
+    { sub: 'status',      desc: 'Show active and default ToolsEngine toolset' },
+    { sub: 'list',        desc: 'List all available ToolsEngine toolsets' },
+    { sub: 'default',     desc: 'Switch this lead to the default toolset' },
+    { sub: 'set-default', args: '<name>', desc: 'Set and apply default custom toolset', needsArg: true },
+  ],
+  '/screen-control': [
+    { sub: 'status',         desc: 'Show screen-control access state' },
+    { sub: 'grant',          desc: 'Grant screen-control for this session' },
+    { sub: 'grant session',  desc: 'Grant screen-control for this session only' },
+    { sub: 'grant remember', desc: 'Grant and remember screen-control across sessions' },
+    { sub: 'revoke',         desc: 'Revoke screen-control for this session' },
+    { sub: 'revoke session', desc: 'Revoke screen-control for this session' },
+    { sub: 'revoke all',     desc: 'Revoke screen-control for all sessions' },
+    { sub: 'stop',           desc: 'Emergency stop and revoke all screen-control' },
+  ],
+  '/voice': [
+    { sub: 'status',        desc: 'Show local CPU voice STT/TTS status' },
+    { sub: 'live',          desc: 'Start live hands-free duplex voice mode' },
+    { sub: 'duplex',        desc: 'Start duplex voice mode (Whisper STT + local TTS)' },
+    { sub: 'dictate',       desc: 'Start dictation-only mode (STT without TTS)' },
+    { sub: 'off',           desc: 'Stop voice listening and TTS' },
+    { sub: 'mute',          desc: 'Mute/unmute voice microphone' },
+    { sub: 'tts on',        desc: 'Enable spoken assistant replies' },
+    { sub: 'tts off',       desc: 'Disable spoken assistant replies' },
+    { sub: 'engine piper',  desc: 'Use Piper local CPU TTS engine' },
+    { sub: 'engine kokoro', desc: 'Use Kokoro local CPU TTS engine' },
+    { sub: 'setup',         desc: 'Download/setup local voice models' },
+    { sub: 'voice',         args: '<name>', desc: 'Select TTS voice name', needsArg: true },
+    { sub: 'speed',         args: '<rate>', desc: 'Set TTS playback speed', needsArg: true },
+    { sub: 'model',         args: '<name>', desc: 'Select Whisper STT model', needsArg: true },
+  ],
+  '/limit': [
+    { sub: 'auto', desc: 'Use automatic reply token budget' },
+    { sub: '8K',   desc: 'Cap reply tokens per call at 8K' },
+    { sub: '16K',  desc: 'Cap reply tokens per call at 16K' },
+    { sub: '32K',  desc: 'Cap reply tokens per call at 32K' },
+    { sub: '64K',  desc: 'Cap reply tokens per call at 64K' },
+  ],
+  '/colab-account': [
+    { sub: 'status', desc: 'List configured cloud GPU accounts and free slots' },
+    { sub: 'auto',   desc: 'Let Agent Launcher pick the best free GPU account' },
+    { sub: 'free',   args: '<key> [session]', desc: 'Release a busy GPU slot on an account', needsArg: true },
+  ],
+  '/end': [
+    { sub: '--yes',          desc: 'End lead session immediately without confirmation' },
+    { sub: '--force',        desc: 'Force-stop shared Colab slot when ending lead' },
+    { sub: '--keep-sandbox', desc: 'End lead while keeping its OpenShell container alive' },
+  ],
+  '/compute-servers': [
+    { sub: 'status', desc: 'Show configured compute servers and status' },
+    { sub: 'on',     args: '<id>', desc: 'Start a compute server by ID', needsArg: true },
+    { sub: 'off',    args: '<id>', desc: 'Stop a compute server by ID', needsArg: true },
+    { sub: 'sync',   args: '<id>', desc: 'Sync workspace to a compute server', needsArg: true },
+    { sub: 'attach', args: '<id>', desc: 'Attach compute server to active workspace', needsArg: true },
+    { sub: 'detach', args: '<id>', desc: 'Detach compute server from active workspace', needsArg: true },
+    { sub: 'vm',     args: '<id>', desc: 'Launch VM agent on a compute server', needsArg: true },
+  ],
+  '/mirror-repo': [
+    { sub: 'status',  desc: 'Show private GitHub Mirror Repo status' },
+    { sub: 'verify',  desc: 'Verify TEVault token and private repo scope' },
+    { sub: 'sync',    desc: 'Sync private mirror repo locally now' },
+    { sub: 'push',    desc: 'Push local commits to private mirror repo' },
+    { sub: 'disable', desc: 'Disable mirror repo sync for this workspace' },
+  ],
+  '/mirror': [
+    { sub: 'status',  desc: 'Show private GitHub Mirror Repo status' },
+    { sub: 'verify',  desc: 'Verify TEVault token and private repo scope' },
+    { sub: 'sync',    desc: 'Sync private mirror repo locally now' },
+    { sub: 'push',    desc: 'Push local commits to private mirror repo' },
+    { sub: 'disable', desc: 'Disable mirror repo sync for this workspace' },
+  ],
+  '/passkey': [
+    { sub: 'on',              desc: 'Enable hardware passkey sharing on hub' },
+    { sub: 'off',             desc: 'Disable hardware passkey sharing on hub' },
+    { sub: 'mode computers',  desc: 'Scope passkey sharing by individual computer' },
+    { sub: 'mode workspaces', desc: 'Scope passkey sharing by workspace' },
+    { sub: 'share',           desc: 'Toggle passkey sharing for this computer' },
+    { sub: 'source',          args: '<computer>', desc: 'Set YubiKey/passkey source computer', needsArg: true },
+    { sub: 'target',          args: '<computer>', desc: 'Toggle target computer passkey access', needsArg: true },
+    { sub: 'workspace',       args: '<ws>', desc: 'Toggle workspace passkey policy', needsArg: true },
+  ],
+  '/copy': [
+    { sub: 'code', desc: 'Copy last code block from chat to clipboard' },
+    { sub: 'all',  desc: 'Copy entire active chat transcript to clipboard' },
+  ],
+  '/needs': [
+    { sub: 'bell on',  desc: 'Enable terminal bell when work needs you' },
+    { sub: 'bell off', desc: 'Disable terminal bell for needs-you alerts' },
+  ],
+  '/tx': [
+    { sub: 'off',      desc: 'Disable t(x) activation layer' },
+    { sub: 'saver',    desc: 'Aggressive quota-saving t(x) preset' },
+    { sub: 'auto',     desc: 'Balanced automatic t(x) preset' },
+    { sub: 'frontier', desc: 'Frontier-priority t(x) preset' },
+  ],
+  '/doctor': [
+    { sub: 'wake',     desc: 'Wake Autonomous System Doctor now' },
+    { sub: 'diagnose', desc: 'Run immediate system health diagnostic' },
+    { sub: 'clear',    desc: 'Clear Doctor cooldowns and alert counts' },
+    { sub: 'model',    desc: 'Open Doctor model/routing picker' },
+    { sub: 'add',      desc: 'Add a custom autonomous Doctor check' },
+    { sub: 'remove',   args: '<id>', desc: 'Remove a custom Doctor check by ID', needsArg: true },
+  ],
+  '/fork': [
+    { sub: '--side', desc: 'Fork conversation directly into Side Chat' },
+  ],
+  '/pin': [
+    { sub: 'off', desc: 'Unpin current Side Chat lead' },
+  ],
+  '/worker': [
+    { sub: '--provider claude',      args: '<task>', desc: 'Dispatch worker using Claude Code', needsArg: true },
+    { sub: '--provider codex',       args: '<task>', desc: 'Dispatch worker using Codex CLI', needsArg: true },
+    { sub: '--provider antigravity', args: '<task>', desc: 'Dispatch worker using Antigravity (Gemini)', needsArg: true },
+    { sub: '--provider grok',        args: '<task>', desc: 'Dispatch worker using Grok CLI', needsArg: true },
+  ],
+  // Unlisted legacy sandbox aliases (hidden when typing '/', shown only when explicitly typed)
+  '/isolation': [
+    { sub: 'status',              desc: 'Show workspace isolation summary' },
+    { sub: 'knowledge=shared',    desc: 'Use shared host Knowledge store' },
+    { sub: 'knowledge=separate',  desc: 'Use separate per-workspace Knowledge store' },
+    { sub: 'vault=shared',        desc: 'Use shared host TEVault' },
+    { sub: 'vault=separate',      desc: 'Use separate per-workspace TEVault' },
+    { sub: 'logins=all',          desc: 'Allow all saved TELogins seats' },
+    { sub: 'logins=selected',     desc: 'Restrict TELogins to workspace allowlist' },
+    { sub: 'encryption=folder',   desc: 'Use Folder Standard Sandbox (reversible)' },
+    { sub: 'encryption=vm',       desc: 'Use VM mode (KVM + LUKS2, irreversible)' },
+  ],
+  '/open-shell': [
+    { sub: 'status', desc: 'Check OpenShell container status on this lead' },
+    { sub: 'off',    desc: 'Exit OpenShell container back to host' },
+    { sub: 'delete', desc: 'Exit and delete this lead’s OpenShell container' },
+    { sub: 'run',    args: '<cmd>', desc: 'Run a shell command inside the container', needsArg: true },
+  ],
+};
+
+const UNLISTED_SLASH_BASES = {
+  '/isolation': { args: '[status|k=v...]', desc: 'Legacy alias for /sandbox share (opens Sandbox screen)' },
+  '/open-shell': { args: '[status|run|off|delete]', desc: 'Legacy alias for /sandbox container (this lead only)' },
+  '/live': { args: '[preview|live-cli]', desc: 'Alias for /mode (toggle Preview ⇄ Live CLI)' },
+  '/mirror': { args: '[status|verify|sync|push|disable]', desc: 'Alias for /mirror-repo' },
+  '/workspaces': { args: '[add ...]', desc: 'Alias for /workspace' },
+};
+const unlistedSlashBase = (key) => (UNLISTED_SLASH_BASES[key] ? { cmd: key, ...UNLISTED_SLASH_BASES[key] } : null);
 const NATIVE_CLI_PROVIDER_TAGS = { antigravity: 'AGY', claude: 'CLD', codex: 'CDX', grok: 'GRK' };
 const NATIVE_CLI_PROVIDER_NAMES = { antigravity: 'Antigravity', claude: 'Claude Code', codex: 'Codex', grok: 'Grok' };
 
@@ -5035,7 +5504,7 @@ function helpRows(query = '') {
     ]],
     ['ENGINE & QUOTA SAVER', [
       ['Alt+E', 'Preview ⇄ Live CLI'],
-      ['Alt+O', 'Quota Saver, Fleet cap (f) & TECI API'],
+      ['Alt+O', 'Local GPU Fleet Offload, Quota Saver & Fleet cap (f)'],
       ['Alt+S', 'TECI scheduler concurrency cap (n)'],
       ['Alt+T', 't(x) Quota Saver preset'],
       ['Alt+R', 't(x) risk context'],
@@ -7206,13 +7675,74 @@ function teciApiOn(st = ui.server) {
   return Boolean(optedIn) && !['frontier-only', 'local-only', 'teci-local'].includes(st?.offloadPolicy?.mode);
 }
 
+function localGpuOffloadOn(st = ui.server) {
+  const pol = st?.offloadPolicy;
+  if (!pol || typeof pol !== 'object') return false;
+  if (pol.mode === 'frontier-only') return false;
+  if (typeof pol.localGpuOffload === 'boolean') return pol.localGpuOffload;
+  if (typeof pol.localGpu?.enabled === 'boolean') return pol.localGpu.enabled;
+  return pol.mode === 'local-gpu' || pol.mode === 'auto';
+}
+
 function offloadModalIdx() {
-  return teciApiOn() ? 0 : 1;
+  return 0;
+}
+
+async function setLocalGpuOffload(id) {
+  const on = id === 'on' || id === true;
+  const seq = ++optimisticPatchSeq;
+  const prevServer = ui.server ? { ...ui.server, offloadPolicy: ui.server.offloadPolicy ? { ...ui.server.offloadPolicy } : undefined } : null;
+  const applyLocalOffload = (srv) => {
+    const curPol = srv.offloadPolicy || {};
+    const nextMode = on ? (curPol.mode === 'frontier-only' ? 'local-gpu' : (curPol.mode || 'local-gpu')) : (curPol.mode === 'local-gpu' || !teciApiOn(srv) ? 'frontier-only' : curPol.mode);
+    srv.offloadPolicy = {
+      ...curPol,
+      mode: nextMode,
+      localGpuOffload: on,
+      localGpu: curPol.localGpu ? { ...curPol.localGpu, enabled: on } : { enabled: on, openSlots: 0, totalSlots: 0, reserveSlots: 0, liveGpus: [] },
+    };
+  };
+  pendingServerPatches.set('offload.localGpu', { apply: applyLocalOffload, seq, minSeq: Infinity, expiresAt: Date.now() + 15000 });
+  if (ui.server) {
+    ui.server = { ...ui.server };
+    applyLocalOffload(ui.server);
+    mainViewMemo.key = '';
+    scheduleRender();
+  }
+  try {
+    const res = await apiCall('/api/offload', 'POST', { enabled: on });
+    const minSeq = Number(res?.minSnapshotSequence ?? res?.state?.snapshotVersion?.sequence);
+    settlePendingServerPatch('offload.localGpu', seq, Number.isFinite(minSeq) ? minSeq : NaN);
+    const info = res?.offload || {};
+    const slotNote = Number(info.totalSlots) > 0
+      ? `${info.openSlots ?? 0}/${info.totalSlots} open local GPU slot${info.totalSlots === 1 ? '' : 's'}`
+      : 'no local GPU live yet (stays on Frontier until open)';
+    setToast(
+      on
+        ? `Local GPU Fleet Offload ON · ${slotNote}`
+        : 'Local GPU Fleet Offload OFF · frontier Fleet turns stay on Frontier CLIs',
+      on ? 'mint' : 'amber',
+      2800,
+    );
+    scheduleRender();
+  } catch (e) {
+    if (pendingServerPatches.get('offload.localGpu')?.seq === seq) pendingServerPatches.delete('offload.localGpu');
+    if (prevServer) ui.server = prevServer;
+    mainViewMemo.key = '';
+    setToast(e.message, 'rose');
+    scheduleRender();
+  }
+}
+
+function toggleLocalGpuOffload() {
+  return setLocalGpuOffload(localGpuOffloadOn() ? 'off' : 'on');
 }
 
 // TECI API ON lets t(x) route checkable tasks to free hosted TECI ('auto'); OFF keeps every worker on the CLIs.
 async function setOffloadMode(id) {
   const on = id === 'on';
+  const keepLocalGpu = !on && localGpuOffloadOn();
+  const nextOffloadMode = on ? 'auto' : (keepLocalGpu ? 'local-gpu' : 'frontier-only');
   const seq = ++optimisticPatchSeq;
   const prevServer = ui.server ? { ...ui.server, offloadPolicy: ui.server.offloadPolicy ? { ...ui.server.offloadPolicy } : undefined } : null;
   const applyOffload = (srv) => {
@@ -7220,7 +7750,7 @@ async function setOffloadMode(id) {
     srv.teciApiEnabled = on;
     srv.teciApiActive = on;
     srv.teciNodes = on ? savedTeciNodesPref(srv) : 0;
-    srv.offloadPolicy = { ...(srv.offloadPolicy || {}), mode: on ? 'auto' : 'frontier-only', teciApiEnabled: on };
+    srv.offloadPolicy = { ...(srv.offloadPolicy || {}), mode: nextOffloadMode, teciApiEnabled: on };
   };
   pendingServerPatches.set('offload', { apply: applyOffload, seq, minSeq: Infinity, expiresAt: Date.now() + 15000 });
   if (ui.server) {
@@ -7230,7 +7760,7 @@ async function setOffloadMode(id) {
     scheduleRender();
   }
   try {
-    const res = await apiCall('/api/settings', 'POST', { offloadMode: on ? 'auto' : 'frontier-only', teciApiEnabled: on });
+    const res = await apiCall('/api/settings', 'POST', { offloadMode: nextOffloadMode, teciApiEnabled: on });
     const minSeq = Number(res?.minSnapshotSequence ?? res?.state?.snapshotVersion?.sequence);
     settlePendingServerPatch('offload', seq, Number.isFinite(minSeq) ? minSeq : NaN);
     const tl = getTeloginsModel();
@@ -13374,7 +13904,7 @@ async function restoreReloadSession() {
 let heldSlashNearMiss = null;
 function holdSlashNearMiss(text) {
   if (heldSlashNearMiss === text) { heldSlashNearMiss = null; return false; }
-  const meant = slashNearMiss(text, [...SLASH_COMMANDS.map((c) => c.cmd), '/new', '/interrupt', '/delete', '/telogins', '/parallelism', '/workspaces', '/offload', '/fleet', '/setup']);
+  const meant = slashNearMiss(text, [...SLASH_COMMANDS.map((c) => c.cmd), '/new', '/interrupt', '/delete', '/telogins', '/parallelism', '/workspaces', '/offload', '/auto-rotate-local-frontier', '/fleet', '/setup']);
   if (!meant) { heldSlashNearMiss = null; return false; }
   heldSlashNearMiss = text;
   const shown = meant.length > 44 ? `${meant.slice(0, 43)}…` : meant;
@@ -13964,7 +14494,7 @@ async function handleSlashCommand(raw) {
     return sendPrompt(passText, ui.enterBusyMode === 'queue' ? 'queue' : 'steer', { nativeSlash: true });
   }
   const isOwnedCommand = SLASH_COMMANDS.some((c) => c.cmd.toLowerCase() === cmd.toLowerCase())
-    || ['/new', '/interrupt', '/delete', '/telogins', '/parallelism', '/rail', '/workspaces', '/live', '/offload', '/fleet', '/setup', '/start', '/sheduler', '/hillcimb', '/cot', '/agentsmd', '/gpu-rentals', '/toolsenege', '/toolengine', '/join-teharness', '/detach-teharness', '/dock-teharness', '/pop-out', '/popout', '/pop-in', '/popin', '/tesolo', '/changes', '/changelogs', '/changelog', '/diffs'].includes(cmd.toLowerCase());
+    || ['/new', '/interrupt', '/delete', '/telogins', '/parallelism', '/rail', '/workspaces', '/live', '/offload', '/auto-rotate-local-frontier', '/fleet', '/setup', '/start', '/sheduler', '/hillcimb', '/cot', '/agentsmd', '/gpu-rentals', '/toolsenege', '/toolengine', '/join-teharness', '/detach-teharness', '/dock-teharness', '/pop-out', '/popout', '/pop-in', '/popin', '/tesolo', '/isolation', '/open-shell', '/openshell', '/changes', '/changelogs', '/changelog', '/diffs'].includes(cmd.toLowerCase());
   if (!isOwnedCommand) {
     const lead = targetLeadForComposer();
     if (lead && NATIVE_CLI_PROVIDER_TAGS[lead.provider]) {
@@ -14325,8 +14855,48 @@ async function handleSlashCommand(raw) {
     }
   } else if (cmd === '/offload') {
     const want = (rest[0] || '').toLowerCase();
-    if (want === 'on' || want === 'off') await setOffloadMode(want);
-    else await toggleTeciApi();
+    if (want === 'on' || want === 'off') {
+      await setLocalGpuOffload(want);
+    } else if (want === 'status') {
+      try {
+        const info = await apiCall('/api/offload/status', 'GET');
+        const slotTxt = Number(info?.totalSlots) > 0
+          ? `${info.openSlots ?? 0}/${info.totalSlots} open local GPU slots (reserve ${info.reserveSlots ?? 0})`
+          : 'no live local GPU detected';
+        const offCnt = Number(info?.metrics?.localGpuOffloadedTurns || 0);
+        setToast(`Offload ${info?.enabled ? 'ON' : 'OFF'} · ${slotTxt} · ${offCnt} offloaded`, info?.enabled ? 'mint' : 'amber', 3400);
+      } catch (e) {
+        setToast(`Offload status failed: ${e.message}`, 'rose');
+      }
+    } else if (want === 'reserve') {
+      const rawN = Number.parseInt(rest[1] || '', 10);
+      if (!Number.isInteger(rawN) || rawN < 0) {
+        setToast('Usage: /offload reserve <0..256>', 'amber', 2800);
+      } else {
+        try {
+          const res = await apiCall('/api/offload', 'POST', { reserveSlots: rawN });
+          const info = res?.offload || {};
+          setToast(`Offload reserve → ${rawN} slot${rawN === 1 ? '' : 's'} (${info.openSlots ?? 0}/${info.totalSlots ?? 0} open for offload)`, 'cyan', 2800);
+        } catch (e) {
+          setToast(e.message, 'rose');
+        }
+      }
+    } else {
+      await toggleLocalGpuOffload();
+    }
+  } else if (cmd === '/auto-rotate-local-frontier') {
+    const lead = targetLeadForComposer() || activeLead();
+    if (!lead) {
+      setToast('No active lead for /auto-rotate-local-frontier', 'amber', 2600);
+    } else {
+      try {
+        const res = await apiCall(`/api/leads/${lead.id}/auto-rotate-local-frontier`, 'POST', { text: arg || 'status' });
+        setToast(res?.message || 'Updated auto-rotate local→frontier', res?.action === 'disable' ? 'amber' : 'mint', 3400);
+        scheduleRender();
+      } catch (e) {
+        setToast(e.message || 'Auto-rotate failed', 'rose', 3400);
+      }
+    }
   } else if (cmd === '/computers') {
     if (!arg) {
       await openComputersModal();
@@ -16687,8 +17257,8 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     getCustomProviders().map(provider => [provider.id, provider.label, provider.kind]),
   ]);
   const hasWaitingMessage = msgs.some(msg => msg.turnStatus === 'waiting-for-reset');
-  const goalLoopKey = (lead.goal || lead.loop || lead.delay || lead.agentSchedules?.length || lead.scheduler || lead.hillclimb || lead.ownerPlan || lead.teOrchPool)
-    ? JSON.stringify([lead.goal || null, lead.loop || null, lead.delay || null, lead.agentSchedules || null, lead.scheduler || null, lead.hillclimb || null, lead.ownerPlan || null, lead.teOrchPool || null])
+  const goalLoopKey = (lead.goal || lead.loop || lead.delay || lead.agentSchedules?.length || lead.scheduler || lead.hillclimb || lead.ownerPlan || lead.teOrchPool || lead.autoRotateLocalFrontier)
+    ? JSON.stringify([lead.goal || null, lead.loop || null, lead.delay || null, lead.agentSchedules || null, lead.scheduler || null, lead.hillclimb || null, lead.ownerPlan || null, lead.teOrchPool || null, lead.autoRotateLocalFrontier || null])
     : '';
   const buildMemoKey = () => [
     W, H, startRow, colOffset, lead.id, lead.name, lead.provider, lead.customProviderId || '', lead.computerId || '', lead.model, lead.modelLabel,
@@ -16824,6 +17394,20 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     const oTags = [`${teOrchPool.activeCount} leads`];
     if (teOrchPool.busyCount > 0) oTags.push(`${teOrchPool.busyCount} busy`);
     fixedTop.push(progressBanner(W, '◈ TE ORCH POOL', teOrchPool.busyCount > 0 ? SIG.work : C.white, names || 'ready', oTags));
+  }
+  const activeAutoRotate = lead.autoRotateLocalFrontier && (lead.autoRotateLocalFrontier.enabled || lead.autoRotateLocalFrontier.activeFrontierTurn)
+    ? lead.autoRotateLocalFrontier
+    : null;
+  if (activeAutoRotate) {
+    const inFrontier = Boolean(activeAutoRotate.activeFrontierTurn);
+    const everyT = Number(activeAutoRotate.everyTurns) || 1;
+    const nextIn = Math.max(1, everyT - (Number(activeAutoRotate.turnsSinceRotation) || 0));
+    const homeLbl = activeAutoRotate.homeRoute?.modelLabel || activeAutoRotate.homeRoute?.model || 'local';
+    const arTitle = inFrontier ? '⇄ AUTO-ROTATE FRONTIER TURN' : `⇄ AUTO-ROTATE #${everyT}`;
+    const arDetail = inFrontier
+      ? `1-time Frontier turn (${activeAutoRotate.activeFrontierTurn.frontierModel || lead.model}) → restores ${homeLbl}`
+      : `Local ${homeLbl} → 1-time Frontier every ${everyT}t (next in ${nextIn}t · ${activeAutoRotate.totalRotations || 0} done)`;
+    fixedTop.push(progressBanner(W, arTitle, inFrontier ? SIG.work : C.white, arDetail, [`#${everyT}`, '/auto-rotate-local-frontier off']));
   }
   const activeGoalBanner = lead.goal && ['active', 'paused', 'blocked'].includes(lead.goal.status) ? lead.goal : null;
   if (activeGoalBanner) {
@@ -18661,20 +19245,26 @@ function renderOffloadView(W, H, startRow, colOffset) {
   const remForEng = H - rows.length;
   const polRowY = startRow + rows.length + 3;
   let px = colOffset + 5 + 9;
+  const lgSnap = pol.localGpu || {};
+  const lgOffloadOn = localGpuOffloadOn(st);
+  const lgTotalSlots = Number(lgSnap.totalSlots) || 0;
+  const lgOpenSlots = Number(lgSnap.openSlots) || 0;
   const modePillParts = (preview ? [] : OFFLOAD_MODES).map((om) => {
-    const act = (om.id === 'on') === teciApiOn(st);
-    const lbl = om.id === 'on' ? 'TECI ON' : 'TECI OFF';
+    const act = (om.id === 'on') === lgOffloadOn;
+    const lbl = om.id === 'on' ? 'OFFLOAD ON' : 'OFFLOAD OFF';
     const plain = act ? ` ● ${lbl} ` : ` ${lbl} `;
     const pw = cellLen(plain);
     if (remForEng >= 5 && px + pw - 1 <= cardMaxX) {
-      localHits.push({ row: polRowY, x1: px, x2: px + pw - 1, action: () => setOffloadMode(om.id), label: `OffloadMode:${om.id}` });
+      localHits.push({ row: polRowY, x1: px, x2: px + pw - 1, action: () => setLocalGpuOffload(om.id), label: `OffloadMode:${om.id}` });
     }
     px += pw + polGap;
     return act ? `${SIG.pickBg}${C.white}${BOLD}${plain}${RST}` : `${C.bgPillLo}${RD.muted}${plain}${RST}`;
   });
   const modePills = modePillParts.join(' '.repeat(polGap));
-  const apiTag = !preview && eng.localGpuLive
-    ? `${PROV_BG.local}${PROV_COLOR.local}${BOLD} ● Local GPU ${RST}`
+  const apiTag = !preview && lgTotalSlots > 0
+    ? (lgOpenSlots > 0
+        ? `${PROV_BG.local}${PROV_COLOR.local}${BOLD} ● Local GPU ${lgOpenSlots}/${lgTotalSlots} open ${RST}`
+        : `${SIG.needTint}${SIG.need}${BOLD} ○ Local GPU 0/${lgTotalSlots} open ${RST}`)
     : (eng.tone === 'amber'
         ? `${/Offline/.test(eng.shortLabel) ? `${SIG.failBg}${SIG.fail}` : `${SIG.needTint}${SIG.need}`}${BOLD} ○ ${eng.shortLabel} ${RST}`
         : `${C.bgLit}${C.white} ${eng.tone === 'sub' ? '◎' : '●'} ${eng.modeLabel} ${RST}`);
@@ -18702,8 +19292,18 @@ function renderOffloadView(W, H, startRow, colOffset) {
     const teciNPart = teciApiOn(st)
       ? ` · ${C.white}${BOLD}${effTeciN}n max${RST}${C.bgCard}${activeTeciN > 0 ? ` (${activeTeciN} busy)` : ''}`
       : ` · ${RD.muted}0n (API off · saved ${savedTeciN}n)${RST}${C.bgCard}`;
-    const routeNameLong = preview ? 'Local Preview (simulation)' : (hostedWorkerEnabled(st) ? `Hosted TECI API (${urlShort})` : 'Direct CLIs');
-    const routeNameShort = preview ? 'Local Preview' : (hostedWorkerEnabled(st) ? 'Hosted TECI API' : 'Direct CLIs');
+    const lgModel0 = lgSnap.liveGpus?.[0]?.model || '';
+    const lgOffTurns = Number(m.localGpuOffloadedTurns || 0);
+    const liveRouteLong = lgOffloadOn
+      ? (lgTotalSlots > 0
+          ? `Frontier Fleet → Local GPU (${lgOpenSlots}/${lgTotalSlots} open${lgModel0 ? ` · ${truncPlain(lgModel0, 20)}` : ''}${lgOffTurns > 0 ? ` · ${lgOffTurns} offloaded` : ''})`
+          : 'Frontier Fleet → Local GPU (0 live · Frontier fallback)')
+      : (hostedWorkerEnabled(st) ? `Hosted TECI API (${urlShort})` : 'Direct CLIs (Offload OFF)');
+    const liveRouteShort = lgOffloadOn
+      ? (lgTotalSlots > 0 ? `Local GPU (${lgOpenSlots}/${lgTotalSlots} open)` : 'Local GPU Offload')
+      : (hostedWorkerEnabled(st) ? 'Hosted TECI API' : 'Direct CLIs');
+    const routeNameLong = preview ? 'Local Preview (simulation)' : liveRouteLong;
+    const routeNameShort = preview ? 'Local Preview' : liveRouteShort;
     const routeName = cellLen(routeNameLong) <= cardInnerW - 9 ? routeNameLong : routeNameShort;
     const teciNShort = teciApiOn(st)
       ? ` · ${C.white}${BOLD}${effTeciN}n max${RST}${C.bgCard}`
@@ -21244,7 +21844,8 @@ function getPaletteItems() {
     { label: `Toggle Mouse-Select Mode (${ui.mouseSelectMode ? 'ON — Drag Select' : 'OFF — Clicks'}) (/select · F2)`, action: () => { ui.modal = null; toggleMouseSelectMode(); } },
     { label: `Cycle TECI scheduler cap (${displayedTeciSize(targetLeadForComposer())}n) (Alt+S)`, action: () => { ui.modal = null; stepTeciSize(1, true); } },
     { label: `Cycle Quota Saver Fleet cap (${formatFleetCapPill(currentHubFleetCap())}) (Offload)`, action: () => { ui.modal = null; void stepOffloadFleetCap(1); } },
-    { label: `Turn TECI API ${teciApiOn() ? 'OFF' : 'ON'} (/offload · Alt+O)`, action: () => { ui.modal = null; toggleTeciApi(); } },
+    { label: `Turn Local GPU Fleet Offload ${localGpuOffloadOn() ? 'OFF' : 'ON'} (/offload · Alt+O)`, action: () => { ui.modal = null; toggleLocalGpuOffload(); } },
+    { label: `Turn TECI API ${teciApiOn() ? 'OFF' : 'ON'} (/teci · Alt+A)`, action: () => { ui.modal = null; toggleTeciApi(); } },
     { label: 'Open Changes — All Leads, Changelogs & Diffs (/changes · Alt+3)', action: () => { ui.modal = null; openChangesView(null); } },
     { label: 'Open TEHarness Hero (/hero · Alt+H)', action: () => { ui.modal = null; ui.view = 'hero'; } },
     { label: 'Inspect / Wake Autonomous System Doctor (/doctor · Alt+5)', action: () => { ui.modal = null; ui.view = 'system'; } },
@@ -22509,6 +23110,11 @@ function overlayModal(frameRows, W, H) {
     }
     setKeys([...(entries.length > 1 ? [['↑↓', 'browse'], ['PgUp/PgDn', 'page'], ['Home/End', 'first/last']] : []), ['/board <msg>', 'post'], ['Enter/Esc', 'close']]);
   } else if (ui.modal === 'offload') {
+    const lgOnNow = localGpuOffloadOn();
+    const lgInfo = ui.server?.offloadPolicy?.localGpu || {};
+    const lgSlotSummary = Number(lgInfo.totalSlots) > 0
+      ? `${lgInfo.openSlots ?? 0}/${lgInfo.totalSlots} open`
+      : 'no live GPU';
     const teciOnNow = teciApiOn();
     const curPreset = ui.server?.activationLayer?.preset || 'auto';
     const presetLabel = TX_PRESETS.find((p) => p.id === curPreset)?.label || curPreset;
@@ -22517,9 +23123,11 @@ function overlayModal(frameRows, W, H) {
     const savedN = savedTeciNodesPref();
     const offloadRows = [
       {
-        label: `TECI API: ${teciOnNow ? 'ON (Free)' : 'OFF'}`,
-        desc: teciOnNow ? 'Free hosted TECI takes checkable tasks; per-request depth uses Effort (low/med/high)' : 'Every worker runs on your CLI subscriptions (0n TECI scheduler cap)',
-        act: () => void setOffloadMode(teciOnNow ? 'off' : 'on'),
+        label: `Frontier Fleet → Local GPU Offload: ${lgOnNow ? 'ON' : 'OFF'} (${lgSlotSummary})`,
+        desc: lgOnNow
+          ? 'Offloads frontier Fleet turns to open local GPU slots; fails open to Frontier when full (/offload)'
+          : 'All frontier Fleet turns stay on Frontier CLIs (/offload on to use open local GPU slots)',
+        act: () => void setLocalGpuOffload(lgOnNow ? 'off' : 'on'),
       },
       {
         label: `Quota Saver Mode: ${presetLabel}`,
@@ -24523,7 +25131,7 @@ function handleKey(str, key = {}) {
       const selRow = ((ui.modalIdx % OFFLOAD_ROWS) + OFFLOAD_ROWS) % OFFLOAD_ROWS;
       const nav = menuNavIndex(name, selRow, OFFLOAD_ROWS);
       const applyRow = (dir) => {
-        if (selRow === 0) void setOffloadMode(teciApiOn() ? 'off' : 'on');
+        if (selRow === 0) void setLocalGpuOffload(localGpuOffloadOn() ? 'off' : 'on');
         else if (selRow === 1) {
           const ids = TX_PRESETS.map((p) => p.id);
           const cur = ui.server?.activationLayer?.preset || 'auto';

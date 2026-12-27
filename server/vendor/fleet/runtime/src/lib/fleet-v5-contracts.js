@@ -2760,20 +2760,44 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     } else {
     const initialControl = await control.request({ action: 'read', view: 'compact' });
     currentControlRevision(initialControl, contract.expectedControlRevision, 'submission');
-    const resolved = await capabilities.candidates({ contract: normalizedContract, observationSource: structuredClone(effectiveContract), automaticModelSelection: isAutomatic, effortWidth });
+    const allowOffloadFrontierFallback = String(effectiveContract.policy?.offloadFallback || contract.policy?.offloadFallback || '').trim().toLowerCase() === 'frontier';
+    const cleanPolicyInput = effectiveContract.policy && Object.hasOwn(effectiveContract.policy, 'offloadFallback')
+      ? (() => { const { offloadFallback: _of, ...rest } = effectiveContract.policy; return rest; })()
+      : (effectiveContract.policy || {});
+    let resolved = await capabilities.candidates({ contract: normalizedContract, observationSource: structuredClone(effectiveContract), automaticModelSelection: isAutomatic, effortWidth });
     if (!resolved || !Array.isArray(resolved.candidates) || !Array.isArray(resolved.observations))
       error('FLEET_V5_CAPABILITY_RESOLUTION_UNKNOWN', 'The current capability resolver did not provide candidates and observations.');
-    const policy = assertBaseline(resolved, effectiveContract.policy || {});
+    const hasEligible = (r) => Array.isArray(r?.candidates) && r.candidates.some((c) => (r.eligible ? r.eligible(c) === true : true));
+    let usedOffloadFrontierFallback = false;
+    if (allowOffloadFrontierFallback && String(normalizedContract.modelPolicy || '').trim().toLowerCase() === 'local' && !hasEligible(resolved)) {
+      const fallbackContract = { ...normalizedContract };
+      delete fallbackContract.modelPolicy;
+      delete fallbackContract.provider;
+      delete fallbackContract.model;
+      const fallbackObs = { ...structuredClone(effectiveContract) };
+      delete fallbackObs.modelPolicy;
+      delete fallbackObs.provider;
+      delete fallbackObs.model;
+      const fb = await capabilities.candidates({ contract: fallbackContract, observationSource: fallbackObs, automaticModelSelection: isAutomatic, effortWidth });
+      if (fb && Array.isArray(fb.candidates) && Array.isArray(fb.observations) && hasEligible(fb)) {
+        resolved = fb;
+        usedOffloadFrontierFallback = true;
+      }
+    }
+    const policy = assertBaseline(resolved, cleanPolicyInput);
     const constraints = { ...(effectiveContract.constraints || {}), ...(resourceLimits.maxAgents === undefined ? {} : {
       maxAgents: Math.min(effectiveContract.constraints?.maxAgents ?? resourceLimits.maxAgents, resourceLimits.maxAgents) }) };
     const submitProfile = submitOrigin?.stamped?.fxSelectionProfile
       || (submitOrigin?.stamped?.fleetLevel === 'max' ? 'speed-first' : undefined);
+    const selectorProvider = usedOffloadFrontierFallback ? undefined : effectiveContract.provider;
+    const selectorModel = usedOffloadFrontierFallback ? undefined : effectiveContract.model;
+    const selectorPins = usedOffloadFrontierFallback ? undefined : normalizedPins;
     picked = selector({ task: { objective: effectiveContract.objective, scope: scope.prompt, productEffort: normalizedContract.productEffort,
-      userEffort: normalizedContract.userEffort, provider: effectiveContract.provider, model: effectiveContract.model, computerId: effectiveContract.computerId,
+      userEffort: normalizedContract.userEffort, provider: selectorProvider, model: selectorModel, computerId: effectiveContract.computerId,
       vendorEffort: effectiveContract.vendorEffort,
       resourceLimits, constraints,
       ...(submitProfile ? { fxSelectionProfile: submitProfile } : {}),
-      ...(normalizedPins ? { normalizedPins } : {}),
+      ...(selectorPins ? { normalizedPins: selectorPins } : {}),
       automaticModelSelection: isAutomatic },
       policy, candidates: resolved.candidates, observations: resolved.observations,
       eligible: resolved.eligible });

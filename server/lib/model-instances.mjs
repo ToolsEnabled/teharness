@@ -3647,6 +3647,7 @@ export function formatCloudAccountCorner(summary, { configured = true, accountLa
 
 export function formatLeadInstanceBadge(lead, globalModelInstance = null, cloudAccount = null) {
   if (!lead || typeof lead !== 'object') return null;
+  if (lead.autoRotateLocalFrontier?.activeFrontierTurn) return null;
   const hasLeadInst = Boolean(lead.modelInstance && typeof lead.modelInstance === 'object');
   const isLocalOrCustom = hasLeadInst
     || lead.provider === 'custom'

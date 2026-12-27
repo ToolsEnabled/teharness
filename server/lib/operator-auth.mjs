@@ -53,6 +53,9 @@ export const PROOF_NONCE_PATTERN = /^[A-Za-z0-9_-]{22,86}$/;
 export const TECI_TOKEN_ENV = 'TEHARNESS_TECI_TOKEN';
 export const TECI_TOKEN_HEADER = 'x-teharness-teci';
 export const TECI_TOKEN_PATTERN = /^thteci_[A-Za-z0-9_-]{43}$/;
+export const OFFLOAD_TOKEN_ENV = 'TEHARNESS_OFFLOAD_TOKEN';
+export const OFFLOAD_TOKEN_HEADER = 'x-teharness-offload';
+export const OFFLOAD_TOKEN_PATTERN = /^thoff_[A-Za-z0-9_-]{43}$/;
 export const OPERATOR_MODES = Object.freeze(['required', 'transition']);
 export const TRANSITION_DAYS = 14;
 
@@ -95,6 +98,15 @@ export function operatorProof(token, nonce) {
 export function teciCapabilityToken(operatorToken, leadId) {
   const mac = crypto.createHmac('sha256', String(operatorToken)).update(`teharness-teci-mcp:v1:${String(leadId || '')}`).digest();
   return `thteci_${mac.toString('base64url')}`;
+}
+
+/**
+ * A capability for one lead's Fleet attach proxy: authorizes only POST /api/offload/claim
+ * and POST /api/offload/release for that lead to offload frontier Fleet turns to open local GPU slots.
+ */
+export function offloadCapabilityToken(operatorToken, leadId) {
+  const mac = crypto.createHmac('sha256', String(operatorToken)).update(`teharness-offload:v1:${String(leadId || '')}`).digest();
+  return `thoff_${mac.toString('base64url')}`;
 }
 
 /** Read a file that must belong to this OS user and be private to it (POSIX). */
@@ -592,6 +604,16 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     return TECI_TOKEN_PATTERN.test(shown || '') && safeEqual(shown, teciCapabilityToken(token, leadId));
   }
 
+  /** The Local GPU Offload capability for one lead (handed to that lead's Fleet attach proxy). */
+  function offloadTokenFor(leadId) {
+    return offloadCapabilityToken(token, leadId);
+  }
+
+  /** True when `shown` is the Local GPU Offload capability for `leadId`. */
+  function checkOffloadToken(shown, leadId) {
+    return OFFLOAD_TOKEN_PATTERN.test(shown || '') && safeEqual(shown, offloadCapabilityToken(token, leadId));
+  }
+
   /** Answer for /health/operator-proof, or null for a malformed challenge. */
   function proofFor(nonce) {
     if (typeof nonce !== 'string' || !PROOF_NONCE_PATTERN.test(nonce)) return null;
@@ -648,6 +670,6 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     fingerprint,
     tokenForInternalUse: () => token,
     check, createLoginCode, redeemLoginCode, signIn, loginLink, sessionCookie, clearedCookie, hasValidSession, revokeSession,
-    enforce, status, publicStatus, setPort, close, cookieName, teciTokenFor, checkTeciToken, proofFor,
+    enforce, status, publicStatus, setPort, close, cookieName, teciTokenFor, checkTeciToken, offloadTokenFor, checkOffloadToken, proofFor,
   });
 }

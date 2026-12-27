@@ -293,7 +293,7 @@ export function createModelServers({ fetchImpl = (...args) => fetch(...args), no
     }
     row.reading = {
       ...describeModelServer(row.said),
-      address: row.address, answers: any, loading, locked, busy, waiting, cached,
+      address: row.address, answers: any, loading, locked, busy, waiting, cached, sampledAt: sampleAt,
       ...(fresh.freeSeatsEst !== undefined ? { freeSeatsEst: fresh.freeSeatsEst } : {}),
       ...(fresh.activeSeats !== undefined ? { activeSeats: fresh.activeSeats } : {}),
       ...(fresh.maxSeats !== undefined ? { maxSeats: fresh.maxSeats } : {}),

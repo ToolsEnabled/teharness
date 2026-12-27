@@ -1417,15 +1417,27 @@ function applyAttachModelPolicy(encodedLine, parsed, stateRoot, env = process.en
         delete c.vendorEffort;
         changed = true;
       }
+      if (c.policy && typeof c.policy === 'object' && Object.hasOwn(c.policy, 'offloadFallback')) {
+        delete c.policy.offloadFallback;
+        changed = true;
+      }
     };
     if (isContractCall) {
       stampContract(target);
     } else {
       if (target.modelPolicy !== 'local') { target.modelPolicy = 'local'; changed = true; }
+      if (target.policy && typeof target.policy === 'object' && Object.hasOwn(target.policy, 'offloadFallback')) {
+        delete target.policy.offloadFallback;
+        changed = true;
+      }
       if (Array.isArray(target.nodes)) {
         for (const node of target.nodes) {
           if (node && typeof node === 'object') {
             if (node.modelPolicy !== 'local') { node.modelPolicy = 'local'; changed = true; }
+            if (node.policy && typeof node.policy === 'object' && Object.hasOwn(node.policy, 'offloadFallback')) {
+              delete node.policy.offloadFallback;
+              changed = true;
+            }
             if (node.contract && typeof node.contract === 'object') stampContract(node.contract);
           }
         }
@@ -1435,6 +1447,152 @@ function applyAttachModelPolicy(encodedLine, parsed, stateRoot, env = process.en
     if (target.modelPolicy === undefined) { target.modelPolicy = 'mixed'; changed = true; }
   }
   return changed ? { encodedLine: `${JSON.stringify(parsed)}\n`, parsed } : { encodedLine, parsed };
+}
+
+function isLoopbackOffloadUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    const h = u.hostname.toLowerCase();
+    if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') return null;
+    return u;
+  } catch {
+    return null;
+  }
+}
+
+function postLoopbackJson(urlObj, headers, payload, timeoutMs = 600) {
+  return new Promise((resolve) => {
+    const mod = urlObj.protocol === 'https:' ? require('node:https') : require('node:http');
+    const body = Buffer.from(JSON.stringify(payload), 'utf8');
+    let settled = false;
+    const finish = (val) => { if (!settled) { settled = true; resolve(val); } };
+    const req = mod.request({
+      hostname: urlObj.hostname,
+      port: urlObj.port || (urlObj.protocol === 'https:' ? 443 : 80),
+      path: `${urlObj.pathname}${urlObj.search}`,
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(body.length),
+        ...headers,
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        if ((res.statusCode || 0) < 200 || (res.statusCode || 0) >= 300) return finish(null);
+        try { finish(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch { finish(null); }
+      });
+    });
+    req.on('error', () => finish(null));
+    req.setTimeout(timeoutMs, () => { try { req.destroy(); } catch {} finish(null); });
+    req.end(body);
+  });
+}
+
+function releaseUrlFromClaimUrl(claimUrlObj) {
+  if (!claimUrlObj) return null;
+  try {
+    const u = new URL(claimUrlObj.toString());
+    u.pathname = u.pathname.replace(/\/claim$/, '/release');
+    if (u.pathname === claimUrlObj.pathname) u.pathname = '/api/offload/release';
+    return u;
+  } catch {
+    return null;
+  }
+}
+
+async function applyAttachLocalGpuOffload(encodedLine, parsed, env = process.env) {
+  if (!parsed || typeof parsed !== 'object' || parsed.method !== 'tools/call' || !parsed.params || typeof parsed.params !== 'object') {
+    return { encodedLine, parsed, offloadClaims: [] };
+  }
+  const toolName = String(parsed.params.name || '');
+  const args = parsed.params.arguments;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return { encodedLine, parsed, offloadClaims: [] };
+  const isContractSubmit = toolName === 'fleet.contract.submit' || toolName === 'fleet_contract_submit';
+  const isGraphSubmit = toolName === 'fleet.graph.submit' || toolName === 'fleet_graph_submit';
+  if (!isContractSubmit && !isGraphSubmit) return { encodedLine, parsed, offloadClaims: [] };
+
+  let changed = false;
+  const stripCallerFallback = (obj) => {
+    if (obj && typeof obj === 'object' && obj.policy && typeof obj.policy === 'object' && Object.hasOwn(obj.policy, 'offloadFallback')) {
+      delete obj.policy.offloadFallback;
+      changed = true;
+    }
+  };
+  if (isContractSubmit && args.contract && typeof args.contract === 'object') {
+    stripCallerFallback(args.contract);
+  } else if (isGraphSubmit) {
+    const graph = args.graph && typeof args.graph === 'object' ? args.graph : args;
+    stripCallerFallback(graph);
+    if (Array.isArray(graph.nodes)) {
+      for (const node of graph.nodes) {
+        if (node && typeof node === 'object') {
+          stripCallerFallback(node);
+          if (node.contract && typeof node.contract === 'object') stripCallerFallback(node.contract);
+        }
+      }
+    }
+  }
+
+  const policy = String(env.TEHARNESS_MODEL_POLICY || '').trim().toLowerCase();
+  const offloadUrl = isLoopbackOffloadUrl(env.TEHARNESS_OFFLOAD_URL);
+  const offloadToken = String(env.TEHARNESS_OFFLOAD_TOKEN || '').trim();
+  const leadId = String(env.TEHARNESS_OFFLOAD_LEAD_ID || '').trim();
+  if (policy === 'local' || !offloadUrl || !offloadToken || !leadId) {
+    return changed ? { encodedLine: `${JSON.stringify(parsed)}\n`, parsed, offloadClaims: [] } : { encodedLine, parsed, offloadClaims: [] };
+  }
+
+  const releaseUrl = releaseUrlFromClaimUrl(offloadUrl);
+  const headers = { 'x-teharness-offload': offloadToken };
+  const offloadClaims = [];
+  const tryOffloadContract = async (c, idempotencyKey, kind) => {
+    if (!c || typeof c !== 'object' || Array.isArray(c)) return;
+    const explicitPol = String(c.modelPolicy || '').trim().toLowerCase();
+    if (explicitPol === 'local' || explicitPol === 'frontier') return;
+    const claim = await postLoopbackJson(offloadUrl, headers, {
+      leadId,
+      kind,
+      idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : null,
+      objective: typeof c.objective === 'string' ? c.objective.slice(0, 4000) : '',
+      computerId: typeof c.computerId === 'string' ? c.computerId : null,
+      requestedProvider: typeof c.provider === 'string' ? c.provider : null,
+      requestedModel: typeof c.model === 'string' ? c.model : null,
+    });
+    if (!claim || claim.offload !== true || !claim.connectionName || !claim.model) return;
+    c.modelPolicy = 'local';
+    c.provider = claim.connectionName;
+    c.model = claim.model;
+    if (Object.hasOwn(c, 'vendorEffort')) delete c.vendorEffort;
+    c.policy = { ...(c.policy && typeof c.policy === 'object' && !Array.isArray(c.policy) ? c.policy : {}), offloadFallback: 'frontier' };
+    if (claim.leaseId && releaseUrl) {
+      offloadClaims.push({
+        leaseId: claim.leaseId,
+        connectionName: claim.connectionName,
+        releaseUrl,
+        headers,
+        leadId,
+      });
+    }
+    changed = true;
+  };
+  if (isContractSubmit && args.contract && typeof args.contract === 'object') {
+    await tryOffloadContract(args.contract, args.idempotencyKey, 'fleet-v6');
+  } else if (isGraphSubmit) {
+    const graph = args.graph && typeof args.graph === 'object' ? args.graph : args;
+    if (Array.isArray(graph.nodes)) {
+      for (let i = 0; i < graph.nodes.length; i += 1) {
+        const node = graph.nodes[i];
+        if (node && typeof node === 'object' && node.contract && typeof node.contract === 'object') {
+          const nodeKey = args.idempotencyKey ? `${args.idempotencyKey}:${node.id || i}` : null;
+          await tryOffloadContract(node.contract, nodeKey, 'fleet-v6-graph');
+        }
+      }
+    }
+  }
+  return changed ? { encodedLine: `${JSON.stringify(parsed)}\n`, parsed, offloadClaims } : { encodedLine, parsed, offloadClaims };
 }
 
 async function runAttach(options) {
@@ -1476,6 +1634,80 @@ async function runAttach(options) {
   let usedLocalInit = false;
   const pendingWrites = [];
   const inFlightCalls = new Map();
+  const pendingOffloadByRpcId = new Map();
+  const activeContractLeases = new Map();
+  const TERMINAL_CONTRACT_STATES = new Set(['completed', 'verified', 'failed', 'cancelled', 'canceled', 'stopped', 'aborted']);
+  const postOffloadLifecycle = (claim, extra = {}) => {
+    if (!claim?.releaseUrl || !claim?.leaseId) return;
+    void postLoopbackJson(claim.releaseUrl, claim.headers || {}, {
+      leadId: claim.leadId,
+      leaseId: claim.leaseId,
+      ...extra,
+    }, 600).catch(() => {});
+  };
+  const extractToolResultPayload = (rpcMsg) => {
+    const res = rpcMsg?.result;
+    if (!res || typeof res !== 'object') return null;
+    if (res.structuredContent && typeof res.structuredContent === 'object') return res.structuredContent;
+    if (Array.isArray(res.content)) {
+      for (const part of res.content) {
+        if (part?.type === 'text' && typeof part.text === 'string') {
+          try { return JSON.parse(part.text); } catch {}
+        }
+      }
+    }
+    return res;
+  };
+  const reconcileOffloadResponse = (parsed) => {
+    if (!parsed || typeof parsed !== 'object') return;
+    const rpcKey = Object.hasOwn(parsed, 'id') && parsed.id !== null ? JSON.stringify(parsed.id) : null;
+    const payload = extractToolResultPayload(parsed);
+    const contractObj = payload?.contract && typeof payload.contract === 'object' ? payload.contract : payload;
+    const cid = typeof contractObj?.contractId === 'string' ? contractObj.contractId : null;
+    const cStatus = String(contractObj?.status || '').trim().toLowerCase();
+    if (rpcKey && pendingOffloadByRpcId.has(rpcKey)) {
+      const claims = pendingOffloadByRpcId.get(rpcKey) || [];
+      pendingOffloadByRpcId.delete(rpcKey);
+      const isErr = Boolean(parsed.error || parsed.result?.isError);
+      if (isErr) {
+        for (const claim of claims) postOffloadLifecycle(claim, { outcome: 'rejected' });
+        return;
+      }
+      if (claims.length === 1 && contractObj) {
+        const claim = claims[0];
+        const selProv = contractObj?.selection?.provider || payload?.selection?.provider || null;
+        if (selProv && selProv !== claim.connectionName) {
+          postOffloadLifecycle(claim, { outcome: 'fallback' });
+        } else {
+          postOffloadLifecycle(claim, { action: 'confirm', contractId: cid });
+          if (cid) {
+            if (TERMINAL_CONTRACT_STATES.has(cStatus)) postOffloadLifecycle(claim, { outcome: 'completed', contractId: cid });
+            else activeContractLeases.set(cid, claim);
+          }
+        }
+        return;
+      }
+      const nodes = Array.isArray(payload?.nodes) ? payload.nodes : (Array.isArray(payload?.graph?.nodes) ? payload.graph.nodes : []);
+      for (let i = 0; i < claims.length; i += 1) {
+        const claim = claims[i];
+        const nodeObj = nodes[i] || null;
+        const nCid = typeof nodeObj?.contractId === 'string' ? nodeObj.contractId : null;
+        const nSel = nodeObj?.selection?.provider || null;
+        if (nSel && nSel !== claim.connectionName) {
+          postOffloadLifecycle(claim, { outcome: 'fallback' });
+        } else {
+          postOffloadLifecycle(claim, { action: 'confirm', contractId: nCid });
+          if (nCid) activeContractLeases.set(nCid, claim);
+        }
+      }
+      return;
+    }
+    if (cid && TERMINAL_CONTRACT_STATES.has(cStatus) && activeContractLeases.has(cid)) {
+      const claim = activeContractLeases.get(cid);
+      activeContractLeases.delete(cid);
+      postOffloadLifecycle(claim, { outcome: 'completed', contractId: cid });
+    }
+  };
   let fastPathExpired = Boolean(initialAttach);
   if (!initialAttach) {
     setTimeout(() => { if (!activeSocket && !settled) { try { localResponder.warm(); } catch {} } }, 8).unref();
@@ -1489,6 +1721,7 @@ async function runAttach(options) {
     if (parsed && Object.hasOwn(parsed, 'id') && parsed.id !== null) {
       inFlightCalls.delete(JSON.stringify(parsed.id));
     }
+    try { reconcileOffloadResponse(parsed); } catch {}
     if (useWire) wire.fromHub(line);
     else process.stdout.write(`${line}\n`);
   };
@@ -1512,6 +1745,11 @@ async function runAttach(options) {
       let parsed = null;
       try { parsed = JSON.parse(encodedLine); } catch { parsed = null; }
       ({ encodedLine, parsed } = applyAttachModelPolicy(encodedLine, parsed, options.config.stateRoot, process.env));
+      let offloadClaims = [];
+      ({ encodedLine, parsed, offloadClaims } = await applyAttachLocalGpuOffload(encodedLine, parsed, process.env));
+      if (offloadClaims.length && parsed && Object.hasOwn(parsed, 'id') && parsed.id !== null) {
+        pendingOffloadByRpcId.set(JSON.stringify(parsed.id), offloadClaims);
+      }
       if (parsed?.method === 'initialize' && parsed.params && typeof parsed.params === 'object') {
         lastInitParams = parsed.params;
       }
@@ -1583,6 +1821,14 @@ async function runAttach(options) {
   const finishClean = () => {
     if (settled) return;
     settled = true;
+    for (const claims of pendingOffloadByRpcId.values()) {
+      for (const claim of claims) postOffloadLifecycle(claim, { outcome: 'aborted' });
+    }
+    pendingOffloadByRpcId.clear();
+    for (const [cid, claim] of activeContractLeases.entries()) {
+      postOffloadLifecycle(claim, { outcome: 'aborted', contractId: cid });
+    }
+    activeContractLeases.clear();
     try { fromClient.close(); } catch {}
     try { activeFromHub?.close(); } catch {}
     try { activeIncoming?.destroy(); } catch {}
@@ -1733,4 +1979,5 @@ module.exports = Object.freeze({
   readHub, treeFolderOf, assertHubReady, createJournal, createRegistry, wrapTreeHost, isAncestor, orchestratorLead, admitLevel,
   guardHubStartup, workerProcesses, buildHandoffNote, createHubTransport, runHub, startHub, openAttachment, runAttach, adminRequest, waitUntilStopped,
   applyAttachModelPolicy,
+  applyAttachLocalGpuOffload,
 });

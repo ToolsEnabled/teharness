@@ -127,7 +127,23 @@ import {
 import fs from 'node:fs';
 import os from 'node:os';
 import { formatHubUrl, isTrustedLocalRequest } from './lib/local-request-guard.mjs';
-import { createOperatorGate, OPERATOR_AUTH_ENV, OPERATOR_MODES, OPERATOR_PROOF_PATH, OPERATOR_TOKEN_ENV, resolveOperatorAuthPolicy, TECI_TOKEN_HEADER } from './lib/operator-auth.mjs';
+import { createOperatorGate, OFFLOAD_TOKEN_HEADER, OPERATOR_AUTH_ENV, OPERATOR_MODES, OPERATOR_PROOF_PATH, OPERATOR_TOKEN_ENV, resolveOperatorAuthPolicy, TECI_TOKEN_HEADER } from './lib/operator-auth.mjs';
+import {
+  createLocalGpuOffloadManager,
+  isFrontierProvider,
+  isLocalGpuOffloadEnabled,
+  normalizeOffloadReserveSlots,
+  resolveOffloadReserveSlots,
+} from './lib/local-gpu-offload.mjs';
+import {
+  formatAutoRotateStatus,
+  isEligibleTurnForAutoRotate,
+  isStandardLocalLeadForAutoRotate,
+  normalizeAutoRotateState,
+  parseAutoRotateCommand,
+  shouldRotateTurnToFrontier,
+  snapshotLocalHomeRoute,
+} from './lib/auto-rotate-local-frontier.mjs';
 import { createTuiWindows, PAGE_BUILD, sendPage } from './lib/tui-window.mjs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -739,6 +755,11 @@ function ensureLeadModelFields(lead, customProviders = [], providersMap = PROVID
   if (!Number.isFinite(lead.totalTurns)) lead.totalTurns = 0;
   if (!Number.isFinite(lead.offloadedTurns)) lead.offloadedTurns = 0;
   if (!Number.isFinite(lead.offloadPct)) lead.offloadPct = 0;
+  if (lead.autoRotateLocalFrontier !== undefined) {
+    const normAr = normalizeAutoRotateState(lead.autoRotateLocalFrontier);
+    if (normAr) lead.autoRotateLocalFrontier = normAr;
+    else delete lead.autoRotateLocalFrontier;
+  }
   if (lead.provider === 'custom') {
     const dNorm = normalizeLeadDepth(lead.depth);
     lead.depth = dNorm.ok ? dNorm.depth : null;
@@ -1296,7 +1317,9 @@ function createInitialState({
       totalTokens: 0,
     },
     offloadPolicy: {
-      mode: 'auto', // 'auto' | 'teci-api' | 'teci-local' | 'frontier-only'
+      mode: 'auto', // 'auto' | 'local-gpu' | 'teci-api' | 'teci-local' | 'frontier-only'
+      localGpuOffload: true,
+      reserveSlots: 0,
       apiEndpoint,
       localEndpoint,
       apiPricePerMillionUsd: 0,
@@ -2808,7 +2831,7 @@ function createOwnedServer(options, stateDir, owner) {
   function isTeciApiActive(targetState = state) {
     const polMode = targetState?.offloadPolicy?.mode || 'auto';
     return Boolean(
-      teloginsStore.isTeciApiEnabled() && !['local-only', 'frontier-only', 'teci-local'].includes(polMode)
+      teloginsStore.isTeciApiEnabled() && !['local-only', 'frontier-only', 'teci-local', 'local-gpu'].includes(polMode)
       && !isTeciApiKeyMissing()
     );
   }
@@ -2954,6 +2977,10 @@ function createOwnedServer(options, stateDir, owner) {
   }
   state.offloadPolicy.apiEndpoint = teloginsStore.getApiUrl();
   state.offloadPolicy.localEndpoint = localLlmUrl;
+  if (typeof state.offloadPolicy.localGpuOffload !== 'boolean') {
+    state.offloadPolicy.localGpuOffload = isLocalGpuOffloadEnabled(state.offloadPolicy);
+  }
+  state.offloadPolicy.reserveSlots = resolveOffloadReserveSlots(state.offloadPolicy);
   // Only the historical demo carries synthetic contract and task-class counters.
   const legacyDemo = hasLegacyDemoMetrics(state.offloadPolicy.metrics);
   state.offloadPolicy.metrics = migrateOffloadMetrics(state.offloadPolicy.metrics);
@@ -11632,6 +11659,9 @@ function createOwnedServer(options, stateDir, owner) {
         detail: reason,
       });
     }
+    if (interrupted && !restart && lead.autoRotateLocalFrontier?.activeFrontierTurn) {
+      restoreAutoRotateToLocal(lead, { ok: false, reason: reason || 'interrupted' });
+    }
     if (interrupted && !silent) {
       addBoardActivity({
         id: `b_${crypto.randomBytes(3).toString('hex')}`,
@@ -12207,6 +12237,7 @@ function createOwnedServer(options, stateDir, owner) {
     lead = null,
     offloaded = false,
     fallback = false,
+    offloadTarget = 'teci',
     isAssist = false,
     isContextDigest = false,
     isWorkflowSubtask = false,
@@ -12220,9 +12251,10 @@ function createOwnedServer(options, stateDir, owner) {
     if (state.execMode !== 'live-cli') return ensureRealMetrics();
     const m = ensureRealMetrics();
     const measuredAt = nowIso();
+    const isLocalGpuOffload = offloadTarget === 'local-gpu';
 
     if (fallback) {
-      m.liveTeciCalls += 1;
+      if (!isLocalGpuOffload) m.liveTeciCalls += 1;
       m.fallbackCalls += 1;
       if (isWorkflowSubtask) {
         m.workflowSubtasksFallback = (Number(m.workflowSubtasksFallback) || 0) + 1;
@@ -12259,12 +12291,19 @@ function createOwnedServer(options, stateDir, owner) {
         m.effortDowngrades = (Number(m.effortDowngrades) || 0) + 1;
         m.todayEffortDowngrades = (Number(m.todayEffortDowngrades) || 0) + 1;
       }
-      m.liveTeciCalls += 1;
-      m.liveTeciHits += 1;
-      m.teciTokensIn += inTok;
-      m.teciTokensOut += outTok;
-      m.todayTeciTokensIn = (Number(m.todayTeciTokensIn) || 0) + inTok;
-      m.todayTeciTokensOut = (Number(m.todayTeciTokensOut) || 0) + outTok;
+      if (isLocalGpuOffload) {
+        m.localGpuOffloadedTurns = (Number(m.localGpuOffloadedTurns) || 0) + 1;
+        m.todayLocalGpuOffloadedTurns = (Number(m.todayLocalGpuOffloadedTurns) || 0) + 1;
+        m.localGpuTokensIn = (Number(m.localGpuTokensIn) || 0) + inTok;
+        m.localGpuTokensOut = (Number(m.localGpuTokensOut) || 0) + outTok;
+      } else {
+        m.liveTeciCalls += 1;
+        m.liveTeciHits += 1;
+        m.teciTokensIn += inTok;
+        m.teciTokensOut += outTok;
+        m.todayTeciTokensIn = (Number(m.todayTeciTokensIn) || 0) + inTok;
+        m.todayTeciTokensOut = (Number(m.todayTeciTokensOut) || 0) + outTok;
+      }
 
       // For context-digest calls, frontier strictly avoids `digestSaved` INPUT tokens (no double-counting).
       const savedTokens = (isContextDigest && digestSaved > 0) ? digestSaved : totalTok;
@@ -12509,6 +12548,7 @@ function createOwnedServer(options, stateDir, owner) {
         maxContextTokens: Math.max(4096, Number(reading?.contextLength || served?.contextLength || 65536) || 65536),
         freeSlots,
         totalSlots,
+        readingAt: Number(reading?.sampledAt) || 0,
         ...(kvFreeRatio !== null ? { kvFreeRatio } : {}),
       });
     };
@@ -12611,6 +12651,375 @@ function createOwnedServer(options, stateDir, owner) {
       || (lead?.provider === 'custom' && open.find((r) => r.customProvider?.id === lead.customProviderId))
       || [...open].sort((a, b) => ((b.freeSlots || 0) - (a.freeSlots || 0)) || ((b.kvFreeRatio ?? 0.5) - (a.kvFreeRatio ?? 0.5)))[0];
     return picked ? { baseUrl: picked.baseUrl, model: picked.model, customProviderId: picked.customProvider?.id || null, freeSlots: picked.freeSlots, kvFreeRatio: picked.kvFreeRatio ?? null } : null;
+  }
+
+  const localGpuOffloadManager = createLocalGpuOffloadManager({
+    defaultLeaseTtlMs: Number(options.localGpuOffloadLeaseTtlMs) > 0 ? Number(options.localGpuOffloadLeaseTtlMs) : undefined,
+  });
+  const fleetOffloadIdemCache = new Map();
+  const FLEET_OFFLOAD_IDEM_MAX = 512;
+  const FLEET_OFFLOAD_IDEM_TTL_MS = 10 * 60_000;
+
+  function pruneFleetOffloadIdemCache(ts = Date.now()) {
+    for (const [k, v] of fleetOffloadIdemCache.entries()) {
+      if ((ts - v.at) > FLEET_OFFLOAD_IDEM_TTL_MS) fleetOffloadIdemCache.delete(k);
+    }
+    while (fleetOffloadIdemCache.size > FLEET_OFFLOAD_IDEM_MAX) {
+      const oldest = fleetOffloadIdemCache.keys().next().value;
+      if (oldest === undefined) break;
+      fleetOffloadIdemCache.delete(oldest);
+    }
+  }
+
+  async function refreshLocalGpusForOffload(computerId = LOCAL_COMPUTER_ID) {
+    if (computerId && computerId !== LOCAL_COMPUTER_ID) return [];
+    let rows = collectLocalGpuModelsForTeOrch(LOCAL_COMPUTER_ID, { pin: null });
+    const nowTs = Date.now();
+    const stale = rows.filter((r) => r?.baseUrl && (!r.readingAt || (nowTs - r.readingAt) > 2500));
+    if (stale.length > 0) {
+      await Promise.all(stale.map((r) => runningGpus.read(r.baseUrl, { maxAgeMs: 2500, waitMs: 350 }).catch(() => null)));
+      rows = collectLocalGpuModelsForTeOrch(LOCAL_COMPUTER_ID, { pin: null });
+    }
+    return rows;
+  }
+
+  async function claimLocalGpuOffloadForFrontierLead({
+    lead = null,
+    kind = 'fleet-v6',
+    computerId = LOCAL_COMPUTER_ID,
+    objective = '',
+    touchedFiles = [],
+    idempotencyKey = null,
+    explicitFrontierOnly = false,
+    highStakes = false,
+  } = {}) {
+    const isFleetV6 = typeof kind === 'string' && kind.startsWith('fleet-v6');
+    const idemCacheKey = (isFleetV6 && lead?.id && typeof idempotencyKey === 'string' && idempotencyKey.trim())
+      ? `${lead.id}\0${idempotencyKey.trim()}`
+      : null;
+    if (idemCacheKey) {
+      pruneFleetOffloadIdemCache();
+      const cached = fleetOffloadIdemCache.get(idemCacheKey);
+      if (cached) return { ...cached.response, replayed: true };
+    }
+    const targetComp = (typeof computerId === 'string' && computerId.trim()) ? computerId.trim() : LOCAL_COMPUTER_ID;
+    const isRemote = targetComp !== LOCAL_COMPUTER_ID && targetComp !== 'local-host' && targetComp !== fleetHubBridge?.localComputerId;
+    const leadWsObj = lead ? state.workspaces.find((w) => w.id === lead.workspaceId) || null : null;
+    const isMicroVm = isMicroVmWorkspace(leadWsObj);
+    const localGpus = isRemote || isMicroVm ? [] : await refreshLocalGpusForOffload(LOCAL_COMPUTER_ID);
+    const claim = localGpuOffloadManager.claimOpenSlot({
+      lead,
+      localGpus,
+      offloadPolicy: state.offloadPolicy,
+      activationLayer: state.activationLayer,
+      kind,
+      isMicroVm,
+      isRemote,
+      isReach: false,
+      explicitFrontierOnly,
+      highStakes,
+      objective,
+      touchedFiles,
+    });
+    if (!claim.offload) {
+      const resp = { ok: true, ...claim };
+      if (idemCacheKey) fleetOffloadIdemCache.set(idemCacheKey, { at: Date.now(), response: resp });
+      return resp;
+    }
+    if (isFleetV6) {
+      const sealed = fleetHubBridge.ensureLocalGpuConnection({
+        endpointUrl: claim.baseUrl,
+        model: claim.model,
+      });
+      if (!sealed?.name) {
+        localGpuOffloadManager.releaseSlot(claim.leaseId);
+        const resp = { ok: true, offload: false, reason: 'fleet_connection_seal_failed' };
+        if (idemCacheKey) fleetOffloadIdemCache.set(idemCacheKey, { at: Date.now(), response: resp });
+        return resp;
+      }
+      store.appendEvent({
+        type: 'fleet_turn_offload_claimed_local_gpu',
+        leadId: lead?.id || null,
+        fromProvider: lead?.provider || null,
+        kind,
+        connectionName: sealed.name,
+        model: sealed.model,
+        freeSlotsBefore: claim.freeSlotsBefore,
+        freeSlotsAfter: claim.freeSlotsAfter,
+        totalSlots: claim.totalSlots,
+      });
+      broadcast('state');
+      const resp = {
+        ok: true,
+        offload: true,
+        leaseId: claim.leaseId,
+        connectionName: sealed.name,
+        model: sealed.model,
+        endpointUrl: claim.baseUrl,
+        label: claim.label,
+        freeSlotsBefore: claim.freeSlotsBefore,
+        freeSlotsAfter: claim.freeSlotsAfter,
+        totalSlots: claim.totalSlots,
+      };
+      if (idemCacheKey) fleetOffloadIdemCache.set(idemCacheKey, { at: Date.now(), response: resp });
+      return resp;
+    }
+    return { ok: true, ...claim };
+  }
+
+  function isLeadStandardLocalForAutoRotate(lead) {
+    if (!lead || typeof lead !== 'object') return false;
+    const entries = teloginsStore.getPublicCustomProviders();
+    return isStandardLocalLeadForAutoRotate(lead, {
+      isGpuLeadFn: (l) => isGpuLead(l, entries),
+      isLocalCustomProviderFn: (l) => isLocalEntry(leadCustomProvider(l)),
+    });
+  }
+
+  function pickFrontierRouteForAutoRotate(lead, cfg) {
+    const computerId = lead?.computerId || LOCAL_COMPUTER_ID;
+    const allowedIds = allowedTeloginsIdsForWorkspace(lead?.workspaceId);
+    const installedSet = new Set(availableSubscriptionVendors(computerId));
+    const orderedVendors = cfg?.preferredProvider
+      ? [cfg.preferredProvider]
+      : (() => {
+          const prio = [];
+          const seen = new Set();
+          let livePrio = [];
+          try { livePrio = typeof teloginsStore?.providerPriority === 'function' ? teloginsStore.providerPriority() : []; } catch { livePrio = []; }
+          for (const v of livePrio) {
+            if (isFrontierProvider(v) && !seen.has(v)) { seen.add(v); prio.push(v); }
+          }
+          for (const v of ['claude', 'codex', 'antigravity', 'grok']) {
+            if (!seen.has(v)) { seen.add(v); prio.push(v); }
+          }
+          return prio;
+        })();
+    for (const prov of orderedVendors) {
+      if (!instanceProviders[prov] || !isFrontierProvider(prov)) continue;
+      if (state.execMode === 'live-cli') {
+        if (!installedSet.has(prov)) continue;
+        const pick = teloginsStore.pickCliAccount(prov, null, computerId, { allowedAccountIds: allowedIds });
+        if (pick?.known && !pick.account) continue;
+      }
+      const resolved = resolveModel(prov, cfg?.preferredModel || null);
+      const effort = effectiveEffort(resolved, cfg?.preferredEffort || resolved.inferredEffort || null);
+      return {
+        provider: prov,
+        model: resolved.id,
+        modelLabel: resolved.label,
+        modelShort: resolved.short,
+        modelEfforts: [...(resolved.efforts || [])],
+        effort,
+      };
+    }
+    return null;
+  }
+
+  function restoreAutoRotateToLocal(lead, { ok = true, reason = null, silent = false } = {}) {
+    const cfg = lead?.autoRotateLocalFrontier;
+    if (!cfg || !cfg.activeFrontierTurn || !cfg.homeRoute) return false;
+    const frontierMeta = getLeadProviderMeta(lead);
+    const frontierRoute = {
+      provider: lead.provider,
+      model: lead.model,
+      effort: lead.effort ?? null,
+    };
+    const home = cfg.homeRoute;
+    lead.provider = home.provider;
+    lead.customProviderId = home.customProviderId || null;
+    lead.customProviderLabel = home.customProviderLabel || null;
+    lead.model = home.model;
+    lead.modelLabel = home.modelLabel || home.model;
+    lead.modelShort = home.modelShort || home.model;
+    lead.modelEfforts = Array.isArray(home.modelEfforts) ? [...home.modelEfforts] : [];
+    lead.effort = home.effort ?? null;
+    if (home.modelInstance) lead.modelInstance = structuredClone(home.modelInstance);
+    delete lead.cliSession;
+    lead.cliSessionId = null;
+    lead.providerSessionId = null;
+    lead.threadId = null;
+    cfg.activeFrontierTurn = null;
+    cfg.turnsSinceRotation = 0;
+    if (ok) {
+      cfg.totalRotations = (Number(cfg.totalRotations) || 0) + 1;
+      cfg.lastRotationAt = nowIso();
+      cfg.lastFrontierRoute = frontierRoute;
+    }
+    const stillEnabled = Boolean(cfg.enabled);
+    if (!stillEnabled) {
+      delete lead.autoRotateLocalFrontier;
+    }
+    if (!silent) {
+      if (Array.isArray(lead.messages) && lead.messages.length > 0) {
+        lead.pendingHandoffContext = buildHandoffContext(lead, frontierMeta.name, STATE_HANDOFF_OPTS);
+        if (lead.pendingHandoffContext) lead.pendingHandoffFrom = frontierMeta.name;
+        else delete lead.pendingHandoffFrom;
+      }
+      const homeMeta = getLeadProviderMeta(lead);
+      const ts = nowIso();
+      if (!Array.isArray(lead.messages)) lead.messages = [];
+      const cadenceSuffix = stillEnabled ? `next Frontier turn in ${cfg.everyTurns}t` : 'auto-rotate disabled';
+      lead.messages.push({
+        id: `m_${crypto.randomBytes(4).toString('hex')}`,
+        role: 'system',
+        kind: 'handoff',
+        ts,
+        at: ts,
+        text: `Auto-rotate (#${cfg.everyTurns}): 1-time Frontier turn ${ok ? 'finished' : `ended (${reason || 'stopped'})`} → restored local lead ${homeMeta.name} · ${lead.modelLabel || lead.model} (${cadenceSuffix}).`,
+        fromProvider: frontierRoute.provider,
+        toProvider: lead.provider === 'custom' && lead.customProviderId ? `custom:${lead.customProviderId}` : lead.provider,
+        model: lead.model,
+      });
+      store.appendEvent({
+        type: 'lead_auto_rotate_restored_local',
+        leadId: lead.id,
+        ok,
+        reason: reason || null,
+        everyTurns: cfg.everyTurns,
+        totalRotations: cfg.totalRotations,
+        fromFrontier: frontierRoute,
+        toLocal: { provider: lead.provider, customProviderId: lead.customProviderId, model: lead.model },
+      });
+    }
+    ensureLeadFields(lead);
+    return true;
+  }
+
+  function prepareAutoRotateBeforeTurn(lead, promptText, opts = {}, retainedTurn = null) {
+    const cfg = lead?.autoRotateLocalFrontier;
+    if (!cfg || !cfg.enabled) return { rotated: false };
+    const isStdLocal = isLeadStandardLocalForAutoRotate(lead);
+    if (isStdLocal && !cfg.activeFrontierTurn) {
+      cfg.homeRoute = snapshotLocalHomeRoute(lead);
+    }
+    if (!shouldRotateTurnToFrontier(lead, cfg, { promptText, opts, retainedTurn, isStandardLocal: isStdLocal })) {
+      return { rotated: false };
+    }
+    const frontier = pickFrontierRouteForAutoRotate(lead, cfg);
+    if (!frontier) {
+      store.appendEvent({
+        type: 'lead_auto_rotate_skipped',
+        leadId: lead.id,
+        everyTurns: cfg.everyTurns,
+        reason: 'no_frontier_cli_available',
+      });
+      return { rotated: false, skipped: true };
+    }
+    const prevSnapshot = {
+      provider: lead.provider,
+      customProviderId: lead.customProviderId,
+      customProviderLabel: lead.customProviderLabel,
+      model: lead.model,
+      modelLabel: lead.modelLabel,
+      modelShort: lead.modelShort,
+      modelEfforts: Array.isArray(lead.modelEfforts) ? [...lead.modelEfforts] : [],
+      effort: lead.effort,
+      modelInstance: lead.modelInstance ? structuredClone(lead.modelInstance) : undefined,
+      cliSession: lead.cliSession ? structuredClone(lead.cliSession) : undefined,
+      cliSessionId: lead.cliSessionId,
+      providerSessionId: lead.providerSessionId,
+      threadId: lead.threadId,
+      pendingHandoffContext: lead.pendingHandoffContext,
+      pendingHandoffFrom: lead.pendingHandoffFrom,
+      messagesLen: Array.isArray(lead.messages) ? lead.messages.length : 0,
+    };
+    const homeMeta = getLeadProviderMeta(lead);
+    cfg.homeRoute = snapshotLocalHomeRoute(lead);
+    lead.provider = frontier.provider;
+    lead.customProviderId = null;
+    lead.customProviderLabel = null;
+    lead.model = frontier.model;
+    lead.modelLabel = frontier.modelLabel;
+    lead.modelShort = frontier.modelShort;
+    lead.modelEfforts = frontier.modelEfforts;
+    lead.effort = frontier.effort;
+    delete lead.cliSession;
+    lead.cliSessionId = null;
+    lead.providerSessionId = null;
+    lead.threadId = null;
+    if (Array.isArray(lead.messages) && lead.messages.length > 0) {
+      lead.pendingHandoffContext = buildHandoffContext(lead, homeMeta.name, STATE_HANDOFF_OPTS);
+      if (lead.pendingHandoffContext) lead.pendingHandoffFrom = homeMeta.name;
+      else delete lead.pendingHandoffFrom;
+    }
+    const nextMeta = getLeadProviderMeta(lead);
+    const rotationNumber = (Number(cfg.totalRotations) || 0) + 1;
+    cfg.activeFrontierTurn = {
+      startedAt: nowIso(),
+      rotationNumber,
+      frontierProvider: frontier.provider,
+      frontierModel: frontier.model,
+      frontierEffort: frontier.effort,
+    };
+    const ts = nowIso();
+    if (!Array.isArray(lead.messages)) lead.messages = [];
+    lead.messages.push({
+      id: `m_${crypto.randomBytes(4).toString('hex')}`,
+      role: 'system',
+      kind: 'handoff',
+      ts,
+      at: ts,
+      text: `Auto-rotate (#${cfg.everyTurns}): rotated local lead to 1-time Frontier turn → ${nextMeta.name} · ${lead.modelLabel || lead.model} (context handed off; returns to ${cfg.homeRoute?.modelLabel || cfg.homeRoute?.model || 'local'} after this turn).`,
+      fromProvider: cfg.homeRoute.provider === 'custom' && cfg.homeRoute.customProviderId ? `custom:${cfg.homeRoute.customProviderId}` : cfg.homeRoute.provider,
+      toProvider: frontier.provider,
+      model: frontier.model,
+    });
+    ensureLeadFields(lead);
+    clearLeadLocalPrewarmState(lead.id);
+    store.appendEvent({
+      type: 'lead_auto_rotate_to_frontier',
+      leadId: lead.id,
+      everyTurns: cfg.everyTurns,
+      rotationNumber,
+      fromLocal: { provider: cfg.homeRoute.provider, customProviderId: cfg.homeRoute.customProviderId, model: cfg.homeRoute.model },
+      toFrontier: { provider: frontier.provider, model: frontier.model, effort: frontier.effort },
+    });
+    const rollback = () => {
+      lead.provider = prevSnapshot.provider;
+      lead.customProviderId = prevSnapshot.customProviderId;
+      lead.customProviderLabel = prevSnapshot.customProviderLabel;
+      lead.model = prevSnapshot.model;
+      lead.modelLabel = prevSnapshot.modelLabel;
+      lead.modelShort = prevSnapshot.modelShort;
+      lead.modelEfforts = prevSnapshot.modelEfforts;
+      lead.effort = prevSnapshot.effort;
+      if (prevSnapshot.modelInstance !== undefined) lead.modelInstance = prevSnapshot.modelInstance;
+      if (prevSnapshot.cliSession !== undefined) lead.cliSession = prevSnapshot.cliSession;
+      lead.cliSessionId = prevSnapshot.cliSessionId;
+      lead.providerSessionId = prevSnapshot.providerSessionId;
+      lead.threadId = prevSnapshot.threadId;
+      if (prevSnapshot.pendingHandoffContext !== undefined) lead.pendingHandoffContext = prevSnapshot.pendingHandoffContext;
+      else delete lead.pendingHandoffContext;
+      if (prevSnapshot.pendingHandoffFrom !== undefined) lead.pendingHandoffFrom = prevSnapshot.pendingHandoffFrom;
+      else delete lead.pendingHandoffFrom;
+      if (Array.isArray(lead.messages) && lead.messages.length > prevSnapshot.messagesLen) {
+        lead.messages.length = prevSnapshot.messagesLen;
+      }
+      cfg.activeFrontierTurn = null;
+      ensureLeadFields(lead);
+    };
+    return {
+      rotated: true,
+      frontier,
+      meta: { everyTurns: cfg.everyTurns, rotationNumber },
+      rollback,
+    };
+  }
+
+  function settleAutoRotateAfterTurn(lead, turn, { ok = false, parked = null, transientRetry = false, reason = null } = {}) {
+    const cfg = lead?.autoRotateLocalFrontier;
+    if (!cfg) return false;
+    if (cfg.activeFrontierTurn || turn?.opts?.autoRotateFrontierTurn) {
+      if (parked || transientRetry) return false;
+      return restoreAutoRotateToLocal(lead, { ok: Boolean(ok), reason });
+    }
+    if (cfg.enabled && ok && isLeadStandardLocalForAutoRotate(lead) && isEligibleTurnForAutoRotate(turn?.prompt, turn?.opts || {}, null)) {
+      cfg.turnsSinceRotation = (Number(cfg.turnsSinceRotation) || 0) + 1;
+      cfg.homeRoute = snapshotLocalHomeRoute(lead);
+      return true;
+    }
+    return false;
   }
 
   const teOrch = options.teOrch || createLeadOrchestrator({
@@ -13676,6 +14085,9 @@ function createOwnedServer(options, stateDir, owner) {
     pruneConnectMuxReports();
     for (const lead of state.leads) {
       if (leadIsPaused(lead)) delete lead.paused.stopping; // the hub ended while it was stopping the work
+      if (lead.autoRotateLocalFrontier?.activeFrontierTurn && !leadIsBusy(lead) && !(lead.queue || []).some((q) => q?.opts?.autoRotateFrontierTurn)) {
+        restoreAutoRotateToLocal(lead, { ok: false, reason: 'hub_restarted' });
+      }
       for (const worker of lead.workers || []) {
         if (worker.connectReattach?.pending && !leadIsPaused(lead)) void reattachPendingConnectWorker(lead, worker).catch(console.error);
       }
@@ -15871,6 +16283,9 @@ function createOwnedServer(options, stateDir, owner) {
     // rather than adding new load, so it skips the CPU/load gate (memory and slot limits still apply).
     // Reattaching to an already-running detached Connect contract launches zero new processes, so it bypasses admission limits.
     const starved = leadTurnStarved(item);
+    const teRebind = Boolean(lead.te?.kind === TE_ORCH_CHOICE_ID && !item.wait && !item.attempt && (teDecision?.changed || item.opts?.model !== lead.model || item.opts?.effort !== lead.effort));
+    let turnItem = (switched || teRebind) ? rebindQueuedTurn(lead, item, route) : item;
+    const autoRot = prepareAutoRotateBeforeTurn(lead, item.text, turnItem.opts || {}, item);
     let grant = admitLeadTurn(lead, { forceSteer: Boolean(item.forcedSteer || isConnectContractReattach), skipLoad: isRestartContinuation });
     if (!grant.ok && !isRestartContinuation) {
       const spilled = tryAdmitSpilloverLeadTurn(lead, grant, item.opts);
@@ -15887,6 +16302,7 @@ function createOwnedServer(options, stateDir, owner) {
       }
     }
     if (!grant.ok) {
+      autoRot.rollback?.();
       const heldBefore = item.resourceHeldSince;
       if (LOAD_GATE_CODES.has(grant.code)) {
         if (!item.resourceHeldSince) item.resourceHeldSince = new Date().toISOString();
@@ -15899,12 +16315,17 @@ function createOwnedServer(options, stateDir, owner) {
       return;
     }
     delete item.resourceHeldSince;
-    const teRebind = Boolean(lead.te?.kind === TE_ORCH_CHOICE_ID && !item.wait && !item.attempt && (teDecision?.changed || item.opts?.model !== lead.model || item.opts?.effort !== lead.effort));
-    const turnItem = (switched || teRebind) ? rebindQueuedTurn(lead, item, route) : item;
+    if (autoRot.rotated) {
+      turnItem = rebindQueuedTurn(lead, {
+        ...turnItem,
+        opts: { ...(turnItem.opts || {}), autoRotateFrontierTurn: autoRot.meta },
+      }, leadTurnRoute(lead));
+    }
     let attempt;
     try {
       attempt = stageLeadTurn(lead, item.text, turnItem.opts, turnItem, picked, grant.release, grant.spillTarget || null);
     } catch (err) {
+      autoRot.rollback?.();
       grant.release?.();
       throw err;
     }
@@ -15913,10 +16334,12 @@ function createOwnedServer(options, stateDir, owner) {
       savedOk = Boolean(store.saveSync(state, { touchedLeadIds: [lead.id] }));
     } catch (err) {
       attempt.rollback();
+      autoRot.rollback?.();
       throw err;
     }
     if (!savedOk) {
       attempt.rollback();
+      autoRot.rollback?.();
       return;
     }
     attempt.start();
@@ -17729,14 +18152,15 @@ function createOwnedServer(options, stateDir, owner) {
       const placement = workerComputerAllowed(lead, lead.computerId || LOCAL_COMPUTER_ID);
       const awaitingConnect = !placement.allowed && Boolean(placement.awaiting);
       const remoteHold = leadRemoteStopPending(lead, lead.computerId || LOCAL_COMPUTER_ID);
-      let grant = leadIsPaused(lead) || leadIsBusy(lead) || (!immediateSteer && queue.length) || remoteHold || awaitingConnect
-        ? null
-        : admitLeadTurn(lead, { forceSteer: immediateSteer });
+      const canTryImmediate = !(leadIsPaused(lead) || leadIsBusy(lead) || (!immediateSteer && queue.length) || remoteHold || awaitingConnect);
+      const autoRot = canTryImmediate ? prepareAutoRotateBeforeTurn(lead, text, opts || {}, null) : { rotated: false };
+      let grant = canTryImmediate ? admitLeadTurn(lead, { forceSteer: immediateSteer }) : null;
       if (grant && !grant.ok) {
         const spilled = tryAdmitSpilloverLeadTurn(lead, grant, opts);
         if (spilled?.ok) grant = spilled;
       }
       if (!grant?.ok) {
+        autoRot.rollback?.();
         const awaitingStatusLine = awaitingConnect
           ? `Waiting for ${displayComputerName(placement.awaiting)} to reconnect.`
           : '';
@@ -17757,9 +18181,12 @@ function createOwnedServer(options, stateDir, owner) {
           ...(statusLine ? { statusLine } : {}) };
       }
       const result = { leadId: lead.id };
-      const stageOpts = lead.te?.kind === TE_ORCH_CHOICE_ID
-        ? { ...opts, model: lead.model, effort: lead.effort, skipInitialBroadcast: broadcastBatch }
-        : { ...opts, skipInitialBroadcast: broadcastBatch };
+      if (autoRot.rollback) rollbacks.push(autoRot.rollback);
+      const stageOpts = autoRot.rotated
+        ? { ...opts, model: lead.model, effort: lead.effort, autoRotateFrontierTurn: autoRot.meta, skipInitialBroadcast: broadcastBatch }
+        : (lead.te?.kind === TE_ORCH_CHOICE_ID
+            ? { ...opts, model: lead.model, effort: lead.effort, skipInitialBroadcast: broadcastBatch }
+            : { ...opts, skipInitialBroadcast: broadcastBatch });
       const attempt = stageLeadTurn(lead, text, stageOpts, null, null, grant.release, grant.spillTarget || null);
       rollbacks.push(attempt.rollback);
       starts.push(() => Object.assign(result, attempt.start()));
@@ -18806,8 +19233,18 @@ function createOwnedServer(options, stateDir, owner) {
     }
     const { restartEvents, messageReceipts, ...publicState } = state;
     const teciPol = currentTeciNodesPolicy(state);
+    const offloadLocalGpuSnap = localGpuOffloadManager.snapshot({
+      localGpus: collectLocalGpuModelsForTeOrch(LOCAL_COMPUTER_ID, { pin: null }),
+      offloadPolicy: state.offloadPolicy,
+    });
     return {
       ...publicState,
+      offloadPolicy: {
+        ...(publicState.offloadPolicy || {}),
+        localGpuOffload: offloadLocalGpuSnap.enabled,
+        reserveSlots: offloadLocalGpuSnap.reserveSlots,
+        localGpu: offloadLocalGpuSnap,
+      },
       board: visibleBoard(state.board),
       pendingApprovals: approvalBroker.list(),
       leads: (state.leads || []).filter((lead) => !lead.twinOf).map(clientLeadView),
@@ -19247,6 +19684,8 @@ function createOwnedServer(options, stateDir, owner) {
             teciHubUrl: workerHubUrl,
             teciToken: teciMcpActive && !privateWebsite ? operatorGate.teciTokenFor(lead.id) : null,
             teciNodes: teciMcpActive && !privateWebsite ? teciPol.effectiveNodes : 0,
+            offloadHubUrl: !isTwinLead && !isMicroVmLead && !privateWebsite ? workerHubUrl : null,
+            offloadToken: !isTwinLead && !isMicroVmLead && !privateWebsite && workerHubUrl ? operatorGate.offloadTokenFor(lead.id) : null,
             activationPreset,
             fleetEnabled: isMicroVmLead ? false : Boolean(fxSignal.fleetEnabled && isContractFirstTier),
             microVmPortalSocket: vmSock,
@@ -20115,6 +20554,8 @@ function createOwnedServer(options, stateDir, owner) {
     bwrapEnv: options.bwrapEnv || null,
     getLeadModelPolicy: (targetLead) => (targetLead?.te?.kind === TE_ORCH_CHOICE_ID ? (targetLead.te.modelPolicy || 'frontier') : null),
     resolveLocalGpuForWorker,
+    claimLocalGpuOffloadSlot: (args) => claimLocalGpuOffloadForFrontierLead({ ...args, kind: 'worker' }),
+    releaseLocalGpuOffloadSlot: (leaseId) => localGpuOffloadManager.releaseSlot(leaseId),
     promptAuthManager,
     spawnImpl: options.spawnImpl,
     runImpl: options.runImpl,
@@ -21234,6 +21675,12 @@ function createOwnedServer(options, stateDir, owner) {
             : `${lead.name}: transient failure (${transientRetryPlan.reason}) — restarting automatically in ${Math.max(1, Math.round(transientRetryPlan.delayMs / 1000))}s (${transientRetryPlan.nextAttempt}/${transientRetryPlan.maxAttempts}).`,
         });
       }
+      settleAutoRotateAfterTurn(lead, turn, {
+        ok,
+        parked,
+        transientRetry: Boolean(transientRetryPlan.shouldRetry),
+        reason,
+      });
       const goalLoopFollowup = settleLeadGoalAndLoop(lead, turn, assistantMsg, {
         ok, parked, refused,
         permanentFailure: !ok && isPermanentTurnFailure({ errorCode, fallbackNote, text: replyText, refused }),
@@ -27226,6 +27673,7 @@ function createOwnedServer(options, stateDir, owner) {
         ...(opts.forcedSteer ? { forcedSteer: true } : {}),
         ...(opts.messageLabel ? { messageLabel: opts.messageLabel } : {}),
         ...(opts.twinRun ? { twinRun: opts.twinRun } : {}),
+        ...(opts.autoRotateFrontierTurn ? { autoRotateFrontierTurn: opts.autoRotateFrontierTurn } : {}),
         ...(Number.isSafeInteger(opts.reachRail) && opts.reachRail > 0 ? { reachRail: opts.reachRail } : {}),
         ...(typeof opts.reachRequest === 'string' && opts.reachRequest ? { reachRequest: opts.reachRequest.slice(0, 100_000) } : {}),
       },
@@ -27657,6 +28105,7 @@ function createOwnedServer(options, stateDir, owner) {
             };
             assistantMsg.text = `${assistantMsg.text}\n\n<!-- OWNER_PLAN ${JSON.stringify(previewPlan)} -->`;
           }
+          settleAutoRotateAfterTurn(lead, turn, { ok: true });
           const goalLoopFollowup = settleLeadGoalAndLoop(lead, turn, assistantMsg, { ok: true });
           finishLeadTurn(lead, { durable: true });
           goalLoopFollowup.afterFinish();
@@ -28117,7 +28566,7 @@ function createOwnedServer(options, stateDir, owner) {
       // servers call: it takes either the operator's credential or that lead's TECI capability, checked in
       // the route below once the lead it names is known.
       let operatorVia = null;
-      if (pathname.startsWith('/api/') && pathname !== '/api/teci/mcp-call' && pathname !== '/api/health') {
+      if (pathname.startsWith('/api/') && pathname !== '/api/teci/mcp-call' && pathname !== '/api/offload/claim' && pathname !== '/api/offload/release' && pathname !== '/api/health') {
         const verdict = operatorGate.check(req, pathname);
         if (!verdict.ok) {
           res.setHeader('www-authenticate', 'Bearer realm="teharness"');
@@ -28157,6 +28606,148 @@ function createOwnedServer(options, stateDir, owner) {
         res.setHeader('set-cookie', operatorGate.clearedCookie());
         return sendJson(res, 200, { ok: true });
       }
+      if (req.method === 'POST' && pathname === '/api/offload/claim') {
+        if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers.origin !== undefined) {
+          return sendJson(res, 403, { ok: false, error: 'loopback_only' });
+        }
+        const body = await readJsonBody(req);
+        const leadId = typeof body.leadId === 'string' ? body.leadId.trim() : '';
+        const shownCap = typeof req.headers[OFFLOAD_TOKEN_HEADER] === 'string' ? req.headers[OFFLOAD_TOKEN_HEADER].trim() : '';
+        const capValid = Boolean(leadId && operatorGate.checkOffloadToken(shownCap, leadId));
+        if (shownCap && !capValid) {
+          return sendJson(res, 401, { ok: false, error: 'offload_token_invalid' });
+        }
+        if (!capValid) {
+          const verdict = operatorGate.check(req, pathname);
+          if (!verdict.ok) return sendJson(res, 401, { ok: false, error: verdict.error });
+        }
+        const lead = leadId ? state.leads.find((l) => l && l.id === leadId) : null;
+        if (!lead) return sendJson(res, 200, { ok: true, offload: false, reason: 'lead_not_found' });
+        const result = await claimLocalGpuOffloadForFrontierLead({
+          lead,
+          kind: typeof body.kind === 'string' && body.kind.trim() ? body.kind.trim() : 'fleet-v6',
+          computerId: typeof body.computerId === 'string' ? body.computerId : LOCAL_COMPUTER_ID,
+          objective: typeof body.objective === 'string' ? body.objective : '',
+          touchedFiles: Array.isArray(body.touchedFiles) ? body.touchedFiles : [],
+          idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : null,
+          explicitFrontierOnly: Boolean(body.explicitFrontierOnly),
+          highStakes: Boolean(body.highStakes),
+        });
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/offload/release') {
+        if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers.origin !== undefined) {
+          return sendJson(res, 403, { ok: false, error: 'loopback_only' });
+        }
+        const body = await readJsonBody(req);
+        const leadId = typeof body.leadId === 'string' ? body.leadId.trim() : '';
+        const shownCap = typeof req.headers[OFFLOAD_TOKEN_HEADER] === 'string' ? req.headers[OFFLOAD_TOKEN_HEADER].trim() : '';
+        const capValid = Boolean(leadId && operatorGate.checkOffloadToken(shownCap, leadId));
+        if (shownCap && !capValid) {
+          return sendJson(res, 401, { ok: false, error: 'offload_token_invalid' });
+        }
+        if (!capValid) {
+          const verdict = operatorGate.check(req, pathname);
+          if (!verdict.ok) return sendJson(res, 401, { ok: false, error: verdict.error });
+        }
+        const leaseId = typeof body.leaseId === 'string' ? body.leaseId.trim() : '';
+        const contractId = typeof body.contractId === 'string' ? body.contractId.trim() : null;
+        const ownerScope = capValid ? { leadId } : {};
+        const lead = leadId ? state.leads.find((l) => l && l.id === leadId) || null : null;
+        const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : 'release';
+        if (action === 'confirm') {
+          const bound = localGpuOffloadManager.bindContract(leaseId, { contractId, ...ownerScope });
+          if (bound.forbidden) return sendJson(res, 403, { ok: false, error: 'lease_owner_mismatch' });
+          if (bound.ok && !bound.alreadyConfirmed) {
+            recordRealOffloadOutcome({
+              lead,
+              offloaded: true,
+              fallback: false,
+              offloadTarget: 'local-gpu',
+              isWorkflowSubtask: true,
+              taskClass: 'fleet-local-gpu',
+            });
+            store.appendEvent({
+              type: 'fleet_turn_offloaded_local_gpu',
+              leadId: lead?.id || leadId || null,
+              fromProvider: lead?.provider || null,
+              leaseId,
+              contractId,
+              model: bound.lease?.model || null,
+            });
+            broadcast('state');
+          }
+          return sendJson(res, 200, { ok: true, confirmed: bound.ok });
+        }
+        const outcome = typeof body.outcome === 'string' ? body.outcome.trim().toLowerCase() : '';
+        const det = localGpuOffloadManager.releaseSlotDetailed(leaseId, ownerScope);
+        if (det.forbidden) return sendJson(res, 403, { ok: false, error: 'lease_owner_mismatch' });
+        if (det.released && outcome === 'fallback') {
+          recordRealOffloadOutcome({
+            lead,
+            offloaded: false,
+            fallback: true,
+            offloadTarget: 'local-gpu',
+            isWorkflowSubtask: true,
+            taskClass: 'fleet-local-gpu',
+          });
+          broadcast('state');
+        }
+        return sendJson(res, 200, { ok: true, released: det.released });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/offload/status') {
+        const localGpus = await refreshLocalGpusForOffload(LOCAL_COMPUTER_ID);
+        const snap = localGpuOffloadManager.snapshot({ localGpus, offloadPolicy: state.offloadPolicy });
+        return sendJson(res, 200, {
+          ok: true,
+          ...snap,
+          teciApiEnabled: teloginsStore.isTeciApiEnabled(),
+          metrics: ensureRealMetrics(),
+          recentEvents: localGpuOffloadManager.getRecentEvents(),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/offload') {
+        const body = await readJsonBody(req);
+        if (body.reserveSlots !== undefined) {
+          const normReserve = normalizeOffloadReserveSlots(body.reserveSlots, null);
+          if (normReserve === null) {
+            return sendJson(res, 400, { ok: false, error: 'invalid_reserve_slots', message: 'Reserve slots must be a whole number from 0 to 256.' });
+          }
+          state.offloadPolicy.reserveSlots = normReserve;
+        }
+        const reqMode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : null;
+        if (typeof body.enabled === 'boolean') {
+          state.offloadPolicy.localGpuOffload = body.enabled;
+          if (body.enabled && state.offloadPolicy.mode === 'frontier-only') {
+            state.offloadPolicy.mode = 'local-gpu';
+          } else if (!body.enabled && (state.offloadPolicy.mode === 'local-gpu' || (!teloginsStore.isTeciApiEnabled() && state.offloadPolicy.mode === 'auto'))) {
+            state.offloadPolicy.mode = 'frontier-only';
+          }
+        } else if (reqMode && ['auto', 'local-gpu', 'teci-api', 'teci-local', 'frontier-only', 'local-only'].includes(reqMode)) {
+          state.offloadPolicy.mode = reqMode;
+          state.offloadPolicy.localGpuOffload = reqMode !== 'frontier-only';
+        }
+        if (!store.saveSync(state, { touchedLeadIds: [] })) {
+          return sendJson(res, 503, { ok: false, error: 'Could not save offload settings.' });
+        }
+        const localGpus = await refreshLocalGpusForOffload(LOCAL_COMPUTER_ID);
+        const offloadSnap = localGpuOffloadManager.snapshot({ localGpus, offloadPolicy: state.offloadPolicy });
+        store.appendEvent({
+          type: 'offload_policy_changed',
+          enabled: offloadSnap.enabled,
+          mode: offloadSnap.mode,
+          reserveSlots: offloadSnap.reserveSlots,
+          openSlots: offloadSnap.openSlots,
+          totalSlots: offloadSnap.totalSlots,
+        });
+        const snap = fullSnapshot();
+        broadcast('state', snap, { immediate: true });
+        return sendJson(res, 200, { ok: true, offload: offloadSnap, state: snap });
+      }
+
       if (req.method === 'POST' && pathname === '/api/teci/mcp-call') {
         if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers.origin !== undefined) {
           return sendJson(res, 403, { ok: false, error: 'loopback_only' });
@@ -30859,6 +31450,8 @@ function createOwnedServer(options, stateDir, owner) {
           remoteFallbackSec: state.remoteFallbackSec,
           offloadPolicy: state.offloadPolicy?.mode || 'auto',
           offloadMode: state.offloadPolicy?.mode || 'auto',
+          localGpuOffload: isLocalGpuOffloadEnabled(state.offloadPolicy),
+          offloadReserveSlots: resolveOffloadReserveSlots(state.offloadPolicy),
           sideChatsExplicit: Boolean(state.sideChatsExplicit),
           fleetLimits: normalizeFleetLimits(state.fleetLimits),
           fleetMode: state.fleetMode,
@@ -31062,8 +31655,29 @@ function createOwnedServer(options, stateDir, owner) {
             .slice(-1);
           state.sideChatsExplicit = true;
         }
-        if (rawOffloadPolicy && ['auto', 'teci-api', 'teci-local', 'frontier-only', 'local-only'].includes(rawOffloadPolicy)) {
+        if (rawOffloadPolicy && ['auto', 'local-gpu', 'teci-api', 'teci-local', 'frontier-only', 'local-only'].includes(rawOffloadPolicy)) {
           state.offloadPolicy.mode = rawOffloadPolicy;
+          if (rawOffloadPolicy === 'frontier-only') state.offloadPolicy.localGpuOffload = false;
+          else if (rawOffloadPolicy === 'local-gpu') state.offloadPolicy.localGpuOffload = true;
+        }
+        const rawLocalGpuOffload = typeof body.localGpuOffload === 'boolean'
+          ? body.localGpuOffload
+          : (typeof body.offloadEnabled === 'boolean' ? body.offloadEnabled : null);
+        if (rawLocalGpuOffload !== null) {
+          state.offloadPolicy.localGpuOffload = rawLocalGpuOffload && state.offloadPolicy.mode !== 'frontier-only';
+          if (rawLocalGpuOffload && !rawOffloadPolicy && state.offloadPolicy.mode === 'frontier-only') {
+            state.offloadPolicy.mode = 'local-gpu';
+            state.offloadPolicy.localGpuOffload = true;
+          } else if (!rawLocalGpuOffload && !rawOffloadPolicy && state.offloadPolicy.mode === 'local-gpu') {
+            state.offloadPolicy.mode = 'frontier-only';
+          }
+        }
+        if (body.offloadReserveSlots !== undefined) {
+          const normRes = normalizeOffloadReserveSlots(body.offloadReserveSlots, null);
+          if (normRes === null) {
+            return sendJson(res, 400, { ok: false, error: 'invalid_reserve_slots', message: 'Reserve slots must be a whole number from 0 to 256.' });
+          }
+          state.offloadPolicy.reserveSlots = normRes;
         }
         const nextTeciPol = currentTeciNodesPolicy(state);
         state.teciNodesSaved = nextTeciPol.savedNodes;
@@ -31131,7 +31745,11 @@ function createOwnedServer(options, stateDir, owner) {
             maxCpuPercent: state.maxCpuPercent,
             maxConcurrentClis: state.maxConcurrentClis,
             remoteFallbackSec: state.remoteFallbackSec,
-            offloadPolicy: { mode: state.offloadPolicy?.mode || 'auto' },
+            offloadPolicy: {
+              mode: state.offloadPolicy?.mode || 'auto',
+              localGpuOffload: isLocalGpuOffloadEnabled(state.offloadPolicy),
+              reserveSlots: resolveOffloadReserveSlots(state.offloadPolicy),
+            },
             fleetLimits: normalizeFleetLimits(state.fleetLimits),
             fleetMode: state.fleetMode,
             fleetCustomLimit: state.fleetCustomLimit,
@@ -32191,6 +32809,18 @@ function createOwnedServer(options, stateDir, owner) {
               hasHandoffContext: Boolean(lead.pendingHandoffContext),
             });
             clearLeadLocalPrewarmState(lead.id);
+            if (lead.modelInstance && !lead.modelInstance.managedId && lead.modelInstance.viaEntry && !isGpuLead(lead, customProvidersList)) {
+              lead.modelInstance = normalizeLeadModelInstance({ ...lead.modelInstance, detached: true, updatedAt: nowIso() });
+            }
+            if (lead.autoRotateLocalFrontier) {
+              if (lead.te?.kind === TE_ORCH_CHOICE_ID || !isLeadStandardLocalForAutoRotate(lead)) {
+                delete lead.autoRotateLocalFrontier;
+                store.appendEvent({ type: 'lead_auto_rotate_disabled_on_switch', leadId: lead.id, toProvider: toTag, model: lead.model });
+              } else {
+                lead.autoRotateLocalFrontier.homeRoute = snapshotLocalHomeRoute(lead);
+                lead.autoRotateLocalFrontier.activeFrontierTurn = null;
+              }
+            }
           } else if (accountSwitched) {
             delete lead.cliSession;
             delete lead.connectSessions;
@@ -32303,6 +32933,16 @@ function createOwnedServer(options, stateDir, owner) {
               });
             }
             if (state.teciNodes > previousTeciEffective) void runResourceSweep().catch(() => {});
+          }
+          if (lead.autoRotateLocalFrontier && (lead.te?.kind === TE_ORCH_CHOICE_ID || lead.parallelism === 'twin')) {
+            delete lead.autoRotateLocalFrontier;
+            store.appendEvent({
+              type: 'lead_auto_rotate_disabled_on_switch',
+              leadId: lead.id,
+              toProvider: lead.provider,
+              model: lead.model,
+              reason: lead.te?.kind === TE_ORCH_CHOICE_ID ? 'te_orch' : 'twin',
+            });
           }
           saveState();
           void desktopLeasePublisher.publishNow().catch(() => {});
@@ -32965,6 +33605,127 @@ function createOwnedServer(options, stateDir, owner) {
           scheduleLeadQueue(lead);
           broadcast('state');
           return sendJson(res, 200, { ok: true, leadId, queueId: item.id, queue: summarizeLeadQueue(lead, landingHints(lead)) });
+        }
+
+        if (req.method === 'GET' && sub === 'auto-rotate-local-frontier') {
+          const cfg = lead.autoRotateLocalFrontier || null;
+          const eligible = isLeadStandardLocalForAutoRotate(lead) || Boolean(cfg?.activeFrontierTurn && cfg?.homeRoute);
+          return sendJson(res, 200, {
+            ok: true,
+            leadId,
+            eligible,
+            isTeOrch: lead.te?.kind === TE_ORCH_CHOICE_ID,
+            autoRotateLocalFrontier: cfg,
+            message: formatAutoRotateStatus(lead, cfg),
+          });
+        }
+
+        if (req.method === 'POST' && sub === 'auto-rotate-local-frontier') {
+          const body = await readJsonBody(req);
+          const parsed = parseAutoRotateCommand(body);
+          if (!parsed.ok) {
+            return sendJson(res, 400, { ok: false, error: parsed.error, message: parsed.message, autoRotateLocalFrontier: lead.autoRotateLocalFrontier || null });
+          }
+          if (parsed.action === 'status') {
+            const cfg = lead.autoRotateLocalFrontier || null;
+            return sendJson(res, 200, {
+              ok: true,
+              action: 'status',
+              leadId,
+              autoRotateLocalFrontier: cfg,
+              message: formatAutoRotateStatus(lead, cfg),
+              lead: publicLead(lead),
+            });
+          }
+          if (parsed.action === 'disable') {
+            const prev = lead.autoRotateLocalFrontier || null;
+            if (prev?.activeFrontierTurn && !leadIsBusy(lead)) {
+              restoreAutoRotateToLocal(lead, { ok: false, reason: 'disabled' });
+            }
+            if (prev?.activeFrontierTurn && leadIsBusy(lead)) {
+              lead.autoRotateLocalFrontier = { ...prev, enabled: false };
+            } else {
+              delete lead.autoRotateLocalFrontier;
+            }
+            store.appendEvent({ type: 'lead_auto_rotate_updated', leadId: lead.id, enabled: false });
+            if (!store.saveSync(state, { touchedLeadIds: [lead.id] })) {
+              return sendJson(res, 503, { ok: false, error: 'save_failed', message: 'Could not save auto-rotate settings.' });
+            }
+            const snap = fullSnapshot();
+            broadcast('state', snap, { immediate: true });
+            return sendJson(res, 200, {
+              ok: true,
+              action: 'disable',
+              leadId,
+              autoRotateLocalFrontier: lead.autoRotateLocalFrontier || null,
+              message: prev?.activeFrontierTurn && leadIsBusy(lead)
+                ? 'Auto-rotate local→frontier disabled (current 1-time Frontier turn will restore to local when finished).'
+                : 'Auto-rotate local→frontier disabled for this lead.',
+              lead: publicLead(lead),
+              state: snap,
+            });
+          }
+          if (lead.te?.kind === TE_ORCH_CHOICE_ID) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'auto_rotate_te_orch_unsupported',
+              message: '/auto-rotate-local-frontier is for standard TEHarness local leads only. Use /orch mixed for TE Orch leads.',
+            });
+          }
+          if (lead.twinOf || lead.parallelism === 'twin') {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'auto_rotate_twin_unsupported',
+              message: '/auto-rotate-local-frontier is for standard TEHarness local leads only.',
+            });
+          }
+          const activeRot = lead.autoRotateLocalFrontier?.activeFrontierTurn || null;
+          const isStdLocal = isLeadStandardLocalForAutoRotate(lead);
+          if (!isStdLocal && !(activeRot && lead.autoRotateLocalFrontier?.homeRoute)) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'auto_rotate_requires_local_lead',
+              message: '/auto-rotate-local-frontier requires a standard local GPU / local model lead.',
+            });
+          }
+          const prev = lead.autoRotateLocalFrontier || null;
+          const homeRoute = isStdLocal ? snapshotLocalHomeRoute(lead) : prev.homeRoute;
+          lead.autoRotateLocalFrontier = normalizeAutoRotateState({
+            enabled: true,
+            everyTurns: parsed.everyTurns,
+            turnsSinceRotation: prev?.enabled ? Math.min(prev.turnsSinceRotation || 0, Math.max(0, parsed.everyTurns - 1)) : 0,
+            totalRotations: prev?.totalRotations || 0,
+            preferredProvider: parsed.preferredProvider ?? null,
+            preferredModel: parsed.preferredModel ?? null,
+            preferredEffort: parsed.preferredEffort ?? null,
+            homeRoute,
+            activeFrontierTurn: activeRot,
+            lastRotationAt: prev?.lastRotationAt || null,
+            lastFrontierRoute: prev?.lastFrontierRoute || null,
+            armedAt: nowIso(),
+          });
+          store.appendEvent({
+            type: 'lead_auto_rotate_updated',
+            leadId: lead.id,
+            enabled: true,
+            everyTurns: lead.autoRotateLocalFrontier.everyTurns,
+            preferredProvider: lead.autoRotateLocalFrontier.preferredProvider,
+            preferredModel: lead.autoRotateLocalFrontier.preferredModel,
+          });
+          if (!store.saveSync(state, { touchedLeadIds: [lead.id] })) {
+            return sendJson(res, 503, { ok: false, error: 'save_failed', message: 'Could not save auto-rotate settings.' });
+          }
+          const snap = fullSnapshot();
+          broadcast('state', snap, { immediate: true });
+          return sendJson(res, 200, {
+            ok: true,
+            action: 'enable',
+            leadId,
+            autoRotateLocalFrontier: lead.autoRotateLocalFrontier,
+            message: formatAutoRotateStatus(lead, lead.autoRotateLocalFrontier),
+            lead: publicLead(lead),
+            state: snap,
+          });
         }
 
         if (req.method === 'GET' && sub === 'goal') {
