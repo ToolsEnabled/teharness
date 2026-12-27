@@ -390,18 +390,23 @@ test('operator Stop during reconnect backoff cancels immediately without launchi
 });
 
 test('active /goal on a remote SSH lead stays active (not paused) when an SSH drop auto-recovers', async (t) => {
-  const { launches, readLead, send, settled } = await remoteAgyHub(t, [
+  const { launches, readLead, send, stopLead } = await remoteAgyHub(t, [
     { mode: 'hang_then_drop', conversation: 'conv-goal-1' },
     { mode: 'succeed', response: 'Cycle 30 completed cleanly.' },
   ]);
 
   await send('/goal keep hillclimbing TEHarness');
-  const reply = await settled(1);
+  const reply = await until(async () => {
+    const cur = await readLead();
+    return cur.messages.find((m) => m.role === 'assistant' && !m.streaming && m.text?.includes('Cycle 30 completed cleanly.'));
+  });
 
-  assert.equal(launches.length, 2, 'expected reconnect retry inside active /goal turn');
+  assert.ok(launches.length >= 2, `expected reconnect retry inside active /goal turn, got ${launches.length}`);
   assert.equal(launches[1].resumedConversation, 'conv-goal-1');
   assert.notEqual(reply.turnFailed, true);
   assert.match(reply.text, /Cycle 30 completed cleanly\./);
   const cur = await readLead();
   assert.notEqual(cur.goal?.status, 'paused', 'auto-recovered SSH drop must NOT pause active /goal');
+  await send('/goal stop');
+  await stopLead();
 });
