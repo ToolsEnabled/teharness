@@ -534,7 +534,6 @@ public static extern System.IntPtr SendMessageTimeoutW(
       Write-Host "Updated your user PATH to include $Prefix."
     }
     $env:Path = Get-TEHarnessPathUpdate -Current $env:Path -NewDir $Prefix -OldDirs @($stateDir) -Prepend
-    Write-Host "Run: teharness"
   } else {
     $userPath = (Get-TEHarnessRawUserPath).Value
     if ($userPath -and (Get-TEHarnessPathUpdate -Current $userPath -NewDir $Prefix -OldDirs @($stateDir)) -ne (Get-TEHarnessPathUpdate -Current $userPath -NewDir $Prefix)) {
@@ -543,6 +542,9 @@ public static extern System.IntPtr SendMessageTimeoutW(
     Write-Host "Left your PATH unchanged (-NoModifyPath or TEHARNESS_NO_MODIFY_PATH)."
     Write-Host "Run: & `"$installedExe`""
   }
+  Write-Host "Quickstart:"
+  Write-Host "  teharness (teams, TUI & window)        |  tesolo (single-folder agent)"
+  Write-Host "  instance-manager (local & cloud GPUs)  |  teharness connect (link a machine)"
 } finally {
   $ProgressPreference = $prevProgress
   if (Test-Path -LiteralPath $tmpRoot) {

@@ -317,4 +317,6 @@ case ":${PATH:-}:" in
     fi
     ;;
 esac
-echo "Run: teharness"
+echo "Quickstart:"
+echo "  teharness (teams, TUI & window)        |  tesolo (single-folder agent)"
+echo "  instance-manager (local & cloud GPUs)  |  teharness connect (link a machine)"
