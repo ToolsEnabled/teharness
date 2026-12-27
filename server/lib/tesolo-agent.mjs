@@ -2988,6 +2988,7 @@ export async function runTesoloTurn({
   const derivedParentBudgetMs = (allowSubagents && envParentBudgetSec <= 0 && overallMs >= 180_000)
     ? Math.floor(overallMs * 0.82)
     : 0;
+  const hasExplicitSoftBudget = Number(softTimeBudgetMs) > 0 || envParentBudgetSec > 0;
   const rawSoftBudgetMs = Number(softTimeBudgetMs) > 0
     ? Number(softTimeBudgetMs)
     : (envParentBudgetSec > 0 ? envParentBudgetSec * 1000 : derivedParentBudgetMs);
@@ -3004,8 +3005,10 @@ export async function runTesoloTurn({
   const grantFullTurn = () => {
     stepLimit = currentStep + 1 + clampedMaxSteps;
     startTurnTimer();
-    if (loopGuardForceSynthesis) activeToolDefs = toolDefs;
+    if (loopGuardForceSynthesis || budgetForceSynthesis || budgetWarningSent) activeToolDefs = toolDefs;
     loopGuardForceSynthesis = false;
+    budgetForceSynthesis = false;
+    budgetWarningSent = false;
   };
 
   // A steer typed by a person waits neither for a long answer nor for a running tool. The caller announces it with
@@ -3162,7 +3165,7 @@ export async function runTesoloTurn({
       if (toolName === 'edit_file') return await toolEditFile(parsedArgs, toolCtx);
       if (toolName === 'run_command') {
         const rawShellCmd = String(parsedArgs?.command ?? parsedArgs?.cmd ?? '');
-        if (/(?:^|[;&|\n]\s*)sleep\s+(?:1[5-9]|[2-9]\d|\d{3,})\b/.test(rawShellCmd)) {
+        if (hasExplicitSoftBudget && /(?:^|[;&|\n]\s*)sleep\s+(?:1[5-9]|[2-9]\d|\d{3,})\b/.test(rawShellCmd)) {
           return {
             ok: false,
             output: 'Command rejected: do not use long sleep loops (>=15s) to poll background processes. Run commands synchronously in the foreground with timeout_sec (up to 240) instead.',
@@ -4363,7 +4366,7 @@ export async function runTesoloTurn({
         const elapsedTurnMs = Date.now() - turnStartMs;
         const stepsLeft = stepLimit - (step + 1);
         const hitSoftTime = effectiveSoftBudgetMs > 0 && elapsedTurnMs >= effectiveSoftBudgetMs;
-        const hitFinalStep = stepsLeft <= 1;
+        const hitFinalStep = hasExplicitSoftBudget && stepsLeft <= 1;
         const nearSoftTime = effectiveSoftBudgetMs > 0 && elapsedTurnMs >= effectiveSoftBudgetMs * (allowSubagents ? 0.78 : 0.72);
         const nearFinalStep = stepsLeft <= 4 && stepLimit >= 8;
         const hitParentMilestone = allowSubagents && effectiveSoftBudgetMs > 0 && !budgetMilestoneSent && elapsedTurnMs >= effectiveSoftBudgetMs * 0.45;

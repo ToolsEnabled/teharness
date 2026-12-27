@@ -55,12 +55,13 @@ function createOffloadTestHub(stateDir, defaultWorkspace, extra = {}) {
     probeVersionsOnStart: false,
     persistPromptAuthRegistry: false,
     readResources: healthyResources,
+    detectCliOnPath: (bin) => ({ bin, installed: ['claude', 'codex', 'agy'].includes(bin), healthy: true }),
     ...extra,
   });
 }
 
 function makeTmpDir(prefix) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   if (process.platform !== 'win32') fs.chmodSync(dir, 0o700);
   return dir;
 }

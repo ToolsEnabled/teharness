@@ -234,7 +234,7 @@ test('TEHarness Quota Saver auto-offloads self-contained workers, updates real m
 
 test('TECI API workflow onboarding is strictly conditional (zero bytes when TECI API is inactive)', async () => {
   const srvSrc = fs.readFileSync(new URL('../server/teharness-server.mjs', import.meta.url), 'utf8');
-  assert.match(srvSrc, /teloginsStore\.isTeciApiEnabled\(\) && !\['local-only', 'frontier-only', 'teci-local'\]\.includes/);
+  assert.match(srvSrc, /teloginsStore\.isTeciApiEnabled\(\) && !\['local-only', 'frontier-only', 'teci-local'(?:, 'local-gpu')?\]\.includes/);
   assert.match(srvSrc, /teci\.localize_context\.v1/);
   assert.match(srvSrc, /teci\.rerank_candidates\.v1/);
   assert.match(srvSrc, /\? [`']\\n\\nTECI API Offload[\s\S]+?: [`']{2}\)/);

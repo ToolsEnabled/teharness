@@ -157,10 +157,13 @@ test('evictHpccJob calls instance-manager hpcc evict and rejects invalid IDs', a
   await assert.rejects(() => evictHpccJob({ slurmJobId: 'not-a-job' }), /valid SLURM job ID/i);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-evict-bin-'));
   try {
-    const fakeBin = path.join(tmpDir, 'fake-im');
+    const isWin = process.platform === 'win32';
+    const fakeBin = path.join(tmpDir, isWin ? 'fake-im.cmd' : 'fake-im');
     fs.writeFileSync(
       fakeBin,
-      '#!/bin/sh\necho "{\\"ok\\":true,\\"evicted\\":true,\\"slurm_job_id\\":\\"$3\\",\\"confirmed_off\\":true}"\n',
+      isWin
+        ? '@echo off\r\necho {"ok":true,"evicted":true,"slurm_job_id":"%3","confirmed_off":true}\r\n'
+        : '#!/bin/sh\necho "{\\"ok\\":true,\\"evicted\\":true,\\"slurm_job_id\\":\\"$3\\",\\"confirmed_off\\":true}"\n',
       { mode: 0o755 }
     );
     const out = await evictHpccJob(

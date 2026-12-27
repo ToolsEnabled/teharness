@@ -217,6 +217,7 @@ if (args[0] === 'call') {
           contract: {
             contractId: payload.contractId || 'cid-gen',
             status: 'running',
+            revision: 1,
             updatedAt: '2026-12-04T20:00:00Z',
           },
         }));
@@ -285,11 +286,13 @@ process.exit(0);
   const calls2 = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(calls2.length, calls1.length, 'cached options and active contracts must not re-spawn CLI within TTL');
 
-  // Cancelling one active contract invalidates its inspect cache entry
-  await bridge.cancelContract({ contractId: 'c-act-1', reason: 'test' });
+  // Cancelling one active contract fetches current revision, cancels, and invalidates its inspect cache entry
+  const cancelRes = await bridge.cancelContract({ contractId: 'c-act-1', reason: 'test' });
+  assert.equal(cancelRes.ok, true);
+  const callsAfterCancel = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   await bridge.getDetailedStatus({ includeOptions: true, refreshLiveContracts: true });
   const calls3 = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  const newInspects = calls3.slice(calls2.length).filter((c) => c.tool === 'fleet.contract.inspect');
+  const newInspects = calls3.slice(callsAfterCancel.length).filter((c) => c.tool === 'fleet.contract.inspect');
   assert.deepEqual(newInspects.map((c) => c.payload.contractId), ['c-act-1']);
 });
 

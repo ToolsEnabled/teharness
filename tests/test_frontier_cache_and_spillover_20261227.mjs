@@ -290,8 +290,9 @@ process.stdin.on('end', () => {
   const STATIC_MARKER = 'STATIC_OPERATING_CONTRACT_SENTINEL_V1';
   const writeOverlay = (staticPrefix) => {
     fs.writeFileSync(overlayPath, JSON.stringify({
+      skipIsolatedKnowledge: false,
       promptPrefix: staticPrefix,
-      beforeTurn: [{ id: 'dyn-header', command: [process.execPath, hookScript], timeoutMs: 5000 }],
+      beforeTurn: [{ id: 'dyn-header', skipIsolatedKnowledge: false, command: [process.execPath, hookScript], timeoutMs: 5000 }],
     }), 'utf8');
   };
   writeOverlay(STATIC_MARKER);
