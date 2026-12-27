@@ -35,14 +35,14 @@ The first check verifies the ToolsEnabled, Inc. Authenticode signature; the inst
 $p = Join-Path $env:TEMP ([guid]::NewGuid().ToString() + ".ps1")
 Invoke-WebRequest -UseBasicParsing https://toolsenabled.ai/install.ps1 -OutFile $p
 if ((Get-AuthenticodeSignature $p).Status -ne "Valid") { throw "Invalid installer signature" }
-& $p -Version 0.4.0
+& $p -Version 0.4.1
 teharness
 ```
 
 ### Universal npm Tarball (macOS, Windows & Linux)
 
 ```bash
-npm install -g https://github.com/ToolsEnabled/teharness/releases/download/v0.4.0/toolsenabled-teharness-0.4.0.tgz
+npm install -g https://github.com/ToolsEnabled/teharness/releases/download/v0.4.1/toolsenabled-teharness-0.4.1.tgz
 teharness
 
 # Open the modern 1:1 desktop/browser app window (same screen, keys, and mouse)

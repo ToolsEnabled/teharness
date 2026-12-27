@@ -1,7 +1,9 @@
 name: Customer npm installation
 on:
   push:
-    branches: [qualification, qualification-npm-install]
+    branches: [main, qualification, qualification-npm-install]
+    tags:
+      - 'v*'
   workflow_dispatch:
 permissions:
   contents: read

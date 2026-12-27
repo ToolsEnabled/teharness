@@ -1,6 +1,6 @@
 {
   "name": "te-instance-manager",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "ToolsEnabled Instance Manager: unified local GPUs, Colab, HPCC, and GPU Rentals",
   "license": "FSL-1.1-MIT",
   "bin": {

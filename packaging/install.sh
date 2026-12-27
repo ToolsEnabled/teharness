@@ -6,7 +6,7 @@
 # without sudo or pre-installed Node.js.
 set -eu
 
-VERSION="${TEHARNESS_VERSION:-0.4.0}"
+VERSION="${TEHARNESS_VERSION:-0.4.1}"
 BASE_URL="${TEHARNESS_DOWNLOAD_BASE:-https://toolsenabled.ai/download/teharness/${VERSION}}"
 PREFIX="${TEHARNESS_PREFIX:-$HOME/.local}"
 NO_MODIFY_PATH="${TEHARNESS_NO_MODIFY_PATH:-0}"

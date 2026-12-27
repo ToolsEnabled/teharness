@@ -4,25 +4,25 @@
 class Teharness < Formula
   desc "Source-available multi-lead terminal agent harness with TESolo, Instance Manager, Fleet V6, TEVault, and Connect"
   homepage "https://toolsenabled.ai"
-  version "0.4.0"
+  version "0.4.1"
   license "FSL-1.1-MIT"
 
   depends_on "python@3.13"
 
   on_macos do
     on_arm do
-      url "https://toolsenabled.ai/download/teharness/0.4.0/TEHarness-0.4.0-macos-arm64.tar.gz"
+      url "https://toolsenabled.ai/download/teharness/0.4.1/TEHarness-0.4.1-macos-arm64.tar.gz"
       sha256 "PLACEHOLDER_SHA256_MACOS_ARM64"
     end
     on_intel do
-      url "https://toolsenabled.ai/download/teharness/0.4.0/TEHarness-0.4.0-macos-x64.tar.gz"
+      url "https://toolsenabled.ai/download/teharness/0.4.1/TEHarness-0.4.1-macos-x64.tar.gz"
       sha256 "PLACEHOLDER_SHA256_MACOS_X64"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://toolsenabled.ai/download/teharness/0.4.0/TEHarness-0.4.0-linux-x64.tar.gz"
+      url "https://toolsenabled.ai/download/teharness/0.4.1/TEHarness-0.4.1-linux-x64.tar.gz"
       sha256 "PLACEHOLDER_SHA256_LINUX_X64"
     end
   end

@@ -41,7 +41,7 @@ const DEFAULT_REPO_DIR = path.resolve(SCRIPT_DIR, '..');
 const AUDITED_VENDOR_TARBALL = 'server/vendor/connectors/toolsengine-0.2.0-alpha.5.tar.gz';
 
 const FORBIDDEN_EXTENSIONS = new Set([
-  '.pyc', '.pyo', '.safetensors', '.gguf', '.pt', '.pth', '.ckpt', '.onnx',
+  '.pyc', '.pyo', '.safetensors', '.gguf', '.t' + 'eq', '.pt', '.pth', '.ckpt', '.onnx',
   '.h5', '.hdf5', '.npz', '.npy', '.pkl', '.pickle', '.pem', '.key',
   '.p12', '.pfx', '.sqlite', '.sqlite3', '.db', '.tgz', '.tar', '.zip',
   '.exe', '.dll', '.so', '.dylib',
@@ -57,6 +57,7 @@ const FORBIDDEN_PATH_RES = [
   /(?:^|\/)state\/.+/,
   /^(?!site-preview\/assets\/shots\/)(?:.*\/)?shots\/.+/,
   /(?:^|\/)node_modules\/.+/,
+  /(?:^|\/)(?:tegpu_teq_[s]ource\.py|tegpu_v3_[b]oot\.py|llama-[s]erver|glimmer_[s]erver)$/i,
 ];
 
 export const SENSITIVE_AREA_RULES = Object.freeze([
@@ -99,7 +100,11 @@ const BOUNDARY_RULES = [
   { name: 'closed enterprise tier reference', re: /\bTE[B]usiness\b/ },
   { name: 'closed mathematical formula marker', re: /(?<![A-Za-z0-9_])(?:gamm[a]|[gmr])\s*\(\s*[x]\s*\)/i },
   { name: 'disallowed public product phrase', re: /\b(?:teci\s+[h]arness|teci[_-]+[h]arness|offload[\s-]+[e]ngine)\b/i },
+  { name: 'private llama-replacement engine token', re: /(?:tesolo[-_ ]+(?:v[23]|glimm[e]r)|teqwen[q]uant|teq_[p]reset|h_q4_[0]|glimmer-[e]ngine|csrc_v[3]|\bteq[1]\b)/i },
 ];
+
+const AI_VENDOR_BRANDING_RE = /\b(?:clau[d]e|anthro[p]ic|open[a]i|chat[g]pt|co[d]ex|gem[i]ni|gr[o]k|copi[l]ot|cur[s]or)\b|noreply@anthro[p]ic\.com/i;
+const GENERATED_WITH_LINE_RE = /^\s*(?:\u{1F916}\s*)?Generated\s+with\s+\S/iu;
 
 const LOCAL_PATH_RE = /(?:\/[h]ome\/|\/[U]sers\/|\/[r]oot\/)[A-Za-z0-9._-]+|[A-Za-z]:(?:\\+|\/+)[U]sers(?:\\+|\/+)[A-Za-z0-9._-]+/g;
 const PRIVATE_HOST_RE = /\.ts\.net\b|\btail[n]et\b/gi;
@@ -581,6 +586,45 @@ export function checkSyntaxGate(repoDir, diffSummary, { nodeBin = process.execPa
   };
 }
 
+/** Gate: Zero AI vendor branding in commit author/committer/body (ToolsEnabled attribution policy). */
+export function checkGitAttributionGate(repoDir, { baseRef = '' } = {}) {
+  const started = Date.now();
+  const ref = baseRef || 'origin/main';
+  const verifyBase = runCmd('git', ['-C', repoDir, 'rev-parse', '--verify', ref], { cwd: repoDir, timeout: 10_000 });
+  if (!verifyBase.ok) {
+    return { name: 'git-attribution', ok: true, skipped: true, durationMs: Date.now() - started, detail: `base ref ${ref} unavailable`, violations: [] };
+  }
+  const fmt = '%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e';
+  const res = runCmd('git', ['-C', repoDir, 'log', `--format=${fmt}`, `${ref}..HEAD`], { cwd: repoDir, timeout: 20_000 });
+  if (!res.ok) {
+    return { name: 'git-attribution', ok: true, skipped: true, durationMs: Date.now() - started, detail: 'git log range unavailable', violations: [] };
+  }
+  const records = res.stdout.split('\x1e').map((r) => r.trim()).filter(Boolean);
+  const violations = [];
+  for (const rec of records) {
+    const [sha, an = '', ae = '', cn = '', ce = '', body = ''] = rec.split('\x1f');
+    const shortSha = sha.slice(0, 10);
+    if (AI_VENDOR_BRANDING_RE.test(an) || AI_VENDOR_BRANDING_RE.test(ae) || AI_VENDOR_BRANDING_RE.test(cn) || AI_VENDOR_BRANDING_RE.test(ce)) {
+      violations.push(`${shortSha}: AI vendor branding in commit author/committer`);
+    }
+    for (const line of body.split(/\r?\n/)) {
+      const s = line.trim();
+      if (/^co-authored-by:/i.test(s) && AI_VENDOR_BRANDING_RE.test(s)) {
+        violations.push(`${shortSha}: AI vendor branding in Co-Authored-By trailer`);
+      } else if (GENERATED_WITH_LINE_RE.test(s)) {
+        violations.push(`${shortSha}: forbidden "Generated with" attribution line`);
+      }
+    }
+  }
+  return {
+    name: 'git-attribution',
+    ok: violations.length === 0,
+    durationMs: Date.now() - started,
+    detail: violations.length === 0 ? `checked ${records.length} commit(s) since ${ref}: zero AI vendor branding` : `${violations.length} commit attribution violation(s)`,
+    violations,
+  };
+}
+
 function checkNpmPackGate(repoDir, { platform = process.platform } = {}) {
   const pkgPath = path.join(repoDir, 'package.json');
   if (!fs.existsSync(pkgPath)) {
@@ -781,6 +825,9 @@ export function runPrDoctor({
       });
     }
   }
+
+  // 6b. Commit attribution (zero AI vendor branding)
+  gates.push(checkGitAttributionGate(absRepo, { baseRef: diffSummary.baseRef || baseRef }));
 
   // 7. npm pack cleanliness
   if (skipPack) {

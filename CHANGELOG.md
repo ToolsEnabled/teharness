@@ -5,6 +5,19 @@ All notable changes to **TEHarness** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-26
+
+### Onboarding, Connect & Local GPU Reliability
+
+- **TEHarness Connect auto-enables on pairing (zero hidden second toggle):** Approving `teharness connect` pairing now enables Connect automatically (`enabled: true, mode: managed`) and persists user-disabled intent cleanly; the stale "Turn on TEHarness Connect in Accounts" prompt is gone.
+- **Live Connect peer status & SSE updates:** Surfaces real relay/peer sync errors (`lastPeerError`, `peerCount`, `connectedPeerCount`) via `GET /api/connect/status`, `/health`, and live SSE state snapshots so connected computers appear immediately without restarting.
+- **Background Connect service (`teharness connect --background` / `service`):** Manage persistent Connect daemons across per-user `systemd`, macOS `LaunchAgent`, Windows Scheduled Tasks, and detached POSIX fallback (`install|start|stop|status|uninstall`), persisting `--allow-work --folder <dir>` cleanly across restarts.
+- **Safe `remote-hub.json` defaults & local fallback:** Bare `teharness connect` / `--pair-only` / `--background` never silently lock future `teharness` launches into remote mode (opt-in via `--tui` or `--save-remote`, reversible via `--clear-remote`), with crisp `teharness --local` recovery diagnostics when a remote hub is unreachable.
+- **Native cross-platform local GPU runner (`instance-manager local start|status|stop`):** Run open models directly on local NVIDIA (CUDA), AMD (ROCm/Vulkan), and Apple Silicon (Metal) GPUs via stock `llama-server` or `ollama` (with zero SSH/systemd requirements, VRAM-tiered stock presets, and per-OS 1-command install guidance when no engine is installed), while keeping SSH overlay setups intact.
+- **In-app `/login` & Connect TUI onboarding:** Added `teharness login` CLI + `/login` modal, persistent copyable `/connect` pairing modal (auto-opening browser locally), `Shift+L` sign-in and `c` Connect relay toggle in `Alt+A` Accounts, and truthful "Free up to 10 devices" plan labels.
+- **Installer quickstart & non-blocking update notice:** Added a concise 3-line Quickstart to `install.sh` / `install.ps1` and a 24-hour cached startup update banner (`↑ vX.Y.Z`, zero network calls in offline/test mode or with `TEHARNESS_NO_UPDATE_CHECK=1`).
+- **Release & CI gate hardening:** Added private-engine and `ToolsEnabled` git-attribution checks to `scripts/pr-doctor.mjs`, added `scripts/pre-release-readiness.sh`, committed `.github/workflows/windows-standalone-local.yml`, widened `macos.yml` / `npm-install.yml` triggers to `main` and `v*` tags, and raised `macos.yml` timeout to 60 minutes.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

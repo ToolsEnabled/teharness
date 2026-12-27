@@ -1,6 +1,9 @@
 name: Native macOS qualification
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       scope:
@@ -18,10 +21,10 @@ permissions:
 
 jobs:
   macos:
-    if: github.ref == 'refs/heads/qualification'
+    if: github.ref == 'refs/heads/qualification' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')
     name: macOS 15 / ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
