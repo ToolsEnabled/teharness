@@ -378,7 +378,7 @@ function syncActivePalette(mode) {
 const VIEWS = [
   { id: 'leads',       label: 'Leads',       key: '1' },
   { id: 'workers',     label: 'Workers',     key: '2' },
-  { id: 'diffs',       label: 'Diffs',       key: '3' },
+  { id: 'diffs',       label: 'Changes',     key: '3' },
   { id: 'offload',     label: 'Offload',     key: '4' },
   { id: 'system',      label: 'System',      key: '5' },
   { id: 'instances',   label: 'Instances',   key: '7' },
@@ -1492,6 +1492,7 @@ const SLASH_COMMANDS = [
   { cmd: '/model',     args: '[p:m]',    desc: 'Switch agent/model mid-chat (Alt+M)' },
   { cmd: '/orch',      args: '[frontier|local|mixed]', desc: 'Set TE Orch routing policy (Frontier / Local / Mixed)' },
   { cmd: '/use',       args: '<agent>',  desc: 'Switch vendor mid-chat with handoff' },
+  { cmd: '/changes',   args: '[lead]',   desc: 'Monitor all leads, changelogs & diffs (Alt+3)' },
   { cmd: '/offload',   args: '[on|off]', desc: 'Quota Saver, Fleet cap (f) & TECI API settings (Alt+O)' },
   { cmd: '/teci',      args: '[1n..256n|on|off]', desc: 'Set TECI scheduler concurrency cap (n; 0n when off) — TECI effort uses Low/Med/High' },
   { cmd: '/add-api',   args: '<l> <u>',  desc: 'Add any OpenAI/Anthropic API key' },
@@ -2726,7 +2727,7 @@ function fmtClock(iso) {
 // Application State
 // ---------------------------------------------------------------------------
 const ui = {
-  view: NON_HERO_VIEWS.some((v) => v.id === SNAPSHOT_VIEW) ? SNAPSHOT_VIEW : 'leads',
+  view: (SNAPSHOT_VIEW === 'changes' ? 'diffs' : (NON_HERO_VIEWS.some((v) => v.id === SNAPSHOT_VIEW) ? SNAPSHOT_VIEW : 'leads')),
   showLeftRail: true,
   showSideChats: true,
   mouseSelectMode: false,
@@ -2753,6 +2754,11 @@ const ui = {
   railScrollLeadIdx: 0,
   railLastSelectedLeadId: null,
   selectedDiffIdx: 0,
+  changesLeadId: null,
+  changesLeadIdx: 0,
+  changesSubTab: 'changelogs',
+  changesEntryIdx: 0,
+  changesCache: new Map(),
   selectedWorkerIdx: 0,
   workerFold: null, // the open fold of the Workers page, `${lead.id}:done` or `${lead.id}:ended`
   spinFrame: 0,
@@ -5339,8 +5345,206 @@ async function runSelectedDoctorNow() {
   } catch (e) { setToast(`Doctor run failed: ${e.message}`, 'rose', 3000); }
 }
 
+function changesTargetLead() {
+  const leads = ui.server?.leads || [];
+  if (ui.changesLeadId) {
+    const found = leads.find((l) => l.id === ui.changesLeadId);
+    if (found) return found;
+  }
+  return activeLead();
+}
+
+function changesLeadSignature(lead) {
+  if (!lead) return '';
+  const cs = lead.changelogSummary || {};
+  const msgs = Array.isArray(lead.messages) ? lead.messages : [];
+  const last = msgs.length ? msgs[msgs.length - 1] : null;
+  return `${lead.status || ''}|${lead.messageCount || msgs.length}|${cs.count || 0}|${cs.latestAt || ''}|${cs.latestTitle || ''}|${last?.id || ''}|${last?.streaming ? 1 : 0}|${last?.toolCallCount || 0}`;
+}
+
+function fallbackLeadChangelogEntries(lead) {
+  if (!lead) return [];
+  const msgs = Array.isArray(lead.messages) ? lead.messages : [];
+  const out = [];
+  let pendingTrigger = '';
+  const stripMd = (s) => String(s || '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/^\s{0,3}#{1,6}\s+/, '')
+    .replace(/^\s*(?:[-*+•]|\d+[.)])\s+/, '')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  for (let i = 0; i < msgs.length; i += 1) {
+    const m = msgs[i];
+    if (!m || typeof m !== 'object') continue;
+    if (m.role === 'user') {
+      const first = String(m.text || '').split(/\r?\n/).map(stripMd).find(Boolean) || '';
+      pendingTrigger = first.slice(0, 110);
+      continue;
+    }
+    if (m.role !== 'assistant') continue;
+    const rawLines = String(m.text || '').replace(/```[\s\S]*?```/g, '').split(/\r?\n/).map(stripMd).filter((l) => l && !/^[-=*_~|`]{3,}$/.test(l));
+    const title = rawLines[0] || (m.statusLine ? stripMd(m.statusLine) : (m.streaming ? 'Working on current turn…' : 'Completed turn'));
+    const highlights = rawLines.slice(1, 7).filter((l) => l.length >= 6 && l.toLowerCase() !== title.toLowerCase());
+    const toolCount = Math.max(Number(m.toolCallCount) || 0, Number(m.toolEventCount) || 0, Array.isArray(m.toolEvents) ? m.toolEvents.length : 0);
+    const status = m.streaming ? 'working' : (m.turnFailed ? 'failed' : 'done');
+    out.push({
+      id: m.id || `turn-${i}`,
+      kind: 'turn',
+      at: m.completedAt || m.at || m.ts || '',
+      elapsedSec: Number.isFinite(Number(m.elapsedSec)) ? Math.round(Number(m.elapsedSec)) : null,
+      status,
+      model: m.modelShort || m.modelLabel || m.model || lead.modelShort || lead.model || '',
+      provider: m.provider || lead.provider || '',
+      trigger: pendingTrigger,
+      title: title.slice(0, 136),
+      highlights,
+      files: [],
+      commands: [],
+      toolCallCount: toolCount,
+      toolSummary: toolCount > 0 ? `${toolCount} tool${toolCount === 1 ? '' : 's'}` : '',
+    });
+    pendingTrigger = '';
+  }
+  out.reverse();
+  if (!out.length && lead.changelogSummary?.latestTitle) {
+    out.push({
+      id: 'summary-latest',
+      kind: 'turn',
+      at: lead.changelogSummary.latestAt || '',
+      elapsedSec: null,
+      status: lead.changelogSummary.latestStatus || 'done',
+      model: lead.modelShort || lead.model || '',
+      provider: lead.provider || '',
+      trigger: '',
+      title: lead.changelogSummary.latestTitle,
+      highlights: [],
+      files: [],
+      commands: [],
+      toolCallCount: 0,
+      toolSummary: lead.changelogSummary.latestActions || '',
+    });
+  }
+  return out;
+}
+
+function getLeadChangelogEntries(lead) {
+  if (!lead?.id) return { entries: [], total: 0, loading: false, error: null };
+  const cached = ui.changesCache.get(lead.id);
+  if (cached && Array.isArray(cached.entries) && cached.entries.length > 0) {
+    return { entries: cached.entries, total: cached.total || cached.entries.length, loading: Boolean(cached.loading), error: cached.error || null };
+  }
+  const fb = fallbackLeadChangelogEntries(lead);
+  return { entries: fb, total: Math.max(fb.length, Number(lead.changelogSummary?.count || 0)), loading: Boolean(cached?.loading), error: cached?.error || null };
+}
+
+async function fetchLeadChangelog(leadId, force = false) {
+  if (!leadId) return;
+  const lead = (ui.server?.leads || []).find((l) => l.id === leadId) || null;
+  const sig = changesLeadSignature(lead);
+  const existing = ui.changesCache.get(leadId);
+  if (existing?.loading) return;
+  if (!force && existing && existing.sig === sig && (Date.now() - (existing.fetchedAt || 0)) < 15000) return;
+  ui.changesCache.set(leadId, { ...(existing || {}), loading: true, error: null, sig });
+  scheduleRender();
+  try {
+    const data = await apiCall(`/api/leads/${encodeURIComponent(leadId)}/changelog?limit=60`, 'GET', undefined, {}, { skipConfirm: true, timeoutMs: 10000 });
+    if (data?.ok && Array.isArray(data.entries)) {
+      ui.changesCache.set(leadId, {
+        entries: data.entries,
+        total: Number(data.total ?? data.entries.length),
+        loading: false,
+        error: null,
+        sig,
+        fetchedAt: Date.now(),
+      });
+    } else {
+      ui.changesCache.set(leadId, { ...(existing || {}), loading: false, error: data?.error || 'Invalid changelog response', sig, fetchedAt: Date.now() });
+    }
+  } catch (err) {
+    ui.changesCache.set(leadId, { ...(existing || {}), loading: false, error: err?.message || 'Failed to load changelog', sig, fetchedAt: Date.now() });
+  }
+  scheduleRender();
+}
+
+function openChangesView(leadId = null, subTab = 'changelogs') {
+  ui.view = 'diffs';
+  ui.scrollOffset = 0;
+  ui.sideEmptyFocused = false;
+  if (leadId) {
+    ui.changesLeadId = leadId;
+    ui.changesSubTab = subTab === 'diffs' ? 'diffs' : 'changelogs';
+    ui.changesEntryIdx = 0;
+    ui.selectedDiffIdx = 0;
+    void fetchLeadChangelog(leadId, true);
+  } else {
+    ui.changesLeadId = null;
+    ui.changesSubTab = 'changelogs';
+    const leads = orderedLeadsForNav();
+    const actIdx = leads.findIndex((l) => l.id === ui.server?.activeLeadId);
+    ui.changesLeadIdx = actIdx >= 0 ? actIdx : Math.min(Math.max(0, ui.changesLeadIdx), Math.max(0, leads.length - 1));
+  }
+  scheduleRender();
+}
+
+function openChangesLead(leadId, subTab = 'changelogs') {
+  if (!leadId) return;
+  openChangesView(leadId, subTab);
+}
+
+function formatChangeClock(iso) {
+  if (!iso) return '--:--';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '--:--';
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function formatChangeAge(iso) {
+  if (!iso) return '';
+  const ms = Date.now() - Date.parse(iso);
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const sec = Math.floor(ms / 1000);
+  if (sec < 45) return 'now';
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
+  return `${Math.floor(sec / 86400)}d`;
+}
+
 function copyActiveDiffAction() {
-  const lead = activeLead();
+  if (ui.view === 'diffs' && !ui.changesLeadId) {
+    const leads = orderedLeadsForNav();
+    if (!leads.length) { setToast('No leads to summarize', 'amber', 2200); return; }
+    const lines = leads.map((l) => {
+      const cs = l.changelogSummary || {};
+      const title = cs.latestTitle || fallbackLeadChangelogEntries(l)[0]?.title || 'No changelog entries yet';
+      return `- ${l.name || l.id} [${l.status || 'ready'}]: ${title}`;
+    });
+    copyToTerminalClipboard(lines.join('\n'));
+    setToast(`Copied changelog summary for ${leads.length} lead${leads.length === 1 ? '' : 's'}`, 'mint', 2600);
+    return;
+  }
+  const lead = ui.view === 'diffs' ? changesTargetLead() : activeLead();
+  if (ui.view === 'diffs' && ui.changesLeadId && ui.changesSubTab === 'changelogs') {
+    const { entries } = getLeadChangelogEntries(lead);
+    if (!entries.length) {
+      setToast(`No changelog entry to copy for ${lead?.name || 'this lead'}`, 'amber', 2200);
+      return;
+    }
+    const entry = entries[Math.min(Math.max(0, ui.changesEntryIdx), entries.length - 1)];
+    const parts = [
+      `[${lead?.name || 'Lead'}] ${entry.at || ''} (${entry.status || 'done'})`,
+      `Summary: ${entry.title || ''}`,
+      entry.trigger ? `Task: ${entry.trigger}` : '',
+      entry.files?.length ? `Files: ${entry.files.join(', ')}` : '',
+      entry.toolSummary ? `Activity: ${entry.toolSummary}` : '',
+      ...(entry.highlights || []).map((h) => `- ${h}`),
+    ].filter(Boolean);
+    copyToTerminalClipboard(parts.join('\n'));
+    setToast(`Copied changelog entry for ${lead?.name || 'lead'}`, 'mint', 2600);
+    return;
+  }
   const diffs = lead?.diffs || [];
   if (!diffs.length) {
     setToast('No diff file to copy on this lead', 'amber', 2200);
@@ -5358,7 +5562,7 @@ function copyActiveDiffAction() {
 }
 
 async function createWorktreeAction() {
-  const lead = activeLead();
+  const lead = ui.view === 'diffs' ? changesTargetLead() : activeLead();
   if (!lead) {
     setToast('No active leads · press Alt+N or /new to spawn a lead', 'amber', 2400);
     return;
@@ -5376,7 +5580,7 @@ async function createWorktreeAction() {
 }
 
 async function stagePrAction() {
-  const lead = activeLead();
+  const lead = ui.view === 'diffs' ? changesTargetLead() : activeLead();
   if (!lead) {
     setToast('No active leads · press Alt+N or /new to spawn a lead', 'amber', 2400);
     return;
@@ -8515,6 +8719,8 @@ function openSharedInstanceManager({ spawnIntent = undefined, rentals = false, r
           embeddedImBounds = null;
           if (ui.view === 'instances' && !result?.ok) {
             ui.view = 'leads';
+          } else if (ui.view === 'instances' && result?.ok && !ui.closing) {
+            openSharedInstanceManager({ spawnIntent: iv.spawnIntent, rentals, rentalVendor: wantVendor, fallbackOpts });
           }
           scheduleRender();
         }
@@ -8556,6 +8762,23 @@ async function connectSharedPick(iv, result, leadAction, curLead) {
   if (!result || result.cancelled) return true;
   if (!result.ok) {
     setToast(result.error || 'Agent Launcher could not start the GPU', 'rose', 6000);
+    return true;
+  }
+  if (result.action === 'open_lead' && result.leadId) {
+    const target = (ui.server?.leads || []).find((l) => l && l.id === result.leadId && !l.archived);
+    if (iv) iv.spawnIntent = null;
+    if (target) {
+      pendingChatSelection = null;
+      ui.view = 'leads';
+      ui.modal = null;
+      ui.sideEmptyFocused = false;
+      await selectLead(target.id);
+      setToast(`Opened ${target.name || target.id}`, 'cyan', 3000);
+      scheduleRender();
+    } else {
+      setToast(`Lead ${result.leadName || result.leadId} is no longer open.`, 'amber', 4000);
+      scheduleRender();
+    }
     return true;
   }
   const inst = result.instance && typeof result.instance === 'object' ? result.instance : null;
@@ -13741,7 +13964,7 @@ async function handleSlashCommand(raw) {
     return sendPrompt(passText, ui.enterBusyMode === 'queue' ? 'queue' : 'steer', { nativeSlash: true });
   }
   const isOwnedCommand = SLASH_COMMANDS.some((c) => c.cmd.toLowerCase() === cmd.toLowerCase())
-    || ['/new', '/interrupt', '/delete', '/telogins', '/parallelism', '/rail', '/workspaces', '/live', '/offload', '/fleet', '/setup', '/start', '/sheduler', '/hillcimb', '/cot', '/agentsmd', '/gpu-rentals', '/toolsenege', '/toolengine', '/join-teharness', '/detach-teharness', '/dock-teharness', '/pop-out', '/popout', '/pop-in', '/popin', '/tesolo'].includes(cmd.toLowerCase());
+    || ['/new', '/interrupt', '/delete', '/telogins', '/parallelism', '/rail', '/workspaces', '/live', '/offload', '/fleet', '/setup', '/start', '/sheduler', '/hillcimb', '/cot', '/agentsmd', '/gpu-rentals', '/toolsenege', '/toolengine', '/join-teharness', '/detach-teharness', '/dock-teharness', '/pop-out', '/popout', '/pop-in', '/popin', '/tesolo', '/changes', '/changelogs', '/changelog', '/diffs'].includes(cmd.toLowerCase());
   if (!isOwnedCommand) {
     const lead = targetLeadForComposer();
     if (lead && NATIVE_CLI_PROVIDER_TAGS[lead.provider]) {
@@ -14088,6 +14311,18 @@ async function handleSlashCommand(raw) {
     void away.open(arg);
   } else if (cmd === '/needs') {
     await handleNeedsCommand(arg);
+  } else if (cmd === '/changes' || cmd === '/changelogs' || cmd === '/changelog' || cmd === '/diffs') {
+    const wantSub = cmd === '/diffs' ? 'diffs' : 'changelogs';
+    if (arg) {
+      const q = arg.trim().toLowerCase();
+      const leads = orderedLeadsForNav();
+      const match = leads.find((l) => String(l.name || '').toLowerCase() === q || String(l.id || '').toLowerCase() === q)
+        || leads.find((l) => String(l.name || '').toLowerCase().includes(q) || String(l.id || '').toLowerCase().includes(q));
+      if (match) openChangesLead(match.id, wantSub);
+      else { openChangesView(null); setToast(`No lead matched "${arg.trim()}" — showing all leads`, 'amber', 2800); }
+    } else {
+      openChangesView(null);
+    }
   } else if (cmd === '/offload') {
     const want = (rest[0] || '').toLowerCase();
     if (want === 'on' || want === 'off') await setOffloadMode(want);
@@ -15291,11 +15526,10 @@ function renderTopChrome(W) {
     const active = ui.view === t.id;
     if (active) { activeStart = col; activeLen = w; }
     registerHit(1, col, col + w - 1, () => {
-      ui.view = t.id;
-      ui.scrollOffset = 0;
       if (t.id === 'instances') void openInstancesView();
       else if (t.id === 'toolbuilder') void openBuilderView();
-      else scheduleRender();
+      else if (t.id === 'diffs') openChangesView(null);
+      else { ui.view = t.id; ui.scrollOffset = 0; scheduleRender(); }
     }, t.label);
     left += active
       ? `${C.bgPrimary}${C.inkDark}${BOLD}${textPlain}${RST}${C.bgBar}${' '.repeat(tabGap)}`
@@ -17809,209 +18043,488 @@ function renderWorkersView(W, H, startRow, colOffset) {
   return { lines: rows.slice(0, H), localHits };
 }
 
-function renderDiffsView(W, H, startRow, colOffset) {
-  const lead = activeLead();
+function renderLeadDiffsSubView(lead, W, H, startRow, colOffset, rows, localHits) {
   const diffs = lead?.diffs || [];
-  const rows = [padCell('', W, C.bgMain)];
-  const localHits = [];
-
   const diffCardInnerW = Math.max(28, W - 4) - 4;
-  if (!lead) {
+  if (!diffs.length) {
+    rows.push(...renderCard(W, `${RD.sub}● ${RD.text}${BOLD}WORKTREE DIFFS — ${lead.name || 'Lead'}`, `${RD.sub}${lead.branch || 'main'}`, [
+      `${RD.sub}${truncPlain(`Clean worktree — no uncommitted git diffs on ${lead.branch || 'main'}.`, diffCardInnerW)}`,
+      `${RD.muted}Tip: Press ${C.white}Tab${RD.muted} or ${C.white}1${RD.muted} for ${C.white}Changelogs${RD.muted} to monitor all activity · ${C.white}w${RD.muted} Worktree · ${C.white}p${RD.muted} Stage PR`,
+    ]));
+    return;
+  }
+
+  const tabRowY = startRow + rows.length + 3;
+  const cardMaxX = colOffset + W - 4;
+  const filePills = diffs.map((d, idx) => {
+    const sel = idx === ui.selectedDiffIdx;
+    const base = String(d.file || '').split('/').pop() || d.file;
+    const plain = ` [${idx + 1}] ${base} +${d.added} -${d.removed} `;
+    const pill = sel
+      ? `${C.bgPrimary}${C.inkDark}${BOLD} [${idx + 1}] ${base} ${RST}${C.bgLit}${SIG.add}+${d.added} ${SIG.del}-${d.removed} ${RST}`
+      : `${C.bgPillLo}${RD.sub} [${idx + 1}] ${base} ${SIG.add}+${d.added} ${SIG.del}-${d.removed} ${RST}`;
+    return { idx, pw: cellLen(plain), pill };
+  });
+  const stripW = (l, h) => filePills.slice(l, h + 1).reduce((acc, f) => acc + f.pw + 1, 0) - 1
+    + (l > 0 ? 2 : 0) + (h < filePills.length - 1 ? 2 : 0);
+  let stripLo = 0;
+  let stripHi = filePills.length - 1;
+  if (stripW(stripLo, stripHi) > diffCardInnerW) {
+    stripLo = stripHi = Math.max(0, Math.min(filePills.length - 1, ui.selectedDiffIdx));
+    for (;;) {
+      if (stripHi + 1 < filePills.length && stripW(stripLo, stripHi + 1) <= diffCardInnerW) { stripHi += 1; continue; }
+      if (stripLo > 0 && stripW(stripLo - 1, stripHi) <= diffCardInnerW) { stripLo -= 1; continue; }
+      break;
+    }
+  }
+  let tabStr = stripLo > 0 ? `${RD.muted}‹ ` : '';
+  let txCol = colOffset + 5 + (stripLo > 0 ? 2 : 0);
+  for (const f of filePills.slice(stripLo, stripHi + 1)) {
+    if (txCol + f.pw - 1 <= cardMaxX) {
+      localHits.push({ row: tabRowY, x1: txCol, x2: txCol + f.pw - 1, action: () => { ui.selectedDiffIdx = f.idx; ui.scrollOffset = 0; scheduleRender(); }, label: `DiffFile:${f.idx}` });
+    }
+    tabStr += `${f.pill}${C.bgCard} `;
+    txCol += f.pw + 1;
+  }
+  if (stripHi < filePills.length - 1) tabStr += `${RD.muted}›`;
+
+  const compactDiffHdr = W < 92;
+  const prPlain = lead.prStatus
+    ? (compactDiffHdr ? ' ✓ Staged ' : ` ✓ Staged (${truncPlain(lead.branch || 'branch', 14)}) `)
+    : (compactDiffHdr ? ' Stage PR (p) ' : ' Stage & Prepare PR (/pr) ');
+  const prBadge = lead.prStatus
+    ? `${C.bgPill}${SIG.done}${prPlain}${RST}`
+    : `${C.bgLit}${C.white}${BOLD}${prPlain}${RST}`;
+  const totalAdd = diffs.reduce((acc, d) => acc + (Number(d.added) || 0), 0);
+  const totalDel = diffs.reduce((acc, d) => acc + (Number(d.removed) || 0), 0);
+  const aggDiffStat = (diffs.length > 1 && (totalAdd + totalDel) > 0)
+    ? `  ${SIG.add}+${totalAdd} ${SIG.del}-${totalDel} ${diffStatBar(totalAdd, totalDel, 7)}${C.bgCardTop}`
+    : '';
+  const baseDiffTitle = compactDiffHdr
+    ? `${C.white}● ${BOLD}DIFFS (${diffs.length}) — ${truncPlain(lead.branch || 'main', 22)}`
+    : `${C.white}● ${BOLD}WORKTREE DIFFS (${diffs.length} files) — ${lead.branch || 'main'}`;
+  const diffTitle = (!compactDiffHdr && aggDiffStat && cellLen(baseDiffTitle) + cellLen(aggDiffStat) + 2 + cellLen(prPlain) <= diffCardInnerW)
+    ? `${baseDiffTitle}${RST}${C.bgCardTop}${aggDiffStat}`
+    : baseDiffTitle;
+  if (!lead.prStatus && cellLen(diffTitle) + 1 + cellLen(prPlain) <= diffCardInnerW) {
+    const hdrY = startRow + rows.length + 1;
+    const rightEnd = colOffset + W - 4;
+    localHits.push({ row: hdrY, x1: rightEnd - cellLen(prPlain) + 1, x2: rightEnd, action: () => stagePrAction(), label: 'StagePR' });
+  }
+
+  const wsBudget = Math.max(10, W - 70);
+  const diffWsStyled = lead.workspace
+    ? formatBreadcrumbPath(lead.workspace, wsBudget, { baseBg: C.bgCard, preserveSlash: false, leafCol: RD.sub, boldLeaf: false })
+    : '';
+  const diffHints = W >= 96
+    ? `${C.white}↑/↓${RD.muted} File · ${C.white}y${RD.muted} Copy diff · ${C.white}w${RD.muted} Worktree · ${C.white}p${RD.muted} Stage PR · ${diffWsStyled}`
+    : joinFitting(
+        [`${C.white}↑/↓${RD.muted} File`, `${C.white}y${RD.muted} Copy diff`, `${C.white}w${RD.muted} Worktree`, `${C.white}p${RD.muted} PR`],
+        `${RD.muted} · `, Math.max(28, W - 4) - 4);
+  rows.push(...renderCard(W, diffTitle, prBadge, [tabStr, diffHints]));
+  if (H > 32) rows.push(padCell('', W, C.bgMain));
+
+  const activeDiff = diffs[Math.min(Math.max(0, ui.selectedDiffIdx), diffs.length - 1)];
+  const diffLang = langFromPath(activeDiff.file);
+  const diffInnerW = Math.max(24, W - 8);
+  const ext = uiExt();
+  const diffRow = (ansi, bgCol) => padCell(fitRowEllipsis(ansi, diffInnerW), diffInnerW, bgCol);
+  const rawHunkLines = String(activeDiff.hunk || '').split('\n');
+  const parsedHunk = [];
+  let oldLn = 1;
+  let newLn = 1;
+  for (const hl of rawHunkLines) {
+    const hm = hl.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/);
+    if (hm) {
+      oldLn = Number(hm[1]);
+      newLn = Number(hm[3]);
+      parsedHunk.push({ kind: 'hunk', raw: hl, oldStart: oldLn, newStart: newLn, newSpan: hm[4] ? Number(hm[4]) : null, ctx: String(hm[5] || '').trim() });
+    } else if (hl.startsWith('+')) {
+      parsedHunk.push({ kind: 'add', code: hl.slice(1).replace(/\t/g, '  '), ln: newLn, tokens: null, mask: null });
+      newLn += 1;
+    } else if (hl.startsWith('-')) {
+      parsedHunk.push({ kind: 'del', code: hl.slice(1).replace(/\t/g, '  '), ln: oldLn, tokens: null, mask: null });
+      oldLn += 1;
+    } else {
+      parsedHunk.push({ kind: 'ctx', code: hl.replace(/\t/g, '  '), oldLn, newLn });
+      oldLn += 1;
+      newLn += 1;
+    }
+  }
+  // Pair contiguous deletion runs with immediately following addition runs for intra-line LCS word emphasis.
+  for (let pi = 0; pi < parsedHunk.length;) {
+    if (parsedHunk[pi].kind !== 'del') { pi += 1; continue; }
+    const delStart = pi;
+    while (pi < parsedHunk.length && parsedHunk[pi].kind === 'del') pi += 1;
+    const addStart = pi;
+    while (pi < parsedHunk.length && parsedHunk[pi].kind === 'add') pi += 1;
+    const pairs = Math.min(addStart - delStart, pi - addStart);
+    for (let k = 0; k < pairs; k++) {
+      const dEnt = parsedHunk[delStart + k];
+      const aEnt = parsedHunk[addStart + k];
+      const dToks = splitDiffTokens(dEnt.code);
+      const aToks = splitDiffTokens(aEnt.code);
+      const res = lcsTokenMask(dToks, aToks);
+      if (res) {
+        dEnt.tokens = dToks; dEnt.mask = res.aChanged;
+        aEnt.tokens = aToks; aEnt.mask = res.bChanged;
+      }
+    }
+  }
+  const allHunkRows = parsedHunk.map((ent) => {
+    if (ent.kind === 'hunk') {
+      const rangeTag = ent.newSpan != null && ent.newSpan > 1
+        ? `L${ent.newStart}–${ent.newStart + ent.newSpan - 1}`
+        : `L${ent.newStart}`;
+      const ctxPart = ent.ctx ? ` ${RD.dim}│ ${C.white}${BOLD}${ent.ctx}${RST}${ext.diffHunkBg}` : '';
+      return diffRow(`${ext.diffHunkBg}${ext.synFn}${BOLD} ◈ ${rangeTag.padEnd(8)}${RST}${ext.diffHunkBg}${RD.border}│ ${RD.muted}${ent.raw.replace(/\s+.*$/, '')}${ctxPart}`, ext.diffHunkBg);
+    }
+    if (ent.kind === 'add') {
+      const hi = renderDiffCodeWithEmph(ent.code, ent.tokens, ent.mask, diffLang, C.bgDiffAdd, ext.diffAddEmphBg);
+      return diffRow(`${C.bgDiffAdd}${RD.muted}     │${SIG.add}${String(ent.ln).padStart(4)} │ ${SIG.add}${BOLD}+${RST}${C.bgDiffAdd}${hi}`, C.bgDiffAdd);
+    }
+    if (ent.kind === 'del') {
+      const hi = renderDiffCodeWithEmph(ent.code, ent.tokens, ent.mask, diffLang, C.bgDiffDel, ext.diffDelEmphBg);
+      return diffRow(`${C.bgDiffDel}${SIG.del}${String(ent.ln).padStart(4)} │${RD.muted}     │ ${SIG.del}${BOLD}-${RST}${C.bgDiffDel}${hi}`, C.bgDiffDel);
+    }
+    const hi = tokenizeCodeLine(ent.code, diffLang, C.bgCard);
+    return diffRow(`${C.bgCard}${RD.muted}${String(ent.oldLn).padStart(4)} │${String(ent.newLn).padStart(4)} │ ${hi}`, C.bgCard);
+  });
+  // Guarantee the diff card's crisp bottom border always fits cleanly inside H
+  const maxHunkRows = Math.max(3, H - rows.length - 4);
+  const maxDiffScroll = Math.max(0, allHunkRows.length - maxHunkRows);
+  const diffStart = Math.max(0, Math.min(maxDiffScroll, ui.scrollOffset));
+  const visibleHunks = allHunkRows.slice(diffStart, diffStart + maxHunkRows);
+  const diffScrollCells = maxDiffScroll > 0
+    ? scrollbarColumn(visibleHunks.length, allHunkRows.length, diffStart, maxHunkRows, C.bgMain)
+    : null;
+  const moreHint = maxDiffScroll > 0 ? ` ${RD.muted}· PgUp/Dn (${diffStart + 1}-${Math.min(allHunkRows.length, diffStart + maxHunkRows)}/${allHunkRows.length})` : '';
+  const statViz = W >= 72 ? ` ${diffStatBar(activeDiff.added, activeDiff.removed, 7)}` : '';
+  const chipAnsi = fileTypeChip(activeDiff.file, C.bgCardTop);
+  const chipW = cellLen(chipAnsi) + 1;
+  const diffTitlePath = formatBreadcrumbPath(activeDiff.file, Math.max(14, diffInnerW - chipW), { baseBg: C.bgCardTop, preserveSlash: true, leafCol: C.white });
+  rows.push(...renderCardScrollable(
+    W,
+    `${chipAnsi} ${diffTitlePath}`,
+    `${SIG.add}+${activeDiff.added} ${SIG.del}-${activeDiff.removed}${statViz} ${RD.dim}· ${RD.sub}${activeDiff.status}${moreHint}`,
+    visibleHunks,
+    { scrollCells: diffScrollCells }
+  ));
+
+}
+
+function renderLeadChangelogsSubView(lead, W, H, startRow, colOffset, rows, localHits) {
+  const innerW = Math.max(28, W - 8);
+  const sig = changesLeadSignature(lead);
+  const cached = ui.changesCache.get(lead.id);
+  if (!cached || (!cached.loading && cached.sig !== sig && (Date.now() - (cached.fetchedAt || 0)) > 2000)) {
+    void fetchLeadChangelog(lead.id, false);
+  }
+  const { entries, total, loading, error } = getLeadChangelogEntries(lead);
+  if (!entries.length) {
+    const msg = loading
+      ? `Loading changelog for ${lead.name || 'lead'}…`
+      : (error ? `Could not load changelog (${error}). Press r to retry.` : `No changelog activity recorded for ${lead.name || 'this lead'} yet.`);
+    rows.push(...renderCard(W, `${C.white}● ${BOLD}CHANGELOG — ${truncPlain(lead.name || 'Lead', 32)}`, `${RD.sub}${loading ? 'Loading…' : '0 entries'}`, [
+      `${RD.sub}${truncPlain(msg, innerW)}`,
+      `${RD.muted}Changelogs update automatically as the lead works · Press ${C.white}r${RD.muted} Refresh · ${C.white}Tab${RD.muted} Diffs · ${C.white}Esc${RD.muted} All leads`,
+    ]));
+    return;
+  }
+
+  ui.changesEntryIdx = Math.min(Math.max(0, ui.changesEntryIdx), entries.length - 1);
+  const remH = Math.max(8, H - rows.length);
+  const listOverhead = 4;
+  const inspectorTarget = remH >= 18 ? Math.min(12, Math.max(7, Math.floor(remH * 0.45))) : (remH >= 12 ? 6 : 0);
+  const maxListRows = Math.max(3, remH - listOverhead - (inspectorTarget ? inspectorTarget + 1 : 0));
+
+  let winStart = 0;
+  if (entries.length > maxListRows) {
+    winStart = Math.max(0, Math.min(entries.length - maxListRows, ui.changesEntryIdx - Math.floor(maxListRows / 2)));
+  }
+  const visible = entries.slice(winStart, winStart + maxListRows);
+  const listCardStartY = startRow + rows.length + 3;
+  const timelineRows = [];
+  visible.forEach((ent, vi) => {
+    const absIdx = winStart + vi;
+    const isSel = absIdx === ui.changesEntryIdx;
+    const rowY = listCardStartY + vi;
+    localHits.push({
+      row: rowY,
+      x1: colOffset + 3,
+      x2: colOffset + W - 4,
+      action: () => { ui.changesEntryIdx = absIdx; ui.scrollOffset = 0; scheduleRender(); },
+      label: `ChangelogEntry:${absIdx}`,
+    });
+    const stCol = ent.status === 'working' ? SIG.work : (ent.status === 'failed' ? SIG.fail : (ent.status === 'stopped' ? SIG.need : SIG.done));
+    const stGlyph = ent.status === 'working' ? SPINNER[ui.spinFrame % SPINNER.length] : (ent.status === 'failed' ? '✗' : (ent.status === 'stopped' ? '■' : '✓'));
+    const clk = formatChangeClock(ent.at);
+    const metaBits = [];
+    if (ent.files?.length) metaBits.push(`${ent.files.length}f`);
+    if (ent.toolSummary && !ent.files?.length) metaBits.push(truncPlain(ent.toolSummary, 22));
+    else if (ent.toolCallCount > 0 && ent.files?.length) metaBits.push(`${ent.toolCallCount}t`);
+    if (Number.isFinite(ent.elapsedSec) && ent.elapsedSec > 0) metaBits.push(ent.elapsedSec >= 60 ? fmtDuration(ent.elapsedSec * 1000) : `${ent.elapsedSec}s`);
+    const rightTxt = metaBits.length ? `  ${RD.muted}${metaBits.join(' · ')}` : '';
+    const prefix = `${isSel ? `${C.white}${BOLD}▸ ` : '  '}${RD.muted}${clk} ${stCol}${stGlyph} `;
+    const titleBudget = Math.max(12, innerW - cellLen(prefix) - cellLen(rightTxt));
+    const titleStyled = `${isSel ? `${C.white}${BOLD}` : RD.text}${truncPlain(ent.title || 'Completed turn', titleBudget)}`;
+    const line = `${prefix}${titleStyled}${rightTxt}`;
+    timelineRows.push(isSel ? padCell(line, innerW, SIG.selBg) : line);
+  });
+
+  const listRight = `${loading ? `${SIG.work}refreshing · ` : ''}${RD.sub}${ui.changesEntryIdx + 1}/${entries.length}${total > entries.length ? ` (${total} total)` : ''}`;
+  rows.push(...renderCard(W, `${C.white}● ${BOLD}CHANGELOG TIMELINE`, listRight, timelineRows));
+
+  const remAfterList = H - rows.length;
+  if (remAfterList >= 6) {
+    rows.push(padCell('', W, C.bgMain));
+    const sel = entries[ui.changesEntryIdx];
+    const detailLines = [];
+    const metaParts = [
+      sel.status === 'working' ? `${SIG.work}● Working` : (sel.status === 'failed' ? `${SIG.fail}✗ Failed` : (sel.status === 'stopped' ? `${SIG.need}■ Stopped` : `${SIG.done}✓ Done`)),
+      sel.at ? `${RD.sub}${formatChangeClock(sel.at)}${formatChangeAge(sel.at) ? ` (${formatChangeAge(sel.at)} ago)` : ''}` : '',
+      Number.isFinite(sel.elapsedSec) && sel.elapsedSec > 0 ? `${RD.sub}${sel.elapsedSec >= 60 ? fmtDuration(sel.elapsedSec * 1000) : `${sel.elapsedSec}s`}` : '',
+      sel.model ? `${RD.muted}${sel.model}` : '',
+    ].filter(Boolean);
+    detailLines.push(metaParts.join(`${RD.dim}  ·  `));
+    if (sel.trigger) {
+      detailLines.push(`${RD.muted}Task: ${RD.sub}${truncPlain(sel.trigger, Math.max(12, innerW - 6))}`);
+    }
+    const titleWrapW = Math.max(14, innerW - 2);
+    const titleRaw = String(sel.title || 'Completed turn');
+    const titleLines = titleRaw.length <= titleWrapW
+      ? [titleRaw]
+      : [titleRaw.slice(0, titleWrapW).trimEnd(), truncPlain(titleRaw.slice(titleWrapW).trimStart(), titleWrapW)];
+    for (const wl of titleLines) {
+      detailLines.push(`${C.white}${BOLD}${wl}`);
+    }
+    if (sel.files?.length) {
+      detailLines.push(`${RD.muted}Files (${sel.files.length}): ${C.white}${truncPlain(sel.files.join(', '), Math.max(12, innerW - 14))}`);
+    }
+    if (sel.toolSummary) {
+      detailLines.push(`${RD.muted}Activity: ${RD.sub}${truncPlain(sel.toolSummary, Math.max(12, innerW - 10))}`);
+    }
+    if (sel.commands?.length) {
+      const cmdStr = sel.commands.map((c) => `${c.failed ? '✗ ' : ''}${c.text}`).join('  |  ');
+      detailLines.push(`${RD.muted}Commands: ${RD.sub}${truncPlain(cmdStr, Math.max(12, innerW - 10))}`);
+    }
+    if (sel.highlights?.length) {
+      for (const h of sel.highlights) {
+        detailLines.push(`${RD.muted}• ${RD.text}${truncPlain(h, Math.max(12, innerW - 2))}`);
+      }
+    }
+    const maxDet = Math.max(2, H - rows.length - 4);
+    const maxScroll = Math.max(0, detailLines.length - maxDet);
+    const off = Math.min(maxScroll, Math.max(0, ui.scrollOffset));
+    const slice = detailLines.slice(off, off + maxDet);
+    const scrollTag = maxScroll > 0 ? `${RD.muted}PgUp/PgDn (${off + 1}-${Math.min(detailLines.length, off + maxDet)}/${detailLines.length})` : `${RD.muted}y Copy · o Chat`;
+    rows.push(...renderCard(W, `${C.white}▸ ${BOLD}ENTRY DETAILS`, scrollTag, slice));
+  }
+}
+
+function renderDiffsView(W, H, startRow, colOffset) {
+  const rows = H > 32 ? [padCell('', W, C.bgMain)] : [];
+  const localHits = [];
+  const innerW = Math.max(24, W - 8);
+  const allLeads = orderedLeadsForNav();
+
+  if (!allLeads.length) {
     const spawnPlain = ' + New (Alt+N) ';
     const spawnBtn = `${C.bgPrimary}${C.inkDark}${BOLD}${spawnPlain}${RST}`;
-    const emptyTitle = `${RD.sub}● ${RD.text}${BOLD}WORKTREE DIFFS — No active leads`;
-    const showBtn = cellLen(emptyTitle) + 1 + cellLen(spawnPlain) <= diffCardInnerW;
+    const emptyTitle = `${RD.sub}● ${RD.text}${BOLD}CHANGES — No active leads`;
+    const showBtn = cellLen(emptyTitle) + 1 + cellLen(spawnPlain) <= innerW;
     if (showBtn) {
       const hdrY = startRow + rows.length + 1;
       const rightEnd = colOffset + W - 4;
       localHits.push({ row: hdrY, x1: rightEnd - cellLen(spawnPlain) + 1, x2: rightEnd, action: () => openSpawnModal(), label: 'SpawnEmptyLead' });
     }
     rows.push(...renderCard(W, emptyTitle, showBtn ? spawnBtn : `${RD.sub}Alt+N`, [
-      `${C.white}${truncPlain('No active leads · Press Alt+N or /new to spawn a lead.', diffCardInnerW)}`,
+      `${C.white}${truncPlain('No active leads · Press Alt+N or /new to spawn a lead.', innerW)}`,
       `${RD.muted}Keys: ${C.white}Alt+N${RD.muted} Spawn lead · ${C.white}Ctrl+P${RD.muted} Palette · ${C.white}F1${RD.muted} Help`,
     ]));
-  } else if (!diffs.length) {
-    rows.push(...renderCard(W, `${RD.sub}● ${RD.text}${BOLD}WORKTREE DIFFS — ${lead.name || 'Lead'}`, `${RD.sub}${lead.branch || 'main'}`, [
-      `${RD.sub}${truncPlain(`Clean worktree — no uncommitted changes on ${lead.branch || 'main'}.`, diffCardInnerW)}`,
-      `${RD.muted}Keys: ${C.white}w${RD.muted} Worktree · ${C.white}p${RD.muted} Stage PR · ${C.white}Alt+[/]${RD.muted} Switch lead`,
-    ]));
-  } else {
-    // Horizontal clickable file selector strip. Pills show whole; when they do not all fit, the strip shows the
-    // pills around the open file and marks files off either edge with ‹ ›.
-    const tabRowY = startRow + rows.length + 3;
-    const cardMaxX = colOffset + W - 4;
-    const filePills = diffs.map((d, idx) => {
-      const sel = idx === ui.selectedDiffIdx;
-      const base = d.file.split('/').pop();
-      const plain = ` [${idx + 1}] ${base} +${d.added} -${d.removed} `;
-      const pill = sel
-        ? `${C.bgPrimary}${C.inkDark}${BOLD} [${idx + 1}] ${base} ${RST}${C.bgLit}${SIG.add}+${d.added} ${SIG.del}-${d.removed} ${RST}`
-        : `${C.bgPillLo}${RD.sub} [${idx + 1}] ${base} ${SIG.add}+${d.added} ${SIG.del}-${d.removed} ${RST}`;
-      return { idx, pw: cellLen(plain), pill };
-    });
-    const stripW = (l, h) => filePills.slice(l, h + 1).reduce((acc, f) => acc + f.pw + 1, 0) - 1
-      + (l > 0 ? 2 : 0) + (h < filePills.length - 1 ? 2 : 0);
-    let stripLo = 0;
-    let stripHi = filePills.length - 1;
-    if (stripW(stripLo, stripHi) > diffCardInnerW) {
-      stripLo = stripHi = Math.max(0, Math.min(filePills.length - 1, ui.selectedDiffIdx));
-      for (;;) {
-        if (stripHi + 1 < filePills.length && stripW(stripLo, stripHi + 1) <= diffCardInnerW) { stripHi += 1; continue; }
-        if (stripLo > 0 && stripW(stripLo - 1, stripHi) <= diffCardInnerW) { stripLo -= 1; continue; }
-        break;
-      }
-    }
-    let tabStr = stripLo > 0 ? `${RD.muted}‹ ` : '';
-    let txCol = colOffset + 5 + (stripLo > 0 ? 2 : 0);
-    for (const f of filePills.slice(stripLo, stripHi + 1)) {
-      if (txCol + f.pw - 1 <= cardMaxX) {
-        localHits.push({ row: tabRowY, x1: txCol, x2: txCol + f.pw - 1, action: () => { ui.selectedDiffIdx = f.idx; ui.scrollOffset = 0; scheduleRender(); }, label: `DiffFile:${f.idx}` });
-      }
-      tabStr += `${f.pill}${C.bgCard} `;
-      txCol += f.pw + 1;
-    }
-    if (stripHi < filePills.length - 1) tabStr += `${RD.muted}›`;
-
-    const compactDiffHdr = W < 92;
-    const prPlain = lead.prStatus
-      ? (compactDiffHdr ? ' ✓ Staged ' : ` ✓ Staged (${truncPlain(lead.branch || 'branch', 14)}) `)
-      : (compactDiffHdr ? ' Stage PR (p) ' : ' Stage & Prepare PR (/pr) ');
-    const prBadge = lead.prStatus
-      ? `${C.bgPill}${SIG.done}${prPlain}${RST}`
-      : `${C.bgLit}${C.white}${BOLD}${prPlain}${RST}`;
-    const totalAdd = diffs.reduce((acc, d) => acc + (Number(d.added) || 0), 0);
-    const totalDel = diffs.reduce((acc, d) => acc + (Number(d.removed) || 0), 0);
-    const aggDiffStat = (diffs.length > 1 && (totalAdd + totalDel) > 0)
-      ? `  ${SIG.add}+${totalAdd} ${SIG.del}-${totalDel} ${diffStatBar(totalAdd, totalDel, 7)}${C.bgCardTop}`
-      : '';
-    const baseDiffTitle = compactDiffHdr
-      ? `${C.white}● ${BOLD}DIFFS (${diffs.length}) — ${truncPlain(lead.branch || 'main', 22)}`
-      : `${C.white}● ${BOLD}WORKTREE DIFFS (${diffs.length} files) — ${lead.branch}`;
-    const diffTitle = (!compactDiffHdr && aggDiffStat && cellLen(baseDiffTitle) + cellLen(aggDiffStat) + 2 + cellLen(prPlain) <= diffCardInnerW)
-      ? `${baseDiffTitle}${RST}${C.bgCardTop}${aggDiffStat}`
-      : baseDiffTitle;
-    if (!lead.prStatus && cellLen(diffTitle) + 1 + cellLen(prPlain) <= diffCardInnerW) {
-      const hdrY = startRow + rows.length + 1;
-      const rightEnd = colOffset + W - 4;
-      localHits.push({ row: hdrY, x1: rightEnd - cellLen(prPlain) + 1, x2: rightEnd, action: () => stagePrAction(), label: 'StagePR' });
-    }
-
-    const wsBudget = Math.max(10, W - 70);
-    const diffWsStyled = lead.workspace
-      ? formatBreadcrumbPath(lead.workspace, wsBudget, { baseBg: C.bgCard, preserveSlash: false, leafCol: RD.sub, boldLeaf: false })
-      : '';
-    const diffHints = W >= 96
-      ? `${C.white}↑/↓${RD.muted} File · ${C.white}y${RD.muted} Copy diff · ${C.white}w${RD.muted} Worktree · ${C.white}p${RD.muted} Stage PR · ${diffWsStyled}`
-      : [`${C.white}↑/↓${RD.muted} File · ${C.white}y${RD.muted} Copy diff · ${C.white}w${RD.muted} Worktree · ${C.white}p${RD.muted} PR`]
-        .map((hints) => (cellLen(hints) <= Math.max(28, W - 4) - 4 ? hints : joinFitting(
-          [`${C.white}↑/↓${RD.muted} File`, `${C.white}y${RD.muted} Copy diff`, `${C.white}w${RD.muted} Worktree`, `${C.white}p${RD.muted} PR`],
-          `${RD.muted} · `, Math.max(28, W - 4) - 4)))[0];
-    rows.push(...renderCard(W, diffTitle, prBadge, [
-      tabStr,
-      diffHints,
-    ]));
-    rows.push(padCell('', W, C.bgMain));
-
-    const activeDiff = diffs[Math.min(ui.selectedDiffIdx, diffs.length - 1)];
-    const diffLang = langFromPath(activeDiff.file);
-    const diffInnerW = Math.max(24, W - 8);
-    const ext = uiExt();
-    // A code line wider than the card ends with … so it is clear the line goes on.
-    const diffRow = (ansi, bgCol) => padCell(fitRowEllipsis(ansi, diffInnerW), diffInnerW, bgCol);
-    // Pre-parse hunk into structured entries so adjacent -/+ runs get delta-style intra-line word-diff emphasis!
-    const rawHunkLines = String(activeDiff.hunk || '').split('\n');
-    const parsedHunk = [];
-    let oldLn = 1;
-    let newLn = 1;
-    for (const hl of rawHunkLines) {
-      const hm = hl.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/);
-      if (hm) {
-        oldLn = Number(hm[1]);
-        newLn = Number(hm[3]);
-        parsedHunk.push({
-          kind: 'hunk',
-          raw: hl,
-          oldStart: oldLn,
-          newStart: newLn,
-          newSpan: hm[4] ? Number(hm[4]) : null,
-          ctx: String(hm[5] || '').trim(),
-        });
-      } else if (hl.startsWith('+')) {
-        parsedHunk.push({ kind: 'add', code: hl.slice(1).replace(/\t/g, '  '), ln: newLn, tokens: null, mask: null });
-        newLn += 1;
-      } else if (hl.startsWith('-')) {
-        parsedHunk.push({ kind: 'del', code: hl.slice(1).replace(/\t/g, '  '), ln: oldLn, tokens: null, mask: null });
-        oldLn += 1;
-      } else {
-        parsedHunk.push({ kind: 'ctx', code: hl.replace(/\t/g, '  '), oldLn, newLn });
-        oldLn += 1;
-        newLn += 1;
-      }
-    }
-    // Pair contiguous deletion runs with immediately following addition runs for intra-line LCS word emphasis.
-    for (let pi = 0; pi < parsedHunk.length;) {
-      if (parsedHunk[pi].kind !== 'del') { pi += 1; continue; }
-      const delStart = pi;
-      while (pi < parsedHunk.length && parsedHunk[pi].kind === 'del') pi += 1;
-      const addStart = pi;
-      while (pi < parsedHunk.length && parsedHunk[pi].kind === 'add') pi += 1;
-      const pairs = Math.min(addStart - delStart, pi - addStart);
-      for (let k = 0; k < pairs; k++) {
-        const dEnt = parsedHunk[delStart + k];
-        const aEnt = parsedHunk[addStart + k];
-        const dToks = splitDiffTokens(dEnt.code);
-        const aToks = splitDiffTokens(aEnt.code);
-        const res = lcsTokenMask(dToks, aToks);
-        if (res) {
-          dEnt.tokens = dToks; dEnt.mask = res.aChanged;
-          aEnt.tokens = aToks; aEnt.mask = res.bChanged;
-        }
-      }
-    }
-    const allHunkRows = parsedHunk.map((ent) => {
-      if (ent.kind === 'hunk') {
-        const rangeTag = ent.newSpan != null && ent.newSpan > 1
-          ? `L${ent.newStart}–${ent.newStart + ent.newSpan - 1}`
-          : `L${ent.newStart}`;
-        const ctxPart = ent.ctx ? ` ${RD.dim}│ ${C.white}${BOLD}${ent.ctx}${RST}${ext.diffHunkBg}` : '';
-        return diffRow(`${ext.diffHunkBg}${ext.synFn}${BOLD} ◈ ${rangeTag.padEnd(8)}${RST}${ext.diffHunkBg}${RD.border}│ ${RD.muted}${ent.raw.replace(/\s+.*$/, '')}${ctxPart}`, ext.diffHunkBg);
-      }
-      if (ent.kind === 'add') {
-        const hi = renderDiffCodeWithEmph(ent.code, ent.tokens, ent.mask, diffLang, C.bgDiffAdd, ext.diffAddEmphBg);
-        return diffRow(`${C.bgDiffAdd}${RD.muted}     │${SIG.add}${String(ent.ln).padStart(4)} │ ${SIG.add}${BOLD}+${RST}${C.bgDiffAdd}${hi}`, C.bgDiffAdd);
-      }
-      if (ent.kind === 'del') {
-        const hi = renderDiffCodeWithEmph(ent.code, ent.tokens, ent.mask, diffLang, C.bgDiffDel, ext.diffDelEmphBg);
-        return diffRow(`${C.bgDiffDel}${SIG.del}${String(ent.ln).padStart(4)} │${RD.muted}     │ ${SIG.del}${BOLD}-${RST}${C.bgDiffDel}${hi}`, C.bgDiffDel);
-      }
-      const hi = tokenizeCodeLine(ent.code, diffLang, C.bgCard);
-      return diffRow(`${C.bgCard}${RD.muted}${String(ent.oldLn).padStart(4)} │${String(ent.newLn).padStart(4)} │ ${hi}`, C.bgCard);
-    });
-    // Guarantee the diff card's crisp bottom border always fits cleanly inside H
-    const maxHunkRows = Math.max(3, H - rows.length - 4);
-    const maxDiffScroll = Math.max(0, allHunkRows.length - maxHunkRows);
-    const diffStart = Math.max(0, Math.min(maxDiffScroll, ui.scrollOffset));
-    const visibleHunks = allHunkRows.slice(diffStart, diffStart + maxHunkRows);
-    const diffScrollCells = maxDiffScroll > 0
-      ? scrollbarColumn(visibleHunks.length, allHunkRows.length, diffStart, maxHunkRows, C.bgMain)
-      : null;
-    const moreHint = maxDiffScroll > 0 ? ` ${RD.muted}· PgUp/Dn (${diffStart + 1}-${Math.min(allHunkRows.length, diffStart + maxHunkRows)}/${allHunkRows.length})` : '';
-    const statViz = W >= 72 ? ` ${diffStatBar(activeDiff.added, activeDiff.removed, 7)}` : '';
-    const chipAnsi = fileTypeChip(activeDiff.file, C.bgCardTop);
-    const chipW = cellLen(chipAnsi) + 1;
-    const diffTitlePath = formatBreadcrumbPath(activeDiff.file, Math.max(14, diffInnerW - chipW), { baseBg: C.bgCardTop, preserveSlash: true, leafCol: C.white });
-    rows.push(...renderCardScrollable(
-      W,
-      `${chipAnsi} ${diffTitlePath}`,
-      `${SIG.add}+${activeDiff.added} ${SIG.del}-${activeDiff.removed}${statViz} ${RD.dim}· ${RD.sub}${activeDiff.status}${moreHint}`,
-      visibleHunks,
-      { scrollCells: diffScrollCells }
-    ));
+    while (rows.length < H) rows.push(padCell('', W, C.bgMain));
+    return { lines: rows.slice(0, H), localHits };
   }
+
+  // Level 2: Inside a navigated lead -> Changelogs (primary) & Diffs (secondary)
+  const navLead = ui.changesLeadId ? allLeads.find((l) => l.id === ui.changesLeadId) : null;
+  if (ui.changesLeadId && !navLead) ui.changesLeadId = null;
+
+  if (navLead) {
+    const { entries } = getLeadChangelogEntries(navLead);
+    const diffs = navLead.diffs || [];
+    const stCol = navLead.status === 'working' ? SIG.work : (navLead.status === 'failed' ? SIG.fail : SIG.done);
+    const stLbl = navLead.status === 'working' ? 'working' : (navLead.status || 'ready');
+    const backPlain = W >= 72 ? ' ← All Leads (Esc) ' : ' ← Leads ';
+    const chatPlain = ' Chat (o) ';
+    const backBtn = `${C.bgLit}${C.white}${BOLD}${backPlain}${RST}`;
+    const chatBtn = `${C.bgPillLo}${RD.sub}${chatPlain}${RST}`;
+    const hdrY = startRow + rows.length + 1;
+    const rightEnd = colOffset + W - 4;
+    const showChat = W >= 80;
+    const rightPlainLen = cellLen(backPlain) + (showChat ? 1 + cellLen(chatPlain) : 0);
+    if (showChat) {
+      const chatX1 = rightEnd - cellLen(chatPlain) + 1;
+      const backX2 = chatX1 - 2;
+      const backX1 = backX2 - cellLen(backPlain) + 1;
+      localHits.push({ row: hdrY, x1: backX1, x2: backX2, action: () => openChangesView(null), label: 'ChangesBackToLeads' });
+      localHits.push({ row: hdrY, x1: chatX1, x2: rightEnd, action: () => { ui.view = 'leads'; void selectLead(navLead.id); }, label: 'ChangesOpenChat' });
+    } else {
+      localHits.push({ row: hdrY, x1: rightEnd - cellLen(backPlain) + 1, x2: rightEnd, action: () => openChangesView(null), label: 'ChangesBackToLeads' });
+    }
+    const rightBtns = showChat ? `${backBtn}${C.bgCardTop} ${chatBtn}` : backBtn;
+    const nameBudget = Math.max(8, innerW - rightPlainLen - (W >= 72 ? 22 : 14));
+    const hdrStatusSuffix = W >= 72 ? ` ${RD.muted}(${stLbl})` : '';
+    const hdrTitle = `${stCol}● ${C.white}${BOLD}CHANGES › ${truncPlain(navLead.name || navLead.id, nameBudget)}${hdrStatusSuffix}`;
+
+    const tabRowY = startRow + rows.length + 3;
+    const isLogs = ui.changesSubTab !== 'diffs';
+    const logsCount = Math.max(entries.length, Number(navLead.changelogSummary?.count || 0));
+    const logsPlain = W >= 54 ? ` [1] Changelogs (${logsCount}) ` : ` [1] Logs(${logsCount}) `;
+    const diffsPlain = ` [2] Diffs (${diffs.length}) `;
+    const logsPill = isLogs
+      ? `${C.bgPrimary}${C.inkDark}${BOLD}${logsPlain}${RST}`
+      : `${C.bgPillLo}${RD.sub}${logsPlain}${RST}`;
+    const diffsPill = !isLogs
+      ? `${C.bgPrimary}${C.inkDark}${BOLD}${diffsPlain}${RST}`
+      : `${C.bgPillLo}${RD.sub}${diffsPlain}${RST}`;
+    const tx0 = colOffset + 5;
+    localHits.push({ row: tabRowY, x1: tx0, x2: tx0 + cellLen(logsPlain) - 1, action: () => { ui.changesSubTab = 'changelogs'; ui.scrollOffset = 0; scheduleRender(); }, label: 'ChangesTab:changelogs' });
+    const tx1 = tx0 + cellLen(logsPlain) + 1;
+    localHits.push({ row: tabRowY, x1: tx1, x2: tx1 + cellLen(diffsPlain) - 1, action: () => { ui.changesSubTab = 'diffs'; ui.scrollOffset = 0; scheduleRender(); }, label: 'ChangesTab:diffs' });
+    const hintItems = isLogs
+      ? [`${C.white}↑/↓${RD.muted} Entry`, `${C.white}Tab${RD.muted} Diffs`, `${C.white}y${RD.muted} Copy`, `${C.white}r${RD.muted} Refresh`, `${C.white}Esc${RD.muted} Leads`]
+      : [`${C.white}↑/↓${RD.muted} File`, `${C.white}Tab${RD.muted} Changelogs`, `${C.white}y${RD.muted} Copy`, `${C.white}Esc${RD.muted} Leads`];
+    const pillsLen = cellLen(logsPlain) + 1 + cellLen(diffsPlain);
+    const inlineHintBudget = innerW - pillsLen - 3;
+    const inlineHints = inlineHintBudget >= 14 ? `   ${joinFitting(hintItems, `${RD.muted} · `, inlineHintBudget)}` : '';
+    const subRow = `${logsPill}${C.bgCard} ${diffsPill}${C.bgCard}${inlineHints}`;
+    // Keep Level-2 nav header to a single compact body row when showing Diffs or on compact heights so diff hunks never starve.
+    const showSecondHintRow = isLogs && !inlineHints && H >= 32;
+    const navBody = showSecondHintRow
+      ? [subRow, joinFitting(hintItems, `${RD.muted} · `, innerW)]
+      : [subRow];
+    rows.push(...renderCard(W, hdrTitle, rightBtns, navBody));
+    if (H > 32) rows.push(padCell('', W, C.bgMain));
+
+    if (isLogs) renderLeadChangelogsSubView(navLead, W, H, startRow, colOffset, rows, localHits);
+    else renderLeadDiffsSubView(navLead, W, H, startRow, colOffset, rows, localHits);
+
+    while (rows.length < H) rows.push(padCell('', W, C.bgMain));
+    return { lines: rows.slice(0, H), localHits };
+  }
+
+  // Level 1 (Default): ALWAYS list all leads so user can monitor and navigate into any lead's Changelogs & Diffs.
+  ui.changesLeadIdx = Math.min(Math.max(0, ui.changesLeadIdx), allLeads.length - 1);
+  const workingCount = allLeads.filter((l) => l.status === 'working').length;
+  const totalLogs = allLeads.reduce((acc, l) => acc + Math.max(Number(l.changelogSummary?.count || 0), fallbackLeadChangelogEntries(l).length), 0);
+  const refreshPlain = ' Refresh (r) ';
+  const refreshBtn = `${C.bgLit}${C.white}${BOLD}${refreshPlain}${RST}`;
+  const hdrY = startRow + rows.length + 1;
+  const rightEnd = colOffset + W - 4;
+  localHits.push({ row: hdrY, x1: rightEnd - cellLen(refreshPlain) + 1, x2: rightEnd, action: () => { ui.changesCache.clear(); setToast('Refreshing lead changelogs…', 'mint', 1800); scheduleRender(); }, label: 'ChangesRefreshAll' });
+  const titleAvail = Math.max(18, innerW - cellLen(refreshPlain) - 2);
+  const titleHeadPlain = `● CHANGES — ALL LEADS (${allLeads.length})`;
+  const titleStatPlain = `${workingCount} working · ${totalLogs} entries`;
+  const topTitle = (cellLen(titleHeadPlain) + 2 + cellLen(titleStatPlain) <= titleAvail)
+    ? `${C.white}● ${BOLD}CHANGES — ALL LEADS (${allLeads.length})  ${RD.muted}${titleStatPlain}`
+    : `${C.white}● ${BOLD}${truncPlain(`CHANGES — LEADS (${allLeads.length})`, Math.max(12, titleAvail - 2))}`;
+  const topHints = joinFitting(
+    [
+      `${C.white}↑/↓${RD.muted} Choose lead`,
+      `${C.white}Enter${RD.muted} Changelogs & Diffs`,
+      `${C.white}o${RD.muted} Chat`,
+      `${C.white}y${RD.muted} Copy`,
+    ],
+    `${RD.muted} · `,
+    innerW
+  );
+  rows.push(...renderCard(W, topTitle, refreshBtn, [topHints]));
+  if (H > 32) rows.push(padCell('', W, C.bgMain));
+
+  const groups = groupLeadsByWorkspace(allLeads);
+  const showWsHeaders = groups.length > 1;
+  const flatItems = [];
+  let leadCounter = 0;
+  for (const grp of groups) {
+    if (showWsHeaders) {
+      flatItems.push({ kind: 'ws', label: grp.workspace?.name || grp.label || 'Workspace', count: grp.leads.length });
+    }
+    for (const l of grp.leads) {
+      flatItems.push({ kind: 'lead', lead: l, leadIdx: leadCounter });
+      leadCounter += 1;
+    }
+  }
+
+  const selFlatIdx = Math.max(0, flatItems.findIndex((it) => it.kind === 'lead' && it.leadIdx === ui.changesLeadIdx));
+  const remH = Math.max(8, H - rows.length);
+  const previewReserve = remH >= 15 ? 6 : 0;
+  const maxListRows = Math.max(4, remH - 4 - previewReserve);
+  let winStart = 0;
+  if (flatItems.length > maxListRows) {
+    winStart = Math.max(0, Math.min(flatItems.length - maxListRows, selFlatIdx - Math.floor(maxListRows / 2)));
+  }
+  const visibleItems = flatItems.slice(winStart, winStart + maxListRows);
+  const listBodyStartY = startRow + rows.length + 3;
+  const leadRows = [];
+  visibleItems.forEach((it, vi) => {
+    if (it.kind === 'ws') {
+      leadRows.push(`${RD.muted}${BOLD}  ${truncPlain(it.label, Math.max(12, innerW - 12))} (${it.count})`);
+      return;
+    }
+    const l = it.lead;
+    const isSel = it.leadIdx === ui.changesLeadIdx;
+    const rowY = listBodyStartY + vi;
+    localHits.push({
+      row: rowY,
+      x1: colOffset + 3,
+      x2: colOffset + W - 4,
+      action: () => { ui.changesLeadIdx = it.leadIdx; openChangesLead(l.id, 'changelogs'); },
+      label: `ChangesLead:${l.id}`,
+    });
+    const cs = l.changelogSummary || {};
+    const fb = !cs.latestTitle ? fallbackLeadChangelogEntries(l)[0] : null;
+    const logCount = Math.max(Number(cs.count || 0), fb ? 1 : 0);
+    const diffCount = Number(cs.diffCount ?? (l.diffs?.length || 0));
+    const age = formatChangeAge(cs.latestAt || fb?.at || '');
+    const stCol = l.status === 'working' ? SIG.work : (l.status === 'failed' ? SIG.fail : (l.status === 'waiting-for-reset' ? SIG.need : SIG.done));
+    const stGlyph = l.status === 'working' ? SPINNER[ui.spinFrame % SPINNER.length] : (l.status === 'failed' ? '✗' : (l.status === 'waiting-for-reset' ? '▲' : '✓'));
+    const nameW = W >= 100 ? 22 : (W >= 78 ? 17 : 13);
+    const nameStr = truncPlain(l.name || l.id, nameW).padEnd(nameW, ' ');
+    const rightBits = [];
+    rightBits.push(`${logCount} log${logCount === 1 ? '' : 's'}`);
+    if (age) rightBits.push(age);
+    if (diffCount > 0) rightBits.push(`${diffCount}d`);
+    const rightStr = `  ${RD.muted}${rightBits.join(' · ')}`;
+    const prefix = `${isSel ? `${C.white}${BOLD}▸ ` : '  '}${stCol}${stGlyph} ${isSel ? `${C.white}${BOLD}` : RD.text}${nameStr}  `;
+    const latestTxt = cs.latestTitle || fb?.title || (l.status === 'working' ? 'Working…' : 'No changelog entries yet');
+    const midBudget = Math.max(10, innerW - cellLen(prefix) - cellLen(rightStr));
+    const line = `${prefix}${isSel ? C.white : RD.sub}${truncPlain(latestTxt, midBudget)}${rightStr}`;
+    leadRows.push(isSel ? padCell(line, innerW, SIG.selBg) : line);
+  });
+
+  const listRight = `${RD.sub}${ui.changesLeadIdx + 1}/${allLeads.length} · Changelogs primary`;
+  rows.push(...renderCard(W, `${C.white}▸ ${BOLD}LEADS — SELECT TO MONITOR CHANGELOGS & DIFFS`, listRight, leadRows));
+
+  const remAfter = H - rows.length;
+  const selLead = allLeads[ui.changesLeadIdx];
+  if (selLead && remAfter >= 6) {
+    rows.push(padCell('', W, C.bgMain));
+    const cs = selLead.changelogSummary || {};
+    const fb = !cs.latestTitle ? fallbackLeadChangelogEntries(selLead)[0] : null;
+    const latestTxt = cs.latestTitle || fb?.title || 'No changelog entries recorded yet.';
+    const actionsTxt = cs.latestActions || fb?.toolSummary || '';
+    const diffCount = Number(cs.diffCount ?? (selLead.diffs?.length || 0));
+    const previewLines = [
+      `${C.white}${BOLD}${truncPlain(latestTxt, innerW)}`,
+      `${RD.muted}Activity: ${RD.sub}${truncPlain(actionsTxt || (selLead.status === 'working' ? 'Running live turn…' : 'Idle'), Math.max(12, innerW - 36))}  ${RD.dim}·  ${RD.muted}Diffs: ${RD.sub}${diffCount}`,
+    ];
+    rows.push(...renderCard(W, `${C.white}● ${BOLD}${truncPlain(selLead.name || selLead.id, 32)} ${RD.muted}· ${selLead.branch || 'main'}`, `${C.white}Enter → Changelogs`, previewLines));
+  }
+
   while (rows.length < H) rows.push(padCell('', W, C.bgMain));
   return { lines: rows.slice(0, H), localHits };
 }
-
 function fmtTxBandCompact(u, compact = false) {
   const tSleep = Number(u.t_sleep ?? Math.max(0.02, (u.t_wake ?? 0.6) - 0.08)).toFixed(2);
   const tWake = Number(u.t_wake ?? 0.6).toFixed(2);
@@ -20732,6 +21245,7 @@ function getPaletteItems() {
     { label: `Cycle TECI scheduler cap (${displayedTeciSize(targetLeadForComposer())}n) (Alt+S)`, action: () => { ui.modal = null; stepTeciSize(1, true); } },
     { label: `Cycle Quota Saver Fleet cap (${formatFleetCapPill(currentHubFleetCap())}) (Offload)`, action: () => { ui.modal = null; void stepOffloadFleetCap(1); } },
     { label: `Turn TECI API ${teciApiOn() ? 'OFF' : 'ON'} (/offload · Alt+O)`, action: () => { ui.modal = null; toggleTeciApi(); } },
+    { label: 'Open Changes — All Leads, Changelogs & Diffs (/changes · Alt+3)', action: () => { ui.modal = null; openChangesView(null); } },
     { label: 'Open TEHarness Hero (/hero · Alt+H)', action: () => { ui.modal = null; ui.view = 'hero'; } },
     { label: 'Inspect / Wake Autonomous System Doctor (/doctor · Alt+5)', action: () => { ui.modal = null; ui.view = 'system'; } },
     { label: 'Clear Doctor Provider Cooldowns (/doctor clear)', action: () => { ui.modal = null; runDoctorAction('clear-cooldowns'); } },
@@ -24470,6 +24984,12 @@ function handleKey(str, key = {}) {
   if (instanceFocused && name === 'escape' && instancesViewKey(str, key)) return;
   if (name === 'escape') {
     if (ui.editingQueue) { cancelEditingQueuedMessage(); return; }
+    if (ui.view === 'diffs' && ui.changesLeadId && !ui.draft) {
+      ui.changesLeadId = null;
+      ui.scrollOffset = 0;
+      scheduleRender();
+      return;
+    }
     if (ui.view === 'leads') {
       const target = targetLeadForComposer();
       if (target?.status === 'working' || target?.startsAgain) { void interruptLeadAction(target); return; }
@@ -24568,6 +25088,7 @@ function handleKey(str, key = {}) {
     if (tab) {
       if (tab.id === 'instances') void openInstancesView();
       else if (tab.id === 'toolbuilder') void openBuilderView();
+      else if (tab.id === 'diffs') openChangesView(null);
       else { ui.view = tab.id; ui.scrollOffset = 0; ui.sideEmptyFocused = false; scheduleRender(); }
       return;
     }
@@ -24585,8 +25106,14 @@ function handleKey(str, key = {}) {
     if (l) patchTargetLead({ mode: l.mode === 'READ' ? 'ACT' : 'READ' }, `Mode → ${l.mode === 'READ' ? 'Work' : 'Ask'}`);
     return;
   }
-  // Tab: opens the side chat, then goes between the chats. (The list of leads: Ctrl+B or Alt+L.)
+  // Tab: in Changes lead detail view switches Changelogs ⇄ Diffs; otherwise cycles composer chat target.
   if (name === 'tab' && !key.shift && !key.meta && !key.ctrl) {
+    if (ui.view === 'diffs' && ui.changesLeadId && !ui.draft) {
+      ui.changesSubTab = ui.changesSubTab === 'changelogs' ? 'diffs' : 'changelogs';
+      ui.scrollOffset = 0;
+      scheduleRender();
+      return;
+    }
     cycleComposerTarget();
     return;
   }
@@ -24659,11 +25186,87 @@ function handleKey(str, key = {}) {
     }
   }
 
-  // Diffs view (Alt+3) empty-draft quick keys: y Copy diff, w Worktree, p Stage PR
+  // Changes view (Alt+3) empty-draft navigation:
+  // Level 1 (All Leads): ↑/↓ or j/k select lead, Enter/→ open Changelogs & Diffs, o open chat, r refresh, y copy
+  // Level 2 (Lead detail): Tab/←/→/1/2/c/d switch Changelogs ⇄ Diffs, ↑/↓ or j/k select entry/file, Backspace/Esc back to All Leads
   if (ui.view === 'diffs' && !ui.draft && !key.meta && !key.ctrl) {
-    if (str === 'y' || name === 'y') { copyActiveDiffAction(); return; }
-    if (str === 'w' || name === 'w') { createWorktreeAction(); return; }
-    if (str === 'p' || name === 'p') { stagePrAction(); return; }
+    const allLeads = orderedLeadsForNav();
+    if (!ui.changesLeadId) {
+      if (str === 'j' || name === 'j') {
+        if (allLeads.length) { ui.changesLeadIdx = (ui.changesLeadIdx + 1) % allLeads.length; scheduleRender(); }
+        return;
+      }
+      if (str === 'k' || name === 'k') {
+        if (allLeads.length) { ui.changesLeadIdx = (ui.changesLeadIdx - 1 + allLeads.length) % allLeads.length; scheduleRender(); }
+        return;
+      }
+      if (name === 'return' || name === 'enter' || name === 'right' || str === 'l') {
+        const picked = allLeads[Math.min(Math.max(0, ui.changesLeadIdx), Math.max(0, allLeads.length - 1))];
+        if (picked) openChangesLead(picked.id, 'changelogs');
+        return;
+      }
+      if (str === 'o' || name === 'o') {
+        const picked = allLeads[Math.min(Math.max(0, ui.changesLeadIdx), Math.max(0, allLeads.length - 1))];
+        if (picked) { ui.view = 'leads'; void selectLead(picked.id); }
+        return;
+      }
+      if (str === 'r' || name === 'r') {
+        ui.changesCache.clear();
+        setToast('Refreshed lead changelogs', 'mint', 1800);
+        scheduleRender();
+        return;
+      }
+      if (str === 'y' || name === 'y') { copyActiveDiffAction(); return; }
+    } else {
+      const lead = changesTargetLead();
+      if (name === 'backspace' || str === 'b') {
+        ui.changesLeadId = null;
+        ui.scrollOffset = 0;
+        scheduleRender();
+        return;
+      }
+      if (str === '1' || str === 'c') {
+        ui.changesSubTab = 'changelogs';
+        ui.scrollOffset = 0;
+        scheduleRender();
+        return;
+      }
+      if (str === '2' || str === 'd') {
+        ui.changesSubTab = 'diffs';
+        ui.scrollOffset = 0;
+        scheduleRender();
+        return;
+      }
+      if (name === 'left' || name === 'right') {
+        ui.changesSubTab = ui.changesSubTab === 'changelogs' ? 'diffs' : 'changelogs';
+        ui.scrollOffset = 0;
+        scheduleRender();
+        return;
+      }
+      if (str === 'j' || name === 'j' || str === 'k' || name === 'k') {
+        const step = (str === 'j' || name === 'j') ? 1 : -1;
+        if (ui.changesSubTab === 'changelogs') {
+          const n = getLeadChangelogEntries(lead).entries.length;
+          if (n > 0) { ui.changesEntryIdx = (ui.changesEntryIdx + step + n) % n; ui.scrollOffset = 0; scheduleRender(); }
+        } else {
+          const n = (lead?.diffs || []).length;
+          if (n > 0) { ui.selectedDiffIdx = (ui.selectedDiffIdx + step + n) % n; ui.scrollOffset = 0; scheduleRender(); }
+        }
+        return;
+      }
+      if (str === 'o' || name === 'o') {
+        if (lead?.id) { ui.view = 'leads'; void selectLead(lead.id); }
+        return;
+      }
+      if (str === 'r' || name === 'r') {
+        if (lead?.id) void fetchLeadChangelog(lead.id, true);
+        setToast('Refreshing changelog…', 'mint', 1800);
+        return;
+      }
+      if (str === 'y' || name === 'y') { copyActiveDiffAction(); return; }
+      if (str === 'w' || name === 'w') { createWorktreeAction(); return; }
+      if (str === 'p' || name === 'p') { stagePrAction(); return; }
+    }
   }
 
   // Offload view (Alt+4) empty-draft quick keys: f Fleet cap (f), n TECI scheduler cap (n), o toggle TECI API
@@ -24751,11 +25354,27 @@ function handleKey(str, key = {}) {
   }
   if ((name === 'up' || name === 'down') && (isModNav || (!key.meta && !key.ctrl && !ui.draft && (ui.view === 'diffs' || ui.view === 'workers' || ui.view === 'offload')))) {
     if (ui.view === 'diffs') {
-      const n = (activeLead()?.diffs || []).length;
-      if (n > 0) {
-        ui.selectedDiffIdx = (ui.selectedDiffIdx + (name === 'down' ? 1 : -1) + n) % n;
-        ui.scrollOffset = 0;
-        scheduleRender();
+      const step = name === 'down' ? 1 : -1;
+      if (!ui.changesLeadId) {
+        const leads = orderedLeadsForNav();
+        if (leads.length > 0) {
+          ui.changesLeadIdx = (ui.changesLeadIdx + step + leads.length) % leads.length;
+          scheduleRender();
+        }
+      } else if (ui.changesSubTab === 'changelogs') {
+        const n = getLeadChangelogEntries(changesTargetLead()).entries.length;
+        if (n > 0) {
+          ui.changesEntryIdx = (ui.changesEntryIdx + step + n) % n;
+          ui.scrollOffset = 0;
+          scheduleRender();
+        }
+      } else {
+        const n = (changesTargetLead()?.diffs || []).length;
+        if (n > 0) {
+          ui.selectedDiffIdx = (ui.selectedDiffIdx + step + n) % n;
+          ui.scrollOffset = 0;
+          scheduleRender();
+        }
       }
       return;
     }

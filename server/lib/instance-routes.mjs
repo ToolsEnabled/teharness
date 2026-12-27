@@ -8,7 +8,7 @@ import { recordMeasuredRates } from './model-instances.mjs';
 import { launchCheckKey, launchCheckFor, setLaunchChecks, preflightItem, withLaunchCheck, INSTANCE_MANAGER_PRESETS as LAUNCH_CHECK_PRESETS, QUICK_PRESETS as LAUNCH_CHECK_CARDS } from './model-instances.mjs';
 import {
   RENTAL_ROOF_LABEL, RENTAL_VENDORS, hasForbiddenVastRelaxation, inferRentalCardId,
-  applyReadingToManaged, buildHpccSlots, launchHpccInstance, listManagedInstances, listManagedModels, listPendingRentals, listRentalOffers, managedLeads, stopHpccInstance,
+  applyReadingToManaged, buildHpccSlots, evictHpccJob, launchHpccInstance, listManagedInstances, listManagedModels, listPendingRentals, listRentalOffers, managedLeads, stopHpccInstance,
   normalizeRentalRegion, normalizeRentalTier, normalizeRentalVendor,
   quoteRental, rentalOffersFresh, rentalRequestError, rentalStopQuestion, resolveManagedInstance,
   startRental, stopManagedRental, withoutALead,
@@ -449,7 +449,7 @@ export function createInstanceRoutes({
         instances,
         rentals: pending,
         pending,
-        hpccSlots: buildHpccSlots(instances, pending),
+        hpccSlots: buildHpccSlots(instances, pending, { leads: getState().leads, stateDir, forceProbe: url.searchParams.get('refresh') === '1' }),
         ...(managerErr ? { warning: managerErr } : {}),
       });
     }
@@ -748,6 +748,16 @@ export function createInstanceRoutes({
       }
     }
 
+    if (req.method === 'POST' && pathname === '/api/instances/hpcc/evict') {
+      const body = await readJsonBody(req);
+      try {
+        const evicted = await evictHpccJob({ slurmJobId: body?.slurmJobId || body?.jobId || null, id: body?.id || body?.managedId || null });
+        return sendJson(res, 200, { ok: true, evicted: true, ...evicted });
+      } catch (e) {
+        return instanceBindingError(res, null, e.message || 'Could not evict HPCC GPU job.', 400);
+      }
+    }
+
     if (req.method === 'POST' && pathname === '/api/instances/tools') {
       const body = await readJsonBody(req);
       const lead = getState().leads.find((l) => l.id === body?.leadId && !l.twinOf && !l.archived);
@@ -912,7 +922,7 @@ export function createInstanceRoutes({
         offersCheckedAt: latestRentalOffers?.checkedAt || null,
         active: activeRentals,
         pending: pendingRentals,
-        hpccSlots: buildHpccSlots(activeRentals, pendingRentals),
+        hpccSlots: buildHpccSlots(activeRentals, pendingRentals, { leads: getState().leads, stateDir, forceProbe: url.searchParams.get('refresh') === '1' }),
         ...(rentalsError ? { error: rentalsError } : {}),
       };
       const choices = {

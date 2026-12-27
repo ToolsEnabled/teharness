@@ -517,6 +517,7 @@ import {
 } from './lib/turn-defaults.mjs';
 import { formatProviderWaitDuration, isLeadModelOutput, trackLeadTools } from './lib/lead-watchdog.mjs';
 import { createAwayDigest, parseAwaySince } from './lib/away-digest.mjs';
+import { extractLeadChangelogEntries, summarizeLeadChangelog } from './lib/lead-changelog.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -18623,6 +18624,29 @@ function createOwnedServer(options, stateDir, owner) {
     return view;
   }
 
+  const leadChangelogSummaryCache = new Map();
+  function getLeadChangelogSummary(lead) {
+    if (!lead || typeof lead !== 'object' || !lead.id) return null;
+    const msgs = Array.isArray(lead.messages) ? lead.messages : [];
+    const lastMsg = msgs.length ? msgs[msgs.length - 1] : null;
+    const diffsLen = Array.isArray(lead.diffs) ? lead.diffs.length : 0;
+    const sig = `${lead.status || ''}|${msgs.length}|${lastMsg?.id || ''}|${lastMsg?.streaming ? 1 : 0}|${lastMsg?.completedAt || ''}|${String(lastMsg?.text || '').length}|${lastMsg?.toolCallCount || 0}|${Array.isArray(lastMsg?.toolEvents) ? lastMsg.toolEvents.length : 0}|${diffsLen}`;
+    const hit = leadChangelogSummaryCache.get(lead.id);
+    if (hit && hit.sig === sig) return hit.summary;
+    const histMsgs = typeof store?.readLeadHistory === 'function'
+      ? (store.readLeadHistory(lead.id)?.messages || null)
+      : null;
+    const summary = summarizeLeadChangelog(lead, histMsgs);
+    leadChangelogSummaryCache.set(lead.id, { sig, summary });
+    if (leadChangelogSummaryCache.size > (state.leads?.length || 0) + 16) {
+      const activeIds = new Set((state.leads || []).map((l) => l.id));
+      for (const k of leadChangelogSummaryCache.keys()) {
+        if (!activeIds.has(k)) leadChangelogSummaryCache.delete(k);
+      }
+    }
+    return summary;
+  }
+
   function publicLead(lead, { isFocused = true } = {}) {
     const { inflight, pendingTurns, parkedTurns, pendingWorkerResults, pendingGoalClear, pendingHandoffFrom, pendingHandoffMissingTurns, pendingRemoteStops, tesoloContextState, ...view } = lead;
     if (pendingRemoteStops?.some((stop) => !stop.stoppedAt)) view.remoteStopPending = true;
@@ -18643,6 +18667,7 @@ function createOwnedServer(options, stateDir, owner) {
     return { ...view, parallelism: leadFleet.mode, fleetMode: leadFleet.mode, fleetCustomLimit: leadFleet.customLimit, fleetModePinned: Boolean(lead.fleetModePinned), speed: legacySpeedFor(leadFleet.mode), agents: teciPol.effectiveNodes, workers: [...(lead.workers || []).map((w) => clientWorkerView(w, { isFocused })), ...leadFleetWorkers.rowsFor(lead.id)], queue: summarizeLeadQueue(lead, landingHints(lead)), pendingWorkerResults: workerResults,
       ...(waits.length ? { parkedTurns: waits } : {}),
       ...(isHubRetry(lead.queue?.[0]) ? { startsAgain: true } : {}),
+      changelogSummary: getLeadChangelogSummary(lead),
       ...(run ? { steerable: true, steerMode: run.driver?.steerableTurnId ? 'native' : 'interrupt' } : {}) };
   }
 
@@ -31651,6 +31676,26 @@ function createOwnedServer(options, stateDir, owner) {
           const limit = Number.isFinite(limitRaw) ? Math.min(2000, Math.max(1, limitRaw)) : 200;
           const start = Math.max(0, end - limit);
           return sendJson(res, 200, { ok: true, total: all.length, start, messages: all.slice(start, end) });
+        }
+
+        if (req.method === 'GET' && sub === 'changelog') {
+          ensureLeadFields(lead);
+          const q = url.searchParams;
+          const limitRaw = Number.parseInt(q.get('limit') ?? '', 10);
+          const limit = Number.isFinite(limitRaw) ? Math.min(200, Math.max(1, limitRaw)) : 60;
+          const hist = typeof store?.readLeadHistory === 'function' ? store.readLeadHistory(lead.id) : null;
+          const allEntries = extractLeadChangelogEntries(lead, hist?.messages || null, { limit: 200 });
+          return sendJson(res, 200, {
+            ok: true,
+            leadId: lead.id,
+            leadName: lead.name || lead.id,
+            status: lead.status || 'ready',
+            branch: lead.branch || 'main',
+            workspace: lead.workspace || '',
+            total: allEntries.length,
+            entries: allEntries.slice(0, limit),
+            diffs: Array.isArray(lead.diffs) ? lead.diffs : [],
+          });
         }
 
         if (req.method === 'PATCH' && !sub) {

@@ -8,7 +8,7 @@ import { formatGpuJobStatus, rentalPlace, vendorDisplayLabel } from './model-ins
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
-  existsSync, mkdirSync, openSync, closeSync, readFileSync, readdirSync,
+  existsSync, mkdirSync, openSync, closeSync, readFileSync, readSync, readdirSync,
   writeFileSync, renameSync, statSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -504,18 +504,154 @@ export function parseHpccExternalGpuJobs(raw, activeManagedIds = new Set()) {
     if (!jid || managedJobIds.has(jid) || managedJobNames.has(String(j.name || '').trim().toLowerCase())) continue;
     const state = String(j.state || '').toUpperCase();
     if (!['RUNNING', 'PENDING', 'CONFIGURING', 'COMPLETING'].includes(state)) continue;
+    const niceNum = Number(j.nice);
     out.push({
       job_id: jid,
       name: safeLabel(j.name) || `SLURM ${jid}`,
       state,
       elapsed: safeLabel(j.elapsed) || '',
       time_limit: safeLabel(j.time_limit) || '',
-      node_or_reason: safeLabel(j.node_or_reason) || '',
+      node_or_reason: safeLabel(j.node_or_reason || j.reason) || '',
       partition: safeLabel(j.partition) || '',
       gres,
+      nice: Number.isFinite(niceNum) ? niceNum : null,
+      work_dir: typeof j.work_dir === 'string' ? j.work_dir.trim().slice(0, 260) : '',
+      command: typeof j.command === 'string' ? j.command.trim().slice(0, 260) : '',
     });
   }
+  const stateRank = { RUNNING: 0, COMPLETING: 1, CONFIGURING: 2, PENDING: 3 };
+  out.sort((a, b) => (stateRank[a.state] ?? 9) - (stateRank[b.state] ?? 9));
   return out;
+}
+
+export function invalidateHpccProbeCache() {
+  hpccProbeCache.at = 0;
+}
+
+const SLURM_ATTR_TTL_MS = 60_000;
+const slurmLeadAttrCache = new Map();
+const GENERIC_JOB_BASENAMES = new Set(['job', 'run', 'train', 'eval', 'main', 'start', 'submit', 'slurm', 'batch', 'script', 'sbatch', 'work', 'logs']);
+
+function readFileTailText(filePath, maxBytes = 220_000) {
+  let fd = null;
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size <= 0) return '';
+    const size = Math.min(st.size, maxBytes);
+    const buf = Buffer.allocUnsafe(size);
+    fd = openSync(filePath, 'r');
+    const n = readSync(fd, buf, 0, size, Math.max(0, st.size - size));
+    return buf.subarray(0, n).toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== null) { try { closeSync(fd); } catch {} }
+  }
+}
+
+function escapeRegExpStr(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractDistinctTokens(str) {
+  return [...new Set(
+    String(str || '').toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 4 && !GENERIC_JOB_BASENAMES.has(t))
+  )];
+}
+
+function pathTailName(p) {
+  const clean = String(p || '').replace(/[\\/]+$/, '');
+  const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+function hasNonTableMention(corpus, needle) {
+  if (!needle || !corpus.includes(needle)) return false;
+  const lines = corpus.split(/\r?\n/);
+  for (const line of lines) {
+    if (!line.includes(needle)) continue;
+    // Ignore pure squeue table rows (which show every user job to any lead running `squeue`).
+    if (/\b(?:RUNNING|PENDING|COMPLETING|CONFIGURING)\b.*(?:gpu\d+|AssocGrp|Dependency|gres\/gpu)/i.test(line)) continue;
+    return true;
+  }
+  return false;
+}
+
+export function attributeExternalSlurmJobToLead(ext, leads = [], { stateDir = null, readHistoryTail = null, now = Date.now() } = {}) {
+  if (!ext || typeof ext !== 'object' || !Array.isArray(leads) || !leads.length) return null;
+  const jid = String(ext.job_id || '').trim();
+  const jname = String(ext.name || '').trim();
+  const workDirBase = pathTailName(ext.work_dir || '');
+  const cmdBase = pathTailName(ext.command || '');
+  const cmdStem = cmdBase.replace(/\.(?:sbatch|slurm|sh|py)$/i, '');
+  const activeLeads = leads.filter((l) => l && l.id && !l.archived && !l.twinOf);
+  if (!activeLeads.length) return null;
+
+  const cacheKey = `${jid}|${jname}|${workDirBase}|${cmdBase}|${activeLeads.map((l) => l.id).join(',')}`;
+  const cached = slurmLeadAttrCache.get(cacheKey);
+  if (cached && (now - cached.at) < SLURM_ATTR_TTL_MS) {
+    if (!cached.leadId) return null;
+    const live = activeLeads.find((l) => l.id === cached.leadId);
+    return live ? { id: live.id, name: safeLabel(live.name) || live.id, status: safeLabel(live.status) || '', workspaceId: live.workspaceId || null } : null;
+  }
+
+  const submittedRe = jid ? new RegExp(`Submitted\\s+batch\\s+job\\s+${escapeRegExpStr(jid)}\\b`, 'i') : null;
+  const sbatchDirRe = (workDirBase.length >= 4 && !GENERIC_JOB_BASENAMES.has(workDirBase.toLowerCase()))
+    ? new RegExp(`sbatch[^\\n]{0,180}${escapeRegExpStr(workDirBase)}`, 'i') : null;
+  const sbatchCmdRe = (cmdBase.length >= 5 && !GENERIC_JOB_BASENAMES.has(cmdStem.toLowerCase()))
+    ? new RegExp(`sbatch[^\\n]{0,180}${escapeRegExpStr(cmdBase)}`, 'i') : null;
+  const sbatchNameRe = (jname.length >= 4 && !GENERIC_JOB_BASENAMES.has(jname.toLowerCase()))
+    ? new RegExp(`sbatch[^\\n]{0,180}${escapeRegExpStr(jname)}`, 'i') : null;
+  const jobTokens = extractDistinctTokens(`${jname} ${workDirBase} ${cmdStem}`);
+
+  let best = null;
+  let secondScore = 0;
+  for (const lead of activeLeads) {
+    let score = 0;
+    const recentMsgs = Array.isArray(lead.messages) ? lead.messages.slice(-25) : [];
+    let corpus = recentMsgs.map((m) => `${m?.text || ''} ${m?.content || ''}`).join('\n');
+    if (Array.isArray(lead.workers) && lead.workers.length) {
+      corpus += '\n' + lead.workers.slice(-8).map((w) => `${w?.summary || ''} ${w?.prompt || ''}`).join('\n');
+    }
+    if (typeof readHistoryTail === 'function') {
+      corpus += '\n' + String(readHistoryTail(lead.id) || '');
+    } else if (stateDir) {
+      const hp = path.join(stateDir, 'lead-history', `${lead.id}.json`);
+      if (existsSync(hp)) corpus += '\n' + readFileTailText(hp, 220_000);
+    }
+
+    if (submittedRe && submittedRe.test(corpus)) score += 120;
+    if ((sbatchDirRe && sbatchDirRe.test(corpus)) || (sbatchCmdRe && sbatchCmdRe.test(corpus)) || (sbatchNameRe && sbatchNameRe.test(corpus))) score += 75;
+    if (workDirBase.length >= 4 && !GENERIC_JOB_BASENAMES.has(workDirBase.toLowerCase()) && corpus.includes(workDirBase)) score += 55;
+    if (cmdBase.length >= 5 && !GENERIC_JOB_BASENAMES.has(cmdStem.toLowerCase()) && corpus.includes(cmdBase)) score += 45;
+    if (jid && hasNonTableMention(corpus, jid)) score += 25;
+    if (jname.length >= 4 && !GENERIC_JOB_BASENAMES.has(jname.toLowerCase()) && hasNonTableMention(corpus, jname)) score += 15;
+
+    const leadMetaTokens = extractDistinctTokens(`${lead.name || ''} ${pathTailName(lead.workspace || '')}`);
+    let tokenMatches = 0;
+    for (const jt of jobTokens) {
+      if (leadMetaTokens.some((lt) => lt === jt || (lt.length >= 4 && jt.length >= 4 && (lt.includes(jt) || jt.includes(lt))))) {
+        tokenMatches += 1;
+      }
+    }
+    if (tokenMatches > 0) score += Math.min(30, tokenMatches * 15);
+
+    if (score > (best?.score || 0)) {
+      secondScore = best?.score || 0;
+      best = { lead, score };
+    } else if (score > secondScore) {
+      secondScore = score;
+    }
+  }
+
+  const winner = (best && best.score >= 20 && best.score > secondScore) ? best.lead : null;
+  slurmLeadAttrCache.set(cacheKey, { at: now, leadId: winner?.id || null });
+  if (slurmLeadAttrCache.size > 128) {
+    for (const [k, v] of slurmLeadAttrCache) {
+      if ((now - v.at) >= SLURM_ATTR_TTL_MS) slurmLeadAttrCache.delete(k);
+    }
+  }
+  return winner ? { id: winner.id, name: safeLabel(winner.name) || winner.id, status: safeLabel(winner.status) || '', workspaceId: winner.workspaceId || null } : null;
 }
 
 export function getHpccExternalJobsCached({ env = process.env, force = false } = {}) {
@@ -611,7 +747,7 @@ export function readHpccConfig({ env = process.env } = {}) {
   }
 }
 
-export function buildHpccSlots(activeRentals = [], pendingRentals = [], { env = process.env, slurmJobs = null } = {}) {
+export function buildHpccSlots(activeRentals = [], pendingRentals = [], { env = process.env, slurmJobs = null, leads = [], stateDir = null, forceProbe = false, readHistoryTail = null } = {}) {
   const cfg = readHpccConfig({ env });
   // Only real live/starting/pending HPCC jobs occupy HPCC GPU slots; disconnected ghost records never steal a GPU slot.
   const liveHpcc = [
@@ -619,19 +755,17 @@ export function buildHpccSlots(activeRentals = [], pendingRentals = [], { env = 
     ...(Array.isArray(pendingRentals) ? pendingRentals : []),
   ].filter((r) => r && (r.vendor === 'hpcc' || r.provider === 'hpcc') && r.status !== 'disconnected');
   const managedIds = new Set(liveHpcc.map((r) => r.id).filter(Boolean));
-  const rawJobs = Array.isArray(slurmJobs) ? slurmJobs : getHpccExternalJobsCached({ env });
+  const rawJobs = Array.isArray(slurmJobs) ? slurmJobs : getHpccExternalJobsCached({ env, force: forceProbe });
   const extJobs = parseHpccExternalGpuJobs({ user_jobs: rawJobs }, managedIds);
-  const count = Math.max(cfg?.maxGpus || 0, liveHpcc.length + extJobs.length);
-  if (!count) return [];
+  const activeExtJobs = extJobs.filter((j) => j.state !== 'PENDING');
+  const pendingExtJobs = extJobs.filter((j) => j.state === 'PENDING');
+  const gpuCount = Math.max(cfg?.maxGpus || 0, liveHpcc.length + activeExtJobs.length);
+  if (!gpuCount && !pendingExtJobs.length) return [];
   const defModelKey = cfg?.defaultModel || null;
   const defModelCfg = cfg?.models?.[defModelKey] || Object.values(cfg?.models || {})[0] || null;
   const modelList = Object.values(cfg?.models || {});
   const slots = [];
-  let extIdx = 0;
-  for (let i = 0; i < count; i += 1) {
-    const slotNum = i + 1;
-    const rec = liveHpcc[i] || null;
-    const ext = !rec && extIdx < extJobs.length ? extJobs[extIdx++] : null;
+  const pushSlot = ({ slotNum, label, rec = null, ext = null, queued = false }) => {
     const teOrch = Boolean(rec?.teOrch);
     const boundCount = Number(rec?.holderCount ?? rec?.boundCount ?? 0);
     const nSlots = Number(rec?.nSlots ?? rec?.settings?.slots ?? defModelCfg?.slots ?? 48);
@@ -658,7 +792,8 @@ export function buildHpccSlots(activeRentals = [], pendingRentals = [], { env = 
     slots.push({
       slot: slotNum,
       key: `hpcc:${slotNum}`,
-      label: `HPCC ${slotNum}`,
+      label,
+      queued: Boolean(queued),
       gpu: rec?.gpu || cfg?.gpuLabel || 'HPCC GPU',
       vramGb: Number(rec?.vramGb ?? cfg?.vramGb ?? 48),
       ramGb: Number(cfg?.ramGb ?? 140),
@@ -672,6 +807,15 @@ export function buildHpccSlots(activeRentals = [], pendingRentals = [], { env = 
       slurmState: ext?.state || null,
       slurmElapsed: ext?.elapsed || null,
       slurmNode: ext?.node_or_reason || null,
+      slurmNice: ext?.nice ?? null,
+      slurmTimeLimit: ext?.time_limit || null,
+      slurmWorkDir: ext?.work_dir || null,
+      slurmCommand: ext?.command || null,
+      launchedByLead: ext
+        ? attributeExternalSlurmJobToLead(ext, leads, { stateDir, readHistoryTail })
+        : (Array.isArray(rec?.boundLeads) && rec.boundLeads[0]
+            ? { id: rec.boundLeads[0].id || null, name: safeLabel(rec.boundLeads[0].name || rec.boundLeads[0].label) || 'Lead', status: safeLabel(rec.boundLeads[0].status) || '' }
+            : null),
       model: rec?.model || (ext ? ext.name : defModelKey),
       defaultModel: defModelKey,
       engine: rec?.engine || defModelCfg?.engine || 'llama.cpp',
@@ -693,10 +837,57 @@ export function buildHpccSlots(activeRentals = [], pendingRentals = [], { env = 
       jobStatus: js.jobStatus,
       jobState: js.jobState,
       models: modelList,
-      launchable: Boolean(cfg?.configured && !ext),
+      launchable: Boolean(cfg?.configured && !ext && !queued),
+    });
+  };
+  let extIdx = 0;
+  for (let i = 0; i < gpuCount; i += 1) {
+    const slotNum = i + 1;
+    const rec = liveHpcc[i] || null;
+    const ext = !rec && extIdx < activeExtJobs.length ? activeExtJobs[extIdx++] : null;
+    pushSlot({ slotNum, label: `HPCC ${slotNum}`, rec, ext, queued: false });
+  }
+  for (let qi = 0; qi < pendingExtJobs.length; qi += 1) {
+    pushSlot({
+      slotNum: gpuCount + qi + 1,
+      label: `HPCC Q${qi + 1}`,
+      rec: null,
+      ext: pendingExtJobs[qi],
+      queued: true,
     });
   }
   return slots;
+}
+
+export function systemdRunEnv(env = process.env) {
+  const next = { ...(env || {}) };
+  const dbus = String(next.DBUS_SESSION_BUS_ADDRESS || '').trim();
+  const m = /^unix:path=([^,]+)/.exec(dbus);
+  if (m && !existsSync(m[1])) {
+    delete next.DBUS_SESSION_BUS_ADDRESS;
+  }
+  return next;
+}
+
+async function runHpccJson(args, { env = process.env, timeout = 60_000, maxBuffer = 2 * 1024 * 1024 } = {}) {
+  const runEnv = systemdRunEnv(env);
+  let stdout = '';
+  let stderr = '';
+  let errMsg = '';
+  try {
+    ({ stdout, stderr } = await runManaged(args, { timeout, maxBuffer, env: runEnv, windowsHide: true }, runEnv));
+  } catch (err) {
+    stdout = String(err?.stdout || '');
+    stderr = String(err?.stderr || '');
+    errMsg = String(err?.message || '');
+  }
+  const text = String(stdout || '').trim();
+  let parsed = null;
+  const idx = text.indexOf('{');
+  if (idx >= 0) {
+    try { parsed = JSON.parse(text.slice(idx)); } catch {}
+  }
+  return { parsed, stdout: text, stderr: String(stderr || '').trim(), errMsg };
 }
 
 export async function launchHpccInstance(body = {}, { env = process.env } = {}) {
@@ -717,26 +908,38 @@ export async function launchHpccInstance(body = {}, { env = process.env } = {}) 
   if (Number.isFinite(hoursNum) && hoursNum > 0 && hoursNum <= 24) args.push('--hours', String(hoursNum));
   const idleNum = Number(body.idleMinutes ?? body.idleTimeout);
   if (Number.isInteger(idleNum) && idleNum >= 0 && idleNum <= 1440) args.push('--idle-minutes', String(idleNum));
-  const { stdout, stderr } = await runManaged(args, { timeout: 60_000, maxBuffer: 2 * 1024 * 1024, env }, env);
-  const text = String(stdout || '').trim();
-  let parsed = null;
-  try { parsed = JSON.parse(text); } catch {}
+  const { parsed, stdout: text, stderr, errMsg } = await runHpccJson(args, { env, timeout: 60_000, maxBuffer: 2 * 1024 * 1024 });
   if (!parsed || typeof parsed !== 'object' || parsed.ok === false || !VALID_ID.test(parsed.id || '')) {
-    throw new Error(safeText(parsed?.error || stderr || text || 'HPCC launch failed.'));
+    throw new Error(safeText(parsed?.error || stderr || text || errMsg || 'HPCC launch failed.'));
   }
   return parsed;
 }
 
 export async function stopHpccInstance(id, { env = process.env } = {}) {
   if (!VALID_ID.test(id || '')) throw new Error('Select a valid HPCC instance id.');
-  const { stdout, stderr } = await runManaged(['hpcc', 'stop', id, '--json'], { timeout: 45_000, maxBuffer: 1024 * 1024, env }, env);
-  const text = String(stdout || '').trim();
-  let parsed = null;
-  try { parsed = JSON.parse(text); } catch {}
+  const { parsed, stdout: text, stderr, errMsg } = await runHpccJson(['hpcc', 'stop', id, '--json'], { env, timeout: 45_000, maxBuffer: 1024 * 1024 });
   if (!parsed || parsed.ok === false) {
-    throw new Error(safeText(parsed?.error || stderr || text || 'Could not stop HPCC instance.'));
+    throw new Error(safeText(parsed?.error || stderr || text || errMsg || 'Could not stop HPCC instance.'));
   }
+  invalidateHpccProbeCache();
   return parsed;
+}
+
+export async function evictHpccJob({ slurmJobId = null, id = null } = {}, { env = process.env } = {}) {
+  if (id && VALID_ID.test(String(id))) {
+    const stopped = await stopHpccInstance(String(id), { env });
+    return { ...stopped, ok: true, evicted: true, managedId: String(id) };
+  }
+  const jid = String(slurmJobId || '').trim();
+  if (!/^[1-9][0-9]{0,15}$/.test(jid)) {
+    throw new Error('Select a valid SLURM job ID or HPCC instance ID to evict.');
+  }
+  const { parsed, stdout: text, stderr, errMsg } = await runHpccJson(['hpcc', 'evict', jid, '--json'], { env, timeout: 65_000, maxBuffer: 1024 * 1024 });
+  if (!parsed || parsed.ok === false) {
+    throw new Error(safeText(parsed?.error || stderr || text || errMsg || 'Could not evict SLURM job on HPCC.'));
+  }
+  invalidateHpccProbeCache();
+  return { ...parsed, ok: true, evicted: true, slurmJobId: jid };
 }
 
 export async function resolveManagedInstance(id, expectedModel = '') {
@@ -1274,24 +1477,28 @@ export async function startRental(body, { stateDir, env = process.env, launcher 
     if (launcher) {
       await launcher({ unit, runner: managedRunner(env), args, log });
     } else {
-      const inv = managedRunnerCommand(args, env);
-      const sd = systemdRun(env);
-      // Its own user service: a hub restart or update never stops a running rental.
-      const argv = sd
-        ? [sd, '--user', '--quiet', '--collect', '--unit', unit, '--property=KillMode=mixed',
-          '--property=TimeoutStopSec=900', `--property=StandardOutput=append:${log}`,
-          `--property=StandardError=append:${log}`, `--setenv=PATH=${env.PATH || ''}`,
-          `--setenv=HOME=${env.HOME || os.homedir()}`, '--', inv.command, ...inv.args]
-        : [inv.command, ...inv.args];
-      const child = spawn(argv[0], argv.slice(1), {
-        detached: !sd, stdio: ['ignore', sd ? 'ignore' : fd, sd ? 'pipe' : fd], windowsHide: true, env,
-      });
+      const sdEnv = systemdRunEnv(env);
+      const inv = managedRunnerCommand(args, sdEnv);
+      const sd = systemdRun(sdEnv);
+      let startedViaSystemd = false;
       if (sd) {
+        // Its own user service: a hub restart or update never stops a running rental.
+        const sdArgs = ['--user', '--quiet', '--collect', '--unit', unit, '--property=KillMode=mixed',
+          '--property=TimeoutStopSec=900', `--property=StandardOutput=append:${log}`,
+          `--property=StandardError=append:${log}`, `--setenv=PATH=${sdEnv.PATH || ''}`,
+          `--setenv=HOME=${sdEnv.HOME || os.homedir()}`, '--', inv.command, ...inv.args];
+        const child = spawn(sd, sdArgs, {
+          detached: false, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, env: sdEnv,
+        });
         let err = '';
         child.stderr.on('data', (d) => { err += d; });
         const code = await new Promise((resolve) => child.on('close', resolve).on('error', () => resolve(-1)));
-        if (code !== 0) throw new Error(safeLabel(err.trim().split('\n').pop()) || 'Could not start the rental service.');
-      } else {
+        if (code === 0) startedViaSystemd = true;
+      }
+      if (!startedViaSystemd) {
+        const child = spawn(inv.command, inv.args, {
+          detached: true, stdio: ['ignore', fd, fd], windowsHide: true, env: sdEnv,
+        });
         child.unref();
         record.pid = child.pid;
         writeFileSync(path.join(dir, unit + '.json'), JSON.stringify(record) + '\n', { mode: 0o600 });

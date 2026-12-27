@@ -70,7 +70,7 @@ export const TEHARNESS_OWNED_COMMANDS = new Set([
   '/effort', '/size', '/parallel', '/parallelism', '/fast', '/ultrafast', '/sidebar', '/rail',
   '/worker', '/files', '/workspace', '/workspaces', '/feedback', '/pin', '/unpin',
   '/pause', '/unpause', '/copy', '/select', '/trace', '/board', '/away', '/needs', '/tx', '/mode', '/live',
-  '/side', '/pr', '/hero', '/offload', '/fleet', '/doctor', '/diffs', '/workers',
+  '/side', '/pr', '/hero', '/offload', '/fleet', '/doctor', '/changes', '/changelogs', '/diffs', '/workers',
   '/routing', '/shortcuts', '/help', '/native', '/goal', '/loop', '/delay', '/schedule', '/schedules', '/scheduler', '/sheduler', '/hillclimb', '/hillcimb',
   '/monitor', '/workflows', '/hooks', '/retry', '/compact', '/clear', '/busy', '/thinking', '/cot', '/timeout',
   '/agents.md', '/agentsmd', '/nebius', '/vast', '/rentals', '/gpu-rentals',

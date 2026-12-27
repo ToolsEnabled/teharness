@@ -148,7 +148,7 @@ test('Hero page keeps all 8 tabs visible (no disappearing Instances/Builder) and
       assert.equal(res.code, 0, `Hero render failed at ${size} ${theme}: ${res.stderr}`);
       const lines = res.stdout.replace(ANSI_RE, '').split('\n');
       const topRow = lines[0] || '';
-      for (const tab of ['Leads', 'Workers', 'Diffs', 'Offload', 'System', 'Hero', 'Instances', 'Builder']) {
+      for (const tab of ['Leads', 'Workers', 'Changes', 'Offload', 'System', 'Hero', 'Instances', 'Builder']) {
         assert.ok(topRow.includes(tab), `Hero ${size} ${theme} top bar missing tab "${tab}": "${topRow}"`);
       }
       const plain = lines.join('\n');

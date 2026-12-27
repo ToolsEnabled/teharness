@@ -16,7 +16,7 @@ import { loadTui } from './ui-vm.mjs';
 
 const SIZES = [[144, 40], [120, 34], [100, 28], [96, 30], [80, 24], [60, 20], [40, 16]];
 const VIEWS = ['leads', 'workers', 'diffs', 'offload', 'system', 'hero'];
-const TABS = ['Leads', 'Workers', 'Diffs', 'Offload', 'System', 'Hero', 'Instances', 'Builder'];
+const TABS = ['Leads', 'Workers', 'Changes', 'Offload', 'System', 'Hero', 'Instances', 'Builder'];
 
 const LEAD_NAME = 'Release Bridge Lead';
 const SIDE_NAME = 'Contract Core Lead';
@@ -275,6 +275,8 @@ test('Offload view: unit names and saved figures show whole and the figures sit 
 
 test('Diffs view: file pills show whole around the open file and a cut code line ends with …', () => {
   const tui = makeTui();
+  tui.ui.changesLeadId = tui.ui.server.activeLeadId;
+  tui.ui.changesSubTab = 'diffs';
   tui.ui.selectedDiffIdx = 0;
   let { rows } = draw(tui, 'diffs', 60, 24);
   let strip = cardRows(tui, rows, 'DIFFS (3)').find((row) => row.includes('[1]'));
@@ -370,6 +372,8 @@ test('narrow terminals: rows shed whole parts instead of ending mid-figure', () 
     const footer = draw(tui, 'leads', width, 24).rows.at(-1);
     assert.match(footer, /^╰─ Enter( · [^·…─]+)*? · \/ Menu ─+ \/quit ─╯$/, `leads at ${width}: the key row shows whole hints ("${footer}")`);
   }
+  tui.ui.changesLeadId = tui.ui.server.activeLeadId;
+  tui.ui.changesSubTab = 'diffs';
   const keys = cardRows(tui, draw(tui, 'diffs', 44, 30).rows, 'DIFFS (3)').find((row) => row.includes('File'));
   assert.match(keys, /^ ↑\/↓ File( · (y Copy diff|w Worktree|p PR))*( …)? *$/, `diffs at 44: the key row shows whole hints ("${keys}")`);
 });

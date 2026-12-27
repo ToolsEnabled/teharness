@@ -819,7 +819,8 @@ export async function runInstanceManagerCommand(args, { env = process.env, openT
 
 
   if (!sub || sub === 'status') {
-    const pool = await hubRequest(conn, '/api/instances/pool?compact=1', 'GET', null, 45_000).catch(async () => {
+    const poolUrl = flags.refresh ? '/api/instances/pool?compact=1&refresh=1' : '/api/instances/pool?compact=1';
+    const pool = await hubRequest(conn, poolUrl, 'GET', null, 45_000).catch(async () => {
       const [cat, rented] = await Promise.all([
         hubRequest(conn, '/api/instances/catalog', 'GET', null, 45_000),
         hubRequest(conn, '/api/instances/managed').then((d) => (Array.isArray(d?.instances) ? d.instances : []), () => []),
