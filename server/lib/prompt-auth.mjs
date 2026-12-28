@@ -664,6 +664,7 @@ export function createPromptAuthVerifier() {
     let rejectedTurns = 0;
     let spoofedTagsNeutralized = 0;
     let untrustedBlocksWrapped = 0;
+    const unsignedUserEntries = [];
     const offset = Math.max(0, userIndices.length - unindexed.length);
 
     for (let uPos = 0; uPos < userIndices.length; uPos += 1) {
@@ -672,17 +673,14 @@ export function createPromptAuthVerifier() {
       const rawTxt = extractMessageTextContent(m.content);
       const sg = sigByIdx.get(msgIdx) || (uPos >= offset ? unindexed[uPos - offset] : null);
       if (!sg) {
-        if (effMode === 'strict') {
-          const w = wrapRejectedUser(sid, uPos + 1, rawTxt, 'unsigned_user_turn');
-          m.content = w.text;
-          rejectedTurns += 1;
-          spoofedTagsNeutralized += w.count;
-        } else {
-          const w = wrapUntrustedData(rawTxt, 'unsigned_user_turn');
-          m.content = w.text;
-          spoofedTagsNeutralized += w.count;
-          untrustedBlocksWrapped += 1;
-        }
+        // Mirror te_prompt_auth.py: quarantine unsigned role="user" messages (e.g., compaction
+        // summaries, loop notes, worker results) as zero-authority untrusted data when >=1
+        // verified human turn exists; if zero turns verify in strict mode, reject fail-closed below.
+        const w = wrapUntrustedData(rawTxt, 'unsigned_user_turn');
+        m.content = w.text;
+        spoofedTagsNeutralized += w.count;
+        untrustedBlocksWrapped += 1;
+        unsignedUserEntries.push({ uPos, msgIdx, rawTxt, prevSc: w.count });
         continue;
       }
       if (parsed.invalid || !seedBytes) {
@@ -721,6 +719,16 @@ export function createPromptAuthVerifier() {
       m.content = w.text;
       verifiedTurns += 1;
       spoofedTagsNeutralized += w.count;
+    }
+
+    if (effMode === 'strict' && userIndices.length > 0 && verifiedTurns === 0 && unsignedUserEntries.length > 0) {
+      for (const entry of unsignedUserEntries) {
+        const w = wrapRejectedUser(sid, entry.uPos + 1, entry.rawTxt, 'unsigned_user_turn');
+        out[entry.msgIdx].content = w.text;
+        spoofedTagsNeutralized += (w.count - entry.prevSc);
+        untrustedBlocksWrapped = Math.max(0, untrustedBlocksWrapped - 1);
+        rejectedTurns += 1;
+      }
     }
 
     for (const m of out) {

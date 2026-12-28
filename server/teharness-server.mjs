@@ -6292,7 +6292,7 @@ function createOwnedServer(options, stateDir, owner) {
           const verifiedUsers = new Set(request.body.messages.filter((m) => {
             if (!m || m.role !== 'user') return false;
             const txt = typeof m.content === 'string' ? m.content : '';
-            return !txt.startsWith('[Compacted earlier conversation') && !txt.startsWith('[Context compacted:') && !txt.startsWith('[Previous conversation summary');
+            return !txt.startsWith('[Compacted earlier conversation') && !txt.startsWith('[Context compacted') && !txt.startsWith('[Emergency compacted') && !txt.startsWith('[Previous conversation summary');
           }));
           const authHdr = session.buildHeaderForConversation(request.body.messages, verifiedUsers);
           if (authHdr) headers['X-TE-Prompt-Auth'] = authHdr;

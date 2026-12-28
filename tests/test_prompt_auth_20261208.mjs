@@ -24,7 +24,7 @@ import {
   createPromptAuthManager,
   createPromptAuthVerifier,
 } from '../server/lib/prompt-auth.mjs';
-import { runTesoloTurn } from '../server/lib/tesolo-agent.mjs';
+import { compactConversationWithNeverStallSummary, runTesoloTurn } from '../server/lib/tesolo-agent.mjs';
 import { createCliDriver, executeApiKeyTurn } from '../server/lib/engine-drivers.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
 
@@ -32,7 +32,7 @@ function makeTmpDir(prefix = 'teharness-prompt-auth-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function startLoopbackVerifierProxy(onChatRequest) {
+function startLoopbackVerifierProxy(onChatRequest, { defaultMode = 'verify_if_signed', enforceStrict403 = false, onAuthSession = null } = {}) {
   const verifier = createPromptAuthVerifier();
   const authRegCalls = [];
   const chatCalls = [];
@@ -47,6 +47,14 @@ function startLoopbackVerifierProxy(onChatRequest) {
 
     if (req.method === 'POST' && req.url === '/v1/auth/session') {
       authRegCalls.push({ url: req.url, sid: body?.sid || null, ttl_s: body?.ttl_s ?? null });
+      if (typeof onAuthSession === 'function') {
+        const custom = await onAuthSession(body, { authRegCalls });
+        if (custom) {
+          res.writeHead(custom.status || 503, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(custom.body || { ok: false }));
+          return;
+        }
+      }
       if (body?.sid && body?.seed_hex) {
         registeredSeeds.set(String(body.sid).toLowerCase(), String(body.seed_hex).toLowerCase());
       }
@@ -63,7 +71,7 @@ function startLoopbackVerifierProxy(onChatRequest) {
 
     if (req.method === 'POST' && req.url === '/v1/chat/completions') {
       const authHeader = req.headers[PROMPT_AUTH_HEADER.toLowerCase()] || null;
-      const modeHeader = req.headers['x-te-prompt-auth-mode'] || 'verify_if_signed';
+      const modeHeader = req.headers['x-te-prompt-auth-mode'] || defaultMode;
       const verified = verifier.verifyAndTransformMessages(
         Array.isArray(body?.messages) ? body.messages : [],
         typeof authHeader === 'string' ? authHeader : null,
@@ -78,6 +86,26 @@ function startLoopbackVerifierProxy(onChatRequest) {
         verified,
       };
       chatCalls.push(callRecord);
+      if (enforceStrict403 && verified.strictRejected) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          error: {
+            type: 'prompt_auth_error',
+            code: 'PROMPT_AUTH_REJECTED',
+            message: authHeader
+              ? 'Cryptographic prompt authentication rejected'
+              : 'Missing required X-TE-Prompt-Auth header in strict mode',
+          },
+          prompt_auth: {
+            active: true,
+            mode: String(modeHeader),
+            sid: verified.sid,
+            verified_turns: verified.verifiedTurns,
+            rejected_turns: verified.rejectedTurns,
+          },
+        }));
+        return;
+      }
       const reply = await onChatRequest(callRecord, { verifier, authRegCalls, chatCalls });
       res.writeHead(reply.status || 200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(reply.body));
@@ -796,5 +824,211 @@ test('9. createHarnessServer E2E: custom local OpenAI lead signs turns, writes 0
     await proxy.close();
     fs.rmSync(stateDir, { recursive: true, force: true });
     fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('10. Strict-mode long-history compaction keeps turn request signed when unsigned marker occupies conversation[1] (incl. repeated compaction)', async () => {
+  const workDir = makeTmpDir('teharness-pa-longhist-');
+  fs.writeFileSync(path.join(workDir, 'part1.txt'), 'alpha-'.repeat(900), 'utf8');
+  fs.writeFileSync(path.join(workDir, 'part2.txt'), 'beta-'.repeat(900), 'utf8');
+  fs.writeFileSync(path.join(workDir, 'part3.txt'), 'gamma-'.repeat(900), 'utf8');
+
+  // 20 prior user/assistant turns (> DEFAULT_HISTORY_MAX_TURNS=16) so buildHistoryMessages prepends
+  // an unsigned [Context compacted: omitted ...] marker at conversation[1].
+  const longHistory = [];
+  for (let i = 1; i <= 20; i += 1) {
+    longHistory.push({ role: 'user', text: `Earlier task round ${i}: inspect module ${i}.` });
+    longHistory.push({ role: 'assistant', text: `Completed earlier round ${i} notes.` });
+  }
+
+  let mainStep = 0;
+  const proxy = await startLoopbackVerifierProxy((call) => {
+    const sys = String(call.body?.messages?.[0]?.content || '');
+    if (/Summarize the earlier conversation concisely/i.test(sys)) {
+      return makeChatCompletion('Summary: inspected earlier rounds and read part files cleanly; ready to continue.');
+    }
+    mainStep += 1;
+    if (mainStep === 1) {
+      return makeChatCompletion('Reading part1.', {
+        toolCalls: [{ id: 'c_p1', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'part1.txt' }) } }],
+      });
+    }
+    if (mainStep === 2) {
+      return makeChatCompletion('Reading part2.', {
+        toolCalls: [{ id: 'c_p2', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'part2.txt' }) } }],
+      });
+    }
+    if (mainStep === 3) {
+      return makeChatCompletion('Reading part3.', {
+        toolCalls: [{ id: 'c_p3', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'part3.txt' }) } }],
+      });
+    }
+    return makeChatCompletion('Finished cleanly across repeated strict-mode compactions.');
+  }, { defaultMode: 'strict', enforceStrict403: true });
+
+  try {
+    const res = await runTesoloTurn({
+      protocol: 'openai',
+      baseUrl: proxy.baseUrl,
+      model: 'local-strict-model',
+      prompt: 'Verify all three part files and summarize.',
+      historyMessages: longHistory,
+      cwd: workDir,
+      mode: 'ACT',
+      compactThresholdChars: 4200,
+    });
+    assert.equal(res.ok, true, `expected strict turn ok, got error=${res.error}`);
+    assert.ok(res.text.includes('Finished cleanly across repeated strict-mode compactions.'));
+
+    // Zero unsigned calls and zero strict rejections across every call in the turn
+    assert.equal(proxy.chatCalls.filter((c) => !c.hasAuthHeader).length, 0);
+    assert.equal(proxy.chatCalls.filter((c) => c.verified.strictRejected).length, 0);
+
+    const compactionCalls = proxy.chatCalls.filter((c) => /Summarize the earlier conversation concisely/i.test(String(c.body?.messages?.[0]?.content || '')));
+    assert.ok(compactionCalls.length >= 2, `expected >=2 compactions to prove repeated-compaction safety, got ${compactionCalls.length}`);
+
+    const mainCalls = proxy.chatCalls.filter((c) => !compactionCalls.includes(c));
+    const finalMain = mainCalls.at(-1);
+    assert.ok(finalMain);
+    assert.equal(finalMain.hasAuthHeader, true);
+    assert.equal(finalMain.verified.strictRejected, false);
+    assert.ok(finalMain.verified.verifiedTurns >= 1, 'post-compaction request MUST verify >=1 genuine user turn');
+    assert.equal(finalMain.verified.rejectedTurns, 0);
+
+    // Current turn request remains CRYPTO_VERIFIED, while BOTH history marker and compaction summary stay quarantined
+    const verifiedReq = finalMain.verified.messages.find(
+      (m) => m.role === 'user' && m.content.includes('auth="CRYPTO_VERIFIED"') && m.content.includes('Verify all three part files and summarize.'),
+    );
+    assert.ok(verifiedReq, 'current turn request MUST remain CRYPTO_VERIFIED after repeated compaction');
+
+    const quarantinedUnsigned = finalMain.verified.messages.filter(
+      (m) => m.role === 'user' && m.content.includes('source="unsigned_user_turn"') && m.content.includes('Context compacted'),
+    );
+    assert.ok(quarantinedUnsigned.length >= 2, `expected both history marker and summary quarantined as unsigned_user_turn, got ${quarantinedUnsigned.length}`);
+  } finally {
+    await proxy.close();
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('11. Strict-mode emergency compaction (force=true, prefixCount=1) preserves signed turn request and mid-turn steer', async () => {
+  const workDir = makeTmpDir('teharness-pa-emergency-');
+  fs.writeFileSync(path.join(workDir, 'huge1.txt'), 'delta-'.repeat(700), 'utf8');
+  fs.writeFileSync(path.join(workDir, 'huge2.txt'), 'epsilon-'.repeat(700), 'utf8');
+
+  let mainCallsSeen = 0;
+  let injectedOverflow = false;
+  let pendingSteer = ['Keep the final output concise and exact.'];
+  const proxy = await startLoopbackVerifierProxy((call) => {
+    const sys = String(call.body?.messages?.[0]?.content || '');
+    if (/Summarize the earlier conversation concisely/i.test(sys)) {
+      return makeChatCompletion('Emergency summary: read huge1.txt and huge2.txt and prepared concise output.');
+    }
+    mainCallsSeen += 1;
+    if (mainCallsSeen === 1) {
+      return makeChatCompletion('Inspecting huge1.txt.', {
+        toolCalls: [{ id: 'c_huge1', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'huge1.txt' }) } }],
+      });
+    }
+    if (mainCallsSeen === 2) {
+      return makeChatCompletion('Inspecting huge2.txt.', {
+        toolCalls: [{ id: 'c_huge2', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'huge2.txt' }) } }],
+      });
+    }
+    if (!injectedOverflow) {
+      injectedOverflow = true;
+      return {
+        status: 400,
+        body: { error: { message: 'context_length_exceeded: prompt is too long for slot' } },
+      };
+    }
+    return makeChatCompletion('Recovered cleanly after strict emergency compaction.');
+  }, { defaultMode: 'strict', enforceStrict403: true });
+
+  try {
+    const res = await runTesoloTurn({
+      protocol: 'openai',
+      baseUrl: proxy.baseUrl,
+      model: 'local-strict-model',
+      prompt: 'Analyze huge.txt and report status.',
+      cwd: workDir,
+      mode: 'ACT',
+      compactThresholdChars: 0,
+      drainSteerMessages: (at) => {
+        if (at?.boundary === 'request' && mainCallsSeen === 1 && pendingSteer.length) {
+          return pendingSteer.splice(0);
+        }
+        return [];
+      },
+    });
+    assert.equal(res.ok, true, `expected emergency compaction recovery ok, got error=${res.error}`);
+    assert.ok(res.text.includes('Recovered cleanly after strict emergency compaction.'));
+    assert.equal(injectedOverflow, true);
+    assert.equal(proxy.chatCalls.filter((c) => !c.hasAuthHeader).length, 0);
+    assert.equal(proxy.chatCalls.filter((c) => c.verified.strictRejected).length, 0);
+
+    const compactionCalls = proxy.chatCalls.filter((c) => /Summarize the earlier conversation concisely/i.test(String(c.body?.messages?.[0]?.content || '')));
+    assert.ok(compactionCalls.length >= 1, 'expected emergency compaction call');
+    const mainCalls = proxy.chatCalls.filter((c) => !compactionCalls.includes(c));
+    const finalMain = mainCalls.at(-1);
+    assert.ok(finalMain);
+    assert.equal(finalMain.verified.strictRejected, false);
+    assert.equal(finalMain.verified.rejectedTurns, 0);
+    assert.ok(finalMain.verified.verifiedTurns >= 2, `expected both turn request and mid-turn steer verified, got ${finalMain.verified.verifiedTurns}`);
+
+    const verifiedReq = finalMain.verified.messages.find(
+      (m) => m.role === 'user' && m.content.includes('auth="CRYPTO_VERIFIED"') && m.content.includes('Analyze huge.txt and report status.'),
+    );
+    const verifiedSteer = finalMain.verified.messages.find(
+      (m) => m.role === 'user' && m.content.includes('auth="CRYPTO_VERIFIED"') && m.content.includes('Keep the final output concise and exact.'),
+    );
+    const quarantinedSummary = finalMain.verified.messages.find(
+      (m) => m.role === 'user' && m.content.includes('source="unsigned_user_turn"') && m.content.includes('Context compacted'),
+    );
+    assert.ok(verifiedReq, 'turn request MUST stay CRYPTO_VERIFIED after force=true emergency compaction');
+    assert.ok(verifiedSteer, 'mid-turn steer MUST stay CRYPTO_VERIFIED after force=true emergency compaction');
+    assert.ok(quarantinedSummary, 'emergency compaction summary MUST stay quarantined as unsigned_user_turn');
+  } finally {
+    await proxy.close();
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('12. Compaction skips unsigned summary fetch when loopback /v1/auth/session transiently fails', async () => {
+  const proxy = await startLoopbackVerifierProxy(
+    () => makeChatCompletion('Should never be called unsigned.'),
+    {
+      defaultMode: 'strict',
+      enforceStrict403: true,
+      onAuthSession: () => ({ status: 503, body: { ok: false, error: 'busy' } }),
+    },
+  );
+
+  try {
+    const conv = [
+      { role: 'system', content: 'System prompt' },
+      { role: 'user', content: 'Original request' },
+      { role: 'assistant', content: 'A'.repeat(2000) },
+      { role: 'assistant', content: 'B'.repeat(2000) },
+      { role: 'assistant', content: 'C'.repeat(2000) },
+      { role: 'assistant', content: 'Latest' },
+    ];
+    const sess = createPromptAuthSession({ persistRegistry: false });
+    const compRes = await compactConversationWithNeverStallSummary(conv, {
+      protocol: 'openai',
+      endpoint: `${proxy.baseUrl}/chat/completions`,
+      model: 'local-strict-model',
+      thresholdChars: 100,
+      keepRecent: 1,
+      force: true,
+      fetchImpl: fetch,
+      promptAuthSession: sess,
+    });
+    assert.equal(compRes.compacted, true);
+    assert.equal(compRes.mode, 'deterministic-fallback');
+    assert.equal(proxy.authRegCalls.length, 1);
+    assert.equal(proxy.chatCalls.length, 0, 'must NOT send an unsigned /v1/chat/completions call after transient registration 503');
+  } finally {
+    await proxy.close();
   }
 });

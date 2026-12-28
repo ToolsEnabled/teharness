@@ -2612,6 +2612,12 @@ const userWords = new WeakSet();
 // of their own, word for word: folded into a summary they would no longer count as something the user asked for.
 const midTurnMessages = new WeakSet();
 const MID_TURN_KEEP_SHARE = 0.3;
+
+// Each turn's primary user prompt object. Always kept verbatim as its own signed userWords message
+// across mid-turn and emergency compaction so strict-mode cryptographic prompt authentication never
+// loses the verified user goal (e.g. when conversation[1] is an unsigned history-compaction marker
+// or force=true sets prefixCount=1).
+const turnRequests = new WeakSet();
 const MID_TURN_KEEP_CHARS_FORCED = 8_000;
 
 function isToolResultMessage(message) {
@@ -2676,7 +2682,22 @@ export async function compactConversationWithNeverStallSummary(conversation, {
   }
   const span = conversation.slice(prefixCount, tailStart);
   const midTurn = newestMidTurnMessages(span, force ? MID_TURN_KEEP_CHARS_FORCED : threshold * MID_TURN_KEEP_SHARE);
-  const middle = span.filter((m) => !midTurn.has(m));
+  const preserved = new Set(midTurn);
+  for (const m of span) {
+    if (turnRequests.has(m)) preserved.add(m);
+  }
+  const hasVerifiedOutsideSpan =
+    conversation.slice(0, prefixCount).some((m) => userWords.has(m))
+    || conversation.slice(tailStart).some((m) => userWords.has(m));
+  if (!hasVerifiedOutsideSpan && ![...preserved].some((m) => userWords.has(m))) {
+    for (let i = span.length - 1; i >= 0; i -= 1) {
+      if (userWords.has(span[i])) {
+        preserved.add(span[i]);
+        break;
+      }
+    }
+  }
+  const middle = span.filter((m) => !preserved.has(m));
   if (middle.length < 2) {
     return {
       compacted: pass1.compacted,
@@ -2727,15 +2748,19 @@ export async function compactConversationWithNeverStallSummary(conversation, {
         ...(headers && typeof headers === 'object' ? headers : {}),
       };
       delete reqHeaders['x-te-depth'];
+      let skipSummaryFetch = false;
       if (promptAuthSession && isLoopbackBaseUrl(endpoint)) {
         const reg = await promptAuthSession.ensureRegistered(endpoint, { fetchImpl }).catch(() => null);
         if (reg?.ok) {
           const summaryVerified = new WeakSet([summaryMessages[1]]);
           const authHdr = promptAuthSession.buildHeaderForConversation(summaryMessages, summaryVerified);
           if (authHdr) reqHeaders[PROMPT_AUTH_HEADER] = authHdr;
+        } else if (!reg?.unsupported && !reg?.skipped) {
+          // Do not send an unsigned summary request to a strict loopback proxy after transient registration failure.
+          skipSummaryFetch = true;
         }
       }
-      const res = await fetchImpl(endpoint, {
+      const res = skipSummaryFetch ? null : await fetchImpl(endpoint, {
         method: 'POST',
         headers: reqHeaders,
         body: JSON.stringify(reqBody),
@@ -2782,7 +2807,7 @@ export async function compactConversationWithNeverStallSummary(conversation, {
   const compactMsg = protocol === 'anthropic'
     ? { role: 'user', content: summaryText }
     : { role: 'user', content: summaryText };
-  conversation.splice(prefixCount, span.length, compactMsg, ...span.filter((m) => midTurn.has(m)));
+  conversation.splice(prefixCount, span.length, compactMsg, ...span.filter((m) => preserved.has(m)));
   const afterChars = estimateConversationChars(conversation);
   return {
     compacted: true,
@@ -3128,6 +3153,7 @@ export async function runTesoloTurn({
     : null;
   const request = { role: 'user', content: promptText };
   userWords.add(request);
+  turnRequests.add(request);
   const conversation = [
     ...(proto === 'openai' && sysText ? [{ role: 'system', content: sysText }] : []),
     ...(replay || history),
@@ -3487,8 +3513,10 @@ export async function runTesoloTurn({
   };
 
   try {
+    let promptAuthUnsupported = false;
     if (activePromptAuthSession && !ctrl.signal.aborted) {
       const regRes = await activePromptAuthSession.ensureRegistered(url, { fetchImpl }).catch(() => null);
+      if (regRes?.unsupported) promptAuthUnsupported = true;
       if (regRes?.ok && proto === 'openai') {
         promptAuthRegistered = true;
         sysText = buildInitialSystemText(true);
@@ -3543,6 +3571,12 @@ export async function runTesoloTurn({
       if (ctrl.signal.aborted) {
         finalError = timedOut ? 'request_aborted_or_timed_out' : 'aborted';
         break;
+      }
+
+      if (activePromptAuthSession && !promptAuthRegistered && !promptAuthUnsupported && !ctrl.signal.aborted) {
+        const retryReg = await activePromptAuthSession.ensureRegistered(url, { fetchImpl }).catch(() => null);
+        if (retryReg?.unsupported) promptAuthUnsupported = true;
+        else if (retryReg?.ok && proto === 'openai') promptAuthRegistered = true;
       }
 
       const compactAt = compactLimitChars();
