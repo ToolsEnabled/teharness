@@ -37,7 +37,7 @@ function writePrivateHpccConfig(dir, mode = 0o600) {
     default_model: 'muse-glimmer-1.5',
     default_tier: 'agent',
     models: {
-      'muse-glimmer-1.5': { model_id: 'muse-glimmer-1.5', preset_model: 'muse-glimmer-1.5', engine: 'tesolo-glimmer', slots: 48, ctx: 110000, kv_pool: 1048576, base_port: 18299 },
+      'muse-glimmer-1.5': { model_id: 'muse-glimmer-1.5', preset_model: 'muse-glimmer-1.5', engine: 'local-gpu-engine', slots: 48, ctx: 110000, kv_pool: 1048576, base_port: 18299 },
       'qwen4-35b-a3b': { model_id: 'qwen4-35b-a3b', preset_model: 'qwen4-35b-a3b', engine: 'llamacpp', slots: 16, ctx: 131072, kv_pool: 524288, base_port: 18300 },
     },
   }), { mode });
@@ -69,7 +69,7 @@ if (args[0] === 'list') {
   const id = 'tegpu-000000000000000099990002';
   const created = {
     id, vendor: 'hpcc', provider: 'hpcc', region: 'hpcc',
-    gpu_id: 'RTX 6000 Ada (HPCC)', gpu: 'RTX 6000 Ada (HPCC)', gpu_vram_gb: 48, model, engine: 'tesolo-glimmer',
+    gpu_id: 'RTX 6000 Ada (HPCC)', gpu: 'RTX 6000 Ada (HPCC)', gpu_vram_gb: 48, model, engine: 'local-gpu-engine',
     status: 'running', ready: true, endpoint_url: st.endpointUrl.endsWith('/v1') ? st.endpointUrl : st.endpointUrl + '/v1',
     instance_slots: slots, ctx, settings: { slots, ctx }, stoppable: true,
   };
@@ -104,7 +104,7 @@ test('readHpccConfig & buildHpccSlots enforce 0600 privacy and expose 2 generic 
     ready: true,
     status: 'running',
     model: 'muse-glimmer-1.5',
-    engine: 'tesolo-glimmer',
+    engine: 'local-gpu-engine',
     nSlots: 48,
     instanceSlots: 1,
     boundCount: 1,
@@ -169,7 +169,7 @@ test('256-slot native Colab G4 running TE Orch reports 1 window cap (0 free, NEV
     endpointUrl: hpccServer2.url,
     instances: [{
       id: 'tegpu-000000000000000099990001', vendor: 'hpcc', provider: 'hpcc', region: 'hpcc',
-      gpu_id: 'RTX 6000 Ada (HPCC)', gpu: 'RTX 6000 Ada (HPCC)', gpu_vram_gb: 48, model: 'muse-glimmer-1.5', engine: 'tesolo-glimmer',
+      gpu_id: 'RTX 6000 Ada (HPCC)', gpu: 'RTX 6000 Ada (HPCC)', gpu_vram_gb: 48, model: 'muse-glimmer-1.5', engine: 'local-gpu-engine',
       status: 'running', ready: true, endpoint_url: hpccServer1.url,
       instance_slots: 48, ctx: 110000, settings: { slots: 48, ctx: 110000 }, stoppable: true,
     }],
