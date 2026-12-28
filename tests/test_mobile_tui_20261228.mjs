@@ -120,7 +120,9 @@ test("hub serves /terminal/mobile-tui.js and /terminal/mobile-tui.css with stric
 });
 
 test("shipped terminal web assets contain zero internal rule-ID references", () => {
-  const ruleRefRe = new RegExp("\b[a-z][a-z0-9-]*:" + "D\d+\b", "i");
+  const ruleRefRe = new RegExp("\\b[a-z][a-z0-9-]*:" + "D\\d+\\b", "i");
+  assert.equal(ruleRefRe.test("example-rule:" + "D123"), true, "ruleRefRe must match internal rule IDs");
+  assert.equal(ruleRefRe.test("example-typo:" + "D5"), true, "ruleRefRe must catch typoed prefixes too");
   for (const rel of ["web/mobile-tui.js", "web/mobile-tui.css", "web/window.js", "web/index.html"]) {
     const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
     assert.equal(ruleRefRe.test(src), false, `found internal rule-ID reference in ${rel}`);
