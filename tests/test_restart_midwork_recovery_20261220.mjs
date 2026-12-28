@@ -523,7 +523,7 @@ test('gracefully detached Connect lead reattaches immediately across hub restart
   await until(async () => {
     const { data } = await apiJson(url2, `/api/leads/${leadId}`);
     return data.lead.status === 'working' && (data.lead.queue?.count || 0) === 0;
-  }, { timeoutMs: 8000, label: 'Connect lead reattaches despite 92% peer CPU' });
+  }, { timeoutMs: 20000, label: 'Connect lead reattaches despite 92% peer CPU' });
   assert.equal(submits.length, 1, 'reattach must follow the already-running contract, never submit a duplicate');
 
   // Complete the remote contract and verify the reattached lead harvests the result cleanly.

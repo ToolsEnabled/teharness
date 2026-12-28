@@ -60,13 +60,14 @@ test('isRetryableConnectionLoss classifies transient remote SSH drops and reject
   assert.equal(isRetryableConnectionLoss({ status: 'refusal', stopReason: 'connection_lost', text: 'refused' }, { isRemote: true }), null);
 });
 
-test('buildRemoteCliCommand exports TEHARNESS_REMOTE_LEASE_SEC and REMOTE_LEASE_WRAPPER honors it + NTP backward clock steps', { skip: process.platform !== 'linux' }, async () => {
+test('buildRemoteCliCommand exports TEHARNESS_REMOTE_LEASE_SEC and REMOTE_LEASE_WRAPPER honors it + NTP backward clock steps', async () => {
   assert.equal(REMOTE_LEASE_MS, 30_000);
   assert.equal(REMOTE_LIVE_LEASE_MS, 90_000);
 
   const cmd = buildRemoteCliCommand({ cwd: '~/work', command: 'agy', args: ['--print'], leaseSec: 90 });
   assert.ok(cmd.includes('export TEHARNESS_REMOTE_LEASE_SEC=90'));
   assert.match(cmd, /cd -- "\$HOME"\/'work' && exec setsid --wait bash -c /);
+  if (process.platform !== 'linux') return;
 
   // Backward clock step (now < last) must NOT falsely expire the remote lease,
   // and TEHARNESS_REMOTE_LEASE_SEC=90 must prevent expiry at delta=45s (which expired at 30s before).

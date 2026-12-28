@@ -353,9 +353,17 @@ test('Finding 2: sending multiple prompts to an offline Connect lead keeps all p
     }),
   })).json()).lead;
 
-  // Take the Connect computer offline and send two normal Enter ('steer') prompts.
+  // Take the Connect computer offline and confirm a fresh probe observes offline (draining any earlier inflight refresh).
   peerOnline = false;
-  await fetch(`${url}/api/computers/resources?refresh=1`);
+  await until(async () => {
+    const resData = await (await fetch(`${url}/api/computers/resources?refresh=1`)).json();
+    const dev = (resData.devices || []).find((d) => d.id === peerPair || d.pairId === peerPair);
+    const byId = resData.resourcesById?.[peerPair];
+    return Boolean(
+      (dev && (dev.online === false || dev.status === 'offline' || dev.state === 'offline' || dev.ok === false))
+      || (byId && (byId.online === false || byId.status === 'offline' || byId.ok === false))
+    );
+  }, { label: 'hub observes Connect computer offline' });
 
   const res1 = await fetch(`${url}/api/leads/${lead.id}/message`, {
     method: 'POST',
