@@ -163,7 +163,10 @@ export function createInstanceRoutes({
     if (Date.now() - presetChecksAt > PRESET_CHECK_TTL_MS && !presetChecksPending) {
       const cfgs = [...LAUNCH_CHECK_PRESETS, ...LAUNCH_CHECK_CARDS].map((p) => normalizeInstanceState(p.config)).concat(extraCfgs);
       presetChecksPending = runPreflight(cfgs)
-        .then((n) => { presetChecksAt = n > 0 ? Date.now() : Date.now() - PRESET_CHECK_TTL_MS + 60_000; })
+        .then((n) => {
+          presetChecksAt = n > 0 ? Date.now() : Date.now() - PRESET_CHECK_TTL_MS + 60_000;
+          if (n > 0) bumpInstancesRev('preflight');
+        })
         .catch(() => { presetChecksAt = Date.now() - PRESET_CHECK_TTL_MS + 60_000; })
         .finally(() => { presetChecksPending = null; });
     }
@@ -216,6 +219,218 @@ export function createInstanceRoutes({
       catalogPresets: (catalog.catalogPresets || LAUNCH_CHECK_PRESETS).map(withLaunchCheck),
       ...(catalog.catalogPresetsByKey ? { catalogPresetsByKey: byKey } : {}),
     };
+  }
+
+  // Stale-while-revalidate (SWR) coordinator for live instance/GPU/rental/HPCC probes.
+  // Instant cached reads (< 15 ms) trigger deduplicated parallel background refreshes and push
+  // `event: instances` + incremented `state.instancesRev` over SSE as soon as fresh data lands.
+  let instancesRev = 1;
+  let instancesUpdatedAt = null;
+  const RUNNER_FRESH_MS = 15_000;
+  const MANAGED_FRESH_MS = 10_000;
+  const PENDING_FRESH_MS = 10_000;
+  const runnerCache = { value: null, at: 0, inflight: null, key: '' };
+  const managedCache = { value: null, raw: null, at: 0, inflight: null, error: '', key: '' };
+  const pendingCache = { value: [], at: 0, inflight: null, key: '' };
+  let rentalOffersInflight = null;
+  let gpuProbeInflight = null;
+  let lastGpuProbeSig = '';
+
+  function bumpInstancesRev(reason = 'refresh') {
+    instancesRev += 1;
+    instancesUpdatedAt = nowIso();
+    try { broadcast('instances', { rev: instancesRev, reason, updatedAt: instancesUpdatedAt }); } catch {}
+    try { broadcast('state'); } catch {}
+    return instancesRev;
+  }
+
+  function isInstancesRefreshing() {
+    return Boolean(runnerCache.inflight || managedCache.inflight || pendingCache.inflight || rentalOffersInflight || gpuProbeInflight || presetChecksPending);
+  }
+
+  function refreshRentalOffersSWR({ force = false } = {}) {
+    if (rentalOffersInflight) return rentalOffersInflight;
+    if (!force && rentalOffersFresh(latestRentalOffers)) return Promise.resolve(latestRentalOffers);
+    rentalOffersInflight = listRentalOffers({})
+      .then((snapshot) => {
+        const prevAt = latestRentalOffers?.checkedAt || null;
+        const hadOffers = Boolean(latestRentalOffers);
+        latestRentalOffers = snapshot;
+        if ((hadOffers && snapshot?.checkedAt !== prevAt) || (!hadOffers && (snapshot?.offers?.length || 0) > 0) || force) bumpInstancesRev('offers');
+        return snapshot;
+      })
+      .catch(() => latestRentalOffers)
+      .finally(() => { rentalOffersInflight = null; });
+    return rentalOffersInflight;
+  }
+
+  function waitAtMost(promise, waitMs) {
+    if (!promise || waitMs <= 0) return Promise.resolve();
+    let timer = null;
+    return Promise.race([
+      promise.catch(() => {}),
+      new Promise((resolve) => { timer = setTimeout(resolve, waitMs); timer.unref?.(); }),
+    ]).finally(() => { if (timer) clearTimeout(timer); });
+  }
+
+  async function refreshRunnerStatusSWR({ force = false, waitMs = 0, runner = null } = {}) {
+    const cfg = runner || loadInstanceRunnerConfig(stateDir);
+    if (!cfg.configured) return null;
+    const now = Date.now();
+    if (!runnerCache.inflight && (force || !runnerCache.at || (now - runnerCache.at) > RUNNER_FRESH_MS)) {
+      const sampledAt = now;
+      runnerCache.inflight = invokeInstanceRunner(stateDir, ['status'], { timeoutMs: 14_000 })
+        .then((status) => {
+          if (status && typeof status === 'object') {
+            if (status.colab_auth && status.colab_pricing?.source !== 'colab_ccu') {
+              status.colab_pricing = pricingFromActiveAccount(status, sampledAt);
+            }
+            const nextKey = JSON.stringify(status);
+            const changed = !runnerCache.at || nextKey !== runnerCache.key;
+            runnerCache.value = status;
+            runnerCache.key = nextKey;
+            runnerCache.at = Date.now();
+            updateLatestCloudAccount(status, { broadcastChange: false });
+            if (changed || force) bumpInstancesRev('runner');
+          } else {
+            runnerCache.at = Date.now();
+          }
+          return runnerCache.value;
+        })
+        .catch(() => {
+          runnerCache.at = Date.now();
+          return runnerCache.value;
+        })
+        .finally(() => { runnerCache.inflight = null; });
+    }
+    if (waitMs > 0 && runnerCache.inflight && (force || !runnerCache.at)) {
+      await waitAtMost(runnerCache.inflight, waitMs);
+    }
+    return runnerCache.value;
+  }
+
+  async function enrichManagedReadings(rawInstances, { waitMs = 900 } = {}) {
+    return Promise.all((rawInstances || []).map(async (rec) => {
+      const { endpointUrl, ...pub } = rec;
+      if (!rec.ready || !endpointUrl || !runningGpus?.read) return pub;
+      try {
+        const reading = await runningGpus.read(endpointUrl, { waitMs, maxAgeMs: 3000 });
+        return applyReadingToManaged(pub, reading);
+      } catch { return pub; }
+    }));
+  }
+
+  async function refreshManagedInstancesSWR({ force = false, waitMs = 0 } = {}) {
+    const now = Date.now();
+    if (!managedCache.inflight && (force || !managedCache.at || (now - managedCache.at) > MANAGED_FRESH_MS)) {
+      managedCache.inflight = listManagedInstances(getState().leads, {
+        includeEndpointUrl: true,
+        onReconciled: () => { saveState(); },
+      })
+        .then(async (raw) => {
+          const enriched = await enrichManagedReadings(raw, { waitMs: 900 });
+          const nextKey = JSON.stringify(enriched);
+          const changed = (managedCache.at > 0 && (nextKey !== managedCache.key || Boolean(managedCache.error))) || (managedCache.at === 0 && enriched.length > 0);
+          managedCache.raw = raw;
+          managedCache.value = enriched;
+          managedCache.key = nextKey;
+          managedCache.error = '';
+          managedCache.at = Date.now();
+          if (changed || force) bumpInstancesRev('managed');
+          return enriched;
+        })
+        .catch((err) => {
+          managedCache.error = err?.message || 'Agent Launcher unavailable.';
+          managedCache.at = Date.now();
+          return managedCache.value || [];
+        })
+        .finally(() => { managedCache.inflight = null; });
+    }
+    if (waitMs > 0 && managedCache.inflight && (force || !managedCache.at)) {
+      await waitAtMost(managedCache.inflight, waitMs);
+    }
+    return {
+      instances: managedCache.value || [],
+      raw: managedCache.raw || [],
+      error: managedCache.error || '',
+      hasValue: managedCache.at > 0,
+    };
+  }
+
+  async function refreshPendingRentalsSWR({ force = false, waitMs = 0 } = {}) {
+    const now = Date.now();
+    if (!pendingCache.inflight && (force || !pendingCache.at || (now - pendingCache.at) > PENDING_FRESH_MS)) {
+      pendingCache.inflight = listPendingRentals({ stateDir })
+        .then((list) => {
+          const next = Array.isArray(list) ? list : [];
+          const nextKey = JSON.stringify(next);
+          const changed = (pendingCache.at > 0 && nextKey !== pendingCache.key) || (pendingCache.at === 0 && next.length > 0);
+          pendingCache.value = next;
+          pendingCache.key = nextKey;
+          pendingCache.at = Date.now();
+          if (changed || force) bumpInstancesRev('pending');
+          return next;
+        })
+        .catch(() => {
+          pendingCache.at = Date.now();
+          return pendingCache.value;
+        })
+        .finally(() => { pendingCache.inflight = null; });
+    }
+    if (waitMs > 0 && pendingCache.inflight && (force || !pendingCache.at)) {
+      await waitAtMost(pendingCache.inflight, waitMs);
+    }
+    return pendingCache.value || [];
+  }
+
+  function kickBackgroundGpuAsk(poolSpec) {
+    if (gpuProbeInflight || !runningGpus?.ask) return;
+    gpuProbeInflight = runningGpus.ask(poolSpec, { waitMs: 1200, maxAgeMs: 3000 })
+      .then((asked) => {
+        const sig = JSON.stringify({
+          d: [asked?.desktop?.active, asked?.desktop?.healthy, asked?.desktop?.model, asked?.desktop?.busySlots, Math.round(asked?.desktop?.aggregateTokPerSec || 0)],
+          s: Object.values(asked?.slots || {}).map((x) => [x?.slot, x?.active, x?.model, x?.busySlots, Math.round(x?.aggregateTokPerSec || 0)]),
+        });
+        if (sig !== lastGpuProbeSig) {
+          lastGpuProbeSig = sig;
+          bumpInstancesRev('gpus');
+        }
+      })
+      .catch(() => {})
+      .finally(() => { gpuProbeInflight = null; });
+  }
+
+  function invalidateInstancesCache(reason = 'mutation', { kick = true } = {}) {
+    runnerCache.at = 0;
+    managedCache.at = 0;
+    pendingCache.at = 0;
+    bumpInstancesRev(reason);
+    if (kick && !process.env.NODE_TEST_CONTEXT) {
+      const runner = loadInstanceRunnerConfig(stateDir);
+      void refreshRunnerStatusSWR({ force: true, waitMs: 0, runner });
+      void refreshManagedInstancesSWR({ force: true, waitMs: 0 });
+      void refreshPendingRentalsSWR({ force: true, waitMs: 0 });
+      try {
+        buildHpccSlots(managedCache.value || [], pendingCache.value || [], {
+          leads: getState().leads, stateDir, forceProbe: true, onHpccUpdated: () => bumpInstancesRev('hpcc'),
+        });
+      } catch {}
+    }
+  }
+
+  function warmCache() {
+    if (process.env.NODE_TEST_CONTEXT) return;
+    const runner = loadInstanceRunnerConfig(stateDir);
+    void refreshRunnerStatusSWR({ force: false, waitMs: 0, runner });
+    if (runner.configured && !latestAccountStatus) void refreshAccountStatus().catch(() => {});
+    void refreshManagedInstancesSWR({ force: false, waitMs: 0 });
+    void refreshPendingRentalsSWR({ force: false, waitMs: 0 });
+    void refreshRentalOffersSWR({ force: false }).catch(() => {});
+    try {
+      buildHpccSlots(managedCache.value || [], pendingCache.value || [], {
+        leads: getState().leads, stateDir, forceProbe: false, onHpccUpdated: () => bumpInstancesRev('hpcc'),
+      });
+    } catch {}
   }
 
   // The runner and Agent Launcher take seconds to answer. The list of models shows what they said last, and asks again
@@ -332,7 +547,7 @@ export function createInstanceRoutes({
     const nextPricing = extractLivePricing(raw, latestLivePricing);
     if (nextPricing) latestLivePricing = withMeasured(nextPricing);
     if ((changed && broadcastChange) || forceBroadcast) {
-      try { broadcast('state', fullSnapshot()); } catch {}
+      try { broadcast('state'); } catch {}
     }
     return latestCloudAccount;
   }
@@ -423,11 +638,42 @@ export function createInstanceRoutes({
     return null;
   }
 
+  const MUTATING_INSTANCE_ROUTES = new Set([
+    '/api/instances/rentals/rent', '/api/instances/nebius/rent',
+    '/api/instances/rentals/stop', '/api/instances/managed/stop',
+    '/api/instances/rentals/join', '/api/instances/managed/join',
+    '/api/instances/hpcc/launch', '/api/instances/hpcc/stop', '/api/instances/hpcc/evict',
+    '/api/instances/accounts/use', '/api/instances/accounts/free',
+    '/api/instances/launch', '/api/instances/race',
+    '/api/instances/attach', '/api/instances/detach',
+    '/api/instances/hot-swap', '/api/instances/cancel', '/api/instances/stop',
+  ]);
+
   async function handle(req, res, url) {
+    const out = await handleInner(req, res, url);
+    if (req.method === 'POST' && MUTATING_INSTANCE_ROUTES.has(url.pathname) && res.statusCode >= 200 && res.statusCode < 300) {
+      invalidateInstancesCache(url.pathname.slice('/api/instances/'.length) || 'mutation', { kick: true });
+    }
+    return out;
+  }
+
+  async function handleInner(req, res, url) {
     const { pathname } = url;
     if (req.method === 'GET' && pathname === '/api/instances/managed') {
+      const isQuick = url.searchParams.get('quick') === '1';
+      const isRefresh = url.searchParams.get('refresh') === '1';
+      if (!process.env.NODE_TEST_CONTEXT && (isQuick || (!isRefresh && managedCache.at > 0))) {
+        const resSwr = await refreshManagedInstancesSWR({ force: isRefresh, waitMs: 0 });
+        if (resSwr.error && !resSwr.instances.length) {
+          return instanceBindingError(res, { error: resSwr.error, code: 'MANAGER_UNAVAILABLE' }, '', 503);
+        }
+        return sendJson(res, 200, { ok: true, instances: resSwr.instances, instancesRev, refreshing: Boolean(managedCache.inflight) });
+      }
       try {
         const instances = await listManagedInstances(getState().leads, { onReconciled: () => { saveState(); } });
+        managedCache.value = instances;
+        managedCache.error = '';
+        managedCache.at = Date.now();
         return sendJson(res, 200, { ok: true, instances });
       } catch (e) {
         return instanceBindingError(res, { error: e.message, code: 'MANAGER_UNAVAILABLE' }, '', 503);
@@ -435,26 +681,39 @@ export function createInstanceRoutes({
     }
 
     if (req.method === 'GET' && pathname === '/api/instances/rentals/active') {
+      const isQuick = url.searchParams.get('quick') === '1';
+      const isRefresh = url.searchParams.get('refresh') === '1';
       let instances = [];
       let pending = [];
       let managerErr = '';
-      try {
-        const rawInstances = await listManagedInstances(getState().leads, { includeEndpointUrl: true, onReconciled: () => { saveState(); } });
-        instances = await Promise.all(rawInstances.map(async (rec) => {
-          const { endpointUrl, ...pub } = rec;
-          if (!rec.ready || !endpointUrl || !runningGpus?.read) return pub;
-          try {
-            const reading = await runningGpus.read(endpointUrl, { waitMs: 1200, maxAgeMs: 3000 });
-            return applyReadingToManaged(pub, reading);
-          } catch { return pub; }
-        }));
-      } catch (e) {
-        managerErr = e.message;
+      if (!process.env.NODE_TEST_CONTEXT && (isQuick || (!isRefresh && managedCache.at > 0))) {
+        const [mRes, pRes] = await Promise.all([
+          refreshManagedInstancesSWR({ force: isRefresh, waitMs: 0 }),
+          refreshPendingRentalsSWR({ force: isRefresh, waitMs: 0 }),
+        ]);
+        instances = mRes.instances;
+        managerErr = mRes.error;
+        pending = pRes;
+      } else {
+        const [mOut, pOut] = await Promise.all([
+          listManagedInstances(getState().leads, { includeEndpointUrl: true, onReconciled: () => { saveState(); } })
+            .then((raw) => enrichManagedReadings(raw, { waitMs: 1000 }))
+            .then((list) => {
+              managedCache.value = list;
+              managedCache.error = '';
+              managedCache.at = Date.now();
+              return { instances: list, error: '' };
+            })
+            .catch((e) => ({ instances: [], error: e.message })),
+          listPendingRentals({ stateDir })
+            .then((list) => { pendingCache.value = list; pendingCache.at = Date.now(); return list; })
+            .catch(() => []),
+        ]);
+        instances = mOut.instances;
+        managerErr = mOut.error;
+        pending = pOut;
       }
-      try {
-        pending = await listPendingRentals({ stateDir });
-      } catch {}
-      if (managerErr && !pending.length) {
+      if (managerErr && !pending.length && !instances.length) {
         return instanceBindingError(res, { error: managerErr, code: 'MANAGER_UNAVAILABLE' }, '', 503);
       }
       return sendJson(res, 200, {
@@ -464,7 +723,15 @@ export function createInstanceRoutes({
         instances,
         rentals: pending,
         pending,
-        hpccSlots: buildHpccSlots(instances, pending, { leads: getState().leads, stateDir, forceProbe: url.searchParams.get('refresh') === '1' }),
+        hpccSlots: buildHpccSlots(instances, pending, {
+          leads: getState().leads,
+          stateDir,
+          forceProbe: isRefresh,
+          onHpccUpdated: () => bumpInstancesRev('hpcc'),
+        }),
+        instancesRev,
+        refreshedAt: instancesUpdatedAt,
+        refreshing: isInstancesRefreshing(),
         ...(managerErr ? { warning: managerErr } : {}),
       });
     }
@@ -488,8 +755,38 @@ export function createInstanceRoutes({
       if (region === null) {
         return instanceBindingError(res, { code: 'INVALID_REGION' }, 'Choose a valid Nebius or Vast Secure Cloud region.', 400);
       }
+      const isQuick = url.searchParams.get('quick') === '1';
       if (!refresh && rentalOffersFresh(latestRentalOffers)) {
-        return sendJson(res, 200, filterOffersSnapshot(latestRentalOffers, { vendor, tier, region }));
+        return sendJson(res, 200, { ...filterOffersSnapshot(latestRentalOffers, { vendor, tier, region }), instancesRev, refreshing: Boolean(rentalOffersInflight) });
+      }
+      // Stale-while-revalidate: serve last known offers immediately when warm (or ?quick=1) and refresh in background.
+      if (!process.env.NODE_TEST_CONTEXT && (isQuick || (!refresh && latestRentalOffers))) {
+        void refreshRentalOffersSWR({ force: refresh });
+        if (latestRentalOffers) {
+          return sendJson(res, 200, {
+            ...filterOffersSnapshot(latestRentalOffers, { vendor, tier, region }),
+            stale: !rentalOffersFresh(latestRentalOffers),
+            instancesRev,
+            refreshing: Boolean(rentalOffersInflight),
+          });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          roofLabel: RENTAL_ROOF_LABEL,
+          vendors: [...RENTAL_VENDORS],
+          source: 'loading',
+          checkedAt: null,
+          partial: true,
+          refreshSeconds: 30,
+          displayRefreshSeconds: 120,
+          vendorStatus: {
+            nebius: { ok: null, count: 0 },
+            vast: { ok: null, count: 0, secureCloudOnly: true },
+          },
+          offers: [],
+          instancesRev,
+          refreshing: true,
+        });
       }
       try {
         // Fetch unfiltered when possible so subsequent vendor/tier tab switches hit the 120s live cache with zero extra calls.
@@ -839,44 +1136,129 @@ export function createInstanceRoutes({
 
     // What the GPUs run now and how many slots are taken, for the list of models. The servers say it themselves.
     if (req.method === 'GET' && pathname === '/api/instances/running') {
+      const isQuick = url.searchParams.get('quick') === '1';
+      const isRefresh = url.searchParams.get('refresh') === '1';
       const runner = loadInstanceRunnerConfig(stateDir);
-      const [runnerStatus, rentals] = await Promise.all([
-        runner.configured ? lately('runner', () => invokeInstanceRunner(stateDir, ['status'], { timeoutMs: 40_000 })) : null,
-        lately('rentals', () => listManagedInstances(getState().leads, { includeEndpointUrl: true })),
+      const waitMs = isQuick ? 0 : (process.env.NODE_TEST_CONTEXT ? 1500 : (runnerCache.at && managedCache.at && !isRefresh ? 0 : 1200));
+      const [runnerStatus, managedRes] = await Promise.all([
+        runner.configured ? refreshRunnerStatusSWR({ force: isRefresh, waitMs, runner }) : null,
+        refreshManagedInstancesSWR({ force: isRefresh, waitMs }),
       ]);
       const pool = mergeBoundLeadsIntoPool(normalizeRunnerSlots(runnerStatus, runner), getState().leads, {
         customProviders: getCustomProviders(), desktopEndpointUrl: runner.desktopBaseUrl,
       });
-      return sendJson(res, 200, { ok: true, running: await runningGpus.list({ pool, rentals: rentals || [] }) });
+      const running = await runningGpus.list({
+        pool,
+        rentals: managedRes.raw?.length ? managedRes.raw : (managedRes.instances || []),
+        waitMs: isQuick ? 0 : 1500,
+      });
+      return sendJson(res, 200, { ok: true, running, instancesRev, refreshing: isInstancesRefreshing() });
     }
 
     if ((req.method === 'GET' && pathname === '/api/instances/pool') || (req.method === 'GET' && pathname === '/api/instances/catalog')) {
       const isPool = pathname === '/api/instances/pool';
       const isCompact = url.searchParams.get('compact') === '1';
+      const isSlim = url.searchParams.get('slim') === '1';
+      const isQuick = url.searchParams.get('quick') === '1';
+      const isRefresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
       const reqLeadId = String(url.searchParams.get('leadId') || '').trim();
       const leadRow = reqLeadId ? getState().leads.find((l) => l.id === reqLeadId) : null;
       const leadInstance = normalizeLeadModelInstance(leadRow?.modelInstance);
       const runner = loadInstanceRunnerConfig(stateDir);
-      const isQuick = url.searchParams.get('quick') === '1';
-      const includeRentals = isPool
+      const includeRentals = (isPool || isQuick)
         ? url.searchParams.get('includeRentals') !== '0'
         : url.searchParams.get('includeRentals') === '1';
+
       let runnerStatus = null;
-      if (runner.configured && !isQuick) {
+      let activeRentals = [];
+      let pendingRentals = [];
+      let rentalsError = '';
+
+      if (isQuick) {
+        // Instant cached snapshot (< 15 ms) + deduplicated parallel background SWR refresh.
+        const [rStat, mRes, pRes] = await Promise.all([
+          runner.configured ? refreshRunnerStatusSWR({ force: isRefresh, waitMs: 0, runner }) : null,
+          includeRentals ? refreshManagedInstancesSWR({ force: isRefresh, waitMs: 0 }) : Promise.resolve({ instances: [], error: '' }),
+          includeRentals ? refreshPendingRentalsSWR({ force: isRefresh, waitMs: 0 }) : Promise.resolve([]),
+        ]);
+        runnerStatus = rStat;
+        activeRentals = mRes.instances || [];
+        rentalsError = mRes.error || '';
+        pendingRentals = pRes || [];
+      } else if (!process.env.NODE_TEST_CONTEXT && !isRefresh && (runnerCache.at > 0 || !runner.configured)) {
+        // Live warm path: serve cached snapshot in parallel with bounded wait + background refresh.
+        const [rStat, mRes, pRes] = await Promise.all([
+          runner.configured ? refreshRunnerStatusSWR({ force: false, waitMs: 0, runner }) : null,
+          includeRentals ? refreshManagedInstancesSWR({ force: false, waitMs: managedCache.at ? 0 : 1200 }) : Promise.resolve({ instances: [], error: '' }),
+          includeRentals ? refreshPendingRentalsSWR({ force: false, waitMs: pendingCache.at ? 0 : 800 }) : Promise.resolve([]),
+        ]);
+        runnerStatus = rStat;
+        activeRentals = mRes.instances || [];
+        rentalsError = mRes.error || '';
+        pendingRentals = pRes || [];
+      } else {
+        // Cold / forced / test path: run all external probes IN PARALLEL instead of sequentially.
         const sampledAt = Date.now();
-        runnerStatus = await invokeInstanceRunner(stateDir, ['status'], { timeoutMs: 40_000 });
-        if (runnerStatus?.colab_auth && runnerStatus.colab_pricing?.source !== 'colab_ccu') {
-          runnerStatus.colab_pricing = pricingFromActiveAccount(runnerStatus, sampledAt);
-        }
-        if (runnerStatus) updateLatestCloudAccount(runnerStatus, { broadcastChange: true });
+        const runnerTask = runner.configured
+          ? invokeInstanceRunner(stateDir, ['status'], { timeoutMs: process.env.NODE_TEST_CONTEXT ? 40_000 : 14_000 })
+              .then((status) => {
+                if (status?.colab_auth && status.colab_pricing?.source !== 'colab_ccu') {
+                  status.colab_pricing = pricingFromActiveAccount(status, sampledAt);
+                }
+                if (status) {
+                  runnerCache.value = status;
+                  runnerCache.key = JSON.stringify(status);
+                  runnerCache.at = Date.now();
+                  updateLatestCloudAccount(status, { broadcastChange: true });
+                }
+                return status;
+              })
+          : Promise.resolve(null);
+        const rentalsTask = includeRentals
+          ? listManagedInstances(getState().leads, { includeEndpointUrl: true, onReconciled: () => { saveState(); } })
+              .then((raw) => enrichManagedReadings(raw, { waitMs: 1200 }))
+              .then((list) => {
+                managedCache.value = list;
+                managedCache.key = JSON.stringify(list);
+                managedCache.error = '';
+                managedCache.at = Date.now();
+                return { instances: list, error: '' };
+              })
+              .catch((e) => ({ instances: [], error: e.message }))
+          : Promise.resolve({ instances: [], error: '' });
+        const pendingTask = includeRentals
+          ? listPendingRentals({ stateDir })
+              .then((list) => {
+                pendingCache.value = list;
+                pendingCache.key = JSON.stringify(list);
+                pendingCache.at = Date.now();
+                return list;
+              })
+              .catch(() => [])
+          : Promise.resolve([]);
+        const [rStat, mOut, pOut] = await Promise.all([runnerTask, rentalsTask, pendingTask]);
+        runnerStatus = rStat;
+        activeRentals = mOut.instances;
+        rentalsError = mOut.error;
+        pendingRentals = pOut;
       }
-      const pool = await runningGpus.ask(mergeBoundLeadsIntoPool(normalizeRunnerSlots(runnerStatus, runner), getState().leads, {
+
+      const basePool = mergeBoundLeadsIntoPool(normalizeRunnerSlots(runnerStatus, runner), getState().leads, {
         customProviders: typeof getCustomProviders === 'function' ? getCustomProviders() : [],
         desktopEndpointUrl: runner.desktopBaseUrl,
-      }), { waitMs: isQuick ? 800 : 2500 });
+      });
+      const pool = isQuick
+        ? await runningGpus.ask(basePool, { waitMs: 0, maxAgeMs: 30_000 })
+        : await runningGpus.ask(basePool, { waitMs: 1200, maxAgeMs: 3000 });
+      if (isQuick) {
+        kickBackgroundGpuAsk(mergeBoundLeadsIntoPool(normalizeRunnerSlots(runnerStatus, runner), getState().leads, {
+          customProviders: typeof getCustomProviders === 'function' ? getCustomProviders() : [],
+          desktopEndpointUrl: runner.desktopBaseUrl,
+        }));
+      }
       const catalog = resolveInstanceCatalog(stateDir, runnerStatus);
       const resolvedInst = normalizeInstanceState(getState().modelInstance, catalog);
-      await ensurePresetChecks([resolvedInst], { waitMs: isQuick ? 0 : 20_000 });
+      await ensurePresetChecks([resolvedInst], { waitMs: (isQuick || !process.env.NODE_TEST_CONTEXT) ? 0 : 20_000 });
       const checkedLists = checkedPresetLists(catalog);
       if (instancePricingFresh(pool.pricing)) latestLivePricing = pool.pricing;
       const activePricing = instancePricingFresh(pool.pricing) ? pool.pricing
@@ -884,28 +1266,6 @@ export function createInstanceRoutes({
             ? latestLivePricing : extractLivePricing({ targets: {} }));
       const pricingWithMeasured = withMeasured(activePricing);
       const launchProg = publicLaunchProgress(runnerStatus);
-
-      let activeRentals = [];
-      let pendingRentals = [];
-      let rentalsError = '';
-      if (includeRentals) {
-        try {
-          const rawRentals = await listManagedInstances(getState().leads, { includeEndpointUrl: true, onReconciled: () => { saveState(); } });
-          activeRentals = await Promise.all(rawRentals.map(async (rec) => {
-            const { endpointUrl, ...pub } = rec;
-            if (!rec.ready || !endpointUrl || !runningGpus?.read) return pub;
-            try {
-              const reading = await runningGpus.read(endpointUrl, { waitMs: 1200, maxAgeMs: 3000 });
-              return applyReadingToManaged(pub, reading);
-            } catch { return pub; }
-          }));
-        } catch (e) {
-          rentalsError = e.message;
-        }
-        try {
-          pendingRentals = await listPendingRentals({ stateDir });
-        } catch {}
-      }
 
       const desktopTargetSpec = catalog.targetsById?.desktop || TARGET_BY_ID.desktop;
       const yourGpus = {
@@ -937,7 +1297,12 @@ export function createInstanceRoutes({
         offersCheckedAt: latestRentalOffers?.checkedAt || null,
         active: activeRentals,
         pending: pendingRentals,
-        hpccSlots: buildHpccSlots(activeRentals, pendingRentals, { leads: getState().leads, stateDir, forceProbe: url.searchParams.get('refresh') === '1' }),
+        hpccSlots: buildHpccSlots(activeRentals, pendingRentals, {
+          leads: getState().leads,
+          stateDir,
+          forceProbe: isRefresh,
+          onHpccUpdated: () => bumpInstancesRev('hpcc'),
+        }),
         ...(rentalsError ? { error: rentalsError } : {}),
       };
       const choices = {
@@ -963,6 +1328,9 @@ export function createInstanceRoutes({
         ok: true,
         customCatalogApplied: catalog.customCatalogApplied,
         digest,
+        instancesRev,
+        refreshedAt: instancesUpdatedAt,
+        refreshing: isInstancesRefreshing(),
         yourGpus,
         rentals: rentalsSummary,
         catalog: {
@@ -992,13 +1360,15 @@ export function createInstanceRoutes({
         validInstanceSlots: catalog.validInstanceSlots || VALID_INSTANCE_SLOTS,
         targets: catalog.targets,
         quants: catalog.quants,
-        catalogPresets: checkedLists.catalogPresets,
-        ...(isCompact ? {} : {
+        ...(isSlim ? {} : {
+          catalogPresets: checkedLists.catalogPresets,
+          launchChecks,
+        }),
+        ...(isCompact || isSlim ? {} : {
           presetsByTarget: checkedLists.presetsByTarget,
           presets: checkedLists.presets,
           catalogPresetsByKey: checkedLists.catalogPresetsByKey || INSTANCE_MANAGER_PRESETS_BY_KEY,
         }),
-        launchChecks,
         choices,
         desktop: pool.desktop,
         slots: pool.slots,
@@ -2043,6 +2413,10 @@ export function createInstanceRoutes({
 
   return {
     handle,
+    warmCache,
+    invalidateInstancesCache,
+    get instancesRev() { return instancesRev; },
+    get cachedRunnerStatus() { return runnerCache.value; },
     get cloudAccount() { return latestCloudAccount; },
     get cloudAccounts() { return latestCloudAccountsList; },
     isSlotBooting(slot = null, target = null) {

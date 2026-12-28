@@ -1245,6 +1245,11 @@ export function createSerializedStore({
     return out;
   }
 
+  function getLeadHistoryRevision(leadId) {
+    if (typeof leadId !== 'string' || !leadId.trim()) return '0:';
+    return `${directHistoryRevisions.get(leadId) || 0}:${historyDigests.get(leadId) || ''}`;
+  }
+
   function getHealth() {
     return { ...health };
   }
@@ -1259,6 +1264,7 @@ export function createSerializedStore({
     saveSync,
     saveLeadHistorySync,
     readLeadHistory,
+    getLeadHistoryRevision,
     listLeadHistoryIds,
     appendEvent,
     flush,

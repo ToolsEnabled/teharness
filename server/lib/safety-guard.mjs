@@ -158,6 +158,8 @@ export const SECRET_PATTERNS = Object.freeze([
 ]);
 
 export function scrubWorkerRunTokens(text) {
+  if (typeof text !== 'string' || !text) return '';
+  if (!text.includes('thrun_') && !text.includes('thop_') && !text.includes('thteci_')) return text;
   return text
     .replace(WORKER_RUN_TOKEN_RE, '[REDACTED:teharness-run-token]')
     .replace(OPERATOR_TOKEN_RE, '[REDACTED:teharness-operator-token]')

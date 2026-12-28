@@ -314,20 +314,29 @@ function turnStatus(msg, isLast, leadStatus) {
   return 'done';
 }
 
+function findTriggerBefore(msgs, idx) {
+  for (let j = idx - 1; j >= 0; j -= 1) {
+    const m = msgs[j];
+    if (!m || typeof m !== 'object') continue;
+    const role = String(m.role || '').toLowerCase();
+    if (role === 'user') return summarizeTrigger(m);
+    if (role === 'assistant') return '';
+  }
+  return '';
+}
+
 export function extractLeadChangelogEntries(lead, historyMessages = null, { limit = 60 } = {}) {
   if (!lead || typeof lead !== 'object') return [];
   const msgs = mergeMessages(historyMessages, lead.messages);
+  const cap = Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.floor(limit))) : 60;
   const rawEntries = [];
-  let pendingTrigger = '';
 
-  for (let i = 0; i < msgs.length; i += 1) {
+  // Iterate newest-first and stop as soon as `cap` entries are collected so multi-hundred-turn
+  // histories never parse or scrub older turns that would immediately be sliced off.
+  for (let i = msgs.length - 1; i >= 0 && rawEntries.length < cap; i -= 1) {
     const m = msgs[i];
     if (!m || typeof m !== 'object') continue;
     const role = String(m.role || '').toLowerCase();
-    if (role === 'user') {
-      pendingTrigger = summarizeTrigger(m);
-      continue;
-    }
     if (role === 'system') {
       const kind = String(m.kind || '').toLowerCase();
       if (['pr-staged', 'worktree', 'goal-status', 'handoff'].includes(kind)) {
@@ -371,7 +380,7 @@ export function extractLeadChangelogEntries(lead, historyMessages = null, { limi
       status,
       model: safeText(m.modelShort || m.modelLabel || m.model || lead.modelShort || lead.modelLabel || lead.model || '', 40),
       provider: String(m.provider || lead.provider || ''),
-      trigger: pendingTrigger,
+      trigger: findTriggerBefore(msgs, i),
       title,
       highlights,
       files: tools.files,
@@ -379,13 +388,9 @@ export function extractLeadChangelogEntries(lead, historyMessages = null, { limi
       toolCallCount: tools.toolCallCount,
       toolSummary: tools.toolSummary,
     });
-    pendingTrigger = '';
   }
 
-  // Newest first for live monitoring.
-  rawEntries.reverse();
-  const cap = Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.floor(limit))) : 60;
-  return rawEntries.slice(0, cap);
+  return rawEntries;
 }
 
 export function summarizeLeadChangelog(lead, historyMessages = null) {

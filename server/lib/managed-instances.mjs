@@ -654,18 +654,30 @@ export function attributeExternalSlurmJobToLead(ext, leads = [], { stateDir = nu
   return winner ? { id: winner.id, name: safeLabel(winner.name) || winner.id, status: safeLabel(winner.status) || '', workspaceId: winner.workspaceId || null } : null;
 }
 
-export function getHpccExternalJobsCached({ env = process.env, force = false } = {}) {
+export function getHpccExternalJobsCached({ env = process.env, force = false, onUpdated = null } = {}) {
   const cfg = readHpccConfig({ env });
   if (!cfg?.configured) return [];
+  if (typeof onUpdated === 'function') {
+    hpccProbeCache.listeners ||= new Set();
+    hpccProbeCache.listeners.add(onUpdated);
+  }
   const now = Date.now();
   if ((force || now - hpccProbeCache.at > HPCC_PROBE_TTL_MS) && !hpccProbeCache.inflight) {
+    const prevKey = JSON.stringify(hpccProbeCache.jobs || []);
     hpccProbeCache.inflight = runManaged(['hpcc', 'status', '--json'], { timeout: 14_000, maxBuffer: 1024 * 1024, env }, env)
       .then(({ stdout }) => {
         try {
           const parsed = JSON.parse(String(stdout || '').trim());
           if (parsed && parsed.probe_ok === true && Array.isArray(parsed.user_jobs)) {
+            const nextKey = JSON.stringify(parsed.user_jobs);
+            const first = hpccProbeCache.at === 0;
             hpccProbeCache.jobs = parsed.user_jobs;
             hpccProbeCache.at = Date.now();
+            if ((first || nextKey !== prevKey || force) && hpccProbeCache.listeners?.size) {
+              for (const fn of [...hpccProbeCache.listeners]) {
+                try { fn(parsed.user_jobs); } catch {}
+              }
+            }
           }
         } catch {}
       })
@@ -747,7 +759,7 @@ export function readHpccConfig({ env = process.env } = {}) {
   }
 }
 
-export function buildHpccSlots(activeRentals = [], pendingRentals = [], { env = process.env, slurmJobs = null, leads = [], stateDir = null, forceProbe = false, readHistoryTail = null } = {}) {
+export function buildHpccSlots(activeRentals = [], pendingRentals = [], { env = process.env, slurmJobs = null, leads = [], stateDir = null, forceProbe = false, readHistoryTail = null, onHpccUpdated = null } = {}) {
   // Step 1: Read HPCC configuration and classify active vs queued SLURM GPU jobs.
   const cfg = readHpccConfig({ env });
   // Only real live/starting/pending HPCC jobs occupy HPCC GPU slots; disconnected ghost records never steal a GPU slot.
@@ -756,7 +768,7 @@ export function buildHpccSlots(activeRentals = [], pendingRentals = [], { env = 
     ...(Array.isArray(pendingRentals) ? pendingRentals : []),
   ].filter((r) => r && (r.vendor === 'hpcc' || r.provider === 'hpcc') && r.status !== 'disconnected');
   const managedIds = new Set(liveHpcc.map((r) => r.id).filter(Boolean));
-  const rawJobs = Array.isArray(slurmJobs) ? slurmJobs : getHpccExternalJobsCached({ env, force: forceProbe });
+  const rawJobs = Array.isArray(slurmJobs) ? slurmJobs : getHpccExternalJobsCached({ env, force: forceProbe, onUpdated: onHpccUpdated });
   const extJobs = parseHpccExternalGpuJobs({ user_jobs: rawJobs }, managedIds);
   const activeExtJobs = extJobs.filter((j) => j.state !== 'PENDING');
   const pendingExtJobs = extJobs.filter((j) => j.state === 'PENDING');
@@ -1526,7 +1538,7 @@ function lastLines(file, n = 6) {
 async function unitState(unit) {
   try {
     const { stdout } = await run('systemctl', ['--user', 'show', unit, '-p', 'ActiveState', '-p', 'Result', '--value'],
-      { timeout: 8000, windowsHide: true });
+      { timeout: 3000, windowsHide: true });
     const [active, result] = stdout.trim().split('\n');
     return { active: safeLabel(active) || 'unknown', result: safeLabel(result) };
   } catch {
@@ -1536,16 +1548,20 @@ async function unitState(unit) {
 
 export async function listPendingRentals({ stateDir, recentMs = 6 * 3600 * 1000, now = Date.now() } = {}) {
   const dir = rentalsDir(stateDir);
-  const out = [];
+  const candidates = [];
   for (const name of readdirSync(dir).filter((n) => /^tegpu-rent-[0-9a-f]{16}\.json$/.test(n)).sort()) {
     let rec;
     try { rec = JSON.parse(readFileSync(path.join(dir, name), 'utf8')); } catch { continue; }
     if (!UNIT.test(rec?.unit || '')) continue;
     const started = Date.parse(rec.startedAt);
     if (!Number.isFinite(started) || now - started > recentMs) continue;
-    const state = rec.pid ? { active: 'unknown', result: '' } : await unitState(rec.unit);
+    candidates.push(rec);
+  }
+  const states = await Promise.all(candidates.map((rec) => (rec.pid ? Promise.resolve({ active: 'unknown', result: '' }) : unitState(rec.unit))));
+  return candidates.map((rec, idx) => {
+    const state = states[idx];
     const vendor = rec.vendor === 'vast' || rec.provider === 'vast' || rec.platform === 'vast' ? 'vast' : 'nebius';
-    out.push({
+    return {
       unit: rec.unit,
       startedAt: rec.startedAt,
       vendor,
@@ -1568,9 +1584,8 @@ export async function listPendingRentals({ stateDir, recentMs = 6 * 3600 * 1000,
       state: state.active,
       result: state.result,
       log: lastLines(path.join(dir, rec.unit + '.log')).map(safeLabel),
-    });
-  }
-  return out;
+    };
+  });
 }
 export const listNebiusRentals = listPendingRentals;
 

@@ -1986,7 +1986,7 @@ function createOwnedServer(options, stateDir, owner) {
     tui: () => windowTui('online', { TEHARNESS_ONLINE: '1' }),
     hub: () => (ownUrl ? { url: ownUrl, operatorToken: operatorGate.tokenForInternalUse() } : null),
     ...(options.connectStateDir ? { stateDir: options.connectStateDir } : {}),
-    onChange: () => { if (!closing) broadcast('state', fullSnapshot()); },
+    onChange: () => { if (!closing) broadcast('state'); },
   });
   const store = createSerializedStore({ stateDir, accessPath,
     validateState: value => Boolean(value && typeof value === 'object' && Array.isArray(value.leads) && typeof value.execMode === 'string') });
@@ -2176,8 +2176,7 @@ function createOwnedServer(options, stateDir, owner) {
       process.env.TEHARNESS_DISABLE_REMOTE_PROBES !== '1',
     onStateChanged: () => {
       if (!closing) {
-        const snap = fullSnapshot();
-        broadcast('state', snap);
+        broadcast('state');
         if (typeof triggerBrowserObservation === 'function') triggerBrowserObservation();
       }
     },
@@ -3306,6 +3305,7 @@ function createOwnedServer(options, stateDir, owner) {
     onDesktopLeasesChanged: (opts) => desktopLeasePublisher.publishNow(opts),
     runningGpus,
   });
+  const computeBridgeCache = { value: null, at: 0, inflight: null };
   const deletingLeads = new Set();
   const tesoloContextTracker = createTesoloContextTracker();
 
@@ -5328,7 +5328,7 @@ function createOwnedServer(options, stateDir, owner) {
       w.logs = [...(w.logs || []), `[stop] ${reason}`].slice(-30);
       if (w.dispatchSource === 'lead') deliverWorkerResultToLead(lead, w);
       saveState();
-      broadcast('state', fullSnapshot());
+      broadcast('state');
     }
     return { ok: true, stopped: true, workerId, killedPid: null, remoteStop: cid ? { contractId: cid, cancelled: true } : null, worker: w || null };
   }
@@ -5713,7 +5713,7 @@ function createOwnedServer(options, stateDir, owner) {
       w.error = 'Fleet V6 Hub is disabled on this TEHarness instance.';
       w.logs.push('[connect] Failed: Fleet V6 Hub is disabled.');
       saveState();
-      broadcast('state', fullSnapshot());
+      broadcast('state');
       return { ok: false, status: 503, error: 'fleet_disabled', message: w.error };
     }
 
@@ -5743,7 +5743,7 @@ function createOwnedServer(options, stateDir, owner) {
       delete w.restartDispatch;
       if (shouldDeliverToLead) deliverWorkerResultToLead(lead, w);
       saveState();
-      broadcast('state', fullSnapshot());
+      broadcast('state');
     };
     w.connectStartedAt = new Date(startedAt).toISOString();
     w.runStartedAt = w.connectStartedAt;
@@ -5967,7 +5967,7 @@ function createOwnedServer(options, stateDir, owner) {
         }
         w.logs.push(`[connect] Contract ${contractId || activeIdempotencyKey} accepted (${cObj.status || 'in_progress'}) on ${computerName}.`);
         saveState();
-        broadcast('state', fullSnapshot());
+        broadcast('state');
 
         // Honour the owner's turn time limit (0 = Unlimited) exactly as local workers do. The old
         // `state.turnTimeoutSec || 600` read Unlimited as ten minutes and failed every longer Connect worker.
@@ -19032,8 +19032,77 @@ function createOwnedServer(options, stateDir, owner) {
   let lastStateBody = '';
   let lastStateObj = null;
   let lastStateFull = '';
+  let lastStateGzipKey = '';
+  let lastStateGzipBuf = null;
+  let lastSectionJson = new Map();
+  let lastLeadJsonById = new Map();
+  let lastLeadObjById = new Map();
   const MAX_RECENT_PATCHES = 16;
   const recentPatches = [];
+  function serializeCleanSnapshot(rest) {
+    const cur = {};
+    const parts = [];
+    const nextSectionJson = new Map();
+    const nextLeadJsonById = new Map();
+    const nextLeadObjById = new Map();
+    for (const k of Object.keys(rest)) {
+      const val = rest[k];
+      if (val === undefined) continue;
+      if (k === 'leads' && Array.isArray(val)) {
+        const leadParts = [];
+        const leadObjs = [];
+        for (const lead of val) {
+          const rawLead = JSON.stringify(lead);
+          if (rawLead === undefined) continue;
+          const ls = scrubWorkerRunTokens(rawLead);
+          leadParts.push(ls);
+          const lid = lead && typeof lead.id === 'string' ? lead.id : '';
+          if (lid) {
+            if (lastLeadJsonById.get(lid) === ls && lastLeadObjById.has(lid)) {
+              const reused = lastLeadObjById.get(lid);
+              nextLeadJsonById.set(lid, ls);
+              nextLeadObjById.set(lid, reused);
+              leadObjs.push(reused);
+            } else {
+              const parsed = JSON.parse(ls);
+              nextLeadJsonById.set(lid, ls);
+              nextLeadObjById.set(lid, parsed);
+              leadObjs.push(parsed);
+            }
+          } else {
+            leadObjs.push(JSON.parse(ls));
+          }
+        }
+        const leadsJson = `[${leadParts.join(',')}]`;
+        nextSectionJson.set('leads', leadsJson);
+        cur.leads = leadObjs;
+        parts.push(`"leads":${leadsJson}`);
+        continue;
+      }
+      const rawSec = JSON.stringify(val);
+      if (rawSec === undefined) continue;
+      const s = scrubWorkerRunTokens(rawSec);
+      if (lastStateObj && Object.prototype.hasOwnProperty.call(lastStateObj, k) && lastSectionJson.get(k) === s) {
+        cur[k] = lastStateObj[k];
+      } else {
+        cur[k] = JSON.parse(s);
+      }
+      nextSectionJson.set(k, s);
+      parts.push(`${JSON.stringify(k)}:${s}`);
+    }
+    return { body: `{${parts.join(',')}}`, obj: cur, nextSectionJson, nextLeadJsonById, nextLeadObjById };
+  }
+  function commitSnapshotCaches(snap) {
+    if (snap?.nextSectionJson) {
+      lastSectionJson = snap.nextSectionJson;
+      lastLeadJsonById = snap.nextLeadJsonById;
+      lastLeadObjById = snap.nextLeadObjById;
+    } else {
+      lastSectionJson = new Map();
+      lastLeadJsonById = new Map();
+      lastLeadObjById = new Map();
+    }
+  }
   function catchUpPatchesSince(sinceSeq, targetSeq, maxBytes) {
     if (sinceSeq >= targetSeq) return [];
     const chain = [];
@@ -19078,17 +19147,24 @@ function createOwnedServer(options, stateDir, owner) {
     if (!precomputed && sseClients.size === 0) return;
     const snap = precomputed || (() => {
       const { serverTime, snapshotVersion, ...rest } = fullSnapshot();
-      return { serverTime, snapshotVersion, body: scrubWorkerRunTokens(JSON.stringify(rest)) };
+      const clean = serializeCleanSnapshot(rest);
+      return { serverTime, snapshotVersion, ...clean };
     })();
     const { serverTime, snapshotVersion, body } = snap;
     if (body === lastStateBody && lastStateFull) return;
-    const cur = JSON.parse(body);
+    let cur = snap.obj || null;
+    if (!cur) {
+      cur = JSON.parse(body);
+    }
     const base = stateSeq;
     const diff = lastStateObj ? diffState(lastStateObj, cur) : undefined;
     stateSeq += 1;
     lastStateBody = body;
     lastStateObj = cur;
+    commitSnapshotCaches(snap.obj ? snap : null);
     lastStateFull = fullStateFrame(body, serverTime, snapshotVersion, stateSeq);
+    lastStateGzipKey = '';
+    lastStateGzipBuf = null;
     let patch = null;
     if (diff !== undefined) {
       const p = `event: patch\ndata: ${JSON.stringify({ base, seq: stateSeq, serverTime, snapshotVersion, d: diff })}\n\n`;
@@ -19117,12 +19193,14 @@ function createOwnedServer(options, stateDir, owner) {
       pushStateNow();
     } else if (!lastStateFull) {
       const { serverTime, snapshotVersion, ...rest } = fullSnapshot();
-      const body = scrubWorkerRunTokens(JSON.stringify(rest));
-      const cur = JSON.parse(body);
+      const clean = serializeCleanSnapshot(rest);
       stateSeq += 1;
-      lastStateBody = body;
-      lastStateObj = cur;
-      lastStateFull = fullStateFrame(body, serverTime, snapshotVersion, stateSeq);
+      lastStateBody = clean.body;
+      lastStateObj = clean.obj;
+      commitSnapshotCaches(clean);
+      lastStateFull = fullStateFrame(clean.body, serverTime, snapshotVersion, stateSeq);
+      lastStateGzipKey = '';
+      lastStateGzipBuf = null;
     }
   }
   // broadcast('state') schedules a push of the current state. Direct interactive mutations pass
@@ -19239,23 +19317,59 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   const leadChangelogSummaryCache = new Map();
+  const leadHistoryTailCache = new Map();
+  const CHANGELOG_HIST_TAIL_LIMIT = 80;
+  function countChangelogCandidates(msgs) {
+    let n = 0;
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      const m = msgs[i];
+      if (!m || typeof m !== 'object') continue;
+      const role = String(m.role || '').toLowerCase();
+      if (role === 'assistant') n += 1;
+      else if (role === 'system' && ['pr-staged', 'worktree', 'goal-status', 'handoff'].includes(String(m.kind || '').toLowerCase())) n += 1;
+      if (n >= 25) return n;
+    }
+    return n;
+  }
+  function cachedLeadHistoryTail(leadId, inMemoryMsgs) {
+    // summarizeLeadChangelog caps at 25 newest entries; if in-memory messages already supply >=25
+    // turns/milestones, skip disk history completely.
+    if (countChangelogCandidates(inMemoryMsgs) >= 25) return null;
+    if (typeof store?.readLeadHistory !== 'function') return null;
+    const rev = typeof store?.getLeadHistoryRevision === 'function' ? store.getLeadHistoryRevision(leadId) : '';
+    const hit = leadHistoryTailCache.get(leadId);
+    if (hit && hit.rev === rev) return hit.tail;
+    const raw = store.readLeadHistory(leadId)?.messages || null;
+    const tail = Array.isArray(raw) && raw.length > CHANGELOG_HIST_TAIL_LIMIT
+      ? raw.slice(-CHANGELOG_HIST_TAIL_LIMIT)
+      : raw;
+    leadHistoryTailCache.set(leadId, { rev, tail });
+    return tail;
+  }
   function getLeadChangelogSummary(lead) {
     if (!lead || typeof lead !== 'object' || !lead.id) return null;
     const msgs = Array.isArray(lead.messages) ? lead.messages : [];
     const lastMsg = msgs.length ? msgs[msgs.length - 1] : null;
     const diffsLen = Array.isArray(lead.diffs) ? lead.diffs.length : 0;
-    const sig = `${lead.status || ''}|${msgs.length}|${lastMsg?.id || ''}|${lastMsg?.streaming ? 1 : 0}|${lastMsg?.completedAt || ''}|${String(lastMsg?.text || '').length}|${lastMsg?.toolCallCount || 0}|${Array.isArray(lastMsg?.toolEvents) ? lastMsg.toolEvents.length : 0}|${diffsLen}`;
+    const histRev = typeof store?.getLeadHistoryRevision === 'function' ? store.getLeadHistoryRevision(lead.id) : '';
+    // While a message is actively streaming, changelogSummary.latestTitle depends only on the leading
+    // headline lines — never bust the cache on every trailing token appended to a multi-KB reply.
+    const textSig = lastMsg?.streaming
+      ? String(lastMsg?.text || '').slice(0, 300)
+      : String(lastMsg?.text || '').length;
+    const sig = `${lead.status || ''}|${msgs.length}|${lastMsg?.id || ''}|${lastMsg?.streaming ? 1 : 0}|${lastMsg?.completedAt || ''}|${textSig}|${lastMsg?.toolCallCount || 0}|${Array.isArray(lastMsg?.toolEvents) ? lastMsg.toolEvents.length : 0}|${diffsLen}|${histRev}`;
     const hit = leadChangelogSummaryCache.get(lead.id);
     if (hit && hit.sig === sig) return hit.summary;
-    const histMsgs = typeof store?.readLeadHistory === 'function'
-      ? (store.readLeadHistory(lead.id)?.messages || null)
-      : null;
+    const histMsgs = cachedLeadHistoryTail(lead.id, msgs);
     const summary = summarizeLeadChangelog(lead, histMsgs);
     leadChangelogSummaryCache.set(lead.id, { sig, summary });
     if (leadChangelogSummaryCache.size > (state.leads?.length || 0) + 16) {
       const activeIds = new Set((state.leads || []).map((l) => l.id));
       for (const k of leadChangelogSummaryCache.keys()) {
         if (!activeIds.has(k)) leadChangelogSummaryCache.delete(k);
+      }
+      for (const k of leadHistoryTailCache.keys()) {
+        if (!activeIds.has(k)) leadHistoryTailCache.delete(k);
       }
     }
     return summary;
@@ -19296,12 +19410,43 @@ function createOwnedServer(options, stateDir, owner) {
     return copy;
   }
 
+  function slimSnapshotStep(step) {
+    if (typeof step === 'string') return step.length > 160 ? step.slice(0, 159) + '…' : step;
+    if (!step || typeof step !== 'object') return step;
+    const copy = { ...step };
+    for (const k of ['detail', 'label', 'text', 'summary']) {
+      if (typeof copy[k] === 'string' && copy[k].length > 160) copy[k] = copy[k].slice(0, 159) + '…';
+    }
+    return copy;
+  }
+
   function slimSnapshotMessage(msg, isFocusedLead, isTailTurn) {
-    if (!msg || typeof msg !== 'object' || msg.streaming || (isFocusedLead && isTailTurn)) return msg;
+    if (!msg || typeof msg !== 'object') return msg;
+    if (isFocusedLead && (msg.streaming || isTailTurn)) {
+      // Keep full toolEvents length & running/recent events intact on the active tail turn,
+      // while capping oversized completed payloads on older tool events so streaming patches stay small.
+      if (Array.isArray(msg.toolEvents) && msg.toolEvents.length > 6) {
+        const keepFullFrom = msg.toolEvents.length - 4;
+        let slimmedAny = false;
+        const nextTools = msg.toolEvents.map((ev, idx) => {
+          if (idx >= keepFullFrom || !ev || ev.status === 'running') return ev;
+          let big = false;
+          for (const k of ['detail', 'output', 'result', 'args', 'text', 'summary']) {
+            if (typeof ev[k] === 'string' && ev[k].length > 400) { big = true; break; }
+          }
+          if (!big) return ev;
+          slimmedAny = true;
+          return slimSnapshotToolEvent(ev);
+        });
+        if (slimmedAny) return { ...msg, toolEvents: nextTools };
+      }
+      return msg;
+    }
     if (isFocusedLead && Array.isArray(msg.toolEvents) && msg.toolEvents.some((e) => e?.status === 'running')) return msg;
     const hasTools = Array.isArray(msg.toolEvents) && msg.toolEvents.length > 0;
     const hasHeavyThinking = typeof msg.thinking === 'string' && msg.thinking.length > (isFocusedLead ? 800 : 240);
-    if (!hasTools && !hasHeavyThinking) return msg;
+    const hasHeavySteps = !isFocusedLead && Array.isArray(msg.steps) && msg.steps.length > 4;
+    if (!hasTools && !hasHeavyThinking && !hasHeavySteps) return msg;
     const out = { ...msg };
     if (hasTools) {
       out.toolEventCount = msg.toolEvents.length;
@@ -19311,6 +19456,9 @@ function createOwnedServer(options, stateDir, owner) {
     if (hasHeavyThinking) {
       const lim = isFocusedLead ? 800 : 240;
       out.thinking = msg.thinking.slice(0, lim - 1) + '…';
+    }
+    if (hasHeavySteps) {
+      out.steps = msg.steps.slice(-4).map(slimSnapshotStep);
     }
     return out;
   }
@@ -19433,6 +19581,7 @@ function createOwnedServer(options, stateDir, owner) {
       defaultWorkspaceId: state.defaultWorkspaceId,
       workspaces: state.workspaces,
       modelInstance: normalizeInstanceState(state.modelInstance),
+      instancesRev: instanceRoutes.instancesRev,
       ...(instanceRoutes.cloudAccount ? { cloudAccount: instanceRoutes.cloudAccount } : {}),
       savings: ensureSavingsObject(),
       customProviders: telogins.customProviders || [],
@@ -29495,21 +29644,36 @@ function createOwnedServer(options, stateDir, owner) {
         scheduleGitRefresh();
         flushPendingStateForConnect();
         const { serverTime, snapshotVersion, ...rest } = fullSnapshot();
-        const body = scrubWorkerRunTokens(JSON.stringify(rest));
+        const clean = serializeCleanSnapshot(rest);
+        const { body } = clean;
         if (sseClients.size === 0 && body !== lastStateBody) {
-          pushStateNow({ serverTime, snapshotVersion, body });
+          pushStateNow({ serverTime, snapshotVersion, ...clean });
         }
-        const tail = `${body.length > 2 ? ',' : ''}"serverTime":${JSON.stringify(serverTime ?? null)},"snapshotVersion":${JSON.stringify(snapshotVersion)}}`;
-        const rawBuf = Buffer.from(`${body.slice(0, -1)}${tail}`, 'utf8');
+        const syncedSeq = (body === lastStateBody && lastStateFull) ? stateSeq : null;
+        const seqPart = syncedSeq !== null ? `,"stateSeq":${syncedSeq}` : '';
+        const tail = `${body.length > 2 ? ',' : ''}"serverTime":${JSON.stringify(serverTime ?? null)},"snapshotVersion":${JSON.stringify(snapshotVersion)}${seqPart}}`;
         const headers = {
           'content-type': 'application/json; charset=utf-8',
           'cache-control': 'no-store',
         };
-        if (body === lastStateBody && lastStateFull) headers['x-teharness-state-seq'] = String(stateSeq);
+        if (syncedSeq !== null) headers['x-teharness-state-seq'] = String(syncedSeq);
+        const gzipKey = syncedSeq !== null ? `${syncedSeq}:${snapshotVersion?.sequence || 0}` : '';
+        if (res._teAcceptsGzip && gzipKey && lastStateGzipKey === gzipKey && lastStateGzipBuf) {
+          headers['content-encoding'] = 'gzip';
+          headers['content-length'] = String(lastStateGzipBuf.length);
+          headers['vary'] = 'Accept-Encoding';
+          res.writeHead(200, headers);
+          return res.end(lastStateGzipBuf);
+        }
+        const rawBuf = Buffer.from(`${body.slice(0, -1)}${tail}`, 'utf8');
         if (res._teAcceptsGzip && rawBuf.length >= JSON_GZIP_MIN_BYTES) {
           try {
             const gz = gzipSync(rawBuf, { level: 1 });
             if (gz.length < rawBuf.length) {
+              if (gzipKey) {
+                lastStateGzipKey = gzipKey;
+                lastStateGzipBuf = gz;
+              }
               headers['content-encoding'] = 'gzip';
               headers['content-length'] = String(gz.length);
               headers['vary'] = 'Accept-Encoding';
@@ -30153,17 +30317,20 @@ function createOwnedServer(options, stateDir, owner) {
       }
 
       if (req.method === 'GET' && pathname === '/api/events') {
+        res.socket?.setNoDelay?.(true);
         res.writeHead(200, {
           'content-type': 'text/event-stream',
           'cache-control': 'no-cache, no-transform',
+          'x-accel-buffering': 'no',
           connection: 'keep-alive',
         });
+        res.flushHeaders?.();
         res.teharnessPatches = url.searchParams.get('patch') === '1';
         flushPendingStateForConnect();
         if (sseClients.size === 0) {
           const { serverTime, snapshotVersion, ...rest } = fullSnapshot();
-          const body = scrubWorkerRunTokens(JSON.stringify(rest));
-          if (body !== lastStateBody) pushStateNow({ serverTime, snapshotVersion, body });
+          const clean = serializeCleanSnapshot(rest);
+          if (clean.body !== lastStateBody) pushStateNow({ serverTime, snapshotVersion, ...clean });
         }
         const rawSinceSeq = url.searchParams.get('sinceSeq');
         const sinceSeq = rawSinceSeq !== null && /^\d+$/.test(rawSinceSeq) ? Number(rawSinceSeq) : null;
@@ -36572,22 +36739,41 @@ function createOwnedServer(options, stateDir, owner) {
       if (req.method === 'GET' && pathname === '/api/compute-servers') {
         const cfg = loadComputeServersConfig(stateDir);
         const isQuick = url.searchParams.get('quick') === '1';
+        const isRefresh = url.searchParams.get('refresh') === '1';
         const filterWs = String(url.searchParams.get('workspaceId') || '').trim() || null;
         let bridgeStatus = null;
-        if (!isQuick && cfg.servers.some((s) => Boolean(resolveBridgeCommand(s, cfg)))) {
-          const probeSrv = cfg.servers.find((s) => Boolean(resolveBridgeCommand(s, cfg))) || null;
-          bridgeStatus = await invokeComputeServerBridge(probeSrv, cfg, ['status'], {
-            timeoutMs: 25_000,
-            execImpl: options.computeServerExecImpl || null,
-          });
+        const probeSrv = cfg.servers.find((s) => Boolean(resolveBridgeCommand(s, cfg))) || null;
+        if (!isQuick && probeSrv) {
+          const now = Date.now();
+          const useSwr = !process.env.NODE_TEST_CONTEXT && !isRefresh && computeBridgeCache.at > 0 && (now - computeBridgeCache.at) < 60_000;
+          if (useSwr) {
+            bridgeStatus = computeBridgeCache.value;
+            if ((now - computeBridgeCache.at) >= 15_000 && !computeBridgeCache.inflight) {
+              computeBridgeCache.inflight = invokeComputeServerBridge(probeSrv, cfg, ['status'], {
+                timeoutMs: 12_000,
+                execImpl: options.computeServerExecImpl || null,
+              }).then((st) => {
+                computeBridgeCache.value = st;
+                computeBridgeCache.at = Date.now();
+              }).catch(() => {}).finally(() => { computeBridgeCache.inflight = null; });
+            }
+          } else {
+            bridgeStatus = await invokeComputeServerBridge(probeSrv, cfg, ['status'], {
+              timeoutMs: process.env.NODE_TEST_CONTEXT ? 25_000 : 12_000,
+              execImpl: options.computeServerExecImpl || null,
+            });
+            computeBridgeCache.value = bridgeStatus;
+            computeBridgeCache.at = Date.now();
+          }
         }
         const merged = mergeComputeServerBridgeStatus(cfg.servers, bridgeStatus?.ok ? bridgeStatus : null);
-        // Optional read-only Colab slot reuse context from existing instance runner (when not quick)
+        // Optional read-only Colab slot reuse context from existing instance runner (reuse SWR cache when available)
         let activeSlots = null;
         if (!isQuick) {
           const instRunner = loadInstanceRunnerConfig(stateDir);
           if (instRunner.configured) {
-            const rStat = await invokeInstanceRunner(stateDir, ['status'], { timeoutMs: 12_000 }).catch(() => null);
+            const cachedStat = !isRefresh && !process.env.NODE_TEST_CONTEXT ? instanceRoutes.cachedRunnerStatus : null;
+            const rStat = cachedStat || await invokeInstanceRunner(stateDir, ['status'], { timeoutMs: 12_000 }).catch(() => null);
             if (rStat) activeSlots = normalizeRunnerSlots(rStat, instRunner).slots;
           }
         }
@@ -37255,6 +37441,10 @@ function createOwnedServer(options, stateDir, owner) {
             autoStartEnrolledMicroVms();
             // The vendors' programs are asked for their models once the hub answers, never before.
             if (ownsRuntime && (options.modelLists || !process.env.NODE_TEST_CONTEXT)) modelLists.start(options.modelLists?.timing);
+            if (ownsRuntime && state.execMode === 'live-cli' && !process.env.NODE_TEST_CONTEXT && typeof instanceRoutes.warmCache === 'function') {
+              const warmTimer = setTimeout(() => { if (!closing) instanceRoutes.warmCache(); }, 1500);
+              warmTimer.unref?.();
+            }
             if (ownsRuntime && state.execMode === 'live-cli' && !process.env.NODE_TEST_CONTEXT
                 && process.env.TEHARNESS_COMPUTER_MICROVM_WARM_POOL !== '0') {
               setImmediate(() => {

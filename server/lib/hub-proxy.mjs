@@ -17,7 +17,10 @@ export const isComputerPath = (pathname) => /^\/computer\/(open|v)\//.test(pathn
 /** `hub()` is the connection now, or null; `refused()` hears that the hub does not take its token any more. */
 export function createHubProxy({ hub, ownCookie, refused = () => {} }) {
   const running = new Set();
+  const httpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 64, maxFreeSockets: 16 });
+  const httpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 64, maxFreeSockets: 16 });
   const via = (address) => (address.protocol === 'https:' ? https : http);
+  const agentFor = (address) => (address.protocol === 'https:' ? httpsAgent : httpAgent);
   const cookies = (header) => String(header ?? '').split(/;\s*/).filter((pair) => pair && !pair.startsWith(`${ownCookie()}=`)).join('; ');
 
   function headersFor(req, address, target, computer) {
@@ -37,8 +40,15 @@ export function createHubProxy({ hub, ownCookie, refused = () => {} }) {
     };
     const target = hub();
     if (!target) return refuse('No connection to the hub right now.');
+    req.socket?.setNoDelay?.(true);
+    res.socket?.setNoDelay?.(true);
     const address = new URL(target.url), computer = isComputerPath(url.pathname);
-    const ask = via(address).request(address, { method: req.method, path: url.pathname + url.search, headers: headersFor(req, address, target, computer) }, (answer) => {
+    const ask = via(address).request(address, {
+      method: req.method,
+      path: url.pathname + url.search,
+      headers: headersFor(req, address, target, computer),
+      agent: agentFor(address),
+    }, (answer) => {
       if (answer.statusCode === 401 && !computer) {
         answer.resume();
         refused();
@@ -46,6 +56,10 @@ export function createHubProxy({ hub, ownCookie, refused = () => {} }) {
       }
       const headers = {};
       for (const [name, value] of Object.entries(answer.headers)) if (!HOP.has(name) && (computer || name !== 'set-cookie')) headers[name] = value;
+      if (/^text\/event-stream\b/i.test(String(headers['content-type'] || ''))) {
+        headers['x-accel-buffering'] = 'no';
+        headers['cache-control'] = headers['cache-control'] || 'no-cache, no-transform';
+      }
       res.writeHead(answer.statusCode, headers);
       res.flushHeaders();
       answer.on('error', () => res.destroy());
@@ -68,7 +82,7 @@ export function createHubProxy({ hub, ownCookie, refused = () => {} }) {
     const address = new URL(target.url), headers = headersFor(req, address, target, true);
     for (const [name, value] of Object.entries(req.headers)) if (name.startsWith('sec-websocket-')) headers[name] = value;
     Object.assign(headers, { connection: 'Upgrade', upgrade: 'websocket', origin: address.origin });
-    const ask = via(address).request(address, { path: url.pathname + url.search, headers });
+    const ask = via(address).request(address, { path: url.pathname + url.search, headers, agent: false });
     running.add(ask);
     ask.on('close', () => running.delete(ask));
     ask.on('error', () => socket.destroy());
@@ -86,5 +100,14 @@ export function createHubProxy({ hub, ownCookie, refused = () => {} }) {
     ask.end();
   }
 
-  return { request, upgrade, get size() { return running.size; }, close() { for (const one of running) one.destroy(); } };
+  return {
+    request,
+    upgrade,
+    get size() { return running.size; },
+    close() {
+      for (const one of running) one.destroy();
+      httpAgent.destroy();
+      httpsAgent.destroy();
+    },
+  };
 }

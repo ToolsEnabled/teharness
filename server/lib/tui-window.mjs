@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 import { isTrustedLocalRequest } from './local-request-guard.mjs';
 import { OPERATOR_TOKEN_ENV } from './operator-auth.mjs';
 
@@ -100,6 +101,20 @@ export function newerWindowHost() {
   try { return buildOf(readPage(root)) !== PAGE_BUILD && fs.existsSync(script) ? script : null; } catch { return null; }   // a release without windows, or half of one
 }
 
+const COMPRESSIBLE_RE = /^(?:text\/|image\/svg\+xml)/;
+function readPagePayload(file) {
+  if (!file.raw) {
+    file.raw = file.body ?? fs.readFileSync(file.file);
+    if (COMPRESSIBLE_RE.test(file.type) && file.raw.length >= 1024) {
+      try {
+        const gz = zlib.gzipSync(file.raw, { level: 6 });
+        if (gz.length < file.raw.length) file.gz = gz;
+      } catch { /* fall back to uncompressed */ }
+    }
+  }
+  return file;
+}
+
 /** Answer a request for a file of the pages. False when it is none of them. */
 export function sendPage(req, res, pathname) {
   if (!['GET', 'HEAD'].includes(req.method)) return false;
@@ -111,12 +126,26 @@ export function sendPage(req, res, pathname) {
   }
   const file = PAGE.get(pathname);
   if (!file) return false;
-  const same = req.headers['if-none-match'] === `"${PAGE_BUILD}"`;
-  res.writeHead(same ? 304 : 200, {
-    'content-type': file.type, 'cache-control': file.lasting ? 'max-age=31536000, immutable' : 'no-cache', etag: `"${PAGE_BUILD}"`, 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
+  readPagePayload(file);
+  const useGzip = Boolean(file.gz && /\bgzip\b/i.test(String(req.headers['accept-encoding'] || '')));
+  const etag = useGzip ? `"${PAGE_BUILD}-gz"` : `"${PAGE_BUILD}"`;
+  const payload = useGzip ? file.gz : file.raw;
+  const same = req.headers['if-none-match'] === etag;
+  const headers = {
+    'content-type': file.type,
+    'cache-control': file.lasting ? 'max-age=31536000, immutable' : 'no-cache',
+    etag,
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
     'content-security-policy': `default-src 'self'; ${file.body ? "connect-src 'self' ws: wss:" : "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:"}; frame-ancestors 'self'; base-uri 'none'; object-src 'none'`,
-  });
-  res.end(same || req.method === 'HEAD' ? undefined : file.body ?? fs.readFileSync(file.file));
+  };
+  if (file.gz) headers.vary = 'Accept-Encoding';
+  if (!same) {
+    if (useGzip) headers['content-encoding'] = 'gzip';
+    headers['content-length'] = String(payload.length);
+  }
+  res.writeHead(same ? 304 : 200, headers);
+  res.end(same || req.method === 'HEAD' ? undefined : payload);
   return true;
 }
 
