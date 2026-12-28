@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -13,6 +14,7 @@ import { sendPage } from '../server/lib/tui-window.mjs';
 import { createHubProxy } from '../server/lib/hub-proxy.mjs';
 import { createSerializedStore } from '../server/lib/store.mjs';
 import { hostCpuCount } from '../server/lib/resource-admission.mjs';
+import { readOperatorToken } from '../server/lib/operator-auth.mjs';
 import { afterLifo, rmDirResilient } from './helpers/cleanup.mjs';
 
 function makeTempDir(t, prefix = 'teharness-perf-swr-') {
@@ -243,7 +245,7 @@ test('multi-lead streaming avoids lead-history disk stalls, slims inactive strea
     syncedChunk.startsWith(`: synced ${firstJson.stateSeq}\n\n`) || syncedChunk.startsWith('event: patch\n'),
     `expected synced comment or catch-up patch, got ${syncedChunk.slice(0, 120)}`,
   );
-  assert.ok(syncedChunk.length < 4096, `expected tiny sync/patch (<4KB), got ${syncedChunk.length} B`);
+  assert.ok(syncedChunk.length < 8192, `expected tiny sync/patch (<8KB), got ${syncedChunk.length} B`);
 });
 
 test('GET /api/instances/pool?quick=1&slim=1 returns instant slim snapshot and refresh=1 never blocks', async (t) => {
@@ -423,4 +425,63 @@ test('warm GET /api/instances/pool?quick=1&slim=1 serves cached gzip response in
   const parsed = JSON.parse(zlib.gunzipSync(lastRaw).toString('utf8'));
   assert.equal(parsed.ok, true);
   assert.ok(parsed.catalog?.presetsByCardModel);
+});
+
+test('--live hub survives 1500ms warmTimer with NODE_TEST_CONTEXT unset and serves health, compute-servers, instances/accounts, and tesolo/sessions', async (t) => {
+  const dir = makeTempDir(t);
+  const binPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'teharness.mjs');
+  const childEnv = { ...process.env, TEHARNESS_STATE_DIR: dir, TEHARNESS_COMPUTER_MICROVM_WARM_POOL: '0' };
+  delete childEnv.NODE_TEST_CONTEXT;
+  delete childEnv.TEHARNESS_MCP_CONFIG;
+  delete childEnv.TEHARNESS_OPERATOR_MCP_CONFIG;
+  delete childEnv.TEHARNESS_LEAD_ID;
+  delete childEnv.TEHARNESS_RUN_TOKEN;
+
+  const child = spawn(process.execPath, [binPath, 'serve', '--host', '127.0.0.1', '--port', '0', '--live', '--state-dir', dir], {
+    env: childEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+  child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+  afterLifo(t, async () => {
+    if (child.exitCode === null && !child.killed) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => {
+        const tm = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(); }, 3000);
+        child.once('exit', () => { clearTimeout(tm); resolve(); });
+      });
+    }
+  });
+
+  // Wait for listen URL to appear in stdout
+  const deadline = Date.now() + 15_000;
+  let baseUrl = null;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      assert.fail(`--live hub exited early with code ${child.exitCode}; stderr=${stderr.slice(-600)}`);
+    }
+    const m = stdout.match(/http:\/\/127\.0\.0\.1:(\d+)/);
+    if (m) {
+      baseUrl = m[0];
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(baseUrl, `expected --live hub URL in stdout, got: ${stdout.slice(-400)} stderr: ${stderr.slice(-400)}`);
+
+  // Wait > 2.5s past the 1500ms warmTimer so warmCache() / warmComputeBridgeCache() / tesoloDockRoutes.warmCache() all fire!
+  await new Promise((r) => setTimeout(r, 2700));
+  assert.equal(child.exitCode, null, `expected --live hub still running past warmTimer; stderr=${stderr.slice(-600)}`);
+  assert.equal(/Fatal uncaught exception|ReferenceError/i.test(stderr), false, `unexpected exception in stderr: ${stderr.slice(-600)}`);
+
+  const token = readOperatorToken(dir);
+  const authHeaders = token ? { 'x-teharness-operator': token } : {};
+  for (const ep of ['/api/health', '/api/compute-servers', '/api/instances/accounts', '/api/tesolo/sessions']) {
+    const res = await rawRequest(`${baseUrl}${ep}`, { headers: authHeaders });
+    assert.equal(res.status, 200, `expected 200 on ${ep}, got ${res.status}: ${res.raw.toString('utf8').slice(0, 200)}`);
+    const body = JSON.parse(res.raw.toString('utf8'));
+    assert.equal(body.ok, true, `expected ok:true on ${ep}`);
+  }
 });

@@ -37538,7 +37538,7 @@ function createOwnedServer(options, stateDir, owner) {
                 if (!closing) {
                   instanceRoutes.warmCache();
                   void warmComputeBridgeCache();
-                  tesoloDock?.warmCache?.();
+                  tesoloDockRoutes?.warmCache?.();
                 }
               }, 1500);
               warmTimer.unref?.();
