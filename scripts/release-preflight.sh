@@ -744,9 +744,9 @@ for (const entry of pkg.files) {
     errs.push(`packed tarball entry is not world-readable (tar mode ${(entry.mode & 0o777).toString(8).padStart(4, '0')}): ${p}`);
   }
 }
-// Budget: 36 MiB unpacked for TEHarness core + vendored Fleet/TEVault/ToolsEngine/FRA/Knowledge
-// plus bundled TESolo single-agent harness (~2.4 MiB) and unified Agent Launcher (~2.0 MiB).
-const MAX_UNPACKED_BYTES = 36 * 1024 * 1024;
+// Budget: 38 MiB unpacked for TEHarness core + vendored Fleet/TEVault/ToolsEngine/FRA/Knowledge
+// plus bundled TESolo single-agent harness (~2.4 MiB), unified Agent Launcher (~2.0 MiB), and bundled GUI + Mobile TUI (~3.8 MiB).
+const MAX_UNPACKED_BYTES = 38 * 1024 * 1024;
 if (typeof pkg.unpackedSize === 'number' && pkg.unpackedSize > MAX_UNPACKED_BYTES) {
   errs.push(`unpacked package size too large: ${pkg.unpackedSize} bytes (budget ${MAX_UNPACKED_BYTES})`);
 }

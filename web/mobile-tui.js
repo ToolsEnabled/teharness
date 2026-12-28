@@ -2372,7 +2372,7 @@ export function mountMobileTui({
   function renderChangesView() {
     const leads = ui.state?.leads || [];
     if (!ui.changesLeadId) {
-      // Level 1: Always list all leads first (teharness-tui-views:D8)
+      // Level 1: Always list all leads first
       return h('div', { className: 'mtui-view-pad' },
         h('section', { className: 'mtui-card' },
           h('div', { className: 'mtui-card-head' },
