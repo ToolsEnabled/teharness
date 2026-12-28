@@ -74,6 +74,8 @@ const TERMINAL_FILES = [
   ['', 'web/index.html', 'text/html; charset=utf-8'],
   ['window.js', 'web/window.js', 'text/javascript; charset=utf-8'],
   ['window.css', 'web/window.css', 'text/css; charset=utf-8'],
+  ['mobile-tui.js', 'web/mobile-tui.js', 'text/javascript; charset=utf-8'],
+  ['mobile-tui.css', 'web/mobile-tui.css', 'text/css; charset=utf-8'],
   ['vt-screen.mjs', 'tui/lib/vt-screen.mjs', 'text/javascript; charset=utf-8'],
   ['mono.woff2', 'web/assets/geist-mono-latin-wght-normal.woff2', 'font/woff2'],
   ['sans.woff2', 'web/assets/geist-latin-wght-normal.woff2', 'font/woff2'],

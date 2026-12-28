@@ -20,6 +20,18 @@ function resolveGuiUrl() {
   return HUB.href;
 }
 const GUI_URL = resolveGuiUrl();
+let _mobileBooted = false;
+if (!globalThis.TeharnessSocket && ((TOUCH && !matchMedia('(hover: hover)').matches) || innerWidth <= 768 || /[?&](mobile|mode)=/.test(location.search))) {
+  const mobile = await import('./mobile-tui.js');
+  _mobileBooted = await mobile.bootLocalMobile({
+    hubUrl: HUB.href,
+    guiUrl: GUI_URL,
+    requestedLead: REQUESTED_LEAD,
+    requestedView: options.get('view') || '',
+    sendKey: (k) => send(k),
+    onBeforeLeave: () => tell({ bye: true }),
+  });
+}
 if (switchGui) {
   switchGui.setAttribute('href', GUI_URL);
   const stop = (e) => e.stopPropagation();
@@ -1111,11 +1123,15 @@ function measure() {
   writing = (H - up - down) / 2 + up; baseline = Math.round(writing);
   THIN = dots(HAIR); MID = (H >> 1) - (THIN >> 1); CAP = Math.round(g.measureText('H').actualBoundingBoxAscent) || Math.round(0.7 * font * ratio); TEXT = baseline - Math.round(0.45 * CAP);
   const was = `${cols}x${rows}`;
+  const rootStyle = getComputedStyle(document.documentElement);
+  const topInset = Math.max(0, parseFloat(rootStyle.getPropertyValue('--te-pty-top')) || 0);
+  const bottomInset = Math.max(0, parseFloat(rootStyle.getPropertyValue('--te-pty-bottom')) || 0);
+  const availH = Math.max(120, height - topInset - bottomInset);
   cols = Math.max(40, Math.floor((width - 2 * EDGE) / cellW));
-  rows = Math.max(12, Math.floor((height - 2 * EDGE) / cellH));
+  rows = Math.max(12, Math.floor((availH - 2 * EDGE) / cellH));
   canvas.width = left(cols); canvas.height = top(rows);
   const [w, h] = [canvas.width / ratio, canvas.height / ratio], whole = (n) => Math.max(0, Math.floor(n * ratio)) / ratio;   // on whole dots, or every line would blur
-  Object.assign(canvas.style, { width: `${w}px`, height: `${h}px`, left: `${whole((width - w) / 2)}px`, top: `${whole((height - h) / 2)}px` });
+  Object.assign(canvas.style, { width: `${w}px`, height: `${h}px`, left: `${whole((width - w) / 2)}px`, top: `${whole(topInset + (availH - h) / 2)}px` });
   if (view) document.body.style.top = `${view.offsetTop}px`;   // a phone moves the page up when its keyboard opens
   screen.resize(cols, rows);
   looks.clear(); age++;
@@ -1210,7 +1226,7 @@ function restart() { ended = false; tries = 0; say('Starting TEHarness…'); con
 // Browsers allow some things only during a key press or a click. Those are tried now, and else at the next one.
 let later = null;
 const byHand = (action) => { later = action() ? null : action; };
-for (const name of ['keydown', 'pointerup']) addEventListener(name, () => { if (later) byHand(later); }, true);
+if (!_mobileBooted) for (const name of ['keydown', 'pointerup']) addEventListener(name, () => { if (later) byHand(later); }, true);
 
 async function copy(text) {
   try { await navigator.clipboard.writeText(text); } catch {   // not offered over plain http
@@ -1268,7 +1284,7 @@ function bytes(e) {
   return extended ? `\x1b[${key.toLowerCase().codePointAt(0)};${mods}u` : key === '/' ? '\x1f' : null;
 }
 const browsers = (e) => ['F5', 'F11', 'F12'].includes(e.key) || (e.ctrlKey && /^v$/i.test(e.key)) || (e.shiftKey && e.key === 'Insert') || (e.metaKey && !/^[-+=0]$/.test(e.key));
-addEventListener('keydown', (e) => {
+if (!_mobileBooted) addEventListener('keydown', (e) => {
   if (e.target === switchGui && (e.key === 'Enter' || e.key === ' ')) return;
   if (e.isComposing || e.keyCode === 229 || browsers(e)) return;
   if (ended) { e.preventDefault(); return restart(); }
@@ -1288,8 +1304,8 @@ addEventListener('keydown', (e) => {
 // Ctrl+W deletes a word in the TUI. In a browser tab it never gets that far: it closes the tab. So the browser asks first,
 // but only then; closing with the mouse and reloading just happen. (In a window of its own the page gets the key.)
 let ctrl = false;
-for (const name of ['keydown', 'keyup', 'blur']) addEventListener(name, (e) => { ctrl = Boolean(e.ctrlKey); }, true);
-addEventListener('beforeunload', (e) => { if (ctrl && !ended) { e.preventDefault(); e.returnValue = true; } });
+if (!_mobileBooted) { for (const name of ['keydown', 'keyup', 'blur']) addEventListener(name, (e) => { ctrl = Boolean(e.ctrlKey); }, true);
+addEventListener('beforeunload', (e) => { if (ctrl && !ended) { e.preventDefault(); e.returnValue = true; } }); }
 
 // Everything that is not a single key: input methods, dictation, touch keyboards. Those also change words afterwards, so
 // what differs is sent. The field is a key sink, not a mirror of the TUI draft: `typed` only tracks what sync() itself
@@ -1316,14 +1332,14 @@ keys.addEventListener('compositionstart', () => {
   if (!TOUCH) keys.classList.add('composing');
 });
 keys.addEventListener('compositionend', () => { keys.classList.remove('composing'); sync(); });
-addEventListener('paste', (e) => {
+if (!_mobileBooted) addEventListener('paste', (e) => {
   e.preventDefault();
   const text = e.clipboardData.getData('text/plain').replaceAll('\x1b', '');
   if (text) send(extended ? `\x1b[200~${text}\x1b[201~` : text.replace(/\r?\n/g, '\r'));
   rest();   // the paste went straight to the TUI; clear the sink so sync() never re-sends it
 });
-addEventListener('copy', (e) => { if (selection) { e.preventDefault(); e.clipboardData.setData('text/plain', selectedText()); } });
-for (const name of ['dragover', 'drop']) addEventListener(name, (e) => e.preventDefault());   // a dropped file must not replace the page
+if (!_mobileBooted) { addEventListener('copy', (e) => { if (selection) { e.preventDefault(); e.clipboardData.setData('text/plain', selectedText()); } });
+for (const name of ['dragover', 'drop']) addEventListener(name, (e) => e.preventDefault()); }
 
 // -- mouse and fingers -----------------------------------------------------------------------------------------------
 
@@ -1380,8 +1396,9 @@ function scroll(pixels, e) {
   turned -= steps * 3 * cellH;
   if (steps) send(report(e, steps > 0 ? 65 : 64).repeat(Math.abs(steps)));
 }
-addEventListener('pointerdown', (e) => {
+if (!_mobileBooted) addEventListener('pointerdown', (e) => {
   if (switchGui && switchGui.contains(e.target)) return;
+  if (e.target?.closest?.('#te-pty-topbar, #te-touch-bar')) return;
   if (ended) return restart();
   if (selection) select(null);
   if (e.pointerType === 'touch') {
@@ -1398,7 +1415,7 @@ addEventListener('pointerdown', (e) => {
   if (e.button === 0 && (!mouse || e.shiftKey)) from = cellAt(e);
   else if (mouse) { inField = overField(e); send(report(e, pressed = e.button)); }
 });
-addEventListener('pointermove', (e) => {
+if (!_mobileBooted) addEventListener('pointermove', (e) => {
   if (e.pointerType === 'touch' && finger && !finger.held) {
     if (!finger.moved && Math.abs(finger.y - e.clientY) < 10) return;
     clearTimeout(finger.timer);
@@ -1409,7 +1426,7 @@ addEventListener('pointermove', (e) => {
   if (pressed === null && !finger?.held) return;
   drag(e);
 });
-addEventListener('pointerup', (e) => {
+if (!_mobileBooted) addEventListener('pointerup', (e) => {
   if (finger) {
     clearTimeout(finger.timer);
     if (!finger.moved) send((finger.held ? '' : report(e, 0)) + report(e, 0, 'm'));
@@ -1419,16 +1436,16 @@ addEventListener('pointerup', (e) => {
   finger = from = pressed = null;
   inField = false;
 });
-addEventListener('pointercancel', () => { clearTimeout(finger?.timer); clearTimeout(pull); finger = from = pressed = null; inField = false; });
+if (!_mobileBooted) addEventListener('pointercancel', () => { clearTimeout(finger?.timer); clearTimeout(pull); finger = from = pressed = null; inField = false; });
 // A tap on a line with a text cursor, or on the message box at the bottom, opens the keyboard; any other tap closes it.
-addEventListener('click', (e) => {
+if (!_mobileBooted) addEventListener('click', (e) => {
   if (!tapped) return;
   tapped = false;
   const row = cellAt(e)[1];
   if (!TOUCH || row > rows - 3 || grid().slice(Math.max(0, row - 2), row + 1).some((line) => line.some((cell) => cell.ch === '▏'))) { rest(); keys.focus({ preventScroll: true }); } else keys.blur();
 });
-addEventListener('contextmenu', (e) => e.preventDefault());
-addEventListener('wheel', (e) => { if (e.ctrlKey) return; e.preventDefault(); scroll(e.deltaY * [1, cellH, rows * cellH][e.deltaMode], e); }, { passive: false });
+if (!_mobileBooted) { addEventListener('contextmenu', (e) => e.preventDefault());
+addEventListener('wheel', (e) => { if (e.ctrlKey) return; e.preventDefault(); scroll(e.deltaY * [1, cellH, rows * cellH][e.deltaMode], e); }, { passive: false }); }
 
 // -- start ----------------------------------------------------------------------------------------------------------
 
@@ -1438,14 +1455,16 @@ globalThis.teharnessField = () => {
   const { left: x, top: y } = canvas.getBoundingClientRect();
   return { start: box.start, caret: box.caret, text: field.letters.join(''), letters: field.letters.length, turn: field.turn / ratio, left: x + field.x0 / ratio, right: x + field.x1 / ratio, caretX: x + (field.x0 + field.xs[Math.max(0, box.caret)] - field.turn) / ratio, y: y + (field.r + 0.5) * cellH };
 };
-say('Starting TEHarness…');
-measure();
-connect();
-Promise.allSettled(['Mono', 'Sans'].map((name) => document.fonts.load(`${font}px "TE ${name}"`))).then(resize);
-if (!TOUCH) { keys.focus({ preventScroll: true }); addEventListener('focus', () => keys.focus({ preventScroll: true })); }
-addEventListener('resize', resize);
-globalThis.visualViewport?.addEventListener('resize', resize);
-addEventListener('pagehide', () => tell({ bye: true }));
-for (const name of ['online', 'pageshow', 'focus']) addEventListener(name, check);
-document.addEventListener('visibilitychange', check);
-setInterval(check, 5000);
+if (!_mobileBooted) {
+  say('Starting TEHarness…');
+  measure();
+  connect();
+  Promise.allSettled(['Mono', 'Sans'].map((name) => document.fonts.load(`${font}px "TE ${name}"`))).then(resize);
+  if (!TOUCH) { keys.focus({ preventScroll: true }); addEventListener('focus', () => keys.focus({ preventScroll: true })); }
+  addEventListener('resize', resize);
+  globalThis.visualViewport?.addEventListener('resize', resize);
+  addEventListener('pagehide', () => tell({ bye: true }));
+  for (const name of ['online', 'pageshow', 'focus']) addEventListener(name, check);
+  document.addEventListener('visibilitychange', check);
+  setInterval(check, 5000);
+}
