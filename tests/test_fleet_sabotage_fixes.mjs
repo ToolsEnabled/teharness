@@ -144,7 +144,7 @@ test('SAB-FLT-05: Linux/Windows system commands & host-bound prose NEVER spill c
     'Check cluster jobs via squeue -u dev and sacct -j 99123',
     'You ARE running directly on Hub-Linux right now; execute local bash and pinned ssh cluster commands directly and DO NOT emit any TEHarness reach lines',
     'You ARE running directly on Workstation-Lin right now and inspect local services',
-    'Verify files under /bigdata/datasets/train.csv and /var/log/app.log',
+    'Verify files under /data/datasets/train.csv and /var/log/app.log',
     'Run bash -c "uname -a" and check /opt/tools/bin/check',
   ];
   for (const objective of mustStayLinux) {

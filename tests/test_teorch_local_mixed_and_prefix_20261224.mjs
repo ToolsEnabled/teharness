@@ -407,7 +407,7 @@ test('5. Watermark history compaction, cross-turn reasoning_content, 503 no_open
       status: 200,
       body: {
         ok: true,
-        runtime: 'tesolo-glimmer',
+        runtime: 'local-gpu-engine',
         model: 'muse-glimmer-1.5-30b',
         active_seats: 2,
         max_seats: 12,
@@ -454,7 +454,7 @@ test('6. Hub E2E: TE Orch Local/Mixed APIs, signed loopback/tools-off/offload-ss
     if (req.url === '/health') {
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({
-        ok: true, runtime: 'tesolo-glimmer', model: 'local-test-30b',
+        ok: true, runtime: 'local-gpu-engine', model: 'local-test-30b',
         active_seats: 0, max_seats: 8, free_seats_est: 8,
         global_pages_free: 900, global_pages_total: 1000,
       }));

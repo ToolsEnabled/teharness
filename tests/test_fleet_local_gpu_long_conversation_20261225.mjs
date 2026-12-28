@@ -60,7 +60,7 @@ async function work(endpoint, text) {
 for (const [name, refuse] of [
   ['its own words under HTTP 502', { status: 502, body: { error: 'upstream_error: Backend HTTP 500: {"error": {"message": "prompt empty or exceeds max_ctx_per_slot"}}' } }],
   ['the llama.cpp words under HTTP 400', { status: 400, body: { error: { type: 'exceed_context_size_error', message: 'the request exceeds the available context size, try increasing it' } } }],
-  ['tesolo-glimmer-server context/pool overflow under HTTP 500', { status: 500, body: { error: { message: 'prompt empty or longer than context/pool', type: 'invalid_request_error' } } }],
+  ['local-gpu-server context/pool overflow under HTTP 500', { status: 500, body: { error: { message: 'prompt empty or longer than context/pool', type: 'invalid_request_error' } } }],
 ]) {
   test(`a worker whose conversation is too long clears old results and finishes: ${name}`, { timeout: 90_000 }, async (t) => {
     const server = await modelServer(t, { limit: 90_000, files: 12, refuse });
@@ -91,7 +91,7 @@ test('a reply cut off for lack of room is asked again with a shorter conversatio
   assert.equal(calls.length, 6);
 });
 
-test('isContextLengthExceededError matches tesolo-glimmer-server HTTP 500/502 context/pool overflows without matching generic 500s', () => {
+test('isContextLengthExceededError matches local-gpu-server HTTP 500/502 context/pool overflows without matching generic 500s', () => {
   assert.equal(isContextLengthExceededError(500, '{"error":{"message":"prompt empty or longer than context/pool","type":"invalid_request_error"}}'), true);
   assert.equal(isContextLengthExceededError(502, 'upstream_error: Backend HTTP 500: {"error":{"message":"prompt empty or exceeds max_ctx_per_slot"}}'), true);
   assert.equal(isContextLengthExceededError(500, 'Internal Server Error'), false);
