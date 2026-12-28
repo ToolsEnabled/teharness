@@ -148,7 +148,8 @@ import { createTuiWindows, PAGE_BUILD, sendPage } from './lib/tui-window.mjs';
 import { createOnlineWindows } from './lib/online-window.mjs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { gzipSync } from 'node:zlib';
+import { gzip, gzipSync } from 'node:zlib';
+const gzipAsync = (buf, opts) => new Promise((resolve, reject) => gzip(buf, opts, (err, out) => (err ? reject(err) : resolve(out))));
 import { fileURLToPath } from 'node:url';
 import { spawn as spawnChild } from 'node:child_process';
 import { selectionIsSuperseded } from '../web/state-stream.js';
@@ -2331,6 +2332,7 @@ function createOwnedServer(options, stateDir, owner) {
         text: `${gpuPlace(lead.modelInstance)} now runs ${lead.modelLabel}. Before it was ${before.name || before.model}. This lead goes on with it.` });
       store.appendEvent({ type: 'lead_gpu_model_changed', leadId: lead.id, from: before.model, to: lead.model });
     }
+    teloginsStore.invalidateSnapshotCache?.();
     saveState();
     broadcast('state');
   }
@@ -3036,6 +3038,7 @@ function createOwnedServer(options, stateDir, owner) {
     }
     state.savings.savedUsd = 0;
   }
+  const backfilledLeadCache = new WeakMap();
   function backfillLeadSnapshots(lead, customList) {
     ensureLeadModelFields(lead, customList, instanceProviders);
     if (typeof lead.tokensUsed !== 'number') lead.tokensUsed = 0;
@@ -3045,14 +3048,22 @@ function createOwnedServer(options, stateDir, owner) {
           name: lead.customProviderLabel || 'Custom Agent',
         }
       : (instanceProviders[lead.provider] || instanceProviders.antigravity);
-    for (const m of lead.messages || []) {
+    const msgs = lead.messages || [];
+    const workers = lead.workers || [];
+    const prev = backfilledLeadCache.get(lead);
+    const sameMeta = Boolean(prev && prev.provider === lead.provider && prev.modelLabel === (lead.modelLabel || lead.model) && prev.provName === provMeta.name);
+    const startMsg = (sameMeta && prev.msgsRef === msgs && msgs.length >= prev.msgCount) ? prev.msgCount : 0;
+    for (let i = startMsg; i < msgs.length; i += 1) {
+      const m = msgs[i];
       if (m && m.role === 'assistant') {
         if (!m.provider) m.provider = lead.provider;
         if (!m.providerLabel) m.providerLabel = provMeta.name;
         if (!m.modelLabel) m.modelLabel = m.model || lead.modelLabel || lead.model;
       }
     }
-    for (const w of lead.workers || []) {
+    const startW = (sameMeta && prev.workersRef === workers && workers.length >= prev.workerCount && prev.computerId === (lead.computerId || LOCAL_COMPUTER_ID)) ? prev.workerCount : 0;
+    for (let i = startW; i < workers.length; i += 1) {
+      const w = workers[i];
       if (!w.computerId) w.computerId = lead.computerId || LOCAL_COMPUTER_ID;
       if (!w.computerName) w.computerName = displayComputerName(w.computerId);
       if (!w.folder) w.folder = lead.workspace || '~/workspace/teharness';
@@ -3064,6 +3075,16 @@ function createOwnedServer(options, stateDir, owner) {
         ];
       }
     }
+    backfilledLeadCache.set(lead, {
+      provider: lead.provider,
+      modelLabel: lead.modelLabel || lead.model,
+      provName: provMeta.name,
+      computerId: lead.computerId || LOCAL_COMPUTER_ID,
+      msgsRef: msgs,
+      msgCount: msgs.length,
+      workersRef: workers,
+      workerCount: workers.length,
+    });
   }
   // The subscription a lead's conversation is on (kept while usable), or null.
   function leadAffinityAccountId(lead, computerId = lead?.computerId || LOCAL_COMPUTER_ID) {
@@ -3072,9 +3093,9 @@ function createOwnedServer(options, stateDir, owner) {
       && typeof s.accountId === 'string' && s.accountId ? s.accountId : null;
   }
 
-  function ensureLeadFields(lead) {
+  function ensureLeadFields(lead, preloadedCustomProviders = null) {
     if (!lead) return;
-    const entries = teloginsStore.getPublicCustomProviders();
+    const entries = Array.isArray(preloadedCustomProviders) ? preloadedCustomProviders : teloginsStore.getPublicCustomProviders();
     const onGpu = isGpuLead(lead, entries);
     if (onGpu) {
       const url = entries.find((row) => row.id === lead.customProviderId)?.baseUrl;
@@ -3306,6 +3327,23 @@ function createOwnedServer(options, stateDir, owner) {
     runningGpus,
   });
   const computeBridgeCache = { value: null, at: 0, inflight: null };
+  function warmComputeBridgeCache({ force = false } = {}) {
+    if (closing || computeBridgeCache.inflight) return computeBridgeCache.inflight;
+    const cfg = loadComputeServersConfig(stateDir);
+    const probeSrv = cfg.servers.find((s) => Boolean(resolveBridgeCommand(s, cfg))) || null;
+    if (!probeSrv) return null;
+    const now = Date.now();
+    if (!force && computeBridgeCache.at > 0 && (now - computeBridgeCache.at) < 15_000) return null;
+    computeBridgeCache.inflight = invokeComputeServerBridge(probeSrv, cfg, ['status'], {
+      timeoutMs: 12_000,
+      execImpl: options.computeServerExecImpl || null,
+    }).then((st) => {
+      computeBridgeCache.value = st;
+      computeBridgeCache.at = Date.now();
+      return st;
+    }).catch(() => computeBridgeCache.value).finally(() => { computeBridgeCache.inflight = null; });
+    return computeBridgeCache.inflight;
+  }
   const deletingLeads = new Set();
   const tesoloContextTracker = createTesoloContextTracker();
 
@@ -12040,8 +12078,9 @@ function createOwnedServer(options, stateDir, owner) {
         fallback: instanceProviders[key].quotaRemainingPct,
       });
     }
+    const customProvidersList = teloginsStore.getPublicCustomProviders();
     for (const lead of state.leads || []) {
-      ensureLeadFields(lead);
+      ensureLeadFields(lead, customProvidersList);
     }
     noteRemovedModels();
     if (state.offloadPolicy) {
@@ -14269,7 +14308,15 @@ function createOwnedServer(options, stateDir, owner) {
     }
     return Date.now() - localCpuMeasuredAt <= 2 * RESOURCE_CHECK_INTERVAL_MS ? localCpuPercent : null;
   }
-  const sampleLocal = options.readResources || (() => readLocalResources(undefined, undefined, currentCpuPercent()));
+  let cachedLocalResources = null;
+  let cachedLocalResourcesAt = 0;
+  const sampleLocal = options.readResources || (() => {
+    const nowMs = Date.now();
+    if (cachedLocalResources && (nowMs - cachedLocalResourcesAt) < 1000) return cachedLocalResources;
+    cachedLocalResources = readLocalResources(undefined, undefined, currentCpuPercent());
+    cachedLocalResourcesAt = nowMs;
+    return cachedLocalResources;
+  });
   let resourceTimer;
   let remoteProbeTimer;
   let resourceSweepRunning = false;
@@ -19039,6 +19086,30 @@ function createOwnedServer(options, stateDir, owner) {
   let lastLeadObjById = new Map();
   const MAX_RECENT_PATCHES = 16;
   const recentPatches = [];
+  let cachedBoardSrcRef = null;
+  let cachedBoardSrcLen = -1;
+  let cachedBoardSrcFirst = null;
+  let cachedBoardSrcLast = null;
+  let cachedVisibleBoardVal = null;
+  let cachedVisibleBoardJson = null;
+  function getMemoizedVisibleBoard(rawBoard) {
+    const arr = Array.isArray(rawBoard) ? rawBoard : [];
+    const len = arr.length;
+    const first = len > 0 ? arr[0] : null;
+    const last = len > 0 ? arr[len - 1] : null;
+    if (arr === cachedBoardSrcRef && len === cachedBoardSrcLen && first === cachedBoardSrcFirst && last === cachedBoardSrcLast && cachedVisibleBoardVal) {
+      return cachedVisibleBoardVal;
+    }
+    cachedBoardSrcRef = arr;
+    cachedBoardSrcLen = len;
+    cachedBoardSrcFirst = first;
+    cachedBoardSrcLast = last;
+    cachedVisibleBoardVal = visibleBoard(arr);
+    cachedVisibleBoardJson = null;
+    return cachedVisibleBoardVal;
+  }
+  let cachedTeloginsRef = null;
+  let cachedTeloginsJson = null;
   function serializeCleanSnapshot(rest) {
     const cur = {};
     const parts = [];
@@ -19048,6 +19119,28 @@ function createOwnedServer(options, stateDir, owner) {
     for (const k of Object.keys(rest)) {
       const val = rest[k];
       if (val === undefined) continue;
+      if (k === 'board' && val === cachedVisibleBoardVal && cachedVisibleBoardJson !== null) {
+        const s = cachedVisibleBoardJson;
+        if (lastStateObj && Object.prototype.hasOwnProperty.call(lastStateObj, 'board') && lastSectionJson.get('board') === s) {
+          cur.board = lastStateObj.board;
+        } else {
+          cur.board = JSON.parse(s);
+        }
+        nextSectionJson.set('board', s);
+        parts.push(`"board":${s}`);
+        continue;
+      }
+      if (k === 'telogins' && val === cachedTeloginsRef && cachedTeloginsJson !== null) {
+        const s = cachedTeloginsJson;
+        if (lastStateObj && Object.prototype.hasOwnProperty.call(lastStateObj, 'telogins') && lastSectionJson.get('telogins') === s) {
+          cur.telogins = lastStateObj.telogins;
+        } else {
+          cur.telogins = JSON.parse(s);
+        }
+        nextSectionJson.set('telogins', s);
+        parts.push(`"telogins":${s}`);
+        continue;
+      }
       if (k === 'leads' && Array.isArray(val)) {
         const leadParts = [];
         const leadObjs = [];
@@ -19082,6 +19175,11 @@ function createOwnedServer(options, stateDir, owner) {
       const rawSec = JSON.stringify(val);
       if (rawSec === undefined) continue;
       const s = scrubWorkerRunTokens(rawSec);
+      if (k === 'board' && val === cachedVisibleBoardVal) cachedVisibleBoardJson = s;
+      if (k === 'telogins' && val && typeof val === 'object') {
+        cachedTeloginsRef = val;
+        cachedTeloginsJson = s;
+      }
       if (lastStateObj && Object.prototype.hasOwnProperty.call(lastStateObj, k) && lastSectionJson.get(k) === s) {
         cur[k] = lastStateObj[k];
       } else {
@@ -19535,7 +19633,7 @@ function createOwnedServer(options, stateDir, owner) {
         reserveSlots: offloadLocalGpuSnap.reserveSlots,
         localGpu: offloadLocalGpuSnap,
       },
-      board: visibleBoard(state.board),
+      board: getMemoizedVisibleBoard(state.board),
       pendingApprovals: approvalBroker.list(),
       onlineWindows: onlineWindows.status().windows,
       onlineAsking: onlineWindows.waiting(),
@@ -19572,7 +19670,7 @@ function createOwnedServer(options, stateDir, owner) {
               peersRevision: 0,
             },
       },
-      passkeySharing: passkeySharingManager.getPublicState(),
+      passkeySharing: passkeySharingManager.getPublicState(computers),
       fleet: fleetHubBridge.getQuickSummary(),
       computers,
       launchStatus: { ...resources.capacity(), waits: launchWaits, slots: resources.slots(), computers: launchComputers(computers, launchWaits) },
@@ -29668,7 +29766,7 @@ function createOwnedServer(options, stateDir, owner) {
         const rawBuf = Buffer.from(`${body.slice(0, -1)}${tail}`, 'utf8');
         if (res._teAcceptsGzip && rawBuf.length >= JSON_GZIP_MIN_BYTES) {
           try {
-            const gz = gzipSync(rawBuf, { level: 1 });
+            const gz = await gzipAsync(rawBuf, { level: 1 });
             if (gz.length < rawBuf.length) {
               if (gzipKey) {
                 lastStateGzipKey = gzipKey;
@@ -36745,17 +36843,10 @@ function createOwnedServer(options, stateDir, owner) {
         const probeSrv = cfg.servers.find((s) => Boolean(resolveBridgeCommand(s, cfg))) || null;
         if (!isQuick && probeSrv) {
           const now = Date.now();
-          const useSwr = !process.env.NODE_TEST_CONTEXT && !isRefresh && computeBridgeCache.at > 0 && (now - computeBridgeCache.at) < 60_000;
-          if (useSwr) {
+          if (!process.env.NODE_TEST_CONTEXT && !isRefresh) {
             bridgeStatus = computeBridgeCache.value;
-            if ((now - computeBridgeCache.at) >= 15_000 && !computeBridgeCache.inflight) {
-              computeBridgeCache.inflight = invokeComputeServerBridge(probeSrv, cfg, ['status'], {
-                timeoutMs: 12_000,
-                execImpl: options.computeServerExecImpl || null,
-              }).then((st) => {
-                computeBridgeCache.value = st;
-                computeBridgeCache.at = Date.now();
-              }).catch(() => {}).finally(() => { computeBridgeCache.inflight = null; });
+            if (computeBridgeCache.at === 0 || (now - computeBridgeCache.at) >= 15_000) {
+              void warmComputeBridgeCache();
             }
           } else {
             bridgeStatus = await invokeComputeServerBridge(probeSrv, cfg, ['status'], {
@@ -36772,8 +36863,9 @@ function createOwnedServer(options, stateDir, owner) {
         if (!isQuick) {
           const instRunner = loadInstanceRunnerConfig(stateDir);
           if (instRunner.configured) {
-            const cachedStat = !isRefresh && !process.env.NODE_TEST_CONTEXT ? instanceRoutes.cachedRunnerStatus : null;
-            const rStat = cachedStat || await invokeInstanceRunner(stateDir, ['status'], { timeoutMs: 12_000 }).catch(() => null);
+            const rStat = (!isRefresh && !process.env.NODE_TEST_CONTEXT)
+              ? instanceRoutes.cachedRunnerStatus
+              : await invokeInstanceRunner(stateDir, ['status'], { timeoutMs: 12_000 }).catch(() => null);
             if (rStat) activeSlots = normalizeRunnerSlots(rStat, instRunner).slots;
           }
         }
@@ -37442,7 +37534,13 @@ function createOwnedServer(options, stateDir, owner) {
             // The vendors' programs are asked for their models once the hub answers, never before.
             if (ownsRuntime && (options.modelLists || !process.env.NODE_TEST_CONTEXT)) modelLists.start(options.modelLists?.timing);
             if (ownsRuntime && state.execMode === 'live-cli' && !process.env.NODE_TEST_CONTEXT && typeof instanceRoutes.warmCache === 'function') {
-              const warmTimer = setTimeout(() => { if (!closing) instanceRoutes.warmCache(); }, 1500);
+              const warmTimer = setTimeout(() => {
+                if (!closing) {
+                  instanceRoutes.warmCache();
+                  void warmComputeBridgeCache();
+                  tesoloDock?.warmCache?.();
+                }
+              }, 1500);
               warmTimer.unref?.();
             }
             if (ownsRuntime && state.execMode === 'live-cli' && !process.env.NODE_TEST_CONTEXT

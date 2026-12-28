@@ -2,7 +2,9 @@
 // not share launch cancellation, cloud account snapshots or pricing.
 import { createHash } from 'node:crypto';
 import { extendedToolMode, instanceToolMode, validToolMode } from './instance-tools.mjs';
-import { readFileSync as readMeasuredFile, writeFileSync as writeMeasuredFile, renameSync as renameMeasuredFile } from 'node:fs';
+import { readFileSync as readMeasuredFile, writeFileSync as writeMeasuredFile, renameSync as renameMeasuredFile, statSync as statMeasuredFile } from 'node:fs';
+import { gzipSync as gzipPoolSync } from 'node:zlib';
+import { scrubWorkerRunTokens } from './safety-guard.mjs';
 import { join as joinMeasuredPath } from 'node:path';
 import { recordMeasuredRates } from './model-instances.mjs';
 import { launchCheckKey, launchCheckFor, setLaunchChecks, preflightItem, withLaunchCheck, INSTANCE_MANAGER_PRESETS as LAUNCH_CHECK_PRESETS, QUICK_PRESETS as LAUNCH_CHECK_CARDS } from './model-instances.mjs';
@@ -221,6 +223,35 @@ export function createInstanceRoutes({
     };
   }
 
+  const VOLATILE_INSTANCE_KEYS = new Set([
+    'tokPerSec', 'aggregateTokPerSec', 'measuredAt', 'checkedAt', 'checked_at',
+    'sampledAt', 'updated_at', 'timestamp', 'latencyMs', 'uptimeSec', 'lastProbeAt',
+    'last_probe_at', 'elapsedSec', 'idleSec', 'tps',
+  ]);
+  function stableInstanceSig(val) {
+    return JSON.stringify(val, (k, v) => (VOLATILE_INSTANCE_KEYS.has(k) ? undefined : v));
+  }
+
+  let catalogBundleCache = null;
+  function getCachedCatalogBundle(runnerStatus) {
+    let cfgMtime = 0;
+    if (stateDir) {
+      try { cfgMtime = statMeasuredFile(joinMeasuredPath(stateDir, 'instance-runner.json')).mtimeMs; } catch { cfgMtime = 0; }
+    }
+    const detectedGpu = typeof runnerStatus?.desktop?.gpu?.name === 'string'
+      ? runnerStatus.desktop.gpu.name.trim()
+      : (typeof runnerStatus?.desktop?.gpu_name === 'string' ? runnerStatus.desktop.gpu_name.trim() : '');
+    const key = `${cfgMtime}|${detectedGpu}|${presetChecksAt}`;
+    if (catalogBundleCache && catalogBundleCache.key === key) return catalogBundleCache;
+    const catalog = resolveInstanceCatalog(stateDir, runnerStatus);
+    const checkedLists = checkedPresetLists(catalog);
+    const launchChecks = publicLaunchChecks();
+    catalogBundleCache = { key, catalog, checkedLists, launchChecks };
+    return catalogBundleCache;
+  }
+
+  let poolQuickCache = null;
+
   // Stale-while-revalidate (SWR) coordinator for live instance/GPU/rental/HPCC probes.
   // Instant cached reads (< 15 ms) trigger deduplicated parallel background refreshes and push
   // `event: instances` + incremented `state.instancesRev` over SSE as soon as fresh data lands.
@@ -285,7 +316,7 @@ export function createInstanceRoutes({
             if (status.colab_auth && status.colab_pricing?.source !== 'colab_ccu') {
               status.colab_pricing = pricingFromActiveAccount(status, sampledAt);
             }
-            const nextKey = JSON.stringify(status);
+            const nextKey = stableInstanceSig(status);
             const changed = !runnerCache.at || nextKey !== runnerCache.key;
             runnerCache.value = status;
             runnerCache.key = nextKey;
@@ -329,7 +360,7 @@ export function createInstanceRoutes({
       })
         .then(async (raw) => {
           const enriched = await enrichManagedReadings(raw, { waitMs: 900 });
-          const nextKey = JSON.stringify(enriched);
+          const nextKey = stableInstanceSig(enriched);
           const changed = (managedCache.at > 0 && (nextKey !== managedCache.key || Boolean(managedCache.error))) || (managedCache.at === 0 && enriched.length > 0);
           managedCache.raw = raw;
           managedCache.value = enriched;
@@ -388,8 +419,8 @@ export function createInstanceRoutes({
     gpuProbeInflight = runningGpus.ask(poolSpec, { waitMs: 1200, maxAgeMs: 3000 })
       .then((asked) => {
         const sig = JSON.stringify({
-          d: [asked?.desktop?.active, asked?.desktop?.healthy, asked?.desktop?.model, asked?.desktop?.busySlots, Math.round(asked?.desktop?.aggregateTokPerSec || 0)],
-          s: Object.values(asked?.slots || {}).map((x) => [x?.slot, x?.active, x?.model, x?.busySlots, Math.round(x?.aggregateTokPerSec || 0)]),
+          d: [asked?.desktop?.active, asked?.desktop?.healthy, asked?.desktop?.model, asked?.desktop?.busySlots, asked?.desktop?.presetId || null],
+          s: Object.values(asked?.slots || {}).map((x) => [x?.slot, x?.active, x?.model, x?.busySlots, x?.presetId || null]),
         });
         if (sig !== lastGpuProbeSig) {
           lastGpuProbeSig = sig;
@@ -527,9 +558,12 @@ export function createInstanceRoutes({
       try {
         const out = await invokeInstanceRunner(stateDir, ['account-status'], { timeoutMs: 35_000 });
         if (out?.ok) {
+          const prevKey = stableInstanceSig(latestAccountStatus);
+          const nextKey = stableInstanceSig(out);
           latestAccountStatus = out;
           latestAccountStatusAt = Date.now();
           updateLatestCloudAccount(out, { broadcastChange: true });
+          if (nextKey !== prevKey) bumpInstancesRev('accounts');
         }
         return out;
       } finally {
@@ -1207,7 +1241,7 @@ export function createInstanceRoutes({
                 }
                 if (status) {
                   runnerCache.value = status;
-                  runnerCache.key = JSON.stringify(status);
+                  runnerCache.key = stableInstanceSig(status);
                   runnerCache.at = Date.now();
                   updateLatestCloudAccount(status, { broadcastChange: true });
                 }
@@ -1215,11 +1249,11 @@ export function createInstanceRoutes({
               })
           : Promise.resolve(null);
         const rentalsTask = includeRentals
-          ? listManagedInstances(getState().leads, { includeEndpointUrl: true, onReconciled: () => { saveState(); } })
+          ? listManagedInstances(getState().leads, { includeEndpointUrl: true })
               .then((raw) => enrichManagedReadings(raw, { waitMs: 1200 }))
               .then((list) => {
                 managedCache.value = list;
-                managedCache.key = JSON.stringify(list);
+                managedCache.key = stableInstanceSig(list);
                 managedCache.error = '';
                 managedCache.at = Date.now();
                 return { instances: list, error: '' };
@@ -1256,16 +1290,64 @@ export function createInstanceRoutes({
           desktopEndpointUrl: runner.desktopBaseUrl,
         }));
       }
-      const catalog = resolveInstanceCatalog(stateDir, runnerStatus);
+      await ensurePresetChecks([], { waitMs: (isQuick || !process.env.NODE_TEST_CONTEXT) ? 0 : 20_000 });
+      const { key: catalogKey, catalog, checkedLists, launchChecks } = getCachedCatalogBundle(runnerStatus);
       const resolvedInst = normalizeInstanceState(getState().modelInstance, catalog);
-      await ensurePresetChecks([resolvedInst], { waitMs: (isQuick || !process.env.NODE_TEST_CONTEXT) ? 0 : 20_000 });
-      const checkedLists = checkedPresetLists(catalog);
       if (instancePricingFresh(pool.pricing)) latestLivePricing = pool.pricing;
       const activePricing = instancePricingFresh(pool.pricing) ? pool.pricing
         : (instancePricingFresh(latestLivePricing) && (!runnerStatus || runnerStatus?.colab_auth?.profile === latestLivePricing.activeAccount)
             ? latestLivePricing : extractLivePricing({ targets: {} }));
       const pricingWithMeasured = withMeasured(activePricing);
       const launchProg = publicLaunchProgress(runnerStatus);
+      const digest = buildPoolDigest({
+        desktop: pool.desktop,
+        slots: pool.slots,
+        activeRentals,
+        pendingRentals,
+        pricing: pricingWithMeasured,
+        launchProgress: launchProg,
+      });
+      const hpccSlots = buildHpccSlots(activeRentals, pendingRentals, {
+        leads: getState().leads,
+        stateDir,
+        forceProbe: isRefresh,
+        onHpccUpdated: () => bumpInstancesRev('hpcc'),
+      });
+      const refreshingNow = isInstancesRefreshing();
+      const poolRespCacheKey = (isQuick && !isRefresh && !res?._teharnessWarning)
+        ? JSON.stringify([
+            instancesRev,
+            isSlim ? 1 : 0,
+            isCompact ? 1 : 0,
+            includeRentals ? 1 : 0,
+            catalogKey,
+            digest,
+            refreshingNow ? 1 : 0,
+            rentalsError || '',
+            latestRentalOffers?.checkedAt || null,
+            resolvedInst,
+            leadInstance || null,
+            hpccSlots,
+            pool.desktop?.boundLeads?.length || 0,
+            latestCloudAccount?.email || null,
+            latestCloudAccountsList?.length || 0,
+          ])
+        : '';
+      if (poolRespCacheKey && poolQuickCache && poolQuickCache.key === poolRespCacheKey) {
+        const useGz = Boolean(res._teAcceptsGzip && poolQuickCache.gzBuf);
+        const outBuf = useGz ? poolQuickCache.gzBuf : poolQuickCache.rawBuf;
+        const headers = {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': String(outBuf.length),
+          'cache-control': 'no-store',
+        };
+        if (useGz) {
+          headers['content-encoding'] = 'gzip';
+          headers.vary = 'Accept-Encoding';
+        }
+        res.writeHead(200, headers);
+        return res.end(outBuf);
+      }
 
       const desktopTargetSpec = catalog.targetsById?.desktop || TARGET_BY_ID.desktop;
       const yourGpus = {
@@ -1297,12 +1379,7 @@ export function createInstanceRoutes({
         offersCheckedAt: latestRentalOffers?.checkedAt || null,
         active: activeRentals,
         pending: pendingRentals,
-        hpccSlots: buildHpccSlots(activeRentals, pendingRentals, {
-          leads: getState().leads,
-          stateDir,
-          forceProbe: isRefresh,
-          onHpccUpdated: () => bumpInstancesRev('hpcc'),
-        }),
+        hpccSlots,
         ...(rentalsError ? { error: rentalsError } : {}),
       };
       const choices = {
@@ -1314,23 +1391,14 @@ export function createInstanceRoutes({
         idle: IDLE_CHOICES,
         slots: COLAB_SLOTS,
       };
-      const launchChecks = publicLaunchChecks();
-      const digest = buildPoolDigest({
-        desktop: pool.desktop,
-        slots: pool.slots,
-        activeRentals,
-        pendingRentals,
-        pricing: pricingWithMeasured,
-        launchProgress: launchProg,
-      });
 
-      return sendJson(res, 200, {
+      const payload = {
         ok: true,
         customCatalogApplied: catalog.customCatalogApplied,
         digest,
         instancesRev,
         refreshedAt: instancesUpdatedAt,
-        refreshing: isInstancesRefreshing(),
+        refreshing: refreshingNow,
         yourGpus,
         rentals: rentalsSummary,
         catalog: {
@@ -1383,7 +1451,32 @@ export function createInstanceRoutes({
           accountLabel: runner.accountLabel || null,
           status: runnerStatus,
         },
-      });
+      };
+      if (poolRespCacheKey) {
+        const rawBuf = Buffer.from(scrubWorkerRunTokens(JSON.stringify(payload)), 'utf8');
+        let gzBuf = null;
+        if (rawBuf.length >= 2048) {
+          try {
+            const gz = gzipPoolSync(rawBuf, { level: 1 });
+            if (gz.length < rawBuf.length) gzBuf = gz;
+          } catch {}
+        }
+        poolQuickCache = { key: poolRespCacheKey, rawBuf, gzBuf };
+        const useGz = Boolean(res._teAcceptsGzip && gzBuf);
+        const outBuf = useGz ? gzBuf : rawBuf;
+        const headers = {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': String(outBuf.length),
+          'cache-control': 'no-store',
+        };
+        if (useGz) {
+          headers['content-encoding'] = 'gzip';
+          headers.vary = 'Accept-Encoding';
+        }
+        res.writeHead(200, headers);
+        return res.end(outBuf);
+      }
+      return sendJson(res, 200, payload);
     }
 
     if (req.method === 'GET' && pathname === '/api/instances/pricing') {
@@ -1453,11 +1546,23 @@ export function createInstanceRoutes({
       }
       const fresh = url.searchParams.get('fresh') === '1' || url.searchParams.get('refresh') === '1';
       const age = Date.now() - latestAccountStatusAt;
-      if (!fresh && latestAccountStatus && age < ACCOUNT_STATUS_MAX_AGE_MS) {
-        if (age >= ACCOUNT_STATUS_FRESH_MS) void refreshAccountStatus();
+      if (!fresh && latestAccountStatus && (age < ACCOUNT_STATUS_MAX_AGE_MS || !process.env.NODE_TEST_CONTEXT)) {
+        if (age >= ACCOUNT_STATUS_FRESH_MS) void refreshAccountStatus().catch(() => {});
         return sendJson(res, 200, {
           configured: true, ...latestAccountStatus,
           cached: true, cachedAgeSeconds: Math.round(age / 1000), refreshing: Boolean(accountStatusInflight),
+        });
+      }
+      if (!fresh && !process.env.NODE_TEST_CONTEXT) {
+        void refreshAccountStatus().catch(() => {});
+        return sendJson(res, 200, {
+          ok: true,
+          configured: true,
+          mode: latestCloudAccount?.mode || null,
+          effective_profile: latestCloudAccount?.profile || null,
+          accounts: Array.isArray(latestCloudAccountsList) ? latestCloudAccountsList : [],
+          cached: true,
+          refreshing: true,
         });
       }
       const out = await refreshAccountStatus();

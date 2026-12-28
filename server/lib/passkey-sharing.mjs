@@ -1964,10 +1964,50 @@ export function createPasskeySharingManager({
     maybeNotifyChange();
   }
 
-  function getPublicState() {
-    const computers = getComputers() || [];
+  const extRelayCache = { atMs: 0, dir: '', dirMtimeMs: -1, filePath: null, fileMtimeMs: -1, value: null };
+  function getCachedExternalLocalFidoRelay() {
+    if (env?.TEHARNESS_IGNORE_EXTERNAL_RELAY === '1') return null;
+    const dir = resolveRuntimeDir(env);
+    const nowMs = Date.now();
+    let dirMtimeMs = -1;
+    try {
+      dirMtimeMs = fs.statSync(dir).mtimeMs;
+    } catch {
+      extRelayCache.atMs = nowMs;
+      extRelayCache.dir = dir;
+      extRelayCache.dirMtimeMs = -1;
+      extRelayCache.filePath = null;
+      extRelayCache.fileMtimeMs = -1;
+      extRelayCache.value = null;
+      return null;
+    }
+    if (extRelayCache.dir === dir && extRelayCache.dirMtimeMs === dirMtimeMs && (nowMs - extRelayCache.atMs) < 1000) {
+      if (!extRelayCache.filePath) return null;
+      try {
+        const st = fs.lstatSync(extRelayCache.filePath);
+        if (st.isFile() && !st.isSymbolicLink() && st.mtimeMs === extRelayCache.fileMtimeMs && (nowMs - st.mtimeMs) <= 30_000) {
+          return extRelayCache.value;
+        }
+      } catch { /* fall through to rescan */ }
+    }
+    const detected = detectExternalLocalFidoRelay(env);
+    let fileMtimeMs = -1;
+    if (detected?.file) {
+      try { fileMtimeMs = fs.lstatSync(detected.file).mtimeMs; } catch { fileMtimeMs = -1; }
+    }
+    extRelayCache.atMs = nowMs;
+    extRelayCache.dir = dir;
+    extRelayCache.dirMtimeMs = dirMtimeMs;
+    extRelayCache.filePath = detected?.file || null;
+    extRelayCache.fileMtimeMs = fileMtimeMs;
+    extRelayCache.value = detected;
+    return detected;
+  }
+
+  function getPublicState(computersOverride = null) {
+    const computers = Array.isArray(computersOverride) ? computersOverride : (getComputers() || []);
     const extAllowed = isExternalRelayAllowed();
-    const extLocal = extAllowed ? detectExternalLocalFidoRelay(env) : null;
+    const extLocal = extAllowed ? getCachedExternalLocalFidoRelay() : null;
     const implicitExternal = !hasSavedConfig && Boolean(extLocal);
     const effectiveEnabled = config.enabled || implicitExternal;
     const activeSource = effectiveEnabled ? resolveActiveSourceSync(computers, lastKnownConnectPeers) : null;

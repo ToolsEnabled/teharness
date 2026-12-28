@@ -18,7 +18,7 @@
  *     `{ ok: true, leadId, leadName, handoffLease: true }` and writes
  *     `active-windows/<sid>.docked.json` so standalone TESolo exits without tearing down the GPU.
  */
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -178,10 +178,55 @@ function writePrivateFileAtomic(targetPath, content) {
   return targetPath;
 }
 
-export function readActionsSqliteMetadata(dbPath) {
-  if (!dbPath || !fs.existsSync(dbPath)) {
-    return { saved_chats: {}, chats: {} };
+const actionsSqliteCache = new Map();
+function actionsSqliteFileSig(dbPath) {
+  try {
+    const st = fs.statSync(dbPath);
+    let wal = '';
+    try {
+      const wst = fs.statSync(`${dbPath}-wal`);
+      wal = `|${wst.mtimeMs}:${wst.size}`;
+    } catch {}
+    return `${st.mtimeMs}:${st.size}${wal}`;
+  } catch {
+    return null;
   }
+}
+
+export function warmActionsSqliteMetadata(dbPath) {
+  if (!dbPath) return Promise.resolve(null);
+  const sig = actionsSqliteFileSig(dbPath);
+  if (!sig) return Promise.resolve(null);
+  const hit = actionsSqliteCache.get(dbPath);
+  if (hit && hit.sig === sig) return Promise.resolve(hit.value);
+  return new Promise((resolve) => {
+    execFile('python3', ['-I', '-c', PYTHON_SQLITE_HELPER, 'read', dbPath, '{}'], {
+      encoding: 'utf8',
+      timeout: 8_000,
+      windowsHide: true,
+    }, (err, stdout) => {
+      if (err || !stdout) return resolve(null);
+      try {
+        const parsed = JSON.parse(String(stdout).trim());
+        const value = {
+          saved_chats: parsed?.saved_chats && typeof parsed.saved_chats === 'object' ? parsed.saved_chats : {},
+          chats: parsed?.chats && typeof parsed.chats === 'object' ? parsed.chats : {},
+        };
+        actionsSqliteCache.set(dbPath, { sig, value });
+        return resolve(value);
+      } catch {
+        return resolve(null);
+      }
+    });
+  });
+}
+
+export function readActionsSqliteMetadata(dbPath) {
+  if (!dbPath) return { saved_chats: {}, chats: {} };
+  const sig = actionsSqliteFileSig(dbPath);
+  if (!sig) return { saved_chats: {}, chats: {} };
+  const hit = actionsSqliteCache.get(dbPath);
+  if (hit && hit.sig === sig) return hit.value;
   try {
     const res = spawnSync('python3', ['-I', '-c', PYTHON_SQLITE_HELPER, 'read', dbPath, '{}'], {
       encoding: 'utf8',
@@ -190,10 +235,12 @@ export function readActionsSqliteMetadata(dbPath) {
     });
     if (res.status !== 0 || !res.stdout) return { saved_chats: {}, chats: {} };
     const parsed = JSON.parse(res.stdout.trim());
-    return {
+    const value = {
       saved_chats: parsed?.saved_chats && typeof parsed.saved_chats === 'object' ? parsed.saved_chats : {},
       chats: parsed?.chats && typeof parsed.chats === 'object' ? parsed.chats : {},
     };
+    actionsSqliteCache.set(dbPath, { sig, value });
+    return value;
   } catch {
     return { saved_chats: {}, chats: {} };
   }
@@ -1157,13 +1204,39 @@ export function createTesoloDockRoutes({
     return lead;
   }
 
-  async function handleGetSessions(res) {
+  let sessionsRespCache = { key: '', at: 0, sessions: null };
+  function invalidateSessionsCache() {
+    sessionsRespCache = { key: '', at: 0, sessions: null };
+  }
+  function warmCache() {
+    if (process.env.NODE_TEST_CONTEXT) return;
+    const { tesoloStateDir } = getDirs();
+    void warmActionsSqliteMetadata(path.join(tesoloStateDir, 'actions.sqlite3'));
+  }
+
+  async function handleGetSessions(res, urlObj = null) {
     const { tesoloStateDir, hermesHome } = getDirs();
+    const isRefresh = urlObj?.searchParams?.get('refresh') === '1';
+    const linkedLeads = getState().leads || [];
+    const linkedSig = linkedLeads.filter((l) => l?.tesoloLink?.sid && !l.archived).map((l) => `${l.id}:${l.tesoloLink.sid}`).join('|');
+    const cacheKey = `${tesoloStateDir}|${hermesHome}|${linkedSig}`;
+    if (!process.env.NODE_TEST_CONTEXT && !isRefresh && sessionsRespCache.sessions && sessionsRespCache.key === cacheKey && (Date.now() - sessionsRespCache.at) < 15_000) {
+      return sendJson(res, 200, {
+        ok: true,
+        sessions: sessionsRespCache.sessions,
+        tesoloStateDir,
+        cached: true,
+      });
+    }
+    if (!process.env.NODE_TEST_CONTEXT) {
+      await warmActionsSqliteMetadata(path.join(tesoloStateDir, 'actions.sqlite3'));
+    }
     const sessions = listTesoloSessionsOnDisk({
       tesoloStateDir,
       hermesHome,
-      linkedLeads: getState().leads,
+      linkedLeads,
     });
+    sessionsRespCache = { key: cacheKey, at: Date.now(), sessions };
     return sendJson(res, 200, {
       ok: true,
       sessions,
@@ -1692,18 +1765,21 @@ export function createTesoloDockRoutes({
   async function handle(req, res, urlObj) {
     const p = urlObj.pathname;
     if (req.method === 'GET' && p === '/api/tesolo/sessions') {
-      await handleGetSessions(res);
+      await handleGetSessions(res, urlObj);
       return true;
     }
     if (req.method === 'POST' && p === '/api/tesolo/join') {
+      invalidateSessionsCache();
       await handleJoin(req, res);
       return true;
     }
     if (req.method === 'POST' && p === '/api/tesolo/detach') {
+      invalidateSessionsCache();
       await handleDetach(req, res);
       return true;
     }
     if (req.method === 'POST' && p === '/api/tesolo/dock') {
+      invalidateSessionsCache();
       await handleDock(req, res);
       return true;
     }
@@ -1713,5 +1789,6 @@ export function createTesoloDockRoutes({
   return {
     handle,
     handlePopoutLead,
+    warmCache,
   };
 }

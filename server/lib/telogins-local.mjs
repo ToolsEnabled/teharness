@@ -1046,6 +1046,18 @@ export function createLocalTeloginsStore({
   }
 
   let driverProbes = {};
+  let storeRev = 1;
+  let lastDiskCheckMs = 0;
+  let refreshDepth = 0;
+  const modelListAccountsCache = new Map();
+  const strongModelCache = new Map();
+  let publicSnapshotCache = null;
+  function bumpStoreRev() {
+    storeRev += 1;
+    modelListAccountsCache.clear();
+    strongModelCache.clear();
+    publicSnapshotCache = null;
+  }
 
   function sanitizeCustomProvider(cp) {
     const cliCheck = cp.kind === 'custom-cli' && cp.command
@@ -1078,6 +1090,7 @@ export function createLocalTeloginsStore({
   let nameCustomProviders = (entries) => entries;
   function setCustomProviderNames(name) {
     nameCustomProviders = name;
+    bumpStoreRev();
   }
 
   function getPublicCustomProviders() {
@@ -1098,10 +1111,15 @@ export function createLocalTeloginsStore({
   function setDriverProbes(probes) {
     if (!probes || typeof probes !== 'object') return;
     driverProbes = { ...driverProbes, ...probes };
+    bumpStoreRev();
   }
 
   function getDriverProbes() {
     return structuredClone(driverProbes);
+  }
+
+  function invalidateSnapshotCache() {
+    publicSnapshotCache = null;
   }
 
   function save({ fast = false } = {}) {
@@ -1109,18 +1127,24 @@ export function createLocalTeloginsStore({
     if (fast) replacePrivateFileFast(filePath, serialized, accessPath);
     else replacePrivateFile(filePath, serialized, accessPath);
     loadedSignature = settingsFileSignature();
+    lastDiskCheckMs = Date.now();
+    bumpStoreRev();
   }
 
   // Reread the settings file when another process changed it since this copy was loaded or saved. A file that
   // cannot be read now is treated like one that could not be read at startup: changes are refused until it is
   // readable again, and it is never overwritten.
-  function refreshFromDisk() {
+  function refreshFromDisk({ force = false } = {}) {
+    const nowMs = Date.now();
+    if (!force && !process.env.NODE_TEST_CONTEXT && (nowMs - lastDiskCheckMs) < 250) return;
+    lastDiskCheckMs = nowMs;
     const signature = settingsFileSignature();
     if (!signature || signature === loadedSignature) return;
     loadedSignature = signature;
     try {
       store = loadSettings();
       unreadableSettings = false;
+      bumpStoreRev();
     } catch (error) {
       if (error.code !== 'ENOENT') unreadableSettings = true;
     }
@@ -1128,6 +1152,7 @@ export function createLocalTeloginsStore({
 
   function transaction(edit, { fast = false } = {}) {
     if (readOnly) return { ok: false, status: 403, error: 'read_only_store', message: 'This diagnostic account store is read-only.' };
+    refreshFromDisk({ force: true });
     if (unreadableSettings) {
       try {
         store = loadSettings();
@@ -1255,21 +1280,37 @@ export function createLocalTeloginsStore({
 
   /** The accounts whose programs may be asked for their models, in the user's order. */
   function modelListAccounts(vendor) {
-    return store.accounts
+    const key = `${vendor}|${storeRev}`;
+    const hit = modelListAccountsCache.get(key);
+    if (hit) return hit;
+    const result = store.accounts
       .filter((account) => account.provider === vendor && account.authKind === 'local-cli' && (account.computerId || 'local') === 'local')
       .map((account) => ({ id: account.id, profileDir: launchAccount(account).profileDir, enabled: account.enabled && !account.needsSignIn }));
+    if (modelListAccountsCache.size > 32) modelListAccountsCache.clear();
+    modelListAccountsCache.set(key, result);
+    return result;
   }
 
   /** The strongest model that a vendor offers now, of one account or of all, as its program is given it. */
   function strongModel(provider, account = null) {
     const vendor = provider === 'gemini' ? 'antigravity' : provider;
     const lists = getModelLists();
+    const listRev = typeof lists?.getRevision === 'function' ? lists.getRevision() : 0;
+    const cacheKey = `${vendor}|${account?.id || ''}|${storeRev}|${listRev}`;
+    const hit = strongModelCache.get(cacheKey);
+    if (hit) return hit;
     const rows = lists?.catalog(vendor).models || MODEL_SEED.vendors[vendor] || [];
     const own = account && lists ? rows.filter((row) => lists.accountOffers(vendor, account.id, row.id) !== false) : rows;
     const row = leadingModels(vendor, own.length ? own : rows)[0];
-    if (!row) return { model: null, effort: null };
-    const effort = strongEffort(row);
-    return row.effortInModelId ? { model: launchModelId(row, effort), effort: null } : { model: row.id, effort };
+    const result = !row
+      ? { model: null, effort: null }
+      : (() => {
+          const effort = strongEffort(row);
+          return row.effortInModelId ? { model: launchModelId(row, effort), effort: null } : { model: row.id, effort };
+        })();
+    if (strongModelCache.size > 128) strongModelCache.clear();
+    strongModelCache.set(cacheKey, result);
+    return result;
   }
 
   function modelSupport(account, model, now) {
@@ -1479,6 +1520,10 @@ export function createLocalTeloginsStore({
   }
 
   function getPublicSnapshot({ localLlmReachable = false, byoLocalReachable = false, teciApiReachable = null, teciApiAuthError = null } = {}) {
+    const listRev = typeof getModelLists()?.getRevision === 'function' ? getModelLists().getRevision() : 0;
+    const secBucket = Math.floor(Date.now() / 1000);
+    const snapKey = `${storeRev}|${listRev}|${localLlmReachable ? 1 : 0}|${byoLocalReachable ? 1 : 0}|${teciApiReachable}|${teciApiAuthError || ''}|${secBucket}`;
+    if (publicSnapshotCache && publicSnapshotCache.key === snapKey) return publicSnapshotCache.value;
     recomputeHealth({ localLlmReachable, teciApiReachable, teciApiAuthError });
     const effectiveKey = getEffectiveApiKey();
     const accounts = deduplicateTeloginsPublicAccounts(store.accounts.filter((acc) => !acc.catalog?.placeholder).map((acc, idx) => {
@@ -1548,7 +1593,7 @@ export function createLocalTeloginsStore({
     const customProviders = getPublicCustomProviders();
     const extraClisSnapshot = detectedExtraClis.map((c) => ({ ...c, argsTemplate: [...c.argsTemplate] }));
 
-    return {
+    const snapshot = {
       localOnly: true,
       phoneHomeByDefault: false,
       readsVendorOAuth: false,
@@ -1615,6 +1660,8 @@ export function createLocalTeloginsStore({
         worker: presentAvailableModels({ role: 'worker' }),
       },
     };
+    publicSnapshotCache = { key: snapKey, value: snapshot };
+    return snapshot;
   }
 
   function isManagedSyncedAccount(a) {
@@ -3318,6 +3365,7 @@ export function createLocalTeloginsStore({
     refreshDetection,
     discoverLocalClis,
     getPublicSnapshot,
+    invalidateSnapshotCache,
     getPublicCustomProviders,
     getCustomProviderWithSecret,
     setCustomProviderNames,
@@ -3347,11 +3395,22 @@ export function createLocalTeloginsStore({
   };
   // Every entry point starts from the latest settings file, so a long-lived reader never serves accounts that were
   // removed or changed elsewhere, and a change never writes an older copy back over a newer one.
+  const FORCE_REFRESH_METHODS = new Set([
+    'applyMutation', 'registerDiscoveredCli', 'markAccountLimited', 'markModelCreditRequired',
+    'clearAccountLimit', 'clearExpiredLimits', 'markAccountNeedsSignIn', 'probeAccounts',
+    'launchLogin', 'refreshDetection',
+  ]);
   for (const [name, fn] of Object.entries(api)) {
     if (typeof fn !== 'function') continue;
+    const force = FORCE_REFRESH_METHODS.has(name);
     api[name] = function withLatestSettings(...args) {
-      refreshFromDisk();
-      return fn.apply(this, args);
+      if (refreshDepth === 0) refreshFromDisk({ force });
+      refreshDepth += 1;
+      try {
+        return fn.apply(this, args);
+      } finally {
+        refreshDepth -= 1;
+      }
     };
   }
   return api;

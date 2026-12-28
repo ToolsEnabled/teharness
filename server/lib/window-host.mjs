@@ -32,7 +32,34 @@ export async function openWindowHost(hub, { saveRemote = false, wait = false } =
   const folder = folderFor(hub), port = lastPort(folder), running = `http://${HOST}:${port}`;
   let token = null;
   try { token = readOperatorToken(folder); } catch { /* the first window for this hub */ }
-  if (port && token && await verifyHubHoldsToken(running, token)) return { url: running, token };
+  if (port && token && await verifyHubHoldsToken(running, token)) {
+    let staleBuild = false;
+    try {
+      const r = await fetch(`${running}/api/window`, {
+        headers: { 'x-teharness-operator': token },
+        signal: AbortSignal.timeout(1000),
+      });
+      if (r.ok) {
+        const info = await r.json();
+        if (info && typeof info.page === 'string' && info.page && info.page !== PAGE_BUILD) {
+          staleBuild = true;
+        }
+      }
+    } catch { /* keep running host on transient probe issue */ }
+    if (!staleBuild) return { url: running, token };
+    try {
+      await fetch(`${running}/api/window/replace?force=1`, {
+        method: 'POST',
+        headers: { 'x-teharness-operator': token },
+        signal: AbortSignal.timeout(1000),
+      });
+    } catch { /* older release may lack /api/window/replace */ }
+    for (let i = 0; i < 15; i += 1) {
+      await sleep(100);
+      if (!(await verifyHubHoldsToken(running, token))) break;
+    }
+    if (await verifyHubHoldsToken(running, token)) return { url: running, token };
+  }
   // A wrong address is said at once. Only a computer that does not answer is waited for.
   if (hub.transport === 'url') {
     const address = normalizeAppUrl(hub.url);
@@ -90,6 +117,13 @@ async function serve({ hub: spec, saveRemote, wait }) {
     if (!verdict.ok) return answer(401, { ok: false, error: verdict.error });
     unused = 0;
     if (url.pathname === '/api/window') return answer(200, hub ? { ok: true, page: PAGE_BUILD } : { ok: false, page: PAGE_BUILD, message: line });
+    if (url.pathname === '/api/window/replace' && req.method === 'POST' && verdict.via === 'token') {
+      const force = url.searchParams.get('force') === '1';
+      if (!force && windows.editing) return answer(409, { ok: false, error: 'window_editing' });
+      answer(200, { ok: true, replacing: true, page: PAGE_BUILD });
+      setImmediate(() => { void stop(); });
+      return;
+    }
     if (isHubPath(url.pathname)) return hub ? proxy.request(req, res, url) : wait();
     if (url.pathname === '/api/operator/login-code' && req.method === 'POST' && verdict.via === 'token') {
       return answer(200, gate.loginLink(req));

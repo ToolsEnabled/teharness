@@ -41,12 +41,18 @@ const sizeOf = ([cols, rows]) => [count(cols, 40, 500), count(rows, 12, 300)];
 
 // -- the TUI to start, in a window or in a terminal --------------------------------------------------------------------
 
-/** This install's TUI, or that of the release a link names now: TEHARNESS_TUI_FOLLOW, for example an install's `current`. */
+/** This install's TUI, or that of the release a link names now: TEHARNESS_TUI_FOLLOW, or sibling `../current` under `releases/`. */
 export function currentTuiScript() {
-  try {
-    const script = path.join(fs.realpathSync(process.env.TEHARNESS_TUI_FOLLOW), 'tui', 'teharness-tui.mjs');
-    if (fs.statSync(script).isFile()) return script;
-  } catch { /* no link, or it is being switched: keep this build */ }
+  const follow = process.env.TEHARNESS_TUI_FOLLOW
+    || (path.basename(path.dirname(ROOT)) === 'releases'
+      ? path.join(path.dirname(path.dirname(ROOT)), 'current')
+      : '');
+  if (follow) {
+    try {
+      const script = path.join(fs.realpathSync(follow), 'tui', 'teharness-tui.mjs');
+      if (fs.statSync(script).isFile()) return script;
+    } catch { /* no link, or it is being switched: keep this build */ }
+  }
   return TUI_SCRIPT;
 }
 

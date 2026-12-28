@@ -28,6 +28,8 @@ export const DEFAULT_AUDIT_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB
 const HISTORY_FORMAT = 'split-v1';
 const ENQUEUE_COALESCE_MS = 1500;
 const BG_DURABILITY_SYNC_MS = 8000;
+const STREAMING_HISTORY_COALESCE_MS = 15_000;
+const LARGE_HISTORY_DEFER_BYTES = 256 * 1024;
 const HARDLINK_BACKUP_MIN_BYTES = 32768;
 
 const SENSITIVE_KEY_RE = /(?:api[_-]?key|secret|token|password|passwd|credential|authorization)/i;
@@ -144,6 +146,11 @@ export function createSerializedStore({
   const historyDigests = new Map();
   const msgJsonCache = new WeakMap();
   const leadHistoryMemo = new Map();
+  const lastLeadWriteAt = new Map();
+  const deferredStreamingLeads = new Set();
+  let deferredFlushTimer = null;
+  let flushingNow = false;
+  let lastLiveStateRef = null;
   let auditChain = Promise.resolve();
   const pendingSyncPaths = new Set();
   let bgSyncTimer = null;
@@ -274,6 +281,51 @@ export function createSerializedStore({
     }
   }
 
+  function snapPlainObj(obj, depth = 0) {
+    if (depth >= 2 || typeof obj.toJSON === 'function') return { json: JSON.stringify(obj) };
+    const keys = Object.keys(obj);
+    if (keys.length > 24) return { json: JSON.stringify(obj) };
+    const vals = new Array(keys.length);
+    for (let i = 0; i < keys.length; i += 1) {
+      const v = obj[keys[i]];
+      if (v && typeof v === 'object') {
+        if (Array.isArray(v)) {
+          vals[i] = { isArr: true, ref: v, len: v.length, tail: v.length > 0 ? v[v.length - 1] : null };
+        } else {
+          vals[i] = { isSub: true, ref: v, sub: snapPlainObj(v, depth + 1) };
+        }
+      } else {
+        vals[i] = v;
+      }
+    }
+    return { keys, vals };
+  }
+
+  function samePlainSnap(obj, snap) {
+    if (!snap) return false;
+    if (snap.json !== undefined) return JSON.stringify(obj) === snap.json;
+    const keys = Object.keys(obj);
+    if (keys.length !== snap.keys.length) return false;
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      if (k !== snap.keys[i]) return false;
+      const v = obj[k];
+      const sv = snap.vals[i];
+      if (sv && typeof sv === 'object') {
+        if (sv.isArr) {
+          if (v !== sv.ref || v.length !== sv.len || (v.length > 0 && v[v.length - 1] !== sv.tail)) return false;
+        } else if (sv.isSub) {
+          if (v !== sv.ref || !samePlainSnap(v, sv.sub)) return false;
+        } else {
+          return false;
+        }
+      } else if (v !== sv) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function serializeMessageCached(m) {
     if (!m || typeof m !== 'object' || Array.isArray(m) || m.streaming === true || typeof m.toJSON === 'function') {
       const json = scrubWorkerRunTokens(JSON.stringify(m));
@@ -294,7 +346,7 @@ export function createSerializedStore({
             break;
           }
         } else if (v && typeof v === 'object') {
-          if (JSON.stringify(v) !== cached.objSnaps[i]) {
+          if (!samePlainSnap(v, cached.objSnaps[i])) {
             same = false;
             break;
           }
@@ -316,7 +368,7 @@ export function createSerializedStore({
       } else if (v && typeof v === 'object') {
         arrLens[i] = -1;
         arrTails[i] = null;
-        objSnaps[i] = JSON.stringify(v);
+        objSnaps[i] = snapPlainObj(v, 0);
       } else {
         arrLens[i] = -1;
         arrTails[i] = null;
@@ -329,7 +381,7 @@ export function createSerializedStore({
     return { json, token };
   }
 
-  function serializeLeadHistory(lead) {
+  function serializeLeadHistory(lead, { deferStreaming = false, forceDeferLargeStreaming = false } = {}) {
     const list = Array.isArray(lead?.messages) ? lead.messages : [];
     const workerLogs = {};
     const workerLogRefs = [];
@@ -342,25 +394,59 @@ export function createSerializedStore({
       }
     }
     const prev = leadHistoryMemo.get(lead.id);
-    let canReuseDigest = Boolean(
-      prev
-      && prev.msgCount === list.length
-      && prev.workerLogRefs.length === workerLogRefs.length
-      && historyDigests.get(lead.id) === prev.digest
-    );
-    if (canReuseDigest) {
+    let workerLogsSame = Boolean(prev && prev.workerLogRefs.length === workerLogRefs.length);
+    if (workerLogsSame) {
       for (let i = 0; i < workerLogRefs.length; i += 1) {
-        if (workerLogRefs[i] !== prev.workerLogRefs[i]) { canReuseDigest = false; break; }
+        if (workerLogRefs[i] !== prev.workerLogRefs[i]) { workerLogsSame = false; break; }
       }
     }
+    const prevCommitted = Boolean(prev && historyDigests.get(lead.id) === prev.digest);
+    const tailStreaming = list.length > 0 && list[list.length - 1]?.streaming === true;
+    // Even for an actively streaming lead, if the single streaming tail message JSON is byte-identical
+    // to what was already committed on disk (e.g. an unrelated saveSync for another lead or telogins),
+    // skip joining and SHA-256 hashing the entire multi-MB history file.
+    let tailJsonPrecomputed = null;
+    if (prevCommitted && workerLogsSame && tailStreaming && prev.msgCount === list.length) {
+      let prefixSame = true;
+      for (let i = 0; i < list.length - 1; i += 1) {
+        const res = serializeMessageCached(list[i]);
+        if (res.token === null || res.token !== prev.msgTokens[i]) { prefixSame = false; break; }
+      }
+      if (prefixSame) {
+        if (
+          deferStreaming
+          && prev.sizeBytes >= LARGE_HISTORY_DEFER_BYTES
+          && (forceDeferLargeStreaming || (Date.now() - (lastLeadWriteAt.get(lead.id) || 0)) < STREAMING_HISTORY_COALESCE_MS)
+        ) {
+          return { leadId: lead.id, serialized: null, digest: prev.digest, deferred: true };
+        }
+        tailJsonPrecomputed = serializeMessageCached(list[list.length - 1]).json;
+        if (prev.tailJson !== null && tailJsonPrecomputed === prev.tailJson) {
+          return { leadId: lead.id, serialized: null, digest: prev.digest };
+        }
+      }
+    }
+
+    let canReuseDigest = Boolean(prevCommitted && prev.msgCount === list.length && workerLogsSame);
+    let prefixReuse = Boolean(prev && prev.prefixJoined !== null && prev.msgCount === list.length && list.length > 1);
     const msgJsons = new Array(list.length);
     const msgTokens = new Array(list.length);
+    const prefixEnd = list.length - 1;
     for (let i = 0; i < list.length; i += 1) {
+      if (i === prefixEnd && tailJsonPrecomputed !== null) {
+        msgJsons[i] = tailJsonPrecomputed;
+        msgTokens[i] = null;
+        canReuseDigest = false;
+        continue;
+      }
       const res = serializeMessageCached(list[i]);
       msgJsons[i] = res.json;
       msgTokens[i] = res.token;
       if (canReuseDigest && (res.token === null || res.token !== prev.msgTokens[i])) {
         canReuseDigest = false;
+      }
+      if (prefixReuse && i < prefixEnd && (res.token === null || res.token !== prev.msgTokens[i])) {
+        prefixReuse = false;
       }
     }
     if (canReuseDigest) {
@@ -371,13 +457,39 @@ export function createSerializedStore({
     const suffix = hasWorkerLogs
       ? `],"workerLogs":${scrubWorkerRunTokens(JSON.stringify(workerLogs))}}`
       : `]}`;
-    const serialized = `${prefix}${msgJsons.join(',')}${suffix}`;
+    let joinedMsgs;
+    let nextPrefixJoined = null;
+    if (list.length > 1) {
+      nextPrefixJoined = prefixReuse ? prev.prefixJoined : msgJsons.slice(0, prefixEnd).join(',');
+      joinedMsgs = `${nextPrefixJoined},${msgJsons[prefixEnd]}`;
+    } else {
+      joinedMsgs = msgJsons.length === 1 ? msgJsons[0] : '';
+    }
+    const serialized = `${prefix}${joinedMsgs}${suffix}`;
     const nextDigest = digest(serialized);
-    leadHistoryMemo.set(lead.id, { msgCount: list.length, msgTokens, workerLogRefs, digest: nextDigest });
+    leadHistoryMemo.set(lead.id, {
+      msgCount: list.length,
+      msgTokens,
+      workerLogRefs,
+      digest: nextDigest,
+      prefixJoined: nextPrefixJoined,
+      tailJson: list.length > 0 ? msgJsons[prefixEnd] : null,
+      sizeBytes: serialized.length,
+    });
     return { leadId: lead.id, serialized, digest: nextDigest };
   }
 
-  function prepareState(data, { touchedLeadIds = null } = {}) {
+  function scheduleDeferredStreamingFlush() {
+    if (deferredFlushTimer || !lastLiveStateRef || deferredStreamingLeads.size === 0) return;
+    deferredFlushTimer = setTimeout(() => {
+      deferredFlushTimer = null;
+      if (deferredStreamingLeads.size === 0 || !lastLiveStateRef) return;
+      enqueueSave(lastLiveStateRef, { deferSerialization: true });
+    }, STREAMING_HISTORY_COALESCE_MS);
+    deferredFlushTimer.unref?.();
+  }
+
+  function prepareState(data, { touchedLeadIds = null, deferStreaming = false } = {}) {
     const split = Array.isArray(data?.leads)
       && data.leads.some((lead) => lead && typeof lead.id === 'string' && Array.isArray(lead.messages));
     if (!split && data?.historyFormat !== HISTORY_FORMAT) {
@@ -388,11 +500,26 @@ export function createSerializedStore({
       ? null
       : (touchedLeadIds instanceof Set ? touchedLeadIds : new Set(touchedLeadIds));
     const histories = [];
+    let anyDeferred = false;
+    let largeStreamingSerializedThisTick = 0;
     const compact = { ...data, historyFormat: HISTORY_FORMAT,
       leads: (data.leads || []).map((lead) => {
         if (!lead || typeof lead !== 'object') return lead;
         if (touched === null || touched.has(lead.id) || !historyDigests.has(lead.id)) {
-          histories.push(serializeLeadHistory(lead));
+          const hist = serializeLeadHistory(lead, {
+            deferStreaming,
+            forceDeferLargeStreaming: deferStreaming && largeStreamingSerializedThisTick >= 1,
+          });
+          if (hist.deferred) {
+            deferredStreamingLeads.add(lead.id);
+            anyDeferred = true;
+          } else {
+            deferredStreamingLeads.delete(lead.id);
+            if (hist.serialized && hist.serialized.length >= LARGE_HISTORY_DEFER_BYTES && Array.isArray(lead.messages) && lead.messages.at(-1)?.streaming === true) {
+              largeStreamingSerializedThisTick += 1;
+            }
+          }
+          histories.push(hist);
         }
         const { messages, ...rest } = lead;
         if (Array.isArray(rest.workers)) {
@@ -404,6 +531,7 @@ export function createSerializedStore({
         }
         return rest;
       }) };
+    if (anyDeferred) scheduleDeferredStreamingFlush();
     const serialized = scrubWorkerRunTokens(JSON.stringify(compact));
     return { serialized, stateDigest: digest(serialized), histories };
   }
@@ -461,7 +589,10 @@ export function createSerializedStore({
         }
       }
       if (damaged) historyDigests.delete(lead.id);
-      else historyDigests.set(lead.id, digest(raw));
+      else {
+        historyDigests.set(lead.id, digest(raw));
+        lastLeadWriteAt.set(lead.id, Date.now());
+      }
     }
     return state;
   }
@@ -802,6 +933,8 @@ export function createSerializedStore({
       }
       scheduleAsyncFileSync(destination, accessPath);
       historyDigests.set(leadId, nextDigest);
+      lastLeadWriteAt.set(leadId, Date.now());
+      deferredStreamingLeads.delete(leadId);
       return accessPath(destination);
     } catch (err) {
       if (handle) try { await handle.close(); } catch {}
@@ -831,6 +964,8 @@ export function createSerializedStore({
       scheduleAsyncFileSync(destination, accessPath);
       try { ensurePrivateModeSync(accessPath(destination), 0o600); } catch {}
       historyDigests.set(leadId, nextDigest);
+      lastLeadWriteAt.set(leadId, Date.now());
+      deferredStreamingLeads.delete(leadId);
       return accessPath(destination);
     } catch (err) {
       if (fd !== null) try { fs.closeSync(fd); } catch {}
@@ -980,7 +1115,7 @@ export function createSerializedStore({
       pendingSave = null;
       let payload;
       try {
-        payload = save.snapshot ?? prepareState(save.liveState);
+        payload = save.snapshot ?? prepareState(save.liveState, { deferStreaming: !flushingNow });
       } catch (err) {
         health.healthy = false;
         health.lastError = err?.message || 'state serialization failed';
@@ -994,6 +1129,7 @@ export function createSerializedStore({
   // drain time. Other callers keep their immutable enqueue-time snapshot.
   function enqueueSave(data, { deferSerialization = false } = {}) {
     try {
+      if (deferSerialization) lastLiveStateRef = data;
       pendingSave = deferSerialization
         ? { liveState: data, generation: syncGeneration, revision: historyRevision }
         : { snapshot: prepareState(data), generation: syncGeneration, revision: historyRevision };
@@ -1023,6 +1159,10 @@ export function createSerializedStore({
   function saveSync(data, options = {}) {
     syncGeneration += 1;
     pendingSave = null;
+    if (deferredFlushTimer) {
+      clearTimeout(deferredFlushTimer);
+      deferredFlushTimer = null;
+    }
     if (drainTimer) {
       clearTimeout(drainTimer);
       drainTimer = null;
@@ -1119,23 +1259,35 @@ export function createSerializedStore({
   }
 
   async function flush() {
-    if (drainTimer) {
-      clearTimeout(drainTimer);
-      drainTimer = null;
-      await drainWriteQueue();
-      drainResolve?.();
-      drainResolve = null;
-      drainPromise = null;
+    flushingNow = true;
+    if (deferredFlushTimer) {
+      clearTimeout(deferredFlushTimer);
+      deferredFlushTimer = null;
     }
-    let flushingAudit;
-    do {
-      if (!drainPromise && pendingSave !== null) {
-        drainPromise = drainWriteQueue().finally(() => { drainPromise = null; });
+    try {
+      if (deferredStreamingLeads.size > 0 && lastLiveStateRef && pendingSave === null) {
+        pendingSave = { liveState: lastLiveStateRef, generation: syncGeneration, revision: historyRevision };
       }
-      flushingAudit = auditChain;
-      await Promise.all([drainPromise, flushingAudit]);
-    } while (drainPromise || pendingSave !== null || flushingAudit !== auditChain);
-    await drainDurabilitySyncNow();
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
+        await drainWriteQueue();
+        drainResolve?.();
+        drainResolve = null;
+        drainPromise = null;
+      }
+      let flushingAudit;
+      do {
+        if (!drainPromise && pendingSave !== null) {
+          drainPromise = drainWriteQueue().finally(() => { drainPromise = null; });
+        }
+        flushingAudit = auditChain;
+        await Promise.all([drainPromise, flushingAudit]);
+      } while (drainPromise || pendingSave !== null || flushingAudit !== auditChain);
+      await drainDurabilitySyncNow();
+    } finally {
+      flushingNow = false;
+    }
   }
 
   function readRecentEvents(limit = 50, { includeRotated = false } = {}) {

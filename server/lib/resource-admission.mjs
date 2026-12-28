@@ -30,13 +30,19 @@ export function resourceReading(availableBytes, totalBytes, load1m, cores, cpuBu
   return { availableBytes, totalBytes, load1m, cores, ...(validCpuPercent(cpuBusyPercent) ? { cpuBusyPercent } : {}) };
 }
 
+let cachedHostCpuCount = 0;
+
 // The load average counts every process on the machine, so it is compared with the machine's CPUs, as the remote probe does
 // (getconf _NPROCESSORS_ONLN). os.availableParallelism() is the hub's own CPU quota: a hub limited to 4 CPUs on a 16-CPU machine
 // read load 6 as "waiting for CPU capacity" (threshold 6 instead of 24).
 export function hostCpuCount(cpus = os.cpus, fallback = os.availableParallelism) {
+  const isDefault = cpus === os.cpus && fallback === os.availableParallelism;
+  if (isDefault && cachedHostCpuCount > 0) return cachedHostCpuCount;
   let n = 0;
   try { n = (cpus() || []).length; } catch { n = 0; }
-  return n > 0 ? n : fallback();
+  const count = n > 0 ? n : fallback();
+  if (isDefault && count > 0) cachedHostCpuCount = count;
+  return count;
 }
 
 export function readLocalResources(read = fs.readFileSync, cores = hostCpuCount(), cpuBusyPercent) {

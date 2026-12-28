@@ -151,7 +151,7 @@ test('a window of a hub on another computer: signed in with a one-time code, it 
   await temporaryState(async (dir) => {
     const before = { ...process.env }, hubDir = path.join(dir, 'hub');
     fs.mkdirSync(hubDir);
-    Object.assign(process.env, { TEHARNESS_STATE_DIR: path.join(dir, 'client'), TEHARNESS_WINDOW_UNUSED_MS: '3000' });
+    Object.assign(process.env, { TEHARNESS_STATE_DIR: path.join(dir, 'client'), TEHARNESS_WINDOW_UNUSED_MS: '6000' });
     try {
       let host, cookie, port, hubToken;
       await withPreview(ROOT, hubDir, async (url) => {
@@ -187,7 +187,7 @@ test('a window of a hub on another computer: signed in with a one-time code, it 
         events.on('error', () => {});
         events.resume();
         stream.on('error', () => {});
-        await sleep(4500);
+        await sleep(7000);
         assert.equal((await ask(`${host.url}/api/state`, { headers: page })).status, 200, 'still there after more than the time for unused ones');
         stream.destroy();
       });

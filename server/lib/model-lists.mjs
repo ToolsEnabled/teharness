@@ -77,6 +77,16 @@ export function createModelLists({
   let queue = Promise.resolve();
   let started = false;
   let stopped = false;
+  let rev = 1;
+  const answersCache = new Map();
+  const offeredCache = new Map();
+  const catalogCache = new Map();
+
+  function clearDerivedCaches() {
+    answersCache.clear();
+    offeredCache.clear();
+    catalogCache.clear();
+  }
 
   try {
     const kept = JSON.parse(fs.readFileSync(file(), 'utf8'));
@@ -97,14 +107,30 @@ export function createModelLists({
     return all.length ? all : [{ id: `${vendor}:this-computer`, profileDir: null, enabled: true }];
   };
 
+  const ownSig = (vendor, list) => {
+    let s = `${vendor}|${rev}`;
+    for (let i = 0; i < list.length; i += 1) {
+      const a = list[i];
+      s += `|${a.id}:${a.enabled ? 1 : 0}`;
+    }
+    return s;
+  };
+
   /** The answers that count now: those of the accounts in use, or of any account while none is switched on. */
   function answers(vendor) {
+    const list = own(vendor);
+    const key = ownSig(vendor, list);
+    const hit = answersCache.get(key);
+    if (hit) return hit;
     const kept = vendors[vendor].accounts;
-    const known = own(vendor).filter((account) => kept[account.id]);
+    const known = list.filter((account) => kept[account.id]);
     const used = known.filter((account) => account.enabled);
     const given = (used.length ? used : known).map((account) => kept[account.id]);
     const newest = Math.max(...given.map((answer) => answer.at));
-    return given.filter((answer) => answer.at >= newest - COUNTS_BESIDE_NEWER_MS);
+    const result = given.filter((answer) => answer.at >= newest - COUNTS_BESIDE_NEWER_MS);
+    if (answersCache.size > 32) answersCache.clear();
+    answersCache.set(key, result);
+    return result;
   }
 
   /**
@@ -134,6 +160,13 @@ export function createModelLists({
 
   /** Every model that a vendor offers, in the vendor's order. `extra` are entries from another source. */
   function offered(vendor, extra = []) {
+    const cacheable = !extra || extra.length === 0;
+    let cacheKey = '';
+    if (cacheable) {
+      cacheKey = ownSig(vendor, own(vendor));
+      const hit = offeredCache.get(cacheKey);
+      if (hit) return hit;
+    }
     const given = answers(vendor);
     const rows = new Map();
     if (given.length) {
@@ -149,7 +182,12 @@ export function createModelLists({
       for (const row of seeds[vendor]) rows.set(row.id, { ...row, efforts: [...row.efforts], speeds: [...(row.speeds || [])] });
     }
     for (const row of extra) if (!rows.has(row.id)) rows.set(row.id, { ...row });
-    return [...rows.values()];
+    const result = [...rows.values()];
+    if (cacheable) {
+      if (offeredCache.size > 32) offeredCache.clear();
+      offeredCache.set(cacheKey, result);
+    }
+    return result;
   }
 
   /**
@@ -157,10 +195,24 @@ export function createModelLists({
    * models of another vendor that has a list of its own.
    */
   function catalog(vendor, extra = []) {
+    const cacheable = !extra || extra.length === 0;
+    let cacheKey = '';
+    if (cacheable) {
+      cacheKey = `${ownSig(vendor, own(vendor))}|${Math.floor(now() / 60_000)}`;
+      const hit = catalogCache.get(cacheKey);
+      if (hit) return hit;
+    }
     const rows = offered(vendor, extra);
-    if (!answers(vendor).length) return { models: rows, more: [] };
-    const own = modelMaker(seeds[vendor][0]?.id || rows[0]?.id);
-    const others = new Set(DISCOVERY_VENDORS.map((name) => modelMaker(seeds[name][0]?.id)).filter((name) => name && name !== own));
+    if (!answers(vendor).length) {
+      const res = { models: rows, more: [] };
+      if (cacheable) {
+        if (catalogCache.size > 32) catalogCache.clear();
+        catalogCache.set(cacheKey, res);
+      }
+      return res;
+    }
+    const ownMaker = modelMaker(seeds[vendor][0]?.id || rows[0]?.id);
+    const others = new Set(DISCOVERY_VENDORS.map((name) => modelMaker(seeds[name][0]?.id)).filter((name) => name && name !== ownMaker));
     const newest = new Map();
     for (const row of rows) {
       const { family, version } = modelVersion(row.id);
@@ -172,7 +224,12 @@ export function createModelLists({
     const models = rows.filter((row) => top.has(row.id)).map((row) => (vendors[vendor].first[row.id] > since ? { ...row, isNew: true } : row));
     // The first one is what a new lead gets. The others keep the vendor's order.
     const [first] = leadingModels(vendor, models);
-    return { models: [first, ...models.filter((row) => row !== first)].filter(Boolean), more: rows.filter((row) => !top.has(row.id)) };
+    const res = { models: [first, ...models.filter((row) => row !== first)].filter(Boolean), more: rows.filter((row) => !top.has(row.id)) };
+    if (cacheable) {
+      if (catalogCache.size > 32) catalogCache.clear();
+      catalogCache.set(cacheKey, res);
+    }
+    return res;
   }
 
   /** The model that follows one that is no longer offered: the newest of its family or of the nearest one. */
@@ -231,6 +288,8 @@ export function createModelLists({
     const said = JSON.stringify([kept.accounts[accountId]?.models]);
     const beginning = !Object.keys(kept.first).length && !seeds[vendor].length;
     kept.accounts[accountId] = { at: Number.isFinite(answer.at) ? Math.min(answer.at, now()) : now(), models };
+    rev += 1;
+    clearDerivedCaches();
     for (const row of models) {
       if (!Number.isFinite(kept.first[row.id])) kept.first[row.id] = beginning || seedRow(vendor, row.id) || known[vendor]?.includes(row.id) ? 0 : now();
       delete kept.gone[row.id];
@@ -339,5 +398,5 @@ export function createModelLists({
     await queue;
   }
 
-  return { accountOffers, catalog, check, complete, info, learn, offered, removed, renew, start, stop, successor, settled: () => queue };
+  return { accountOffers, catalog, check, complete, getRevision: () => rev, info, learn, offered, removed, renew, start, stop, successor, settled: () => queue };
 }
