@@ -813,6 +813,8 @@ def command(app, source, tail):
             return [exe, "tui", "--view", "instances", *tail]
         if source == "workspace":
             return [exe, "tui", *tail]
+        if source in ("gui", "app"):
+            return [exe, "app", *tail]
         return [exe, "im", *([source] if source != "im" else []), *tail]
     if app == "solo":
         if source.startswith("-") or source == "chat":

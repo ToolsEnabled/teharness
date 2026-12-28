@@ -145,6 +145,7 @@ import {
   snapshotLocalHomeRoute,
 } from './lib/auto-rotate-local-frontier.mjs';
 import { createTuiWindows, PAGE_BUILD, sendPage } from './lib/tui-window.mjs';
+import { createOnlineWindows } from './lib/online-window.mjs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { gzipSync } from 'node:zlib';
@@ -1972,12 +1973,20 @@ function createOwnedServer(options, stateDir, owner) {
     return createOperatorGate({ stateDir, mode, policy, register: requested === 'policy',
       log: (line) => console.warn(`[teharness] ${line}`) });
   })();
-  // The GUI: the TUI in a browser window. A browser may be on another computer, so links open there.
+  // The TUI in a browser window. A browser may be on another computer, so links open there.
   let ownUrl = null;
-  const tuiWindows = createTuiWindows({
-    folder: path.join(stateDir, 'windows'),
-    tui: () => ({ args: ['--url', ownUrl], away: true,
-      env: { ...process.env, TEHARNESS_STATE_DIR: stateDir, [OPERATOR_TOKEN_ENV]: operatorGate.tokenForInternalUse() } }),
+  // Who may open this computer is decided only with the hub's own credential, never by the exception for older programs.
+  const provesOperator = (req) => { const seen = operatorGate.check(req, '/api/connect/browser'); return seen.ok && seen.via !== 'legacy'; };
+  const windowTui = (away, env = {}) => ({ args: ['--url', ownUrl], away,
+    env: { ...process.env, TEHARNESS_STATE_DIR: stateDir, [OPERATOR_TOKEN_ENV]: operatorGate.tokenForInternalUse(), ...env } });
+  const tuiWindows = createTuiWindows({ folder: path.join(stateDir, 'windows'), tui: () => windowTui(true) });
+  // The same for a browser that is signed in on the website, once this computer's owner allowed that (`teharness connect`).
+  const onlineWindows = createOnlineWindows({
+    folder: path.join(stateDir, 'windows', 'online'), home: stateDir,
+    tui: () => windowTui('online', { TEHARNESS_ONLINE: '1' }),
+    hub: () => (ownUrl ? { url: ownUrl, operatorToken: operatorGate.tokenForInternalUse() } : null),
+    ...(options.connectStateDir ? { stateDir: options.connectStateDir } : {}),
+    onChange: () => { if (!closing) broadcast('state', fullSnapshot()); },
   });
   const store = createSerializedStore({ stateDir, accessPath,
     validateState: value => Boolean(value && typeof value === 'object' && Array.isArray(value.leads) && typeof value.execMode === 'string') });
@@ -19380,6 +19389,8 @@ function createOwnedServer(options, stateDir, owner) {
       },
       board: visibleBoard(state.board),
       pendingApprovals: approvalBroker.list(),
+      onlineWindows: onlineWindows.status().windows,
+      onlineAsking: onlineWindows.waiting(),
       leads: (state.leads || []).filter((lead) => !lead.twinOf).map(clientLeadView),
       fleetLimits: normalizeFleetLimits(state.fleetLimits),
       parallelismLevels: parallelismLevels(teloginsStore.usableCliAccountCount(), state.fleetLimits),
@@ -28929,7 +28940,7 @@ function createOwnedServer(options, stateDir, owner) {
         operatorVia = verdict.via;
         if (verdict.via === 'legacy') res.setHeader('x-teharness-operator-auth', 'transition');
       }
-      if (req.method === 'GET' && pathname === '/api/window') return sendJson(res, 200, { ok: true });
+      if (req.method === 'GET' && pathname === '/api/window') return sendJson(res, 200, { ok: true, page: PAGE_BUILD });
       if (req.method === 'GET' && pathname === '/api/operator/auth') {
         return sendJson(res, 200, { ok: true, operatorAuth: operatorGate.status(), via: operatorVia });
       }
@@ -28939,7 +28950,6 @@ function createOwnedServer(options, stateDir, owner) {
         if (operatorVia !== 'token') {
           return sendJson(res, 403, { ok: false, error: 'operator_token_required', message: 'A browser sign-in code needs the operator token.' });
         }
-        tuiWindows.prepare();
         return sendJson(res, 200, operatorGate.loginLink(req));
       }
       if (req.method === 'POST' && pathname === '/api/operator/enforce') {
@@ -30230,6 +30240,27 @@ function createOwnedServer(options, stateDir, owner) {
         const started = await connectHub.startPairing({name: typeof body.name === 'string' ? body.name : undefined});
         if (!started.ok) return sendJson(res, started.status || 400, {ok: false, error: started.error, message: started.message});
         return sendJson(res, 200, {ok: true, pairing: started.pairing});
+      }
+
+      // May a browser that is signed in on the website open this computer? (server/lib/online-window.mjs)
+      if (req.method === 'GET' && pathname === '/api/connect/browser') {
+        if (!allowsDeviceInventory(req) || !provesOperator(req)) return sendJson(res, 403, {error: 'request_refused'});
+        return sendJson(res, 200, {ok: true, ...onlineWindows.status()});
+      }
+
+      if (req.method === 'POST' && pathname === '/api/connect/browser') {
+        if (!allowsDeviceInventory(req) || !provesOperator(req)) return sendJson(res, 403, {error: 'request_refused'});
+        const {allowed, digits, forget, refuse} = await readJsonBody(req);
+        if (typeof digits === 'string') {
+          const browser = onlineWindows.allowDigits(digits);
+          return browser ? sendJson(res, 200, {ok: true, browser, ...onlineWindows.status()})
+            : sendJson(res, 409, {ok: false, error: 'digits_wrong', message: 'No browser that waits shows these digits. Look at them again.', asking: onlineWindows.status().asking});
+        }
+        if (typeof forget === 'string') return onlineWindows.forget(forget) ? sendJson(res, 200, {ok: true, ...onlineWindows.status()}) : sendJson(res, 404, {ok: false, error: 'browser_unknown', message: 'No browser with this name may open this computer.'});
+        if (refuse === true) { onlineWindows.refuseAsking(); return sendJson(res, 200, {ok: true, ...onlineWindows.status()}); }
+        if (typeof allowed !== 'boolean') return sendJson(res, 400, {ok: false, error: 'allowed_missing', message: 'Say allowed: true or false.'});
+        if (!onlineWindows.allow(allowed)) return sendJson(res, 409, {ok: false, error: 'not_connected', message: 'This computer is not connected to an account yet. Run `teharness connect` first.'});
+        return sendJson(res, 200, {ok: true, ...onlineWindows.status()});
       }
 
       if (req.method !== 'GET' && req.method !== 'POST' && pathname === '/api/connect/this-computer') {
@@ -37213,6 +37244,7 @@ function createOwnedServer(options, stateDir, owner) {
             startupRecovery = recoverOnListen();
             await startupRecovery;
             connectHub.sync().catch(() => {});
+            onlineWindows.start();
             passkeySharingManager.start();
             desktopLeasePublisher.start();
             // Leads attach to a running Fleet hub; start it now rather than on the first /api/fleet call.
@@ -37288,7 +37320,7 @@ function createOwnedServer(options, stateDir, owner) {
     const shutdownStepTimeoutMs = Math.max(50, Number(options.shutdownStepTimeoutMs) || 1500);
     const shutdownHttpGraceMs = Math.max(50, Number(options.shutdownHttpGraceMs) || 500);
     if (bindPromise) await awaitBounded(bindPromise, shutdownStepTimeoutMs);
-    await tuiWindows.close();   // each hands over what is typed but not sent
+    await Promise.all([tuiWindows.close(), onlineWindows.stop()]);   // each hands over what is typed but not sent
     await awaitBounded(modelLists.stop(), shutdownStepTimeoutMs);
     clearTimeout(progressTimer);
     clearAllLoopTimers();

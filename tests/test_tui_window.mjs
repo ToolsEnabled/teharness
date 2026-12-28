@@ -66,8 +66,8 @@ test('a window needs the sign-in and its own origin, and keeps its TUI and unsen
         assert.equal(refused.bytes, 0);
       }
       assert.equal((await request(url, '/api/window', { headers: { authorization: 'Bearer none' } })).status, 401);
-      assert.deepEqual((await jsonRequest(url, '/api/window')).json, { ok: true });
-      assert.equal((await request(url, '/window.js')).status, 200);
+      assert.deepEqual((await jsonRequest(url, '/api/window')).json, { ok: true, page: PAGE_BUILD });
+      assert.equal((await request(url, '/terminal/window.js')).status, 200);
       assert.equal((await jsonRequest(url, '/api/state')).json.uiBuildId, PAGE_BUILD, 'a browser that still shows the former GUI reloads itself when this changes');
 
       const first = openPage(url);
@@ -207,7 +207,7 @@ test('after an update an open window of a hub on another computer gets the page 
         fs.unlinkSync(link);
         fs.symlinkSync(newer, link);
         await page.closed;
-        await waitFor(() => fetch(`${url}/window.css`).then(async (reply) => (await reply.text()).includes('newer'), () => false), 'the new page at the same address', 20_000);
+        await waitFor(() => fetch(`${url}/terminal/window.css`).then(async (reply) => (await reply.text()).includes('newer'), () => false), 'the new page at the same address', 20_000);
         const again = openPage(url, { id: page.id, headers });
         await again.shows('not sent yet');
         assert.notEqual(again.said.find((message) => message.build).build, build, 'so the page loads itself anew');
@@ -226,7 +226,7 @@ test('the window of a hub on another computer opens at once, says in one line wh
     await once(spare, 'listening');
     const { port } = spare.address(), hub = { transport: 'url', url: `http://127.0.0.1:${port}` }, folder = process.env.TEHARNESS_STATE_DIR;
     spare.close();
-    process.env.TEHARNESS_STATE_DIR = dir;
+    Object.assign(process.env, { TEHARNESS_STATE_DIR: dir, TEHARNESS_WINDOW_UNUSED_MS: '4500' });
     try {
       await assert.rejects(openWindowHost(hub, { wait: true }), /Could not reach TEHarness/);
       const { url, token } = await openWindowHost(hub), headers = { authorization: `Bearer ${token}` };
@@ -242,9 +242,10 @@ test('the window of a hub on another computer opens at once, says in one line wh
         await page.shows('Message "');
         page.tell({ keys: '\x15/quit\r' });
         await page.closed;
-        await waitFor(() => fetch(url).then(() => false, () => true), 'the end of the window host', 10_000);
+        await waitFor(() => fetch(url).then(() => false, () => true), 'the end of the window host', 15_000);
       }, { args: ['--port', String(port)] });
     } finally {
+      delete process.env.TEHARNESS_WINDOW_UNUSED_MS;
       if (folder === undefined) delete process.env.TEHARNESS_STATE_DIR; else process.env.TEHARNESS_STATE_DIR = folder;
     }
   });

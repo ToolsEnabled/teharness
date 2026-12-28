@@ -96,7 +96,7 @@ def qualify_browser_launch(cli, url, env, work, artifacts, run, wait_for, stage,
     if len(starts) != 1 or starts[0]["mode"] != expected_mode:
         raise RuntimeError(f"Expected exactly one {expected_mode} launch, observed {starts}")
     traffic = artifacts / "browser-requests.jsonl"
-    required = {"/", "/window.js", "/vt-screen.mjs", "the TUI"}
+    required = {"/", "/theme.js", "/api/events"}   # the page, its files, and what the hub sends it once it is signed in
 
     def opened():
         browsers = {}
@@ -106,7 +106,7 @@ def qualify_browser_launch(cli, url, env, work, artifacts, run, wait_for, stage,
                 browsers.setdefault(event["browser"], set()).add(event["path"])
         return next((name for name, paths in browsers.items() if paths >= required), None)
 
-    browser = wait_for(opened, "browser navigation, module load and the window's TUI", seconds=50)
+    browser = wait_for(opened, "browser navigation, the page's files and its connection to the hub", seconds=50)
     if chromium and browser not in {"Chromium", "Edge"}:
         raise RuntimeError(f"Requested Chromium but observed {browser}")
     (artifacts / "launch-services.json").write_text(json.dumps({

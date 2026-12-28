@@ -749,6 +749,7 @@ async function captureGuiShots(serverUrl, stageDir, tmpBaseDir) {
         const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor });
         const page = await context.newPage();
         await page.goto(await signedIn(serverUrl), { waitUntil: 'load', timeout: 15000 });
+        await page.goto(new URL('/terminal/', serverUrl).href, { waitUntil: 'load', timeout: 15000 });
         await page.waitForFunction((wanted) => document.documentElement.dataset.teTheme === wanted
           && globalThis.teharnessScreen.buf.grid.filter((row) => row.some((cell) => cell.ch.trim())).length > 12, theme, { timeout: 30000 });
         await page.waitForTimeout(550);   // the last frames of the start

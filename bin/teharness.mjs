@@ -41,9 +41,10 @@ import { connectStateDir, readGrant } from '../server/lib/connect-pairing.mjs';
 import {
   healthFailure, hubBaseUrl, openRemoteHubTransport, operatorTokenFor, probeUrlHealth, readRemoteHubConfig, resolveExplicitRemoteSpec, tunnelOperatorToken, writeRemoteHubConfig,
 } from '../server/lib/remote-tui.mjs';
-import { bearer } from '../server/lib/operator-auth.mjs';
+import { bearer, runningHub } from '../server/lib/operator-auth.mjs';
 import { currentTuiScript, TUI_SCRIPT, tuiEnv } from '../server/lib/tui-window.mjs';
 import { openWindowHost } from '../server/lib/window-host.mjs';
+import { browserAllowed } from '../server/lib/online-window.mjs';
 import { runWorkerCommand } from './worker-command.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -83,7 +84,11 @@ function parseArgs(argv) {
       flags.version = true;
     } else if (token === '--tui') {
       flags.tui = true;
+      flags.gui = false;
       flags.noTui = false;
+    } else if (token === '--gui') {
+      flags.gui = true;
+      flags.tui = false;
     } else if (token === '--no-tui') {
       flags.noTui = true;
       flags.tui = false;
@@ -136,6 +141,7 @@ function parseArgs(argv) {
       else if (token === '--provider') flags.provider = val;
       else if (token === '--reason') flags.reason = val;
       else if (token === '--lead') flags.lead = val;
+      else if (token === '--view') { flags.view = val; passthrough.push(token, val); }
       else if (token === '--model') flags.model = val;
       else if (token === '--mode') flags.mode = val;
       else if (token === '--effort') flags.effort = val;
@@ -164,7 +170,9 @@ Usage:
   teharness savings [--json]   Show real measured TECI offload & context-digest savings (isolated from Preview)
   teharness update [--check] [--force] [--json]
                                Check for or install the latest TEHarness release (alias: --update)
-  teharness app [options]      Open TEHarness in a window of its own, the same screen as the terminal (beta)
+  teharness app [options]      Open TEHarness in a desktop window (GUI by default; --tui for terminal mode) (beta)
+  teharness gui [options]      Open TEHarness GUI in a desktop window (alias for \`teharness app\`)
+  teharness stop               Stop TEHarness when it runs in the background
   teharness connectors [dir]   Print native MCP configuration for both bundled connectors
   teharness connector <name>   Start toolsengine [workspace] [--no-browser], tevault, telogins, teci, knowledge, microvm, computer, or screen-control over stdio
   teharness vault key-store status|migrate --to os|file [--vault-dir <dir>]
@@ -189,7 +197,8 @@ Options:
   --live                       Start in live-cli mode with a clean 0-lead workspace (default for interactive TUI)
   --preview                    Start in safe preview sandbox mode with seeded demo data (zero CLI quota spend)
   --teci-api                   Turn on the hosted TECI API at start (same as its switch in TELogins)
-  --tui                        Launch the 24-bit Terminal UI after starting or attaching to the hub
+  --tui                        Launch the 24-bit Terminal UI after starting or attaching to the hub (or TUI mode in \`teharness app\`)
+  --gui                        Open the TEHarness GUI in a desktop window (\`teharness app --gui\`)
   --no-tui                     Start the hub without auto-launching the Terminal UI on an interactive TTY
   --open                       Open TEHarness in a window once the foreground hub is ready
   --url <http-url>             Connect TUI / app / run / doctor to an existing harness server URL
@@ -255,15 +264,25 @@ function resolveExecMode(flags, defaultMode = 'preview') {
 }
 
 // A one-time address that signs a browser in, or the plain address when there is no token to ask with.
-async function signedInUrl(url, token) {
-  if (!token) return url;
+async function signedInUrl(url, token, { pathname = '/', searchParams = null } = {}) {
+  const target = new URL(pathname, hubBaseUrl(url) + '/');
+  if (searchParams) {
+    for (const [k, v] of Object.entries(searchParams)) {
+      if (v !== undefined && v !== null && String(v).trim() !== '') target.searchParams.set(k, String(v).trim());
+    }
+  }
+  if (!token) return target.href;
   try {
     const base = hubBaseUrl(url);
     const res = await fetch(`${base}/api/operator/login-code`, { method: 'POST', headers: bearer(token), signal: AbortSignal.timeout(5000) });
     const data = await res.json().catch(() => ({}));
+    if (res.ok && typeof data.code === 'string' && data.code) {
+      target.searchParams.set('login', data.code);
+      return target.href;
+    }
     if (res.ok && typeof data.url === 'string' && new URL(data.url).origin === new URL(base).origin) return data.url;
   } catch { /* fall back to the plain address; the page explains how to sign in */ }
-  return url;
+  return target.href;
 }
 
 function cachedStartupUpdateInfo(meta) {
@@ -926,9 +945,9 @@ async function runDoctor(flags, meta) {
   process.exitCode = nodeOk ? 0 : 1;
 }
 
-async function showWindow(url, operatorToken = null) {
+async function showWindow(url, operatorToken = null, target = {}) {
   try {
-    const choice = await openAppWindow(await signedInUrl(url, operatorToken));
+    const choice = await openAppWindow(await signedInUrl(url, operatorToken, target));
     if (choice.kind !== 'none') return choice;
     console.error(`[teharness] ${choice.reason}. Open the address from \`teharness auth login-url --url ${url}\` in a browser.`);
   } catch (err) {
@@ -982,6 +1001,10 @@ async function runServe(flags, { withTui = false, passthrough = [], defaultExecM
       process.exitCode = 1;
       return;
     }
+  }
+  if (withTui && execMode !== 'preview' && !passthrough.includes('--snapshot-ansi') && staysReachable()) {
+    const hub = await startHubInBackground(flags, host, port);
+    if (hub) process.exit(await launchTuiProcess(hub.url, passthrough, { operatorToken: await operatorTokenFor(hub.url, hub.health.data) }));
   }
 
   const stdioPipeErrors = new WeakSet();
@@ -1111,13 +1134,54 @@ async function runServe(flags, { withTui = false, passthrough = [], defaultExecM
     }
     const code = await launchTuiProcess(bound.url, passthrough, { operatorToken: instance.operatorAuth.tokenForInternalUse() });
     await instance.close();
+    if (execMode !== 'preview' && staysReachable()) await startHubInBackground(flags, host, port);   // allowed while this terminal was open
     process.exit(code);
   }
 }
 
-// `teharness app`: the TUI in its own desktop window. With no hub answering at the address it starts one in the background
-// (same options, log in the state folder) and waits for it. With a hub on another computer the TUI runs here, as in a terminal.
+/** This computer's own hub, for `teharness connect`: the one that runs, or a new one in the background. */
+async function localHub() {
+  const host = process.env.TEHARNESS_HOST || '127.0.0.1';
+  const port = runningHub(resolveHarnessStateDir())?.port ?? Number(process.env.TEHARNESS_PORT || 45280);
+  const url = formatHubUrl(host, port), health = await probeUrlHealth(url, 2000);
+  if (health.httpStatus && !health.reachable) {
+    console.error(`[teharness] ${healthFailure(url, health)}`);
+    return null;
+  }
+  const hub = health.reachable ? { url, health } : await startHubInBackground({}, host, port);
+  return hub && { url: hubBaseUrl(hub.url), token: await operatorTokenFor(hubBaseUrl(hub.url), hub.health.data) };
+}
+
+/** `teharness stop`: ends this person's hub, which may run in the background. */
+async function runStop() {
+  const stateDir = resolveHarnessStateDir(), hub = runningHub(stateDir);
+  const health = hub && await probeUrlHealth(formatHubUrl('127.0.0.1', hub.port), 3000);
+  if (!hub || health.data?.operatorAuth?.fingerprint !== hub.fingerprint) return console.log('TEHarness is not running.');
+  process.kill(hub.pid, 'SIGTERM');   // it saves everything before it ends
+  for (let tries = 0; tries < 100; tries += 1) {
+    await new Promise((later) => setTimeout(later, 200));
+    if (runningHub(stateDir)?.pid !== hub.pid) return console.log('TEHarness has stopped.');
+  }
+  console.error('TEHarness is still saving. Look again in a moment.');
+  process.exitCode = 1;
+}
+
+/** Did the person allow a browser to open this computer? Then the hub runs in the background and outlives the terminal. */
+function staysReachable() {
+  try { return browserAllowed({ home: resolveHarnessStateDir() }) === true; } catch { return false; }
+}
+
+// `teharness app` / `teharness gui`: TEHarness in its own desktop window (GUI at `/` by default, or TUI at `/terminal/`
+// with `--tui`). With no hub answering at the address it starts one in the background (same options, log in the state
+// folder) and waits for it. With a hub on another computer the window host runs here, so the hub token stays off the page.
 async function runApp(flags) {
+  const windowTarget = {
+    pathname: flags.tui ? '/terminal/' : '/',
+    searchParams: {
+      ...(flags.lead ? { lead: flags.lead } : {}),
+      ...(flags.tui && flags.view ? { view: flags.view } : {}),
+    },
+  };
   const host = flags.host || process.env.TEHARNESS_HOST || '127.0.0.1';
   const port = Number.isFinite(flags.port) ? flags.port : Number(process.env.TEHARNESS_PORT || 45280);
   let targetUrl = formatHubUrl(host, port);
@@ -1130,7 +1194,7 @@ async function runApp(flags) {
   if (remote) {
     try {
       const { url, token } = await openWindowHost(remote, { saveRemote: Boolean(flags.saveRemote), wait: !chosen && remote.transport === 'connect' });
-      const choice = await showWindow(url, token);
+      const choice = await showWindow(url, token, windowTarget);
       if (choice) console.log(`  Opened TEHarness in ${choice.label}.`);
       else process.exitCode = 2;
       return;
@@ -1145,52 +1209,61 @@ async function runApp(flags) {
     process.exit(1);
   }
   if (!health.reachable) {
-    const args = [path.join(ROOT_DIR, 'bin', 'teharness.mjs'), 'serve', '--port', String(port), '--host', host];
-    args.push(resolveExecMode(flags, 'live-cli') === 'preview' ? '--preview' : '--live');   // like plain `teharness`
-    if (flags.teciApi) args.push('--teci-api');
-    if (flags.apiUrl) args.push('--api-url', flags.apiUrl);
-    if (flags.llmUrl) args.push('--llm-url', flags.llmUrl);
-    const stateDir = resolveHarnessStateDir();
-    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    const logPath = path.join(stateDir, 'app-hub.log');
-    const log = fs.openSync(logPath, 'a', 0o600);
-    let child, startup;
-    try {
-      child = spawn(process.execPath, args, { detached: true, windowsHide: true, stdio: ['ignore', log, log, 'ipc'],
-        env: { ...process.env, TEHARNESS_APP_STARTUP: '1' } });
-      startup = await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => resolve(null), 15000);
-        child.once('message', msg => { clearTimeout(timer); resolve(msg); });
-        child.once('exit', () => { clearTimeout(timer); resolve(null); });
-        child.once('error', err => { clearTimeout(timer); reject(err); });
-      });
-      if (startup?.listening) targetUrl = normalizeAppUrl(startup.listening);
-      health = await probeUrlHealth(targetUrl, 1500);
-      if (health.reachable && startup?.listening) {
-        await new Promise((resolve, reject) => child.send({ acceptStartup: true }, err => err ? reject(err) : resolve()));
-      } else if (!startup && child.exitCode === null) {
-        child.kill();
-      }
-    } finally {
-      fs.closeSync(log);
-      if (child?.connected) child.disconnect();
-      child?.unref();
-    }
-    if (!health.reachable) {
-      if (startup?.listenError === 'EADDRINUSE') {
-        console.error(`[teharness] Port ${port} on ${host} is already in use. Start on a free port with \`teharness app --port 0\`.`);
-      } else if (startup?.listenError === 'STATE_DIRECTORY_IN_USE') {
-        console.error(`[teharness] ${startup.message}`);
-      } else {
-        console.error(`[teharness] The hub did not start at ${targetUrl}. Its log: ${logPath}`);
-      }
-      process.exit(1);
-    }
-    if (startup?.listening) console.log(`  Started the TEHarness hub at ${targetUrl} (log: ${logPath})`);
+    const hub = await startHubInBackground(flags, host, port);
+    if (!hub) process.exit(1);
+    ({ url: targetUrl, health } = hub);
   }
-  const choice = await showWindow(targetUrl, await operatorTokenFor(hubBaseUrl(targetUrl), health.data));
+  const choice = await showWindow(targetUrl, await operatorTokenFor(hubBaseUrl(targetUrl), health.data), windowTarget);
   if (!choice) { process.exitCode = 2; return; }
   console.log(`  Opened TEHarness at ${targetUrl} in ${choice.label}.`);
+}
+
+/** Start a hub in the background, with its log in the state folder: { url, health }, or null once it has said what is wrong. */
+async function startHubInBackground(flags, host, port) {
+  let url = formatHubUrl(host, port), health;
+  const args = [path.join(ROOT_DIR, 'bin', 'teharness.mjs'), 'serve', '--port', String(port), '--host', host];
+  args.push(resolveExecMode(flags, 'live-cli') === 'preview' ? '--preview' : '--live');   // like plain `teharness`
+  if (flags.teciApi) args.push('--teci-api');
+  if (flags.apiUrl) args.push('--api-url', flags.apiUrl);
+  if (flags.llmUrl) args.push('--llm-url', flags.llmUrl);
+  const stateDir = resolveHarnessStateDir();
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const logPath = path.join(stateDir, 'app-hub.log');
+  const log = fs.openSync(logPath, 'a', 0o600);
+  let child, startup;
+  try {
+    child = spawn(process.execPath, args, { detached: true, windowsHide: true, stdio: ['ignore', log, log, 'ipc'],
+      env: { ...process.env, TEHARNESS_APP_STARTUP: '1' } });
+    startup = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => resolve(null), 15000);
+      child.once('message', msg => { clearTimeout(timer); resolve(msg); });
+      child.once('exit', () => { clearTimeout(timer); resolve(null); });
+      child.once('error', err => { clearTimeout(timer); reject(err); });
+    });
+    if (startup?.listening) url = normalizeAppUrl(startup.listening);
+    health = await probeUrlHealth(url, 1500);
+    if (health.reachable && startup?.listening) {
+      await new Promise((resolve, reject) => child.send({ acceptStartup: true }, err => err ? reject(err) : resolve()));
+    } else if (!startup && child.exitCode === null) {
+      child.kill();
+    }
+  } finally {
+    fs.closeSync(log);
+    if (child?.connected) child.disconnect();
+    child?.unref();
+  }
+  if (health.reachable) {
+    if (startup?.listening) console.log(`  Started the TEHarness hub at ${url} (log: ${logPath})`);
+    return { url, health };
+  }
+  if (startup?.listenError === 'EADDRINUSE') {
+    console.error(`[teharness] Port ${port} on ${host} is already in use. Start on a free port with \`teharness app --port 0\`.`);
+  } else if (startup?.listenError === 'STATE_DIRECTORY_IN_USE') {
+    console.error(`[teharness] ${startup.message}`);
+  } else {
+    console.error(`[teharness] The hub did not start at ${url}. Its log: ${logPath}`);
+  }
+  return null;
 }
 
 async function runTui(flags, passthrough) {
@@ -1712,7 +1785,7 @@ async function main() {
   if (process.argv[2] === 'connect') {
     const { runConnectCommand } = await import('./connect-command.mjs');
     try {
-      process.exitCode = await runConnectCommand(process.argv.slice(3), { launchTui: launchTuiProcess, tunnelOperatorToken });
+      process.exitCode = await runConnectCommand(process.argv.slice(3), { launchTui: launchTuiProcess, tunnelOperatorToken, localHub });
     } catch (err) {
       console.error(`[teharness connect] ${err.message}`);
       process.exitCode = 1;
@@ -1874,8 +1947,12 @@ Options:
     await runOneShot(flags, passthrough);
   } else if (command === 'tui') {
     await runTui(flags, passthrough);
+  } else if (command === 'stop') {
+    await runStop();
   } else if (command === 'app') {
     await runApp(flags);
+  } else if (command === 'gui') {
+    await runApp({ ...flags, gui: true, tui: false });
   } else if (command === 'serve') {
     await runServe(flags, { withTui: false, passthrough });
   } else if (command === 'start') {

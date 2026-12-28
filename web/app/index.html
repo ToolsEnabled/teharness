@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TEHarness</title>
+  <link rel="icon" href="./icon.svg" />
+  <script src="./theme.js"></script>
+  <noscript>
+    <style>
+      .topbar, #stage, .drawer { display: none !important; }
+      body {
+        margin: 0;
+        background: #f7f8fa;
+        color: #0e1726;
+        font: 16px/1.55 "Segoe UI Variable", system-ui, "Segoe UI", Roboto, Arial, sans-serif;
+      }
+      .noscript-note {
+        max-width: 34rem;
+        margin: 0 auto;
+        padding: 3rem 1.5rem;
+      }
+      .noscript-note h1 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 1rem; }
+      .noscript-note p { margin: 0 0 1rem; }
+      .noscript-note a { color: #0e1726; }
+    </style>
+  </noscript>
+  <script type="module" crossorigin src="./assets/index-9dePlHJ2.js"></script>
+  <link rel="modulepreload" crossorigin href="./assets/vendor-markdown-IkDCUhEj.js">
+  <link rel="stylesheet" crossorigin href="./assets/index-DL5OjEpj.css">
+</head>
+<body data-navigation="side">
+  <a class="skip-link" href="#stage">Skip to main content</a>
+  <div class="sr-only" id="route-status" role="status" aria-live="polite" aria-atomic="true"></div>
+  <noscript>
+    <div class="noscript-note">
+      <h1>TEHarness needs JavaScript</h1>
+      <p>Turn JavaScript on for this page and load it again. The TUI in a terminal works without it: <code>teharness tui</code>.</p>
+    </div>
+  </noscript>
+
+  <header class="topbar">
+    <div class="app-nav-brand">
+      <a class="app-nav-home" href="#/" aria-label="ToolsEnabled — Home">
+        <span class="app-nav-mark" aria-hidden="true">
+          <svg viewBox="0 0 100 100" width="30" height="30" focusable="false">
+            <g fill="currentColor" transform="translate(10 26.2778) scale(.0895) translate(-69.4684 -30)">
+              <g transform="translate(65 0) skewX(-14)">
+                <rect x="35" y="30" width="425" height="110" rx="14" />
+                <rect x="180" y="120" width="140" height="440" rx="16" />
+                <rect x="480" y="30" width="140" height="530" rx="16" />
+                <rect x="480" y="30" width="430" height="110" rx="14" />
+                <rect x="540" y="225" width="330" height="100" rx="14" />
+                <rect x="540" y="450" width="330" height="110" rx="14" />
+              </g>
+            </g>
+          </svg>
+        </span>
+        <span class="app-nav-wordmark">ToolsEnabled</span>
+      </a>
+      <button class="app-nav-collapse" type="button" data-navigation-collapse aria-controls="tb-nav" aria-expanded="true" aria-label="Collapse navigation" title="Collapse navigation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m7-11-3 3 3 3"/></svg></button>
+    </div>
+    <div class="tb-side tb-left">
+      <button class="icon-btn" id="mobile-nav-open" type="button" title="Menu" aria-label="Open navigation menu" aria-expanded="false" aria-controls="mobile-nav-drawer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+      <button class="icon-btn" id="nav-back" title="Back" aria-label="Back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    </div>
+    <a class="phone-home-link" href="#/" tabindex="0" aria-label="ToolsEnabled — Home">ToolsEnabled</a>
+    <nav class="tb-nav" id="tb-nav" aria-label="Primary navigation">
+      <a href="#/" data-route="home">Home</a>
+      <a href="#/computers" data-route="computers">Computers</a>
+      <a href="#/changes" data-route="changes">Changes</a>
+      <a href="#/offload" data-route="offload">Offload</a>
+      <a href="#/system" data-route="system">System</a>
+      <a href="#/instances" data-route="instances">Agent Launcher</a>
+      <a href="#/builder" data-route="builder">Builder</a>
+      <a href="#/metrics" data-route="metrics">Metrics</a>
+      <a href="#/research" data-route="research">Research</a>
+      <a href="#/comms" data-route="comms">Messages</a>
+      <a href="#/ledger" data-route="ledger">Ledger</a>
+      <a href="#/vault" data-route="vault">Vault</a>
+      <a href="#/settings" data-route="settings">Settings</a>
+    </nav>
+    <div class="tb-side tb-right">
+      <button class="icon-btn te-tui-switch" id="switch-to-tui" type="button" title="Switch to terminal interface (TUI)" aria-label="Switch to TUI"><span class="te-tui-switch-label">TUI</span></button>
+      <button class="icon-btn" id="open-settings" title="Quick settings" aria-label="Quick settings" aria-expanded="false" aria-controls="drawer"><span class="tb-settings-label" aria-hidden="true">Quick settings</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M19.4 13.6a1.7 1.7 0 0 1 .34 1.87l-.55 1.28a1.7 1.7 0 0 1-1.63 1.03l-1.16-.05a6.6 6.6 0 0 1-1.11.65l-.38 1.1a1.7 1.7 0 0 1-1.6 1.14h-1.4a1.7 1.7 0 0 1-1.6-1.14l-.38-1.1a6.6 6.6 0 0 1-1.1-.65l-1.17.05a1.7 1.7 0 0 1-1.63-1.03l-.55-1.28a1.7 1.7 0 0 1 .34-1.87l.79-.85a6.7 6.7 0 0 1 0-1.5l-.79-.85a1.7 1.7 0 0 1-.34-1.87l.55-1.28A1.7 1.7 0 0 1 6.1 5.42l1.16.05a6.6 6.6 0 0 1 1.11-.65l.38-1.1A1.7 1.7 0 0 1 10.35 2.6h1.4a1.7 1.7 0 0 1 1.6 1.13l.38 1.1c.39.18.76.4 1.1.65l1.17-.05a1.7 1.7 0 0 1 1.63 1.03l.55 1.28a1.7 1.7 0 0 1-.34 1.87l-.79.85a6.7 6.7 0 0 1 0 1.5l.79.85Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg></button>
+      <button class="icon-btn" id="nav-next" title="Next" aria-label="Next"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 5.5 16 12l-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    </div>
+  </header>
+
+  <div class="mobile-nav-backdrop" id="mobile-nav-backdrop" hidden></div>
+  <aside class="mobile-nav-drawer" id="mobile-nav-drawer" role="dialog" aria-modal="true" aria-label="Navigation menu" aria-hidden="true" hidden>
+    <div class="mobile-nav-head">
+      <span class="mobile-nav-title">TEHarness</span>
+      <button class="icon-btn" id="mobile-nav-close" type="button" aria-label="Close navigation menu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+    </div>
+    <div class="mobile-nav-portal" id="mobile-nav-portal" hidden></div>
+    <nav class="mobile-nav-links" id="mobile-nav-links" aria-label="All pages"></nav>
+    <div class="mobile-nav-foot" id="mobile-nav-foot"></div>
+  </aside>
+
+  <main id="stage" tabindex="-1" aria-label="Current screen"></main>
+
+  <aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-label="Quick settings" aria-hidden="true">
+    <div class="drawer-head">
+      <span>Quick settings</span>
+      <button class="icon-btn" id="close-settings" aria-label="Close quick settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+    </div>
+    <div class="drawer-body"></div>
+    <a class="drawer-all" href="#/settings">all settings →</a>
+  </aside>
+
+</body>
+</html>

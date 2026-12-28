@@ -82,7 +82,8 @@ flowchart LR
 **TEHarness TUI** (`tui/teharness-tui.mjs`, locked Obsidian Dark & Porcelain Light ANSI) is the one interface. It is a reactive client of the local server (`server/teharness-server.mjs`, preview unit `teharness-preview.service`). A window shows the same program:
 
 - `server/lib/tui-window.mjs` runs one TUI for each window and carries its screen, keys, mouse and size over one web socket (`/api/window`). `web/window.js` draws that screen, with lines, corners and bars as real shapes. `tui/lib/window-terminal.mjs` takes the place of the terminal. The TUI ends with its window; after a lost connection it waits up to ten minutes for the page.
-- `teharness app` (`server/lib/app-launcher.mjs` + `desktop/teharness-window.js`) opens it in its own desktop window (`Gtk.HeaderBar` on Linux, Chromium/WebKit/browser fallback via `TEHARNESS_APP`) and starts a local hub automatically if none answers. With a hub on another computer the TUI runs on this one (`server/lib/window-host.mjs`).
+- `teharness app` (`server/lib/app-launcher.mjs` + `desktop/teharness-window.js`) opens the GUI (`/`) or TUI (`/terminal/` with `--tui`) in its own desktop window (`Gtk.HeaderBar` on Linux, Chromium/WebKit/browser fallback via `TEHARNESS_APP`) and starts a local hub automatically if none answers. With a hub on another computer the window host (`server/lib/window-host.mjs` + `server/lib/hub-proxy.mjs`) runs locally and keeps the hub token off the page. See [docs/GUI.md](GUI.md).
+- A browser that is signed in at toolsenabled.ai can open the GUI or TUI from anywhere, once `teharness connect --browser on` (or `/connect browser on`) has been allowed on this computer and the browser's 6-digit code is confirmed once. `server/lib/online-window.mjs` keeps one outgoing connection to the website and opens one E2E-encrypted (`server/lib/window-seal.mjs`) connection per browser window, supporting both TUI sessions and a sealed loopback GUI bridge (`{ open: { mode: 'gui' } }`).
 - On connect, the TUI subscribes to `GET /api/events` via incremental state-diff streaming (`server/lib/state-diff.mjs` + `web/state-stream.js`), receiving full snapshots plus compact deltas and 15-second `: ping` keepalives.
 - HTTP snapshots and streamed states carry `snapshotVersion`. Its `instance` identifies the running hub and its `sequence` increases each time that hub captures a snapshot. Clients can use these fields to discard a delayed update after they have displayed newer state. Stream patches also carry `base` and `seq` to identify the exact frame they modify.
 - The TUI renders at low steady-state bandwidth (`~1.6 KiB/s`) with cross-SSH OSC-52 clipboard support (`Alt+C` / `/copy`) and `F2` / `/select` native selection mode.
@@ -184,8 +185,9 @@ All local endpoints are served from `http://127.0.0.1:45280` by default.
 | `POST` | `/api/broadcast` | Accept a prompt for all target leads in one durable write. |
 | `GET` / `POST` | `/api/doctor` & `/api/doctor/{diagnose,wake,policy,clear-cooldowns}` | Inspect or control the 3-Role Autonomous Doctor supervisor. |
 | `POST` / `PATCH` | `/api/tx` & `/api/activations/:id` | Update `t(x)` activation preset (`saver`, `auto`, `frontier`), `riskContext`, or manual unit threshold. |
-| `GET` (web socket) | `/api/window?id=&cols=&rows=` | One TUI in a window: its screen to the page, keys, mouse and size back. |
-| `GET` / `HEAD` | `/*` | Serves the page of the window and its files from `web/`. |
+| `GET` (web socket) | `/api/window?id=&cols=&rows=&view=&lead=` | One TUI in a window: its screen to the page, keys, mouse and size back. |
+| `GET` / `POST` | `/api/connect/browser` | Inspect or control signed-in website browser access (`allowed`, 6-digit approval `digits`, `forget`, `refuse`). |
+| `GET` / `HEAD` | `/*` | Serves the GUI (`/` from `web/app/`) and TUI window (`/terminal/` from `web/`). |
 
 Direct sends and broadcasts accept an optional `requestId`. Generate a fresh UUID for each intended send. If the connection drops, retry the same request body with the same ID. The hub returns the original recipients with `replayed: true`, including after a restart. A direct send also returns the original user and assistant message IDs. Reusing the ID with different text, recipients or options returns HTTP 409. Requests without an ID create a new turn on every POST.
 

@@ -5,7 +5,32 @@
 import { VTScreen } from './vt-screen.mjs';
 
 const canvas = document.getElementById('screen'), keys = document.getElementById('keys'), g = canvas.getContext('2d', { alpha: false });
+const switchGui = document.getElementById('switch-gui');
+const HUB = new URL('..', document.baseURI);   // this page is /terminal/
 const options = new URLSearchParams(location.search), TOUCH = matchMedia('(pointer: coarse)').matches, MAC = /Mac|iP(hone|ad|od)/.test(navigator.platform);
+const REQUESTED_LEAD = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(options.get('lead') || '') ? options.get('lead') : '';
+function resolveGuiUrl() {
+  const override = document.querySelector('meta[name="teharness-gui-url"]')?.getAttribute('content') || options.get('gui') || '';
+  if (override) {
+    try {
+      const candidate = new URL(override, document.baseURI);
+      if (/^https?:$/.test(candidate.protocol) && candidate.origin === location.origin) return candidate.href;
+    } catch { /* fall back to HUB */ }
+  }
+  return HUB.href;
+}
+const GUI_URL = resolveGuiUrl();
+if (switchGui) {
+  switchGui.setAttribute('href', GUI_URL);
+  const stop = (e) => e.stopPropagation();
+  for (const name of ['pointerdown', 'pointermove', 'pointerup', 'wheel']) switchGui.addEventListener(name, stop);
+  switchGui.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    tell({ bye: true });
+    location.assign(GUI_URL);
+  });
+}
 const FAMILY = '"TE Mono","Noto Sans Mono","DejaVu Sans Mono","Noto Sans Symbols2",monospace', SANS = '"TE Sans","Noto Sans","DejaVu Sans","Noto Sans Symbols2",sans-serif', FONT = 14, SIZE = 1.05, LINE = 1.42, EDGE = 6;
 const INK = 0xe6e6e6, DARK = 0x0b0c0f;
 
@@ -1113,11 +1138,20 @@ function send(text) { if (socket?.readyState === 1) tell({ keys: text }); else i
 
 function connect() {
   clearTimeout(again);
-  const address = new URL('api/window', document.baseURI), mine = socket = new (globalThis.TeharnessSocket ?? WebSocket)(address.href.replace(/^http/, 'ws') + `?${new URLSearchParams({ id, cols, rows, view: options.get('view') ?? '' })}`);
+  const params = new URLSearchParams({ id, cols, rows, view: options.get('view') ?? '' });
+  if (REQUESTED_LEAD) params.set('lead', REQUESTED_LEAD);
+  const address = new URL('api/window', HUB), mine = socket = new (globalThis.TeharnessSocket ?? WebSocket)(address.href.replace(/^http/, 'ws') + `?${params}`);
   mine.binaryType = 'arraybuffer';
   seen = told = 0; heard = Date.now();
   screen.write('\x1b\\');   // ends whatever the last connection left half said
-  mine.onopen = () => { if (unsent) tell({ keys: unsent }); unsent = ''; delete sessionStorage['teharness-former']; };
+  mine.onopen = () => {
+    if (unsent) tell({ keys: unsent });
+    unsent = '';
+    delete sessionStorage['teharness-former'];
+    if (REQUESTED_LEAD && !globalThis.TeharnessSocket) {
+      fetch(new URL(`api/leads/${encodeURIComponent(REQUESTED_LEAD)}/select`, HUB), { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+    }
+  };
   mine.onmessage = ({ data }) => {
     heard = Date.now();
     if (typeof data === 'string') return hear(JSON.parse(data));
@@ -1155,7 +1189,7 @@ async function lost() {
   if (ended) return;
   clearTimeout(again);
   if (screen.hasOutput) say('Connection lost. Restoring it…');
-  const answer = await fetch(new URL('api/window', document.baseURI), { cache: 'no-store', signal: AbortSignal.timeout(8000) }).then((reply) => reply.json()).catch(() => null);
+  const answer = await fetch(new URL('api/window', HUB), { cache: 'no-store', signal: AbortSignal.timeout(8000) }).then((reply) => reply.json()).catch(() => null);
   if (!answer) say('No answer from the computer. Trying again…');
   else if (/^operator_/.test(answer.error)) say('This browser is not signed in. On the computer that runs TEHarness, type: teharness app. Or open the address that this prints: teharness auth login-url');
   else if (answer.error === 'not_found' && !sessionStorage['teharness-former']) {   // the hub went back to a release without windows
@@ -1191,7 +1225,7 @@ async function copy(text) {
   }
 }
 function open(address) {
-  const { href, protocol } = new URL(address, document.baseURI);
+  const { href, protocol } = new URL(address, HUB);
   if (!/^https?:$/.test(protocol)) return;
   const desktop = globalThis.webkit?.messageHandlers?.teharnessOpen;
   if (desktop) return void desktop.postMessage(href);
@@ -1235,6 +1269,7 @@ function bytes(e) {
 }
 const browsers = (e) => ['F5', 'F11', 'F12'].includes(e.key) || (e.ctrlKey && /^v$/i.test(e.key)) || (e.shiftKey && e.key === 'Insert') || (e.metaKey && !/^[-+=0]$/.test(e.key));
 addEventListener('keydown', (e) => {
+  if (e.target === switchGui && (e.key === 'Enter' || e.key === ' ')) return;
   if (e.isComposing || e.keyCode === 229 || browsers(e)) return;
   if (ended) { e.preventDefault(); return restart(); }
   if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[-+=0]$/.test(e.key)) {   // the size of the letters, as in a terminal
@@ -1346,6 +1381,7 @@ function scroll(pixels, e) {
   if (steps) send(report(e, steps > 0 ? 65 : 64).repeat(Math.abs(steps)));
 }
 addEventListener('pointerdown', (e) => {
+  if (switchGui && switchGui.contains(e.target)) return;
   if (ended) return restart();
   if (selection) select(null);
   if (e.pointerType === 'touch') {

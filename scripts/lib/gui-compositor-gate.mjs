@@ -66,7 +66,7 @@ function escapeRegExp(s) {
 
 export function scanCssCompositorViolations(relPath, rawCss) {
   const violations = [];
-  const css = stripCssComments(String(rawCss || ''));
+  const css = stripCssComments(String(rawCss || '')).replace(/([^;{}\s])\s*\}/g, '$1;}');   // a built file leaves out the last semicolon
 
   // 1. Collect @property declarations
   const registeredProps = new Set();
@@ -176,10 +176,11 @@ export function checkGuiCompositorPerf(repoDir) {
   }
   const violations = [];
   let scannedFiles = 0;
-  for (const entry of fs.readdirSync(webDir, { withFileTypes: true })) {
+  const folders = ['', 'app', 'app/assets'].filter((folder) => fs.existsSync(path.join(webDir, folder)));
+  for (const [folder, entry] of folders.flatMap((name) => fs.readdirSync(path.join(webDir, name), { withFileTypes: true }).map((one) => [name, one]))) {
     if (!entry.isFile()) continue;
-    const rel = path.posix.join('web', entry.name);
-    const full = path.join(webDir, entry.name);
+    const rel = path.posix.join('web', folder, entry.name);
+    const full = path.join(webDir, folder, entry.name);
     if (entry.name.endsWith('.css')) {
       scannedFiles += 1;
       violations.push(...scanCssCompositorViolations(rel, fs.readFileSync(full, 'utf8')));

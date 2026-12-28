@@ -245,7 +245,7 @@ export async function waitForApproval(claim, { stateDir = connectStateDir(), fet
         origin,
         pairId: device.pairId,
         deviceId: typeof device.deviceId === 'string' ? device.deviceId : null,
-        account: typeof body.account?.email === 'string' ? body.account.email : null,
+        account: typeof body.account?.email === 'string' ? body.account.email.replace(/[\x00-\x1f\x7f-\x9f]/g, '') : null,   // it is shown in a terminal
         name: cleanComputerName(device.name || claim.deviceName),
         claimedAtMs: now(),
       };

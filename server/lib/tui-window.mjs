@@ -1,9 +1,10 @@
-// The TEHarness GUI: the TUI itself, shown in a browser window. Every window has a TUI process of its own, started with
+// The pages of TEHarness: the GUI at `/` (web/app, built from its own source, see docs/GUI.md), which works with the hub's
+// API, and the TUI in a browser window at `/terminal/`. Such a window has a TUI process of its own, started with
 // tui/lib/window-terminal.mjs, which stands in for the terminal. This module starts and ends those processes and connects
 // them to the page (web/window.js). The hub uses it for every browser; `teharness app` uses it on a computer that has only
 // the client, so that the TUI runs where the person sits.
 //
-// One web socket per window, at api/window?id=ID&cols=N&rows=N[&view=NAME], relative to the page. ID is 32 hex digits
+// One web socket per window, at /api/window?id=ID&cols=N&rows=N[&view=NAME]. ID is 32 hex digits
 // the page chooses and keeps: the same ID gets the same TUI back after a reload or a lost connection.
 //   to the page     bytes: what the TUI writes to its screen
 //                   text:  {build} {title} {mouse: BOOLEAN} {extended: BOOLEAN} {bell} {copy: TEXT} {open: ADDRESS} {notice: ONE LINE}
@@ -11,7 +12,7 @@
 //   from the page   {keys: TEXT} {size: [COLS, ROWS]} {seen: BYTES} {bye}
 // `seen` counts the bytes the page has drawn. While too many are still on their way, frames are skipped, and the page
 // then gets the newest screen as a whole; so a slow connection shows fewer pictures, never old ones.
-// GET api/window answers {ok: true}, or says why there is no window: {message: ONE LINE}.
+// GET /api/window answers {ok: true, page: BUILD}, or says why the hub is not there: {message: ONE LINE}.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -60,9 +61,9 @@ export function tuiEnv({ operatorToken, credentialKey, computerHost } = {}) {
   };
 }
 
-// -- the page's files ------------------------------------------------------------------------------------------------
+// -- the files of the pages ------------------------------------------------------------------------------------------
 
-const PAGE_FILES = [
+const TERMINAL_FILES = [
   ['', 'web/index.html', 'text/html; charset=utf-8'],
   ['window.js', 'web/window.js', 'text/javascript; charset=utf-8'],
   ['window.css', 'web/window.css', 'text/css; charset=utf-8'],
@@ -72,9 +73,24 @@ const PAGE_FILES = [
   ['icon.svg', 'web/assets/brand-icon.svg', 'image/svg+xml'],
   ['icon-needs.svg', 'web/assets/brand-icon-needs.svg', 'image/svg+xml'],
 ];
-const readPage = (root) => PAGE_FILES.map(([, file]) => fs.readFileSync(path.join(root, file)));
+const APP = 'web/app', TYPES = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.png': 'image/png', '.webp': 'image/webp', '.ico': 'image/x-icon',
+};
+const VALID_WINDOW_VIEW = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const VALID_WINDOW_LEAD = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const appIndex = (root) => { try { return fs.readFileSync(path.join(root, APP, 'index.html')); } catch { return Buffer.alloc(0); } };   // a release from before the GUI
+const readPage = (root) => [...TERMINAL_FILES.map(([, file]) => fs.readFileSync(path.join(root, file))), appIndex(root)];   // the GUI's index names its other files by their content
 const buildOf = (bodies) => crypto.createHash('sha256').update(Buffer.concat(bodies)).digest('hex').slice(0, 12);
-const bodies = readPage(ROOT), PAGE = Object.fromEntries(PAGE_FILES.map(([name, , type], i) => [name, { type, body: bodies[i] }]));
+const bodies = readPage(ROOT), PAGE = new Map(TERMINAL_FILES.map(([name, , type], i) => [`/terminal/${name}`, { type, body: bodies[i] }]));
+for (const folder of ['', 'assets/']) {
+  const dir = path.join(ROOT, APP, folder);
+  if (!fs.existsSync(dir)) continue;
+  for (const name of fs.readdirSync(dir)) {
+    const type = TYPES[path.extname(name)];
+    if (type) PAGE.set(`/${folder}${name === 'index.html' ? '' : name}`, { type, file: path.join(dir, name), lasting: Boolean(folder) });
+  }
+}
 export const PAGE_BUILD = buildOf(bodies);
 
 /** The program that hosts windows in the release that is followed now, when that release has another page. Otherwise null. */
@@ -84,16 +100,23 @@ export function newerWindowHost() {
   try { return buildOf(readPage(root)) !== PAGE_BUILD && fs.existsSync(script) ? script : null; } catch { return null; }   // a release without windows, or half of one
 }
 
-/** Answer a request for one of the page's files. False when it is none of them. */
+/** Answer a request for a file of the pages. False when it is none of them. */
 export function sendPage(req, res, pathname) {
-  const file = Object.hasOwn(PAGE, pathname.slice(1)) && ['GET', 'HEAD'].includes(req.method) ? PAGE[pathname.slice(1)] : null;
+  if (!['GET', 'HEAD'].includes(req.method)) return false;
+  if (pathname === '/terminal') {
+    const q = typeof req.url === 'string' ? req.url.indexOf('?') : -1;
+    const search = q >= 0 ? req.url.slice(q) : '';
+    res.writeHead(302, { location: `/terminal/${search}` }).end();
+    return true;
+  }
+  const file = PAGE.get(pathname);
   if (!file) return false;
   const same = req.headers['if-none-match'] === `"${PAGE_BUILD}"`;
   res.writeHead(same ? 304 : 200, {
-    'content-type': file.type, 'cache-control': 'no-cache', etag: `"${PAGE_BUILD}"`, 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
-    'content-security-policy': "default-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'self'; base-uri 'none'; object-src 'none'",
+    'content-type': file.type, 'cache-control': file.lasting ? 'max-age=31536000, immutable' : 'no-cache', etag: `"${PAGE_BUILD}"`, 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
+    'content-security-policy': `default-src 'self'; ${file.body ? "connect-src 'self' ws: wss:" : "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:"}; frame-ancestors 'self'; base-uri 'none'; object-src 'none'`,
   });
-  res.end(same || req.method === 'HEAD' ? undefined : file.body);
+  res.end(same || req.method === 'HEAD' ? undefined : file.body ?? fs.readFileSync(file.file));
   return true;
 }
 
@@ -203,7 +226,12 @@ export function createTuiWindows({ tui, folder, most = 24, onEmpty = () => {}, l
       win.child.stdout.resume();
       redraw(win);
     } else {
-      win = { id, link, size, state: {}, args: query.get('view') ? ['--view', query.get('view')] : [] };
+      const args = [];
+      const view = String(query.get('view') || '').trim();
+      const lead = String(query.get('lead') || '').trim();
+      if (VALID_WINDOW_VIEW.test(view)) args.push('--view', view);
+      if (VALID_WINDOW_LEAD.test(lead)) args.push('--lead', lead);
+      win = { id, link, size, state: {}, args };
       try { win.session = JSON.parse(fs.readFileSync(kept(id), 'utf8')); fs.unlinkSync(kept(id)); } catch { /* nothing was kept */ }
       if (next && !win.session && !win.args.length) {
         clearTimeout(next.timer);

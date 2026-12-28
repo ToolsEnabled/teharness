@@ -1577,7 +1577,7 @@ const SLASH_COMMANDS = [
   { cmd: '/computers', args: '[name] [work|viewer]', desc: 'Manage computers & toggle Work ⇄ Viewer only' },
   { cmd: '/passkey',   args: '[on|off|mode|workspace|target|source|share]', desc: 'Share hardware passkey per computer or workspace (on/off)' },
   { cmd: '/feedback',  args: '<msg>',    desc: 'Save anonymous feedback locally' },
-  { cmd: '/connect',   args: '[on|off|status]', desc: 'Pair this computer, toggle Connect relay (on/off), or inspect status' },
+  { cmd: '/connect',   args: '[on|off|status|6 digits|browser on/off]', desc: 'Pair this computer, toggle Connect relay, or allow a signed-in browser' },
   { cmd: '/pin',       args: '[lead|off]', desc: 'Pin lead to Side Chat (Alt+P)' },
   { cmd: '/unpin',     args: '',         desc: 'Unpin current Side Chat lead' },
   { cmd: '/copy',      args: '[code|all]', desc: 'Copy last reply, code block, or chat (Alt+C)' },
@@ -6471,7 +6471,7 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
       && SLIM_MUTATION_RE.test(ep)
     );
     const reqHeaders = {
-      'x-teharness-client': 'terminal',
+      'x-teharness-client': process.env.TEHARNESS_CLIENT || 'terminal',
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
       ...(useSlim ? { 'x-teharness-slim-state': '1' } : {}),
       ...headers,
@@ -8141,8 +8141,47 @@ function showConnectPairing(pairing, { openModal = true, tryOpenBrowser = false 
   }
 }
 
+// May a browser that is signed in on the website open this computer? (server/lib/online-window.mjs)
+async function browserUseAction(allowed) {
+  try {
+    const { address } = await apiCall('/api/connect/browser', 'POST', { allowed });
+    setToast(allowed ? `Open ${address} in your browser. It shows 6 digits; type them here: /connect 123456. Turn it off: /connect browser off`
+      : 'Closed. No browser can open this computer until you allow it again: /connect browser on', 'white', 7000);
+  } catch (e) { setToast(`Connect: ${e.message}`, 'rose', 4000); }
+}
+
+async function allowDigitsAction(digits) {
+  try {
+    const { browser } = await apiCall('/api/connect/browser', 'POST', { digits });
+    setToast(`${browser} may open this computer from now on.`, 'mint', 5000);
+  } catch (e) { setToast(`Connect: ${e.message}`, 'rose', 5000); }
+}
+
+// A browser that comes for the first time waits until its digits are typed here.
+function askingRow(W, row, asking) {
+  const button = ' Refuse ', room = W - cellLen(button) - 1, [one] = asking;
+  const text = padCell(` ${RD.text}${truncPlain(`${one.browser}, signed in as ${one.account}, asks to use this computer. Is it you? Type the 6 digits it shows: /connect 123456`, room - 1)}`, room, C.bgMain);
+  registerHit(row, room + 1, room + cellLen(button), () => apiCall('/api/connect/browser', 'POST', { refuse: true }).catch((e) => setToast(`Connect: ${e.message}`, 'rose', 4000)), 'RefuseBrowser');
+  return padCell(`${text}${C.bgPill}${C.white}${button}${RST}`, W, C.bgMain);
+}
+
+// While a browser has this computer open, every screen says so, with a button to end it.
+function browserRow(W, row, windows) {
+  const button = ' Close ', room = W - cellLen(button) - 1;
+  const text = padCell(` ${RD.text}${truncPlain(`Open in a browser: ${[...new Set(windows.map((win) => win.browser))].join(', ')}. To end it: /connect browser off`, room - 1)}`, room, C.bgMain);
+  registerHit(row, room + 1, room + cellLen(button), () => browserUseAction(false), 'CloseBrowser');
+  return padCell(`${text}${C.bgPill}${C.white}${button}${RST}`, W, C.bgMain);
+}
+
 async function connectThisComputerAction(arg) {
-  const sub = String(arg || '').trim().toLowerCase();
+  const rawArg = String(arg || '').trim();
+  const [what, choice] = rawArg.split(/\s+/);
+  if (what === 'browser') {
+    if (['on', 'off'].includes(choice)) return browserUseAction(choice === 'on');
+    return setToast('Say /connect browser on or /connect browser off', 'amber', 3200);
+  }
+  if (/^\d{3}\s?\d{3}$/.test(rawArg)) return allowDigitsAction(rawArg);
+  const sub = rawArg.toLowerCase();
   try {
     if (sub === 'on' || sub === 'enable') {
       await setConnectRelayAction(true, { mode: 'managed' });
@@ -24036,6 +24075,8 @@ function buildFrame(rawW, rawH) {
   ui.modalBounds = null;
 
   const topRows = renderTopChrome(W);
+  if (ui.server?.onlineWindows?.length && !process.env.TEHARNESS_ONLINE) topRows.push(browserRow(W, topRows.length + 1, ui.server.onlineWindows));
+  if (ui.server?.onlineAsking?.length) topRows.push(askingRow(W, topRows.length + 1, ui.server.onlineAsking));
   const bottomH = 5;
   const bodyH = Math.max(6, H - topRows.length - bottomH);
   const bodyStartRow = topRows.length + 1;
@@ -26284,13 +26325,22 @@ await fetchInitialState();
 if (INITIAL_LEAD && !SNAPSHOT_SIZE && !reloadedSession) {
   const lead = ui.server?.leads?.find((l) => l.id === INITIAL_LEAD);
   if (!lead) {
-    process.stderr.write('The requested lead is unavailable. Reopen Agent Launcher to choose a lead.\n');
-    process.exit(1);
-  }
-  if (activeLead()?.id !== lead.id) await selectLead(lead.id);
-  if (activeLead()?.id !== lead.id) {
-    process.stderr.write('The lead could not be selected. Reopen Agent Launcher.\n');
-    process.exit(1);
+    if (process.env.TEHARNESS_WINDOW) {
+      setToast('Requested lead is unavailable; showing active workspace.', 'amber', 3200);
+    } else {
+      process.stderr.write('The requested lead is unavailable. Reopen Agent Launcher to choose a lead.\n');
+      process.exit(1);
+    }
+  } else {
+    if (activeLead()?.id !== lead.id) await selectLead(lead.id);
+    if (activeLead()?.id !== lead.id) {
+      if (process.env.TEHARNESS_WINDOW) {
+        setToast('Could not switch to the requested lead.', 'amber', 3200);
+      } else {
+        process.stderr.write('The lead could not be selected. Reopen Agent Launcher.\n');
+        process.exit(1);
+      }
+    }
   }
 }
 

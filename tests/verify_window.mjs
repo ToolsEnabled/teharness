@@ -29,8 +29,9 @@ async function verify(address) {
     const picture = (name) => shots && page.screenshot({ path: path.join(shots, `window-${engine}-${name}.png`) });
 
     await page.goto(address);
-    await shows('Message "');
     assert.equal(new URL(page.url()).search, '', 'the sign-in code is gone from the address');
+    await page.goto(new URL('/terminal/', address).href);
+    await shows('Message "');
     await picture('leads');
     await page.keyboard.type('typed in the window');
     await shows('typed in the window');

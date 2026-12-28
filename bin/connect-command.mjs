@@ -22,6 +22,8 @@ import {
   normalizeOrigin, privateWrite,
 } from '../server/lib/connect-pairing.mjs';
 import { relaySocketUrl } from '../server/lib/connect-hub.mjs';
+import { allowBrowser, allowedBrowsers, browserAllowed } from '../server/lib/online-window.mjs';
+import { bearer } from '../server/lib/operator-auth.mjs';
 import { systemdQuote, windowsQuote } from '../server/lib/connect-net-client.mjs';
 import { resolveHarnessStateDir } from '../server/lib/state-folder.mjs';
 import {
@@ -44,6 +46,7 @@ const HELP = `teharness connect — connect this computer to your ToolsEnabled a
 
 Usage:
   teharness connect                       Pair (if needed) and stay connected for your hub
+  teharness connect --browser on|off      Let your browsers ask for this computer, or close it to all of them
   teharness connect --background          Pair (if needed) and stay connected as a background service
   teharness connect service <command>     Manage the background Connect service: install | start | stop | status | uninstall
   teharness connect --tui                 Pair (if needed) and open the local TUI against your remote hub
@@ -70,6 +73,8 @@ Options:
   --ssh <host>           Save an SSH host whose hub local TUI/app will tunnel to automatically (never remote PTY)
   --remote-port <port>   Remote hub port for --ssh (default: 45280)
   --local-port <port>    Optional preferred local loopback port for --ssh tunnel reuse
+  --browser <on|off>     Let browsers ask for this computer, or close it to all of them
+  --forget-browser <id>  Take the permission of one browser back (its id: teharness connect --status)
   --no-open              Do not open the browser; just print the link and code
   --origin <https-url>   Account service (default: ${DEFAULT_CONNECT_ORIGIN}, or TEHARNESS_CONNECT_ORIGIN)
   --relay <wss-url>      Relay (default: <origin>/v1/rendezvous) — for a self-hosted relay
@@ -119,6 +124,9 @@ function parse(argv) {
   out.localPort = value('--local-port');
   out.passkeyTargets = value('--passkey-targets');
   out.stateDir = value('--state-dir');
+  out.browser = value('--browser');
+  out.forgetBrowser = value('--forget-browser');
+  if (out.browser && !['on', 'off'].includes(out.browser)) throw new Error('--browser takes on or off.');
   for (const token of argv) {
     if (token === '--help' || token === '-h') out.help = true;
     else if (token === '--pair-only') out.pairOnly = true;
@@ -1015,8 +1023,61 @@ async function runConnectServiceCommand(argv, {
   return 0;
 }
 
-export async function runConnectCommand(argv, { stdout = process.stdout, stderr = process.stderr, launchTui = null,
-  tunnelOperatorToken = null, createConnectHostImpl = null, createMachineBridgeImpl = null,
+/** The owner types what the browser shows. Every other browser stays out, also one that is signed in to the same account. */
+async function askDigits(call, account, { stdin, stdout }) {
+  const { createInterface } = await import('node:readline');
+  const lines = createInterface({ input: stdin, output: stdout });
+  let done = false;
+  lines.once('close', () => { done = true; });
+  const ask = (text) => new Promise((answer) => { if (done) return answer(''); lines.once('close', () => answer('')); lines.question(text, answer); });
+  safeStreamWrite(stdout, `\n  That page, signed in as ${account}, shows 6 digits. Type them here, so that only your own browser gets in.\n`);
+  for (;;) {
+    const typed = (await ask('  Digits (Enter: later): ')).trim();
+    if (!typed) { lines.close(); return null; }
+    const reply = await call({ digits: typed });
+    if (reply.ok) { lines.close(); return reply.browser; }
+    safeStreamWrite(stdout, reply.asking?.length ? '  These are not the digits. Look at the browser again.\n' : '  No browser is waiting. Open the page, then type the digits it shows.\n');
+  }
+}
+
+/** Tells the hub on this computer, starting one if none runs, and waits until the website can see this computer. */
+async function openToBrowsers(localHub, stdin, stdout, stderr) {
+  const hub = await localHub();
+  if (!hub) return false;
+  const call = async (body) => {
+    const reply = await fetch(`${hub.url}/api/connect/browser`, { method: body ? 'POST' : 'GET', body: body && JSON.stringify(body), signal: AbortSignal.timeout(10_000),
+      headers: { ...bearer(hub.token), ...(body ? { 'content-type': 'application/json' } : {}) } });
+    return { status: reply.status, ...(await reply.json().catch(() => ({}))) };
+  };
+  const before = await call();
+  let now = await call({ allowed: true });
+  if (!now.ok) {
+    safeStreamWrite(stderr, `${now.status === 404 ? 'The TEHarness that is running here is older than this command. Close it, then run `teharness connect` again.' : now.message || 'TEHarness did not accept that.'}\n`);
+    return false;
+  }
+  for (let tries = 0; tries < 60 && !now.online; tries += 1) {
+    await new Promise((later) => setTimeout(later, 250));
+    now = await call();
+  }
+  if (before.taken) {
+    await new Promise((later) => setTimeout(later, 4000));
+    if ((await call()).taken) {
+      safeStreamWrite(stderr, 'Another program on this computer takes the connection each time, probably the older Connect helper. Stop that one, then run `teharness connect` again.\n');
+      return false;
+    }
+  }
+  safeStreamWrite(stdout, now.online ? `\n  Open it from any browser:   ${now.address}\n` : `\n  The website cannot be reached from here yet. TEHarness keeps trying. Then open ${now.address} in any browser.\n`);
+  if (stdin.isTTY && stdout.isTTY && (!now.browsers?.length || now.asking?.length)) {
+    const browser = await askDigits(call, now.account, { stdin, stdout });
+    safeStreamWrite(stdout, browser ? `\n  ${browser} may use this computer from now on.\n` : '\n  No browser was allowed. When one asks, type its digits in TEHarness: /connect 123456\n');
+  }
+  safeStreamWrite(stdout, '  TEHarness now runs in the background for that. To stop it: teharness stop\n'
+    + '  To allow no browser any more: teharness connect --browser off\n');
+  return true;
+}
+
+export async function runConnectCommand(argv, { stdin = process.stdin, stdout = process.stdout, stderr = process.stderr, launchTui = null,
+  tunnelOperatorToken = null, localHub = null, createConnectHostImpl = null, createMachineBridgeImpl = null,
   env = process.env, probeLocalHub = probeUrlHealth, platform = process.platform,
   nodeBin = process.execPath, cliScript = DEFAULT_CLI_SCRIPT,
   runServiceCmd = defaultRunCmd, spawnServiceImpl = spawn } = {}) {
@@ -1129,11 +1190,21 @@ export async function runConnectCommand(argv, { stdout = process.stdout, stderr 
           : (remoteHub.transport === 'url' ? remoteHub.url : `ToolsEnabled Connect${remoteHub.peer ? ` (${remoteHub.peer})` : ''}`);
         stdout.write(`Default local TUI remote hub: ${desc}\n`);
       }
+      if (status.status !== 'unpaired') stdout.write(`Use from a signed-in browser: ${browserAllowed({ stateDir }) ? `on (${status.origin}/app/)` : 'off'}\n`);
+      for (const one of allowedBrowsers({ stateDir })) stdout.write(`  ${one.id}  ${one.name}, allowed ${new Date(one.allowedAt).toLocaleDateString()}, last here ${new Date(one.usedAt).toLocaleString()}\n`);
       if (passkeyShare.enabled) {
         stdout.write(`Passkey sharing from this computer: ON${passkeyShare.allowedTargets.length ? ` (targets: ${passkeyShare.allowedTargets.join(', ')})` : ''}\n`);
       }
     }
     return (status.status === 'unpaired' && !remoteHub) || status.status === 'revoked' ? 1 : 0;
+  }
+
+  if (opts.forgetBrowser) {
+    const hub = localHub && await localHub();
+    if (!hub) return 1;
+    const reply = await fetch(`${hub.url}/api/connect/browser`, { method: 'POST', body: JSON.stringify({ forget: opts.forgetBrowser }), headers: { ...bearer(hub.token), 'content-type': 'application/json' } });
+    stdout.write(reply.ok ? 'This browser can no longer open this computer.\n' : 'No browser with this id may open this computer.\n');
+    return reply.ok ? 0 : 1;
   }
 
   if (opts.disconnect) {
@@ -1204,6 +1275,24 @@ export async function runConnectCommand(argv, { stdout = process.stdout, stderr 
   const paired = await ensurePairedGrant({ stateDir, origin, opts, stdout, stderr });
   if (!paired.grant) return paired.exitCode;
   const grant = paired.grant;
+
+  // Browser-access control (`--browser on|off` or interactive TTY pairing when not running as a background/TUI client).
+  const showsAnother = ['ssh', 'url'].includes(readRemoteHubConfig(remoteStateDir)?.transport);
+  const beforeBrowser = browserAllowed({ stateDir, grant });
+  let browser = opts.browser ? opts.browser === 'on' : beforeBrowser;
+  if (browser === null && localHub && !opts.pairOnly && !opts.tui && !opts.background && !opts.serviceRun && !showsAnother && stdin.isTTY && stdout.isTTY) {
+    browser = true;
+    safeStreamWrite(stdout, '  Not your account? Press Ctrl+C, then run: teharness connect --disconnect\n');
+  }
+  if (browser === false) {
+    if (beforeBrowser !== false) allowBrowser(false, { stateDir, grant, ...(beforeBrowser === null ? { home: harnessStateDir } : {}) });
+    safeStreamWrite(stdout, '  A browser cannot open this computer. To allow it: teharness connect --browser on\n');
+    if (opts.browser) return 0;
+  }
+  if (browser && localHub && !opts.pairOnly && !opts.background && !opts.serviceRun && (opts.browser === 'on' || (stdin.isTTY && stdout.isTTY))) {
+    if (!await openToBrowsers(localHub, stdin, stdout, stderr)) return 1;
+    if (!opts.allowWork && !opts.relay && !opts.tui && opts.sharePasskey !== true && opts.passkeyTargets === undefined) return 0;
+  }
 
   // Persist explicit work choice whenever the user passes --allow-work --folder or --no-allow-work,
   // so subsequent background service installs/restarts preserve it cleanly.

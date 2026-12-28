@@ -5,3 +5,10 @@ canvas { position: absolute; }
 /* Takes the typing. It is seen only while an input method (Chinese, Japanese, …) is putting a word together. */
 textarea { position: absolute; width: 1px; height: 1px; margin: 0; border: 0; padding: 0; outline: 0; opacity: 0; resize: none; overflow: hidden; white-space: pre; font-size: 16px; }
 textarea.composing { opacity: 1; width: 50%; }
+.mode-switch { position: fixed; top: 6px; right: 10px; z-index: 20; display: inline-flex; align-items: center; justify-content: center; height: 24px; padding: 0 10px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(16, 18, 24, 0.84); color: #e8eaef; font: 600 12px/1 "TE Sans", system-ui, sans-serif; letter-spacing: 0.02em; text-decoration: none; cursor: pointer; touch-action: manipulation; user-select: none; opacity: 0.78; }
+.mode-switch:hover, .mode-switch:focus-visible { opacity: 1; background: rgba(28, 31, 42, 0.96); border-color: rgba(255, 255, 255, 0.36); outline: none; }
+html[data-te-theme="light"] .mode-switch { background: rgba(247, 248, 250, 0.9); border-color: rgba(14, 23, 38, 0.18); color: #141722; }
+html[data-te-theme="light"] .mode-switch:hover, html[data-te-theme="light"] .mode-switch:focus-visible { background: #ffffff; border-color: rgba(14, 23, 38, 0.34); }
+@media (pointer: coarse), (max-width: 768px) {
+  .mode-switch { top: 8px; right: 8px; min-height: 36px; min-width: 56px; padding: 0 14px; font-size: 13px; opacity: 0.94; }
+}

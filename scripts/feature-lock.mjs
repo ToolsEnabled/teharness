@@ -33,7 +33,8 @@ const BUDGETS = {
   tuiStartupBytes: 48 * 1024, tuiBytesPerSecond: 4 * 1024, tuiFramesPerSecond: 5,
 };
 const AUDIT_ASSET_BYTES = {
-  '/': 655, '/window.js': 92319, '/window.css': 713, '/vt-screen.mjs': 24080, '/health': 1683,
+  '/': 7600, '/theme.js': 1500,
+  '/terminal/': 850, '/terminal/window.js': 94000, '/terminal/window.css': 1850, '/terminal/vt-screen.mjs': 24080, '/health': 1683,
 };
 
 export function jsonType(value) {

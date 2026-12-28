@@ -16,6 +16,7 @@ await temporaryState((dir) => withPreview(root, dir, async (url) => {
   page.on('pageerror', (e) => { console.log('PAGEERROR', e.stack); process.exitCode = 1; });
   await page.addInitScript(() => { globalThis.sent = []; const s = WebSocket.prototype.send; WebSocket.prototype.send = function (d) { if (String(d).includes('keys')) sent.push(d); return s.call(this, d); }; });
   await page.goto(await signedInUrl(url));
+  await page.goto(new URL('/terminal/', url).href);
   await page.waitForFunction(() => globalThis.teharnessScreen?.buf.grid.some((r) => r.map((c) => c.ch).join('').includes('Message "')), null, { timeout: 30000 });
   const box = () => page.evaluate(() => globalThis.teharnessField());
   const wait = () => page.waitForTimeout(250);

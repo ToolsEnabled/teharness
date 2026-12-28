@@ -291,6 +291,18 @@ function registeredStateDir(port) {
   }
 }
 
+/** The hub that runs on this state folder now: { port, pid, fingerprint }. Null when none does. */
+export function runningHub(stateDir) {
+  try {
+    const folder = fs.realpathSync.native(stateDir);
+    for (const name of fs.readdirSync(hubRegistryDir())) {
+      const port = Number(/^(\d{1,5})\.json$/.exec(name)?.[1]);
+      if (registeredStateDir(port) === folder) return readJsonPrivate(path.join(hubRegistryDir(), name));
+    }
+  } catch { /* none was registered yet */ }
+  return null;
+}
+
 function isLoopbackHostname(hostname) {
   const name = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
   return name === 'localhost' || name === '::1' || /^127\./.test(name);
