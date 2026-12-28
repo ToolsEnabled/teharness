@@ -1755,7 +1755,7 @@ export function mountMobileTui({
         }
       }
 
-      // Steer mode ALWAYS steers immediately (never queues!) per teharnes-chat-ui:D5
+      // Steer mode ALWAYS steers immediately (never queues!)
       const optId = `opt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const optList = ui.optimisticMsgs.get(lead.id) || [];
       optList.push({ id: optId, text, at: Date.now() });

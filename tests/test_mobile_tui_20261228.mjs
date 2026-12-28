@@ -41,7 +41,7 @@ test("isPhoneDevice and shouldUseMobileTui isolate fine desktops AND touchscreen
   assert.equal(shouldUseMobileTui(mkWin({ width: 390, coarse: true, hover: false, saved: "pty" })), false);
 });
 
-test("hub state projections read canonical hub fields (activationLayer.preset, messageCount, pool, diffs.hunk, changelogSummary.latestTitle, D5 /model)", () => {
+test("hub state projections read canonical hub fields (activationLayer.preset, messageCount, pool, diffs.hunk, changelogSummary.latestTitle, /model filtering)", () => {
   // 1. t(x) preset reads activationLayer.preset
   assert.equal(projectTxPreset({ activationLayer: { preset: "saver" } }), "saver");
   assert.equal(projectTxPreset({ activationLayer: { preset: "auto" } }), "auto");
@@ -52,7 +52,7 @@ test("hub state projections read canonical hub fields (activationLayer.preset, m
   assert.equal(leadTotalMessages({ messagesOmitted: 40, messages: [{ id: "1" }, { id: "2" }] }), 42);
   assert.equal(leadTotalMessages({ messages: [{ id: "1" }] }), 1);
 
-  // 3. Instances pool projects local, colab, rentals, and cluster slots with D490 Unknown model fallback
+  // 3. Instances pool projects local, colab, rentals, and cluster slots with Unknown model fallback
   const rows = projectPoolInstances({
     yourGpus: {
       local: [{ slot: 0, active: true, healthy: true, label: "Local 4070", gpu: "RTX 4070", busySlots: 1, nSlots: 2 }],
@@ -65,7 +65,7 @@ test("hub state projections read canonical hub fields (activationLayer.preset, m
     },
   });
   assert.equal(rows.length, 5);
-  assert.equal(rows[0].model, "Unknown model"); // D490: never default to Qwen
+  assert.equal(rows[0].model, "Unknown model"); // Never default to a hardcoded model family
   assert.equal(rows[1].model, "Glimmer 1.5");
   assert.equal(rows[3].status, "starting up");
   assert.equal(rows[4].status, "queued");
@@ -75,7 +75,7 @@ test("hub state projections read canonical hub fields (activationLayer.preset, m
   assert.equal(projectChangelogHeadline({ changelogSummary: { latestActions: ["Updated layout"] } }), "Updated layout");
   assert.equal(projectDiffPatch({ hunk: "@@ -1,2 +1,2 @@\n-old\n+new" }), "@@ -1,2 +1,2 @@\n-old\n+new");
 
-  // 5. /model choices include TE Orch (model: "orch") + TE Agent Launcher and omit raw local/ollama/custom providers (D5)
+  // 5. /model choices include TE Orch (model: "orch") + TE Agent Launcher and omit raw local/ollama/custom providers
   const groups = projectModelGroups(
     { providerPriority: ["claude", "agy"] },
     {
@@ -117,4 +117,12 @@ test("hub serves /terminal/mobile-tui.js and /terminal/mobile-tui.css with stric
       assert.match(css.bytes.toString("utf8"), /data-mobile-tui/);
     });
   });
+});
+
+test("shipped terminal web assets contain zero internal rule-ID references", () => {
+  const ruleRefRe = new RegExp("\b[a-z][a-z0-9-]*:" + "D\d+\b", "i");
+  for (const rel of ["web/mobile-tui.js", "web/mobile-tui.css", "web/window.js", "web/index.html"]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    assert.equal(ruleRefRe.test(src), false, `found internal rule-ID reference in ${rel}`);
+  }
 });
