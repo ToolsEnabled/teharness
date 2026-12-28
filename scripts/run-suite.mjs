@@ -34,7 +34,6 @@ const isIntelMac = process.platform === 'darwin' && process.arch === 'x64';
 const defaultMaxConc = (availableParallelism() <= 3 || totalmem() <= 8.5 * 1024 ** 3 || isIntelMac) ? 2 : 3;
 const maxConc = Number.isFinite(parsedConc) && parsedConc > 0 ? Math.floor(parsedConc) : defaultMaxConc;
 const concurrency = Math.max(1, Math.min(availableParallelism(), maxConc, files.length || 1));
-const allowIsolatedRetry = concurrency > 1 && process.env.TEHARNESS_SUITE_NO_ISOLATED_RETRY !== '1';
 const activeChildren = new Set();
 
 function terminateProcessTree(child, force = false) {
@@ -155,26 +154,14 @@ async function runAll() {
   process.stdout.write('TAP version 13\n');
 
   let nextIdx = 0;
-  const retryQueue = [];
   async function worker() {
     while (nextIdx < files.length) {
       const idx = nextIdx++;
       const res = await runTestFile(files[idx]);
-      const failed = res.timedOut || res.code !== 0 || res.signal !== null;
-      if (failed && allowIsolatedRetry) {
-        retryQueue.push(files[idx]);
-      } else {
-        emitFileResult(res, totals);
-      }
+      emitFileResult(res, totals);
     }
   }
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
-
-  for (const file of retryQueue) {
-    process.stderr.write(`[run-suite] retrying failed file once in isolation (zero parallel contention): ${file}\n`);
-    const retryRes = await runTestFile(file);
-    emitFileResult(retryRes, totals);
-  }
 
   process.stdout.write(`1..${totals.topLevel}\n`);
   process.stdout.write(`# tests ${totals.tests}\n`);
