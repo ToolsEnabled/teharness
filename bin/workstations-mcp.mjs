@@ -42,7 +42,10 @@ function currentRunToken() {
   if (dir && leadId && (suffix === 'act' || suffix === 'read')) {
     try {
       const cat = JSON.parse(fs.readFileSync(path.join(dir, `${leadId}-${suffix}.json`), 'utf8'));
-      const fresh = cat?.servers?.workstations?.env?.TEHARNESS_RUN_TOKEN;
+      // The hub writes the catalog as { mcpServers: ... }; accept the legacy
+      // { servers: ... } envelope too.
+      const fresh = cat?.mcpServers?.workstations?.env?.TEHARNESS_RUN_TOKEN
+        || cat?.servers?.workstations?.env?.TEHARNESS_RUN_TOKEN;
       if (typeof fresh === 'string' && fresh) return fresh;
     } catch {}
   }

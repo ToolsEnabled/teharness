@@ -36,13 +36,13 @@ function isOAuthAuthorizationRequest(u) {
   return /\/(?:o\/)?oauth2?\/(?:v[0-9.]+\/)?(?:authorize|auth)(?:\/|$)/i.test(u.pathname);
 }
 
-function cardCall(dir, account, action, value, token, ssoOrigin = '') {
+function cardCall(dir, account, action, value, token, ssoOrigin = '', expectedUrl = '') {
   return new Promise((resolve, reject) => {
     let line = '';
     const socket = net.createConnection(path.join(dir, 'sign-in.sock'));
     socket.setEncoding('utf8').setTimeout(7000, () => socket.destroy(new Error('Card timed out')));
     socket.on('error', reject);
-    socket.on('connect', () => socket.write(JSON.stringify({ account, action, value, token, ...(ssoOrigin ? { ssoOrigin } : {}) }) + '\n'));
+    socket.on('connect', () => socket.write(JSON.stringify({ account, action, value, token, ...(ssoOrigin ? { ssoOrigin } : {}), ...(expectedUrl ? { expectedUrl } : {}) }) + '\n'));
     socket.on('data', chunk => {
       line += chunk;
       if (line.length > 4096) socket.destroy(new Error('Invalid card response'));
@@ -92,7 +92,7 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
       else await exec('python3', [host, 'open-sign-in', cardId], { timeout: 75000, maxBuffer: 8192 });
     }
     let claim;
-    const call = (action, value, ssoOrigin = '') => cardCall(dir, account, action, value, claim, ssoOrigin);
+    const call = (action, value, ssoOrigin = '') => cardCall(dir, account, action, value, claim, ssoOrigin, expected.href);
     const observe = async (waitForChange = false) => {
       let result;
       const until = Date.now() + (waitForChange ? 5500 : 3000);

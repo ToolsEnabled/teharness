@@ -155,6 +155,11 @@ export const SECRET_PATTERNS = Object.freeze([
   { name: 'aws-access-key', regex: /\bAKIA[0-9A-Z]{16}\b/g },
   { name: 'stripe-key', regex: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g },
   { name: 'bearer-token', regex: /(\bAuthorization\s*:\s*Bearer\s+)([A-Za-z0-9._~+/=-]{16,})/gi },
+  // One-time OAuth authorization codes: a JSON "code" field or a plain
+  // "Authorization code:" line. The model sees the code in the immediate
+  // tool result; persisted tool history never keeps it.
+  { name: 'oauth-code', regex: /"code"\s*:\s*"[^"]{8,}"/g },
+  { name: 'oauth-code', regex: /\bAuthorization code:\s*\S+/g },
 ]);
 
 export function scrubWorkerRunTokens(text) {

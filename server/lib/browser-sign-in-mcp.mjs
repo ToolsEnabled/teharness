@@ -16,8 +16,11 @@ async function call() {
     method: 'POST', headers: { [RUN_TOKEN_HEADER]: token }, redirect: 'error',
   });
   if (!res.ok) throw new Error();
-  const { message } = await res.json();
-  return { content: [{ type: 'text', text: message }] };
+  const { message, code } = await res.json();
+  // The authorization code is delivered only here, in the immediate tool
+  // result; persisted tool history redacts it via scrubSecrets.
+  const text = code ? `${message}\nAuthorization code: ${code}` : message;
+  return { content: [{ type: 'text', text }] };
 }
 
 for await (const line of readline.createInterface({ input: process.stdin, crlfDelay: Infinity })) {
