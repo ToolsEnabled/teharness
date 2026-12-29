@@ -170,6 +170,7 @@ test('hub + workstations-mcp E2E: workstation_run executes directly with 0 LLM t
   let kindExecResult = null;
   let viewerRefusalStatus = null;
   let cpuHot = false;
+  let capturedRunToken = null;
 
   const spawnImpl = (cmd, args, opts = {}) => {
     // Allow direct /bin/sh exec and non-AI helper checks to run real commands; mock AI CLIs!
@@ -185,6 +186,7 @@ test('hub + workstations-mcp E2E: workstation_run executes directly with 0 LLM t
       kill: () => true,
     });
     const env = opts?.env || {};
+    if (env.TEHARNESS_RUN_TOKEN) capturedRunToken = env.TEHARNESS_RUN_TOKEN;
     proc.stdin.on('data', () => {
       aiCliTurns += 1;
       setImmediate(async () => {
@@ -306,4 +308,23 @@ test('hub + workstations-mcp E2E: workstation_run executes directly with 0 LLM t
   assert.equal(kindExecResult?.body?.exec?.llmTokens, 0);
   assert.equal(kindExecResult?.body?.exec?.stdout?.trim(), 'DIRECT_EXEC_PROOF_991');
   assert.equal(viewerRefusalStatus, 403, 'viewer-only computer refused for direct exec');
+  // Durable per-lead reach token: the turn is over (no active run), yet the same token must still
+  // authorize workstation-exec — this is the api-only / Ask path that previously 403'd.
+  assert.ok(capturedRunToken, 'captured run token from CLI env');
+
+  const durableRes = await fetch(`${url}/api/leads/${leadId}/workstation-exec`, {
+    method: 'POST',
+    headers: { 'x-teharness-run-token': capturedRunToken, 'content-type': 'application/json' },
+    body: JSON.stringify({ command: 'cat sentinel.txt', computerId: 'local' }),
+  });
+  assert.equal(durableRes.status, 200, 'durable lead reach token authorizes exec with no active run');
+  const durableBody = await durableRes.json();
+  assert.equal(durableBody.exec?.stdout?.trim(), 'DIRECT_EXEC_PROOF_991');
+  assert.equal(durableBody.exec?.llmTokens, 0);
+  const badRes = await fetch(`${url}/api/leads/${leadId}/workstation-exec`, {
+    method: 'POST',
+    headers: { 'x-teharness-run-token': 'thrun_' + 'z'.repeat(43), 'content-type': 'application/json' },
+    body: JSON.stringify({ command: 'cat sentinel.txt', computerId: 'local' }),
+  });
+  assert.equal(badRes.status, 403, 'unknown token still refused with no active run');
 });

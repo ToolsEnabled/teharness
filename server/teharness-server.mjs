@@ -4358,14 +4358,25 @@ function createOwnedServer(options, stateDir, owner) {
     return workstationRoster(lead).some((row) => row.workTarget && row.id !== here);
   }
 
+  // Durable per-lead reach token. CLI turns register an active run, but api-only / TESolo turns never do, so a
+  // per-turn token can never validate for them and `workstation_run` 403s even in Ask mode. The lead's reach token
+  // is minted once per hub process and accepted by resolveDirectExecCaller with no active run required.
+  // (The state store scrubs thrun_ tokens on serialization, so a hub restart re-mints it.)
+  function ensureLeadReachToken(lead) {
+    if (typeof lead.reachToken === 'string' && RUN_TOKEN_PATTERN.test(lead.reachToken)) return lead.reachToken;
+    lead.reachToken = `thrun_${crypto.randomBytes(32).toString('base64url')}`;
+    saveState();
+    return lead.reachToken;
+  }
+
   // Arms the hub's own worker command for this turn so its reach steps pass the existing placement checks. The token
-  // stays on the hub (a remote turn reaches it only through the hub-side `workstations` MCP) and dies with the turn.
+  // stays on the hub (a remote turn reaches it only through the hub-side `workstations` MCP).
   // A token minted here is reach-only: it starts nothing on the lead's own computer and no automatic placement, so a
   // Fleet Off, read-only or Connect turn gains no delegation it did not have.
   function armReach(lead, run, { here, cwd, mode }) {
     if (!workerHubUrl || state.execMode !== 'live-cli' || !hasOtherWorkstation(lead, here)) return null;
     if (!run.workerRunToken) run.reachOnly = true;
-    run.workerRunToken ||= `thrun_${crypto.randomBytes(32).toString('base64url')}`;
+    run.workerRunToken = ensureLeadReachToken(lead);
     run.workerScope ||= { cwd: cwd || reachLocalCwd(lead), workspaceId: lead.workspaceId, workspace: lead.workspace,
       computerId: lead.computerId, provider: lead.provider };
     run.workerScope.readOnly = mode === 'READ';
@@ -17663,6 +17674,22 @@ function createOwnedServer(options, stateDir, owner) {
         };
       }
     }
+    // Durable per-lead reach token: api-only / TESolo turns (including Ask) have no active run, so the
+    // per-turn token above can never match. Accept the lead's reach token instead — it is minted only
+    // by hub launch paths for this lead, so it grants the same capability the active-run branch grants
+    // during a CLI turn, and Ask can inspect local and other workstations to answer questions.
+    // The state store scrubs thrun_ tokens on serialization, so the token is process-lifetime
+    // durable: a hub restart re-mints it.
+    if (typeof lead.reachToken === 'string' && RUN_TOKEN_PATTERN.test(lead.reachToken)
+      && crypto.timingSafeEqual(Buffer.from(lead.reachToken), suppliedBuf)) {
+      return {
+        run: null,
+        reachFrom: lead.computerId || LOCAL_COMPUTER_ID,
+        reachOnly: false,
+        readOnly: lead.mode === 'READ',
+        cwd: lead.workspace || process.cwd(),
+      };
+    }
     return null;
   }
 
@@ -19540,7 +19567,7 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   function publicLead(lead, { isFocused = true } = {}) {
-    const { inflight, pendingTurns, parkedTurns, pendingWorkerResults, pendingGoalClear, pendingHandoffFrom, pendingHandoffMissingTurns, pendingRemoteStops, tesoloContextState, ...view } = lead;
+    const { inflight, pendingTurns, parkedTurns, pendingWorkerResults, pendingGoalClear, pendingHandoffFrom, pendingHandoffMissingTurns, pendingRemoteStops, tesoloContextState, reachToken, ...view } = lead;
     if (pendingRemoteStops?.some((stop) => !stop.stoppedAt)) view.remoteStopPending = true;
     const waits = (lead.queue || []).flatMap((item) => item.wait ? [item.wait] : []);
     const workerResults = (lead.queue || []).flatMap((item) => {
@@ -20236,7 +20263,9 @@ function createOwnedServer(options, stateDir, owner) {
         ...isolationFields,
       };
     }
-    run.workerRunToken = `thrun_${crypto.randomBytes(32).toString('base64url')}`;
+    // Durable per-lead token (not per-turn): api-only / Ask turns have no active run, so a
+    // per-turn token can never validate for workstation_run. See ensureLeadReachToken.
+    run.workerRunToken = ensureLeadReachToken(lead);
     run.workerScope = { cwd: effectiveLeadCwd, workspaceId: lead.workspaceId, workspace: lead.workspace, computerId: lead.computerId, provider: lead.provider };
     run.reachOnly = false;
     const quote = process.platform === 'win32'
