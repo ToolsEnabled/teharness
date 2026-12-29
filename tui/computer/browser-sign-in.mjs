@@ -107,10 +107,12 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
     // Complete an OAuth consent page inside the authenticated session and
     // return the authorization code from the redirect, or null. Consent is
     // clicked only after the IdP sign-in above has succeeded in this
-    // session; the code is handed back to the initiating tool, never to a
-    // human card.
+    // session, and only when fills are allowed (never for an observe-only
+    // check). The callback is bound to the original request: same origin,
+    // and the state and redirect_uri from the request must match. The code
+    // is handed back to the initiating tool, never to a human card.
     const tryConsent = async () => {
-      if (!isOAuth || result.state !== 'consent') return null;
+      if (!isOAuth || observeOnly || !fillAllowed || result.state !== 'consent') return null;
       if (!claim) {
         const res = await call('claim');
         if (res.state !== 'claimed' || !res.token) return null;
@@ -118,11 +120,22 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
       }
       if ((await call('consent')).state !== 'consented') return null;
       result = await observe(true);
-      try {
-        const code = new URL(result.url).searchParams.get('code');
-        if (code && result.url) return { state: 'oauth_code', cardId, account, code, url: result.url };
-      } catch {}
-      return null;
+      if (typeof result.callbackUrl !== 'string') return null;
+      let cb;
+      try { cb = new URL(result.callbackUrl); } catch { return null; }
+      const code = cb.searchParams.get('code');
+      if (!code) return null;
+      const wantState = expected.searchParams.get('state');
+      if (wantState && cb.searchParams.get('state') !== wantState) return null;
+      // The callback must land on the request's redirect_uri origin (the
+      // client), or on the IdP origin when the request had no redirect_uri.
+      const wantRedirect = expected.searchParams.get('redirect_uri');
+      if (wantRedirect) {
+        try {
+          if (!sameSiteOrigin(new URL(wantRedirect).origin, cb.origin)) return null;
+        } catch { return null; }
+      } else if (!sameSiteOrigin(cb.origin, expected.origin)) return null;
+      return { state: 'oauth_code', cardId, account, code, url: cb.origin + cb.pathname };
     };
     const passkeyAllowed = scope.passkeyAllowed !== false;
     const relayStatus = () => passkeyAllowed

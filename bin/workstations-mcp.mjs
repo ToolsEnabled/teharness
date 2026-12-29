@@ -32,17 +32,19 @@ const leadId = process.env.TEHARNESS_LEAD_ID || '';
 // The reach token is minted once per hub process and the hub re-mints it on
 // restart, but this server process may outlive the hub. Re-read the current
 // token from the per-turn MCP catalog file on every call so a surviving
-// process never presents a stale token; fall back to the startup env.
+// process never presents a stale token; fall back to the startup env. The
+// process is pinned to its own catalog file (TEHARNESS_MCP_CATALOG_SUFFIX,
+// 'act' or 'read') so a READ process never adopts an ACT token and a worker
+// process (no suffix) never adopts a lead token.
 function currentRunToken() {
   const dir = process.env.TEHARNESS_MCP_CATALOG_DIR;
-  if (dir && leadId) {
-    for (const suffix of ['act', 'read']) {
-      try {
-        const cat = JSON.parse(fs.readFileSync(path.join(dir, `${leadId}-${suffix}.json`), 'utf8'));
-        const fresh = cat?.servers?.workstations?.env?.TEHARNESS_RUN_TOKEN;
-        if (typeof fresh === 'string' && fresh) return fresh;
-      } catch {}
-    }
+  const suffix = process.env.TEHARNESS_MCP_CATALOG_SUFFIX;
+  if (dir && leadId && (suffix === 'act' || suffix === 'read')) {
+    try {
+      const cat = JSON.parse(fs.readFileSync(path.join(dir, `${leadId}-${suffix}.json`), 'utf8'));
+      const fresh = cat?.servers?.workstations?.env?.TEHARNESS_RUN_TOKEN;
+      if (typeof fresh === 'string' && fresh) return fresh;
+    } catch {}
   }
   return process.env.TEHARNESS_RUN_TOKEN || '';
 }

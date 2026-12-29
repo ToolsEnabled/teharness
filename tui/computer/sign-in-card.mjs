@@ -162,16 +162,26 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
   const safeDecode = s => { try { return decodeURIComponent(s); } catch { return s; } };
   const queryKeys = new Set(location.search.replace(/^\?/, '').split('&').filter(Boolean)
     .map(p => safeDecode((p.split('=')[0] || '').toLowerCase())));
-  const isOAuthRequest = (queryKeys.has('client_id') &&
-    (queryKeys.has('redirect_uri') || queryKeys.has('response_type') || queryKeys.has('scope'))) ||
-    /\/(?:o\/)?oauth2?\/(?:v[0-9.]+\/)?(?:authorize|auth)(?:\/|$)/i.test(location.pathname);
-  const consentButtons = [...document.querySelectorAll('button,a,[role="button"],input[type="submit"]')].filter(el => {
+  // An authorization request must carry the full request shape in the query:
+  // client_id, redirect_uri and response_type. A path match alone is not
+  // enough — consent is never clicked on a page that is not provably an
+  // authorization request for the expected account.
+  const isOAuthRequest = queryKeys.has('client_id') && queryKeys.has('redirect_uri') &&
+    queryKeys.has('response_type');
+  // Only real controls count: a <button> or a submit input. Links and
+  // role=button elements are never clicked for consent.
+  const consentButtons = [...document.querySelectorAll('button,input[type="submit"]')].filter(el => {
     if (!visible(el) || el.disabled) return false;
     const lbl = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
     return /^(?:continue|allow|confirm|ok|accept)$/i.test(lbl);
   });
   const isConsentPage = onSite && isOAuthRequest && consentButtons.length === 1 && !passwords.length &&
-    !challengeSignal && (!expectedAccount || text.toLowerCase().includes(expectedAccount.toLowerCase()));
+    !challengeSignal && Boolean(expectedAccount) &&
+    text.toLowerCase().includes(expectedAccount.toLowerCase());
+  // A callback carrying an authorization code is reported separately from
+  // `url` (which stays origin+pathname) so the caller can bind the code to
+  // the original request before it is ever used.
+  const callbackUrl = onSite && queryKeys.has('code') ? location.href : undefined;
   if (action === 'consent') {
     if (!isConsentPage) return { state: 'unverified' };
     consentButtons[0].click();
@@ -200,7 +210,7 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
   if (onSite && authRoute && !passwords.length && !challengeSignal && expectedAccount &&
       /\b(?:have\s+successfully\s+logged\s+in|log\s*in\s+successful|successfully\s+authenticated)\b/i.test(text) &&
       text.toLowerCase().includes(expectedAccount.toLowerCase())) {
-    return { state: 'signed_in', account: expectedAccount, url: address };
+    return { state: 'signed_in', account: expectedAccount, url: address, ...(callbackUrl ? { callbackUrl } : {}) };
   }
   if (onSite && !authRoute && !passwords.length && !challengeSignal) {
     if (expectedOrigin === 'https://dash.cloudflare.com') {
@@ -218,7 +228,7 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
           if (body.success === true && Array.isArray(body.errors) && !body.errors.length &&
               /^[0-9a-f]{32}$/i.test(body.result?.id || '') &&
               typeof account === 'string' && /^[\w.+-]+@[\w.-]+\.[a-z]{2,}$/i.test(account) && account.length <= 120) {
-            return expectedAccount && expectedAccount !== account ? { state: 'wrong_account' } : { state: 'signed_in', account, url: address };
+            return expectedAccount && expectedAccount !== account ? { state: 'wrong_account' } : { state: 'signed_in', account, url: address, ...(callbackUrl ? { callbackUrl } : {}) };
           }
         }
       } catch { /* A signed-out or unverified page may still have a sign-in form. */ }
@@ -258,7 +268,7 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
     if (labels.size === 1) {
       const account = [...labels][0];
       if (expectedAccount && expectedAccount !== account) return { state: 'wrong_account' };
-      return { state: 'signed_in', account, url: address };
+      return { state: 'signed_in', account, url: address, ...(callbackUrl ? { callbackUrl } : {}) };
     }
     if (labels.size > 1) return { state: 'unverified' };
   }
@@ -404,7 +414,8 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
     el.children.length === 0 && visible(el) && el.textContent.trim().toLowerCase() === expectedAccount.toLowerCase() &&
     !el.closest('main,article,[role="main"],form,[contenteditable],input,textarea,select,iframe'));
   return { state: 'unverified', url: address, accountShown: shown.length > 0,
-    accountInChrome: shown.some(el => el.closest('header,nav,aside,[role="navigation"],[role="banner"],[data-sidebar]')) };
+    accountInChrome: shown.some(el => el.closest('header,nav,aside,[role="navigation"],[role="banner"],[data-sidebar]')),
+    ...(callbackUrl ? { callbackUrl } : {}) };
 }
 let holder = null;
 let promoted = false;
