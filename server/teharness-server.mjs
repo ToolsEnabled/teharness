@@ -17402,7 +17402,7 @@ function createOwnedServer(options, stateDir, owner) {
             account: receipt.account || flow.account || null,
             cardId: flow.cardId,
             directive: signedIn ? null : `[TEHarness computer: ${flow.cardId}]`,
-            needsUserAction: !signedIn,
+            needsUserAction: !(signedIn || receipt.state === 'oauth_code'),
             host: remoteSignInLead(lead) ? 'hub' : 'lead',
             message: browserSignInMessage(flow, receipt),
           });
@@ -17482,7 +17482,7 @@ function createOwnedServer(options, stateDir, owner) {
             account: receipt.account || flow.account || null,
             cardId: flow.cardId || null,
             directive: (!signedIn && flow.cardId) ? `[TEHarness computer: ${flow.cardId}]` : null,
-            needsUserAction: !signedIn,
+            needsUserAction: !(signedIn || receipt.state === 'oauth_code'),
             host: remoteSignInLead(lead) ? 'hub' : 'lead',
             message: browserSignInMessage(flow, receipt),
             // The authorization code is delivered only here, in the immediate

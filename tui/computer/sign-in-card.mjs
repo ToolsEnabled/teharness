@@ -107,7 +107,7 @@ await send('Page.navigate', { url: request.url });
 
 // Runs in an isolated JS world of this card's original top-level tab. URL, form,
 // and submit target are checked again at the moment of every credential operation.
-async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigin) {
+async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigin, expectedUrl) {
   if (!window.isSecureContext || window !== window.top)
     return { state: 'unavailable' };
   if (document.readyState === 'loading') return { state: 'loading' };
@@ -162,12 +162,30 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
   const safeDecode = s => { try { return decodeURIComponent(s); } catch { return s; } };
   const queryKeys = new Set(location.search.replace(/^\?/, '').split('&').filter(Boolean)
     .map(p => safeDecode((p.split('=')[0] || '').toLowerCase())));
-  // An authorization request must carry the full request shape in the query:
-  // client_id, redirect_uri and response_type. A path match alone is not
-  // enough — consent is never clicked on a page that is not provably an
-  // authorization request for the expected account.
-  const isOAuthRequest = queryKeys.has('client_id') && queryKeys.has('redirect_uri') &&
-    queryKeys.has('response_type');
+  // Consent is bound to the initiating request, not just to a page shape:
+  // the current URL must carry the same client_id, redirect_uri,
+  // response_type and state values as the request the flow was opened for.
+  // A path match alone never enables consent.
+  let requestParams = null;
+  try {
+    if (typeof expectedUrl === 'string' && expectedUrl) {
+      const u = new URL(expectedUrl);
+      requestParams = new URLSearchParams(u.search);
+    }
+  } catch { requestParams = null; }
+  const paramMatches = (key) => {
+    if (!requestParams || !requestParams.has(key)) return true;
+    const want = requestParams.get(key);
+    return queryKeys.has(key) && location.search.includes(key + '=' + encodeURIComponent(want));
+  };
+  const isOAuthRequest = requestParams && queryKeys.has('client_id') && queryKeys.has('redirect_uri') &&
+    queryKeys.has('response_type') && paramMatches('client_id') && paramMatches('redirect_uri') &&
+    paramMatches('response_type') && paramMatches('state');
+  // The account must be shown as a leaf element outside form fields, not
+  // merely appear as a substring somewhere in the page text.
+  const accountShownLeaf = Boolean(expectedAccount) && [...document.querySelectorAll('body *')].some(el =>
+    el.children.length === 0 && visible(el) && el.textContent.trim().toLowerCase() === expectedAccount.toLowerCase() &&
+    !el.closest('form,input,textarea,select,iframe,[contenteditable]'));
   // Only real controls count: a <button> or a submit input. Links and
   // role=button elements are never clicked for consent.
   const consentButtons = [...document.querySelectorAll('button,input[type="submit"]')].filter(el => {
@@ -176,12 +194,14 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
     return /^(?:continue|allow|confirm|ok|accept)$/i.test(lbl);
   });
   const isConsentPage = onSite && isOAuthRequest && consentButtons.length === 1 && !passwords.length &&
-    !challengeSignal && Boolean(expectedAccount) &&
-    text.toLowerCase().includes(expectedAccount.toLowerCase());
+    !challengeSignal && accountShownLeaf;
   // A callback carrying an authorization code is reported separately from
   // `url` (which stays origin+pathname) so the caller can bind the code to
-  // the original request before it is ever used.
-  const callbackUrl = onSite && queryKeys.has('code') ? location.href : undefined;
+  // the original request before it is ever used. The callback lands on the
+  // client's redirect_uri, which is usually a different origin than the IdP,
+  // so this is reported on any credential-free https origin.
+  const callbackUrl = location.protocol === 'https:' && !location.username && !location.password &&
+    queryKeys.has('code') ? location.href : undefined;
   if (action === 'consent') {
     if (!isConsentPage) return { state: 'unverified' };
     consentButtons[0].click();
@@ -489,9 +509,15 @@ async function operation(op) {
   const { executionContextId } = await send('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'TEHarness sign-in' });
   const rawSsoOrigin = typeof op.ssoOrigin === 'string' ? op.ssoOrigin.trim() : '';
   const safeSsoOrigin = /^https:\/\/[a-z0-9.-]+$/i.test(rawSsoOrigin) ? rawSsoOrigin : '';
+  const rawExpectedUrl = typeof op.expectedUrl === 'string' ? op.expectedUrl.trim() : '';
+  let safeExpectedUrl = '';
+  try {
+    const parsed = new URL(rawExpectedUrl);
+    if (parsed.protocol === 'https:' && !parsed.username && !parsed.password && rawExpectedUrl.length <= 4096) safeExpectedUrl = rawExpectedUrl;
+  } catch {}
   const { result, exceptionDetails } = await send('Runtime.callFunctionOn', {
     executionContextId, functionDeclaration: interact.toString(), returnByValue: true, awaitPromise: true,
-    arguments: [origin, op.account || '', op.action, op.value || '', safeSsoOrigin].map(value => ({ value })),
+    arguments: [origin, op.account || '', op.action, op.value || '', safeSsoOrigin, safeExpectedUrl].map(value => ({ value })),
   });
   if (exceptionDetails || !result?.value) throw Error('Page unavailable');
   return result.value;
