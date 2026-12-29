@@ -23449,11 +23449,14 @@ function createOwnedServer(options, stateDir, owner) {
               cwd: folder,
               threadId: primaryTid,
               seatKey: primarySeat,
+              ...(primaryConnectSession.mode === 'READ' || primaryConnectSession.mode === 'ACT' ? { mode: primaryConnectSession.mode } : {}),
+              ...(primaryConnectSession.modeInvalidated === true ? { modeInvalidated: true } : {}),
               lastMessageCount: seededMsgCount,
               updatedAt: nowIso(),
             }, ...existingList].slice(0, 6);
           }
         }
+        const connectTargetMode = mode === 'READ' ? 'READ' : 'ACT';
         const matchingConnectSessions = (prov) => (Array.isArray(lead.connectSessions) ? lead.connectSessions : []).filter((entry) =>
           entry
           && entry.computerId === computerId
@@ -23461,6 +23464,12 @@ function createOwnedServer(options, stateDir, owner) {
           && entry.cwd === folder
           && typeof entry.threadId === 'string'
           && entry.threadId.trim()
+          && !shouldRotateAntigravitySessionForMode({
+            provider: prov,
+            saved: entry,
+            mode: connectTargetMode,
+            leadMessages: priorMsgs,
+          })
         );
         const probedConnectSeatKey = connectActiveSeatKey(connectComp, lead.provider);
         let savedConnectThread = null;
@@ -24249,6 +24258,10 @@ function createOwnedServer(options, stateDir, owner) {
               const nextMsgCount = turnCompleted
                 ? completedCount
                 : (Number.isInteger(existingEntry?.lastMessageCount) ? existingEntry.lastMessageCount : fallbackInitialCount);
+              const prevSameConn = existingEntry && existingEntry.threadId === sid;
+              const connSessionMode = prevSameConn
+                ? (existingEntry.mode === 'READ' || existingEntry.mode === 'ACT' ? existingEntry.mode : null)
+                : (mode === 'READ' ? 'READ' : 'ACT');
               if (!spillTarget) {
                 lead.cliSessionId = sid;
                 lead.threadId = sid;
@@ -24260,6 +24273,7 @@ function createOwnedServer(options, stateDir, owner) {
                   cwd: folder,
                   threadId: sid,
                   lastMessageCount: nextMsgCount,
+                  ...(connSessionMode ? { mode: connSessionMode } : {}),
                 };
               }
               const preservedAgyCum = (latestAgyConnectCum && latestAgyConnectCum.threadId === sid)
@@ -24272,6 +24286,7 @@ function createOwnedServer(options, stateDir, owner) {
                 threadId: sid,
                 seatKey: effectiveSeat || sanitizeConnectSeatKey(existingEntry?.seatKey) || null,
                 lastMessageCount: nextMsgCount,
+                ...(connSessionMode ? { mode: connSessionMode } : {}),
                 ...(preservedAgyCum ? { agyCumulativeUsage: preservedAgyCum } : {}),
                 updatedAt: nowIso(),
               };
@@ -25044,9 +25059,14 @@ function createOwnedServer(options, stateDir, owner) {
       const cliAccount = picked.account;
       // Antigravity (`agy --conversation`) persists the Turn-1 `--agent` system prompt (including mode=READ/ACT)
       // inside its saved conversation. Rotate to a fresh conversation with bounded handoff whenever mode changes.
-      const legacyMsgsForModeCheck = (provider === 'antigravity' && saved?.threadId && !saved.mode && !saved.modeInvalidated && !recovery)
-        ? (store.readLeadHistory(lead.id)?.messages || lead.messages || [])
-        : null;
+      let legacyMsgsForModeCheck = null;
+      if (provider === 'antigravity' && saved?.threadId && !saved.mode && !saved.modeInvalidated && !recovery) {
+        try {
+          legacyMsgsForModeCheck = store.readLeadHistory(lead.id)?.messages || lead.messages || [];
+        } catch {
+          legacyMsgsForModeCheck = lead.messages || [];
+        }
+      }
       const agyModeSessionMismatch = shouldRotateAntigravitySessionForMode({
         provider,
         saved,
@@ -25304,6 +25324,23 @@ function createOwnedServer(options, stateDir, owner) {
       const isPureNativePassThrough = isNativeSlash && !hasAttachedSlashHandoff && !goalTurnMeta && !recovery && !from && !modelOverride && !replacementPrompt;
 
       // Antigravity's /compact is a CLI subcommand (`agy conversations compact --yes <id>`), not a print-mode prompt skill.
+      if (provider === 'antigravity' && isNativeSlash && nativeInvocation.name.toLowerCase() === 'compact' && agyModeSessionMismatch && !goalTurnMeta && !recovery && !from && !modelOverride && !replacementPrompt) {
+        delete lead.cliSession;
+        lead.cliSessionId = null;
+        lead.providerSessionId = null;
+        lead.threadId = null;
+        lead.agyCumulativeUsage = null;
+        const compactContext = buildHandoffContext({ ...lead, messages: messagesBeforeReply() }, attemptProv.name, handoffDeliveryOpts);
+        if (compactContext) {
+          lead.pendingHandoffContext = compactContext;
+          lead.pendingHandoffFrom = attemptProv.name;
+        }
+        finishOnce({
+          ok: true,
+          text: `Mode changed to ${mode}; cleared the previous Antigravity conversation so the next turn starts fresh in ${mode} mode with a bounded context summary.`,
+        });
+        return;
+      }
       if (provider === 'antigravity' && isPureNativePassThrough && nativeInvocation.name.toLowerCase() === 'compact') {
         if (!priorThread) {
           finishOnce({ ok: true, text: 'No saved Antigravity conversation exists on this lead yet to compact.' });
@@ -26589,9 +26626,14 @@ function createOwnedServer(options, stateDir, owner) {
               const sessionApiOnly = (prevSameThread && typeof lead.cliSession?.apiOnly === 'boolean')
                 ? lead.cliSession.apiOnly
                 : (prevSameThread && typeof saved?.apiOnly === 'boolean' ? saved.apiOnly : Boolean(apiOnly));
-              const sessionMode = (prevSameThread && (lead.cliSession?.mode === 'READ' || lead.cliSession?.mode === 'ACT'))
-                ? lead.cliSession.mode
-                : (prevSameThread && (saved?.mode === 'READ' || saved?.mode === 'ACT') ? saved.mode : (mode === 'READ' ? 'READ' : 'ACT'));
+              const knownPrevMode = prevSameThread
+                ? (lead.cliSession?.mode === 'READ' || lead.cliSession?.mode === 'ACT'
+                  ? lead.cliSession.mode
+                  : (saved?.mode === 'READ' || saved?.mode === 'ACT' ? saved.mode : null))
+                : null;
+              const sessionMode = prevSameThread
+                ? knownPrevMode
+                : (mode === 'READ' ? 'READ' : 'ACT');
               const sessionEnableSlash = !sessionApiOnly && Boolean(
                 (prevSameThread && lead.cliSession?.enableSlashCommands === true)
                 || (prevSameThread && saved?.enableSlashCommands === true)
@@ -26605,7 +26647,7 @@ function createOwnedServer(options, stateDir, owner) {
                 threadId: nextTid,
                 lastMessageCount,
                 apiOnly: sessionApiOnly,
-                mode: sessionMode,
+                ...(sessionMode ? { mode: sessionMode } : {}),
                 ...(sessionEnableSlash ? { enableSlashCommands: true } : {}),
                 ...(prevSameThread && lead.cliSession?.hasMissedOffHostTurns ? {
                   hasMissedOffHostTurns: true,
@@ -33486,15 +33528,19 @@ function createOwnedServer(options, stateDir, owner) {
             const prevMode = lead.mode || null;
             store.appendEvent({ type: 'lead_mode_changed', leadId: lead.id, from: prevMode, to: body.mode, via: requestClientLabel(req) });
             lead.mode = body.mode;
-            if (lead.cliSession?.provider === 'antigravity' && lead.cliSession.threadId) {
-              if (!lead.cliSession.mode && (prevMode === 'READ' || prevMode === 'ACT')) {
-                lead.cliSession.mode = prevMode;
-              }
-              if (lead.cliSession.mode !== body.mode) {
-                lead.cliSession.modeInvalidated = true;
+            const markSessionOnModeSwitch = (sess) => {
+              if (!sess || sess.provider !== 'antigravity' || !sess.threadId) return;
+              if (sess.mode === 'READ' || sess.mode === 'ACT') {
+                if (sess.mode !== body.mode) sess.modeInvalidated = true;
+                else delete sess.modeInvalidated;
               } else {
-                delete lead.cliSession.modeInvalidated;
+                // Unknown pre-upgrade session mode: mark for one-time rotation and do not clear on toggle-back.
+                sess.modeInvalidated = true;
               }
+            };
+            markSessionOnModeSwitch(lead.cliSession);
+            if (Array.isArray(lead.connectSessions)) {
+              for (const entry of lead.connectSessions) markSessionOnModeSwitch(entry);
             }
           }
           if (SPEED_TIERS.includes(body.speedTier)) lead.speedTier = body.speedTier;
@@ -36729,11 +36775,19 @@ function createOwnedServer(options, stateDir, owner) {
             || targetFolder !== (record.workspace || '')
             || targetWorkspaceId !== (record.workspaceId || null);
 
+          const targetResumeMode = record.mode === 'READ' ? 'READ' : 'ACT';
+          const resumeModeMismatch = shouldRotateAntigravitySessionForMode({
+            provider: targetProvider,
+            saved: record.cliSession,
+            mode: targetResumeMode,
+            leadMessages: restoredMessages,
+          });
           const keepCliSession = Boolean(
             record.cliSession?.threadId
             && !placementChanged
             && !providerFallback
             && sameResumeProvider
+            && !resumeModeMismatch
             && targetProvider === normalizeVendorAlias(record.cliSession.provider)
             && targetComputerId === (record.cliSession.computerId || LOCAL_COMPUTER_ID)
             && (!targetAccountId || !record.cliSession.accountId || targetAccountId === record.cliSession.accountId)

@@ -297,18 +297,24 @@ export function shouldRotateAntigravitySessionForMode({
   if (String(provider || '').trim().toLowerCase() !== 'antigravity') return false;
   if (!saved || typeof saved.threadId !== 'string' || !saved.threadId.trim()) return false;
   const targetMode = String(mode || 'ACT').trim().toUpperCase() === 'READ' ? 'READ' : 'ACT';
-  if (saved.modeInvalidated === true) return true;
   const savedMode = typeof saved.mode === 'string' ? saved.mode.trim().toUpperCase() : '';
   if (savedMode === 'READ' || savedMode === 'ACT') {
     return savedMode !== targetMode;
   }
+  if (saved.modeInvalidated === true) return true;
   if (recovery) return false;
   if (Array.isArray(leadMessages) && leadMessages.length > 0) {
     let startIdx = 0;
     for (let i = leadMessages.length - 1; i >= 0; i -= 1) {
       const m = leadMessages[i];
       if (!m || typeof m !== 'object') continue;
-      if (m.role === 'system' && (m.kind === 'handoff' || /^Switched lead\b/i.test(String(m.text || '')))) {
+      const text = String(m.text || '');
+      // Resuming a chat with its native session intact keeps the same underlying conversation,
+      // so do not treat that divider as a conversation boundary.
+      if (m.role === 'system' && m.kind === 'handoff' && /^Resumed\b/.test(text) && /native session/i.test(text)) {
+        continue;
+      }
+      if (m.role === 'system' && (m.kind === 'handoff' || /^Switched lead\b/i.test(text))) {
         startIdx = i + 1;
         break;
       }

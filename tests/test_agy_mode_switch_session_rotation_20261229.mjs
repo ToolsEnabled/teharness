@@ -26,7 +26,7 @@ async function eventually(read, predicate, timeoutMs = 8000) {
   assert.fail(`Expected state was not reached: ${JSON.stringify(value)?.slice(-2500)}`);
 }
 
-function fakeAgyCli(attempts) {
+function fakeAgyCli(attempts, prefix = 'agy-conv') {
   let seq = 0;
   return (bin, args, { env }) => {
     const provider = path.basename(bin).replace(/\.(exe|cmd)$/i, '');
@@ -40,7 +40,7 @@ function fakeAgyCli(attempts) {
       const profilePath = path.join(env.HOME, '.gemini', 'config', 'agents', `${agentName}.md`);
       if (fs.existsSync(profilePath)) agentProfileText = fs.readFileSync(profilePath, 'utf8');
     }
-    const threadId = convArg || `agy-conv-${++seq}`;
+    const threadId = convArg || `${prefix}-${++seq}`;
     const record = { args: [...args], convArg, agentName, agentProfileText, threadId, stdinText: '' };
     attempts.push(record);
 
@@ -278,14 +278,14 @@ test('Legacy Antigravity session without saved mode rotates automatically when h
   fs.mkdirSync(workspaceDir, { recursive: true });
   fs.mkdirSync(agyProfile, { recursive: true });
 
-  const makeSrv = (attemptsSink) => createHarnessServer({
+  const makeSrv = (attemptsSink, prefix = 'agy-conv') => createHarnessServer({
     host: '127.0.0.1',
     port: 0,
     stateDir,
     localLlmUrl: 'http://127.0.0.1:1',
     readResources: () => ({ availableBytes: 8 * 1024 ** 3, totalBytes: 16 * 1024 ** 3, cores: 8, load1m: 1 }),
     execMode: 'live-cli',
-    spawnImpl: fakeAgyCli(attemptsSink),
+    spawnImpl: fakeAgyCli(attemptsSink, prefix),
     detectCliOnPath: (bin) => ({ bin, installed: VENDORS.includes(bin) || bin === 'agy' }),
   });
 
@@ -347,4 +347,217 @@ test('Legacy Antigravity session without saved mode rotates automatically when h
   );
   assert.equal(attempts2[0].convArg, null, 'legacy READ-opened conversation must rotate on ACT turn');
   assert.match(attempts2[0].agentProfileText, /mode=ACT/);
+});
+
+test('B1: closing and resuming an Antigravity lead after switching READ -> ACT rotates away from the stale READ conversation', async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-agy-b1-'));
+  const stateDir = path.join(tmpRoot, 'state');
+  const workspaceDir = path.join(tmpRoot, 'work');
+  const agyProfile = path.join(tmpRoot, 'antigravity-profile');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  fs.mkdirSync(agyProfile, { recursive: true });
+
+  const attempts = [];
+  const srv = createHarnessServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    localLlmUrl: 'http://127.0.0.1:1',
+    readResources: () => ({ availableBytes: 8 * 1024 ** 3, totalBytes: 16 * 1024 ** 3, cores: 8, load1m: 1 }),
+    execMode: 'live-cli',
+    spawnImpl: fakeAgyCli(attempts),
+    detectCliOnPath: (bin) => ({ bin, installed: VENDORS.includes(bin) || bin === 'agy' }),
+  });
+  t.after(async () => {
+    await srv.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+  const { url: base } = await srv.listen();
+
+  for (const vendor of VENDORS) {
+    const enabled = vendor === 'antigravity';
+    await reqJson(base, 'POST', '/api/telogins', {
+      action: 'update', id: `acc-${vendor}-local`, enabled, ...(enabled ? { profileDir: agyProfile } : {}),
+    });
+  }
+
+  const created = await reqJson(base, 'POST', '/api/leads', {
+    name: 'ArchiveResumeAgy', workspace: workspaceDir, provider: 'antigravity', mode: 'READ', fleetMode: 'off',
+  });
+  assert.equal(created.status, 201);
+  const leadId = created.data.lead.id;
+
+  const waitReady = (n) => eventually(
+    async () => (await reqJson(base, 'GET', '/api/state')).data.leads.find((l) => l.id === leadId),
+    (l) => attempts.length >= n && l && l.status === 'ready',
+  );
+
+  // Turn 1 in READ mode -> agy-conv-1
+  await reqJson(base, 'POST', `/api/leads/${leadId}/message`, { text: 'Initial READ check' });
+  await waitReady(1);
+  assert.equal(attempts[0].threadId, 'agy-conv-1');
+
+  // Switch to ACT, close lead, then resume via /api/archived-leads/:id/resume
+  assert.equal((await reqJson(base, 'PATCH', `/api/leads/${leadId}`, { mode: 'ACT' })).status, 200);
+  const closed = await reqJson(base, 'DELETE', `/api/leads/${leadId}`);
+  assert.equal(closed.status, 200, JSON.stringify(closed.data));
+  const resumed = await reqJson(base, 'POST', `/api/archived-leads/${leadId}/resume`, {});
+  assert.equal(resumed.status, 200, JSON.stringify(resumed.data));
+
+  // Turn 2 after resume MUST NOT reuse agy-conv-1 and MUST load mode=ACT with handoff
+  await reqJson(base, 'POST', `/api/leads/${leadId}/message`, { text: 'Work after archive resume' });
+  await waitReady(2);
+  assert.equal(attempts[1].convArg, null, 'resumed ACT lead must NOT reuse archived READ conversation');
+  assert.notEqual(attempts[1].threadId, 'agy-conv-1');
+  assert.match(attempts[1].agentProfileText, /mode=ACT/);
+  assert.match(attempts[1].stdinText, /Context handoff/i);
+});
+
+test('B2: toggling ACT -> READ -> ACT on a legacy READ-opened session without cliSession.mode still rotates on next ACT turn', async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-agy-b2-'));
+  const stateDir = path.join(tmpRoot, 'state');
+  const workspaceDir = path.join(tmpRoot, 'work');
+  const agyProfile = path.join(tmpRoot, 'antigravity-profile');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  fs.mkdirSync(agyProfile, { recursive: true });
+
+  const makeSrv = (attemptsSink, prefix = 'agy-conv') => createHarnessServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    localLlmUrl: 'http://127.0.0.1:1',
+    readResources: () => ({ availableBytes: 8 * 1024 ** 3, totalBytes: 16 * 1024 ** 3, cores: 8, load1m: 1 }),
+    execMode: 'live-cli',
+    spawnImpl: fakeAgyCli(attemptsSink, prefix),
+    detectCliOnPath: (bin) => ({ bin, installed: VENDORS.includes(bin) || bin === 'agy' }),
+  });
+
+  const attempts1 = [];
+  let srv = makeSrv(attempts1);
+  t.after(async () => {
+    try { await srv?.close(); } catch {}
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+  let { url: base } = await srv.listen();
+
+  for (const vendor of VENDORS) {
+    const enabled = vendor === 'antigravity';
+    await reqJson(base, 'POST', '/api/telogins', {
+      action: 'update', id: `acc-${vendor}-local`, enabled, ...(enabled ? { profileDir: agyProfile } : {}),
+    });
+  }
+
+  const created = await reqJson(base, 'POST', '/api/leads', {
+    name: 'LegacyToggleAgy', workspace: workspaceDir, provider: 'antigravity', mode: 'READ', fleetMode: 'off',
+  });
+  const leadId = created.data.lead.id;
+  await reqJson(base, 'POST', `/api/leads/${leadId}/message`, { text: 'Legacy READ opener' });
+  await eventually(
+    async () => (await reqJson(base, 'GET', '/api/state')).data.leads.find((l) => l.id === leadId),
+    (l) => attempts1.length >= 1 && l && l.status === 'ready',
+  );
+  const oldConv = attempts1[0].threadId;
+
+  await srv.close();
+  srv = null;
+  const statePath = fs.readdirSync(stateDir).map((f) => path.join(stateDir, f)).find((p) => p.endsWith('.json') && /"leads"/.test(fs.readFileSync(p, 'utf8')));
+  const persisted = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  const targetLead = persisted.leads.find((l) => l.id === leadId);
+  targetLead.mode = 'ACT';
+  delete targetLead.cliSession.mode;
+  delete targetLead.cliSession.modeInvalidated;
+  fs.writeFileSync(statePath, JSON.stringify(persisted, null, 2));
+
+  const attempts2 = [];
+  srv = makeSrv(attempts2, 'agy-conv-r2');
+  ({ url: base } = await srv.listen());
+  // Toggle ACT -> READ -> ACT before sending
+  await reqJson(base, 'PATCH', `/api/leads/${leadId}`, { mode: 'READ' });
+  await reqJson(base, 'PATCH', `/api/leads/${leadId}`, { mode: 'ACT' });
+  await reqJson(base, 'POST', `/api/leads/${leadId}/message`, { text: 'Work after toggle' });
+  await eventually(
+    async () => (await reqJson(base, 'GET', '/api/state')).data.leads.find((l) => l.id === leadId),
+    (l) => attempts2.length >= 1 && l && l.status === 'ready',
+  );
+  assert.equal(attempts2[0].convArg, null, 'toggling ACT->READ->ACT on unknown-mode legacy session must still rotate');
+  assert.notEqual(attempts2[0].threadId, oldConv);
+  assert.match(attempts2[0].agentProfileText, /mode=ACT/);
+});
+
+test('N1 & N3: /compact after mode switch resets cleanly without sending literal /compact, and explicit per-message mode respects saved session mode', async (t) => {
+  // N3 unit check: savedMode takes precedence over modeInvalidated when explicit turn mode matches savedMode
+  assert.equal(
+    tesoloRuntime.shouldRotateAntigravitySessionForMode({
+      provider: 'antigravity',
+      saved: { threadId: 't1', mode: 'READ', modeInvalidated: true },
+      mode: 'READ',
+    }),
+    false,
+  );
+  // B1 unit check: native-session resume divider does not mask earlier READ opener
+  assert.equal(
+    tesoloRuntime.shouldRotateAntigravitySessionForMode({
+      provider: 'antigravity',
+      saved: { threadId: 't1' },
+      mode: 'ACT',
+      leadMessages: [
+        { role: 'user', mode: 'READ', text: 'opened in read' },
+        { role: 'assistant', text: 'done' },
+        { role: 'system', kind: 'handoff', text: 'Resumed "Lead" -> Antigravity · native session' },
+      ],
+    }),
+    true,
+  );
+
+  // N1 end-to-end check: /compact right after switching READ -> ACT does not spawn agy with literal "/compact"
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-agy-n1-'));
+  const stateDir = path.join(tmpRoot, 'state');
+  const workspaceDir = path.join(tmpRoot, 'work');
+  const agyProfile = path.join(tmpRoot, 'antigravity-profile');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  fs.mkdirSync(agyProfile, { recursive: true });
+
+  const attempts = [];
+  const srv = createHarnessServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    localLlmUrl: 'http://127.0.0.1:1',
+    readResources: () => ({ availableBytes: 8 * 1024 ** 3, totalBytes: 16 * 1024 ** 3, cores: 8, load1m: 1 }),
+    execMode: 'live-cli',
+    spawnImpl: fakeAgyCli(attempts),
+    detectCliOnPath: (bin) => ({ bin, installed: VENDORS.includes(bin) || bin === 'agy' }),
+  });
+  t.after(async () => {
+    await srv.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+  const { url: base } = await srv.listen();
+
+  for (const vendor of VENDORS) {
+    const enabled = vendor === 'antigravity';
+    await reqJson(base, 'POST', '/api/telogins', {
+      action: 'update', id: `acc-${vendor}-local`, enabled, ...(enabled ? { profileDir: agyProfile } : {}),
+    });
+  }
+  const created = await reqJson(base, 'POST', '/api/leads', {
+    name: 'CompactAgy', workspace: workspaceDir, provider: 'antigravity', mode: 'READ', fleetMode: 'off',
+  });
+  const leadId = created.data.lead.id;
+  await reqJson(base, 'POST', `/api/leads/${leadId}/message`, { text: 'Initial READ' });
+  await eventually(
+    async () => (await reqJson(base, 'GET', '/api/state')).data.leads.find((l) => l.id === leadId),
+    (l) => attempts.length >= 1 && l && l.status === 'ready',
+  );
+  await reqJson(base, 'PATCH', `/api/leads/${leadId}`, { mode: 'ACT' });
+  await reqJson(base, 'POST', `/api/leads/${leadId}/message`, { text: '/compact' });
+  const afterCompact = await eventually(
+    async () => (await reqJson(base, 'GET', '/api/state')).data.leads.find((l) => l.id === leadId),
+    (l) => l && l.status === 'ready' && (l.messages || []).some((m) => m.role === 'assistant' && /Mode changed to ACT/i.test(String(m.text || ''))),
+  );
+  assert.ok(afterCompact);
+  assert.equal(attempts.length, 1, '/compact after mode switch must not spawn a literal "/compact" model turn');
 });

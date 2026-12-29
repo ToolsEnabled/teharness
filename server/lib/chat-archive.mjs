@@ -71,12 +71,16 @@ function sanitizeCliSession(cliSession) {
   if (!cliSession || typeof cliSession !== 'object' || typeof cliSession.threadId !== 'string' || !cliSession.threadId.trim()) {
     return null;
   }
+  const mode = cliSession.mode === 'READ' || cliSession.mode === 'ACT' ? cliSession.mode : null;
   return {
     computerId: typeof cliSession.computerId === 'string' && cliSession.computerId.trim() ? cliSession.computerId.trim() : 'local',
     provider: typeof cliSession.provider === 'string' && cliSession.provider.trim() ? cliSession.provider.trim() : null,
     accountId: typeof cliSession.accountId === 'string' && cliSession.accountId.trim() ? cliSession.accountId.trim() : null,
     cwd: typeof cliSession.cwd === 'string' ? cliSession.cwd : null,
     threadId: cliSession.threadId.trim(),
+    ...(typeof cliSession.apiOnly === 'boolean' ? { apiOnly: cliSession.apiOnly } : {}),
+    ...(mode ? { mode } : {}),
+    ...(cliSession.modeInvalidated === true ? { modeInvalidated: true } : {}),
   };
 }
 
