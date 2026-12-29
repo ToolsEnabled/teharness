@@ -4389,7 +4389,9 @@ function createOwnedServer(options, stateDir, owner) {
     const roster = workstationRoster(lead).filter((row) => row.workTarget && row.id !== here)
       .map(({ id, name, aliases, platform, folder, online, status, hub }) => ({ id, name, aliases, platform, folder, online, status, hub }));
     if (!roster.length) return null;
-    return { command: process.execPath, args: [WORKSTATIONS_MCP_BIN], env: { ...env, [REACH_ROSTER_ENV]: JSON.stringify(roster), TEHARNESS_MCP_CATALOG_DIR: path.join(stateDir, 'mcp-leads') } };
+    // Pin this process to its own mode's catalog file so a token refresh
+    // after a hub restart never crosses ACT/READ or lead/worker classes.
+    return { command: process.execPath, args: [WORKSTATIONS_MCP_BIN], env: { ...env, [REACH_ROSTER_ENV]: JSON.stringify(roster), TEHARNESS_MCP_CATALOG_DIR: path.join(stateDir, 'mcp-leads'), TEHARNESS_MCP_CATALOG_SUFFIX: mode === 'READ' ? 'read' : 'act' } };
   }
 
   function workerReachMcpServer(lead, workerEntry, here, mode) {
@@ -4415,6 +4417,8 @@ function createOwnedServer(options, stateDir, owner) {
       TEHARNESS_LEAD_ID: lead.id,
       TEHARNESS_RUN_TOKEN: workerEntry.workerReachToken,
       [REACH_ROSTER_ENV]: JSON.stringify(roster),
+      // No catalog suffix: a worker process keeps its own per-entry token
+      // and never adopts a lead catalog token.
       TEHARNESS_MCP_CATALOG_DIR: path.join(stateDir, 'mcp-leads'),
     };
     return { command: process.execPath, args: [WORKSTATIONS_MCP_BIN], env };
@@ -16804,6 +16808,14 @@ function createOwnedServer(options, stateDir, owner) {
 
   // Persist the attempt before crossing into the browser. A restarted or
   // retried turn can inspect the original card without submitting twice.
+  // An OAuth authorization code is a one-time credential: it is returned to
+  // the initiating tool in the immediate response only. Persisted workflow
+  // state and broadcast message receipts never carry it.
+  const redactSignInReceipt = (receipt) => {
+    if (!receipt || receipt.state !== 'oauth_code' || !('code' in receipt)) return receipt;
+    const { code, ...rest } = receipt;
+    return rest;
+  };
   async function inspectSignIn(lead, flow, { observeOnly = false, stillCurrent = () => true } = {}) {
     const scope = signInScope(lead);
     const current = () => !closing && lead.signInWorkflow === flow &&
@@ -16835,12 +16847,12 @@ function createOwnedServer(options, stateDir, owner) {
         throw new Error('The sign-in workspace changed.');
       const receipt = browserSignInResult(flow, raw);
       const previous = flow.browserReceipt;
-      if (previous?.state === receipt.state && previous.reason === receipt.reason &&
-          previous.account === receipt.account && previous.url === receipt.url &&
-          previous.code === receipt.code &&
-          previous.passkey?.connected === receipt.passkey?.connected &&
-          previous.passkey?.operationPending === receipt.passkey?.operationPending) return previous;
-      flow.browserReceipt = receipt;
+      const stored = redactSignInReceipt(receipt);
+      if (previous?.state === stored.state && previous.reason === stored.reason &&
+          previous.account === stored.account && previous.url === stored.url &&
+          previous.passkey?.connected === stored.passkey?.connected &&
+          previous.passkey?.operationPending === stored.passkey?.operationPending) return receipt;
+      flow.browserReceipt = stored;
       if (!store.saveSync(state)) { flow.browserReceipt = previous; throw new Error('Could not save browser verification.'); }
       return receipt;
     } finally {
@@ -16903,7 +16915,7 @@ function createOwnedServer(options, stateDir, owner) {
       || (flow.hasLogin ? (flow.preferredMethod || 'password') : (flow.hasSession ? 'session' : 'passkey'));
     const stampedReceipt = { ...receipt, method: resolvedMethod };
     try { recordSignInMethod({ site: flow.site, account: receipt.account, method: resolvedMethod }, signInScope(lead)); } catch {}
-    msg.browserSignIn = stampedReceipt;
+    msg.browserSignIn = redactSignInReceipt(stampedReceipt);
     if (observedHumanStep) msg.completedBrowserStep = { workspaceId: flow.workspaceId, vaultScope: flow.vaultScope };
     msg.contract = { ...original.contract, ...local, status: 'verified', checks: [{ name: 'browser-account-verified', pass: true }] };
     msg.steps = msg.steps?.map((step, index) => index === 3 ? { ...step, status: 'done', detail: 'Browser account verified' } : step);
@@ -17449,7 +17461,7 @@ function createOwnedServer(options, stateDir, owner) {
               || (flow.hasLogin ? (flow.preferredMethod || 'password') : (flow.hasSession ? 'session' : 'passkey'));
             try { recordSignInMethod({ site: flow.site, account: receipt.account, method: resolvedMethod }, scope); } catch {}
           }
-          const nextFlow = signedIn ? null : { ...flow, phase: 'waiting', browserReceipt: receipt };
+          const nextFlow = signedIn ? null : { ...flow, phase: 'waiting', browserReceipt: redactSignInReceipt(receipt) };
           lead.signInWorkflow = nextFlow;
           if (!signedIn) {
             const signInCard = await buildSignInCard(lead, { flow });
@@ -17473,6 +17485,9 @@ function createOwnedServer(options, stateDir, owner) {
             needsUserAction: !signedIn,
             host: remoteSignInLead(lead) ? 'hub' : 'lead',
             message: browserSignInMessage(flow, receipt),
+            // The authorization code is delivered only here, in the immediate
+            // response to the initiating tool; it is never persisted.
+            ...(receipt.state === 'oauth_code' && receipt.code ? { code: receipt.code } : {}),
           });
         }
         const fallbackCard = await buildSignInCard(lead, { flow: step.flow, need: step.need, hints: step.hints || [], requestText: cmd });
@@ -18076,7 +18091,10 @@ function createOwnedServer(options, stateDir, owner) {
     }
     try {
       const receipt = await performRequestedBrowserAction(lead, run);
-      return sendJson(res, 200, { ok: true, message: browserSignInMessage(flow, receipt) });
+      // The authorization code is delivered only here, in the immediate
+      // response to the initiating tool; it is never persisted or broadcast.
+      return sendJson(res, 200, { ok: true, message: browserSignInMessage(flow, receipt),
+        ...(receipt.state === 'oauth_code' && receipt.code ? { code: receipt.code } : {}) });
     } catch { return sendJson(res, 409, { ok: false, message: 'The browser request is busy or no longer current.' }); }
   }
 

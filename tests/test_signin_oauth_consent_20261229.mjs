@@ -92,7 +92,7 @@ test('card: consent is refused off the authorization request', async () => {
 
 // --- Flow: OAuth sign-in with a transient fill failure completes consent ---
 
-async function runOAuthFlow(t) {
+async function runOAuthFlow(t, { observeOnly = false, callbackState = 'abc123' } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'th-oauth-'));
   const prevEnv = { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, TEHARNESS_TEVAULT_BIN: process.env.TEHARNESS_TEVAULT_BIN };
   const bus = net.createServer();
@@ -142,8 +142,10 @@ async function runOAuthFlow(t) {
         if (op.action === 'password') return { state: 'filled' };
         if (op.action === 'submit') { submitted = true; return { state: 'submitted' }; }
         if (op.action === 'consent') { consented = true; return { state: 'consented' }; }
-        // observe
-        if (consented) return { state: 'signed_in', url: `https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=${CODE}&state=abc123` };
+        // observe: the callback reports its full URL separately from `url`
+        // (which stays origin+pathname), as the real card does.
+        if (consented) return { state: 'signed_in', url: 'https://sdk.cloud.google.com/applicationdefaultauthcode.html',
+          callbackUrl: `https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=${CODE}&state=${callbackState}` };
         if (submitted) return { state: 'consent', canConsent: true, url: AUTH_URL };
         return { state: 'login_required', username: true, usernameMatches: false, password: true, url: AUTH_URL };
       }).then((reply) => conn.end(JSON.stringify(reply) + '\n'));
@@ -166,7 +168,7 @@ async function runOAuthFlow(t) {
     hasLogin: true, workspaceId: 'ws-oauth', vaultScope: 'workspace:ws-oauth',
   };
   const scope = { workspaceId: 'ws-oauth', vaultScope: 'workspace:ws-oauth', vaultDir, passkeyAllowed: false };
-  const res = await signInBrowser(flow, scope, { fillAllowed: true, openCard: async () => {} });
+  const res = await signInBrowser(flow, scope, { fillAllowed: !observeOnly, observeOnly, openCard: async () => {} });
   return { res, opLog };
 }
 
@@ -200,4 +202,104 @@ test('receipt: browserSignInResult returns an oauth_code receipt carrying the co
   assert.deepEqual(receipt, { state: 'oauth_code', account: ACCOUNT, site: 'accounts.google.com', code: CODE, method: 'oauth' });
   const wrongCard = browserSignInResult(flow, { state: 'oauth_code', cardId: 'other', account: ACCOUNT, code: CODE });
   assert.notEqual(wrongCard?.state, 'oauth_code');
+});
+
+test('card: consent requires the full authorization-request query shape', async () => {
+  // Missing redirect_uri: a path match alone must not enable consent.
+  const url = AUTH_URL.replace(/&redirect_uri=[^&]*/, '');
+  const dom = consentDom({ url });
+  const done = await dom.run('https://accounts.google.com', ACCOUNT, 'consent');
+  assert.equal(done.state, 'unverified');
+  assert.deepEqual(dom.clicked, []);
+});
+
+test('flow: observe-only checks never click consent', async (t) => {
+  const { res, opLog } = await runOAuthFlow(t, { observeOnly: true });
+  assert.notEqual(res.state, 'oauth_code');
+  assert.ok(!opLog.includes('consent'), 'observe-only must not send a consent action');
+});
+
+test('flow: a callback whose state does not match the request is rejected', async (t) => {
+  const { res } = await runOAuthFlow(t, { callbackState: 'wrong-state' });
+  assert.notEqual(res.state, 'oauth_code');
+  assert.equal(res.code, undefined);
+});
+
+// --- Reach token refresh: pinned to the process's own catalog file ---
+
+import { spawn } from 'node:child_process';
+import http from 'node:http';
+
+async function runReachTokenCase({ suffix, startupToken, actToken, readToken }) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'th-reach-'));
+  const catalogDir = path.join(tmp, 'mcp-leads');
+  fs.mkdirSync(catalogDir, { recursive: true, mode: 0o700 });
+  const writeCatalog = (name, token) => fs.writeFileSync(
+    path.join(catalogDir, `${name}.json`),
+    JSON.stringify({ servers: { workstations: { env: { TEHARNESS_RUN_TOKEN: token } } } }), { mode: 0o600 });
+  writeCatalog('lead-1-act', actToken);
+  writeCatalog('lead-1-read', readToken);
+  const seen = [];
+  const hub = http.createServer((req, res) => {
+    seen.push(req.headers['x-teharness-run-token']);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, exec: { exitCode: 0, stdout: 'ok\n', stderr: '', computerId: 'ws-1' } }));
+  });
+  await new Promise((resolve) => hub.listen(0, '127.0.0.1', resolve));
+  const port = hub.address().port;
+  const env = {
+    ...process.env,
+    TEHARNESS_HUB_URL: `http://127.0.0.1:${port}`,
+    TEHARNESS_LEAD_ID: 'lead-1',
+    TEHARNESS_RUN_TOKEN: startupToken,
+    TEHARNESS_MCP_CATALOG_DIR: catalogDir,
+    TEHARNESS_REACH_WAIT_MS: '5000',
+    TEHARNESS_REACH_ROSTER: JSON.stringify([{ id: 'ws-1', name: 'Test WS', platform: 'linux', folder: '/tmp', online: true }]),
+  };
+  if (suffix) env.TEHARNESS_MCP_CATALOG_SUFFIX = suffix;
+  const child = spawn(process.execPath, [new URL('../bin/workstations-mcp.mjs', import.meta.url).pathname], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const lines = [];
+  let buf = '';
+  child.stdout.on('data', (chunk) => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) { lines.push(JSON.parse(buf.slice(0, idx))); buf = buf.slice(idx + 1); }
+  });
+  const waitFor = async (id) => {
+    for (let i = 0; i < 100; i += 1) {
+      const found = lines.find((l) => l.id === id);
+      if (found) return found;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error('no response for ' + id);
+  };
+  try {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }) + '\n');
+    await waitFor(1);
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'workstation_run', arguments: { computer: 'ws-1', command: 'true' } } }) + '\n');
+    const res = await waitFor(2);
+    assert.equal(res.result.isError, false, JSON.stringify(res));
+    return seen[0];
+  } finally {
+    child.kill();
+    hub.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+const mkToken = (seed) => 'thrun_' + Buffer.from(seed.padEnd(32, 'x')).toString('base64url').slice(0, 43);
+
+test('reach token: a READ-suffixed process refreshes only from the read catalog', async () => {
+  const seen = await runReachTokenCase({
+    suffix: 'read', startupToken: mkToken('startup-stale'), actToken: mkToken('act-token-0001'), readToken: mkToken('read-token-0001'),
+  });
+  assert.equal(seen, mkToken('read-token-0001'), 'must not adopt the ACT token');
+});
+
+test('reach token: a process without a suffix keeps its startup token', async () => {
+  const seen = await runReachTokenCase({
+    suffix: null, startupToken: mkToken('worker-token-01'), actToken: mkToken('act-token-0002'), readToken: mkToken('read-token-0002'),
+  });
+  assert.equal(seen, mkToken('worker-token-01'), 'worker processes never adopt a lead catalog token');
 });
