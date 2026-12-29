@@ -299,6 +299,7 @@ import {
   noteRestart,
   reconcileRestart,
   recoveryPrompt,
+  restartBackoffMs,
   RESTART_NOTE,
   RESTART_STATUS,
   trimWorkerHistory,
@@ -6214,6 +6215,7 @@ function createOwnedServer(options, stateDir, owner) {
   const localSsdOffloadTimers = new Map();
   const lastLocalRequests = new Map();
   const restartStaggerTimers = new Map();
+  const workerBackoffTimers = new Map();
   const LOCAL_PREWARM_LEAD_MS = Number(options.localPrewarmLeadMs) > 0 ? Number(options.localPrewarmLeadMs) : 90_000;
   const envSsdMinMs = Number(process.env.TEHARNESS_LOCAL_SSD_OFFLOAD_MIN_WAKE_MS);
   const LOCAL_SSD_OFFLOAD_MIN_WAKE_MS = Number(options.localSsdOffloadMinWakeMs) > 0
@@ -6311,6 +6313,8 @@ function createOwnedServer(options, stateDir, owner) {
     lastLocalRequests.clear();
     for (const timer of restartStaggerTimers.values()) clearTimeout(timer);
     restartStaggerTimers.clear();
+    for (const timer of workerBackoffTimers.values()) clearTimeout(timer);
+    workerBackoffTimers.clear();
   }
 
   function leadMatchesLocalPrewarmRequest(leadId, request) {
@@ -14113,7 +14117,11 @@ function createOwnedServer(options, stateDir, owner) {
         && typeof worker.contractId === 'string' && worker.contractId && lead.inflight?.workerId !== worker.id));
     for (const worker of detached) worker.status = 'connect-detached';
     try {
-      reconcileRestart(state, savedMode, unresolvedRuns, { planned });
+      reconcileRestart(state, savedMode, unresolvedRuns, {
+        planned,
+        backoffBaseMs: options.restartBaseBackoffMs,
+        backoffMaxMs: options.restartMaxBackoffMs,
+      });
     } finally {
       for (const worker of samples) worker.status = 'running';
       for (const worker of detached) {
@@ -14249,12 +14257,20 @@ function createOwnedServer(options, stateDir, owner) {
       const queuedHead = lead.queue?.[0];
       if (queuedHead && (queuedHead.resumeFromMessageId || Number(queuedHead.attempt) > 0)) {
         const staggerMs = nextRestartStaggerMs(lead);
-        if (staggerMs > 0) queuedHead.notBeforeMs = nowBootMs + staggerMs;
+        if (staggerMs > 0) {
+          const staggerAt = nowBootMs + staggerMs;
+          queuedHead.notBeforeMs = Number.isFinite(Number(queuedHead.notBeforeMs))
+            ? Math.max(Number(queuedHead.notBeforeMs), staggerAt)
+            : staggerAt;
+        }
       }
     }
     for (const lead of state.leads) {
       if (leadIsPaused(lead)) continue;
       armLeadWakeups(lead, { interrupted: restartInterruptedLeadIds.has(lead.id), staggerMs: () => nextRestartStaggerMs(lead) });
+      if (state.resumeOnRestart !== false && lead.stoppedByRestart && !leadIsBusy(lead) && !(lead.queue || []).length) {
+        void recoverRestartStoppedLead(lead.id, { source: 'startup' });
+      }
     }
     doctorEngine.start();
     void refreshRemoteComputers().catch(console.error);
@@ -15217,6 +15233,24 @@ function createOwnedServer(options, stateDir, owner) {
     const wsForResume = state.workspaces.find((ws) => ws.id === lead?.workspaceId) || null;
     const isMicroVmResume = isMicroVmWorkspace(wsForResume);
     const record = worker.restartDispatch;
+    if (record?.pending && Number.isFinite(Number(record.notBeforeMs))) {
+      const waitMs = Number(record.notBeforeMs) - Date.now();
+      if (waitMs > 0) {
+        if (!workerBackoffTimers.has(worker.id)) {
+          const timer = setTimeout(() => {
+            workerBackoffTimers.delete(worker.id);
+            if (!closing && leadIsAvailable(lead) && worker.restartDispatch === record && record.pending) {
+              delete record.notBeforeMs;
+              void resumeWorker(lead, worker).catch(console.error);
+            }
+          }, waitMs);
+          timer.unref?.();
+          workerBackoffTimers.set(worker.id, timer);
+        }
+        return;
+      }
+      delete record.notBeforeMs;
+    }
     if (worker.placement === 'connect' || record?.placement === 'connect' || record?.pairId) {
       if (isMicroVmResume) {
         if (record?.pending) {
@@ -15601,7 +15635,8 @@ function createOwnedServer(options, stateDir, owner) {
       if (nowMs - first < ORPHANED_LEAD_GRACE_MS) continue;
       orphanedLeadSeenAt.delete(lead.id);
       const outcome = recoverOrphanedLeadTurn(lead, { execMode: state.execMode, resumeOnRestart: state.resumeOnRestart !== false,
-        newId: () => crypto.randomUUID(), now: nowIso });
+        newId: () => crypto.randomUUID(), now: nowIso,
+        backoffBaseMs: options.restartBaseBackoffMs, backoffMaxMs: options.restartMaxBackoffMs });
       try { store.appendEvent({ type: 'lead_orphaned_turn_recovered', leadId: lead.id, ...outcome }); } catch {}
       saveState();
       broadcast('state');
@@ -16375,27 +16410,40 @@ function createOwnedServer(options, stateDir, owner) {
             teDecision = await teBeforeTurn(lead, { text: item.text, opts: item.opts || {}, isQueued: true });
           }
           if (teDecision?.action === 'wait') {
+            noteConversationLoaded(lead.id);
             if (!closing && lead.queue?.[0] === item && leadIsAvailable(lead) && !leadIsBusy(lead)) {
               item.notBeforeMs = Date.now() + SERVER_CHECK_MS;
               scheduleLeadQueue(lead);
             }
             return;
           }
-          if (closing || lead.queue?.[0] !== item || !leadIsAvailable(lead) || leadIsBusy(lead)) return;
+          if (closing || lead.queue?.[0] !== item || !leadIsAvailable(lead) || leadIsBusy(lead)) {
+            noteConversationLoaded(lead.id);
+            return;
+          }
           let prePickedBinding = null;
           if (item.wait) {
             const curRoute = leadTurnRoute(lead);
             const sw = Boolean(item.route) && routeModelChanged(curRoute, item.route);
             const probePick = pickParkedSubscription(sw ? { ...item.wait, provider: lead.provider } : item.wait, lead);
-            if (!probePick) return;
+            if (!probePick) {
+              noteConversationLoaded(lead.id);
+              return;
+            }
             prePickedBinding = await teOrch.onLimit(lead, probePick, {
               mode: item.opts?.mode || lead.mode || 'ACT',
               effort: item.opts?.teEffort ?? lead.te.effort,
               fleetMode: getLeadFleetMode(lead),
             });
           }
-          if (closing || lead.queue?.[0] !== item || !leadIsAvailable(lead) || leadIsBusy(lead)) return;
+          if (closing || lead.queue?.[0] !== item || !leadIsAvailable(lead) || leadIsBusy(lead)) {
+            noteConversationLoaded(lead.id);
+            return;
+          }
           return finishDrainLeadQueue(lead, item, { startupPreview, teDecision, prePickedBinding });
+        } catch (err) {
+          noteConversationLoaded(lead.id);
+          throw err;
         } finally {
           teRoutingLeads.delete(lead.id);
         }
@@ -16405,9 +16453,14 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   function finishDrainLeadQueue(lead, item, { startupPreview = false, teDecision = null, prePickedBinding = null } = {}) {
-    if (leadIsPaused(lead)) return;
+    const releaseServerSlot = () => noteConversationLoaded(lead.id);
+    if (leadIsPaused(lead)) {
+      releaseServerSlot();
+      return;
+    }
     const placement = workerComputerAllowed(lead, lead.computerId || LOCAL_COMPUTER_ID);
     if (!placement.allowed && !placement.awaiting) {
+      releaseServerSlot();
       if (deferQueuedTurnForConnectCatalog(lead)) return;
       skipQueuedTurn(lead, item, queuedTurnPlacementSkipText(lead));
       return;
@@ -16417,14 +16470,17 @@ function createOwnedServer(options, stateDir, owner) {
       ? routePlacementChanged(route, item.route)
       : Boolean(item.opts?.workerResult);
     if (unresolvedCliRuns.has(item.id)) {
+      releaseServerSlot();
       skipQueuedTurn(lead, item, 'The saved request was preserved. The old process could not be confirmed stopped.');
       return;
     }
     if (leadRemoteStopPending(lead, route.computerId || LOCAL_COMPUTER_ID)) {
+      releaseServerSlot();
       holdForLeadRemoteStop(lead, item);
       return;
     }
     if ((item.execMode && item.execMode !== state.execMode) || (routeChanged && !item.forcedSteer) || (item.attempt && !item.pause && !state.resumeOnRestart)) {
+      releaseServerSlot();
       skipQueuedTurn(lead, item, 'The saved request was preserved. Automatic execution was skipped because its execution settings changed.');
       return;
     }
@@ -16432,6 +16488,7 @@ function createOwnedServer(options, stateDir, owner) {
       item.route = route;
     }
     if (!placement.allowed) {
+      releaseServerSlot();
       deferQueuedTurnForConnectCatalog(lead);
       holdQueuedTurn(lead, item, `Waiting for ${displayComputerName(placement.awaiting)} to reconnect.`);
       return;
@@ -16439,11 +16496,15 @@ function createOwnedServer(options, stateDir, owner) {
     const switched = Boolean(item.route) && routeModelChanged(route, item.route);
     // A parked turn prefers the newly selected vendor; TELogins still picks the account.
     const picked = item.wait ? pickParkedSubscription(switched ? { ...item.wait, provider: lead.provider } : item.wait, lead) : null;
-    if (item.wait && !picked) return;
+    if (item.wait && !picked) {
+      releaseServerSlot();
+      return;
+    }
     if (item.wait && picked && prePickedBinding) picked.binding = prePickedBinding;
     if (item.wait && (!lead.messages.some(({ id }) => id === item.wait.replyId)
       || !lead.messages.some(({ id }) => id === item.wait.userId)
       || !lead.workers.some(({ id }) => id === item.wait.workerId))) {
+      releaseServerSlot();
       skipQueuedTurn(lead, item, 'The saved request was preserved. Its waiting transcript or worker receipt was missing.');
       return;
     }
@@ -16486,6 +16547,7 @@ function createOwnedServer(options, stateDir, owner) {
       }
     }
     if (!grant.ok) {
+      releaseServerSlot();
       autoRot.rollback?.();
       const heldBefore = item.resourceHeldSince;
       if (LOAD_GATE_CODES.has(grant.code)) {
@@ -16509,6 +16571,7 @@ function createOwnedServer(options, stateDir, owner) {
     try {
       attempt = stageLeadTurn(lead, item.text, turnItem.opts, turnItem, picked, grant.release, grant.spillTarget || null);
     } catch (err) {
+      releaseServerSlot();
       autoRot.rollback?.();
       grant.release?.();
       throw err;
@@ -16517,11 +16580,13 @@ function createOwnedServer(options, stateDir, owner) {
     try {
       savedOk = Boolean(store.saveSync(state, { touchedLeadIds: [lead.id] }));
     } catch (err) {
+      releaseServerSlot();
       attempt.rollback();
       autoRot.rollback?.();
       throw err;
     }
     if (!savedOk) {
+      releaseServerSlot();
       attempt.rollback();
       autoRot.rollback?.();
       return;
@@ -21108,6 +21173,107 @@ function createOwnedServer(options, stateDir, owner) {
     maxVerifyAttempts: Math.max(1, Number(options.workerVerifyMaxAttempts) || 5),
   });
 
+  function recoverRestartStoppedLead(leadId, { source = 'doctor' } = {}) {
+    if (closing || !runtimeReady || state.resumeOnRestart === false) {
+      return { ok: false, skipped: true, reason: 'hub_not_ready' };
+    }
+    const lead = state.leads.find((row) => row.id === leadId);
+    if (!lead || !lead.stoppedByRestart || typeof lead.stoppedByRestart !== 'object') {
+      return { ok: false, skipped: true, reason: 'not_restart_stopped' };
+    }
+    const stopNote = String(lead.stoppedByRestart.note || '');
+    if (/approval expired|Automatic restart recovery is off/i.test(stopNote)) {
+      return { ok: false, skipped: true, reason: 'intentional_stop' };
+    }
+    if (leadIsPaused(lead) || !leadIsAvailable(lead) || !leadPlacementAllowed(lead) || leadIsBusy(lead) || (lead.queue?.length || 0) > 0) {
+      return { ok: false, skipped: true, reason: 'lead_not_idle' };
+    }
+    const messages = Array.isArray(lead.messages) ? lead.messages : [];
+    const lastMsg = messages.at(-1);
+    let prevUser = null;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m && m.role === 'user' && !m.landed && typeof m.text === 'string' && m.text.trim()) {
+        prevUser = m;
+        break;
+      }
+    }
+    const continueText = prevUser?.text
+      || (lead.goal?.status === 'active' && lead.goal.objective ? lead.goal.objective : null)
+      || (lead.scheduler?.status === 'active' && lead.scheduler.objective ? lead.scheduler.objective : null)
+      || (lead.loop?.status === 'active' && lead.loop.objective ? lead.loop.objective : null)
+      || (lead.hillclimb?.status === 'active' && lead.hillclimb.objective ? lead.hillclimb.objective : null)
+      || 'Continue the task from where the hub restart interrupted the previous turn.';
+    const nextAttempt = Math.max(1, Number(lastMsg?.recoveryAttempt) || 0) + 1;
+    const delayMs = restartBackoffMs(Math.max(0, nextAttempt - 1), nextAttempt, {
+      baseMs: options.restartBaseBackoffMs,
+      maxMs: options.restartMaxBackoffMs,
+    });
+    delete lead.stoppedByRestart;
+    const item = {
+      id: `q_${crypto.randomUUID()}`,
+      ...(prevUser?.id ? { userId: prevUser.id } : {}),
+      text: continueText,
+      at: nowIso(),
+      attempt: nextAttempt,
+      ...(lastMsg?.id && lastMsg.role === 'assistant' ? { resumeFromMessageId: lastMsg.id } : {}),
+      ...(delayMs > 0 ? { notBeforeMs: Date.now() + delayMs } : {}),
+      execMode: state.execMode,
+      route: leadTurnRoute(lead),
+      opts: {
+        mode: prevUser?.mode || lead.mode,
+        model: lead.model,
+        effort: prevUser?.effort || lead.effort,
+        restartRecovery: true,
+      },
+      statusLine: delayMs > 0
+        ? `Resuming after hub restart in ${Math.round(delayMs / 1000)}s…`
+        : 'Resuming after hub restart…',
+    };
+    lead.queue ??= [];
+    let insertAt = 0;
+    while (insertAt < lead.queue.length && lead.queue[insertAt]?.forcedSteer) insertAt += 1;
+    lead.queue.splice(insertAt, 0, item);
+    clearLeadRestartStaggerTimer(lead.id);
+    try {
+      store.appendEvent({
+        type: 'restart_stopped_lead_recovered',
+        source,
+        leadId: lead.id,
+        attempt: nextAttempt,
+        delayMs,
+        queueId: item.id,
+      });
+    } catch {}
+    addBoardActivity({
+      id: `b_${crypto.randomBytes(3).toString('hex')}`,
+      at: nowIso(),
+      author: source === 'doctor' ? 'teharness-doctor' : 'teharness-hub',
+      provider: lead.provider,
+      tag: 'RECOVERY',
+      text: `Automatically resumed restart-stopped lead ${lead.name} (attempt ${nextAttempt}${delayMs > 0 ? `, ${Math.round(delayMs / 1000)}s cooldown` : ''}).`,
+    }, 'doctor');
+    saveState();
+    broadcast('state');
+    scheduleLeadQueue(lead);
+    return { ok: true, recovered: true, queueId: item.id };
+  }
+
+  function kickStalledLeadQueue(leadId) {
+    if (closing || !runtimeReady) return { ok: false, skipped: true, reason: 'hub_not_ready' };
+    const lead = state.leads.find((row) => row.id === leadId);
+    if (!lead || leadIsPaused(lead) || !leadIsAvailable(lead) || leadIsBusy(lead) || teRoutingLeads.has(lead.id)) {
+      return { ok: false, skipped: true, reason: 'lead_not_idle' };
+    }
+    const head = lead.queue?.[0];
+    if (!head || head.wait || Number(head.notBeforeMs) > Date.now() || head.resourceHeldSince) {
+      return { ok: false, skipped: true, reason: 'queue_not_due' };
+    }
+    clearLeadRestartStaggerTimer(lead.id);
+    scheduleLeadQueue(lead);
+    return { ok: true, kicked: true, queueId: head.id };
+  }
+
   const doctorEngine = createDoctorEngine({
     getState: () => state,
     // Fix route: gh for the configured repository's issues and gates, and this release's provenance record.
@@ -21132,6 +21298,8 @@ function createOwnedServer(options, stateDir, owner) {
     verifyWorkerRecovery: (opts) => workerRestartVerifier.verifyAfterRestart(opts),
     checkFleetHealthAndRecover: (opts) => fleetHubBridge.checkHealthAndRecover(opts),
     getFleetSummary: () => fleetHubBridge.getQuickSummary(),
+    recoverRestartStoppedLead: async (leadId) => recoverRestartStoppedLead(leadId, { source: 'doctor' }),
+    kickStalledLeadQueue: async (leadId) => kickStalledLeadQueue(leadId),
     recoverFailedLead: async (info) => {
       if (closing || !runtimeReady || state.execMode !== 'live-cli') {
         return { ok: false, skipped: true, reason: 'hub_not_ready' };
@@ -21294,6 +21462,8 @@ function createOwnedServer(options, stateDir, owner) {
             systemPrompt,
             historyMessages: [],
             cwd,
+            runtimeRoot: ROOT_DIR,
+            hubPid: process.pid,
             mode: isReadOnly ? 'READ' : 'ACT',
             toolsEnabled: !isReadOnly,
             allowSubagents: false,
@@ -22757,6 +22927,8 @@ function createOwnedServer(options, stateDir, owner) {
               systemPrompt: customSystemPrompt,
               historyMessages: overrides?.historyMessages ?? historyMessages,
               cwd,
+              runtimeRoot: ROOT_DIR,
+              hubPid: process.pid,
               portalFence: delegation.portalFence || null,
               openShell: leadOpenShell,
               mode,
@@ -37631,6 +37803,8 @@ function createOwnedServer(options, stateDir, owner) {
     desktopLeasePublisher.stop();
     for (const timer of restartStaggerTimers.values()) clearTimeout(timer);
     restartStaggerTimers.clear();
+    for (const timer of workerBackoffTimers.values()) clearTimeout(timer);
+    workerBackoffTimers.clear();
     healthLifetime.abort();
     workerRestartVerifier.stop();
     operatorGate.close();

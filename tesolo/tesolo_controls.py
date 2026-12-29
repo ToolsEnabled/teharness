@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import hashlib
+import re
 import sys
 
 from tesolo_actions import Actions, COMMANDS as ACTIONS, HELP as ACTION_HELP
@@ -346,7 +347,20 @@ class Controls:
         except Exception:
             return ""
 
-    def finish(self,app,kind):
+    _TRANSIENT_ERROR_RE = re.compile(
+        r"(?:hub restarted|connection ?(?:refused|reset|aborted|closed)|broken ?pipe|"
+        r"remote ?(?:end closed|disconnected)|could not reach|temporarily unavailable|"
+        r"bad gateway|service unavailable|gateway timeout|\bhttp\s*(?:429|502|503|504)\b|"
+        r"timed? ?out|timeout ?error|stream interrupted|unexpected eof|"
+        r"server (?:restarted|disconnected|closed)|network is unreachable|try again)",
+        re.I,
+    )
+
+    @classmethod
+    def is_transient_error(cls, detail="") -> bool:
+        return isinstance(detail, str) and bool(detail.strip()) and bool(cls._TRANSIENT_ERROR_RE.search(detail))
+
+    def finish(self,app,kind,detail=""):
         status = "success" if kind=="done" else "stopped" if kind=="cancelled" else "error"
         self.turn_notice(app,status)
         if kind=="error":
@@ -358,7 +372,8 @@ class Controls:
             app.answer=self.cycles.clean(raw)
             segments=getattr(app,"_continued_segments",None) or ()
             full_raw="\n\n".join([*segments,*([raw] if raw else [])]) if segments else raw
-            return self.cycles.finish(job.id,kind,full_raw,reusable=reusable)
+            transient = kind == "restarted" or (kind == "error" and self.is_transient_error(detail))
+            return self.cycles.finish(job.id,kind,full_raw,reusable=reusable,transient=transient)
         if kind=="done":
             raw=app.answer
             segments=getattr(app,"_continued_segments",None) or ()
@@ -399,11 +414,13 @@ class Controls:
         job=self.cycles.poll(self.bound,ready=ready,monitor_ready=monitor_ready,metered=bool(app.rental),receipt=self.receipt(app))
         if not job:return
         self.active=job
+        err_detail=""
         try:
             app.begin(job.prompt,cycle=job,retry=job.retry)
         except (ValueError,OSError) as exc:
-            app.add("Error",str(exc))
+            err_detail=str(exc)
+            app.add("Error",err_detail)
         if not app.turn:
             self.active=None
-            note=self.cycles.finish(job.id,"error")
+            note=self.cycles.finish(job.id,"error",transient=self.is_transient_error(err_detail))
             if note:app.add(job.label,note)

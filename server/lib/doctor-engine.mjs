@@ -74,6 +74,7 @@ export const DOCTOR_ROLES = Object.freeze([
     alertPrefixes: Object.freeze([
       'STALLED_LEAD',
       'LEAD_TURN_FAILED',
+      'RESTART_STOPPED_LEAD',
       'QUEUE_STALLED',
       'BLOCKED_TURN',
       'UNRESOLVED_ASK_STALE',
@@ -526,6 +527,8 @@ export function createDoctorEngine({
   runDoctorAgent = null,
   runCustomCheck = null,
   recoverFailedLead = null,
+  recoverRestartStoppedLead = null,
+  kickStalledLeadQueue = null,
   getWorkerRecoveryReport = null,
   refreshRemoteRecovery = null,
   verifyWorkerRecovery = null,
@@ -1547,6 +1550,8 @@ export function createDoctorEngine({
     const failedWorkers = [];
     const failedLeads = [];
     const failedLeadMap = new Map();
+    const restartStoppedLeads = [];
+    const stalledQueueLeadIds = [];
 
     try {
       for (const lead of st.leads || []) {
@@ -1588,10 +1593,22 @@ export function createDoctorEngine({
         // reason; a turn parked on purpose until an account's usage resets (head.wait) or deferred (notBeforeMs) is not.
         if (!run && head && !head.wait && !(Number(head.notBeforeMs) > nowMs) && !head.resourceHeldSince) {
           const queuedSec = Math.max(0, Math.round((nowMs - Date.parse(head.at || '')) / 1000));
+          if (Number.isFinite(queuedSec) && queuedSec >= 15) {
+            stalledQueueLeadIds.push(lead.id);
+          }
           if (Number.isFinite(queuedSec) && queuedSec >= (Number(policy.stallThresholdSec) || 900)) {
             const why = String(head.statusLine || (lead.status === 'working' || lead.inflight ? 'busy_without_run' : 'no_status'))
               .replace(/[^\w.%-]+/g, '_').slice(0, 60);
             rawAlerts.push(`QUEUE_STALLED:${lead.id}@${queuedSec}s_${why}`);
+          }
+        }
+        if (st?.resumeOnRestart !== false && !lead.paused && !run && !(Array.isArray(lead.queue) && lead.queue.length)
+            && lead.stoppedByRestart && typeof lead.stoppedByRestart === 'object') {
+          const stopNote = String(lead.stoppedByRestart.note || '');
+          const intentionalStop = /approval expired|Automatic restart recovery is off/i.test(stopNote);
+          if (!intentionalStop) {
+            restartStoppedLeads.push(lead.id);
+            rawAlerts.push(`RESTART_STOPPED_LEAD:${lead.id}`);
           }
         }
         const heldSince = Date.parse(head?.resourceHeldSince || '');
@@ -1722,6 +1739,8 @@ export function createDoctorEngine({
       stalledRuns,
       expiredProviderWaits,
       failedLeadMap,
+      restartStoppedLeads,
+      stalledQueueLeadIds,
     };
   }
 
@@ -1835,6 +1854,28 @@ export function createDoctorEngine({
         }
       } catch {
         actions.push('[lead-doctor] Worker restart verification retry failed');
+      }
+    }
+    if (getPolicy().autoHeal && getPolicy().resumeStalledLeads !== false && typeof recoverRestartStoppedLead === 'function' && scan.restartStoppedLeads?.length > 0) {
+      for (const leadId of scan.restartStoppedLeads) {
+        try {
+          const outcome = await recoverRestartStoppedLead(leadId);
+          if (outcome?.ok && outcome?.recovered) {
+            actions.push(`[lead-doctor] Resumed restart-stopped lead ${leadId}`);
+          }
+        } catch (err) {
+          actions.push(`[lead-doctor] Restart-stopped lead recovery error on ${leadId}: ${scrubSecrets(err?.message || 'error').slice(0, 100)}`);
+        }
+      }
+    }
+    if (getPolicy().autoHeal && getPolicy().resumeStalledLeads !== false && typeof kickStalledLeadQueue === 'function' && scan.stalledQueueLeadIds?.length > 0) {
+      for (const leadId of scan.stalledQueueLeadIds) {
+        try {
+          const outcome = await kickStalledLeadQueue(leadId);
+          if (outcome?.ok && outcome?.kicked) {
+            actions.push(`[lead-doctor] Kicked idle queued lead ${leadId}`);
+          }
+        } catch {}
       }
     }
     if (getPolicy().autoHeal && typeof recoverFailedLead === 'function' && scan.failedLeadMap?.size > 0) {

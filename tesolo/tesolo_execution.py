@@ -352,16 +352,86 @@ _MUTATE_ALL_ARGS = frozenset(("rm", "unlink", "mv", "tee", "truncate", "shred", 
 _GIT_MUTATE_SUBS = frozenset(("checkout", "restore", "reset", "rm", "mv", "apply", "am"))
 
 
+_SYSTEMCTL_STOP_ACTIONS = frozenset({"stop", "kill", "disable", "mask", "halt", "poweroff"})
+_ANY_REDIR_TARGET_RE = re.compile(r"""(?:^|[^0-9])(?:>>?|>\||<>)\s*(?:'([^']+)'|"([^"]+)"|([^\s;&|)]+))""")
+_INLINE_PATH_RE = re.compile(r"""(?:'([^'\n]{2,512})'|"([^"\n]{2,512})")""")
+
+
+def detect_own_service_unit(*, pid=None, env=None, cgroup_text=None):
+    """Dynamically detect the systemd service unit hosting this process (zero hardcoded names)."""
+    env_map = os.environ if env is None else env
+    env_unit = str(env_map.get("TEHARNESS_SERVICE_UNIT") or "").strip()
+    if env_unit:
+        return env_unit if env_unit.endswith(".service") else f"{env_unit}.service"
+    raw = cgroup_text
+    if raw is None and sys.platform.startswith("linux"):
+        try:
+            target_pid = os.getpid() if pid is None else int(pid)
+            raw = Path(f"/proc/{target_pid}/cgroup").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            raw = ""
+    if not raw:
+        return None
+    matches = re.findall(r"/([A-Za-z0-9@._-]+\.service)(?:/|$|\s)", raw)
+    for unit in reversed(matches):
+        if not re.match(r"^user@\d+\.service$", unit):
+            return unit
+    return None
+
+
+def _check_tokens_hub_self_stop(rest, *, env=None, cgroup_text=None):
+    if not rest:
+        return
+    base = os.path.basename(rest[0]).lower()
+    args = rest[1:]
+    own_unit = detect_own_service_unit(env=env, cgroup_text=cgroup_text)
+    if base == "systemctl":
+        non_flags = []
+        skip_next = False
+        for a in args:
+            if skip_next:
+                skip_next = False
+                continue
+            if a in ("-H", "--host", "-M", "--machine", "-s", "--signal", "--kill-who", "-p", "--property"):
+                skip_next = True
+                continue
+            if a.startswith("-"):
+                continue
+            non_flags.append(a)
+        if non_flags and non_flags[0].lower() in _SYSTEMCTL_STOP_ACTIONS and own_unit:
+            own_bare = own_unit[:-8] if own_unit.endswith(".service") else own_unit
+            for target in non_flags[1:]:
+                t = target.strip().strip("'\"")
+                t_bare = t[:-8] if t.endswith(".service") else t
+                if t == own_unit or t_bare == own_bare:
+                    raise Refused(
+                        f"Permission denied: an agent cannot run 'systemctl {non_flags[0]} {own_unit}' against its own host service."
+                    )
+        return
+    if base == "kill":
+        protected_pids = {str(os.getpid())}
+        env_map = os.environ if env is None else env
+        hub_pid = str(env_map.get("TEHARNESS_HUB_PID") or "").strip()
+        if hub_pid.isdigit():
+            protected_pids.add(hub_pid)
+        for a in args:
+            cleaned = a.strip().strip("'\"")
+            if cleaned.isdigit() and cleaned in protected_pids:
+                raise Refused(f"Permission denied: an agent cannot signal its own host process (PID {cleaned}).")
+        return
+
+
 def _arg_targets_protected(arg, cwd=None):
     if not isinstance(arg, str) or not arg:
         return
     cleaned = arg.strip().strip("'\"")
     if not cleaned:
         return
-    guard_instruction_write(cleaned)
+    guard_instruction_write(cleaned, base_dir=cwd)
     if cwd is not None and not cleaned.startswith("-"):
         try:
             candidate = Path(cwd) / Path(cleaned).expanduser()
+            guard_instruction_write(candidate)
             if candidate.is_symlink():
                 guard_instruction_write(candidate.resolve())
         except OSError:
@@ -372,6 +442,7 @@ def _check_tokens_instruction_write(tokens, cwd=None):
     rest = _strip_wrappers(tokens)
     if not rest:
         return
+    _check_tokens_hub_self_stop(rest)
     base = os.path.basename(rest[0]).lower()
     args = rest[1:]
     non_flags = []
@@ -454,8 +525,13 @@ def _check_tokens_instruction_write(tokens, cwd=None):
         for idx, a in enumerate(args):
             if a in ("-c", "-e", "--eval") and idx + 1 < len(args):
                 code = args[idx + 1]
-                if _PROTECTED_FILE_RE.search(code) and _INLINE_WRITE_RE.search(code):
-                    raise Refused("agents.md and global.md are owner-managed and cannot be modified by commands.")
+                if _INLINE_WRITE_RE.search(code):
+                    if _PROTECTED_FILE_RE.search(code):
+                        raise Refused("agents.md and global.md are owner-managed and cannot be modified by commands.")
+                    for m in _INLINE_PATH_RE.finditer(code):
+                        raw_p = m.group(1) or m.group(2) or ""
+                        if "/" in raw_p or "\\" in raw_p:
+                            _arg_targets_protected(raw_p, cwd)
                 break
 
 
@@ -476,6 +552,10 @@ def _check_instruction_write(argv, cwd=None):
         if script:
             if _PROTECTED_REDIR.search(script):
                 raise Refused("agents.md and global.md are owner-managed and cannot be modified by shell redirection.")
+            for m in _ANY_REDIR_TARGET_RE.finditer(script):
+                redir_target = m.group(1) or m.group(2) or m.group(3) or ""
+                if redir_target:
+                    _arg_targets_protected(redir_target, cwd)
             for seg in re.split(r"(?:&&|\|\||[;\n|&])+", script):
                 seg = seg.strip()
                 if not seg:

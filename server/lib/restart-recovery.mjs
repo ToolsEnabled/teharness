@@ -13,6 +13,8 @@ export const RESTART_STATUS = 'interrupted-by-restart';
 export const CONTINUE_NOTE = 'The hub restarted. Continue where you stopped. Check the current state of the folder first, since some steps may already be done. Verify existing results before repeating any action.';
 export const MAX_RAPID_RECOVERY_ATTEMPTS = 3;
 export const MAX_TOTAL_RECOVERY_ATTEMPTS = 6;
+export const BASE_RESTART_BACKOFF_MS = 15_000;
+export const MAX_RESTART_BACKOFF_MS = 300_000;
 export const MAX_RETAINED_RESTART_WORKERS = 3;
 export const HEALTHY_RUN_RESET_MS = 30_000;
 
@@ -25,13 +27,29 @@ export function effectiveRecoveryAttempt(attempt, startedAt, nowMs = Date.now(),
   return raw;
 }
 
-// `planned` means the hub was closed in an orderly way (a release swap, a stop), not lost in a crash. Work that was
-// getting somewhere is then not counted as a failed try, however often it happens: the limit is there for a turn that
-// takes the hub down with it. A run that was cut right after its start, or did nothing yet, still counts.
-const keptWorking = (planned, hasProgress, startedAt, nowMs) => {
-  const startedMs = typeof startedAt === 'number' ? startedAt : Date.parse(startedAt || '');
-  return Boolean(planned && hasProgress && Number.isFinite(startedMs) && (nowMs - startedMs) >= HEALTHY_RUN_RESET_MS);
-};
+// Bounded exponential backoff for rapid unplanned crash loops. Planned restarts and healthy turns that
+// ran at least HEALTHY_RUN_RESET_MS with progress always resume immediately (0 ms). Rapid unplanned
+// crashes past MAX_RAPID_RECOVERY_ATTEMPTS back off instead of permanently stopping the agent.
+export function restartBackoffMs(effectiveAttempt, totalAttempts = 0, {
+  notCounted = false,
+  pause = null,
+  baseMs = BASE_RESTART_BACKOFF_MS,
+  maxMs = MAX_RESTART_BACKOFF_MS,
+} = {}) {
+  if (pause || notCounted) return 0;
+  const rapid = Math.max(0, Number(effectiveAttempt) || 0);
+  if (rapid < MAX_RAPID_RECOVERY_ATTEMPTS) return 0;
+  const base = Number.isFinite(Number(baseMs)) && Number(baseMs) >= 0 ? Number(baseMs) : BASE_RESTART_BACKOFF_MS;
+  const cap = Number.isFinite(Number(maxMs)) && Number(maxMs) >= base ? Number(maxMs) : Math.max(base, MAX_RESTART_BACKOFF_MS);
+  if (base === 0) return 0;
+  const exp = Math.min(10, rapid - MAX_RAPID_RECOVERY_ATTEMPTS);
+  return Math.min(cap, Math.round(base * (2 ** exp)));
+}
+
+// `planned` means the hub was closed in an orderly way (a release swap, Doctor restart, or service reload),
+// not lost in a crash. An orderly restart was not caused by any turn crashing the hub, so it never counts
+// against recovery attempts or triggers backoff—even while a lead is still prefilling before first output.
+const keptWorking = (planned) => Boolean(planned);
 
 /** Records what a restart did to one lead. The lead's own chat says it to the person, and the board says it once for all. */
 export function noteRestart(state, lead, type, text, fields = {}) {
@@ -181,14 +199,15 @@ function legacyTurn(lead, execMode) {
   };
 }
 
-function disposition(state, attempt, eligible, orphanUnconfirmed, approvalExpired, totalAttempts = 0, { notCounted = false } = {}) {
+function disposition(state, attempt, eligible, orphanUnconfirmed, approvalExpired, totalAttempts = 0, { notCounted = false, backoffMs = 0 } = {}) {
   if (approvalExpired) return 'The outstanding approval expired. This turn was not retried.';
-  if (!notCounted && (attempt >= MAX_RAPID_RECOVERY_ATTEMPTS || totalAttempts >= MAX_TOTAL_RECOVERY_ATTEMPTS)) {
-    return 'Recovery was interrupted repeatedly. Automatic retry has ended.';
-  }
   if (!state.resumeOnRestart) return 'Automatic restart recovery is off.';
   if (orphanUnconfirmed) return 'The old process could not be confirmed stopped. Automatic recovery was skipped.';
   if (!eligible) return 'No safely replayable request was retained.';
+  if (!notCounted && backoffMs > 0) {
+    const sec = Math.max(1, Math.round(backoffMs / 1000));
+    return `Queued to continue after a ${sec}s cooldown.`;
+  }
   return 'Queued to continue once.';
 }
 
@@ -224,7 +243,12 @@ function expireRestartApprovals(state, lead, owner) {
 // With `pause` ({ stoppedTools }) the same is done for a lead that the person pauses: its work is held in the same way,
 // but nothing counts as a failed try, nothing is given up, and a job on another computer starts anew instead of being
 // followed (it is cancelled there). The reply gets no note: the model would read it as its own words later.
-export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(), { pause = null, planned = false } = {}) {
+export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(), {
+  pause = null,
+  planned = false,
+  backoffBaseMs = BASE_RESTART_BACKOFF_MS,
+  backoffMaxMs = MAX_RESTART_BACKOFF_MS,
+} = {}) {
   for (const lead of state.leads) {
     // Messages that landed in the cut turn without being read go back to the queue first.
     reconcileLanding(lead);
@@ -274,7 +298,7 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
       const hasProgress = messageHasProgress(interrupted) || hasLiveConnectContract;
       const totalAttempts = Number(turn?.totalAttempts ?? turn?.attempt ?? 0) || 0;
       const effectiveAttempt = effectiveRecoveryAttempt(turn?.attempt, turn?.startedAt || turn?.at, nowMs, { hasProgress });
-      const notCounted = gracefulConnectDetach || (!pause && keptWorking(planned, hasProgress, turn?.startedAt, nowMs));
+      const notCounted = gracefulConnectDetach || (!pause && keptWorking(planned));
       const orphanUnconfirmed = unresolvedRuns.has(turn?.id)
         || (turn?.watchdog?.pending === true && turn.watchdog.remoteStopped === false);
       const watchdogDispatched = turn?.watchdog?.pending === false;
@@ -298,16 +322,15 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
         // interrupted turn is recovered in place (an older saved state carries no times).
         return Number.isFinite(turnStartMs) && Number.isFinite(steerMs) && steerMs >= turnStartMs;
       });
+      const retry = !supersededByQueuedSteer && Boolean(state.resumeOnRestart && replayable);
+      const backoffMs = retry
+        ? restartBackoffMs(effectiveAttempt, totalAttempts, { notCounted, pause, baseMs: backoffBaseMs, maxMs: backoffMaxMs })
+        : 0;
       const note = supersededByQueuedSteer
         ? 'Superseded by newer steer.'
         : (watchdogDispatched
           ? 'The watchdog continuation had already been claimed. It was not repeated after restart.'
-          : disposition(state, effectiveAttempt, replayable, orphanUnconfirmed, approvalExpired, totalAttempts, { notCounted }));
-      const retry = !supersededByQueuedSteer && Boolean(
-        state.resumeOnRestart
-        && replayable
-        && (pause || notCounted || (effectiveAttempt < MAX_RAPID_RECOVERY_ATTEMPTS && totalAttempts < MAX_TOTAL_RECOVERY_ATTEMPTS))
-      );
+          : disposition(state, effectiveAttempt, replayable, orphanUnconfirmed, approvalExpired, totalAttempts, { notCounted, backoffMs }));
       // A message in the saved conversation is answered when that goes on, with this turn or with a newer steer.
       takeBackUnreadLanding(lead, { turn, given: retry || supersededByQueuedSteer ? 'read' : 'back' });
       if (interrupted && !streaming.includes(interrupted)) streaming.push(interrupted);
@@ -447,13 +470,24 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
       if (retry) {
         const { prompt, remoteLease, ...receipt } = turn;
         lead.queue ??= [];
+        const nextAttempt = gracefulConnectDetach
+          ? effectiveAttempt
+          : (notCounted ? Math.max(1, effectiveAttempt) : (effectiveAttempt + 1));
         const recoveredItem = {
           ...receipt, id: receipt.id || `q_${randomUUID()}`, text: prompt, at: receipt.at || new Date().toISOString(),
-          attempt: gracefulConnectDetach ? effectiveAttempt : (effectiveAttempt + 1),
+          attempt: nextAttempt,
           totalAttempts: notCounted ? totalAttempts : (totalAttempts + 1),
           resumeFromMessageId: primary.id,
         };
         delete recoveredItem.pause;
+        delete recoveredItem.notBeforeMs;
+        delete recoveredItem.restartBackoffMs;
+        if (backoffMs > 0) {
+          const sec = Math.max(1, Math.round(backoffMs / 1000));
+          recoveredItem.notBeforeMs = nowMs + backoffMs;
+          recoveredItem.restartBackoffMs = backoffMs;
+          recoveredItem.statusLine = `Waiting ${sec}s before continuing after repeated hub restarts`;
+        }
         if (pause) {
           Object.assign(recoveredItem, { attempt: Math.max(1, Number(turn.attempt) || 0), totalAttempts,
             pause: { stoppedTools: pause.stoppedTools } });
@@ -462,6 +496,7 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
         let insertAt = 0;
         while (insertAt < lead.queue.length && lead.queue[insertAt]?.forcedSteer) insertAt += 1;
         lead.queue.splice(insertAt, 0, recoveredItem);
+        delete lead.stoppedByRestart;
       }
       // Work that ended here is not "ready": the lead list says so until its next turn starts.
       if (!pause && !retry && turn && !supersededByQueuedSteer && !watchdogDispatched) {
@@ -474,6 +509,7 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
         attempt: effectiveAttempt,
         totalAttempts,
         willResume: retry,
+        ...(backoffMs > 0 ? { backoffMs } : {}),
       });
     }
 
@@ -510,33 +546,41 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
         (typeof worker.output === 'string' && worker.output.trim())
         || (Array.isArray(worker.logs) && worker.logs.some((l) => typeof l === 'string' && l.trim() && !l.startsWith('[restart]')))
       );
+      const workerNowMs = Date.now();
       const workerTotalAttempts = Number(record?.totalAttempts ?? record?.attempt ?? 0) || 0;
-      const workerAttempt = effectiveRecoveryAttempt(record?.attempt, record?.startedAt || worker.startedAt || worker.at, Date.now(), { hasProgress: workerHasProgress });
-      const workerNotCounted = !pause && keptWorking(planned, workerHasProgress, record?.startedAt || worker.startedAt, Date.now());
+      const workerAttempt = effectiveRecoveryAttempt(record?.attempt, record?.startedAt || worker.startedAt || worker.at, workerNowMs, { hasProgress: workerHasProgress });
+      const workerNotCounted = !pause && keptWorking(planned);
       const orphanUnconfirmed = unresolvedRuns.has(worker.id);
       const eligible = Boolean(record?.body && record.execMode === state.execMode && (pause || !record.externalApi)
         && !orphanUnconfirmed && !workerApprovalExpired);
-      const retry = Boolean(
-        state.resumeOnRestart
-        && eligible
-        && (pause || workerNotCounted || (workerAttempt < MAX_RAPID_RECOVERY_ATTEMPTS && workerTotalAttempts < MAX_TOTAL_RECOVERY_ATTEMPTS))
-      );
+      const retry = Boolean(state.resumeOnRestart && eligible);
+      const workerBackoffMs = retry
+        ? restartBackoffMs(workerAttempt, workerTotalAttempts, { notCounted: workerNotCounted, pause, baseMs: backoffBaseMs, maxMs: backoffMaxMs })
+        : 0;
       interruptWorker(worker, pause);
       if (record && worker.placement === 'remote') {
         worker.remoteRecovery ??= { lostAt: new Date().toISOString(), ...worker.remoteLease };
       }
       if (record) {
         record.pending = retry;
-        record.nextAttempt = workerAttempt + 1;
+        record.nextAttempt = workerNotCounted ? Math.max(1, workerAttempt) : (workerAttempt + 1);
         record.totalAttempts = workerNotCounted ? workerTotalAttempts : (workerTotalAttempts + 1);
         delete record.pause;
+        delete record.notBeforeMs;
+        delete record.restartBackoffMs;
+        if (workerBackoffMs > 0) {
+          const sec = Math.max(1, Math.round(workerBackoffMs / 1000));
+          record.notBeforeMs = workerNowMs + workerBackoffMs;
+          record.restartBackoffMs = workerBackoffMs;
+          worker.statusLine = `Waiting ${sec}s before continuing after repeated hub restarts`;
+        }
         if (pause) Object.assign(record, { nextAttempt: Math.max(1, workerAttempt), totalAttempts: workerTotalAttempts, pause: { stoppedTools: [] } });
       }
-      const note = record ? disposition(state, workerAttempt, eligible, orphanUnconfirmed, workerApprovalExpired, workerTotalAttempts) : null;
+      const note = record ? disposition(state, workerAttempt, eligible, orphanUnconfirmed, workerApprovalExpired, workerTotalAttempts, { notCounted: workerNotCounted, backoffMs: workerBackoffMs }) : null;
       if (worker.id === turn?.workerId) continue; // The lead turn already recorded this interruption.
       noteRestart(state, lead, 'worker_lost_on_restart',
         `${lead.name} · ${worker.name || worker.id}: ${RESTART_NOTE}${note ? ` ${note}` : ''}`,
-        { workerId: worker.id, attempt: workerAttempt, totalAttempts: workerTotalAttempts, willResume: retry });
+        { workerId: worker.id, attempt: workerAttempt, totalAttempts: workerTotalAttempts, willResume: retry, ...(workerBackoffMs > 0 ? { backoffMs: workerBackoffMs } : {}) });
     }
   }
 }

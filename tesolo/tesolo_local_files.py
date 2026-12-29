@@ -104,9 +104,9 @@ class LocalFiles:
                 return self.transfer(name=="workspace_move_file",**opts)
             if name=="workspace_mkdir":
                 raw_path=self.path(opts["path"])
-                guard_instruction_write(opts["path"])
-                guard_instruction_write(raw_path.name)
-                guard_instruction_write(raw_path.resolve().name)
+                guard_instruction_write(opts["path"], base_dir=self.root)
+                guard_instruction_write(raw_path)
+                guard_instruction_write(raw_path.resolve())
                 raw_path.mkdir(parents=opts["parents"],mode=0o700)
                 return _result(dict(path=opts["path"],created=True))
             if name=="workspace_file_info":
@@ -223,10 +223,10 @@ class LocalFiles:
 
     def write(self,path,content=None,oldText=None,newText=None,expectedSha256=None):
         raw_target=self.path(path)
-        guard_instruction_write(path)
-        guard_instruction_write(raw_target.name)
+        guard_instruction_write(path, base_dir=self.root)
+        guard_instruction_write(raw_target)
         target=raw_target.resolve()
-        guard_instruction_write(target.name)
+        guard_instruction_write(target)
         with folder_fd(target.parent) as parent:
             if fcntl is not None: fcntl.flock(parent,fcntl.LOCK_EX|fcntl.LOCK_NB)
             try:previous=target.stat()
@@ -283,13 +283,13 @@ class LocalFiles:
     def transfer(self,move,source,destination,expectedSha256=None):
         src,dst=self.path(source),self.path(destination)
         if not src.is_file():raise Refused("Choose a regular file.")
-        guard_instruction_write(destination)
-        guard_instruction_write(dst.name)
-        guard_instruction_write(dst.resolve().name)
+        guard_instruction_write(destination, base_dir=self.root)
+        guard_instruction_write(dst)
+        guard_instruction_write(dst.resolve())
         if move:
-            guard_instruction_write(source)
-            guard_instruction_write(src.name)
-            guard_instruction_write(src.resolve().name)
+            guard_instruction_write(source, base_dir=self.root)
+            guard_instruction_write(src)
+            guard_instruction_write(src.resolve())
             try:
                 st=src.stat()
                 if st.st_nlink>1 and (st.st_dev,st.st_ino) in self._protected_inodes(src.parent):

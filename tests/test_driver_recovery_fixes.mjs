@@ -31,7 +31,7 @@ function mkTempDir(t, prefix = 'teharness-drv-fix-') {
   return dir;
 }
 
-test('zero-progress restarts do not reset attempt counter, cap cumulative retries, and collapse empty restart bubbles', () => {
+test('zero-progress restarts do not reset attempt counter, apply bounded backoff instead of stopping, and collapse empty restart bubbles', () => {
   const staleStart = new Date(Date.now() - HEALTHY_RUN_RESET_MS - 15_000).toISOString();
   assert.equal(effectiveRecoveryAttempt(2, staleStart, Date.now(), { hasProgress: false }), 2);
   assert.equal(effectiveRecoveryAttempt(2, staleStart, Date.now(), { hasProgress: true }), 0);
@@ -67,17 +67,21 @@ test('zero-progress restarts do not reset attempt counter, cap cumulative retrie
 
   reconcileRestart(state, 'live-cli');
   const lead = state.leads[0];
-  // Stopped retrying despite elapsed > HEALTHY_RUN_RESET_MS because the interrupted turn had zero progress
-  assert.equal(lead.queue.length, 0);
-  assert.equal(state.restartEvents.at(-1).willResume, false);
+  // Zero-progress rapid crash still continues with bounded exponential backoff instead of permanently stopping
+  assert.equal(lead.queue.length, 1);
+  assert.equal(lead.stoppedByRestart, undefined);
+  assert.ok(Number(lead.queue[0].notBeforeMs) > Date.now(), 'rapid zero-progress restart applies cooldown');
+  assert.equal(state.restartEvents.at(-1).willResume, true);
+  assert.ok(state.restartEvents.at(-1).backoffMs > 0);
   // Consecutive empty restart bubble m0 was collapsed into m1
   const restartMsgs = lead.messages.filter((m) => m.role === 'assistant' && m.turnStatus === RESTART_STATUS);
   assert.equal(restartMsgs.length, 1);
   assert.equal(restartMsgs[0].id, 'm1');
   assert.equal(restartMsgs[0].restartCollapseCount, 2);
-  assert.match(restartMsgs[0].text, /Automatic retry has ended/);
+  assert.match(restartMsgs[0].text, /Queued to continue after a \d+s cooldown/);
+  assert.doesNotMatch(restartMsgs[0].text, /Automatic retry has ended/);
 
-  // Even a turn WITH progress must hit the cumulative MAX_TOTAL_RECOVERY_ATTEMPTS cap instead of looping infinitely
+  // A healthy turn WITH progress past MAX_TOTAL_RECOVERY_ATTEMPTS resets rapid attempts and continues with zero cooldown
   const stateTotal = {
     execMode: 'live-cli',
     resumeOnRestart: true,
@@ -103,9 +107,11 @@ test('zero-progress restarts do not reset attempt counter, cap cumulative retrie
     }],
   };
   reconcileRestart(stateTotal, 'live-cli');
-  assert.equal(stateTotal.leads[0].queue.length, 0);
-  assert.equal(stateTotal.restartEvents.at(-1).willResume, false);
-  assert.match(stateTotal.leads[0].messages[0].text, /Automatic retry has ended/);
+  assert.equal(stateTotal.leads[0].queue.length, 1);
+  assert.equal(stateTotal.leads[0].stoppedByRestart, undefined);
+  assert.equal(stateTotal.leads[0].queue[0].notBeforeMs, undefined);
+  assert.equal(stateTotal.restartEvents.at(-1).willResume, true);
+  assert.doesNotMatch(stateTotal.leads[0].messages[0].text, /Automatic retry has ended/);
 });
 
 test('trimWorkerHistory bounds retained terminal interrupted-by-restart workers', () => {

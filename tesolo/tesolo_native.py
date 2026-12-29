@@ -2820,7 +2820,7 @@ class App:
                 if (kind!="done" and self.provider
                         and isinstance(self.turn,ProviderTurn) and self.turn.thread and not self.book.provider):
                     self.book.provider=self.turn.provider.pointer(self.turn.thread)
-                notice=self.controls.finish(self,kind)
+                notice=self.controls.finish(self,kind,detail=str(val or "") if kind=="error" else "")
                 finished=getattr(self.turn,"finished_at",None)
                 elapsed=max(0,(finished if isinstance(finished,float) else time.monotonic())-self.start)
                 self.retry_tools=self.completed_tools() if kind in ("error","length","partial") else None

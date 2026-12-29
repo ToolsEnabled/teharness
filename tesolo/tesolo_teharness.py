@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 from tesolo_instance import DirectEndpoint, RentalEndpoint
@@ -69,35 +70,51 @@ def read_operator_token() -> str:
     return ""
 
 
-def hub_post(path: str, payload: dict, *, timeout: float = 10.0) -> dict:
-    """POST JSON to the local TEHarness hub with Bearer operator token authentication."""
+_HUB_RETRY_DELAYS_S = (0.3, 0.8, 1.5, 3.0, 5.0)
+_HUB_RETRYABLE_STATUSES = frozenset({502, 503, 504})
+
+
+def hub_post(path: str, payload: dict, *, timeout: float = 10.0, retry_delays=_HUB_RETRY_DELAYS_S, sleep_fn=time.sleep) -> dict:
+    """POST JSON to the local TEHarness hub with Bearer operator token auth and restart-resilient retries."""
     host, port, base_path = hub_url()
     rel = "/" + path.lstrip("/")
     full_path = f"{base_path}{rel}" if base_path else rel
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Content-Length": str(len(body)),
-    }
-    token = read_operator_token()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    conn = http.client.HTTPConnection(host, port, timeout=timeout)
-    try:
-        conn.request("POST", full_path, body=body, headers=headers)
-        resp = conn.getresponse()
-        raw = resp.read(2 * 1024 * 1024)
-        status = resp.status
-    except OSError as exc:
-        raise ValueError(
-            f"Could not reach TEHarness on {host}:{port}. Start TEHarness first ({type(exc).__name__})."
-        ) from None
-    finally:
+    delays = tuple(retry_delays) if retry_delays is not None else ()
+    raw = b""
+    status = 0
+    for attempt in range(len(delays) + 1):
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Content-Length": str(len(body)),
+        }
+        # Re-read token on each attempt in case the hub restarted and refreshed its token.
+        token = read_operator_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
         try:
-            conn.close()
-        except Exception:
-            pass
+            conn.request("POST", full_path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read(2 * 1024 * 1024)
+            status = resp.status
+        except (OSError, http.client.HTTPException) as exc:
+            if attempt < len(delays):
+                sleep_fn(delays[attempt])
+                continue
+            raise ValueError(
+                f"Could not reach TEHarness on {host}:{port}. Start TEHarness first ({type(exc).__name__})."
+            ) from None
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if status in _HUB_RETRYABLE_STATUSES and attempt < len(delays):
+            sleep_fn(delays[attempt])
+            continue
+        break
     parsed = None
     if raw:
         try:

@@ -126,25 +126,27 @@ test('a planned restart never uses up the tries of a lead that is getting somewh
   assert.equal(lead.stoppedByRestart, undefined);
 });
 
-test('a crash still uses them up, and the lead is then marked as stopped', () => {
+test('an unplanned crash continues instead of marking the lead permanently stopped', () => {
   const state = busy();
   reconcileRestart(state, 'live-cli', new Set());
   const [lead] = state.leads;
-  assert.equal(lead.queue.length, 0);
-  assert.match(lead.messages[1].text, /Automatic retry has ended/);
-  assert.match(lead.stoppedByRestart.note, /Automatic retry has ended/);
+  assert.equal(lead.queue.length, 1);
+  assert.equal(lead.stoppedByRestart, undefined);
+  assert.doesNotMatch(lead.messages[1].text, /Automatic retry has ended/);
 });
 
-test('a planned restart still counts for a run without progress, or cut right after its start', () => {
+test('a planned restart never burns attempts or stops work even before first output or within 30s', () => {
   for (const kind of [{ text: '' }, { ranMs: 2_000 }]) {
     const state = busy(kind);
     reconcileRestart(state, 'live-cli', new Set(), { planned: true });
-    assert.equal(state.leads[0].queue.length, 0, JSON.stringify(kind));
-    assert.ok(state.leads[0].stoppedByRestart);
+    assert.equal(state.leads[0].queue.length, 1, JSON.stringify(kind));
+    assert.equal(state.leads[0].queue[0].totalAttempts, MAX_TOTAL_RECOVERY_ATTEMPTS, JSON.stringify(kind));
+    assert.equal(state.leads[0].queue[0].notBeforeMs, undefined, JSON.stringify(kind));
+    assert.equal(state.leads[0].stoppedByRestart, undefined, JSON.stringify(kind));
   }
 });
 
-test('a worker gets the same rule', () => {
+test('a worker gets the same permanent continuation rule across planned restarts and crashes', () => {
   const make = () => ({ execMode: 'live-cli', resumeOnRestart: true, leads: [{ id: 'l', name: 'L', status: 'ready', messages: [], queue: [],
     workers: [{ id: 'w1', status: 'running', placement: 'local', output: 'Found two causes.', logs: [], startedAt: ago(120_000),
       restartDispatch: { body: { task: 'x' }, execMode: 'live-cli', attempt: 1, totalAttempts: MAX_TOTAL_RECOVERY_ATTEMPTS, startedAt: ago(120_000) } }] }] });
@@ -152,15 +154,17 @@ test('a worker gets the same rule', () => {
   assert.equal(planned.leads[0].workers[0].restartDispatch.pending, true);
   assert.equal(planned.leads[0].workers[0].restartDispatch.totalAttempts, MAX_TOTAL_RECOVERY_ATTEMPTS);
   const crash = make(); reconcileRestart(crash, 'live-cli', new Set());
-  assert.equal(crash.leads[0].workers[0].restartDispatch.pending, false);
+  assert.equal(crash.leads[0].workers[0].restartDispatch.pending, true);
+  assert.equal(crash.leads[0].workers[0].restartDispatch.totalAttempts, MAX_TOTAL_RECOVERY_ATTEMPTS + 1);
 });
 
-test('a real hub: nine release restarts keep the work going, crashes end it, the next message clears "stopped"', async (t) => {
+test('a real hub: nine release restarts and repeated crashes all keep the work going without stopping', async (t) => {
   const stateDir = makeTempDir('th-planned-state-'); const workDir = makeTempDir('th-planned-work-');
   const realNow = Date.now; let hub = null;
   t.after(async () => { Date.now = realNow; try { await hub?.close(); } catch {} fs.rmSync(stateDir, { recursive: true, force: true }); fs.rmSync(workDir, { recursive: true, force: true }); });
   const start = async (turns) => {
     hub = createHarnessServer({ stateDir, port: 0, execMode: 'live-cli', enableFleetHub: false, readResources: healthyResources, localLlmUrl: 'http://127.0.0.1:1',
+      restartBaseBackoffMs: 25, restartMaxBackoffMs: 60,
       detectCliOnPath: (bin) => ({ installed: bin === 'claude' }), spawnImpl: makeFakeClaudeSpawn(turns, { finish: false, emitOutput: true, sessionId: 'sess-planned' }) });
     return (await hub.listen()).url;
   };
@@ -183,14 +187,11 @@ test('a real hub: nine release restarts keep the work going, crashes end it, the
   }
   for (let i = 1; i <= MAX_TOTAL_RECOVERY_ATTEMPTS + 1; i += 1) {
     lead = await stop(url, id, { crashed: true });
+    assert.equal(lead.queue.length, 1, `crash ${i} keeps the work going`);
+    assert.equal(lead.stoppedByRestart, undefined);
     turns = []; url = await start(turns);
-    if (!lead.queue.length) break;
     await until(() => turns.length === 1, { label: `run after crash ${i}` });
   }
-  assert.equal(lead.queue.length, 0, 'crashes still end it');
   const shown = async () => (await apiJson(url, '/api/state')).data.leads.find((l) => l.id === id);
-  assert.match((await shown()).stoppedByRestart.note, /Automatic retry has ended/);
-  await apiJson(url, `/api/leads/${id}/message`, { text: 'Go on', mode: 'ACT' });
-  await until(() => turns.length === 1, { label: 'run after the message' });
   assert.equal((await shown()).stoppedByRestart, undefined);
 });

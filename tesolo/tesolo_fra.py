@@ -464,8 +464,8 @@ def _direct_local_call(entry, op, fields):
         raw_p = fields.get("path", "")
         guard_instruction_write(raw_p)
         target = resolve_path(raw_p)
-        guard_instruction_write(target.name)
-        guard_instruction_write(target.resolve().name)
+        guard_instruction_write(target)
+        guard_instruction_write(target.resolve())
         target.parent.mkdir(parents=True, exist_ok=True)
         data = fields["content"].encode("utf-8")
         if len(data) > _DIRECT_READ_LIMIT:

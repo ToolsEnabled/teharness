@@ -97,10 +97,90 @@ class Refused(ValueError):
 
 
 PROTECTED_INSTRUCTIONS = frozenset({"agents.md", "global.md"})
+_SEALED_RELEASE_MARKERS = ("RELEASE-MANIFEST.sha256", "RELEASE-RECEIPT.json")
 
 
-def guard_instruction_write(path):
-    """Refuse any write target whose basename is an owner-managed instruction file."""
+def _is_sealed_release_dir(directory: Path) -> bool:
+    try:
+        return all((directory / marker).exists() for marker in _SEALED_RELEASE_MARKERS)
+    except OSError:
+        return False
+
+
+def _resolve_with_real_ancestors(target: Path) -> Path:
+    try:
+        return target.resolve(strict=False)
+    except OSError:
+        return target
+
+
+def find_sealed_release_root(path, *, base_dir=None) -> Path | None:
+    """Return the enclosing sealed release directory if target lies inside or swaps a sealed release."""
+    if isinstance(path, Path):
+        raw = str(path)
+    elif isinstance(path, str):
+        raw = path
+    else:
+        return None
+    cleaned = raw.strip().rstrip("/\\")
+    if not cleaned:
+        return None
+    candidate = Path(cleaned).expanduser()
+    if not candidate.is_absolute():
+        if base_dir is None:
+            return None
+        candidate = Path(base_dir) / candidate
+    candidates = [candidate]
+    resolved = _resolve_with_real_ancestors(candidate)
+    if resolved != candidate:
+        candidates.append(resolved)
+    env_root = (os.environ.get("TEHARNESS_SEALED_RELEASE_ROOT") or "").strip()
+    explicit_roots: list[Path] = []
+    if env_root:
+        explicit_roots.append(_resolve_with_real_ancestors(Path(env_root).expanduser()))
+    for item in candidates:
+        for root in explicit_roots:
+            try:
+                item.relative_to(root)
+                return root
+            except ValueError:
+                pass
+        # Check sibling 'current' symlink pointing into a sealed release tree (e.g. mv/ln swap)
+        if item.name == "current":
+            try:
+                if item.is_symlink():
+                    sym_target = _resolve_with_real_ancestors(item)
+                    if _is_sealed_release_dir(sym_target):
+                        return sym_target
+            except OSError:
+                pass
+        cur = item
+        try:
+            if not cur.exists() or not cur.is_dir():
+                cur = cur.parent
+        except OSError:
+            cur = cur.parent
+        for _ in range(64):
+            if _is_sealed_release_dir(cur):
+                return cur
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    return None
+
+
+def guard_sealed_release_write(path, *, base_dir=None):
+    """Refuse any mutation targeting a sealed immutable release tree."""
+    sealed = find_sealed_release_root(path, base_dir=base_dir)
+    if sealed is not None:
+        raise Refused(
+            f"Permission denied: cannot modify files inside a sealed release tree ({sealed}). "
+            "Make changes in a git repository and deploy through the release gate."
+        )
+
+
+def guard_instruction_write(path, *, base_dir=None):
+    """Refuse writes to owner-managed instruction files or sealed immutable release trees."""
     if isinstance(path, Path):
         path = str(path)
     if not isinstance(path, str):
@@ -112,6 +192,7 @@ def guard_instruction_write(path):
     if name in PROTECTED_INSTRUCTIONS:
         raise Refused(
             f"{name} is owner-managed. Agents may read it but not write, patch, copy over or move onto it.")
+    guard_sealed_release_write(cleaned, base_dir=base_dir)
 
 
 def _check(name, args, index=INDEX):
@@ -317,7 +398,7 @@ class CoreTools:
                 and expected in self._lineage.get(path,()))
 
     def _patch_file(self, path, oldText, newText, expectedSha256=None):
-        guard_instruction_write(path)
+        guard_instruction_write(path, base_dir=self.root)
         try:
             current = self._read_file(path)
         except FileNotFoundError:
@@ -357,7 +438,7 @@ class CoreTools:
     def _write_file(self, path, content, expectedSha256=None):
         parts = _parts(path)
         self._allowed(parts)
-        guard_instruction_write(parts[-1])
+        guard_instruction_write(self.root.joinpath(*parts))
         data = content.encode()
         if len(data) > MIB:
             raise Refused("The UTF-8 content exceeds 1 MiB.")

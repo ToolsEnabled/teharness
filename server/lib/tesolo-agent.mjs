@@ -36,6 +36,7 @@ import {
 
 export { CANONICAL_OPENING_BASE, CANONICAL_OPENING_PROMPT };
 import { buildBwrapCliLaunchSpec } from './portal-fence.mjs';
+import { checkCommandGuard, checkFileMutationGuard } from './runtime-self-guard.mjs';
 import { createResponseAccumulator, DEFAULT_SEGMENT_DELIMITER } from './response-segments.mjs';
 import {
   assertPathInsideWorkspace,
@@ -1339,6 +1340,10 @@ function toolWriteFile(args, ctx) {
     return { ok: false, output: 'write_file error: "content" must be a string' };
   }
   const target = resolveToolPath(rawPath, ctx);
+  const guard = checkFileMutationGuard(target, { toolName: 'write_file', runtimeRoot: ctx.runtimeRoot, extraSealedRoots: ctx.extraSealedRoots });
+  if (guard.blocked) {
+    return { ok: false, output: guard.reason };
+  }
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, args.content, 'utf8');
   const bytes = Buffer.byteLength(args.content, 'utf8');
@@ -1373,6 +1378,10 @@ function toolEditFile(args, ctx) {
   }
 
   const filePath = resolveToolPath(rawPath, ctx);
+  const guard = checkFileMutationGuard(filePath, { toolName: 'edit_file', runtimeRoot: ctx.runtimeRoot, extraSealedRoots: ctx.extraSealedRoots });
+  if (guard.blocked) {
+    return { ok: false, output: guard.reason };
+  }
   let original;
   try {
     original = fs.readFileSync(filePath, 'utf8');
@@ -1427,6 +1436,17 @@ async function toolRunCommand(args, ctx) {
   const cmdCwd = args?.cwd
     ? resolveToolPath(args.cwd, ctx)
     : (ctx.portalFence?.allowedRoot ? assertPathInsideWorkspace(ctx.cwd, ctx.portalFence.allowedRoot).realPath : ctx.cwd);
+
+  const cmdGuard = checkCommandGuard(command, {
+    cwd: cmdCwd,
+    runtimeRoot: ctx.runtimeRoot,
+    extraSealedRoots: ctx.extraSealedRoots,
+    hubPid: ctx.hubPid,
+    serviceUnit: ctx.serviceUnit,
+  });
+  if (cmdGuard.blocked) {
+    return { ok: false, output: cmdGuard.reason };
+  }
 
   if (ctx.signal?.aborted) {
     return { ok: false, output: 'run_command aborted' };
@@ -2922,6 +2942,10 @@ export async function runTesoloTurn({
   messageDue = null,
   midTurnTimes = null,
   keepPromptReading = false,
+  runtimeRoot = undefined,
+  extraSealedRoots = undefined,
+  hubPid = undefined,
+  serviceUnit = undefined,
 } = {}) {
   const proto = String(protocol || 'openai').trim().toLowerCase() === 'anthropic' ? 'anthropic' : 'openai';
   const url = resolveAgentApiUrl(baseUrl, proto);
@@ -3179,6 +3203,10 @@ export async function runTesoloTurn({
     onActivity,
     spawnImpl: spawnImpl || spawn,
     preferPureNodeGrep,
+    runtimeRoot,
+    extraSealedRoots,
+    hubPid,
+    serviceUnit,
   };
 
   async function executeSingleTool(toolName, parsedArgs, call = null) {
@@ -3303,6 +3331,10 @@ export async function runTesoloTurn({
           systemPrompt: childSystemPrompt,
           historyMessages: [],
           cwd: childCwd,
+          runtimeRoot,
+          extraSealedRoots,
+          hubPid,
+          serviceUnit,
           portalFence,
           openShell: normalizedOpenShell,
           mode: childMode,
@@ -4592,6 +4624,10 @@ export async function executeTesoloWorkspaceTool(rawToolName, rawArgs = {}, opti
   const toolCtx = {
     cwd: resolvedCwd,
     portalFence: options.portalFence || null,
+    runtimeRoot: options.runtimeRoot,
+    extraSealedRoots: options.extraSealedRoots,
+    hubPid: options.hubPid,
+    serviceUnit: options.serviceUnit,
     openShell: normalizedOpenShell,
     isAct,
     childEnv,

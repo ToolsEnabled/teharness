@@ -83,19 +83,20 @@ function fakeClaude(turns, { finish = false } = {}) {
   };
 }
 
-async function open(t, dir, { turns = [], finish = false, execMode = 'live-cli' } = {}) {
+async function open(t, dir, { turns = [], finish = false, execMode = 'live-cli', ...extra } = {}) {
   const hub = createHarnessServer({
     stateDir: dir, port: 0, execMode,
     readResources: healthyResources,
     localLlmUrl: 'http://127.0.0.1:1',
     detectCliOnPath: () => ({ installed: true }),
     spawnImpl: fakeClaude(turns, { finish }),
+    ...extra,
   });
   let closed = false;
-  const close = async () => {
+  const close = async (opts) => {
     if (closed) return;
     closed = true;
-    await hub.close();
+    await hub.close(opts);
   };
   cleanups.get(dir).push(close);
   const { url } = await hub.listen();
@@ -159,35 +160,31 @@ test('one graceful restart retains partial text and the session, then drains the
   assert.equal(events(dir).filter((entry) => entry.type === 'turn_lost_on_restart' && entry.leadId === id).length, 1);
 });
 
-test('rapid consecutive interruptions resume through doctor/hub restarts up to the crash-loop limit, then stop cleanly', async (t) => {
+test('rapid consecutive unplanned crashes resume with bounded backoff and never permanently stop', async (t) => {
   const dir = temp(t);
-  const firstHub = await open(t, dir);
+  const opts = { restartBaseBackoffMs: 25, restartMaxBackoffMs: 60 };
+  const firstHub = await open(t, dir, opts);
   const id = await newLead(firstHub.url);
   await request(firstHub.url, `/api/leads/${id}/message`, { text: first });
   await until(() => firstHub.turns.length);
-  await firstHub.close();
-  // Rapid restarts 1, 2, and 3 all automatically bring the lead back on; a 4th rapid crash trips the crash-loop breaker.
-  for (let round = 0; round < 3; round++) {
-    const hub = await open(t, dir);
+  await firstHub.close({ crashed: true });
+  // Rapid crashes 1..5 all automatically bring the lead back on (with bounded backoff past attempt 3).
+  for (let round = 0; round < 5; round++) {
+    const hub = await open(t, dir, opts);
     await until(() => hub.turns.length);
-    await hub.close();
+    await hub.close({ crashed: true });
   }
 
-  for (let i = 0; i < 2; i++) {
-    const later = await open(t, dir);
-    assert.equal(byId(await request(later.url, '/api/state'), id).status, 'ready');
-    assert.equal(later.turns.length, 0);
-    await later.close();
-  }
   const state = readState(dir);
   const lead = byId(state, id);
-  assert.equal(lead.messages.filter((m) => m.text?.includes('Automatic retry has ended')).length, 1);
-  assert.deepEqual(state.board.filter((entry) => entry.tag === 'RESTART').map((entry) => entry.text), [
-    'TEHarness restarted. Recovery fixture waits for a message.',
-    ...Array(3).fill('TEHarness restarted. Recovery fixture went on.'),
-  ]);
-  assert.deepEqual(events(dir).filter((entry) => entry.type === 'turn_lost_on_restart' && entry.leadId === id)
-    .map((entry) => [entry.attempt, entry.willResume]), [[0, true], [1, true], [2, true], [3, false]]);
+  assert.equal(lead.stoppedByRestart, undefined);
+  assert.equal(lead.queue.length, 1);
+  assert.ok(Number(lead.queue[0].notBeforeMs) > 0, 'bounded backoff is applied after rapid crash threshold');
+  assert.equal(lead.messages.filter((m) => m.text?.includes('Automatic retry has ended')).length, 0);
+  const lost = events(dir).filter((entry) => entry.type === 'turn_lost_on_restart' && entry.leadId === id);
+  assert.equal(lost.length, 6);
+  assert.ok(lost.every((entry) => entry.willResume === true), 'every restart resumes');
+  assert.ok(lost.slice(3).every((entry) => entry.backoffMs > 0), 'rapid crashes past threshold carry bounded backoff');
 });
 
 test('a healthy long-running lead resets its crash counter and always resumes across repeated hub or doctor restarts', async () => {
@@ -285,23 +282,24 @@ test('old state with only the native conversation can recover in the original sa
   assert.ok(restarted.turns[0].text.endsWith(first));
 });
 
-test('worker dispatch reuses the saved route, retains partial output, and stops after repeated rapid restarts', async (t) => {
+test('worker dispatch reuses the saved route, retains partial output, and continues with bounded backoff across repeated rapid crashes', async (t) => {
   const dir = temp(t);
-  const original = await open(t, dir);
+  const opts = { restartBaseBackoffMs: 25, restartMaxBackoffMs: 60 };
+  const original = await open(t, dir, opts);
   const id = await newLead(original.url);
   const { worker } = await request(original.url, `/api/leads/${id}/dispatch-worker`, {
     provider: 'claude', objective: first, mode: 'READ', folder: root,
   }, 201);
   await until(() => original.turns.length);
-  await original.close();
+  await original.close({ crashed: true });
 
   const lost = byId(readState(dir), id).workers.find((candidate) => candidate.id === worker.id);
   assert.equal(lost.status, 'interrupted');
   assert.equal(lost.output, 'partial text');
   assert.equal(lost.restartDispatch.pending, true);
   let lastResumedId = worker.id;
-  for (let round = 0; round < 3; round++) {
-    const restarted = await open(t, dir);
+  for (let round = 0; round < 4; round++) {
+    const restarted = await open(t, dir, opts);
     await until(() => restarted.turns.length);
     if (round === 0) {
       assert.match(restarted.turns[0].text, /Check the current state of the folder first/);
@@ -309,20 +307,16 @@ test('worker dispatch reuses the saved route, retains partial output, and stops 
       assert.equal(restarted.turns[0].read, true);
       assert.equal(restarted.turns[0].resumed, 'fake-retained-session');
     }
-    await restarted.close();
+    await restarted.close({ crashed: true });
     const retryRow = byId(readState(dir), id).workers.find((candidate) => candidate.resumedFromWorkerId === lastResumedId);
     assert.ok(retryRow);
     lastResumedId = retryRow.id;
   }
 
-  const later = await open(t, dir);
-  const lead = byId(await request(later.url, '/api/state'), id);
-  assert.equal(later.turns.length, 0);
-  const retry = lead.workers.find((candidate) => candidate.id === lastResumedId);
-  assert.equal(retry.status, 'interrupted');
-  assert.equal(retry.folder, root);
-  assert.deepEqual(events(dir).filter((entry) => entry.type === 'worker_lost_on_restart' && entry.leadId === id)
-    .map((entry) => [entry.attempt, entry.willResume]), [[0, true], [1, true], [2, true], [3, false]]);
+  const workerEvents = events(dir).filter((entry) => entry.type === 'worker_lost_on_restart' && entry.leadId === id);
+  assert.equal(workerEvents.length, 5);
+  assert.ok(workerEvents.every((entry) => entry.willResume === true));
+  assert.ok(workerEvents.slice(3).every((entry) => entry.backoffMs > 0));
 });
 
 test('an explicit operator stop is never replayed', async (t) => {

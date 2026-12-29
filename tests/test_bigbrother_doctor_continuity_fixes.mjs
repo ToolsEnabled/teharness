@@ -352,7 +352,7 @@ test('Fix 1A & 1D: live Connect lead turn verifies clean in Doctor (no connect_p
   }, { label: 'Connect lead harvested completion after 5 swaps' });
 });
 
-test('Fix 1D unit: non-detached local crash turns still respect MAX_RAPID_RECOVERY_ATTEMPTS & MAX_TOTAL_RECOVERY_ATTEMPTS', () => {
+test('Fix 1D unit: rapid local crash turns apply bounded backoff instead of stopping, while detached Connect turns reattach immediately without burning attempts', () => {
   const localState = {
     execMode: 'live-cli',
     resumeOnRestart: true,
@@ -377,8 +377,11 @@ test('Fix 1D unit: non-detached local crash turns still respect MAX_RAPID_RECOVE
     }],
   };
   reconcileRestart(localState, 'live-cli');
-  assert.equal(localState.leads[0].queue.length, 0);
-  assert.match(localState.leads[0].messages[0].text, /Automatic retry has ended/);
+  assert.equal(localState.leads[0].queue.length, 1);
+  assert.equal(localState.leads[0].stoppedByRestart, undefined);
+  assert.ok(Number(localState.leads[0].queue[0].notBeforeMs) > Date.now(), 'rapid crash uses bounded cooldown');
+  assert.doesNotMatch(localState.leads[0].messages[0].text, /Automatic retry has ended/);
+  assert.match(localState.leads[0].messages[0].text, /Queued to continue after a \d+s cooldown/);
 
   // Graceful detached Connect lead turn (even at totalAttempts >= MAX_TOTAL_RECOVERY_ATTEMPTS) MUST still queue reattach without burning attempts
   const connectState = {

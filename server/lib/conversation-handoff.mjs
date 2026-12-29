@@ -29,7 +29,7 @@ export const CONNECT_HANDOFF_OPTS = Object.freeze({
 });
 
 const LEADING_SWITCH_BANNER_RE = /^(?:>\s*Switched from \*\*[^\n]*\*\*[^\n]*\.?\s*\n*)+/i;
-const RESTART_BOILERPLATE_RE = /(?:\n+|\s+)?The hub restarted during this turn \(not completed\)\.(?:\s+(?:Queued to continue once\.|Superseded by newer steer\.|Automatic restart recovery is off\.|Recovery was interrupted repeatedly\. Automatic retry has ended\.|The old process could not be confirmed stopped\. Automatic recovery was skipped\.|No safely replayable request was retained\.|The outstanding approval expired\. This turn was not retried\.|The watchdog continuation had already been claimed\. It was not repeated after restart\.))?(?:\s*\(×\d+\))?/gi;
+const RESTART_BOILERPLATE_RE = /(?:\n+|\s+)?The hub restarted during this turn \(not completed\)\.(?:\s+(?:Queued to continue once\.|Queued to continue after a \d+s cooldown\.|Superseded by newer steer\.|Automatic restart recovery is off\.|Recovery was interrupted repeatedly\. Automatic retry has ended\.|The old process could not be confirmed stopped\. Automatic recovery was skipped\.|No safely replayable request was retained\.|The outstanding approval expired\. This turn was not retried\.|The watchdog continuation had already been claimed\. It was not repeated after restart\.))?(?:\s*\(×\d+\))?/gi;
 const PURE_NOISE_PATTERNS = [
   /^The saved conversation is unavailable on its original route\.\s*Automatic recovery stopped\.$/i,
   /^Waiting for an eligible subscription\.\s*This turn will resume automatically\.$/i,

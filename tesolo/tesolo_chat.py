@@ -1752,7 +1752,7 @@ class Turn:
                 if self.cancelled.is_set():return d
             # A tunnel can drop while serving the model list. Repeat only
             # connection setup and the read-only model check, never a POST.
-            for delay in (.25, .5, 1., 2., None):
+            for delay in (.25, .5, 1., 2., 4., None):
                 try:
                     self.check_gpu()
                     con.connect()

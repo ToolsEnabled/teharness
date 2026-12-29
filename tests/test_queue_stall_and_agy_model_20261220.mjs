@@ -173,10 +173,17 @@ test('orphaned lead: busy flag with no live run is detected; its turn is queued 
   assert.equal(lead.messages[1].streaming, false);
   assert.match(lead.messages[1].text, /Queued to continue once/);
 
-  const spent = { status: 'working', inflight: { id: 'q2', prompt: 'p', execMode: 'live-cli', totalAttempts: MAX_TOTAL_RECOVERY_ATTEMPTS }, messages: [], queue: [{ id: 'q_after', text: 'after' }] };
-  assert.equal(recoverOrphanedLeadTurn(spent, { execMode: 'live-cli', newId: () => 'y' }).requeued, false);
+  const spent = { status: 'working', inflight: { id: 'q2', prompt: 'p', execMode: 'live-cli', attempt: MAX_TOTAL_RECOVERY_ATTEMPTS, totalAttempts: MAX_TOTAL_RECOVERY_ATTEMPTS }, messages: [], queue: [{ id: 'q_after', text: 'after' }] };
+  const spentOut = recoverOrphanedLeadTurn(spent, { execMode: 'live-cli', newId: () => 'y' });
+  assert.equal(spentOut.requeued, true, 'orphaned turns continue with bounded backoff instead of permanently dropping');
+  assert.ok(spentOut.backoffMs > 0);
   assert.equal(spent.status, 'ready');
-  assert.deepEqual(spent.queue.map((q) => q.id), ['q_after'], 'queue behind it is freed even when the turn is not replayed');
+  assert.deepEqual(spent.queue.map((q) => q.id), ['q2', 'q_after']);
+
+  const disabled = { status: 'working', inflight: { id: 'q3', prompt: 'p', execMode: 'live-cli' }, messages: [], queue: [{ id: 'q_after', text: 'after' }] };
+  assert.equal(recoverOrphanedLeadTurn(disabled, { execMode: 'live-cli', resumeOnRestart: false, newId: () => 'z' }).requeued, false);
+  assert.equal(disabled.status, 'ready');
+  assert.deepEqual(disabled.queue.map((q) => q.id), ['q_after'], 'queue behind it is freed when resumeOnRestart is explicitly off');
 });
 
 test('orphan recovery never touches a lead whose turn is genuinely running past the grace period', async (t) => {

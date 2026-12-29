@@ -430,6 +430,7 @@ class _Job:
     min_turns: int = 0
     min_duration: float = 0
     wake_every: float = 0
+    transient_retries: int = 0
 
     def elapsed_at(self, now):
         return self.elapsed + (max(0., now-self.began) if self.state == "active" else 0.)
@@ -533,6 +534,8 @@ class _Job:
                 instructions += f"Remaining minimum effort includes this turn, {_duration_label(seconds)} and {turns} turns."
             else:
                 instructions += "When verified improvements are complete, end with <!-- HILLCLIMB_DONE --> on its own line."
+        if self.transient_retries and mode != "monitor":
+            instructions += " The previous turn was interrupted by a temporary connection or hub restart; continue from where you left off."
         return f"{turn}\n{instructions}\n\n{self.objective}"
 
 
@@ -592,7 +595,8 @@ class Cycles:
                         or (job.turns is not None and (type(job.turns) is not int or job.turns < 1))
                         or any(not math.isfinite(v) or v<0 for v in (job.interval,job.delay,job.duration,job.elapsed,
                                                                  job.min_duration,job.wake_every))
-                        or type(job.min_turns) is not int or job.min_turns < 0):
+                        or type(job.min_turns) is not int or job.min_turns < 0
+                        or type(job.transient_retries) is not int or job.transient_retries < 0):
                     raise ValueError("Invalid saved continuation state.")
                 if job.state == "active":
                     job.suspend("paused", data["stamp"], "Chat reopened. Use resume to continue.")
@@ -935,7 +939,7 @@ class Cycles:
                     if job.deadline and job.deadline<=now:
                         job.deadline = now+job.duration
                 job.began = job.due = now
-                job.state,job.note,job.reminders = "active","",0
+                job.state,job.note,job.reminders,job.transient_retries = "active","",0,0
             job.adjust(mode,options,now)
             self._cancel(mode)
             if mode=="loop":
@@ -1005,7 +1009,7 @@ class Cycles:
         self._turn = turn
         return turn
 
-    def finish(self, turn_id, kind, answer="", *, reusable=False):
+    def finish(self, turn_id, kind, answer="", *, reusable=False, transient=False):
         """Complete an owned turn exactly once. Ignore stale completion events."""
         if not self.owns(turn_id):
             return ""
@@ -1015,6 +1019,7 @@ class Cycles:
         job = self._jobs[mode]
         if mode == "monitor":
             job.interrupted = ""
+            job.transient_retries = 0
             if kind == "done":
                 job.reminders = 0
                 job.due = now
@@ -1031,6 +1036,14 @@ class Cycles:
             if not self._save():
                 return self._fault
             return job.note
+        if kind == "restarted" or (kind == "error" and transient and (not job.interrupted or reusable)):
+            job.transient_retries += 1
+            backoff = min(300.0, float(15 * (2 ** min(job.transient_retries - 1, 5))))
+            job.due = now + backoff
+            job.note = f"Hub/connection interrupted; auto-retrying in {int(backoff)}s (#{job.transient_retries})."
+            if not self._save():
+                return self._fault
+            return job.note
         if kind!="done" or not (answer or "").strip():
             reason = {"length":"Reply limit reached.","cancelled":"Turn stopped.",
                       "error":"The model could not finish this turn."}.get(kind,"No complete reply.")
@@ -1041,6 +1054,7 @@ class Cycles:
             return self._fault or f"{reason} Continuations paused. {action}"
         acted = bool(job.interrupted)
         job.interrupted = ""
+        job.transient_retries = 0
         tag, value, _ = _outcome(mode,answer)
         notice = ""
         if tag=="cancelled":

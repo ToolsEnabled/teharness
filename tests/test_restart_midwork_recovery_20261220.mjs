@@ -304,7 +304,7 @@ test('resuming an already-accepted native CLI session after restart strips stale
   hub = null;
 });
 
-test('totalAttempts persists across consecutive restarts and stops automatic retry at MAX_TOTAL_RECOVERY_ATTEMPTS', async (t) => {
+test('totalAttempts persists across consecutive crashes and continues with bounded backoff past MAX_TOTAL_RECOVERY_ATTEMPTS', async (t) => {
   const stateDir = makeTempDir('th-total-attempts-state-');
   const workDir = makeTempDir('th-total-attempts-work-');
   t.after(() => {
@@ -323,6 +323,8 @@ test('totalAttempts persists across consecutive restarts and stops automatic ret
       enableFleetHub: false,
       readResources: healthyResources,
       localLlmUrl: 'http://127.0.0.1:1',
+      restartBaseBackoffMs: 20,
+      restartMaxBackoffMs: 60,
       detectCliOnPath: (bin) => ({ installed: bin === 'claude' }),
       spawnImpl: makeFakeClaudeSpawn(turns, { finish: false, emitOutput: true, sessionId: 'sess-loop-bound' }),
     });
@@ -338,51 +340,34 @@ test('totalAttempts persists across consecutive restarts and stops automatic ret
     workspace: workDir,
   }, 201);
   const leadId = created.lead.id;
-  await apiJson(url0, `/api/leads/${leadId}/message`, { text: 'Bounded recovery task', mode: 'ACT' });
+  await apiJson(url0, `/api/leads/${leadId}/message`, { text: 'Durable recovery task', mode: 'ACT' });
   await until(() => turns0.length === 1, { label: 'initial turn launched' });
-  await hub.close();
+  await hub.close({ crashed: true });
   hub = null;
 
-  // Verify consecutive restarts increment totalAttempts monotonically (1..MAX_TOTAL_RECOVERY_ATTEMPTS)
-  // even when each run was healthy (>30s) so rapid effectiveAttempt resets to 0 on each restart.
+  // Verify consecutive unplanned crashes increment totalAttempts monotonically and NEVER permanently stop.
   const observedTotals = [];
-  for (let i = 1; i <= MAX_TOTAL_RECOVERY_ATTEMPTS; i += 1) {
+  for (let i = 1; i <= MAX_TOTAL_RECOVERY_ATTEMPTS + 1; i += 1) {
     const disk = readHarnessState(stateDir);
     const l = disk.leads.find((row) => row.id === leadId);
     observedTotals.push(l.queue?.[0]?.totalAttempts ?? null);
-    assert.equal(l.queue.length, 1, `restart #${i} should still queue until cap (${MAX_TOTAL_RECOVERY_ATTEMPTS})`);
-    assert.equal(l.queue[0].totalAttempts, i, `expected totalAttempts=${i} after restart #${i}`);
+    assert.equal(l.queue.length, 1, `crash #${i} must keep the turn queued`);
+    assert.equal(l.queue[0].totalAttempts, i, `expected totalAttempts=${i} after crash #${i}`);
+    assert.equal(l.stoppedByRestart, undefined);
 
-    // Simulate a healthy long-running turn (>30s) that was in flight when the hub crashed/restarted:
-    // stage via live hub, wait for launch, then persist an aged inflight snapshot to test the healthy-run path.
     const turns = [];
     await startHub(turns);
     await until(() => turns.length === 1, { label: `recovery launch #${i}` });
-    await hub.close();
+    await hub.close({ crashed: true });
     hub = null;
-
-    // Reset only the rapid counter (`attempt: 0`) on the queued item AFTER verifying `totalAttempts` survived
-    // stageLeadTurn -> reconcileRestart (simulating >30s healthy execution where effectiveAttempt resets to 0
-    // while totalAttempts continues incrementing up to MAX_TOTAL_RECOVERY_ATTEMPTS).
-    if (i < MAX_TOTAL_RECOVERY_ATTEMPTS) {
-      const afterDisk = readHarnessState(stateDir);
-      const al = afterDisk.leads.find((row) => row.id === leadId);
-      assert.equal(al.queue.length, 1, `expected queued item after restart #${i + 1}`);
-      assert.equal(al.queue[0].totalAttempts, i + 1, `stageLeadTurn must preserve totalAttempts across restart #${i + 1}`);
-      al.queue[0].attempt = 1;
-      fs.writeFileSync(path.join(stateDir, 'harness-state.json'), JSON.stringify(afterDisk, null, 2));
-    }
   }
 
-  assert.deepEqual(observedTotals, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(observedTotals, [1, 2, 3, 4, 5, 6, 7]);
   const finalDisk = readHarnessState(stateDir);
   const finalLead = finalDisk.leads.find((row) => row.id === leadId);
-  assert.equal(finalLead.queue.length, 0, 'after MAX_TOTAL_RECOVERY_ATTEMPTS the turn must stop auto-retrying');
-  assert.match(
-    finalLead.messages.at(-1)?.text || '',
-    /Automatic retry has ended/,
-    `expected terminal cap message, got: ${finalLead.messages.at(-1)?.text}`,
-  );
+  assert.equal(finalLead.queue.length, 1, 'turn must remain queued past MAX_TOTAL_RECOVERY_ATTEMPTS');
+  assert.equal(finalLead.stoppedByRestart, undefined);
+  assert.doesNotMatch(finalLead.messages.at(-1)?.text || '', /Automatic retry has ended/);
 });
 
 test('gracefully detached Connect lead reattaches immediately across hub restart even when Connect peer CPU exceeds maxCpuPercent', async (t) => {
