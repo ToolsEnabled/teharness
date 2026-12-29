@@ -153,6 +153,31 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
   const captchaChallenge = interactiveChallenge ||
     /\b(?:verify you are human|complete (?:the |this )?captcha)\b/i.test(text);
   const challengeSignal = Boolean(managedChallenge || captchaChallenge || otpChallenge);
+  // OAuth consent: the browser is already signed in to this origin (the
+  // caller filled the IdP sign-in form first), the URL is still an
+  // authorization request, and the page shows exactly one primary consent
+  // button naming the expected account. Consent is clicked only here, in
+  // the authenticated session; credentials are never filled on an
+  // authorization request.
+  const safeDecode = s => { try { return decodeURIComponent(s); } catch { return s; } };
+  const queryKeys = new Set(location.search.replace(/^\?/, '').split('&').filter(Boolean)
+    .map(p => safeDecode((p.split('=')[0] || '').toLowerCase())));
+  const isOAuthRequest = (queryKeys.has('client_id') &&
+    (queryKeys.has('redirect_uri') || queryKeys.has('response_type') || queryKeys.has('scope'))) ||
+    /\/(?:o\/)?oauth2?\/(?:v[0-9.]+\/)?(?:authorize|auth)(?:\/|$)/i.test(location.pathname);
+  const consentButtons = [...document.querySelectorAll('button,a,[role="button"],input[type="submit"]')].filter(el => {
+    if (!visible(el) || el.disabled) return false;
+    const lbl = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
+    return /^(?:continue|allow|confirm|ok|accept)$/i.test(lbl);
+  });
+  const isConsentPage = onSite && isOAuthRequest && consentButtons.length === 1 && !passwords.length &&
+    !challengeSignal && (!expectedAccount || text.toLowerCase().includes(expectedAccount.toLowerCase()));
+  if (action === 'consent') {
+    if (!isConsentPage) return { state: 'unverified' };
+    consentButtons[0].click();
+    return { state: 'consented' };
+  }
+  if (isConsentPage) return { state: 'consent', canConsent: true };
   if (managedChallenge || (otpChallenge && !passwords.length))
     return { state: 'challenge' };
   if (passkeyPrompt && !passwords.length && !interactiveChallenge)
@@ -442,11 +467,11 @@ async function operation(op) {
     if (holder && op.token === holder.token) holder = null;
     return { state: 'released' };
   }
-  if (['username', 'password', 'submit', 'trigger_passkey'].includes(op.action)) {
+  if (['username', 'password', 'submit', 'trigger_passkey', 'consent'].includes(op.action)) {
     if (!holder || !op.token || op.token !== holder.token || Date.now() >= holder.until) return { state: 'busy' };
     holder.until = Date.now() + 45000;
   }
-  if (!['observe','enter','username','password','submit','trigger_passkey'].includes(op.action) ||
+  if (!['observe','enter','username','password','submit','trigger_passkey','consent'].includes(op.action) ||
       (op.account && !/^[\w.+@-]{1,120}$/.test(op.account)) ||
       (op.value && (typeof op.value !== 'string' || op.value.length > 2048))) return { state: 'unverified' };
   const { frameTree } = await send('Page.getFrameTree');

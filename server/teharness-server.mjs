@@ -4389,7 +4389,7 @@ function createOwnedServer(options, stateDir, owner) {
     const roster = workstationRoster(lead).filter((row) => row.workTarget && row.id !== here)
       .map(({ id, name, aliases, platform, folder, online, status, hub }) => ({ id, name, aliases, platform, folder, online, status, hub }));
     if (!roster.length) return null;
-    return { command: process.execPath, args: [WORKSTATIONS_MCP_BIN], env: { ...env, [REACH_ROSTER_ENV]: JSON.stringify(roster) } };
+    return { command: process.execPath, args: [WORKSTATIONS_MCP_BIN], env: { ...env, [REACH_ROSTER_ENV]: JSON.stringify(roster), TEHARNESS_MCP_CATALOG_DIR: path.join(stateDir, 'mcp-leads') } };
   }
 
   function workerReachMcpServer(lead, workerEntry, here, mode) {
@@ -4415,6 +4415,7 @@ function createOwnedServer(options, stateDir, owner) {
       TEHARNESS_LEAD_ID: lead.id,
       TEHARNESS_RUN_TOKEN: workerEntry.workerReachToken,
       [REACH_ROSTER_ENV]: JSON.stringify(roster),
+      TEHARNESS_MCP_CATALOG_DIR: path.join(stateDir, 'mcp-leads'),
     };
     return { command: process.execPath, args: [WORKSTATIONS_MCP_BIN], env };
   }
@@ -16836,6 +16837,7 @@ function createOwnedServer(options, stateDir, owner) {
       const previous = flow.browserReceipt;
       if (previous?.state === receipt.state && previous.reason === receipt.reason &&
           previous.account === receipt.account && previous.url === receipt.url &&
+          previous.code === receipt.code &&
           previous.passkey?.connected === receipt.passkey?.connected &&
           previous.passkey?.operationPending === receipt.passkey?.operationPending) return previous;
       flow.browserReceipt = receipt;
@@ -16856,7 +16858,7 @@ function createOwnedServer(options, stateDir, owner) {
     if (lead.signInWorkflow !== flow) return false;
     const local = msg.localSignIn ? { placement: 'local-only',
       elapsedSec: Number(Math.max(0.05, (Date.now() - Date.parse(msg.at)) / 1000 || 0.05).toFixed(2)) } : {};
-    if (receipt.state !== 'signed_in') {
+    if (receipt.state !== 'signed_in' && receipt.state !== 'oauth_code') {
       let flowChanged = false;
       if (receipt.reason === 'passkey_pending') {
         if (!flow.passkeyPendingAt) { flow.passkeyPendingAt = Date.now(); flowChanged = true; }

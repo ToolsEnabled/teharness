@@ -25,6 +25,17 @@ function sameSiteOrigin(a, b) {
   } catch { return false; }
 }
 
+// An authorization request (client_id plus a redirect/response/scope
+// parameter, or an /oauth2/auth-style path). The flow signs in to the IdP
+// origin first with the stored login, then completes consent inside the
+// authenticated session; credentials are never filled on the request itself.
+function isOAuthAuthorizationRequest(u) {
+  const keys = new Set();
+  for (const k of u.searchParams.keys()) keys.add(k.toLowerCase());
+  if (keys.has('client_id') && (keys.has('redirect_uri') || keys.has('response_type') || keys.has('scope') || keys.has('request_uri') || keys.has('request'))) return true;
+  return /\/(?:o\/)?oauth2?\/(?:v[0-9.]+\/)?(?:authorize|auth)(?:\/|$)/i.test(u.pathname);
+}
+
 function cardCall(dir, account, action, value, token, ssoOrigin = '') {
   return new Promise((resolve, reject) => {
     let line = '';
@@ -66,8 +77,9 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
     return state(cardId, 'unavailable');
   try {
     const expected = new URL(flow.url);
+    const isOAuth = isOAuthAuthorizationRequest(expected);
     if (expected.protocol !== 'https:' || expected.hostname !== flow.site || expected.port || expected.username || expected.password ||
-        expected.search || expected.hash) return state(cardId, 'unavailable');
+        (!isOAuth && expected.search) || expected.hash) return state(cardId, 'unavailable');
     const dir = path.join(await nativeRuntime(), 'teharness-computer', cardId);
     const req = JSON.parse(await fs.readFile(path.join(dir, 'request.json'), 'utf8'));
     const prepared = req.url === expected.href || (new URL(req.url).origin === expected.origin &&
@@ -91,6 +103,26 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
         await delay(180);
       } while (Date.now() < until);
       return result;
+    };
+    // Complete an OAuth consent page inside the authenticated session and
+    // return the authorization code from the redirect, or null. Consent is
+    // clicked only after the IdP sign-in above has succeeded in this
+    // session; the code is handed back to the initiating tool, never to a
+    // human card.
+    const tryConsent = async () => {
+      if (!isOAuth || result.state !== 'consent') return null;
+      if (!claim) {
+        const res = await call('claim');
+        if (res.state !== 'claimed' || !res.token) return null;
+        claim = res.token;
+      }
+      if ((await call('consent')).state !== 'consented') return null;
+      result = await observe(true);
+      try {
+        const code = new URL(result.url).searchParams.get('code');
+        if (code && result.url) return { state: 'oauth_code', cardId, account, code, url: result.url };
+      } catch {}
+      return null;
     };
     const passkeyAllowed = scope.passkeyAllowed !== false;
     const relayStatus = () => passkeyAllowed
@@ -151,6 +183,8 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
       sameSiteOrigin(new URL(r.url).origin, expected.origin) && (anywhere ? r.accountShown === true : r.accountInChrome === true)
       ? { state: 'signed_in', account, url: r.url } : r;
     let result = shownAccount(await observe(), false);
+    const earlyConsent = await tryConsent();
+    if (earlyConsent) return earlyConsent;
     if (result.state === 'signed_in') return project(result, 'session');
     if (result.state === 'passkey') {
       result = await maybeTriggerPasskey(result);
@@ -268,13 +302,21 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
       }
       result = await observe();
       let filledPassword = false;
+      // A fill can fail while the page is still rendering. Re-observe and
+      // retry the same field once before giving up; only a second failure
+      // ends the attempt. A human card is a last resort, never the first.
+      const fillWithRetry = async field => {
+        if (await fill(field)) return true;
+        result = await observe();
+        return hasFillableFields(result) && await fill(field);
+      };
       // One username step, then at most one password submission. Persist the
       // attempt before either action, including across server restarts.
       for (let step = 0; step < 2 && hasFillableFields(result); step++) {
         if (!result.password && step > 0) break;
-        if (result.username && result.usernameMatches !== true && !await fill('username')) break;
+        if (result.username && result.usernameMatches !== true && !await fillWithRetry('username')) break;
         if (result.password && !filledPassword) {
-          if (!await fill('password')) break;
+          if (!await fillWithRetry('password')) break;
           filledPassword = true;
         }
         if (result.state === 'challenge' || result.canSubmit === false) {
@@ -302,6 +344,8 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
           break;
         }
       }
+      const postFillConsent = await tryConsent();
+      if (postFillConsent) return postFillConsent;
       let usedPasskey = false;
       if (result.state === 'passkey') {
         usedPasskey = true;
