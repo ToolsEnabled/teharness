@@ -341,10 +341,12 @@ _PROTECTED_REDIR = re.compile(
 _PROTECTED_FILE_RE = re.compile(r"(?:^|[/\\'\"\s,])(?:agents|global)\.md(?:[/\\'\"\s,)]|$)", re.I)
 _INLINE_WRITE_RE = re.compile(
     r"(?:\bwrite_text\b|\bwrite_bytes\b|\bunlink\b|\brename\b|\breplace\b|\bremove\b|\btruncate\b|"
-    r"\bshutil\.(?:copy|move|rmtree)\b|\bos\.(?:open|remove|unlink|rename|replace|truncate)\b|"
+    r"\bshutil\.(?:copy|copy2|copyfile|move|rmtree)\b|"
+    r"\bos\.(?:open|remove|unlink|rename|replace|truncate|chmod|symlink|link)\b|"
+    r"\bPath\s*\([^)]*\)\.chmod\b|\bchmodSync\b|\bsymlinkSync\b|"
     r"\bopen\s*\([^)]*(?:['\"][a-z]*[wax+][a-z]*['\"]|mode\s*=\s*['\"][a-z]*[wax+][a-z]*['\"])|"
     r"\bfs\.(?:writeFile|writeFileSync|appendFile|appendFileSync|rm|rmSync|unlink|unlinkSync|"
-    r"rename|renameSync|copyFile|copyFileSync|truncate|truncateSync|open|openSync|createWriteStream)\b|"
+    r"rename|renameSync|copyFile|copyFileSync|truncate|truncateSync|chmod|chmodSync|symlink|symlinkSync|open|openSync|createWriteStream)\b|"
     r"\bFile\.(?:write|delete|unlink|rename|truncate)\b)",
     re.I,
 )
@@ -353,8 +355,163 @@ _GIT_MUTATE_SUBS = frozenset(("checkout", "restore", "reset", "rm", "mv", "apply
 
 
 _SYSTEMCTL_STOP_ACTIONS = frozenset({"stop", "kill", "disable", "mask", "halt", "poweroff"})
-_ANY_REDIR_TARGET_RE = re.compile(r"""(?:^|[^0-9])(?:>>?|>\||<>)\s*(?:'([^']+)'|"([^"]+)"|([^\s;&|)]+))""")
-_INLINE_PATH_RE = re.compile(r"""(?:'([^'\n]{2,512})'|"([^"\n]{2,512})")""")
+_INLINE_PATH_RE = re.compile(r"""(?:'([^'\n]{1,512})'|"([^"\n]{1,512})")""")
+
+
+def _split_shell_segments_quote_aware(script: str) -> list[str]:
+    """Split a shell script on unquoted ;, \n, &&, ||, |, & without splitting inside quotes."""
+    segments: list[str] = []
+    cur: list[str] = []
+    quote = None
+    escape = False
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if escape:
+            cur.append(ch)
+            escape = False
+            i += 1
+            continue
+        if ch == "\\" and quote != "'":
+            cur.append(ch)
+            escape = True
+            i += 1
+            continue
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in (";", "\n"):
+            seg = "".join(cur).strip()
+            if seg:
+                segments.append(seg)
+            cur = []
+            i += 1
+            continue
+        if ch in ("&", "|"):
+            prev = cur[-1] if cur else ""
+            nxt = script[i + 1] if i + 1 < n else ""
+            if ch == "&" and (prev == ">" or nxt == ">"):
+                cur.append(ch)
+                i += 1
+                continue
+            if ch == "|" and prev == ">":
+                cur.append(ch)
+                i += 1
+                continue
+            seg = "".join(cur).strip()
+            if seg:
+                segments.append(seg)
+            cur = []
+            i += 2 if nxt == ch else 1
+            continue
+        cur.append(ch)
+        i += 1
+    seg = "".join(cur).strip()
+    if seg:
+        segments.append(seg)
+    return segments
+
+
+def _extract_shell_redirection_targets(script: str) -> list[str]:
+    """Quote-aware shell output redirection target extractor (handles 1>f, 2>>f, &>f, >|f, <>f)."""
+    targets: list[str] = []
+    quote = None
+    escape = False
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if escape:
+            escape = False
+            i += 1
+            continue
+        if ch == "\\" and quote != "'":
+            escape = True
+            i += 1
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        is_redir = (
+            ch == ">"
+            or (ch == "<" and i + 1 < n and script[i + 1] == ">")
+            or (ch == "&" and i + 1 < n and script[i + 1] == ">")
+        )
+        if not is_redir:
+            i += 1
+            continue
+        if ch == "<" and i + 1 < n and script[i + 1] == ">":
+            i += 2
+        elif ch == "&" and i + 1 < n and script[i + 1] == ">":
+            i += 2
+            if i < n and script[i] == ">":
+                i += 1
+        else:
+            i += 1
+            if i < n and script[i] in (">", "|"):
+                i += 1
+            elif i < n and script[i] == "&":
+                j = i + 1
+                while j < n and script[j].isspace():
+                    j += 1
+                k = j
+                while k < n and script[k] not in " \t\r\n;|&<>()":
+                    k += 1
+                dup = script[j:k]
+                if dup == "-" or dup.isdigit():
+                    i = k
+                    continue
+                i += 1
+        while i < n and script[i].isspace():
+            i += 1
+        tok: list[str] = []
+        tq = None
+        tesc = False
+        while i < n:
+            c = script[i]
+            if tesc:
+                tok.append(c)
+                tesc = False
+                i += 1
+                continue
+            if c == "\\" and tq != "'":
+                tesc = True
+                i += 1
+                continue
+            if tq:
+                if c == tq:
+                    tq = None
+                else:
+                    tok.append(c)
+                i += 1
+                continue
+            if c in ("'", '"'):
+                tq = c
+                i += 1
+                continue
+            if c in " \t\r\n;|&<>()":
+                break
+            tok.append(c)
+            i += 1
+        val = "".join(tok)
+        if val and val != "/dev/null":
+            targets.append(val)
+    return targets
 
 
 def detect_own_service_unit(*, pid=None, env=None, cgroup_text=None):
@@ -372,7 +529,7 @@ def detect_own_service_unit(*, pid=None, env=None, cgroup_text=None):
             raw = ""
     if not raw:
         return None
-    matches = re.findall(r"/([A-Za-z0-9@._-]+\.service)(?:/|$|\s)", raw)
+    matches = re.findall(r"/([A-Za-z0-9@._:-]+\.service)(?=/|$|\s)", raw)
     for unit in reversed(matches):
         if not re.match(r"^user@\d+\.service$", unit):
             return unit
@@ -414,10 +571,33 @@ def _check_tokens_hub_self_stop(rest, *, env=None, cgroup_text=None):
         hub_pid = str(env_map.get("TEHARNESS_HUB_PID") or "").strip()
         if hub_pid.isdigit():
             protected_pids.add(hub_pid)
-        for a in args:
-            cleaned = a.strip().strip("'\"")
-            if cleaned.isdigit() and cleaned in protected_pids:
-                raise Refused(f"Permission denied: an agent cannot signal its own host process (PID {cleaned}).")
+        signal_is_zero = False
+        after_dd = False
+        i = 0
+        while i < len(args):
+            a = args[i].strip().strip("'\"")
+            if not after_dd and a == "--":
+                after_dd = True
+                i += 1
+                continue
+            if not after_dd and (a in ("-0", "--signal=0") or (a in ("-s", "-n", "--signal") and i + 1 < len(args) and args[i + 1].strip() == "0")):
+                signal_is_zero = True
+                if a in ("-s", "-n", "--signal"):
+                    i += 1
+                i += 1
+                continue
+            target_pid = a[1:] if (a.startswith("-") and a[1:].isdigit()) else a
+            if target_pid.isdigit() and target_pid in protected_pids:
+                if not signal_is_zero:
+                    raise Refused(f"Permission denied: an agent cannot signal its own host process (PID {target_pid}).")
+                i += 1
+                continue
+            if not after_dd and a.startswith("-"):
+                if a in ("-s", "-n", "--signal"):
+                    i += 1
+                i += 1
+                continue
+            i += 1
         return
 
 
@@ -494,8 +674,13 @@ def _check_tokens_instruction_write(tokens, cwd=None):
         for idx, a in enumerate(args):
             if a in ("-e", "-E") and idx + 1 < len(args):
                 code = args[idx + 1]
-                if _PROTECTED_FILE_RE.search(code) and (_INLINE_WRITE_RE.search(code) or in_place):
-                    raise Refused("agents.md and global.md are owner-managed and cannot be modified by commands.")
+                if _INLINE_WRITE_RE.search(code) or in_place:
+                    if _PROTECTED_FILE_RE.search(code):
+                        raise Refused("agents.md and global.md are owner-managed and cannot be modified by commands.")
+                    for m in _INLINE_PATH_RE.finditer(code):
+                        raw_p = m.group(1) or m.group(2) or ""
+                        if raw_p and not raw_p.startswith("-"):
+                            _arg_targets_protected(raw_p, cwd)
         return
     if base in ("awk", "gawk"):
         if any(a == "inplace" or a.startswith("-i") for a in args):
@@ -530,7 +715,7 @@ def _check_tokens_instruction_write(tokens, cwd=None):
                         raise Refused("agents.md and global.md are owner-managed and cannot be modified by commands.")
                     for m in _INLINE_PATH_RE.finditer(code):
                         raw_p = m.group(1) or m.group(2) or ""
-                        if "/" in raw_p or "\\" in raw_p:
+                        if raw_p and not raw_p.startswith("-") and not re.fullmatch(r"[waxrbt+]+", raw_p):
                             _arg_targets_protected(raw_p, cwd)
                 break
 
@@ -550,14 +735,9 @@ def _check_instruction_write(argv, cwd=None):
                 script = rest[idx + 1]
                 break
         if script:
-            if _PROTECTED_REDIR.search(script):
-                raise Refused("agents.md and global.md are owner-managed and cannot be modified by shell redirection.")
-            for m in _ANY_REDIR_TARGET_RE.finditer(script):
-                redir_target = m.group(1) or m.group(2) or m.group(3) or ""
-                if redir_target:
-                    _arg_targets_protected(redir_target, cwd)
-            for seg in re.split(r"(?:&&|\|\||[;\n|&])+", script):
-                seg = seg.strip()
+            for redir_target in _extract_shell_redirection_targets(script):
+                _arg_targets_protected(redir_target, cwd)
+            for seg in _split_shell_segments_quote_aware(script):
                 if not seg:
                     continue
                 try:

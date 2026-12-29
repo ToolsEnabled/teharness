@@ -20,10 +20,15 @@ export const DEFAULT_RUNTIME_ROOT = path.resolve(THIS_DIR, '..', '..');
 
 const SEALED_MARKERS = ['RELEASE-MANIFEST.sha256', 'RELEASE-RECEIPT.json'];
 const SYSTEMCTL_STOP_ACTIONS = new Set(['stop', 'kill', 'disable', 'mask', 'halt', 'poweroff']);
-const MUTATING_SHELL_CMDS_RE = /(?:^|[;&|()]\s*)(?:(?:sudo|env|command|exec|nohup|timeout|nice|ionice|chrt)\s+(?:-[^\s]+\s+|[A-Za-z_][A-Za-z0-9_]*=[^\s]*\s+)*)*(chmod|chown|chgrp|chattr|rm|rmdir|mv|ln|install|tee|truncate|dd|patch|touch|mkdir)\b/i;
-const INPLACE_EDIT_RE = /\b(?:sed|perl|ruby)\b[^\n;&|]*(?:\s-[a-zA-Z]*i|\s--in-place\b)/i;
-const SCRIPT_WRITE_RE = /\b(?:python3?|node)\b[^\n;&|]*(?:writeFileSync|writeFile|open\s*\([^)]*['"][wa+]|\bchmodSync\b|\bchmod\s*\(|\bunlink\b|\brename\b|\bshutil\.(?:copy|move|rmtree)\b)/i;
-const REDIRECT_TARGET_RE = /(?:^|[^0-9])(?:>>?|>\|)\s*(?:'([^']+)'|"([^"]+)"|([^\s;&|)]+))/g;
+const SYSTEMCTL_VALUE_FLAGS = new Set([
+  '-s', '--signal', '-p', '--property', '-H', '--host', '-M', '--machine', '--kill-who',
+]);
+const MUTATING_BINS = new Set([
+  'chmod', 'chown', 'chgrp', 'chattr', 'rm', 'rmdir', 'unlink', 'mv', 'ln', 'install',
+  'tee', 'truncate', 'shred', 'dd', 'patch', 'touch', 'mkdir',
+]);
+const SHELL_BINS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh']);
+const SCRIPT_WRITE_RE = /(?:\bwriteFileSync\b|\bwriteFile\b|\bappendFileSync\b|\bappendFile\b|\brmSync\b|\bunlinkSync\b|\bcopyFileSync\b|\bcopyFile\b|\brenameSync\b|\btruncateSync\b|\bchmodSync\b|\bsymlinkSync\b|\bcreateWriteStream\b|\bwrite_text\b|\bwrite_bytes\b|\bshutil\.(?:copy|copy2|copyfile|move|rmtree)\b|\bos\.(?:open|remove|unlink|rename|replace|truncate|chmod|symlink|link)\b|\bchmod\s*\(|\bunlink\s*\(|\brename\s*\(|\bFile\.(?:write|delete|unlink|rename|truncate)\b|\bopen\s*\([^)]*(?:['"][a-z]*[wax+][a-z]*['"]|mode\s*=\s*['"][a-z]*[wax+][a-z]*['"]))/i;
 
 function safeRealpath(p) {
   try {
@@ -93,7 +98,6 @@ export function findSealedReleaseRoot(targetPath, {
   }
 
   let cur = resolved;
-  // Walk up from parent if target itself is a non-existent or regular file.
   try {
     if (!fs.existsSync(cur) || !fs.statSync(cur).isDirectory()) {
       cur = path.dirname(cur);
@@ -140,76 +144,172 @@ export function checkFileMutationGuard(targetPath, {
   runtimeRoot = DEFAULT_RUNTIME_ROOT,
   extraSealedRoots = [],
 } = {}) {
-  const sealedRoot = findSealedReleaseRoot(targetPath, { runtimeRoot, extraSealedRoots });
-  if (!sealedRoot) return { blocked: false, reason: null, sealedRoot: null };
-  return {
-    blocked: true,
-    sealedRoot,
-    reason: `Permission denied: ${toolName} cannot modify files inside a sealed release tree (${sealedRoot}). Make changes in a git repository and deploy through the release gate.`,
-  };
-}
-
-function splitShellSegments(command) {
-  const queue = String(command || '').split(/(?:\r?\n|&&|\|\||[;|])+/).map((s) => s.trim()).filter(Boolean);
-  const out = [];
-  for (let depth = 0; queue.length && depth < 64; depth += 1) {
-    const seg = queue.shift();
-    out.push(seg);
-    const stripped = stripCommandWrappers(tokenizeSimple(seg));
-    if (stripped.length >= 3) {
-      const bin = path.basename(stripped[0]);
-      if (bin === 'sh' || bin === 'bash' || bin === 'dash' || bin === 'zsh') {
-        for (let i = 1; i < stripped.length - 1; i += 1) {
-          if (/^-[a-zA-Z]*c$/.test(stripped[i])) {
-            const inner = String(stripped[i + 1] || '').split(/(?:\r?\n|&&|\|\||[;|])+/).map((s) => s.trim()).filter(Boolean);
-            for (const sub of inner) queue.push(sub);
-            break;
-          }
-        }
-      }
-    }
+  const sealed = findSealedReleaseRoot(targetPath, { runtimeRoot, extraSealedRoots });
+  if (sealed) {
+    return {
+      blocked: true,
+      sealedRoot: sealed,
+      reason: `Permission denied: ${toolName} cannot modify files inside a sealed release tree (${sealed}). Make changes in a git repository and deploy through the release gate.`,
+    };
   }
-  return out;
+  return { blocked: false, sealedRoot: null, reason: null };
 }
 
+/** Quote-aware shell segment splitter: splits only on unquoted ;, \n, &&, ||, |, &. */
+function splitShellSegmentsRaw(command) {
+  const s = String(command || '');
+  const segments = [];
+  let cur = '';
+  let quote = null;
+  let escape = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (escape) {
+      cur += ch;
+      escape = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      cur += ch;
+      escape = true;
+      continue;
+    }
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === ';' || ch === '\n') {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    if (ch === '&' || ch === '|') {
+      // Preserve fd redirections like >&2, 2>&1, &>, >|
+      const prev = cur.length > 0 ? cur[cur.length - 1] : '';
+      const next = i + 1 < s.length ? s[i + 1] : '';
+      if (ch === '&' && (prev === '>' || next === '>')) {
+        cur += ch;
+        continue;
+      }
+      if (ch === '|' && prev === '>') {
+        cur += ch;
+        continue;
+      }
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      if (next === ch) i += 1;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+
+/** Quote-aware simple tokenizer for a single shell segment. */
 function tokenizeSimple(segment) {
   const tokens = [];
-  const re = /'([^']*)'|"((?:\\.|[^"\\])*)"|([^\s]+)/g;
-  let m;
-  while ((m = re.exec(segment)) !== null) {
-    const val = m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2].replace(/\\(.)/g, '$1') : m[3]);
-    if (val) tokens.push(val);
+  let cur = '';
+  let inToken = false;
+  let quote = null;
+  let escape = false;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (escape) {
+      cur += ch;
+      inToken = true;
+      escape = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escape = true;
+      inToken = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(cur);
+        cur = '';
+        inToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    inToken = true;
   }
+  if (inToken) tokens.push(cur);
   return tokens;
 }
 
+/** Strip leading env-var assignments and wrappers (env, sudo, timeout, nice, ionice, chrt, command, exec, nohup). */
 function stripCommandWrappers(tokens) {
   let i = 0;
   while (i < tokens.length) {
     const t = tokens[i];
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) { i += 1; continue; }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
+      i += 1;
+      continue;
+    }
     const base = path.basename(t);
     if (base === 'env') {
       i += 1;
       while (i < tokens.length) {
         const arg = tokens[i];
-        if (arg === '-u' || arg === '--unset' || arg === '-C' || arg === '--chdir') { i += 2; continue; }
-        if (arg.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) { i += 1; continue; }
+        if (arg === '-u' || arg === '--unset' || arg === '-C' || arg === '--chdir' || arg === '-S' || arg === '--split-string') {
+          i += 2;
+        } else if (arg.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) {
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      continue;
+    }
+    if (base === 'sudo' || base === 'timeout' || base === 'nice' || base === 'ionice' || base === 'chrt') {
+      i += 1;
+      let tookDuration = base !== 'timeout';
+      while (i < tokens.length) {
+        const arg = tokens[i];
+        if (arg === '--') { i += 1; break; }
+        if (arg.startsWith('-')) {
+          if (['-u', '-g', '-C', '-k', '-s', '-n', '-c', '-p'].includes(arg)) i += 2;
+          else i += 1;
+          continue;
+        }
+        if (!tookDuration && /^\d+(?:\.\d+)?[smhd]?$/.test(arg)) {
+          tookDuration = true;
+          i += 1;
+          continue;
+        }
         break;
       }
       continue;
     }
-    if (base === 'sudo' || base === 'command' || base === 'exec' || base === 'nohup') {
+    if (base === 'command' || base === 'exec' || base === 'nohup' || base === 'stdbuf') {
       i += 1;
       while (i < tokens.length && tokens[i].startsWith('-')) {
-        const arg = tokens[i];
-        i += (arg === '-u' || arg === '-g' || arg === '-C') ? 2 : 1;
+        if (base === 'stdbuf' && ['-i', '-o', '-e'].includes(tokens[i])) i += 2;
+        else i += 1;
       }
-      continue;
-    }
-    if (base === 'timeout' || base === 'nice' || base === 'ionice') {
-      i += 1;
-      while (i < tokens.length && (tokens[i].startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/.test(tokens[i]))) i += 1;
       continue;
     }
     break;
@@ -217,54 +317,177 @@ function stripCommandWrappers(tokens) {
   return tokens.slice(i);
 }
 
-function extractPathCandidates(text, cwd) {
+/** Expand segments and recursively unwrap nested sh/bash -c/-lc scripts (quote-aware). */
+function expandShellSegments(command, depth = 0) {
+  if (depth > 4) return [];
+  const rawSegments = splitShellSegmentsRaw(command);
   const out = [];
-  const tokens = tokenizeSimple(text);
-  for (const raw of tokens) {
-    const cleaned = raw.replace(/^[([{<]+|[)\]}>,;]+$/g, '');
-    if (!cleaned || cleaned.startsWith('-')) continue;
-    // Strip key=value prefixes like of=/path or --file=/path
-    const eqIdx = cleaned.indexOf('=');
-    const val = (eqIdx > 0 && !cleaned.startsWith('/')) ? cleaned.slice(eqIdx + 1) : cleaned;
-    if (!val) continue;
-    if (val.startsWith('/') || val.startsWith('./') || val.startsWith('../') || val.includes('/')) {
-      const candidate = path.isAbsolute(val) ? val : path.resolve(cwd, val);
-      out.push({ raw: val, abs: candidate });
+  for (const seg of rawSegments) {
+    out.push(seg);
+    const tokens = stripCommandWrappers(tokenizeSimple(seg));
+    if (!tokens.length) continue;
+    const bin = path.basename(tokens[0]).toLowerCase();
+    if (SHELL_BINS.has(bin)) {
+      for (let i = 1; i < tokens.length; i += 1) {
+        const arg = tokens[i];
+        if (arg === '--') break;
+        if (/^-[A-Za-z]*c[A-Za-z]*$/.test(arg) && i + 1 < tokens.length) {
+          out.push(...expandShellSegments(tokens[i + 1], depth + 1));
+          break;
+        }
+      }
     }
   }
   return out;
 }
 
-function collectReleaseSymlinkTargets(runtimeRoot, extraSealedRoots) {
-  const roots = new Set();
+/** Quote-aware extraction of shell output redirection targets (supports 1>file, 2>>file, &>file, >|file, <>file). */
+function extractRedirectionTargets(segment) {
+  const s = String(segment || '');
+  const targets = [];
+  let quote = null;
+  let escape = false;
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (escape) {
+      escape = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escape = true;
+      i += 1;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    const isRedir =
+      ch === '>'
+      || (ch === '<' && s[i + 1] === '>')
+      || (ch === '&' && s[i + 1] === '>');
+    if (!isRedir) {
+      i += 1;
+      continue;
+    }
+    // Advance past operator (>, >>, >|, <>, &>, &>>)
+    if (ch === '<' && s[i + 1] === '>') {
+      i += 2;
+    } else if (ch === '&' && s[i + 1] === '>') {
+      i += 2;
+      if (s[i] === '>') i += 1;
+    } else {
+      i += 1;
+      if (s[i] === '>' || s[i] === '|') {
+        i += 1;
+      } else if (s[i] === '&') {
+        // FD duplication (>&2, >&-) unless target isn't digits/-
+        let j = i + 1;
+        while (j < s.length && /\s/.test(s[j])) j += 1;
+        let k = j;
+        while (k < s.length && !/[\s;&|<>()]/.test(s[k])) k += 1;
+        const dup = s.slice(j, k);
+        if (/^(?:\d+|-)$/.test(dup)) {
+          i = k;
+          continue;
+        }
+        i += 1;
+      }
+    }
+    while (i < s.length && /\s/.test(s[i])) i += 1;
+    let tok = '';
+    let tQuote = null;
+    let tEsc = false;
+    while (i < s.length) {
+      const c = s[i];
+      if (tEsc) { tok += c; tEsc = false; i += 1; continue; }
+      if (c === '\\' && tQuote !== "'") { tEsc = true; i += 1; continue; }
+      if (tQuote) {
+        if (c === tQuote) tQuote = null;
+        else tok += c;
+        i += 1;
+        continue;
+      }
+      if (c === "'" || c === '"') { tQuote = c; i += 1; continue; }
+      if (/[\s;&|<>()]/.test(c)) break;
+      tok += c;
+      i += 1;
+    }
+    if (tok && tok !== '/dev/null') targets.push(tok);
+  }
+  return targets;
+}
+
+function collectReleaseSymlinkTargets(runtimeRoot, extraSealedRoots = []) {
   const candidates = [];
-  if (runtimeRoot) candidates.push(runtimeRoot);
-  const envRoot = String(process.env.TEHARNESS_SEALED_RELEASE_ROOT || '').trim();
-  if (envRoot) candidates.push(envRoot);
-  for (const r of extraSealedRoots || []) if (r) candidates.push(r);
-  for (const c of candidates) {
-    const resolved = resolveWithRealAncestors(c);
-    if (!isSealedReleaseDir(resolved)) continue;
-    roots.add(resolved);
-    // Also detect sibling current symlink (e.g. <base>/releases/<id> -> <base>/current).
-    const parent = path.dirname(resolved);
-    if (path.basename(parent) === 'releases') {
-      const currentLink = path.join(path.dirname(parent), 'current');
-      roots.add(currentLink);
+  const roots = [runtimeRoot, ...(extraSealedRoots || [])].filter((r) => typeof r === 'string' && r.trim());
+  for (const r of roots) {
+    const rr = resolveWithRealAncestors(r);
+    if (!isSealedReleaseDir(rr)) continue;
+    const parent = path.dirname(rr);
+    const grand = path.dirname(parent);
+    for (const dir of [parent, grand]) {
+      const link = path.join(dir, 'current');
+      try {
+        if (fs.lstatSync(link).isSymbolicLink()) {
+          const linkTarget = safeRealpath(link);
+          if (linkTarget && isSealedReleaseDir(linkTarget)) {
+            candidates.push({ link: path.resolve(link), sealedRoot: linkTarget });
+          }
+        }
+      } catch {}
     }
   }
-  return [...roots];
+  return candidates;
 }
 
 function referencesSealedTarget(paths, { runtimeRoot, extraSealedRoots, symlinkTargets }) {
-  for (const item of paths) {
-    const sealed = findSealedReleaseRoot(item.abs, { runtimeRoot, extraSealedRoots });
+  for (const { raw, abs } of paths) {
+    const sealed = findSealedReleaseRoot(abs, { runtimeRoot, extraSealedRoots });
     if (sealed) return sealed;
-    for (const sym of symlinkTargets) {
-      if (isPathInside(item.abs, sym)) return sym;
+    for (const entry of symlinkTargets) {
+      if (abs === entry.link || raw === entry.link) return entry.sealedRoot;
+    }
+    // Also detect any sibling 'current' symlink pointing to a sealed release even outside runtimeRoot
+    if (path.basename(abs) === 'current') {
+      try {
+        if (fs.lstatSync(abs).isSymbolicLink()) {
+          const symTarget = safeRealpath(abs);
+          if (symTarget && isSealedReleaseDir(symTarget)) return symTarget;
+        }
+      } catch {}
     }
   }
   return null;
+}
+
+function candidateFromRaw(raw, cwd) {
+  if (!raw || typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/^['"]|['"]$/g, '');
+  if (!cleaned || cleaned === '/dev/null') return null;
+  const abs = path.isAbsolute(cleaned) ? cleaned : path.resolve(cwd, cleaned);
+  return { raw: cleaned, abs };
+}
+
+function extractInlineQuotedPaths(code, cwd) {
+  const out = [];
+  const re = /'([^'\n]{1,512})'|"([^"\n]{1,512})"/g;
+  let m;
+  while ((m = re.exec(code)) !== null) {
+    const raw = m[1] || m[2] || '';
+    if (!raw || raw.startsWith('-') || /^[waxrbt+]+$/.test(raw)) continue;
+    const cand = candidateFromRaw(raw, cwd);
+    if (cand) out.push(cand);
+  }
+  return out;
 }
 
 export function checkCommandGuard(command, {
@@ -280,19 +503,21 @@ export function checkCommandGuard(command, {
   const activeUnit = serviceUnit !== undefined ? serviceUnit : detectOwnSystemdUnit({ pid: hubPid });
   const unitBase = activeUnit ? activeUnit.replace(/\.service$/i, '') : null;
   const symlinkTargets = collectReleaseSymlinkTargets(runtimeRoot, extraSealedRoots);
+  const checkCtx = { runtimeRoot, extraSealedRoots, symlinkTargets };
 
-  for (const segment of splitShellSegments(cmd)) {
+  for (const segment of expandShellSegments(cmd)) {
     const tokens = stripCommandWrappers(tokenizeSimple(segment));
     if (!tokens.length) continue;
-    const bin = path.basename(tokens[0]);
+    const bin = path.basename(tokens[0]).toLowerCase();
+    const args = tokens.slice(1);
 
     // 1. Block stopping/killing/disabling/masking the running hub's own systemd service.
     if (bin === 'systemctl' && activeUnit) {
       const nonFlagArgs = [];
-      for (let i = 1; i < tokens.length; i += 1) {
-        const arg = tokens[i];
+      for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i];
         if (arg.startsWith('-')) {
-          if (['-s', '--signal', '-p', '--property', '-H', '--host', '-M', '--machine'].includes(arg)) i += 1;
+          if (SYSTEMCTL_VALUE_FLAGS.has(arg)) i += 1;
           continue;
         }
         nonFlagArgs.push(arg);
@@ -310,39 +535,43 @@ export function checkCommandGuard(command, {
       }
     }
 
-    // 2. Block kill targeting the running hub's own PID.
+    // 2. Block kill targeting the running hub's own PID or process group (-<pid>), while allowing -0 probes.
     if (bin === 'kill' && Number.isSafeInteger(Number(hubPid)) && Number(hubPid) > 1) {
       const pidStr = String(hubPid);
-      const args = tokens.slice(1);
       let signalIsZero = false;
+      let afterDoubleDash = false;
       for (let i = 0; i < args.length; i += 1) {
         const a = args[i];
-        if (a === '-0' || (a === '-s' && args[i + 1] === '0')) {
+        if (!afterDoubleDash && a === '--') {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (!afterDoubleDash && (a === '-0' || a === '--signal=0' || ((a === '-s' || a === '-n' || a === '--signal') && args[i + 1] === '0'))) {
           signalIsZero = true;
-          if (a === '-s') i += 1;
+          if (a === '-s' || a === '-n' || a === '--signal') i += 1;
           continue;
         }
-        if (a.startsWith('-')) {
-          if (a === '-s' || a === '-n') i += 1;
+        // Check PID and negative-PID process group BEFORE generic flag skipping!
+        if (a === pidStr || a === `-${pidStr}`) {
+          if (!signalIsZero) {
+            return {
+              blocked: true,
+              reason: `Permission denied: an agent turn cannot kill the running hub process (PID ${pidStr}) that hosts it.`,
+            };
+          }
           continue;
         }
-        if (!signalIsZero && (a === pidStr || a === `-${pidStr}`)) {
-          return {
-            blocked: true,
-            reason: `Permission denied: an agent turn cannot kill the running hub process (PID ${pidStr}) that hosts it.`,
-          };
+        if (!afterDoubleDash && a.startsWith('-')) {
+          if (a === '-s' || a === '-n' || a === '--signal') i += 1;
+          continue;
         }
       }
     }
 
-    // 3. Block output redirections writing into a sealed release tree.
-    REDIRECT_TARGET_RE.lastIndex = 0;
-    let redir;
-    while ((redir = REDIRECT_TARGET_RE.exec(segment)) !== null) {
-      const target = redir[1] || redir[2] || redir[3];
-      if (!target || target === '/dev/null') continue;
-      const abs = path.isAbsolute(target) ? target : path.resolve(cwd, target);
-      const sealed = referencesSealedTarget([{ raw: target, abs }], { runtimeRoot, extraSealedRoots, symlinkTargets });
+    // 3. Block quote-aware output redirections writing into a sealed release tree.
+    for (const target of extractRedirectionTargets(segment)) {
+      const cand = candidateFromRaw(target, cwd);
+      const sealed = cand && referencesSealedTarget([cand], checkCtx);
       if (sealed) {
         return {
           blocked: true,
@@ -351,34 +580,135 @@ export function checkCommandGuard(command, {
       }
     }
 
-    // 4. Block cp / install when destination is inside a sealed release tree.
+    // 4. Block cp / install when destination (including -t / --target-directory) is inside a sealed release tree.
     if (bin === 'cp' || bin === 'install') {
-      const nonFlags = tokens.slice(1).filter((t) => !t.startsWith('-'));
-      const dest = nonFlags.at(-1);
-      if (dest) {
-        const abs = path.isAbsolute(dest) ? dest : path.resolve(cwd, dest);
-        const sealed = referencesSealedTarget([{ raw: dest, abs }], { runtimeRoot, extraSealedRoots, symlinkTargets });
-        if (sealed) {
-          return {
-            blocked: true,
-            reason: `Permission denied: ${bin} cannot write into a sealed release tree (${sealed}). Make changes in a git repository and deploy through the release gate.`,
-          };
+      let targetDir = null;
+      const nonFlags = [];
+      let afterDD = false;
+      for (let i = 0; i < args.length; i += 1) {
+        const a = args[i];
+        if (!afterDD && a === '--') { afterDD = true; continue; }
+        if (!afterDD && (a === '-t' || a === '--target-directory') && i + 1 < args.length) {
+          targetDir = args[i + 1];
+          i += 1;
+          continue;
         }
+        if (!afterDD && a.startsWith('--target-directory=')) {
+          targetDir = a.slice('--target-directory='.length);
+          continue;
+        }
+        if (!afterDD && a.startsWith('-')) continue;
+        nonFlags.push(a);
       }
+      const destCandidates = [];
+      if (targetDir) {
+        const c = candidateFromRaw(targetDir, cwd);
+        if (c) destCandidates.push(c);
+      } else if (nonFlags.length >= 2) {
+        const c = candidateFromRaw(nonFlags.at(-1), cwd);
+        if (c) destCandidates.push(c);
+      }
+      const sealed = referencesSealedTarget(destCandidates, checkCtx);
+      if (sealed) {
+        return {
+          blocked: true,
+          reason: `Permission denied: ${bin} cannot write into a sealed release tree (${sealed}). Make changes in a git repository and deploy through the release gate.`,
+        };
+      }
+      continue;
     }
 
-    // 5. Block chmod/chown/rm/mv/ln/tee/truncate/dd/in-place edits/script writes touching a sealed release tree.
-    const isMutating = MUTATING_SHELL_CMDS_RE.test(segment)
-      || INPLACE_EDIT_RE.test(segment)
-      || SCRIPT_WRITE_RE.test(segment);
-    if (isMutating) {
-      const paths = extractPathCandidates(segment, cwd);
-      const sealed = referencesSealedTarget(paths, { runtimeRoot, extraSealedRoots, symlinkTargets });
+    // 5. Block mutating commands (unwrapped bin!) targeting any sealed release file or 'current' symlink,
+    //    including bare relative filenames resolved against cwd.
+    if (MUTATING_BINS.has(bin)) {
+      const candidates = [];
+      let afterDD = false;
+      for (let i = 0; i < args.length; i += 1) {
+        const a = args[i];
+        if (!afterDD && a === '--') { afterDD = true; continue; }
+        if (bin === 'dd' && a.startsWith('of=')) {
+          const c = candidateFromRaw(a.slice(3), cwd);
+          if (c) candidates.push(c);
+          continue;
+        }
+        if (!afterDD && a.startsWith('-')) {
+          if (bin === 'patch' && a === '-o' && i + 1 < args.length) {
+            const c = candidateFromRaw(args[i + 1], cwd);
+            if (c) candidates.push(c);
+            i += 1;
+          }
+          continue;
+        }
+        const c = candidateFromRaw(a, cwd);
+        if (c) candidates.push(c);
+      }
+      const sealed = referencesSealedTarget(candidates, checkCtx);
       if (sealed) {
         return {
           blocked: true,
           reason: `Permission denied: cannot mutate permissions, symlinks, or files inside a sealed release tree (${sealed}). Make changes in a git repository and deploy through the release gate.`,
         };
+      }
+      continue;
+    }
+
+    // 6. Block in-place sed/perl/ruby/awk edits touching a sealed release tree.
+    if (bin === 'sed' || bin === 'gsed') {
+      const inPlace = args.some((a) => a === '--in-place' || a.startsWith('--in-place=') || (/^-[^-]*i/.test(a)));
+      if (inPlace) {
+        const candidates = args.filter((a) => !a.startsWith('-')).map((a) => candidateFromRaw(a, cwd)).filter(Boolean);
+        const sealed = referencesSealedTarget(candidates, checkCtx);
+        if (sealed) {
+          return {
+            blocked: true,
+            reason: `Permission denied: cannot edit files in place inside a sealed release tree (${sealed}). Make changes in a git repository and deploy through the release gate.`,
+          };
+        }
+      }
+    }
+    if (bin === 'awk' || bin === 'gawk') {
+      const inPlace = args.some((a) => a === 'inplace' || /^-i(?:nplace)?$/.test(a));
+      if (inPlace) {
+        const candidates = args.filter((a) => !a.startsWith('-')).map((a) => candidateFromRaw(a, cwd)).filter(Boolean);
+        const sealed = referencesSealedTarget(candidates, checkCtx);
+        if (sealed) {
+          return {
+            blocked: true,
+            reason: `Permission denied: cannot edit files in place inside a sealed release tree (${sealed}). Make changes in a git repository and deploy through the release gate.`,
+          };
+        }
+      }
+    }
+
+    // 7. Block inline python/node/perl/ruby write scripts targeting a sealed release tree.
+    if (/^(?:python(?:\d+(?:\.\d+)*)?|node|nodejs|perl|ruby)$/.test(bin)) {
+      const inPlace = (bin === 'perl' || bin === 'ruby') && args.some((a) => /^-[^-]*i/.test(a));
+      if (inPlace) {
+        const candidates = args.filter((a) => !a.startsWith('-')).map((a) => candidateFromRaw(a, cwd)).filter(Boolean);
+        const sealed = referencesSealedTarget(candidates, checkCtx);
+        if (sealed) {
+          return {
+            blocked: true,
+            reason: `Permission denied: cannot edit files in place inside a sealed release tree (${sealed}). Make changes in a git repository and deploy through the release gate.`,
+          };
+        }
+      }
+      for (let i = 0; i < args.length; i += 1) {
+        const a = args[i];
+        if ((a === '-c' || a === '-e' || a === '-E' || a === '--eval') && i + 1 < args.length) {
+          const code = args[i + 1];
+          if (SCRIPT_WRITE_RE.test(code)) {
+            const candidates = extractInlineQuotedPaths(code, cwd);
+            const sealed = referencesSealedTarget(candidates, checkCtx);
+            if (sealed) {
+              return {
+                blocked: true,
+                reason: `Permission denied: cannot modify files inside a sealed release tree (${sealed}). Make changes in a git repository and deploy through the release gate.`,
+              };
+            }
+          }
+          break;
+        }
       }
     }
   }

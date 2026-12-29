@@ -1605,8 +1605,10 @@ export function createDoctorEngine({
         if (st?.resumeOnRestart !== false && !lead.paused && !run && !(Array.isArray(lead.queue) && lead.queue.length)
             && lead.stoppedByRestart && typeof lead.stoppedByRestart === 'object') {
           const stopNote = String(lead.stoppedByRestart.note || '');
-          const intentionalStop = /approval expired|Automatic restart recovery is off/i.test(stopNote);
-          if (!intentionalStop) {
+          // Strict allowlist: only auto-recover legacy retry-cap stops; never override safety stops
+          // (unconfirmed orphan process, externalApi, execMode mismatch, expired approval, or recovery off).
+          const legacyRetryCapStop = /Automatic retry has ended/i.test(stopNote);
+          if (legacyRetryCapStop) {
             restartStoppedLeads.push(lead.id);
             rawAlerts.push(`RESTART_STOPPED_LEAD:${lead.id}`);
           }

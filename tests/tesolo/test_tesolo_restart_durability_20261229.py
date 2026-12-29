@@ -17,6 +17,8 @@ from tesolo_core_tools import Refused, guard_instruction_write
 from tesolo_cycles import Cycles
 from tesolo_execution import _check_instruction_write, _check_tokens_hub_self_stop, detect_own_service_unit
 from tesolo_local_files import LocalFiles
+from tesolo_tools import _guard_tool_instruction_write
+from tesolo_workspace_tools import WorkspaceTools
 import tesolo_teharness
 
 
@@ -175,31 +177,63 @@ class TestTesoloRestartDurability(unittest.TestCase):
                 guard_instruction_write(current / "server" / "app.py")
             guard_instruction_write(repo_file)
 
-            # LocalFiles tool write/patch/mkdir inside sealed release blocked
+            # LocalFiles, ToolBox guard, and WorkspaceTools block sealed release mutations (relative & symlink)
             lf = LocalFiles(sealed, threading.Event())
             with self.assertRaises(Refused):
                 lf.write("server/app.py", content="HACK = True\n")
+            with self.assertRaises(Refused):
+                _guard_tool_instruction_write("workspace_write_file", {"path": "server/app.py"}, sealed)
+            wt = WorkspaceTools(sealed)
+            with self.assertRaises(Refused):
+                wt.workspace_mkdir("server/sub", True)
 
-            # Shell execution guards: chmod +w, redirection, inline python write
+            # Shell execution guards: chmod +w, FD redirections (1>, 2>>), quoted nested inline python, bare relative inline
             with self.assertRaises(Refused):
                 _check_instruction_write(["chmod", "u+w", str(current / "server" / "app.py")], cwd=repo)
             with self.assertRaises(Refused):
                 _check_instruction_write(["/bin/sh", "-c", f"echo x >> {sealed_file}"], cwd=repo)
             with self.assertRaises(Refused):
+                _check_instruction_write(["/bin/sh", "-c", f"echo x 1>{sealed_file}"], cwd=repo)
+            with self.assertRaises(Refused):
+                _check_instruction_write(["/bin/sh", "-c", f"echo x 2>>{sealed_file}"], cwd=repo)
+            with self.assertRaises(Refused):
                 _check_instruction_write(
                     ["python3", "-c", f"open({str(sealed_file)!r}, 'w').write('x')"],
                     cwd=repo,
                 )
-            # Read-only inspection and normal git repo edits allowed
+            with self.assertRaises(Refused):
+                _check_instruction_write(
+                    ["python3", "-c", "open('app.py', 'w').write('x')"],
+                    cwd=sealed / "server",
+                )
+            with self.assertRaises(Refused):
+                _check_instruction_write(
+                    ["/bin/sh", "-c", f'python3 -c "import os; open(\\\"{sealed_file}\\\", \\\"w\\\").write(\\\"x\\\")"'],
+                    cwd=repo,
+                )
+
+            # Read-only commands (including > inside quotes in sealed cwd!) and normal git repo edits allowed
             _check_instruction_write(["cat", str(sealed_file)], cwd=repo)
+            _check_instruction_write(["/bin/sh", "-c", "awk 'NR > 1 {print}' server/app.py"], cwd=sealed)
+            _check_instruction_write(["/bin/sh", "-c", 'python3 -c "if len([1]) > 0: print(1)"'], cwd=sealed)
+            _check_instruction_write(["/bin/sh", "-c", 'python3 -c "def f() -> int: return 1"'], cwd=sealed)
             _check_instruction_write(["chmod", "u+w", str(repo_file)], cwd=repo)
 
-            # Dynamic cgroup unit detection & hub self-stop / self-kill guard
-            unit = detect_own_service_unit(
-                env={},
-                cgroup_text="0::/user.slice/user-1000.slice/user@1000.service/app.slice/example-hub.service\n",
+            # Dynamic cgroup unit detection (with and without app.slice) & hub self-stop / self-kill guard
+            self.assertEqual(
+                detect_own_service_unit(
+                    env={},
+                    cgroup_text="0::/user.slice/user-1000.slice/user@1000.service/app.slice/example-hub.service\n",
+                ),
+                "example-hub.service",
             )
-            self.assertEqual(unit, "example-hub.service")
+            self.assertEqual(
+                detect_own_service_unit(
+                    env={},
+                    cgroup_text="0::/user.slice/user-1000.slice/user@1000.service/example-hub.service\n",
+                ),
+                "example-hub.service",
+            )
 
             with self.assertRaises(Refused):
                 _check_tokens_hub_self_stop(
@@ -211,6 +245,16 @@ class TestTesoloRestartDurability(unittest.TestCase):
                     ["kill", "-9", "54321"],
                     env={"TEHARNESS_HUB_PID": "54321"},
                 )
+            with self.assertRaises(Refused):
+                _check_tokens_hub_self_stop(
+                    ["kill", "-9", "-54321"],
+                    env={"TEHARNESS_HUB_PID": "54321"},
+                )
+            # Liveness probe kill -0 is allowed!
+            _check_tokens_hub_self_stop(
+                ["kill", "-0", "54321"],
+                env={"TEHARNESS_HUB_PID": "54321"},
+            )
             # Status and restart remain allowed
             _check_tokens_hub_self_stop(
                 ["systemctl", "--user", "status", "example-hub.service"],

@@ -280,6 +280,24 @@ test('startup and Doctor automatically recover legacy stoppedByRestart leads and
         stoppedByRestart: { at: new Date().toISOString(), note: 'Automatic restart recovery is off.' },
       },
       {
+        id: 'lead-orphan-unconfirmed',
+        name: 'Orphan Unconfirmed',
+        status: 'ready',
+        messages: [],
+        queue: [],
+        workers: [],
+        stoppedByRestart: { at: new Date().toISOString(), note: 'The old process could not be confirmed stopped. Automatic recovery was skipped.' },
+      },
+      {
+        id: 'lead-external-api',
+        name: 'External API Safety Stop',
+        status: 'ready',
+        messages: [],
+        queue: [],
+        workers: [],
+        stoppedByRestart: { at: new Date().toISOString(), note: 'No safely replayable request was retained.' },
+      },
+      {
         id: 'lead-idle-queued',
         name: 'Idle Queued',
         status: 'ready',
@@ -404,12 +422,15 @@ test('runtime-self-guard blocks sealed release tampering and hub self-stop/self-
   assert.equal(checkFileMutationGuard(path.join(currentLink, 'server', 'app.mjs')).blocked, true);
   assert.equal(checkFileMutationGuard(repoFile).blocked, false);
 
-  // Systemd unit detection from cgroup text (no hardcoded unit names)
-  const detected = detectOwnSystemdUnit({
+  // Systemd unit detection from cgroup text (with and without app.slice, no hardcoded unit names)
+  assert.equal(detectOwnSystemdUnit({
     env: {},
     cgroupText: '0::/user.slice/user-1000.slice/user@1000.service/app.slice/my-custom-hub.service\n',
-  });
-  assert.equal(detected, 'my-custom-hub.service');
+  }), 'my-custom-hub.service');
+  assert.equal(detectOwnSystemdUnit({
+    env: {},
+    cgroupText: '0::/user.slice/user-1000.slice/user@1000.service/my-custom-hub.service\n',
+  }), 'my-custom-hub.service');
 
   const guardOpts = {
     cwd: repoDir,
@@ -418,31 +439,47 @@ test('runtime-self-guard blocks sealed release tampering and hub self-stop/self-
     serviceUnit: 'my-custom-hub.service',
   };
 
-  // Blocked commands: chmod +w on sealed release, symlink swap, redirection, systemctl stop with env -u bypass, kill hubPid
-  for (const cmd of [
-    `chmod u+w ${path.join(currentLink, 'server', 'app.mjs')}`,
-    `ln -sfn ${repoDir} ${currentLink}`,
-    `echo hack >> ${sealedFile}`,
-    `sed -i 's/true/false/' ${sealedFile}`,
-    `env -u DBUS_SESSION_BUS_ADDRESS systemctl --user stop my-custom-hub.service`,
-    `bash -lc "systemctl --user stop my-custom-hub"`,
-    `systemctl --user mask my-custom-hub.service`,
-    `kill -TERM 98765`,
+  // Blocked commands including wrapped shells, FD redirections, cp -t, relative sealed cwd, --kill-who, negative PID
+  for (const [cmd, opts] of [
+    [`chmod u+w ${path.join(currentLink, 'server', 'app.mjs')}`, guardOpts],
+    [`ln -sfn ${repoDir} ${currentLink}`, guardOpts],
+    [`ln -sfn ${repoDir} current`, { ...guardOpts, cwd: tmp }],
+    [`chmod u+w app.mjs`, { ...guardOpts, cwd: path.join(sealedDir, 'server') }],
+    [`rm app.mjs`, { ...guardOpts, cwd: path.join(sealedDir, 'server') }],
+    [`env -u FOO chmod u+w ${sealedFile}`, guardOpts],
+    [`timeout 5 rm ${sealedFile}`, guardOpts],
+    [`echo hack >> ${sealedFile}`, guardOpts],
+    [`echo hack 1>${sealedFile}`, guardOpts],
+    [`echo hack 2>>${sealedFile}`, guardOpts],
+    [`cp -t ${path.join(sealedDir, 'server')} ${repoFile}`, guardOpts],
+    [`sed -i 's/true/false/' ${sealedFile}`, guardOpts],
+    [`python3 -c "from pathlib import Path; Path('${sealedFile}').write_text('x')"`, guardOpts],
+    [`env -u DBUS_SESSION_BUS_ADDRESS systemctl --user stop my-custom-hub.service`, guardOpts],
+    [`bash -lc "true; systemctl --user stop my-custom-hub"`, guardOpts],
+    [`sh -c "true; ln -sfn ${repoDir} ${currentLink}"`, guardOpts],
+    [`sh -c 'true && kill -9 98765'`, guardOpts],
+    [`systemctl --user --kill-who main kill my-custom-hub.service`, guardOpts],
+    [`systemctl --user mask my-custom-hub.service`, guardOpts],
+    [`kill -TERM 98765`, guardOpts],
+    [`kill -9 -98765`, guardOpts],
   ]) {
-    const res = checkCommandGuard(cmd, guardOpts);
+    const res = checkCommandGuard(cmd, opts);
     assert.equal(res.blocked, true, `expected command to be blocked: ${cmd}`);
   }
 
-  // Allowed commands: read-only inspection, systemctl status/restart, editing normal git repo
-  for (const cmd of [
-    `cat ${sealedFile}`,
-    `ls -la ${currentLink}`,
-    `systemctl --user status my-custom-hub.service`,
-    `systemctl --user restart my-custom-hub.service`,
-    `chmod u+w ${repoFile}`,
-    `echo "// ok" >> ${repoFile}`,
+  // Allowed commands: read-only inspection (including > inside quotes in sealed cwd), kill -0 probe, systemctl status/restart, normal git repo
+  for (const [cmd, opts] of [
+    [`cat ${sealedFile}`, guardOpts],
+    [`ls -la ${currentLink}`, guardOpts],
+    [`awk 'NR > 1 {print}' app.mjs`, { ...guardOpts, cwd: path.join(sealedDir, 'server') }],
+    [`python3 -c "def f() -> int: return 1"`, { ...guardOpts, cwd: path.join(sealedDir, 'server') }],
+    [`kill -0 98765`, guardOpts],
+    [`systemctl --user status my-custom-hub.service`, guardOpts],
+    [`systemctl --user restart my-custom-hub.service`, guardOpts],
+    [`chmod u+w ${repoFile}`, guardOpts],
+    [`echo "// ok" >> ${repoFile}`, guardOpts],
   ]) {
-    const res = checkCommandGuard(cmd, guardOpts);
+    const res = checkCommandGuard(cmd, opts);
     assert.equal(res.blocked, false, `expected command to be allowed: ${cmd} (got: ${res.reason})`);
   }
 

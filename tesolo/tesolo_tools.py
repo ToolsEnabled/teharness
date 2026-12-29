@@ -570,14 +570,14 @@ def _guard_tool_instruction_write(name, args, root):
         for key in keys:
             val = args.get(key)
             if isinstance(val, str) and val:
-                guard_instruction_write(val)
+                guard_instruction_write(val, base_dir=root)
                 try:
                     p = Path(os.path.expanduser(val))
                     if not p.is_absolute():
                         p = Path(root) / p
-                    guard_instruction_write(p.name)
+                    guard_instruction_write(p)
                     if p.is_symlink() or p.exists():
-                        guard_instruction_write(p.resolve().name)
+                        guard_instruction_write(p.resolve())
                 except OSError:
                     pass
     if _EXEC_TOOL_RE.search(name):

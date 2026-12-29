@@ -224,7 +224,7 @@ class WorkspaceTools:
     def workspace_mkdir(self,path,parents):
         parts=_parts(path)
         self.core._allowed(parts)
-        guard_instruction_write(parts[-1])
+        guard_instruction_write(self.core.root.joinpath(*parts))
         if parents and len(parts)>64:
             raise Refused("Create at most 64 folder levels at a time.")
         created=0
@@ -272,9 +272,9 @@ class WorkspaceTools:
         src,dst=_parts(source),_parts(destination)
         self.core._allowed(src)
         self.core._allowed(dst)
-        guard_instruction_write(dst[-1])
+        guard_instruction_write(self.core.root.joinpath(*dst))
         if move:
-            guard_instruction_write(src[-1])
+            guard_instruction_write(self.core.root.joinpath(*src))
         with self.core._folder(src[:-1]) as origin,self.core._folder(dst[:-1]) as target:
             if fcntl is not None: fcntl.flock(target,fcntl.LOCK_EX|fcntl.LOCK_NB)
             if move and not os.path.samestat(os.fstat(origin),os.fstat(target)):

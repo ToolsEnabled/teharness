@@ -1036,7 +1036,7 @@ class Cycles:
             if not self._save():
                 return self._fault
             return job.note
-        if kind == "restarted" or (kind == "error" and transient and (not job.interrupted or reusable)):
+        if (kind == "restarted" or (kind == "error" and transient)) and (not job.interrupted or reusable):
             job.transient_retries += 1
             backoff = min(300.0, float(15 * (2 ** min(job.transient_retries - 1, 5))))
             job.due = now + backoff

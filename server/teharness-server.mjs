@@ -16356,7 +16356,7 @@ function createOwnedServer(options, stateDir, owner) {
     }
     if (!serverReturns.asks(lead.id)) {
       void serverReturns.ask(lead.id, url).then((reason) => {
-        if (closing || lead.queue?.[0] !== item || leadIsPaused(lead) || leadIsBusy(lead)) return void noteConversationLoaded(lead.id);
+        if (closing || lead.queue?.[0] !== item || leadIsPaused(lead) || !leadIsAvailable(lead) || leadIsBusy(lead) || teRoutingLeads.has(lead.id)) return void noteConversationLoaded(lead.id);
         if (reason) {
           item.waitsForServer = true;
           item.notBeforeMs = Date.now() + SERVER_CHECK_MS;
@@ -21182,8 +21182,10 @@ function createOwnedServer(options, stateDir, owner) {
       return { ok: false, skipped: true, reason: 'not_restart_stopped' };
     }
     const stopNote = String(lead.stoppedByRestart.note || '');
-    if (/approval expired|Automatic restart recovery is off/i.test(stopNote)) {
-      return { ok: false, skipped: true, reason: 'intentional_stop' };
+    // Strict allowlist: only auto-recover legacy retry-cap stops; never bypass safety stops
+    // (unconfirmed orphan process, externalApi, execMode mismatch, expired approval, or recovery off).
+    if (!/Automatic retry has ended/i.test(stopNote)) {
+      return { ok: false, skipped: true, reason: 'safety_or_intentional_stop' };
     }
     if (leadIsPaused(lead) || !leadIsAvailable(lead) || !leadPlacementAllowed(lead) || leadIsBusy(lead) || (lead.queue?.length || 0) > 0) {
       return { ok: false, skipped: true, reason: 'lead_not_idle' };
