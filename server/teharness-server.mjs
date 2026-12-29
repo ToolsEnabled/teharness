@@ -425,6 +425,7 @@ import { operatorMcp } from './lib/operator-mcp.mjs';
 import {
   buildUnifiedTesoloContext,
   createTesoloContextTracker,
+  shouldRotateAntigravitySessionForMode,
 } from './lib/tesolo-runtime.mjs';
 import { createDesktopLeasePublisher, createTesoloDockRoutes } from './lib/tesolo-dock.mjs';
 import {
@@ -25041,8 +25042,20 @@ function createOwnedServer(options, stateDir, owner) {
       const canResume = Boolean(DRIVER_SPECS[provider]?.bin);
       const saved = recoveredSession || lead.cliSession;
       const cliAccount = picked.account;
-      // A lead keeps its conversation while it stays on the same computer, CLI, subscription and folder.
-      const priorThread = !from && !modelOverride && !replacementPrompt && canResume && saved && saved.provider === provider
+      // Antigravity (`agy --conversation`) persists the Turn-1 `--agent` system prompt (including mode=READ/ACT)
+      // inside its saved conversation. Rotate to a fresh conversation with bounded handoff whenever mode changes.
+      const legacyMsgsForModeCheck = (provider === 'antigravity' && saved?.threadId && !saved.mode && !saved.modeInvalidated && !recovery)
+        ? (store.readLeadHistory(lead.id)?.messages || lead.messages || [])
+        : null;
+      const agyModeSessionMismatch = shouldRotateAntigravitySessionForMode({
+        provider,
+        saved,
+        mode,
+        leadMessages: legacyMsgsForModeCheck,
+        recovery: Boolean(recovery),
+      });
+      // A lead keeps its conversation while it stays on the same computer, CLI, subscription, folder and compatible mode.
+      const priorThread = !from && !modelOverride && !replacementPrompt && !agyModeSessionMismatch && canResume && saved && saved.provider === provider
         && (saved.computerId || LOCAL_COMPUTER_ID) === computerId
         && saved.accountId === (cliAccount?.id || null) && saved.cwd === cwd && typeof saved.threadId === 'string'
         ? saved.threadId
@@ -25051,7 +25064,8 @@ function createOwnedServer(options, stateDir, owner) {
       // Messages that landed in an earlier attempt are still in the same conversation. In a new one they wait again, except
       // for the steers: such an attempt gets them with its request.
       const changesConversation = Boolean(canResume && saved && (saved.provider !== provider
-        || saved.accountId !== (picked.account?.id || null) || (saved.computerId || LOCAL_COMPUTER_ID) !== computerId));
+        || saved.accountId !== (picked.account?.id || null) || (saved.computerId || LOCAL_COMPUTER_ID) !== computerId
+        || agyModeSessionMismatch));
       takeBackUnreadLanding(lead, { turn, given: priorThread ? 'wait' : 'back',
         keepSteers: Boolean(from || modelOverride || replacementPrompt || recoveryHandoff || changesConversation) });
       if (!lead.messages.some((row) => row.id === runRecord.lastSteerMsg?.id)) runRecord.lastSteerMsg = null;
@@ -25260,7 +25274,7 @@ function createOwnedServer(options, stateDir, owner) {
       if (recovery && priorThread !== recovery.threadId) {
         return finishRefusedContinuation(recovery.cause, 'Saved session changed');
       }
-      if (turn.attempt && !from && !modelOverride && !replacementPrompt && !routeHandoffPrepared && saved?.threadId && !priorThread) {
+      if (turn.attempt && !from && !modelOverride && !replacementPrompt && !agyModeSessionMismatch && !routeHandoffPrepared && saved?.threadId && !priorThread) {
         finishOnce({ ok: false, text: 'The saved conversation is unavailable on its original route. Automatic recovery stopped.' });
         return;
       }
@@ -26575,6 +26589,9 @@ function createOwnedServer(options, stateDir, owner) {
               const sessionApiOnly = (prevSameThread && typeof lead.cliSession?.apiOnly === 'boolean')
                 ? lead.cliSession.apiOnly
                 : (prevSameThread && typeof saved?.apiOnly === 'boolean' ? saved.apiOnly : Boolean(apiOnly));
+              const sessionMode = (prevSameThread && (lead.cliSession?.mode === 'READ' || lead.cliSession?.mode === 'ACT'))
+                ? lead.cliSession.mode
+                : (prevSameThread && (saved?.mode === 'READ' || saved?.mode === 'ACT') ? saved.mode : (mode === 'READ' ? 'READ' : 'ACT'));
               const sessionEnableSlash = !sessionApiOnly && Boolean(
                 (prevSameThread && lead.cliSession?.enableSlashCommands === true)
                 || (prevSameThread && saved?.enableSlashCommands === true)
@@ -26588,6 +26605,7 @@ function createOwnedServer(options, stateDir, owner) {
                 threadId: nextTid,
                 lastMessageCount,
                 apiOnly: sessionApiOnly,
+                mode: sessionMode,
                 ...(sessionEnableSlash ? { enableSlashCommands: true } : {}),
                 ...(prevSameThread && lead.cliSession?.hasMissedOffHostTurns ? {
                   hasMissedOffHostTurns: true,
@@ -33465,8 +33483,19 @@ function createOwnedServer(options, stateDir, owner) {
           if (['READ', 'ACT'].includes(body.mode) && lead.mode !== body.mode) {
             // Ask and Work decide whether a lead may change anything, so every switch is on record
             // with the client that made it.
-            store.appendEvent({ type: 'lead_mode_changed', leadId: lead.id, from: lead.mode || null, to: body.mode, via: requestClientLabel(req) });
+            const prevMode = lead.mode || null;
+            store.appendEvent({ type: 'lead_mode_changed', leadId: lead.id, from: prevMode, to: body.mode, via: requestClientLabel(req) });
             lead.mode = body.mode;
+            if (lead.cliSession?.provider === 'antigravity' && lead.cliSession.threadId) {
+              if (!lead.cliSession.mode && (prevMode === 'READ' || prevMode === 'ACT')) {
+                lead.cliSession.mode = prevMode;
+              }
+              if (lead.cliSession.mode !== body.mode) {
+                lead.cliSession.modeInvalidated = true;
+              } else {
+                delete lead.cliSession.modeInvalidated;
+              }
+            }
           }
           if (SPEED_TIERS.includes(body.speedTier)) lead.speedTier = body.speedTier;
           if (Object.prototype.hasOwnProperty.call(body, 'depth')) {

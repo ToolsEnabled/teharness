@@ -287,6 +287,44 @@ export function createTesoloContextTracker() {
 
 const defaultTracker = createTesoloContextTracker();
 
+export function shouldRotateAntigravitySessionForMode({
+  provider = '',
+  saved = null,
+  mode = 'ACT',
+  leadMessages = null,
+  recovery = false,
+} = {}) {
+  if (String(provider || '').trim().toLowerCase() !== 'antigravity') return false;
+  if (!saved || typeof saved.threadId !== 'string' || !saved.threadId.trim()) return false;
+  const targetMode = String(mode || 'ACT').trim().toUpperCase() === 'READ' ? 'READ' : 'ACT';
+  if (saved.modeInvalidated === true) return true;
+  const savedMode = typeof saved.mode === 'string' ? saved.mode.trim().toUpperCase() : '';
+  if (savedMode === 'READ' || savedMode === 'ACT') {
+    return savedMode !== targetMode;
+  }
+  if (recovery) return false;
+  if (Array.isArray(leadMessages) && leadMessages.length > 0) {
+    let startIdx = 0;
+    for (let i = leadMessages.length - 1; i >= 0; i -= 1) {
+      const m = leadMessages[i];
+      if (!m || typeof m !== 'object') continue;
+      if (m.role === 'system' && (m.kind === 'handoff' || /^Switched lead\b/i.test(String(m.text || '')))) {
+        startIdx = i + 1;
+        break;
+      }
+    }
+    for (let i = startIdx; i < leadMessages.length; i += 1) {
+      const m = leadMessages[i];
+      if (!m || typeof m !== 'object' || m.role === 'assistant') continue;
+      const mMode = typeof m.mode === 'string' ? m.mode.trim().toUpperCase() : '';
+      if (mMode === 'READ' || mMode === 'ACT') {
+        return mMode !== targetMode;
+      }
+    }
+  }
+  return false;
+}
+
 export function resetTesoloLeadContext(leadIdOrPrefix, tracker = defaultTracker) {
   if (!leadIdOrPrefix || !tracker) return;
   if (typeof tracker.delete === 'function') {
@@ -372,9 +410,10 @@ export function buildUnifiedTesoloContext({
   let deduplicatedBytes = 0;
 
   // 1. System block (compact TESolo core operating prompt + caller systemPrompt)
+  const normalizedMode = String(mode || 'ACT').trim().toUpperCase() === 'READ' ? 'READ' : 'ACT';
   const rawSystem = typeof systemPrompt === 'string' && systemPrompt.trim()
     ? systemPrompt.trim()
-    : buildCompactCoreSystemHeader({ cwd, mode, provider, mcpServers, apiOnly });
+    : buildCompactCoreSystemHeader({ cwd, mode: normalizedMode, provider, mcpServers, apiOnly });
   const dedupSystem = deduplicateTextSections(rawSystem, seenHashes);
   deduplicatedBlocks += dedupSystem.deduplicatedBlocks;
   deduplicatedBytes += dedupSystem.deduplicatedBytes;
@@ -519,12 +558,13 @@ export function buildUnifiedTesoloContext({
         systemHash,
         globalHash,
         agentDocHash,
+        mode: normalizedMode,
         turnCount: 1,
         updatedAt: Date.now(),
       });
     }
     if (lead && typeof lead === 'object') {
-      lead.tesoloContextState = { packageHash, globalHash, agentDocHash, turnCount: 1 };
+      lead.tesoloContextState = { packageHash, globalHash, agentDocHash, mode: normalizedMode, turnCount: 1 };
     }
 
     const promptOut = effectiveUserPrompt
@@ -562,6 +602,7 @@ export function buildUnifiedTesoloContext({
       systemHash,
       globalHash,
       agentDocHash,
+      mode: normalizedMode,
       lastNoticeHash: notices.length ? sha256Text(notices.join('\n')) : '',
       turnCount: 1,
       updatedAt: Date.now(),
@@ -596,6 +637,13 @@ export function buildUnifiedTesoloContext({
 
   // Phase 2: Subsequent Turns — delta-only updates (only changed rules/docs/notices + user prompt!)
   const deltaParts = [];
+  if (prev.mode && prev.mode !== normalizedMode) {
+    deltaParts.push(
+      normalizedMode === 'ACT'
+        ? '[Updated Runtime Mode]\nThis lead is now in ACT (Work) mode: read_file, write_file, edit_file, list_dir, glob_files, grep_search, and run_command are enabled.'
+        : '[Updated Runtime Mode]\nThis lead is now in READ (Ask) mode: read-only inspection only; file writes, edits, and command execution are disabled.',
+    );
+  }
   if (globalBlock && globalHash !== prev.globalHash) {
     deltaParts.push(`[Updated Global Rules]\n${globalBlock}`);
   }
@@ -620,6 +668,7 @@ export function buildUnifiedTesoloContext({
     systemHash,
     globalHash,
     agentDocHash,
+    mode: normalizedMode,
     lastNoticeHash: notices.length ? sha256Text(notices.join('\n\n')) : prev.lastNoticeHash || '',
     turnCount: (Number(prev.turnCount) || 1) + 1,
     updatedAt: Date.now(),
