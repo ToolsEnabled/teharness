@@ -11,7 +11,7 @@ import { createVault } from '../server/vendor/connectors/tevault/src/vault.js';
 import { browserSignInResult, prepareAssistedSignIn } from '../server/lib/website-sign-in.mjs';
 
 const AUTH_URL = 'https://accounts.google.com/o/oauth2/auth?response_type=code&client_id=764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fsdk.cloud.google.com%2Fapplicationdefaultauthcode.html&scope=openid+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcolaboratory&state=abc123&prompt=consent&access_type=offline';
-const ACCOUNT = 'jpinckard95@gmail.com';
+const ACCOUNT = 'test-user@example.test';
 const PASSWORD = 'synthetic-oauth-password';
 const CODE = '4/0A_test-authorization-code';
 
