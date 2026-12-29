@@ -7,6 +7,8 @@
 // any Connect worker (designated workstations of the lead's workspace only; viewer-only computers refused)
 // and records each step in the lead's history. The token dies with the turn.
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createInterface } from 'node:readline';
 
@@ -27,7 +29,24 @@ const IDEMPOTENCY_HEADER = 'x-teharness-idempotency-key';
 
 const hub = normalizeWorkerHubUrl(process.env.TEHARNESS_HUB_URL);
 const leadId = process.env.TEHARNESS_LEAD_ID || '';
-const token = process.env.TEHARNESS_RUN_TOKEN || '';
+// The reach token is minted once per hub process and the hub re-mints it on
+// restart, but this server process may outlive the hub. Re-read the current
+// token from the per-turn MCP catalog file on every call so a surviving
+// process never presents a stale token; fall back to the startup env.
+function currentRunToken() {
+  const dir = process.env.TEHARNESS_MCP_CATALOG_DIR;
+  if (dir && leadId) {
+    for (const suffix of ['act', 'read']) {
+      try {
+        const cat = JSON.parse(fs.readFileSync(path.join(dir, `${leadId}-${suffix}.json`), 'utf8'));
+        const fresh = cat?.servers?.workstations?.env?.TEHARNESS_RUN_TOKEN;
+        if (typeof fresh === 'string' && fresh) return fresh;
+      } catch {}
+    }
+  }
+  return process.env.TEHARNESS_RUN_TOKEN || '';
+}
+const token = currentRunToken();
 let roster = [];
 try {
   const parsed = JSON.parse(process.env[REACH_ROSTER_ENV] || '[]');
@@ -82,7 +101,8 @@ function rosterText() {
 }
 
 async function request(suffix, body, timeoutMs = body ? START_TIMEOUT_MS : POLL_TIMEOUT_MS) {
-  if (!hub || !RESOURCE_ID.test(leadId) || !RUN_TOKEN_PATTERN.test(token)) {
+  const freshToken = currentRunToken();
+  if (!hub || !RESOURCE_ID.test(leadId) || !RUN_TOKEN_PATTERN.test(freshToken)) {
     throw new Error('This lead turn has no reach token (the turn ended or the hub did not attach reach).');
   }
   const idempotencyKey = body ? `reach_${crypto.randomBytes(12).toString('hex')}` : null;
@@ -95,7 +115,7 @@ async function request(suffix, body, timeoutMs = body ? START_TIMEOUT_MS : POLL_
         method: body ? 'POST' : 'GET',
         redirect: 'error',
         headers: {
-          [RUN_TOKEN_HEADER]: token,
+          [RUN_TOKEN_HEADER]: freshToken,
           'x-teharness-reach': '1',
           ...(idempotencyKey ? { [IDEMPOTENCY_HEADER]: idempotencyKey } : {}),
           ...(body ? { 'content-type': 'application/json' } : {}),
@@ -150,7 +170,8 @@ async function startStep(computerRef, task, provider) {
 }
 
 async function runDirectExec(computerRef, command, { folder, timeoutSec } = {}) {
-  if (!hub || !RESOURCE_ID.test(leadId) || !RUN_TOKEN_PATTERN.test(token)) {
+  const freshToken = currentRunToken();
+  if (!hub || !RESOURCE_ID.test(leadId) || !RUN_TOKEN_PATTERN.test(freshToken)) {
     throw new Error('This lead turn has no reach token (the turn ended or the hub did not attach reach).');
   }
   const target = resolveReachTarget(computerRef, roster);
@@ -169,7 +190,7 @@ async function runDirectExec(computerRef, command, { folder, timeoutSec } = {}) 
     response = await fetch(`${hub}/api/leads/${leadId}/workstation-exec`, {
       method: 'POST',
       redirect: 'error',
-      headers: { [RUN_TOKEN_HEADER]: token, 'content-type': 'application/json' },
+      headers: { [RUN_TOKEN_HEADER]: freshToken, 'content-type': 'application/json' },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout((reqTimeoutSec + 15) * 1000),
     });

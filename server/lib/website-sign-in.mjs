@@ -62,6 +62,18 @@ export function normalizeSignInTargetUrl(rawUrl, fallbackSite = '') {
   return rawUrl;
 }
 
+// An OAuth/OpenID authorization request: client_id plus a redirect,
+// response_type or scope parameter, or an /oauth2/auth-style path. Such a
+// URL is a sign-in target (the flow signs in to the IdP origin and
+// completes consent inside the authenticated session), not sensitive login
+// detail.
+function isOAuthAuthorizationRequest(u) {
+  const keys = new Set();
+  for (const k of u.searchParams.keys()) keys.add(k.toLowerCase());
+  if (keys.has('client_id') && (keys.has('redirect_uri') || keys.has('response_type') || keys.has('scope') || keys.has('request_uri') || keys.has('request'))) return true;
+  return /\/(?:o\/)?oauth2?\/(?:v[0-9.]+\/)?(?:authorize|auth)(?:\/|$)/i.test(u.pathname);
+}
+
 function destination(word) {
   if (!word || /[\\?#@\s]/.test(word)) return null;
   const address = aliases.get(word.toLowerCase()) || word;
@@ -620,9 +632,21 @@ export async function prepareAssistedSignIn({ text, prior, scope, blockedTask, c
     throw new Error('Reopen sign-in in its original workspace.');
   }
   const input = text.replace(/^\/sign-in\s*/i, '').trim();
+  // An OAuth authorization request is a sign-in target, not sensitive login
+  // detail: accept exactly one such URL (plus an optional "as <account>")
+  // and keep the full request URL as the flow target.
+  let oauthUrl = null;
+  const oauthMatch = /^(\S+)(?:\s+as\s+([\w.+@-]+))?\.?$/i.exec(input);
+  if (oauthMatch) {
+    try {
+      const parsed = new URL(oauthMatch[1]);
+      if (parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.port &&
+          validHost(parsed.hostname) && isOAuthAuthorizationRequest(parsed)) oauthUrl = parsed;
+    } catch {}
+  }
   // Reject sensitive pasted URLs rather than falling back to a different site
   // mentioned earlier in the chat. The site card offers only the bare hostname.
-  if (sensitiveAddress(input))
+  if (!oauthUrl && sensitiveAddress(input))
     return { flow: prior || null, need: 'site', hints: signInSiteHints(input),
       message: 'That address has a query or login details, so it was not opened. Choose the website to sign in to.' };
   const as = /\s+as\s+([\w.+@-]+)[.!]?$/i.exec(input);
@@ -632,7 +656,7 @@ export async function prepareAssistedSignIn({ text, prior, scope, blockedTask, c
     ? siteTokens(contextText) : [];
   const previous = prior?.url && destination(prior.url);
   const blocked = blockedTask?.site && destination(blockedTask.site);
-  let url = candidates.length === 1 ? candidates[0] : null;
+  let url = oauthUrl || (candidates.length === 1 ? candidates[0] : null);
   const accountReply = prior?.phase === 'account' && prior.choices?.includes(input);
   // Owner 2026-12-05: the hub owns /sign-in. Any /sign-in that names no site of
   // its own (bare, a courtesy word or free text) resumes the pending sign-in or
@@ -793,6 +817,13 @@ export function assistedSignInReply(text, prior) {
 const ALLOWED_SIGN_IN_METHODS = new Set(['session', 'passkey', 'password', 'sso']);
 
 export function browserSignInResult(flow, raw) {
+  // Consent completed inside the authenticated session: hand the code back
+  // to the initiating tool. The code never enters chat text.
+  if (raw?.state === 'oauth_code' && raw.cardId === flow.cardId && accountName(raw.account) &&
+      (!flow.account || raw.account === flow.account) &&
+      typeof raw.code === 'string' && raw.code.length >= 8 && raw.code.length <= 4096) {
+    return { state: 'oauth_code', account: raw.account, site: flow.site, code: raw.code, method: 'oauth' };
+  }
   const verified = raw?.state === 'signed_in' && raw.cardId === flow.cardId &&
     authenticatedDestination(flow, raw.url) && accountName(raw.account) &&
     (!flow.account || raw.account === flow.account);
@@ -837,6 +868,7 @@ export function needsPrivateLogin(flow, receipt) {
 
 export function browserSignInMessage(flow, receipt) {
   if (receipt?.state === 'signed_in') return 'Signed in to ' + flow.site + ' as ' + receipt.account + '.';
+  if (receipt?.state === 'oauth_code') return 'Authorization completed for ' + flow.site + ' as ' + receipt.account + '.';
   const card = flow.cardId ? '\n[TEHarness computer: ' + flow.cardId + ']' : '';
   const privateChoice = needsPrivateLogin(flow, receipt);
   const choose = 'Open the Computer card to sign in manually, or save your login in the private TEVault card. I’ll continue once the site confirms your account.';

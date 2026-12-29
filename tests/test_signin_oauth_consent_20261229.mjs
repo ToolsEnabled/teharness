@@ -1,0 +1,203 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import { signInBrowser } from '../tui/computer/browser-sign-in.mjs';
+import { createVault } from '../server/vendor/connectors/tevault/src/vault.js';
+import { browserSignInResult, prepareAssistedSignIn } from '../server/lib/website-sign-in.mjs';
+
+const AUTH_URL = 'https://accounts.google.com/o/oauth2/auth?response_type=code&client_id=764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fsdk.cloud.google.com%2Fapplicationdefaultauthcode.html&scope=openid+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcolaboratory&state=abc123&prompt=consent&access_type=offline';
+const ACCOUNT = 'jpinckard95@gmail.com';
+const PASSWORD = 'synthetic-oauth-password';
+const CODE = '4/0A_test-authorization-code';
+
+// --- Card consent detection (real interact() from sign-in-card.mjs) ---
+
+const cardSource = fs.readFileSync(new URL('../tui/computer/sign-in-card.mjs', import.meta.url), 'utf8');
+const interaction = cardSource.match(/(async function interact\([\s\S]*?\n\})\nlet holder/)[1];
+
+function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`, buttons = [{ innerText: 'Continue' }, { innerText: 'Cancel' }] } = {}) {
+  const clicked = [];
+  const makeEl = (spec) => ({
+    hidden: false,
+    disabled: false,
+    readOnly: false,
+    children: [],
+    attrs: {},
+    innerText: spec.innerText ?? '',
+    value: spec.value ?? '',
+    getClientRects: () => [{ width: 200, height: 80 }],
+    getBoundingClientRect: () => ({ width: 200, height: 80 }),
+    getAttribute: (k) => null,
+    closest: () => null,
+    matches: () => false,
+    click() { clicked.push(this.innerText); },
+    ...spec,
+  });
+  const els = buttons.map(makeEl);
+  const document = {
+    readyState: 'complete',
+    forms: [],
+    body: { innerText: text },
+    querySelectorAll(sel) {
+      if (sel.includes('button')) return els;
+      return [];
+    },
+    querySelector() { return null; },
+  };
+  const window = { isSecureContext: true, top: null };
+  window.top = window;
+  const ctx = vm.createContext({
+    window,
+    document,
+    getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+    location: new URL(url),
+    URL,
+    decodeURIComponent,
+  });
+  const run = (expectedOrigin, expectedAccount, action, value = '') =>
+    vm.runInContext(`${interaction}\ninteract(${JSON.stringify(expectedOrigin)}, ${JSON.stringify(expectedAccount)}, ${JSON.stringify(action)}, ${JSON.stringify(value)}, '')`, ctx);
+  return { run, clicked };
+}
+
+test('card: OAuth consent page is detected and consent clicks only the primary button', async () => {
+  const dom = consentDom();
+  const observed = await dom.run('https://accounts.google.com', ACCOUNT, 'observe');
+  assert.equal(observed.state, 'consent');
+  assert.equal(observed.canConsent, true);
+  const done = await dom.run('https://accounts.google.com', ACCOUNT, 'consent');
+  assert.equal(done.state, 'consented');
+  assert.deepEqual(dom.clicked, ['Continue']);
+});
+
+test('card: consent is refused when the page does not name the expected account', async () => {
+  const dom = consentDom({ text: 'Sign in as someone-else@example.com to continue' });
+  const observed = await dom.run('https://accounts.google.com', ACCOUNT, 'observe');
+  assert.notEqual(observed.state, 'consent');
+  const done = await dom.run('https://accounts.google.com', ACCOUNT, 'consent');
+  assert.equal(done.state, 'unverified');
+  assert.deepEqual(dom.clicked, []);
+});
+
+test('card: consent is refused off the authorization request', async () => {
+  const dom = consentDom({ url: 'https://accounts.google.com/' });
+  const done = await dom.run('https://accounts.google.com', ACCOUNT, 'consent');
+  assert.equal(done.state, 'unverified');
+  assert.deepEqual(dom.clicked, []);
+});
+
+// --- Flow: OAuth sign-in with a transient fill failure completes consent ---
+
+async function runOAuthFlow(t) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'th-oauth-'));
+  const prevEnv = { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, TEHARNESS_TEVAULT_BIN: process.env.TEHARNESS_TEVAULT_BIN };
+  const bus = net.createServer();
+  await new Promise((resolve, reject) => bus.once('error', reject).listen(path.join(tmp, 'bus'), resolve));
+  process.env.XDG_RUNTIME_DIR = tmp;
+  delete process.env.TEHARNESS_TEVAULT_BIN;
+
+  const vaultDir = path.join(tmp, 'vault');
+  fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
+  const seedVault = createVault({ home: vaultDir, env: { ...process.env, TEVAULT_HOME: vaultDir } });
+  try {
+    const saved = await seedVault.call('vault_save_login', {
+      site: 'accounts.google.com', username: ACCOUNT, password: PASSWORD, origin: 'https://accounts.google.com',
+    });
+    assert.equal(saved.ok, true, 'seeded synthetic login: ' + JSON.stringify(saved));
+  } finally {
+    await seedVault.closeAll();
+  }
+
+  const cardId = crypto.randomBytes(16).toString('hex');
+  const cardDir = path.join(tmp, 'teharness-computer', cardId);
+  fs.mkdirSync(cardDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(cardDir, 'request.json'), JSON.stringify({ url: AUTH_URL, workspace: 'ws-oauth', assisted: true }), { mode: 0o600 });
+
+  // Scripted card: first username fill fails transiently; after submit the
+  // page becomes a consent page; consent redirects with the code.
+  let usernameFills = 0;
+  let submitted = false;
+  let consented = false;
+  const opLog = [];
+  const sock = net.createServer((conn) => {
+    let line = '';
+    conn.setEncoding('utf8');
+    conn.on('data', (chunk) => {
+      line += chunk;
+      if (!line.endsWith('\n')) return;
+      conn.pause();
+      Promise.resolve().then(async () => {
+        const op = JSON.parse(line);
+        opLog.push(op.action);
+        if (op.action === 'claim') return { state: 'claimed', token: 'tok-1' };
+        if (op.action === 'release') return { state: 'released' };
+        if (op.action === 'username') {
+          usernameFills += 1;
+          return usernameFills === 1 ? { state: 'unverified' } : { state: 'filled' };
+        }
+        if (op.action === 'password') return { state: 'filled' };
+        if (op.action === 'submit') { submitted = true; return { state: 'submitted' }; }
+        if (op.action === 'consent') { consented = true; return { state: 'consented' }; }
+        // observe
+        if (consented) return { state: 'signed_in', url: `https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=${CODE}&state=abc123` };
+        if (submitted) return { state: 'consent', canConsent: true, url: AUTH_URL };
+        return { state: 'login_required', username: true, usernameMatches: false, password: true, url: AUTH_URL };
+      }).then((reply) => conn.end(JSON.stringify(reply) + '\n'));
+    });
+  });
+  await new Promise((resolve, reject) => sock.once('error', reject).listen(path.join(cardDir, 'sign-in.sock'), resolve));
+
+  t.after(async () => {
+    await new Promise((r) => sock.close(() => r()));
+    await new Promise((r) => bus.close(() => r()));
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const flow = {
+    id: 'flow-oauth', cardId, site: 'accounts.google.com', url: AUTH_URL, account: ACCOUNT,
+    hasLogin: true, workspaceId: 'ws-oauth', vaultScope: 'workspace:ws-oauth',
+  };
+  const scope = { workspaceId: 'ws-oauth', vaultScope: 'workspace:ws-oauth', vaultDir, passkeyAllowed: false };
+  const res = await signInBrowser(flow, scope, { fillAllowed: true, openCard: async () => {} });
+  return { res, opLog };
+}
+
+test('flow: OAuth URL is accepted, transient fill failure is retried, consent returns the code', async (t) => {
+  const { res, opLog } = await runOAuthFlow(t);
+  assert.equal(res.state, 'oauth_code', JSON.stringify(res));
+  assert.equal(res.code, CODE);
+  assert.equal(res.account, ACCOUNT);
+  assert.equal(opLog.filter((a) => a === 'username').length, 2, 'username fill retried once after transient failure');
+  assert.ok(opLog.includes('consent'), 'consent was completed in the authenticated session');
+});
+
+test('entry: prepareAssistedSignIn accepts a full OAuth authorization URL', async () => {
+  const scope = { workspaceId: 'ws-oauth', vaultScope: 'workspace:ws-oauth' };
+  const out = await prepareAssistedSignIn({ text: `/sign-in ${AUTH_URL} as ${ACCOUNT}`, scope });
+  assert.equal(out.need, 'browser');
+  assert.equal(out.flow.site, 'accounts.google.com');
+  assert.equal(out.flow.url, AUTH_URL, 'full authorization request URL is kept as the flow target');
+  assert.equal(out.flow.account, ACCOUNT);
+});
+
+test('entry: prepareAssistedSignIn still rejects non-OAuth query URLs', async () => {
+  const scope = { workspaceId: 'ws-oauth', vaultScope: 'workspace:ws-oauth' };
+  const out = await prepareAssistedSignIn({ text: '/sign-in https://example.test/login?next=/home', scope });
+  assert.equal(out.need, 'site');
+});
+
+test('receipt: browserSignInResult returns an oauth_code receipt carrying the code', () => {
+  const flow = { cardId: 'card-1', site: 'accounts.google.com', account: ACCOUNT };
+  const receipt = browserSignInResult(flow, { state: 'oauth_code', cardId: 'card-1', account: ACCOUNT, code: CODE });
+  assert.deepEqual(receipt, { state: 'oauth_code', account: ACCOUNT, site: 'accounts.google.com', code: CODE, method: 'oauth' });
+  const wrongCard = browserSignInResult(flow, { state: 'oauth_code', cardId: 'other', account: ACCOUNT, code: CODE });
+  assert.notEqual(wrongCard?.state, 'oauth_code');
+});
