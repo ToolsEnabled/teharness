@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -560,4 +561,191 @@ test('N1 & N3: /compact after mode switch resets cleanly without sending literal
   );
   assert.ok(afterCompact);
   assert.equal(attempts.length, 1, '/compact after mode switch must not spawn a literal "/compact" model turn');
+});
+
+test('C1: Connect Antigravity leads rotate on READ <-> ACT mode switch (with and without seat telemetry) and preserve missed turns across switch', async (t) => {
+  const GiB = 1024 ** 3;
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-agy-c1-')));
+  const tokenFile = path.join(dir, 'connect.token');
+  fs.writeFileSync(tokenFile, 'c1-token\n', { mode: 0o600 });
+
+  const seatPair = 'pair-' + 'c'.repeat(32);
+  const noSeatPair = 'pair-' + 'd'.repeat(32);
+  let seq = 0;
+  let failNextOnce = false;
+  const submitted = [];
+
+  const broker = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/v1/device/call') {
+        const body = raw ? JSON.parse(raw) : {};
+        if (body.op === 'status') {
+          res.end(JSON.stringify({
+            ok: true,
+            value: {
+              computers: [
+                { pairId: seatPair, computerId: 'dev-seat', name: 'Peer-Seat', state: 'connected', folder: '/work/proj', platform: 'linux', allowWorkers: true, workAllowed: true, clis: ['agy'] },
+                { pairId: noSeatPair, computerId: 'dev-noseat', name: 'Peer-NoSeat', state: 'connected', folder: '/work/proj', platform: 'linux', allowWorkers: true, workAllowed: true, clis: ['agy'] },
+              ],
+            },
+          }));
+          return;
+        }
+        if (body.op === 'probe') {
+          const withSeat = body.pairId === seatPair;
+          res.end(JSON.stringify({
+            ok: true,
+            value: {
+              platform: 'linux',
+              arch: 'x64',
+              cliCapabilities: { gemini: true },
+              reverseMcpCapabilities: { gemini: true },
+              ...(withSeat ? { providerSeats: { gemini: 'seat-1' } } : {}),
+              resources: { cpuCount: 8, cpuBusyPercent: 5, totalMemBytes: 16 * GiB, availMemBytes: 12 * GiB, freeDiskBytes: 100 * GiB },
+            },
+          }));
+          return;
+        }
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+  await new Promise((resolve) => broker.listen(0, '127.0.0.1', resolve));
+
+  const contracts = new Map();
+  const directTransport = {
+    async call(pairId, method, args = {}) {
+      if (method === 'submit') {
+        const contract = structuredClone(args.contract || {});
+        const requestedTid = contract.session?.threadId || null;
+        submitted.push({ pairId, requestedTid, contract });
+        const cid = `fc_c1_${submitted.length}`;
+        if (failNextOnce) {
+          failNextOnce = false;
+          const failRec = { contractId: cid, status: 'failed', revision: 1, failure: { code: 'PEER_TRANSIENT', message: 'transient peer drop' } };
+          contracts.set(cid, failRec);
+          return failRec;
+        }
+        const tid = requestedTid || `remote-conv-${++seq}`;
+        const okRec = {
+          contractId: cid,
+          status: 'completed',
+          revision: 1,
+          sessionId: tid,
+          execution: { sessionId: tid, ...(pairId === seatPair ? { seatKey: 'seat-1' } : {}) },
+          reportedOutcome: { items: [{ text: `REMOTE_OK_${tid}` }] },
+        };
+        contracts.set(cid, okRec);
+        return okRec;
+      }
+      if (method === 'inspect') {
+        return contracts.get(args.contractId) || { contractId: args.contractId, status: 'completed', revision: 1 };
+      }
+      return { ok: true };
+    },
+    async close() {},
+  };
+
+  const srv = createHarnessServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir: dir,
+    tesiProfile: null,
+    execMode: 'live-cli',
+    probeVersionsOnStart: false,
+    enableFleetHub: false,
+    disableExternalPasskeyRelay: true,
+    remoteKnowledgePolicy: 'notice',
+    readResources: () => ({ availableBytes: 8 * GiB, totalBytes: 16 * GiB, cores: 8, load1m: 1, cpuBusyPercent: 5 }),
+    directConnectWorkTransport: directTransport,
+    connectConfig: {
+      workspaceId: 'ws-c1',
+      workspaceIds: ['ws-c1'],
+      brokerUrl: `http://127.0.0.1:${broker.address().port}/`,
+      tokenFile,
+    },
+    detectCliOnPath: (bin) => ({ bin, installed: bin === 'agy', healthy: true }),
+  });
+  t.after(async () => {
+    await srv.close();
+    broker.closeAllConnections?.(); await new Promise((resolve) => broker.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const { url: base } = await srv.listen();
+
+  await fetch(`${base}/api/computers/resources?refresh=1`);
+  const wsRes = await reqJson(base, 'POST', '/api/workspaces', {
+    action: 'upsert',
+    id: 'ws-c1',
+    name: 'Connect C1 Workspace',
+    path: dir,
+    computerId: 'local',
+    computers: [
+      { computerId: 'local', allowWorkers: true },
+      { computerId: seatPair, allowWorkers: true },
+      { computerId: noSeatPair, allowWorkers: true },
+    ],
+    folders: [
+      { computerId: 'local', path: dir },
+      { computerId: seatPair, path: '/work/proj' },
+      { computerId: noSeatPair, path: '/work/proj' },
+    ],
+  });
+  assert.equal(wsRes.status, 200, JSON.stringify(wsRes.data));
+
+
+  const waitLeadReady = (id, minSubs) => eventually(
+    async () => {
+      const st = await reqJson(base, 'GET', '/api/state');
+      return { lead: st.data.leads.find((l) => l.id === id), count: submitted.length };
+    },
+    ({ lead, count }) => count >= minSubs && lead && lead.status === 'ready',
+  );
+
+  // Case A: Peer WITH seat telemetry: READ -> missed failed turn -> switch ACT -> next turn rotates AND carries missed turn
+  const c1 = await reqJson(base, 'POST', '/api/leads', {
+    name: 'ConnectSeatAgy', workspaceId: 'ws-c1', computerId: seatPair, workspace: '/work/proj', provider: 'antigravity', mode: 'READ', fleetMode: 'off',
+  });
+  assert.equal(c1.status, 201, JSON.stringify(c1.data));
+  const idSeat = c1.data.lead.id;
+
+  await reqJson(base, 'POST', `/api/leads/${idSeat}/message`, { text: 'Seat Turn 1 READ' });
+  await waitLeadReady(idSeat, 1);
+  assert.equal(submitted[0].requestedTid, null);
+
+  failNextOnce = true;
+  await reqJson(base, 'POST', `/api/leads/${idSeat}/message`, { text: 'MISSED_TURN_TOKEN_XYZ' });
+  await waitLeadReady(idSeat, 2);
+  assert.equal(submitted[1].requestedTid, 'remote-conv-1');
+
+  await reqJson(base, 'PATCH', `/api/leads/${idSeat}`, { mode: 'ACT' });
+  await reqJson(base, 'POST', `/api/leads/${idSeat}/message`, { text: 'Seat Turn 3 ACT' });
+  await waitLeadReady(idSeat, 3);
+  assert.equal(submitted[2].requestedTid, null, 'Connect peer with seat must rotate away from READ conversation on switch to ACT');
+  assert.match(String(submitted[2].contract.objective || ''), /MISSED_TURN_TOKEN_XYZ/, 'Rotated Connect ACT turn must preserve missed turn in handoff');
+
+  // Staying in ACT must reuse the new ACT remote conversation
+  await reqJson(base, 'POST', `/api/leads/${idSeat}/message`, { text: 'Seat Turn 4 ACT' });
+  await waitLeadReady(idSeat, 4);
+  assert.equal(submitted[3].requestedTid, 'remote-conv-2');
+
+  // Case B: Peer WITHOUT seat telemetry: ACT -> switch READ -> rotates cleanly
+  const c2 = await reqJson(base, 'POST', '/api/leads', {
+    name: 'ConnectNoSeatAgy', workspaceId: 'ws-c1', computerId: noSeatPair, workspace: '/work/proj', provider: 'antigravity', mode: 'ACT', fleetMode: 'off',
+  });
+  assert.equal(c2.status, 201, JSON.stringify(c2.data));
+  const idNoSeat = c2.data.lead.id;
+  await reqJson(base, 'POST', `/api/leads/${idNoSeat}/message`, { text: 'NoSeat Turn 1 ACT' });
+  await waitLeadReady(idNoSeat, 5);
+  assert.equal(submitted[4].requestedTid, null);
+
+  await reqJson(base, 'PATCH', `/api/leads/${idNoSeat}`, { mode: 'READ' });
+  await reqJson(base, 'POST', `/api/leads/${idNoSeat}/message`, { text: 'NoSeat Turn 2 READ' });
+  await waitLeadReady(idNoSeat, 6);
+  assert.equal(submitted[5].requestedTid, null, 'Connect peer without seat must rotate away from ACT conversation on switch to READ');
+  assert.match(String(submitted[5].contract.objective || ''), /NoSeat Turn 1 ACT/);
 });

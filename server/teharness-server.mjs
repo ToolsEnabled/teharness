@@ -23471,14 +23471,23 @@ function createOwnedServer(options, stateDir, owner) {
             leadMessages: priorMsgs,
           })
         );
+        const eligiblePrimaryConnectSession = primaryConnectSession
+          && !shouldRotateAntigravitySessionForMode({
+            provider: lead.provider,
+            saved: primaryConnectSession,
+            mode: connectTargetMode,
+            leadMessages: priorMsgs,
+          })
+          ? primaryConnectSession
+          : null;
         const probedConnectSeatKey = connectActiveSeatKey(connectComp, lead.provider);
         let savedConnectThread = null;
         let savedConnectSeatKey = null;
         let savedConnectMsgCount = priorMsgs.length;
-        const primarySeat = sanitizeConnectSeatKey(primaryConnectSession?.seatKey);
+        const primarySeat = sanitizeConnectSeatKey(eligiblePrimaryConnectSession?.seatKey);
         if (probedConnectSeatKey) {
-          if (primaryConnectSession && (!primarySeat || primarySeat === probedConnectSeatKey)) {
-            savedConnectThread = primaryConnectSession.threadId.trim();
+          if (eligiblePrimaryConnectSession && (!primarySeat || primarySeat === probedConnectSeatKey)) {
+            savedConnectThread = eligiblePrimaryConnectSession.threadId.trim();
             savedConnectSeatKey = primarySeat || probedConnectSeatKey;
             const rec = matchingConnectSessions(lead.provider).find((e) => e.threadId.trim() === savedConnectThread);
             if (Number.isInteger(rec?.lastMessageCount)) savedConnectMsgCount = rec.lastMessageCount;
@@ -23494,8 +23503,8 @@ function createOwnedServer(options, stateDir, owner) {
               savedConnectMsgCount = priorMsgs.length;
             }
           }
-        } else if (primaryConnectSession) {
-          savedConnectThread = primaryConnectSession.threadId.trim();
+        } else if (eligiblePrimaryConnectSession) {
+          savedConnectThread = eligiblePrimaryConnectSession.threadId.trim();
           savedConnectSeatKey = primarySeat;
           const rec = matchingConnectSessions(lead.provider).find((e) => e.threadId.trim() === savedConnectThread);
           if (Number.isInteger(rec?.lastMessageCount)) savedConnectMsgCount = rec.lastMessageCount;
