@@ -123,16 +123,16 @@ export function offloadCapabilityToken(operatorToken, leadId) {
 export function ensureWorkspaceAdminToken(stateDir) {
   const file = path.join(stateDir, 'workspace-admin-token');
   try {
-    const existing = fs.readFileSync(file, 'utf8').trim();
+    const existing = readPrivateFile(file).trim();
     if (WORKSPACE_ADMIN_TOKEN_PATTERN.test(existing)) return existing;
-  } catch { /* no stored token yet */ }
+  } catch { /* no private stored token yet */ }
   const token = `thwsadm_${crypto.randomBytes(32).toString('base64url')}`;
   try {
     fs.writeFileSync(file, `${token}\n`, { mode: 0o600 });
     fs.chmodSync(file, 0o600);
   } catch { /* fall through to re-read */ }
   try {
-    const again = fs.readFileSync(file, 'utf8').trim();
+    const again = readPrivateFile(file).trim();
     if (WORKSPACE_ADMIN_TOKEN_PATTERN.test(again)) return again;
   } catch { /* no stored token */ }
   return token;
@@ -140,11 +140,17 @@ export function ensureWorkspaceAdminToken(stateDir) {
 
 export function loadWorkspaceAdminToken(stateDir) {
   try {
-    const token = fs.readFileSync(path.join(stateDir, 'workspace-admin-token'), 'utf8').trim();
+    const token = readPrivateFile(path.join(stateDir, 'workspace-admin-token')).trim();
     return WORKSPACE_ADMIN_TOKEN_PATTERN.test(token) ? token : null;
   } catch {
     return null;
   }
+}
+
+/** The stored workspace-admin credential for a state dir, or null. Owner programs read it
+ * the same way they read the operator token. */
+export function readWorkspaceAdminToken(stateDir) {
+  return loadWorkspaceAdminToken(stateDir);
 }
 
 /** Read a file that must belong to this OS user and be private to it (POSIX). */
@@ -472,6 +478,9 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
   if (!OPERATOR_MODES.includes(mode)) fail('OPERATOR_AUTH_MODE_INVALID', `Unknown operator sign-in mode "${mode}".`);
   const issued = ensureOperatorToken(stateDir);
   if (issued.rotated) log(`operator token replaced (${issued.reason}); TEHarness programs read the new one from ${OPERATOR_TOKEN_FILE}`);
+  // Provision the independent workspace-admin credential at hub startup so the gate has a
+  // stored credential to check against from the first request.
+  ensureWorkspaceAdminToken(stateDir);
   const token = issued.token;
   const fingerprint = tokenFingerprint(token);
   const sessionsFile = path.join(stateDir, OPERATOR_SESSIONS_FILE);

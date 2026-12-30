@@ -1,7 +1,7 @@
 // CLI subcommand: `teharness workspace <list|policy|sync-knowledge>`
 // Inspects and controls per-workspace sharing vs. isolation policy & scoped Knowledge sync.
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
-import { hubAuthHeaders } from '../server/lib/operator-auth.mjs';
+import { hubAuthHeaders, readWorkspaceAdminToken } from '../server/lib/operator-auth.mjs';
 import { resolveWorkspacePolicy } from '../server/lib/workspace-policy.mjs';
 
 function printUsage() {
@@ -34,17 +34,22 @@ function defaultHubUrl(urlArg) {
 
 async function apiJson(baseUrl, method, apiPath, body = undefined, stateDir = null) {
   const headers = await hubAuthHeaders(baseUrl, { stateDir: stateDir || resolveHarnessStateDir() });
-  // Workspace mutations need the workspace-admin credential. It is sent only on workspace
-  // definition mutations (POST /api/workspaces, PATCH /api/workspaces/:id) to a verified hub,
-  // and only when the operator's own environment sets TEHARNESS_WORKSPACE_ADMIN_TOKEN;
-  // agents never get it.
-  const adminToken = String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim();
-  if (adminToken && method !== 'GET' && headers.authorization && /^\/api\/workspaces(?:\/[a-zA-Z0-9_-]+)?$/.test(apiPath))
+  // Workspace mutations need the workspace-admin credential. It is sent only on the two
+  // workspace-definition mutation pairs (POST /api/workspaces, PATCH /api/workspaces/:id)
+  // to a verified hub, taken from the operator's environment or from the hub's stored
+  // credential file; agents never get it. Redirects are manual so the header can never be
+  // forwarded to a different destination.
+  const isWorkspaceMutation = (method === 'POST' && apiPath === '/api/workspaces')
+    || (method === 'PATCH' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+$/.test(apiPath));
+  const adminToken = String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
+    || (isWorkspaceMutation && headers.authorization ? readWorkspaceAdminToken(stateDir || resolveHarnessStateDir()) || '' : '');
+  if (adminToken && isWorkspaceMutation && headers.authorization)
     headers['x-teharness-workspace-admin'] = adminToken;
   if (body !== undefined) headers['content-type'] = 'application/json';
   const res = await fetch(`${baseUrl}${apiPath}`, {
     method,
     headers,
+    redirect: 'manual',
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(15_000),
   });

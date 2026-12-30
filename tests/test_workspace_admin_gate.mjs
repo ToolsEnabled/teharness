@@ -104,6 +104,12 @@ test('compute-server createWorkspaceName needs the workspace-admin capability', 
     // With the capability the gate passes and the request proceeds to server lookup.
     res = await send(port, { method: 'POST', pathName, headers: { ...bearer(token), ...admin(stateDir) }, body });
     assert.notEqual(res.status, 403, 'admin capability must pass the gate');
+
+    // The creation is audited with creator and approver after the synchronous save.
+    const audit = fs.readFileSync(path.join(stateDir, 'workspace-audit.jsonl'), 'utf8').trim().split('\n')
+      .map((line) => JSON.parse(line));
+    assert.ok(audit.some((r) => r.action === 'create' && r.creator === 'owner' && r.approver === 'owner'),
+      'compute-server creation must be audited with creator/approver');
   });
 });
 
@@ -114,6 +120,7 @@ test('workspace changes are recorded in the audit log', async () => {
     assert.equal(res.status, 200);
     const audit = fs.readFileSync(path.join(stateDir, 'workspace-audit.jsonl'), 'utf8').trim().split('\n');
     const rows = audit.map((line) => JSON.parse(line));
-    assert.ok(rows.some((r) => r.action === 'create' && r.workspaceId === 'ws-audit' && r.via === 'workspace-admin'));
+    assert.ok(rows.some((r) => r.action === 'create' && r.workspaceId === 'ws-audit' && r.via === 'workspace-admin'
+      && r.creator === 'owner' && r.approver === 'owner'));
   });
 });

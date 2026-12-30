@@ -18941,12 +18941,16 @@ function createOwnedServer(options, stateDir, owner) {
   // point, so the creator and approver are the owner. Called only after the change has been
   // durably saved, so the log never reports a change that did not happen.
   function recordWorkspaceAudit(action, workspaceId) {
-    try {
-      fs.appendFileSync(path.join(stateDir, 'workspace-audit.jsonl'),
-        `${JSON.stringify({ at: nowIso(), action, workspaceId, creator: 'owner', approver: 'owner', via: 'workspace-admin' })}\n`);
-    } catch (err) {
-      console.error('workspace audit write failed:', err?.message || err);
+    const line = `${JSON.stringify({ at: nowIso(), action, workspaceId, creator: 'owner', approver: 'owner', via: 'workspace-admin' })}\n`;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        fs.appendFileSync(path.join(stateDir, 'workspace-audit.jsonl'), line);
+        return true;
+      } catch (err) {
+        if (attempt === 1) console.error('workspace audit write failed:', err?.message || err);
+      }
     }
+    return false;
   }
 
   async function updateWorkspace(req, res, id, body, wsMatch) {
@@ -19149,9 +19153,12 @@ function createOwnedServer(options, stateDir, owner) {
       return sendJson(res, 503, { ok: false, error: 'workspace_not_saved', message: 'Could not save the workspace. Check the state folder and try again.' });
     }
     state.workspaces = workspaces;
-    if (auditAction) recordWorkspaceAudit(auditAction, id);
     if (!entry) {
       for (const lead of state.leads) if (lead.workspaceId === id) lead.workspaceId = null;
+    }
+    if (auditAction && !recordWorkspaceAudit(auditAction, id)) {
+      return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+        message: 'The workspace change was saved, but its audit record could not be written. Check the state folder.' });
     }
     void passkeySharingManager.reconcile({ refreshConnect: false });
     if (entry?.isolationMode === 'microvm-luks2' && state.microVmMode) {
@@ -37372,8 +37379,14 @@ function createOwnedServer(options, stateDir, owner) {
               updatedAt: nowIso(),
             };
             state.workspaces.push(nextWs);
-            saveState();
-            recordWorkspaceAudit('create', newId);
+            if (!store.saveSync(state)) {
+              state.workspaces.pop();
+              return sendJson(res, 503, { ok: false, error: 'workspace_not_saved', message: 'Could not save the workspace. Check the state folder and try again.' });
+            }
+            if (!recordWorkspaceAudit('create', newId)) {
+              return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+                message: 'The workspace was saved, but its audit record could not be written. Check the state folder.' });
+            }
             broadcast('state', fullSnapshot());
             wsId = newId;
             createdWorkspace = nextWs;
