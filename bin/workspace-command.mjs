@@ -1,7 +1,7 @@
 // CLI subcommand: `teharness workspace <list|policy|sync-knowledge>`
 // Inspects and controls per-workspace sharing vs. isolation policy & scoped Knowledge sync.
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
-import { hubAuthHeaders, readOperatorToken, readWorkspaceAdminToken } from '../server/lib/operator-auth.mjs';
+import { fetchWorkspaceAdminToken, hubAuthHeaders, readOperatorToken } from '../server/lib/operator-auth.mjs';
 import { resolveWorkspacePolicy } from '../server/lib/workspace-policy.mjs';
 
 function printUsage() {
@@ -43,10 +43,11 @@ async function apiJson(baseUrl, method, apiPath, body = undefined, stateDir = nu
   const headers = await hubAuthHeaders(baseUrl, { stateDir: stateDir || resolveHarnessStateDir() });
   // Workspace mutations need the workspace-admin credential. It is sent only on the two
   // workspace-definition mutation pairs (POST /api/workspaces, PATCH /api/workspaces/:id)
-  // to a verified hub, taken from the operator's environment or from the hub's stored
-  // credential file; agents never get it. The stored credential belongs to this
-  // computer's hub, so it is sent only to a loopback hub — never to a remote hub.
-  // Redirects are manual so the header can never be forwarded to a different destination.
+  // to a verified hub, taken from the operator's environment or fetched from the hub's
+  // in-memory credential over an operator-token-authenticated endpoint; agents never
+  // get it. The credential belongs to this computer's hub, so it is sent only to a
+  // loopback hub — never to a remote hub. Redirects are manual so the header can
+  // never be forwarded to a different destination.
   const isWorkspaceMutation = (method === 'POST' && apiPath === '/api/workspaces')
     || (method === 'PATCH' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+$/.test(apiPath));
   // Bind the credential to its destination: only send it when the bearer in use
@@ -55,7 +56,7 @@ async function apiJson(baseUrl, method, apiPath, body = undefined, stateDir = nu
   const localToken = readOperatorToken(stateDir || resolveHarnessStateDir());
   const adminToken = (isWorkspaceMutation && isLoopbackHubUrl(baseUrl) && localToken && headers.authorization === `Bearer ${localToken}`)
     ? (String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
-      || readWorkspaceAdminToken(stateDir || resolveHarnessStateDir()) || '')
+      || await fetchWorkspaceAdminToken(baseUrl, localToken) || '')
     : '';
   if (adminToken && isWorkspaceMutation && headers.authorization)
     headers['x-teharness-workspace-admin'] = adminToken;

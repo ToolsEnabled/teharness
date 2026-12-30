@@ -8,7 +8,7 @@
 //                                                          (used over SSH by `teharness tui --ssh`); it is a secret
 import { formatHubUrl, resolveHarnessStateDir } from '../server/teharness-server.mjs';
 import {
-  bearer, candidateOperatorTokens, chooseOperatorToken, readOperatorToken, readWorkspaceAdminToken, saveHubCredential, tokenFingerprint, verifyHubHoldsToken,
+  bearer, candidateOperatorTokens, chooseOperatorToken, fetchWorkspaceAdminToken, readOperatorToken, saveHubCredential, tokenFingerprint, verifyHubHoldsToken,
 } from '../server/lib/operator-auth.mjs';
 import { fetchRemoteOperatorToken, validatePortNumber } from '../server/lib/remote-tui.mjs';
 
@@ -122,15 +122,16 @@ export async function runAuthCommand(argv) {
   };
   try {
     if (opts.sub === 'login-url') {
-      // Present the workspace-admin credential when readable so the browser session
+      // Present the workspace-admin credential when available so the browser session
       // carries workspace-admin authority (global:D192); without it the session is
-      // operator-only and cannot create workspaces. The stored credential belongs to
-      // this computer's hub, so it is sent only to a loopback hub.
+      // operator-only and cannot create workspaces. The credential is fetched from
+      // the hub's in-memory store over an operator-token-authenticated endpoint and
+      // belongs to this computer's hub, so it is sent only to a loopback hub.
       // Bind the credential to its destination: only send it when the bearer in
       // use is exactly this computer's state-folder operator token, on a loopback URL.
       const adminToken = (isLoopbackHubUrl(baseUrl) && token === readOperatorToken(resolveHarnessStateDir()))
         ? (String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
-          || readWorkspaceAdminToken(resolveHarnessStateDir()) || '')
+          || await fetchWorkspaceAdminToken(baseUrl, token) || '')
         : '';
       const data = await call('/api/operator/login-code', 'POST',
         adminToken ? { 'x-teharness-workspace-admin': adminToken } : {});

@@ -61,7 +61,7 @@ import { OPENSHELL_DEFAULT_WORKDIR, sanitizeSandboxName, parseOpenShellArgs } fr
 import { parseComputeServersCommandArgs, formatComputeServerRow } from '../server/lib/compute-servers.mjs';
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
 import { createLocalVoiceClient } from '../server/lib/local-voice.mjs';
-import { candidateOperatorTokens, chooseOperatorToken, OPERATOR_TOKEN_ENV, readOperatorToken, readWorkspaceAdminToken, saveHubCredential, tokenFingerprint, verifyHubHoldsToken } from '../server/lib/operator-auth.mjs';
+import { candidateOperatorTokens, chooseOperatorToken, fetchWorkspaceAdminToken, OPERATOR_TOKEN_ENV, readOperatorToken, saveHubCredential, tokenFingerprint, verifyHubHoldsToken } from '../server/lib/operator-auth.mjs';
 import { fetchRemoteOperatorToken } from '../server/lib/remote-tui.mjs';
 
 // Settings modal rows: Exec Mode, ACT Perm, Time Limit, Continue, Theme, MicroVM, Computers, Passkey, Fleet Std/Fast/Ship, Auto Compute.
@@ -6484,8 +6484,9 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
       ...headers,
     };
     // Workspace creation/change/removal needs the independent workspace-admin credential
-    // (global:D192). The TUI is an owner program, so it presents the stored credential
-    // only on those mutation pairs, and only to a verified hub.
+    // (global:D192). The TUI is an owner program, so it fetches the hub's in-memory
+    // credential over an operator-token-authenticated endpoint and presents it only
+    // on those mutation pairs, and only to a verified hub.
     const isWorkspaceMutation = (method === 'POST' && ep === '/api/workspaces')
       || (method === 'PATCH' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+$/.test(ep))
       || (method === 'POST' && /^\/api\/compute-servers\/[a-zA-Z0-9_-]+\/workspaces$/.test(ep)
@@ -6496,7 +6497,7 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
     if (isWorkspaceMutation && hubAuth.token && hubAuth.verified && !options?.base && isLoopbackHubUrl(BASE_URL)
       && readOperatorToken(resolveHarnessStateDir()) === hubAuth.token) {
       const adminToken = String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
-        || readWorkspaceAdminToken(resolveHarnessStateDir()) || '';
+        || await fetchWorkspaceAdminToken(BASE_URL, hubAuth.token) || '';
       if (adminToken) reqHeaders['x-teharness-workspace-admin'] = adminToken;
     }
     res = await request(`${options?.base || BASE_URL}${ep}`, {

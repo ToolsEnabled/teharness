@@ -114,44 +114,46 @@ export function offloadCapabilityToken(operatorToken, leadId) {
 
 /**
  * The workspace-admin credential: authorizes creating, changing, or removing TEHarness workspaces.
- * It is an independent random secret stored in <stateDir>/workspace-admin-token (0600), generated once
- * and never derived from the operator token — possession of the operator token alone does not confer
- * it. Only the operator's own programs present it (the CLI sends it only when
- * TEHARNESS_WORKSPACE_ADMIN_TOKEN is set in its environment); agents are never given it, so they
- * cannot mint workspaces even when they can reach the hub.
+ * It is an independent random secret generated once per hub process and held only in hub memory —
+ * never written to a file a same-UID worker could read, and never derived from the operator token.
+ * Owner programs fetch it from the hub over an operator-token-authenticated endpoint
+ * (GET /api/operator/workspace-admin-token); agents are never given it, so they cannot mint
+ * workspaces even when they can reach the hub.
  */
+const workspaceAdminTokenByStateDir = new Map();
+
 export function ensureWorkspaceAdminToken(stateDir) {
-  const file = path.join(stateDir, 'workspace-admin-token');
-  try {
-    const existing = readPrivateFile(file).trim();
-    if (WORKSPACE_ADMIN_TOKEN_PATTERN.test(existing)) return existing;
-  } catch { /* no private stored token yet */ }
+  const existing = workspaceAdminTokenByStateDir.get(stateDir);
+  if (existing && WORKSPACE_ADMIN_TOKEN_PATTERN.test(existing)) return existing;
   const token = `thwsadm_${crypto.randomBytes(32).toString('base64url')}`;
-  try {
-    // Atomic private write: never follows a symlink and never exposes the secret
-    // under a permissive mode before chmod.
-    writePrivateFile(file, `${token}\n`);
-  } catch { /* fall through to re-read */ }
-  try {
-    const again = readPrivateFile(file).trim();
-    if (WORKSPACE_ADMIN_TOKEN_PATTERN.test(again)) return again;
-  } catch { /* no stored token */ }
+  workspaceAdminTokenByStateDir.set(stateDir, token);
   return token;
 }
 
 export function loadWorkspaceAdminToken(stateDir) {
+  const token = workspaceAdminTokenByStateDir.get(stateDir);
+  return token && WORKSPACE_ADMIN_TOKEN_PATTERN.test(token) ? token : null;
+}
+
+/** The in-memory workspace-admin credential for a state dir, or null. In-process callers
+ * (the hub itself, tests) use this; owner programs fetch it via fetchWorkspaceAdminToken. */
+export function readWorkspaceAdminToken(stateDir) {
+  return loadWorkspaceAdminToken(stateDir);
+}
+
+/** Fetch the hub's in-memory workspace-admin credential. Requires the operator token. */
+export async function fetchWorkspaceAdminToken(baseUrl, operatorToken) {
+  if (!baseUrl || !operatorToken) return null;
   try {
-    const token = readPrivateFile(path.join(stateDir, 'workspace-admin-token')).trim();
-    return WORKSPACE_ADMIN_TOKEN_PATTERN.test(token) ? token : null;
+    const res = await fetch(`${String(baseUrl).replace(/\/$/, '')}/api/operator/workspace-admin-token`, {
+      headers: { Authorization: `Bearer ${operatorToken}` },
+    });
+    if (!res.ok) return null;
+    const body = await res.json().catch(() => null);
+    return body && typeof body.token === 'string' && WORKSPACE_ADMIN_TOKEN_PATTERN.test(body.token) ? body.token : null;
   } catch {
     return null;
   }
-}
-
-/** The stored workspace-admin credential for a state dir, or null. Owner programs read it
- * the same way they read the operator token. */
-export function readWorkspaceAdminToken(stateDir) {
-  return loadWorkspaceAdminToken(stateDir);
 }
 
 /** Read a file that must belong to this OS user and be private to it (POSIX). */

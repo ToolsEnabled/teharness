@@ -41,7 +41,7 @@ import { connectStateDir, readGrant } from '../server/lib/connect-pairing.mjs';
 import {
   healthFailure, hubBaseUrl, openRemoteHubTransport, operatorTokenFor, probeUrlHealth, readRemoteHubConfig, resolveExplicitRemoteSpec, tunnelOperatorToken, writeRemoteHubConfig,
 } from '../server/lib/remote-tui.mjs';
-import { bearer, readOperatorToken, readWorkspaceAdminToken, runningHub } from '../server/lib/operator-auth.mjs';
+import { bearer, fetchWorkspaceAdminToken, readOperatorToken, runningHub } from '../server/lib/operator-auth.mjs';
 import { currentTuiScript, TUI_SCRIPT, tuiEnv } from '../server/lib/tui-window.mjs';
 import { openWindowHost } from '../server/lib/window-host.mjs';
 import { browserAllowed } from '../server/lib/online-window.mjs';
@@ -281,14 +281,16 @@ async function signedInUrl(url, token, { pathname = '/', searchParams = null } =
   if (!token) return target.href;
   try {
     const base = hubBaseUrl(url);
-    // Present the workspace-admin credential when readable so the signed-in browser
-    // session carries workspace-admin authority (global:D192). The stored credential
-    // belongs to this computer's hub, so it is sent only to a loopback hub.
-    // Bind the credential to its destination: only send it when the bearer in
-    // use is exactly this computer's state-folder operator token, on a loopback URL.
+    // Present the workspace-admin credential when available so the signed-in browser
+    // session carries workspace-admin authority (global:D192). The credential is
+    // fetched from the hub's in-memory store over an operator-token-authenticated
+    // endpoint and belongs to this computer's hub, so it is sent only to a
+    // loopback hub. Bind the credential to its destination: only send it when the
+    // bearer in use is exactly this computer's state-folder operator token, on a
+    // loopback URL.
     const adminToken = (isLoopbackHubUrl(url) && token === readOperatorToken(resolveHarnessStateDir()))
       ? (String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
-        || readWorkspaceAdminToken(resolveHarnessStateDir()) || '')
+        || await fetchWorkspaceAdminToken(hubBaseUrl(url), token) || '')
       : '';
     const res = await fetch(`${base}/api/operator/login-code`, {
       method: 'POST',

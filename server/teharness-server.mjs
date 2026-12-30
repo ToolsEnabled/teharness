@@ -18979,8 +18979,9 @@ function createOwnedServer(options, stateDir, owner) {
       try {
         // Never append behind a torn tail — including one left by a previous process.
         ensureCleanAuditTail(file);
+        const existed = fs.existsSync(file);
         const fd = fs.openSync(file, 'a');
-        let fsyncFailed = false;
+        let durable = true;
         try {
           let written = 0;
           while (written < buf.length) {
@@ -18995,13 +18996,24 @@ function createOwnedServer(options, stateDir, owner) {
             // append (the row may already be in the file, and a retry would
             // duplicate it). The caller treats this as an audit failure.
             console.error('workspace audit fsync failed:', err?.message || err);
-            fsyncFailed = true;
+            durable = false;
+          }
+          if (durable && !existed) {
+            // The file itself was just created: sync its parent directory so the
+            // directory entry is durable before the catalog write is admitted.
+            try {
+              const dfd = fs.openSync(stateDir, 'r');
+              try { fs.fsyncSync(dfd); } finally { try { fs.closeSync(dfd); } catch { /* best-effort */ } }
+            } catch (err) {
+              console.error('workspace audit directory fsync failed:', err?.message || err);
+              durable = false;
+            }
           }
         } finally {
           // A throwing close must never override the fsync-failure verdict.
           try { fs.closeSync(fd); } catch { /* best-effort */ }
         }
-        if (fsyncFailed) return false;
+        if (!durable) return false;
         return true;
       } catch (err) {
         if (attempt === 4) console.error('workspace audit write failed:', err?.message || err);
@@ -29584,6 +29596,15 @@ function createOwnedServer(options, stateDir, owner) {
           return sendJson(res, 403, { ok: false, error: 'operator_token_required', message: 'A browser sign-in code needs the operator token.' });
         }
         return sendJson(res, 200, operatorGate.loginLink(req));
+      }
+      if (req.method === 'GET' && pathname === '/api/operator/workspace-admin-token') {
+        // Only a program holding the operator token may fetch the in-memory
+        // workspace-admin credential; run-token workers and browser sessions
+        // never receive it.
+        if (operatorVia !== 'token') {
+          return sendJson(res, 403, { ok: false, error: 'operator_token_required', message: 'The workspace-admin credential needs the operator token.' });
+        }
+        return sendJson(res, 200, { ok: true, token: operatorGate.workspaceAdminTokenFor() });
       }
       if (req.method === 'POST' && pathname === '/api/operator/enforce') {
         if (operatorVia !== 'token' && operatorVia !== 'session') {
