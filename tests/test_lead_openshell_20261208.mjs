@@ -15,7 +15,8 @@ import {
   normalizeLeadOpenShell,
   parseOpenShellArgs,
 } from '../server/lib/lead-openshell.mjs';
-import { runTesoloTurn } from '../server/lib/tesolo-agent.mjs';
+import http from 'node:http';
+import { runTesoloApiTurn } from '../server/lib/tesolo-api-turn.mjs';
 import { buildDriverLaunchSpec } from '../server/lib/engine-drivers.mjs';
 import { localFetch } from './fixture-http.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
@@ -144,80 +145,114 @@ test('stopLeadOpenShell supports stop vs delete and buildOpenShellExecArgs build
   assert.equal(parseOpenShellArgs('invalid-arg').ok, false);
 });
 
-test('runTesoloTurn routes run_command into openshell sandbox exec ONLY when lead openShell is enabled', async () => {
+test('runTesoloApiTurn routes run_command into openshell sandbox exec ONLY when lead openShell is enabled', async () => {
+  // Migrated to runTesoloApiTurn / Python loop: no fetchImpl/spawnImpl injection.
+  // Tools run through the real tesolo-mcp-server.mjs via mcpSpec (as in
+  // test_tesolo_api_turn_client_20261230.mjs). OpenShell is configured via the
+  // TESOLO_MCP_OPENSHELL env the MCP server reads, and a fake `openshell`
+  // binary placed first on PATH records its argv and prints a canned uid,
+  // standing in for the old fakeSpawn. The model endpoint is a real
+  // node:http SSE server on 127.0.0.1 (bare-origin baseUrl; the Python loop
+  // appends /v1/chat/completions).
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-os-harness-'));
-  try {
-    const spawns = [];
-    const fakeSpawn = (cmd, args, opts) => {
-      spawns.push({ cmd, args, opts });
-      const child = new EventEmitter();
-      child.stdout = new EventEmitter();
-      child.stderr = new EventEmitter();
-      child.pid = 42424;
-      child.kill = () => {};
-      queueMicrotask(() => {
-        child.stdout.emit('data', Buffer.from('uid=1000(ubuntu)\n'));
-        child.emit('close', 0, null);
-      });
-      return child;
-    };
+  const binDir = path.join(tmpDir, 'fake-bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  const logPath = path.join(tmpDir, 'openshell-calls.jsonl');
+  const fakeOpenshell = path.join(binDir, 'openshell');
+  fs.writeFileSync(fakeOpenshell, `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(process.env.FAKE_OPENSHELL_LOG, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.stdout.write('uid=1000(ubuntu)\\n');
+`, { mode: 0o755 });
 
-    const makeFetch = () => {
-      let step = 0;
-      return async () => {
-        step += 1;
-        if (step === 1) {
-          const payload = [
-            `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'run_command', arguments: JSON.stringify({ command: 'id' }) } }] }, finish_reason: null }] })}`,
-            `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}`,
-            'data: [DONE]',
-          ].join('\n\n') + '\n\n';
-          return new Response(payload, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  const startSseServer = async () => {
+    const state = { calls: 0, bodies: [] };
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        try { state.bodies.push(JSON.parse(body)); } catch {}
+        state.calls += 1;
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (state.calls === 1) {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'run_command', arguments: JSON.stringify({ command: 'id' }) } }] }, finish_reason: null }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+        } else {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Done inside sandbox.' }, finish_reason: null }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
         }
-        const payload = [
-          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Done inside sandbox.' }, finish_reason: null }] })}`,
-          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}`,
-          'data: [DONE]',
-        ].join('\n\n') + '\n\n';
-        return new Response(payload, { status: 200, headers: { 'content-type': 'text/event-stream' } });
-      };
-    };
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return { server, state, baseUrl: `http://127.0.0.1:${server.address().port}` };
+  };
+  const closeServer = (server) => new Promise((resolve) => server.close(resolve));
+
+  try {
+    const mcpSpecFor = (openShell) => ({
+      command: process.execPath,
+      args: [path.join(ROOT, 'server', 'lib', 'tesolo-mcp-server.mjs'), '--cwd', tmpDir, '--mode', 'ACT'],
+      env: openShell
+        ? {
+            PATH: `${binDir}:${process.env.PATH || ''}`,
+            TESOLO_MCP_OPENSHELL: JSON.stringify({ enabled: true, sandbox: 'teh-alpha', workdir: '/sandbox/work' }),
+            FAKE_OPENSHELL_LOG: logPath,
+          }
+        : {},
+      timeout: 60,
+    });
 
     // Lead A WITH openShell enabled -> MUST wrap run_command in openshell sandbox exec
-    const resA = await runTesoloTurn({
-      protocol: 'openai',
-      baseUrl: 'http://127.0.0.1:19100/v1',
-      model: 'qwen4-35b-community',
-      prompt: 'Check uid',
-      cwd: tmpDir,
-      mode: 'ACT',
-      openShell: normalizeLeadOpenShell({ enabled: true, sandbox: 'teh-alpha', workdir: '/sandbox/work', host: 'local' }),
-      fetchImpl: makeFetch(),
-      spawnImpl: fakeSpawn,
-    });
-    assert.equal(resA.ok, true);
-    assert.equal(spawns.length, 1);
-    assert.equal(spawns[0].cmd, 'openshell');
-    assert.ok(spawns[0].args.includes('--name') && spawns[0].args.includes('teh-alpha'));
-    assert.ok(spawns[0].args.includes('--no-tty'));
-    assert.equal(spawns[0].opts.stdio[0], 'ignore', 'stdin must be ignored for openshell exec');
+    const a = await startSseServer();
+    try {
+      const resA = await runTesoloApiTurn({
+        protocol: 'openai',
+        baseUrl: a.baseUrl,
+        apiKey: 'test-key',
+        model: 'qwen4-35b-community',
+        prompt: 'Check uid',
+        cwd: tmpDir,
+        runtimeRoot: ROOT,
+        maxSteps: 8,
+        maxTokens: 1024,
+        mcpSpec: mcpSpecFor(true),
+      });
+      assert.equal(resA.ok, true, JSON.stringify(resA));
+      assert.equal(resA.text, 'Done inside sandbox.');
+      assert.ok(fs.existsSync(logPath), 'fake openshell must be invoked when openShell is enabled');
+      const calls = fs.readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      assert.equal(calls.length, 1);
+      assert.ok(calls[0].includes('sandbox') && calls[0].includes('exec'), JSON.stringify(calls));
+      assert.ok(calls[0].includes('--name') && calls[0].includes('teh-alpha'), JSON.stringify(calls));
+      assert.ok(calls[0].includes('--no-tty'), JSON.stringify(calls));
+      const toolMsg = a.state.bodies[1]?.messages?.find((m) => m.role === 'tool');
+      assert.match(toolMsg?.content || '', /uid=1000\(ubuntu\)/, 'canned openshell output must reach the model');
+    } finally { await closeServer(a.server); }
 
     // Sibling Lead B WITHOUT openShell -> MUST run normal host shell, NOT openshell
-    spawns.length = 0;
-    const resB = await runTesoloTurn({
-      protocol: 'openai',
-      baseUrl: 'http://127.0.0.1:19100/v1',
-      model: 'qwen4-35b-community',
-      prompt: 'Check uid',
-      cwd: tmpDir,
-      mode: 'ACT',
-      openShell: null,
-      fetchImpl: makeFetch(),
-      spawnImpl: fakeSpawn,
-    });
-    assert.equal(resB.ok, true);
-    assert.equal(spawns.length, 1);
-    assert.notEqual(spawns[0].cmd, 'openshell');
+    fs.rmSync(logPath, { force: true });
+    const b = await startSseServer();
+    try {
+      const resB = await runTesoloApiTurn({
+        protocol: 'openai',
+        baseUrl: b.baseUrl,
+        apiKey: 'test-key',
+        model: 'qwen4-35b-community',
+        prompt: 'Check uid',
+        cwd: tmpDir,
+        runtimeRoot: ROOT,
+        maxSteps: 8,
+        maxTokens: 1024,
+        mcpSpec: mcpSpecFor(false),
+      });
+      assert.equal(resB.ok, true, JSON.stringify(resB));
+      assert.equal(resB.text, 'Done inside sandbox.');
+      assert.ok(!fs.existsSync(logPath), 'openshell must NOT be invoked without openShell');
+      const toolMsg = b.state.bodies[1]?.messages?.find((m) => m.role === 'tool');
+      assert.match(toolMsg?.content || '', /uid=\d+/, 'host shell `id` output must reach the model');
+    } finally { await closeServer(b.server); }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
