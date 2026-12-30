@@ -18936,13 +18936,17 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   // Append-only audit of workspace creation/removal (global:D192): every change records the
-  // workspace id, action, and time. The gate above guarantees only an operator-token caller
-  // presenting the workspace-admin capability can reach this point.
+  // workspace id, action, creator, approver, and time. The gate above guarantees only an
+  // operator-token caller presenting the independent workspace-admin credential can reach this
+  // point, so the creator and approver are the owner. Called only after the change has been
+  // durably saved, so the log never reports a change that did not happen.
   function recordWorkspaceAudit(action, workspaceId) {
     try {
       fs.appendFileSync(path.join(stateDir, 'workspace-audit.jsonl'),
-        `${JSON.stringify({ at: nowIso(), action, workspaceId, via: 'workspace-admin' })}\n`);
-    } catch { /* audit is best-effort; the workspace change itself already succeeded */ }
+        `${JSON.stringify({ at: nowIso(), action, workspaceId, creator: 'owner', approver: 'owner', via: 'workspace-admin' })}\n`);
+    } catch (err) {
+      console.error('workspace audit write failed:', err?.message || err);
+    }
   }
 
   async function updateWorkspace(req, res, id, body, wsMatch) {
@@ -18960,8 +18964,7 @@ function createOwnedServer(options, stateDir, owner) {
         return sendJson(res, 404, { ok: false, error: 'workspace_not_found', message: `Workspace "${targetId}" was not found.` });
       }
       if (targetId === state.defaultWorkspaceId) return sendJson(res, 409, {error: 'default_workspace'});
-      recordWorkspaceAudit('remove', targetId);
-      return saveWorkspace(res, null, targetId, { action: 'remove', removedId: targetId });
+      return saveWorkspace(res, null, targetId, { action: 'remove', removedId: targetId }, undefined, 'remove');
     }
 
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id) || (wsMatch && body.id !== undefined && body.id !== id))
@@ -19128,11 +19131,10 @@ function createOwnedServer(options, stateDir, owner) {
       isolationMode: nextIsolationMode,
     };
     if (entry.folderScope === undefined) delete entry.folderScope;
-    recordWorkspaceAudit(existing ? 'update' : 'create', id);
-    return saveWorkspace(res, entry, id, { action: 'upsert', workspace: entry }, attachment);
+    return saveWorkspace(res, entry, id, { action: 'upsert', workspace: entry }, attachment, existing ? 'update' : 'create');
   }
 
-  function saveWorkspace(res, entry, id, result, attachment) {
+  function saveWorkspace(res, entry, id, result, attachment, auditAction) {
     const workspaces = [...state.workspaces];
     const index = workspaces.findIndex(workspace => workspace.id === id);
     if (!entry) workspaces.splice(index, 1);
@@ -19147,6 +19149,7 @@ function createOwnedServer(options, stateDir, owner) {
       return sendJson(res, 503, { ok: false, error: 'workspace_not_saved', message: 'Could not save the workspace. Check the state folder and try again.' });
     }
     state.workspaces = workspaces;
+    if (auditAction) recordWorkspaceAudit(auditAction, id);
     if (!entry) {
       for (const lead of state.leads) if (lead.workspaceId === id) lead.workspaceId = null;
     }
@@ -37370,6 +37373,7 @@ function createOwnedServer(options, stateDir, owner) {
             };
             state.workspaces.push(nextWs);
             saveState();
+            recordWorkspaceAudit('create', newId);
             broadcast('state', fullSnapshot());
             wsId = newId;
             createdWorkspace = nextWs;

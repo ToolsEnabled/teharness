@@ -34,10 +34,13 @@ function defaultHubUrl(urlArg) {
 
 async function apiJson(baseUrl, method, apiPath, body = undefined, stateDir = null) {
   const headers = await hubAuthHeaders(baseUrl, { stateDir: stateDir || resolveHarnessStateDir() });
-  // Workspace mutations need the workspace-admin capability. It is only sent when the
-  // operator's own environment sets TEHARNESS_WORKSPACE_ADMIN_TOKEN; agents never get it.
+  // Workspace mutations need the workspace-admin credential. It is sent only on workspace
+  // definition mutations (POST /api/workspaces, PATCH /api/workspaces/:id) to a verified hub,
+  // and only when the operator's own environment sets TEHARNESS_WORKSPACE_ADMIN_TOKEN;
+  // agents never get it.
   const adminToken = String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim();
-  if (adminToken && method !== 'GET') headers['x-teharness-workspace-admin'] = adminToken;
+  if (adminToken && method !== 'GET' && headers.authorization && /^\/api\/workspaces(?:\/[a-zA-Z0-9_-]+)?$/.test(apiPath))
+    headers['x-teharness-workspace-admin'] = adminToken;
   if (body !== undefined) headers['content-type'] = 'application/json';
   const res = await fetch(`${baseUrl}${apiPath}`, {
     method,

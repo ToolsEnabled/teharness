@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createHarnessServer } from '../server/teharness-server.mjs';
 import {
-  readOperatorToken, workspaceAdminCapabilityToken, WORKSPACE_ADMIN_TOKEN_HEADER,
+  readOperatorToken, ensureWorkspaceAdminToken, WORKSPACE_ADMIN_TOKEN_HEADER,
 } from '../server/lib/operator-auth.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -54,10 +54,10 @@ async function withHub(run) {
 }
 
 const bearer = (token) => ({ authorization: `Bearer ${token}` });
-const admin = (token) => ({ [WORKSPACE_ADMIN_TOKEN_HEADER]: workspaceAdminCapabilityToken(token) });
+const admin = (stateDir) => ({ [WORKSPACE_ADMIN_TOKEN_HEADER]: ensureWorkspaceAdminToken(stateDir) });
 
 test('workspace mutations need the workspace-admin capability', async () => {
-  await withHub(async ({ port, token }) => {
+  await withHub(async ({ port, token, stateDir }) => {
     const createBody = JSON.stringify({ action: 'upsert', id: 'ws-test-gate', name: 'Gate Test', path: '/tmp/gate-test' });
 
     // Operator token alone (what an agent using the CLI presents) is refused.
@@ -74,7 +74,7 @@ test('workspace mutations need the workspace-admin capability', async () => {
     assert.equal(res.status, 401);
 
     // The real capability creates the workspace.
-    res = await send(port, { method: 'POST', headers: { ...bearer(token), ...admin(token) }, body: createBody });
+    res = await send(port, { method: 'POST', headers: { ...bearer(token), ...admin(stateDir) }, body: createBody });
     assert.equal(res.status, 200, JSON.stringify(res.json).slice(0, 300));
     assert.ok((res.json.workspaces || []).some((w) => w.id === 'ws-test-gate'));
 
@@ -82,7 +82,7 @@ test('workspace mutations need the workspace-admin capability', async () => {
     const removeBody = JSON.stringify({ action: 'remove', id: 'ws-test-gate' });
     res = await send(port, { method: 'POST', headers: bearer(token), body: removeBody });
     assert.equal(res.status, 403);
-    res = await send(port, { method: 'POST', headers: { ...bearer(token), ...admin(token) }, body: removeBody });
+    res = await send(port, { method: 'POST', headers: { ...bearer(token), ...admin(stateDir) }, body: removeBody });
     assert.equal(res.status, 200);
     assert.ok(!(res.json.workspaces || []).some((w) => w.id === 'ws-test-gate'));
 
@@ -93,7 +93,7 @@ test('workspace mutations need the workspace-admin capability', async () => {
 });
 
 test('compute-server createWorkspaceName needs the workspace-admin capability', async () => {
-  await withHub(async ({ port, token }) => {
+  await withHub(async ({ port, token, stateDir }) => {
     const body = JSON.stringify({ createWorkspaceName: 'Agent Minted', workspacePath: '/tmp/agent-minted' });
     const pathName = '/api/compute-servers/local/workspaces';
 
@@ -102,7 +102,7 @@ test('compute-server createWorkspaceName needs the workspace-admin capability', 
     assert.equal(res.json.error, 'workspace_admin_required');
 
     // With the capability the gate passes and the request proceeds to server lookup.
-    res = await send(port, { method: 'POST', pathName, headers: { ...bearer(token), ...admin(token) }, body });
+    res = await send(port, { method: 'POST', pathName, headers: { ...bearer(token), ...admin(stateDir) }, body });
     assert.notEqual(res.status, 403, 'admin capability must pass the gate');
   });
 });
@@ -110,7 +110,7 @@ test('compute-server createWorkspaceName needs the workspace-admin capability', 
 test('workspace changes are recorded in the audit log', async () => {
   await withHub(async ({ port, token, stateDir }) => {
     const body = JSON.stringify({ action: 'upsert', id: 'ws-audit', name: 'Audit', path: '/tmp/audit' });
-    const res = await send(port, { method: 'POST', headers: { ...bearer(token), ...admin(token) }, body });
+    const res = await send(port, { method: 'POST', headers: { ...bearer(token), ...admin(stateDir) }, body });
     assert.equal(res.status, 200);
     const audit = fs.readFileSync(path.join(stateDir, 'workspace-audit.jsonl'), 'utf8').trim().split('\n');
     const rows = audit.map((line) => JSON.parse(line));

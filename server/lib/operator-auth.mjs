@@ -113,15 +113,38 @@ export function offloadCapabilityToken(operatorToken, leadId) {
 }
 
 /**
- * The workspace-admin capability: authorizes creating, changing, or removing TEHarness workspaces.
- * Only the operator's own programs present it (the CLI derives it from the operator token and sends it
- * only when TEHARNESS_WORKSPACE_ADMIN_TOKEN is set in its environment); agents are never given it, so
- * they cannot mint workspaces even when they can reach the hub. Derived from the operator token, so it
- * survives a hub restart and changes when the operator token is replaced.
+ * The workspace-admin credential: authorizes creating, changing, or removing TEHarness workspaces.
+ * It is an independent random secret stored in <stateDir>/workspace-admin-token (0600), generated once
+ * and never derived from the operator token — possession of the operator token alone does not confer
+ * it. Only the operator's own programs present it (the CLI sends it only when
+ * TEHARNESS_WORKSPACE_ADMIN_TOKEN is set in its environment); agents are never given it, so they
+ * cannot mint workspaces even when they can reach the hub.
  */
-export function workspaceAdminCapabilityToken(operatorToken) {
-  const mac = crypto.createHmac('sha256', String(operatorToken)).update('teharness-workspace-admin:v1').digest();
-  return `thwsadm_${mac.toString('base64url')}`;
+export function ensureWorkspaceAdminToken(stateDir) {
+  const file = path.join(stateDir, 'workspace-admin-token');
+  try {
+    const existing = fs.readFileSync(file, 'utf8').trim();
+    if (WORKSPACE_ADMIN_TOKEN_PATTERN.test(existing)) return existing;
+  } catch { /* no stored token yet */ }
+  const token = `thwsadm_${crypto.randomBytes(32).toString('base64url')}`;
+  try {
+    fs.writeFileSync(file, `${token}\n`, { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+  } catch { /* fall through to re-read */ }
+  try {
+    const again = fs.readFileSync(file, 'utf8').trim();
+    if (WORKSPACE_ADMIN_TOKEN_PATTERN.test(again)) return again;
+  } catch { /* no stored token */ }
+  return token;
+}
+
+export function loadWorkspaceAdminToken(stateDir) {
+  try {
+    const token = fs.readFileSync(path.join(stateDir, 'workspace-admin-token'), 'utf8').trim();
+    return WORKSPACE_ADMIN_TOKEN_PATTERN.test(token) ? token : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Read a file that must belong to this OS user and be private to it (POSIX). */
@@ -641,14 +664,15 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     return OFFLOAD_TOKEN_PATTERN.test(shown || '') && safeEqual(shown, offloadCapabilityToken(token, leadId));
   }
 
-  /** The workspace-admin capability for this hub (handed only to the operator's own programs). */
+  /** The workspace-admin credential for this hub (handed only to the operator's own programs). */
   function workspaceAdminTokenFor() {
-    return workspaceAdminCapabilityToken(token);
+    return ensureWorkspaceAdminToken(stateDir);
   }
 
-  /** True when `shown` is this hub's workspace-admin capability. */
+  /** True when `shown` is this hub's workspace-admin credential. */
   function checkWorkspaceAdminToken(shown) {
-    return WORKSPACE_ADMIN_TOKEN_PATTERN.test(shown || '') && safeEqual(shown, workspaceAdminCapabilityToken(token));
+    const expected = loadWorkspaceAdminToken(stateDir);
+    return Boolean(expected) && WORKSPACE_ADMIN_TOKEN_PATTERN.test(shown || '') && safeEqual(shown, expected);
   }
 
   /** True when `req` presents the workspace-admin capability in its header. */
