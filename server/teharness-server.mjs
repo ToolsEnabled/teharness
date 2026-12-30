@@ -22789,11 +22789,20 @@ function createOwnedServer(options, stateDir, owner) {
               || wsForCustom?.knowledgeMode === 'isolated'
               || wsForCustom?.hostMcps === 'off'
             );
-            const apiMcpConfigFile = delegation.env?.TEHARNESS_MCP_CONFIG
+            let apiMcpConfigFile = delegation.env?.TEHARNESS_MCP_CONFIG
               || (!delegation.isolatedKnowledge
                 ? (options.mcpConfigFile || (attachLeadConnectors ? process.env.TEHARNESS_MCP_CONFIG : null) || null)
                 : (!attachLeadConnectors && !explicitWsIsolation ? (options.mcpConfigFile || null) : null));
             const apiEnv = { ...process.env, ...(delegation.env || {}), ...(runtimeOverlay.env || {}) };
+            if (!apiMcpConfigFile && toolsEnabled) {
+              // The Python loop has no built-in tools: without an MCP config it
+              // would have none at all. Fall back to a tesolo-only config so
+              // custom API leads keep workspace tools (Node loop parity).
+              try {
+                const fallback = operatorMcp({ tesoloApiOnly: true, cwd, mode, stateDir, env: {} });
+                if (fallback?.file) apiMcpConfigFile = fallback.file;
+              } catch {}
+            }
             if (!apiMcpConfigFile) {
               delete apiEnv.TEHARNESS_MCP_CONFIG;
             }

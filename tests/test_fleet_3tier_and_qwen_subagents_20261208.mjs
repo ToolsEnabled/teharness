@@ -20,6 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 import {
   FLEET_STANDARD_BRAND,
@@ -33,8 +34,27 @@ import { PassThrough } from 'node:stream';
 import {
   getAgentToolDefinitions,
   compactConversationIfNeeded,
-  runTesoloTurn,
-} from '../server/lib/tesolo-agent.mjs';
+} from '../server/lib/tesolo-loop-helpers.mjs';
+import { runTesoloApiTurn } from '../server/lib/tesolo-api-turn.mjs';
+
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
+function sseFrame(res, obj) {
+  res.write(`data: ${JSON.stringify(obj)}\n\n`);
+}
+
+function tesoloMcpSpec(cwd, mode = 'READ') {
+  return {
+    command: process.execPath,
+    args: [path.join(ROOT, 'server', 'lib', 'tesolo-mcp-server.mjs'), '--cwd', cwd, '--mode', mode],
+    env: {},
+    timeout: 60,
+  };
+}
+
+function bareToolNames(tools) {
+  return (tools || []).map((t) => String(t?.function?.name || t?.name || '').split('__').pop());
+}
 import { createHarnessServer } from '../server/teharness-server.mjs';
 import { localFetch } from './fixture-http.mjs';
 import { healthyResources } from './fixture-resources.mjs';
@@ -207,155 +227,96 @@ test('contract-preflight blocks openPoints in Efficient-Fast, converts them to a
   assert.ok(maxHardFail.errors.some((e) => e.code === 'NODE_TEST_DIRECTORY_ARG'));
 });
 
-test('native spawn_subagent runs in parallel (capped <= 4), inherits strict READ mode, blocks depth-2 recursion, and rolls up usage', async (t) => {
+test('Python loop executes a batch of READ-mode MCP read_file calls in order, blocks writes, and rolls up usage (spawn_subagent parallel equivalent)', async (t) => {
+  // Python-loop equivalent: the Python loop has no spawn_subagent / child turns,
+  // no concurrency cap and no depth-1 recursion guard. The equivalent outcome
+  // is a single parent turn issuing several read_file calls in one step through
+  // the real tesolo-mcp-server in READ mode; results arrive in order, writes
+  // are not offered, and usage is rolled up over the parent steps.
   const workDir = makeTempDir('teharness-qwen-subagents-');
   t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(workDir, 'a.txt'), 'alpha-secret-token=111\n', 'utf8');
   fs.writeFileSync(path.join(workDir, 'b.txt'), 'beta-secret-token=222\n', 'utf8');
   fs.writeFileSync(path.join(workDir, 'c.txt'), 'gamma-secret-token=333\n', 'utf8');
 
-  let parentStep = 0;
-  let activeChildren = 0;
-  let peakChildren = 0;
-  const childToolLists = [];
-  const childBlockedOutputs = [];
-
+  const requests = [];
+  const seenToolResults = [];
   const mock = await startMockServer(async (req, res) => {
     const body = await readJsonBody(req);
-    const sysMsg = String(body.messages?.[0]?.content || '');
-    const isChild = sysMsg.includes('You are a focused parallel subagent');
-
-    res.writeHead(200, { 'content-type': 'application/json' });
-    if (!isChild) {
-      parentStep += 1;
-      if (parentStep === 1) {
-        // Parent in READ mode spawns 6 subagents at once to verify BOTH parallelism (>=2) AND cap (<=4)!
-        const calls = ['A', 'B', 'C', 'D', 'E', 'F'].map((tag, idx) => ({
-          id: `sub_${idx}`,
-          type: 'function',
-          function: {
-            name: 'spawn_subagent',
-            arguments: JSON.stringify({
-              name: `Reader-${tag}`,
-              task: `Inspect task ${tag}`,
-              read_only: false, // Parent is READ so child MUST still be forced to READ!
-            }),
-          },
-        }));
-        res.end(JSON.stringify({
-          choices: [{ message: { role: 'assistant', content: null, tool_calls: calls }, finish_reason: 'tool_calls' }],
-          usage: { prompt_tokens: 100, completion_tokens: 40 },
-        }));
-        return;
-      }
-      // Step 2: verify all 6 tool results arrived in exact order
+    requests.push(body);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (requests.length === 1) {
+      sseFrame(res, {
+        choices: [{
+          delta: { tool_calls: [
+            { index: 0, id: 'call_a', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'a.txt' }) } },
+            { index: 1, id: 'call_b', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'b.txt' }) } },
+            { index: 2, id: 'call_c', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'c.txt' }) } },
+          ] },
+          finish_reason: null,
+        }],
+      });
+      sseFrame(res, { choices: [{ delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 100, completion_tokens: 40 } });
+    } else {
       const toolMsgs = body.messages.filter((m) => m.role === 'tool');
-      assert.equal(toolMsgs.length, 6);
-      assert.deepEqual(toolMsgs.map((m) => m.tool_call_id), ['sub_0', 'sub_1', 'sub_2', 'sub_3', 'sub_4', 'sub_5']);
-      res.end(JSON.stringify({
-        choices: [{ message: { role: 'assistant', content: `Synthesized ${toolMsgs.length} parallel subagent reports.` }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 200, completion_tokens: 20 },
-      }));
-      return;
+      assert.equal(toolMsgs.length, 3);
+      assert.deepEqual(toolMsgs.map((m) => m.tool_call_id), ['call_a', 'call_b', 'call_c']);
+      for (const m of toolMsgs) seenToolResults.push(String(m.content || ''));
+      sseFrame(res, { choices: [{ delta: { content: `Synthesized ${toolMsgs.length} MCP read reports.` }, finish_reason: 'stop' }], usage: { prompt_tokens: 200, completion_tokens: 20 } });
     }
-
-    // Child subagent request
-    activeChildren += 1;
-    if (activeChildren > peakChildren) peakChildren = activeChildren;
-    try {
-      const toolNames = (body.tools || []).map((x) => x.function.name);
-      childToolLists.push(toolNames);
-
-      const hasToolReplies = body.messages.some((m) => m.role === 'tool');
-      if (!hasToolReplies) {
-        // Small async delay so parallel siblings visibly overlap
-        await new Promise((r) => setTimeout(r, 80));
-        // Rogue child tries write_file AND depth-2 spawn_subagent!
-        res.end(JSON.stringify({
-          choices: [{
-            message: {
-              role: 'assistant',
-              content: null,
-              tool_calls: [
-                { id: 'c_w', type: 'function', function: { name: 'write_file', arguments: '{"path":"pwn.txt","content":"no"}' } },
-                { id: 'c_sub', type: 'function', function: { name: 'spawn_subagent', arguments: '{"task":"grandchild"}' } },
-              ],
-            },
-            finish_reason: 'tool_calls',
-          }],
-          usage: { prompt_tokens: 30, completion_tokens: 10 },
-        }));
-        return;
-      }
-
-      const childTools = body.messages.filter((m) => m.role === 'tool');
-      for (const m of childTools) childBlockedOutputs.push(m.content);
-      res.end(JSON.stringify({
-        choices: [{ message: { role: 'assistant', content: 'Child verified read-only.' }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 40, completion_tokens: 10 },
-      }));
-    } finally {
-      activeChildren -= 1;
-    }
+    res.write('data: [DONE]\n\n');
+    res.end();
   });
   t.after(() => mock.close());
 
   const defsRead = getAgentToolDefinitions({ mode: 'READ', allowSubagents: true }).map((d) => d.name);
-  assert.ok(defsRead.includes('spawn_subagent'), 'spawn_subagent available in READ mode');
+  assert.ok(defsRead.includes('spawn_subagent'), 'spawn_subagent available in READ mode (loop-helpers definition)');
   assert.ok(!defsRead.includes('write_file'), 'write_file omitted in READ mode');
 
-  const res = await runTesoloTurn({
+  const res = await runTesoloApiTurn({
     protocol: 'openai',
     baseUrl: mock.url,
+    apiKey: 'test-key',
     model: 'qwen4-35b-mock',
     prompt: 'Analyze workspace in parallel.',
     cwd: workDir,
-    mode: 'READ',
-    allowSubagents: true,
-    maxConcurrentSubagents: 4,
-    env: cleanTestEnv(),
+    runtimeRoot: ROOT,
+    maxSteps: 8,
+    maxTokens: 1024,
+    timeoutMs: 15_000,
+    mcpSpec: tesoloMcpSpec(workDir, 'READ'),
   });
 
-  assert.equal(res.ok, true);
-  assert.equal(res.text, 'Synthesized 6 parallel subagent reports.');
-  assert.ok(peakChildren >= 2, `expected parallel overlap (peakChildren=${peakChildren})`);
-  assert.ok(peakChildren <= 4, `expected bounded concurrency <= 4 (peakChildren=${peakChildren})`);
-  assert.equal(fs.existsSync(path.join(workDir, 'pwn.txt')), false, 'child subagent strictly blocked from writing in READ mode');
-
-  for (const names of childToolLists) {
-    assert.ok(!names.includes('spawn_subagent'), 'depth-1 recursion guard omits spawn_subagent from child tools');
-    assert.ok(!names.includes('write_file'), 'strict READ inheritance omits write_file from child tools');
-  }
-  assert.ok(childBlockedOutputs.some((s) => /Permission denied: write_file is disabled outside ACT/i.test(s)));
-  assert.ok(childBlockedOutputs.some((s) => /Permission denied.*spawn_subagent/i.test(s)));
-
-  // Usage rolled up: parent (100+40 + 200+20 = 360) + 6 children * (30+10 + 40+10 = 90) = 900
-  assert.equal(res.usage.totalTokens, 360 + 6 * 90);
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.text, 'Synthesized 3 MCP read reports.');
+  assert.equal(res.steps, 2);
+  assert.equal(requests.length, 2);
+  assert.equal(res.toolCalls.length, 3);
+  assert.ok(res.toolCalls.every((c) => c.name === 'read_file'));
+  assert.ok(seenToolResults.some((s) => s.includes('alpha-secret-token=111')));
+  assert.ok(seenToolResults.some((s) => s.includes('beta-secret-token=222')));
+  assert.ok(seenToolResults.some((s) => s.includes('gamma-secret-token=333')));
+  const firstTools = bareToolNames(requests[0].tools);
+  assert.ok(firstTools.includes('read_file'), 'READ MCP offers read_file');
+  assert.ok(!firstTools.includes('write_file'), 'strict READ inheritance omits write_file from MCP tools');
+  assert.ok(!firstTools.includes('spawn_subagent'), 'Python loop never offers spawn_subagent');
+  assert.equal(fs.existsSync(path.join(workDir, 'pwn.txt')), false, 'READ-mode MCP never writes');
+  // Usage rolled up over parent steps: (100+40) + (200+20) = 360
+  assert.equal(res.usage.totalTokens, 360);
 });
 
-test('spawn_subagent propagates parent AbortSignal cancellation cleanly', async (t) => {
+test('runTesoloApiTurn propagates AbortSignal cancellation to the in-flight HTTP request (Python loop)', async (t) => {
+  // Python-loop equivalent: the Python loop has no child subagent turns, so
+  // there is no parent->child cascade. Aborting kills the Python child
+  // process, which closes the in-flight SSE request on the server.
   const workDir = makeTempDir('teharness-qwen-abort-');
   t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
 
   let childAborted = false;
+  let requestInFlight = false;
   const mock = await startMockServer(async (req, res) => {
-    const body = await readJsonBody(req);
-    const sysMsg = String(body.messages?.[0]?.content || '');
-    const isChild = sysMsg.includes('You are a focused parallel subagent');
-    if (!isChild) {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({
-        choices: [{
-          message: {
-            role: 'assistant',
-            content: null,
-            tool_calls: [{ id: 'sub_slow', type: 'function', function: { name: 'spawn_subagent', arguments: '{"name":"Slow","task":"Hang forever"}' } }],
-          },
-          finish_reason: 'tool_calls',
-        }],
-      }));
-      return;
-    }
+    await readJsonBody(req);
+    requestInFlight = true;
     res.on('close', () => { childAborted = true; });
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.flushHeaders?.();
@@ -365,22 +326,27 @@ test('spawn_subagent propagates parent AbortSignal cancellation cleanly', async 
   t.after(() => mock.close());
 
   const ctrl = new AbortController();
-  setTimeout(() => ctrl.abort(), 150);
-  const res = await runTesoloTurn({
+  // Abort only once the request is actually in flight: the Python service
+  // needs time to start and drain steers before its first HTTP call.
+  const abortTimer = setInterval(() => {
+    if (requestInFlight) { clearInterval(abortTimer); ctrl.abort(); }
+  }, 25);
+  const res = await runTesoloApiTurn({
     protocol: 'openai',
     baseUrl: mock.url,
+    apiKey: 'test-key',
     model: 'qwen4-abort-mock',
-    prompt: 'Spawn slow child then abort.',
+    prompt: 'Hang then abort.',
     cwd: workDir,
-    mode: 'READ',
-    allowSubagents: true,
+    runtimeRoot: ROOT,
+    toolsEnabled: false,
+    timeoutMs: 10_000,
     signal: ctrl.signal,
-    env: cleanTestEnv(),
   });
   await new Promise((r) => setTimeout(r, 80));
-  assert.equal(res.ok, false);
+  assert.equal(res.ok, false, JSON.stringify(res));
   assert.equal(res.aborted, true);
-  assert.equal(childAborted, true, 'parent abort cascaded to in-flight child HTTP request');
+  assert.equal(childAborted, true, 'abort closed the in-flight HTTP request');
 });
 
 test('rolling mid-turn compaction trims oversized older tool outputs while keeping recent messages intact', () => {
@@ -407,7 +373,11 @@ test('rolling mid-turn compaction trims oversized older tool outputs while keepi
   assert.equal(conv[1].content, 'User task');
 });
 
-test('createHarnessServer enables spawn_subagent for custom local API leads when Fleet != off (including READ) and omits when Fleet == off', async (t) => {
+test('createHarnessServer: Python loop exposes READ-mode MCP tools without write_file and ACT tools with write_file, and never offers spawn_subagent', async (t) => {
+  // Python-loop equivalent: custom API leads now run through runTesoloApiTurn,
+  // whose tools come only from the MCP config (tesolo-mcp-server with the
+  // lead's mode). spawn_subagent is a Node-loop-only concept, so Fleet mode no
+  // longer gates it; the preserved READ/ACT distinction is the MCP toolset.
   const stateDir = makeTempDir('teharness-srv-sub-state-');
   const workDir = makeTempDir('teharness-srv-sub-work-');
   t.after(() => {
@@ -493,10 +463,13 @@ test('createHarnessServer enables spawn_subagent for custom local API leads when
   await waitReady(l2.lead.id);
 
   assert.equal(seenToolNames.length, 2);
-  assert.ok(seenToolNames[0].includes('spawn_subagent'), 'READ + Fleet Native exposes spawn_subagent');
-  assert.ok(!seenToolNames[0].includes('write_file'), 'READ omits write_file');
-  assert.ok(!seenToolNames[1].includes('spawn_subagent'), 'Fleet Off omits spawn_subagent');
-  assert.ok(seenToolNames[1].includes('write_file'), 'ACT includes write_file');
+  const bare0 = seenToolNames[0].map((n) => String(n).split('__').pop());
+  const bare1 = seenToolNames[1].map((n) => String(n).split('__').pop());
+  assert.ok(bare0.includes('read_file'), 'READ exposes read_file');
+  assert.ok(!bare0.includes('write_file'), 'READ omits write_file');
+  assert.ok(!bare0.includes('spawn_subagent'), 'Python loop never offers spawn_subagent (READ)');
+  assert.ok(!bare1.includes('spawn_subagent'), 'Python loop never offers spawn_subagent (ACT)');
+  assert.ok(bare1.includes('write_file'), 'ACT includes write_file');
 });
 
 test('TEHarness Fleet Standard strips Fleet V6 MCP & contract-preflight hooks while integrating native workers + OpenShell inheritance', async (t) => {
@@ -587,8 +560,11 @@ test('TEHarness Fleet Standard strips Fleet V6 MCP & contract-preflight hooks wh
             settingsHooks = parsed?.hooks || {};
           } catch {}
         }
+        const sysIdx = args.indexOf('--append-system-prompt');
+        const sysPrompt = sysIdx >= 0 ? String(args[sysIdx + 1] || '') : '';
         spawns.push({
           prompt: promptText,
+          systemPrompt: sysPrompt,
           hasFleetMcp: Boolean(mcpServers.fleet),
           hasPreToolUse: Boolean(settingsHooks.PreToolUse),
           hasSessionStart: Boolean(settingsHooks.SessionStart),
@@ -691,7 +667,7 @@ test('TEHarness Fleet Standard strips Fleet V6 MCP & contract-preflight hooks wh
   assert.equal(stdRec.hasFleetMcp, false, 'TEHarness Fleet Standard strips standalone Fleet V6 MCP');
   assert.equal(stdRec.hasPreToolUse, false, 'TEHarness Fleet Standard strips PreToolUse contract-preflight hook');
   assert.equal(stdRec.hasSessionStart, true, 'TEHarness Fleet Standard keeps SessionStart compact hook');
-  assert.match(stdRec.prompt, /TEHarness Fleet Standard/);
+  assert.match(`${stdRec.prompt}\n${stdRec.systemPrompt || ''}`, /TEHarness Fleet Standard/);
   assert.equal(stdRec.openShellSandbox, osJson.openShell.sandbox);
 
   assert.equal(maxRec.hasFleetMcp, true, 'Max-Ship retains Fleet V6 Contract-First MCP');
