@@ -185,18 +185,22 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
     const got = liveParams.getAll(key);
     return want.length === 1 && want[0] !== '' && got.length === 1 && got[0] === want[0];
   };
-  const sameRequestTarget = Boolean(requestParams && liveParams && requestParams.has('scope')
-    ? paramMatches('scope') : true) &&
-    (() => { try { return location.origin === new URL(expectedUrl).origin && location.pathname === new URL(expectedUrl).pathname; } catch { return false; } })();
+  const sameRequestTarget = (() => { try { return location.origin === new URL(expectedUrl).origin && location.pathname === new URL(expectedUrl).pathname; } catch { return false; } })();
+  // The live authorization request must be the initiating request exactly:
+  // the same origin and path, the same set of query parameters, each
+  // appearing exactly once with the identical non-empty value.
   const isOAuthRequest = Boolean(requestParams && liveParams && sameRequestTarget &&
-    ['client_id', 'redirect_uri', 'response_type', 'state'].every(key => requestParams.has(key) && paramMatches(key)));
+    ['client_id', 'redirect_uri', 'response_type', 'state'].every(key => requestParams.has(key)) &&
+    [...requestParams.keys()].length === [...liveParams.keys()].length &&
+    [...requestParams.keys()].every(key => paramMatches(key)));
   // The account must be shown as a leaf element outside form fields, not
   // merely appear as a substring somewhere in the page text. Exactly one
   // distinct account may be presented, and it must be the expected one.
   const accountLeaves = [...document.querySelectorAll('body *')].filter(el =>
     el.children.length === 0 && visible(el) && typeof el.textContent === 'string' &&
-    /^[\w.+-]+@[\w.-]+\.[a-z]{2,}$/i.test(el.textContent.trim()));
-  const distinctAccounts = new Set(accountLeaves.map(el => el.textContent.trim().toLowerCase()));
+    /[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(el.textContent));
+  const distinctAccounts = new Set(accountLeaves.flatMap(el =>
+    [...el.textContent.matchAll(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi)].map(m => m[0].toLowerCase())));
   const accountShownLeaf = Boolean(expectedAccount) && distinctAccounts.size === 1 &&
     distinctAccounts.has(expectedAccount.toLowerCase());
   // Only real controls count: a <button> or a submit input. Links and
@@ -303,7 +307,7 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
       if (expectedAccount && expectedAccount !== account) return { state: 'wrong_account' };
       return { state: 'signed_in', account, url: address, ...(callbackUrl ? { callbackUrl } : {}) };
     }
-    if (labels.size > 1) return { state: 'unverified' };
+    if (labels.size > 1) return { state: 'unverified', ...(callbackUrl ? { callbackUrl } : {}) };
   }
 
   const loginButtonLabel = /^(?:log ?in|sign ?in|continue|next|submit)$/i;
@@ -438,7 +442,7 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
     const urls = new Set(links.map(el => el.href));
     if (urls.size === 1) { location.assign(links[0].href); return { state: 'navigating' }; }
   }
-  if (authRoute || passwords.length) return { state: 'unverified' };
+  if (authRoute || passwords.length) return { state: 'unverified', ...(callbackUrl ? { callbackUrl } : {}) };
   // Report where the page shows exactly the requested account outside page
   // content and form fields: accountShown anywhere in the page chrome (used only
   // right after the caller submitted that account's saved login), accountInChrome
