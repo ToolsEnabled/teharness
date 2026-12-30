@@ -6483,8 +6483,8 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
       ...(useSlim ? { 'x-teharness-slim-state': '1' } : {}),
       ...headers,
     };
-    // Workspace creation/change/removal needs the independent workspace-admin credential
-    // (global:D192). The TUI is an owner program, so it fetches the hub's in-memory
+    // Workspace creation/change/removal needs the independent workspace-admin credential.
+    // The TUI is an owner program, so it fetches the hub's in-memory
     // credential over an operator-token-authenticated endpoint and presents it only
     // on those mutation pairs, and only to a verified hub.
     const isWorkspaceMutation = (method === 'POST' && ep === '/api/workspaces')

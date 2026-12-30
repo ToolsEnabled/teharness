@@ -282,7 +282,7 @@ async function signedInUrl(url, token, { pathname = '/', searchParams = null } =
   try {
     const base = hubBaseUrl(url);
     // Present the workspace-admin credential when available so the signed-in browser
-    // session carries workspace-admin authority (global:D192). The credential is
+    // session carries workspace-admin authority. The credential is
     // fetched from the hub's in-memory store over an operator-token-authenticated
     // endpoint and belongs to this computer's hub, so it is sent only to a
     // loopback hub. Bind the credential to its destination: only send it when the

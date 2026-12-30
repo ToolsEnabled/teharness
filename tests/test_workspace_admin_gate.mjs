@@ -1,4 +1,4 @@
-// Workspace-admin gate (global:D192): only an operator-token caller presenting the
+// Workspace-admin gate: only an operator-token caller presenting the
 // workspace-admin capability may create, change, or remove a TEHarness workspace.
 // Agents are never given that capability, so they cannot mint workspaces.
 import assert from 'node:assert/strict';

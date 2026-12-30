@@ -18937,7 +18937,7 @@ function createOwnedServer(options, stateDir, owner) {
     return sendJson(res, 503, { ok: false, error: 'queue_save_failed', message: 'The queue change could not be saved. Try again.' });
   }
 
-  // Append-only audit of workspace changes (global:D192): every change records the
+  // Append-only audit of workspace changes: every change records the
   // workspace id, action, creator, approver, phase, operation id, and time. The gate
   // guarantees only an owner caller (operator token + workspace-admin credential, or a
   // browser session minted with that credential) can reach this point, so creator and
@@ -32339,7 +32339,7 @@ function createOwnedServer(options, stateDir, owner) {
         // qualifies only when it was minted with the workspace-admin credential
         // (operatorAdminSession), so admin authority never derives from the operator
         // token alone. Token callers must present the capability directly, which
-        // agents are never given. See global:D192.
+        // agents are never given.
         if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
           return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
             message: 'Creating, changing, or removing a workspace needs the operator token plus the workspace-admin capability. Agents must not create workspaces.' });

@@ -123,7 +123,7 @@ export async function runAuthCommand(argv) {
   try {
     if (opts.sub === 'login-url') {
       // Present the workspace-admin credential when available so the browser session
-      // carries workspace-admin authority (global:D192); without it the session is
+      // carries workspace-admin authority; without it the session is
       // operator-only and cannot create workspaces. The credential is fetched from
       // the hub's in-memory store over an operator-token-authenticated endpoint and
       // belongs to this computer's hub, so it is sent only to a loopback hub.

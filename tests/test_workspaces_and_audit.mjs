@@ -82,7 +82,7 @@ test('Named workspaces share folders without sharing computer grants and persist
   });
   instance = createHarnessServer(options);
   let {url} = await instance.listen();
-  // Workspace mutations are owner-only (global:D192): present the operator token plus the
+  // Workspace mutations are owner-only: present the operator token plus the
   // independent workspace-admin credential.
   const authHeaders = {
     authorization: `Bearer ${readOperatorToken(stateDir)}`,
