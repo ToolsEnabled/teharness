@@ -18980,6 +18980,7 @@ function createOwnedServer(options, stateDir, owner) {
         // Never append behind a torn tail — including one left by a previous process.
         ensureCleanAuditTail(file);
         const fd = fs.openSync(file, 'a');
+        let fsyncFailed = false;
         try {
           let written = 0;
           while (written < buf.length) {
@@ -18994,9 +18995,13 @@ function createOwnedServer(options, stateDir, owner) {
             // append (the row may already be in the file, and a retry would
             // duplicate it). The caller treats this as an audit failure.
             console.error('workspace audit fsync failed:', err?.message || err);
-            return false;
+            fsyncFailed = true;
           }
-        } finally { fs.closeSync(fd); }
+        } finally {
+          // A throwing close must never override the fsync-failure verdict.
+          try { fs.closeSync(fd); } catch { /* best-effort */ }
+        }
+        if (fsyncFailed) return false;
         return true;
       } catch (err) {
         if (attempt === 4) console.error('workspace audit write failed:', err?.message || err);
