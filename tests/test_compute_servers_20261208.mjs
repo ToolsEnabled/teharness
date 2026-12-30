@@ -22,6 +22,7 @@ import {
 } from '../server/lib/compute-servers.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
 import { loadTui } from './ui-vm.mjs';
+import { workspaceAdminHeaders } from './helpers/hub.mjs';
 
 async function localFetch(url, opts = {}) {
   return fetch(url, {
@@ -336,7 +337,7 @@ test('Strict workspace attachment isolation, one-click Google Compute workspace,
     // 1. Create & attach dedicated "Google Compute" workspace with one call
     const gcAtt = await (await localFetch(`${base}/api/compute-servers/cloud-g4/workspaces`, {
       method: 'POST',
-      headers,
+      headers: { ...headers, ...workspaceAdminHeaders(stateDir) },
       body: JSON.stringify({ createWorkspaceName: 'Google Compute', attached: true }),
     })).json();
     assert.equal(gcAtt.ok, true);

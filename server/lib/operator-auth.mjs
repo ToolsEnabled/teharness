@@ -115,10 +115,15 @@ export function offloadCapabilityToken(operatorToken, leadId) {
 /**
  * The workspace-admin credential: authorizes creating, changing, or removing TEHarness workspaces.
  * It is an independent random secret generated once per hub process and held only in hub memory —
- * never written to a file a same-UID worker could read, and never derived from the operator token.
- * Owner programs fetch it from the hub over an operator-token-authenticated endpoint
- * (GET /api/operator/workspace-admin-token); agents are never given it, so they cannot mint
- * workspaces even when they can reach the hub.
+ * never written to a file, and never derived from the operator token.
+ * Owner programs fetch it from the hub over an operator-token-authenticated,
+ * loopback-only endpoint (GET /api/operator/workspace-admin-token); run-token
+ * workers and browser sessions never receive it, and remote callers are refused.
+ * The enforced boundary is the operator-token file's OS-user boundary: a
+ * same-UID full-access agent can read that file and fetch the credential, so
+ * the gate stops remote callers, run-token workers, browser sessions, and
+ * accidental creation — it does not by itself keep a same-UID full-access
+ * agent from acting as an owner program.
  */
 const workspaceAdminTokenByStateDir = new Map();
 

@@ -865,12 +865,14 @@ function readJsonBody(req) {
 }
 
 const JSON_GZIP_MIN_BYTES = 2048;
-function sendJson(res, status, data) {
+function sendJson(res, status, data, opts) {
   // A route can attach one advisory warning (for example a mistyped command) to whatever it answers.
   if (res?._teharnessWarning && data && typeof data === 'object' && !Array.isArray(data) && data.warning === undefined) {
     data = { ...data, ...res._teharnessWarning };
   }
-  const body = scrubWorkerRunTokens(JSON.stringify(data));
+  // `raw` skips secret scrubbing: only the workspace-admin issuance route uses
+  // it, because its whole purpose is to return the credential itself.
+  const body = opts?.raw ? JSON.stringify(data) : scrubWorkerRunTokens(JSON.stringify(data));
   const rawBuf = Buffer.from(body, 'utf8');
   if (res._teAcceptsGzip && rawBuf.length >= JSON_GZIP_MIN_BYTES) {
     try {
@@ -18974,8 +18976,10 @@ function createOwnedServer(options, stateDir, owner) {
   // Audit files whose parent-directory entry has not yet been synced. The
   // obligation is retained until a directory sync succeeds — including when
   // the file already exists after a failed first append — so a later call
-  // re-attempts the sync instead of treating the entry as durable.
-  const auditDirSyncPending = new Set();
+  // re-attempts the sync instead of treating the entry as durable. Seeded
+  // with the audit file at startup so each process syncs the directory once,
+  // even if a previous process left the entry unsynced.
+  const auditDirSyncPending = new Set([path.join(stateDir, 'workspace-audit.jsonl')]);
 
   function recordWorkspaceAudit(action, workspaceId, phase = 'pending', opId = null) {
     const file = path.join(stateDir, 'workspace-audit.jsonl');
@@ -29618,7 +29622,7 @@ function createOwnedServer(options, stateDir, owner) {
         if (operatorVia !== 'token') {
           return sendJson(res, 403, { ok: false, error: 'operator_token_required', message: 'The workspace-admin credential needs the operator token.' });
         }
-        return sendJson(res, 200, { ok: true, token: operatorGate.workspaceAdminTokenFor() });
+        return sendJson(res, 200, { ok: true, token: operatorGate.workspaceAdminTokenFor() }, { raw: true });
       }
       if (req.method === 'POST' && pathname === '/api/operator/enforce') {
         if (operatorVia !== 'token' && operatorVia !== 'session') {
@@ -31573,6 +31577,12 @@ function createOwnedServer(options, stateDir, owner) {
         }
 
         if (wsIsolationMatch && req.method === 'PATCH') {
+          // Changing a workspace's isolation settings is a workspace change:
+          // same owner-only gate and write-ahead audit as create/change/remove.
+          if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+            return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+              message: 'Changing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
+          }
           const body = await readJsonBody(req);
           const checked = validateWorkspaceIsolationPatch(body, wsObj, {
             stateDir,
@@ -31588,8 +31598,14 @@ function createOwnedServer(options, stateDir, owner) {
           const nextEntry = { ...wsObj, ...checked.patch };
           const nextWorkspaces = state.workspaces.map((w) => (w.id === wsId ? nextEntry : w));
           const prevWorkspaces = state.workspaces;
+          const opId = crypto.randomBytes(8).toString('hex');
+          if (!recordWorkspaceAudit('update', wsId, 'pending', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+              message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
+          }
           if (!store.saveSync({ ...state, workspaces: nextWorkspaces }, { touchedLeadIds: [] })) {
             state.workspaces = prevWorkspaces;
+            recordWorkspaceAudit('update', wsId, 'save_failed', opId);
             return sendJson(res, 503, {
               ok: false,
               error: 'workspace_not_saved',
@@ -31597,6 +31613,10 @@ function createOwnedServer(options, stateDir, owner) {
             });
           }
           state.workspaces = nextWorkspaces;
+          if (!recordWorkspaceAudit('update', wsId, 'committed', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_unconfirmed',
+              message: 'The workspace change was saved and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
+          }
           const nextIso = resolveWorkspaceIsolation(nextEntry);
           if (nextIso.encryptionMode === 'encrypted-folder' || nextIso.encryptionMode === 'microvm-luks2') {
             registerProtectedWorkspace(stateDir, wsId, { mode: nextIso.encryptionMode, label: (nextEntry.name || wsId).slice(0, 80) });
@@ -31846,6 +31866,12 @@ function createOwnedServer(options, stateDir, owner) {
         }
 
         if (wsMirrorMatch && req.method === 'PATCH') {
+          // Changing a workspace's mirror-repo settings is a workspace change:
+          // same owner-only gate and write-ahead audit as create/change/remove.
+          if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+            return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+              message: 'Changing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
+          }
           const body = await readJsonBody(req);
           const existing = resolveWorkspaceMirrorRepo(wsObj, state.sharedMirrorRepo || null);
           const checked = sanitizeMirrorRepoPatch(body, existing);
@@ -31958,6 +31984,11 @@ function createOwnedServer(options, stateDir, owner) {
             }, activeSecret._vaultScope || effectiveVaultForScope(targetScope));
           }
 
+          const opId = crypto.randomBytes(8).toString('hex');
+          if (!recordWorkspaceAudit('update', wsId, 'pending', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+              message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
+          }
           let nextEntry;
           if (targetScope === 'shared') {
             const wsPointer = { ...(wsObj.mirrorRepo || {}), scope: 'shared', updatedAt: nowIso() };
@@ -31966,7 +31997,12 @@ function createOwnedServer(options, stateDir, owner) {
             nextEntry = persistMirrorUpdate(merged);
           }
           if (!nextEntry) {
+            recordWorkspaceAudit('update', wsId, 'save_failed', opId);
             return sendJson(res, 503, { ok: false, error: 'mirror_not_saved', message: 'Could not save mirror repo settings.' });
+          }
+          if (!recordWorkspaceAudit('update', wsId, 'committed', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_unconfirmed',
+              message: 'The workspace change was saved and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
           }
 
           const resolved = resolveWorkspaceMirrorRepo(nextEntry, state.sharedMirrorRepo || null);
@@ -32356,7 +32392,7 @@ function createOwnedServer(options, stateDir, owner) {
         // agents are never given.
         if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
           return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
-            message: 'Creating, changing, or removing a workspace needs the operator token plus the workspace-admin capability. Agents must not create workspaces.' });
+            message: 'Creating, changing, or removing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
         }
         const body = await readJsonBody(req);
         const id = wsMatch?.[1] ?? body.id ?? newWorkspaceId();

@@ -138,6 +138,7 @@ export function isPathInsideWorkspace(candidatePath, workspaceRoot) {
 const WORKER_RUN_TOKEN_RE = /thrun_[A-Za-z0-9_-]{43}/g;
 const OPERATOR_TOKEN_RE = /\bthop_[A-Za-z0-9_-]{43}\b/g;
 const TECI_CAPABILITY_TOKEN_RE = /\bthteci_[A-Za-z0-9_-]{43}\b/g;
+const WORKSPACE_ADMIN_TOKEN_RE = /\bthwsadm_[A-Za-z0-9_-]{43}\b/g;
 export const SECRET_PATTERNS = Object.freeze([
   { name: 'private-key', regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g },
   { name: 'anthropic-key', regex: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g },
@@ -150,6 +151,7 @@ export const SECRET_PATTERNS = Object.freeze([
   { name: 'teharness-run-token', regex: WORKER_RUN_TOKEN_RE },
   { name: 'teharness-operator-token', regex: OPERATOR_TOKEN_RE },
   { name: 'teharness-teci-token', regex: TECI_CAPABILITY_TOKEN_RE },
+  { name: 'teharness-workspace-admin-token', regex: WORKSPACE_ADMIN_TOKEN_RE },
   { name: 'github-pat', regex: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g },
   { name: 'google-api-key', regex: /\bAIza[0-9A-Za-z_-]{30,}\b/g },
   { name: 'aws-access-key', regex: /\bAKIA[0-9A-Z]{16}\b/g },
@@ -159,11 +161,12 @@ export const SECRET_PATTERNS = Object.freeze([
 
 export function scrubWorkerRunTokens(text) {
   if (typeof text !== 'string' || !text) return '';
-  if (!text.includes('thrun_') && !text.includes('thop_') && !text.includes('thteci_')) return text;
+  if (!text.includes('thrun_') && !text.includes('thop_') && !text.includes('thteci_') && !text.includes('thwsadm_')) return text;
   return text
     .replace(WORKER_RUN_TOKEN_RE, '[REDACTED:teharness-run-token]')
     .replace(OPERATOR_TOKEN_RE, '[REDACTED:teharness-operator-token]')
-    .replace(TECI_CAPABILITY_TOKEN_RE, '[REDACTED:teharness-teci-token]');
+    .replace(TECI_CAPABILITY_TOKEN_RE, '[REDACTED:teharness-teci-token]')
+    .replace(WORKSPACE_ADMIN_TOKEN_RE, '[REDACTED:teharness-workspace-admin-token]');
 }
 
 export function scrubSecrets(input) {
