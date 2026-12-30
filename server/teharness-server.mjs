@@ -22993,7 +22993,7 @@ function createOwnedServer(options, stateDir, owner) {
             const effectiveAllowedToolIds = resolvedToolset?.ok ? resolvedToolset.effectiveTools : null;
             const effectiveToolsEnabled = toolsEnabled && (!resolvedToolset?.ok || resolvedToolset.name !== 'off');
             const localBooting = isLocalCp && isLocalSlotBooting(lead, activeInst);
-            const runCustomApiTurn = (resumeFrom, overrides = null) => runTesoloTurn({
+            const runCustomApiTurn = (resumeFrom, overrides = null) => runTesoloApiTurn({
               ...(isLocalCp ? {
                 onRequest: (request) => {
                   lastLocalRequests.set(lead.id, {
@@ -23014,30 +23014,18 @@ function createOwnedServer(options, stateDir, owner) {
               historyMessages: overrides?.historyMessages ?? historyMessages,
               cwd,
               runtimeRoot: ROOT_DIR,
-              hubPid: process.pid,
-              portalFence: delegation.portalFence || null,
-              openShell: leadOpenShell,
-              mode,
               effort: overrides?.effort || effort || lead.effort || null,
-              depth: effectiveDepth,
               toolsEnabled: effectiveToolsEnabled,
-              allowSubagents: effectiveToolsEnabled && effectiveAllowSubagents,
               ...(useBinding ? {
                 maxTokens: activeInst.outputLimit,
-                maxConcurrentSubagents: effectiveSubagents,
-                compactThresholdChars: Math.max(32_000, Number(activeInst.compactThresholdChars) || computeCompactThresholdChars(activeInst.ctx || 65536)),
-                contextTokens: Number(activeInst.perInstanceCtx) || 0,
+                contextWindow: Number(activeInst.perInstanceCtx) || null,
               } : {}),
               mcpConfigFile: (overrides && Object.prototype.hasOwnProperty.call(overrides, 'mcpConfigFile')) ? overrides.mcpConfigFile : apiMcpConfigFile,
               disableMcp: overrides?.disableMcp === true || (overrides && Object.prototype.hasOwnProperty.call(overrides, 'mcpConfigFile') && overrides.mcpConfigFile === false),
               excludeMcpServers: overrides?.excludeMcpServers ?? null,
-              tesolo,
               toolHooks: savedToolHooks(lead, 'custom'),
               ...(effectiveAllowedToolIds !== null ? { allowedToolIds: effectiveAllowedToolIds } : {}),
-              toolsDisabledByUser: !effectiveToolsEnabled && activeInst.tools !== false,
               env: apiEnv,
-              delegationEnv: delegation.env || null,
-              extraStripEnv: delegation.extraStripEnv || null,
               signal: overrides?.signal ? AbortSignal.any([abortCtrl.signal, overrides.signal]) : abortCtrl.signal,
               timeoutMs: timerSafeMs(turnMs),
               ...(isLocalCp ? { stepTimeoutMs: LOCAL_STEP_TIMEOUT_MS, stepActivityExtends: true, stepMaxMs: LOCAL_STEP_MAX_MS } : {}),
@@ -23059,12 +23047,8 @@ function createOwnedServer(options, stateDir, owner) {
                   broadcast('state');
                 }
               },
-              ...(options.transientRetryDelaysMs ? { transientRetryDelaysMs: options.transientRetryDelaysMs } : {}),
-              transportRetryDelaysMs: options.transportRetryDelaysMs
-                ?? (isLocalCp
-                  ? LOCAL_TRANSPORT_RETRY_DELAYS_MS
-                  : CUSTOM_API_TRANSPORT_RETRY_DELAYS_MS),
-              drainSteerMessages: (at) => {
+              drainSteerMessages: (params) => {
+                const at = { boundary: params?.boundary || 'step' };
                 const steers = pendingSteers.splice(0, pendingSteers.length);
                 for (const steer of steers) {
                   runRecord.given.add(steer.msgId);
@@ -23076,14 +23060,7 @@ function createOwnedServer(options, stateDir, owner) {
               },
               onStepAnswered: () => noteLandingRead(lead, turn, (entry) => runRecord.given.has(entry.messageId)),
               onLoop: (loop) => { runRecord.loop = loop; },
-              messageDue: (answer) => queuedMessageDue(lead, runRecord, answer),
-              midTurnTimes,
-              keepPromptReading: isLocalCp,
               promptAuth: usePromptAuth,
-              promptAuthSession: usePromptAuth ? promptAuthManager.getOrCreateLeadSession(overrides?.sessionKey || lead.id) : null,
-              ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-              ...(options.mcpClientImpl ? { mcpClientImpl: options.mcpClientImpl } : {}),
-              ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}),
             });
             if (isLocalCp && !activeInst.managedId && isLoopbackBaseUrl(effectiveBaseUrl)) {
               void desktopLeasePublisher.publishNow({ desktopEndpointUrl: effectiveBaseUrl }).catch(() => {});

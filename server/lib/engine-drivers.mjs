@@ -83,6 +83,8 @@ import {
   CUSTOM_API_TRANSPORT_RETRY_DELAYS_MS,
 } from './tesolo-agent.mjs';
 
+import { runTesoloApiTurn } from './tesolo-api-turn.mjs';
+
 export {
   runTesoloTurn,
   LOCAL_STEP_TIMEOUT_MS,
@@ -2502,7 +2504,7 @@ export function createCliDriver(provider, opts = {}) {
         emit({ type: 'turn_accepted', threadId: threadId || 'byo-local' });
         if ((provider === 'ollama' || provider === 'local' || provider === 'custom') && opts.enableTools !== false) {
           try {
-            const agentRes = await runTesoloTurn({
+            const agentRes = await runTesoloApiTurn({
               protocol: 'openai',
               baseUrl: spec.baseUrl || spec.url,
               model: turnOpts.model || spec.model,
@@ -2511,28 +2513,19 @@ export function createCliDriver(provider, opts = {}) {
               systemPrompt: turnOpts.systemPrompt ?? opts.systemPrompt ?? '',
               historyMessages: turnOpts.historyMessages ?? opts.historyMessages ?? [],
               cwd: spec.cwd || opts.cwd || process.cwd(),
-              portalFence: spec.portalFence || opts.portalFence || null,
-              openShell: spec.openShell || opts.openShell || null,
-              mode: spec.mode || opts.mode || 'ACT',
+              runtimeRoot: spec.runtimeRoot || opts.runtimeRoot || null,
+              toolsEnabled: (spec.mode || opts.mode || 'ACT') !== 'READ',
               effort: turnOpts.effort || opts.effort || null,
-              depth: turnOpts.depth ?? opts.depth ?? null,
-              allowSubagents: turnOpts.allowSubagents ?? opts.allowSubagents ?? (opts.disableSubagents !== true),
               mcpConfigFile: spec.mcpConfigFile || opts.mcpConfigFile || null,
               env: spec.env || opts.env || process.env,
-              delegationEnv: spec.delegationEnv || opts.delegationEnv || null,
-              extraStripEnv: spec.extraStripEnv || opts.extraStripEnv || null,
               maxSteps: turnOpts.maxSteps || opts.maxSteps,
               timeoutMs: opts.turnTimeoutMs || 900_000,
               signal: activeAbort.signal,
-              fetchImpl,
-              mcpClientImpl: opts.mcpClientImpl || null,
-              spawnImpl: opts.spawnImpl || null,
-              promptAuth: turnOpts.promptAuth ?? opts.promptAuth ?? (opts.fetchImpl ? 'auto' : true),
-              promptAuthSession: turnOpts.promptAuthSession || driverPromptAuthSession || null,
+              promptAuth: Boolean(turnOpts.promptAuth ?? opts.promptAuth ?? true),
               onDelta: (chunk) => emit({ type: 'assistant_text_delta', text: chunk }),
               onThinking: (chunk) => emit({ type: 'thinking', text: chunk }),
-              onToolCall: ({ callId, toolName, input }) => emit({ type: 'tool_call', callId, toolName, input }),
-              onToolResult: ({ callId, ok, output }) => emit({ type: 'tool_result', callId, ok, output: expandSavedToolResultOutput(output) }),
+              onToolCall: ({ callId, name }) => emit({ type: 'tool_call', callId, toolName: name, input: null }),
+              onToolResult: ({ callId, output }) => emit({ type: 'tool_result', callId, ok: true, output: expandSavedToolResultOutput(output || '') }),
               onActivity: () => emit({ type: 'activity', source: 'tesolo-agent' }),
             });
             if (agentRes.usage && (agentRes.usage.inputTokens || agentRes.usage.outputTokens || agentRes.usage.cachedTokens)) {

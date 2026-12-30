@@ -186,7 +186,7 @@ def _iter_sse_events(response):
 # Provider step readers
 # ---------------------------------------------------------------------------
 
-def read_openai_step(response) -> dict:
+def read_openai_step(response, emit=None) -> dict:
     """Read one OpenAI SSE step. Returns {text, thinking, calls, usage, finish}."""
     text_parts: list[str] = []
     thinking_parts: list[str] = []
@@ -200,9 +200,13 @@ def read_openai_step(response) -> dict:
             delta = choice.get("delta") or {}
             if isinstance(delta.get("content"), str):
                 text_parts.append(delta["content"])
+                if emit is not None:
+                    emit("delta", {"text": delta["content"]})
             for key in ("reasoning_content", "reasoning"):
                 if isinstance(delta.get(key), str):
                     thinking_parts.append(delta[key])
+                    if emit is not None:
+                        emit("thinking", {"text": delta[key]})
             for tc in delta.get("tool_calls") or []:
                 idx = int(tc.get("index", 0))
                 entry = calls_by_index.setdefault(idx, {"id": "", "name": "", "arguments": ""})
@@ -236,7 +240,7 @@ def read_openai_step(response) -> dict:
     }
 
 
-def read_anthropic_step(response) -> dict:
+def read_anthropic_step(response, emit=None) -> dict:
     """Read one Anthropic SSE step. Returns {text, thinking, calls, usage, finish}."""
     text_parts: list[str] = []
     thinking_parts: list[str] = []
@@ -259,8 +263,12 @@ def read_anthropic_step(response) -> dict:
             idx = int(event.get("index", 0))
             if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
                 text_parts.append(delta["text"])
+                if emit is not None:
+                    emit("delta", {"text": delta["text"]})
             elif delta.get("type") == "thinking_delta" and isinstance(delta.get("thinking"), str):
                 thinking_parts.append(delta["thinking"])
+                if emit is not None:
+                    emit("thinking", {"text": delta["thinking"]})
             elif delta.get("type") == "input_json_delta" and idx in calls_by_index \
                     and isinstance(delta.get("partial_json"), str):
                 calls_by_index[idx]["arguments"] += delta["partial_json"]
@@ -387,7 +395,7 @@ class ApiTurnConfig:
                  extra_headers: dict | None = None, priority: str | None = None,
                  prompt_auth: bool = False, step_timeout_ms: int | None = None,
                  step_activity_extends: bool = False, step_max_ms: int | None = None,
-                 timeout_ms: int | None = None):
+                 timeout_ms: int | None = None, drain_steers=None, tool_hook=None):
         if provider not in ("openai", "anthropic"):
             raise ValueError("provider must be 'openai' or 'anthropic'.")
         self.provider = provider
@@ -414,6 +422,8 @@ class ApiTurnConfig:
         self._prompt_auth_session: PromptAuthSession | None = None
         self._prompt_auth_state: str | None = None  # 'registered' | 'unsupported'
         self.verified_texts: set[str] = set()
+        self.drain_steers = drain_steers  # callable(boundary: str) -> list[dict]
+        self.tool_hook = tool_hook  # callable(event, name, args, result=None) -> dict|None
         self.compactor = None
         if type(context_window) is int and context_window >= 1024:
             reserve = min(self.max_tokens, max(256, context_window // 3))
@@ -479,10 +489,11 @@ def _call_provider_step(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
     auth_hdr = _prompt_auth_header(cfg, messages)
     if auth_hdr:
         headers["X-TE-Prompt-Auth"] = auth_hdr
+    _emit(cfg, "request", {"url": url, "headers": headers, "body": payload})
     for attempt in range(MAX_TRANSIENT_RETRIES + 1):
         try:
             response = _post_sse(url, payload, headers, timeout=_step_timeout_seconds(cfg))
-            return reader(response)
+            return reader(response, emit=(lambda kind, value: _emit(cfg, kind, value)))
         except ApiTurnError as err:
             if isinstance(err, StepTimeoutError):
                 raise
@@ -512,7 +523,22 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
     cycle_warnings = 0
     tools_stripped = False
     last_text = ""
+
+    def drain(boundary: str) -> None:
+        """Pull queued user messages into the conversation at a step boundary."""
+        if cfg.drain_steers is None:
+            return
+        try:
+            incoming = cfg.drain_steers(boundary) or []
+        except Exception:  # noqa: BLE001 - steering is best-effort
+            return
+        for msg in incoming:
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                conversation.append(msg)
+                cfg.verified_texts.add(extract_message_text_content(msg.get("content")))
+
     try:
+        drain("start")
         while steps < cfg.max_steps and not cfg.cancel.is_set():
             steps += 1
             if cfg.compactor is not None:
@@ -520,6 +546,7 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
                 if comp.compacted:
                     conversation = comp.messages
                     _emit(cfg, "compacted", {"omitted_batches": comp.omitted_batches})
+                    _emit(cfg, "status", "Context compacted.")
             try:
                 step = _call_provider_step(cfg, conversation)
             except ContextOverflowError:
@@ -549,16 +576,19 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
                         "Your previous reply was empty. Continue the task and emit your next tool call or final answer.")})
                     continue
                 last_text = step["text"]
+                _emit(cfg, "step_answered", {"step": steps})
                 break
             # Loop-guard check before executing the batch.
             prospective = signature_history + [
                 canonical_tool_signature(c["name"], c["args"])[2] for c in step["calls"]]
             if cycle_warnings >= 1 and (detect_tool_cycle(prospective) or detect_sliding_window_loop(prospective)):
                 cycle_warnings += 1
+                _emit(cfg, "loop", {"kind": "cycle", "warnings": cycle_warnings})
                 if cycle_warnings >= 3 and not tools_stripped:
                     tools_stripped = True
                     cfg.tools = []
                     _emit(cfg, "loop_guard", "tools_stripped")
+                    _emit(cfg, "status", "Tool loop detected; tools disabled for the rest of the turn.")
                 for c in step["calls"]:
                     conversation.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"],
                                          "content": DUPLICATE_TOOL_LOOP_BLOCKED_MSG})
@@ -580,10 +610,28 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
                                                  f"{DUPLICATE_READ_BLOCK_AT} times. Use the earlier result already in context.]")})
                         _emit(cfg, "tool_result", {"name": c["name"], "id": c["id"]})
                         continue
-                if cfg.run_tool is None:
+                refusal = None
+                if cfg.tool_hook is not None:
+                    try:
+                        hook_res = cfg.tool_hook("before", c["name"], c["args"])
+                    except Exception:  # noqa: BLE001 - hooks are best-effort
+                        hook_res = None
+                    if isinstance(hook_res, dict) and hook_res.get("refusal"):
+                        refusal = str(hook_res["refusal"])
+                if refusal is not None:
+                    output = f"[Tool blocked by hook] {refusal}"
+                elif cfg.run_tool is None:
                     output = "Tools are off. Answer without calling tools."
                 else:
                     output = cfg.run_tool(c["name"], c["args"])
+                    if cfg.tool_hook is not None:
+                        try:
+                            hook_res = cfg.tool_hook("after", c["name"], c["args"],
+                                                     {"ok": True, "output": str(output)})
+                        except Exception:  # noqa: BLE001
+                            hook_res = None
+                        if isinstance(hook_res, dict) and hook_res.get("note"):
+                            output = f"{output}\n{hook_res['note']}"
                 digest = hashlib.sha256(str(output).encode("utf-8")).hexdigest()
                 if is_read:
                     prev_digest, prev_streak = read_call_state.get(sig, ("", 0))
@@ -594,7 +642,8 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
                 conversation.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"],
                                      "content": str(output)})
                 _emit(cfg, "tool", {"name": c["name"], "length": len(str(output))})
-                _emit(cfg, "tool_result", {"name": c["name"], "id": c["id"]})
+                _emit(cfg, "tool_result", {"name": c["name"], "id": c["id"], "output": str(output)[:4000]})
+            drain("step")
         else:
             if steps >= cfg.max_steps:
                 raise ApiTurnError(f"Turn reached the {cfg.max_steps}-step limit.")
