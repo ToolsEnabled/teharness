@@ -550,7 +550,7 @@ def main():
         import tegpu_launcher
         try:
             if cmd == "colab":
-                return tegpu_launcher.handoff(tegpu_launcher.command("solo", cmd, sys.argv[2:]))
+                return tegpu_launcher.open_route("solo", cmd, sys.argv[2:])
             return tegpu_launcher.main(sys.argv[1:])
         except (EOFError, KeyboardInterrupt):
             return 130
