@@ -18952,7 +18952,7 @@ function createOwnedServer(options, stateDir, owner) {
       try {
         const fd = fs.openSync(path.join(stateDir, 'workspace-audit.jsonl'), 'a');
         try {
-          fs.writeSync(fd, line);
+          fs.writeFileSync(fd, line);
           fs.fsyncSync(fd);
         } finally { fs.closeSync(fd); }
         return true;
@@ -19152,7 +19152,7 @@ function createOwnedServer(options, stateDir, owner) {
     if (entry.folderScope === undefined) delete entry.folderScope;
     return saveWorkspace(res, entry, id, { action: 'upsert', workspace: entry }, attachment, existing ? 'update' : 'create',
       registrySnapshot ? () => {
-        restoreIsolationRegistry(stateDir, registrySnapshot);
+        try { restoreIsolationRegistry(stateDir, registrySnapshot); } catch { /* best-effort: dir cleanup still runs */ }
         if (!isolationDirExisted) {
           try { fs.rmSync(workspaceMicroVmDir(stateDir, id), { recursive: true, force: true }); } catch { /* best-effort */ }
         }

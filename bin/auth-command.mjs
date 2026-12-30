@@ -106,7 +106,9 @@ export async function runAuthCommand(argv) {
     return 1;
   }
   const call = async (route, method = 'GET', extraHeaders = {}) => {
-    const res = await fetch(`${baseUrl}${route}`, { method, headers: { ...bearer(token), ...extraHeaders }, signal: AbortSignal.timeout(8000) });
+    // Never follow a redirect on a request carrying the workspace-admin credential:
+    // a 3xx could forward the custom header to another origin.
+    const res = await fetch(`${baseUrl}${route}`, { method, headers: { ...bearer(token), ...extraHeaders }, redirect: 'manual', signal: AbortSignal.timeout(8000) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) throw new Error(data.message || data.error || `HTTP ${res.status}`);
     return data;

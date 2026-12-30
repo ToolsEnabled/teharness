@@ -281,6 +281,8 @@ async function signedInUrl(url, token, { pathname = '/', searchParams = null } =
     const res = await fetch(`${base}/api/operator/login-code`, {
       method: 'POST',
       headers: { ...bearer(token), ...(adminToken ? { 'x-teharness-workspace-admin': adminToken } : {}) },
+      // Never follow a redirect while carrying the workspace-admin credential.
+      redirect: 'manual',
       signal: AbortSignal.timeout(5000),
     });
     const data = await res.json().catch(() => ({}));
