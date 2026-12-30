@@ -6496,8 +6496,7 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
     // token is this computer's hub), on a loopback URL.
     if (isWorkspaceMutation && hubAuth.token && hubAuth.verified && !options?.base && isLoopbackHubUrl(BASE_URL)
       && readOperatorToken(resolveHarnessStateDir()) === hubAuth.token) {
-      const adminToken = String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
-        || await fetchWorkspaceAdminToken(BASE_URL, hubAuth.token) || '';
+      const adminToken = await fetchWorkspaceAdminToken(BASE_URL, hubAuth.token) || '';
       if (adminToken) reqHeaders['x-teharness-workspace-admin'] = adminToken;
     }
     res = await request(`${options?.base || BASE_URL}${ep}`, {

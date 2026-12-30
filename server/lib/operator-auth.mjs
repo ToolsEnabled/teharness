@@ -147,6 +147,9 @@ export async function fetchWorkspaceAdminToken(baseUrl, operatorToken) {
   try {
     const res = await fetch(`${String(baseUrl).replace(/\/$/, '')}/api/operator/workspace-admin-token`, {
       headers: { Authorization: `Bearer ${operatorToken}` },
+      // Never follow a redirect while carrying the operator token, and bound the wait.
+      redirect: 'manual',
+      signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) return null;
     const body = await res.json().catch(() => null);

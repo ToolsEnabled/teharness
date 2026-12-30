@@ -130,8 +130,7 @@ export async function runAuthCommand(argv) {
       // Bind the credential to its destination: only send it when the bearer in
       // use is exactly this computer's state-folder operator token, on a loopback URL.
       const adminToken = (isLoopbackHubUrl(baseUrl) && token === readOperatorToken(resolveHarnessStateDir()))
-        ? (String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
-          || await fetchWorkspaceAdminToken(baseUrl, token) || '')
+        ? await fetchWorkspaceAdminToken(baseUrl, token) || ''
         : '';
       const data = await call('/api/operator/login-code', 'POST',
         adminToken ? { 'x-teharness-workspace-admin': adminToken } : {});

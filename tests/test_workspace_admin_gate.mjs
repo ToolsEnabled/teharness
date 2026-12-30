@@ -157,6 +157,36 @@ test('a pre-existing torn audit tail is repaired before the write-ahead record',
   });
 });
 
+test('the workspace-admin credential is fetched only by operator-token callers', async () => {
+  await withHub(async ({ port, token, stateDir }) => {
+    const pathName = '/api/operator/workspace-admin-token';
+
+    // Operator token: the in-memory credential is returned.
+    let res = await send(port, { pathName, headers: bearer(token) });
+    assert.equal(res.status, 200, JSON.stringify(res.json).slice(0, 200));
+    assert.equal(res.json.token, ensureWorkspaceAdminToken(stateDir));
+
+    // No credential: refused by the operator gate.
+    res = await send(port, { pathName });
+    assert.equal(res.status, 401);
+
+    // A browser session (minted without the capability) must not fetch it.
+    const login = await send(port, { method: 'POST', pathName: '/api/operator/login-code',
+      headers: bearer(token), body: '{}' });
+    assert.equal(login.status, 200);
+    const redeem = await send(port, { method: 'GET', pathName: `/?login=${login.json.code}` });
+    assert.equal(redeem.status, 302);
+    const cookie = redeem.headers['set-cookie'][0].split(';')[0];
+    res = await send(port, { pathName, headers: { cookie } });
+    assert.equal(res.status, 403, 'browser sessions must not fetch the credential');
+    assert.equal(res.json.error, 'operator_token_required');
+
+    // A wrong bearer is refused.
+    res = await send(port, { pathName, headers: bearer('thop_' + 'A'.repeat(43)) });
+    assert.equal(res.status, 401);
+  });
+});
+
 test('workspace changes are recorded in the audit log', async () => {
   await withHub(async ({ port, token, stateDir }) => {
     const body = JSON.stringify({ action: 'upsert', id: 'ws-audit', name: 'Audit', path: '/tmp/audit' });

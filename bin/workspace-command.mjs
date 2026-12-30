@@ -55,8 +55,7 @@ async function apiJson(baseUrl, method, apiPath, body = undefined, stateDir = nu
   // token is this computer's hub), on a loopback URL.
   const localToken = readOperatorToken(stateDir || resolveHarnessStateDir());
   const adminToken = (isWorkspaceMutation && isLoopbackHubUrl(baseUrl) && localToken && headers.authorization === `Bearer ${localToken}`)
-    ? (String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
-      || await fetchWorkspaceAdminToken(baseUrl, localToken) || '')
+    ? await fetchWorkspaceAdminToken(baseUrl, localToken) || ''
     : '';
   if (adminToken && isWorkspaceMutation && headers.authorization)
     headers['x-teharness-workspace-admin'] = adminToken;

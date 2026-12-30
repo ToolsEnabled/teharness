@@ -289,8 +289,7 @@ async function signedInUrl(url, token, { pathname = '/', searchParams = null } =
     // bearer in use is exactly this computer's state-folder operator token, on a
     // loopback URL.
     const adminToken = (isLoopbackHubUrl(url) && token === readOperatorToken(resolveHarnessStateDir()))
-      ? (String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
-        || await fetchWorkspaceAdminToken(hubBaseUrl(url), token) || '')
+      ? await fetchWorkspaceAdminToken(hubBaseUrl(url), token) || ''
       : '';
     const res = await fetch(`${base}/api/operator/login-code`, {
       method: 'POST',
