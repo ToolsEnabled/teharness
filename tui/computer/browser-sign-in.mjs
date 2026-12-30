@@ -99,7 +99,7 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
       do {
         result = await call('observe');
         if (!['loading', 'unavailable'].includes(result.state) &&
-            (!waitForChange || result.state === 'signed_in' || result.state === 'wrong_account' || result.state === 'challenge')) break;
+            (!waitForChange || result.state === 'signed_in' || result.state === 'wrong_account' || result.state === 'challenge' || typeof result.callbackUrl === 'string')) break;
         await delay(180);
       } while (Date.now() < until);
       return result;
@@ -126,21 +126,25 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
         if (typeof result.callbackUrl !== 'string') return null;
         let cb;
         try { cb = new URL(result.callbackUrl); } catch { return null; }
-        const code = cb.searchParams.get('code');
-        if (!code) return null;
+        const codes = cb.searchParams.getAll('code');
+        if (codes.length !== 1 || !codes[0]) return null;
+        const code = codes[0];
         const wantState = expected.searchParams.get('state');
-        if (wantState && cb.searchParams.get('state') !== wantState) return null;
+        const gotStates = cb.searchParams.getAll('state');
+        if (wantState) {
+          if (gotStates.length !== 1 || gotStates[0] !== wantState) return null;
+        } else if (gotStates.length !== 0) return null;
         // The callback must land on the exact registered redirect_uri:
         // same origin and path, and every fixed query parameter of the
-        // redirect_uri present with the same value. Or, when the request
-        // had no redirect_uri, on the IdP origin.
+        // redirect_uri present exactly once with the same value. Or, when
+        // the request had no redirect_uri at all, on the IdP origin.
         const wantRedirect = expected.searchParams.get('redirect_uri');
-        if (wantRedirect) {
+        if (expected.searchParams.has('redirect_uri')) {
+          if (!wantRedirect) return null;
           let want;
           try { want = new URL(wantRedirect); } catch { return null; }
           if (cb.origin !== want.origin || cb.pathname !== want.pathname) return null;
           for (const [key, value] of want.searchParams) {
-            if (key === 'state') continue;
             const got = cb.searchParams.getAll(key);
             if (got.length !== 1 || got[0] !== value) return null;
           }

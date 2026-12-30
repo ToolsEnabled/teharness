@@ -329,10 +329,20 @@ export async function serveComputerCardMcp({
           const toolArgs = (msg.params?.arguments && typeof msg.params.arguments === 'object') ? msg.params.arguments : {};
           try {
             const res = await callHub(action, toolArgs);
-            // Authorization codes never enter the provider-facing result:
-            // they are delivered only through the dedicated sign_in_browser
-            // tool. Strip any code field before serializing.
-            if (res && typeof res === 'object' && 'code' in res) delete res.code;
+            // Authorization codes and callback URLs never enter the
+            // provider-facing result: they are delivered only through the
+            // dedicated sign_in_browser tool. Strip them recursively.
+            const stripSensitive = (v) => {
+              if (Array.isArray(v)) return v.map(stripSensitive);
+              if (v && typeof v === 'object') {
+                for (const k of Object.keys(v)) {
+                  if (k === 'code' || k === 'callbackUrl') delete v[k];
+                  else v[k] = stripSensitive(v[k]);
+                }
+              }
+              return v;
+            };
+            if (res && typeof res === 'object') stripSensitive(res);
             send({
               id: msg.id,
               result: {

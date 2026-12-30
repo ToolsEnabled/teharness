@@ -238,6 +238,9 @@ export function createComputerCardOps({
     const signInExited = Boolean(meta.dir && fs.existsSync(path.join(meta.dir, 'browser-exited')));
     if (!meta.formOpen && !meta.closed && !signInExited && (meta.signInOpen || (meta.assisted && !meta.form && typeof signInSocketCall === 'function'))) {
       const obs = await callSignIn(cardId, { action: 'observe' });
+      // Inspection is provider-facing: never expose a callback URL (it can
+      // carry the authorization code) or a code field.
+      if (obs && typeof obs === 'object') { delete obs.callbackUrl; delete obs.code; }
       const signInState = typeof obs?.state === 'string' ? obs.state : 'unverified';
       return {
         ok: true,

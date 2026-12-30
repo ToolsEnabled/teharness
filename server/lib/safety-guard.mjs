@@ -162,7 +162,9 @@ export const SECRET_PATTERNS = Object.freeze([
   // The same field inside a JSON string embedded in a serialized object
   // (escaped quotes), as provider tool history stores it.
   { name: 'oauth-code', regex: /\\"code\\"\s*:\s*\\"[^\\"]{8,}\\"/g },
-  { name: 'oauth-code', regex: /\bAuthorization code:\s*\S+/g },
+  { name: 'oauth-code', regex: /Authorization code:\s*\S+/g },
+  // A code carried inside a callback URL (plain or JSON-escaped).
+  { name: 'oauth-code', regex: /([?&]code=)[^&#"'\s]+/g },
 ]);
 
 export function scrubWorkerRunTokens(text) {
@@ -180,6 +182,8 @@ export function scrubSecrets(input) {
   for (const rule of SECRET_PATTERNS) {
     if (rule.name === 'bearer-token') {
       out = out.replace(rule.regex, '$1[REDACTED:bearer-token]');
+    } else if (rule.regex.source.includes('([?&]code=)')) {
+      out = out.replace(rule.regex, '$1[REDACTED:oauth-code]');
     } else {
       out = out.replace(rule.regex, `[REDACTED:${rule.name}]`);
     }

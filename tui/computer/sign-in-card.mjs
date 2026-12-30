@@ -174,24 +174,28 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
     }
   } catch { requestParams = null; }
   // Exact parsed-value binding: each initiating parameter must appear
-  // exactly once in the live query with the identical decoded value. A
+  // exactly once on both sides with the identical non-empty decoded value,
+  // and the live origin and path must be the initiating request's. A
   // parameter absent from the initiating request never counts as a match.
   let liveParams = null;
   try { liveParams = new URLSearchParams(location.search); } catch { liveParams = null; }
   const paramMatches = (key) => {
     if (!requestParams || !liveParams || !requestParams.has(key)) return false;
-    const values = liveParams.getAll(key);
-    return values.length === 1 && values[0] === requestParams.get(key);
+    const want = requestParams.getAll(key);
+    const got = liveParams.getAll(key);
+    return want.length === 1 && want[0] !== '' && got.length === 1 && got[0] === want[0];
   };
-  const isOAuthRequest = Boolean(requestParams && liveParams && ['client_id', 'redirect_uri', 'response_type', 'state']
-    .every(key => requestParams.has(key) && paramMatches(key)));
+  const sameRequestTarget = Boolean(requestParams && liveParams && requestParams.has('scope')
+    ? paramMatches('scope') : true) &&
+    (() => { try { return location.origin === new URL(expectedUrl).origin && location.pathname === new URL(expectedUrl).pathname; } catch { return false; } })();
+  const isOAuthRequest = Boolean(requestParams && liveParams && sameRequestTarget &&
+    ['client_id', 'redirect_uri', 'response_type', 'state'].every(key => requestParams.has(key) && paramMatches(key)));
   // The account must be shown as a leaf element outside form fields, not
   // merely appear as a substring somewhere in the page text. Exactly one
   // distinct account may be presented, and it must be the expected one.
   const accountLeaves = [...document.querySelectorAll('body *')].filter(el =>
     el.children.length === 0 && visible(el) && typeof el.textContent === 'string' &&
-    /^[\w.+-]+@[\w.-]+\.[a-z]{2,}$/i.test(el.textContent.trim()) &&
-    !el.closest('form,input,textarea,select,iframe,[contenteditable]'));
+    /^[\w.+-]+@[\w.-]+\.[a-z]{2,}$/i.test(el.textContent.trim()));
   const distinctAccounts = new Set(accountLeaves.map(el => el.textContent.trim().toLowerCase()));
   const accountShownLeaf = Boolean(expectedAccount) && distinctAccounts.size === 1 &&
     distinctAccounts.has(expectedAccount.toLowerCase());
@@ -218,9 +222,9 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
   }
   if (isConsentPage) return { state: 'consent', canConsent: true };
   if (managedChallenge || (otpChallenge && !passwords.length))
-    return { state: 'challenge' };
+    return { state: 'challenge', ...(callbackUrl ? { callbackUrl } : {}) };
   if (passkeyPrompt && !passwords.length && !interactiveChallenge)
-    return { state: 'passkey', hasTrigger: passkeyButtons.length > 0 };
+    return { state: 'passkey', hasTrigger: passkeyButtons.length > 0, ...(callbackUrl ? { callbackUrl } : {}) };
   const validSsoPage = !onSite && location.protocol === 'https:' && !location.port && Boolean(location.hostname);
   const ssoOriginMatches = Boolean(validSsoPage && ssoOrigin && sameSiteOrigin(location.origin, ssoOrigin));
   if (!onSite) {
@@ -234,7 +238,7 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
   const formOrigin = onSite ? expectedOrigin : location.origin;
   if (/\/(?:reset|recover|forgot|signup|sign-up|register|changepassword|password\/new)(?:[/.]|$)/i.test(location.pathname) ||
       inputs.some(e => e.autocomplete === 'new-password'))
-    return challengeSignal ? { state: 'challenge' } : { state: 'unverified' };
+    return challengeSignal ? { state: 'challenge', ...(callbackUrl ? { callbackUrl } : {}) } : { state: 'unverified', ...(callbackUrl ? { callbackUrl } : {}) };
 
   if (onSite && authRoute && !passwords.length && !challengeSignal && expectedAccount &&
       /\b(?:have\s+successfully\s+logged\s+in|log\s*in\s+successful|successfully\s+authenticated)\b/i.test(text) &&
