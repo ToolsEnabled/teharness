@@ -414,7 +414,6 @@ import {
   DRIVER_SPECS,
   executeApiKeyTurn,
   executeCustomCliTurn,
-  runTesoloTurn,
   LOCAL_STEP_TIMEOUT_MS,
   LOCAL_STEP_MAX_MS,
   LOCAL_TRANSPORT_RETRY_DELAYS_MS,

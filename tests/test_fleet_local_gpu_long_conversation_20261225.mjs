@@ -4,7 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { isContextLengthExceededError } from '../server/lib/tesolo-agent.mjs';
+import { isContextLengthExceededError } from '../server/lib/tesolo-loop-helpers.mjs';
 
 // A Fleet worker on a local GPU reads files until its conversation no longer fits one place of the model server. It has
 // to clear its oldest tool results and go on; before 2026-12-25 it stopped with "HTTP 502" and lost its work.

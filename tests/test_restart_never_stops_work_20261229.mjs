@@ -27,7 +27,8 @@ import {
   detectOwnSystemdUnit,
   findSealedReleaseRoot,
 } from '../server/lib/runtime-self-guard.mjs';
-import { runTesoloTurn } from '../server/lib/tesolo-agent.mjs';
+import { fileURLToPath } from 'node:url';
+import { runTesoloApiTurn } from '../server/lib/tesolo-api-turn.mjs';
 import { healthyResources } from './fixture-resources.mjs';
 import { readHarnessState } from './fixture-state-path.mjs';
 
@@ -483,7 +484,15 @@ test('runtime-self-guard blocks sealed release tampering and hub self-stop/self-
     assert.equal(res.blocked, false, `expected command to be allowed: ${cmd} (got: ${res.reason})`);
   }
 
-  // End-to-end tool enforcement inside runTesoloTurn (OpenAI SSE mock server)
+  // End-to-end tool enforcement inside runTesoloApiTurn (Python loop, OpenAI SSE
+  // mock server). Tools execute through the real tesolo-mcp-server.mjs via
+  // mcpSpec, as in test_tesolo_api_turn_client_20261230.mjs. The Python loop
+  // appends /v1/chat/completions to a bare-origin baseUrl, and the MCP server
+  // learns the sealed root / own service unit only via TEHARNESS_* env
+  // (detectOwnSystemdUnit / findSealedReleaseRoot read those), so pass them
+  // in mcpSpec.env instead of the Node loop's runtimeRoot/hubPid/serviceUnit
+  // options. The sealed-file guard also fires via the ancestor walk over the
+  // sealed markers, independent of runtimeRoot.
   let step = 0;
   const toolResults = [];
   const server = http.createServer((req, res) => {
@@ -520,19 +529,27 @@ test('runtime-self-guard blocks sealed release tampering and hub self-stop/self-
   t.after(() => { server.closeAllConnections?.(); server.close(); });
   const port = server.address().port;
 
-  const turnRes = await runTesoloTurn({
+  const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+  const turnRes = await runTesoloApiTurn({
     protocol: 'openai',
-    baseUrl: `http://127.0.0.1:${port}/v1`,
+    baseUrl: `http://127.0.0.1:${port}`,
     apiKey: 'test-key',
     model: 'test-model',
     prompt: 'Test self-guard',
     cwd: repoDir,
-    runtimeRoot: sealedDir,
-    hubPid: 98765,
-    serviceUnit: 'my-custom-hub.service',
-    mode: 'ACT',
+    runtimeRoot: ROOT,
     toolsEnabled: true,
-    allowSubagents: false,
+    maxSteps: 8,
+    maxTokens: 1024,
+    mcpSpec: {
+      command: process.execPath,
+      args: [path.join(ROOT, 'server', 'lib', 'tesolo-mcp-server.mjs'), '--cwd', repoDir, '--mode', 'ACT'],
+      env: {
+        TEHARNESS_SERVICE_UNIT: 'my-custom-hub.service',
+        TEHARNESS_SEALED_RELEASE_ROOT: sealedDir,
+      },
+      timeout: 60,
+    },
   });
   assert.ok(!turnRes.error, `unexpected error: ${turnRes.error}`);
   assert.equal(fs.readFileSync(sealedFile, 'utf8'), 'export const ok = true;\n', 'sealed file remained untouched');
