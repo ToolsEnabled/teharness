@@ -74,10 +74,70 @@ def build_prompt_auth_header(sid: str, signatures: list[dict]) -> str:
     return json.dumps({"v": 1, "sid": str(sid).strip().lower(), "signatures": list(signatures)})
 
 
+MAX_REGISTRY_SESSIONS = 64
+
+
+def persist_session_to_registry(*, registry_path, sid, seed_hex, created_at, expires_at) -> bool:
+    """Mirror Node persistSessionToRegistry: atomic 0600 sessions.json, prune expired."""
+    try:
+        import os
+        import tempfile
+
+        reg_file = str(registry_path or "").strip() or os.path.join(
+            os.path.expanduser("~"), ".teharness", "prompt-auth", "sessions.json")
+        directory = os.path.dirname(reg_file)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+        now = time.time()
+        existing = {}
+        try:
+            with open(reg_file, encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            if isinstance(parsed, dict) and isinstance(parsed.get("sessions"), dict):
+                existing = parsed["sessions"]
+        except Exception:
+            existing = {}
+        pruned = {}
+        for key, value in existing.items():
+            if (isinstance(value, dict) and _SID_RE.match(str(key))
+                    and _HEX_SEED_RE.match(str(value.get("seed_hex") or ""))
+                    and float(value.get("expires_at") or 0) > now):
+                pruned[key] = value
+        pruned[sid] = {"sid": sid, "seed_hex": seed_hex,
+                       "created_at": created_at, "expires_at": expires_at}
+        if len(pruned) > MAX_REGISTRY_SESSIONS:
+            for drop in sorted(pruned, key=lambda k: float(pruned[k].get("created_at") or 0))[
+                    : len(pruned) - MAX_REGISTRY_SESSIONS]:
+                del pruned[drop]
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".sessions.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"v": 1, "updated_at": now, "sessions": pruned}, indent=2) + "\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, reg_file)
+            try:
+                os.chmod(reg_file, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return False
+        return True
+    except Exception:
+        return False
+
+
 class PromptAuthSession:
     """Per-session prompt-auth signer (mirrors createPromptAuthSession)."""
 
-    def __init__(self, *, ttl_s: int = DEFAULT_PROMPT_AUTH_TTL_S):
+    def __init__(self, *, ttl_s: int = DEFAULT_PROMPT_AUTH_TTL_S,
+                 persist_registry: bool = False, registry_path=None):
         self.sid = secrets.token_hex(8)
         self._seed_bytes = secrets.token_bytes(32)
         self.seed_hex = self._seed_bytes.hex()
@@ -87,6 +147,9 @@ class PromptAuthSession:
         self._next_turn = 1
         self._signed_history: list[dict] = []  # ordered {turn, nonce, mac, prompt_text}
         self._origin_state: dict[str, tuple[str, float]] = {}
+        self._persist_registry = bool(persist_registry)
+        self._registry_path = registry_path
+        self._registry_persisted = False
 
     def is_expired(self) -> bool:
         return time.time() >= self.expires_at - 30
@@ -123,6 +186,11 @@ class PromptAuthSession:
                         confirmed = False
                 if confirmed:
                     self._origin_state[origin_key] = ("registered", time.time() * 1000)
+                    if self._persist_registry and not self._registry_persisted:
+                        self._registry_persisted = persist_session_to_registry(
+                            registry_path=self._registry_path, sid=self.sid,
+                            seed_hex=self.seed_hex, created_at=self.created_at,
+                            expires_at=self.expires_at)
                     return {"ok": True, "registered": True, "sid": self.sid}
                 self._origin_state[origin_key] = ("unsupported", time.time() * 1000)
                 return {"ok": False, "unsupported": True, "status": resp.status, "sid": self.sid}
