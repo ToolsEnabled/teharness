@@ -10,7 +10,10 @@ import { localFetch } from './fixture-http.mjs';
 import { healthyResources } from './fixture-resources.mjs';
 import { createFixtureChild } from './fixture-cli-child.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
-import { runTesoloTurn } from '../server/lib/tesolo-agent.mjs';
+import { fileURLToPath } from 'node:url';
+import { runTesoloApiTurn } from '../server/lib/tesolo-api-turn.mjs';
+
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 const temporaryDirs = [];
 after(async () => {
@@ -322,72 +325,70 @@ test('3. Connect host_restarted_during_work auto-resumes transparently instead o
   assert.match(last.text, /Resumed cleanly after connector restart/);
 });
 
-test('4. runTesoloTurn nudges local model instead of exiting empty after tool calls', async () => {
+test('4. runTesoloApiTurn nudges local model instead of exiting empty after tool calls', async (t) => {
   const workspace = tempDir('th-cont-tesolo-');
   fs.writeFileSync(path.join(workspace, 'hello.txt'), 'world\n');
   let callNum = 0;
 
-  function makeSseResponse(chunks) {
-    const encoder = new TextEncoder();
-    const body = new ReadableStream({
-      start(controller) {
-        for (const obj of chunks) {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
-        }
-        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
-        controller.close();
-      },
-    });
-    return new Response(body, {
-      status: 200,
-      headers: { 'content-type': 'text/event-stream' },
-    });
-  }
-
-  const fetchImpl = async () => {
+  // Real HTTP SSE server (the Python loop only speaks SSE over real HTTP):
+  // serves the same three scripted responses the fetchImpl mock used to
+  // return, in order. Bare-origin baseUrl; the Python loop appends
+  // /v1/chat/completions itself.
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (!req.url.endsWith('/v1/chat/completions')) { res.writeHead(404); res.end(); return; }
     callNum += 1;
-    if (callNum === 1) {
-      return makeSseResponse([
-        {
-          choices: [{
-            index: 0,
-            delta: {
-              tool_calls: [{
-                index: 0,
-                id: 'call_1',
-                type: 'function',
-                function: { name: 'list_dir', arguments: '{"path":"."}' },
-              }],
-            },
-            finish_reason: null,
-          }],
-        },
-        { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
-      ]);
-    }
-    if (callNum === 2) {
-      return makeSseResponse([
-        { choices: [{ index: 0, delta: { reasoning_content: 'Thinking through the listing...' }, finish_reason: null }] },
-        { choices: [{ index: 0, delta: { content: '' }, finish_reason: 'stop' }] },
-      ]);
-    }
-    return makeSseResponse([
+    const chunks = callNum === 1 ? [
+      {
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [{
+              index: 0,
+              id: 'call_1',
+              type: 'function',
+              function: { name: 'list_dir', arguments: '{"path":"."}' },
+            }],
+          },
+          finish_reason: null,
+        }],
+      },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+    ] : callNum === 2 ? [
+      { choices: [{ index: 0, delta: { reasoning_content: 'Thinking through the listing...' }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: '' }, finish_reason: 'stop' }] },
+    ] : [
       { choices: [{ index: 0, delta: { content: 'Found hello.txt in workspace.' }, finish_reason: null }] },
       { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
-    ]);
-  };
+    ];
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (const obj of chunks) res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
 
-  const res = await runTesoloTurn({
-    baseUrl: 'http://127.0.0.1:19099/v1',
+  const res = await runTesoloApiTurn({
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
     protocol: 'openai',
     model: 'qwen-personal-1',
     prompt: 'List files in the workspace and report.',
     cwd: workspace,
     toolsEnabled: true,
-    fetchImpl,
+    runtimeRoot: ROOT,
+    maxSteps: 8,
+    maxTokens: 1024,
+    timeoutMs: 20_000,
+    mcpSpec: {
+      command: process.execPath,
+      args: [path.join(ROOT, 'server', 'lib', 'tesolo-mcp-server.mjs'), '--cwd', workspace, '--mode', 'READ'],
+      env: {},
+      timeout: 60,
+    },
   });
 
-  assert.equal(res.ok, true);
+  assert.equal(res.ok, true, JSON.stringify(res));
   assert.equal(callNum, 3, `expected 3 model calls (tool + empty stop + nudge reply), got ${callNum}`);
   assert.match(res.text, /Found hello\.txt in workspace/);
 });
