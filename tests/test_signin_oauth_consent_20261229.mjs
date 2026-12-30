@@ -20,7 +20,7 @@ const CODE = '4/0A_test-authorization-code';
 const cardSource = fs.readFileSync(new URL('../tui/computer/sign-in-card.mjs', import.meta.url), 'utf8');
 const interaction = cardSource.match(/(async function interact\([\s\S]*?\n\})\nlet holder/)[1];
 
-function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`, buttons = [{ innerText: 'Continue' }, { innerText: 'Cancel' }], scopeText = null, renderedElements = null } = {}) {
+function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`, buttons = [{ innerText: 'Continue' }, { innerText: 'Cancel' }], scopeText = null, renderedElements = null, formScopeText = null } = {}) {
   const clicked = [];
   const rects = () => [{ width: 200, height: 80 }];
   const makeEl = (spec) => ({
@@ -44,9 +44,14 @@ function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`
   const els = buttons.map(makeEl);
   // The primary control sits inside a container (the consent form) whose
   // markup names the account; scopeText overrides what that container shows.
-  const scopeEl = { textContent: scopeText ?? text, parentElement: null, children: [], hidden: false,
+  const scopeEl = { textContent: scopeText ?? text, innerText: scopeText ?? text, parentElement: null, children: [], hidden: false,
     getClientRects: rects, getBoundingClientRect: () => ({ width: 200, height: 80 }) };
   if (els[0]) els[0].parentElement = scopeEl;
+  if (formScopeText !== null && els[0]) {
+    const formEl = { textContent: formScopeText, innerText: formScopeText, parentElement: null, children: [], hidden: false,
+      getClientRects: rects, getBoundingClientRect: () => ({ width: 200, height: 80 }) };
+    els[0].closest = (sel) => (sel === 'form' ? formEl : null);
+  }
   const document = {
     readyState: 'complete',
     forms: [],
@@ -252,11 +257,12 @@ test('card: consent is detected when the account is rendered across child elemen
   // No leaf contains a whole address: the parent textContent concatenates
   // the fragments, and the control's container names the expected account.
   const renderedElements = [
-    { children: [{ textContent: 'test-user@' }, { textContent: 'example.com' }], textContent: ACCOUNT,
+    { children: [{ textContent: 'test-user@', innerText: 'test-user@' }, { textContent: 'example.com', innerText: 'example.com' }],
+      textContent: ACCOUNT, innerText: ACCOUNT,
       getClientRects: () => [{ width: 200, height: 80 }], getBoundingClientRect: () => ({ width: 200, height: 80 }), hidden: false },
-    { children: [], textContent: 'test-user@', getClientRects: () => [{ width: 200, height: 80 }],
+    { children: [], textContent: 'test-user@', innerText: 'test-user@', getClientRects: () => [{ width: 200, height: 80 }],
       getBoundingClientRect: () => ({ width: 200, height: 80 }), hidden: false },
-    { children: [], textContent: 'example.com', getClientRects: () => [{ width: 200, height: 80 }],
+    { children: [], textContent: 'example.com', innerText: 'example.com', getClientRects: () => [{ width: 200, height: 80 }],
       getBoundingClientRect: () => ({ width: 200, height: 80 }), hidden: false },
   ];
   const dom = consentDom({ renderedElements });
@@ -286,6 +292,19 @@ test('card: consent is refused when the control has no account-bearing container
   const done = await dom.run('https://accounts.google.com', ACCOUNT, 'consent');
   assert.equal(done.state, 'unverified');
   assert.deepEqual(dom.clicked, []);
+});
+
+test('card: consent is bound to the enclosing form, not a nearby container', async () => {
+  const good = consentDom({ formScopeText: `Sign in as ${ACCOUNT} to continue` });
+  const observed = await good.run('https://accounts.google.com', ACCOUNT, 'observe');
+  assert.equal(observed.state, 'consent');
+  const done = await good.run('https://accounts.google.com', ACCOUNT, 'consent');
+  assert.equal(done.state, 'consented');
+  assert.deepEqual(good.clicked, ['Continue']);
+  const wrong = consentDom({ formScopeText: 'Sign in as someone-else@example.com to continue' });
+  const refused = await wrong.run('https://accounts.google.com', ACCOUNT, 'consent');
+  assert.equal(refused.state, 'unverified');
+  assert.deepEqual(wrong.clicked, []);
 });
 
 test('flow: observe-only checks never click consent', async (t) => {
