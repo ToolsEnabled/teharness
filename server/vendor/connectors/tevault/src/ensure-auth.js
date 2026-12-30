@@ -5,6 +5,8 @@
 // capture -> optional site-scoped profile export.
 // Zero LLM calls; zero privilege widening; every result passes guardOutput().
 
+import { CANONICAL_IDP_BY_REG, registrableDomain } from './names.js';
+
 const PREFLIGHT_HARD_STOPS = new Set([
   'SCOPE_RESTRICTED_ASK_A_LEAD',
   'SCOPE_POLICY_UNREADABLE',
@@ -116,6 +118,28 @@ export async function runEnsureAuth({
     }
   }
 
+  // Probe-before-trust: the stored session_verified flag is set on success
+  // and was never invalidated by a failed probe, so a dead session listed as
+  // verified. When preflight reports a session without a verified flag,
+  // re-probe live; a dead session falls through to stored-login/passkey
+  // renewal in Stage 2 instead of being trusted.
+  if (pre && pre.ok === true && Array.isArray(pre.has) && pre.has.includes('session') && pre.session_verified !== true) {
+    try {
+      const probed = await statusFn(cleanCallArgs({
+        site: args.site,
+        account: args.account,
+        url: args.url,
+        probe: true,
+      }));
+      if (probed && probed.ok === true && (probed.probe === 'invalid' || probed.probe === 'unknown')) {
+        steps.push('preflight:session_stale');
+        pre = { ...probed, has: probed.has || pre.has };
+      }
+    } catch {
+      steps.push('preflight:probe_unavailable');
+    }
+  }
+
   let discoveryMeta = null;
   const hasDiscoveryTarget = Boolean(args.discover === true || args.target_url || args.expect_text || args.expect_selector || args.expect_url_contains);
   if (pre && pre.ok === false && pre.code === 'ACCOUNT_REQUIRED' && !args.account && hasDiscoveryTarget && typeof discoverAccountFn === 'function') {
@@ -211,13 +235,35 @@ export async function runEnsureAuth({
 
   const preHas = Array.isArray(pre?.has) ? pre.has : undefined;
 
+  // Auto-derive the SSO/IdP site when the caller did not name one: a sibling
+  // site (drive.google.com) bootstraps from the canonical IdP
+  // (accounts.google.com) via the stored IdP login. Prefer a canonical IdP
+  // host the preflight already surfaced as a candidate.
+  let effectiveSsoSite = args.sso_site || null;
+  if (!effectiveSsoSite && !hasEphemeralLogin && !personCapture) {
+    try {
+      const reg = registrableDomain(String(args.site).trim().toLowerCase());
+      const canonical = reg ? (CANONICAL_IDP_BY_REG[reg] || []) : [];
+      const candidateHit = Array.isArray(pre?.candidateSites)
+        ? canonical.find(c => pre.candidateSites.includes(c))
+        : null;
+      if (candidateHit) {
+        effectiveSsoSite = candidateHit;
+        steps.push('preflight:sso_bootstrap:auto');
+      } else if (canonical.length) {
+        effectiveSsoSite = canonical[0];
+        steps.push('preflight:sso_bootstrap:auto');
+      }
+    } catch { /* no auto-derivation; sign-in proceeds without an IdP hint */ }
+  }
+
   // Stage 2: Full single-session sign-in chain
   // (stored session -> passkey-first + waiter -> password/TOTP + D1885 fallback -> consent-policy confirm -> cookie capture)
   const signInArgs = cleanCallArgs({
     site: args.site,
     account: args.account || pre?.label,
     url: args.url,
-    sso_site: args.sso_site,
+    sso_site: effectiveSsoSite,
     sso_account: args.sso_account,
     display: args.display,
     passkey_wait_ms: args.passkey_wait_ms,
@@ -226,6 +272,18 @@ export async function runEnsureAuth({
 
   const signInInternal = personCapture ? { ownerCapture: true } : undefined;
   let si = await signInFn(signInArgs, signInInternal);
+
+  // Retry budget (F3): up to 3 attempts, but ONLY when no password was tried
+  // and no window was opened. A tried/rejected password is never retried
+  // (one password attempt per call protects against site lock-out), and a
+  // person window is never duplicated. Transient no-field races recover here
+  // instead of escalating to a human.
+  if (!personCapture) {
+    for (let attempt = 2; attempt <= 3 && si?.state === 'needs_person' && !si.passwordTried && !si.rejected && !si.window_opened; attempt++) {
+      steps.push(`sign_in:retry_${attempt}`);
+      si = await signInFn(signInArgs, signInInternal);
+    }
+  }
 
   // Person capture: optionally wait here while the person signs in, so one call
   // opens the window and returns the stored, verified account.
@@ -254,7 +312,7 @@ export async function runEnsureAuth({
           site: si.site || args.site,
           account: si.label || args.account,
           url: args.url,
-          sso_site: args.sso_site,
+          sso_site: effectiveSsoSite,
           sso_account: args.sso_account,
           passkey_wait_ms: resumeWait,
           ...(wantExport ? { export_profile: true } : {}),
@@ -278,7 +336,7 @@ export async function runEnsureAuth({
           site: si.site || args.site,
           account: si.label || args.account,
           url: args.url,
-          sso_site: args.sso_site,
+          sso_site: effectiveSsoSite,
           sso_account: args.sso_account,
           ...(personCapture ? { person_wait_ms: Math.max(personWaitMs, 120000) } : {}),
           ...(wantExport ? { export_profile: true } : {}),
@@ -330,7 +388,7 @@ export async function runEnsureAuth({
       site: si.site || args.site,
       account: si.label || args.account,
       url: args.url,
-      sso_site: args.sso_site,
+      sso_site: effectiveSsoSite,
       sso_account: args.sso_account,
     }));
     if (exp?.ok === true && exp.profile_dir) {
