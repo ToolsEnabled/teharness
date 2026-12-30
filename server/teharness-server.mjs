@@ -3803,16 +3803,16 @@ function createOwnedServer(options, stateDir, owner) {
         }
       } else if (reattachRun) {
         if (reattachMode === 'ACT' && getLeadFleetPolicy(lead).mode !== 'off') {
-          const mintedToken = reattachRun.workerRunToken || `thrun_${crypto.randomBytes(32).toString('base64url')}`;
+          const leadToken = operatorGate.runTokenFor(lead, 'ACT');
           const resolvedLocalLeadDir = reachLocalCwd(lead);
           const hubWorkerCwd = (resolvedLocalLeadDir && fs.existsSync(resolvedLocalLeadDir)) ? resolvedLocalLeadDir : ROOT_DIR;
           const attached = attachRemoteWorkersToCatalog(knowledgeOpts.workerMcpCatalog, {
             hubUrl: workerHubUrl,
             leadId: lead.id,
-            runToken: mintedToken,
+            runToken: leadToken,
           });
           if (attached.attached) {
-            reattachRun.workerRunToken = mintedToken;
+            reattachRun.workerRunToken = leadToken;
             reattachRun.workerScope ||= {
               cwd: hubWorkerCwd,
               workspaceId: lead.workspaceId,
@@ -4358,25 +4358,15 @@ function createOwnedServer(options, stateDir, owner) {
     return workstationRoster(lead).some((row) => row.workTarget && row.id !== here);
   }
 
-  // Durable per-lead reach token. CLI turns register an active run, but api-only / TESolo turns never do, so a
-  // per-turn token can never validate for them and `workstation_run` 403s even in Ask mode. The lead's reach token
-  // is minted once per hub process and accepted by resolveDirectExecCaller with no active run required.
-  // (The state store scrubs thrun_ tokens on serialization, so a hub restart re-mints it.)
-  function ensureLeadReachToken(lead) {
-    if (typeof lead.reachToken === 'string' && RUN_TOKEN_PATTERN.test(lead.reachToken)) return lead.reachToken;
-    lead.reachToken = `thrun_${crypto.randomBytes(32).toString('base64url')}`;
-    saveState();
-    return lead.reachToken;
-  }
-
   // Arms the hub's own worker command for this turn so its reach steps pass the existing placement checks. The token
-  // stays on the hub (a remote turn reaches it only through the hub-side `workstations` MCP).
+  // stays on the hub (a remote turn reaches it only through the hub-side `workstations` MCP). It is the lead's own
+  // derived token (operatorGate.runTokenFor): a turn that already armed one keeps the same value here.
   // A token minted here is reach-only: it starts nothing on the lead's own computer and no automatic placement, so a
   // Fleet Off, read-only or Connect turn gains no delegation it did not have.
   function armReach(lead, run, { here, cwd, mode }) {
     if (!workerHubUrl || state.execMode !== 'live-cli' || !hasOtherWorkstation(lead, here)) return null;
     if (!run.workerRunToken) run.reachOnly = true;
-    run.workerRunToken = ensureLeadReachToken(lead);
+    run.workerRunToken = operatorGate.runTokenFor(lead, mode);
     run.workerScope ||= { cwd: cwd || reachLocalCwd(lead), workspaceId: lead.workspaceId, workspace: lead.workspace,
       computerId: lead.computerId, provider: lead.provider };
     run.workerScope.readOnly = mode === 'READ';
@@ -4402,7 +4392,7 @@ function createOwnedServer(options, stateDir, owner) {
     const roster = workstationRoster(lead).filter((row) => row.workTarget && row.id !== here)
       .map(({ id, name, aliases, platform, folder, online, status, hub }) => ({ id, name, aliases, platform, folder, online, status, hub }));
     if (!roster.length) return null;
-    workerEntry.workerReachToken ||= `thrun_${crypto.randomBytes(32).toString('base64url')}`;
+    workerEntry.workerReachToken = operatorGate.workerTokenFor(lead, workerEntry.workerId);
     workerEntry.workerScope = {
       cwd: reachLocalCwd(lead) || ROOT_DIR,
       workspaceId: lead.workspaceId,
@@ -17640,6 +17630,13 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
 
+  /** A turn keeps its rights only while its lead stays where the turn was started. */
+  function runScopeMatchesLead(run, lead) {
+    return run.workerScope?.workspaceId === lead.workspaceId
+      && run.workerScope?.workspace === lead.workspace
+      && run.workerScope?.computerId === lead.computerId;
+  }
+
   function resolveDirectExecCaller(lead, supplied) {
     if (closing || state.execMode !== 'live-cli' || !lead || !leadIsAvailable(lead) || !leadPlacementAllowed(lead)) {
       return null;
@@ -17647,17 +17644,16 @@ function createOwnedServer(options, stateDir, owner) {
     if (typeof supplied !== 'string' || !RUN_TOKEN_PATTERN.test(supplied)) return null;
     const suppliedBuf = Buffer.from(supplied);
     const run = activeRuns.get(lead.id);
-    if (run && !run.cancelled && run.workerRunToken
-      && run.workerScope?.workspaceId === lead.workspaceId
-      && run.workerScope?.workspace === lead.workspace
-      && run.workerScope?.computerId === lead.computerId
-      && run.workerScope?.provider === lead.provider
-      && crypto.timingSafeEqual(Buffer.from(run.workerRunToken), suppliedBuf)) {
+    const tokenMode = operatorGate.runTokenMode(supplied, lead);
+    if (tokenMode && run?.workerRunToken) {
+      // The turn decides what is allowed; a read-only token never gains the rights of a work turn. Choosing another
+      // vendor for the lead does not end its running turn, so the vendor is not part of this (as in handleWorkerCommand).
+      if (run.cancelled || !runScopeMatchesLead(run, lead)) return null;
       return {
         run,
         reachFrom: run.reachFrom || lead.computerId || LOCAL_COMPUTER_ID,
-        reachOnly: Boolean(run.reachOnly),
-        readOnly: Boolean(run.workerScope?.readOnly),
+        reachOnly: Boolean(run.reachOnly) || tokenMode === 'READ',
+        readOnly: Boolean(run.workerScope?.readOnly) || tokenMode === 'READ',
         cwd: run.workerScope?.cwd || lead.workspace || process.cwd(),
       };
     }
@@ -17674,19 +17670,14 @@ function createOwnedServer(options, stateDir, owner) {
         };
       }
     }
-    // Durable per-lead reach token: api-only / TESolo turns (including Ask) have no active run, so the
-    // per-turn token above can never match. Accept the lead's reach token instead — it is minted only
-    // by hub launch paths for this lead, so it grants the same capability the active-run branch grants
-    // during a CLI turn, and Ask can inspect local and other workstations to answer questions.
-    // The state store scrubs thrun_ tokens on serialization, so the token is process-lifetime
-    // durable: a hub restart re-mints it.
-    if (typeof lead.reachToken === 'string' && RUN_TOKEN_PATTERN.test(lead.reachToken)
-      && crypto.timingSafeEqual(Buffer.from(lead.reachToken), suppliedBuf)) {
+    // No armed turn: api-only / TESolo turns (including Ask), and a turn this hub has not re-adopted yet after a
+    // restart. The token is still this lead's own, so it grants what the branch above grants during a turn.
+    if (tokenMode) {
       return {
         run: null,
         reachFrom: lead.computerId || LOCAL_COMPUTER_ID,
-        reachOnly: false,
-        readOnly: lead.mode === 'READ',
+        reachOnly: tokenMode === 'READ',
+        readOnly: tokenMode === 'READ' || lead.mode === 'READ',
         cwd: lead.workspace || process.cwd(),
       };
     }
@@ -20263,9 +20254,7 @@ function createOwnedServer(options, stateDir, owner) {
         ...isolationFields,
       };
     }
-    // Durable per-lead token (not per-turn): api-only / Ask turns have no active run, so a
-    // per-turn token can never validate for workstation_run. See ensureLeadReachToken.
-    run.workerRunToken = ensureLeadReachToken(lead);
+    run.workerRunToken = operatorGate.runTokenFor(lead, mode);
     run.workerScope = { cwd: effectiveLeadCwd, workspaceId: lead.workspaceId, workspace: lead.workspace, computerId: lead.computerId, provider: lead.provider };
     run.reachOnly = false;
     const quote = process.platform === 'win32'
@@ -24019,16 +24008,16 @@ function createOwnedServer(options, stateDir, owner) {
               let workersNote = '';
               if (knowledgeOpts.workerMcpCatalog && workerHubUrl && state.execMode === 'live-cli'
                 && mode === 'ACT' && !turn.opts?.browserSignIn && getLeadFleetPolicy(lead).mode !== 'off') {
-                const mintedToken = `thrun_${crypto.randomBytes(32).toString('base64url')}`;
+                const leadToken = operatorGate.runTokenFor(lead, 'ACT');
                 const resolvedLocalLeadDir = reachLocalCwd(lead);
                 const hubWorkerCwd = (resolvedLocalLeadDir && fs.existsSync(resolvedLocalLeadDir)) ? resolvedLocalLeadDir : ROOT_DIR;
                 const attached = attachRemoteWorkersToCatalog(knowledgeOpts.workerMcpCatalog, {
                   hubUrl: workerHubUrl,
                   leadId: lead.id,
-                  runToken: mintedToken,
+                  runToken: leadToken,
                 });
                 if (attached.attached) {
-                  connectRun.workerRunToken = mintedToken;
+                  connectRun.workerRunToken = leadToken;
                   connectRun.workerScope = {
                     cwd: hubWorkerCwd,
                     workspaceId: lead.workspaceId,
@@ -24043,8 +24032,8 @@ function createOwnedServer(options, stateDir, owner) {
                   workersNote = remoteWorkersPromptGuidance();
                 }
               }
-              // Cross-workstation reach MCP (`workstations`): shares connectRun.workerRunToken when Item 4 minted one
-              // (without downgrading reachOnly), or mints a reach-only token for Fleet Off / READ turns.
+              // Cross-workstation reach MCP (`workstations`): the same lead token as Item 4 (without downgrading
+              // reachOnly), or a reach-only turn for Fleet Off / READ.
               const reachMcp = (REMOTE_REACH_MCP && knowledgeOpts.workerMcpCatalog)
                 ? reachMcpServer(lead, connectRun, computerId, mode)
                 : null;
@@ -29022,20 +29011,15 @@ function createOwnedServer(options, stateDir, owner) {
     const resolveCallerCtx = () => {
       if (closing || state.execMode !== 'live-cli' || !lead || !leadIsAvailable(lead)) return null;
       if (typeof supplied !== 'string' || !RUN_TOKEN_PATTERN.test(supplied) || !leadPlacementAllowed(lead)) return null;
-      const suppliedBuf = Buffer.from(supplied);
       if (run && activeRuns.get(leadId) === run && !run.cancelled && typeof run.workerRunToken === 'string') {
-        const runBuf = Buffer.from(run.workerRunToken);
-        if (runBuf.length === suppliedBuf.length
-            && crypto.timingSafeEqual(runBuf, suppliedBuf)
-            && run.workerScope?.workspaceId === lead.workspaceId
-            && run.workerScope?.workspace === lead.workspace
-            && run.workerScope?.computerId === lead.computerId) {
+        const tokenMode = operatorGate.runTokenMode(supplied, lead);
+        if (tokenMode && runScopeMatchesLead(run, lead)) {
           return {
             kind: 'lead',
             run,
             workerEntry: null,
-            workerScope: run.workerScope,
-            reachOnly: Boolean(run.reachOnly),
+            workerScope: tokenMode === 'READ' ? { ...run.workerScope, readOnly: true } : run.workerScope,
+            reachOnly: Boolean(run.reachOnly) || tokenMode === 'READ',
             reachFrom: run.reachFrom || lead.computerId || LOCAL_COMPUTER_ID,
             parentReplyId: run.assistantMsg?.id || null,
           };

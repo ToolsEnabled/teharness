@@ -518,12 +518,13 @@ test('a fake Work CLI starts a worker through the actual CLI, reads its full res
   assert.match(followup.prompt, /Checked fixture output.*…/);
   assert.match(followup.prompt, new RegExp(`teharness worker result ${row.id}`));
   assert.doesNotMatch(followup.prompt, /END OF FULL RESULT/);
-  assert.equal((await f.command(id, '', undefined, token)).status, 403);
-  assert.equal(RUN_TOKEN_PATTERN.test(followup.env.TEHARNESS_RUN_TOKEN), true);
-  assert.equal(followup.env.TEHARNESS_RUN_TOKEN !== token, true);
+  // A lead keeps one token, so a tool server it started earlier is never left with a dead one. What ends with the
+  // turn is the right to use it: refused as soon as no turn of this lead is running.
+  assert.equal(followup.env.TEHARNESS_RUN_TOKEN, token);
   assert.equal((await f.request(`/api/leads/${id}/workers/${row.id}/result`)).data.worker.output, output);
   followup.finish();
   await until(async () => (await f.getLead(id)).status === 'ready');
+  assert.equal((await f.command(id, '', undefined, token)).status, 403);
   await f.close();
   for (const file of [path.join(f.stateDir, 'harness-state.json'), path.join(f.stateDir, 'events.jsonl'),
     path.join(f.stateDir, 'worker-results', id, `${row.id}.json`)]) {

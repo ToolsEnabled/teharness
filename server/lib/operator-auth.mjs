@@ -40,6 +40,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { userStateDirectory } from './state-migration.mjs';
+import { RUN_TOKEN_PATTERN } from './worker-delegation.mjs';
 
 export const OPERATOR_TOKEN_FILE = 'operator-token';
 export const OPERATOR_POLICY_FILE = 'operator-auth.json';
@@ -107,6 +108,27 @@ export function teciCapabilityToken(operatorToken, leadId) {
 export function offloadCapabilityToken(operatorToken, leadId) {
   const mac = crypto.createHmac('sha256', String(operatorToken)).update(`teharness-offload:v1:${String(leadId || '')}`).digest();
   return `thoff_${mac.toString('base64url')}`;
+}
+
+/**
+ * The run token of one lead: it authorizes that lead's own worker and workstation commands. Derived from the
+ * operator token, never drawn at random and never stored, so every launch path of a turn, every tool server it
+ * started and every restart of the hub hold the same value. There is no second value to overwrite the first and
+ * nothing that can go stale. ACT and READ differ, so a read-only turn's token never carries work rights, and a
+ * lead that moves to another workspace gets a new one. The token alone is not enough: the hub also checks the
+ * lead's running turn and its placement on every request.
+ */
+export function leadRunToken(operatorToken, { leadId, workspaceId = null, mode = 'ACT' } = {}) {
+  const scope = JSON.stringify([mode === 'READ' ? 'READ' : 'ACT', String(workspaceId || ''), String(leadId || '')]);
+  const mac = crypto.createHmac('sha256', String(operatorToken)).update(`teharness-lead-run:v1:${scope}`).digest();
+  return `thrun_${mac.toString('base64url')}`;
+}
+
+/** The reach token of one delegated worker. Never equal to its lead's token, and stable for the same reasons. */
+export function workerRunToken(operatorToken, { leadId, workspaceId = null, workerId } = {}) {
+  const scope = JSON.stringify([String(workspaceId || ''), String(leadId || ''), String(workerId || '')]);
+  const mac = crypto.createHmac('sha256', String(operatorToken)).update(`teharness-worker-reach:v1:${scope}`).digest();
+  return `thrun_${mac.toString('base64url')}`;
 }
 
 /** Read a file that must belong to this OS user and be private to it (POSIX). */
@@ -621,6 +643,24 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     return offloadCapabilityToken(token, leadId);
   }
 
+  const leadScope = (lead, mode) => ({ leadId: lead?.id, workspaceId: lead?.workspaceId, mode });
+
+  /** The run token of `lead` for a turn in `mode`. */
+  function runTokenFor(lead, mode) {
+    return leadRunToken(token, leadScope(lead, mode));
+  }
+
+  /** 'ACT' or 'READ' when `shown` is a run token of `lead`, otherwise null. */
+  function runTokenMode(shown, lead) {
+    if (!lead?.id || typeof shown !== 'string' || !RUN_TOKEN_PATTERN.test(shown)) return null;
+    return ['ACT', 'READ'].find((mode) => safeEqual(shown, runTokenFor(lead, mode))) || null;
+  }
+
+  /** The reach token of one delegated worker of `lead`. */
+  function workerTokenFor(lead, workerId) {
+    return workerRunToken(token, { leadId: lead?.id, workspaceId: lead?.workspaceId, workerId });
+  }
+
   /** True when `shown` is the Local GPU Offload capability for `leadId`. */
   function checkOffloadToken(shown, leadId) {
     return OFFLOAD_TOKEN_PATTERN.test(shown || '') && safeEqual(shown, offloadCapabilityToken(token, leadId));
@@ -683,5 +723,6 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     tokenForInternalUse: () => token,
     check, createLoginCode, redeemLoginCode, signIn, loginLink, sessionCookie, clearedCookie, hasValidSession, revokeSession,
     enforce, status, publicStatus, setPort, close, cookieName, teciTokenFor, checkTeciToken, offloadTokenFor, checkOffloadToken, proofFor,
+    runTokenFor, runTokenMode, workerTokenFor,
   });
 }
