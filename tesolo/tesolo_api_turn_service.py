@@ -93,6 +93,13 @@ def run_turn(params: dict, emit) -> dict:
         effort=params.get("effort") or None,
         emit=emit,
         max_empty_reply_retries=int(params.get("max_empty_reply_retries") or 3),
+        extra_headers=params.get("extra_headers") or {},
+        priority=params.get("priority") or None,
+        prompt_auth=bool(params.get("prompt_auth")),
+        step_timeout_ms=params.get("step_timeout_ms") or None,
+        step_activity_extends=bool(params.get("step_activity_extends")),
+        step_max_ms=params.get("step_max_ms") or None,
+        timeout_ms=params.get("timeout_ms") or None,
     )
     result = run_api_turn(cfg, list(params.get("messages") or []))
     if client is not None:

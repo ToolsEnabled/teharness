@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 
 from tesolo_context import ContextWindowManager
+from tesolo_prompt_auth import PromptAuthSession, extract_message_text_content, is_loopback_base_url
 
 # ---------------------------------------------------------------------------
 # Constants (ported from server/lib/tesolo-agent.mjs)
@@ -64,6 +65,10 @@ class ApiTurnError(ValueError):
 
 class ContextOverflowError(ApiTurnError):
     """Raised when the API rejects a prompt that exceeded its context window."""
+
+
+class StepTimeoutError(ApiTurnError):
+    """Raised when a single provider step exceeds its silence / hard timeout."""
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +149,8 @@ def _post_sse(url: str, payload: dict, headers: dict, timeout: float = 180.0):
             raise ContextOverflowError(f"HTTP {err.code}: context length exceeded") from err
         raise ApiTurnError(f"HTTP {err.code}: {body[:400].decode('utf-8', 'ignore')}") from err
     except urllib.error.URLError as err:
+        if isinstance(getattr(err, "reason", None), TimeoutError) or "timed out" in str(err).lower():
+            raise StepTimeoutError("Provider step timed out.") from err
         raise ApiTurnError(f"Connection failed: {err.reason}") from err
 
 
@@ -151,7 +158,12 @@ def _iter_sse_events(response):
     """Yield parsed JSON objects from an SSE byte stream."""
     buffer = ""
     while True:
-        chunk = response.read(65536)
+        try:
+            chunk = response.read(65536)
+        except (TimeoutError, OSError) as err:
+            if isinstance(err, TimeoutError) or "timed out" in str(err).lower():
+                raise StepTimeoutError("Provider step timed out.") from err
+            raise
         if not chunk:
             break
         buffer += chunk.decode("utf-8", "ignore")
@@ -371,7 +383,11 @@ class ApiTurnConfig:
                  run_tool=None, context_window: int | None = None,
                  max_steps: int = DEFAULT_MAX_STEPS, max_tokens: int = DEFAULT_MAX_TOKENS,
                  effort: str | None = None, emit=None, cancel: threading.Event | None = None,
-                 max_empty_reply_retries: int = MAX_EMPTY_REPLY_RETRIES):
+                 max_empty_reply_retries: int = MAX_EMPTY_REPLY_RETRIES,
+                 extra_headers: dict | None = None, priority: str | None = None,
+                 prompt_auth: bool = False, step_timeout_ms: int | None = None,
+                 step_activity_extends: bool = False, step_max_ms: int | None = None,
+                 timeout_ms: int | None = None):
         if provider not in ("openai", "anthropic"):
             raise ValueError("provider must be 'openai' or 'anthropic'.")
         self.provider = provider
@@ -388,6 +404,16 @@ class ApiTurnConfig:
         self.emit = emit
         self.cancel = cancel or threading.Event()
         self.max_empty_reply_retries = max(0, int(max_empty_reply_retries))
+        self.extra_headers = dict(extra_headers or {})
+        self.priority = priority or None
+        self.prompt_auth = bool(prompt_auth)
+        self.step_timeout_ms = int(step_timeout_ms) if step_timeout_ms else None
+        self.step_activity_extends = bool(step_activity_extends)
+        self.step_max_ms = int(step_max_ms) if step_max_ms else None
+        self.timeout_ms = int(timeout_ms) if timeout_ms else None
+        self._prompt_auth_session: PromptAuthSession | None = None
+        self._prompt_auth_state: str | None = None  # 'registered' | 'unsupported'
+        self.verified_texts: set[str] = set()
         self.compactor = None
         if type(context_window) is int and context_window >= 1024:
             reserve = min(self.max_tokens, max(256, context_window // 3))
@@ -397,6 +423,34 @@ class ApiTurnConfig:
 def _emit(cfg: ApiTurnConfig, kind: str, value=None):
     if cfg.emit is not None:
         cfg.emit(kind, value)
+
+
+def _step_timeout_seconds(cfg: ApiTurnConfig) -> float:
+    """Per-step socket timeout. With activity extension the socket timeout
+    resets on each chunk (urllib applies it per read), bounded by step_max_ms."""
+    timeout = 180.0
+    if cfg.step_timeout_ms:
+        timeout = max(1.0, cfg.step_timeout_ms / 1000.0)
+    if cfg.step_max_ms:
+        timeout = min(timeout, max(1.0, cfg.step_max_ms / 1000.0))
+    if cfg.timeout_ms:
+        timeout = min(timeout, max(1.0, cfg.timeout_ms / 1000.0))
+    return timeout
+
+
+def _prompt_auth_header(cfg: ApiTurnConfig, messages: list[dict]) -> str | None:
+    """Build the X-TE-Prompt-Auth header for verified user messages (loopback only)."""
+    if cfg.provider != "openai" or not cfg.prompt_auth or not is_loopback_base_url(cfg.base_url):
+        return None
+    if cfg._prompt_auth_session is None:
+        cfg._prompt_auth_session = PromptAuthSession()
+    if cfg._prompt_auth_state is None:
+        reg = cfg._prompt_auth_session.ensure_registered(cfg.base_url)
+        cfg._prompt_auth_state = "registered" if reg.get("ok") else (
+            "unsupported" if reg.get("unsupported") else None)
+    if cfg._prompt_auth_state != "registered":
+        return None
+    return cfg._prompt_auth_session.build_header_for_conversation(messages, cfg.verified_texts)
 
 
 def _call_provider_step(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
@@ -413,12 +467,26 @@ def _call_provider_step(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
         headers = {"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01",
                    "Content-Type": "application/json"}
         reader = read_anthropic_step
+    if cfg.priority:
+        headers["x-te-priority"] = str(cfg.priority)
+    if cfg.effort:
+        headers["x-te-effort"] = str(cfg.effort)
+    for key, value in cfg.extra_headers.items():
+        lk = str(key).strip().lower()
+        if lk in ("authorization", "x-api-key", "content-type") or not isinstance(value, str) or not value.strip():
+            continue
+        headers[lk] = value.strip()
+    auth_hdr = _prompt_auth_header(cfg, messages)
+    if auth_hdr:
+        headers["X-TE-Prompt-Auth"] = auth_hdr
     for attempt in range(MAX_TRANSIENT_RETRIES + 1):
         try:
-            response = _post_sse(url, payload, headers)
+            response = _post_sse(url, payload, headers, timeout=_step_timeout_seconds(cfg))
             return reader(response)
         except ApiTurnError as err:
-            if attempt < MAX_TRANSIENT_RETRIES and "HTTP 429" in str(err) or "HTTP 503" in str(err):
+            if isinstance(err, StepTimeoutError):
+                raise
+            if attempt < MAX_TRANSIENT_RETRIES and ("HTTP 429" in str(err) or "HTTP 503" in str(err)):
                 _emit(cfg, "reconnect", None)
                 time.sleep(0.5 * (2 ** attempt))
                 continue
@@ -429,6 +497,10 @@ def _call_provider_step(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
 def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
     """Run one API turn. Returns {ok, text, usage, steps, tool_calls, conversation}."""
     conversation = [dict(m) for m in messages]
+    cfg.verified_texts = {
+        extract_message_text_content(m.get("content"))
+        for m in messages if isinstance(m, dict) and m.get("role") == "user"
+    }
     if cfg.system_prompt and not any(m.get("role") == "system" for m in conversation):
         conversation.insert(0, {"role": "system", "content": cfg.system_prompt})
     total_usage = {"inputTokens": 0, "outputTokens": 0, "cachedTokens": 0, "totalTokens": 0}
@@ -490,6 +562,7 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
                 for c in step["calls"]:
                     conversation.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"],
                                          "content": DUPLICATE_TOOL_LOOP_BLOCKED_MSG})
+                    _emit(cfg, "tool_result", {"name": c["name"], "id": c["id"]})
                 continue
             if detect_tool_cycle(prospective) or detect_sliding_window_loop(prospective):
                 cycle_warnings += 1
@@ -505,6 +578,7 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
                                                  f"[Duplicate read-only tool call blocked (repeat #{prev_streak + 1}): "
                                                  f"{eff_name} with equivalent arguments already returned the same output "
                                                  f"{DUPLICATE_READ_BLOCK_AT} times. Use the earlier result already in context.]")})
+                        _emit(cfg, "tool_result", {"name": c["name"], "id": c["id"]})
                         continue
                 if cfg.run_tool is None:
                     output = "Tools are off. Answer without calling tools."
@@ -520,15 +594,23 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
                 conversation.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"],
                                      "content": str(output)})
                 _emit(cfg, "tool", {"name": c["name"], "length": len(str(output))})
+                _emit(cfg, "tool_result", {"name": c["name"], "id": c["id"]})
         else:
             if steps >= cfg.max_steps:
                 raise ApiTurnError(f"Turn reached the {cfg.max_steps}-step limit.")
         return {
             "ok": True, "text": last_text, "usage": total_usage, "steps": steps,
-            "tool_calls": tool_calls, "conversation": conversation,
+            "tool_calls": tool_calls, "conversation": conversation, "step_timed_out": False,
+        }
+    except StepTimeoutError as err:
+        return {
+            "ok": False, "error": "step_timeout", "text": last_text, "usage": total_usage,
+            "steps": steps, "tool_calls": tool_calls, "conversation": conversation,
+            "step_timed_out": True,
         }
     except ApiTurnError as err:
         return {
             "ok": False, "error": str(err), "text": last_text, "usage": total_usage,
             "steps": steps, "tool_calls": tool_calls, "conversation": conversation,
+            "step_timed_out": False,
         }

@@ -57,6 +57,8 @@ export async function runTesoloApiTurn(opts = {}) {
       }
       if (msg.event === 'tool' && msg.value && typeof msg.value.name === 'string') {
         opts.onToolCall?.({ name: msg.value.name, callId: msg.value.id || msg.value.name });
+      } else if (msg.event === 'tool_result' && msg.value && typeof msg.value.name === 'string') {
+        opts.onToolResult?.({ name: msg.value.name, callId: msg.value.id || msg.value.name });
       } else if (msg.event === 'step' && msg.value) {
         opts.onActivity?.();
       } else if (msg.id === 1 && msg.result) {
@@ -70,11 +72,11 @@ export async function runTesoloApiTurn(opts = {}) {
           text: String(r.text || ''),
           refused: false,
           timedOut,
-          stepTimedOut: false,
-          stepTimeoutMs: null,
+          stepTimedOut: Boolean(r.step_timed_out),
+          stepTimeoutMs: opts.stepTimeoutMs || null,
           stepSilent: false,
-          stepMaxMs: null,
-          conversation: null,
+          stepMaxMs: opts.stepMaxMs || null,
+          conversation: r.conversation || null,
           aborted,
           usage: r.usage || { inputTokens: 0, outputTokens: 0, cachedTokens: 0, totalTokens: 0 },
           httpStatus: null,
@@ -183,6 +185,13 @@ export async function runTesoloApiTurn(opts = {}) {
     effort: opts.effort || null,
     tools_enabled: opts.toolsEnabled !== false,
     max_empty_reply_retries: opts.maxEmptyReplyRetries ?? 3,
+    extra_headers: opts.extraHeaders || {},
+    priority: opts.priority || null,
+    prompt_auth: Boolean(opts.promptAuth),
+    step_timeout_ms: opts.stepTimeoutMs || null,
+    step_activity_extends: Boolean(opts.stepActivityExtends),
+    step_max_ms: opts.stepMaxMs || null,
+    timeout_ms: opts.timeoutMs || null,
   };
   child.stdin.write(JSON.stringify({ id: 1, method: 'run_turn', params }) + '\n');
   child.stdin.end();

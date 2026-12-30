@@ -421,6 +421,7 @@ import {
   FAST_LOCAL_TRANSPORT_RETRY_DELAYS_MS,
   CUSTOM_API_TRANSPORT_RETRY_DELAYS_MS,
 } from './lib/engine-drivers.mjs';
+import { runTesoloApiTurn } from './lib/tesolo-api-turn.mjs';
 import { operatorMcp } from './lib/operator-mcp.mjs';
 import {
   buildUnifiedTesoloContext,
@@ -21539,23 +21540,19 @@ function createOwnedServer(options, stateDir, owner) {
           ? 'You are the TEHarness Autonomous Doctor running in read-only diagnostic mode. Inspect the fault carefully and report a concise root cause and safe remediation steps without modifying files or services.'
           : 'You are the TEHarness Autonomous Doctor running in full autonomous repair mode with tools enabled. Diagnose the reported fault, apply minimal safe repairs using your tools, verify the fix, and report a concise summary.';
         try {
-          const res = await runTesoloTurn({
+          const res = await runTesoloApiTurn({
             protocol: cp.protocol || 'openai',
             baseUrl: cp.baseUrl,
             apiKey: cp.apiKey || '',
             model: route.model || cp.model || 'default',
             priority: 'doctor',
             promptAuth: doctorPromptAuth,
-            promptAuthSession: doctorPromptAuth ? promptAuthManager.getOrCreateLeadSession(`doctor:${runId}`) : null,
             prompt,
             systemPrompt,
             historyMessages: [],
             cwd,
             runtimeRoot: ROOT_DIR,
-            hubPid: process.pid,
-            mode: isReadOnly ? 'READ' : 'ACT',
             toolsEnabled: !isReadOnly,
-            allowSubagents: false,
             maxSteps: isReadOnly ? 1 : 16,
             extraHeaders,
             signal,
