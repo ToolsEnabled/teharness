@@ -83,7 +83,8 @@ def test_openai_tool_then_answer():
         assert result["ok"] is True, result
         assert result["text"] == "Done."
         assert result["steps"] == 2
-        assert result["tool_calls"] == 1
+        assert len(result["tool_calls"]) == 1
+        assert result["tool_calls"][0] == {"id": "call_1", "name": "read_file"}
         assert seen == [("read_file", {"path": "a.txt"})]
         assert result["usage"]["inputTokens"] == 250
         assert result["usage"]["outputTokens"] == 15

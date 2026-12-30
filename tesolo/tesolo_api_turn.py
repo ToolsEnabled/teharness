@@ -434,7 +434,7 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
     total_usage = {"inputTokens": 0, "outputTokens": 0, "cachedTokens": 0, "totalTokens": 0}
     signature_history: list[str] = []
     read_call_state: dict[str, tuple[str, int]] = {}
-    tool_calls = 0
+    tool_calls: list[dict] = []
     steps = 0
     empty_retries = 0
     cycle_warnings = 0
@@ -494,7 +494,7 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
             if detect_tool_cycle(prospective) or detect_sliding_window_loop(prospective):
                 cycle_warnings += 1
             for c in step["calls"]:
-                tool_calls += 1
+                tool_calls.append({"id": c["id"], "name": c["name"]})
                 is_read, eff_name, sig = canonical_tool_signature(c["name"], c["args"])
                 if is_read and not cfg.cancel.is_set():
                     prev_digest, prev_streak = read_call_state.get(sig, ("", 0))
