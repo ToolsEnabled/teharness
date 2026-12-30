@@ -25637,10 +25637,9 @@ function createOwnedServer(options, stateDir, owner) {
         && !turn.opts.browserSignIn
         && !turn.opts.signInHubCard
         // The TESolo tool server has no approval prompt, so a Work lead that must ask first keeps the
-        // vendor's own tools and approvals.
-        && (mode === 'READ' || actPermission === 'full')
-        && lead.apiOnly !== false
-        && state.settings?.tesoloApiOnly !== false;
+        // vendor's own tools and approvals. apiOnly is locked ON for eligible providers: there is no
+        // per-lead or global settings opt-out (tesolo:D8, 2026-12-29).
+        && (mode === 'READ' || actPermission === 'full');
       // Lock apiOnly per saved CLI conversation so mid-conversation /swarm or /goal turns (or normal
       // follow-ups after a /swarm start) never swap the system prompt or tool schema at token 0 and
       // wipe the provider's live prefix cache. Explicit /compact still passes through to the CLI.
