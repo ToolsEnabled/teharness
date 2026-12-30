@@ -18971,24 +18971,6 @@ function createOwnedServer(options, stateDir, owner) {
     } finally { fs.closeSync(fd); }
   }
 
-  function auditTailMatchesLine(file, buf) {
-    try {
-      const fd = fs.openSync(file, 'r');
-      try {
-        const size = fs.fstatSync(fd).size;
-        if (size < buf.length) return false;
-        const tail = Buffer.alloc(buf.length);
-        let read = 0;
-        while (read < buf.length) {
-          const n = fs.readSync(fd, tail, read, buf.length - read, size - buf.length + read);
-          if (n <= 0) return false;
-          read += n;
-        }
-        return tail.equals(buf);
-      } finally { fs.closeSync(fd); }
-    } catch { return false; }
-  }
-
   function recordWorkspaceAudit(action, workspaceId, phase = 'pending', opId = null) {
     const file = path.join(stateDir, 'workspace-audit.jsonl');
     const line = `${JSON.stringify({ at: nowIso(), action, workspaceId, creator: 'owner', approver: 'owner', via: 'workspace-admin', phase, opId })}\n`;
@@ -19007,10 +18989,12 @@ function createOwnedServer(options, stateDir, owner) {
           }
           try { fs.fsyncSync(fd); }
           catch (err) {
-            // The row may already be fully in the file; accept only if the tail
-            // matches this exact row, otherwise retry (idempotent, no duplicate).
-            if (auditTailMatchesLine(file, buf)) return true;
-            throw err;
+            // A failed fsync means durability is unproven. Report failure rather
+            // than accepting a row that may not survive a crash; do not retry the
+            // append (the row may already be in the file, and a retry would
+            // duplicate it). The caller treats this as an audit failure.
+            console.error('workspace audit fsync failed:', err?.message || err);
+            return false;
           }
         } finally { fs.closeSync(fd); }
         return true;

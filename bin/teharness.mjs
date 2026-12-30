@@ -41,7 +41,7 @@ import { connectStateDir, readGrant } from '../server/lib/connect-pairing.mjs';
 import {
   healthFailure, hubBaseUrl, openRemoteHubTransport, operatorTokenFor, probeUrlHealth, readRemoteHubConfig, resolveExplicitRemoteSpec, tunnelOperatorToken, writeRemoteHubConfig,
 } from '../server/lib/remote-tui.mjs';
-import { bearer, readWorkspaceAdminToken, runningHub } from '../server/lib/operator-auth.mjs';
+import { bearer, readOperatorToken, readWorkspaceAdminToken, runningHub } from '../server/lib/operator-auth.mjs';
 import { currentTuiScript, TUI_SCRIPT, tuiEnv } from '../server/lib/tui-window.mjs';
 import { openWindowHost } from '../server/lib/window-host.mjs';
 import { browserAllowed } from '../server/lib/online-window.mjs';
@@ -266,7 +266,7 @@ function resolveExecMode(flags, defaultMode = 'preview') {
 function isLoopbackHubUrl(url) {
   try {
     const host = new URL(url).hostname;
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
   } catch { return false; }
 }
 
@@ -284,7 +284,9 @@ async function signedInUrl(url, token, { pathname = '/', searchParams = null } =
     // Present the workspace-admin credential when readable so the signed-in browser
     // session carries workspace-admin authority (global:D192). The stored credential
     // belongs to this computer's hub, so it is sent only to a loopback hub.
-    const adminToken = isLoopbackHubUrl(url)
+    // Bind the credential to its destination: only send it when the bearer in
+    // use is exactly this computer's state-folder operator token, on a loopback URL.
+    const adminToken = (isLoopbackHubUrl(url) && token === readOperatorToken(resolveHarnessStateDir()))
       ? (String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
         || readWorkspaceAdminToken(resolveHarnessStateDir()) || '')
       : '';

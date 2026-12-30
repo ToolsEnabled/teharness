@@ -8,7 +8,7 @@
 //                                                          (used over SSH by `teharness tui --ssh`); it is a secret
 import { formatHubUrl, resolveHarnessStateDir } from '../server/teharness-server.mjs';
 import {
-  bearer, candidateOperatorTokens, chooseOperatorToken, readWorkspaceAdminToken, saveHubCredential, tokenFingerprint, verifyHubHoldsToken,
+  bearer, candidateOperatorTokens, chooseOperatorToken, readOperatorToken, readWorkspaceAdminToken, saveHubCredential, tokenFingerprint, verifyHubHoldsToken,
 } from '../server/lib/operator-auth.mjs';
 import { fetchRemoteOperatorToken, validatePortNumber } from '../server/lib/remote-tui.mjs';
 
@@ -56,7 +56,7 @@ async function localToken(baseUrl, hub, credentialKeys = []) {
 function isLoopbackHubUrl(url) {
   try {
     const host = new URL(url).hostname;
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
   } catch { return false; }
 }
 
@@ -126,7 +126,9 @@ export async function runAuthCommand(argv) {
       // carries workspace-admin authority (global:D192); without it the session is
       // operator-only and cannot create workspaces. The stored credential belongs to
       // this computer's hub, so it is sent only to a loopback hub.
-      const adminToken = isLoopbackHubUrl(baseUrl)
+      // Bind the credential to its destination: only send it when the bearer in
+      // use is exactly this computer's state-folder operator token, on a loopback URL.
+      const adminToken = (isLoopbackHubUrl(baseUrl) && token === readOperatorToken(resolveHarnessStateDir()))
         ? (String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
           || readWorkspaceAdminToken(resolveHarnessStateDir()) || '')
         : '';
