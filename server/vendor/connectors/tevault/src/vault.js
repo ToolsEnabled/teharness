@@ -838,6 +838,21 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
     return outcome;
   }
 
+  // Clear the stale sessionVerified flag when a live probe proves the stored
+  // session is dead (signed_out / invalid). The flag is set on success and was
+  // previously never invalidated, so dead sessions listed as verified and
+  // preflight trusted them. Never throws; a failed clear leaves the record.
+  function clearSessionVerified(site, label) {
+    try {
+      store.transact(d => {
+        const entry = d.sites[site];
+        const acc = entry ? findAccount(entry, label) : null;
+        if (acc && acc.sessionVerified) acc.sessionVerified = false;
+        return undefined;
+      });
+    } catch { /* leave the record as-is */ }
+  }
+
   // Save only an advanced passkey signature counter: never cookies, identity or session state. A real authenticator
   // advances its counter on every signature, whether or not the site then accepts the sign-in, and a site refuses any
   // later signature whose counter is not above the last one it accepted. So the counter is saved after every attempt
@@ -2086,7 +2101,7 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
               const liveCookies = await session.cookies(site);
               if (identityConflict(site, label, liveCookies)) return { ok: true, code: 'ACCOUNT_MISMATCH', ...base, probe: 'invalid', page_state: 'other_account', next_action: 'verify_account_identity' };
               const active = await checkActiveAccount(session, site, label, rec, { restorePage: false, facts: f });
-              if (active.supported && !active.signedIn) return { ok: true, code: 'OK', ...base, probe: 'invalid', page_state: 'signed_out', next_action: canAutoAuth ? 'ready_to_sign_in' : 'needs_owner_capture' };
+              if (active.supported && !active.signedIn) { clearSessionVerified(site, label); return { ok: true, code: 'OK', ...base, probe: 'invalid', page_state: 'signed_out', next_action: canAutoAuth ? 'ready_to_sign_in' : 'needs_owner_capture' }; }
               if (active.supported && active.mismatch) return { ok: true, code: 'ACCOUNT_MISMATCH', ...base, probe: 'invalid', page_state: 'other_account', next_action: 'verify_account_identity' };
               const refreshedCookies = active.supported ? await session.cookies(site) : liveCookies;
               const saved = persistCookies(site, label, refreshedCookies, 'status_refresh', active.supported ? active.account : null);
@@ -2094,6 +2109,7 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
               return { ok: true, code: 'OK', ...base, probe: 'valid', page_state: 'signed_in', next_action: 'signed_in_ready' };
             }
             const probe = c.state === 'unknown' ? 'unknown' : 'invalid';
+            if (probe === 'invalid') clearSessionVerified(site, label);
             return {
               ok: true,
               code: probe === 'unknown' ? 'PROBE_UNKNOWN' : 'OK',
