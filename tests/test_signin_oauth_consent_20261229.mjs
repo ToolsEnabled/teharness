@@ -20,8 +20,9 @@ const CODE = '4/0A_test-authorization-code';
 const cardSource = fs.readFileSync(new URL('../tui/computer/sign-in-card.mjs', import.meta.url), 'utf8');
 const interaction = cardSource.match(/(async function interact\([\s\S]*?\n\})\nlet holder/)[1];
 
-function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`, buttons = [{ innerText: 'Continue' }, { innerText: 'Cancel' }] } = {}) {
+function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`, buttons = [{ innerText: 'Continue' }, { innerText: 'Cancel' }], scopeText = null, renderedElements = null } = {}) {
   const clicked = [];
+  const rects = () => [{ width: 200, height: 80 }];
   const makeEl = (spec) => ({
     hidden: false,
     disabled: false,
@@ -30,7 +31,9 @@ function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`
     attrs: {},
     innerText: spec.innerText ?? '',
     value: spec.value ?? '',
-    getClientRects: () => [{ width: 200, height: 80 }],
+    textContent: spec.innerText ?? '',
+    parentElement: null,
+    getClientRects: rects,
     getBoundingClientRect: () => ({ width: 200, height: 80 }),
     getAttribute: (k) => null,
     closest: () => null,
@@ -39,6 +42,11 @@ function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`
     ...spec,
   });
   const els = buttons.map(makeEl);
+  // The primary control sits inside a container (the consent form) whose
+  // markup names the account; scopeText overrides what that container shows.
+  const scopeEl = { textContent: scopeText ?? text, parentElement: null, children: [], hidden: false,
+    getClientRects: rects, getBoundingClientRect: () => ({ width: 200, height: 80 }) };
+  if (els[0]) els[0].parentElement = scopeEl;
   const document = {
     readyState: 'complete',
     forms: [],
@@ -46,9 +54,10 @@ function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`
     querySelectorAll(sel) {
       if (sel.includes('button')) return els;
       if (sel === 'body *') {
+        if (renderedElements) return renderedElements;
         const emails = [...new Set(text.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi) || [])];
         return emails.map(leafText => ({ children: [], textContent: leafText, closest: () => null,
-          getClientRects: () => [{ width: 200, height: 80 }],
+          getClientRects: rects,
           getBoundingClientRect: () => ({ width: 200, height: 80 }), hidden: false }));
       }
       return [];
@@ -232,6 +241,46 @@ test('card: consent is refused when a request parameter differs from the initiat
 
 test('card: consent is refused when the page presents more than one account', async () => {
   const dom = consentDom({ text: `Sign in as ${ACCOUNT} or other-user@example.com to continue` });
+  const observed = await dom.run('https://accounts.google.com', ACCOUNT, 'observe');
+  assert.notEqual(observed.state, 'consent');
+  const done = await dom.run('https://accounts.google.com', ACCOUNT, 'consent');
+  assert.equal(done.state, 'unverified');
+  assert.deepEqual(dom.clicked, []);
+});
+
+test('card: consent is detected when the account is rendered across child elements', async () => {
+  // No leaf contains a whole address: the parent textContent concatenates
+  // the fragments, and the control's container names the expected account.
+  const renderedElements = [
+    { children: [{ textContent: 'test-user@' }, { textContent: 'example.com' }], textContent: ACCOUNT,
+      getClientRects: () => [{ width: 200, height: 80 }], getBoundingClientRect: () => ({ width: 200, height: 80 }), hidden: false },
+    { children: [], textContent: 'test-user@', getClientRects: () => [{ width: 200, height: 80 }],
+      getBoundingClientRect: () => ({ width: 200, height: 80 }), hidden: false },
+    { children: [], textContent: 'example.com', getClientRects: () => [{ width: 200, height: 80 }],
+      getBoundingClientRect: () => ({ width: 200, height: 80 }), hidden: false },
+  ];
+  const dom = consentDom({ renderedElements });
+  const observed = await dom.run('https://accounts.google.com', ACCOUNT, 'observe');
+  assert.equal(observed.state, 'consent');
+  const done = await dom.run('https://accounts.google.com', ACCOUNT, 'consent');
+  assert.equal(done.state, 'consented');
+  assert.deepEqual(dom.clicked, ['Continue']);
+});
+
+test('card: consent is refused when the control container names a different account', async () => {
+  // The expected account appears elsewhere on the page, but the control's
+  // own container names another account: clicking it would consent for
+  // the wrong principal.
+  const dom = consentDom({ text: `Sign in as ${ACCOUNT} to continue`, scopeText: 'Sign in as someone-else@example.com to continue' });
+  const observed = await dom.run('https://accounts.google.com', ACCOUNT, 'observe');
+  assert.notEqual(observed.state, 'consent');
+  const done = await dom.run('https://accounts.google.com', ACCOUNT, 'consent');
+  assert.equal(done.state, 'unverified');
+  assert.deepEqual(dom.clicked, []);
+});
+
+test('card: consent is refused when the control has no account-bearing container', async () => {
+  const dom = consentDom({ scopeText: 'Continue to finish sign-in' });
   const observed = await dom.run('https://accounts.google.com', ACCOUNT, 'observe');
   assert.notEqual(observed.state, 'consent');
   const done = await dom.run('https://accounts.google.com', ACCOUNT, 'consent');

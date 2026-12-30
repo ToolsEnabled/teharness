@@ -193,16 +193,37 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
     ['client_id', 'redirect_uri', 'response_type', 'state'].every(key => requestParams.has(key)) &&
     [...requestParams.keys()].length === [...liveParams.keys()].length &&
     [...requestParams.keys()].every(key => paramMatches(key)));
-  // The account must be shown as a leaf element outside form fields, not
-  // merely appear as a substring somewhere in the page text. Exactly one
-  // distinct account may be presented, and it must be the expected one.
-  const accountLeaves = [...document.querySelectorAll('body *')].filter(el =>
-    el.children.length === 0 && visible(el) && typeof el.textContent === 'string' &&
-    /[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(el.textContent));
-  const distinctAccounts = new Set(accountLeaves.flatMap(el =>
-    [...el.textContent.matchAll(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi)].map(m => m[0].toLowerCase())));
-  const accountShownLeaf = Boolean(expectedAccount) && distinctAccounts.size === 1 &&
+  // The account must be presented in visible page markup, not merely appear
+  // as a substring of body text. Scanning every visible element's
+  // textContent (not just leaves) catches an address rendered across child
+  // elements, whose parent textContent concatenates the fragments. Exactly
+  // one distinct account may be presented, and it must be the expected one.
+  const emailsIn = s => new Set([...String(s || '').matchAll(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi)].map(m => m[0].toLowerCase()));
+  const distinctAccounts = new Set();
+  for (const el of document.querySelectorAll('body *')) {
+    if (visible(el) && typeof el.textContent === 'string') for (const a of emailsIn(el.textContent)) distinctAccounts.add(a);
+  }
+  const accountShown = Boolean(expectedAccount) && distinctAccounts.size === 1 &&
     distinctAccounts.has(expectedAccount.toLowerCase());
+  // The consent control itself must be bound to the expected account: the
+  // enclosing form, or the nearest ancestor presenting an address, must
+  // name exactly the expected account and no other. An account shown
+  // elsewhere on the page never authorizes clicking an unrelated control.
+  const consentButtonBound = btn => {
+    if (!expectedAccount) return false;
+    let scope = null;
+    try { scope = btn.closest?.('form') || null; } catch { scope = null; }
+    if (!scope) {
+      let el = btn.parentElement || null;
+      for (let depth = 0; depth < 6 && el && el !== document.body && el !== document.documentElement; depth += 1) {
+        if (typeof el.textContent === 'string' && emailsIn(el.textContent).size > 0) { scope = el; break; }
+        el = el.parentElement || null;
+      }
+    }
+    if (!scope || scope === document.body || scope === document.documentElement) return false;
+    const scoped = emailsIn(scope.textContent);
+    return scoped.size === 1 && scoped.has(expectedAccount.toLowerCase());
+  };
   // Only real controls count: a <button> or a submit input. Links and
   // role=button elements are never clicked for consent.
   const consentButtons = [...document.querySelectorAll('button,input[type="submit"]')].filter(el => {
@@ -211,7 +232,7 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
     return /^(?:continue|allow|confirm|ok|accept)$/i.test(lbl);
   });
   const isConsentPage = onSite && isOAuthRequest && consentButtons.length === 1 && !passwords.length &&
-    !challengeSignal && accountShownLeaf;
+    !challengeSignal && accountShown && consentButtonBound(consentButtons[0]);
   // A callback carrying an authorization code is reported separately from
   // `url` (which stays origin+pathname) so the caller can bind the code to
   // the original request before it is ever used. The callback lands on the
