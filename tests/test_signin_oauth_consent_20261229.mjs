@@ -45,6 +45,12 @@ function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`
     body: { innerText: text },
     querySelectorAll(sel) {
       if (sel.includes('button')) return els;
+      if (sel === 'body *') {
+        const leafText = (text.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/i) || [''])[0];
+        return [{ children: [], textContent: leafText, closest: () => null,
+          getClientRects: () => [{ width: 200, height: 80 }],
+          getBoundingClientRect: () => ({ width: 200, height: 80 }), hidden: false }];
+      }
       return [];
     },
     querySelector() { return null; },
@@ -57,10 +63,11 @@ function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`
     getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
     location: new URL(url),
     URL,
+    URLSearchParams,
     decodeURIComponent,
   });
   const run = (expectedOrigin, expectedAccount, action, value = '') =>
-    vm.runInContext(`${interaction}\ninteract(${JSON.stringify(expectedOrigin)}, ${JSON.stringify(expectedAccount)}, ${JSON.stringify(action)}, ${JSON.stringify(value)}, '')`, ctx);
+    vm.runInContext(`${interaction}\ninteract(${JSON.stringify(expectedOrigin)}, ${JSON.stringify(expectedAccount)}, ${JSON.stringify(action)}, ${JSON.stringify(value)}, '', ${JSON.stringify(url)})`, ctx);
   return { run, clicked };
 }
 
