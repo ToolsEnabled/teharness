@@ -3768,7 +3768,7 @@ function createOwnedServer(options, stateDir, owner) {
 
   // Knowledge for a Connect run that this hub re-adopts after a restart. A previous mux still alive is
   // waited out and handed over (SIGUSR2: exits without closing channels) so two muxes never serve one run.
-  async function restoreConnectRunKnowledge({ lead, worker, runIdOverride = null, transport, pairId, remoteName, maxLifetimeMs }) {
+  async function restoreConnectRunKnowledge({ lead, worker, runIdOverride = null, transport, pairId, remoteName, maxLifetimeMs, actorKind = null }) {
     const runId = runIdOverride || worker?.mcpRunId || worker?.restartDispatch?.mcpRunId || null;
     if (!runId) return { ok: true, how: 'none' };
     if (!transport || (typeof transport.attachWorkerMcpMux !== 'function' && typeof transport.ensureWorkerMcpMux !== 'function')) {
@@ -3784,9 +3784,12 @@ function createOwnedServer(options, stateDir, owner) {
     }
     const reattachRun = activeRuns.get(lead.id) || null;
     const activeWorkerEntry = worker?.id ? activeConnectWorkers.get(worker.id) || null : null;
+    // A delegated Connect worker must never fall into the lead-token branch even if reattached while a lead turn
+    // is live or before registration; require an explicit non-worker context before wiring lead credentials.
+    const isDelegatedWorker = actorKind === 'worker' || Boolean(activeWorkerEntry) || worker?.connectRoute?.kind === 'worker';
     const reattachMode = worker?.mode === 'READ' ? 'READ' : 'ACT';
-    const reattachComputerCap = activeWorkerEntry
-      ? mintComputerCardCapability({ lead, mode: reattachMode, workerId: worker.id, actorKind: 'worker' })
+    const reattachComputerCap = isDelegatedWorker
+      ? mintComputerCardCapability({ lead, mode: reattachMode, workerId: worker?.id, actorKind: 'worker' })
       : mintComputerCardCapability({ lead, mode: reattachMode, run: reattachRun, actorKind: 'lead' });
     if (activeWorkerEntry && reattachComputerCap?.revoke) {
       activeWorkerEntry.revokeComputerCap = reattachComputerCap.revoke;
@@ -3796,10 +3799,12 @@ function createOwnedServer(options, stateDir, owner) {
     const wsObj = state.workspaces?.find((ws) => ws.id === lead?.workspaceId) || null;
     const hereId = pairId || worker?.computerId || lead.computerId || LOCAL_COMPUTER_ID;
     if (!isMicroVmWorkspace(wsObj) && workerHubUrl && state.execMode === 'live-cli') {
-      if (activeWorkerEntry) {
-        const wReach = workerReachMcpServer(lead, activeWorkerEntry, hereId, reattachMode);
-        if (wReach) {
-          knowledgeOpts.workerMcpCatalog = { ...knowledgeOpts.workerMcpCatalog, [REACH_MCP_SERVER]: wReach };
+      if (isDelegatedWorker) {
+        if (activeWorkerEntry) {
+          const wReach = workerReachMcpServer(lead, activeWorkerEntry, hereId, reattachMode);
+          if (wReach) {
+            knowledgeOpts.workerMcpCatalog = { ...knowledgeOpts.workerMcpCatalog, [REACH_MCP_SERVER]: wReach };
+          }
         }
       } else if (reattachRun) {
         if (reattachMode === 'ACT' && getLeadFleetPolicy(lead).mode !== 'off') {
@@ -4360,18 +4365,20 @@ function createOwnedServer(options, stateDir, owner) {
 
   // Arms the hub's own worker command for this turn so its reach steps pass the existing placement checks. The token
   // stays on the hub (a remote turn reaches it only through the hub-side `workstations` MCP). It is the lead's own
-  // derived token (operatorGate.runTokenFor): a turn that already armed one keeps the same value here.
-  // A token minted here is reach-only: it starts nothing on the lead's own computer and no automatic placement, so a
-  // Fleet Off, read-only or Connect turn gains no delegation it did not have.
+  // derived token (operatorGate.runTokenFor(lead, mode)): a turn that already armed one keeps it and never drops
+  // readOnly, while every call for the same lead and mode yields the same value.
+  // A token armed here when no turn token was set is reach-only: it starts nothing on the lead's own computer and no
+  // automatic placement, so a Fleet Off, read-only or Connect turn gains no delegation it did not have.
   function armReach(lead, run, { here, cwd, mode }) {
     if (!workerHubUrl || state.execMode !== 'live-cli' || !hasOtherWorkstation(lead, here)) return null;
+    const modeToken = operatorGate.runTokenFor(lead, mode);
     if (!run.workerRunToken) run.reachOnly = true;
-    run.workerRunToken = operatorGate.runTokenFor(lead, mode);
+    run.workerRunToken ||= operatorGate.runTokenFor(lead, mode);
     run.workerScope ||= { cwd: cwd || reachLocalCwd(lead), workspaceId: lead.workspaceId, workspace: lead.workspace,
       computerId: lead.computerId, provider: lead.provider };
-    run.workerScope.readOnly = mode === 'READ';
+    run.workerScope.readOnly = Boolean(run.workerScope.readOnly) || mode === 'READ';
     run.reachFrom = here;
-    return { TEHARNESS_HUB_URL: workerHubUrl, TEHARNESS_LEAD_ID: lead.id, TEHARNESS_RUN_TOKEN: run.workerRunToken };
+    return { TEHARNESS_HUB_URL: workerHubUrl, TEHARNESS_LEAD_ID: lead.id, TEHARNESS_RUN_TOKEN: modeToken };
   }
 
   function reachMcpServer(lead, run, here, mode) {
@@ -6082,7 +6089,7 @@ function createOwnedServer(options, stateDir, owner) {
             lastWorkerMuxHealAt = Date.now();
             const healed = await restoreConnectRunKnowledge({
               lead, worker: w, transport: directTransport, pairId: directPairId, remoteName: computerName,
-              maxLifetimeMs: connectMuxLifetimeMs(workerTurnMs),
+              maxLifetimeMs: connectMuxLifetimeMs(workerTurnMs), actorKind: 'worker',
             }).catch(() => ({ ok: false }));
             if (healed?.ok && healed.how === 'reattached') {
               w.mcpMuxPid = healed.pid ?? null;
@@ -14792,35 +14799,6 @@ function createOwnedServer(options, stateDir, owner) {
       return { ok: true, mode: 'harvested', status: st, contractId: resolvedContractId };
     }
 
-    // Restore reverse-MCP Knowledge mux for the still-running contract (adopting open CLI channels +
-    // clean SIGUSR2 handover from any previous mux) so a hub restart never leaves it blind under strict policy.
-    const savedRunId = mcpRunId || w.mcpRunId || w.restartDispatch?.mcpRunId || null;
-    if (canUseDirect && savedRunId) {
-      const restored = await restoreConnectRunKnowledge({
-        lead,
-        worker: w,
-        runIdOverride: savedRunId,
-        transport: directTransport,
-        pairId: directPairId,
-        remoteName: computerName,
-        maxLifetimeMs: connectMuxLifetimeMs(turnTimeoutMs(normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec))),
-      });
-      if (restored?.ok) {
-        w.mcpRunId = savedRunId;
-        if (restored.how === 'reattached') w.mcpMuxPid = restored.pid ?? null;
-        w.logs = [...(w.logs || []), `[connect] Restored reverse-MCP Knowledge mux (${savedRunId}) for reattached contract ${resolvedContractId || idempotencyKey}.`].slice(-40);
-      } else if (remoteKnowledgePolicy(options.remoteKnowledgePolicy) !== 'notice') {
-        if (resolvedContractId) {
-          await directTransport.call(directPairId, 'cancel', {
-            contractId: resolvedContractId,
-            reason: 'Reverse-MCP Knowledge mux could not be restored after hub restart',
-          }, { timeoutMs: 20_000 }).catch(() => null);
-        }
-        w.logs = [...(w.logs || []), `[connect] Knowledge mux restore failed (${restored?.reason || 'unavailable'}) under strict policy; cancelling blind contract to re-dispatch with Knowledge.`].slice(-40);
-        return { ok: false, reason: 'knowledge_mux_restore_failed' };
-      }
-    }
-
     if (activeConnectWorkers.has(w.id)) {
       return { ok: true, mode: 'already-attached', status: st, contractId: resolvedContractId };
     }
@@ -14834,9 +14812,12 @@ function createOwnedServer(options, stateDir, owner) {
       fleetBudget.release(connectSlotKey);
     };
 
+    // Register the active worker entry before restoring the reverse-MCP mux so restoreConnectRunKnowledge wires
+    // this worker's own derived reach token (never the lead's ACT token) and attaches revokeComputerCap cleanly.
     const entry = {
       workerId: w.id,
       leadId: lead.id,
+      worker: w,
       contractId: resolvedContractId,
       startedAt: startedAtMs,
       cancelled: false,
@@ -14848,8 +14829,61 @@ function createOwnedServer(options, stateDir, owner) {
             await directTransport.call(directPairId, 'cancel', { contractId: entry.contractId, reason: cancelReason }, { timeoutMs: 20_000 }).catch(() => null);
           }
         : null,
+      workerReachToken: null,
+      workerScope: null,
+      reachOnly: true,
+      reachFrom: directPairId || w.computerId || lead.computerId || LOCAL_COMPUTER_ID,
+      revokeComputerCap: null,
     };
     activeConnectWorkers.set(w.id, entry);
+    const rollbackEntry = () => {
+      if (activeConnectWorkers.get(w.id) === entry) activeConnectWorkers.delete(w.id);
+      entry.workerReachToken = null;
+      entry.revokeComputerCap?.();
+      releaseSlot();
+    };
+
+    // Restore reverse-MCP Knowledge mux for the still-running contract (adopting open CLI channels +
+    // clean SIGUSR2 handover from any previous mux) so a hub restart never leaves it blind under strict policy.
+    const savedRunId = mcpRunId || w.mcpRunId || w.restartDispatch?.mcpRunId || null;
+    if (canUseDirect && savedRunId) {
+      let restored;
+      try {
+        restored = await restoreConnectRunKnowledge({
+          lead,
+          worker: w,
+          runIdOverride: savedRunId,
+          transport: directTransport,
+          pairId: directPairId,
+          remoteName: computerName,
+          maxLifetimeMs: connectMuxLifetimeMs(turnTimeoutMs(normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec))),
+          actorKind: 'worker',
+        });
+      } catch (err) {
+        rollbackEntry();
+        throw err;
+      }
+      if (entry.cancelled || closing) {
+        stopConnectRunKnowledge(w);
+        rollbackEntry();
+        return { ok: false, reason: closing ? 'hub_closing' : 'worker_cancelled' };
+      }
+      if (restored?.ok) {
+        w.mcpRunId = savedRunId;
+        if (restored.how === 'reattached') w.mcpMuxPid = restored.pid ?? null;
+        w.logs = [...(w.logs || []), `[connect] Restored reverse-MCP Knowledge mux (${savedRunId}) for reattached contract ${resolvedContractId || idempotencyKey}.`].slice(-40);
+      } else if (remoteKnowledgePolicy(options.remoteKnowledgePolicy) !== 'notice') {
+        rollbackEntry();
+        if (resolvedContractId) {
+          await directTransport.call(directPairId, 'cancel', {
+            contractId: resolvedContractId,
+            reason: 'Reverse-MCP Knowledge mux could not be restored after hub restart',
+          }, { timeoutMs: 20_000 }).catch(() => null);
+        }
+        w.logs = [...(w.logs || []), `[connect] Knowledge mux restore failed (${restored?.reason || 'unavailable'}) under strict policy; cancelling blind contract to re-dispatch with Knowledge.`].slice(-40);
+        return { ok: false, reason: 'knowledge_mux_restore_failed' };
+      }
+    }
     w.status = 'running';
     w.error = null;
     w.statusLine = '';
@@ -14873,8 +14907,7 @@ function createOwnedServer(options, stateDir, owner) {
     let lastRevision = Number.isSafeInteger(d?.revision) ? d.revision : 0;
 
     const finishReattached = (outcomeDoc) => {
-      activeConnectWorkers.delete(w.id);
-      releaseSlot();
+      rollbackEntry();
       stopConnectRunKnowledge(w);
       applyConnectWorkerOutcome(lead, w, outcomeDoc, computerName, startedAtMs);
     };
@@ -14934,7 +14967,7 @@ function createOwnedServer(options, stateDir, owner) {
         lastReattachMuxHealAt = Date.now();
         const healed = await restoreConnectRunKnowledge({
           lead, worker: w, transport: directTransport, pairId: directPairId, remoteName: computerName,
-          maxLifetimeMs: connectMuxLifetimeMs(workerTurnMs),
+          maxLifetimeMs: connectMuxLifetimeMs(workerTurnMs), actorKind: 'worker',
         }).catch(() => ({ ok: false }));
         if (healed?.ok && healed.how === 'reattached') {
           w.mcpMuxPid = healed.pid ?? null;
@@ -15042,22 +15075,78 @@ function createOwnedServer(options, stateDir, owner) {
       applyConnectWorkerOutcome(lead, w, d, computerName, startedAtMs);
       return;
     }
+    if (activeConnectWorkers.has(w.id)) {
+      record.pending = false;
+      delete w.connectReattach;
+      w.statusLine = '';
+      return;
+    }
+    const connectSlotKey = `connect:${w.id}`;
+    let slotClaimed = fleetBudget.claim(connectSlotKey, { nativeFallback: true }).admit;
+    const releaseSlot = () => {
+      if (!slotClaimed) return;
+      slotClaimed = false;
+      fleetBudget.release(connectSlotKey);
+    };
+    const cancelDirect = usedDirect
+      ? async (cancelReason) => {
+          await directTransport.call(directPairId, 'cancel', { contractId: w.contractId, reason: cancelReason }, { timeoutMs: 20_000 }).catch(() => null);
+        }
+      : null;
+    // Register the active worker entry before restoring the reverse-MCP mux so restoreConnectRunKnowledge wires
+    // this worker's own derived reach token (never the lead's ACT token) and attaches revokeComputerCap cleanly.
+    const entry = {
+      workerId: w.id,
+      leadId: lead.id,
+      worker: w,
+      contractId: w.contractId,
+      startedAt: startedAtMs,
+      cancelled: false,
+      pollTimer: null,
+      releaseCli: releaseSlot,
+      cancelDirect,
+      workerReachToken: null,
+      workerScope: null,
+      reachOnly: true,
+      reachFrom: directPairId || w.computerId || lead.computerId || LOCAL_COMPUTER_ID,
+      revokeComputerCap: null,
+    };
+    activeConnectWorkers.set(w.id, entry);
+    const rollbackEntry = () => {
+      if (activeConnectWorkers.get(w.id) === entry) activeConnectWorkers.delete(w.id);
+      entry.workerReachToken = null;
+      entry.revokeComputerCap?.();
+      releaseSlot();
+    };
     let knowledgeNote = '';
     if (usedDirect && w.mcpRunId) {
-      const restored = await restoreConnectRunKnowledge({
-        lead,
-        worker: w,
-        transport: directTransport,
-        pairId: directPairId,
-        remoteName: computerName,
-        maxLifetimeMs: connectMuxLifetimeMs(turnTimeoutMs(normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec))),
-      });
-      if (!stillWanted()) return;
+      let restored;
+      try {
+        restored = await restoreConnectRunKnowledge({
+          lead,
+          worker: w,
+          transport: directTransport,
+          pairId: directPairId,
+          remoteName: computerName,
+          maxLifetimeMs: connectMuxLifetimeMs(turnTimeoutMs(normalizeTurnTimeoutSec(state.turnTimeoutSec, defaultTurnTimeoutSec))),
+          actorKind: 'worker',
+        });
+      } catch (err) {
+        rollbackEntry();
+        throw err;
+      }
+      if (!stillWanted() || entry.cancelled) {
+        stopConnectRunKnowledge(w);
+        rollbackEntry();
+        return;
+      }
       if (restored.ok) {
         if (restored.how === 'reattached') w.mcpMuxPid = restored.pid ?? null;
         knowledgeNote = restored.how === 'reattached' ? ' Knowledge is served again for the same run.' : '';
       } else if (remoteKnowledgePolicy(options.remoteKnowledgePolicy) !== 'notice') {
-        // Strict Knowledge: never let the old run continue blind. Cancel it and launch a fresh replacement with Knowledge.
+        // Strict Knowledge: never let the old run continue blind. Release this failed entry before cancelling
+        // and launching a fresh replacement with Knowledge.
+        rollbackEntry();
         await directTransport.call(directPairId, 'cancel', { contractId: w.contractId, reason: 'Knowledge could not be served again after the hub restart' }, { timeoutMs: 20_000 }).catch(() => null);
         if (!stillWanted()) return;
         const freshBody = {
@@ -15100,26 +15189,6 @@ function createOwnedServer(options, stateDir, owner) {
         knowledgeNote = ` Knowledge could not be served again (${restored.reason}); the worker continues without it.`;
       }
     }
-    if (activeConnectWorkers.has(w.id)) {
-      record.pending = false;
-      delete w.connectReattach;
-      w.statusLine = '';
-      return;
-    }
-    const connectSlotKey = `connect:${w.id}`;
-    let slotClaimed = fleetBudget.claim(connectSlotKey, { nativeFallback: true }).admit;
-    const releaseSlot = () => {
-      if (!slotClaimed) return;
-      slotClaimed = false;
-      fleetBudget.release(connectSlotKey);
-    };
-    const cancelDirect = usedDirect
-      ? async (cancelReason) => {
-          await directTransport.call(directPairId, 'cancel', { contractId: w.contractId, reason: cancelReason }, { timeoutMs: 20_000 }).catch(() => null);
-        }
-      : null;
-    const entry = { workerId: w.id, leadId: lead.id, worker: w, contractId: w.contractId, startedAt: startedAtMs, cancelled: false, pollTimer: null, releaseCli: releaseSlot, cancelDirect };
-    activeConnectWorkers.set(w.id, entry);
     record.pending = false;
     delete w.connectReattach;
     delete w.restartDispatch;
@@ -15135,8 +15204,7 @@ function createOwnedServer(options, stateDir, owner) {
     const seenReattachToolIds = new Set();
     let lastRevision = Number.isSafeInteger(d?.revision) ? d.revision : 0;
     const finishReattached = (outcomeDoc) => {
-      activeConnectWorkers.delete(w.id);
-      releaseSlot();
+      rollbackEntry();
       stopConnectRunKnowledge(w);
       applyConnectWorkerOutcome(lead, w, outcomeDoc, computerName, startedAtMs);
     };
@@ -15195,7 +15263,7 @@ function createOwnedServer(options, stateDir, owner) {
         lastReattachMuxHealAt = Date.now();
         const healed = await restoreConnectRunKnowledge({
           lead, worker: w, transport: directTransport, pairId: directPairId, remoteName: computerName,
-          maxLifetimeMs: connectMuxLifetimeMs(workerTurnMs),
+          maxLifetimeMs: connectMuxLifetimeMs(workerTurnMs), actorKind: 'worker',
         }).catch(() => ({ ok: false }));
         if (healed?.ok && healed.how === 'reattached') {
           w.mcpMuxPid = healed.pid ?? null;
@@ -23776,7 +23844,7 @@ function createOwnedServer(options, stateDir, owner) {
               if (stillRunning && useDirectTransport && priorWorker.mcpRunId) {
                 restored = await restoreConnectRunKnowledge({
                   lead, worker: priorWorker, transport: directTransport, pairId: directPairId, remoteName,
-                  maxLifetimeMs: connectMuxLifetimeMs(turnMs),
+                  maxLifetimeMs: connectMuxLifetimeMs(turnMs), actorKind: 'lead',
                 });
                 if (connectRun.cancelled || closing) return;
               }
@@ -24454,7 +24522,7 @@ function createOwnedServer(options, stateDir, owner) {
                     lastLeadMuxHealAt = Date.now();
                     const healed = await restoreConnectRunKnowledge({
                       lead, worker: workerObj, transport: directTransport, pairId: directPairId, remoteName,
-                      maxLifetimeMs: connectMuxLifetimeMs(turnMs),
+                      maxLifetimeMs: connectMuxLifetimeMs(turnMs), actorKind: 'lead',
                     }).catch(() => ({ ok: false }));
                     if (healed?.ok && healed.how === 'reattached') {
                       workerObj.mcpMuxPid = healed.pid ?? null;

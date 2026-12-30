@@ -115,8 +115,9 @@ export function offloadCapabilityToken(operatorToken, leadId) {
  * operator token, never drawn at random and never stored, so every launch path of a turn, every tool server it
  * started and every restart of the hub hold the same value. There is no second value to overwrite the first and
  * nothing that can go stale. ACT and READ differ, so a read-only turn's token never carries work rights, and a
- * lead that moves to another workspace gets a new one. The token alone is not enough: the hub also checks the
- * lead's running turn and its placement on every request.
+ * lead that moves to another workspace gets a new one. Delegation (`worker-command`) requires an active turn of
+ * this lead; direct workstation inspection/exec (`workstation-exec`, `kind=exec`) also accepts this lead's
+ * derived token across api-only/Ask turns and hub restarts, scoped to its mode, workspace and placement.
  */
 export function leadRunToken(operatorToken, { leadId, workspaceId = null, mode = 'ACT' } = {}) {
   const scope = JSON.stringify([mode === 'READ' ? 'READ' : 'ACT', String(workspaceId || ''), String(leadId || '')]);

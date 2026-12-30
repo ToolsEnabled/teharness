@@ -5,8 +5,8 @@
  * Served strictly on the hub behind `mcp-reverse-mux.mjs`: the hub-side environment holds
  * TEHARNESS_HUB_URL, TEHARNESS_LEAD_ID, and TEHARNESS_RUN_TOKEN so no hub credential ever
  * leaves the hub or reaches the remote computer. Calls the existing loopback worker-command
- * API (`/api/leads/:id/worker-command`) and revokes automatically when the hub clears
- * `run.workerRunToken` at turn end.
+ * API (`/api/leads/:id/worker-command`), which stops accepting delegation as soon as the
+ * hub clears `run.workerRunToken` at turn end.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
