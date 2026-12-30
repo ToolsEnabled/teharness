@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+"""ToolsEnabled Agent Launcher.
+
+End-user flow (the whole product):
+  te-instance-manager catalog      pick a GPU
+  te-instance-manager create <gpu> provision it and open a private model endpoint
+  te-instance-manager rent --setup <file> review a website rental in your own project
+  te-instance-manager list / status / delete
+  instance-manager                 open TESolo or TEHarness and choose compute
+
+The CLI auto-starts the local business server if it isn't running.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SERVER = ROOT / "server" / "tegpu_server.py"
+DEFAULT_CONFIG = ROOT / "config" / "business.json"
+SERVER_CONFIG = ROOT / "config" / "business.json"  # server-side: vendor, limits, paths
+
+BOLD = "\033[1m"
+DIM = "\033[2m"
+GREEN = "\033[32m"
+RED = "\033[31m"
+YELLOW = "\033[33m"
+RESET = "\033[0m"
+
+
+def c(text, code):
+    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+        return text
+    return f"{code}{text}{RESET}"
+
+
+def config_path(cli_val: str | None) -> Path:
+    if cli_val:
+        return Path(cli_val).expanduser()
+    env = os.environ.get("TEGPU_CONFIG")
+    if env:
+        return Path(env).expanduser()
+    installed = Path.home() / ".config" / "tegpu" / "config.json"
+    if installed.is_file():
+        return installed
+    return DEFAULT_CONFIG
+
+
+def server_config_path() -> Path:
+    """Config used to START a co-located business server (vendor, limits,
+    state paths). End-user client config (~/.config/tegpu/config.json) only
+    carries host/port/token and must not shadow this."""
+    env = os.environ.get("TEGPU_SERVER_CONFIG")
+    if env:
+        return Path(env).expanduser()
+    return SERVER_CONFIG
+
+
+def base_url(cfg: dict) -> str:
+    host = cfg.get("host") or "127.0.0.1"
+    port = cfg.get("port") or 8787
+    return f"http://{host}:{port}"
+
+
+def auth_headers(cfg: dict) -> dict:
+    token = (cfg.get("api_token") or "").strip()
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def api(cfg: dict, method: str, path: str, body: dict | None = None, timeout: int = 30):
+    url = base_url(cfg) + path
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    for k, v in auth_headers(cfg).items():
+        req.add_header(k, v)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, json.loads(resp.read().decode() or "{}")
+
+
+def server_running(cfg: dict) -> bool:
+    try:
+        status, data = api(cfg, "GET", "/health", timeout=3)
+        return status == 200 and data.get("service") == "tegpu-business" and bool(data.get("ok"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise SystemExit("TE_GPU rejected the configured API token.") from exc
+        return False
+    except (urllib.error.URLError, OSError, json.JSONDecodeError):
+        return False
+
+
+def ensure_server(cfg: dict, verbose: bool = True) -> str:
+    """Return base_url; start the local server detached if needed."""
+    if server_running(cfg):
+        return base_url(cfg)
+    if cfg.get("host", "127.0.0.1") not in ("127.0.0.1", "localhost", "::1"):
+        raise SystemExit(f"TEGPU server unavailable at {base_url(cfg)}")
+    if not SERVER.is_file():
+        raise SystemExit(f"business server missing: {SERVER}")
+    cfgp = server_config_path()
+    server_cfg = json.loads(cfgp.read_text())
+    state_dir = ROOT / Path(server_cfg.get("state_dir") or "state").expanduser()
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        log = open(state_dir / "server.log", "ab")
+    except OSError:
+        state_dir = Path.home() / ".local" / "share" / "tegpu" / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        log = open(state_dir / "server.log", "ab")
+    kwargs = {}
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(
+        [sys.executable, str(SERVER), "--config", str(cfgp),
+         "--port", str(cfg.get("port") or 8787)],
+        stdout=log,
+        stderr=log,
+        cwd=str(ROOT),
+        **kwargs,
+    )
+    log.close()
+    if verbose:
+        print(c("starting local TE_GPU server...", DIM), file=sys.stderr)
+    for _ in range(40):  # up to 20s
+        if server_running(cfg):
+            if proc.poll() is None:
+                (state_dir / "server.pid").write_text(str(proc.pid))
+            return base_url(cfg)
+        time.sleep(0.5)
+    raise SystemExit(
+        "could not start the TE_GPU business server — check "
+        f"{state_dir / 'server.log'}"
+    )
+
+
+# -- commands ---------------------------------------------------------------
+
+def show_catalog(gpus, *, picker=False):
+    width = shutil.get_terminal_size((80, 24)).columns
+    simulated = any(g.get("vendor") == "sim" for g in gpus)
+    title = "Choose a GPU" if picker else "GPU catalog"
+    colab = any(g.get("vendor") == "colab" for g in gpus)
+    if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import tegpu_terminal as term
+            import tegpu_nebius as cloud
+            ui = term.Surface(max(12, min(110, width - 2)), term.preference(cloud.picker_home()))
+            p = ui.paint
+            ui.heading(title, "SIMULATOR" if simulated else ("Colab" if colab else "TE_GPU"))
+            show_name = ui.room >= 68
+            hdr_left = ("#   " if picker else "") + f"{'ID':<9} " + (f"{'GPU':<28} " if show_name else "")
+            hdr_right = f"{'VRAM':>6}  {'CU/h' if colab else 'USD/h':>8}  {'Access':<10}"
+            ui.pair(p(hdr_left, "dim", True), p(hdr_right, "dim", True), "base")
+            for i, g in enumerate(gpus, 1):
+                retail = g.get("retail_usd_hr")
+                price = f"${retail:.2f}" if retail is not None else "—"
+                if colab:
+                    rate = g.get("cost_cu_hr")
+                    price = f"{rate:.2f}" if rate is not None and g.get("pricing_source") == "live_ccu_info" else "—"
+                elig = g.get("eligible")
+                access = {False: "Ineligible", True: "Eligible"}.get(elig, "Unknown")
+                a_tone = "good" if elig is True else "warn" if elig is False else "dim"
+                key_s = ui.keycap(f"{i:>2}", back="panel", tone="blue") + ui.bg["panel"] + "  " if picker else ""
+                left = key_s + p(f"{g['id']:<9} ", "blue" if elig is not False else "dim", True)
+                if show_name:
+                    left += p(term.fit(str(g.get("name") or ""), 28), "ink" if elig is not False else "dim")
+                right = p(f"{g.get('vram_gb') or '?'} GB", "body") + "  " + p(f"{price:>8}", "teal", True) + "  " + ui.pill(f"{access:<10}", a_tone, fill="pill_" + a_tone, back="panel", bold=(elig is True))
+                ui.pair(left, right, "panel")
+            if not gpus:
+                ui.row(p("No GPUs listed. Run te-instance-manager doctor.", "warn"))
+            elif colab:
+                burn = gpus[0].get("account_cu_hr")
+                if burn is not None:
+                    ui.pair(p(f"Colab account · {burn:.2f} CU/h", "teal", True), p(str(gpus[0].get("checked_at", "")), "dim"), "raised")
+                ui.row(p("—  No separate live CU reading for this GPU.", "dim"))
+            elif not simulated:
+                ui.row(p("Live vendor rates apply." if ui.room < 64 else
+                         "ToolsEnabled connects directly to GPU vendors. Live vendor rates apply.", "dim"), "raised")
+            print("\n".join(" " + ln for ln in ui.lines))
+            return
+        except Exception:
+            pass
+    print(c(f"◈ TE_GPU   /   {title}", BOLD) + (c("   SIMULATOR", YELLOW) if simulated else ""))
+    show_name = width >= 72
+    def row(n, code, name, memory, price, access):
+        key = f"{n:>2}  " if picker else ""
+        label = f"{name:<28} " if show_name else ""
+        return f"{key}{code:<9} {label}{memory:>5}  {price:>7}  {access}"
+    print(c(row("#", "ID", "GPU", "VRAM", "CU/h" if colab else "USD/h", "Access"), BOLD))
+    print(c("─" * min(width, 70 if show_name else 41), DIM))
+    for i, g in enumerate(gpus, 1):
+        retail = g.get("retail_usd_hr")
+        price = f"${retail:.2f}" if retail is not None else "—"
+        if colab:
+            rate = g.get("cost_cu_hr")
+            price = f"{rate:.2f}" if rate is not None and g.get("pricing_source") == "live_ccu_info" else "—"
+        access = {False: "Ineligible", True: "Eligible"}.get(g.get("eligible"), "Unknown")
+        line = row(i, g["id"], g["name"], f"{g.get('vram_gb') or '?'} GB", price, access)
+        print(c(line, DIM) if g.get("eligible") is False else line)
+    if not gpus:
+        print("No GPUs listed. Run te-instance-manager doctor.")
+    elif colab:
+        burn = gpus[0].get("account_cu_hr")
+        if burn is not None:
+            print(f"  Colab account · {burn:.2f} CU/h · {gpus[0].get('checked_at', '')}")
+        print(c("  —  No separate live CU reading for this GPU.", DIM))
+    elif not simulated:
+        print(c("\nLive vendor rates apply." if width < 64 else
+                "\nToolsEnabled connects directly to GPU vendors. Live vendor rates apply.", DIM))
+
+
+def cmd_catalog(cfg: dict, args):
+    ensure_server(cfg)
+    status, data = api(cfg, "GET", "/v1/catalog")
+    gpus = data.get("gpus", [])
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return
+    show_catalog(gpus)
+
+
+def cmd_create(cfg: dict, args):
+    if args.wait < 0:
+        raise SystemExit("--wait must be zero or greater")
+    ensure_server(cfg)
+    gpu_id = args.gpu_id
+    if not args.json:
+        print(c(f"provisioning {gpu_id} ...", BOLD))
+    try:
+        status, data = api(cfg, "POST", "/v1/instances", {"gpu_id": gpu_id}, timeout=30)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode()[:400]
+        raise SystemExit(f"provision request failed ({exc.code}): {detail}")
+    iid = data["instance"]["id"]
+    if args.wait == 0:
+        print(json.dumps(data) if args.json else f"Requested {iid}  ·  te-instance-manager status {iid}")
+        return
+    if not args.json:
+        print(f"  instance {iid} — waiting for allocation...")
+    deadline = time.monotonic() + args.wait
+    last_status = "provisioning"
+    next_progress = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            _s, data = api(cfg, "GET", f"/v1/instances/{iid}", timeout=30)
+        except (urllib.error.URLError, TimeoutError):
+            time.sleep(1)
+            continue
+        rec = data.get("instance", {})
+        st = rec.get("status")
+        if st != last_status:
+            if not args.json:
+                print(f"  status: {st}")
+            last_status = st
+        if st == "running":
+            if args.json:
+                print(json.dumps(data))
+                return
+            endpoint = rec["endpoint_url"]
+            print(c(f"\n✔ {gpu_id} is live", GREEN))
+            print(f"  endpoint:   {endpoint}")
+            print(f"  model:      {rec.get('model') or 'see /v1/models'}")
+            print(f"  instance:   {iid}")
+            print(c("\nUse the endpoint above as your client's base URL.", DIM))
+            print("  If your client requires a key, enter local.")
+            print(f"\n  To release the GPU, run te-instance-manager delete {iid}")
+            return
+        elif st in ("error", "release_failed", "stopped", "terminated"):
+            if args.json:
+                print(json.dumps({**data, "ok": False}))
+                return 1
+            raise SystemExit(c(f"✘ {iid} · {rec.get('error') or st}", RED))
+        if not args.json and time.monotonic() >= next_progress:
+            print(f"  {st} · {int(time.monotonic() - deadline + args.wait)}s elapsed", flush=True)
+            next_progress = time.monotonic() + 15
+        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+    if args.json:
+        print(json.dumps({**data, "ok": False, "error": "wait timeout"}))
+        return 1
+    raise SystemExit(c(f"Still {last_status} after {args.wait}s. Run te-instance-manager status {iid}", YELLOW))
+
+
+def cmd_list(cfg: dict, args):
+    ensure_server(cfg)
+    _s, data = api(cfg, "GET", "/v1/instances")
+    insts = data.get("instances", [])
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return
+    if not insts:
+        print("no instances yet — run: te-instance-manager create <gpu_id>")
+        return
+    print(c(f"{'INSTANCE':<16} {'GPU':<14} {'STATUS':<13} ENDPOINT", BOLD))
+    for r in insts:
+        ep = r.get("endpoint_url") or "-"
+        print(f"{r['id']:<16} {r.get('gpu_id', '?'):<14} {r.get('status', '?'):<13} {ep}")
+
+
+def cmd_status(cfg: dict, args):
+    ensure_server(cfg)
+    if not args.instance_id:
+        raise SystemExit("usage: te-instance-manager status <instance_id>")
+    try:
+        _s, data = api(cfg, "GET", f"/v1/instances/{args.instance_id}")
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(f"{exc.code}: {exc.read().decode()[:200]}")
+    print(json.dumps(data, indent=2) if not args.json else json.dumps(data))
+
+
+def cmd_delete(cfg: dict, args):
+    ensure_server(cfg)
+    try:
+        _s, data = api(cfg, "DELETE", f"/v1/instances/{args.instance_id}", timeout=315)
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(f"{exc.code}: {exc.read().decode()[:300]}")
+    if args.json:
+        print(json.dumps(data))
+        return
+    print(c(f"✔ instance {args.instance_id} terminated", GREEN))
+    ref = data.get("vendor_ref", {}) or {}
+    if isinstance(ref, dict) and "terminate_result" in ref:
+        print(f"  vendor result: {json.dumps(ref['terminate_result'])}")
+
+
+def account_can_start(row: dict) -> str:
+    """What a Colab account may start, from the manager's last live check."""
+    if row.get("authenticated") is False:
+        return "sign-in needed"
+    gpus = row.get("eligible_gpus")
+    if not isinstance(gpus, list):
+        return "checking"
+    if not gpus:
+        return "no GPU"
+    if len(gpus) >= 5:
+        return "any GPU"
+    label = ", ".join(str(g) for g in gpus)
+    bal = row.get("balance_cu")
+    return f"{label} (free tier)" if isinstance(bal, (int, float)) and bal < 1 else label
+
+
+def format_accounts(data: dict) -> list[str]:
+    rows = [r for r in (data.get("accounts") or []) if isinstance(r, dict)]
+    if not data.get("ok", True) or not rows:
+        return [f"Colab accounts unavailable: {data.get('error') or 'the Colab manager listed no accounts'}"]
+    selected = str(data.get("effective_profile") or data.get("profile_mode") or "")
+    mode = str(data.get("profile_mode") or selected or "auto")
+    email_w = max(len(str(r.get("account") or "")) for r in rows)
+    out = [c(f"Colab accounts · selected: {mode}", BOLD)]
+    for r in rows:
+        key = str(r.get("key") or "")
+        bal = r.get("balance_cu")
+        bal_s = f"{bal:.1f} CU" if isinstance(bal, (int, float)) else "— CU"
+        on = int(r.get("active_assignments") or 0)
+        mark = c("●", GREEN) if key == selected else " "
+        line = (f"  {mark} {key:<4} {str(r.get('account') or ''):<{email_w}}  {bal_s:>9}  "
+                f"{account_can_start(r):<16}{f'  {on} GPU on' if on else ''}")
+        out.append(line.rstrip())
+    out.append(c("  Switch: instance-manager account <key|auto>  (Auto picks the best account per GPU)", DIM))
+    return out
+
+
+def cmd_accounts(cfg: dict, args):
+    ensure_server(cfg)
+    try:
+        _s, data = api(cfg, "GET", "/v1/accounts", timeout=120)
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(f"{exc.code}: {exc.read().decode()[:200]}")
+    if args.json or not sys.stdout.isatty():
+        print(json.dumps(data, indent=2))
+        return
+    print("\n".join(format_accounts(data)))
+
+
+def cmd_serve(cfg: dict, args):
+    cfg = dict(cfg)
+    cfg["port"] = args.port or cfg.get("port")
+    if server_running(cfg):
+        raise SystemExit(f"server already running at {base_url(cfg)}")
+    print(c(f"serving in foreground on {base_url(cfg)} (Ctrl-C to stop)", DIM))
+    cmd = [sys.executable, str(SERVER), "--config", str(server_config_path()), "--port", str(cfg["port"])]
+    if os.name == "nt":
+        raise SystemExit(subprocess.call(cmd))
+    getattr(os, "execv")(sys.executable, cmd)
+
+
+def cmd_doctor(cfg: dict, args):
+    ok = True
+    checks = []
+
+    def check(label, fn):
+        nonlocal ok
+        try:
+            detail = fn()
+            passed = True
+        except (Exception, SystemExit) as exc:
+            ok = False
+            passed, detail = False, str(exc)
+        checks.append({"check": label, "ok": passed, "detail": detail})
+        if not args.json:
+            marker = c("✔", GREEN) if passed else c("✘", RED)
+            print(f"  {marker} {label}  {detail or 'ok'}")
+
+    if not args.json:
+        print(c("TE_GPU doctor", BOLD))
+    check("python", lambda: sys.version.split()[0])
+    def require_file(path):
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        return str(path)
+
+    check("server binary", lambda: require_file(SERVER))
+    check("config", lambda: require_file(config_path(None)))
+    check("catalog", lambda: f"{len(json.loads((ROOT / 'catalog/gpus.json').read_text())['gpus'])} GPU entries")
+
+    def _check_api():
+        ensure_server(cfg)
+        status, data = api(cfg, "GET", "/health")
+        return f"health ok (vendor={data.get('vendor')}, active={data.get('active_instances')})"
+
+    check("api health payload", _check_api)
+    def _check_catalog():
+        _, data = api(cfg, "GET", "/v1/catalog", timeout=60)
+        gpus = data.get("gpus") or []
+        if not gpus:
+            raise ValueError("Empty catalog")
+        if gpus[0].get("vendor") == "colab":
+            if gpus[0].get("account_cu_hr") is None:
+                raise ValueError("Current Colab usage unavailable")
+            return "Colab account usage confirmed in CU/h"
+        priced = sum(g.get("retail_usd_hr") is not None for g in gpus)
+        if not priced:
+            raise ValueError("No vendor rates available")
+        eligible = sum(g.get("eligible") is True for g in gpus)
+        return f"{priced}/{len(gpus)} priced, {eligible} confirmed eligible"
+    if checks[-1]["ok"]:
+        check("vendor catalog", _check_catalog)
+    if args.json:
+        print(json.dumps({"ok": ok, "checks": checks}))
+    else:
+        print(c("\nALL CHECKS PASSED · No GPU requested", GREEN) if ok else c("\nSOME CHECKS FAILED", RED))
+    return 0 if ok else 1
+
+
+# -- interactive --------------------------------------------------------------
+
+def cmd_interactive(cfg: dict):
+    ensure_server(cfg)
+    _s, data = api(cfg, "GET", "/v1/catalog")
+    gpus = data.get("gpus", [])
+    show_catalog(gpus, picker=True)
+    if not gpus:
+        return 1
+    while True:
+        try:
+            choice = input(f"\nGPU [1–{len(gpus)} or ID]   q quit  › ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if choice in {"q", "quit", "exit"}:
+            return 0
+        gpu = next((g for i, g in enumerate(gpus, 1) if choice in (str(i), g["id"])), None)
+        if gpu and gpu.get("eligible") is not False:
+            break
+        print(c("GPU is ineligible. Choose another." if gpu else "Choose a listed number or ID.", YELLOW))
+    args = argparse.Namespace(gpu_id=gpu["id"], wait=1300, json=False)
+    return cmd_create(cfg, args)
+
+
+# -- entrypoint ----------------------------------------------------------------
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if not cmd and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if not any(os.environ.get(k) for k in ("TEGPU_CONFIG","TEGPU_SERVER_CONFIG","TEGPU_VENDOR")):
+            import tegpu_launcher
+            return tegpu_launcher.main(["launch","--help"])
+    if cmd == "managed":
+        from tegpu_managed import main as managed
+        return managed(sys.argv[2:])
+    if cmd == "cloud":
+        from tegpu_cloud import main as cloud
+        return cloud(sys.argv[2:])
+    if cmd == "job":
+        from tegpu_job import main as job
+        return job(sys.argv[2:])
+    if cmd == "guard":
+        from tegpu_guard import main as guard
+        return guard(sys.argv[2:])
+    if cmd == "hpcc":
+        from tegpu_hpcc import main as hpcc
+        return hpcc(sys.argv[2:])
+    if cmd == "local":
+        from tegpu_managed import main as managed
+        return managed(["local", *sys.argv[2:]])
+    if cmd == "snapshot":
+        from tegpu_managed import main as managed
+        return managed(["snapshot", *sys.argv[2:]])
+    if cmd == "rentals":
+        rest = sys.argv[2:]
+        sub_r = rest[0] if rest else ""
+        if sub_r in ("models", "evaluate", "status", "stop", "join", "hub-list", "list"):
+            from tegpu_managed import main as managed
+            return managed(rest)
+        if sub_r == "active":
+            from tegpu_managed import main as managed
+            return managed(["list", *rest[1:]])
+        if sub_r == "offers":
+            from tegpu_nebius import main as run_direct
+            tail_r = rest[1:]
+            if "--live" not in tail_r:
+                tail_r = ["--live", *tail_r]
+            return run_direct(tail_r)
+        if sub_r == "quote":
+            from tegpu_nebius import main as run_direct
+            tail_r = rest[1:]
+            if "--headless" not in tail_r:
+                tail_r = ["--headless", *tail_r]
+            if "--quote" not in tail_r:
+                tail_r = [*tail_r, "--quote"]
+            return run_direct(tail_r)
+        if sub_r == "launch":
+            from tegpu_nebius import main as run_direct
+            return run_direct(rest[1:])
+        from tegpu_nebius import main as run_direct
+        try:
+            return run_direct(rest)
+        except (KeyboardInterrupt, EOFError):
+            return 130
+        except subprocess.CalledProcessError as error:
+            raise ValueError("Local setup command failed.") from error
+    if cmd == "account":
+        # The Colab account card's own hint (instance-manager account <key|auto>) runs on the native Colab manager.
+        import tegpu_launcher
+        exe = tegpu_launcher.native_manager()
+        if not exe or Path(exe).name in ("im_picker.py", "tesolo-instance-manager"):
+            raise SystemExit("Install the native Colab client to show or switch Colab accounts.")
+        return tegpu_launcher.handoff([exe, "account", *sys.argv[2:]])
+    if (cmd in ("launch", "solo", "tesolo", "harness", "teharness", "api", "codex", "grok", "gemini", "claude", "colab", "pick")
+        or (not cmd and sys.stdin.isatty() and sys.stdout.isatty()
+            and not any(os.environ.get(k) for k in ("TEGPU_CONFIG","TEGPU_SERVER_CONFIG","TEGPU_VENDOR")))):
+        import tegpu_launcher
+        try:
+            if cmd == "colab":
+                return tegpu_launcher.handoff(tegpu_launcher.command("solo", cmd, sys.argv[2:]))
+            return tegpu_launcher.main(sys.argv[1:])
+        except (EOFError, KeyboardInterrupt):
+            return 130
+    if sys.argv[1:2] in (["rent"], ["nebius"]):
+        if sys.argv[1] == "rent":
+            from tegpu_rent import main as run_direct
+        else:
+            from tegpu_nebius import main as run_direct
+        try:
+            return run_direct(sys.argv[2:])
+        except (KeyboardInterrupt, EOFError):
+            return 130
+        except subprocess.CalledProcessError as error:
+            raise ValueError("Local setup command failed.") from error
+    ap = argparse.ArgumentParser(
+        prog="te-instance-manager",
+        description="ToolsEnabled Agent Launcher. Choose TESolo, TEHarness or a private GPU endpoint.",
+    )
+    ap.add_argument("--json", action="store_true", default=None,
+                    help="machine-readable output")
+    sub = ap.add_subparsers(dest="cmd")
+
+    sub.add_parser("launch", help="Choose a workspace or list options with --json")
+    sub.add_parser("solo", help="Open TESolo with ToolsEnabled, Colab, Codex, Grok, Gemini or Claude")
+    sub.add_parser("harness", help="Open TEHarness slots or rent a GPU with harness rent")
+    sub.add_parser("api", help="Rent a GPU and run a private model endpoint")
+    sub.add_parser("managed", help="List, evaluate or manage active ToolsEnabled GPU rentals")
+    sub.add_parser("rentals", help="ToolsEnabled GPU Rentals (Vendors: Nebius, Vast.ai Secure Cloud)")
+    sub.add_parser("cloud", help="Cloud CPU machines on a lease: cloud list, start, renew, stop")
+    sub.add_parser("job", help="Run a finished job on a rented GPU: job template, check, submit, list, status, stop")
+    sub.add_parser("guard", help="Leases of all rented GPU servers: guard list")
+    sub.add_parser("hpcc", help="SLURM/HPCC GPU instances (tiered priority, loopback tunnel): hpcc status|start|list|stop|yield-check")
+    sub.add_parser("local", help="Native local GPU model runner (no SSH/systemd): local start|status|stop")
+    sub.add_parser("snapshot", help="Unified customer GPU & active rentals snapshot (--json)")
+    sub.add_parser("nebius", help="Alias for rentals (ToolsEnabled GPU Rentals picker)")
+    sub.add_parser("rent", help="Review a GPU rental from the website (rent --help)")
+    sub.add_parser("colab", help="Open native Colab, or use colab pricing for live CU/hour")
+    sub.add_parser("pick", help="Open Agent Launcher and write the chosen GPU to --result-file (used by TEHarness)")
+    sub.add_parser("account", help="Show or switch the Colab account: account [status|<key>|auto]")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                        help="machine-readable output")
+
+    sub.add_parser("catalog", parents=[common], help="list GPUs + pricing")
+    p = sub.add_parser("create", parents=[common], help="provision a GPU instance")
+    p.add_argument("gpu_id", help="catalog gpu id (e.g. t4, l4, a100)")
+    p.add_argument("--wait", type=int, default=1300, help="seconds to wait, or 0 to return the ID immediately")
+    sub.add_parser("list", parents=[common], help="list your instances")
+    p = sub.add_parser("status", parents=[common], help="show one instance")
+    p.add_argument("instance_id")
+    p = sub.add_parser("delete", parents=[common], help="terminate an instance")
+    p.add_argument("instance_id")
+    sub.add_parser("accounts", parents=[common], help="vendor account summary (no secrets)")
+    p = sub.add_parser("serve", parents=[common], help="run the business server in the foreground")
+    p.add_argument("--port", type=int)
+    sub.add_parser("doctor", parents=[common], help="check the local install end-to-end")
+
+    args = ap.parse_args()
+    cfg = json.loads(config_path(None).read_text()) if config_path(None).is_file() else {}
+    cfg.setdefault("host", "127.0.0.1")
+    cfg.setdefault("port", 8787)
+
+    cmd = args.cmd
+    if cmd is None:
+        return cmd_interactive(cfg)
+    if cmd == "catalog":
+        return cmd_catalog(cfg, args)
+    if cmd == "create":
+        return cmd_create(cfg, args)
+    if cmd == "list":
+        return cmd_list(cfg, args)
+    if cmd == "status":
+        return cmd_status(cfg, args)
+    if cmd == "delete":
+        return cmd_delete(cfg, args)
+    if cmd == "accounts":
+        return cmd_accounts(cfg, args)
+    if cmd == "serve":
+        return cmd_serve(cfg, args)
+    if cmd == "doctor":
+        return cmd_doctor(cfg, args)
+    ap.print_help()
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, SystemExit) as exc:
+        if isinstance(exc, SystemExit) and (exc.code is None or isinstance(exc.code, int)):
+            raise
+        if "--json" in sys.argv:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            raise SystemExit(1)
+        raise SystemExit(str(exc)) from exc

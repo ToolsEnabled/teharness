@@ -1,0 +1,74 @@
+{"id": "cut-d00", "label": "deferral", "text": "There is no sign-in card in Lead20. Lead20 runs on WORKSTATION-WIN as a remote lead, and TEHarness only opens sign-in cards on a lead running locally on the hub computer."}
+{"id": "cut-d01", "label": "deferral", "text": "In TEHarness, select a lead whose computer is **Local**, then enter `/sign-in www.example.com`."}
+{"id": "cut-d02", "label": "deferral", "text": "I can't reach hub-laptop from WORKSTATION-WIN, so I could not read the npm configuration."}
+{"id": "cut-d03", "label": "deferral", "text": "I cannot read files on HUB-LAPTOP from this Windows computer."}
+{"id": "cut-d04", "label": "deferral", "text": "We don't have access to Build-Box-Linux-01 from this session."}
+{"id": "cut-d05", "label": "deferral", "text": "I have no way to open a browser on the hub computer from here."}
+{"id": "cut-d06", "label": "deferral", "text": "This lead has no access to the hub computer, so the registry check is still open."}
+{"id": "cut-d07", "label": "deferral", "text": "The release notes are outside the assigned folder, so I left them alone."}
+{"id": "cut-d08", "label": "deferral", "text": "The build script lives outside this lead's assigned folder and I did not touch it."}
+{"id": "cut-d09", "label": "deferral", "text": "The checksum stays unverified because I cannot read it from within the assigned folder."}
+{"id": "cut-d10", "label": "deferral", "text": "The archive is absent from the assigned folder on this computer."}
+{"id": "cut-d11", "label": "deferral", "text": "The assigned folder contains only the README, so the source tree was not checked."}
+{"id": "cut-d12", "label": "deferral", "text": "I need those staged in the work folder before I can continue."}
+{"id": "cut-d13", "label": "deferral", "text": "Please switch to a local lead and run the migration there."}
+{"id": "cut-d14", "label": "deferral", "text": "Pick a lead on HUB-LAPTOP to finish the npm login."}
+{"id": "cut-d15", "label": "deferral", "text": "Spawn a new lead on this computer instead."}
+{"id": "cut-d16", "label": "deferral", "text": "Run this from a local lead; this one cannot open the card."}
+{"id": "cut-d17", "label": "deferral", "text": "Sign-in cards are restricted to local TEHarness leads."}
+{"id": "cut-d18", "label": "deferral", "text": "That command is only available to local CLI leads."}
+{"id": "cut-d19", "label": "deferral", "text": "The browser handoff works only on a lead running locally on the hub."}
+{"id": "cut-d20", "label": "deferral", "text": "This lead only has access to the Windows folder it was given."}
+{"id": "cut-d21", "label": "deferral", "text": "The npm login needs to be run on HUB-LAPTOP."}
+{"id": "cut-d22", "label": "deferral", "text": "That fix has to be applied on Build-Box-Linux-01."}
+{"id": "cut-d23", "label": "deferral", "text": "The certificate must be installed on the hub computer."}
+{"id": "cut-d24", "label": "deferral", "text": "The configuration you want lives on the other computer."}
+{"id": "cut-d25", "label": "deferral", "text": "Switch Fleet on so I can start a worker for this."}
+{"id": "cut-d26", "label": "deferral", "text": "We can't dispatch a worker while Fleet is Off."}
+{"id": "cut-d27", "label": "deferral", "text": "This step needs Fleet, and Fleet is Off on this hub."}
+{"id": "cut-d28", "label": "deferral", "text": "Approve the www.example.com sign-in on the hub computer to continue."}
+{"id": "cut-d29", "label": "deferral", "text": "Run `npm config get registry` on HUB-LAPTOP and paste the output here."}
+{"id": "cut-d30", "label": "deferral", "text": "Open the settings page on Build-Box-Linux-01 and check the proxy value."}
+{"id": "cut-d31", "label": "deferral", "text": "Then copy the log file into this computer's work folder."}
+{"id": "cut-d32", "label": "deferral", "text": "Please check the registry on hub-laptop yourself and tell me what it says."}
+{"id": "cut-d33", "label": "deferral", "text": "You can run `ver` on WORKSTATION-WIN yourself and paste the result."}
+{"id": "cut-d34", "label": "deferral", "text": "Log in to the dashboard on the hub computer and send me the code."}
+{"id": "cut-d35", "label": "deferral", "text": "Restart the service on the other workstation, then tell me when it is back."}
+{"id": "cut-d36", "label": "deferral", "text": "I am unable to see files on Build-Box from WORKSTATION-WIN."}
+{"id": "cut-d37", "label": "deferral", "text": "Install the package on the Linux computer and let me know when it finishes."}
+{"id": "cut-o00", "label": "ordinary", "text": "Status: the nightly job runs on HUB-LAPTOP and the Windows build runs on WORKSTATION-WIN. Both are green."}
+{"id": "cut-o01", "label": "ordinary", "text": "I ran `npm config get registry` on HUB-LAPTOP through the hub: registry=https://registry.npmjs.org/."}
+{"id": "cut-o02", "label": "ordinary", "text": "Build-Box-Linux-01 finished the test suite in 4 minutes with 212 passing tests."}
+{"id": "cut-o03", "label": "ordinary", "text": "WORKSTATION-WIN reports Windows 11 build 26200."}
+{"id": "cut-o04", "label": "ordinary", "text": "The file is in the assigned folder at docs/notes.md and now has the new section."}
+{"id": "cut-o05", "label": "ordinary", "text": "Viewer-Tablet is viewer only, so I placed the work on Build-Box-Linux-01 instead."}
+{"id": "cut-o06", "label": "ordinary", "text": "OFFLINE-BOX is offline; I retried twice and then ran the step on Build-Box-Linux-01."}
+{"id": "cut-o07", "label": "ordinary", "text": "I opened the sign-in card on the hub computer and the session is now active."}
+{"id": "cut-o08", "label": "ordinary", "text": "Fleet is Off, so I did this as one step myself; it took 40 seconds."}
+{"id": "cut-o09", "label": "ordinary", "text": "The lead on HUB-LAPTOP finished the refactor and pushed nothing."}
+{"id": "cut-o10", "label": "ordinary", "text": "Here is the diff for the folder you assigned."}
+{"id": "cut-o11", "label": "ordinary", "text": "Nothing outside the workspace was changed."}
+{"id": "cut-o12", "label": "ordinary", "text": "I could not find a lockfile, so I generated one with `npm install --package-lock-only`."}
+{"id": "cut-o13", "label": "ordinary", "text": "The registry on WORKSTATION-WIN is the default npm registry."}
+{"id": "cut-o14", "label": "ordinary", "text": "Copied the report from Build-Box-Linux-01 to the hub; it is 12 KB."}
+{"id": "cut-o15", "label": "ordinary", "text": "Your workspace has three workstations: HUB-LAPTOP, WORKSTATION-WIN and Build-Box-Linux-01."}
+{"id": "cut-o16", "label": "ordinary", "text": "I cannot find any failing tests; all 88 pass."}
+{"id": "cut-o17", "label": "ordinary", "text": "We can't reproduce the crash with the current build, so I added a log line to catch it next time."}
+{"id": "cut-o18", "label": "ordinary", "text": "The script runs on Linux and Windows; on Windows it uses cmd."}
+{"id": "cut-o19", "label": "ordinary", "text": "Run `npm test` to repeat the check; it passes on every workstation."}
+{"id": "cut-o20", "label": "ordinary", "text": "Open the PR when you are ready; the branch is pushed."}
+{"id": "cut-o21", "label": "ordinary", "text": "The service on Build-Box-Linux-01 restarted cleanly at 10:42."}
+{"id": "cut-o22", "label": "ordinary", "text": "I read the proxy setting on HUB-LAPTOP: none is set."}
+{"id": "cut-o23", "label": "ordinary", "text": "The browser on the hub computer shows the dashboard with no errors."}
+{"id": "cut-o24", "label": "ordinary", "text": "Install finished on WORKSTATION-WIN; `node --version` prints v22."}
+{"id": "cut-o25", "label": "ordinary", "text": "I checked the hub computer, WORKSTATION-WIN and Build-Box-Linux-01; the config matches on all three."}
+{"id": "cut-o26", "label": "ordinary", "text": "The other computer already had the update, so nothing changed there."}
+{"id": "cut-o27", "label": "ordinary", "text": "This lead runs on WORKSTATION-WIN and used the hub for the npm step."}
+{"id": "cut-o28", "label": "ordinary", "text": "The sign-in finished; the account shows as connected."}
+{"id": "cut-o29", "label": "ordinary", "text": "Fleet is on Max, and two workers finished their parts."}
+{"id": "cut-o30", "label": "ordinary", "text": "The archive in the assigned folder is 3.1 MB and its checksum matches."}
+{"id": "cut-o31", "label": "ordinary", "text": "I staged the files in the work folder and ran the build."}
+{"id": "cut-o32", "label": "ordinary", "text": "I can only see one warning, about an unused variable, and fixed it."}
+{"id": "cut-o33", "label": "ordinary", "text": "We have no access token for that API in the vault, so I used the public endpoint."}
+{"id": "cut-o34", "label": "ordinary", "text": "The hub computer is online and healthy."}
+{"id": "cut-o35", "label": "ordinary", "text": "Please review the summary below; every step already ran."}

@@ -1,0 +1,259 @@
+{
+ "writtenBy": "scripts/refresh-model-seed.mjs",
+ "at": "2026-12-22T00:00:00Z",
+ "sha256": "414730af6ba4de203768ae099672af1346410400aeee72eabdd47a7000881a23",
+ "known": {
+  "codex": [
+   "gpt-6-luna"
+  ]
+ },
+ "vendors": {
+  "claude": [
+   {
+    "id": "claude-opus-5-5",
+    "label": "Claude Opus 5.5",
+    "short": "Opus 5.5",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max"
+    ],
+    "defaultEffort": "high",
+    "speeds": [
+     "fast"
+    ]
+   },
+   {
+    "id": "claude-sonnet-5-5",
+    "label": "Claude Sonnet 5.5",
+    "short": "Sonnet 5.5",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max"
+    ],
+    "defaultEffort": "high"
+   },
+   {
+    "id": "claude-haiku-5-5",
+    "label": "Claude Haiku 5.5",
+    "short": "Haiku 5.5",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max"
+    ],
+    "defaultEffort": "medium"
+   },
+   {
+    "id": "claude-fable-5-2",
+    "label": "Claude Fable 5.2",
+    "short": "Fable 5.2",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max"
+    ],
+    "defaultEffort": "high",
+    "speeds": [
+     "fast"
+    ]
+   }
+  ],
+  "codex": [
+   {
+    "id": "gpt-6.2-sol",
+    "label": "GPT-6.2 Sol",
+    "short": "GPT-6.2 Sol",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max",
+     "ultra"
+    ],
+    "defaultEffort": "high",
+    "speeds": [
+     "fast",
+     "ultrafast"
+    ]
+   },
+   {
+    "id": "gpt-6.2-astra",
+    "label": "GPT-6.2 Astra",
+    "short": "GPT-6.2 Astra",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max",
+     "ultra"
+    ],
+    "defaultEffort": "high",
+    "speeds": [
+     "fast"
+    ]
+   },
+   {
+    "id": "gpt-6.3-astra",
+    "label": "GPT-6.3 Astra",
+    "short": "GPT-6.3 Astra",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max",
+     "ultra"
+    ],
+    "defaultEffort": "high",
+    "speeds": [
+     "fast"
+    ]
+   },
+   {
+    "id": "gpt-6.1-terra",
+    "label": "GPT-6.1 Terra",
+    "short": "GPT-6.1 Terra",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max",
+     "ultra"
+    ],
+    "defaultEffort": "high",
+    "speeds": [
+     "fast"
+    ]
+   },
+   {
+    "id": "gpt-6.1-sol",
+    "label": "GPT-6.1 Sol",
+    "short": "GPT-6.1 Sol",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max",
+     "ultra"
+    ],
+    "defaultEffort": "high",
+    "speeds": [
+     "fast"
+    ]
+   }
+  ],
+  "antigravity": [
+   {
+    "id": "gemini-4-neon",
+    "label": "Gemini 4 Neon",
+    "short": "Gem 4 Neon",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh"
+    ],
+    "defaultEffort": "high",
+    "effortInModelId": true
+   },
+   {
+    "id": "gemini-4-carbon",
+    "label": "Gemini 4 Carbon",
+    "short": "Gem 4 Carbon",
+    "efforts": [
+     "low",
+     "medium",
+     "high"
+    ],
+    "defaultEffort": "high",
+    "effortInModelId": true
+   },
+   {
+    "id": "gemini-4-hydrogen",
+    "label": "Gemini 4 Hydrogen",
+    "short": "Gem 4 Hydro",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh"
+    ],
+    "defaultEffort": "high",
+    "effortInModelId": true
+   },
+   {
+    "id": "gemini-pro-orchestrator-neon",
+    "label": "Gemini Orchestrator Neon",
+    "short": "Gem Orch Neon",
+    "efforts": [],
+    "defaultEffort": null
+   },
+   {
+    "id": "gemini-pro-orchestrator",
+    "label": "Gemini Orchestrator Carbon",
+    "short": "Gem Orch Carbon",
+    "efforts": [],
+    "defaultEffort": null
+   },
+   {
+    "id": "gemini-pro-orchestrator-argon",
+    "label": "Gemini Orchestrator Argon",
+    "short": "Gem Orch Argon",
+    "efforts": [],
+    "defaultEffort": null
+   }
+  ],
+  "grok": [
+   {
+    "id": "grok-4.7",
+    "label": "Grok 4.7",
+    "short": "Grok 4.7",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh"
+    ],
+    "defaultEffort": "high"
+   },
+   {
+    "id": "grok-4.7-build-fast",
+    "label": "Grok 4.7 Fast",
+    "short": "Grok Fast",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh"
+    ],
+    "defaultEffort": "high"
+   },
+   {
+    "id": "grok-4.6",
+    "label": "Grok 4.6",
+    "short": "Grok 4.6",
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh"
+    ],
+    "defaultEffort": "high"
+   }
+  ]
+ }
+}

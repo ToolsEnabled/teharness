@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "actionTypes": [
+    "storage-route",
+    "credential",
+    "publishing",
+    "payment",
+    "laptop",
+    "account-route"
+  ],
+  "currentMaxBytes": 4000,
+  "rules": []
+}

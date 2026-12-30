@@ -1,0 +1,46 @@
+# Runtime state, local credentials, and screenshots
+state/
+shots/
+!site-preview/assets/shots/
+
+# Dependencies and package artifacts
+node_modules/
+*.tgz
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Logs and diagnostics
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Model weights, checkpoints, and local databases
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.sqlite
+*.db
+
+# Editor, OS, and test artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+coverage/
+__pycache__/
+*.pyc
+.gates/

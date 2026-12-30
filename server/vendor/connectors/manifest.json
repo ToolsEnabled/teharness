@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "launcher": "../../../bin/teharness.mjs",
+  "transport": "stdio",
+  "toolsengine": {
+    "archive": "toolsengine-0.2.0-alpha.5.tar.gz",
+    "sha256": "e54d2496fcd4dfca5a8511fce7a8e0ceb651289b279ee7184bd76d2f1991df1c",
+    "entryInArchive": "bin/toolsengine.js",
+    "packageVersion": "0.2.0-alpha.4",
+    "minNode": "22.14",
+    "license": "MIT"
+  },
+  "tevault": {
+    "entry": "tevault/bin/tevault.js",
+    "package": "tevault/package.json",
+    "packageVersion": "0.3.5",
+    "minNode": "20.0",
+    "license": "MIT"
+  }
+}

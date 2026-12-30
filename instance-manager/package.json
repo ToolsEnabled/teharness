@@ -1,0 +1,62 @@
+{
+  "name": "te-instance-manager",
+  "version": "0.4.2",
+  "description": "ToolsEnabled Agent Launcher: unified local GPUs, Colab, HPCC, and GPU Rentals",
+  "license": "FSL-1.1-MIT",
+  "bin": {
+    "instance-manager": "bin/te-instance-manager.js",
+    "te-instance-manager": "bin/te-instance-manager.js"
+  },
+  "files": [
+    "LICENSE",
+    "bin/te-instance-manager.js",
+    "cli/te-instance-manager",
+    "cli/im_picker.py",
+    "cli/preset_catalog.py",
+    "cli/im_bindings.py",
+    "cli/im_prefill.py",
+    "cli/tegpu_cloud.py",
+    "cli/tegpu_guard.py",
+    "cli/tegpu_host.py",
+    "cli/tegpu_hpcc.py",
+    "cli/tegpu_job.py",
+    "cli/tegpu_launcher.py",
+    "cli/tegpu_managed.py",
+    "cli/tegpu_nebius.py",
+    "cli/tegpu_picker.py",
+    "cli/tegpu_presets.py",
+    "cli/tegpu_rent.py",
+    "cli/tegpu_terminal.py",
+    "cli/tegpu_vast.py",
+    "server/tegpu_server.py",
+    "server/vendors/__init__.py",
+    "server/vendors/colab.py",
+    "server/vendors/readiness.py",
+    "server/vendors/simulator.py",
+    "catalog/gpus.json",
+    "config/business.json",
+    "bootstrap/install.sh",
+    "bootstrap/install.py"
+  ],
+  "scripts": {
+    "prepack": "python3 -ISB bootstrap/install.py --verify-source",
+    "install:local": "bash bootstrap/install.sh",
+    "check:local": "bash bootstrap/install.sh --check",
+    "rollback:local": "bash bootstrap/install.sh --rollback",
+    "serve": "node bin/te-instance-manager.js serve"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "os": [
+    "linux",
+    "darwin",
+    "win32"
+  ],
+  "keywords": [
+    "gpu",
+    "llm",
+    "inference",
+    "instance-manager"
+  ]
+}

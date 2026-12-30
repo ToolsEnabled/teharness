@@ -1,0 +1,82 @@
+name: Windows standalone local qualification
+
+on:
+  push:
+    branches: [main, qual-windows-local]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-standalone:
+    name: Windows standalone (windows-2022)
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      TEHARNESS_NO_LIVE_BRIDGE: '1'
+      TEHARNESS_DISABLE_REMOTE_PROBES: '1'
+      TECI_API_URL: http://127.0.0.1:9
+      TECI_LOCAL_URL: http://127.0.0.1:9
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.x
+      - uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5
+        with:
+          go-version: '1.22'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Build Windows standalone ZIP on native windows-2022
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = (node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version").Trim()
+          $outDir = Join-Path $env:RUNNER_TEMP 'win-stage'
+          python scripts/build-windows.py --out $outDir
+          $zip = Join-Path $outDir "TEHarness-$ver-windows-x64.zip"
+          if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { throw "Missing $zip" }
+          Write-Host "Built $zip ($( (Get-Item $zip).Length ) bytes)"
+      - name: Verify bundled CLI shims (TEHarness.exe, tesolo.cmd, instance-manager.cmd, te-instance-manager.cmd)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = (node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version").Trim()
+          $zip = Join-Path $env:RUNNER_TEMP "win-stage\TEHarness-$ver-windows-x64.zip"
+          $ext = Join-Path $env:RUNNER_TEMP 'win-extract'
+          Expand-Archive -LiteralPath $zip -DestinationPath $ext -Force
+          $dir = Join-Path $ext "TEHarness-$ver-windows-x64"
+          $cleanHome = Join-Path $env:RUNNER_TEMP 'win-clean-home'
+          New-Item -ItemType Directory -Force -Path $cleanHome | Out-Null
+          $env:USERPROFILE = $cleanHome
+          $env:HOME = $cleanHome
+          $env:LOCALAPPDATA = Join-Path $cleanHome 'AppData\Local'
+          $gotVer = (& (Join-Path $dir 'TEHarness.exe') --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $gotVer -ne $ver) { throw "TEHarness.exe --version failed: $gotVer (expected $ver)" }
+          & (Join-Path $dir 'TEHarness.exe') --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "TEHarness.exe --help failed" }
+          foreach ($shim in @('tesolo.cmd', 'instance-manager.cmd', 'te-instance-manager.cmd')) {
+            $shimPath = Join-Path $dir $shim
+            if (-not (Test-Path -LiteralPath $shimPath -PathType Leaf)) { throw "Missing $shimPath" }
+            & cmd.exe /d /c "`"$shimPath`" --help" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "$shim --help failed (exit $LASTEXITCODE)" }
+            Write-Host "PASS: $shim --help"
+          }
+      - name: Run install.ps1 hardening and Python resolver tests natively on Windows
+        shell: pwsh
+        run: |
+          node --test tests/test_install_ps1_hardening.mjs tests/test_resolve_python_20261226.mjs
+      - name: Run full native Windows ConPTY standalone package suite (tests/windows_package.py)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = (node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version").Trim()
+          python -m pip install --quiet pywinpty
+          $zip = Join-Path $env:RUNNER_TEMP "win-stage\TEHarness-$ver-windows-x64.zip"
+          python tests/windows_package.py $zip

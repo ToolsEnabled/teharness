@@ -1,0 +1,10 @@
+{
+  "name": "fleetV6",
+  "version": "6.0.0-alpha.1",
+  "distribution": "standalone-mcp",
+  "entry": "bin/fleetV6.js",
+  "base": "fleetV5",
+  "lifecycle": "preserved-v5",
+  "nativeExecution": "src/lib/native-execution/contract.js",
+  "osWideInterception": false
+}

@@ -1,0 +1,206 @@
+{
+  "note": "What model servers answer, and what every window has to read from it. TEHarness (server/lib/model-server.mjs), TESolo and the terminal Agent Launcher (tesolo_model_server.py) are checked against this same table. A path that is missing here did not answer.",
+  "servers": [
+    {
+      "id": "glimmer",
+      "title": "our engine behind its proxy, serving Muse-Glimmer",
+      "answers": {
+        "/health": { "status": 200, "body": { "ok": true, "model_family": "muse-glimmer-1.5", "canonical_model": "muse-glimmer-1.5-30b", "model_aliases": [], "scheduler": { "active_count": 6, "context_length": 131072, "queued_interactive": 0, "queued_bulk": 0, "max_interactive_slots": 8, "max_bulk_slots": 4, "unified_kv_budget": 1048576 }, "prompt_auth_metrics": { "sessions_registered": 54 } } },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "muse-glimmer-1.5-30b", "object": "model", "owned_by": "owner-local", "display_name": "Muse-Glimmer-1.5-30B", "model_family": "muse-glimmer-1.5", "context_length": 131072, "max_model_len": 131072 }] } }
+      },
+      "reads": { "choice": false, "answers": true, "loading": false, "locked": false, "engine": "tesolo", "native": true, "model": "muse-glimmer-1.5-30b", "name": "Muse-Glimmer-1.5-30B", "family": "muse-glimmer-1.5", "contextLength": 131072, "slots": 8, "busy": 6, "waiting": 0, "cached": null },
+      "line": "6/8 slots"
+    },
+    {
+      "id": "glimmer-cached",
+      "title": "the same with a count of the conversations it keeps and requests that wait",
+      "answers": {
+        "/health": { "status": 200, "body": { "ok": true, "model_family": "muse-glimmer-1.5", "canonical_model": "muse-glimmer-1.5-30b", "scheduler": { "active_count": 8, "context_length": 131072, "queued_interactive": 2, "queued_bulk": 1, "max_interactive_slots": 8, "cached_sessions": 10 } } },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "muse-glimmer-1.5-30b", "object": "model", "owned_by": "toolsenabled", "display_name": "Muse-Glimmer-1.5-30B", "context_length": 131072 }] } }
+      },
+      "reads": { "native": true, "name": "Muse-Glimmer-1.5-30B", "slots": 8, "busy": 8, "waiting": 3, "cached": 10 },
+      "line": "8/8 slots · 3 waiting · 10 cached"
+    },
+    {
+      "id": "qwen",
+      "title": "our engine behind its proxy, serving Qwen",
+      "answers": {
+        "/health": { "status": 200, "body": { "ok": true, "model_family": "qwen4-35b", "canonical_model": "qwen4-35b-community", "scheduler": { "active_count": 1, "context_length": 262144, "queued_interactive": 0, "queued_bulk": 0, "max_interactive_slots": 4 } } },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "qwen4-35b-community", "object": "model", "owned_by": "toolsenabled", "model_family": "qwen4-35b", "context_length": 262144, "max_model_len": 262144 }] } }
+      },
+      "reads": { "answers": true, "engine": "tesolo", "native": true, "model": "qwen4-35b-community", "name": "Qwen4-35B-Community", "family": "qwen4-35b", "contextLength": 262144, "slots": 4, "busy": 1, "waiting": 0, "cached": null },
+      "line": "1/4 slots"
+    },
+    {
+      "id": "house-model",
+      "title": "our engine behind its proxy with a name of the owner's, and older names of the same model",
+      "answers": {
+        "/health": { "status": 200, "body": { "ok": true, "model_family": "qwen4-35b", "canonical_model": "house-model-1", "scheduler": { "active_count": 0, "context_length": 131072, "queued_interactive": 0, "queued_bulk": 0, "max_interactive_slots": 8 } } },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "house-model-1", "object": "model", "owned_by": "owner-local", "display_name": "House Model 12.20", "model_family": "qwen4-35b", "context_length": 131072 }, { "id": "qwen4-35b-base", "object": "model", "owned_by": "owner-local" }, { "id": "qwen4-35b-community", "object": "model", "owned_by": "owner-local" }] } }
+      },
+      "reads": { "choice": false, "native": true, "model": "house-model-1", "name": "House Model 12.20", "family": "qwen4-35b", "contextLength": 131072, "slots": 8, "busy": 0 },
+      "line": "0/8 slots"
+    },
+    {
+      "id": "local-llamacpp",
+      "title": "llama.cpp serving Muse-Glimmer, started by hand without a proxy",
+      "answers": {
+        "/health": { "status": 200, "body": { "status": "ok" } },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "muse-glimmer-1.5-30b", "object": "model", "owned_by": "llamacpp" }] } },
+        "/props": { "status": 200, "body": { "total_slots": 4, "model_path": "muse-glimmer-1.5-30b", "build_info": "b9120-aaaaaaa", "default_generation_settings": { "n_ctx": 65536 } } },
+        "/slots": { "status": 200, "body": [{ "id": 0, "is_processing": true, "n_ctx": 65536, "n_past": 900 }, { "id": 1, "is_processing": false, "n_ctx": 65536, "n_past": 70 }, { "id": 2, "is_processing": false, "n_ctx": 65536, "n_past": 50 }, { "id": 3, "is_processing": false, "n_ctx": 65536, "n_past": 0 }] }
+      },
+      "reads": { "choice": false, "answers": true, "loading": false, "engine": "llama.cpp", "native": false, "model": "muse-glimmer-1.5-30b", "name": "muse-glimmer-1.5-30b", "family": null, "contextLength": 65536, "slots": 4, "busy": 1, "waiting": null, "cached": null },
+      "line": "1/4 slots"
+    },
+    {
+      "id": "llamacpp",
+      "title": "llama.cpp with a model file",
+      "answers": {
+        "/health": { "status": 200, "body": { "status": "ok" } },
+        "/v1/models": { "status": 200, "body": { "models": [], "object": "list", "data": [{ "id": "/srv/models/Mistral-Small-4-24B-Q4_K_M-00001-of-00002.gguf", "object": "model", "owned_by": "llamacpp", "meta": { "n_ctx_train": 262144, "n_params": 24000000000 } }] } },
+        "/props": { "status": 200, "body": { "total_slots": 4, "model_path": "/srv/models/Mistral-Small-4-24B-Q4_K_M-00001-of-00002.gguf", "build_info": "b9120-aaaaaaa", "default_generation_settings": { "n_ctx": 32768 } } },
+        "/slots": { "status": 200, "body": [{ "id": 0, "n_ctx": 32768, "is_processing": true }, { "id": 1, "n_ctx": 32768, "is_processing": true }, { "id": 2, "n_ctx": 32768, "is_processing": false }, { "id": 3, "n_ctx": 32768, "is_processing": false }] }
+      },
+      "reads": { "choice": false, "answers": true, "engine": "llama.cpp", "native": false, "model": "/srv/models/Mistral-Small-4-24B-Q4_K_M-00001-of-00002.gguf", "name": "Mistral-Small-4-24B-Q4_K_M", "family": null, "contextLength": 32768, "slots": 4, "busy": 2, "waiting": null, "cached": null },
+      "line": "2/4 slots"
+    },
+    {
+      "id": "llamacpp-loading",
+      "title": "llama.cpp while it loads the model",
+      "answers": {
+        "/health": { "status": 503, "body": { "error": { "code": 503, "message": "Loading model", "type": "unavailable_error" } } },
+        "/v1/models": { "status": 503, "body": { "error": { "code": 503, "message": "Loading model" } } },
+        "/props": { "status": 503, "body": null },
+        "/slots": { "status": 503, "body": null }
+      },
+      "reads": { "answers": true, "loading": true, "native": false, "model": null, "name": null, "slots": null, "busy": null },
+      "line": ""
+    },
+    {
+      "id": "llamacpp-router",
+      "title": "llama.cpp that offers several models and has one loaded",
+      "answers": {
+        "/health": { "status": 200, "body": { "status": "ok" } },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "gemma-4-12b", "object": "model", "owned_by": "llamacpp", "status": { "value": "unloaded" } }, { "id": "glm-5-air", "object": "model", "owned_by": "llamacpp", "status": { "value": "loaded" } }] } },
+        "/props": { "status": 200, "body": { "total_slots": 4, "build_info": "b9120-aaaaaaa" } },
+        "/slots": { "status": 501, "body": null }
+      },
+      "reads": { "choice": true, "engine": "llama.cpp", "model": "glm-5-air", "name": "glm-5-air", "slots": 4, "busy": null },
+      "line": "0/4 slots"
+    },
+    {
+      "id": "vllm",
+      "title": "vLLM, which does not tell its slots",
+      "answers": {
+        "/health": { "status": 200, "body": null },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "zai-org/GLM-5-Air", "object": "model", "owned_by": "vllm", "root": "zai-org/GLM-5-Air", "max_model_len": 131072 }] } },
+        "/props": { "status": 404, "body": { "detail": "Not Found" } },
+        "/slots": { "status": 404, "body": { "detail": "Not Found" } }
+      },
+      "reads": { "engine": "vllm", "native": false, "model": "zai-org/GLM-5-Air", "name": "zai-org/GLM-5-Air", "contextLength": 131072, "slots": null, "busy": null, "cached": null },
+      "line": ""
+    },
+    {
+      "id": "ollama",
+      "title": "Ollama with several models installed and one loaded",
+      "answers": {
+        "/health": { "status": 404, "body": null },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "gemma4:12b", "object": "model", "owned_by": "library" }, { "id": "gpt-oss:20b", "object": "model", "owned_by": "library" }, { "id": "nomic-embed-text:latest", "object": "model", "owned_by": "library" }] } },
+        "/api/ps": { "status": 200, "body": { "models": [{ "name": "gpt-oss:20b", "model": "gpt-oss:20b", "context_length": 65536 }] } }
+      },
+      "reads": { "choice": true, "engine": "ollama", "native": false, "model": "gpt-oss:20b", "name": "gpt-oss:20b", "contextLength": 65536, "slots": null },
+      "models": ["gemma4:12b", "gpt-oss:20b"],
+      "line": ""
+    },
+    {
+      "id": "ollama-idle",
+      "title": "Ollama with several models installed and none loaded",
+      "answers": {
+        "/health": { "status": 404, "body": null },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "gemma4:12b", "object": "model", "owned_by": "library" }, { "id": "gpt-oss:20b", "object": "model", "owned_by": "library" }] } },
+        "/api/ps": { "status": 200, "body": { "models": [] } }
+      },
+      "reads": { "choice": true, "answers": true, "engine": "ollama", "model": null, "name": null, "contextLength": null },
+      "models": ["gemma4:12b", "gpt-oss:20b"],
+      "line": ""
+    },
+    {
+      "id": "lmstudio",
+      "title": "LM Studio with one model loaded",
+      "answers": {
+        "/health": { "status": 200, "body": { "error": "Unexpected endpoint or method. (GET /health)" } },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "gemma-4-12b", "object": "model", "owned_by": "organization_owner" }, { "id": "glm-5-air", "object": "model", "owned_by": "organization_owner" }, { "id": "text-embedding-nomic-embed-text-v1.5", "object": "model", "owned_by": "organization_owner" }] } },
+        "/api/v0/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "gemma-4-12b", "type": "llm", "state": "not-loaded", "max_context_length": 131072 }, { "id": "glm-5-air", "type": "llm", "state": "loaded", "loaded_context_length": 32768, "max_context_length": 131072 }] } }
+      },
+      "reads": { "choice": true, "engine": "lmstudio", "native": false, "model": "glm-5-air", "name": "glm-5-air", "contextLength": 32768, "slots": null },
+      "models": ["gemma-4-12b", "glm-5-air"],
+      "line": ""
+    },
+    {
+      "id": "plain",
+      "title": "another server with one model",
+      "answers": {
+        "/health": { "status": 404, "body": null },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [{ "id": "my-model", "object": "model", "owned_by": "me" }] } },
+        "/props": { "status": 404, "body": null },
+        "/slots": { "status": 404, "body": null }
+      },
+      "reads": { "choice": false, "answers": true, "engine": null, "native": false, "model": "my-model", "name": "my-model", "contextLength": null, "slots": null },
+      "line": ""
+    },
+    {
+      "id": "silent",
+      "title": "a server that says nothing about its model",
+      "answers": {
+        "/health": { "status": 200, "body": {} },
+        "/v1/models": { "status": 200, "body": { "object": "list", "data": [] } },
+        "/props": { "status": 404, "body": null },
+        "/slots": { "status": 404, "body": null }
+      },
+      "reads": { "answers": true, "loading": false, "engine": null, "native": false, "model": null, "name": null, "family": null, "contextLength": null, "slots": null, "busy": null, "waiting": null, "cached": null },
+      "line": ""
+    },
+    {
+      "id": "strange",
+      "title": "a server that answers with something else",
+      "answers": {
+        "/health": { "status": 200, "body": "<html>" },
+        "/v1/models": { "status": 200, "body": [1, null, { "id": 5 }] },
+        "/props": { "status": 200, "body": { "total_slots": "many" } },
+        "/slots": { "status": 200, "body": { "slots": 4 } }
+      },
+      "reads": { "answers": true, "engine": null, "model": null, "name": null, "slots": null, "busy": null },
+      "line": ""
+    },
+    {
+      "id": "locked",
+      "title": "a server that wants a key",
+      "answers": {
+        "/health": { "status": 200, "body": { "status": "ok" } },
+        "/v1/models": { "status": 401, "body": { "error": { "message": "Invalid API Key" } } },
+        "/props": { "status": 401, "body": null },
+        "/slots": { "status": 401, "body": null }
+      },
+      "reads": { "answers": true, "locked": true, "model": null, "name": null },
+      "line": ""
+    },
+    {
+      "id": "away",
+      "title": "a gateway whose model server is not running",
+      "answers": {
+        "/health": { "status": 502, "body": null },
+        "/v1/models": { "status": 502, "body": null }
+      },
+      "reads": { "answers": false, "loading": false, "locked": false, "model": null, "name": null, "slots": null },
+      "line": ""
+    },
+    {
+      "id": "gone",
+      "title": "nothing answers",
+      "answers": {},
+      "reads": { "answers": false, "loading": false, "locked": false, "engine": null, "native": false, "model": null, "name": null, "slots": null, "busy": null },
+      "line": ""
+    }
+  ]
+}

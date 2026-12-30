@@ -1,0 +1,67 @@
+{
+  "approvedAt": "2026-12-23T02:58:51.907Z",
+  "why": "Owner 2026-12-23: the bar says ToolsEnabled in the block letters of the TE mark, without coloured circles and dots; the rest of the page stays",
+  "scope": "bar-only",
+  "source": {
+    "quorum glyph": {
+      "lines": 28,
+      "sha256": "c7ddd8e9bbed96dc5704f134802abb48ad2445bdbc40602ae5953795954733d8"
+    },
+    "hero banner box": {
+      "lines": 41,
+      "sha256": "d41f86c1117cdbd34580a69f3cf2bad153707491acd47f2197e4f0aabd5c9cff"
+    }
+  },
+  "frames": {
+    "144x40": {
+      "boxSize": "118x20",
+      "rows": 20,
+      "box": "fb8d1227d74e8ebc708701fa15a1a68d2d1bc73f1caea17417a7844e16b2c0cf"
+    },
+    "144x40-light": {
+      "boxSize": "118x20",
+      "rows": 20,
+      "box": "9e0e3c859510a8f8f98f70c3761c7d83cdcc76a004fae2b8783a7cd01bb754f0"
+    },
+    "120x34": {
+      "boxSize": "94x14",
+      "rows": 14,
+      "box": "f6b04b3b0c33a6a844a537017a2be55e3f3f6ac007a9774f1c3599353e77694a"
+    },
+    "120x34-light": {
+      "boxSize": "94x14",
+      "rows": 14,
+      "box": "5b6cd6d0ac837f9db66ce9f60876236ddaadfba801902a5a120846f57e78f07d"
+    },
+    "100x28": {
+      "boxSize": "78x12",
+      "rows": 12,
+      "box": "7676c9de59968176852a9ca109f40ba8ab186347df091f13553d22bd59f1ada7"
+    },
+    "100x28-light": {
+      "boxSize": "78x12",
+      "rows": 12,
+      "box": "d5025ab2932724c26aeb7f00632d9c6cac902a71e0d28e7c93feb42f8dda2a2b"
+    },
+    "96x30": {
+      "boxSize": "74x11",
+      "rows": 11,
+      "box": "236d0288b1cca8fd7903fb3494684e6641cfcf66d964b8e7ab50312d01a8ac3d"
+    },
+    "96x30-light": {
+      "boxSize": "74x11",
+      "rows": 11,
+      "box": "d7a606ccccb15c7c05df0e8f50910b68e7400ec758a0e1a5d1962e35ee70876c"
+    },
+    "80x24": {
+      "boxSize": "80x9",
+      "rows": 9,
+      "box": "425dac7cacab914e97e239a51b5f6262a3cb31201b4cd585c64ecb555fe2bf03"
+    },
+    "80x24-light": {
+      "boxSize": "80x9",
+      "rows": 9,
+      "box": "6084d4835135bddfd04348f6afa8f8e1a712d933b4d5426e7ed2f2ed27524c03"
+    }
+  }
+}
