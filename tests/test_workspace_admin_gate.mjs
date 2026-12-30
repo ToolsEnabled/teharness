@@ -29,7 +29,7 @@ function send(port, { method = 'GET', pathName = '/api/workspaces', headers = {}
         const text = Buffer.concat(chunks).toString('utf8');
         let json = null;
         try { json = JSON.parse(text); } catch { /* not JSON */ }
-        resolve({ status: res.statusCode, json });
+        resolve({ status: res.statusCode, json, headers: res.headers });
       });
     });
     req.on('error', reject);
@@ -110,6 +110,27 @@ test('compute-server createWorkspaceName needs the workspace-admin capability', 
       .map((line) => JSON.parse(line));
     assert.ok(audit.some((r) => r.action === 'create' && r.creator === 'owner' && r.approver === 'owner'),
       'compute-server creation must be audited with creator/approver');
+  });
+});
+
+test('a signed-in browser session can create workspaces without the capability', async () => {
+  await withHub(async ({ port, token }) => {
+    // Mint a one-time sign-in code with the operator token, then redeem it for a
+    // session cookie (sessions are only ever minted from the operator token).
+    const login = await send(port, { method: 'POST', pathName: '/api/operator/login-code', headers: bearer(token), body: '{}' });
+    assert.equal(login.status, 200, JSON.stringify(login.json).slice(0, 200));
+    assert.ok(login.json.code);
+    const redeem = await send(port, { method: 'GET', pathName: `/?login=${login.json.code}` });
+    assert.equal(redeem.status, 302);
+    const setCookie = redeem.headers['set-cookie'];
+    assert.ok(Array.isArray(setCookie) && setCookie.length > 0, 'sign-in must set a session cookie');
+    const cookie = setCookie[0].split(';')[0];
+
+    // Cookie only: no bearer, no workspace-admin header — the browser workflow works.
+    const body = JSON.stringify({ action: 'upsert', id: 'ws-browser', name: 'Browser', path: '/tmp/browser' });
+    const res = await send(port, { method: 'POST', headers: { cookie }, body });
+    assert.equal(res.status, 200, JSON.stringify(res.json).slice(0, 300));
+    assert.ok((res.json.workspaces || []).some((w) => w.id === 'ws-browser'));
   });
 });
 

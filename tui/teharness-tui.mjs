@@ -6493,6 +6493,9 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
       // options.base is an address where this hub has proved itself on its own (messageLink).
       headers: options?.base ? { ...reqHeaders, authorization: `Bearer ${hubAuth.token}` } : hubAuthHeaders(reqHeaders),
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      // Requests carrying the workspace-admin credential must never follow a redirect:
+      // a 3xx could carry the header to another path or origin.
+      ...(isWorkspaceMutation ? { redirect: 'manual' } : {}),
       ...(ctrl ? { signal: ctrl.signal } : {}),
     });
   } catch (err) {

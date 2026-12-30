@@ -236,6 +236,15 @@ export function readIsolationRegistry(stateDir) {
   return parsed;
 }
 
+/** Deep-copy the isolation registry so a failed workspace transaction can restore it exactly. */
+export function snapshotIsolationRegistry(stateDir) {
+  try { return JSON.parse(JSON.stringify(readIsolationRegistry(stateDir))); } catch { return null; }
+}
+
+export function restoreIsolationRegistry(stateDir, snapshot) {
+  if (snapshot && typeof snapshot === 'object') writePrivateAtomic(registryPath(stateDir), snapshot);
+}
+
 export function workspaceMicroVmDir(stateDir, workspaceId) {
   if (!SAFE_ID.test(String(workspaceId || ''))) {
     throw Object.assign(new Error('invalid_workspace_id'), { code: 'invalid_workspace_id', status: 400 });
