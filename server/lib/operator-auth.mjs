@@ -56,6 +56,9 @@ export const TECI_TOKEN_PATTERN = /^thteci_[A-Za-z0-9_-]{43}$/;
 export const OFFLOAD_TOKEN_ENV = 'TEHARNESS_OFFLOAD_TOKEN';
 export const OFFLOAD_TOKEN_HEADER = 'x-teharness-offload';
 export const OFFLOAD_TOKEN_PATTERN = /^thoff_[A-Za-z0-9_-]{43}$/;
+export const WORKSPACE_ADMIN_TOKEN_ENV = 'TEHARNESS_WORKSPACE_ADMIN_TOKEN';
+export const WORKSPACE_ADMIN_TOKEN_HEADER = 'x-teharness-workspace-admin';
+export const WORKSPACE_ADMIN_TOKEN_PATTERN = /^thwsadm_[A-Za-z0-9_-]{43}$/;
 export const OPERATOR_MODES = Object.freeze(['required', 'transition']);
 export const TRANSITION_DAYS = 14;
 
@@ -107,6 +110,18 @@ export function teciCapabilityToken(operatorToken, leadId) {
 export function offloadCapabilityToken(operatorToken, leadId) {
   const mac = crypto.createHmac('sha256', String(operatorToken)).update(`teharness-offload:v1:${String(leadId || '')}`).digest();
   return `thoff_${mac.toString('base64url')}`;
+}
+
+/**
+ * The workspace-admin capability: authorizes creating, changing, or removing TEHarness workspaces.
+ * Only the operator's own programs present it (the CLI derives it from the operator token and sends it
+ * only when TEHARNESS_WORKSPACE_ADMIN_TOKEN is set in its environment); agents are never given it, so
+ * they cannot mint workspaces even when they can reach the hub. Derived from the operator token, so it
+ * survives a hub restart and changes when the operator token is replaced.
+ */
+export function workspaceAdminCapabilityToken(operatorToken) {
+  const mac = crypto.createHmac('sha256', String(operatorToken)).update('teharness-workspace-admin:v1').digest();
+  return `thwsadm_${mac.toString('base64url')}`;
 }
 
 /** Read a file that must belong to this OS user and be private to it (POSIX). */
@@ -626,6 +641,22 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     return OFFLOAD_TOKEN_PATTERN.test(shown || '') && safeEqual(shown, offloadCapabilityToken(token, leadId));
   }
 
+  /** The workspace-admin capability for this hub (handed only to the operator's own programs). */
+  function workspaceAdminTokenFor() {
+    return workspaceAdminCapabilityToken(token);
+  }
+
+  /** True when `shown` is this hub's workspace-admin capability. */
+  function checkWorkspaceAdminToken(shown) {
+    return WORKSPACE_ADMIN_TOKEN_PATTERN.test(shown || '') && safeEqual(shown, workspaceAdminCapabilityToken(token));
+  }
+
+  /** True when `req` presents the workspace-admin capability in its header. */
+  function isWorkspaceAdmin(req) {
+    return checkWorkspaceAdminToken(typeof req?.headers?.[WORKSPACE_ADMIN_TOKEN_HEADER] === 'string'
+      ? req.headers[WORKSPACE_ADMIN_TOKEN_HEADER].trim() : '');
+  }
+
   /** Answer for /health/operator-proof, or null for a malformed challenge. */
   function proofFor(nonce) {
     if (typeof nonce !== 'string' || !PROOF_NONCE_PATTERN.test(nonce)) return null;
@@ -682,6 +713,7 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     fingerprint,
     tokenForInternalUse: () => token,
     check, createLoginCode, redeemLoginCode, signIn, loginLink, sessionCookie, clearedCookie, hasValidSession, revokeSession,
-    enforce, status, publicStatus, setPort, close, cookieName, teciTokenFor, checkTeciToken, offloadTokenFor, checkOffloadToken, proofFor,
+    enforce, status, publicStatus, setPort, close, cookieName, teciTokenFor, checkTeciToken, offloadTokenFor, checkOffloadToken,
+    workspaceAdminTokenFor, checkWorkspaceAdminToken, isWorkspaceAdmin, proofFor,
   });
 }

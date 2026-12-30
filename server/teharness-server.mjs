@@ -18935,6 +18935,16 @@ function createOwnedServer(options, stateDir, owner) {
     return sendJson(res, 503, { ok: false, error: 'queue_save_failed', message: 'The queue change could not be saved. Try again.' });
   }
 
+  // Append-only audit of workspace creation/removal (global:D192): every change records the
+  // workspace id, action, and time. The gate above guarantees only an operator-token caller
+  // presenting the workspace-admin capability can reach this point.
+  function recordWorkspaceAudit(action, workspaceId) {
+    try {
+      fs.appendFileSync(path.join(stateDir, 'workspace-audit.jsonl'),
+        `${JSON.stringify({ at: nowIso(), action, workspaceId, via: 'workspace-admin' })}\n`);
+    } catch { /* audit is best-effort; the workspace change itself already succeeded */ }
+  }
+
   async function updateWorkspace(req, res, id, body, wsMatch) {
     if (!Array.isArray(state.workspaces)) state.workspaces = [];
     const rawAction = typeof body.action === 'string' ? body.action.trim().toLowerCase() : 'upsert';
@@ -18950,6 +18960,7 @@ function createOwnedServer(options, stateDir, owner) {
         return sendJson(res, 404, { ok: false, error: 'workspace_not_found', message: `Workspace "${targetId}" was not found.` });
       }
       if (targetId === state.defaultWorkspaceId) return sendJson(res, 409, {error: 'default_workspace'});
+      recordWorkspaceAudit('remove', targetId);
       return saveWorkspace(res, null, targetId, { action: 'remove', removedId: targetId });
     }
 
@@ -19117,6 +19128,7 @@ function createOwnedServer(options, stateDir, owner) {
       isolationMode: nextIsolationMode,
     };
     if (entry.folderScope === undefined) delete entry.folderScope;
+    recordWorkspaceAudit(existing ? 'update' : 'create', id);
     return saveWorkspace(res, entry, id, { action: 'upsert', workspace: entry }, attachment);
   }
 
@@ -32200,6 +32212,13 @@ function createOwnedServer(options, stateDir, owner) {
 
       const wsMatch = pathname.match(/^\/api\/workspaces\/([a-zA-Z0-9_-]+)$/);
       if ((req.method === 'POST' && pathname === '/api/workspaces') || (wsMatch && req.method === 'PATCH')) {
+        // Workspace creation, change, and removal are owner-only: the caller must present the
+        // operator token (not a browser session or legacy request) plus the workspace-admin
+        // capability, which agents are never given. See global:D192.
+        if (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req)) {
+          return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+            message: 'Creating, changing, or removing a workspace needs the operator token plus the workspace-admin capability. Agents must not create workspaces.' });
+        }
         const body = await readJsonBody(req);
         const id = wsMatch?.[1] ?? body.id ?? newWorkspaceId();
         // Re-read the current membership after earlier edits to this workspace finish.
@@ -37321,6 +37340,12 @@ function createOwnedServer(options, stateDir, owner) {
         let createdWorkspace = null;
 
         if (!wsId && typeof body?.createWorkspaceName === 'string' && body.createWorkspaceName.trim()) {
+          // Minting a new workspace through a compute server is owner-only, same gate as
+          // POST /api/workspaces. Attaching an existing workspace stays open.
+          if (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req)) {
+            return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+              message: 'Creating a workspace needs the operator token plus the workspace-admin capability. Agents must not create workspaces.' });
+          }
           const wsName = body.createWorkspaceName.trim().slice(0, 80);
           const existingByName = (state.workspaces || []).find((w) => String(w.name || '').trim().toLowerCase() === wsName.toLowerCase());
           if (existingByName) {
