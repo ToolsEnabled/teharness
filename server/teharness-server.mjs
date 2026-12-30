@@ -23061,6 +23061,10 @@ function createOwnedServer(options, stateDir, owner) {
               onStepAnswered: () => noteLandingRead(lead, turn, (entry) => runRecord.given.has(entry.messageId)),
               onLoop: (loop) => { runRecord.loop = loop; },
               promptAuth: usePromptAuth,
+              promptAuthPersist: options.persistPromptAuthRegistry !== undefined
+                ? Boolean(options.persistPromptAuthRegistry)
+                : (defaultExecMode === 'live-cli' || state.execMode === 'live-cli'),
+              promptAuthRegistryPath: options.promptAuthRegistryPath || null,
             });
             if (isLocalCp && !activeInst.managedId && isLoopbackBaseUrl(effectiveBaseUrl)) {
               void desktopLeasePublisher.publishNow({ desktopEndpointUrl: effectiveBaseUrl }).catch(() => {});

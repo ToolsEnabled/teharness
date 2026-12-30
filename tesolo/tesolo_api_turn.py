@@ -395,7 +395,8 @@ class ApiTurnConfig:
                  extra_headers: dict | None = None, priority: str | None = None,
                  prompt_auth: bool = False, step_timeout_ms: int | None = None,
                  step_activity_extends: bool = False, step_max_ms: int | None = None,
-                 timeout_ms: int | None = None, drain_steers=None, tool_hook=None):
+                 timeout_ms: int | None = None, drain_steers=None, tool_hook=None,
+                 prompt_auth_persist: bool = False, prompt_auth_registry_path=None):
         if provider not in ("openai", "anthropic"):
             raise ValueError("provider must be 'openai' or 'anthropic'.")
         self.provider = provider
@@ -419,6 +420,8 @@ class ApiTurnConfig:
         self.step_activity_extends = bool(step_activity_extends)
         self.step_max_ms = int(step_max_ms) if step_max_ms else None
         self.timeout_ms = int(timeout_ms) if timeout_ms else None
+        self.prompt_auth_persist = bool(prompt_auth_persist)
+        self.prompt_auth_registry_path = prompt_auth_registry_path
         self._prompt_auth_session: PromptAuthSession | None = None
         self._prompt_auth_state: str | None = None  # 'registered' | 'unsupported'
         self.verified_texts: set[str] = set()
@@ -453,7 +456,9 @@ def _prompt_auth_header(cfg: ApiTurnConfig, messages: list[dict]) -> str | None:
     if cfg.provider != "openai" or not cfg.prompt_auth or not is_loopback_base_url(cfg.base_url):
         return None
     if cfg._prompt_auth_session is None:
-        cfg._prompt_auth_session = PromptAuthSession()
+        cfg._prompt_auth_session = PromptAuthSession(
+            persist_registry=bool(getattr(cfg, "prompt_auth_persist", False)),
+            registry_path=getattr(cfg, "prompt_auth_registry_path", None))
     if cfg._prompt_auth_state is None:
         reg = cfg._prompt_auth_session.ensure_registered(cfg.base_url)
         cfg._prompt_auth_state = "registered" if reg.get("ok") else (
@@ -463,15 +468,32 @@ def _prompt_auth_header(cfg: ApiTurnConfig, messages: list[dict]) -> str | None:
     return cfg._prompt_auth_session.build_header_for_conversation(messages, cfg.verified_texts)
 
 
+def resolve_api_url(base_url: str, provider: str) -> str:
+    """Mirror Node resolveAgentApiUrl: base URLs may already end in /v1 or the
+    full endpoint; never produce /v1/v1/..."""
+    clean = str(base_url or "").strip().rstrip("/")
+    if provider == "anthropic":
+        if re.search(r"/messages$", clean, re.IGNORECASE):
+            return clean
+        if re.search(r"/v\d+(?:alpha|beta)?$", clean, re.IGNORECASE):
+            return f"{clean}/messages"
+        return f"{clean}/v1/messages"
+    if re.search(r"/chat/completions$", clean, re.IGNORECASE):
+        return clean
+    if re.search(r"/v\d+(?:alpha|beta)?$", clean, re.IGNORECASE):
+        return f"{clean}/chat/completions"
+    return f"{clean}/v1/chat/completions"
+
+
 def _call_provider_step(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
     """One provider request with transient retry; returns a normalized step dict."""
     if cfg.provider == "openai":
-        url = cfg.base_url + "/v1/chat/completions"
+        url = resolve_api_url(cfg.base_url, "openai")
         payload = build_openai_payload(cfg.model, messages, cfg.tools, cfg.max_tokens, cfg.effort)
         headers = {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"}
         reader = read_openai_step
     else:
-        url = cfg.base_url + "/v1/messages"
+        url = resolve_api_url(cfg.base_url, "anthropic")
         payload = build_anthropic_payload(cfg.model, to_anthropic_messages(messages), cfg.tools,
                                          cfg.max_tokens, cfg.effort, cfg.system_prompt)
         headers = {"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01",

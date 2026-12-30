@@ -248,6 +248,8 @@ export async function runTesoloApiTurn(opts = {}) {
     extra_headers: opts.extraHeaders || {},
     priority: opts.priority || null,
     prompt_auth: Boolean(opts.promptAuth),
+    prompt_auth_persist: Boolean(opts.promptAuthPersist),
+    prompt_auth_registry_path: opts.promptAuthRegistryPath || null,
     step_timeout_ms: opts.stepTimeoutMs || null,
     step_activity_extends: Boolean(opts.stepActivityExtends),
     step_max_ms: opts.stepMaxMs || null,
