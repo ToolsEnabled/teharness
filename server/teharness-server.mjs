@@ -18971,6 +18971,12 @@ function createOwnedServer(options, stateDir, owner) {
     } finally { fs.closeSync(fd); }
   }
 
+  // Audit files whose parent-directory entry has not yet been synced. The
+  // obligation is retained until a directory sync succeeds — including when
+  // the file already exists after a failed first append — so a later call
+  // re-attempts the sync instead of treating the entry as durable.
+  const auditDirSyncPending = new Set();
+
   function recordWorkspaceAudit(action, workspaceId, phase = 'pending', opId = null) {
     const file = path.join(stateDir, 'workspace-audit.jsonl');
     const line = `${JSON.stringify({ at: nowIso(), action, workspaceId, creator: 'owner', approver: 'owner', via: 'workspace-admin', phase, opId })}\n`;
@@ -18981,6 +18987,7 @@ function createOwnedServer(options, stateDir, owner) {
         ensureCleanAuditTail(file);
         const existed = fs.existsSync(file);
         const fd = fs.openSync(file, 'a');
+        if (!existed) auditDirSyncPending.add(file);
         let durable = true;
         try {
           let written = 0;
@@ -18998,12 +19005,15 @@ function createOwnedServer(options, stateDir, owner) {
             console.error('workspace audit fsync failed:', err?.message || err);
             durable = false;
           }
-          if (durable && !existed) {
-            // The file itself was just created: sync its parent directory so the
-            // directory entry is durable before the catalog write is admitted.
+          if (durable && auditDirSyncPending.has(file)) {
+            // The file's directory entry is not yet known durable (it was just
+            // created, or a previous sync failed): sync the parent directory
+            // before the catalog write is admitted. The obligation clears
+            // only on a successful sync.
             try {
               const dfd = fs.openSync(stateDir, 'r');
               try { fs.fsyncSync(dfd); } finally { try { fs.closeSync(dfd); } catch { /* best-effort */ } }
+              auditDirSyncPending.delete(file);
             } catch (err) {
               console.error('workspace audit directory fsync failed:', err?.message || err);
               durable = false;
@@ -29598,9 +29608,13 @@ function createOwnedServer(options, stateDir, owner) {
         return sendJson(res, 200, operatorGate.loginLink(req));
       }
       if (req.method === 'GET' && pathname === '/api/operator/workspace-admin-token') {
-        // Only a program holding the operator token may fetch the in-memory
-        // workspace-admin credential; run-token workers and browser sessions
-        // never receive it.
+        // Only a program on this computer holding the operator token may fetch
+        // the in-memory workspace-admin credential; run-token workers, browser
+        // sessions, and remote callers never receive it. The hub checks the
+        // connection itself, independent of any client-side check.
+        if (!isLoopbackAddress(req.socket.remoteAddress)) {
+          return sendJson(res, 403, { ok: false, error: 'loopback_only', message: 'The workspace-admin credential is only issued to programs on this computer.' });
+        }
         if (operatorVia !== 'token') {
           return sendJson(res, 403, { ok: false, error: 'operator_token_required', message: 'The workspace-admin credential needs the operator token.' });
         }

@@ -187,6 +187,43 @@ test('the workspace-admin credential is fetched only by operator-token callers',
   });
 });
 
+test('a failed directory sync is retried on the next audit write, not forgotten', async () => {
+  await withHub(async ({ port, token, stateDir }) => {
+    const body = JSON.stringify({ action: 'upsert', id: 'ws-dirsync', name: 'DirSync', path: '/tmp/dirsync' });
+    const headers = { ...bearer(token), ...admin(stateDir) };
+    const realFsync = fs.fsyncSync;
+    let dirSyncAttempts = 0;
+    let failDirSync = true;
+    fs.fsyncSync = (fd) => {
+      if (fs.fstatSync(fd).isDirectory()) {
+        dirSyncAttempts += 1;
+        if (failDirSync) throw new Error('injected directory fsync failure');
+      }
+      return realFsync(fd);
+    };
+    try {
+      // First attempt: the row is written and file-synced, but the directory
+      // sync fails, so the change must be refused.
+      let res = await send(port, { method: 'POST', headers, body });
+      assert.notEqual(res.status, 200, 'change must be refused while the directory entry is not durable');
+      assert.equal(dirSyncAttempts, 1);
+      failDirSync = false;
+      // Next attempt: the pending directory-sync obligation must be retried
+      // even though the audit file now exists.
+      res = await send(port, { method: 'POST', headers, body });
+      assert.equal(res.status, 200, JSON.stringify(res.json).slice(0, 300));
+      assert.equal(dirSyncAttempts, 2, 'directory sync must be re-attempted on the next write');
+      const rows = fs.readFileSync(path.join(stateDir, 'workspace-audit.jsonl'), 'utf8').trim().split('\n')
+        .map((line) => JSON.parse(line));
+      assert.equal(rows.filter((r) => r.workspaceId === 'ws-dirsync' && r.phase === 'pending').length, 2,
+        'one pending row per attempt, no duplicate appends');
+      assert.equal(rows.filter((r) => r.workspaceId === 'ws-dirsync' && r.phase === 'committed').length, 1);
+    } finally {
+      fs.fsyncSync = realFsync;
+    }
+  });
+});
+
 test('workspace changes are recorded in the audit log', async () => {
   await withHub(async ({ port, token, stateDir }) => {
     const body = JSON.stringify({ action: 'upsert', id: 'ws-audit', name: 'Audit', path: '/tmp/audit' });
