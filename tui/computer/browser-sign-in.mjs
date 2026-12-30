@@ -113,29 +113,45 @@ export async function signInBrowser(flow, scope, { observeOnly = false, fillAllo
     // is handed back to the initiating tool, never to a human card.
     const tryConsent = async () => {
       if (!isOAuth || observeOnly || !fillAllowed || result.state !== 'consent') return null;
-      if (!claim) {
-        const res = await call('claim');
-        if (res.state !== 'claimed' || !res.token) return null;
-        claim = res.token;
+      let ownClaim = false;
+      try {
+        if (!claim) {
+          const res = await call('claim');
+          if (res.state !== 'claimed' || !res.token) return null;
+          claim = res.token;
+          ownClaim = true;
+        }
+        if ((await call('consent')).state !== 'consented') return null;
+        result = await observe(true);
+        if (typeof result.callbackUrl !== 'string') return null;
+        let cb;
+        try { cb = new URL(result.callbackUrl); } catch { return null; }
+        const code = cb.searchParams.get('code');
+        if (!code) return null;
+        const wantState = expected.searchParams.get('state');
+        if (wantState && cb.searchParams.get('state') !== wantState) return null;
+        // The callback must land on the exact registered redirect_uri:
+        // same origin and path, and every fixed query parameter of the
+        // redirect_uri present with the same value. Or, when the request
+        // had no redirect_uri, on the IdP origin.
+        const wantRedirect = expected.searchParams.get('redirect_uri');
+        if (wantRedirect) {
+          let want;
+          try { want = new URL(wantRedirect); } catch { return null; }
+          if (cb.origin !== want.origin || cb.pathname !== want.pathname) return null;
+          for (const [key, value] of want.searchParams) {
+            if (key === 'state') continue;
+            const got = cb.searchParams.getAll(key);
+            if (got.length !== 1 || got[0] !== value) return null;
+          }
+        } else if (!sameSiteOrigin(cb.origin, expected.origin)) return null;
+        return { state: 'oauth_code', cardId, account, code, url: cb.origin + cb.pathname };
+      } finally {
+        if (ownClaim && claim) {
+          await call('release').catch(() => {});
+          claim = undefined;
+        }
       }
-      if ((await call('consent')).state !== 'consented') return null;
-      result = await observe(true);
-      if (typeof result.callbackUrl !== 'string') return null;
-      let cb;
-      try { cb = new URL(result.callbackUrl); } catch { return null; }
-      const code = cb.searchParams.get('code');
-      if (!code) return null;
-      const wantState = expected.searchParams.get('state');
-      if (wantState && cb.searchParams.get('state') !== wantState) return null;
-      // The callback must land on the request's redirect_uri origin (the
-      // client), or on the IdP origin when the request had no redirect_uri.
-      const wantRedirect = expected.searchParams.get('redirect_uri');
-      if (wantRedirect) {
-        try {
-          if (!sameSiteOrigin(new URL(wantRedirect).origin, cb.origin)) return null;
-        } catch { return null; }
-      } else if (!sameSiteOrigin(cb.origin, expected.origin)) return null;
-      return { state: 'oauth_code', cardId, account, code, url: cb.origin + cb.pathname };
     };
     const passkeyAllowed = scope.passkeyAllowed !== false;
     const relayStatus = () => passkeyAllowed

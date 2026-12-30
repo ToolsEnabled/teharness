@@ -159,6 +159,9 @@ export const SECRET_PATTERNS = Object.freeze([
   // "Authorization code:" line. The model sees the code in the immediate
   // tool result; persisted tool history never keeps it.
   { name: 'oauth-code', regex: /"code"\s*:\s*"[^"]{8,}"/g },
+  // The same field inside a JSON string embedded in a serialized object
+  // (escaped quotes), as provider tool history stores it.
+  { name: 'oauth-code', regex: /\\"code\\"\s*:\s*\\"[^\\"]{8,}\\"/g },
   { name: 'oauth-code', regex: /\bAuthorization code:\s*\S+/g },
 ]);
 

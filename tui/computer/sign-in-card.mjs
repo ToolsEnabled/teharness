@@ -173,19 +173,28 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
       requestParams = new URLSearchParams(u.search);
     }
   } catch { requestParams = null; }
+  // Exact parsed-value binding: each initiating parameter must appear
+  // exactly once in the live query with the identical decoded value. A
+  // parameter absent from the initiating request never counts as a match.
+  let liveParams = null;
+  try { liveParams = new URLSearchParams(location.search); } catch { liveParams = null; }
   const paramMatches = (key) => {
-    if (!requestParams || !requestParams.has(key)) return true;
-    const want = requestParams.get(key);
-    return queryKeys.has(key) && location.search.includes(key + '=' + encodeURIComponent(want));
+    if (!requestParams || !liveParams || !requestParams.has(key)) return false;
+    const values = liveParams.getAll(key);
+    return values.length === 1 && values[0] === requestParams.get(key);
   };
-  const isOAuthRequest = requestParams && queryKeys.has('client_id') && queryKeys.has('redirect_uri') &&
-    queryKeys.has('response_type') && paramMatches('client_id') && paramMatches('redirect_uri') &&
-    paramMatches('response_type') && paramMatches('state');
+  const isOAuthRequest = Boolean(requestParams && liveParams && ['client_id', 'redirect_uri', 'response_type', 'state']
+    .every(key => requestParams.has(key) && paramMatches(key)));
   // The account must be shown as a leaf element outside form fields, not
-  // merely appear as a substring somewhere in the page text.
-  const accountShownLeaf = Boolean(expectedAccount) && [...document.querySelectorAll('body *')].some(el =>
-    el.children.length === 0 && visible(el) && el.textContent.trim().toLowerCase() === expectedAccount.toLowerCase() &&
+  // merely appear as a substring somewhere in the page text. Exactly one
+  // distinct account may be presented, and it must be the expected one.
+  const accountLeaves = [...document.querySelectorAll('body *')].filter(el =>
+    el.children.length === 0 && visible(el) && typeof el.textContent === 'string' &&
+    /^[\w.+-]+@[\w.-]+\.[a-z]{2,}$/i.test(el.textContent.trim()) &&
     !el.closest('form,input,textarea,select,iframe,[contenteditable]'));
+  const distinctAccounts = new Set(accountLeaves.map(el => el.textContent.trim().toLowerCase()));
+  const accountShownLeaf = Boolean(expectedAccount) && distinctAccounts.size === 1 &&
+    distinctAccounts.has(expectedAccount.toLowerCase());
   // Only real controls count: a <button> or a submit input. Links and
   // role=button elements are never clicked for consent.
   const consentButtons = [...document.querySelectorAll('button,input[type="submit"]')].filter(el => {
@@ -215,11 +224,11 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
   const validSsoPage = !onSite && location.protocol === 'https:' && !location.port && Boolean(location.hostname);
   const ssoOriginMatches = Boolean(validSsoPage && ssoOrigin && sameSiteOrigin(location.origin, ssoOrigin));
   if (!onSite) {
-    if (challengeSignal) return { state: 'challenge' };
-    if (hasPasskeyScreen && !passwords.length) return { state: 'passkey', hasTrigger: passkeyButtons.length > 0 };
-    if (!validSsoPage) return { state: 'unverified' };
+    if (challengeSignal) return { state: 'challenge', ...(callbackUrl ? { callbackUrl } : {}) };
+    if (hasPasskeyScreen && !passwords.length) return { state: 'passkey', hasTrigger: passkeyButtons.length > 0, ...(callbackUrl ? { callbackUrl } : {}) };
+    if (!validSsoPage) return { state: 'unverified', ...(callbackUrl ? { callbackUrl } : {}) };
     if (['username', 'password', 'submit'].includes(action) && !ssoOriginMatches) {
-      return { state: 'unverified' };
+      return { state: 'unverified', ...(callbackUrl ? { callbackUrl } : {}) };
     }
   }
   const formOrigin = onSite ? expectedOrigin : location.origin;
@@ -408,13 +417,13 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
       canSubmit: Boolean(canSubmit),
     };
     if (!onSite) {
-      if (challengeSignal) return { state: 'challenge', ...fieldInfo };
-      return { state: 'sso_login_required', ssoSite: location.hostname.toLowerCase(), ssoOrigin: location.origin, ...fieldInfo };
+      if (challengeSignal) return { state: 'challenge', ...fieldInfo, ...(callbackUrl ? { callbackUrl } : {}) };
+      return { state: 'sso_login_required', ssoSite: location.hostname.toLowerCase(), ssoOrigin: location.origin, ...fieldInfo, ...(callbackUrl ? { callbackUrl } : {}) };
     }
-    return challengeSignal ? { state: 'challenge', ...fieldInfo } : { state: 'login_required', ...fieldInfo };
+    return challengeSignal ? { state: 'challenge', ...fieldInfo, ...(callbackUrl ? { callbackUrl } : {}) } : { state: 'login_required', ...fieldInfo, ...(callbackUrl ? { callbackUrl } : {}) };
   }
-  if (challengeSignal) return { state: 'challenge' };
-  if (!onSite) return { state: 'unverified' };
+  if (challengeSignal) return { state: 'challenge', ...(callbackUrl ? { callbackUrl } : {}) };
+  if (!onSite) return { state: 'unverified', ...(callbackUrl ? { callbackUrl } : {}) };
   if (action === 'enter' && !authRoute && !passwords.length) {
     const links = [...document.querySelectorAll('a[href]')].filter(el => {
       if (!visible(el) || !/^(?:sign in|log in|login)$/i.test(el.innerText.trim())) return false;

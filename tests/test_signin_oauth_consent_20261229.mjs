@@ -46,10 +46,10 @@ function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`
     querySelectorAll(sel) {
       if (sel.includes('button')) return els;
       if (sel === 'body *') {
-        const leafText = (text.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/i) || [''])[0];
-        return [{ children: [], textContent: leafText, closest: () => null,
+        const emails = [...new Set(text.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi) || [])];
+        return emails.map(leafText => ({ children: [], textContent: leafText, closest: () => null,
           getClientRects: () => [{ width: 200, height: 80 }],
-          getBoundingClientRect: () => ({ width: 200, height: 80 }), hidden: false }];
+          getBoundingClientRect: () => ({ width: 200, height: 80 }), hidden: false }));
       }
       return [];
     },
@@ -66,8 +66,8 @@ function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`
     URLSearchParams,
     decodeURIComponent,
   });
-  const run = (expectedOrigin, expectedAccount, action, value = '') =>
-    vm.runInContext(`${interaction}\ninteract(${JSON.stringify(expectedOrigin)}, ${JSON.stringify(expectedAccount)}, ${JSON.stringify(action)}, ${JSON.stringify(value)}, '', ${JSON.stringify(url)})`, ctx);
+  const run = (expectedOrigin, expectedAccount, action, value = '', expectedUrl = url) =>
+    vm.runInContext(`${interaction}\ninteract(${JSON.stringify(expectedOrigin)}, ${JSON.stringify(expectedAccount)}, ${JSON.stringify(action)}, ${JSON.stringify(value)}, '', ${JSON.stringify(expectedUrl)})`, ctx);
   return { run, clicked };
 }
 
@@ -99,7 +99,7 @@ test('card: consent is refused off the authorization request', async () => {
 
 // --- Flow: OAuth sign-in with a transient fill failure completes consent ---
 
-async function runOAuthFlow(t, { observeOnly = false, callbackState = 'abc123' } = {}) {
+async function runOAuthFlow(t, { observeOnly = false, callbackState = 'abc123', callbackPath = '/applicationdefaultauthcode.html' } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'th-oauth-'));
   const prevEnv = { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, TEHARNESS_TEVAULT_BIN: process.env.TEHARNESS_TEVAULT_BIN };
   const bus = net.createServer();
@@ -151,8 +151,8 @@ async function runOAuthFlow(t, { observeOnly = false, callbackState = 'abc123' }
         if (op.action === 'consent') { consented = true; return { state: 'consented' }; }
         // observe: the callback reports its full URL separately from `url`
         // (which stays origin+pathname), as the real card does.
-        if (consented) return { state: 'signed_in', url: 'https://sdk.cloud.google.com/applicationdefaultauthcode.html',
-          callbackUrl: `https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=${CODE}&state=${callbackState}` };
+        if (consented) return { state: 'signed_in', url: `https://sdk.cloud.google.com${callbackPath}`,
+          callbackUrl: `https://sdk.cloud.google.com${callbackPath}?code=${CODE}&state=${callbackState}` };
         if (submitted) return { state: 'consent', canConsent: true, url: AUTH_URL };
         return { state: 'login_required', username: true, usernameMatches: false, password: true, url: AUTH_URL };
       }).then((reply) => conn.end(JSON.stringify(reply) + '\n'));
@@ -220,6 +220,25 @@ test('card: consent requires the full authorization-request query shape', async 
   assert.deepEqual(dom.clicked, []);
 });
 
+test('card: consent is refused when a request parameter differs from the initiating request', async () => {
+  const url = AUTH_URL.replace(/client_id=[^&]*/, 'client_id=some-other-client.apps.googleusercontent.com');
+  const dom = consentDom({ url });
+  const observed = await dom.run('https://accounts.google.com', ACCOUNT, 'observe', '', AUTH_URL);
+  assert.notEqual(observed.state, 'consent');
+  const done = await dom.run('https://accounts.google.com', ACCOUNT, 'consent', '', AUTH_URL);
+  assert.equal(done.state, 'unverified');
+  assert.deepEqual(dom.clicked, []);
+});
+
+test('card: consent is refused when the page presents more than one account', async () => {
+  const dom = consentDom({ text: `Sign in as ${ACCOUNT} or other-user@example.com to continue` });
+  const observed = await dom.run('https://accounts.google.com', ACCOUNT, 'observe');
+  assert.notEqual(observed.state, 'consent');
+  const done = await dom.run('https://accounts.google.com', ACCOUNT, 'consent');
+  assert.equal(done.state, 'unverified');
+  assert.deepEqual(dom.clicked, []);
+});
+
 test('flow: observe-only checks never click consent', async (t) => {
   const { res, opLog } = await runOAuthFlow(t, { observeOnly: true });
   assert.notEqual(res.state, 'oauth_code');
@@ -228,6 +247,12 @@ test('flow: observe-only checks never click consent', async (t) => {
 
 test('flow: a callback whose state does not match the request is rejected', async (t) => {
   const { res } = await runOAuthFlow(t, { callbackState: 'wrong-state' });
+  assert.notEqual(res.state, 'oauth_code');
+  assert.equal(res.code, undefined);
+});
+
+test('flow: a callback on a different path than the registered redirect_uri is rejected', async (t) => {
+  const { res } = await runOAuthFlow(t, { callbackPath: '/some-other-page.html' });
   assert.notEqual(res.state, 'oauth_code');
   assert.equal(res.code, undefined);
 });

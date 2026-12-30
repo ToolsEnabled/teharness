@@ -17461,9 +17461,9 @@ function createOwnedServer(options, stateDir, owner) {
               || (flow.hasLogin ? (flow.preferredMethod || 'password') : (flow.hasSession ? 'session' : 'passkey'));
             try { recordSignInMethod({ site: flow.site, account: receipt.account, method: resolvedMethod }, scope); } catch {}
           }
-          const nextFlow = signedIn ? null : { ...flow, phase: 'waiting', browserReceipt: redactSignInReceipt(receipt) };
+          const nextFlow = (signedIn || receipt.state === 'oauth_code') ? null : { ...flow, phase: 'waiting', browserReceipt: redactSignInReceipt(receipt) };
           lead.signInWorkflow = nextFlow;
-          if (!signedIn) {
+          if (!signedIn && receipt.state !== 'oauth_code') {
             const signInCard = await buildSignInCard(lead, { flow });
             if (flow.cardId) {
               trackCard({ cardId: flow.cardId, mode: 'sign-in', url: flow.url, site: flow.site, formReady: false });
@@ -17485,9 +17485,9 @@ function createOwnedServer(options, stateDir, owner) {
             needsUserAction: !(signedIn || receipt.state === 'oauth_code'),
             host: remoteSignInLead(lead) ? 'hub' : 'lead',
             message: browserSignInMessage(flow, receipt),
-            // The authorization code is delivered only here, in the immediate
-            // response to the initiating tool; it is never persisted.
-            ...(receipt.state === 'oauth_code' && receipt.code ? { code: receipt.code } : {}),
+            // The authorization code is never delivered through the Computer
+            // Card path: it goes only through the dedicated sign_in_browser
+            // tool, and is never persisted.
           });
         }
         const fallbackCard = await buildSignInCard(lead, { flow: step.flow, need: step.need, hints: step.hints || [], requestText: cmd });

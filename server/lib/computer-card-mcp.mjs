@@ -329,6 +329,10 @@ export async function serveComputerCardMcp({
           const toolArgs = (msg.params?.arguments && typeof msg.params.arguments === 'object') ? msg.params.arguments : {};
           try {
             const res = await callHub(action, toolArgs);
+            // Authorization codes never enter the provider-facing result:
+            // they are delivered only through the dedicated sign_in_browser
+            // tool. Strip any code field before serializing.
+            if (res && typeof res === 'object' && 'code' in res) delete res.code;
             send({
               id: msg.id,
               result: {
