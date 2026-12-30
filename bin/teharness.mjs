@@ -41,7 +41,7 @@ import { connectStateDir, readGrant } from '../server/lib/connect-pairing.mjs';
 import {
   healthFailure, hubBaseUrl, openRemoteHubTransport, operatorTokenFor, probeUrlHealth, readRemoteHubConfig, resolveExplicitRemoteSpec, tunnelOperatorToken, writeRemoteHubConfig,
 } from '../server/lib/remote-tui.mjs';
-import { bearer, runningHub } from '../server/lib/operator-auth.mjs';
+import { bearer, readWorkspaceAdminToken, runningHub } from '../server/lib/operator-auth.mjs';
 import { currentTuiScript, TUI_SCRIPT, tuiEnv } from '../server/lib/tui-window.mjs';
 import { openWindowHost } from '../server/lib/window-host.mjs';
 import { browserAllowed } from '../server/lib/online-window.mjs';
@@ -274,7 +274,15 @@ async function signedInUrl(url, token, { pathname = '/', searchParams = null } =
   if (!token) return target.href;
   try {
     const base = hubBaseUrl(url);
-    const res = await fetch(`${base}/api/operator/login-code`, { method: 'POST', headers: bearer(token), signal: AbortSignal.timeout(5000) });
+    // Present the workspace-admin credential when readable so the signed-in browser
+    // session carries workspace-admin authority (global:D192).
+    const adminToken = String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
+      || readWorkspaceAdminToken(resolveHarnessStateDir()) || '';
+    const res = await fetch(`${base}/api/operator/login-code`, {
+      method: 'POST',
+      headers: { ...bearer(token), ...(adminToken ? { 'x-teharness-workspace-admin': adminToken } : {}) },
+      signal: AbortSignal.timeout(5000),
+    });
     const data = await res.json().catch(() => ({}));
     if (res.ok && typeof data.code === 'string' && data.code) {
       target.searchParams.set('login', data.code);

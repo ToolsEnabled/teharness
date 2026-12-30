@@ -18937,21 +18937,28 @@ function createOwnedServer(options, stateDir, owner) {
     return sendJson(res, 503, { ok: false, error: 'queue_save_failed', message: 'The queue change could not be saved. Try again.' });
   }
 
-  // Append-only audit of workspace changes (global:D192): every change records the workspace
-  // id, action, creator, approver, phase, and time. The gate guarantees only an owner caller
-  // (operator token + workspace-admin credential, or a signed-in browser session minted from
-  // the operator token) can reach this point, so creator and approver are the owner.
-  // Write-ahead: the 'pending' record is appended BEFORE the catalog save, so a persisted
-  // change can never exist without an audit record; a failed save appends a 'save_failed'
-  // compensation, and a successful save appends 'committed'.
-  function recordWorkspaceAudit(action, workspaceId, phase = 'pending') {
-    const line = `${JSON.stringify({ at: nowIso(), action, workspaceId, creator: 'owner', approver: 'owner', via: 'workspace-admin', phase })}\n`;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+  // Append-only audit of workspace changes (global:D192): every change records the
+  // workspace id, action, creator, approver, phase, operation id, and time. The gate
+  // guarantees only an owner caller (operator token + workspace-admin credential, or a
+  // browser session minted with that credential) can reach this point, so creator and
+  // approver are the owner. Write-ahead: the 'pending' record is appended BEFORE the
+  // catalog save, so a persisted change can never exist without an audit record; a
+  // failed save appends a 'save_failed' compensation, and a successful save appends
+  // 'committed'. All rows for one operation share its opId, so an interrupted update
+  // can be reconciled. Each append is fsynced before returning.
+  function recordWorkspaceAudit(action, workspaceId, phase = 'pending', opId = null) {
+    const line = `${JSON.stringify({ at: nowIso(), action, workspaceId, creator: 'owner', approver: 'owner', via: 'workspace-admin', phase, opId })}\n`;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
-        fs.appendFileSync(path.join(stateDir, 'workspace-audit.jsonl'), line);
+        const fd = fs.openSync(path.join(stateDir, 'workspace-audit.jsonl'), 'a');
+        try {
+          fs.writeSync(fd, line);
+          fs.fsyncSync(fd);
+        } finally { fs.closeSync(fd); }
         return true;
       } catch (err) {
-        if (attempt === 1) console.error('workspace audit write failed:', err?.message || err);
+        if (attempt === 4) console.error('workspace audit write failed:', err?.message || err);
+        else if (attempt < 4) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
       }
     }
     return false;
@@ -19118,8 +19125,10 @@ function createOwnedServer(options, stateDir, owner) {
       }
     }
     let registrySnapshot = null;
+    let isolationDirExisted = true;
     if (isProtectedTier) {
       registrySnapshot = snapshotIsolationRegistry(stateDir);
+      try { isolationDirExisted = fs.existsSync(workspaceMicroVmDir(stateDir, id)); } catch { isolationDirExisted = true; }
       registerProtectedWorkspace(stateDir, id, { mode: nextIsolationMode, label: name.trim().slice(0, 80) });
     }
     const nextPasskeyPolicy = normalizeWorkspacePasskeyPolicy(policyResult.policy.passkeySharing);
@@ -19142,7 +19151,12 @@ function createOwnedServer(options, stateDir, owner) {
     };
     if (entry.folderScope === undefined) delete entry.folderScope;
     return saveWorkspace(res, entry, id, { action: 'upsert', workspace: entry }, attachment, existing ? 'update' : 'create',
-      registrySnapshot ? () => restoreIsolationRegistry(stateDir, registrySnapshot) : undefined);
+      registrySnapshot ? () => {
+        restoreIsolationRegistry(stateDir, registrySnapshot);
+        if (!isolationDirExisted) {
+          try { fs.rmSync(workspaceMicroVmDir(stateDir, id), { recursive: true, force: true }); } catch { /* best-effort */ }
+        }
+      } : undefined);
   }
 
   function saveWorkspace(res, entry, id, result, attachment, auditAction, onRollback) {
@@ -19152,37 +19166,42 @@ function createOwnedServer(options, stateDir, owner) {
     else if (index === -1) workspaces.push(entry);
     else workspaces[index] = entry;
     const leads = entry ? state.leads : state.leads.map(lead => lead.workspaceId === id ? { ...lead, workspaceId: null } : lead);
+    const opId = auditAction ? crypto.randomBytes(8).toString('hex') : null;
+    // Each rollback step is independent: a failing attachment or registry rollback must
+    // never suppress the save-failure audit record.
+    const rollbackSideEffects = () => {
+      try { attachment?.rollback(); } catch (err) { console.error('workspace attachment rollback failed:', err?.message || err); }
+      try { onRollback?.(); } catch (err) { console.error('workspace rollback failed:', err?.message || err); }
+    };
     // Write-ahead audit: record the intent before persisting, so no persisted change can
     // exist without an audit record. If the audit cannot be written, nothing is saved and
     // any folder/registry side effects are rolled back.
-    if (auditAction && !recordWorkspaceAudit(auditAction, id, 'pending')) {
-      attachment?.rollback();
-      onRollback?.();
+    if (auditAction && !recordWorkspaceAudit(auditAction, id, 'pending', opId)) {
+      rollbackSideEffects();
       return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
         message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
     }
     let saved;
     try { saved = store.saveSync({ ...state, workspaces, leads }, { touchedLeadIds: [] }); }
     catch (err) {
-      attachment?.rollback();
-      onRollback?.();
-      if (auditAction) recordWorkspaceAudit(auditAction, id, 'save_failed');
+      rollbackSideEffects();
+      if (auditAction) recordWorkspaceAudit(auditAction, id, 'save_failed', opId);
       throw err;
     }
     if (!saved) {
-      attachment?.rollback();
-      onRollback?.();
-      if (auditAction) recordWorkspaceAudit(auditAction, id, 'save_failed');
+      rollbackSideEffects();
+      if (auditAction) recordWorkspaceAudit(auditAction, id, 'save_failed', opId);
       return sendJson(res, 503, { ok: false, error: 'workspace_not_saved', message: 'Could not save the workspace. Check the state folder and try again.' });
     }
     state.workspaces = workspaces;
     if (!entry) {
       for (const lead of state.leads) if (lead.workspaceId === id) lead.workspaceId = null;
     }
-    if (auditAction && !recordWorkspaceAudit(auditAction, id, 'committed')) {
-      // The pending record already exists, so the change is audited; log the missing
-      // confirmation rather than failing a change that is already durable.
-      console.error('workspace audit confirmation write failed for', id);
+    if (auditAction && !recordWorkspaceAudit(auditAction, id, 'committed', opId)) {
+      // The pending record exists, but the terminal confirmation could not be written.
+      // Report the unconfirmed state honestly instead of claiming a clean success.
+      return sendJson(res, 503, { ok: false, error: 'workspace_audit_unconfirmed',
+        message: 'The workspace change was saved and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
     }
     void passkeySharingManager.reconcile({ refreshConnect: false });
     if (entry?.isolationMode === 'microvm-luks2' && state.microVmMode) {
@@ -29489,6 +29508,7 @@ function createOwnedServer(options, stateDir, owner) {
       // servers call: it takes either the operator's credential or that lead's TECI capability, checked in
       // the route below once the lead it names is known.
       let operatorVia = null;
+      let operatorAdminSession = false;
       if (pathname.startsWith('/api/') && pathname !== '/api/teci/mcp-call' && pathname !== '/api/offload/claim' && pathname !== '/api/offload/release' && pathname !== '/api/health') {
         const verdict = operatorGate.check(req, pathname);
         if (!verdict.ok) {
@@ -29503,6 +29523,7 @@ function createOwnedServer(options, stateDir, owner) {
           });
         }
         operatorVia = verdict.via;
+        operatorAdminSession = verdict.via === 'session' && verdict.admin === true;
         if (verdict.via === 'legacy') res.setHeader('x-teharness-operator-auth', 'transition');
       }
       if (req.method === 'GET' && pathname === '/api/window') return sendJson(res, 200, { ok: true, page: PAGE_BUILD });
@@ -32246,12 +32267,12 @@ function createOwnedServer(options, stateDir, owner) {
 
       const wsMatch = pathname.match(/^\/api\/workspaces\/([a-zA-Z0-9_-]+)$/);
       if ((req.method === 'POST' && pathname === '/api/workspaces') || (wsMatch && req.method === 'PATCH')) {
-        // Workspace creation, change, and removal are owner-only. A signed-in browser
-        // session is owner-proven (sessions are minted only from the operator token), so
-        // the browser keeps working without the credential in its bundle. Token callers
-        // must additionally present the workspace-admin capability, which agents are
-        // never given. See global:D192.
-        if (operatorVia !== 'session' && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+        // Workspace creation, change, and removal are owner-only. A browser session
+        // qualifies only when it was minted with the workspace-admin credential
+        // (operatorAdminSession), so admin authority never derives from the operator
+        // token alone. Token callers must present the capability directly, which
+        // agents are never given. See global:D192.
+        if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
           return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
             message: 'Creating, changing, or removing a workspace needs the operator token plus the workspace-admin capability. Agents must not create workspaces.' });
         }
@@ -37377,9 +37398,9 @@ function createOwnedServer(options, stateDir, owner) {
 
         if (!wsId && typeof body?.createWorkspaceName === 'string' && body.createWorkspaceName.trim()) {
           // Minting a new workspace through a compute server is owner-only, same gate as
-          // POST /api/workspaces (signed-in browser sessions are owner-proven).
-          // Attaching an existing workspace stays open.
-          if (operatorVia !== 'session' && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+          // POST /api/workspaces (admin sessions only). Attaching an existing
+          // workspace stays open.
+          if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
             return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
               message: 'Creating a workspace needs the operator token plus the workspace-admin capability. Agents must not create workspaces.' });
           }
@@ -37407,18 +37428,20 @@ function createOwnedServer(options, stateDir, owner) {
             };
             // Write-ahead audit: record the intent before persisting, so no persisted
             // workspace can exist without an audit record.
-            if (!recordWorkspaceAudit('create', newId, 'pending')) {
+            const opId = crypto.randomBytes(8).toString('hex');
+            if (!recordWorkspaceAudit('create', newId, 'pending', opId)) {
               return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
                 message: 'The workspace was not created because its audit record could not be written. Check the state folder and retry.' });
             }
             state.workspaces.push(nextWs);
             if (!store.saveSync(state)) {
               state.workspaces.pop();
-              recordWorkspaceAudit('create', newId, 'save_failed');
+              recordWorkspaceAudit('create', newId, 'save_failed', opId);
               return sendJson(res, 503, { ok: false, error: 'workspace_not_saved', message: 'Could not save the workspace. Check the state folder and try again.' });
             }
-            if (!recordWorkspaceAudit('create', newId, 'committed')) {
-              console.error('workspace audit confirmation write failed for', newId);
+            if (!recordWorkspaceAudit('create', newId, 'committed', opId)) {
+              return sendJson(res, 503, { ok: false, error: 'workspace_audit_unconfirmed',
+                message: 'The workspace was created and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
             }
             broadcast('state', fullSnapshot());
             wsId = newId;

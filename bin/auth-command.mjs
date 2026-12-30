@@ -8,7 +8,7 @@
 //                                                          (used over SSH by `teharness tui --ssh`); it is a secret
 import { formatHubUrl, resolveHarnessStateDir } from '../server/teharness-server.mjs';
 import {
-  bearer, candidateOperatorTokens, chooseOperatorToken, saveHubCredential, tokenFingerprint, verifyHubHoldsToken,
+  bearer, candidateOperatorTokens, chooseOperatorToken, readWorkspaceAdminToken, saveHubCredential, tokenFingerprint, verifyHubHoldsToken,
 } from '../server/lib/operator-auth.mjs';
 import { fetchRemoteOperatorToken, validatePortNumber } from '../server/lib/remote-tui.mjs';
 
@@ -105,15 +105,21 @@ export async function runAuthCommand(argv) {
     console.error(`[teharness auth] The server at ${baseUrl} did not prove it holds this hub's token; nothing was sent.`);
     return 1;
   }
-  const call = async (route, method = 'GET') => {
-    const res = await fetch(`${baseUrl}${route}`, { method, headers: bearer(token), signal: AbortSignal.timeout(8000) });
+  const call = async (route, method = 'GET', extraHeaders = {}) => {
+    const res = await fetch(`${baseUrl}${route}`, { method, headers: { ...bearer(token), ...extraHeaders }, signal: AbortSignal.timeout(8000) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) throw new Error(data.message || data.error || `HTTP ${res.status}`);
     return data;
   };
   try {
     if (opts.sub === 'login-url') {
-      const data = await call('/api/operator/login-code', 'POST');
+      // Present the workspace-admin credential when readable so the browser session
+      // carries workspace-admin authority (global:D192); without it the session is
+      // operator-only and cannot create workspaces.
+      const adminToken = String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
+        || readWorkspaceAdminToken(resolveHarnessStateDir()) || '';
+      const data = await call('/api/operator/login-code', 'POST',
+        adminToken ? { 'x-teharness-workspace-admin': adminToken } : {});
       if (opts.json) console.log(JSON.stringify({ ok: true, url: data.url, expiresInSec: data.expiresInSec }));
       else console.log(data.url);
       return 0;

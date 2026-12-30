@@ -463,9 +463,10 @@ test('Connect hub proxy accepts only the terminal holding its own secret', async
 });
 
 test('agents never inherit the operator token or a TECI capability', () => {
-  const clean = scrubEnvForSubscriptionCli({ PATH: '/bin', TEHARNESS_OPERATOR_TOKEN: `thop_${'E'.repeat(43)}`, TEHARNESS_TECI_TOKEN: `thteci_${'E'.repeat(43)}` });
+  const clean = scrubEnvForSubscriptionCli({ PATH: '/bin', TEHARNESS_OPERATOR_TOKEN: `thop_${'E'.repeat(43)}`, TEHARNESS_TECI_TOKEN: `thteci_${'E'.repeat(43)}`, TEHARNESS_WORKSPACE_ADMIN_TOKEN: `thwsadm_${'E'.repeat(43)}` });
   assert.equal(clean.TEHARNESS_OPERATOR_TOKEN, undefined);
   assert.equal(clean.TEHARNESS_TECI_TOKEN, undefined);
+  assert.equal(clean.TEHARNESS_WORKSPACE_ADMIN_TOKEN, undefined);
   assert.equal(clean.PATH, '/bin');
 });
 

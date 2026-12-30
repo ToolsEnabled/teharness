@@ -113,22 +113,30 @@ test('compute-server createWorkspaceName needs the workspace-admin capability', 
   });
 });
 
-test('a signed-in browser session can create workspaces without the capability', async () => {
-  await withHub(async ({ port, token }) => {
-    // Mint a one-time sign-in code with the operator token, then redeem it for a
-    // session cookie (sessions are only ever minted from the operator token).
-    const login = await send(port, { method: 'POST', pathName: '/api/operator/login-code', headers: bearer(token), body: '{}' });
-    assert.equal(login.status, 200, JSON.stringify(login.json).slice(0, 200));
-    assert.ok(login.json.code);
-    const redeem = await send(port, { method: 'GET', pathName: `/?login=${login.json.code}` });
-    assert.equal(redeem.status, 302);
-    const setCookie = redeem.headers['set-cookie'];
-    assert.ok(Array.isArray(setCookie) && setCookie.length > 0, 'sign-in must set a session cookie');
-    const cookie = setCookie[0].split(';')[0];
-
-    // Cookie only: no bearer, no workspace-admin header — the browser workflow works.
+test('browser sessions need workspace-admin authority at minting time', async () => {
+  await withHub(async ({ port, token, stateDir }) => {
+    const mintSession = async (extraHeaders) => {
+      const login = await send(port, { method: 'POST', pathName: '/api/operator/login-code',
+        headers: { ...bearer(token), ...extraHeaders }, body: '{}' });
+      assert.equal(login.status, 200, JSON.stringify(login.json).slice(0, 200));
+      assert.ok(login.json.code);
+      const redeem = await send(port, { method: 'GET', pathName: `/?login=${login.json.code}` });
+      assert.equal(redeem.status, 302);
+      const setCookie = redeem.headers['set-cookie'];
+      assert.ok(Array.isArray(setCookie) && setCookie.length > 0, 'sign-in must set a session cookie');
+      return setCookie[0].split(';')[0];
+    };
     const body = JSON.stringify({ action: 'upsert', id: 'ws-browser', name: 'Browser', path: '/tmp/browser' });
-    const res = await send(port, { method: 'POST', headers: { cookie }, body });
+
+    // A session minted from the operator token alone has no workspace-admin authority.
+    const plainCookie = await mintSession({});
+    let res = await send(port, { method: 'POST', headers: { cookie: plainCookie }, body });
+    assert.equal(res.status, 403, 'operator-only session must not create workspaces');
+    assert.equal(res.json.error, 'workspace_admin_required');
+
+    // A session minted with the workspace-admin credential carries admin authority.
+    const adminCookie = await mintSession(admin(stateDir));
+    res = await send(port, { method: 'POST', headers: { cookie: adminCookie }, body });
     assert.equal(res.status, 200, JSON.stringify(res.json).slice(0, 300));
     assert.ok((res.json.workspaces || []).some((w) => w.id === 'ws-browser'));
   });

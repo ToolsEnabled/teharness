@@ -496,7 +496,7 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     const saved = readJsonPrivate(sessionsFile);
     for (const row of Array.isArray(saved?.sessions) ? saved.sessions : []) {
       if (typeof row?.id === 'string' && /^[a-f0-9]{64}$/.test(row.id) && Number.isFinite(row.lastSeenAt)) {
-        sessions.set(row.id, { createdAt: Number(row.createdAt) || row.lastSeenAt, lastSeenAt: row.lastSeenAt });
+        sessions.set(row.id, { createdAt: Number(row.createdAt) || row.lastSeenAt, lastSeenAt: row.lastSeenAt, admin: row.admin === true });
       }
     }
   } catch (err) {
@@ -533,17 +533,23 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     return { token: headerToken ?? altToken, cookie };
   }
 
-  function sessionValid(sid, touch = true) {
-    if (!SESSION_PATTERN.test(sid || '')) return false;
-    const id = sha256(sid);
-    const row = sessions.get(id);
-    if (!row) return false;
+  function sessionRow(sid) {
+    if (!SESSION_PATTERN.test(sid || '')) return null;
+    const row = sessions.get(sha256(sid));
+    if (!row) return null;
     const at = now();
     if (row.lastSeenAt < at - SESSION_IDLE_MS) {
-      sessions.delete(id);
+      sessions.delete(sha256(sid));
       sessionsDirty = true;
-      return false;
+      return null;
     }
+    return row;
+  }
+
+  function sessionValid(sid, touch = true) {
+    const row = sessionRow(sid);
+    if (!row) return false;
+    const at = now();
     if (touch && at - row.lastSeenAt > SESSION_TOUCH_MS) {
       row.lastSeenAt = at;
       persistSessions();
@@ -586,7 +592,10 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
       if (OPERATOR_TOKEN_PATTERN.test(shown) && safeEqual(shown, token)) return { ok: true, via: 'token' };
       return { ok: false, status: 401, error: 'operator_auth_invalid' };
     }
-    if (cookie && sessionValid(cookie)) return { ok: true, via: 'session' };
+    if (cookie && sessionValid(cookie)) {
+      const row = sessionRow(cookie);
+      return { ok: true, via: 'session', admin: row?.admin === true };
+    }
     if (currentMode === 'transition') {
       recordLegacy(req, pathname);
       return { ok: true, via: 'legacy' };
@@ -594,12 +603,12 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     return { ok: false, status: 401, error: cookie ? 'operator_session_expired' : 'operator_auth_required' };
   }
 
-  function createLoginCode() {
+  function createLoginCode(admin = false) {
     const at = now();
-    for (const [hash, expires] of loginCodes) if (expires <= at) loginCodes.delete(hash);
+    for (const [hash, entry] of loginCodes) if (entry.expires <= at) loginCodes.delete(hash);
     while (loginCodes.size >= LOGIN_CODE_MAX) loginCodes.delete(loginCodes.keys().next().value);
     const code = crypto.randomBytes(32).toString('base64url');
-    loginCodes.set(sha256(code), at + LOGIN_CODE_TTL_MS);
+    loginCodes.set(sha256(code), { expires: at + LOGIN_CODE_TTL_MS, admin: admin === true });
     return { code, expiresInSec: Math.round(LOGIN_CODE_TTL_MS / 1000) };
   }
 
@@ -607,12 +616,12 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
   function redeemLoginCode(code) {
     if (typeof code !== 'string' || !SESSION_PATTERN.test(code)) return null;
     const hash = sha256(code);
-    const expires = loginCodes.get(hash);
+    const entry = loginCodes.get(hash);
     loginCodes.delete(hash);
-    if (!expires || expires <= now()) return null;
+    if (!entry || entry.expires <= now()) return null;
     const sid = crypto.randomBytes(32).toString('base64url');
     const at = now();
-    sessions.set(sha256(sid), { createdAt: at, lastSeenAt: at });
+    sessions.set(sha256(sid), { createdAt: at, lastSeenAt: at, admin: entry.admin === true });
     persistSessions();
     return sid;
   }
@@ -630,9 +639,11 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     return true;
   }
 
-  /** A new one-time address that signs a browser in. */
+  /** A new one-time address that signs a browser in. The session carries workspace-admin
+   *  authority only when the minting request also presents the workspace-admin credential,
+   *  so a browser session never derives admin authority from the operator token alone. */
   function loginLink(req) {
-    const { code, expiresInSec } = createLoginCode();
+    const { code, expiresInSec } = createLoginCode(isWorkspaceAdmin(req));
     return { ok: true, code, expiresInSec, url: `http://${req.headers.host || `127.0.0.1:${port}`}/?login=${code}` };
   }
 
