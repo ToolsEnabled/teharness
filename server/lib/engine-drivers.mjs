@@ -75,18 +75,16 @@ import {
   parseAgyStderrError,
 } from './subscription-limits.mjs';
 import {
-  runTesoloTurn,
   LOCAL_STEP_TIMEOUT_MS,
   LOCAL_STEP_MAX_MS,
   LOCAL_TRANSPORT_RETRY_DELAYS_MS,
   FAST_LOCAL_TRANSPORT_RETRY_DELAYS_MS,
   CUSTOM_API_TRANSPORT_RETRY_DELAYS_MS,
-} from './tesolo-agent.mjs';
+} from './tesolo-constants.mjs';
 
 import { runTesoloApiTurn } from './tesolo-api-turn.mjs';
 
 export {
-  runTesoloTurn,
   LOCAL_STEP_TIMEOUT_MS,
   LOCAL_STEP_MAX_MS,
   LOCAL_TRANSPORT_RETRY_DELAYS_MS,

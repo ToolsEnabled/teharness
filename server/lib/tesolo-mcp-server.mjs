@@ -25,7 +25,7 @@ import {
   getTesoloMcpToolDefinitions,
   isMutatingToolCall,
   tesoloToolName,
-} from './tesolo-agent.mjs';
+} from './tesolo-tools.mjs';
 import { createToolHooks } from './hook-runner.mjs';
 import { scrubEnvForSubscriptionCli } from './safety-guard.mjs';
 
