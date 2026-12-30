@@ -19139,6 +19139,8 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   function saveWorkspace(res, entry, id, result, attachment, auditAction) {
+    const previousWorkspaces = state.workspaces;
+    const previousLeads = state.leads.map(lead => ({ ...lead }));
     const workspaces = [...state.workspaces];
     const index = workspaces.findIndex(workspace => workspace.id === id);
     if (!entry) workspaces.splice(index, 1);
@@ -19157,8 +19159,15 @@ function createOwnedServer(options, stateDir, owner) {
       for (const lead of state.leads) if (lead.workspaceId === id) lead.workspaceId = null;
     }
     if (auditAction && !recordWorkspaceAudit(auditAction, id)) {
+      // Roll the change back so a persisted change never exists without its audit record.
+      state.workspaces = previousWorkspaces;
+      state.leads = previousLeads;
+      if (store.saveSync(state)) {
+        return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+          message: 'The workspace change was reverted because its audit record could not be written. Check the state folder and retry.' });
+      }
       return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
-        message: 'The workspace change was saved, but its audit record could not be written. Check the state folder.' });
+        message: 'The workspace change was saved, but its audit record could not be written and the rollback also failed. Check the state folder.' });
     }
     void passkeySharingManager.reconcile({ refreshConnect: false });
     if (entry?.isolationMode === 'microvm-luks2' && state.microVmMode) {
@@ -37384,8 +37393,14 @@ function createOwnedServer(options, stateDir, owner) {
               return sendJson(res, 503, { ok: false, error: 'workspace_not_saved', message: 'Could not save the workspace. Check the state folder and try again.' });
             }
             if (!recordWorkspaceAudit('create', newId)) {
+              // Roll the creation back so no persisted workspace exists without its audit record.
+              state.workspaces = state.workspaces.filter((w) => w.id !== newId);
+              if (store.saveSync(state)) {
+                return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+                  message: 'The workspace creation was reverted because its audit record could not be written. Check the state folder and retry.' });
+              }
               return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
-                message: 'The workspace was saved, but its audit record could not be written. Check the state folder.' });
+                message: 'The workspace was saved, but its audit record could not be written and the rollback also failed. Check the state folder.' });
             }
             broadcast('state', fullSnapshot());
             wsId = newId;

@@ -61,7 +61,7 @@ import { OPENSHELL_DEFAULT_WORKDIR, sanitizeSandboxName, parseOpenShellArgs } fr
 import { parseComputeServersCommandArgs, formatComputeServerRow } from '../server/lib/compute-servers.mjs';
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
 import { createLocalVoiceClient } from '../server/lib/local-voice.mjs';
-import { candidateOperatorTokens, chooseOperatorToken, OPERATOR_TOKEN_ENV, saveHubCredential, tokenFingerprint, verifyHubHoldsToken } from '../server/lib/operator-auth.mjs';
+import { candidateOperatorTokens, chooseOperatorToken, OPERATOR_TOKEN_ENV, readWorkspaceAdminToken, saveHubCredential, tokenFingerprint, verifyHubHoldsToken } from '../server/lib/operator-auth.mjs';
 import { fetchRemoteOperatorToken } from '../server/lib/remote-tui.mjs';
 
 // Settings modal rows: Exec Mode, ACT Perm, Time Limit, Continue, Theme, MicroVM, Computers, Passkey, Fleet Std/Fast/Ship, Auto Compute.
@@ -6476,6 +6476,18 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
       ...(useSlim ? { 'x-teharness-slim-state': '1' } : {}),
       ...headers,
     };
+    // Workspace creation/change/removal needs the independent workspace-admin credential
+    // (global:D192). The TUI is an owner program, so it presents the stored credential
+    // only on those mutation pairs, and only to a verified hub.
+    const isWorkspaceMutation = (method === 'POST' && ep === '/api/workspaces')
+      || (method === 'PATCH' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+$/.test(ep))
+      || (method === 'POST' && /^\/api\/compute-servers\/[a-zA-Z0-9_-]+\/workspaces$/.test(ep)
+        && body && typeof body.createWorkspaceName === 'string' && body.createWorkspaceName.trim());
+    if (isWorkspaceMutation && hubAuth.token && hubAuth.verified && !options?.base) {
+      const adminToken = String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
+        || readWorkspaceAdminToken(resolveHarnessStateDir()) || '';
+      if (adminToken) reqHeaders['x-teharness-workspace-admin'] = adminToken;
+    }
     res = await request(`${options?.base || BASE_URL}${ep}`, {
       method,
       // options.base is an address where this hub has proved itself on its own (messageLink).

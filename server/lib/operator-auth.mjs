@@ -128,8 +128,9 @@ export function ensureWorkspaceAdminToken(stateDir) {
   } catch { /* no private stored token yet */ }
   const token = `thwsadm_${crypto.randomBytes(32).toString('base64url')}`;
   try {
-    fs.writeFileSync(file, `${token}\n`, { mode: 0o600 });
-    fs.chmodSync(file, 0o600);
+    // Atomic private write: never follows a symlink and never exposes the secret
+    // under a permissive mode before chmod.
+    writePrivateFile(file, `${token}\n`);
   } catch { /* fall through to re-read */ }
   try {
     const again = readPrivateFile(file).trim();
