@@ -142,6 +142,21 @@ test('browser sessions need workspace-admin authority at minting time', async ()
   });
 });
 
+test('a pre-existing torn audit tail is repaired before the write-ahead record', async () => {
+  await withHub(async ({ port, token, stateDir }) => {
+    // Simulate an interrupted append from a previous process: a partial row with no
+    // trailing newline. The next change must repair it, not append behind it.
+    fs.appendFileSync(path.join(stateDir, 'workspace-audit.jsonl'), '{"at":"2026-12-30T00:00:00.000Z","action":"cre');
+    const res = await send(port, { method: 'POST', headers: { ...bearer(token), ...admin(stateDir) },
+      body: JSON.stringify({ action: 'upsert', id: 'ws-torn', name: 'Torn', path: '/tmp/torn' }) });
+    assert.equal(res.status, 200, JSON.stringify(res.json).slice(0, 300));
+    const rows = fs.readFileSync(path.join(stateDir, 'workspace-audit.jsonl'), 'utf8').trim().split('\n')
+      .map((line) => JSON.parse(line)); // throws if any row is malformed
+    assert.ok(rows.some((r) => r.action === 'create' && r.workspaceId === 'ws-torn' && r.phase === 'pending'));
+    assert.ok(rows.some((r) => r.action === 'create' && r.workspaceId === 'ws-torn' && r.phase === 'committed'));
+  });
+});
+
 test('workspace changes are recorded in the audit log', async () => {
   await withHub(async ({ port, token, stateDir }) => {
     const body = JSON.stringify({ action: 'upsert', id: 'ws-audit', name: 'Audit', path: '/tmp/audit' });

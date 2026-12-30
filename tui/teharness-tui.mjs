@@ -6445,6 +6445,13 @@ function applyHubState(next) {
 
 const DEFAULT_API_TIMEOUT_MS = 25000;
 const SLIM_MUTATION_RE = /^\/api\/(?:settings|tx|telogins|board|leads\/[a-zA-Z0-9_-]+(?:\/select)?)$/;
+function isLoopbackHubUrl(url) {
+  try {
+    const host = new URL(url).hostname;
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  } catch { return false; }
+}
+
 async function apiCall(ep, method = 'GET', body = undefined, headers = {}, options = {}) {
   const confirmation = !options?.skipConfirm
     ? requestChangeConfirmation(ep, method, body, () => ui.server, confirmHighImpactChange)
@@ -6483,7 +6490,9 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
       || (method === 'PATCH' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+$/.test(ep))
       || (method === 'POST' && /^\/api\/compute-servers\/[a-zA-Z0-9_-]+\/workspaces$/.test(ep)
         && body && typeof body.createWorkspaceName === 'string' && body.createWorkspaceName.trim());
-    if (isWorkspaceMutation && hubAuth.token && hubAuth.verified && !options?.base) {
+    // The stored credential belongs to this computer's hub, so it is sent only to a
+    // loopback hub — never to a remote hub.
+    if (isWorkspaceMutation && hubAuth.token && hubAuth.verified && !options?.base && isLoopbackHubUrl(BASE_URL)) {
       const adminToken = String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
         || readWorkspaceAdminToken(resolveHarnessStateDir()) || '';
       if (adminToken) reqHeaders['x-teharness-workspace-admin'] = adminToken;

@@ -32,17 +32,27 @@ function defaultHubUrl(urlArg) {
   return `http://127.0.0.1:${port}`;
 }
 
+function isLoopbackHubUrl(url) {
+  try {
+    const host = new URL(url).hostname;
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  } catch { return false; }
+}
+
 async function apiJson(baseUrl, method, apiPath, body = undefined, stateDir = null) {
   const headers = await hubAuthHeaders(baseUrl, { stateDir: stateDir || resolveHarnessStateDir() });
   // Workspace mutations need the workspace-admin credential. It is sent only on the two
   // workspace-definition mutation pairs (POST /api/workspaces, PATCH /api/workspaces/:id)
   // to a verified hub, taken from the operator's environment or from the hub's stored
-  // credential file; agents never get it. Redirects are manual so the header can never be
-  // forwarded to a different destination.
+  // credential file; agents never get it. The stored credential belongs to this
+  // computer's hub, so it is sent only to a loopback hub — never to a remote hub.
+  // Redirects are manual so the header can never be forwarded to a different destination.
   const isWorkspaceMutation = (method === 'POST' && apiPath === '/api/workspaces')
     || (method === 'PATCH' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+$/.test(apiPath));
-  const adminToken = String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
-    || (isWorkspaceMutation && headers.authorization ? readWorkspaceAdminToken(stateDir || resolveHarnessStateDir()) || '' : '');
+  const adminToken = (isWorkspaceMutation && isLoopbackHubUrl(baseUrl))
+    ? (String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
+      || (headers.authorization ? readWorkspaceAdminToken(stateDir || resolveHarnessStateDir()) || '' : ''))
+    : '';
   if (adminToken && isWorkspaceMutation && headers.authorization)
     headers['x-teharness-workspace-admin'] = adminToken;
   if (body !== undefined) headers['content-type'] = 'application/json';

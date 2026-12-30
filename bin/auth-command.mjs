@@ -53,6 +53,13 @@ async function localToken(baseUrl, hub, credentialKeys = []) {
   return candidates.find(row => row.source === 'registry' || row.source === 'state')?.token || null;
 }
 
+function isLoopbackHubUrl(url) {
+  try {
+    const host = new URL(url).hostname;
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  } catch { return false; }
+}
+
 export async function runAuthCommand(argv) {
   let opts;
   try { opts = parse(argv); } catch (err) { console.error(`[teharness auth] ${err.message}`); return 2; }
@@ -117,9 +124,12 @@ export async function runAuthCommand(argv) {
     if (opts.sub === 'login-url') {
       // Present the workspace-admin credential when readable so the browser session
       // carries workspace-admin authority (global:D192); without it the session is
-      // operator-only and cannot create workspaces.
-      const adminToken = String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
-        || readWorkspaceAdminToken(resolveHarnessStateDir()) || '';
+      // operator-only and cannot create workspaces. The stored credential belongs to
+      // this computer's hub, so it is sent only to a loopback hub.
+      const adminToken = isLoopbackHubUrl(baseUrl)
+        ? (String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
+          || readWorkspaceAdminToken(resolveHarnessStateDir()) || '')
+        : '';
       const data = await call('/api/operator/login-code', 'POST',
         adminToken ? { 'x-teharness-workspace-admin': adminToken } : {});
       if (opts.json) console.log(JSON.stringify({ ok: true, url: data.url, expiresInSec: data.expiresInSec }));

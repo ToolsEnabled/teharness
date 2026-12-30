@@ -18946,12 +18946,57 @@ function createOwnedServer(options, stateDir, owner) {
   // failed save appends a 'save_failed' compensation, and a successful save appends
   // 'committed'. All rows for one operation share its opId, so an interrupted update
   // can be reconciled. Each append is fsynced before returning.
+  // Verify the audit file ends on a complete record boundary, truncating a torn
+  // tail (partial bytes from an interrupted append) before any new append. Throws
+  // when the tail cannot be verified clean, so callers never append behind a
+  // malformed row. Reads loop until every byte is consumed — a short read never
+  // hides the last complete boundary.
+  function ensureCleanAuditTail(file) {
+    let fd;
+    try { fd = fs.openSync(file, 'r+'); } catch (err) { if (err.code === 'ENOENT') return; throw err; }
+    try {
+      const size = fs.fstatSync(fd).size;
+      if (size === 0) return;
+      const data = Buffer.alloc(size);
+      let read = 0;
+      while (read < size) {
+        const n = fs.readSync(fd, data, read, size - read, read);
+        if (n <= 0) throw new Error('workspace audit tail read made no progress');
+        read += n;
+      }
+      if (data[size - 1] === 0x0a) return;
+      const lastNl = data.lastIndexOf(0x0a);
+      fs.ftruncateSync(fd, lastNl >= 0 ? lastNl + 1 : 0);
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+  }
+
+  function auditTailMatchesLine(file, buf) {
+    try {
+      const fd = fs.openSync(file, 'r');
+      try {
+        const size = fs.fstatSync(fd).size;
+        if (size < buf.length) return false;
+        const tail = Buffer.alloc(buf.length);
+        let read = 0;
+        while (read < buf.length) {
+          const n = fs.readSync(fd, tail, read, buf.length - read, size - buf.length + read);
+          if (n <= 0) return false;
+          read += n;
+        }
+        return tail.equals(buf);
+      } finally { fs.closeSync(fd); }
+    } catch { return false; }
+  }
+
   function recordWorkspaceAudit(action, workspaceId, phase = 'pending', opId = null) {
     const file = path.join(stateDir, 'workspace-audit.jsonl');
     const line = `${JSON.stringify({ at: nowIso(), action, workspaceId, creator: 'owner', approver: 'owner', via: 'workspace-admin', phase, opId })}\n`;
     const buf = Buffer.from(line, 'utf8');
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
+        // Never append behind a torn tail — including one left by a previous process.
+        ensureCleanAuditTail(file);
         const fd = fs.openSync(file, 'a');
         try {
           let written = 0;
@@ -18960,27 +19005,16 @@ function createOwnedServer(options, stateDir, owner) {
             if (n <= 0) throw new Error('workspace audit write made no progress');
             written += n;
           }
-          fs.fsyncSync(fd);
+          try { fs.fsyncSync(fd); }
+          catch (err) {
+            // The row may already be fully in the file; accept only if the tail
+            // matches this exact row, otherwise retry (idempotent, no duplicate).
+            if (auditTailMatchesLine(file, buf)) return true;
+            throw err;
+          }
         } finally { fs.closeSync(fd); }
         return true;
       } catch (err) {
-        // A torn append (partial bytes, no trailing newline) must be truncated before
-        // retrying, or the retry would leave a malformed JSONL record behind.
-        try {
-          const rfd = fs.openSync(file, 'r+');
-          try {
-            const size = fs.fstatSync(rfd).size;
-            if (size > 0) {
-              const data = Buffer.alloc(size);
-              fs.readSync(rfd, data, 0, size, 0);
-              if (data[size - 1] !== 0x0a) {
-                const lastNl = data.lastIndexOf(0x0a);
-                fs.ftruncateSync(rfd, lastNl >= 0 ? lastNl + 1 : 0);
-                fs.fsyncSync(rfd);
-              }
-            }
-          } finally { fs.closeSync(rfd); }
-        } catch { /* best-effort repair; the retry still runs */ }
         if (attempt === 4) console.error('workspace audit write failed:', err?.message || err);
         else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
       }

@@ -263,6 +263,13 @@ function resolveExecMode(flags, defaultMode = 'preview') {
   return defaultMode;
 }
 
+function isLoopbackHubUrl(url) {
+  try {
+    const host = new URL(url).hostname;
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  } catch { return false; }
+}
+
 // A one-time address that signs a browser in, or the plain address when there is no token to ask with.
 async function signedInUrl(url, token, { pathname = '/', searchParams = null } = {}) {
   const target = new URL(pathname, hubBaseUrl(url) + '/');
@@ -275,9 +282,12 @@ async function signedInUrl(url, token, { pathname = '/', searchParams = null } =
   try {
     const base = hubBaseUrl(url);
     // Present the workspace-admin credential when readable so the signed-in browser
-    // session carries workspace-admin authority (global:D192).
-    const adminToken = String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
-      || readWorkspaceAdminToken(resolveHarnessStateDir()) || '';
+    // session carries workspace-admin authority (global:D192). The stored credential
+    // belongs to this computer's hub, so it is sent only to a loopback hub.
+    const adminToken = isLoopbackHubUrl(url)
+      ? (String(process.env.TEHARNESS_WORKSPACE_ADMIN_TOKEN || '').trim()
+        || readWorkspaceAdminToken(resolveHarnessStateDir()) || '')
+      : '';
     const res = await fetch(`${base}/api/operator/login-code`, {
       method: 'POST',
       headers: { ...bearer(token), ...(adminToken ? { 'x-teharness-workspace-admin': adminToken } : {}) },
