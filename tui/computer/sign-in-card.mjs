@@ -216,11 +216,13 @@ async function interact(expectedOrigin, expectedAccount, action, value, ssoOrigi
     if (!scope) {
       let el = btn.parentElement || null;
       for (let depth = 0; depth < 6 && el && el !== document.body && el !== document.documentElement; depth += 1) {
-        if (typeof el.innerText === 'string' && emailsIn(el.innerText).size > 0) { scope = el; break; }
+        if (visible(el) && typeof el.innerText === 'string' && emailsIn(el.innerText).size > 0) { scope = el; break; }
         el = el.parentElement || null;
       }
     }
-    if (!scope || scope === document.body || scope === document.documentElement) return false;
+    // A hidden scope's innerText can still return text in some engines, so
+    // the selected scope itself must be rendered before it counts.
+    if (!scope || scope === document.body || scope === document.documentElement || !visible(scope)) return false;
     const scoped = emailsIn(scope.innerText);
     return scoped.size === 1 && scoped.has(expectedAccount.toLowerCase());
   };

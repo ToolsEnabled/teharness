@@ -20,7 +20,7 @@ const CODE = '4/0A_test-authorization-code';
 const cardSource = fs.readFileSync(new URL('../tui/computer/sign-in-card.mjs', import.meta.url), 'utf8');
 const interaction = cardSource.match(/(async function interact\([\s\S]*?\n\})\nlet holder/)[1];
 
-function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`, buttons = [{ innerText: 'Continue' }, { innerText: 'Cancel' }], scopeText = null, renderedElements = null, formScopeText = null } = {}) {
+function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`, buttons = [{ innerText: 'Continue' }, { innerText: 'Cancel' }], scopeText = null, renderedElements = null, formScopeText = null, formHidden = false } = {}) {
   const clicked = [];
   const rects = () => [{ width: 200, height: 80 }];
   const makeEl = (spec) => ({
@@ -48,8 +48,8 @@ function consentDom({ url = AUTH_URL, text = `Sign in as ${ACCOUNT} to continue`
     getClientRects: rects, getBoundingClientRect: () => ({ width: 200, height: 80 }) };
   if (els[0]) els[0].parentElement = scopeEl;
   if (formScopeText !== null && els[0]) {
-    const formEl = { textContent: formScopeText, innerText: formScopeText, parentElement: null, children: [], hidden: false,
-      getClientRects: rects, getBoundingClientRect: () => ({ width: 200, height: 80 }) };
+    const formEl = { textContent: formScopeText, innerText: formScopeText, parentElement: null, children: [], hidden: formHidden,
+      getClientRects: formHidden ? () => [] : rects, getBoundingClientRect: () => ({ width: 200, height: 80 }) };
     els[0].closest = (sel) => (sel === 'form' ? formEl : null);
   }
   const document = {
@@ -305,6 +305,13 @@ test('card: consent is bound to the enclosing form, not a nearby container', asy
   const refused = await wrong.run('https://accounts.google.com', ACCOUNT, 'consent');
   assert.equal(refused.state, 'unverified');
   assert.deepEqual(wrong.clicked, []);
+});
+
+test('card: consent is refused when the associated form is not rendered', async () => {
+  const dom = consentDom({ formScopeText: `Sign in as ${ACCOUNT} to continue`, formHidden: true });
+  const done = await dom.run('https://accounts.google.com', ACCOUNT, 'consent');
+  assert.equal(done.state, 'unverified');
+  assert.deepEqual(dom.clicked, []);
 });
 
 test('flow: observe-only checks never click consent', async (t) => {
