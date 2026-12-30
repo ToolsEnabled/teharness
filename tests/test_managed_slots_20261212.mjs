@@ -11,7 +11,7 @@ import { operatorMcp } from '../server/lib/operator-mcp.mjs';
 import { createMcpToolClient } from '../server/lib/mcp-tool-client.mjs';
 import { discoverInstanceTools } from '../server/lib/instance-tools.mjs';
 import { inspectSources } from '../scripts/lib/feature-lock-inventory.mjs';
-import { runTesoloTurn } from '../server/lib/tesolo-agent.mjs';
+import { runTesoloApiTurn } from '../server/lib/tesolo-api-turn.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
 import { readOperatorToken } from '../server/lib/operator-auth.mjs';
 import {
@@ -579,25 +579,55 @@ test('Personal GGUF keeps chat, never sends tools and rejects unsolicited tool c
   assert.equal(offline.ready, false);
 });
 
-test('A chat-only provider never initializes MCP or processes a tool call in a JSON reply', async () => {
-  let touched = 0;
-  const forbidden = () => { ++touched; throw Error('Disabled capability invoked'); };
-  const res = await runTesoloTurn({
-    baseUrl: 'http://127.0.0.1:1/v1', model: 'fake', toolsEnabled: false, allowSubagents: true,
-    onToolCall: forbidden, onToolResult: forbidden, spawnImpl: forbidden,
-    mcpClientImpl: { listServers: forbidden },
-    fetchImpl: async (_url, opts) => {
-      const body = JSON.parse(opts.body);
-      assert.ok(!body.tools && !body.tool_choice);
-      return Response.json({ choices: [{ message: { tool_calls: [
-        { id: 'dummy', type: 'function', function: { name: 'mcp_list_tools', arguments: '{}' } },
-      ] } }] });
-    },
+test('A chat-only provider never initializes MCP or processes a tool call in an SSE reply', async () => {
+  // Python-loop equivalent of the old Node-only guard: the loop only speaks
+  // SSE, and with toolsEnabled:false it loads no MCP servers (even when an
+  // mcpSpec is supplied), so an unsolicited tool call is answered with
+  // "Tools are off." instead of being executed, and the turn continues.
+  // The Node loop rejected it outright (ok:false, /No tools were run/);
+  // the Python loop records the attempted call and replies normally.
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-only-'));
+  const seen = [];
+  const server = http.createServer(async (req, res) => {
+    if (req.url !== '/v1/chat/completions') { res.writeHead(404); return res.end(); }
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    seen.push(body);
+    assert.ok(!body.tools && !body.tool_choice, 'chat-only request must carry no tools');
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (seen.length === 1) {
+      res.end('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [
+        { index: 0, id: 'dummy', type: 'function', function: { name: 'mcp_list_tools', arguments: '{}' } },
+      ] } }] }) + '\n\ndata: [DONE]\n\n');
+    } else {
+      res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: 'Chat works.' } }] }) + '\n\ndata: [DONE]\n\n');
+    }
   });
-  assert.equal(touched, 0);
-  assert.equal(res.ok, false);
-  assert.match(res.error, /No tools were run/);
-  assert.deepEqual(res.toolCalls, []);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const res = await runTesoloApiTurn({
+      protocol: 'openai', baseUrl: `http://127.0.0.1:${server.address().port}`,
+      apiKey: 'k', model: 'fake', prompt: 'Hi', cwd: ws, toolsEnabled: false,
+      runtimeRoot: path.resolve(import.meta.dirname, '..'),
+      mcpSpec: {
+        command: process.execPath,
+        args: [path.join(path.resolve(import.meta.dirname, '..'), 'server', 'lib', 'tesolo-mcp-server.mjs'), '--cwd', ws, '--mode', 'READ'],
+        env: {}, timeout: 60,
+      },
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.text, 'Chat works.');
+    assert.equal(seen.length, 2);
+    assert.equal(res.toolCalls.length, 1);
+    assert.equal(res.toolCalls[0].name, 'mcp_list_tools');
+    const toolMsg = seen[1].messages.find((m) => m.role === 'tool');
+    assert.equal(toolMsg.tool_call_id, 'dummy');
+    assert.equal(toolMsg.content, 'Tools are off. Answer without calling tools.');
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
 });
 
 test('ToolsEnabled CLI and full tool-capable lead use the selected rental only, respect per-lead limits and detach safely', async (t) => {
