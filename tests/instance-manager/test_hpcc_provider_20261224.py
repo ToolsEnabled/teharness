@@ -174,6 +174,35 @@ class TestHpccProviderCompliance(unittest.TestCase):
             self.assertIn("127.0.0.1:24100:127.0.0.1:8080", tun)
             self.assertNotIn("-R", tun)
 
+        serve_cfg = {
+            "account": "research",
+            "gpu_partition": "gpu_part",
+            "gres": "gpu:ada6000:1",
+            "cpus_per_gpu": 16,
+            "mem_gb": 140,
+            "remote_state_dir": "/scratch/alice/work/state",
+        }
+        slab_script = hpcc.build_sbatch_script(
+            serve_cfg, rental_id="tegpu-slab", job_name="tegpu-slab", model_key="muse",
+            mcfg={"engine": "teserve", "bin": "/scratch/alice/bin/serve", "model_id": "muse",
+                  "slab": "/scratch/alice/models/muse.tgl", "tokenizer": "/scratch/alice/models/tokenizer.json"},
+            nice=15000, hours=1, slots=4, ctx=1024,
+        )
+        self.assertIn("--slab", slab_script)
+        self.assertIn("--host 127.0.0.1", slab_script)
+        self.assertNotIn("0.0.0.0", slab_script)
+        ckpt_script = hpcc.build_sbatch_script(
+            serve_cfg, rental_id="tegpu-ckpt", job_name="tegpu-ckpt", model_key="qwen",
+            mcfg={"engine": "TEServe", "bin": "/scratch/alice/bin/serve", "model_id": "qwen",
+                  "checkpoint": "/scratch/alice/models/model.ckpt", "ple_file": "/scratch/alice/models/model.ple"},
+            nice=15000, hours=1, slots=4, ctx=1024,
+        )
+        self.assertIn("--checkpoint", ckpt_script)
+        self.assertIn("--ple-file", ckpt_script)
+        self.assertIn("--serve", ckpt_script)
+        self.assertIn("--host 127.0.0.1", ckpt_script)
+        self.assertNotIn("0.0.0.0", ckpt_script)
+
     def test_preflight_blocks_missing_artifacts_zero_gpus_and_higher_prio_pending(self):
         cfg = hpcc.load_config()
 
@@ -185,15 +214,49 @@ class TestHpccProviderCompliance(unittest.TestCase):
         with self.assertRaisesRegex(hpcc.HpccError, "Missing remote artifacts"):
             hpcc.preflight(cfg, runner=runner_missing)
 
-        def runner_full(_c, cmd, **_kw):
-            return subprocess.CompletedProcess(
-                cmd, 0,
-                _bundle(scontrol="NodeName=node01 CPUAlloc=64 CPUEfctv=64 RealMemory=512000 AllocMem=512000 State=ALLOCATED CfgTRES=cpu=64,gres/gpu=4 AllocTRES=cpu=64,gres/gpu=4"),
-                "",
-            )
+        full_node = (
+            "NodeName=node01 CPUAlloc=64 CPUEfctv=64 RealMemory=512000 AllocMem=512000 "
+            "State=ALLOCATED CfgTRES=cpu=64,gres/gpu=4 AllocTRES=cpu=64,gres/gpu=4"
+        )
+        done = "ARTIFACT_CHECK_DONE\n"
 
-        with self.assertRaisesRegex(hpcc.HpccError, "No HPCC GPU available"):
-            hpcc.preflight(cfg, runner=runner_full)
+        def runner_full(_c, cmd, **_kw):
+            if "ARTIFACT_CHECK_DONE" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, done, "")
+            return subprocess.CompletedProcess(cmd, 0, _bundle(scontrol=full_node), "")
+
+        queued = hpcc.preflight(cfg, runner=runner_full)
+        self.assertTrue(queued["ok"])
+        self.assertTrue(queued["queued_for_gpu"])
+        self.assertEqual(queued["available_gpus"], 0)
+
+        busy = "\n".join([
+            "7001|gpu_part|job-a|RUNNING|0:10|4:00:00|gres/gpu:ada6000:1|8|64G|node01|alice|1|15000",
+            "7002|gpu_part|job-b|RUNNING|0:10|4:00:00|gres/gpu:ada6000:1|8|64G|node01|alice|1|15000",
+        ])
+
+        def runner_quota(_c, cmd, **_kw):
+            return subprocess.CompletedProcess(cmd, 0, _bundle(scontrol=full_node, user_sq=busy), "")
+
+        with self.assertRaisesRegex(hpcc.HpccError, "No HPCC GPU quota free"):
+            hpcc.preflight(cfg, runner=runner_quota)
+
+        attempts = {"n": 0}
+
+        def runner_blip(_c, cmd, **_kw):
+            if "TEGPU_SEC:SINFO" in cmd:
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    return subprocess.CompletedProcess(cmd, 1, "", "temporary slurm blip")
+                return subprocess.CompletedProcess(cmd, 0, _bundle(scontrol=full_node), "")
+            if "ARTIFACT_CHECK_DONE" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, done, "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        retried = hpcc.preflight_keeping_on(cfg, runner=runner_blip, attempts=3, pause_s=0)
+        self.assertTrue(retried["queued_for_gpu"])
+        self.assertGreaterEqual(attempts["n"], 2)
+
 
         def runner_pending_p1(_c, cmd, **_kw):
             p1_line = "99001|gpu_part|p1-job|PENDING|0:00|4:00:00|gres/gpu:ada6000:1|8|64G|(AssocGrpGRES)|alice|120000000|100"
