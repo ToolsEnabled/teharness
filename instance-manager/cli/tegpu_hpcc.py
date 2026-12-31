@@ -330,7 +330,11 @@ def parse_scontrol_nodes(raw: str) -> dict[str, Any]:
         free_cpus = max(0, (int(cpu_ef.group(1)) - int(cpu_al.group(1))) if (cpu_ef and cpu_al) else 0)
         free_mem_gb = max(0.0, ((int(real_m.group(1)) - int(alloc_m.group(1))) / 1024.0) if (real_m and alloc_m) else 0.0)
         state_s = state_m.group(1) if state_m else "UNKNOWN"
-        if any(bad in state_s.upper() for bad in ("DOWN", "DRAIN", "FAIL", "MAINT")):
+        idle_gpus = free_gpus
+        # DOWN, FAIL and MAINT cannot take a new job. DRAIN cannot either, but the
+        # idle count stays visible: a stuck drain still has GPUs that are not allocated.
+        unschedulable = any(bad in state_s.upper() for bad in ("DOWN", "DRAIN", "FAIL", "MAINT"))
+        if unschedulable:
             free_gpus = 0
         total_cfg_gpus += cfg_gpus
         total_alloc_gpus += alloc_gpus
@@ -342,6 +346,8 @@ def parse_scontrol_nodes(raw: str) -> dict[str, Any]:
             "cfg_gpus": cfg_gpus,
             "alloc_gpus": alloc_gpus,
             "free_gpus": free_gpus,
+            "idle_gpus": idle_gpus,
+            "schedulable": not unschedulable,
             "free_cpus": free_cpus,
             "free_mem_gb": round(free_mem_gb, 2),
         })
@@ -417,6 +423,11 @@ def parse_probe_bundle(cfg: dict[str, Any], stdout: str) -> dict[str, Any]:
     user_quota_free_gpus = max(0, quota_gpus - busy_user_gpus)
     physical_free_gpus = int(nodes_info["physical_free_gpus"])
     available_gpus = min(user_quota_free_gpus, physical_free_gpus)
+    node_rows = nodes_info["nodes"]
+    node_draining = any("DRAIN" in str(n.get("state") or "").upper() for n in node_rows)
+    idle_while_unschedulable = sum(
+        int(n.get("idle_gpus") or 0) for n in node_rows if not n.get("schedulable", True)
+    )
 
     return {
         "ok": True,
@@ -431,6 +442,8 @@ def parse_probe_bundle(cfg: dict[str, Any], stdout: str) -> dict[str, Any]:
         "physical_total_gpus": nodes_info["physical_total_gpus"],
         "physical_free_gpus": physical_free_gpus,
         "available_gpus": available_gpus,
+        "node_draining": node_draining,
+        "idle_gpus_while_unschedulable": idle_while_unschedulable,
         "nodes": nodes_info["nodes"],
         "user_jobs": user_jobs,
         "partition_jobs": part_jobs,
@@ -897,6 +910,34 @@ def _needs_gpu_queue(probe: dict[str, Any]) -> bool:
     return False
 
 
+# SLURM answers at once when a node is draining, even if most of its GPUs are idle.
+# Launch must not turn that into an error. It keeps submitting until one is accepted.
+SUBMIT_RETRY_PAUSE_S = 20.0
+
+
+def _allocation_refused(text: str) -> bool:
+    low = (text or "").lower()
+    return "not available" in low or "requested node configuration" in low or "drained" in low
+
+
+def _wait_message(probe: dict[str, Any]) -> str:
+    idle = int(probe.get("idle_gpus_while_unschedulable") or 0)
+    if probe.get("node_draining"):
+        if idle == 1:
+            return "Waiting for a GPU. 1 GPU is idle while the node drains. This keeps trying."
+        if idle > 1:
+            return f"Waiting for a GPU. {idle} GPUs are idle while the node drains. This keeps trying."
+        return "Waiting for a GPU. The node is draining, so this keeps trying until one can start."
+    return "Waiting for a GPU. This keeps trying until one can start."
+
+
+def _public_record(rec: dict[str, Any]) -> dict[str, Any]:
+    """Launch replies stay small. The script stays in the private state file."""
+    out = {key: value for key, value in rec.items() if key != "sbatch_script"}
+    out["ok"] = True
+    return out
+
+
 def _supervisor_env() -> dict[str, str]:
     """Env for the detached supervisor. A missing session bus must not cancel the job."""
     env = os.environ.copy()
@@ -1005,6 +1046,8 @@ def preflight(
         "ram_kv_cache_mib": int(vram_eval["memory"].get("ram_kv_cache_mib", 0)),
         "available_gpus": probe.get("available_gpus"),
         "queued_for_gpu": _needs_gpu_queue(probe),
+        "node_draining": bool(probe.get("node_draining")),
+        "idle_gpus_while_unschedulable": int(probe.get("idle_gpus_while_unschedulable") or 0),
         "missing_artifacts": missing_artifacts,
         "model_cfg": mcfg,
     }
@@ -1146,7 +1189,6 @@ def _supervise(rid: str) -> int:
     rec_path = state_dir() / f"{rid}.json"
     stop_flag = state_dir() / f"{rid}.stop"
     rec = _read_private_json(rec_path)
-    jid = str(rec["slurm_job_id"])
     ready_remote = f"{cfg['remote_state_dir'].rstrip('/')}/{rid}.ready.json"
 
     stop_requested = False
@@ -1157,6 +1199,18 @@ def _supervise(rid: str) -> int:
 
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
+
+    jid = str(rec.get("slurm_job_id") or "")
+    if not SLURM_JOB_ID_RE.fullmatch(jid):
+        # The first sbatch can be refused while a node drains. Keep submitting
+        # here, outside the launch request, until SLURM accepts a job.
+        accepted = _submit_until_accepted(
+            cfg, rec, rec_path, stop_flag, stop_check=lambda: stop_requested,
+        )
+        if not accepted:
+            return 0
+        jid = accepted
+        rec = _read_private_json(rec_path)
 
     rec["supervisor_pid"] = os.getpid()
     rec["state"] = "waiting_slurm"
@@ -1289,6 +1343,110 @@ def _supervise(rid: str) -> int:
             pass
 
 
+def _submit_until_accepted(
+    cfg: dict[str, Any],
+    rec: dict[str, Any],
+    rec_path: Path,
+    stop_flag: Path,
+    *,
+    pause_s: float = SUBMIT_RETRY_PAUSE_S,
+    runner=None,
+    sleep_fn=None,
+    stop_check=None,
+) -> str | None:
+    """Re-run sbatch until SLURM accepts the job, the wait ends, or the launch is stopped."""
+    run_fn = runner or _ssh_run
+    sleeper = sleep_fn or time.sleep
+    script = str(rec.get("sbatch_script") or "")
+    deadline = float(rec.get("queue_deadline") or 0)
+
+    def _stopped(reason: str, message: str) -> None:
+        rec["state"] = "stopped"
+        rec["stop_reason"] = reason
+        rec["message"] = message
+        rec["stopped_utc"] = _utc_now()
+        rec.pop("sbatch_script", None)
+        _atomic_write_json(rec_path, rec)
+
+    if not script:
+        _stopped("sbatch_failed", "Stopped waiting for a GPU. The launch script was missing.")
+        return None
+    while True:
+        if stop_flag.exists() or (stop_check is not None and stop_check()):
+            _stopped("stopped", "Stopped waiting for a GPU.")
+            return None
+        if time.time() >= deadline:
+            _stopped("queue_deadline", "Stopped waiting for a GPU.")
+            return None
+        sub = run_fn(cfg, "sbatch --parsable", timeout=30, stdin_text=script)
+        text = f"{sub.stderr or ''}\n{sub.stdout or ''}"
+        if sub.returncode == 0:
+            jid = (sub.stdout or "").strip().split(";")[0].strip()
+            if not SLURM_JOB_ID_RE.fullmatch(jid):
+                _stopped("sbatch_failed", f"sbatch failed: unexpected output {jid[:120]}")
+                return None
+            rec["slurm_job_id"] = jid
+            rec["state"] = "submitted"
+            rec.pop("sbatch_script", None)
+            rec.pop("last_submit_error", None)
+            _atomic_write_json(rec_path, rec)
+            return jid
+        if not _allocation_refused(text):
+            _stopped("sbatch_failed", f"sbatch failed: {text.strip()[:300]}")
+            return None
+        rec["state"] = "retrying_submit"
+        rec["queued_for_gpu"] = True
+        rec["last_submit_error"] = text.strip()[:300]
+        rec["message"] = _wait_message(rec)
+        _atomic_write_json(rec_path, rec)
+        remaining = min(max(0.0, pause_s), max(0.0, deadline - time.time()))
+        slept = 0.0
+        while slept < remaining:
+            if stop_flag.exists() or (stop_check is not None and stop_check()):
+                break
+            step = min(1.0, remaining - slept)
+            sleeper(step)
+            slept += step
+
+
+def _detach_supervisor(rid: str, job_name: str) -> str:
+    """Start the waiter outside this request. A missing session bus still detaches it."""
+    log_path = state_dir() / f"{rid}.log"
+    sup_cmd = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--supervise", rid]
+    sup_env = _supervisor_env()
+    run_bg = subprocess.run(
+        [
+            "systemd-run", "--user", "--quiet", "--collect", f"--unit={job_name}",
+            "--property=Nice=10",
+            f"--property=StandardOutput=append:{log_path}",
+            f"--property=StandardError=append:{log_path}",
+            *sup_cmd,
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=sup_env,
+    )
+    if run_bg.returncode == 0:
+        return "systemd"
+    try:
+        log_fh = open(log_path, "a", encoding="utf-8")
+        try:
+            subprocess.Popen(
+                sup_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env=sup_env,
+            )
+        finally:
+            log_fh.close()
+    except OSError as exc:
+        raise HpccError(f"Supervisor failed to start: {exc}") from None
+    return "detached"
+
+
 def start_instance(
     cfg: dict[str, Any],
     *,
@@ -1356,13 +1514,18 @@ def start_instance(
 
     run_fn = runner or _ssh_run
     sub = run_fn(cfg, "sbatch --parsable", timeout=30, stdin_text=script)
-    if sub.returncode != 0:
+    submit_text = f"{sub.stderr or ''}\n{sub.stdout or ''}"
+    refused = sub.returncode != 0 and _allocation_refused(submit_text)
+    if sub.returncode != 0 and not refused:
         raise HpccError(f"sbatch failed: {(sub.stderr or sub.stdout)[:300]}")
-    slurm_job_id = sub.stdout.strip().split(";")[0].strip()
-    if not SLURM_JOB_ID_RE.fullmatch(slurm_job_id):
-        raise HpccError(f"Unexpected sbatch output: {sub.stdout.strip()[:120]}")
+    slurm_job_id = ""
+    if sub.returncode == 0:
+        slurm_job_id = sub.stdout.strip().split(";")[0].strip()
+        if not SLURM_JOB_ID_RE.fullmatch(slurm_job_id):
+            raise HpccError(f"Unexpected sbatch output: {sub.stdout.strip()[:120]}")
 
     now = time.time()
+    queued = bool(pf.get("queued_for_gpu")) or refused
     rec = {
         "id": rid,
         "provider": "hpcc",
@@ -1381,58 +1544,39 @@ def start_instance(
         "started": now,
         "expires": now + pf["hours"] * 3600.0,
         "queue_deadline": now + max(pf["hours"] * 3600.0, MIN_QUEUE_WAIT_S),
-        "queued_for_gpu": bool(pf.get("queued_for_gpu")),
-        "state": "submitted",
+        "queued_for_gpu": queued,
+        "node_draining": bool(pf.get("node_draining")),
+        "idle_gpus_while_unschedulable": int(pf.get("idle_gpus_while_unschedulable") or 0),
+        "state": "retrying_submit" if refused else "submitted",
         "created_utc": _utc_now(),
     }
-    if rec["queued_for_gpu"]:
+    if refused:
+        rec["sbatch_script"] = script
+        rec["last_submit_error"] = submit_text.strip()[:300]
+        rec["message"] = _wait_message(pf)
+    elif queued:
         rec["message"] = "Queued until a GPU frees. This launch stays up and starts when one is free."
-    _atomic_write_json(state_dir() / f"{rid}.json", rec)
+    rec_path = state_dir() / f"{rid}.json"
+    _atomic_write_json(rec_path, rec)
 
     if foreground:
         _supervise(rid)
-        return _read_private_json(state_dir() / f"{rid}.json")
+        return _public_record(_read_private_json(rec_path))
 
-    log_path = state_dir() / f"{rid}.log"
-    sup_cmd = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--supervise", rid]
-    sup_env = _supervisor_env()
-    run_bg = subprocess.run(
-        [
-            "systemd-run", "--user", "--quiet", "--collect", f"--unit={job_name}",
-            "--property=Nice=10",
-            f"--property=StandardOutput=append:{log_path}",
-            f"--property=StandardError=append:{log_path}",
-            *sup_cmd,
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        env=sup_env,
-    )
-    if run_bg.returncode != 0:
-        # The hub session bus is intentionally absent. Keep the queued job and
-        # supervise it in its own session instead of cancelling the press.
-        try:
-            log_fh = open(log_path, "a", encoding="utf-8")
-            try:
-                subprocess.Popen(
-                    sup_cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                    env=sup_env,
-                )
-            finally:
-                log_fh.close()
-        except OSError as exc:
+    try:
+        supervisor = _detach_supervisor(rid, job_name)
+    except HpccError as exc:
+        if slurm_job_id:
             cancel_and_confirm_slurm_job(cfg, slurm_job_id, runner=runner)
             raise HpccError(
                 f"Supervisor failed to start; SLURM job {slurm_job_id} cancelled: {exc}"
             ) from None
-        rec["supervisor"] = "detached"
-        _atomic_write_json(state_dir() / f"{rid}.json", rec)
-    return rec
+        raise
+    # The waiter may already have replaced this record with an accepted job id.
+    latest = _read_private_json(rec_path)
+    latest["supervisor"] = supervisor
+    _atomic_write_json(rec_path, latest)
+    return _public_record(latest)
 
 
 def sweep(*, cfg: dict[str, Any] | None = None, now: float | None = None, runner=None) -> list[dict[str, Any]]:
@@ -1466,7 +1610,7 @@ def sweep(*, cfg: dict[str, Any] | None = None, now: float | None = None, runner
             continue
         # A job still waiting for a GPU is held through queue_deadline. The rental
         # clock (expires) starts only after the model is ready.
-        if rec.get("state") in ("submitted", "waiting_slurm", "queued"):
+        if rec.get("state") in ("submitted", "waiting_slurm", "queued", "retrying_submit"):
             lease_end = float(rec.get("queue_deadline") or rec.get("expires") or 0)
         else:
             lease_end = float(rec.get("expires") or 0)
@@ -1476,6 +1620,18 @@ def sweep(*, cfg: dict[str, Any] | None = None, now: float | None = None, runner
                 actions.append({"action": "hpcc_cancelled", "id": j["job_id"], "label": rec["id"], "why": "ttl_expired"})
             except Exception as exc:
                 actions.append({"action": "hpcc_cancel_failed", "id": j["job_id"], "label": rec["id"], "error": str(exc)[:200]})
+
+    # A launch still retrying sbatch has no SLURM job yet. Stop it only at the deadline.
+    for rec in recs:
+        if rec.get("state") != "retrying_submit" or rec.get("slurm_job_id"):
+            continue
+        lease_end = float(rec.get("queue_deadline") or 0)
+        if now_t > lease_end:
+            try:
+                stop_instance(rec["id"], cfg=c, runner=runner, stop_reason="queue_deadline")
+                actions.append({"action": "hpcc_cancelled", "id": rec["id"], "label": rec["id"], "why": "queue_deadline"})
+            except Exception as exc:
+                actions.append({"action": "hpcc_cancel_failed", "id": rec["id"], "label": rec["id"], "error": str(exc)[:200]})
 
     # 2. Enforce priority yield on AssocGrpGRES / higher-priority pending jobs
     yld = evaluate_yield(c, probe, owned_job_ids=set(by_jid))
