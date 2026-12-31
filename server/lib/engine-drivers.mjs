@@ -2518,6 +2518,7 @@ export function createCliDriver(provider, opts = {}) {
               env: spec.env || opts.env || process.env,
               maxSteps: turnOpts.maxSteps || opts.maxSteps,
               timeoutMs: opts.turnTimeoutMs || 900_000,
+              transientRetryDelaysMs: Array.isArray(opts.transientRetryDelaysMs) && opts.transientRetryDelaysMs.length ? opts.transientRetryDelaysMs : null,
               signal: activeAbort.signal,
               promptAuth: Boolean(turnOpts.promptAuth ?? opts.promptAuth ?? true),
               onDelta: (chunk) => emit({ type: 'assistant_text_delta', text: chunk }),

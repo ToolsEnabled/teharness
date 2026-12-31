@@ -22642,6 +22642,7 @@ function createOwnedServer(options, stateDir, owner) {
               apiKey: cp.apiKey,
               signal: abortCtrl.signal,
               timeoutMs: timerSafeMs(turnMs),
+              transientRetryDelaysMs: Array.isArray(options.transientRetryDelaysMs) && options.transientRetryDelaysMs.length ? options.transientRetryDelaysMs : null,
               onSpawn: (child) => {
                 spawnedChild = child;
                 trackCli(turn.id)(child);
@@ -23041,6 +23042,7 @@ function createOwnedServer(options, stateDir, owner) {
               env: apiEnv,
               signal: overrides?.signal ? AbortSignal.any([abortCtrl.signal, overrides.signal]) : abortCtrl.signal,
               timeoutMs: timerSafeMs(turnMs),
+              transientRetryDelaysMs: Array.isArray(options.transientRetryDelaysMs) && options.transientRetryDelaysMs.length ? options.transientRetryDelaysMs : null,
               ...(isLocalCp ? { stepTimeoutMs: LOCAL_STEP_TIMEOUT_MS, stepActivityExtends: true, stepMaxMs: LOCAL_STEP_MAX_MS } : {}),
               ...(resumeFrom ? {
                 resumeConversation: resumeFrom,

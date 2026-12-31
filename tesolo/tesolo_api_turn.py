@@ -395,7 +395,8 @@ class ApiTurnConfig:
                  extra_headers: dict | None = None, priority: str | None = None,
                  prompt_auth: bool = False, step_timeout_ms: int | None = None,
                  step_activity_extends: bool = False, step_max_ms: int | None = None,
-                 timeout_ms: int | None = None, drain_steers=None, tool_hook=None):
+                 timeout_ms: int | None = None, drain_steers=None, tool_hook=None,
+                 transient_retry_delays_ms: tuple[int, ...] | None = None):
         if provider not in ("openai", "anthropic"):
             raise ValueError("provider must be 'openai' or 'anthropic'.")
         self.provider = provider
@@ -419,6 +420,7 @@ class ApiTurnConfig:
         self.step_activity_extends = bool(step_activity_extends)
         self.step_max_ms = int(step_max_ms) if step_max_ms else None
         self.timeout_ms = int(timeout_ms) if timeout_ms else None
+        self.transient_retry_delays_ms = tuple(int(d) for d in transient_retry_delays_ms) if transient_retry_delays_ms else None
         self._prompt_auth_session: PromptAuthSession | None = None
         self._prompt_auth_state: str | None = None  # 'registered' | 'unsupported'
         self.verified_texts: set[str] = set()
@@ -490,16 +492,21 @@ def _call_provider_step(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
     if auth_hdr:
         headers["X-TE-Prompt-Auth"] = auth_hdr
     _emit(cfg, "request", {"url": url, "headers": headers, "body": payload})
-    for attempt in range(MAX_TRANSIENT_RETRIES + 1):
+    delays = cfg.transient_retry_delays_ms
+    max_retries = len(delays) if delays else MAX_TRANSIENT_RETRIES
+    for attempt in range(max_retries + 1):
         try:
             response = _post_sse(url, payload, headers, timeout=_step_timeout_seconds(cfg))
             return reader(response, emit=(lambda kind, value: _emit(cfg, kind, value)))
         except ApiTurnError as err:
             if isinstance(err, StepTimeoutError):
                 raise
-            if attempt < MAX_TRANSIENT_RETRIES and ("HTTP 429" in str(err) or "HTTP 503" in str(err)):
+            if attempt < max_retries and any(
+                f"HTTP {code}:" in str(err) for code in (408, 429, 502, 503, 504)
+            ):
+                _emit(cfg, "status", str(err).split(": ", 1)[0] + " transient upstream error; retrying.")
                 _emit(cfg, "reconnect", None)
-                time.sleep(0.5 * (2 ** attempt))
+                time.sleep((delays[attempt] / 1000.0) if delays else 0.5 * (2 ** attempt))
                 continue
             raise
     raise ApiTurnError("Provider step failed after retries.")
@@ -641,7 +648,7 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
                 signature_history.append(sig)
                 conversation.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"],
                                      "content": str(output)})
-                _emit(cfg, "tool", {"name": c["name"], "length": len(str(output))})
+                _emit(cfg, "tool", {"name": c["name"], "id": c["id"], "length": len(str(output))})
                 _emit(cfg, "tool_result", {"name": c["name"], "id": c["id"], "output": str(output)[:4000]})
             drain("step")
         else:

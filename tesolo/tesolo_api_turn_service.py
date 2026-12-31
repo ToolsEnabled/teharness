@@ -194,6 +194,7 @@ def run_turn(params: dict, emit, rpc: _Rpc | None = None) -> dict:
         step_activity_extends=bool(params.get("step_activity_extends")),
         step_max_ms=params.get("step_max_ms") or None,
         timeout_ms=params.get("timeout_ms") or None,
+        transient_retry_delays_ms=tuple(params.get("transient_retry_delays_ms") or []) or None,
         drain_steers=drain_steers if rpc is not None else None,
         tool_hook=tool_hook if rpc is not None else None,
     )

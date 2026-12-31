@@ -256,6 +256,7 @@ export async function runTesoloApiTurn(opts = {}) {
     step_activity_extends: Boolean(opts.stepActivityExtends),
     step_max_ms: opts.stepMaxMs || null,
     timeout_ms: opts.timeoutMs || null,
+    transient_retry_delays_ms: Array.isArray(opts.transientRetryDelaysMs) && opts.transientRetryDelaysMs.length ? opts.transientRetryDelaysMs : null,
   };
   writeLine({ id: 1, method: 'run_turn', params });
   return promise;

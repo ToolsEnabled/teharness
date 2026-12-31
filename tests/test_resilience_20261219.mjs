@@ -9,11 +9,8 @@ import test from 'node:test';
 delete process.env.TEHARNESS_MCP_CONFIG;
 
 const ROOT = path.resolve(process.env.TEH_ROOT || path.join(import.meta.dirname, '..'));
-const {
-  runTesoloTurn,
-  isRetryableHttpStatus,
-  parseRetryAfterMs,
-} = await import(path.join(ROOT, 'server/lib/tesolo-agent.mjs'));
+const { runTesoloApiTurn } = await import(path.join(ROOT, 'server/lib/tesolo-api-turn.mjs'));
+const { isRetryableHttpStatus, parseRetryAfterMs } = await import(path.join(ROOT, 'server/lib/tesolo-loop-helpers.mjs'));
 const { createHarnessServer } = await import(path.join(ROOT, 'server/teharness-server.mjs'));
 const { healthyResources } = await import(path.join(ROOT, 'tests/fixture-resources.mjs'));
 
@@ -49,62 +46,57 @@ test('helper predicates classify transient HTTP statuses and Retry-After headers
   assert.equal(parseRetryAfterMs(new Headers({})), null);
 });
 
-test('runTesoloTurn retries transient 502/503 mid-turn after tool execution without losing conversation state', async (t) => {
+test('runTesoloApiTurn retries transient 502/503 mid-turn after tool execution without losing conversation state', async (t) => {
   const dir = tempDir(t);
   fs.writeFileSync(path.join(dir, 'hello.txt'), 'world-42\n');
   let call = 0;
   const statuses = [];
   const seenMsgCounts = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      call += 1;
+      const reqJson = JSON.parse(body);
+      seenMsgCounts.push(reqJson.messages.length);
+      if (call === 1) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(sseBody([
+          { choices: [{ delta: { tool_calls: [{ index: 0, id: 'tc_1', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'hello.txt' }) } }] }, finish_reason: null }] },
+          { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+        ]));
+        return;
+      }
+      if (call === 2) {
+        res.writeHead(502, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'upstream temporarily saturated' }));
+        return;
+      }
+      if (call === 3) {
+        res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '0' });
+        res.end(JSON.stringify({ error: 'scheduler busy' }));
+        return;
+      }
+      const toolMsg = reqJson.messages.find((m) => m.role === 'tool');
+      assert.ok(toolMsg && String(toolMsg.content).includes('world-42'), 'Tool result must survive transient HTTP retries');
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(sseBody([
+        { choices: [{ delta: { content: 'Verified world-42 after retry.' }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { server.close(r); server.closeAllConnections(); server.unref(); }));
 
-  const fetchImpl = async (_url, init) => {
-    call += 1;
-    const req = JSON.parse(init.body);
-    seenMsgCounts.push(req.messages.length);
-    if (call === 1) {
-      return makeResponse(200, sseBody([
-        {
-          choices: [{
-            delta: {
-              tool_calls: [{
-                index: 0,
-                id: 'tc_1',
-                type: 'function',
-                function: { name: 'read_file', arguments: JSON.stringify({ path: 'hello.txt' }) },
-              }],
-            },
-            finish_reason: null,
-          }],
-        },
-        { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
-      ]), { 'content-type': 'text/event-stream' });
-    }
-    if (call === 2) {
-      return makeResponse(502, JSON.stringify({ error: 'upstream temporarily saturated' }), { 'content-type': 'application/json' });
-    }
-    if (call === 3) {
-      return makeResponse(503, JSON.stringify({ error: 'scheduler busy' }), {
-        'content-type': 'application/json',
-        'retry-after': '0',
-      });
-    }
-    // Step 2 retry succeeds and sees the tool result from step 1 intact.
-    const toolMsg = req.messages.find((m) => m.role === 'tool');
-    assert.ok(toolMsg && String(toolMsg.content).includes('world-42'), 'Tool result must survive transient HTTP retries');
-    return makeResponse(200, sseBody([
-      { choices: [{ delta: { content: 'Verified world-42 after retry.' }, finish_reason: null }] },
-      { choices: [{ delta: {}, finish_reason: 'stop' }] },
-    ]), { 'content-type': 'text/event-stream' });
-  };
-
-  const res = await runTesoloTurn({
+  const res = await runTesoloApiTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18999/v1',
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
     model: 'fixture-model',
     prompt: 'Read hello.txt',
     cwd: dir,
     toolsEnabled: true,
-    fetchImpl,
-    transientRetryDelaysMs: [10, 10, 10, 10],
+    mcpSpec: { command: process.execPath, args: [path.join(ROOT, 'server', 'lib', 'tesolo-mcp-server.mjs'), '--cwd', dir, '--mode', 'ACT'], env: {}, timeout: 60 },
     onStatus: (s) => statuses.push(s),
   });
 
@@ -114,31 +106,31 @@ test('runTesoloTurn retries transient 502/503 mid-turn after tool execution with
   assert.equal(statuses.length, 2);
   assert.match(statuses[0], /HTTP 502/);
   assert.match(statuses[1], /HTTP 503/);
-  // Calls 2, 3, 4 are the same post-tool step with identical conversation length.
   assert.equal(seenMsgCounts[1], seenMsgCounts[2]);
   assert.equal(seenMsgCounts[2], seenMsgCounts[3]);
 });
 
-test('runTesoloTurn cancels transient retry sleep immediately on signal abort', async (t) => {
+test('runTesoloApiTurn cancels transient retry sleep immediately on signal abort', async (t) => {
   const dir = tempDir(t);
   const ctrl = new AbortController();
   let calls = 0;
-  const fetchImpl = async () => {
+  const server = http.createServer((_req, res) => {
     calls += 1;
     setTimeout(() => ctrl.abort(), 30);
-    return makeResponse(503, JSON.stringify({ error: 'busy' }), { 'content-type': 'application/json' });
-  };
+    res.writeHead(503, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'busy' }));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { server.close(r); server.closeAllConnections(); server.unref(); }));
   const t0 = Date.now();
-  const res = await runTesoloTurn({
+  const res = await runTesoloApiTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:18999/v1',
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
     model: 'fixture-model',
     prompt: 'Hello',
     cwd: dir,
     toolsEnabled: false,
     signal: ctrl.signal,
-    fetchImpl,
-    transientRetryDelaysMs: [10_000],
   });
   const elapsed = Date.now() - t0;
   assert.equal(res.ok, false);
