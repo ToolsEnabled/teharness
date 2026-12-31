@@ -178,7 +178,7 @@ import {
   normalizeTeOrchModelPolicy,
   validateTeOrchModelPolicy,
 } from './lib/te-orch/index.mjs';
-import { createTeOrchExternalAdapter, isGpuLocalTeOrchLead } from './lib/te-orch/external-adapter.mjs';
+import { createTeOrchExternalAdapter } from './lib/te-orch/external-adapter.mjs';
 import { attachLocalFolder, scopedWorkspace, workspaceFolderAllowed, folderName, membership, migrateWorkspaces, newWorkspaceId } from './lib/workspaces.mjs';
 import { allowsDeviceInventory, getConnectedComputers, measureLocalCpuBusyPercent, probeConnectedComputerResources, sanitizeSeatKey } from './lib/connected-computers.mjs';
 import { createConnectHub } from './lib/connect-hub.mjs';
@@ -19737,7 +19737,6 @@ function createOwnedServer(options, stateDir, owner) {
     const fxSignal = isMicroVmLead
       ? Object.freeze({ ...baseFxSignal, fleetEnabled: false, isContractFirstTier: false })
       : baseFxSignal;
-    const isGpuLocalPool = Boolean(teOrchPool) && isGpuLocalTeOrchLead(lead);
     const disableSubagents = leadParallelism === 'off';
     const knowledgeScope = resolveLeadKnowledgeScope(lead);
     const isolatedKnowledge = Boolean(knowledgeScope?.isolated);
@@ -19784,8 +19783,6 @@ function createOwnedServer(options, stateDir, owner) {
       }
       if (isMicroVmLead) {
         mcpEnv.TEHARNESS_EXCLUDED_MCPS = mergeExcludedMcps(process.env.TEHARNESS_EXCLUDED_MCPS, ['fleet', 'workstations']);
-      } else if (isGpuLocalPool) {
-        mcpEnv.TEHARNESS_EXCLUDED_MCPS = mergeExcludedMcps(process.env.TEHARNESS_EXCLUDED_MCPS, ['fleet']);
       }
       leadPortalFence = buildWorkspacePortalFence({
         wsObj,
@@ -19844,7 +19841,7 @@ function createOwnedServer(options, stateDir, owner) {
             offloadHubUrl: !isTwinLead && !isMicroVmLead && !privateWebsite ? workerHubUrl : null,
             offloadToken: !isTwinLead && !isMicroVmLead && !privateWebsite && workerHubUrl ? operatorGate.offloadTokenFor(lead.id) : null,
             activationPreset,
-            fleetEnabled: (isMicroVmLead || isGpuLocalPool) ? false : Boolean((fxSignal.fleetEnabled && isContractFirstTier) || teOrchPool),
+            fleetEnabled: isMicroVmLead ? false : Boolean((fxSignal.fleetEnabled && isContractFirstTier) || teOrchPool),
             microVmPortalSocket: vmSock,
             microVmContained: isMicroVmLead,
             computerCardCapability: leadComputerCardCap,
@@ -19998,7 +19995,7 @@ function createOwnedServer(options, stateDir, owner) {
       widthMode: fxSignal.widthMode,
       computerCount,
       hooksActive: Boolean(hooks),
-      fleetMcpEnabled: Boolean(!isMicroVmLead && !isGpuLocalPool && fleetHubBridge.enabled && isContractFirstTier),
+      fleetMcpEnabled: Boolean(!isMicroVmLead && fleetHubBridge.enabled && isContractFirstTier),
       activationPreset,
       teciApiEnabled: fxSignal.teciApiEnabled,
       teciNodes: fxSignal.teciNodes,
@@ -20022,7 +20019,7 @@ function createOwnedServer(options, stateDir, owner) {
         TEHARNESS_ACTIVATION_PRESET: String(activationPreset || 'auto'),
         ...(fleetContextFile ? { TEHARNESS_FLEET_CONTEXT_FILE: fleetContextFile } : {}),
       },
-      promptSuffix: (!isMicroVmLead && !isGpuLocalPool && fleetHubBridge.enabled && isContractFirstTier
+      promptSuffix: (!isMicroVmLead && fleetHubBridge.enabled && isContractFirstTier
         ? `\n\n${workflowText}`
         : ('\n\nTo delegate distinct Work tasks, run '
           + `${workerStartHint}. `
@@ -22610,9 +22607,9 @@ function createOwnedServer(options, stateDir, owner) {
                     { provider: 'local', model: effectiveModelId, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
                   ]),
                   executePoolLead: async ({ poolLead, prompt: leadPrompt, historyMessages: leadHistory, sessionKey, signal: leadSignal }) => {
-                    const isGpuLocalPool = isGpuLocalTeOrchLead(lead);
-                    // Preserve host Knowledge/TEVault MCP servers; for local GPU TE Orch pools, exclude only Fleet MCP.
-                    if (apiMcpConfigFile && !isGpuLocalPool) {
+                    // GPU-local TE Orch pools get the same Fleet MCP access as frontier pools
+                    // (contract-first tiers only); Knowledge/TEVault stay mounted for every pool.
+                    if (apiMcpConfigFile) {
                       try { fleetHubBridge?.refreshCatalogFleetEntry?.(apiMcpConfigFile); } catch { /* best-effort fleet catalog refresh */ }
                     }
                     const r = await runCustomApiTurn(null, {
@@ -22625,7 +22622,7 @@ function createOwnedServer(options, stateDir, owner) {
                       sessionKey,
                       signal: leadSignal || null,
                       mcpConfigFile: apiMcpConfigFile,
-                      excludeMcpServers: isGpuLocalPool ? ['fleet'] : null,
+                      excludeMcpServers: null,
                       onDelta: () => {},
                       onThinking: () => {},
                     });

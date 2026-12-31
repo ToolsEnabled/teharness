@@ -256,7 +256,7 @@ export function createTeOrchExternalAdapter({
       fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
       const gpuPlaybook = [
         '# Product (TE Orch Multi-Slot GPU Execution)',
-        'You own end-to-end delivery in this workspace using direct workspace tools (`read_file`, `write_file`, `edit_file`, `run_command`) AND parallel GPU workers via `spawn_subagent`. Do NOT look for or call external Fleet MCP contract tools.',
+        'You own end-to-end delivery in this workspace using direct workspace tools (`read_file`, `write_file`, `edit_file`, `run_command`), parallel GPU workers via `spawn_subagent`, AND Fleet contract tools when this pool is contract-first (Efficient-Fast `extra` / Max-Ship `max`). GPU-local leads get the same Fleet access as frontier leads — submit Fleet contracts for multi-step work and use `spawn_subagent` waves for parallel GPU execution.',
         'Follow a disciplined, time-aware 4-step execution loop on every substantive job:',
         `1. Phase 1 — Shared Baseline ONCE (1-2 steps): Batch your initial inspection (\`list_dir\` + ONE direct foreground Python/shell baseline command) to measure all target metrics/thresholds/facts immediately. Save a concise verified facts summary to \`${scratchDir}/baseline_facts.txt\` (or embed the exact numbers in every subagent prompt) so parallel workers do NOT repeat baseline inspection.`,
         '   - Execution rule: NEVER run background `&` processes with `sleep`-polling bash loops (they waste time and trigger loop guards). Always run fast direct foreground Python/shell commands.',
@@ -278,7 +278,7 @@ export function createTeOrchExternalAdapter({
       ? dynamicFleetCli
       : path.join(resolvedAdapterDir, 'vendor', 'fleet', 'runtime', 'bin', 'fleetV6.js');
     let effectiveFleetRoot = null;
-    if (fleetRoot && !isGpuLocal) {
+    if (fleetRoot) {
       const targetRoot = path.resolve(fleetRoot);
       const localFleetPath = path.join(path.resolve(poolRoot), 'fleet');
       if (localFleetPath !== targetRoot) {
@@ -412,7 +412,7 @@ export function createTeOrchExternalAdapter({
         configPath,
         ...(compatConfigKey && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(compatConfigKey) ? { [compatConfigKey]: configPath } : {}),
         stateDir: adapterStateDir,
-        askWake: Boolean(askWake && fleetRoot && !isGpuLocal),
+        askWake: Boolean(askWake && fleetRoot),
         startupResume: Boolean(startupResume),
       }, {
         instanceRoot: poolRoot,

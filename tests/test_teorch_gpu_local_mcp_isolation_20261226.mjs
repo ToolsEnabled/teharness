@@ -203,7 +203,7 @@ test('createMcpToolClient & runTesoloTurn exclude only fleet on excludeMcpServer
   }
 });
 
-test('isGpuLocalTeOrchLead and createTeOrchExternalAdapter consistently isolate GPU-local pools without touching product.md', async (t) => {
+test('isGpuLocalTeOrchLead and createTeOrchExternalAdapter give GPU-local pools Fleet access without touching product.md', async (t) => {
   assert.equal(isGpuLocalTeOrchLead({ te: { gpu: true, modelPolicy: 'local' } }), true);
   assert.equal(isGpuLocalTeOrchLead({ te: { gpu: { endpointUrl: 'http://127.0.0.1:19100/v1' }, modelPolicy: 'local' } }), true);
   assert.equal(isGpuLocalTeOrchLead({ te: { gpu: false, modelPolicy: 'local' } }), false);
@@ -237,7 +237,7 @@ export async function createAdapter() {
     fleetRoot: path.join(stateDir, 'fake-fleet'),
   });
 
-  // GPU-local lead writes product-gpu.md, preserves product.md, omits fleet binding.
+  // GPU-local lead writes product-gpu.md, preserves product.md, and keeps its Fleet binding.
   const gpuPoolRoot = path.join(stateDir, 'te-orch-pools', 'lead-gpu-test');
   fs.mkdirSync(path.join(gpuPoolRoot, 'leads'), { recursive: true });
   const sentinel = '# Existing custom product notes\n';
@@ -254,11 +254,13 @@ export async function createAdapter() {
   assert.equal(fs.readFileSync(path.join(gpuPoolRoot, 'leads', 'product.md'), 'utf8'), sentinel);
   const gpuNotesPath = path.join(gpuPoolRoot, 'leads', 'product-gpu.md');
   const gpuNotes = fs.readFileSync(gpuNotesPath, 'utf8');
-  assert.match(gpuNotes, /Do NOT look for or call external Fleet MCP contract tools/);
+  assert.doesNotMatch(gpuNotes, /Do NOT look for or call external Fleet MCP contract tools/);
+  assert.match(gpuNotes, /Fleet contract tools/);
   assert.doesNotMatch(gpuNotes, /time_budget_sec:\s*220/);
   const gpuCfg = JSON.parse(fs.readFileSync(path.join(gpuPoolRoot, 'adapter.json'), 'utf8'));
   assert.equal(gpuCfg.pool.template.notes, gpuNotesPath);
-  assert.equal(gpuCfg.pool.template.fleet, undefined);
+  assert.ok(gpuCfg.pool.template.fleet, 'GPU-local TE Orch pool must keep its Fleet binding');
+  assert.ok(gpuCfg.askWake, 'GPU-local TE Orch pool must keep askWake');
 
   // Non-GPU lead retains product.md and fleet binding.
   const nonGpuPoolRoot = path.join(stateDir, 'te-orch-pools', 'lead-cloud-test');
@@ -299,7 +301,7 @@ function createIsolationTestServer(stateDir, extra = {}) {
   });
 }
 
-test('end-to-end GPU-local TE Orch pool turn via createHarnessServer excludes fleet MCP while keeping knowledge/tevault intact and without Fleet contract prompt contradiction', async (t) => {
+test('end-to-end GPU-local TE Orch pool turn via createHarnessServer retains fleet MCP alongside knowledge/tevault', async (t) => {
   const root = tempDir('teorch-e2e-pool-');
   const stateDir = path.join(root, 'state');
   const wsDir = path.join(root, 'ws');
@@ -395,10 +397,7 @@ export async function createAdapter(_cfg, hooks) {
   const gpuToolDesc = String(gpuMcpTool.function?.description || gpuMcpTool.description || '');
   assert.match(gpuToolDesc, /\bknowledge\b/, 'GPU-local TE Orch pool must preserve knowledge MCP');
   assert.match(gpuToolDesc, /\btevault\b/, 'GPU-local TE Orch pool must preserve tevault MCP');
-  assert.doesNotMatch(gpuToolDesc, /\bfleet\b/, 'GPU-local TE Orch pool must exclude fleet MCP');
-
-  const sysMsg = (gpuPayload.messages || []).find((m) => m.role === 'system')?.content || '';
-  assert.doesNotMatch(sysMsg, /fleet_contract_submit|fleet_contract_review/, 'system prompt must not contradict excluded fleet MCP');
+  assert.match(gpuToolDesc, /\bfleet\b/, 'GPU-local TE Orch pool must retain fleet MCP');
 
   // Now create a separate non-GPU-local ('mixed') TE Orch pool backed by an unclaimed local model server
   // and confirm executePoolLead KEEPS fleet MCP intact (not excluded).
@@ -745,12 +744,12 @@ export async function createAdapter(opts, hooks) {
     modelInstance: { vendor: 'vast', endpointUrl: 'http://127.0.0.1:57301/v1', model: 'muse-glimmer-1.5' },
   };
 
-  // 1. Normal GPU-local turn -> directLocalExecution=true, no fleet, private 0o700 scratch inside poolRoot
+  // 1. Normal GPU-local turn -> directLocalExecution=true, fleet binding present, private 0o700 scratch inside poolRoot
   const r1 = await adapter.runTurn({ lead, text: 'hello', mode: 'ACT', workspace: wsDir, executePoolLead: async () => nextModelResult });
   const d1 = JSON.parse(r1.text ?? r1.reply);
   assert.equal(d1.seq, 1);
   assert.equal(d1.directLocal, true);
-  assert.equal(d1.hasFleet, false);
+  assert.equal(d1.hasFleet, true, 'GPU-local TE Orch pool must have its Fleet binding just like every other lead');
   assert.equal(d1.execStatus, 'ok');
   assert.equal(d1.execReply, 'Verified workspace deliverable.');
 
