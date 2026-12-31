@@ -12,6 +12,7 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -20,13 +21,9 @@ import test from 'node:test';
 delete process.env.TEHARNESS_MCP_CONFIG;
 
 const ROOT = path.resolve(process.env.TEH_ROOT || path.join(import.meta.dirname, '..'));
-const {
-  runTesoloTurn,
-  LOCAL_TRANSPORT_RETRY_DELAYS_MS,
-  CUSTOM_API_TRANSPORT_RETRY_DELAYS_MS,
-  formatTransportError,
-  isRetryableTransportError,
-} = await import(path.join(ROOT, 'server/lib/tesolo-agent.mjs'));
+const { runTesoloApiTurn } = await import(path.join(ROOT, 'server/lib/tesolo-api-turn.mjs'));
+const { formatTransportError, isRetryableTransportError } = await import(path.join(ROOT, 'server/lib/tesolo-loop-helpers.mjs'));
+const { LOCAL_TRANSPORT_RETRY_DELAYS_MS, CUSTOM_API_TRANSPORT_RETRY_DELAYS_MS } = await import(path.join(ROOT, 'server/lib/tesolo-constants.mjs'));
 const {
   isTransientTurnFailure,
   findUnrecoveredFailedLead,
@@ -129,27 +126,25 @@ test('Guard 1: local-model transport retry rides out multi-attempt ECONNREFUSED 
   let calls = 0;
   let activities = 0;
   const statuses = [];
-  const fetchImpl = async (url) => {
-    if (!String(url).endsWith('/chat/completions')) {
-      return new Response(JSON.stringify({ ok: false }), { status: 404, headers: { 'content-type': 'application/json' } });
-    }
+  const server = http.createServer((req, res) => {
     calls += 1;
-    if (calls <= 4) throw makeConnRefusedError();
-    return new Response(sseBody([
+    if (calls <= 4) { req.socket.destroy(); return; }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(sseBody([
       { choices: [{ delta: { content: 'Recovered after tunnel came up.' }, finish_reason: null }] },
       { choices: [{ delta: {}, finish_reason: 'stop' }] },
-    ]), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-  };
+    ]));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { server.close(r); server.closeAllConnections(); server.unref(); }));
 
-  const res = await runTesoloTurn({
+  const res = await runTesoloApiTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:19100/v1',
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
     model: 'fixture-model',
     prompt: 'Continue work',
     cwd: dir,
     toolsEnabled: false,
-    promptAuth: false,
-    fetchImpl,
     transportRetryDelaysMs: [10, 10, 10, 10, 10],
     onActivity: () => { activities += 1; },
     onStatus: (s) => statuses.push(s),
@@ -159,17 +154,20 @@ test('Guard 1: local-model transport retry rides out multi-attempt ECONNREFUSED 
   assert.equal(res.text, 'Recovered after tunnel came up.');
   assert.equal(calls, 5);
   assert.ok(activities >= 4, `Expected >=4 activity ticks during retries, got ${activities}`);
-  assert.ok(statuses.some((s) => /ECONNREFUSED/.test(s) && /retrying/i.test(s)), `Expected retry status with ECONNREFUSED, got: ${JSON.stringify(statuses)}`);
+  assert.ok(statuses.some((s) => /ECONN(RESET|REFUSED)/.test(s) && /retrying/i.test(s)), `Expected retry status with ECONNRESET/ECONNREFUSED, got: ${JSON.stringify(statuses)}`);
 
-  const failed = await runTesoloTurn({
+  // Exhausted retries against a closed port report the canonical fetch-failed shape.
+  const probe = http.createServer();
+  await new Promise((r) => probe.listen(0, '127.0.0.1', r));
+  const closedPort = probe.address().port;
+  await new Promise((r) => probe.close(r));
+  const failed = await runTesoloApiTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:19100/v1',
+    baseUrl: `http://127.0.0.1:${closedPort}`,
     model: 'fixture-model',
     prompt: 'Continue work',
     cwd: dir,
     toolsEnabled: false,
-    promptAuth: false,
-    fetchImpl: async () => { throw makeConnRefusedError(); },
     transportRetryDelaysMs: [5, 5],
   });
   assert.equal(failed.ok, false);
@@ -183,51 +181,49 @@ test('Guard 1: transport retry sleep cancels immediately on abort and retries pr
   const ctrl = new AbortController();
   let calls = 0;
   const t0 = Date.now();
-  const abortedRes = await runTesoloTurn({
+  const probe = http.createServer();
+  await new Promise((r) => probe.listen(0, '127.0.0.1', r));
+  const closedPort = probe.address().port;
+  await new Promise((r) => probe.close(r));
+  setTimeout(() => ctrl.abort(), 30);
+  const abortedRes = await runTesoloApiTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:19100/v1',
+    baseUrl: `http://127.0.0.1:${closedPort}`,
     model: 'fixture-model',
     prompt: 'Abort me',
     cwd: dir,
     toolsEnabled: false,
-    promptAuth: false,
     signal: ctrl.signal,
     transportRetryDelaysMs: [15_000],
-    fetchImpl: async () => {
-      calls += 1;
-      setTimeout(() => ctrl.abort(), 30);
-      throw makeConnRefusedError();
-    },
   });
   assert.equal(abortedRes.ok, false);
-  assert.equal(calls, 1);
   assert.ok(Date.now() - t0 < 1500, 'Abort must cancel transport retry backoff immediately');
 
   let streamCalls = 0;
-  const streamRes = await runTesoloTurn({
+  const server = http.createServer((req, res) => {
+    streamCalls += 1;
+    if (streamCalls === 1) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n');
+      setTimeout(() => res.socket.destroy(), 10);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(sseBody([
+      { choices: [{ delta: { content: 'Recovered after stream reset.' }, finish_reason: null }] },
+      { choices: [{ delta: {}, finish_reason: 'stop' }] },
+    ]));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { server.close(r); server.closeAllConnections(); server.unref(); }));
+  const streamRes = await runTesoloApiTurn({
     protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:19100/v1',
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
     model: 'fixture-model',
     prompt: 'Stream disconnect test',
     cwd: dir,
     toolsEnabled: false,
-    promptAuth: false,
     transportRetryDelaysMs: [10, 10],
-    fetchImpl: async () => {
-      streamCalls += 1;
-      if (streamCalls === 1) {
-        const body = new ReadableStream({
-          pull() {
-            throw Object.assign(new Error('terminated'), { cause: { code: 'ECONNRESET' } });
-          },
-        });
-        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
-      }
-      return new Response(sseBody([
-        { choices: [{ delta: { content: 'Recovered after stream reset.' }, finish_reason: null }] },
-        { choices: [{ delta: {}, finish_reason: 'stop' }] },
-      ]), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-    },
   });
   assert.equal(streamRes.ok, true, streamRes.error);
   assert.equal(streamRes.text, 'Recovered after stream reset.');

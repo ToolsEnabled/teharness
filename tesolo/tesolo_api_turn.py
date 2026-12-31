@@ -10,6 +10,7 @@ read-only call blocking). No dependency on TEHarness or external agent runtimes.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import threading
@@ -137,6 +138,11 @@ def _is_overflow_error(status: int, body: bytes) -> bool:
     return any(cue in text for cue in CONTEXT_OVERFLOW_CUES)
 
 
+def _errno_code(errno):
+    return {111: "ECONNREFUSED", 61: "ECONNREFUSED", 110: "ETIMEDOUT", 113: "ENETUNREACH",
+            101: "ENETUNREACH", 104: "ECONNRESET", 32: "EPIPE"}.get(errno)
+
+
 def _post_sse(url: str, payload: dict, headers: dict, timeout: float = 180.0):
     """POST and return the raw response object for SSE streaming."""
     request = urllib.request.Request(
@@ -151,7 +157,12 @@ def _post_sse(url: str, payload: dict, headers: dict, timeout: float = 180.0):
     except urllib.error.URLError as err:
         if isinstance(getattr(err, "reason", None), TimeoutError) or "timed out" in str(err).lower():
             raise StepTimeoutError("Provider step timed out.") from err
-        raise ApiTurnError(f"Connection failed: {err.reason}") from err
+        reason = getattr(err, "reason", err)
+        code = _errno_code(getattr(reason, "errno", None))
+        if not code and type(reason).__name__ == "RemoteDisconnected":
+            code = "ECONNRESET"
+        suffix = f" ({code})" if code else ""
+        raise ApiTurnError(f"Connection failed: {reason}{suffix}") from err
 
 
 def _iter_sse_events(response):
@@ -160,10 +171,10 @@ def _iter_sse_events(response):
     while True:
         try:
             chunk = response.read(65536)
-        except (TimeoutError, OSError) as err:
+        except (TimeoutError, OSError, http.client.HTTPException) as err:
             if isinstance(err, TimeoutError) or "timed out" in str(err).lower():
                 raise StepTimeoutError("Provider step timed out.") from err
-            raise
+            raise ApiTurnError(f"Connection failed: {err} (ECONNRESET)") from err
         if not chunk:
             break
         buffer += chunk.decode("utf-8", "ignore")
@@ -498,16 +509,27 @@ def _call_provider_step(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
         try:
             response = _post_sse(url, payload, headers, timeout=_step_timeout_seconds(cfg))
             return reader(response, emit=(lambda kind, value: _emit(cfg, kind, value)))
-        except ApiTurnError as err:
+        except (ApiTurnError, OSError, http.client.HTTPException) as err:
             if isinstance(err, StepTimeoutError):
                 raise
-            if attempt < max_retries and any(
-                f"HTTP {code}:" in str(err) for code in (408, 429, 502, 503, 504)
-            ):
-                _emit(cfg, "status", str(err).split(": ", 1)[0] + " transient upstream error; retrying.")
+            msg = str(err)
+            is_http_transient = any(f"HTTP {code}:" in msg for code in (408, 429, 502, 503, 504))
+            is_transport = msg.startswith("Connection failed") or isinstance(err, (OSError, http.client.HTTPException))
+            if attempt < max_retries and (is_http_transient or is_transport):
+                if is_transport and not is_http_transient:
+                    if "ECONN" not in msg and isinstance(err, OSError) and not isinstance(err, ApiTurnError):
+                        msg = f"{msg} (ECONNRESET)"
+                    _emit(cfg, "status", f"{msg} retrying.")
+                else:
+                    _emit(cfg, "status", msg.split(": ", 1)[0] + " transient upstream error; retrying.")
                 _emit(cfg, "reconnect", None)
+                _emit(cfg, "step", {"step": attempt, "usage": {}})
                 time.sleep((delays[attempt] / 1000.0) if delays else 0.5 * (2 ** attempt))
                 continue
+            if is_transport and not is_http_transient:
+                code = _errno_code(getattr(getattr(err, "reason", None), "errno", None)) or (
+                    "ECONNRESET" if isinstance(err, OSError) else "ECONNREFUSED")
+                raise ApiTurnError(f"fetch failed ({code})") from err
             raise
     raise ApiTurnError("Provider step failed after retries.")
 

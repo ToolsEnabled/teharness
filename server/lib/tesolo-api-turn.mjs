@@ -174,8 +174,8 @@ export async function runTesoloApiTurn(opts = {}) {
         toolCalls: Array.isArray(r.tool_calls) ? r.tool_calls : [],
         toolsFallback: false,
         maxStepsReached: false,
-        transientError: false,
-        errorCauseCode: null,
+        transientError: /fetch failed \((ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EPIPE)\)/.test(r.error || ''),
+        errorCauseCode: (String(r.error || '').match(/fetch failed \((ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EPIPE)\)/) || [])[1] || null,
         exhaustedInTurnRetries: false,
         hadProgress: Boolean(r.text || (Array.isArray(r.tool_calls) && r.tool_calls.length > 0)),
         error: r.error || (timedOut ? 'tesolo_api_turn_timeout' : (aborted ? 'request_aborted_or_timed_out' : null)),
@@ -256,7 +256,7 @@ export async function runTesoloApiTurn(opts = {}) {
     step_activity_extends: Boolean(opts.stepActivityExtends),
     step_max_ms: opts.stepMaxMs || null,
     timeout_ms: opts.timeoutMs || null,
-    transient_retry_delays_ms: Array.isArray(opts.transientRetryDelaysMs) && opts.transientRetryDelaysMs.length ? opts.transientRetryDelaysMs : null,
+    transient_retry_delays_ms: (Array.isArray(opts.transientRetryDelaysMs) && opts.transientRetryDelaysMs.length ? opts.transientRetryDelaysMs : (Array.isArray(opts.transportRetryDelaysMs) && opts.transportRetryDelaysMs.length ? opts.transportRetryDelaysMs : null)),
   };
   writeLine({ id: 1, method: 'run_turn', params });
   return promise;
