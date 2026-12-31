@@ -1,5 +1,6 @@
 // tesolo-loop-helpers.mjs — extracted verbatim from tesolo-agent.mjs
 
+import { scrubSecrets } from './safety-guard.mjs';
 import path from 'node:path';
 import { buildOpenShellPromptHint } from './lead-openshell.mjs';
 import { CANONICAL_OPENING_BASE, CANONICAL_OPENING_PROMPT, PROMPT_AUTH_HEADER, isLoopbackBaseUrl } from './prompt-auth.mjs';
@@ -1022,3 +1023,102 @@ export function computeScaledChildSoftBudgetSec(effectiveSoftBudgetMs = 0, reque
   const rawSec = Number.isFinite(parsedReq) && parsedReq > 0 ? parsedReq : scaledDefault;
   return Math.max(60, Math.min(MAX_SUBAGENT_SOFT_BUDGET_SEC, Math.round(rawSec)));
 }
+
+const RETRYABLE_TRANSPORT_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'ECONNABORTED',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_ABORTED',
+  'ERR_SOCKET_CLOSED',
+  'ERR_STREAM_PREMATURE_CLOSE',
+]);
+const RETRYABLE_TRANSPORT_MSG_RE = /\b(?:fetch failed|econnrefused|econnreset|etimedout|epipe|enetunreach|ehostunreach|eai_again|enotfound|econnaborted|socket hang up|terminated|network error|connection refused|connection reset|premature close|other side closed)\b/i;
+
+const SOCKET_RESET_ERROR_CODES = new Set([
+  'UND_ERR_SOCKET',
+  'ECONNRESET',
+  'ERR_SOCKET_CLOSED',
+  'EPIPE',
+  'ERR_STREAM_PREMATURE_CLOSE',
+  'UND_ERR_ABORTED',
+]);
+const SOCKET_RESET_MSG_RE = /\b(?:socket hang up|other side closed|terminated|connection reset|premature close|und_err_socket)\b/i;
+
+export function extractTransportErrorCode(err) {
+  const raw = err?.cause?.code ?? err?.code ?? err?.cause?.errno ?? null;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  return raw.trim().toUpperCase();
+}
+
+export function isRetryableTransportError(err) {
+  if (!err) return false;
+  if (err?.name === 'AbortError') return false;
+  const code = extractTransportErrorCode(err);
+  if (code === 'INVALID_BASE_URL' || code === 'MISSING_MODEL') return false;
+  if (code && RETRYABLE_TRANSPORT_CODES.has(code)) return true;
+  if (RETRYABLE_TRANSPORT_MSG_RE.test(String(err?.message || ''))) return true;
+  if (RETRYABLE_TRANSPORT_MSG_RE.test(String(err?.cause?.message || ''))) return true;
+  return false;
+}
+
+export function formatTransportError(err, apiKey = null) {
+  const base = redactStreamChunk(err?.message || 'api_request_failed', apiKey);
+  const code = extractTransportErrorCode(err);
+  if (code && !base.toUpperCase().includes(code)) {
+    return `${base} (${code})`;
+  }
+  return base;
+}
+// Transient HTTP status responses (408/429/502/503/504) or pre-output stream errors retry in-turn so
+// multi-step tool sessions do not lose accumulated conversation state on a single upstream hiccup.
+export const MAX_TRANSIENT_HTTP_RETRIES = 4;
+const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 502, 503, 504]);
+
+
+function redactStreamChunk(text, apiKey) {
+  let out = scrubSecrets(String(text ?? ''));
+  if (typeof apiKey === 'string' && apiKey.trim().length >= 4) {
+    out = out.split(apiKey.trim()).join('[REDACTED]');
+  }
+  return out;
+}
+
+
+export function isRetryableHttpStatus(status) {
+  return TRANSIENT_HTTP_STATUSES.has(Number(status));
+}
+
+
+export function isRetryableStreamError(message) {
+  return typeof message === 'string' && TRANSIENT_STREAM_ERROR_RE.test(message);
+}
+
+
+export function parseRetryAfterMs(headers) {
+  if (!headers || typeof headers.get !== 'function') return null;
+  const raw = headers.get('retry-after');
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const sec = Number(trimmed);
+    if (Number.isFinite(sec) && sec >= 0) return Math.round(sec * 1000);
+  }
+  const at = Date.parse(trimmed);
+  if (Number.isFinite(at)) return Math.max(0, at - Date.now());
+  return null;
+}
+
+
+
+export const MAX_TRANSPORT_RETRIES = 2;

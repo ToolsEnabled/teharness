@@ -232,7 +232,7 @@ function stripQuotedShellLiterals(segment) {
   return out;
 }
 
-function isReadOnlyShellCommand(rawCommand) {
+export function isReadOnlyShellCommand(rawCommand) {
   const cmd = String(rawCommand || '').trim();
   if (!cmd) return false;
   const unquotedAll = stripQuotedShellLiterals(cmd);
@@ -1557,3 +1557,74 @@ export async function executeTesoloWorkspaceTool(rawToolName, rawArgs = {}, opti
     };
   }
 }
+
+const TOOL_SLIDING_WINDOW_SIZE = 24;
+const TOOL_SLIDING_WINDOW_MIN_REPEATS = 3;
+
+const PROSE_REPEAT_WINDOW_SIZE = 8;
+const PROSE_REPEAT_MIN_PRIOR_MATCHES = 2;
+const PROSE_REPEAT_MIN_CHARS = 24;
+
+export const REPEATED_NARRATION_LOOP_BLOCKED_MSG = 'Repeated assistant narration loop stopped by TESolo loop guard: the model emitted the same step narration repeatedly without making progress.';
+
+export function detectSlidingWindowToolLoop(sigs, incomingSigs = null, {
+  windowSize = TOOL_SLIDING_WINDOW_SIZE,
+  minRepeats = TOOL_SLIDING_WINDOW_MIN_REPEATS,
+} = {}) {
+  if (!Array.isArray(sigs) || sigs.length < minRepeats) return null;
+  const tail = sigs.slice(-windowSize);
+  const counts = new Map();
+  for (const s of tail) counts.set(s, (counts.get(s) || 0) + 1);
+  const checkSet = Array.isArray(incomingSigs) && incomingSigs.length > 0
+    ? new Set(incomingSigs)
+    : new Set([tail[tail.length - 1]]);
+  for (const sig of checkSet) {
+    const c = counts.get(sig) || 0;
+    if (c >= minRepeats) {
+      return { sig, count: c, windowSize: tail.length };
+    }
+  }
+  return null;
+}
+
+
+export function normalizeStepProseForLoopCheck(text) {
+  if (typeof text !== 'string') return '';
+  const cleaned = text
+    .replace(/`[^`]*`/g, ' ')
+    .replace(/[^a-z0-9\s]/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  return cleaned.length >= PROSE_REPEAT_MIN_CHARS ? cleaned : '';
+}
+
+
+function proseTokenSimilarity(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const sa = new Set(a.split(' '));
+  const sb = new Set(b.split(' '));
+  if (sa.size < 4 || sb.size < 4) return 0;
+  let inter = 0;
+  for (const w of sa) if (sb.has(w)) inter += 1;
+  const union = sa.size + sb.size - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+
+export function detectRepeatedStepProse(recentProse, normProse, {
+  windowSize = PROSE_REPEAT_WINDOW_SIZE,
+  minPriorMatches = PROSE_REPEAT_MIN_PRIOR_MATCHES,
+} = {}) {
+  if (!normProse || !Array.isArray(recentProse) || recentProse.length < minPriorMatches) return 0;
+  const window = recentProse.slice(-windowSize);
+  let matches = 0;
+  for (const prev of window) {
+    if (prev === normProse || proseTokenSimilarity(prev, normProse) >= 0.90) {
+      matches += 1;
+    }
+  }
+  return matches >= minPriorMatches ? matches : 0;
+}
+
