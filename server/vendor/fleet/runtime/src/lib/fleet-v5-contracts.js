@@ -2579,8 +2579,8 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     }
     if (contract.constraints !== undefined) assertObject(contract.constraints, 'constraints');
     if (contract.policy !== undefined) assertObject(contract.policy, 'policy');
-    if (contract.modelPolicy !== undefined && !['frontier', 'local', 'mixed'].includes(String(contract.modelPolicy).trim().toLowerCase())) {
-      error('FLEET_V5_CONTRACT_INVALID', 'modelPolicy must be frontier, local, or mixed when supplied.');
+    if (contract.modelPolicy !== undefined && !['frontier', 'local', 'mixed', 'turbo'].includes(String(contract.modelPolicy).trim().toLowerCase())) {
+      error('FLEET_V5_CONTRACT_INVALID', 'modelPolicy must be frontier, local, mixed, or turbo when supplied.');
     }
     if (contract.taint !== undefined) assertObject(contract.taint, 'taint');
     const writtenContract = ownerDecisions.applyOwnerDecisionClasses({ ...structuredClone(contract), scope: structuredClone(contract.scope), rules, requirements, resourceLimits });
@@ -2664,8 +2664,8 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
     }
     if (contract.constraints !== undefined) assertObject(contract.constraints, 'constraints');
     if (contract.policy !== undefined) assertObject(contract.policy, 'policy');
-    if (contract.modelPolicy !== undefined && !['frontier', 'local', 'mixed'].includes(String(contract.modelPolicy).trim().toLowerCase())) {
-      error('FLEET_V5_CONTRACT_INVALID', 'modelPolicy must be frontier, local, or mixed when supplied.');
+    if (contract.modelPolicy !== undefined && !['frontier', 'local', 'mixed', 'turbo'].includes(String(contract.modelPolicy).trim().toLowerCase())) {
+      error('FLEET_V5_CONTRACT_INVALID', 'modelPolicy must be frontier, local, mixed, or turbo when supplied.');
     }
     if (contract.taint !== undefined) assertObject(contract.taint, 'taint');
     let normalizedPins = null;
@@ -2684,7 +2684,7 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
       if (contract.policy?.baselineCandidateId !== undefined) pins['policy.baselineCandidateId'] = contract.policy.baselineCandidateId;
       if (contract.policy?.baselineConfiguration !== undefined) pins['policy.baselineConfiguration'] = contract.policy.baselineConfiguration;
       if (contract.constraints?.candidateIds !== undefined) pins['constraints.candidateIds'] = contract.constraints.candidateIds;
-      const isLocalOnlyContract = String(contract.modelPolicy || '').trim().toLowerCase() === 'local';
+      const isLocalOnlyContract = ['local', 'turbo'].includes(String(contract.modelPolicy || '').trim().toLowerCase());
       if (Object.keys(pins).length > 0) {
         normalizedPins = Object.freeze(pins);
         if (!isLocalOnlyContract || effectiveContract.provider === 'local') {
@@ -2769,7 +2769,7 @@ function createFleetV5Contracts({ store, control, capabilities, selector = selec
       error('FLEET_V5_CAPABILITY_RESOLUTION_UNKNOWN', 'The current capability resolver did not provide candidates and observations.');
     const hasEligible = (r) => Array.isArray(r?.candidates) && r.candidates.some((c) => (r.eligible ? r.eligible(c) === true : true));
     let usedOffloadFrontierFallback = false;
-    if (allowOffloadFrontierFallback && String(normalizedContract.modelPolicy || '').trim().toLowerCase() === 'local' && !hasEligible(resolved)) {
+    if (allowOffloadFrontierFallback && ['local', 'turbo'].includes(String(normalizedContract.modelPolicy || '').trim().toLowerCase()) && !hasEligible(resolved)) {
       const fallbackContract = { ...normalizedContract };
       delete fallbackContract.modelPolicy;
       delete fallbackContract.provider;

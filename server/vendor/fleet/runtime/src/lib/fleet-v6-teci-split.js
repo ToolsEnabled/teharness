@@ -182,7 +182,7 @@ function classifyFleetNodeForTeci(nodeOrTask = {}, opts = {}) {
   const explicitRoute = String(nodeOrTask.route || nodeOrTask.routing?.target || '').trim().toLowerCase();
   const modelPolicy = String(opts.modelPolicy || nodeOrTask?.modelPolicy || '').trim().toLowerCase();
 
-  if (modelPolicy === 'local') {
+  if (modelPolicy === 'local' || modelPolicy === 'turbo') {
     return {
       eligible: false,
       route: 'local',

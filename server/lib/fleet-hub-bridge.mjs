@@ -1543,7 +1543,7 @@ export function createFleetHubBridge({
         contractId: c.contractId || null,
         objective: contract?.objective || '',
         computerId: c.selection?.computerId || contract?.computerId || localComputerId,
-        provider: c.selection?.provider || contract?.provider || (contract?.modelPolicy === 'local' ? 'local' : 'codex'),
+        provider: c.selection?.provider || contract?.provider || (['local', 'turbo'].includes(contract?.modelPolicy) ? 'local' : 'codex'),
         model: c.selection?.model || contract?.model || null,
         status: c.status || sub.data?.disposition || 'submitted',
       });
@@ -1962,8 +1962,8 @@ export function createFleetHubBridge({
     // The runtime that serves the hub: the hub admits a lead only through its own entry file.
     const leadFleetCli = activeFleetCli();
     if (enabled && mode === 'ACT' && effectiveFleetEnabled !== false && fs.existsSync(leadFleetCli) && fs.existsSync(ownerContextFile)) {
-      const effectiveAllowLocal = Boolean(allowLocalActor || modelPolicy === 'local' || modelPolicy === 'mixed');
-      if ((modelPolicy === 'local' || modelPolicy === 'mixed') && localGpuEndpoint && localGpuModel) {
+      const effectiveAllowLocal = Boolean(allowLocalActor || ['local', 'turbo'].includes(modelPolicy) || modelPolicy === 'mixed');
+      if ((['local', 'turbo'].includes(modelPolicy) || modelPolicy === 'mixed') && localGpuEndpoint && localGpuModel) {
         ensureLocalGpuFleetConnection({
           fleetStateRoot,
           fleetCliPath: leadFleetCli,
@@ -1976,12 +1976,12 @@ export function createFleetHubBridge({
       const fleetEnv = {
         TOOLSENABLED_COMPUTERS_CONFIG: computersFile,
         FLEET_AUTOMATIC_MODEL_SELECTION: '1',
-        TEHARNESS_TECI_NODES: String(modelPolicy === 'local' ? 0 : (teciApiEnabled && Number.isSafeInteger(teciNodes) && teciNodes > 0 ? teciNodes : 0)),
+        TEHARNESS_TECI_NODES: String(['local', 'turbo'].includes(modelPolicy) ? 0 : (teciApiEnabled && Number.isSafeInteger(teciNodes) && teciNodes > 0 ? teciNodes : 0)),
         TEHARNESS_ACTIVATION_PRESET: String(activationPreset || 'auto'),
         ...(modelPolicy ? { TEHARNESS_MODEL_POLICY: String(modelPolicy) } : {}),
         ...(localGpuEndpoint ? { TEHARNESS_LOCAL_GPU_ENDPOINT: String(localGpuEndpoint) } : {}),
         ...(localGpuModel ? { TEHARNESS_LOCAL_GPU_MODEL: String(localGpuModel) } : {}),
-        ...(!microVmContained && modelPolicy !== 'local' && offloadHubUrl && offloadToken ? {
+        ...(!microVmContained && !['local', 'turbo'].includes(modelPolicy) && offloadHubUrl && offloadToken ? {
           TEHARNESS_OFFLOAD_URL: `${String(offloadHubUrl).replace(/\/+$/, '')}/api/offload/claim`,
           TEHARNESS_OFFLOAD_TOKEN: String(offloadToken),
           TEHARNESS_OFFLOAD_LEAD_ID: String(leadId || ''),
