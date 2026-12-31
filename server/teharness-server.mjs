@@ -19197,15 +19197,9 @@ function createOwnedServer(options, stateDir, owner) {
         }
       }
     }
-    let registrySnapshot = null;
-    let isolationDirExisted = true;
-    if (isProtectedTier) {
-      // The registry write happens only after the committed audit record is
-      // durable (see onCommitted below), so a persisted change never exists
-      // without an audit record and the registry never precedes the audit.
-      registrySnapshot = snapshotIsolationRegistry(stateDir);
-      try { isolationDirExisted = fs.existsSync(workspaceMicroVmDir(stateDir, id)); } catch { isolationDirExisted = true; }
-    }
+    // The registry write happens only after the committed audit record is
+    // durable (see onCommitted below), so a persisted change never exists
+    // without an audit record and the registry never precedes the audit.
     const nextPasskeyPolicy = normalizeWorkspacePasskeyPolicy(policyResult.policy.passkeySharing);
     const entry = {
       ...existing,
@@ -19225,13 +19219,10 @@ function createOwnedServer(options, stateDir, owner) {
       isolationMode: nextIsolationMode,
     };
     if (entry.folderScope === undefined) delete entry.folderScope;
+    // No rollback callback: registration is deferred to onCommitted, so a
+    // failed save never wrote the registry and there is nothing to restore.
     return saveWorkspace(res, entry, id, { action: 'upsert', workspace: entry }, attachment, existing ? 'update' : 'create',
-      registrySnapshot ? () => {
-        try { restoreIsolationRegistry(stateDir, registrySnapshot); } catch { /* best-effort: dir cleanup still runs */ }
-        if (!isolationDirExisted) {
-          try { fs.rmSync(workspaceMicroVmDir(stateDir, id), { recursive: true, force: true }); } catch { /* best-effort */ }
-        }
-      } : undefined,
+      undefined,
       isProtectedTier ? () => {
         try { registerProtectedWorkspace(stateDir, id, { mode: nextIsolationMode, label: name.trim().slice(0, 80) }); }
         catch (err) { console.error('protected workspace registration failed:', err?.message || err); }
@@ -31859,14 +31850,16 @@ function createOwnedServer(options, stateDir, owner) {
 
         // Write-ahead audit transaction: pending record, then save, then the
         // committed record. Returns the persisted entry, or null (with the
-        // in-memory state restored) when the audit or save fails.
-        const persistMirrorUpdate = (nextWsMirror, nextSharedMirror = undefined, opId = null) => {
+        // in-memory state restored) when the audit or save fails. Handlers
+        // that perform vault side effects before persisting write the pending
+        // record themselves first and pass skipPending.
+        const persistMirrorUpdate = (nextWsMirror, nextSharedMirror = undefined, opId = null, skipPending = false) => {
           const nextEntry = { ...wsObj, mirrorRepo: nextWsMirror };
           const nextWorkspaces = state.workspaces.map((w) => (w.id === wsId ? nextEntry : w));
           const prevWorkspaces = state.workspaces;
           const prevShared = state.sharedMirrorRepo;
           const nextShared = nextSharedMirror === undefined ? state.sharedMirrorRepo : nextSharedMirror;
-          if (opId && !recordWorkspaceAudit('update', wsId, 'pending', opId)) return null;
+          if (opId && !skipPending && !recordWorkspaceAudit('update', wsId, 'pending', opId)) return null;
           if (!store.saveSync({ ...state, workspaces: nextWorkspaces, sharedMirrorRepo: nextShared }, { touchedLeadIds: [] })) {
             state.workspaces = prevWorkspaces;
             state.sharedMirrorRepo = prevShared;
@@ -31925,13 +31918,23 @@ function createOwnedServer(options, stateDir, owner) {
             });
           }
 
+          // Write the pending audit record before any vault side effect, so
+          // no durable change can precede its audit record.
+          const opId = crypto.randomBytes(8).toString('hex');
+          if (!recordWorkspaceAudit('update', wsId, 'pending', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+              message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
+          }
+          const abortPending = () => { recordWorkspaceAudit('update', wsId, 'save_failed', opId); };
           let newlySavedToken = null;
           if (body?.newToken && typeof body.newToken === 'object') {
             if (vaultScope.disabled) {
+              abortPending();
               return sendJson(res, 403, { ok: false, error: 'vault_disabled', message: 'TEVault is disabled for this workspace.' });
             }
             const targetVault = effectiveVaultForScope(targetScope);
             if (targetVault.disabled) {
+              abortPending();
               return sendJson(res, 403, { ok: false, error: 'vault_disabled', message: 'TEVault is disabled for this workspace.' });
             }
             const saved = await saveVaultGithubToken({
@@ -31940,6 +31943,7 @@ function createOwnedServer(options, stateDir, owner) {
               scopes: ['mirror-repo'],
             }, targetVault);
             if (!saved.ok) {
+              abortPending();
               return sendJson(res, 400, { ok: false, error: saved.code || 'vault_save_failed', message: saved.message || 'Could not save GitHub API key in TEVault.' });
             }
             newlySavedToken = saved.token;
@@ -31964,10 +31968,12 @@ function createOwnedServer(options, stateDir, owner) {
           let verification = null;
           if (shouldVerify) {
             if (!merged.repository) {
+              abortPending();
               return sendJson(res, 400, { ok: false, error: 'MIRROR_REPO_REQUIRED', message: 'Enter a private GitHub repository (owner/repo) before enabling Mirror Repo.' });
             }
             const secret = await resolveTokenForConfig(merged, targetScope);
             if (!secret.ok) {
+              abortPending();
               return sendJson(res, 400, { ok: false, error: secret.code, message: secret.message });
             }
             const checkedSecret = await verifyOrAutoScopeMirrorSecret({
@@ -31978,6 +31984,7 @@ function createOwnedServer(options, stateDir, owner) {
             });
             verification = checkedSecret.verification;
             if (!verification.ok) {
+              abortPending();
               return sendJson(res, 403, {
                 ok: false,
                 error: verification.code || 'MIRROR_VERIFY_FAILED',
@@ -32021,13 +32028,12 @@ function createOwnedServer(options, stateDir, owner) {
             }, activeSecret._vaultScope || effectiveVaultForScope(targetScope));
           }
 
-          const opId = crypto.randomBytes(8).toString('hex');
           let nextEntry;
           if (targetScope === 'shared') {
             const wsPointer = { ...(wsObj.mirrorRepo || {}), scope: 'shared', updatedAt: nowIso() };
-            nextEntry = persistMirrorUpdate(wsPointer, merged, opId);
+            nextEntry = persistMirrorUpdate(wsPointer, merged, opId, true);
           } else {
-            nextEntry = persistMirrorUpdate(merged, undefined, opId);
+            nextEntry = persistMirrorUpdate(merged, undefined, opId, true);
           }
           if (!nextEntry) {
             return sendJson(res, 503, { ok: false, error: 'mirror_not_saved', message: 'Could not save mirror repo settings.' });
@@ -32083,6 +32089,14 @@ function createOwnedServer(options, stateDir, owner) {
           if (!secret.ok) {
             return sendJson(res, 400, { ok: false, error: secret.code, message: secret.message });
           }
+          // Pending audit before verification side effects (deploy-key
+          // provisioning writes vault entries).
+          const opId = crypto.randomBytes(8).toString('hex');
+          if (!recordWorkspaceAudit('update', wsId, 'pending', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+              message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
+          }
+          const abortPending = () => { recordWorkspaceAudit('update', wsId, 'save_failed', opId); };
           const checkedSecret = await verifyOrAutoScopeMirrorSecret({
             secret,
             repository: repoToCheck,
@@ -32091,6 +32105,7 @@ function createOwnedServer(options, stateDir, owner) {
           });
           const verification = checkedSecret.verification;
           if (!verification.ok) {
+            abortPending();
             return sendJson(res, 403, {
               ok: false,
               error: verification.code || 'MIRROR_VERIFY_FAILED',
@@ -32134,12 +32149,14 @@ function createOwnedServer(options, stateDir, owner) {
             };
             delete updatedCfg.scopeLocked;
             const persisted = resolved.scope === 'shared'
-              ? persistMirrorUpdate({ ...(wsObj.mirrorRepo || {}), scope: 'shared', updatedAt: nowIso() }, updatedCfg, crypto.randomBytes(8).toString('hex'))
-              : persistMirrorUpdate(updatedCfg, undefined, crypto.randomBytes(8).toString('hex'));
+              ? persistMirrorUpdate({ ...(wsObj.mirrorRepo || {}), scope: 'shared', updatedAt: nowIso() }, updatedCfg, opId, true)
+              : persistMirrorUpdate(updatedCfg, undefined, opId, true);
             if (!persisted || persisted === 'unconfirmed') {
               return sendJson(res, 503, { ok: false, error: 'mirror_not_saved', message: 'Could not save the verification receipt.' });
             }
             broadcast('state', fullSnapshot());
+          } else {
+            abortPending();
           }
           return sendJson(res, 200, {
             ok: true,
@@ -32174,6 +32191,12 @@ function createOwnedServer(options, stateDir, owner) {
           const secret = await resolveTokenForConfig(resolved, resolved.scope);
           if (!secret.ok) {
             return sendJson(res, 400, { ok: false, error: secret.code, message: secret.message });
+          }
+          // Pending audit before the checkout/remote sync side effects.
+          const opId = crypto.randomBytes(8).toString('hex');
+          if (!recordWorkspaceAudit('update', wsId, 'pending', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+              message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
           }
           const localFolder = (wsObj.folders || []).find((f) => f && (f.computerId === LOCAL_COMPUTER_ID || !f.computerId))?.path
             || wsObj.path
@@ -32227,8 +32250,8 @@ function createOwnedServer(options, stateDir, owner) {
           };
           delete updatedCfg.scopeLocked;
           const persisted = resolved.scope === 'shared'
-            ? persistMirrorUpdate({ ...(wsObj.mirrorRepo || {}), scope: 'shared', updatedAt: nowIso() }, updatedCfg, crypto.randomBytes(8).toString('hex'))
-            : persistMirrorUpdate(updatedCfg, undefined, crypto.randomBytes(8).toString('hex'));
+            ? persistMirrorUpdate({ ...(wsObj.mirrorRepo || {}), scope: 'shared', updatedAt: nowIso() }, updatedCfg, opId, true)
+            : persistMirrorUpdate(updatedCfg, undefined, opId, true);
           if (!persisted || persisted === 'unconfirmed') {
             return sendJson(res, 503, { ok: false, error: 'mirror_not_saved', message: 'Could not save the sync result.' });
           }
@@ -32303,6 +32326,9 @@ function createOwnedServer(options, stateDir, owner) {
               message: 'Changing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
           }
           const body = await readJsonBody(req);
+          const prevMicroVmMode = state.microVmMode;
+          const prevWsObj = { ...wsObj };
+          let opId = null;
           try {
             if (!state.microVmMode && body.enableMicroVmMode !== true && wsObj.isolationMode !== 'microvm-luks2') {
               return sendJson(res, 409, {
@@ -32311,19 +32337,17 @@ function createOwnedServer(options, stateDir, owner) {
                 message: 'MicroVM Mode is off in Settings. Enable microVmMode first or pass enableMicroVmMode: true.',
               });
             }
+            // Pending audit before any state change, for every start.
+            opId = crypto.randomBytes(8).toString('hex');
+            if (!recordWorkspaceAudit('update', wsId, 'pending', opId)) {
+              return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+                message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
+            }
             if (body.enableMicroVmMode === true && !state.microVmMode) {
               state.microVmMode = true;
             }
             if (wsObj.isolationMode !== 'microvm-luks2') {
               assertWorkspaceIsolationMode(stateDir, wsId, 'microvm-luks2');
-              const prevWsObj = { ...wsObj };
-              const prevMicroVmMode = state.microVmMode;
-              const opId = crypto.randomBytes(8).toString('hex');
-              if (!recordWorkspaceAudit('update', wsId, 'pending', opId)) {
-                state.microVmMode = prevMicroVmMode;
-                return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
-                  message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
-              }
               wsObj.isolationMode = 'microvm-luks2';
               if (body.knowledgeMode === 'isolated' || body.knowledgeMode === 'host' || body.knowledgeMode === 'synced') {
                 wsObj.knowledgeMode = body.knowledgeMode;
@@ -32342,21 +32366,39 @@ function createOwnedServer(options, stateDir, owner) {
                 return sendJson(res, 503, { ok: false, error: 'workspace_not_saved',
                   message: 'Could not save the workspace isolation change. Check the state folder and try again.' });
               }
-              if (!recordWorkspaceAudit('update', wsId, 'committed', opId)) {
-                return sendJson(res, 503, { ok: false, error: 'workspace_audit_unconfirmed',
-                  message: 'The workspace change was saved and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
-              }
+            }
+            let vm;
+            try {
+              vm = await microVmRuntime.startWorkspaceVm(wsId, {
+                diskSizeMiB: Number(body.diskSizeMiB) || 512,
+                memMiB: Number(body.memMiB) || 384,
+                vcpus: Number(body.vcpus) || 2,
+                label: wsObj.name || wsId,
+              });
+            } catch (err) {
+              // The VM did not start: roll the promotion back so no state
+              // change stands without a completed operation.
+              Object.assign(wsObj, prevWsObj);
+              state.microVmMode = prevMicroVmMode;
+              store.saveSync(state, { touchedLeadIds: [] });
+              recordWorkspaceAudit('update', wsId, 'save_failed', opId);
+              throw err;
+            }
+            if (wsObj.isolationMode === 'microvm-luks2' && prevWsObj.isolationMode !== 'microvm-luks2') {
               registerProtectedWorkspace(stateDir, wsId, { mode: 'microvm-luks2', label: wsObj.name || wsId });
             }
-            const vm = await microVmRuntime.startWorkspaceVm(wsId, {
-              diskSizeMiB: Number(body.diskSizeMiB) || 512,
-              memMiB: Number(body.memMiB) || 384,
-              vcpus: Number(body.vcpus) || 2,
-              label: wsObj.name || wsId,
-            });
+            if (!recordWorkspaceAudit('update', wsId, 'committed', opId)) {
+              return sendJson(res, 503, { ok: false, error: 'workspace_audit_unconfirmed',
+                message: 'The workspace change was saved and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
+            }
             broadcast('state', fullSnapshot());
             return sendJson(res, 200, { ok: true, workspaceId: wsId, isolationMode: wsObj.isolationMode, vm });
           } catch (err) {
+            if (opId) {
+              Object.assign(wsObj, prevWsObj);
+              state.microVmMode = prevMicroVmMode;
+              recordWorkspaceAudit('update', wsId, 'save_failed', opId);
+            }
             return sendJson(res, err.status || 500, { ok: false, error: err.code || 'microvm_start_failed', message: err.message });
           }
         }

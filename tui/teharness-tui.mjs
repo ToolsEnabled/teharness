@@ -6492,7 +6492,8 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
       || (method === 'PATCH' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+\/(isolation|mirror-repo)$/.test(ep))
       || (method === 'POST' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+\/mirror-repo\/(verify|sync)$/.test(ep))
       || (method === 'POST' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+\/runtime\/start$/.test(ep))
-      || (method === 'POST' && ep === '/api/computers' && body && body.action === 'remove')
+      || (method === 'POST' && ep === '/api/computers' && body && typeof body.action === 'string'
+        && body.action.trim().toLowerCase() === 'remove')
       || (method === 'POST' && /^\/api\/compute-servers\/[a-zA-Z0-9_-]+\/workspaces$/.test(ep)
         && body && typeof body.createWorkspaceName === 'string' && body.createWorkspaceName.trim());
     // Bind the credential to its destination: only send it when the bearer in use

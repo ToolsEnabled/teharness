@@ -552,7 +552,7 @@ test('Server persists Settings microVmMode, 3-tier upgrades, downgrade refusal, 
     if (hostInfo.host.readyForMicroVmLuks2) {
       const started = await fetch(`${url}/api/workspaces/ws-enc/runtime/start`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...admin },
         body: JSON.stringify({ diskSizeMiB: 32, memMiB: 320, vcpus: 1 }),
       }).then((r) => r.json());
       assert.equal(started.ok, true, JSON.stringify(started));

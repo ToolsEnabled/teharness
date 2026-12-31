@@ -111,7 +111,7 @@ test('Computers API: local exists with zero config; upsert, probe, remove & in-u
     // Local cannot be removed
     const rmLocal = await fetch(`${url}/api/computers`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...workspaceAdminHeaders(stateDir) },
       body: JSON.stringify({ action: 'remove', id: 'local' }),
     });
     assert.equal(rmLocal.status, 400);
@@ -142,7 +142,7 @@ test('Computers API: local exists with zero config; upsert, probe, remove & in-u
     // Remove while lead exists -> 409 computer_in_use
     const rmBusy = await fetch(`${url}/api/computers`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...workspaceAdminHeaders(stateDir) },
       body: JSON.stringify({ action: 'remove', id: 'build-box' }),
     });
     assert.equal(rmBusy.status, 409);
@@ -152,7 +152,7 @@ test('Computers API: local exists with zero config; upsert, probe, remove & in-u
     await fetch(`${url}/api/leads/${spawned.lead.id}`, { method: 'DELETE' });
     const rmOk = await (await fetch(`${url}/api/computers`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...workspaceAdminHeaders(stateDir) },
       body: JSON.stringify({ action: 'remove', id: 'build-box' }),
     })).json();
     assert.equal(rmOk.ok, true);
