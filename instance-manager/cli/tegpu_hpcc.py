@@ -868,26 +868,48 @@ def _pick_local_port() -> int:
     raise HpccError("Could not allocate a free loopback port for SSH tunnel.")
 
 
-# A full GPU node is not a failed launch. SLURM accepts the job and starts it when
-# a GPU frees. Launch HPCC keeps that queued job instead of failing the press.
+# A full GPU node, or an account that already holds its GPU quota, is not a failed
+# launch. SLURM accepts the job and starts it when a GPU frees. Launch HPCC keeps
+# that queued job instead of failing the press.
 LAUNCH_RETRY_ATTEMPTS = 4
 LAUNCH_RETRY_PAUSE_S = 3.0
 MIN_QUEUE_WAIT_S = 6 * 3600.0
 
 
 def launch_wait_reason(probe: dict[str, Any]) -> str | None:
-    """Return why submit must wait, or None when the job should be submitted.
+    """Return why submit must stop, or None when the job should be submitted.
 
-    User quota has to be free. An idle GPU does not: a full node queues the job.
+    A full node or a full account quota still submits. SLURM queues the job and
+    starts it when a GPU frees. Only a failed probe stops the press.
     """
     if not probe.get("probe_ok"):
         return f"HPCC SLURM probe failed (fail-closed): {probe.get('error')}"
-    if int(probe.get("user_quota_free_gpus") or 0) < 1:
-        return (
-            f"No HPCC GPU quota free right now (user_quota_free={probe.get('user_quota_free_gpus')}, "
-            f"physical_free={probe.get('physical_free_gpus')}). Nothing was submitted."
-        )
     return None
+
+
+def _needs_gpu_queue(probe: dict[str, Any]) -> bool:
+    if not probe.get("probe_ok"):
+        return False
+    if "physical_free_gpus" in probe and int(probe.get("physical_free_gpus") or 0) < 1:
+        return True
+    if "user_quota_free_gpus" in probe and int(probe.get("user_quota_free_gpus") or 0) < 1:
+        return True
+    return False
+
+
+def _supervisor_env() -> dict[str, str]:
+    """Env for the detached supervisor. A missing session bus must not cancel the job."""
+    env = os.environ.copy()
+    uid = os.getuid()
+    bus = f"/run/user/{uid}/bus"
+    configured = str(env.get("DBUS_SESSION_BUS_ADDRESS") or "")
+    socket = ""
+    if configured.startswith("unix:path="):
+        socket = configured.split("=", 1)[1].split(",", 1)[0]
+    if (not socket or not os.path.exists(socket)) and os.path.exists(bus):
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{uid}"
+    return env
 
 
 def preflight_keeping_on(cfg: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -949,8 +971,9 @@ def preflight(
         if tier_name == "agent" and yld.get("tier3_launch_blocked"):
             reasons = "; ".join(b["why"] for b in yld["blockers"])
             raise HpccError(f"Higher-priority HPCC job pending: {reasons}. Refusing Tier-3 submit.")
-        # A full node still accepts the job. SLURM queues it and starts it when a GPU
-        # frees. Refusing here made Launch HPCC fail while the account had quota.
+        # A full node, or an account already at its GPU quota, still accepts the job.
+        # SLURM queues it and starts it when a GPU frees. Refusing here made Launch
+        # HPCC fail the press.
         blocked = launch_wait_reason(probe)
         if blocked:
             raise HpccError(blocked)
@@ -981,7 +1004,7 @@ def preflight(
         "ram_kv_cache_gib": ram_kv_gib,
         "ram_kv_cache_mib": int(vram_eval["memory"].get("ram_kv_cache_mib", 0)),
         "available_gpus": probe.get("available_gpus"),
-        "queued_for_gpu": "physical_free_gpus" in probe and int(probe.get("physical_free_gpus") or 0) < 1,
+        "queued_for_gpu": _needs_gpu_queue(probe),
         "missing_artifacts": missing_artifacts,
         "model_cfg": mcfg,
     }
@@ -1362,6 +1385,8 @@ def start_instance(
         "state": "submitted",
         "created_utc": _utc_now(),
     }
+    if rec["queued_for_gpu"]:
+        rec["message"] = "Queued until a GPU frees. This launch stays up and starts when one is free."
     _atomic_write_json(state_dir() / f"{rid}.json", rec)
 
     if foreground:
@@ -1370,6 +1395,7 @@ def start_instance(
 
     log_path = state_dir() / f"{rid}.log"
     sup_cmd = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--supervise", rid]
+    sup_env = _supervisor_env()
     run_bg = subprocess.run(
         [
             "systemd-run", "--user", "--quiet", "--collect", f"--unit={job_name}",
@@ -1381,10 +1407,31 @@ def start_instance(
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        env=sup_env,
     )
     if run_bg.returncode != 0:
-        cancel_and_confirm_slurm_job(cfg, slurm_job_id, runner=runner)
-        raise HpccError(f"Supervisor unit failed to start; SLURM job {slurm_job_id} cancelled: {run_bg.stderr.strip()[:200]}")
+        # The hub session bus is intentionally absent. Keep the queued job and
+        # supervise it in its own session instead of cancelling the press.
+        try:
+            log_fh = open(log_path, "a", encoding="utf-8")
+            try:
+                subprocess.Popen(
+                    sup_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    env=sup_env,
+                )
+            finally:
+                log_fh.close()
+        except OSError as exc:
+            cancel_and_confirm_slurm_job(cfg, slurm_job_id, runner=runner)
+            raise HpccError(
+                f"Supervisor failed to start; SLURM job {slurm_job_id} cancelled: {exc}"
+            ) from None
+        rec["supervisor"] = "detached"
+        _atomic_write_json(state_dir() / f"{rid}.json", rec)
     return rec
 
 
@@ -1417,7 +1464,13 @@ def sweep(*, cfg: dict[str, Any] | None = None, now: float | None = None, runner
             except Exception as exc:
                 actions.append({"action": "hpcc_cancel_failed", "id": j["job_id"], "label": j["name"], "error": str(exc)[:200]})
             continue
-        if now_t > float(rec.get("expires") or 0):
+        # A job still waiting for a GPU is held through queue_deadline. The rental
+        # clock (expires) starts only after the model is ready.
+        if rec.get("state") in ("submitted", "waiting_slurm", "queued"):
+            lease_end = float(rec.get("queue_deadline") or rec.get("expires") or 0)
+        else:
+            lease_end = float(rec.get("expires") or 0)
+        if now_t > lease_end:
             try:
                 stop_instance(rec["id"], cfg=c, runner=runner, stop_reason="ttl_expired")
                 actions.append({"action": "hpcc_cancelled", "id": j["job_id"], "label": rec["id"], "why": "ttl_expired"})
