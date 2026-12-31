@@ -5,6 +5,12 @@ All notable changes to **TEHarness** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-30
+
+### Agent Launcher Picker Handoff Fix
+
+- **Bundled picker no longer dumps raw JSON:** Running `toolsenabled` (or `instance-manager` / `te-instance-manager`) with no arguments, or choosing Your GPUs, now routes through a result-file loop instead of execve-ing the picker directly. The picker runs with `TE_STANDALONE_IM=1` and `TE_IM_APPS=1`, so B / GPU Rentals and the app chooser work, and quitting, opening TESolo / TEHarness, opening a provider, or launching a GPU is handled instead of printing `{"ok": ...}` and exiting.
+
 ## [0.4.2] - 2026-12-27
 
 ### Agent Launcher, Frontier CLI Cache Continuity, Local GPU Offload & Changes Tab

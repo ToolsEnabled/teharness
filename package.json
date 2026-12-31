@@ -1,6 +1,6 @@
 {
   "name": "@toolsenabled/teharness",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Source-available multi-lead terminal and desktop agent harness with bundled TESolo single-agent harness, unified Agent Launcher, native 24-bit TUI and 1:1 app window, local TELogins BYO-CLI router, bundled Fleet V6 runtime, TEVault, ToolsEngine, f(x) contract checks, and opt-in TE Orchestrator API hooks.",
   "license": "FSL-1.1-MIT",
   "private": false,

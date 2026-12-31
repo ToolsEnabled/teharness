@@ -288,7 +288,7 @@ test('4. End-to-end live Fleet V6 hub executes modelPolicy=local contract on moc
   const stateRoot = path.join(tmp, 'fleet');
   fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
 
-  // Mock OpenAI-compatible local GPU server (like tesolo-glimmer-server)
+  // Mock OpenAI-compatible local GPU server (like local-gpu-server)
   const receivedCalls = [];
   let step = 0;
   const srv = http.createServer((req, res) => {

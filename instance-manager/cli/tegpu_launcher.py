@@ -12,7 +12,9 @@ import re
 import secrets
 import shlex
 import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -883,6 +885,148 @@ def pick(args):
     return handoff([exe, "pick", *tail])
 
 
+def _clean_env():
+    """Environment for a child process: drop window/lease vars that must not leak."""
+    return {key: value for key, value in os.environ.items()
+            if not key.startswith(("TE_WINDOW_", "TESOLO_WINDOW_", "HERMES_INSTANCE_", "HERMES_WINDOW_"))
+            and key not in ("TE_STANDALONE_IM", "TE_IM_WARM_ONLY", "TESOLO_ALLOCATION_ID")}
+
+
+def _picker_env(*, shared_menu=False):
+    env = _clean_env()
+    local = Path.home() / ".local/bin"
+    if local.is_dir() and str(local) not in os.get_exec_path(env):
+        env["PATH"] = os.pathsep.join([*os.get_exec_path(env), str(local)])
+    env["TE_STANDALONE_IM"] = "1"
+    env["TE_IM_APPS"] = "1"
+    env["TEGPU_NATIVE_DISPATCH"] = "1"
+    if shared_menu:
+        env["TE_IM_FOR_TEHARNESS"] = "1"
+        env["TE_FORCE_TEHARNESS_THEME"] = "1"
+        env.setdefault("TEHARNESS_THEME", "dark")
+    return env
+
+
+def _run_picker(exe, tail, env, result_file=None):
+    """Run the bundled picker once and return its --result-file JSON.
+
+    Unlike handoff() this returns instead of execve-ing, so the caller can
+    act on open_app / open_provider / instance results instead of dumping
+    raw JSON and exiting.
+    """
+    fd, rf_path = tempfile.mkstemp(prefix="te-picker-", suffix=".json")
+    os.close(fd)
+    os.chmod(rf_path, 0o600)
+    if result_file:
+        rf_path = result_file
+    if str(exe).endswith(".py"):
+        cmd = [sys.executable, "-EsB", exe, "--action", "popup", "--result-file", rf_path, *tail]
+    else:
+        cmd = [exe, "--action", "popup", "--result-file", rf_path, *tail]
+    try:
+        rc = subprocess.call(cmd, env=env)
+        path = Path(rf_path)
+        if path.is_file():
+            raw = path.read_text(encoding="utf-8").strip()
+            if raw:
+                try:
+                    return json.loads(raw)
+                except ValueError:
+                    pass
+        return {"ok": False, "error": f"picker exited {rc} without a result"}
+    finally:
+        if not result_file:
+            try:
+                Path(rf_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _open_app(app):
+    if app == "solo":
+        return handoff(command("solo", "chat", []))
+    if app == "harness":
+        return handoff(command("harness", "workspace", []))
+    raise ValueError("Choose solo or harness.")
+
+
+def _launch_instance(instance):
+    target = str(instance.get("target") or "").lower()
+    managed_id = str(instance.get("managed_id") or "").strip()
+    if target in ("hpcc", "managed") and managed_id:
+        return handoff([str(PROGRAM), "managed", "join", managed_id, "--open", "solo"])
+    exe = binary("tesolo")
+    if not exe:
+        raise ValueError("Install TESolo to open this GPU.")
+    try:
+        slot = int(instance.get("slot") or 0)
+    except (TypeError, ValueError):
+        slot = 0
+    port = instance.get("port") or (18109 + slot if 1 <= slot <= 8 else 18100)
+    env = _clean_env()
+    env["TESOLO_WINDOW_PID"] = str(os.getpid())
+    if instance.get("allocation_id"):
+        env["TESOLO_ALLOCATION_ID"] = str(instance["allocation_id"])
+    env["HERMES_INSTANCE_ENDPOINT"] = str(instance.get("base_url") or f"http://127.0.0.1:{port}/v1")
+    env["HERMES_INSTANCE_SLOT"] = str(slot)
+    env["HERMES_INSTANCE_TARGET"] = str(instance.get("target") or ("desktop" if slot == 0 else "g4"))
+    if instance.get("preset_id") or instance.get("locked_preset_id"):
+        env["HERMES_INSTANCE_PRESET"] = str(instance.get("preset_id") or instance.get("locked_preset_id"))
+    if instance.get("origin"):
+        env["HERMES_INSTANCE_ORIGIN"] = str(instance["origin"])
+    if instance.get("model"):
+        env["HERMES_INSTANCE_MODEL"] = str(instance["model"])
+    if instance.get("model_family"):
+        env["HERMES_INSTANCE_MODEL_FAMILY"] = str(instance["model_family"])
+    if instance.get("instance_slots"):
+        env["HERMES_INSTANCE_WINDOWS"] = str(instance["instance_slots"])
+    if instance.get("ctx"):
+        env["HERMES_INSTANCE_CTX"] = str(instance["ctx"])
+    if instance.get("slots"):
+        env["HERMES_INSTANCE_SLOTS"] = str(instance["slots"])
+    if instance.get("idle_timeout") is not None:
+        env["HERMES_INSTANCE_IDLE_TIMEOUT"] = str(instance["idle_timeout"])
+    if instance.get("output_limit"):
+        env["HERMES_INSTANCE_OUTPUT_LIMIT"] = str(instance["output_limit"])
+    return _exec_or_run([exe], env)
+
+
+def run_picker_loop(exe, tail=(), *, shared_menu=False):
+    """Interactive picker loop: keep the parent alive to act on the result.
+
+    The bundled im_picker.py writes its choice to --result-file and exits;
+    execve-ing it directly (the old no-args shortcut) dumped raw JSON and
+    lost B/Rentals, the app chooser, and the GPU handoff. This loop sets
+    TE_STANDALONE_IM / TE_IM_APPS, passes --result-file, and handles
+    cancelled / open_app / open_provider / instance results.
+    """
+    env = _picker_env(shared_menu=shared_menu)
+    while True:
+        res = _run_picker(exe, list(tail), env)
+        if not isinstance(res, dict):
+            print("Instance Manager returned no result.", file=sys.stderr)
+            return 1
+        if res.get("cancelled"):
+            return 0
+        if res.get("open_app") in ("solo", "harness"):
+            return _open_app(res["open_app"])
+        prov = res.get("open_provider")
+        if prov in ("nebius", "rentals", "vast"):
+            argv = [str(PROGRAM), "rentals", "--open", "solo"]
+            if prov == "vast":
+                argv.extend(["--vendor", "vast"])
+            status = subprocess.call(argv, env=env)
+            if status and status != 130 and sys.stdin.isatty():
+                input("  Press Enter for Instance Manager   › ")
+            continue
+        if isinstance(res.get("instance"), dict):
+            return _launch_instance(res["instance"])
+        if res.get("ok"):
+            return 0
+        print(res.get("error") or "Instance selection failed.", file=sys.stderr)
+        return 1
+
+
 def open_route(app, source, args):
     if source == "preview" or (source == "tools" and "--preview" in args):
         if args not in ([], ["--preview"]):
@@ -891,6 +1035,10 @@ def open_route(app, source, args):
     if source == "tools" and not args:
         if not _has_rental_vendor() or (app == "harness" and not binary("teharness")):
             return preview(app)
+    if app == "solo" and source == "colab":
+        exe = native_manager()
+        if exe and _is_picker_exe(exe):
+            return run_picker_loop(exe, args)
     return handoff(command(app, source, args))
 
 
@@ -914,8 +1062,12 @@ def main(argv):
         return handoff(command("solo", mode, args))
     if mode == "api":
         return open_route("api", "tools", args)
-    if mode == "launch" and not args and native_manager():
-        return handoff(command("solo", "colab", []), shared_menu=True)
+    if mode == "launch" and not args:
+        exe = native_manager()
+        if exe and _is_picker_exe(exe):
+            return run_picker_loop(exe, [], shared_menu=True)
+        if exe:
+            return handoff(command("solo", "colab", []), shared_menu=True)
     if mode == "launch" and args == ["--apps"]:
         args = []
     if mode == "launch" and args and args != ["--json"]:
