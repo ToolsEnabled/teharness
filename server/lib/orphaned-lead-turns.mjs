@@ -2,7 +2,7 @@
 // Doctor, which inspects live runs, cannot see it. The hub watches for that state; once it has lasted a grace period
 // the lost turn is queued to continue once (the same receipt and attempt limit restart recovery uses) and the lead is
 // freed. Workers are never touched.
-import { interruptMessage, finalizeAssistantToolEvents, MAX_TOTAL_RECOVERY_ATTEMPTS } from './restart-recovery.mjs';
+import { interruptMessage, finalizeAssistantToolEvents } from './restart-recovery.mjs';
 import { takeBackUnreadLanding } from './queue-landing.mjs';
 
 export function leadLooksOrphaned(lead, { hasLiveRun = false, routing = false, available = true } = {}) {
@@ -13,7 +13,7 @@ export function recoverOrphanedLeadTurn(lead, { execMode, resumeOnRestart = true
   const turn = lead.inflight || null;
   const totalAttempts = Number(turn?.totalAttempts ?? turn?.attempt ?? 0) || 0;
   const requeued = Boolean(turn && typeof turn.prompt === 'string' && turn.prompt.trim()
-    && turn.execMode === execMode && !turn.externalApi && resumeOnRestart && totalAttempts < MAX_TOTAL_RECOVERY_ATTEMPTS);
+    && turn.execMode === execMode && !turn.externalApi && resumeOnRestart);
   takeBackUnreadLanding(lead, { rejoin: true, given: requeued ? 'read' : 'back' });
   const note = requeued ? 'This turn stopped without finishing. Queued to continue once.' : 'This turn stopped without finishing.';
   const messages = lead.messages || [];
