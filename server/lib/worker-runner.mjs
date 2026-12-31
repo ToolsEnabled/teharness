@@ -1170,6 +1170,8 @@ export function createWorkerRunner({
           : (wait?.restartAttempt || 0),
         startedAt: nowIso(),
         pending: false,
+        ...(previousWorker && !queuedWorker && Number(previousWorker.restartDispatch?.crashStreak) > 0
+          ? { crashStreak: Number(previousWorker.restartDispatch.crashStreak) } : {}),
     };
 
     const launchProvider = wait ? resumePick.provider : initialLimit ? initialContinuation.account && initialContinuation.provider : provider;

@@ -159,35 +159,53 @@ test('one graceful restart retains partial text and the session, then drains the
   assert.equal(events(dir).filter((entry) => entry.type === 'turn_lost_on_restart' && entry.leadId === id).length, 1);
 });
 
-test('rapid consecutive interruptions resume through doctor/hub restarts up to the crash-loop limit, then stop cleanly', async (t) => {
+test('consecutive crashes never stop a turn: it keeps resuming with growing backoff, and a planned restart resets the streak', async (t) => {
   const dir = temp(t);
   const firstHub = await open(t, dir);
   const id = await newLead(firstHub.url);
   await request(firstHub.url, `/api/leads/${id}/message`, { text: first });
   await until(() => firstHub.turns.length);
-  await firstHub.close();
-  // Rapid restarts 1, 2, and 3 all automatically bring the lead back on; a 4th rapid crash trips the crash-loop breaker.
-  for (let round = 0; round < 3; round++) {
-    const hub = await open(t, dir);
-    await until(() => hub.turns.length);
-    await hub.close();
-  }
+  // First crash: the turn is re-queued immediately, with no backoff.
+  await firstHub.hub.close({ crashed: true });
+  let lead = byId(readState(dir), id);
+  assert.equal(lead.queue[0].crashStreak, 1);
+  assert.equal(lead.queue[0].notBeforeMs, undefined);
 
-  for (let i = 0; i < 2; i++) {
-    const later = await open(t, dir);
-    assert.equal(byId(await request(later.url, '/api/state'), id).status, 'ready');
-    assert.equal(later.turns.length, 0);
-    await later.close();
-  }
+  // Second consecutive crash: the turn still resumes, but now waits ~15s.
+  const hub1 = await open(t, dir);
+  await until(() => hub1.turns.length);
+  await hub1.hub.close({ crashed: true });
+  lead = byId(readState(dir), id);
+  assert.equal(lead.queue[0].crashStreak, 2);
+  const backoff = lead.queue[0].notBeforeMs - Date.now();
+  assert.ok(backoff > 10000 && backoff < 20000, `expected ~15s backoff, got ${backoff}`);
+  // Simulate the wait elapsing so the next open dispatches.
   const state = readState(dir);
-  const lead = byId(state, id);
-  assert.equal(lead.messages.filter((m) => m.text?.includes('Automatic retry has ended')).length, 1);
-  assert.deepEqual(state.board.filter((entry) => entry.tag === 'RESTART').map((entry) => entry.text), [
-    'TEHarness restarted. Recovery fixture waits for a message.',
-    ...Array(3).fill('TEHarness restarted. Recovery fixture went on.'),
-  ]);
+  delete byId(state, id).queue[0].notBeforeMs;
+  fs.writeFileSync(path.join(dir, 'harness-state.json'), JSON.stringify(state));
+
+  // A planned restart resumes the turn and clears the crash streak.
+  const hub2 = await open(t, dir);
+  await until(() => hub2.turns.length);
+  await hub2.close();
+  lead = byId(readState(dir), id);
+  assert.equal(lead.queue[0].crashStreak, undefined);
+  assert.equal(lead.queue[0].notBeforeMs, undefined);
+
+  // The turn is still queued after a planned restart, so it resumes again.
+  const hub3 = await open(t, dir);
+  await until(() => hub3.turns.length);
+  await hub3.close();
+
+  const final = readState(dir);
+  const finalLead = byId(final, id);
+  assert.equal(finalLead.messages.filter((m) => m.text?.includes('Automatic retry has ended')).length, 0);
+  const boardTexts = final.board.filter((entry) => entry.tag === 'RESTART').map((entry) => entry.text);
+  assert.equal(boardTexts.length, 3);
+  assert.ok(boardTexts.every((text) => text.endsWith('went on.')), JSON.stringify(boardTexts));
   assert.deepEqual(events(dir).filter((entry) => entry.type === 'turn_lost_on_restart' && entry.leadId === id)
-    .map((entry) => [entry.attempt, entry.willResume]), [[0, true], [1, true], [2, true], [3, false]]);
+    .map((entry) => [entry.attempt, entry.willResume]),
+    [[0, true], [1, true], [2, true], [3, true]]);
 });
 
 test('a healthy long-running lead resets its crash counter and always resumes across repeated hub or doctor restarts', async () => {
@@ -285,7 +303,7 @@ test('old state with only the native conversation can recover in the original sa
   assert.ok(restarted.turns[0].text.endsWith(first));
 });
 
-test('worker dispatch reuses the saved route, retains partial output, and stops after repeated rapid restarts', async (t) => {
+test('worker dispatch reuses the saved route, retains partial output, and keeps resuming through consecutive crashes', async (t) => {
   const dir = temp(t);
   const original = await open(t, dir);
   const id = await newLead(original.url);
@@ -293,12 +311,14 @@ test('worker dispatch reuses the saved route, retains partial output, and stops 
     provider: 'claude', objective: first, mode: 'READ', folder: root,
   }, 201);
   await until(() => original.turns.length);
-  await original.close();
+  await original.hub.close({ crashed: true });
 
   const lost = byId(readState(dir), id).workers.find((candidate) => candidate.id === worker.id);
   assert.equal(lost.status, 'interrupted');
   assert.equal(lost.output, 'partial text');
   assert.equal(lost.restartDispatch.pending, true);
+  assert.equal(lost.restartDispatch.crashStreak, 1);
+  assert.equal(lost.restartDispatch.notBeforeMs, undefined);
   let lastResumedId = worker.id;
   for (let round = 0; round < 3; round++) {
     const restarted = await open(t, dir);
@@ -309,20 +329,37 @@ test('worker dispatch reuses the saved route, retains partial output, and stops 
       assert.equal(restarted.turns[0].read, true);
       assert.equal(restarted.turns[0].resumed, 'fake-retained-session');
     }
-    await restarted.close();
+    await restarted.hub.close({ crashed: true });
     const retryRow = byId(readState(dir), id).workers.find((candidate) => candidate.resumedFromWorkerId === lastResumedId);
     assert.ok(retryRow);
+    assert.equal(retryRow.status, 'interrupted');
+    assert.equal(retryRow.restartDispatch.pending, true);
+    assert.equal(retryRow.restartDispatch.crashStreak, round + 2);
     lastResumedId = retryRow.id;
+    // Consecutive crashes back off, doubling each time (15s, then 30s);
+    // simulate the wait elapsing so the next restart can resume immediately.
+    const state = readState(dir);
+    const row = byId(state, id).workers.find((candidate) => candidate.id === lastResumedId);
+    const delta = row.restartDispatch.notBeforeMs - Date.now();
+    const expected = 15000 * (2 ** round);
+    assert.ok(delta > expected - 5000 && delta < expected + 5000, `expected ~${expected}ms backoff, got ${delta}`);
+    delete row.restartDispatch.notBeforeMs;
+    fs.writeFileSync(path.join(dir, 'harness-state.json'), JSON.stringify(state));
   }
 
-  const later = await open(t, dir);
-  const lead = byId(await request(later.url, '/api/state'), id);
-  assert.equal(later.turns.length, 0);
-  const retry = lead.workers.find((candidate) => candidate.id === lastResumedId);
-  assert.equal(retry.status, 'interrupted');
-  assert.equal(retry.folder, root);
+  // A planned restart resumes the worker and clears the crash streak.
+  const planned = await open(t, dir);
+  await until(() => planned.turns.length);
+  await planned.close();
+  const finalRow = byId(readState(dir), id).workers.find((candidate) => candidate.resumedFromWorkerId === lastResumedId);
+  assert.equal(finalRow.status, 'interrupted');
+  assert.equal(finalRow.folder, root);
+  assert.equal(finalRow.restartDispatch.pending, true);
+  assert.equal(finalRow.restartDispatch.crashStreak, undefined);
+  assert.equal(finalRow.restartDispatch.notBeforeMs, undefined);
   assert.deepEqual(events(dir).filter((entry) => entry.type === 'worker_lost_on_restart' && entry.leadId === id)
-    .map((entry) => [entry.attempt, entry.willResume]), [[0, true], [1, true], [2, true], [3, false]]);
+    .map((entry) => [entry.attempt, entry.willResume]),
+    [[0, true], [1, true], [2, true], [3, true], [4, true]]);
 });
 
 test('an explicit operator stop is never replayed', async (t) => {

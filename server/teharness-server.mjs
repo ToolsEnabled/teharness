@@ -5596,6 +5596,7 @@ function createOwnedServer(options, stateDir, owner) {
         attempt: Number(body._restartAttempt || 0) || 0,
         startedAt: nowIso(),
         pending: false,
+        ...(Number(body._restartCrashStreak) > 0 ? { crashStreak: Number(body._restartCrashStreak) } : {}),
       };
     }
 
@@ -15239,6 +15240,7 @@ function createOwnedServer(options, stateDir, owner) {
         resumedFromWorkerId: worker.id,
         ...(record.pause ? { _pause: record.pause } : {}),
         _restartAttempt: Number(record.nextAttempt ?? ((record.attempt || 0) + 1)) || 1,
+        _restartCrashStreak: Number(record.crashStreak) || 0,
       }, resumeDelegation);
       if (redispatched.ok) {
         record.pending = false;
@@ -28079,6 +28081,7 @@ function createOwnedServer(options, stateDir, owner) {
       ...(Number(retainedTurn?.totalAttempts ?? retainedTurn?.attempt ?? 0) > 0
         ? { totalAttempts: Number(retainedTurn?.totalAttempts ?? retainedTurn?.attempt ?? 0) }
         : {}),
+      ...(Number(retainedTurn?.crashStreak) > 0 ? { crashStreak: Number(retainedTurn.crashStreak) } : {}),
       ...(retainedTurn?.session && !restartPreSessionSwitch ? { session: retainedTurn.session } : {}),
       ...(retainedTurn?.watchdog ? { watchdog: retainedTurn.watchdog } : {}),
       ...(retainedTurn?.stallRecoveryUsed ? { stallRecoveryUsed: true } : {}),

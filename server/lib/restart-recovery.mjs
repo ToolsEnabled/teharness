@@ -462,19 +462,25 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
       if (retry) {
         const { prompt, remoteLease, ...receipt } = turn;
         lead.queue ??= [];
-        const rapidAttempt = notCounted ? effectiveAttempt : (effectiveAttempt + 1);
+        // `attempt` counts rapid dispatches and resets on a healthy run (see
+        // effectiveRecoveryAttempt); a planned restart still dispatches, so it still counts.
+        // The crash streak is separate: only consecutive counted (crash) interruptions
+        // grow it, and a planned or healthy resume resets it to zero.
+        const crashStreak = pause || notCounted ? 0 : (Number(turn?.crashStreak) || 0) + 1;
         const recoveredItem = {
           ...receipt, id: receipt.id || `q_${randomUUID()}`, text: prompt, at: receipt.at || new Date().toISOString(),
-          attempt: rapidAttempt,
+          attempt: gracefulConnectDetach ? effectiveAttempt : (effectiveAttempt + 1),
           totalAttempts: notCounted ? totalAttempts : (totalAttempts + 1),
           resumeFromMessageId: primary.id,
+          ...(crashStreak > 0 ? { crashStreak } : {}),
         };
         delete recoveredItem.pause;
         delete recoveredItem.notBeforeMs;
-        // Backoff follows this crash streak, not the lifetime total. A planned or healthy
-        // resume clears any delay left by an earlier crash.
-        if (!pause && !notCounted) {
-          recoveredItem.notBeforeMs = Date.now() + restartBackoffMs(rapidAttempt);
+        if (!crashStreak) delete recoveredItem.crashStreak;
+        // The first crash resumes immediately. Only a second consecutive crash waits,
+        // and the wait doubles with each further consecutive crash.
+        if (!pause && crashStreak >= 2) {
+          recoveredItem.notBeforeMs = Date.now() + restartBackoffMs(crashStreak - 1);
         }
         if (pause) {
           Object.assign(recoveredItem, { attempt: Math.max(1, Number(turn.attempt) || 0), totalAttempts,
@@ -545,11 +551,15 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
       }
       if (record) {
         record.pending = retry;
-        const workerRapid = workerNotCounted ? workerAttempt : (workerAttempt + 1);
-        record.nextAttempt = workerRapid;
+        record.nextAttempt = workerAttempt + 1;
         record.totalAttempts = workerNotCounted ? workerTotalAttempts : (workerTotalAttempts + 1);
-        if (retry && !pause && !workerNotCounted) {
-          record.notBeforeMs = Date.now() + restartBackoffMs(workerRapid);
+        // Same crash-streak rule as lead turns: the first crash resumes immediately;
+        // only consecutive crashes wait, doubling with each further one.
+        const workerCrashStreak = pause || workerNotCounted ? 0 : (Number(record.crashStreak) || 0) + 1;
+        if (workerCrashStreak > 0) record.crashStreak = workerCrashStreak;
+        else delete record.crashStreak;
+        if (retry && !pause && workerCrashStreak >= 2) {
+          record.notBeforeMs = Date.now() + restartBackoffMs(workerCrashStreak - 1);
         } else {
           delete record.notBeforeMs;
         }
