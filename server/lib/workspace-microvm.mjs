@@ -431,6 +431,7 @@ export function createLuks2WorkspaceDisk({
   pbkdfMemoryKiB = 65536,
   pbkdfIterations = 4,
   pbkdfParallel = 1,
+  deferRegistry = false,
 } = {}) {
   if (!Buffer.isBuffer(keyMaterial) || keyMaterial.length < 32) {
     throw Object.assign(new Error('LUKS2 workspace key must be a Buffer of at least 32 random bytes.'), { code: 'INVALID_KEY_MATERIAL', status: 400 });
@@ -439,8 +440,12 @@ export function createLuks2WorkspaceDisk({
   if (!host.binaries.cryptsetup) {
     throw Object.assign(new Error('cryptsetup binary not found on this host.'), { code: 'CRYPTSETUP_UNAVAILABLE', status: 503 });
   }
-  const record = registerEncryptedWorkspace(stateDir, workspaceId, { diskSizeMiB: sizeMiB });
-  const diskPath = record.diskPath;
+  // When deferRegistry is set, the caller owns the registry write and must
+  // make it only after its committed audit is durable; do not register here.
+  const diskPath = deferRegistry
+    ? path.join(workspaceMicroVmDir(stateDir, workspaceId), 'overlay.luks.img')
+    : registerEncryptedWorkspace(stateDir, workspaceId, { diskSizeMiB: sizeMiB }).diskPath;
+  if (deferRegistry) fs.mkdirSync(path.dirname(diskPath), { recursive: true, mode: 0o700 });
   if (fs.existsSync(diskPath)) {
     throw Object.assign(new Error(`Workspace disk already exists: ${diskPath}`), { code: 'WORKSPACE_DISK_EXISTS', status: 409 });
   }

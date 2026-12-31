@@ -13925,11 +13925,25 @@ function createOwnedServer(options, stateDir, owner) {
       return { ok: false, status: 400, error: 'computer_id_required', message: 'Computer id is required.' };
     }
 
+    // Write-ahead audit for the workspace-catalog membership change this
+    // action makes via syncWorkspaceMemberAllowWorkers.
+    const auditCandidateIds = new Set([rawId, rawComp, rawPair, LOCAL_COMPUTER_ID, fleetHubBridge.localComputerId].filter(Boolean));
+    const auditWsIds = (state.workspaces || [])
+      .filter((ws) => ws && Array.isArray(ws.computers) && ws.computers.some((m) => auditCandidateIds.has(m.computerId)))
+      .map((ws) => ws.id);
+    const auditOpId = crypto.randomBytes(8).toString('hex');
+    if (auditWsIds.length && !auditWsIds.every((wsId) => recordWorkspaceAudit('update', wsId, 'pending', auditOpId))) {
+      return { ok: false, status: 503, error: 'workspace_audit_failed',
+        message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' };
+    }
+    const auditDone = (phase) => { for (const wsId of auditWsIds) recordWorkspaceAudit('update', wsId, phase, auditOpId); };
+
     const isLocal = rawId === LOCAL_COMPUTER_ID || rawComp === LOCAL_COMPUTER_ID || rawComp === fleetHubBridge.localComputerId;
     if (isLocal) {
       const fleetRes = await fleetHubBridge.setComputerAllowWorkers({ computerId: LOCAL_COMPUTER_ID, allowWorkers });
-      if (!fleetRes.ok) return fleetRes;
+      if (!fleetRes.ok) { auditDone('save_failed'); return fleetRes; }
       syncWorkspaceMemberAllowWorkers([LOCAL_COMPUTER_ID, fleetHubBridge.localComputerId], allowWorkers);
+      auditDone('committed');
       const snap = fullSnapshot();
       broadcast('state', snap);
       return {
@@ -13951,8 +13965,9 @@ function createOwnedServer(options, stateDir, owner) {
 
     if (!rawPair && rawComp && computersStore.get(rawComp)) {
       const sshRes = computersStore.setAllowWorkers(rawComp, allowWorkers);
-      if (!sshRes.ok) return sshRes;
+      if (!sshRes.ok) { auditDone('save_failed'); return sshRes; }
       syncWorkspaceMemberAllowWorkers([rawComp], allowWorkers);
+      auditDone('committed');
       const snap = fullSnapshot();
       broadcast('state', snap);
       return {
@@ -13981,11 +13996,12 @@ function createOwnedServer(options, stateDir, owner) {
       pairId: rawPair,
       allowWorkers,
     });
-    if (!fleetRes.ok) return fleetRes;
+    if (!fleetRes.ok) { auditDone('save_failed'); return fleetRes; }
     syncWorkspaceMemberAllowWorkers(
       [fleetRes.pairId, fleetRes.computerId, rawId].filter(Boolean),
       fleetRes.effectiveAllowWorkers,
     );
+    auditDone('committed');
     const snap = fullSnapshot();
     broadcast('state', snap);
     return {
@@ -31103,6 +31119,12 @@ function createOwnedServer(options, stateDir, owner) {
             return sendJson(res, 200, { ok: true, action: 'reconcile', ...synced, fleet: fleetHubBridge.getQuickSummary(), state: snap });
           }
           if (action === 'set-allow-workers') {
+            // Changing workspace membership is a workspace change: same
+            // owner-only gate as the other workspace mutations.
+            if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+              return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+                message: 'Changing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
+            }
             const out = await applyComputerAllowWorkers({
               id: body.id,
               computerId: body.computerId,
@@ -31306,6 +31328,7 @@ function createOwnedServer(options, stateDir, owner) {
             return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
               message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
           }
+          const computersSnapshot = computersStore.snapshot();
           let result;
           try {
             result = computersStore.remove(id, { inUseBy });
@@ -31330,6 +31353,9 @@ function createOwnedServer(options, stateDir, owner) {
           });
           if (!store.saveSync(state, { touchedLeadIds: [] })) {
             state.workspaces = prevWorkspaces;
+            // Roll the durable computer-list delete back too, so the
+            // computer record is not lost while membership is restored.
+            computersStore.restore(computersSnapshot);
             recordWorkspaceAudit('update', id, 'save_failed', opId);
             return sendJson(res, 503, { ok: false, error: 'workspace_not_saved',
               message: 'Could not save the workspace change. Check the state folder and try again.' });
@@ -31394,6 +31420,10 @@ function createOwnedServer(options, stateDir, owner) {
           });
         }
         if (action === 'set-allow-workers') {
+          if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+            return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+              message: 'Changing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
+          }
           const out = await applyComputerAllowWorkers({
             id: body.id,
             computerId: body.computerId,
@@ -32381,6 +32411,8 @@ function createOwnedServer(options, stateDir, owner) {
                 memMiB: Number(body.memMiB) || 384,
                 vcpus: Number(body.vcpus) || 2,
                 label: wsObj.name || wsId,
+                // Registry write is deferred until after the committed audit below.
+                deferRegistry: true,
               });
             } catch (err) {
               // The VM did not start: roll the promotion back so no state
@@ -32396,7 +32428,9 @@ function createOwnedServer(options, stateDir, owner) {
                 message: 'The workspace change was saved and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
             }
             // Registry write only after the committed audit is durable.
-            if (wsObj.isolationMode === 'microvm-luks2' && prevWsObj.isolationMode !== 'microvm-luks2') {
+            // Always register on a successful start (including already-enrolled
+            // cold starts, whose registry write was deferred above).
+            if (wsObj.isolationMode === 'microvm-luks2') {
               try { registerProtectedWorkspace(stateDir, wsId, { mode: 'microvm-luks2', label: wsObj.name || wsId }); }
               catch (err) { console.error('protected workspace registration failed:', err?.message || err); }
             }
