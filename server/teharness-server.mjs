@@ -22794,13 +22794,18 @@ function createOwnedServer(options, stateDir, owner) {
                 ? (options.mcpConfigFile || (attachLeadConnectors ? process.env.TEHARNESS_MCP_CONFIG : null) || null)
                 : (!attachLeadConnectors && !explicitWsIsolation ? (options.mcpConfigFile || null) : null));
             const apiEnv = { ...process.env, ...(delegation.env || {}), ...(runtimeOverlay.env || {}) };
-            if (!apiMcpConfigFile && toolsEnabled) {
-              // The Python loop has no built-in tools: without an MCP config it
-              // would have none at all. Fall back to a tesolo-only config so
-              // custom API leads keep workspace tools (Node loop parity).
+            if (toolsEnabled) {
+              // The Python loop has no built-in tools: without a tesolo MCP
+              // server it would have none at all. Merge tesolo into an
+              // existing config that lacks it, or fall back to a tesolo-only
+              // config when there is no config (Node loop parity).
               try {
-                const fallback = operatorMcp({ tesoloApiOnly: true, cwd, mode, stateDir, env: {} });
-                if (fallback?.file) apiMcpConfigFile = fallback.file;
+                const merged = operatorMcp({
+                  tesoloApiOnly: true,
+                  ...(apiMcpConfigFile ? { mcpConfigFile: apiMcpConfigFile } : {}),
+                  cwd, mode, stateDir, env: {},
+                });
+                if (merged?.file) apiMcpConfigFile = merged.file;
               } catch {}
             }
             if (!apiMcpConfigFile) {

@@ -133,9 +133,9 @@ export async function runTesoloApiTurn(opts = {}) {
       return;
     }
     if (msg.event === 'tool' && msg.value && typeof msg.value.name === 'string') {
-      opts.onToolCall?.({ name: msg.value.name, callId: msg.value.id || msg.value.name });
+      opts.onToolCall?.({ name: msg.value.name, toolName: msg.value.name, input: null, callId: msg.value.id || msg.value.name });
     } else if (msg.event === 'tool_result' && msg.value && typeof msg.value.name === 'string') {
-      opts.onToolResult?.({ name: msg.value.name, callId: msg.value.id || msg.value.name });
+      opts.onToolResult?.({ name: msg.value.name, callId: msg.value.id || msg.value.name, output: typeof msg.value.output === 'string' ? msg.value.output : '' });
     } else if (msg.event === 'step' && msg.value) {
       opts.onActivity?.();
     } else if (msg.event === 'request' && msg.value) {
@@ -245,7 +245,11 @@ export async function runTesoloApiTurn(opts = {}) {
     effort: opts.effort || null,
     tools_enabled: opts.toolsEnabled !== false,
     max_empty_reply_retries: opts.maxEmptyReplyRetries ?? 3,
-    extra_headers: opts.extraHeaders || {},
+    extra_headers: (() => {
+      const headers = { ...(opts.extraHeaders || {}) };
+      if (opts.depth !== undefined && opts.depth !== null) headers['x-te-depth'] = String(opts.depth);
+      return headers;
+    })(),
     priority: opts.priority || null,
     prompt_auth: Boolean(opts.promptAuth),
     step_timeout_ms: opts.stepTimeoutMs || null,
