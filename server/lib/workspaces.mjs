@@ -209,17 +209,30 @@ export function attachLocalFolder(action) {
   try {
     const canonical = action.mode === 'new'
       ? path.join(fs.realpathSync(path.dirname(input)), path.basename(input)) : fs.realpathSync(input);
-    if (action.mode === 'new') fs.mkdirSync(canonical, {mode: 0o700});
-    const info = fs.statSync(canonical);
-    if (!info.isDirectory()) invalid('folder_not_directory');
-    return { folder: {computerId: 'local', path: canonical}, rollback() {
-      // Only undo an empty directory created by this exact failed transaction.
-      if (action.mode !== 'new') return;
-      try {
-        const current = fs.lstatSync(canonical);
-        if (current.isDirectory() && current.dev === info.dev && current.ino === info.ino) fs.rmdirSync(canonical);
-      } catch {}
-    }};
+    // For a new folder, creation is deferred: the caller creates it only
+    // after the pending audit record is durable, so no filesystem side
+    // effect can precede its audit record.
+    let info = null;
+    if (action.mode === 'existing') {
+      info = fs.statSync(canonical);
+      if (!info.isDirectory()) invalid('folder_not_directory');
+    }
+    return { folder: {computerId: 'local', path: canonical},
+      create() {
+        if (action.mode !== 'new') return;
+        try { fs.mkdirSync(canonical, {mode: 0o700}); }
+        catch (err) { if (err.code === 'EEXIST') invalid('folder_exists', 409); throw err; }
+        info = fs.statSync(canonical);
+        if (!info.isDirectory()) invalid('folder_not_directory');
+      },
+      rollback() {
+        // Only undo an empty directory created by this exact failed transaction.
+        if (action.mode !== 'new' || !info) return;
+        try {
+          const current = fs.lstatSync(canonical);
+          if (current.isDirectory() && current.dev === info.dev && current.ino === info.ino) fs.rmdirSync(canonical);
+        } catch {}
+      }};
   } catch (err) {
     if (err.status) throw err;
     if (err.code === 'EEXIST') invalid('folder_exists', 409);

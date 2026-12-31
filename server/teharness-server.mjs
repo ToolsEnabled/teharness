@@ -19251,6 +19251,13 @@ function createOwnedServer(options, stateDir, owner) {
       return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
         message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
     }
+    // Filesystem side effects (new-folder creation) run only after the
+    // pending audit record is durable.
+    try { attachment?.create?.(); }
+    catch (err) {
+      if (auditAction) recordWorkspaceAudit(auditAction, id, 'save_failed', opId);
+      return sendJson(res, err.status || 400, { ok: false, error: err.code || 'folder_unavailable', message: err.message || 'Could not create the workspace folder.' });
+    }
     let saved;
     try { saved = store.saveSync({ ...state, workspaces, leads }, { touchedLeadIds: [] }); }
     catch (err) {
@@ -32384,12 +32391,14 @@ function createOwnedServer(options, stateDir, owner) {
               recordWorkspaceAudit('update', wsId, 'save_failed', opId);
               throw err;
             }
-            if (wsObj.isolationMode === 'microvm-luks2' && prevWsObj.isolationMode !== 'microvm-luks2') {
-              registerProtectedWorkspace(stateDir, wsId, { mode: 'microvm-luks2', label: wsObj.name || wsId });
-            }
             if (!recordWorkspaceAudit('update', wsId, 'committed', opId)) {
               return sendJson(res, 503, { ok: false, error: 'workspace_audit_unconfirmed',
                 message: 'The workspace change was saved and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
+            }
+            // Registry write only after the committed audit is durable.
+            if (wsObj.isolationMode === 'microvm-luks2' && prevWsObj.isolationMode !== 'microvm-luks2') {
+              try { registerProtectedWorkspace(stateDir, wsId, { mode: 'microvm-luks2', label: wsObj.name || wsId }); }
+              catch (err) { console.error('protected workspace registration failed:', err?.message || err); }
             }
             broadcast('state', fullSnapshot());
             return sendJson(res, 200, { ok: true, workspaceId: wsId, isolationMode: wsObj.isolationMode, vm });
