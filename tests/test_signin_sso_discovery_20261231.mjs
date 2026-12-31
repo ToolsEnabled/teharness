@@ -1,6 +1,6 @@
 // Sign-in flow: cross-domain SSO auto-discovery + inline-only person capture.
-// The vault must find a stored identity provider (e.g. auth.campus.edu
-// feeding drive.campusmail.net) without the caller naming sso_site, and person
+// The vault must find a stored identity provider (e.g. auth.example.org
+// feeding drive.example.com) without the caller naming sso_site, and person
 // capture must never open a non-inline (:0) desktop window.
 
 import assert from 'node:assert/strict';
@@ -43,9 +43,9 @@ function makeDriver({ attached = true } = {}) {
         jar: [...cookies],
         async goto(u) { this.stage = 'sp_identify'; this.url = u; },
         async facts() {
-          if (this.stage === 'sp_identify') return { url: 'https://drive.campusmail.net/signin', hasUser: true, hasPassword: false };
-          if (this.stage === 'idp_login') return { url: 'https://auth.campus.edu/login', hasUser: true, hasPassword: true };
-          if (this.stage === 'signed_in') return { url: 'https://drive.campusmail.net/home', signedIn: true, markerFound: true };
+          if (this.stage === 'sp_identify') return { url: 'https://drive.example.com/signin', hasUser: true, hasPassword: false };
+          if (this.stage === 'idp_login') return { url: 'https://auth.example.org/login', hasUser: true, hasPassword: true };
+          if (this.stage === 'signed_in') return { url: 'https://drive.example.com/home', signedIn: true, markerFound: true };
           return { url: this.url || 'about:blank' };
         },
         classify(f) {
@@ -58,7 +58,7 @@ function makeDriver({ attached = true } = {}) {
           if (this.stage === 'sp_identify' && kind === 'username') { this.stage = 'idp_login'; return 'ok'; }
           if (this.stage === 'idp_login' && kind === 'username') return 'ok';
           if (this.stage === 'idp_login' && kind === 'password' && value === 'synthetic-idp-secret-999') {
-            this.jar.push({ name: 'session_tok', value: 'synthetic-session-cookie-abc', domain: 'drive.campusmail.net', path: '/', secure: true, httpOnly: true });
+            this.jar.push({ name: 'session_tok', value: 'synthetic-session-cookie-abc', domain: 'drive.example.com', path: '/', secure: true, httpOnly: true });
             this.stage = 'signed_in';
             return 'ok';
           }
@@ -81,25 +81,25 @@ test('vault_ensure_auth discovers a cross-domain IdP without sso_site', async t 
   const vault = createVault({ home: path.join(tmp, 'vault'), driver, env: { TEVAULT_GROUPS: 'use,admin' } });
   try {
     const saved = await vault.call('vault_save_login', {
-      site: 'auth.campus.edu',
+      site: 'auth.example.org',
       account: 'student@example.org',
       username: 'student@example.org',
       password: 'synthetic-idp-secret-999',
     });
     assert.equal(saved.ok, true, JSON.stringify(saved));
 
-    // No record on drive.campusmail.net, no sso_site passed: discovery must
-    // bootstrap from the stored auth.campus.edu login.
+    // No record on drive.example.com, no sso_site passed: discovery must
+    // bootstrap from the stored auth.example.org login.
     const res = await vault.call('vault_ensure_auth', {
-      site: 'drive.campusmail.net',
+      site: 'drive.example.com',
       account: 'student@example.org',
-      url: 'https://drive.campusmail.net/home',
+      url: 'https://drive.example.com/home',
       capture_inline: false,
     });
     assert.equal(res.ok, true, JSON.stringify(res));
     assert.equal(res.state, 'signed_in');
     assert.ok(['stored_login', 'stored_sso_login'].includes(res.via), `via=${res.via}`);
-    assert.equal(res.sso_site, 'auth.campus.edu');
+    assert.equal(res.sso_site, 'auth.example.org');
     assert.equal(driver.opened.length, 1);
   } finally {
     await vault.closeAll();
@@ -111,7 +111,7 @@ test('ambiguous IdP candidates do not bootstrap (no guess)', async t => {
   const driver = makeDriver();
   const vault = createVault({ home: path.join(tmp, 'vault'), driver, env: { TEVAULT_GROUPS: 'use,admin' } });
   try {
-    for (const site of ['auth.campus.edu', 'auth.other.example.org']) {
+    for (const site of ['auth.example.org', 'auth.example.net']) {
       const saved = await vault.call('vault_save_login', {
         site,
         account: 'student@example.org',
@@ -121,9 +121,9 @@ test('ambiguous IdP candidates do not bootstrap (no guess)', async t => {
       assert.equal(saved.ok, true, JSON.stringify(saved));
     }
     const res = await vault.call('vault_ensure_auth', {
-      site: 'drive.campusmail.net',
+      site: 'drive.example.com',
       account: 'student@example.org',
-      url: 'https://drive.campusmail.net/home',
+      url: 'https://drive.example.com/home',
       capture_inline: false,
     });
     assert.equal(res.ok, false);
@@ -142,9 +142,9 @@ test('person capture refuses a non-inline (:0) window', async t => {
     // No record anywhere: ensure-auth falls through to sign-in, finds no
     // IdP, and person capture must refuse the non-inline window.
     const res = await vault.call('vault_ensure_auth', {
-      site: 'drive.campusmail.net',
+      site: 'drive.example.com',
       account: 'student@example.org',
-      url: 'https://drive.campusmail.net/home',
+      url: 'https://drive.example.com/home',
       capture_inline: true,
     });
     assert.equal(res.ok, false);
