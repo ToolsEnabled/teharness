@@ -1,6 +1,6 @@
 // A lead marked busy (status "working" or a saved in-flight turn) with no live run never drains its queue, and the
 // Doctor, which inspects live runs, cannot see it. The hub watches for that state; once it has lasted a grace period
-// the lost turn is queued to continue once (the same receipt and attempt limit restart recovery uses) and the lead is
+// the lost turn is queued to continue (the same receipt restart recovery uses) and the lead is
 // freed. Workers are never touched.
 import { interruptMessage, finalizeAssistantToolEvents } from './restart-recovery.mjs';
 import { takeBackUnreadLanding } from './queue-landing.mjs';

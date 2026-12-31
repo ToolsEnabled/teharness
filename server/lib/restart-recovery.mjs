@@ -452,15 +452,19 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
       if (retry) {
         const { prompt, remoteLease, ...receipt } = turn;
         lead.queue ??= [];
+        const rapidAttempt = notCounted ? effectiveAttempt : (effectiveAttempt + 1);
         const recoveredItem = {
           ...receipt, id: receipt.id || `q_${randomUUID()}`, text: prompt, at: receipt.at || new Date().toISOString(),
-          attempt: gracefulConnectDetach ? effectiveAttempt : (effectiveAttempt + 1),
+          attempt: rapidAttempt,
           totalAttempts: notCounted ? totalAttempts : (totalAttempts + 1),
           resumeFromMessageId: primary.id,
         };
         delete recoveredItem.pause;
+        delete recoveredItem.notBeforeMs;
+        // Backoff follows this crash streak, not the lifetime total. A planned or healthy
+        // resume clears any delay left by an earlier crash.
         if (!pause && !notCounted) {
-          recoveredItem.notBeforeMs = Date.now() + restartBackoffMs(totalAttempts + 1);
+          recoveredItem.notBeforeMs = Date.now() + restartBackoffMs(rapidAttempt);
         }
         if (pause) {
           Object.assign(recoveredItem, { attempt: Math.max(1, Number(turn.attempt) || 0), totalAttempts,
@@ -531,10 +535,13 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
       }
       if (record) {
         record.pending = retry;
-        record.nextAttempt = workerAttempt + 1;
+        const workerRapid = workerNotCounted ? workerAttempt : (workerAttempt + 1);
+        record.nextAttempt = workerRapid;
         record.totalAttempts = workerNotCounted ? workerTotalAttempts : (workerTotalAttempts + 1);
         if (retry && !pause && !workerNotCounted) {
-          record.notBeforeMs = Date.now() + restartBackoffMs(workerTotalAttempts + 1);
+          record.notBeforeMs = Date.now() + restartBackoffMs(workerRapid);
+        } else {
+          delete record.notBeforeMs;
         }
         delete record.pause;
         if (pause) Object.assign(record, { nextAttempt: Math.max(1, workerAttempt), totalAttempts: workerTotalAttempts, pause: { stoppedTools: [] } });

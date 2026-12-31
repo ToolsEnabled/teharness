@@ -15158,6 +15158,8 @@ function createOwnedServer(options, stateDir, owner) {
       if (!closing && !stop.stoppedAt) await reconcileRemoteStop(lead, worker, stop);
     }
     if (!leadIsAvailable(lead) || leadIsPaused(lead)) return;
+    const holdUntil = Number(worker.restartDispatch?.notBeforeMs);
+    if (Number.isFinite(holdUntil) && holdUntil > Date.now()) return;
     const wsForResume = state.workspaces.find((ws) => ws.id === lead?.workspaceId) || null;
     const isMicroVmResume = isMicroVmWorkspace(wsForResume);
     const record = worker.restartDispatch;
