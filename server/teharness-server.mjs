@@ -22594,7 +22594,7 @@ function createOwnedServer(options, stateDir, owner) {
                   executePoolLead: async ({ poolLead, prompt: leadPrompt, historyMessages: leadHistory, sessionKey, signal: leadSignal, opts }) => {
                     // Shared Board updates are hub context, not pool-lead user
                     // text: strip the leading board block so it never reaches
-                    // the pool as a raw question (it corrupted m(x) titles).
+                    // the pool as a raw question (it corrupted magic-box titles).
                     const cleanLeadPrompt = String(leadPrompt || '').replace(/^\[Unread Shared Board updates \([^]]*\)\][\s\S]*?\[End of Shared Board updates\]\s*(?:\n\n)?/, '');
                     const isGpuLocalPool = isGpuLocalTeOrchLead(lead);
                     // Preserve host Knowledge/TEVault MCP servers; for local GPU TE Orch pools, exclude only Fleet MCP.
