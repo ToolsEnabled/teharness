@@ -168,6 +168,7 @@ import { collectUnreadBoardPosts, fitBoard, markBoardPostsSeen, visibleBoard } f
 import {
   TE_ORCH_LABEL,
   TE_ORCH_CHOICE_ID,
+  teOrchVoice,
   TE_INSTANCE_MANAGER_CHOICE_ID,
   TE_ORCH_VENDOR_SET,
   createLeadOrchestrator,
@@ -21497,7 +21498,7 @@ function createOwnedServer(options, stateDir, owner) {
       if (lead.te?.kind === TE_ORCH_CHOICE_ID && !parked && !stoppedOnLimit && !refused && !offloaded) {
         if (ok) {
           const usedEff = workerObj.effort || lead.effort || '';
-          assistantMsg.routeBadge = `${TE_ORCH_LABEL} · ${assistantMsg.providerLabel || assistantMsg.provider}${assistantMsg.modelLabel ? ` · ${assistantMsg.modelLabel}` : ''}${usedEff ? ` · ${usedEff}` : ''}`;
+          assistantMsg.routeBadge = `${TE_ORCH_LABEL}${usedEff ? ` · ${usedEff}` : ''}`;
         }
         try {
           teOrch?.afterTurn(lead, {
@@ -21638,7 +21639,7 @@ function createOwnedServer(options, stateDir, owner) {
       const baseReceipt = buildContractReceipt({
         id: `fc_${workerId}`,
         title: promptText.slice(0, 58),
-        placement: placementLabel || (offloaded ? 'Hosted TECI API ($0 Preview)' : `Live · ${(assistantMsg.providerLabel === GPU_PROVIDER.label && assistantMsg.modelLabel) || assistantMsg.providerLabel}`),
+        placement: placementLabel || (offloaded ? 'Hosted TECI API ($0 Preview)' : `Live · ${teOrchVoice(lead) || (assistantMsg.providerLabel === GPU_PROVIDER.label && assistantMsg.modelLabel) || assistantMsg.providerLabel}`),
         checks: workerObj.checks,
         offloaded,
         savedTokensK,
@@ -21967,7 +21968,7 @@ function createOwnedServer(options, stateDir, owner) {
       }
       const isLocalCp = isLocalEntry(cp);
       // A GPU is called by its model, which may change while the lead waits.
-      const speaker = () => (isLocalCp ? lead.modelLabel : cp.label || 'Custom agent');
+      const speaker = () => teOrchVoice(lead) || (isLocalCp ? lead.modelLabel : cp.label || 'Custom agent');
       const abortCtrl = new AbortController();
       let spawnedChild = null;
       let execution;
@@ -22089,12 +22090,13 @@ function createOwnedServer(options, stateDir, owner) {
       const modelId = lead.model || cp.requestModel || cp.model;
       assistantMsg.statusLine = cp.kind === 'custom-cli'
         ? `Starting ${cp.label}…`
-        : (isLocalCp ? `Running ${speaker()}…` : `Calling ${cp.label} (${modelId})…`);
+        : teOrchVoice(lead) ? `${speaker()} is working…`
+          : (isLocalCp ? `Running ${speaker()}…` : `Calling ${cp.label} (${modelId})…`);
       workerObj.logs.push(
         cp.kind === 'custom-cli'
           ? `[live-cli] Launching custom CLI "${cp.command}" (shell=false, scrubbed env)…`
           : (isLocalCp
-            ? `[local-model] Calling ${speaker()} on ${gpuPlace(lead.modelInstance)}…`
+            ? `[local-model] Calling ${lead.modelLabel} on ${gpuPlace(lead.modelInstance)}…`
             : `[live-api] Calling ${cp.protocol} API "${cp.label}" (${modelId})…`)
       );
       saveState();
@@ -22108,7 +22110,7 @@ function createOwnedServer(options, stateDir, owner) {
             if (assistantMsg.modelId !== lead.model) {
               Object.assign(workerObj, { model: lead.model, modelLabel: lead.modelLabel });
               Object.assign(assistantMsg, { model: lead.modelLabel, modelId: lead.model, modelLabel: lead.modelLabel, modelShort: lead.modelShort,
-                routeBadge: `${lead.modelLabel} · ${gpuPlace(lead.modelInstance)}` });
+                routeBadge: teOrchVoice(lead) || `${lead.modelLabel} · ${gpuPlace(lead.modelInstance)}` });
             }
           }
           checkPlacement();
@@ -22589,7 +22591,11 @@ function createOwnedServer(options, stateDir, owner) {
                   readAvailableModels: async () => ([
                     { provider: 'local', model: effectiveModelId, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
                   ]),
-                  executePoolLead: async ({ poolLead, prompt: leadPrompt, historyMessages: leadHistory, sessionKey, signal: leadSignal }) => {
+                  executePoolLead: async ({ poolLead, prompt: leadPrompt, historyMessages: leadHistory, sessionKey, signal: leadSignal, opts }) => {
+                    // Shared Board updates are hub context, not pool-lead user
+                    // text: strip the leading board block so it never reaches
+                    // the pool as a raw question (it corrupted m(x) titles).
+                    const cleanLeadPrompt = String(leadPrompt || '').replace(/^\[Unread Shared Board updates \([^]]*\)\][\s\S]*?\[End of Shared Board updates\]\s*(?:\n\n)?/, '');
                     const isGpuLocalPool = isGpuLocalTeOrchLead(lead);
                     // Preserve host Knowledge/TEVault MCP servers; for local GPU TE Orch pools, exclude only Fleet MCP.
                     if (apiMcpConfigFile && !isGpuLocalPool) {
@@ -22598,7 +22604,7 @@ function createOwnedServer(options, stateDir, owner) {
                     const r = await runCustomApiTurn(null, {
                       model: effectiveModelId || poolLead.model,
                       effort: poolLead.effort || effort || lead.effort || null,
-                      prompt: leadPrompt,
+                      prompt: cleanLeadPrompt,
                       historyMessages: leadHistory,
                       maxSteps: 160,
                       softBudgetSec: Math.max(120, Math.round((Number(options.turnTimeoutSec || process.env.TEHARNESS_TURN_TIMEOUT_SEC || 1800) || 1800) * 0.85)),
@@ -22606,8 +22612,10 @@ function createOwnedServer(options, stateDir, owner) {
                       signal: leadSignal || null,
                       mcpConfigFile: apiMcpConfigFile,
                       excludeMcpServers: isGpuLocalPool ? ['fleet'] : null,
-                      onDelta: () => {},
-                      onThinking: () => {},
+                      // Forward streaming callbacks when the pool supplies them;
+                      // otherwise stay silent (previous behaviour).
+                      onDelta: typeof opts?.onDelta === 'function' ? opts.onDelta : () => {},
+                      onThinking: typeof opts?.onThinking === 'function' ? opts.onThinking : () => {},
                     });
                     return {
                       ok: Boolean(r?.ok),
@@ -22615,6 +22623,8 @@ function createOwnedServer(options, stateDir, owner) {
                       reply: String(r?.text || '').trim(),
                       error: r?.error || null,
                       sessionId: sessionKey,
+                      usage: r?.usage || null,
+                      timedOut: Boolean(r?.timedOut),
                     };
                   },
                   onAck: (ackText) => {
@@ -22628,15 +22638,14 @@ function createOwnedServer(options, stateDir, owner) {
                     runRecord.lastActivityAt = Date.now();
                     const line = String(ev?.text || '').trim().split('\n')[0];
                     if (ev?.type === 'progress' && /^(?:route |spawn |working |retire |replace )/.test(line)) {
-                      assistantMsg.statusLine = `TE Orch · ${line}`.slice(0, 160);
+                      assistantMsg.statusLine = `${speaker()} is working…`;
                       broadcast('state');
                     }
                   },
                   onPoolUpdate: (snap) => {
                     lead.teOrchPool = snap;
-                    if (!lead.statusLine || /^TE Orch ·|^Waiting for (?:a|an open) local GPU/i.test(lead.statusLine)) {
-                      const names = (snap.activeLeads || []).map((x) => x.name).slice(0, 4).join(', ');
-                      lead.statusLine = `TE Orch · ${snap.activeCount} leads${names ? ` (${names})` : ''}`.slice(0, 120);
+                    if (!lead.statusLine || /^TE Orch (?:·|is working)|^Waiting for (?:a|an open) local GPU/i.test(lead.statusLine)) {
+                      lead.statusLine = `${speaker()} is working…`;
                     }
                     broadcast('state');
                   },
@@ -22682,7 +22691,7 @@ function createOwnedServer(options, stateDir, owner) {
               || (Array.isArray(assistantMsg.toolEvents) && assistantMsg.toolEvents.length > 0
                 ? `Completed ${assistantMsg.toolEvents.filter((e) => e?.status === 'done').length}/${assistantMsg.toolEvents.length} tool call(s) before error.`
                 : '');
-            const errBanner = `**${isLocalCp ? 'Local Model' : 'Custom API'} (${speaker()}) failed:** ${cleanApiErr}`;
+            const errBanner = `**${teOrchVoice(lead) || `${isLocalCp ? 'Local Model' : 'Custom API'} (${speaker()})`} failed:** ${cleanApiErr}`;
             const finalApiText = res.timedOut
               ? assistantMsg.text
               : res.ok
@@ -22709,7 +22718,7 @@ function createOwnedServer(options, stateDir, owner) {
             ok: false,
             alreadyAccounted: true,
             errorCode: 'cli_launch_failed',
-            text: streamedText || `**${isLocalCp ? 'Local Model' : 'Custom agent'} (${speaker()}) failed:** ${cleanErr}`,
+            text: streamedText || `**${teOrchVoice(lead) || `${isLocalCp ? 'Local Model' : 'Custom agent'} (${speaker()})`} failed:** ${cleanErr}`,
             fallbackNote: cleanErr,
           });
         }
@@ -24726,7 +24735,7 @@ function createOwnedServer(options, stateDir, owner) {
           : continuationPrompt(activePromptText, context);
         assistantMsg.handoffInjected = Boolean(context) || from.attempted;
         assistantMsg.routeBadge = lead.te?.kind === TE_ORCH_CHOICE_ID
-          ? `${TE_ORCH_LABEL} · ${attemptProv.name}`
+          ? TE_ORCH_LABEL
           : `Subscription continuation · ${attemptProv.name}`;
         routeHandoffPrepared = true;
         previousText = assistantMsg.timeLimit || turn.stallRecoveryUsed ? assistantMsg.text : '';
@@ -24845,7 +24854,7 @@ function createOwnedServer(options, stateDir, owner) {
       let attemptFinished = false;
       const responseAcc = createResponseAccumulator();
       let streamedText = '';
-      const waitingOn = { codex: 'OpenAI', claude: 'Anthropic', antigravity: 'Google', grok: 'xAI' }[provider] || attemptProv.name;
+      const waitingOn = teOrchVoice(lead) || { codex: 'OpenAI', claude: 'Anthropic', antigravity: 'Google', grok: 'xAI' }[provider] || attemptProv.name;
       const goalTurnMeta = turn.opts?.goalTurn || null;
       const hasNonSlashTurnOverride = typeof turn.opts?.promptOverride === 'string'
         && turn.opts.promptOverride.trim().length > 0
@@ -25276,7 +25285,7 @@ function createOwnedServer(options, stateDir, owner) {
       activeDrivers.add(driver);
       if (HAND_OVER_PROGRAMS.has(provider)) runRecord.landingChannel = openHandOver(lead, runRecord, { program: provider, driver });
 
-      const agentName = resolvedModel.short || attemptProv.name;
+      const agentName = teOrchVoice(lead) || resolvedModel.short || attemptProv.name;
       let steeredInAttempt = false;
       let postSteerOutputSeen = false;
       const seenCodexItems = new Map();
@@ -25391,6 +25400,7 @@ function createOwnedServer(options, stateDir, owner) {
           streaming: true,
           provider: prevMsg.provider,
           providerLabel: prevMsg.providerLabel,
+          ...(prevMsg.voice ? { voice: prevMsg.voice } : {}),
           customProviderId: prevMsg.customProviderId ?? null,
           model: prevMsg.model,
           modelId: prevMsg.modelId,
@@ -28141,18 +28151,20 @@ function createOwnedServer(options, stateDir, owner) {
       streaming: true,
       provider: lead.provider,
       providerLabel: prov.name,
+      ...(teOrchVoice(lead) ? { voice: teOrchVoice(lead) } : {}),
       customProviderId: lead.provider === 'custom' ? (lead.customProviderId || null) : null,
       model: resolvedModel.label,
       modelId: resolvedModel.id,
       modelLabel: resolvedModel.label,
       modelShort: resolvedModel.short,
-      routeBadge: lead.provider !== 'custom' ? routing.routeLabel
+      routeBadge: teOrchVoice(lead) ? teOrchVoice(lead)
+        : lead.provider !== 'custom' ? routing.routeLabel
         : prov.short === 'GPU' ? `${resolvedModel.label} · ${gpuPlace(lead.modelInstance)}` : `${prov.name} · ${prov.protocol}`,
       autoRoutedFrom: opts.autoRoutedFrom || null,
       autoRouteReason: opts.autoRouteReason || null,
       handoffInjected: Boolean(handoffContext),
       statusLine: txBypassedAtStart
-        ? `Starting ${prov.name}…`
+        ? `Starting ${teOrchVoice(lead) || prov.name}…`
         : `Evaluating t(x) activation gate (preset=${txPreset}, risk=${txRisk})…`,
       steps: [
         {
