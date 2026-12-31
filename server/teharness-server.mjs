@@ -13271,7 +13271,7 @@ function createOwnedServer(options, stateDir, owner) {
 
     const from = { provider: lead.provider, model: lead.model, effort: lead.effort };
     if (decision.action === 'retune' && decision.route) {
-      const localRoute = (decision.route.provider === 'local' || lead.te?.modelPolicy === 'local')
+      const localRoute = (decision.route.provider === 'local' || ['local', 'turbo'].includes(lead.te?.modelPolicy))
         ? resolveLocalGpuProviderForTeOrch(decision.route.model, lead.computerId, { pin: lead.te?.gpu?.endpointUrl || null })
         : null;
       const resolved = localRoute
@@ -13315,7 +13315,7 @@ function createOwnedServer(options, stateDir, owner) {
       }
       const provMeta = getLeadProviderMeta(lead);
       if (decision.route?.model || decision.route?.effort) {
-        const localRoute = (decision.route?.provider === 'local' || lead.te?.modelPolicy === 'local')
+        const localRoute = (decision.route?.provider === 'local' || ['local', 'turbo'].includes(lead.te?.modelPolicy))
           ? resolveLocalGpuProviderForTeOrch(decision.route?.model || lead.model, lead.computerId, { pin: lead.te?.gpu?.endpointUrl || null })
           : null;
         const resolved = localRoute
@@ -13540,7 +13540,7 @@ function createOwnedServer(options, stateDir, owner) {
   function watchOwnFleetJobs() {
     if (teOrchExternalAdapter?.enabled) return;
     for (const lead of state.leads) {
-      if (lead.te?.kind !== TE_ORCH_CHOICE_ID || lead.te.modelPolicy !== 'local' || deletingLeads.has(lead.id)) continue;
+      if (lead.te?.kind !== TE_ORCH_CHOICE_ID || ['local', 'turbo'].includes(lead.te.modelPolicy) === false || deletingLeads.has(lead.id)) continue;
       for (const row of leadFleetWorkers.rowsFor(lead.id)) {
         if (!hasFleetContractResult(lead, row.contractId)) fleetHubBridge.watchLeadContract?.({ leadId: lead.id, contractId: row.contractId, title: row.name });
       }
@@ -19832,7 +19832,7 @@ function createOwnedServer(options, stateDir, owner) {
             workstationsMcp: customWorkstationsMcp,
             engineOnly,
             modelPolicy: lead.te?.kind === TE_ORCH_CHOICE_ID ? (lead.te.modelPolicy || 'frontier') : null,
-            allowLocalActor: lead.provider === 'custom' || lead.provider === 'ollama' || lead.te?.modelPolicy === 'local' || lead.te?.modelPolicy === 'mixed',
+            allowLocalActor: lead.provider === 'custom' || lead.provider === 'ollama' || ['local', 'turbo'].includes(lead.te?.modelPolicy) || lead.te?.modelPolicy === 'mixed',
             localGpuEndpoint: lead.provider === 'custom' ? (leadCustomProvider(lead)?.baseUrl || null) : (resolveLocalGpuProviderForTeOrch(null, lead.computerId)?.baseUrl || null),
             localGpuModel: lead.provider === 'custom' ? (lead.model || null) : (resolveLocalGpuProviderForTeOrch(null, lead.computerId)?.model || null),
           });
@@ -24398,7 +24398,7 @@ function createOwnedServer(options, stateDir, owner) {
       allowedAccountIds: leadAllowedAccountIds(),
     });
     const pickContinuationForLead = async () => {
-      if (lead.te?.kind === TE_ORCH_CHOICE_ID && lead.te?.modelPolicy === 'local') {
+      if (lead.te?.kind === TE_ORCH_CHOICE_ID && ['local', 'turbo'].includes(lead.te?.modelPolicy)) {
         return { account: null, provider: lead.provider };
       }
       const next = pickContinuation();
@@ -27685,7 +27685,7 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   function pickParkedSubscription(wait, lead = null) {
-    if (lead?.te?.kind === TE_ORCH_CHOICE_ID && lead?.te?.modelPolicy === 'local') return null;
+    if (lead?.te?.kind === TE_ORCH_CHOICE_ID && ['local', 'turbo'].includes(lead?.te?.modelPolicy)) return null;
     if (wait.computerId === LOCAL_COMPUTER_ID && wait.workspace && !expandLocalPath(wait.workspace)) return null;
     const providers = availableSubscriptionVendors(wait.computerId);
     const wsAllowed = allowedTeloginsIdsForWorkspace(wait.workspaceId);

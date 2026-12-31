@@ -145,7 +145,7 @@ export function readExternalPoolSnapshot(poolRoot, conversationId) {
 }
 
 export function isGpuLocalTeOrchLead(lead) {
-  return Boolean(lead?.te?.gpu && lead?.te?.modelPolicy === 'local');
+  return Boolean(lead?.te?.gpu && ['local', 'turbo'].includes(lead?.te?.modelPolicy));
 }
 
 export function createTeOrchExternalAdapter({

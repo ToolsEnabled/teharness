@@ -527,7 +527,7 @@ function createFleetV5ComputerResolver({
     if (rootNodeId && !existing) throw refusal('FLEET_V5_WORKER_UNKNOWN', 'The requested existing worker is not in this tree.');
     const auto = isAutomatic || Boolean(options?.automaticModelSelection);
     const modelPolicy = String(contract?.modelPolicy || '').trim().toLowerCase();
-    const isLocalOnly = modelPolicy === 'local';
+    const isLocalOnly = modelPolicy === 'local' || modelPolicy === 'turbo';
     const isMixed = modelPolicy === 'mixed';
     const rawRequestedProvider = contract?.provider ?? contract?.configuration?.provider;
     const rawRequestedModel = contract?.model ?? contract?.configuration?.model;

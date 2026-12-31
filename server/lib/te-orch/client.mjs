@@ -15,7 +15,7 @@ import { TECI_API_SIGNUP_URL } from '../api-client.mjs';
 export const DEFAULT_TE_ORCH_API_URL = 'https://toolsenabled.ai/api/v1/te-orch';
 export const DEFAULT_TE_ORCH_TIMEOUT_MS = 1500;
 
-export const TE_ORCH_MODEL_POLICIES = Object.freeze(['frontier', 'local', 'mixed']);
+export const TE_ORCH_MODEL_POLICIES = Object.freeze(['frontier', 'local', 'mixed', 'turbo']);
 const ALLOWED_MODEL_POLICIES = new Set(TE_ORCH_MODEL_POLICIES);
 const ALLOWED_PROVIDERS = new Set(['claude', 'codex', 'antigravity', 'grok', 'teci', 'local']);
 const ALLOWED_TIERS = new Set(['frontier', 'local']);
@@ -283,21 +283,22 @@ function allLocalEntriesFull(localEntries) {
 export function localFallbackDecision(payload, { fallbackReason = 'local_fallback' } = {}) {
   const rawAvail = Array.isArray(payload?.available) ? payload.available : [];
   const policy = normalizeTeOrchModelPolicy(payload?.modelPolicy) || 'frontier';
-  const avail = policy === 'local'
+  const isLocalOnly = policy === 'local' || policy === 'turbo';
+  const avail = isLocalOnly
     ? rawAvail.filter((e) => e && e.provider === 'local')
     : (policy === 'frontier' ? rawAvail.filter((e) => e && e.provider !== 'local') : rawAvail.filter(Boolean));
   if (!avail.length) return null;
   const op = payload?.operation || 'turn';
   const session = payload?.session || {};
 
-  if (policy === 'local') {
+  if (isLocalOnly) {
     const best = pickLocalEntry(avail);
     if (!best) return null;
     if (allLocalEntriesFull(avail)) {
       return {
         provider: 'local',
         model: best.model,
-        effort: mapEffortForEntry(best, payload?.teEffort),
+        effort: mapEffortForEntry(best, policy === 'turbo' ? 'max' : payload?.teEffort),
         freshSession: false,
         reasonCode: 'local_wait_no_capacity',
         wait: true,
@@ -310,9 +311,9 @@ export function localFallbackDecision(payload, { fallbackReason = 'local_fallbac
     return {
       provider: 'local',
       model: curLocal.model,
-      effort: (op === 'turn' && !payload?.effortChanged && curLocal.efforts.includes(session.currentEffort))
+      effort: (policy !== 'turbo' && op === 'turn' && !payload?.effortChanged && curLocal.efforts.includes(session.currentEffort))
         ? session.currentEffort
-        : mapEffortForEntry(curLocal, payload?.teEffort),
+        : mapEffortForEntry(curLocal, policy === 'turbo' ? 'max' : payload?.teEffort),
       freshSession: op === 'start' || op === 'limit',
       reasonCode: op === 'stall' ? `${fallbackReason}_inspect` : `${fallbackReason}_local_${op}`,
       source: 'local-fallback',

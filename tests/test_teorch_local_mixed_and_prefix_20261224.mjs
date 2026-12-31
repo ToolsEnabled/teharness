@@ -112,10 +112,22 @@ test('1. Canonical byte-0 opening prompt matches locked 1634-byte SHA-256 across
 });
 
 test('2. TE Orch Frontier / Local / Mixed wire schema, gpuRoom metadata safety, and strict no-Frontier guarantee in Local mode', async () => {
-  assert.deepEqual([...TE_ORCH_MODEL_POLICIES], ['frontier', 'local', 'mixed']);
+  assert.deepEqual([...TE_ORCH_MODEL_POLICIES], ['frontier', 'local', 'mixed', 'turbo']);
   assert.equal(normalizeTeOrchModelPolicy('LOCAL'), 'local');
   assert.equal(normalizeTeOrchModelPolicy('mixed'), 'mixed');
+  assert.equal(normalizeTeOrchModelPolicy('TURBO'), 'turbo');
   assert.equal(normalizeTeOrchModelPolicy('unknown'), null);
+  // Turbo is local-only with effort forced to max, regardless of requested effort.
+  const fbTurbo = localFallbackDecision({
+    modelPolicy: 'turbo', operation: 'start', teEffort: 'low',
+    available: [
+      { provider: 'claude', model: 'claude-opus-4-6', efforts: ['low', 'medium', 'high', 'max'] },
+      { provider: 'local', model: 'local-model-a', efforts: ['low', 'medium', 'high', 'max'], freeSlots: 2 },
+    ],
+  });
+  assert.equal(fbTurbo.provider, 'local');
+  assert.equal(fbTurbo.model, 'local-model-a');
+  assert.equal(fbTurbo.effort, 'max');
 
   const req = buildTeOrchMetadataRequest({
     operation: 'turn',
