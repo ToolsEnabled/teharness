@@ -510,7 +510,7 @@ import {
 import { buildFleetHooksObject, writeLeadFleetContextFile } from './lib/fleet-hooks.mjs';
 import { createHooksWorkflowsStore } from './lib/agent-hooks-workflows.mjs';
 import { runHook } from './lib/hook-runner.mjs';
-import { findUnfinishedWork, finishMessage } from './lib/finish-check.mjs';
+import { findUnfinishedWork, findNoWorkTurn, finishMessage } from './lib/finish-check.mjs';
 import { createRuntimeBuilder } from './lib/runtime-builder.mjs';
 import { createToolBuilderStore } from './lib/toolbuilder.mjs';
 import { runScreenControlCommand } from './lib/bundled-connectors.mjs';
@@ -9923,7 +9923,8 @@ function createOwnedServer(options, stateDir, owner) {
 
     const back = answers.find((answer) => answer.block);
     const found = back ? null : (runtimeBuilder.settings().finishCheck.enabled
-      ? findUnfinishedWork({ reply: assistantMsg.text, request: request?.text, mode, toolEvents }) : null);
+      ? findUnfinishedWork({ reply: assistantMsg.text, request: request?.text, mode, toolEvents })
+        || findNoWorkTurn({ reply: assistantMsg.text, mode, toolEvents }) : null);
     if (!back && !found) return;
     if (runtimeBuilder.policyOn('unfinished')) {
       const decision = runtimeBuilder.decide('unfinished', { role: 'lead', event: 'unfinished-work', id: lead.id, eventId: `unfinished:${assistantMsg.id}`,
@@ -21458,7 +21459,11 @@ function createOwnedServer(options, stateDir, owner) {
         ? planReachRail({ lead, turn, assistantMsg, workerObj, replyText, promptText, mode,
           here: workerObj.computerId || lead.computerId || LOCAL_COMPUTER_ID })
         : null;
-      workerObj.status = parked ? 'waiting-for-reset' : (stoppedOnLimit ? 'stopped' : (ok ? 'done' : 'failed'));
+      // An ACT turn with no tool work never stamps a verified receipt.
+      const noWorkTurn = Boolean(ok && !refused && !parked && !stoppedOnLimit && !signInBlocker
+        && String(mode).toUpperCase() === 'ACT'
+        && !(Array.isArray(assistantMsg.toolEvents) && assistantMsg.toolEvents.length > 0));
+      workerObj.status = parked ? 'waiting-for-reset' : (stoppedOnLimit ? 'stopped' : (ok ? (noWorkTurn ? 'incomplete' : 'done') : 'failed'));
       workerObj.elapsedSec = elapsedSec;
       workerObj.placement = offloaded ? 'teci' : 'frontier';
       if (limitInfo) workerObj.limitInfo = limitInfo;
@@ -21476,7 +21481,7 @@ function createOwnedServer(options, stateDir, owner) {
           ? '[limit] Parked until a subscription is eligible.'
           : `[limit] Stopped: subscription limit reached (resets ${limitInfo?.resetsAtText || limitInfo?.resetsAt || 'later'})`);
       } else {
-        workerObj.checks.push(refused ? 'safety-refusal-halted' : (ok ? 'verified ✓' : { name: 'live-cli-failed', pass: false }));
+        workerObj.checks.push(refused ? 'safety-refusal-halted' : (noWorkTurn ? { name: 'no-tool-work', pass: false } : (ok ? 'verified ✓' : { name: 'live-cli-failed', pass: false })));
         if (refused) {
           workerObj.logs.push('[safety] Provider safety refusal detected — retries halted immediately.');
         } else if (!ok) {
@@ -21564,10 +21569,10 @@ function createOwnedServer(options, stateDir, owner) {
       };
       assistantMsg.steps[3] = {
         label: 'Emit f(x) Receipt',
-        status: endStepStatus,
+        status: noWorkTurn ? 'failed' : endStepStatus,
         detail: stoppedOnLimit
           ? 'stopped: subscription limit reached'
-          : (refused ? 'safety-refusal-halted' : (ok ? `fc_${workerId} · verified ✓` : `fc_${workerId} · failed`)),
+          : (noWorkTurn ? 'no tool work this turn — not verified' : (refused ? 'safety-refusal-halted' : (ok ? `fc_${workerId} · verified ✓` : `fc_${workerId} · failed`))),
       };
       const activeTurnRun = activeRuns.get(lead.id) || turnRunRef || null;
       assistantMsg.text = withApprovalNotices(vaultRequest?.text ?? vaultCardRequest?.text ?? (reachRail ? reachRail.text : replyText), assistantMsg);

@@ -15,6 +15,10 @@ const REST = [
   /^\s*(?:[-*#>\s]*)(?:\*\*)?(?:still to do|remaining work|not done(?: yet)?|left to do|unfinished|open work|to do next)\b/im,
   /\b(?:not|isn['’]t) (?:yet )?(?:finished|complete|done)(?: yet)?\b/i,
 ];
+// An intent-only reply: the agent announces it will check/resume, but did no work.
+// Such a turn must never close as Done — it is sent back for the real work.
+const INTENT_ONLY = /\b(?:resuming|checking the (?:lane|state|status)|before repeating|to see what'?s already done|checking first|will (?:check|look|inspect)|let me (?:check|look|inspect|resume))\b/i;
+
 // The agent says what stops it, or that the person holds the step back.
 const NAMED_BLOCKER = /^\s*(?:[-*>\s]*)(?:\*\*)?blocked(?: by)?\s*:/im;
 const HELD = /\b(?:you (?:asked|told|said|wanted)|as you asked|on your word|your (?:go|word|ok|approval|decision)|until you (?:say|approve|decide)|(?:launch|publication|publish|release) hold|on hold)\b/i;
@@ -27,6 +31,15 @@ function proseOf(text) {
 
 export function turnChangedSomething(toolEvents) {
   return (Array.isArray(toolEvents) ? toolEvents : []).some((event) => CHANGES.test(String(event?.name || event?.toolName || '')));
+}
+
+/** An ACT turn that did no tool work and only announced intent, as { kind, quote }, or null. */
+export function findNoWorkTurn({ reply, mode = 'ACT', toolEvents = [] } = {}) {
+  if (String(mode).toUpperCase() !== 'ACT') return null;
+  if (Array.isArray(toolEvents) && toolEvents.length > 0) return null;
+  const text = proseOf(reply);
+  if (!text.trim() || !INTENT_ONLY.test(text)) return null;
+  return { kind: 'no-work', quote: text.replace(/\s+/g, ' ').trim().slice(0, 240) };
 }
 
 /** What the answer leaves open, as { kind, quote }, or null. */
@@ -56,6 +69,8 @@ export function finishMessage(found) {
     `Your last answer leaves this open: "${found.quote}"`,
     found.kind === 'not-live'
       ? 'Finished work that nobody can use is not finished. If the request already covers it, put it into use now through the normal release steps, check that it works where the person uses it, and say what you checked.'
+      : found.kind === 'no-work'
+      ? 'You ended the turn with no tool work and only an intent statement. Do the work now with tools, verify the result, and report what you checked.'
       : 'Finish the rest of the request now and check the result.',
     'Preserve explicit user limits and genuinely external dependencies. This continuation does not allow spending, deleting, publishing or anything else that the person has not already allowed.',
     'If something really stops you, start a line with "Blocked:" and name the exact thing and who can clear it. Do not ask for permission that you already have.',
