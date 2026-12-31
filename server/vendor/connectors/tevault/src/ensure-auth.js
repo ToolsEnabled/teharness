@@ -214,7 +214,7 @@ export async function runEnsureAuth({
       } else if (typeof args.account === 'string' && args.account.trim()) {
         // Fall through to Stage 2: the sign-in gate discovers a stored
         // identity provider (including cross-domain IdPs such as
-        // auth.ucr.edu) before any person capture is considered.
+        // auth.example.org) before any person capture is considered.
         if (!steps.includes('preflight:no_record')) steps.push('preflight:no_record');
         steps.push('preflight:sso_discovery');
       } else if (canPersonCapture) {
