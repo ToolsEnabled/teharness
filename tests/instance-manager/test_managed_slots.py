@@ -522,6 +522,39 @@ class SharedLease(unittest.TestCase):
         self.launch.assert_not_called()
         self.assertFalse(self.probes)
 
+    def test_ready_gpu_keeps_its_registration_through_a_status_blip(self):
+        self.row["endpoint_url"] = "http://127.0.0.1:9/v1"
+        samples = [ValueError("lost")] * (m.STATUS_ATTEMPTS + 2) + [[]]
+        with mock.patch.object(m, "model_ready", return_value=True):
+            self.assertEqual(self.watch(*samples), 0)
+        self.assertNotIn("Releasing", self.err.getvalue())
+        self.assertIn("keeps trying", self.err.getvalue())
+        self.assertGreaterEqual(len(self.probes), m.STATUS_ATTEMPTS + 1)
+
+    def test_down_model_still_releases_after_repeated_status_failures(self):
+        self.row["endpoint_url"] = "http://127.0.0.1:9/v1"
+        with mock.patch.object(m, "model_ready", return_value=False):
+            with self.assertRaisesRegex(ValueError, "Releasing"):
+                self.watch(*([ValueError("lost")] * m.STATUS_ATTEMPTS))
+        self.assertEqual(len(self.probes), m.STATUS_ATTEMPTS)
+
+    def test_hold_keeps_a_ready_gpu_when_status_fails(self):
+        self.row["endpoint_url"] = "http://127.0.0.1:9/v1"
+        calls = {"n": 0}
+
+        def holders(*_a, **_k):
+            calls["n"] += 1
+            if calls["n"] <= m.STATUS_ATTEMPTS + 1:
+                raise ValueError("lost")
+            return set()
+
+        with mock.patch.object(m, "current_holders", side_effect=holders), \
+             mock.patch.object(m, "model_ready", return_value=True):
+            m.hold_after_solo(self.row, None, self.row["expires"] - 1000, True)
+        self.assertNotIn("Releasing", self.err.getvalue())
+        self.assertIn("keeps trying", self.err.getvalue())
+        self.assertGreater(calls["n"], m.STATUS_ATTEMPTS)
+
     def test_relay_exit_releases_without_touching_other_leads(self):
         relay = mock.Mock()
         relay.poll.return_value = 1
