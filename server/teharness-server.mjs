@@ -15159,7 +15159,25 @@ function createOwnedServer(options, stateDir, owner) {
     }
     if (!leadIsAvailable(lead) || leadIsPaused(lead)) return;
     const holdUntil = Number(worker.restartDispatch?.notBeforeMs);
-    if (Number.isFinite(holdUntil) && holdUntil > Date.now()) return;
+    if (Number.isFinite(holdUntil) && holdUntil > Date.now()) {
+      const waitMs = holdUntil - Date.now();
+      const key = `restart-backoff:${worker.id}`;
+      if (!delayTimers.has(key)) {
+        const timer = setTimeout(() => {
+          delayTimers.delete(key);
+          void resumeWorker(lead, worker).catch(console.error);
+        }, waitMs);
+        timer.unref?.();
+        delayTimers.set(key, timer);
+      }
+      return;
+    }
+    const backoffKey = `restart-backoff:${worker.id}`;
+    const pendingTimer = delayTimers.get(backoffKey);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      delayTimers.delete(backoffKey);
+    }
     const wsForResume = state.workspaces.find((ws) => ws.id === lead?.workspaceId) || null;
     const isMicroVmResume = isMicroVmWorkspace(wsForResume);
     const record = worker.restartDispatch;

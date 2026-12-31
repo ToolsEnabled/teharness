@@ -244,3 +244,20 @@ test('a real hub: release restarts and crashes both keep the work going', async 
   await until(() => turns.length === 1, { label: 'run after the message' });
   assert.equal((await shown()).stoppedByRestart, undefined);
 });
+
+test('a planned restart clears a crash wait that is already queued', () => {
+  const state = busy({ ranMs: 2_000, text: '' });
+  const lead = state.leads[0];
+  lead.status = 'ready';
+  lead.inflight = null;
+  lead.messages[1].streaming = false;
+  lead.queue = [{ id: 'q1', text: 'Do it', attempt: 3, totalAttempts: 3, resumeFromMessageId: 'm1', notBeforeMs: Date.now() + 300_000 }];
+  lead.workers = [{ id: 'w1', status: 'interrupted', restartDispatch: { body: { task: 'x' }, execMode: 'live-cli', attempt: 2, totalAttempts: 2, pending: true, notBeforeMs: Date.now() + 300_000 } }];
+  reconcileRestart(state, 'live-cli', new Set(), { planned: true });
+  assert.equal(lead.queue[0].notBeforeMs, undefined);
+  assert.equal(lead.queue[0].attempt, 3);
+  assert.equal(lead.workers[0].restartDispatch.notBeforeMs, undefined);
+  assert.equal(lead.workers[0].restartDispatch.attempt, 2);
+  assert.equal(lead.stoppedByRestart, undefined);
+});
+
