@@ -9897,7 +9897,7 @@ function createOwnedServer(options, stateDir, owner) {
     return true;
   }
 
-  async function afterTurnHooks(lead, turn, assistantMsg, { ok, reason, toolEvents }) {
+  async function afterTurnHooks(lead, turn, assistantMsg, { ok, reason, toolEvents, designedTurn }) {
     const status = ok ? 'success' : (assistantMsg.stopped ? 'stopped' : 'error');
     const request = lastRequestOf(lead);
     const payload = hookPayload(lead, 'turn', 'Stop', {
@@ -9923,11 +9923,12 @@ function createOwnedServer(options, stateDir, owner) {
 
     const back = answers.find((answer) => answer.block);
     // Designed no-tool replies (vault / sign-in / computer directives) are never
-    // intent-only turns, so they must not be sent back for tool work.
-    const designedDirective = /\[TE(?:Vault login|Harness (?:sign-in|open-computer|computer)):/.test(String(assistantMsg.text || ''));
+    // intent-only turns, so they must not be sent back for tool work. The caller
+    // passes designedTurn from the directive flags computed before the directive
+    // tags were stripped from assistantMsg.text, so a text scan cannot see them.
     const found = back ? null : (runtimeBuilder.settings().finishCheck.enabled
       ? findUnfinishedWork({ reply: assistantMsg.text, request: request?.text, mode, toolEvents })
-        || (designedDirective ? null : findNoWorkTurn({ reply: assistantMsg.text, mode, toolEvents })) : null);
+        || (designedTurn ? null : findNoWorkTurn({ reply: assistantMsg.text, mode, toolEvents })) : null);
     if (!back && !found) return;
     if (runtimeBuilder.policyOn('unfinished')) {
       const decision = runtimeBuilder.decide('unfinished', { role: 'lead', event: 'unfinished-work', id: lead.id, eventId: `unfinished:${assistantMsg.id}`,
@@ -19242,7 +19243,7 @@ function createOwnedServer(options, stateDir, owner) {
         return entry;
       });
     }
-    if (!isFocused && ['done', 'failed', 'stopped', 'cancelled', 'interrupted'].includes(view.status)) {
+    if (!isFocused && ['done', 'failed', 'stopped', 'cancelled', 'interrupted', 'incomplete'].includes(view.status)) {
       if (typeof view.output === 'string' && view.output.length > 1200) {
         view.output = view.output.slice(0, 1199) + '…';
       }
@@ -21462,11 +21463,20 @@ function createOwnedServer(options, stateDir, owner) {
         ? planReachRail({ lead, turn, assistantMsg, workerObj, replyText, promptText, mode,
           here: workerObj.computerId || lead.computerId || LOCAL_COMPUTER_ID })
         : null;
+      // Probe for an open-computer directive in the raw reply before the receipt
+      // is stamped: the directive is only parsed from assistantMsg.text further
+      // down, so without this probe an intent-worded directive reply would be
+      // marked incomplete. takeComputerOpenDirective is pure; the real parse
+      // still runs below.
+      const hasOpenComputerDirective = Boolean(ok && !signInBlocker && !vaultRequest && !vaultCardRequest
+        && !parked && !stoppedOnLimit && !refused
+        && takeComputerOpenDirective(replyText));
       // Only an intent-only ACT turn (no tool work across every message part, and
-      // no vault / reach-rail / sign-in directive) fails the receipt. Substantive
-      // no-tool answers and designed no-tool replies still close normally.
+      // no vault / reach-rail / sign-in / open-computer directive) fails the
+      // receipt. Substantive no-tool answers and designed no-tool replies still
+      // close normally.
       const noWorkTurn = Boolean(ok && !refused && !parked && !stoppedOnLimit && !signInBlocker
-        && !vaultRequest && !vaultCardRequest && !reachRail
+        && !vaultRequest && !vaultCardRequest && !reachRail && !hasOpenComputerDirective
         && findNoWorkTurn({
           reply: replyText,
           mode,
@@ -21496,6 +21506,8 @@ function createOwnedServer(options, stateDir, owner) {
         } else if (!ok) {
           if (fallbackNote) workerObj.logs.push(`[live-cli] ${scrubSecrets(fallbackNote)}`);
           workerObj.logs.push(`[receipt] fc_${workerId} ${offloaded ? 'hosted TECI API' : 'live-cli'} failed in ${elapsedSec}s ✗`);
+        } else if (noWorkTurn) {
+          workerObj.logs.push(`[receipt] fc_${workerId} ${offloaded ? 'hosted TECI API' : 'live-cli'} incomplete in ${elapsedSec}s — no tool work ✗`);
         } else if (fallbackNote) {
           workerObj.logs.push(`[live-cli] ${scrubSecrets(fallbackNote)}`);
         } else {
@@ -21873,7 +21885,8 @@ function createOwnedServer(options, stateDir, owner) {
           goalLoopFollowup.afterFinish();
           if (!parked && !stoppedOnLimit && !waitingForSignIn && !refused && !transientRetryPlan.shouldRetry && !reachRail?.hasPendingReach) {
             setImmediate(() => void afterTurnHooks(lead, turn, assistantMsg, { ok, reason,
-              toolEvents: turnMessages.length > 1 ? turnMessages.flatMap((part) => part.toolEvents || []) : assistantMsg.toolEvents })
+              toolEvents: turnMessages.length > 1 ? turnMessages.flatMap((part) => part.toolEvents || []) : assistantMsg.toolEvents,
+              designedTurn: Boolean(vaultRequest || vaultCardRequest || reachRail || signInBlocker || openComputerDirective) })
               .catch((err) => console.error('[hooks] after a turn:', err?.message || err)));
           }
         }

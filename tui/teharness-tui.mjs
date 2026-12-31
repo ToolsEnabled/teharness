@@ -18415,7 +18415,7 @@ function renderWorkersView(W, H, startRow, colOffset) {
             ? `${RD.sub}◎`
             : w.status === 'done'
               ? `${SIG.done}✓`
-              : (w.status === 'stopped' ? `${SIG.fail}■` : (w.status === 'failed' || w.status === 'interrupted' ? `${SIG.fail}✗` : `${SIG.work}${SPINNER[ui.spinFrame % SPINNER.length]}`));
+              : (w.status === 'stopped' ? `${SIG.fail}■` : (w.status === 'failed' || w.status === 'interrupted' || w.status === 'incomplete' ? `${SIG.fail}✗` : `${SIG.work}${SPINNER[ui.spinFrame % SPINNER.length]}`));
         const routeTag = routeTagOf(w, rowBg);
         const routeCol = `${routeTag}${' '.repeat(routeW - cellLen(routeTag))}`;
         const where = whereOf(w);
@@ -18490,7 +18490,9 @@ function renderWorkersView(W, H, startRow, colOffset) {
             ? `${SIG.done}✓ completed`
             : sw.status === 'stopped'
               ? `${SIG.fail}■ stopped`
-              : (sw.status === 'failed' || sw.status === 'interrupted' ? `${SIG.fail}✗ not finished` : `${SIG.work}${SPINNER[ui.spinFrame % SPINNER.length]} ${swStory.state.toLowerCase()}`);
+              : sw.status === 'incomplete'
+                ? `${SIG.fail}✗ incomplete — no tool work`
+                : (sw.status === 'failed' || sw.status === 'interrupted' ? `${SIG.fail}✗ not finished` : `${SIG.work}${SPINNER[ui.spinFrame % SPINNER.length]} ${swStory.state.toLowerCase()}`);
       const swComp = sw.computerName || sw.computerId || 'This computer';
       const swFolder = sw.folder || lead.workspace || '~/workspace/teharness';
       const swWhere = `@${swComp} · ${swFolder}`;
