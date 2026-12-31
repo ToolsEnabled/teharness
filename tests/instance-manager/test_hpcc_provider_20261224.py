@@ -236,10 +236,17 @@ class TestHpccProviderCompliance(unittest.TestCase):
         ])
 
         def runner_quota(_c, cmd, **_kw):
+            if "ARTIFACT_CHECK_DONE" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, done, "")
             return subprocess.CompletedProcess(cmd, 0, _bundle(scontrol=full_node, user_sq=busy), "")
 
-        with self.assertRaisesRegex(hpcc.HpccError, "No HPCC GPU quota free"):
-            hpcc.preflight(cfg, runner=runner_quota)
+        held = hpcc.preflight(cfg, runner=runner_quota)
+        self.assertTrue(held["ok"])
+        self.assertTrue(held["queued_for_gpu"])
+        self.assertEqual(held["available_gpus"], 0)
+        self.assertIsNone(hpcc.launch_wait_reason({
+            "probe_ok": True, "user_quota_free_gpus": 0, "physical_free_gpus": 0,
+        }))
 
         attempts = {"n": 0}
 

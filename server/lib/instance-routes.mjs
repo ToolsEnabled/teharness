@@ -723,6 +723,41 @@ export function createInstanceRoutes({
       } catch (e) {
         return instanceBindingError(res, { code: 'HPCC_LAUNCH_FAILED' }, e.message || 'Could not launch HPCC GPU.', 409);
       }
+      if (started?.queued_for_gpu) {
+        const job = started.slurm_job_id || started.id;
+        if (leadAction !== 'warm') {
+          const waitMs = Math.max(6 * 60 * 60 * 1000, (Number(started.hours) || 4) * 3600 * 1000);
+          const until = Date.now() + waitMs;
+          void (async () => {
+            while (Date.now() < until) {
+              try {
+                const ready = await resolveManagedInstance(started.id, '');
+                if (ready?.ready) {
+                  const leadInstance = normalizeLeadModelInstance({
+                    target: 'managed', managedId: ready.id, vendor: 'hpcc', provider: 'hpcc',
+                    region: ready.region, engine: ready.engine, model: ready.model, gpu: ready.gpu,
+                    endpointUrl: ready.endpointUrl, tools: true,
+                    instanceSlots: body?.teOrch === true ? 1 : (body.instanceSlots ?? ready.instanceSlots ?? 1),
+                    ctx: body.ctx ?? ready.ctx, updatedAt: nowIso(),
+                  });
+                  const attached = await commitGpuLead({ body, leadAction, targetLead, leadInstance, summaryLine: withoutALead(ready), runner: loadInstanceRunnerConfig(stateDir) });
+                  if (attached?.ok) {
+                    saveState();
+                    broadcast('state', fullSnapshot());
+                  }
+                  return;
+                }
+              } catch { /* still queued */ }
+              await new Promise((r) => setTimeout(r, 15000));
+            }
+          })();
+        }
+        return sendJson(res, 202, {
+          ok: true, launched: true, starting: true, queued: true,
+          slot: requestedSlot, managedId: started.id, slurmJobId: started.slurm_job_id || null,
+          summary: started.message || `HPCC ${requestedSlot} is queued until a GPU frees (SLURM ${job}).`,
+        });
+      }
       if (leadAction === 'warm') {
         return sendJson(res, 200, { ok: true, launched: true, warming: true, slot: requestedSlot, managedId: started.id, slurmJobId: started.slurm_job_id || null, hpcc: started });
       }
