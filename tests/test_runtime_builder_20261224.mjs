@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createHooksWorkflowsStore, EVENT_ACTIONS } from '../server/lib/agent-hooks-workflows.mjs';
-import { findUnfinishedWork } from '../server/lib/finish-check.mjs';
+import { findNoWorkTurn, findUnfinishedWork } from '../server/lib/finish-check.mjs';
 import { createToolHooks, readHookAnswer } from '../server/lib/hook-runner.mjs';
 import { createRuntimeBuilder, readProgramHooks } from '../server/lib/runtime-builder.mjs';
 import { prepareRuntimeOverlayStatic, resolveRuntimeOverlayTurnAsync } from '../server/lib/runtime-overlay.mjs';
@@ -196,6 +196,20 @@ test('the finish check finds work that is left unused and respects what the pers
   assert.equal(found('Not deployed yet.', "don't stop until it is done"), 'not-live');
   assert.equal(found('Not deployed yet.', 'build', { mode: 'READ' }), null);
   assert.equal(found('Not deployed yet.', 'build', { toolEvents: [{ name: 'read_file' }] }), null, 'a turn that changed nothing left nothing');
+});
+
+test('an intent-only ACT turn with no tool work is no-work, and answers are not', () => {
+  const noWork = (reply, extra = {}) => findNoWorkTurn({ reply, toolEvents: [], ...extra })?.kind || null;
+  assert.equal(noWork('Resuming — checking the lane state first to see what is already done before repeating anything.'), 'no-work');
+  assert.equal(noWork('Checking the state first.'), 'no-work');
+  // Substantive no-tool answers close normally.
+  assert.equal(noWork('The capital of France is Paris.'), null);
+  assert.equal(noWork('The final page will look like a two-column grid with the menu on the left.'), null);
+  assert.equal(noWork('I will check nothing further; the build is already verified at commit 5beafc4.'), null);
+  // Tool work, READ mode, and long evidence-bearing replies are not no-work.
+  assert.equal(noWork('Resuming — checking the lane state first.', { toolEvents: [{ name: 'read_file' }] }), null);
+  assert.equal(noWork('Resuming — checking the lane state first.', { mode: 'READ' }), null);
+  assert.equal(noWork('Resuming — checking the lane state first. ' + 'Evidence: '.repeat(200)), null, 'long replies are answers');
 });
 
 test('unfinished work goes back to the agent, at most as often as allowed, and only when it is switched on', async (t) => {

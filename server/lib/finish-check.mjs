@@ -17,7 +17,9 @@ const REST = [
 ];
 // An intent-only reply: the agent announces it will check/resume, but did no work.
 // Such a turn must never close as Done — it is sent back for the real work.
-const INTENT_ONLY = /\b(?:resuming|checking the (?:lane|state|status)|before repeating|to see what'?s already done|checking first|will (?:check|look|inspect)|let me (?:check|look|inspect|resume))\b/i;
+// Kept narrow on purpose: "will look like" / "will check nothing" are ordinary
+// prose, so bare "will check|look|inspect" and "let me ..." are not triggers.
+const INTENT_ONLY = /\b(?:resuming|checking the (?:lane|state|status)|before repeating|to see what'?s already done|checking first)\b/i;
 
 // The agent says what stops it, or that the person holds the step back.
 const NAMED_BLOCKER = /^\s*(?:[-*>\s]*)(?:\*\*)?blocked(?: by)?\s*:/im;
@@ -38,7 +40,8 @@ export function findNoWorkTurn({ reply, mode = 'ACT', toolEvents = [] } = {}) {
   if (String(mode).toUpperCase() !== 'ACT') return null;
   if (Array.isArray(toolEvents) && toolEvents.length > 0) return null;
   const text = proseOf(reply);
-  if (!text.trim() || !INTENT_ONLY.test(text)) return null;
+  // Intent-only turns are short announcements. A long reply with evidence is an answer.
+  if (!text.trim() || text.length > 800 || !INTENT_ONLY.test(text)) return null;
   return { kind: 'no-work', quote: text.replace(/\s+/g, ' ').trim().slice(0, 240) };
 }
 

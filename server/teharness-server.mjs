@@ -21459,10 +21459,16 @@ function createOwnedServer(options, stateDir, owner) {
         ? planReachRail({ lead, turn, assistantMsg, workerObj, replyText, promptText, mode,
           here: workerObj.computerId || lead.computerId || LOCAL_COMPUTER_ID })
         : null;
-      // An ACT turn with no tool work never stamps a verified receipt.
+      // Only an intent-only ACT turn (no tool work across every message part, and
+      // no vault / reach-rail / sign-in directive) fails the receipt. Substantive
+      // no-tool answers and designed no-tool replies still close normally.
       const noWorkTurn = Boolean(ok && !refused && !parked && !stoppedOnLimit && !signInBlocker
-        && String(mode).toUpperCase() === 'ACT'
-        && !(Array.isArray(assistantMsg.toolEvents) && assistantMsg.toolEvents.length > 0));
+        && !vaultRequest && !vaultCardRequest && !reachRail
+        && findNoWorkTurn({
+          reply: replyText,
+          mode,
+          toolEvents: (Array.isArray(turnMessages) ? turnMessages : []).flatMap((part) => part?.toolEvents || []),
+        }));
       workerObj.status = parked ? 'waiting-for-reset' : (stoppedOnLimit ? 'stopped' : (ok ? (noWorkTurn ? 'incomplete' : 'done') : 'failed'));
       workerObj.elapsedSec = elapsedSec;
       workerObj.placement = offloaded ? 'teci' : 'frontier';
