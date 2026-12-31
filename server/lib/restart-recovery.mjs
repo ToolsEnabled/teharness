@@ -254,6 +254,16 @@ export function reconcileRestart(state, savedExecMode, unresolvedRuns = new Set(
       lead.queue = [...waiting, ...(lead.queue || [])];
     }
     delete lead.parkedTurns;
+    // A planned restart must not keep a crash waiting. Usage parks (item.wait) stay deferred.
+    if (planned && !pause) {
+      for (const item of lead.queue || []) {
+        if (!item || item.wait) continue;
+        if (item.resumeFromMessageId || Number(item.attempt) > 0) delete item.notBeforeMs;
+      }
+      for (const worker of lead.workers || []) {
+        if (worker?.restartDispatch) delete worker.restartDispatch.notBeforeMs;
+      }
+    }
     const streaming = (lead.messages || []).filter((m) => m.role === 'assistant' && m.streaming);
     const turn = lead.inflight || legacyTurn(lead, savedExecMode);
     const approvalExpired = !pause && expireRestartApprovals(state, lead, lead);
