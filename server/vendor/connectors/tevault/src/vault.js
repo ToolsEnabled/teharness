@@ -653,7 +653,7 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
   }
 
   // Auto-discover a stored identity provider for `requestedHost` when the
-  // caller did not name one. Cross-domain IdPs (e.g. auth.ucr.edu feeding
+  // caller did not name one. Cross-domain IdPs (e.g. auth.example.org feeding
   // google.com) are invisible to same-registrable-domain aliasing, so when the
   // primary gate fails for a named account, scan stored sites for an account
   // that answers to it and holds a usable login or session. Every candidate is
