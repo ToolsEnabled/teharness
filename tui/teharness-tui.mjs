@@ -18136,7 +18136,7 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
 // The Workers page in words. One row of lead.workers is either one answer of the lead itself ("frontier-…") or a helper it sent out.
 const WORKER_CUT_OFF = 'Cut off by a TEHarness restart';
 const workerIsAnswer = (w) => w.placement === 'frontier' && !w.objective && /^frontier-/.test(String(w.name ?? ''));
-const workerIsActive = (w) => !['done', 'stopped', 'failed', 'interrupted'].includes(w.status) && !(w.status !== 'waiting-for-reset' && (w.limitInfo || w.receipt?.limitReached));
+const workerIsActive = (w) => !['done', 'stopped', 'failed', 'interrupted', 'incomplete'].includes(w.status) && !(w.status !== 'waiting-for-reset' && (w.limitInfo || w.receipt?.limitReached));
 
 function workerStory(lead, w, messages) {
   const at = messages.findIndex((m) => m.workerId === w.id && m.role !== 'user');
@@ -18160,6 +18160,7 @@ function workerStory(lead, w, messages) {
   }
   if (w.preview || w.placement === 'preview') story.state = 'Preview only';
   else if (w.limitInfo || w.receipt?.limitReached) story.state = 'Usage limit reached';
+  else if (w.status === 'incomplete') story.state = 'Incomplete — no tool work';
   else if (w.status === 'stopped') story.state = 'Stopped';
   else if (w.status !== 'done') {
     const told = [w.error, ...(Array.isArray(w.logs) ? w.logs : [])].map((line) => cleanTraceLine(String(line ?? '')));

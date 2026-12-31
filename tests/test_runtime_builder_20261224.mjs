@@ -210,6 +210,10 @@ test('an intent-only ACT turn with no tool work is no-work, and answers are not'
   assert.equal(noWork('Resuming — checking the lane state first.', { toolEvents: [{ name: 'read_file' }] }), null);
   assert.equal(noWork('Resuming — checking the lane state first.', { mode: 'READ' }), null);
   assert.equal(noWork('Resuming — checking the lane state first. ' + 'Evidence: '.repeat(200)), null, 'long replies are answers');
+  // A named blocker is a terminal answer, even when it mentions resuming.
+  assert.equal(noWork('Blocked: the key is not plugged in, so resuming the ship is impossible right now.'), null);
+  // A long answer whose prose is short once code blocks are stripped is still an answer.
+  assert.equal(noWork('Resuming the build. ```\n' + 'const x = 1;\n'.repeat(60) + '```'), null, 'raw length, not stripped prose, sets the cap');
 });
 
 test('unfinished work goes back to the agent, at most as often as allowed, and only when it is switched on', async (t) => {

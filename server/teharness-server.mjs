@@ -9922,9 +9922,12 @@ function createOwnedServer(options, stateDir, owner) {
     }
 
     const back = answers.find((answer) => answer.block);
+    // Designed no-tool replies (vault / sign-in / computer directives) are never
+    // intent-only turns, so they must not be sent back for tool work.
+    const designedDirective = /\[TE(?:Vault login|Harness (?:sign-in|open-computer|computer)):/.test(String(assistantMsg.text || ''));
     const found = back ? null : (runtimeBuilder.settings().finishCheck.enabled
       ? findUnfinishedWork({ reply: assistantMsg.text, request: request?.text, mode, toolEvents })
-        || findNoWorkTurn({ reply: assistantMsg.text, mode, toolEvents }) : null);
+        || (designedDirective ? null : findNoWorkTurn({ reply: assistantMsg.text, mode, toolEvents })) : null);
     if (!back && !found) return;
     if (runtimeBuilder.policyOn('unfinished')) {
       const decision = runtimeBuilder.decide('unfinished', { role: 'lead', event: 'unfinished-work', id: lead.id, eventId: `unfinished:${assistantMsg.id}`,

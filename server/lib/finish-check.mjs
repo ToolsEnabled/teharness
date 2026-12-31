@@ -39,9 +39,12 @@ export function turnChangedSomething(toolEvents) {
 export function findNoWorkTurn({ reply, mode = 'ACT', toolEvents = [] } = {}) {
   if (String(mode).toUpperCase() !== 'ACT') return null;
   if (Array.isArray(toolEvents) && toolEvents.length > 0) return null;
+  // The cap is on the raw reply, not the prose: a long technical answer whose
+  // code blocks proseOf strips must still count as an answer, not an intent.
+  if (String(reply || '').length > 800) return null;
   const text = proseOf(reply);
-  // Intent-only turns are short announcements. A long reply with evidence is an answer.
-  if (!text.trim() || text.length > 800 || !INTENT_ONLY.test(text)) return null;
+  // A named blocker is a legitimate terminal answer, never an intent-only turn.
+  if (!text.trim() || NAMED_BLOCKER.test(text) || !INTENT_ONLY.test(text)) return null;
   return { kind: 'no-work', quote: text.replace(/\s+/g, ' ').trim().slice(0, 240) };
 }
 
