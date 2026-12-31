@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 ROOT = (Path(__file__).resolve().parents[2] / "instance-manager")
 sys.path.insert(0, str(ROOT / "cli"))
