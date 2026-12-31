@@ -12,7 +12,7 @@ Standing compliance enforced by code:
   - Private loopback only: remote server binds 127.0.0.1:<port>; controller
     forwards to 127.0.0.1:<local_port> over private SSH tunnel only.
   - Pre-flight & confirmed teardown: checks artifacts, VRAM fit, and live SLURM
-    quota BEFORE sbatch; scancel polls squeue until the job is gone.
+    quota BEFORE sbatch. A full node is queued, not refused. scancel polls squeue until the job is gone.
 """
 from __future__ import annotations
 
@@ -704,14 +704,20 @@ def build_sbatch_script(
     ready_file = f"{remote_state}/{rental_id}.ready.json"
     log_file = f"{remote_state}/{rental_id}-slurm-%j.log"
     model_log = f"{remote_state}/{rental_id}-server.log"
-    engine = str(mcfg.get("engine") or "llama.cpp")
+    engine = str(mcfg.get("engine") or "llama.cpp").strip()
+    engine_key = engine.lower().replace("_", "-")
+    # TEServe is the HPCC serving engine. TESolo is the harness, not a second server.
+    # Older config names that start with the harness prefix are the same engine.
+    teserve = engine_key in {"teserve", "te-serve", "custom-slab"} or engine_key.startswith("tesolo-")
     bin_path = str(mcfg["bin"])
     model_id = str(mcfg.get("model_id") or model_key)
     base_port = int(mcfg.get("base_port") or 8080)
     ld_path = str(mcfg.get("ld_library_path") or "").strip()
     extra_args = [str(x) for x in (mcfg.get("extra_args") or [])]
+    has_slab = bool(mcfg.get("slab") and mcfg.get("tokenizer"))
+    has_checkpoint = bool(mcfg.get("checkpoint") and mcfg.get("ple_file"))
 
-    if engine == "custom-slab":
+    if teserve and has_slab and not has_checkpoint:
         srv_cmd = [bin_path, "--slab", str(mcfg["slab"]), "--tokenizer", str(mcfg["tokenizer"]),
                    "--host", "127.0.0.1", "--port", "$PORT", "--slots", str(slots), "--ctx", str(ctx)]
         if mcfg.get("sidecar"):
@@ -721,7 +727,11 @@ def build_sbatch_script(
         if ram_kv_cache_mib is not None and "--ram-kv-cache-mib" not in extra_args:
             srv_cmd += ["--ram-kv-cache-mib", str(max(0, int(ram_kv_cache_mib)))]
         srv_cmd += extra_args
-    elif engine in ("llamacpp", "llama.cpp", "llama-server", "gguf"):
+    elif teserve and has_checkpoint or (has_checkpoint and not has_slab):
+        srv_cmd = [bin_path, "--checkpoint", str(mcfg["checkpoint"]), "--ple-file", str(mcfg["ple_file"]),
+                   "--host", "127.0.0.1", "--port", "$PORT", "--slots", str(slots), "--context", str(ctx), "--serve"]
+        srv_cmd += extra_args
+    elif engine_key in ("llamacpp", "llama.cpp", "llama-server", "gguf"):
         srv_cmd = [bin_path, "-m", str(mcfg.get("model_path") or mcfg.get("slab") or model_id),
                    "--host", "127.0.0.1", "--port", "$PORT", "-np", str(slots), "-c", str(ctx)]
         if ram_kv_cache_mib is not None and "--ram-kv-cache-mib" not in extra_args:
@@ -858,6 +868,47 @@ def _pick_local_port() -> int:
     raise HpccError("Could not allocate a free loopback port for SSH tunnel.")
 
 
+# A full GPU node is not a failed launch. SLURM accepts the job and starts it when
+# a GPU frees. Launch HPCC keeps that queued job instead of failing the press.
+LAUNCH_RETRY_ATTEMPTS = 4
+LAUNCH_RETRY_PAUSE_S = 3.0
+MIN_QUEUE_WAIT_S = 6 * 3600.0
+
+
+def launch_wait_reason(probe: dict[str, Any]) -> str | None:
+    """Return why submit must wait, or None when the job should be submitted.
+
+    User quota has to be free. An idle GPU does not: a full node queues the job.
+    """
+    if not probe.get("probe_ok"):
+        return f"HPCC SLURM probe failed (fail-closed): {probe.get('error')}"
+    if int(probe.get("user_quota_free_gpus") or 0) < 1:
+        return (
+            f"No HPCC GPU quota free right now (user_quota_free={probe.get('user_quota_free_gpus')}, "
+            f"physical_free={probe.get('physical_free_gpus')}). Nothing was submitted."
+        )
+    return None
+
+
+def preflight_keeping_on(cfg: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    """Run preflight, and keep trying when the probe or the quota check blips."""
+    attempts = int(kwargs.pop("attempts", LAUNCH_RETRY_ATTEMPTS))
+    pause_s = float(kwargs.pop("pause_s", LAUNCH_RETRY_PAUSE_S))
+    last: Exception | None = None
+    for attempt in range(max(1, attempts)):
+        try:
+            return preflight(cfg, **kwargs)
+        except HpccError as exc:
+            last = exc
+            text = str(exc)
+            retryable = "quota free" in text or "probe failed" in text
+            if not retryable or attempt + 1 >= max(1, attempts):
+                raise
+            time.sleep(max(0.0, pause_s))
+    assert last is not None
+    raise last
+
+
 def preflight(
     cfg: dict[str, Any],
     *,
@@ -898,11 +949,11 @@ def preflight(
         if tier_name == "agent" and yld.get("tier3_launch_blocked"):
             reasons = "; ".join(b["why"] for b in yld["blockers"])
             raise HpccError(f"Higher-priority HPCC job pending: {reasons}. Refusing Tier-3 submit.")
-        if int(probe.get("available_gpus") or 0) < 1:
-            raise HpccError(
-                f"No HPCC GPU available right now (user_quota_free={probe.get('user_quota_free_gpus')}, "
-                f"physical_free={probe.get('physical_free_gpus')}). Nothing was submitted."
-            )
+        # A full node still accepts the job. SLURM queues it and starts it when a GPU
+        # frees. Refusing here made Launch HPCC fail while the account had quota.
+        blocked = launch_wait_reason(probe)
+        if blocked:
+            raise HpccError(blocked)
         missing_artifacts = check_remote_artifacts(cfg, mcfg, runner=runner)
         if missing_artifacts:
             raise HpccError(f"Missing remote artifacts on cluster: {', '.join(missing_artifacts)}. Nothing was submitted.")
@@ -930,6 +981,7 @@ def preflight(
         "ram_kv_cache_gib": ram_kv_gib,
         "ram_kv_cache_mib": int(vram_eval["memory"].get("ram_kv_cache_mib", 0)),
         "available_gpus": probe.get("available_gpus"),
+        "queued_for_gpu": "physical_free_gpus" in probe and int(probe.get("physical_free_gpus") or 0) < 1,
         "missing_artifacts": missing_artifacts,
         "model_cfg": mcfg,
     }
@@ -1089,7 +1141,9 @@ def _supervise(rid: str) -> int:
 
     tunnel_proc: subprocess.Popen | None = None
     try:
-        wait_deadline = min(rec["expires"], time.time() + 900)
+        # Keep waiting through the queue. A 15-minute cap cancelled the job
+        # before SLURM could start it on a busy node.
+        wait_deadline = float(rec.get("queue_deadline") or rec["expires"])
         ready_info: dict[str, Any] | None = None
         while time.time() < wait_deadline and not stop_requested and not stop_flag.exists():
             q = _ssh_run(
@@ -1114,6 +1168,8 @@ def _supervise(rid: str) -> int:
         if not ready_info:
             raise HpccError("Timed out or stopped while waiting for HPCC model server.")
 
+        # The requested hours start when the model is up, not while the job waits.
+        rec["expires"] = time.time() + float(rec.get("hours") or 1) * 3600.0
         compute_node = str(ready_info["host"])
         remote_port = int(ready_info["port"])
         local_port = _pick_local_port()
@@ -1226,7 +1282,7 @@ def start_instance(
     skip_remote: bool = False,
     runner=None,
 ) -> dict[str, Any]:
-    pf = preflight(
+    pf = preflight_keeping_on(
         cfg,
         model=model,
         tier=tier,
@@ -1270,6 +1326,7 @@ def start_instance(
             "slots": pf["slots"],
             "ctx": pf["ctx"],
             "vram_eval": pf["vram_eval"],
+            "queued_for_gpu": bool(pf.get("queued_for_gpu")),
             "tunnel_cmd_template": sample_tunnel,
             "sbatch_script": script,
         }
@@ -1300,6 +1357,8 @@ def start_instance(
         "idle_minutes": idle_min,
         "started": now,
         "expires": now + pf["hours"] * 3600.0,
+        "queue_deadline": now + max(pf["hours"] * 3600.0, MIN_QUEUE_WAIT_S),
+        "queued_for_gpu": bool(pf.get("queued_for_gpu")),
         "state": "submitted",
         "created_utc": _utc_now(),
     }
