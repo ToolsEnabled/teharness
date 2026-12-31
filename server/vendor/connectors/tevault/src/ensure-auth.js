@@ -119,11 +119,11 @@ export async function runEnsureAuth({
   }
 
   // Probe-before-trust: the stored session_verified flag is set on success
-  // and was never invalidated by a failed probe, so a dead session listed as
-  // verified. When preflight reports a session without a verified flag,
-  // re-probe live; a dead session falls through to stored-login/passkey
-  // renewal in Stage 2 instead of being trusted.
-  if (pre && pre.ok === true && Array.isArray(pre.has) && pre.has.includes('session') && pre.session_verified !== true) {
+  // and is only cleared by a live probe, so a session that died since its
+  // last capture still lists as verified. Always re-probe live when
+  // preflight reports a session; a dead session falls through to
+  // stored-login/passkey renewal in Stage 2 instead of being trusted.
+  if (pre && pre.ok === true && Array.isArray(pre.has) && pre.has.includes('session')) {
     try {
       const probed = await statusFn(cleanCallArgs({
         site: args.site,
@@ -211,8 +211,14 @@ export async function runEnsureAuth({
         steps.push('preflight:ephemeral_login');
       } else if (args.sso_site) {
         steps.push('preflight:sso_bootstrap');
+      } else if (typeof args.account === 'string' && args.account.trim()) {
+        // Fall through to Stage 2: the sign-in gate discovers a stored
+        // identity provider (including cross-domain IdPs such as
+        // auth.ucr.edu) before any person capture is considered.
+        if (!steps.includes('preflight:no_record')) steps.push('preflight:no_record');
+        steps.push('preflight:sso_discovery');
       } else if (canPersonCapture) {
-        // 2) Person capture: an empty window on this TEHarness desktop; the person signs in there.
+        // 2) Person capture: an empty inline Computer Card window; the person signs in there (never a :0 desktop window).
         personCapture = true;
         if (!steps.includes('preflight:no_record')) steps.push('preflight:no_record');
         steps.push('person_capture:window');
@@ -270,8 +276,34 @@ export async function runEnsureAuth({
     ...(hasEphemeralLogin ? { ephemeral_login: args.ephemeral_login } : {}),
   });
 
-  const signInInternal = personCapture ? { ownerCapture: true } : undefined;
-  let si = await signInFn(signInArgs, signInInternal);
+  let signInInternal = personCapture ? { ownerCapture: true } : undefined;
+  let si;
+  try {
+    si = await signInFn(signInArgs, signInInternal);
+  } catch (e) {
+    // No stored record and no discoverable IdP: person capture is the last
+    // resort, and only when the caller can capture inline. Otherwise report
+    // the graceful NO_RECORD the preflight would have returned.
+    if (e && (e.code === 'NO_RECORD' || e.code === 'ACCOUNT_NOT_FOUND')
+      && !personCapture && canPersonCapture && typeof args.account === 'string' && args.account.trim()) {
+      personCapture = true;
+      signInInternal = { ownerCapture: true };
+      steps.push('person_capture:window');
+      si = await signInFn(signInArgs, signInInternal);
+    } else if (e && (e.code === 'NO_RECORD' || e.code === 'ACCOUNT_NOT_FOUND') && !personCapture) {
+      return {
+        ok: false,
+        code: 'NO_RECORD',
+        ...(pre?.site ? { site: pre.site } : {}),
+        ...(pre?.requested_site ? { requested_site: pre.requested_site } : {}),
+        consent_policy_active: consentPolicyActive,
+        steps,
+        next_action: 'needs_owner_capture',
+      };
+    } else {
+      throw e;
+    }
+  }
 
   // Retry budget (F3): up to 3 attempts, but ONLY when no password was tried
   // and no window was opened. A tried/rejected password is never retried
