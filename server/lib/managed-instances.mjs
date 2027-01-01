@@ -162,6 +162,28 @@ export function managedProvider(binding) {
   };
 }
 
+/**
+ * GPU candidates for the TE Orch local pool from ready managed rentals
+ * (HPCC, Vast, Nebius). A rental is usable before any lead attaches to it;
+ * only ready rentals with a live endpoint qualify.
+ */
+export function managedRentalGpuCandidates(records = []) {
+  const out = [];
+  for (const rec of Array.isArray(records) ? records : []) {
+    if (!rec?.ready || !rec.endpointUrl || !rec.id) continue;
+    const cp = managedProvider({ managedId: rec.id, target: 'managed', endpointUrl: rec.endpointUrl, model: rec.model });
+    if (!cp) continue;
+    out.push({
+      customProvider: cp,
+      baseUrl: rec.endpointUrl,
+      model: rec.model || '',
+      label: rec.vendorLabel || cp.label || '',
+      fallbackSlots: rec.instanceSlots || 1,
+    });
+  }
+  return out;
+}
+
 function finitePos(v) {
   return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
 }

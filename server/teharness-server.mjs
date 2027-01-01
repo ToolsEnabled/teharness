@@ -17,7 +17,7 @@ import http from 'node:http';
 import { createLocalVoiceClient } from './lib/local-voice.mjs';
 import { discoverInstanceTools, extendedToolMode } from './lib/instance-tools.mjs';
 import { createInstanceRoutes } from './lib/instance-routes.mjs';
-import { askFirst, getHpccExternalJobsCached, leadLeavesRental, managedLeads, managedProvider, resolveManagedInstance } from './lib/managed-instances.mjs';
+import { askFirst, getHpccExternalJobsCached, leadLeavesRental, managedLeads, managedProvider, managedRentalGpuCandidates, resolveManagedInstance } from './lib/managed-instances.mjs';
 import hubBudgetModule from './vendor/fleet/runtime/src/lib/fleet-hub-budget.js';
 import { isIPv6 } from 'node:net';
 import { recordSignInMethod } from './lib/vault-ui.mjs';
@@ -12600,7 +12600,7 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   function collectLocalGpuModelsForTeOrch(computerId = LOCAL_COMPUTER_ID, { pin = null } = {}) {
-    if (computerId && computerId !== LOCAL_COMPUTER_ID) return [];
+    const isLocalComputer = !computerId || computerId === LOCAL_COMPUTER_ID;
     const seen = new Set();
     const out = [];
     const addCandidate = ({ customProvider, baseUrl, model, label, fallbackSlots = 1 }) => {
@@ -12633,15 +12633,27 @@ function createOwnedServer(options, stateDir, owner) {
         ...(kvFreeRatio !== null ? { kvFreeRatio } : {}),
       });
     };
-    const customEntries = teloginsStore.getPublicCustomProviders().filter((e) => e && e.enabled !== false && isLocalEntry(e));
-    for (const entry of customEntries) {
-      addCandidate({
-        customProvider: entry,
-        baseUrl: entry.baseUrl,
-        model: entry.model || entry.written?.model || '',
-        label: entry.label,
-        fallbackSlots: entry.maxConcurrentRequests || 1,
-      });
+    if (isLocalComputer) {
+      const customEntries = teloginsStore.getPublicCustomProviders().filter((e) => e && e.enabled !== false && isLocalEntry(e));
+      for (const entry of customEntries) {
+        addCandidate({
+          customProvider: entry,
+          baseUrl: entry.baseUrl,
+          model: entry.model || entry.written?.model || '',
+          label: entry.label,
+          fallbackSlots: entry.maxConcurrentRequests || 1,
+        });
+      }
+      const byoUrl = teloginsStore.getByoLocalUrl?.();
+      if (byoUrl) {
+        const byoModel = teloginsStore.getByoLocalModel?.() || 'local-model';
+        addCandidate({
+          customProvider: { id: GPU_PROVIDER.id, label: GPU_PROVIDER.label, kind: 'api-key', preset: 'local', protocol: 'openai', baseUrl: byoUrl, model: byoModel, enabled: true },
+          baseUrl: byoUrl,
+          model: byoModel,
+          label: GPU_PROVIDER.label,
+        });
+      }
     }
     for (const l of state.leads || []) {
       const inst = l?.modelInstance;
@@ -12656,15 +12668,11 @@ function createOwnedServer(options, stateDir, owner) {
         });
       }
     }
-    const byoUrl = teloginsStore.getByoLocalUrl?.();
-    if (byoUrl) {
-      const byoModel = teloginsStore.getByoLocalModel?.() || 'local-model';
-      addCandidate({
-        customProvider: { id: GPU_PROVIDER.id, label: GPU_PROVIDER.label, kind: 'api-key', preset: 'local', protocol: 'openai', baseUrl: byoUrl, model: byoModel, enabled: true },
-        baseUrl: byoUrl,
-        model: byoModel,
-        label: GPU_PROVIDER.label,
-      });
+    // Ready managed rentals (HPCC, Vast, Nebius) are usable GPUs even before
+    // any lead attaches to them: a TE Orch Local lead must be able to pick
+    // them, not only GPUs some other lead already occupies.
+    for (const cand of managedRentalGpuCandidates(instanceRoutes?.cachedManagedRaw || [])) {
+      addCandidate(cand);
     }
     if (!pin) {
       // GPUs claimed exclusively by a TE Orch lead in Agent Launcher are off-limits to unpinned leads.

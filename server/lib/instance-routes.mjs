@@ -2078,6 +2078,14 @@ export function createInstanceRoutes({
 
   return {
     handle,
+    warmCache,
+    invalidateInstancesCache,
+    get instancesRev() { return instancesRev; },
+    get cachedRunnerStatus() { return runnerCache.value; },
+    // Raw managed instances (with endpointUrl) from the last refresh, for the
+    // TE Orch local-GPU pool: ready HPCC/Vast/Nebius rentals are usable GPUs
+    // even before any lead attaches to them.
+    get cachedManagedRaw() { return managedCache.raw || []; },
     get cloudAccount() { return latestCloudAccount; },
     get cloudAccounts() { return latestCloudAccountsList; },
     isSlotBooting(slot = null, target = null) {
