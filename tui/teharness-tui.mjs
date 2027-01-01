@@ -9007,7 +9007,9 @@ async function refreshInstancesView({ quick = false, refreshPricing = false, bac
     try {
       data = absorbLaunchChecks(await apiCall(qParam ? `/api/instances/pool?${qParam}` : '/api/instances/pool'));
     } catch {
-      data = absorbLaunchChecks(await apiCall(qParam ? `/api/instances/catalog?${qParam}` : '/api/instances/catalog'));
+      // Catalog skips rentals unless asked; keep the rentals display intact on fallback.
+      const catQs = qParam ? `${qParam}&includeRentals=1` : 'includeRentals=1';
+      data = absorbLaunchChecks(await apiCall(`/api/instances/catalog?${catQs}`));
     }
     if (generation !== iv.refreshGeneration) return;
     if (data?.desktop) iv.desktopPool = data.desktop;
@@ -10358,8 +10360,8 @@ function gpuPoolKey(iv, str, rawName) {
   const delta = name === 'right' ? 1 : name === 'left' ? -1 : 0;
   if (name === 'escape' || name === 'backspace' || (managed && str === 't') || (!managed && str === 'v')) {
     iv.step = 1; iv.statusNote = '';
-  } else if (!managed && (delta || /^[012]$/.test(str))) {
-    showSlot(iv, delta ? (iv.focusSlot + delta + 3) % 3 : Number(str));
+  } else if (!managed && (delta || /^[0-8]$/.test(str))) {
+    showSlot(iv, delta ? (iv.focusSlot + delta + 9) % 9 : Number(str));
   } else if (managed && delta && iv.rentals?.length) {
     selectRental(iv, (iv.rentalIdx + delta + iv.rentals.length) % iv.rentals.length);
   } else if (leads.length && (name === 'up' || name === 'down')) {
@@ -10490,7 +10492,7 @@ async function attachInstancesView(slotNum = null, { leadAction = 'spawn' } = {}
   const iv = ensureInstancesView();
   if (iv.busy) return;
   if (modelSwitchBindIntent(iv)) leadAction = 'bind';
-  const resolvedSlot = [0, 1, 2].includes(slotNum) ? slotNum : liveSlotForTarget(iv, iv.target)?.slot;
+  const resolvedSlot = (Number.isInteger(slotNum) && slotNum >= 0 && slotNum <= 8) ? slotNum : liveSlotForTarget(iv, iv.target)?.slot;
   const info = slotInfo(iv, resolvedSlot);
   if (!info?.active || info.allocatedOnly) {
     showSlot(iv, resolvedSlot);
@@ -10590,7 +10592,7 @@ async function hotSwapInstancesView({ slot = null, force = false, forceMemory = 
   const est = estimateInstanceResources(iv);
   if (est.missingFiles?.length) return instanceNotice(iv, `Missing required files: ${est.missingFiles.join(', ')}`, 'rose');
   if (est.hardOom && !forceMemory) return instanceConfirm(iv, 'Estimated memory exceeds GPU VRAM. Apply anyway?', () => hotSwapInstancesView({ slot, force, forceMemory: true }));
-  const resolvedSlot = [0, 1, 2].includes(slot) ? slot : liveSlotForTarget(iv, iv.target)?.slot;
+  const resolvedSlot = (Number.isInteger(slot) && slot >= 0 && slot <= 8) ? slot : liveSlotForTarget(iv, iv.target)?.slot;
   if (!slotInfo(iv, resolvedSlot)?.active || slotInfo(iv, resolvedSlot).target !== iv.target) {
     showSlot(iv);
     return instanceNotice(iv, 'Choose the matching live GPU to edit.', 'amber');
@@ -20156,7 +20158,7 @@ function renderInstancesView(W, H, startRow = 3, colOffset = 0) {
       const rInner = rightW - 4;
       const cardTopY = startRow + lines.length;
       const leftBody = [];
-      const poolStrip = withRentals([0, 1, 2].map((s) => slotPill(s, slotInfo(iv, s), C.bgCard)).join(' '));
+      const poolStrip = withRentals([0, 1, 2, 3, 4, 5, 6, 7, 8].map((s) => slotPill(s, slotInfo(iv, s), C.bgCard)).join(' '));
       localHits.push({ row: cardTopY + 3 + leftBody.length, x1: colOffset + 4, x2: colOffset + 2 + leftW - 3, action: clickKey('v'), label: 'Manage active pool' });
       leftBody.push(poolStrip);
       localHits.push({ row: cardTopY + 3 + leftBody.length, x1: colOffset + 4, x2: colOffset + 2 + leftW - 3, action: clickKey('c'), label: 'Switch Colab account' });
@@ -20259,7 +20261,7 @@ function renderInstancesView(W, H, startRow = 3, colOffset = 0) {
       const cardBody = [];
       if (!rates) {
         localHits.push({ row: cardTopY + 3 + cardBody.length, x1: colOffset + 4, x2: colOffset + W - 4, action: clickKey('v'), label: 'Manage slots' });
-        cardBody.push(withRentals([0, 1, 2].map((s) => slotPill(s, slotInfo(iv, s), C.bgCard)).join(' ')));
+        cardBody.push(withRentals([0, 1, 2, 3, 4, 5, 6, 7, 8].map((s) => slotPill(s, slotInfo(iv, s), C.bgCard)).join(' ')));
       }
       localHits.push({ row: cardTopY + 3 + cardBody.length, x1: colOffset + 4, x2: colOffset + W - 4, action: clickKey('c'), label: 'Switch Colab account' });
       cardBody.push(instancesAccountStrip(iv, cardInnerW, C.bgCard));
@@ -20317,7 +20319,7 @@ function renderInstancesView(W, H, startRow = 3, colOffset = 0) {
       pushCard(cTitle, cRight, cardBody, { active: true, accentCol: SIG.focus });
     } else {
       if (!short && !rates && room() >= 10) {
-        line(withRentals([0, 1, 2].map((s) => slotPill(s, slotInfo(iv, s))).join(' ')), C.bgCard, clickKey('v'), 'Manage pool');
+        line(withRentals([0, 1, 2, 3, 4, 5, 6, 7, 8].map((s) => slotPill(s, slotInfo(iv, s))).join(' ')), C.bgCard, clickKey('v'), 'Manage pool');
       }
       if (!short || rates) line(instancesAccountStrip(iv, W - 6, C.bgCard), C.bgCard, clickKey('c'), 'Switch Colab account');
       const reserve = room() >= 8 && !rates ? 1 : 0;
@@ -20372,7 +20374,7 @@ function renderInstancesView(W, H, startRow = 3, colOffset = 0) {
           cardBody.push(`${RD.muted}${alone}${pool.stoppable ? 's Stop GPU · ' : ''}r Rent another`);
         }
       } else {
-        for (const n of [0, 1, 2]) {
+        for (const n of [0, 1, 2, 3, 4, 5, 6, 7, 8]) {
           const p = slotInfo(iv, n);
           const active = iv.focusSlot === n;
           const rBg = active ? SIG.selBg : C.bgCard;
@@ -20448,7 +20450,7 @@ function renderInstancesView(W, H, startRow = 3, colOffset = 0) {
           }
         }
       }
-      pushCard(managed ? `${C.white}◈ ${BOLD}ACTIVE TOOLSENABLED GPU RENTALS` : `${C.white}◈ ${BOLD}ACTIVE GPU POOL & BOUND LEADS`, managed ? keyHints('a New · b Bind · d Disconnect · r Browse Rentals · s Stop') : keyHints('0–2 Slot · a New · b Bind · d Disconnect'), cardBody, { active: true, accentCol: SIG.focus });
+      pushCard(managed ? `${C.white}◈ ${BOLD}ACTIVE TOOLSENABLED GPU RENTALS` : `${C.white}◈ ${BOLD}ACTIVE GPU POOL & BOUND LEADS`, managed ? keyHints('a New · b Bind · d Disconnect · r Browse Rentals · s Stop') : keyHints('0–8 Slot · a New · b Bind · d Disconnect'), cardBody, { active: true, accentCol: SIG.focus });
     } else {
       if (managed) {
         const count = iv.rentals?.length || 0;
@@ -20462,7 +20464,7 @@ function renderInstancesView(W, H, startRow = 3, colOffset = 0) {
           line(RD.text + clean(pool.model || 'Waiting for model'));
         }
       } else {
-        for (const n of [0, 1, 2]) {
+        for (const n of [0, 1, 2, 3, 4, 5, 6, 7, 8]) {
           const p = slotInfo(iv, n);
           const active = iv.focusSlot === n;
           item(active, `[${n}] ${(n === 0 ? 'Local  ' : 'Colab  ')} ${p?.active ? C.white : RD.muted}${liveState(p)}`, () => showSlot(iv, n), 'Slot ' + n);
