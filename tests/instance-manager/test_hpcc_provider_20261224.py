@@ -384,7 +384,213 @@ class TestHpccProviderCompliance(unittest.TestCase):
         self.assertIsNone(hpcc._submit_until_accepted(
             cfg, rec2, path2, self.state_path / f"{rid2}.stop", pause_s=0, runner=boom,
         ))
-        self.assertEqual(json.loads(path2.read_text())["stop_reason"], "queue_deadline")
+        self.assertEqual(json.loads(path3.read_text())["stop_reason"], "stopped")
+
+    def test_submit_retries_ssh_and_controller_errors(self):
+        # SSH timeouts and SLURM controller errors are transient: the
+        # submit loop keeps trying until SLURM accepts the job.
+        cfg = hpcc.load_config()
+        rid = "tegpu-" + ("d" * 24)
+        rec = {"id": rid, "sbatch_script": "#!/bin/bash\ntrue\n", "state": "retrying_submit"}
+        path = self.state_path / f"{rid}.json"
+        hpcc._atomic_write_json(path, rec)
+        seen = {"n": 0}
+
+        def runner(_c, cmd, **_kw):
+            seen["n"] += 1
+            if seen["n"] == 1:
+                raise subprocess.TimeoutExpired(cmd, 30)
+            if seen["n"] == 2:
+                return subprocess.CompletedProcess(cmd, 1, "", "Unable to contact slurm controller")
+            return subprocess.CompletedProcess(cmd, 0, "24680\n", "")
+
+        jid = hpcc._submit_until_accepted(
+            cfg, rec, path, self.state_path / f"{rid}.stop", pause_s=0, runner=runner,
+        )
+        self.assertEqual(jid, "24680")
+        self.assertEqual(seen["n"], 3)
+
+    def test_submit_cancels_job_accepted_after_stop(self):
+        # A stop arriving while sbatch is being accepted must cancel the
+        # just-accepted job instead of leaking it.
+        cfg = hpcc.load_config()
+        rid = "tegpu-" + ("e" * 24)
+        rec = {"id": rid, "sbatch_script": "#!/bin/bash\ntrue\n", "state": "retrying_submit"}
+        path = self.state_path / f"{rid}.json"
+        hpcc._atomic_write_json(path, rec)
+        calls = {"sbatch": 0, "scancel": 0}
+
+        def runner(_c, cmd, **_kw):
+            if str(cmd).startswith("sbatch"):
+                calls["sbatch"] += 1
+                return subprocess.CompletedProcess(cmd, 0, "13579\n", "")
+            if str(cmd).startswith("scancel "):
+                calls["scancel"] += 1
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        stop_after_submit = {"flag": False}
+
+        def stop_check():
+            return stop_after_submit["flag"]
+
+        orig_runner = runner
+
+        def checking_runner(_c, cmd, **_kw):
+            out = orig_runner(_c, cmd, **_kw)
+            if str(cmd).startswith("sbatch"):
+                stop_after_submit["flag"] = True
+            return out
+
+        self.assertIsNone(hpcc._submit_until_accepted(
+            cfg, rec, path, self.state_path / f"{rid}.stop", pause_s=0,
+            runner=checking_runner, stop_check=stop_check,
+        ))
+        self.assertEqual(calls["scancel"], 1)
+        self.assertEqual(json.loads(path.read_text())["stop_reason"], "stopped")
+
+    def test_sweep_never_cancels_pending_job_in_any_state(self):
+        # Even a registration_failed record with an expired clock must
+        # not cause a PENDING job to be cancelled.
+        cfg = hpcc.load_config()
+        rid = "tegpu-" + ("g" * 24)
+        hpcc._atomic_write_json(self.state_path / f"{rid}.json", {
+            "id": rid,
+            "provider": "hpcc",
+            "slurm_job_id": "77702",
+            "job_name": "tegpu-hpcc-gggggggg",
+            "tier": "agent",
+            "expires": time.time() - 3600,
+            "state": "registration_failed",
+            "registration_failed": True,
+        })
+
+        def fake_runner(_c, cmd, **_kw):
+            if "TEGPU_SEC:SINFO" in cmd:
+                user_sq = "77702|gpu_part|tegpu-hpcc-gggggggg|PENDING|0:00|4:00:00|gres/gpu:ada6000:1|16|140G|(Resources)|alice|119985000|15000"
+                return subprocess.CompletedProcess(cmd, 0, _bundle(user_sq=user_sq), "")
+            if cmd.startswith("scancel "):
+                raise AssertionError("sweep must not scancel a PENDING job")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        actions = hpcc.sweep(cfg=cfg, now=time.time() + 7200, runner=fake_runner)
+        self.assertEqual(actions, [])
+
+    def test_reusable_launch_counts_submitted_and_drops_dead_supervisor(self):
+        cfg = hpcc.load_config()
+        self.assertEqual(cfg["max_gpus"], 2)
+        # Two submitted launches fill the quota: a press reuses, no submit.
+        for tag in ("a", "b"):
+            hpcc._atomic_write_json(self.state_path / f"tegpu-{tag * 24}.json", {
+                "id": f"tegpu-{tag * 24}",
+                "provider": "hpcc",
+                "state": "submitted",
+                "slurm_job_id": "11111" if tag == "a" else "22222",
+            })
+        self.assertIsNotNone(hpcc._reusable_launch(cfg))
+        # A running record whose supervisor process is dead is stale and
+        # must not consume a quota slot.
+        hpcc._atomic_write_json(self.state_path / f"tegpu-{'c' * 24}.json", {
+            "id": f"tegpu-{'c' * 24}",
+            "provider": "hpcc",
+            "state": "running",
+            "slurm_job_id": "33333",
+            "supervisor_pid": 99999999,
+        })
+        for p in self.state_path.glob("tegpu-*.json"):
+            if p.name.startswith("tegpu-b"):
+                p.unlink()
+        self.assertIsNone(hpcc._reusable_launch(cfg))
+
+    def test_second_gpu_launches_when_quota_has_a_free_slot(self):
+        # Quota is 2 (sample cfg). One running launch must not swallow a
+        # second press: Launch on GPU2 has to submit a new job.
+        cfg = hpcc.load_config()
+        self.assertEqual(cfg["max_gpus"], 2)
+        hpcc._atomic_write_json(self.state_path / ("tegpu-" + "a" * 24 + ".json"), {
+            "id": "tegpu-" + "a" * 24,
+            "provider": "hpcc",
+            "state": "running",
+            "slurm_job_id": "12345678",
+            "queued_for_gpu": True,
+            "model_id": "qwen4-35b-base",
+        })
+        calls = {"sbatch": 0}
+
+        def runner(_c, cmd, **_kw):
+            if "ARTIFACT_CHECK_DONE" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "ARTIFACT_CHECK_DONE\n", "")
+            if str(cmd).startswith("sbatch"):
+                calls["sbatch"] += 1
+                return subprocess.CompletedProcess(cmd, 0, "33999999\n", "")
+            return subprocess.CompletedProcess(cmd, 0, _bundle(), "")
+
+        detached = []
+
+        def fake_detach(rid, job_name):
+            detached.append(job_name)
+            return "detached"
+
+        with unittest.mock.patch.object(hpcc, "_detach_supervisor", fake_detach):
+            out = hpcc.start_instance(cfg, runner=runner)
+        self.assertEqual(calls["sbatch"], 1)
+        self.assertNotEqual(out["id"], "tegpu-" + "a" * 24)
+        self.assertEqual(out["slurm_job_id"], "33999999")
+        self.assertEqual(detached, [out["job_name"]])
+
+        # With the quota full (two live launches), a press reuses instead of
+        # submitting a third job.
+        hpcc._atomic_write_json(self.state_path / f"{out['id']}.json", {
+            **json.loads((self.state_path / f"{out['id']}.json").read_text()),
+            "state": "running",
+        })
+        calls["sbatch"] = 0
+        with unittest.mock.patch.object(hpcc, "_detach_supervisor", fake_detach):
+            again = hpcc.start_instance(cfg, runner=runner)
+        self.assertEqual(calls["sbatch"], 0)
+        self.assertIn(again["id"], {"tegpu-" + "a" * 24, out["id"]})
+        self.assertFalse(again["queued_for_gpu"])
+
+    def test_running_record_never_reports_queued_for_gpu(self):
+        pub = hpcc._public_record({
+            "id": "tegpu-" + "d" * 24,
+            "state": "running",
+            "queued_for_gpu": True,
+            "message": "Queued until a GPU frees.",
+        })
+        self.assertFalse(pub["queued_for_gpu"])
+        waiting = hpcc._public_record({
+            "id": "tegpu-" + "e" * 24,
+            "state": "waiting_slurm",
+            "queued_for_gpu": True,
+        })
+        self.assertTrue(waiting["queued_for_gpu"])
+
+    def test_sweep_never_cancels_a_waiting_job(self):
+        cfg = hpcc.load_config()
+        rid = "tegpu-" + "f" * 24
+        hpcc._atomic_write_json(self.state_path / f"{rid}.json", {
+            "id": rid,
+            "provider": "hpcc",
+            "slurm_job_id": "77701",
+            "job_name": "tegpu-hpcc-ffffffff",
+            "tier": "agent",
+            "expires": time.time() - 3600,
+            "queue_deadline": time.time() - 3600,
+            "state": "waiting_slurm",
+        })
+
+        def fake_runner(_c, cmd, **_kw):
+            if "TEGPU_SEC:SINFO" in cmd:
+                user_sq = "77701|gpu_part|tegpu-hpcc-ffffffff|PENDING|0:00|4:00:00|gres/gpu:ada6000:1|16|140G|(Resources)|alice|119985000|15000"
+                return subprocess.CompletedProcess(cmd, 0, _bundle(user_sq=user_sq), "")
+            if cmd.startswith("scancel "):
+                raise AssertionError("sweep must not scancel a waiting job")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        actions = hpcc.sweep(cfg=cfg, now=time.time() + 7200, runner=fake_runner)
+        self.assertEqual(actions, [])
+        self.assertEqual(json.loads((self.state_path / f"{rid}.json").read_text())["state"], "waiting_slurm")
 
     def test_assocgrpgres_yield_confirmed_scancel_and_guard_sweep(self):
         cfg = hpcc.load_config()

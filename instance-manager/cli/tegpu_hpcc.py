@@ -934,6 +934,10 @@ def _wait_message(probe: dict[str, Any]) -> str:
 def _public_record(rec: dict[str, Any]) -> dict[str, Any]:
     """Launch replies stay small. The script stays in the private state file."""
     out = {key: value for key, value in rec.items() if key != "sbatch_script"}
+    if str(out.get("state") or "") == "running":
+        # A running GPU is never queued, even if it waited for one first.
+        out["queued_for_gpu"] = False
+        out.pop("message", None)
     out["ok"] = True
     return out
 
@@ -1073,6 +1077,19 @@ def cancel_and_confirm_slurm_job(cfg: dict[str, Any], slurm_job_id: str, *, runn
         if time.monotonic() >= deadline:
             raise HpccError(f"SLURM job {jid} still in state {last_state} after scancel.")
         time.sleep(min(poll_s, max(0.05, deadline - time.monotonic())))
+
+
+def _pid_alive(pid: int) -> bool:
+    """True when a process with this pid exists (permission error counts)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _kill_pid(pid: int | None) -> None:
@@ -1249,7 +1266,6 @@ def _supervise(rid: str) -> int:
         saved_script = str(rec.get("sbatch_script") or "")
         ready_info: dict[str, Any] | None = None
         while not stop_requested and not stop_flag.exists() and not ready_info:
-            ssh_fail_streak = 0
             resubmit = False
             while not stop_requested and not stop_flag.exists() and not ready_info and not resubmit:
                 try:
@@ -1260,25 +1276,29 @@ def _supervise(rid: str) -> int:
                         timeout=25,
                     )
                 except (OSError, subprocess.SubprocessError):
-                    ssh_fail_streak += 1
-                    if ssh_fail_streak >= 6:
-                        raise HpccError(f"Repeated SSH errors while waiting for SLURM job {jid}.") from None
+                    # A short SSH outage must not end the wait. Keep polling
+                    # until a stop request arrives or SLURM answers.
                     time.sleep(5)
                     continue
                 st_line = ""
+                state_seen = False
                 json_txt = ""
                 for ln in (q.stdout or "").splitlines():
                     if ln.startswith("STATE:"):
+                        state_seen = True
                         st_line = ln.split("STATE:", 1)[1].strip().upper()
                     elif ln.strip().startswith("{"):
                         json_txt = ln.strip()
-                if not st_line:
-                    ssh_fail_streak += 1
-                    if ssh_fail_streak >= 6:
-                        resubmit = True
+                if not state_seen:
+                    # Garbled or empty SSH output: SLURM did not answer.
+                    # Keep polling; only a successful query may end the wait.
                     time.sleep(5)
                     continue
-                ssh_fail_streak = 0
+                if not st_line:
+                    # SLURM answered and the job is gone: it ended before
+                    # ready. Resubmit and keep waiting.
+                    resubmit = True
+                    break
                 if st_line in TERMINAL_SLURM_STATES:
                     resubmit = True
                     break
@@ -1314,13 +1334,16 @@ def _supervise(rid: str) -> int:
         tunnel_cmd = build_tunnel_cmd(cfg, local_port=local_port, compute_node=compute_node, remote_port=remote_port)
         tunnel_proc = subprocess.Popen(tunnel_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        tun_deadline = time.time() + 30
-        while time.time() < tun_deadline and not stop_requested and not stop_flag.exists():
+        # Keep the tunnel coming up until a stop request arrives. A brief
+        # SSH failure must not leave a running GPU unusable.
+        while not stop_requested and not stop_flag.exists():
             if tunnel_proc.poll() is not None:
-                raise HpccError(f"SSH tunnel to {compute_node}:{remote_port} exited early (rc={tunnel_proc.returncode}).")
+                tunnel_proc = subprocess.Popen(tunnel_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if _endpoint_healthy(local_port):
                 break
             time.sleep(1)
+        if stop_requested or stop_flag.exists():
+            raise HpccError("Stopped while opening the loopback tunnel.")
         if not _endpoint_healthy(local_port):
             raise HpccError(f"Loopback tunnel 127.0.0.1:{local_port} did not become healthy.")
 
@@ -1359,8 +1382,16 @@ def _supervise(rid: str) -> int:
         last_busy = time.time()
         seen_use: dict[str, str] = {}
         with ExitStack() as stack:
-            stack.enter_context(managed.register(managed_row))
-            registered = True
+            # Retry registration until a stop request arrives. A transient
+            # registry failure must not leave the GPU running unusable.
+            while not stop_requested and not stop_flag.exists() and not registered:
+                try:
+                    stack.enter_context(managed.register(managed_row))
+                    registered = True
+                except Exception:
+                    time.sleep(5)
+            if not registered:
+                raise HpccError("Stopped before the instance could be registered.")
             while not stop_requested and not stop_flag.exists():
                 now = time.time()
                 if now >= rec["expires"]:
@@ -1394,10 +1425,11 @@ def _supervise(rid: str) -> int:
                 tunnel_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 tunnel_proc.kill()
-        # Only cancel once this supervisor has taken ownership via
-        # registration. If registration failed, the SLURM job is healthy and
-        # must not be cancelled just because the supervisor exited.
-        if registered:
+        if registered or stop_requested or stop_flag.exists():
+            # A registered instance owns teardown, and a stop request always
+            # cancels the job. Registration is retried above until a stop,
+            # so an unregistered exit here is a stop, not a healthy card
+            # left running without a supervisor.
             try:
                 cancel_and_confirm_slurm_job(cfg, jid)
                 rec["confirmed_off"] = True
@@ -1446,10 +1478,25 @@ def _submit_until_accepted(
         if stop_flag.exists() or (stop_check is not None and stop_check()):
             _stopped("stopped", "Stopped waiting for a GPU.")
             return None
-        if time.time() >= deadline:
-            _stopped("queue_deadline", "Stopped waiting for a GPU.")
-            return None
-        sub = run_fn(cfg, "sbatch --parsable", timeout=30, stdin_text=script)
+        try:
+            sub = run_fn(cfg, "sbatch --parsable", timeout=30, stdin_text=script)
+        except (OSError, subprocess.SubprocessError) as exc:
+            # SSH or controller errors are transient. Keep trying until a
+            # stop request arrives; never give up on a connection blip.
+            rec["state"] = "retrying_submit"
+            rec["queued_for_gpu"] = True
+            rec["last_submit_error"] = str(exc)[:300]
+            rec["message"] = _wait_message(rec)
+            _atomic_write_json(rec_path, rec)
+            remaining = max(0.0, pause_s)
+            slept = 0.0
+            while slept < remaining:
+                if stop_flag.exists() or (stop_check is not None and stop_check()):
+                    break
+                step = min(1.0, remaining - slept)
+                sleeper(step)
+                slept += step
+            continue
         text = f"{sub.stderr or ''}\n{sub.stdout or ''}"
         if sub.returncode == 0:
             jid = (sub.stdout or "").strip().split(";")[0].strip()
@@ -1461,10 +1508,18 @@ def _submit_until_accepted(
             rec.pop("sbatch_script", None)
             rec.pop("last_submit_error", None)
             _atomic_write_json(rec_path, rec)
+            if stop_flag.exists() or (stop_check is not None and stop_check()):
+                # A stop arrived while sbatch was being accepted. Cancel
+                # the just-accepted job instead of leaking it.
+                try:
+                    cancel_and_confirm_slurm_job(cfg, jid, runner=run_fn)
+                except Exception:
+                    pass
+                _stopped("stopped", "Stopped waiting for a GPU.")
+                return None
             return jid
-        if not _allocation_refused(text):
-            _stopped("sbatch_failed", f"sbatch failed: {text.strip()[:300]}")
-            return None
+        # Every refusal is retried: node draining, controller errors, and
+        # SSH failures all clear. Only a stop request ends the wait.
         rec["state"] = "retrying_submit"
         rec["queued_for_gpu"] = True
         rec["last_submit_error"] = text.strip()[:300]
@@ -1518,6 +1573,74 @@ def _detach_supervisor(rid: str, job_name: str) -> str:
     return "detached"
 
 
+def _reusable_launch(cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Return a live launch to reuse, only when the GPU quota is already full.
+
+    A second press on a free slot must submit a new job: with quota 2 and one
+    GPU running, reusing the running launch would never launch the second GPU.
+    Reuse only when the number of live launches reaches the account quota.
+    """
+    root = state_dir()
+    live = {"submitted", "waiting_slurm", "retrying_submit", "running", "starting"}
+    live_recs: list[dict[str, Any]] = []
+    for rec in list_state_records():
+        state = str(rec.get("state") or "")
+        if state not in live:
+            continue
+        rid = str(rec.get("id") or "")
+        if (root / f"{rid}.stop").exists():
+            continue
+        # A record whose supervisor process is gone is stale: it must not
+        # consume a quota slot and block a fresh launch.
+        sup_pid = rec.get("supervisor_pid")
+        if isinstance(sup_pid, int) and sup_pid > 1 and not _pid_alive(sup_pid):
+            continue
+        jid = str(rec.get("slurm_job_id") or "")
+        if state not in ("retrying_submit", "submitted") and not SLURM_JOB_ID_RE.fullmatch(jid):
+            continue
+        live_recs.append(rec)
+    quota = 1
+    if cfg and cfg.get("max_gpus"):
+        try:
+            quota = max(1, int(cfg["max_gpus"]))
+        except (TypeError, ValueError):
+            quota = 1
+    if len(live_recs) < quota:
+        return None
+    for rec in live_recs:
+        if str(rec.get("state") or "") == "running":
+            return rec
+    return live_recs[-1]
+
+
+def _launch_lock():
+    """Exclusive lock serializing the reuse-check + submit of a press.
+
+    Two presses racing past the quota check could both submit. The lock
+    is held only for the check and the initial sbatch, never while a
+    supervisor runs.
+    """
+    import contextlib
+    import fcntl
+
+    @contextlib.contextmanager
+    def _locked():
+        lock_path = state_dir() / ".launch.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            fh.close()
+
+    return _locked()
+
+
 def start_instance(
     cfg: dict[str, Any],
     *,
@@ -1534,6 +1657,49 @@ def start_instance(
     skip_remote: bool = False,
     runner=None,
 ) -> dict[str, Any]:
+    if dry_run or foreground:
+        return _start_instance_locked(
+            cfg, model=model, tier=tier, nice=nice, hours=hours,
+            idle_minutes=idle_minutes, slots=slots, ctx=ctx,
+            ram_kv_cache_gib=ram_kv_cache_gib, dry_run=dry_run,
+            foreground=foreground, skip_remote=skip_remote, runner=runner,
+        )
+    with _launch_lock():
+        return _start_instance_locked(
+            cfg, model=model, tier=tier, nice=nice, hours=hours,
+            idle_minutes=idle_minutes, slots=slots, ctx=ctx,
+            ram_kv_cache_gib=ram_kv_cache_gib, dry_run=dry_run,
+            foreground=foreground, skip_remote=skip_remote, runner=runner,
+        )
+
+
+def _start_instance_locked(
+    cfg: dict[str, Any],
+    *,
+    model: str | None = None,
+    tier: str = "agent",
+    nice: int | None = None,
+    hours: float | None = None,
+    idle_minutes: int | None = None,
+    slots: int | None = None,
+    ctx: int | None = None,
+    ram_kv_cache_gib: Any = None,
+    dry_run: bool = False,
+    foreground: bool = False,
+    skip_remote: bool = False,
+    runner=None,
+) -> dict[str, Any]:
+    if not dry_run:
+        existing = _reusable_launch(cfg)
+        if existing:
+            pub = _public_record(existing)
+            if str(existing.get("state") or "") == "running":
+                # A running GPU is not queued, even if it queued while waiting.
+                pub["queued_for_gpu"] = False
+            else:
+                pub["queued_for_gpu"] = True
+                pub["message"] = str(existing.get("message") or _wait_message({}))
+            return pub
     pf = preflight_keeping_on(
         cfg,
         model=model,
@@ -1671,6 +1837,11 @@ def sweep(*, cfg: dict[str, Any] | None = None, now: float | None = None, runner
 
     # 1. Stop expired or orphan tegpu-hpcc-* SLURM jobs
     for j in live_our:
+        # A job still PENDING is never cancelled, whatever its record
+        # state says. The rental clock starts only after the model is
+        # ready, so a pending job must wait for a GPU, not expire.
+        if j["state"] == "PENDING":
+            continue
         rec = by_jid.get(j["job_id"])
         if rec is None:
             try:
