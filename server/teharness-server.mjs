@@ -31517,7 +31517,7 @@ function createOwnedServer(options, stateDir, owner) {
             nextEntry = persistMirrorUpdate(merged, undefined, opId, true);
           }
           if (!nextEntry) {
-            recordWorkspaceAudit('update', wsId, 'save_failed', opId);
+            // persistMirrorUpdate already recorded the single save_failed audit.
             return sendJson(res, 503, { ok: false, error: 'mirror_not_saved', message: 'Could not save mirror repo settings.' });
           }
           if (nextEntry === 'unconfirmed') {
@@ -31865,7 +31865,7 @@ function createOwnedServer(options, stateDir, owner) {
               Object.assign(wsObj, prevWsObj);
               state.microVmMode = prevMicroVmMode;
               store.saveSync(state, { touchedLeadIds: [] });
-              recordWorkspaceAudit('update', wsId, 'save_failed', opId);
+              // The outer catch records the single save_failed audit for this op.
               throw err;
             }
             if (!recordWorkspaceAudit('update', wsId, 'committed', opId)) {
@@ -31876,7 +31876,7 @@ function createOwnedServer(options, stateDir, owner) {
             // Always register on a successful start (including already-enrolled
             // cold starts, whose registry write was deferred above).
             if (wsObj.isolationMode === 'microvm-luks2') {
-              try { registerProtectedWorkspace(stateDir, wsId, { mode: 'microvm-luks2', label: wsObj.name || wsId }); }
+              try { registerProtectedWorkspace(stateDir, wsId, { mode: 'microvm-luks2', diskSizeMiB: Number(body.diskSizeMiB) || 512, hypervisor: 'qemu-kvm', label: wsObj.name || wsId }); }
               catch (err) { console.error('protected workspace registration failed:', err?.message || err); }
             }
             broadcast('state', fullSnapshot());

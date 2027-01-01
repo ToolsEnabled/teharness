@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import http from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createHarnessServer } from '../server/teharness-server.mjs';
-import { bearer } from '../server/lib/operator-auth.mjs';
+import { bearer, WORKSPACE_ADMIN_TOKEN_HEADER } from '../server/lib/operator-auth.mjs';
 import { waitFor } from '../scripts/lib/feature-lock-preview.mjs';
 import { openPage } from './helpers/window-page.mjs';
 import { workspaceForLead, workspaceGroups, workspaceMembers, workerComputers } from '../web/workspaces.js';
@@ -39,8 +39,10 @@ test('the workspace editor, the lead list and placement in the terminal', async 
     connectConfig: {workspaceId: 'personal', workspaceIds: ['scope-a', 'scope-t'], brokerUrl: 'http://127.0.0.1:' + broker.address().port, tokenFile}});
   try {
     const {url} = await instance.listen();
+    const adminHeaders = {...bearer(instance.operatorAuth.tokenForInternalUse()),
+      [WORKSPACE_ADMIN_TOKEN_HEADER]: instance.operatorAuth.workspaceAdminTokenFor()};
     for (const [id, name] of [['scope-a', 'Initial'], ['scope-t', 'Terminal']]) {
-      const r = await fetch(url + '/api/workspaces', {method: 'POST', headers: {'content-type': 'application/json'},
+      const r = await fetch(url + '/api/workspaces', {method: 'POST', headers: {'content-type': 'application/json', ...adminHeaders},
         body: JSON.stringify({id, name, computers: [{computerId: 'local', allowWorkers: true}]})});
       assert.equal(r.status, 200, await r.text());
     }

@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createHarnessServer } from '../server/teharness-server.mjs';
 import { workerDispatchComputers, workspaceOtherComputers } from '../web/workspaces.js';
+import { bearer, WORKSPACE_ADMIN_TOKEN_HEADER } from '../server/lib/operator-auth.mjs';
 import { PROBE_SENTINEL } from '../server/lib/remote-shell.mjs';
 import { RUN_OUTCOME } from '../server/lib/safety-guard.mjs';
 
@@ -118,8 +119,10 @@ test('new-lead form chooses a workspace and spawns directly on local or Connect 
       brokerUrl: 'http://127.0.0.1:' + broker.address().port, tokenFile}});
   try {
     const {url} = await instance.listen();
+    const adminHeaders = {...bearer(instance.operatorAuth.tokenForInternalUse()),
+      [WORKSPACE_ADMIN_TOKEN_HEADER]: instance.operatorAuth.workspaceAdminTokenFor()};
     const post = async (path, body) => {
-      const r = await fetch(url + path, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
+      const r = await fetch(url + path, {method: 'POST', headers: {'content-type': 'application/json', ...adminHeaders}, body: JSON.stringify(body)});
       const text = await r.text();
       assert.equal(r.status, 200, text);
       return JSON.parse(text);
