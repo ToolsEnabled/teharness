@@ -9,7 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 
 import { createHarnessServer } from '../server/teharness-server.mjs';
-import { MAX_TOTAL_RECOVERY_ATTEMPTS, reconcileRestart } from '../server/lib/restart-recovery.mjs';
+import { MAX_TOTAL_RECOVERY_ATTEMPTS, reconcileRestart, restartBackoffMs } from '../server/lib/restart-recovery.mjs';
 import { healthyResources } from './fixture-resources.mjs';
 import { readHarnessState } from './fixture-state-path.mjs';
 
@@ -126,21 +126,30 @@ test('a planned restart never uses up the tries of a lead that is getting somewh
   assert.equal(lead.stoppedByRestart, undefined);
 });
 
-test('a crash still uses them up, and the lead is then marked as stopped', () => {
-  const state = busy();
+test('a short crash keeps the lead queued and backs off', () => {
+  const state = busy({ ranMs: 2_000, text: '' });
   reconcileRestart(state, 'live-cli', new Set());
   const [lead] = state.leads;
-  assert.equal(lead.queue.length, 0);
-  assert.match(lead.messages[1].text, /Automatic retry has ended/);
-  assert.match(lead.stoppedByRestart.note, /Automatic retry has ended/);
+  assert.equal(lead.queue.length, 1);
+  const delay = lead.queue[0].notBeforeMs - Date.now();
+  // The saved attempt is 1 and the lifetime total is already at the old cap. The wait follows the crash streak (30s), not that lifetime total.
+  assert.ok(Math.abs(delay - restartBackoffMs(2)) < 1_000, `delay ${delay}`);
+  assert.equal(lead.queue[0].attempt, 2);
+  assert.equal(lead.queue[0].totalAttempts, MAX_TOTAL_RECOVERY_ATTEMPTS + 1);
+  assert.doesNotMatch(lead.messages[1].text, /Automatic retry has ended/);
+  assert.equal(lead.stoppedByRestart, undefined);
 });
 
-test('a planned restart still counts for a run without progress, or cut right after its start', () => {
+test('a planned restart does not count, even with no progress or a short run', () => {
   for (const kind of [{ text: '' }, { ranMs: 2_000 }]) {
     const state = busy(kind);
+    state.leads[0].inflight.notBeforeMs = Date.now() + 300_000;
     reconcileRestart(state, 'live-cli', new Set(), { planned: true });
-    assert.equal(state.leads[0].queue.length, 0, JSON.stringify(kind));
-    assert.ok(state.leads[0].stoppedByRestart);
+    assert.equal(state.leads[0].queue.length, 1, JSON.stringify(kind));
+    assert.equal(state.leads[0].queue[0].notBeforeMs, undefined);
+    assert.equal(state.leads[0].queue[0].attempt, 1);
+    assert.equal(state.leads[0].queue[0].totalAttempts, MAX_TOTAL_RECOVERY_ATTEMPTS);
+    assert.equal(state.leads[0].stoppedByRestart, undefined);
   }
 });
 
@@ -152,10 +161,52 @@ test('a worker gets the same rule', () => {
   assert.equal(planned.leads[0].workers[0].restartDispatch.pending, true);
   assert.equal(planned.leads[0].workers[0].restartDispatch.totalAttempts, MAX_TOTAL_RECOVERY_ATTEMPTS);
   const crash = make(); reconcileRestart(crash, 'live-cli', new Set());
-  assert.equal(crash.leads[0].workers[0].restartDispatch.pending, false);
+  assert.equal(crash.leads[0].workers[0].restartDispatch.pending, true);
+  assert.equal(crash.leads[0].workers[0].restartDispatch.totalAttempts, MAX_TOTAL_RECOVERY_ATTEMPTS);
+  assert.equal(crash.leads[0].workers[0].restartDispatch.notBeforeMs, undefined);
 });
 
-test('a real hub: nine release restarts keep the work going, crashes end it, the next message clears "stopped"', async (t) => {
+test('eight short crashes stay queued and the wait stays inside 15s to 300s', () => {
+  let attempt = 0;
+  let total = 0;
+  for (let i = 1; i <= 8; i += 1) {
+    const state = busy({ total, ranMs: 2_000, text: '' });
+    state.leads[0].inflight.attempt = attempt;
+    state.leads[0].inflight.totalAttempts = total;
+    reconcileRestart(state, 'live-cli', new Set());
+    const item = state.leads[0].queue[0];
+    assert.equal(state.leads[0].queue.length, 1, `crash ${i}`);
+    assert.equal(state.leads[0].stoppedByRestart, undefined, `crash ${i}`);
+    assert.equal(item.totalAttempts, total + 1);
+    const delay = item.notBeforeMs - Date.now();
+    assert.ok(Math.abs(delay - restartBackoffMs(item.attempt)) < 1_000, `crash ${i} delay ${delay}`);
+    assert.ok(delay >= 15_000 && delay <= 300_000);
+    attempt = item.attempt;
+    total = item.totalAttempts;
+  }
+});
+
+test('a short worker crash waits, and a planned restart clears that wait', () => {
+  const make = () => ({ execMode: 'live-cli', resumeOnRestart: true, leads: [{ id: 'l', name: 'L', status: 'ready', messages: [], queue: [],
+    workers: [{ id: 'w1', status: 'running', placement: 'local', output: '', logs: [], startedAt: ago(2_000),
+      restartDispatch: { body: { task: 'x' }, execMode: 'live-cli', attempt: 1, totalAttempts: 5, startedAt: ago(2_000), notBeforeMs: Date.now() + 300_000 } }] }] });
+  const crash = make();
+  reconcileRestart(crash, 'live-cli', new Set());
+  const rec = crash.leads[0].workers[0].restartDispatch;
+  assert.equal(rec.pending, true);
+  assert.equal(rec.nextAttempt, 2);
+  assert.equal(rec.totalAttempts, 6);
+  assert.ok(Math.abs((rec.notBeforeMs - Date.now()) - restartBackoffMs(2)) < 1_000);
+  const planned = make();
+  reconcileRestart(planned, 'live-cli', new Set(), { planned: true });
+  const prec = planned.leads[0].workers[0].restartDispatch;
+  assert.equal(prec.pending, true);
+  assert.equal(prec.nextAttempt, 1);
+  assert.equal(prec.totalAttempts, 5);
+  assert.equal(prec.notBeforeMs, undefined);
+});
+
+test('a real hub: release restarts and crashes both keep the work going', async (t) => {
   const stateDir = makeTempDir('th-planned-state-'); const workDir = makeTempDir('th-planned-work-');
   const realNow = Date.now; let hub = null;
   t.after(async () => { Date.now = realNow; try { await hub?.close(); } catch {} fs.rmSync(stateDir, { recursive: true, force: true }); fs.rmSync(workDir, { recursive: true, force: true }); });
@@ -181,16 +232,32 @@ test('a real hub: nine release restarts keep the work going, crashes end it, the
     assert.equal(lead.queue.length, 1, `restart ${i} keeps the work`); assert.equal(lead.stoppedByRestart, undefined);
     turns = []; url = await start(turns); await until(() => turns.length === 1, { label: `run after restart ${i}` });
   }
-  for (let i = 1; i <= MAX_TOTAL_RECOVERY_ATTEMPTS + 1; i += 1) {
+  for (let i = 1; i <= 4; i += 1) {
     lead = await stop(url, id, { crashed: true });
+    assert.equal(lead.queue.length, 1, `crash ${i} keeps the work`);
+    assert.equal(lead.stoppedByRestart, undefined);
     turns = []; url = await start(turns);
-    if (!lead.queue.length) break;
     await until(() => turns.length === 1, { label: `run after crash ${i}` });
   }
-  assert.equal(lead.queue.length, 0, 'crashes still end it');
   const shown = async () => (await apiJson(url, '/api/state')).data.leads.find((l) => l.id === id);
-  assert.match((await shown()).stoppedByRestart.note, /Automatic retry has ended/);
-  await apiJson(url, `/api/leads/${id}/message`, { text: 'Go on', mode: 'ACT' });
+  await apiJson(url, `/api/leads/${id}/message`, { text: 'Go on', mode: 'ACT' }, 202);
   await until(() => turns.length === 1, { label: 'run after the message' });
   assert.equal((await shown()).stoppedByRestart, undefined);
 });
+
+test('a planned restart clears a crash wait that is already queued', () => {
+  const state = busy({ ranMs: 2_000, text: '' });
+  const lead = state.leads[0];
+  lead.status = 'ready';
+  lead.inflight = null;
+  lead.messages[1].streaming = false;
+  lead.queue = [{ id: 'q1', text: 'Do it', attempt: 3, totalAttempts: 3, resumeFromMessageId: 'm1', notBeforeMs: Date.now() + 300_000 }];
+  lead.workers = [{ id: 'w1', status: 'interrupted', restartDispatch: { body: { task: 'x' }, execMode: 'live-cli', attempt: 2, totalAttempts: 2, pending: true, notBeforeMs: Date.now() + 300_000 } }];
+  reconcileRestart(state, 'live-cli', new Set(), { planned: true });
+  assert.equal(lead.queue[0].notBeforeMs, undefined);
+  assert.equal(lead.queue[0].attempt, 3);
+  assert.equal(lead.workers[0].restartDispatch.notBeforeMs, undefined);
+  assert.equal(lead.workers[0].restartDispatch.attempt, 2);
+  assert.equal(lead.stoppedByRestart, undefined);
+});
+

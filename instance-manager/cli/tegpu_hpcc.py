@@ -1217,6 +1217,7 @@ def _supervise(rid: str) -> int:
     _atomic_write_json(rec_path, rec)
 
     tunnel_proc: subprocess.Popen | None = None
+    registered = False
     try:
         # Keep waiting through the queue. A 15-minute cap cancelled the job
         # before SLURM could start it on a busy node.
@@ -1296,6 +1297,7 @@ def _supervise(rid: str) -> int:
         seen_use: dict[str, str] = {}
         with ExitStack() as stack:
             stack.enter_context(managed.register(managed_row))
+            registered = True
             while not stop_requested and not stop_flag.exists():
                 now = time.time()
                 if now >= rec["expires"]:
@@ -1329,12 +1331,18 @@ def _supervise(rid: str) -> int:
                 tunnel_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 tunnel_proc.kill()
-        try:
-            cancel_and_confirm_slurm_job(cfg, jid)
-            rec["confirmed_off"] = True
-        except Exception as exc:
+        # Only cancel once this supervisor has taken ownership via
+        # registration. If registration failed, the SLURM job is healthy and
+        # must not be cancelled just because the supervisor exited.
+        if registered:
+            try:
+                cancel_and_confirm_slurm_job(cfg, jid)
+                rec["confirmed_off"] = True
+            except Exception as exc:
+                rec["confirmed_off"] = False
+                rec["teardown_error"] = str(exc)[:300]
+        else:
             rec["confirmed_off"] = False
-            rec["teardown_error"] = str(exc)[:300]
         rec["state"] = "yielded" if rec.get("stop_reason") == "priority_yield" else "stopped"
         rec["stopped_utc"] = _utc_now()
         try:

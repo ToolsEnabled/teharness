@@ -46,7 +46,7 @@ function resolveEffectiveTeciNodes(opts = {}) {
  */
 export function classifySubtaskWithFx(subtask = {}, opts = {}) {
   const modelPolicy = String(opts.modelPolicy ?? subtask?.modelPolicy ?? '').trim().toLowerCase();
-  if (modelPolicy === 'local') {
+  if (modelPolicy === 'local' || modelPolicy === 'turbo') {
     return {
       eligible: false,
       route: 'local',

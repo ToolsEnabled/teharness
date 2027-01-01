@@ -107,7 +107,7 @@ export function evaluateFrontierFleetOffloadEligibility({
   if (lead.twinOf || lead.parallelism === 'twin') {
     return { eligible: false, reason: 'fleet_twin_excluded' };
   }
-  if ((lead.te?.kind === 'orch' || lead.te?.kind === 'te-orch') && String(lead.te?.modelPolicy || '').trim().toLowerCase() === 'local') {
+  if ((lead.te?.kind === 'orch' || lead.te?.kind === 'te-orch') && ['local', 'turbo'].includes(String(lead.te?.modelPolicy || '').trim().toLowerCase())) {
     return { eligible: false, reason: 'already_local_policy' };
   }
   if (!isFrontierProvider(lead.provider)) {

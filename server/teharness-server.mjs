@@ -181,7 +181,7 @@ import {
   normalizeTeOrchModelPolicy,
   validateTeOrchModelPolicy,
 } from './lib/te-orch/index.mjs';
-import { createTeOrchExternalAdapter, isGpuLocalTeOrchLead } from './lib/te-orch/external-adapter.mjs';
+import { createTeOrchExternalAdapter } from './lib/te-orch/external-adapter.mjs';
 import { attachLocalFolder, scopedWorkspace, workspaceFolderAllowed, folderName, membership, migrateWorkspaces, newWorkspaceId } from './lib/workspaces.mjs';
 import { allowsDeviceInventory, getConnectedComputers, measureLocalCpuBusyPercent, probeConnectedComputerResources, sanitizeSeatKey } from './lib/connected-computers.mjs';
 import { createConnectHub } from './lib/connect-hub.mjs';
@@ -13276,7 +13276,7 @@ function createOwnedServer(options, stateDir, owner) {
 
     const from = { provider: lead.provider, model: lead.model, effort: lead.effort };
     if (decision.action === 'retune' && decision.route) {
-      const localRoute = (decision.route.provider === 'local' || lead.te?.modelPolicy === 'local')
+      const localRoute = (decision.route.provider === 'local' || ['local', 'turbo'].includes(lead.te?.modelPolicy))
         ? resolveLocalGpuProviderForTeOrch(decision.route.model, lead.computerId, { pin: lead.te?.gpu?.endpointUrl || null })
         : null;
       const resolved = localRoute
@@ -13320,7 +13320,7 @@ function createOwnedServer(options, stateDir, owner) {
       }
       const provMeta = getLeadProviderMeta(lead);
       if (decision.route?.model || decision.route?.effort) {
-        const localRoute = (decision.route?.provider === 'local' || lead.te?.modelPolicy === 'local')
+        const localRoute = (decision.route?.provider === 'local' || ['local', 'turbo'].includes(lead.te?.modelPolicy))
           ? resolveLocalGpuProviderForTeOrch(decision.route?.model || lead.model, lead.computerId, { pin: lead.te?.gpu?.endpointUrl || null })
           : null;
         const resolved = localRoute
@@ -13545,7 +13545,7 @@ function createOwnedServer(options, stateDir, owner) {
   function watchOwnFleetJobs() {
     if (teOrchExternalAdapter?.enabled) return;
     for (const lead of state.leads) {
-      if (lead.te?.kind !== TE_ORCH_CHOICE_ID || lead.te.modelPolicy !== 'local' || deletingLeads.has(lead.id)) continue;
+      if (lead.te?.kind !== TE_ORCH_CHOICE_ID || ['local', 'turbo'].includes(lead.te.modelPolicy) === false || deletingLeads.has(lead.id)) continue;
       for (const row of leadFleetWorkers.rowsFor(lead.id)) {
         if (!hasFleetContractResult(lead, row.contractId)) fleetHubBridge.watchLeadContract?.({ leadId: lead.id, contractId: row.contractId, title: row.name });
       }
@@ -15179,6 +15179,26 @@ function createOwnedServer(options, stateDir, owner) {
       if (!closing && !stop.stoppedAt) await reconcileRemoteStop(lead, worker, stop);
     }
     if (!leadIsAvailable(lead) || leadIsPaused(lead)) return;
+    const holdUntil = Number(worker.restartDispatch?.notBeforeMs);
+    if (Number.isFinite(holdUntil) && holdUntil > Date.now()) {
+      const waitMs = holdUntil - Date.now();
+      const key = `restart-backoff:${worker.id}`;
+      if (!delayTimers.has(key)) {
+        const timer = setTimeout(() => {
+          delayTimers.delete(key);
+          void resumeWorker(lead, worker).catch(console.error);
+        }, waitMs);
+        timer.unref?.();
+        delayTimers.set(key, timer);
+      }
+      return;
+    }
+    const backoffKey = `restart-backoff:${worker.id}`;
+    const pendingTimer = delayTimers.get(backoffKey);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      delayTimers.delete(backoffKey);
+    }
     const wsForResume = state.workspaces.find((ws) => ws.id === lead?.workspaceId) || null;
     const isMicroVmResume = isMicroVmWorkspace(wsForResume);
     const record = worker.restartDispatch;
@@ -19878,7 +19898,6 @@ function createOwnedServer(options, stateDir, owner) {
     const fxSignal = isMicroVmLead
       ? Object.freeze({ ...baseFxSignal, fleetEnabled: false, isContractFirstTier: false })
       : baseFxSignal;
-    const isGpuLocalPool = Boolean(teOrchPool) && isGpuLocalTeOrchLead(lead);
     const disableSubagents = leadParallelism === 'off';
     const knowledgeScope = resolveLeadKnowledgeScope(lead);
     const isolatedKnowledge = Boolean(knowledgeScope?.isolated);
@@ -19925,8 +19944,6 @@ function createOwnedServer(options, stateDir, owner) {
       }
       if (isMicroVmLead) {
         mcpEnv.TEHARNESS_EXCLUDED_MCPS = mergeExcludedMcps(process.env.TEHARNESS_EXCLUDED_MCPS, ['fleet', 'workstations']);
-      } else if (isGpuLocalPool) {
-        mcpEnv.TEHARNESS_EXCLUDED_MCPS = mergeExcludedMcps(process.env.TEHARNESS_EXCLUDED_MCPS, ['fleet']);
       }
       leadPortalFence = buildWorkspacePortalFence({
         wsObj,
@@ -19985,7 +20002,7 @@ function createOwnedServer(options, stateDir, owner) {
             offloadHubUrl: !isTwinLead && !isMicroVmLead && !privateWebsite ? workerHubUrl : null,
             offloadToken: !isTwinLead && !isMicroVmLead && !privateWebsite && workerHubUrl ? operatorGate.offloadTokenFor(lead.id) : null,
             activationPreset,
-            fleetEnabled: (isMicroVmLead || isGpuLocalPool) ? false : Boolean((fxSignal.fleetEnabled && isContractFirstTier) || teOrchPool),
+            fleetEnabled: isMicroVmLead ? false : Boolean((fxSignal.fleetEnabled && isContractFirstTier) || teOrchPool),
             microVmPortalSocket: vmSock,
             microVmContained: isMicroVmLead,
             computerCardCapability: leadComputerCardCap,
@@ -19993,7 +20010,7 @@ function createOwnedServer(options, stateDir, owner) {
             workstationsMcp: customWorkstationsMcp,
             engineOnly,
             modelPolicy: lead.te?.kind === TE_ORCH_CHOICE_ID ? (lead.te.modelPolicy || 'frontier') : null,
-            allowLocalActor: lead.provider === 'custom' || lead.provider === 'ollama' || lead.te?.modelPolicy === 'local' || lead.te?.modelPolicy === 'mixed',
+            allowLocalActor: lead.provider === 'custom' || lead.provider === 'ollama' || ['local', 'turbo'].includes(lead.te?.modelPolicy) || lead.te?.modelPolicy === 'mixed',
             localGpuEndpoint: lead.provider === 'custom' ? (leadCustomProvider(lead)?.baseUrl || null) : (resolveLocalGpuProviderForTeOrch(null, lead.computerId)?.baseUrl || null),
             localGpuModel: lead.provider === 'custom' ? (lead.model || null) : (resolveLocalGpuProviderForTeOrch(null, lead.computerId)?.model || null),
           });
@@ -20139,7 +20156,7 @@ function createOwnedServer(options, stateDir, owner) {
       widthMode: fxSignal.widthMode,
       computerCount,
       hooksActive: Boolean(hooks),
-      fleetMcpEnabled: Boolean(!isMicroVmLead && !isGpuLocalPool && fleetHubBridge.enabled && isContractFirstTier),
+      fleetMcpEnabled: Boolean(!isMicroVmLead && fleetHubBridge.enabled && isContractFirstTier),
       activationPreset,
       teciApiEnabled: fxSignal.teciApiEnabled,
       teciNodes: fxSignal.teciNodes,
@@ -20163,7 +20180,7 @@ function createOwnedServer(options, stateDir, owner) {
         TEHARNESS_ACTIVATION_PRESET: String(activationPreset || 'auto'),
         ...(fleetContextFile ? { TEHARNESS_FLEET_CONTEXT_FILE: fleetContextFile } : {}),
       },
-      promptSuffix: (!isMicroVmLead && !isGpuLocalPool && fleetHubBridge.enabled && isContractFirstTier
+      promptSuffix: (!isMicroVmLead && fleetHubBridge.enabled && isContractFirstTier
         ? `\n\n${workflowText}`
         : ('\n\nTo delegate distinct Work tasks, run '
           + `${workerStartHint}. `
@@ -22756,9 +22773,9 @@ function createOwnedServer(options, stateDir, owner) {
                     // text: strip the leading board block so it never reaches
                     // the pool as a raw question (it corrupted magic-box titles).
                     const cleanLeadPrompt = String(leadPrompt || '').replace(/^\[Unread Shared Board updates \([^]]*\)\][\s\S]*?\[End of Shared Board updates\]\s*(?:\n\n)?/, '');
-                    const isGpuLocalPool = isGpuLocalTeOrchLead(lead);
-                    // Preserve host Knowledge/TEVault MCP servers; for local GPU TE Orch pools, exclude only Fleet MCP.
-                    if (apiMcpConfigFile && !isGpuLocalPool) {
+                    // GPU-local TE Orch pools get the same Fleet MCP access as frontier pools
+                    // (contract-first tiers only); Knowledge/TEVault stay mounted for every pool.
+                    if (apiMcpConfigFile) {
                       try { fleetHubBridge?.refreshCatalogFleetEntry?.(apiMcpConfigFile); } catch { /* best-effort fleet catalog refresh */ }
                     }
                     const r = await runCustomApiTurn(null, {
@@ -22771,7 +22788,7 @@ function createOwnedServer(options, stateDir, owner) {
                       sessionKey,
                       signal: leadSignal || null,
                       mcpConfigFile: apiMcpConfigFile,
-                      excludeMcpServers: isGpuLocalPool ? ['fleet'] : null,
+                      excludeMcpServers: null,
                       // Forward streaming callbacks when the pool supplies them;
                       // otherwise stay silent (previous behaviour).
                       onDelta: typeof opts?.onDelta === 'function' ? opts.onDelta : () => {},
@@ -24567,7 +24584,7 @@ function createOwnedServer(options, stateDir, owner) {
       allowedAccountIds: leadAllowedAccountIds(),
     });
     const pickContinuationForLead = async () => {
-      if (lead.te?.kind === TE_ORCH_CHOICE_ID && lead.te?.modelPolicy === 'local') {
+      if (lead.te?.kind === TE_ORCH_CHOICE_ID && ['local', 'turbo'].includes(lead.te?.modelPolicy)) {
         return { account: null, provider: lead.provider };
       }
       const next = pickContinuation();
@@ -27855,7 +27872,7 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   function pickParkedSubscription(wait, lead = null) {
-    if (lead?.te?.kind === TE_ORCH_CHOICE_ID && lead?.te?.modelPolicy === 'local') return null;
+    if (lead?.te?.kind === TE_ORCH_CHOICE_ID && ['local', 'turbo'].includes(lead?.te?.modelPolicy)) return null;
     if (wait.computerId === LOCAL_COMPUTER_ID && wait.workspace && !expandLocalPath(wait.workspace)) return null;
     const providers = availableSubscriptionVendors(wait.computerId);
     const wsAllowed = allowedTeloginsIdsForWorkspace(wait.workspaceId);
