@@ -55,31 +55,49 @@ def _mcp_result_to_text(result: dict) -> str:
     for item in result.get("content") or []:
         if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
             parts.append(item["text"])
-    text = "\n".join(parts)
-    if result.get("isError"):
-        return f"[Tool error] {text or 'Tool call failed.'}"
-    return text or "[No output.]"
+    # Raw output, even for error results: the original loop returned
+    # execRes.output verbatim (e.g. a timed-out command's partial output).
+    return "\n".join(parts) or "[No output.]"
 
 
 class _Rpc:
     """Bidirectional RPC: the turn loop asks the Node client for steering/hooks."""
 
-    def __init__(self, write_lock: threading.Lock):
+    def __init__(self, write_lock: threading.Lock, steer_event: threading.Event | None = None):
         self._write_lock = write_lock
         self._next_id = 1000
         self._responses: queue.Queue = queue.Queue()
+        self._steer_event = steer_event
 
     def _reader(self):
-        for line in sys.stdin:
-            line = line.strip()
-            if not line:
-                continue
+        # Raw os.read loop: iterating sys.stdin can delay delivery of a
+        # steer_now line while the main thread is busy streaming, so read
+        # the fd directly and split on newlines.
+        import os as _os
+        buf = b""
+        while True:
             try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(msg, dict) and "id" in msg and ("result" in msg or "error" in msg):
-                self._responses.put(msg)
+                chunk = _os.read(0, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            buf += chunk
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                line = raw.decode("utf-8", "ignore").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(msg, dict) and msg.get("method") == "steer_now":
+                    if self._steer_event is not None:
+                        self._steer_event.set()
+                    continue
+                if isinstance(msg, dict) and "id" in msg and ("result" in msg or "error" in msg):
+                    self._responses.put(msg)
 
     def call(self, method: str, params: dict) -> dict:
         self._next_id += 1
@@ -120,7 +138,8 @@ def _load_mcp_servers(params: dict) -> dict[str, dict]:
     return {name: spec for name, spec in servers.items() if name not in excluded}
 
 
-def run_turn(params: dict, emit, rpc: _Rpc | None = None) -> dict:
+def run_turn(params: dict, emit, rpc: _Rpc | None = None,
+             steer_event: threading.Event | None = None) -> dict:
     """Run one API turn with MCP-backed tools. Returns the run_api_turn result."""
     tools_enabled = bool(params.get("tools_enabled", True))
     clients: dict[str, Client] = {}
@@ -195,8 +214,11 @@ def run_turn(params: dict, emit, rpc: _Rpc | None = None) -> dict:
         step_max_ms=params.get("step_max_ms") or None,
         timeout_ms=params.get("timeout_ms") or None,
         transient_retry_delays_ms=tuple(params.get("transient_retry_delays_ms") or []) or None,
+        steer_event=steer_event,
+        compact_threshold_chars=params.get("compact_threshold_chars") or None,
         drain_steers=drain_steers if rpc is not None else None,
         tool_hook=tool_hook if rpc is not None else None,
+        tool_grace_ms=params.get("tool_grace_ms") or None,
     )
     result = run_api_turn(cfg, list(params.get("messages") or []))
     for client in clients.values():
@@ -225,10 +247,11 @@ def main() -> int:
                                          "error": {"message": "Unknown method."}}) + "\n")
             sys.stdout.flush()
         return 0
-    rpc = _Rpc(write_lock)
+    steer_event = threading.Event()
+    rpc = _Rpc(write_lock, steer_event)
     threading.Thread(target=rpc._reader, daemon=True).start()
     try:
-        result = run_turn(request.get("params") or {}, emit, rpc)
+        result = run_turn(request.get("params") or {}, emit, rpc, steer_event)
         with write_lock:
             sys.stdout.write(json.dumps({"id": request.get("id"), "result": result}) + "\n")
             sys.stdout.flush()

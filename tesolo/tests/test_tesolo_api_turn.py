@@ -175,7 +175,8 @@ def test_max_steps_limit():
                             run_tool=lambda n, a: "c", max_steps=3)
         result = run_api_turn(cfg, [{"role": "user", "content": "Read z.txt"}])
         assert result["ok"] is False
-        assert "3-step limit" in result["error"]
+        assert result.get("max_steps_reached") is True
+        assert result["error"] == "max_steps_reached"
     finally:
         server.shutdown()
 

@@ -62,13 +62,23 @@ export async function runTesoloApiTurn(opts = {}) {
   let settled = false;
   let hookRunner;
   let hookRunnerBuilt = false;
-  const timer = Number(opts.timeoutMs) > 0
-    ? setTimeout(() => {
-        timedOut = true;
-        child.kill('SIGTERM');
-      }, Number(opts.timeoutMs))
-    : null;
-  if (timer) timer.unref?.();
+  let timer = null;
+  // A steer grants the turn a fresh deadline (the original loop's grantFullTurn
+  // restarted the turn timer), so the overall timer is reset whenever a steer
+  // is announced or lands.
+  const resetTimer = () => {
+    if (!(Number(opts.timeoutMs) > 0)) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+    }, Number(opts.timeoutMs));
+    timer.unref?.();
+  };
+  // The turn timer starts on the first provider request, not at spawn:
+  // MCP setup can take a while, and the deadline must measure the turn
+  // itself (a steer resets it via steerNow / drain, as before).
+  let timerStarted = false;
   const onAbort = () => {
     aborted = true;
     child.kill('SIGTERM');
@@ -85,6 +95,10 @@ export async function runTesoloApiTurn(opts = {}) {
   const writeLine = (obj) => {
     try { child.stdin.write(JSON.stringify(obj) + '\n'); } catch {}
   };
+  // Mid-turn steer handle: steerNow() interrupts the in-flight provider step.
+  // Called exactly once; loop-guard events go to onLoopEvent, never onLoop,
+  // so the handle (and its steerNow) is never clobbered.
+  opts.onLoop?.({ steerNow: () => { resetTimer(); writeLine({ method: 'steer_now' }); } });
   const getHookRunner = () => {
     if (!hookRunnerBuilt) {
       hookRunnerBuilt = true;
@@ -107,7 +121,27 @@ export async function runTesoloApiTurn(opts = {}) {
       return;
     }
     if (msg.method === 'drain_steers') {
-      const messages = opts.drainSteerMessages?.(msg.params || {}) || [];
+      const raw = opts.drainSteerMessages?.(msg.params || {}) || [];
+      // Normalize caller items into {role, content, unsigned?} messages, as
+      // the original loop's takeMidTurnMessages did: landed items keep their
+      // text, typed steers get the steer prefix, results stay unsigned.
+      const messages = (Array.isArray(raw) ? raw : []).flatMap((item) => {
+        if (typeof item === 'string') {
+          return item.trim() ? [{ role: 'user', content: `[Operator mid-turn steer] ${item.trim()}` }] : [];
+        }
+        if (item && typeof item === 'object' && typeof item.content === 'string' && item.role) {
+          return [{ role: item.role, content: item.content, ...(item.unsigned ? { unsigned: true } : {}) }];
+        }
+        if (item && typeof item === 'object' && typeof item.text === 'string' && item.text.trim()) {
+          return [{
+            role: 'user',
+            content: item.landed ? item.text.trim() : `[Operator mid-turn steer] ${item.text.trim()}`,
+            ...(item.result ? { unsigned: true } : {}),
+          }];
+        }
+        return [];
+      });
+      if (messages.length) resetTimer();
       writeLine({ id: msg.id, result: { messages } });
       return;
     }
@@ -139,6 +173,7 @@ export async function runTesoloApiTurn(opts = {}) {
     } else if (msg.event === 'step' && msg.value) {
       opts.onActivity?.();
     } else if (msg.event === 'request' && msg.value) {
+      if (!timerStarted) { timerStarted = true; resetTimer(); }
       opts.onRequest?.(msg.value);
     } else if (msg.event === 'delta' && msg.value && typeof msg.value.text === 'string') {
       opts.onDelta?.(msg.value.text);
@@ -147,7 +182,7 @@ export async function runTesoloApiTurn(opts = {}) {
     } else if (msg.event === 'step_answered') {
       opts.onStepAnswered?.();
     } else if (msg.event === 'loop' && msg.value) {
-      opts.onLoop?.(msg.value);
+      opts.onLoopEvent?.(msg.value);
     } else if (msg.event === 'status' && typeof msg.value === 'string') {
       opts.onStatus?.(msg.value);
     } else if (msg.id === 1 && msg.result && !settled) {
@@ -173,7 +208,7 @@ export async function runTesoloApiTurn(opts = {}) {
         steps: Number(r.steps) || 0,
         toolCalls: Array.isArray(r.tool_calls) ? r.tool_calls : [],
         toolsFallback: false,
-        maxStepsReached: false,
+        maxStepsReached: Boolean(r.max_steps_reached),
         transientError: /fetch failed \((ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EPIPE)\)/.test(r.error || ''),
         errorCauseCode: (String(r.error || '').match(/fetch failed \((ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EPIPE)\)/) || [])[1] || null,
         exhaustedInTurnRetries: false,
@@ -257,6 +292,9 @@ export async function runTesoloApiTurn(opts = {}) {
     step_max_ms: opts.stepMaxMs || null,
     timeout_ms: opts.timeoutMs || null,
     transient_retry_delays_ms: (Array.isArray(opts.transientRetryDelaysMs) && opts.transientRetryDelaysMs.length ? opts.transientRetryDelaysMs : (Array.isArray(opts.transportRetryDelaysMs) && opts.transportRetryDelaysMs.length ? opts.transportRetryDelaysMs : null)),
+    compact_threshold_chars: opts.compactThresholdChars || null,
+    tool_grace_ms: (opts.midTurnTimes && Number(opts.midTurnTimes.toolGraceMs) > 0)
+      ? Number(opts.midTurnTimes.toolGraceMs) : null,
   };
   writeLine({ id: 1, method: 'run_turn', params });
   return promise;

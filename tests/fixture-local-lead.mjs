@@ -68,7 +68,9 @@ export async function modelServer(t) {
     const { messages, model: modelId, stream: streamed } = JSON.parse(raw);
     if (streamed === false) return json(200, { choices: [{ finish_reason: 'stop', message: { content: 'A short summary of the earlier steps of this work.' } }] });
     const index = calls.length;
-    const open = () => { if (!res.headersSent) res.writeHead(200, { 'content-type': 'text/event-stream' }); };
+    // writeHead alone does not flush; a comment line sends the headers at
+    // once (SSE parsers ignore comment lines).
+    const open = () => { if (!res.headersSent) { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write(': ping\n\n'); } };
     const stream = (chunks) => { open(); res.end(sse(chunks)); };
     const call = {
       index,
@@ -89,6 +91,9 @@ export async function modelServer(t) {
       stopped: false,
     };
     res.on('close', () => { call.stopped = !res.writableFinished; call.closedAt = performance.now(); });
+    // Headers go out at once, as a real provider sends them, so the client
+    // enters the stream reader before the test steers.
+    open();
     calls.push(call);
     model.auto?.(call);
   });
