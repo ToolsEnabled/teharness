@@ -1177,6 +1177,26 @@ def in_use(managed: Any, row: dict[str, Any], port: int, seen: dict[str, str]) -
         return False
 
 
+_COMMON_MANAGED_ENGINES = frozenset(("auto", "ollama", "llamacpp", "vllm"))
+
+
+def _managed_engine(raw_engine: Any) -> str:
+    """Map an HPCC server engine label to a cross-version managed-registry engine.
+
+    Cluster configs (~/.config/tegpu/hpcc.json) may name custom cluster server
+    binaries (or ``llama.cpp``). Returning ``"auto"`` for non-standard names
+    lets ``tegpu_managed.validate()`` omit the optional ``engine`` field so
+    both bundled and external Instance Manager runtimes accept registration
+    while the HPCC state record keeps the exact cluster engine.
+    """
+    val = str(raw_engine or "").strip().lower()
+    if val in ("llama.cpp", "llamacpp"):
+        return "llamacpp"
+    if val in _COMMON_MANAGED_ENGINES:
+        return val
+    return "auto"
+
+
 def _supervise(rid: str) -> int:
     """Foreground/systemd supervisor: wait for SLURM ready, open loopback SSH tunnel, register in tegpu_managed, enforce TTL/idle/yield."""
     if __package__:
@@ -1219,30 +1239,70 @@ def _supervise(rid: str) -> int:
     tunnel_proc: subprocess.Popen | None = None
     registered = False
     try:
-        # Keep waiting through the queue. A 15-minute cap cancelled the job
-        # before SLURM could start it on a busy node.
-        wait_deadline = float(rec.get("queue_deadline") or rec["expires"])
+        # Keep waiting through the queue until a GPU is allocated. A time
+        # cap (15 minutes, then 6 hours) cancelled the pending job before
+        # SLURM could start it on a busy node. Only a stop request ends
+        # the wait; the rental clock starts once the model is ready.
+        # A job that ends before ready (e.g. OOM because the only GPU is
+        # already serving another instance) is NOT fatal: resubmit and
+        # keep waiting instead of tearing the launch down.
+        saved_script = str(rec.get("sbatch_script") or "")
         ready_info: dict[str, Any] | None = None
-        while time.time() < wait_deadline and not stop_requested and not stop_flag.exists():
-            q = _ssh_run(
-                cfg,
-                f"ST=$(squeue -h -j {shlex.quote(jid)} -o '%T' 2>/dev/null || true); "
-                f"echo STATE:$ST; [ -f {shlex.quote(ready_remote)} ] && cat {shlex.quote(ready_remote)} || true",
-                timeout=25,
-            )
-            st_line = ""
-            json_txt = ""
-            for ln in (q.stdout or "").splitlines():
-                if ln.startswith("STATE:"):
-                    st_line = ln.split("STATE:", 1)[1].strip().upper()
-                elif ln.strip().startswith("{"):
-                    json_txt = ln.strip()
-            if not st_line or st_line in TERMINAL_SLURM_STATES:
-                raise HpccError(f"SLURM job {jid} ended before ready (state={st_line or 'ABSENT'}).")
-            if json_txt:
-                ready_info = json.loads(json_txt)
+        while not stop_requested and not stop_flag.exists() and not ready_info:
+            ssh_fail_streak = 0
+            resubmit = False
+            while not stop_requested and not stop_flag.exists() and not ready_info and not resubmit:
+                try:
+                    q = _ssh_run(
+                        cfg,
+                        f"ST=$(squeue -h -j {shlex.quote(jid)} -o '%T' 2>/dev/null || true); "
+                        f"echo STATE:$ST; [ -f {shlex.quote(ready_remote)} ] && cat {shlex.quote(ready_remote)} || true",
+                        timeout=25,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    ssh_fail_streak += 1
+                    if ssh_fail_streak >= 6:
+                        raise HpccError(f"Repeated SSH errors while waiting for SLURM job {jid}.") from None
+                    time.sleep(5)
+                    continue
+                st_line = ""
+                json_txt = ""
+                for ln in (q.stdout or "").splitlines():
+                    if ln.startswith("STATE:"):
+                        st_line = ln.split("STATE:", 1)[1].strip().upper()
+                    elif ln.strip().startswith("{"):
+                        json_txt = ln.strip()
+                if not st_line:
+                    ssh_fail_streak += 1
+                    if ssh_fail_streak >= 6:
+                        resubmit = True
+                    time.sleep(5)
+                    continue
+                ssh_fail_streak = 0
+                if st_line in TERMINAL_SLURM_STATES:
+                    resubmit = True
+                    break
+                if json_txt:
+                    ready_info = json.loads(json_txt)
+                    break
+                time.sleep(5)
+            if ready_info or stop_requested or stop_flag.exists() or not resubmit:
                 break
-            time.sleep(5)
+            if not saved_script:
+                break
+            time.sleep(30)
+            rec["sbatch_script"] = saved_script
+            _atomic_write_json(rec_path, rec)
+            new_jid = _submit_until_accepted(
+                cfg, rec, rec_path, stop_flag, stop_check=lambda: stop_requested,
+            )
+            if not new_jid:
+                break
+            jid = new_jid
+            rec = _read_private_json(rec_path)
+            rec["supervisor_pid"] = os.getpid()
+            rec["state"] = "waiting_slurm"
+            _atomic_write_json(rec_path, rec)
         if not ready_info:
             raise HpccError("Timed out or stopped while waiting for HPCC model server.")
 
@@ -1274,6 +1334,9 @@ def _supervise(rid: str) -> int:
             "tunnel_pid": tunnel_proc.pid,
             "ready_utc": _utc_now(),
         })
+        rec.pop("registration_failed", None)
+        rec.pop("stopped_utc", None)
+        rec.pop("stop_reason", None)
         _atomic_write_json(rec_path, rec)
 
         managed_row = {
@@ -1284,7 +1347,7 @@ def _supervise(rid: str) -> int:
             "expires": rec["expires"],
             "provider": "hpcc",
             "region": cfg["cluster_name"],
-            "engine": rec["engine"],
+            "engine": _managed_engine(rec.get("engine")),
             "vram_gb": int(cfg["gpu_vram_gb"]),
             "slots": int(rec["slots"]),
             "instance_slots": int(rec["slots"]),

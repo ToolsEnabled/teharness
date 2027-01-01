@@ -1118,7 +1118,7 @@ MODEL_FAMILIES: dict[str, dict] = {
         "short": "Qwen4 Base",
         "badge": "Stock GGUF · Zero-LoRA",
         "hf_repo": "unsloth/Qwen4-35B-A3B-GGUF",
-        "compatible_targets": ("desktop", "t4", "l4", "a100-40", "a100", "g4", "h100"),
+        "compatible_targets": ("desktop", "t4", "l4", "a100-40", "a100", "g4", "h100", "hpcc"),
         "default_target": "desktop",
         "best_colab_target": "g4",
         "supports_lora": False,
@@ -1958,6 +1958,34 @@ TARGETS: list[dict] = [
     },
 ]
 TARGET_BY_ID = {t["id"]: t for t in TARGETS}
+TARGET_BY_ID["hpcc"] = {
+    "id": "hpcc",
+    "title": "Cluster GPU (48 GB)",
+    "compact_title": "Cluster GPU (48G/140G)",
+    "subtitle": "48 GB GDDR6 · 140 GB RAM · 960 GB/s Ada",
+    "cost": "0 CU/hr · HPCC",
+    "cost_short": "0 CU/hr",
+    "vram_gib": 48.0,
+    "ram_gib": 140.0,
+    "bw_gbs": 960.0,
+    "cu_low": 0.0,
+    "cu_high": 0.0,
+    "lock_quant": None,
+    "lock_engram": None,
+    "default_preset": "hpcc-base-balanced",
+    "defaults": {
+        "quant": "UD-Q4_K_XL",
+        "engram": "gpu",
+        "ctx": 131072,
+        "kv_type": "f8_e4m3",
+        "slots": 8,
+        "subagents": 2,
+        "spawn_depth": 1,
+        "depth": "1",
+        "parent_comp": 104000,
+        "child_comp": 32000,
+    },
+}
 TARGET_ORDER: tuple[str, ...] = ("desktop", "t4", "l4", "a100-40", "a100", "g4", "h100")
 
 
@@ -1971,6 +1999,7 @@ def format_target_short(tid: str) -> str:
         "a100": "A100-80G",
         "g4": "G4",
         "h100": "H100",
+        "hpcc": "HPCC",
     }.get(k, k.upper() or "GPU")
 
 
@@ -3746,8 +3775,15 @@ def _call_view_configure(view, *args, model_families=None):
     """Invoke view.configure safely even if an older tesolo_design release is loaded in memory."""
     import inspect
     if "model_families" in inspect.signature(view.configure).parameters:
-        return view.configure(*args, model_families=model_families)
-    return view.configure(*args)
+        out = view.configure(*args, model_families=model_families)
+    else:
+        out = view.configure(*args)
+    if getattr(view, "target", None) == "hpcc" and isinstance(out, str):
+        dev = str(getattr(view, "device", "HPCC") or "HPCC")
+        out = out.replace("Selected Colab " + dev, "Selected " + dev)
+        out = out.replace("Colab " + dev, dev)
+        out = out.replace("C  Colab account", "                ")
+    return out
 
 
 def runtime_failures():
@@ -7169,6 +7205,9 @@ def _live_target_pricing(
     if tid == "desktop":
         return dict(rate_cu_hr=0, source="local", live_now=False, eligible=True,
                     cost_short="0 CU/h", cost_wide="Local · 0 CU/h", usd_short="—")
+    if tid == "hpcc":
+        return dict(rate_cu_hr=0, source="local", live_now=False, eligible=True, checked=True,
+                    cost_short="0 CU/h", cost_wide="HPCC · 0 CU/h", usd_short="—")
     status = status_obj or {}
     auth = status.get("colab_auth") or {}
     pr_obj = status.get("colab_pricing") or pricing_cache
@@ -12134,7 +12173,7 @@ def run_tui_popup(
             if tid == "desktop":
                 rows.append(("ctrl:stop_colab", "Stop Colab on Switch"))
                 rows.append(("ctrl:apply_desktop_backend", "Apply Desktop Backend"))
-            else:
+            elif tid != "hpcc":
                 if not state.get("race_winner"):
                     rows.append(("ctrl:colab_slot", "Colab Instance"))
         else:
@@ -14351,8 +14390,96 @@ def run_tui_popup(
     def _find_hpcc_slot(slot_num: int) -> dict | None:
         return next((s for s in _hpcc_rows() if int(s.get("slot") or 0) == int(slot_num)), None)
 
+    def _hpcc_slot_models(slot_obj: dict | None) -> list[dict]:
+        s = slot_obj or {}
+        models = [dict(m) for m in (s.get("models") or []) if isinstance(m, dict) and m.get("key")]
+        if not models:
+            k = s.get("defaultModel") or s.get("model") or offered_family("hpcc")
+            models = [{
+                "key": k,
+                "modelId": k,
+                "presetModel": k,
+                "engine": s.get("engine") or "llama.cpp",
+                "slots": int(s.get("nSlots") or 48),
+                "ctx": int(s.get("ctx") or 110000),
+            }]
+        return models
+
+    def _hpcc_family_for_model(m: dict) -> str | None:
+        for cand in (m.get("presetModel"), m.get("modelId"), m.get("key")):
+            c = str(cand or "").strip().lower()
+            if not c:
+                continue
+            if c in MODEL_FAMILIES and target_compatible_with_family("hpcc", c):
+                return c
+            for mf_k in compatible_families_for_target("hpcc"):
+                if str(MODEL_FAMILIES[mf_k].get("model_id") or "").strip().lower() == c:
+                    return mf_k
+            if "glimmer" in c and "muse-glimmer-1.5" in MODEL_FAMILIES and target_compatible_with_family("hpcc", "muse-glimmer-1.5"):
+                return "muse-glimmer-1.5"
+            if "teq1" in c and "qwen4-35b-teq1" in MODEL_FAMILIES and target_compatible_with_family("hpcc", "qwen4-35b-teq1"):
+                return "qwen4-35b-teq1"
+            if "qwen4" in c and "qwen4-35b-base" in MODEL_FAMILIES and target_compatible_with_family("hpcc", "qwen4-35b-base"):
+                return "qwen4-35b-base"
+        return None
+
+    def _hpcc_model_entry_for_family(hpcc_setup: dict, mf: str) -> dict:
+        models = _hpcc_slot_models(hpcc_setup)
+        mf_l = normalize_model_family(mf)
+        mf_mid = str(MODEL_FAMILIES.get(mf_l, {}).get("model_id") or "").strip().lower()
+        for m in models:
+            if _hpcc_family_for_model(m) == mf_l:
+                return m
+            if str(m.get("key") or "").strip().lower() in (mf_l, mf_mid):
+                return m
+        if "qwen" in mf_l:
+            for m in models:
+                if "qwen" in str(m.get("key") or "").lower() or "qwen" in str(m.get("modelId") or "").lower():
+                    return m
+        return models[0]
+
+    def _enter_hpcc_config(slot_num: int, slot_obj: dict | None = None, *, replace_notice: str = "") -> None:
+        """Open the unified Step 2 Setup menu for an HPCC GPU (identical to every other GPU, no TE Orch shortcut)."""
+        s = slot_obj or _find_hpcc_slot(slot_num) or {"slot": int(slot_num), "label": f"HPCC {slot_num}", "gpu": "Cluster GPU", "vramGb": 48, "ramGb": 140}
+        label = str(s.get("label") or f"HPCC {slot_num}")
+        gpu_name = str(s.get("gpu") or "Cluster GPU")
+        vram_gb = float(s.get("vramGb") or 48.0)
+        ram_gb = float(s.get("ramGb") or 140.0)
+        models = _hpcc_slot_models(s)
+        TARGET_BY_ID["hpcc"]["title"] = f"{label} · {gpu_name}"
+        TARGET_BY_ID["hpcc"]["compact_title"] = f"{label} · {gpu_name} ({int(round(vram_gb))}G/{int(round(ram_gb))}G)"
+        TARGET_BY_ID["hpcc"]["vram_gib"] = vram_gb
+        TARGET_BY_ID["hpcc"]["ram_gib"] = ram_gb
+        state.pop("hpcc_ask", None)
+        state["race_selected"].clear()
+        state["race_setup"] = None
+        state["preconfig"] = None
+        state["preconfig_editing"] = False
+        state["te_orch"] = False
+        state["hpcc_setup"] = {
+            "slot": int(slot_num),
+            "label": label,
+            "gpu": gpu_name,
+            "vramGb": vram_gb,
+            "ramGb": ram_gb,
+            "models": models,
+            "defaultModel": s.get("defaultModel") or s.get("model") or models[0]["key"],
+        }
+        def_key = str(s.get("defaultModel") or s.get("model") or models[0]["key"]).strip().lower()
+        def_entry = next((m for m in models if str(m.get("key") or "").strip().lower() == def_key), models[0])
+        init_hpcc_mf = _hpcc_family_for_model(def_entry)
+        if init_hpcc_mf:
+            state["params"]["model_family"] = init_hpcc_mf
+        state["params"]["instance_slots"] = 1
+        _enter_gpu_config("hpcc", winner_obj=None, newly_allocated=False, reuse_slot=None)
+        state["toast"] = replace_notice or f"Set up {label} ({gpu_name}) · choose Model, Windows (or TE Orch) & Preset · Enter launches."
+        state["toast_until"] = time.monotonic() + 5.0
+        state["dirty"] = True
+
     def _hpcc_window_options() -> list:
-        return (["orch"] if _te_orch_offered() else []) + [1, 2, 4, 8]
+        # Normal windows first: index 0 must be a plain 1-window instance.
+        # TE Orch is only ever an explicit choice, never the default.
+        return [1, 2, 4, 8] + (["orch"] if _te_orch_offered() else [])
 
     def _ask_hpcc(slot_num: int, step: str = "main") -> None:
         s = _find_hpcc_slot(slot_num)
@@ -14429,9 +14556,9 @@ def run_tui_popup(
                 )
                 if used >= 1:
                     view["note"] = view["note"] or "TE Orch uses 1 attached window (agents run inside it). Choose another HPCC slot or stop this one first."
-                    view["picks"] = [(f"Stop {view['title']}…", "stop"), ("Back", "back")]
+                    view["picks"] = [("Evict & replace… (Step 2 Setup)", "replace"), (f"Stop {view['title']}…", "stop"), ("Back", "back")]
                 else:
-                    view["picks"] = [(f"Attach to {model_name}", "attach"), (f"Stop {view['title']}…", "stop"), ("Back", "back")]
+                    view["picks"] = [(f"Attach to {model_name}", "attach"), ("Evict & replace… (Step 2 Setup)", "replace"), (f"Stop {view['title']}…", "stop"), ("Back", "back")]
             else:
                 free = max(0, cap - used)
                 view.update(
@@ -14444,7 +14571,7 @@ def run_tui_popup(
                     picks.append((f"Attach to {model_name}", "attach"))
                 else:
                     view["note"] = view["note"] or "Attachment limit reached on this HPCC slot."
-                picks.extend([(f"Stop {view['title']}…", "stop"), ("Back", "back")])
+                picks.extend([("Evict & replace… (Step 2 Setup)", "replace"), (f"Stop {view['title']}…", "stop"), ("Back", "back")])
                 view["picks"] = picks
             return view
         if s.get("external"):
@@ -14459,7 +14586,7 @@ def run_tui_popup(
                 tone="warn",
                 about="   ·   ".join(part for part in about_parts if part),
                 note=view["note"] or "This HPCC GPU is currently held by another SLURM job on your account.",
-                picks=[("Refresh status", "refresh"), ("Back", "back")],
+                picks=[("Evict & replace… (Step 2 Setup)", "replace"), ("Refresh status", "refresh"), ("Back", "back")],
             )
             return view
         if s.get("active"):
@@ -14467,13 +14594,13 @@ def run_tui_popup(
                 now=f"Starting ({s.get('status') or 'starting'})",
                 tone="warn",
                 about=f"Model: {s.get('model') or cur_m['key']}   ·   Job: {s.get('managedId') or 'pending'}",
-                picks=[("Refresh status", "refresh"), (f"Stop {view['title']}…", "stop"), ("Back", "back")],
+                picks=[("Evict & replace… (Step 2 Setup)", "replace"), ("Refresh status", "refresh"), (f"Stop {view['title']}…", "stop"), ("Back", "back")],
             )
             return view
         view.update(
             now="On demand   ·   Ready to launch",
             tone="body",
-            about="TE Orch sets this GPU up by itself" if cur_win == "orch" else f"Preset: {cur_m['slots']} slots   ·   {round(cur_m['ctx'] / 1000)}K ctx   ·   {cur_m['engine']}",
+            about=f"Preset: {cur_m['slots']} slots   ·   {round(cur_m['ctx'] / 1000)}K ctx   ·   {cur_m['engine']}",
             picks=[
                 *([] if cur_win == "orch" else [(f"Model: {cur_m['key']}  ({cur_m['slots']} slots · {round(cur_m['ctx'] / 1000)}K)", "cycle_model")]),
                 (f"Windows: {win_label}", "cycle_windows"),
@@ -14580,6 +14707,25 @@ def run_tui_popup(
             state["dirty"] = True
             return
         s = _find_hpcc_slot(ask["slot"]) or {}
+        if action == "replace":
+            slot_num = int(ask["slot"])
+            mid = s.get("managedId")
+            if not mid:
+                state.pop("hpcc_ask", None)
+                _enter_hpcc_config(slot_num, replace_notice="External job still holds this GPU; a new launch will queue until it ends.")
+                return
+            ask["busy"] = True
+            ask["msg"] = f"Stopping {mid} to replace…"
+            state["dirty"] = True
+            def _replaced(ok, msg):
+                state.pop("hpcc_ask", None)
+                _refresh_pool(force=True)
+                if ok:
+                    _enter_hpcc_config(slot_num, replace_notice=f"Replaced {mid} · set up {slot_num} in Step 2 (Enter launches).")
+                else:
+                    state.update(toast=f"Evict failed: {msg}", toast_until=time.monotonic() + 5, dirty=True)
+            _run_hpcc_cli(["hpcc", "stop", mid, "--json"], _replaced)
+            return
         if action == "confirm_stop":
             mid = s.get("managedId")
             if not mid:
@@ -14702,6 +14848,67 @@ def run_tui_popup(
         p["te_orch"] = _te_orch_on()
         mf = normalize_model_family(p.get("model_family"))
         if not reviewed and not p["te_orch"] and _review_memory(state, p):
+            return
+        if p.get("target") == "hpcc":
+            hs = dict(state.get("hpcc_setup") or {})
+            h_slot = int(hs.get("slot") or 1)
+            is_orch = bool(p.get("te_orch"))
+            cur_m = _hpcc_model_entry_for_family(hs, mf)
+            if is_orch:
+                models_list = _hpcc_slot_models(hs)
+                def_k = str(hs.get("defaultModel") or models_list[0]["key"]).strip().lower()
+                cur_m = next((m for m in models_list if str(m.get("key") or "").strip().lower() == def_k), models_list[0])
+                win_count = 1
+                backend_slots = int(cur_m.get("slots") or 48)
+                ctx_val = int(cur_m.get("ctx") or 110000)
+                idle_min = 0
+            else:
+                win_count = max(1, int(p.get("instance_slots") or 1))
+                backend_slots = max(win_count, int(p.get("slots") or cur_m.get("slots") or 48))
+                ctx_val = int(p.get("per_instance_ctx") or p.get("ctx") or cur_m.get("ctx") or 110000)
+                idle_min = int(p.get("idle_timeout") if p.get("idle_timeout") is not None else 20)
+            if _te_orch_offered():
+                state["hpcc_setup"] = None
+                res = {
+                    "ok": True,
+                    **({"teOrch": True} if is_orch else {}),
+                    "instance": {
+                        "target": "hpcc",
+                        "hpcc_slot": h_slot,
+                        "label": hs.get("label") or f"HPCC {h_slot}",
+                        "gpu": hs.get("gpu") or "Cluster GPU",
+                        "model": cur_m["key"],
+                        "model_family": mf,
+                        "slots": backend_slots,
+                        "ctx": ctx_val,
+                        "instance_slots": win_count,
+                        "idle_minutes": idle_min,
+                        "te_orch": is_orch,
+                        "launch_new": True,
+                    },
+                }
+                state.update(result=res, done=True)
+                return
+            state["toast"] = f"Submitting {cur_m['key']} on HPCC {h_slot}…"
+            state["toast_until"] = time.monotonic() + 8.0
+            state["dirty"] = True
+            def _hpcc_standalone_done(ok_s, msg_s):
+                state["hpcc_setup"] = None
+                state["mode"] = "gpu_select"
+                _refresh_pool(force=True)
+                state.update(
+                    toast=f"HPCC {h_slot} launched ({msg_s})" if ok_s else f"HPCC launch failed: {msg_s}",
+                    toast_until=time.monotonic() + (5 if ok_s else 8),
+                    dirty=True,
+                )
+            _run_hpcc_cli([
+                "hpcc", "start",
+                "--model", str(cur_m["key"]),
+                "--slots", str(backend_slots),
+                "--ctx", str(ctx_val),
+                "--idle-minutes", str(idle_min),
+                "--json",
+            ], _hpcc_standalone_done)
             return
         rs = state.get("race_setup")
         if state.get("preconfig_editing") and rs:
@@ -15037,6 +15244,9 @@ def run_tui_popup(
         win_prof = str((state.get("race_winner") or {}).get("profile") or "").strip().lower()
         if not win_prof and reuse in COLAB_SLOT_NUMS:
             win_prof = str((normalize_colab_slots(st).get(reuse) or {}).get("profile") or "").strip().lower()
+        if tid == "hpcc":
+            _hs = state.get("hpcc_setup") or {}
+            view.device = f"{_hs.get('label') or 'HPCC'} · {_hs.get('gpu') or 'Cluster GPU'}"
         return _call_view_configure(view, presets, active, valid_instance_slots(tid,mf),
                                     settings, est, mf == FLASH_NEXT_MODEL_FAMILY,
                                     target_compatible_with_family(tid,FLASH_NEXT_MODEL_FAMILY),
@@ -15416,10 +15626,14 @@ def run_tui_popup(
                                         }}, done=True)
                                     elif hs.get("ready"):
                                         state.update(toast=f"{hs.get('label') or 'HPCC'} has no free attachment windows", toast_until=time.monotonic()+3, dirty=True)
-                                    else:
+                                    elif hs.get("external") or hs.get("active"):
                                         _ask_hpcc(h_num)
-                                else:
+                                    else:
+                                        _enter_hpcc_config(h_num, hs)
+                                elif hs.get("ready") or hs.get("external") or hs.get("active"):
                                     _ask_hpcc(h_num)
+                                else:
+                                    _enter_hpcc_config(h_num, hs)
                                 continue
                             elif fkey.startswith("rental:"):
                                 rid = fkey.split(":", 1)[1]
@@ -15615,6 +15829,8 @@ def run_tui_popup(
                         rs = state["race_setup"]
                         _open_race_setup(rs["order"], rs["at"] - 1, dict(rs["chosen"], **{state["params"]["target"]: dict(state["params"])}))
                     else:
+                        state["hpcc_setup"] = None
+                        state["te_orch"] = False
                         state["race_setup"] = None
                         state["preconfig_editing"] = False
                         state["race_winner"] = None
