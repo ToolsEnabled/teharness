@@ -339,10 +339,18 @@ class TestHpccProviderCompliance(unittest.TestCase):
         # Fresh state: the first part left a reusable queued launch behind.
         for _p in self.state_path.glob("*.json"):
             _p.unlink()
+        # Any non-zero sbatch exit is a refusal, not a fatal error: the
+        # launch is recorded as retrying_submit and the supervisor keeps
+        # submitting until SLURM accepts a job.
         with unittest.mock.patch.object(hpcc, "_detach_supervisor", fake_detach):
-            with self.assertRaisesRegex(hpcc.HpccError, "sbatch failed"):
-                hpcc.start_instance(cfg, runner=runner_denied)
-        self.assertEqual(detached, [])
+            out_denied = hpcc.start_instance(cfg, runner=runner_denied)
+        self.assertTrue(out_denied["ok"])
+        self.assertTrue(out_denied["queued_for_gpu"])
+        self.assertEqual(out_denied["state"], "retrying_submit")
+        self.assertEqual(detached, [out_denied["job_name"]])
+        disk_denied = json.loads((self.state_path / f"{out_denied['id']}.json").read_text())
+        self.assertEqual(disk_denied["state"], "retrying_submit")
+        self.assertIn("Access denied", disk_denied["last_submit_error"])
 
     def test_submit_retries_until_slurm_accepts(self):
         cfg = hpcc.load_config()
@@ -705,6 +713,124 @@ class TestHpccProviderCompliance(unittest.TestCase):
         self.assertEqual(saved["slurm_job_id"], "22222")
         self.assertEqual(calls["sbatch"], 1)
         self.assertEqual(calls["rm"], 1)
+
+    def test_supervise_invalid_job_id_resubmits(self):
+        # A purged job reports "Invalid job id" with a non-zero squeue
+        # exit: that is evidence the job ended, so resubmit.
+        rid = "tegpu-" + ("5" * 24)
+        path = self._supervise_rec(rid)
+        ready = '{"host": "node01", "port": 8080}'
+        patches, calls = self._supervise_patches(
+            ["STATE:slurmstepd: error: Invalid job id specified\nSQUEUE_RC:1\n",
+             f"STATE:RUNNING\nSQUEUE_RC:0\n{ready}"],
+            [True],
+        )
+        for p in patches:
+            p.start()
+        try:
+            self.assertEqual(hpcc._supervise(rid), 0)
+        finally:
+            for p in patches:
+                p.stop()
+        saved = json.loads(path.read_text())
+        self.assertIn("ready_utc", saved)
+        self.assertEqual(saved["slurm_job_id"], "22222")
+        self.assertEqual(calls["sbatch"], 1)
+        self.assertEqual(calls["rm"], 1)
+
+    def test_supervise_writes_supervisor_pid_before_first_submit(self):
+        # Quota and stop paths key off supervisor_pid, so it must be
+        # recorded before any submit attempt, not only after acceptance.
+        rid = "tegpu-" + ("6" * 24)
+        path = self._supervise_rec(rid, slurm_job_id="")
+        (self.state_path / f"{rid}.stop").write_text("", encoding="utf-8")
+        self.assertEqual(hpcc._supervise(rid), 0)
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved["supervisor_pid"], os.getpid())
+
+    def test_submit_adopts_job_after_ssh_timeout(self):
+        # A submit whose result was lost (SSH timeout) may already be
+        # queued: adopt it by job name instead of submitting a duplicate.
+        cfg = hpcc.load_config()
+        rid = "tegpu-" + ("7" * 24)
+        rec = {
+            "id": rid,
+            "job_name": "tegpu-hpcc-77777777",
+            "sbatch_script": "#!/bin/bash\n#SBATCH --job-name=tegpu-hpcc-77777777\ntrue\n",
+            "state": "retrying_submit",
+        }
+        path = self.state_path / f"{rid}.json"
+        hpcc._atomic_write_json(path, rec)
+        seen = {"sbatch": 0}
+
+        def runner(_c, cmd, **_kw):
+            if str(cmd).startswith("sbatch"):
+                seen["sbatch"] += 1
+                raise OSError("ssh timeout")
+            if "squeue" in str(cmd):
+                return subprocess.CompletedProcess(
+                    cmd, 0, "99999|tegpu-hpcc-77777777|PENDING\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        jid = hpcc._submit_until_accepted(
+            cfg, rec, path, self.state_path / f"{rid}.stop", pause_s=0, runner=runner,
+        )
+        self.assertEqual(jid, "99999")
+        self.assertEqual(seen["sbatch"], 1)
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved["state"], "submitted")
+        self.assertEqual(saved["slurm_job_id"], "99999")
+
+    def test_submit_adopts_job_after_exit_zero_without_id(self):
+        # Exit 0 with no job ID may mean the submit landed without
+        # printing its ID: adopt the queued job by name.
+        cfg = hpcc.load_config()
+        rid = "tegpu-" + ("8" * 24)
+        rec = {
+            "id": rid,
+            "job_name": "tegpu-hpcc-88888888",
+            "sbatch_script": "#!/bin/bash\n#SBATCH --job-name=tegpu-hpcc-88888888\ntrue\n",
+            "state": "retrying_submit",
+        }
+        path = self.state_path / f"{rid}.json"
+        hpcc._atomic_write_json(path, rec)
+        seen = {"sbatch": 0}
+
+        def runner(_c, cmd, **_kw):
+            if str(cmd).startswith("sbatch"):
+                seen["sbatch"] += 1
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if "squeue" in str(cmd):
+                return subprocess.CompletedProcess(
+                    cmd, 0, "88888|tegpu-hpcc-88888888|PENDING\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        jid = hpcc._submit_until_accepted(
+            cfg, rec, path, self.state_path / f"{rid}.stop", pause_s=0, runner=runner,
+        )
+        self.assertEqual(jid, "88888")
+        self.assertEqual(seen["sbatch"], 1)
+        self.assertEqual(json.loads(path.read_text())["state"], "submitted")
+
+    def test_start_tunnel_retries_spawn_failure(self):
+        # A transient Popen failure must not kill the supervisor while
+        # the GPU job is still running.
+        attempts = {"n": 0}
+
+        class FakeProc:
+            pid = 4242
+
+        def flaky_popen(*_a, **_k):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise OSError("fork failed")
+            return FakeProc()
+
+        with unittest.mock.patch.object(subprocess, "Popen", flaky_popen), \
+                unittest.mock.patch.object(hpcc.time, "sleep", lambda *a, **k: None):
+            proc = hpcc._start_tunnel(["ssh", "tunnel"], lambda: False)
+        self.assertIsNotNone(proc)
+        self.assertEqual(attempts["n"], 3)
 
     def test_supervise_tolerates_partial_ready_file(self):
         # A truncated ready file must not kill the supervisor.

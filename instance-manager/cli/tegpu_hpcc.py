@@ -1216,6 +1216,25 @@ def _managed_engine(raw_engine: Any) -> str:
     return "auto"
 
 
+def _start_tunnel(tunnel_cmd: list[str], stop_check) -> subprocess.Popen | None:
+    """Start the loopback SSH tunnel, retrying transient spawn failures.
+
+    A failed Popen (e.g. a momentary fork/resource error) must not kill
+    the supervisor while the GPU job is still running. Retry until the
+    process starts or a stop is requested.
+    """
+    while True:
+        try:
+            return subprocess.Popen(
+                tunnel_cmd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            if stop_check():
+                return None
+            time.sleep(1)
+
+
 def _supervise(rid: str) -> int:
     """Foreground/systemd supervisor: wait for SLURM ready, open loopback SSH tunnel, register in tegpu_managed, enforce TTL/idle/yield."""
     if __package__:
@@ -1239,6 +1258,13 @@ def _supervise(rid: str) -> int:
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
 
+    # Record the supervisor PID immediately, before any submit attempt:
+    # quota and stop paths key off supervisor_pid, and a supervisor that
+    # is still retrying a refused first submit must already be visible
+    # as a live supervisor rather than a stale record.
+    rec["supervisor_pid"] = os.getpid()
+    _atomic_write_json(rec_path, rec)
+
     jid = str(rec.get("slurm_job_id") or "")
     if not SLURM_JOB_ID_RE.fullmatch(jid):
         # The first sbatch can be refused while a node drains. Keep submitting
@@ -1257,6 +1283,7 @@ def _supervise(rid: str) -> int:
 
     tunnel_proc: subprocess.Popen | None = None
     registered = False
+    job_ended_before_ready: dict[str, bool] = {"v": False}
     try:
         # Keep waiting through the queue until a GPU is allocated. A time
         # cap (15 minutes, then 6 hours) cancelled the pending job before
@@ -1273,7 +1300,7 @@ def _supervise(rid: str) -> int:
                 try:
                     q = _ssh_run(
                         cfg,
-                        f"ST=$(squeue -h -j {shlex.quote(jid)} -o '%T' 2>/dev/null); RC=$?; "
+                        f"ST=$(squeue -h -j {shlex.quote(jid)} -o '%T' 2>&1); RC=$?; "
                         f"echo STATE:$ST; echo SQUEUE_RC:$RC; "
                         f"[ -f {shlex.quote(ready_remote)} ] && cat {shlex.quote(ready_remote)} || true",
                         timeout=25,
@@ -1309,6 +1336,11 @@ def _supervise(rid: str) -> int:
                     time.sleep(5)
                     continue
                 if squeue_rc != 0:
+                    if "invalid job id" in (q.stdout or "").lower():
+                        # SLURM purged the job: it ended before ready.
+                        # Resubmit and keep waiting.
+                        resubmit = True
+                        break
                     # squeue itself failed (controller outage). The empty
                     # STATE is not evidence the job ended; keep polling.
                     time.sleep(5)
@@ -1368,15 +1400,38 @@ def _supervise(rid: str) -> int:
         remote_port = int(ready_info["port"])
         local_port = _pick_local_port()
         tunnel_cmd = build_tunnel_cmd(cfg, local_port=local_port, compute_node=compute_node, remote_port=remote_port)
-        tunnel_proc = subprocess.Popen(tunnel_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        tunnel_proc = _start_tunnel(tunnel_cmd, lambda: stop_requested or stop_flag.exists())
+        if tunnel_proc is None:
+            raise HpccError("Stopped while opening the loopback tunnel.")
 
         # Keep the tunnel coming up until a stop request arrives. A brief
-        # SSH failure must not leave a running GPU unusable.
+        # SSH failure must not leave a running GPU unusable. If the SLURM
+        # job itself ends before the tunnel comes up, stop instead of
+        # waiting forever on a dead job.
+        tunnel_ticks = 0
         while not stop_requested and not stop_flag.exists():
             if tunnel_proc.poll() is not None:
-                tunnel_proc = subprocess.Popen(tunnel_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                tunnel_proc = _start_tunnel(tunnel_cmd, lambda: stop_requested or stop_flag.exists())
+                if tunnel_proc is None:
+                    break
             if _endpoint_healthy(local_port):
                 break
+            tunnel_ticks += 1
+            if tunnel_ticks % 10 == 0:
+                try:
+                    q = _ssh_run(
+                        cfg,
+                        f"squeue -h -j {shlex.quote(jid)} -o '%T' 2>&1; echo RC:$?",
+                        timeout=25,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    q = None
+                if q is not None and q.returncode == 0:
+                    lines = [ln.strip() for ln in (q.stdout or "").splitlines() if ln.strip()]
+                    state = lines[0].upper() if lines else ""
+                    if not state or state in TERMINAL_SLURM_STATES or "INVALID JOB ID" in state:
+                        job_ended_before_ready["v"] = True
+                        raise HpccError("SLURM job ended before the loopback tunnel became healthy.")
             time.sleep(1)
         if stop_requested or stop_flag.exists():
             raise HpccError("Stopped while opening the loopback tunnel.")
@@ -1473,10 +1528,17 @@ def _supervise(rid: str) -> int:
             except Exception as exc:
                 rec["confirmed_off"] = False
                 rec["teardown_error"] = str(exc)[:300]
+        elif job_ended_before_ready["v"] and not registered:
+            # The job died before the tunnel came up: nothing to cancel
+            # and no registration was attempted. Record it as stopped,
+            # not as a registration failure.
+            rec["confirmed_off"] = True
+            rec["stop_reason"] = "job_ended_before_ready"
         else:
             rec["confirmed_off"] = False
             rec["registration_failed"] = True
         rec["state"] = ("yielded" if rec.get("stop_reason") == "priority_yield"
+                        else "stopped" if job_ended_before_ready["v"] and not registered
                         else "registration_failed" if not registered else "stopped")
         rec["stopped_utc"] = _utc_now()
         try:
@@ -1495,6 +1557,32 @@ def _extract_job_id(text: str) -> str:
     for token in re.split(r"[\s;]+", text or ""):
         if SLURM_JOB_ID_RE.fullmatch(token):
             return token
+    return ""
+
+
+def _find_job_by_name(cfg: dict[str, Any], job_name: str, run_fn) -> str:
+    """Find a live SLURM job by name, or "" if none is visible.
+
+    Used after a submit whose result was lost (SSH timeout, exit 0 with
+    no job ID): the job may already be queued even though the caller
+    never saw its ID. Adopting it avoids submitting a duplicate.
+    """
+    if not job_name:
+        return ""
+    try:
+        q = run_fn(
+            cfg,
+            f"squeue -u {shlex.quote(str(cfg.get('user') or ''))} -h -o '%i|%j|%T' 2>/dev/null",
+            timeout=25,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if q.returncode != 0:
+        return ""
+    for ln in (q.stdout or "").splitlines():
+        parts = ln.strip().split("|")
+        if len(parts) >= 2 and parts[1] == job_name and SLURM_JOB_ID_RE.fullmatch(parts[0].strip()):
+            return parts[0].strip()
     return ""
 
 
@@ -1529,6 +1617,24 @@ def _submit_until_accepted(
     if not script:
         _stopped("sbatch_failed", "Stopped waiting for a GPU. The launch script was missing.")
         return None
+
+    def _adopt_existing() -> str | None:
+        """Adopt a job already queued under this launch's name, if any.
+
+        Returns the job ID when a previous submit landed but its result
+        was lost, so the caller waits on that job instead of submitting
+        a duplicate.
+        """
+        found = _find_job_by_name(cfg, str(rec.get("job_name") or ""), run_fn)
+        if not found:
+            return None
+        rec["slurm_job_id"] = found
+        rec["state"] = "submitted"
+        rec["sbatch_script"] = script
+        rec.pop("last_submit_error", None)
+        _atomic_write_json(rec_path, rec)
+        return found
+
     while True:
         if stop_flag.exists() or (stop_check is not None and stop_check()):
             _stopped("stopped", "Stopped waiting for a GPU.")
@@ -1536,6 +1642,12 @@ def _submit_until_accepted(
         try:
             sub = run_fn(cfg, "sbatch --parsable", timeout=30, stdin_text=script)
         except (OSError, subprocess.SubprocessError) as exc:
+            # The submit may have landed even though the result was lost
+            # (e.g. an SSH timeout). Adopt the queued job if one exists
+            # under this launch's name instead of submitting a duplicate.
+            adopted = _adopt_existing()
+            if adopted:
+                return adopted
             # SSH or controller errors are transient. Keep trying until a
             # stop request arrives; never give up on a connection blip.
             rec["state"] = "retrying_submit"
@@ -1556,8 +1668,13 @@ def _submit_until_accepted(
         if sub.returncode == 0:
             jid = _extract_job_id(sub.stdout or "")
             if not jid:
-                # Exit 0 without a job ID: the submit did not land.
-                # Keep trying instead of giving up or losing the job.
+                # Exit 0 without a job ID: the submit may have landed
+                # without printing its ID. Adopt the queued job if one
+                # exists under this launch's name instead of submitting
+                # a duplicate.
+                adopted = _adopt_existing()
+                if adopted:
+                    return adopted
                 rec["state"] = "retrying_submit"
                 rec["queued_for_gpu"] = True
                 rec["last_submit_error"] = f"sbatch returned no job id: {(sub.stdout or sub.stderr or '')[:200]}"
@@ -1870,9 +1987,11 @@ def _prepare_launch(
         refused = True
     else:
         submit_text = f"{sub.stderr or ''}\n{sub.stdout or ''}"
-        refused = sub.returncode != 0 and _allocation_refused(submit_text)
-        if sub.returncode != 0 and not refused:
-            raise HpccError(f"sbatch failed: {(sub.stderr or sub.stdout)[:300]}")
+        # Any non-zero exit is a refusal, not a fatal error: node draining,
+        # controller errors and SSH failures all clear. Record the launch
+        # as retrying_submit and let the supervisor keep submitting until
+        # SLURM accepts a job.
+        refused = sub.returncode != 0
     slurm_job_id = ""
     if sub is not None and sub.returncode == 0:
         slurm_job_id = _extract_job_id(sub.stdout or "")
