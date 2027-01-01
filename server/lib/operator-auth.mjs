@@ -56,6 +56,9 @@ export const TECI_TOKEN_PATTERN = /^thteci_[A-Za-z0-9_-]{43}$/;
 export const OFFLOAD_TOKEN_ENV = 'TEHARNESS_OFFLOAD_TOKEN';
 export const OFFLOAD_TOKEN_HEADER = 'x-teharness-offload';
 export const OFFLOAD_TOKEN_PATTERN = /^thoff_[A-Za-z0-9_-]{43}$/;
+export const WORKSPACE_ADMIN_TOKEN_ENV = 'TEHARNESS_WORKSPACE_ADMIN_TOKEN';
+export const WORKSPACE_ADMIN_TOKEN_HEADER = 'x-teharness-workspace-admin';
+export const WORKSPACE_ADMIN_TOKEN_PATTERN = /^thwsadm_[A-Za-z0-9_-]{43}$/;
 export const OPERATOR_MODES = Object.freeze(['required', 'transition']);
 export const TRANSITION_DAYS = 14;
 
@@ -107,6 +110,65 @@ export function teciCapabilityToken(operatorToken, leadId) {
 export function offloadCapabilityToken(operatorToken, leadId) {
   const mac = crypto.createHmac('sha256', String(operatorToken)).update(`teharness-offload:v1:${String(leadId || '')}`).digest();
   return `thoff_${mac.toString('base64url')}`;
+}
+
+/**
+ * The workspace-admin credential: authorizes creating, changing, or removing TEHarness workspaces.
+ * It is an independent random secret generated once per hub process and held only in hub memory —
+ * never written to a file, and never derived from the operator token.
+ * Owner programs fetch it from the hub over an operator-token-authenticated,
+ * loopback-only endpoint (GET /api/operator/workspace-admin-token); run-token
+ * workers and browser sessions never receive it, and remote callers are refused.
+ * The enforced boundary is the operator-token file's OS-user boundary: a
+ * same-UID full-access agent can read that file and fetch the credential, so
+ * the gate stops remote callers, run-token workers, browser sessions, and
+ * accidental creation — it does not by itself keep a same-UID full-access
+ * agent from acting as an owner program.
+ */
+const workspaceAdminTokenByStateDir = new Map();
+
+function workspaceAdminStateKey(stateDir) {
+  const raw = String(stateDir || '');
+  if (!raw) return '';
+  try { return fs.realpathSync(raw); } catch { return path.resolve(raw); }
+}
+
+export function ensureWorkspaceAdminToken(stateDir) {
+  const key = workspaceAdminStateKey(stateDir);
+  const existing = workspaceAdminTokenByStateDir.get(key);
+  if (existing && WORKSPACE_ADMIN_TOKEN_PATTERN.test(existing)) return existing;
+  const token = `thwsadm_${crypto.randomBytes(32).toString('base64url')}`;
+  workspaceAdminTokenByStateDir.set(key, token);
+  return token;
+}
+
+export function loadWorkspaceAdminToken(stateDir) {
+  const token = workspaceAdminTokenByStateDir.get(workspaceAdminStateKey(stateDir));
+  return token && WORKSPACE_ADMIN_TOKEN_PATTERN.test(token) ? token : null;
+}
+
+/** The in-memory workspace-admin credential for a state dir, or null. In-process callers
+ * (the hub itself, tests) use this; owner programs fetch it via fetchWorkspaceAdminToken. */
+export function readWorkspaceAdminToken(stateDir) {
+  return loadWorkspaceAdminToken(stateDir);
+}
+
+/** Fetch the hub's in-memory workspace-admin credential. Requires the operator token. */
+export async function fetchWorkspaceAdminToken(baseUrl, operatorToken) {
+  if (!baseUrl || !operatorToken) return null;
+  try {
+    const res = await fetch(`${String(baseUrl).replace(/\/$/, '')}/api/operator/workspace-admin-token`, {
+      headers: { Authorization: `Bearer ${operatorToken}` },
+      // Never follow a redirect while carrying the operator token, and bound the wait.
+      redirect: 'manual',
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    const body = await res.json().catch(() => null);
+    return body && typeof body.token === 'string' && WORKSPACE_ADMIN_TOKEN_PATTERN.test(body.token) ? body.token : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Read a file that must belong to this OS user and be private to it (POSIX). */
@@ -291,6 +353,18 @@ function registeredStateDir(port) {
   }
 }
 
+/** The hub that runs on this state folder now: { port, pid, fingerprint }. Null when none does. */
+export function runningHub(stateDir) {
+  try {
+    const folder = fs.realpathSync.native(stateDir);
+    for (const name of fs.readdirSync(hubRegistryDir())) {
+      const port = Number(/^(\d{1,5})\.json$/.exec(name)?.[1]);
+      if (registeredStateDir(port) === folder) return readJsonPrivate(path.join(hubRegistryDir(), name));
+    }
+  } catch { /* none was registered yet */ }
+  return null;
+}
+
 function isLoopbackHostname(hostname) {
   const name = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
   return name === 'localhost' || name === '::1' || /^127\./.test(name);
@@ -422,6 +496,9 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
   if (!OPERATOR_MODES.includes(mode)) fail('OPERATOR_AUTH_MODE_INVALID', `Unknown operator sign-in mode "${mode}".`);
   const issued = ensureOperatorToken(stateDir);
   if (issued.rotated) log(`operator token replaced (${issued.reason}); TEHarness programs read the new one from ${OPERATOR_TOKEN_FILE}`);
+  // Provision the independent workspace-admin credential at hub startup so the gate has a
+  // stored credential to check against from the first request.
+  ensureWorkspaceAdminToken(stateDir);
   const token = issued.token;
   const fingerprint = tokenFingerprint(token);
   const sessionsFile = path.join(stateDir, OPERATOR_SESSIONS_FILE);
@@ -436,7 +513,7 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     const saved = readJsonPrivate(sessionsFile);
     for (const row of Array.isArray(saved?.sessions) ? saved.sessions : []) {
       if (typeof row?.id === 'string' && /^[a-f0-9]{64}$/.test(row.id) && Number.isFinite(row.lastSeenAt)) {
-        sessions.set(row.id, { createdAt: Number(row.createdAt) || row.lastSeenAt, lastSeenAt: row.lastSeenAt });
+        sessions.set(row.id, { createdAt: Number(row.createdAt) || row.lastSeenAt, lastSeenAt: row.lastSeenAt, admin: row.admin === true });
       }
     }
   } catch (err) {
@@ -473,17 +550,23 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     return { token: headerToken ?? altToken, cookie };
   }
 
-  function sessionValid(sid, touch = true) {
-    if (!SESSION_PATTERN.test(sid || '')) return false;
-    const id = sha256(sid);
-    const row = sessions.get(id);
-    if (!row) return false;
+  function sessionRow(sid) {
+    if (!SESSION_PATTERN.test(sid || '')) return null;
+    const row = sessions.get(sha256(sid));
+    if (!row) return null;
     const at = now();
     if (row.lastSeenAt < at - SESSION_IDLE_MS) {
-      sessions.delete(id);
+      sessions.delete(sha256(sid));
       sessionsDirty = true;
-      return false;
+      return null;
     }
+    return row;
+  }
+
+  function sessionValid(sid, touch = true) {
+    const row = sessionRow(sid);
+    if (!row) return false;
+    const at = now();
     if (touch && at - row.lastSeenAt > SESSION_TOUCH_MS) {
       row.lastSeenAt = at;
       persistSessions();
@@ -526,7 +609,10 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
       if (OPERATOR_TOKEN_PATTERN.test(shown) && safeEqual(shown, token)) return { ok: true, via: 'token' };
       return { ok: false, status: 401, error: 'operator_auth_invalid' };
     }
-    if (cookie && sessionValid(cookie)) return { ok: true, via: 'session' };
+    if (cookie && sessionValid(cookie)) {
+      const row = sessionRow(cookie);
+      return { ok: true, via: 'session', admin: row?.admin === true };
+    }
     if (currentMode === 'transition') {
       recordLegacy(req, pathname);
       return { ok: true, via: 'legacy' };
@@ -534,12 +620,12 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     return { ok: false, status: 401, error: cookie ? 'operator_session_expired' : 'operator_auth_required' };
   }
 
-  function createLoginCode() {
+  function createLoginCode(admin = false) {
     const at = now();
-    for (const [hash, expires] of loginCodes) if (expires <= at) loginCodes.delete(hash);
+    for (const [hash, entry] of loginCodes) if (entry.expires <= at) loginCodes.delete(hash);
     while (loginCodes.size >= LOGIN_CODE_MAX) loginCodes.delete(loginCodes.keys().next().value);
     const code = crypto.randomBytes(32).toString('base64url');
-    loginCodes.set(sha256(code), at + LOGIN_CODE_TTL_MS);
+    loginCodes.set(sha256(code), { expires: at + LOGIN_CODE_TTL_MS, admin: admin === true });
     return { code, expiresInSec: Math.round(LOGIN_CODE_TTL_MS / 1000) };
   }
 
@@ -547,12 +633,12 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
   function redeemLoginCode(code) {
     if (typeof code !== 'string' || !SESSION_PATTERN.test(code)) return null;
     const hash = sha256(code);
-    const expires = loginCodes.get(hash);
+    const entry = loginCodes.get(hash);
     loginCodes.delete(hash);
-    if (!expires || expires <= now()) return null;
+    if (!entry || entry.expires <= now()) return null;
     const sid = crypto.randomBytes(32).toString('base64url');
     const at = now();
-    sessions.set(sha256(sid), { createdAt: at, lastSeenAt: at });
+    sessions.set(sha256(sid), { createdAt: at, lastSeenAt: at, admin: entry.admin === true });
     persistSessions();
     return sid;
   }
@@ -570,9 +656,11 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     return true;
   }
 
-  /** A new one-time address that signs a browser in. */
+  /** A new one-time address that signs a browser in. The session carries workspace-admin
+   *  authority only when the minting request also presents the workspace-admin credential,
+   *  so a browser session never derives admin authority from the operator token alone. */
   function loginLink(req) {
-    const { code, expiresInSec } = createLoginCode();
+    const { code, expiresInSec } = createLoginCode(isWorkspaceAdmin(req));
     return { ok: true, code, expiresInSec, url: `http://${req.headers.host || `127.0.0.1:${port}`}/?login=${code}` };
   }
 
@@ -612,6 +700,23 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
   /** True when `shown` is the Local GPU Offload capability for `leadId`. */
   function checkOffloadToken(shown, leadId) {
     return OFFLOAD_TOKEN_PATTERN.test(shown || '') && safeEqual(shown, offloadCapabilityToken(token, leadId));
+  }
+
+  /** The workspace-admin credential for this hub (handed only to the operator's own programs). */
+  function workspaceAdminTokenFor() {
+    return ensureWorkspaceAdminToken(stateDir);
+  }
+
+  /** True when `shown` is this hub's workspace-admin credential. */
+  function checkWorkspaceAdminToken(shown) {
+    const expected = loadWorkspaceAdminToken(stateDir);
+    return Boolean(expected) && WORKSPACE_ADMIN_TOKEN_PATTERN.test(shown || '') && safeEqual(shown, expected);
+  }
+
+  /** True when `req` presents the workspace-admin capability in its header. */
+  function isWorkspaceAdmin(req) {
+    return checkWorkspaceAdminToken(typeof req?.headers?.[WORKSPACE_ADMIN_TOKEN_HEADER] === 'string'
+      ? req.headers[WORKSPACE_ADMIN_TOKEN_HEADER].trim() : '');
   }
 
   /** Answer for /health/operator-proof, or null for a malformed challenge. */
@@ -670,6 +775,7 @@ export function createOperatorGate({ stateDir, mode = 'required', policy = null,
     fingerprint,
     tokenForInternalUse: () => token,
     check, createLoginCode, redeemLoginCode, signIn, loginLink, sessionCookie, clearedCookie, hasValidSession, revokeSession,
-    enforce, status, publicStatus, setPort, close, cookieName, teciTokenFor, checkTeciToken, offloadTokenFor, checkOffloadToken, proofFor,
+    enforce, status, publicStatus, setPort, close, cookieName, teciTokenFor, checkTeciToken, offloadTokenFor, checkOffloadToken,
+    workspaceAdminTokenFor, checkWorkspaceAdminToken, isWorkspaceAdmin, proofFor,
   });
 }

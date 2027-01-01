@@ -12,6 +12,7 @@ import test from 'node:test';
 import { allConnectedComputers, formatComputerResourcesSummary } from '../web/workspaces.js';
 import { launchCapacity, formatLaunchLoad, formatLaunchPercent, launchLimitEffect, launchClisEffect, launchFallbackEffect } from '../web/launch-capacity.js';
 import { createHarnessServer } from '../server/teharness-server.mjs';
+import { bearer, WORKSPACE_ADMIN_TOKEN_HEADER } from '../server/lib/operator-auth.mjs';
 
 const execFileAsync = promisify(execFile);
 const ROOT_DIR = fileURLToPath(new URL('..', import.meta.url));
@@ -652,11 +653,13 @@ test('TUI --view system renders all connected computers with live resources and 
     });
     const { url } = await server.listen();
     const origin = new URL(url).origin;
+    const adminHeaders = {...bearer(server.operatorAuth.tokenForInternalUse()),
+      [WORKSPACE_ADMIN_TOKEN_HEADER]: server.operatorAuth.workspaceAdminTokenFor()};
 
     // Configure two workspaces with distinct computer roles.
     const ws1 = await fetch(`${url}/api/workspaces`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin },
+      headers: { 'content-type': 'application/json', origin, ...adminHeaders },
       body: JSON.stringify({
         action: 'upsert',
         id: 'ws-alpha',
@@ -673,7 +676,7 @@ test('TUI --view system renders all connected computers with live resources and 
     assert.equal(ws1.status, 200);
     const ws2 = await fetch(`${url}/api/workspaces`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin },
+      headers: { 'content-type': 'application/json', origin, ...adminHeaders },
       body: JSON.stringify({
         action: 'upsert',
         id: 'ws-beta',

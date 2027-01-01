@@ -10,23 +10,24 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
 import { createHarnessServer } from '../server/teharness-server.mjs';
+import { workspaceAdminHeaders } from './helpers/hub.mjs';
 import { buildDriverLaunchSpec } from '../server/lib/engine-drivers.mjs';
 import { RUN_OUTCOME } from '../server/lib/safety-guard.mjs';
 import { PROBE_SENTINEL } from '../server/lib/remote-shell.mjs';
 import { createComputersStore } from '../server/lib/computers.mjs';
 
-async function request(url, route, body, status, method = 'POST') {
-  const res = await fetch(url + route, {method, headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
+async function request(url, route, body, status, method = 'POST', stateDir = undefined) {
+  const res = await fetch(url + route, {method, headers: {'content-type': 'application/json', ...(stateDir ? workspaceAdminHeaders(stateDir) : {})}, body: JSON.stringify(body)});
   const data = await res.json();
   assert.equal(res.status, status, JSON.stringify(data));
   return data;
 }
 
-async function attachBuildBox(url) {
+async function attachBuildBox(url, stateDir) {
   const {defaultWorkspaceId} = await (await fetch(url + '/api/workspaces')).json();
   await request(url, '/api/workspaces/' + defaultWorkspaceId, {
     computers: ['local', 'build-box'].map(computerId => ({computerId, allowWorkers: true})),
-  }, 200, 'PATCH');
+  }, 200, 'PATCH', stateDir);
 }
 
 function mkTempDir(prefix) {
@@ -110,13 +111,13 @@ test('Computers API: local exists with zero config; upsert, probe, remove & in-u
     // Local cannot be removed
     const rmLocal = await fetch(`${url}/api/computers`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...workspaceAdminHeaders(stateDir) },
       body: JSON.stringify({ action: 'remove', id: 'local' }),
     });
     assert.equal(rmLocal.status, 400);
     assert.equal((await rmLocal.json()).error, 'local_protected');
 
-    await attachBuildBox(url);
+    await attachBuildBox(url, stateDir);
     // Spawn a remote lead -> computer cannot be removed while in use
     const spawned = await (await fetch(`${url}/api/leads`, {
       method: 'POST',
@@ -141,7 +142,7 @@ test('Computers API: local exists with zero config; upsert, probe, remove & in-u
     // Remove while lead exists -> 409 computer_in_use
     const rmBusy = await fetch(`${url}/api/computers`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...workspaceAdminHeaders(stateDir) },
       body: JSON.stringify({ action: 'remove', id: 'build-box' }),
     });
     assert.equal(rmBusy.status, 409);
@@ -151,7 +152,7 @@ test('Computers API: local exists with zero config; upsert, probe, remove & in-u
     await fetch(`${url}/api/leads/${spawned.lead.id}`, { method: 'DELETE' });
     const rmOk = await (await fetch(`${url}/api/computers`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...workspaceAdminHeaders(stateDir) },
       body: JSON.stringify({ action: 'remove', id: 'build-box' }),
     })).json();
     assert.equal(rmOk.ok, true);
@@ -539,7 +540,7 @@ test('Workers: preview mode never says Verified; live mode fails closed, runs re
       body: JSON.stringify({ action: 'upsert', name: 'Build Box', sshTarget: 'buildbox', probe: true }),
     });
 
-    await attachBuildBox(url);
+    await attachBuildBox(url, stateDir);
     // Fail closed: remote folder missing
     probeState.folderExists = false;
     const missFolder = await fetch(`${url}/api/leads/${leadId}/dispatch-worker`, {
@@ -746,14 +747,14 @@ test('Connect inventory reads only the attached workspace and keeps grants out o
     assert.equal((await fetch(url + '/api/connected-computers' + suffix,init)).status, expected);
   }
   assert.equal(calls, 1);
-  const {workspace} = await request(url, '/api/workspaces', {name:'Second workspace'}, 200);
+  const {workspace} = await request(url, '/api/workspaces', {name:'Second workspace'}, 200, 'POST', stateDir);
   assert.notEqual(workspace.id, config.workspaceId);
   const devices = await fetch(url + '/api/connected-computers?workspaceId=' + workspace.id);
   assert.equal(devices.status, 200);
   assert.ok((await devices.json()).devices.some(device => device.id === 'pair-read'));
   const attached = await request(url, '/api/workspaces/' + workspace.id, {
     computers: [{computerId: 'local'}, {computerId: 'pair-work'}, {computerId: 'pair-read'}],
-  }, 200, 'PATCH');
+  }, 200, 'PATCH', stateDir);
   assert.deepEqual(attached.workspace.allowedWorkerComputers, ['local', 'pair-work']);
   assert.deepEqual(attached.workspace.computers.at(-1), {computerId:'pair-read', allowWorkers:false});
   assert.ok(bodies.every(([, , , body]) => body.spaceId === config.workspaceId));
@@ -807,16 +808,16 @@ test('named workspace pair grants use operator broker scopes and survive an unav
   const pair = (computerId, allowWorkers = true) => ({computerId, allowWorkers});
   const {workspace: notes} = await request(url, '/api/workspaces', {
     name:'Notes', computers:[pair('local'), pair('pair-owner')],
-  }, 200);
+  }, 200, 'POST', stateDir);
   assert.deepEqual(notes.allowedWorkerComputers, ['local','pair-owner']);
   const {workspace: team} = await request(url, '/api/workspaces', {
     id:'team-scope', name:'Team', computers:[pair('local'), pair('pair-team'), pair('pair-read')],
-  }, 200);
+  }, 200, 'POST', stateDir);
   assert.deepEqual(team.allowedWorkerComputers, ['local','pair-team']);
   assert.deepEqual(team.computers.at(-1), pair('pair-read', false));
   const wrongPair = await request(url, workspacePath(team.id), {
     computers:[...team.computers, pair('pair-owner')],
-  }, 404, 'PATCH');
+  }, 404, 'PATCH', stateDir);
   assert.equal(wrongPair.error, 'computer_not_found');
   const beforeUnknown = scopes.length;
   assert.equal((await fetch(url + '/api/connected-computers?workspaceId=other-scope')).status, 404);
@@ -827,17 +828,17 @@ test('named workspace pair grants use operator broker scopes and survive an unav
 
   outage = true;
   const beforeRename = scopes.length;
-  const {workspace: renamed} = await request(url, workspacePath(team.id), {name:'Team review'}, 200, 'PATCH');
+  const {workspace: renamed} = await request(url, workspacePath(team.id), {name:'Team review'}, 200, 'PATCH', stateDir);
   assert.deepEqual(renamed.computers, team.computers);
   assert.equal(scopes.length, beforeRename);
   assert.equal((await request(url, workspacePath(team.id), {
     computers:[...renamed.computers, pair('pair-new')],
-  }, 503, 'PATCH')).error, 'computer_not_found');
+  }, 503, 'PATCH', stateDir)).error, 'computer_not_found');
   const {workspace: revoked} = await request(url, workspacePath(team.id), {
     computers:renamed.computers.map(row => row.computerId === 'pair-team' ? pair(row.computerId, false) : row),
-  }, 200, 'PATCH');
+  }, 200, 'PATCH', stateDir);
   assert.deepEqual(revoked.allowedWorkerComputers, ['local']);
-  const {workspace: attemptedRegrant} = await request(url, workspacePath(team.id), {computers:team.computers}, 200, 'PATCH');
+  const {workspace: attemptedRegrant} = await request(url, workspacePath(team.id), {computers:team.computers}, 200, 'PATCH', stateDir);
   assert.deepEqual(attemptedRegrant.computers, revoked.computers);
   await hub.close();
   hub = createHarnessServer(config);
@@ -912,7 +913,7 @@ test('named workspaces share no implicit placement permission through paths or p
     assert.equal(lead.workspace, workspace);
   }
   assert.equal((await list()).workspaces.length, initial.workspaces.length);
-  const make = async (name, computers) => (await request(url, '/api/workspaces', {name, computers}, 200)).workspace;
+  const make = async (name, computers) => (await request(url, '/api/workspaces', {name, computers}, 200, 'POST', stateDir)).workspace;
   const empty = await make('Archive', []);
   const team = await make('Team', [{computerId: 'local'}]);
   const inventory = await fetch(url + '/api/connected-computers?workspaceId=' + team.id).then(r => r.json());
@@ -925,8 +926,8 @@ test('named workspaces share no implicit placement permission through paths or p
   const {lead} = await request(url, '/api/leads', {workspaceId: team.id, provider:'claude'}, 201);
   const leadPath = '/api/leads/' + lead.id;
   await request(url, leadPath, {workspaceId: empty.id}, 403, 'PATCH');
-  await request(url, '/api/workspaces/' + team.id, {allowedWorkerComputers: []}, 200, 'PATCH');
-  const {workspace} = await request(url, '/api/workspaces/' + team.id, {name:'Review', computers:[{computerId:'local'}]}, 200, 'PATCH');
+  await request(url, '/api/workspaces/' + team.id, {allowedWorkerComputers: []}, 200, 'PATCH', stateDir);
+  const {workspace} = await request(url, '/api/workspaces/' + team.id, {name:'Review', computers:[{computerId:'local'}]}, 200, 'PATCH', stateDir);
   assert.deepEqual(workspace.computers, [{computerId:'local',allowWorkers:false}]);
   assert.deepEqual(workspace.allowedWorkerComputers, []);
   await request(url, '/api/leads', {workspaceId: team.id, computerId:'local'}, 403);

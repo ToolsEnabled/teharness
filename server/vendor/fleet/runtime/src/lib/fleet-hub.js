@@ -1401,13 +1401,13 @@ function applyAttachModelPolicy(encodedLine, parsed, stateRoot, env = process.en
   const target = isContractCall ? args.contract : (args.graph && typeof args.graph === 'object' ? args.graph : args);
   if (!target || typeof target !== 'object' || Array.isArray(target)) return { encodedLine, parsed };
   let changed = false;
-  if (policy === 'local') {
+  if (policy === 'local' || policy === 'turbo') {
     const info = matchLocalConnectionForAttach(stateRoot, env);
     const localNames = new Set((info?.allLocal || []).map(c => c.name));
     const matched = info?.matched || null;
     const stampContract = (c) => {
       if (!c || typeof c !== 'object' || Array.isArray(c)) return;
-      if (c.modelPolicy !== 'local') { c.modelPolicy = 'local'; changed = true; }
+      if (c.modelPolicy !== 'local' && c.modelPolicy !== 'turbo') { c.modelPolicy = policy; changed = true; }
       if (matched && (!c.provider || c.provider === 'local' || !localNames.has(c.provider))) {
         c.provider = matched.name;
         c.model = matched.model;
@@ -1425,7 +1425,7 @@ function applyAttachModelPolicy(encodedLine, parsed, stateRoot, env = process.en
     if (isContractCall) {
       stampContract(target);
     } else {
-      if (target.modelPolicy !== 'local') { target.modelPolicy = 'local'; changed = true; }
+      if (target.modelPolicy !== 'local' && target.modelPolicy !== 'turbo') { target.modelPolicy = policy; changed = true; }
       if (target.policy && typeof target.policy === 'object' && Object.hasOwn(target.policy, 'offloadFallback')) {
         delete target.policy.offloadFallback;
         changed = true;
@@ -1433,7 +1433,7 @@ function applyAttachModelPolicy(encodedLine, parsed, stateRoot, env = process.en
       if (Array.isArray(target.nodes)) {
         for (const node of target.nodes) {
           if (node && typeof node === 'object') {
-            if (node.modelPolicy !== 'local') { node.modelPolicy = 'local'; changed = true; }
+            if (node.modelPolicy !== 'local' && node.modelPolicy !== 'turbo') { node.modelPolicy = policy; changed = true; }
             if (node.policy && typeof node.policy === 'object' && Object.hasOwn(node.policy, 'offloadFallback')) {
               delete node.policy.offloadFallback;
               changed = true;
@@ -1551,7 +1551,7 @@ async function applyAttachLocalGpuOffload(encodedLine, parsed, env = process.env
   const tryOffloadContract = async (c, idempotencyKey, kind) => {
     if (!c || typeof c !== 'object' || Array.isArray(c)) return;
     const explicitPol = String(c.modelPolicy || '').trim().toLowerCase();
-    if (explicitPol === 'local' || explicitPol === 'frontier') return;
+    if (explicitPol === 'local' || explicitPol === 'turbo' || explicitPol === 'frontier') return;
     const claim = await postLoopbackJson(offloadUrl, headers, {
       leadId,
       kind,

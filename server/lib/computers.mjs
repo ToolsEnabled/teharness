@@ -231,6 +231,29 @@ export function createComputersStore({
     return { ok: true, removedId: id };
   }
 
+  // Snapshot the on-disk computer list so a caller can roll the durable
+  // delete back if a later catalog save fails.
+  function snapshot() {
+    load();
+    let raw = null;
+    try { raw = fs.readFileSync(accessPath(filePath)); } catch { raw = null; }
+    return { filePath, raw, computers: JSON.parse(JSON.stringify(computers)) };
+  }
+
+  function restore(snap) {
+    if (!snap) return false;
+    try {
+      if (snap.raw) {
+        fs.mkdirSync(accessPath(stateDir), { recursive: true });
+        replacePrivateFile(snap.filePath, snap.raw.toString('utf8'), accessPath);
+      }
+      computers = JSON.parse(JSON.stringify(snap.computers || []));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function probe(id, { folder = null, recheck = false } = {}) {
     load();
     if (loadError) return loadError;
@@ -368,6 +391,8 @@ export function createComputersStore({
     upsert,
     setAllowWorkers,
     remove,
+    snapshot,
+    restore,
     probe,
     isProbing,
     cliInstalled,

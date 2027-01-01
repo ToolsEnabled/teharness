@@ -20,6 +20,7 @@ import {
   writeViewPasskeyConfig,
 } from '../server/lib/passkey-sharing.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
+import { workspaceAdminHeaders } from './helpers/hub.mjs';
 import { resolveWorkspaceVault, vaultEnvironment } from '../server/lib/workspace-vault.mjs';
 import { readHardwareFidoRelay } from '../server/vendor/connectors/tevault/src/browser-chrome.js';
 import { runPasskeyCommand } from '../bin/passkey-command.mjs';
@@ -233,7 +234,7 @@ test('Hub passkey sharing API, selectable targets, on/off switches, View-Client 
     const postApi = async (pathname, body) => {
       const r = await fetch(`${url}${pathname}`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', origin: url },
+        headers: { 'content-type': 'application/json', origin: url, ...workspaceAdminHeaders(tmpState) },
         body: JSON.stringify(body),
       });
       return { status: r.status, json: await r.json() };
@@ -350,7 +351,7 @@ test('Passkey sharing supports Per-Workspace OR Per-Computer scope and enforces 
     const postApi = async (pathname, body) => {
       const r = await fetch(`${url}${pathname}`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', origin: url },
+        headers: { 'content-type': 'application/json', origin: url, ...workspaceAdminHeaders(tmpState) },
         body: JSON.stringify(body),
       });
       return { status: r.status, json: await r.json() };
@@ -538,7 +539,7 @@ test('Interactive PTY: /passkey, /computers, /settings, and /accounts menus upda
     const postApi = async (pathname, body) => {
       const r = await fetch(`${url}${pathname}`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', origin: url },
+        headers: { 'content-type': 'application/json', origin: url, ...workspaceAdminHeaders(tmpState) },
         body: JSON.stringify(body),
       });
       return { status: r.status, json: await r.json() };

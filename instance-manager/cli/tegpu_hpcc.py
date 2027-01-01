@@ -12,7 +12,7 @@ Standing compliance enforced by code:
   - Private loopback only: remote server binds 127.0.0.1:<port>; controller
     forwards to 127.0.0.1:<local_port> over private SSH tunnel only.
   - Pre-flight & confirmed teardown: checks artifacts, VRAM fit, and live SLURM
-    quota BEFORE sbatch; scancel polls squeue until the job is gone.
+    quota BEFORE sbatch. A full node is queued, not refused. scancel polls squeue until the job is gone.
 """
 from __future__ import annotations
 
@@ -330,7 +330,11 @@ def parse_scontrol_nodes(raw: str) -> dict[str, Any]:
         free_cpus = max(0, (int(cpu_ef.group(1)) - int(cpu_al.group(1))) if (cpu_ef and cpu_al) else 0)
         free_mem_gb = max(0.0, ((int(real_m.group(1)) - int(alloc_m.group(1))) / 1024.0) if (real_m and alloc_m) else 0.0)
         state_s = state_m.group(1) if state_m else "UNKNOWN"
-        if any(bad in state_s.upper() for bad in ("DOWN", "DRAIN", "FAIL", "MAINT")):
+        idle_gpus = free_gpus
+        # DOWN, FAIL and MAINT cannot take a new job. DRAIN cannot either, but the
+        # idle count stays visible: a stuck drain still has GPUs that are not allocated.
+        unschedulable = any(bad in state_s.upper() for bad in ("DOWN", "DRAIN", "FAIL", "MAINT"))
+        if unschedulable:
             free_gpus = 0
         total_cfg_gpus += cfg_gpus
         total_alloc_gpus += alloc_gpus
@@ -342,6 +346,8 @@ def parse_scontrol_nodes(raw: str) -> dict[str, Any]:
             "cfg_gpus": cfg_gpus,
             "alloc_gpus": alloc_gpus,
             "free_gpus": free_gpus,
+            "idle_gpus": idle_gpus,
+            "schedulable": not unschedulable,
             "free_cpus": free_cpus,
             "free_mem_gb": round(free_mem_gb, 2),
         })
@@ -417,6 +423,11 @@ def parse_probe_bundle(cfg: dict[str, Any], stdout: str) -> dict[str, Any]:
     user_quota_free_gpus = max(0, quota_gpus - busy_user_gpus)
     physical_free_gpus = int(nodes_info["physical_free_gpus"])
     available_gpus = min(user_quota_free_gpus, physical_free_gpus)
+    node_rows = nodes_info["nodes"]
+    node_draining = any("DRAIN" in str(n.get("state") or "").upper() for n in node_rows)
+    idle_while_unschedulable = sum(
+        int(n.get("idle_gpus") or 0) for n in node_rows if not n.get("schedulable", True)
+    )
 
     return {
         "ok": True,
@@ -431,6 +442,8 @@ def parse_probe_bundle(cfg: dict[str, Any], stdout: str) -> dict[str, Any]:
         "physical_total_gpus": nodes_info["physical_total_gpus"],
         "physical_free_gpus": physical_free_gpus,
         "available_gpus": available_gpus,
+        "node_draining": node_draining,
+        "idle_gpus_while_unschedulable": idle_while_unschedulable,
         "nodes": nodes_info["nodes"],
         "user_jobs": user_jobs,
         "partition_jobs": part_jobs,
@@ -704,14 +717,20 @@ def build_sbatch_script(
     ready_file = f"{remote_state}/{rental_id}.ready.json"
     log_file = f"{remote_state}/{rental_id}-slurm-%j.log"
     model_log = f"{remote_state}/{rental_id}-server.log"
-    engine = str(mcfg.get("engine") or "llama.cpp")
+    engine = str(mcfg.get("engine") or "llama.cpp").strip()
+    engine_key = engine.lower().replace("_", "-")
+    # TEServe is the HPCC serving engine. TESolo is the harness, not a second server.
+    # Older config names that start with the harness prefix are the same engine.
+    teserve = engine_key in {"teserve", "te-serve", "custom-slab"} or engine_key.startswith("tesolo-")
     bin_path = str(mcfg["bin"])
     model_id = str(mcfg.get("model_id") or model_key)
     base_port = int(mcfg.get("base_port") or 8080)
     ld_path = str(mcfg.get("ld_library_path") or "").strip()
     extra_args = [str(x) for x in (mcfg.get("extra_args") or [])]
+    has_slab = bool(mcfg.get("slab") and mcfg.get("tokenizer"))
+    has_checkpoint = bool(mcfg.get("checkpoint") and mcfg.get("ple_file"))
 
-    if engine == "custom-slab":
+    if teserve and has_slab and not has_checkpoint:
         srv_cmd = [bin_path, "--slab", str(mcfg["slab"]), "--tokenizer", str(mcfg["tokenizer"]),
                    "--host", "127.0.0.1", "--port", "$PORT", "--slots", str(slots), "--ctx", str(ctx)]
         if mcfg.get("sidecar"):
@@ -721,7 +740,11 @@ def build_sbatch_script(
         if ram_kv_cache_mib is not None and "--ram-kv-cache-mib" not in extra_args:
             srv_cmd += ["--ram-kv-cache-mib", str(max(0, int(ram_kv_cache_mib)))]
         srv_cmd += extra_args
-    elif engine in ("llamacpp", "llama.cpp", "llama-server", "gguf"):
+    elif teserve and has_checkpoint or (has_checkpoint and not has_slab):
+        srv_cmd = [bin_path, "--checkpoint", str(mcfg["checkpoint"]), "--ple-file", str(mcfg["ple_file"]),
+                   "--host", "127.0.0.1", "--port", "$PORT", "--slots", str(slots), "--context", str(ctx), "--serve"]
+        srv_cmd += extra_args
+    elif engine_key in ("llamacpp", "llama.cpp", "llama-server", "gguf"):
         srv_cmd = [bin_path, "-m", str(mcfg.get("model_path") or mcfg.get("slab") or model_id),
                    "--host", "127.0.0.1", "--port", "$PORT", "-np", str(slots), "-c", str(ctx)]
         if ram_kv_cache_mib is not None and "--ram-kv-cache-mib" not in extra_args:
@@ -858,6 +881,97 @@ def _pick_local_port() -> int:
     raise HpccError("Could not allocate a free loopback port for SSH tunnel.")
 
 
+# A full GPU node, or an account that already holds its GPU quota, is not a failed
+# launch. SLURM accepts the job and starts it when a GPU frees. Launch HPCC keeps
+# that queued job instead of failing the press.
+LAUNCH_RETRY_ATTEMPTS = 4
+LAUNCH_RETRY_PAUSE_S = 3.0
+MIN_QUEUE_WAIT_S = 6 * 3600.0
+
+
+def launch_wait_reason(probe: dict[str, Any]) -> str | None:
+    """Return why submit must stop, or None when the job should be submitted.
+
+    A full node or a full account quota still submits. SLURM queues the job and
+    starts it when a GPU frees. Only a failed probe stops the press.
+    """
+    if not probe.get("probe_ok"):
+        return f"HPCC SLURM probe failed (fail-closed): {probe.get('error')}"
+    return None
+
+
+def _needs_gpu_queue(probe: dict[str, Any]) -> bool:
+    if not probe.get("probe_ok"):
+        return False
+    if "physical_free_gpus" in probe and int(probe.get("physical_free_gpus") or 0) < 1:
+        return True
+    if "user_quota_free_gpus" in probe and int(probe.get("user_quota_free_gpus") or 0) < 1:
+        return True
+    return False
+
+
+# SLURM answers at once when a node is draining, even if most of its GPUs are idle.
+# Launch must not turn that into an error. It keeps submitting until one is accepted.
+SUBMIT_RETRY_PAUSE_S = 20.0
+
+
+def _allocation_refused(text: str) -> bool:
+    low = (text or "").lower()
+    return "not available" in low or "requested node configuration" in low or "drained" in low
+
+
+def _wait_message(probe: dict[str, Any]) -> str:
+    idle = int(probe.get("idle_gpus_while_unschedulable") or 0)
+    if probe.get("node_draining"):
+        if idle == 1:
+            return "Waiting for a GPU. 1 GPU is idle while the node drains. This keeps trying."
+        if idle > 1:
+            return f"Waiting for a GPU. {idle} GPUs are idle while the node drains. This keeps trying."
+        return "Waiting for a GPU. The node is draining, so this keeps trying until one can start."
+    return "Waiting for a GPU. This keeps trying until one can start."
+
+
+def _public_record(rec: dict[str, Any]) -> dict[str, Any]:
+    """Launch replies stay small. The script stays in the private state file."""
+    out = {key: value for key, value in rec.items() if key != "sbatch_script"}
+    out["ok"] = True
+    return out
+
+
+def _supervisor_env() -> dict[str, str]:
+    """Env for the detached supervisor. A missing session bus must not cancel the job."""
+    env = os.environ.copy()
+    uid = os.getuid()
+    bus = f"/run/user/{uid}/bus"
+    configured = str(env.get("DBUS_SESSION_BUS_ADDRESS") or "")
+    socket = ""
+    if configured.startswith("unix:path="):
+        socket = configured.split("=", 1)[1].split(",", 1)[0]
+    if (not socket or not os.path.exists(socket)) and os.path.exists(bus):
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{uid}"
+    return env
+
+
+def preflight_keeping_on(cfg: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    """Run preflight, and keep trying when the probe or the quota check blips."""
+    attempts = int(kwargs.pop("attempts", LAUNCH_RETRY_ATTEMPTS))
+    pause_s = float(kwargs.pop("pause_s", LAUNCH_RETRY_PAUSE_S))
+    last: Exception | None = None
+    for attempt in range(max(1, attempts)):
+        try:
+            return preflight(cfg, **kwargs)
+        except HpccError as exc:
+            last = exc
+            text = str(exc)
+            retryable = "quota free" in text or "probe failed" in text
+            if not retryable or attempt + 1 >= max(1, attempts):
+                raise
+            time.sleep(max(0.0, pause_s))
+    assert last is not None
+    raise last
+
+
 def preflight(
     cfg: dict[str, Any],
     *,
@@ -898,11 +1012,12 @@ def preflight(
         if tier_name == "agent" and yld.get("tier3_launch_blocked"):
             reasons = "; ".join(b["why"] for b in yld["blockers"])
             raise HpccError(f"Higher-priority HPCC job pending: {reasons}. Refusing Tier-3 submit.")
-        if int(probe.get("available_gpus") or 0) < 1:
-            raise HpccError(
-                f"No HPCC GPU available right now (user_quota_free={probe.get('user_quota_free_gpus')}, "
-                f"physical_free={probe.get('physical_free_gpus')}). Nothing was submitted."
-            )
+        # A full node, or an account already at its GPU quota, still accepts the job.
+        # SLURM queues it and starts it when a GPU frees. Refusing here made Launch
+        # HPCC fail the press.
+        blocked = launch_wait_reason(probe)
+        if blocked:
+            raise HpccError(blocked)
         missing_artifacts = check_remote_artifacts(cfg, mcfg, runner=runner)
         if missing_artifacts:
             raise HpccError(f"Missing remote artifacts on cluster: {', '.join(missing_artifacts)}. Nothing was submitted.")
@@ -930,6 +1045,9 @@ def preflight(
         "ram_kv_cache_gib": ram_kv_gib,
         "ram_kv_cache_mib": int(vram_eval["memory"].get("ram_kv_cache_mib", 0)),
         "available_gpus": probe.get("available_gpus"),
+        "queued_for_gpu": _needs_gpu_queue(probe),
+        "node_draining": bool(probe.get("node_draining")),
+        "idle_gpus_while_unschedulable": int(probe.get("idle_gpus_while_unschedulable") or 0),
         "missing_artifacts": missing_artifacts,
         "model_cfg": mcfg,
     }
@@ -1071,7 +1189,6 @@ def _supervise(rid: str) -> int:
     rec_path = state_dir() / f"{rid}.json"
     stop_flag = state_dir() / f"{rid}.stop"
     rec = _read_private_json(rec_path)
-    jid = str(rec["slurm_job_id"])
     ready_remote = f"{cfg['remote_state_dir'].rstrip('/')}/{rid}.ready.json"
 
     stop_requested = False
@@ -1083,13 +1200,28 @@ def _supervise(rid: str) -> int:
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
 
+    jid = str(rec.get("slurm_job_id") or "")
+    if not SLURM_JOB_ID_RE.fullmatch(jid):
+        # The first sbatch can be refused while a node drains. Keep submitting
+        # here, outside the launch request, until SLURM accepts a job.
+        accepted = _submit_until_accepted(
+            cfg, rec, rec_path, stop_flag, stop_check=lambda: stop_requested,
+        )
+        if not accepted:
+            return 0
+        jid = accepted
+        rec = _read_private_json(rec_path)
+
     rec["supervisor_pid"] = os.getpid()
     rec["state"] = "waiting_slurm"
     _atomic_write_json(rec_path, rec)
 
     tunnel_proc: subprocess.Popen | None = None
+    registered = False
     try:
-        wait_deadline = min(rec["expires"], time.time() + 900)
+        # Keep waiting through the queue. A 15-minute cap cancelled the job
+        # before SLURM could start it on a busy node.
+        wait_deadline = float(rec.get("queue_deadline") or rec["expires"])
         ready_info: dict[str, Any] | None = None
         while time.time() < wait_deadline and not stop_requested and not stop_flag.exists():
             q = _ssh_run(
@@ -1114,6 +1246,8 @@ def _supervise(rid: str) -> int:
         if not ready_info:
             raise HpccError("Timed out or stopped while waiting for HPCC model server.")
 
+        # The requested hours start when the model is up, not while the job waits.
+        rec["expires"] = time.time() + float(rec.get("hours") or 1) * 3600.0
         compute_node = str(ready_info["host"])
         remote_port = int(ready_info["port"])
         local_port = _pick_local_port()
@@ -1163,6 +1297,7 @@ def _supervise(rid: str) -> int:
         seen_use: dict[str, str] = {}
         with ExitStack() as stack:
             stack.enter_context(managed.register(managed_row))
+            registered = True
             while not stop_requested and not stop_flag.exists():
                 now = time.time()
                 if now >= rec["expires"]:
@@ -1196,18 +1331,128 @@ def _supervise(rid: str) -> int:
                 tunnel_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 tunnel_proc.kill()
-        try:
-            cancel_and_confirm_slurm_job(cfg, jid)
-            rec["confirmed_off"] = True
-        except Exception as exc:
+        # Only cancel once this supervisor has taken ownership via
+        # registration. If registration failed, the SLURM job is healthy and
+        # must not be cancelled just because the supervisor exited.
+        if registered:
+            try:
+                cancel_and_confirm_slurm_job(cfg, jid)
+                rec["confirmed_off"] = True
+            except Exception as exc:
+                rec["confirmed_off"] = False
+                rec["teardown_error"] = str(exc)[:300]
+        else:
             rec["confirmed_off"] = False
-            rec["teardown_error"] = str(exc)[:300]
         rec["state"] = "yielded" if rec.get("stop_reason") == "priority_yield" else "stopped"
         rec["stopped_utc"] = _utc_now()
         try:
             _atomic_write_json(rec_path, rec)
         except Exception:
             pass
+
+
+def _submit_until_accepted(
+    cfg: dict[str, Any],
+    rec: dict[str, Any],
+    rec_path: Path,
+    stop_flag: Path,
+    *,
+    pause_s: float = SUBMIT_RETRY_PAUSE_S,
+    runner=None,
+    sleep_fn=None,
+    stop_check=None,
+) -> str | None:
+    """Re-run sbatch until SLURM accepts the job, the wait ends, or the launch is stopped."""
+    run_fn = runner or _ssh_run
+    sleeper = sleep_fn or time.sleep
+    script = str(rec.get("sbatch_script") or "")
+    deadline = float(rec.get("queue_deadline") or 0)
+
+    def _stopped(reason: str, message: str) -> None:
+        rec["state"] = "stopped"
+        rec["stop_reason"] = reason
+        rec["message"] = message
+        rec["stopped_utc"] = _utc_now()
+        rec.pop("sbatch_script", None)
+        _atomic_write_json(rec_path, rec)
+
+    if not script:
+        _stopped("sbatch_failed", "Stopped waiting for a GPU. The launch script was missing.")
+        return None
+    while True:
+        if stop_flag.exists() or (stop_check is not None and stop_check()):
+            _stopped("stopped", "Stopped waiting for a GPU.")
+            return None
+        if time.time() >= deadline:
+            _stopped("queue_deadline", "Stopped waiting for a GPU.")
+            return None
+        sub = run_fn(cfg, "sbatch --parsable", timeout=30, stdin_text=script)
+        text = f"{sub.stderr or ''}\n{sub.stdout or ''}"
+        if sub.returncode == 0:
+            jid = (sub.stdout or "").strip().split(";")[0].strip()
+            if not SLURM_JOB_ID_RE.fullmatch(jid):
+                _stopped("sbatch_failed", f"sbatch failed: unexpected output {jid[:120]}")
+                return None
+            rec["slurm_job_id"] = jid
+            rec["state"] = "submitted"
+            rec.pop("sbatch_script", None)
+            rec.pop("last_submit_error", None)
+            _atomic_write_json(rec_path, rec)
+            return jid
+        if not _allocation_refused(text):
+            _stopped("sbatch_failed", f"sbatch failed: {text.strip()[:300]}")
+            return None
+        rec["state"] = "retrying_submit"
+        rec["queued_for_gpu"] = True
+        rec["last_submit_error"] = text.strip()[:300]
+        rec["message"] = _wait_message(rec)
+        _atomic_write_json(rec_path, rec)
+        remaining = min(max(0.0, pause_s), max(0.0, deadline - time.time()))
+        slept = 0.0
+        while slept < remaining:
+            if stop_flag.exists() or (stop_check is not None and stop_check()):
+                break
+            step = min(1.0, remaining - slept)
+            sleeper(step)
+            slept += step
+
+
+def _detach_supervisor(rid: str, job_name: str) -> str:
+    """Start the waiter outside this request. A missing session bus still detaches it."""
+    log_path = state_dir() / f"{rid}.log"
+    sup_cmd = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--supervise", rid]
+    sup_env = _supervisor_env()
+    run_bg = subprocess.run(
+        [
+            "systemd-run", "--user", "--quiet", "--collect", f"--unit={job_name}",
+            "--property=Nice=10",
+            f"--property=StandardOutput=append:{log_path}",
+            f"--property=StandardError=append:{log_path}",
+            *sup_cmd,
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=sup_env,
+    )
+    if run_bg.returncode == 0:
+        return "systemd"
+    try:
+        log_fh = open(log_path, "a", encoding="utf-8")
+        try:
+            subprocess.Popen(
+                sup_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env=sup_env,
+            )
+        finally:
+            log_fh.close()
+    except OSError as exc:
+        raise HpccError(f"Supervisor failed to start: {exc}") from None
+    return "detached"
 
 
 def start_instance(
@@ -1226,7 +1471,7 @@ def start_instance(
     skip_remote: bool = False,
     runner=None,
 ) -> dict[str, Any]:
-    pf = preflight(
+    pf = preflight_keeping_on(
         cfg,
         model=model,
         tier=tier,
@@ -1270,19 +1515,25 @@ def start_instance(
             "slots": pf["slots"],
             "ctx": pf["ctx"],
             "vram_eval": pf["vram_eval"],
+            "queued_for_gpu": bool(pf.get("queued_for_gpu")),
             "tunnel_cmd_template": sample_tunnel,
             "sbatch_script": script,
         }
 
     run_fn = runner or _ssh_run
     sub = run_fn(cfg, "sbatch --parsable", timeout=30, stdin_text=script)
-    if sub.returncode != 0:
+    submit_text = f"{sub.stderr or ''}\n{sub.stdout or ''}"
+    refused = sub.returncode != 0 and _allocation_refused(submit_text)
+    if sub.returncode != 0 and not refused:
         raise HpccError(f"sbatch failed: {(sub.stderr or sub.stdout)[:300]}")
-    slurm_job_id = sub.stdout.strip().split(";")[0].strip()
-    if not SLURM_JOB_ID_RE.fullmatch(slurm_job_id):
-        raise HpccError(f"Unexpected sbatch output: {sub.stdout.strip()[:120]}")
+    slurm_job_id = ""
+    if sub.returncode == 0:
+        slurm_job_id = sub.stdout.strip().split(";")[0].strip()
+        if not SLURM_JOB_ID_RE.fullmatch(slurm_job_id):
+            raise HpccError(f"Unexpected sbatch output: {sub.stdout.strip()[:120]}")
 
     now = time.time()
+    queued = bool(pf.get("queued_for_gpu")) or refused
     rec = {
         "id": rid,
         "provider": "hpcc",
@@ -1300,33 +1551,40 @@ def start_instance(
         "idle_minutes": idle_min,
         "started": now,
         "expires": now + pf["hours"] * 3600.0,
-        "state": "submitted",
+        "queue_deadline": now + max(pf["hours"] * 3600.0, MIN_QUEUE_WAIT_S),
+        "queued_for_gpu": queued,
+        "node_draining": bool(pf.get("node_draining")),
+        "idle_gpus_while_unschedulable": int(pf.get("idle_gpus_while_unschedulable") or 0),
+        "state": "retrying_submit" if refused else "submitted",
         "created_utc": _utc_now(),
     }
-    _atomic_write_json(state_dir() / f"{rid}.json", rec)
+    if refused:
+        rec["sbatch_script"] = script
+        rec["last_submit_error"] = submit_text.strip()[:300]
+        rec["message"] = _wait_message(pf)
+    elif queued:
+        rec["message"] = "Queued until a GPU frees. This launch stays up and starts when one is free."
+    rec_path = state_dir() / f"{rid}.json"
+    _atomic_write_json(rec_path, rec)
 
     if foreground:
         _supervise(rid)
-        return _read_private_json(state_dir() / f"{rid}.json")
+        return _public_record(_read_private_json(rec_path))
 
-    log_path = state_dir() / f"{rid}.log"
-    sup_cmd = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--supervise", rid]
-    run_bg = subprocess.run(
-        [
-            "systemd-run", "--user", "--quiet", "--collect", f"--unit={job_name}",
-            "--property=Nice=10",
-            f"--property=StandardOutput=append:{log_path}",
-            f"--property=StandardError=append:{log_path}",
-            *sup_cmd,
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-    )
-    if run_bg.returncode != 0:
-        cancel_and_confirm_slurm_job(cfg, slurm_job_id, runner=runner)
-        raise HpccError(f"Supervisor unit failed to start; SLURM job {slurm_job_id} cancelled: {run_bg.stderr.strip()[:200]}")
-    return rec
+    try:
+        supervisor = _detach_supervisor(rid, job_name)
+    except HpccError as exc:
+        if slurm_job_id:
+            cancel_and_confirm_slurm_job(cfg, slurm_job_id, runner=runner)
+            raise HpccError(
+                f"Supervisor failed to start; SLURM job {slurm_job_id} cancelled: {exc}"
+            ) from None
+        raise
+    # The waiter may already have replaced this record with an accepted job id.
+    latest = _read_private_json(rec_path)
+    latest["supervisor"] = supervisor
+    _atomic_write_json(rec_path, latest)
+    return _public_record(latest)
 
 
 def sweep(*, cfg: dict[str, Any] | None = None, now: float | None = None, runner=None) -> list[dict[str, Any]]:
@@ -1358,12 +1616,30 @@ def sweep(*, cfg: dict[str, Any] | None = None, now: float | None = None, runner
             except Exception as exc:
                 actions.append({"action": "hpcc_cancel_failed", "id": j["job_id"], "label": j["name"], "error": str(exc)[:200]})
             continue
-        if now_t > float(rec.get("expires") or 0):
+        # A job still waiting for a GPU is held through queue_deadline. The rental
+        # clock (expires) starts only after the model is ready.
+        if rec.get("state") in ("submitted", "waiting_slurm", "queued", "retrying_submit"):
+            lease_end = float(rec.get("queue_deadline") or rec.get("expires") or 0)
+        else:
+            lease_end = float(rec.get("expires") or 0)
+        if now_t > lease_end:
             try:
                 stop_instance(rec["id"], cfg=c, runner=runner, stop_reason="ttl_expired")
                 actions.append({"action": "hpcc_cancelled", "id": j["job_id"], "label": rec["id"], "why": "ttl_expired"})
             except Exception as exc:
                 actions.append({"action": "hpcc_cancel_failed", "id": j["job_id"], "label": rec["id"], "error": str(exc)[:200]})
+
+    # A launch still retrying sbatch has no SLURM job yet. Stop it only at the deadline.
+    for rec in recs:
+        if rec.get("state") != "retrying_submit" or rec.get("slurm_job_id"):
+            continue
+        lease_end = float(rec.get("queue_deadline") or 0)
+        if now_t > lease_end:
+            try:
+                stop_instance(rec["id"], cfg=c, runner=runner, stop_reason="queue_deadline")
+                actions.append({"action": "hpcc_cancelled", "id": rec["id"], "label": rec["id"], "why": "queue_deadline"})
+            except Exception as exc:
+                actions.append({"action": "hpcc_cancel_failed", "id": rec["id"], "label": rec["id"], "error": str(exc)[:200]})
 
     # 2. Enforce priority yield on AssocGrpGRES / higher-priority pending jobs
     yld = evaluate_yield(c, probe, owned_job_ids=set(by_jid))

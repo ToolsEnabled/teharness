@@ -25,6 +25,7 @@ import {
 import { executeCustomCliTurn } from '../server/lib/engine-drivers.mjs';
 import { findBwrapBinary } from '../server/lib/portal-fence.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
+import { workspaceAdminHeaders } from './helpers/hub.mjs';
 
 const PAIR_REMOTE_WIN = 'pair-aaaa1111222233334444555566667777';
 const REMOTE_WIN_DIR = 'C:\\Work\\fixture\\Project';
@@ -507,7 +508,7 @@ test('4. E2E strict MicroVM containment across leads, turns, custom CLI, workers
   const api = async (ep, body, method = body === undefined ? 'GET' : 'POST', extraHeaders = {}) => {
     const res = await fetch(url + ep, {
       method,
-      headers: { 'content-type': 'application/json', origin: url, ...extraHeaders },
+      headers: { 'content-type': 'application/json', origin: url, ...workspaceAdminHeaders(stateDir), ...extraHeaders },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     return { status: res.status, json: await res.json() };
@@ -894,7 +895,7 @@ test('5. E2E handleWorkerCommand delegation, Custom CLI lead turn containment, a
   const api = async (ep, body, method = body === undefined ? 'GET' : 'POST') => {
     const res = await fetch(url + ep, {
       method,
-      headers: { 'content-type': 'application/json', origin: url },
+      headers: { 'content-type': 'application/json', origin: url, ...workspaceAdminHeaders(stateDir) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     return { status: res.status, json: await res.json() };

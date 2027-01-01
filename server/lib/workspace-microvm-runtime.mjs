@@ -301,11 +301,12 @@ export function createWorkspaceMicroVmRuntime({ stateDir, env = process.env, onE
 
   async function startWorkspaceVm(workspaceId, {
     keyMaterial = null,
-    diskSizeMiB = 512,
+    diskSizeMiB = null,
     memMiB = 384,
     vcpus = 2,
     label = '',
     pbkdfMemoryKiB = 32768,
+    deferRegistry = false,
   } = {}) {
     const existing = vms.get(workspaceId);
     if (existing?.startPromise) return existing.startPromise;
@@ -334,7 +335,9 @@ export function createWorkspaceMicroVmRuntime({ stateDir, env = process.env, onE
         throw Object.assign(new Error(`Host is not ready for MicroVM LUKS2: ${missing}.`), { code: 'MICROVM_HOST_NOT_READY', status: 503 });
       }
 
-      registerEncryptedWorkspace(stateDir, workspaceId, { diskSizeMiB, hypervisor: 'qemu-kvm', label });
+      // With deferRegistry, the HTTP caller registers only after its
+      // committed audit is durable; never write the registry here.
+      if (!deferRegistry) registerEncryptedWorkspace(stateDir, workspaceId, { diskSizeMiB, hypervisor: 'qemu-kvm', label });
       const vmDir = workspaceMicroVmDir(stateDir, workspaceId);
       const diskPath = path.join(vmDir, 'overlay.luks.img');
 
@@ -348,8 +351,9 @@ export function createWorkspaceMicroVmRuntime({ stateDir, env = process.env, onE
             stateDir,
             workspaceId,
             keyMaterial: keyBuf,
-            sizeMiB: diskSizeMiB,
+            sizeMiB: Number(diskSizeMiB) || 512,
             pbkdfMemoryKiB,
+            deferRegistry,
           });
         }
 

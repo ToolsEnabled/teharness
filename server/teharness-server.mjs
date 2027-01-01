@@ -113,6 +113,8 @@ import {
   probeMicroVmHost,
   readIsolationRegistry,
   registerProtectedWorkspace,
+  restoreIsolationRegistry,
+  snapshotIsolationRegistry,
   workspaceMicroVmAgentSandboxDir,
   workspaceMicroVmDir,
 } from './lib/workspace-microvm.mjs';
@@ -168,6 +170,7 @@ import { collectUnreadBoardPosts, fitBoard, markBoardPostsSeen, visibleBoard } f
 import {
   TE_ORCH_LABEL,
   TE_ORCH_CHOICE_ID,
+  teOrchVoice,
   TE_INSTANCE_MANAGER_CHOICE_ID,
   TE_ORCH_VENDOR_SET,
   createLeadOrchestrator,
@@ -178,7 +181,7 @@ import {
   normalizeTeOrchModelPolicy,
   validateTeOrchModelPolicy,
 } from './lib/te-orch/index.mjs';
-import { createTeOrchExternalAdapter, isGpuLocalTeOrchLead } from './lib/te-orch/external-adapter.mjs';
+import { createTeOrchExternalAdapter } from './lib/te-orch/external-adapter.mjs';
 import { attachLocalFolder, scopedWorkspace, workspaceFolderAllowed, folderName, membership, migrateWorkspaces, newWorkspaceId } from './lib/workspaces.mjs';
 import { allowsDeviceInventory, getConnectedComputers, measureLocalCpuBusyPercent, probeConnectedComputerResources, sanitizeSeatKey } from './lib/connected-computers.mjs';
 import { createConnectHub } from './lib/connect-hub.mjs';
@@ -859,12 +862,14 @@ function readJsonBody(req) {
 }
 
 const JSON_GZIP_MIN_BYTES = 2048;
-function sendJson(res, status, data) {
+function sendJson(res, status, data, opts) {
   // A route can attach one advisory warning (for example a mistyped command) to whatever it answers.
   if (res?._teharnessWarning && data && typeof data === 'object' && !Array.isArray(data) && data.warning === undefined) {
     data = { ...data, ...res._teharnessWarning };
   }
-  const body = scrubWorkerRunTokens(JSON.stringify(data));
+  // `raw` skips secret scrubbing: only the workspace-admin issuance route uses
+  // it, because its whole purpose is to return the credential itself.
+  const body = opts?.raw ? JSON.stringify(data) : scrubWorkerRunTokens(JSON.stringify(data));
   const rawBuf = Buffer.from(body, 'utf8');
   if (res._teAcceptsGzip && rawBuf.length >= JSON_GZIP_MIN_BYTES) {
     try {
@@ -13271,7 +13276,7 @@ function createOwnedServer(options, stateDir, owner) {
 
     const from = { provider: lead.provider, model: lead.model, effort: lead.effort };
     if (decision.action === 'retune' && decision.route) {
-      const localRoute = (decision.route.provider === 'local' || lead.te?.modelPolicy === 'local')
+      const localRoute = (decision.route.provider === 'local' || ['local', 'turbo'].includes(lead.te?.modelPolicy))
         ? resolveLocalGpuProviderForTeOrch(decision.route.model, lead.computerId, { pin: lead.te?.gpu?.endpointUrl || null })
         : null;
       const resolved = localRoute
@@ -13315,7 +13320,7 @@ function createOwnedServer(options, stateDir, owner) {
       }
       const provMeta = getLeadProviderMeta(lead);
       if (decision.route?.model || decision.route?.effort) {
-        const localRoute = (decision.route?.provider === 'local' || lead.te?.modelPolicy === 'local')
+        const localRoute = (decision.route?.provider === 'local' || ['local', 'turbo'].includes(lead.te?.modelPolicy))
           ? resolveLocalGpuProviderForTeOrch(decision.route?.model || lead.model, lead.computerId, { pin: lead.te?.gpu?.endpointUrl || null })
           : null;
         const resolved = localRoute
@@ -13540,7 +13545,7 @@ function createOwnedServer(options, stateDir, owner) {
   function watchOwnFleetJobs() {
     if (teOrchExternalAdapter?.enabled) return;
     for (const lead of state.leads) {
-      if (lead.te?.kind !== TE_ORCH_CHOICE_ID || lead.te.modelPolicy !== 'local' || deletingLeads.has(lead.id)) continue;
+      if (lead.te?.kind !== TE_ORCH_CHOICE_ID || ['local', 'turbo'].includes(lead.te.modelPolicy) === false || deletingLeads.has(lead.id)) continue;
       for (const row of leadFleetWorkers.rowsFor(lead.id)) {
         if (!hasFleetContractResult(lead, row.contractId)) fleetHubBridge.watchLeadContract?.({ leadId: lead.id, contractId: row.contractId, title: row.name });
       }
@@ -13857,11 +13862,25 @@ function createOwnedServer(options, stateDir, owner) {
       return { ok: false, status: 400, error: 'computer_id_required', message: 'Computer id is required.' };
     }
 
+    // Write-ahead audit for the workspace-catalog membership change this
+    // action makes via syncWorkspaceMemberAllowWorkers.
+    const auditCandidateIds = new Set([rawId, rawComp, rawPair, LOCAL_COMPUTER_ID, fleetHubBridge.localComputerId].filter(Boolean));
+    const auditWsIds = (state.workspaces || [])
+      .filter((ws) => ws && Array.isArray(ws.computers) && ws.computers.some((m) => auditCandidateIds.has(m.computerId)))
+      .map((ws) => ws.id);
+    const auditOpId = crypto.randomBytes(8).toString('hex');
+    if (auditWsIds.length && !auditWsIds.every((wsId) => recordWorkspaceAudit('update', wsId, 'pending', auditOpId))) {
+      return { ok: false, status: 503, error: 'workspace_audit_failed',
+        message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' };
+    }
+    const auditDone = (phase) => { for (const wsId of auditWsIds) recordWorkspaceAudit('update', wsId, phase, auditOpId); };
+
     const isLocal = rawId === LOCAL_COMPUTER_ID || rawComp === LOCAL_COMPUTER_ID || rawComp === fleetHubBridge.localComputerId;
     if (isLocal) {
       const fleetRes = await fleetHubBridge.setComputerAllowWorkers({ computerId: LOCAL_COMPUTER_ID, allowWorkers });
-      if (!fleetRes.ok) return fleetRes;
+      if (!fleetRes.ok) { auditDone('save_failed'); return fleetRes; }
       syncWorkspaceMemberAllowWorkers([LOCAL_COMPUTER_ID, fleetHubBridge.localComputerId], allowWorkers);
+      auditDone('committed');
       const snap = fullSnapshot();
       broadcast('state', snap);
       return {
@@ -13883,8 +13902,9 @@ function createOwnedServer(options, stateDir, owner) {
 
     if (!rawPair && rawComp && computersStore.get(rawComp)) {
       const sshRes = computersStore.setAllowWorkers(rawComp, allowWorkers);
-      if (!sshRes.ok) return sshRes;
+      if (!sshRes.ok) { auditDone('save_failed'); return sshRes; }
       syncWorkspaceMemberAllowWorkers([rawComp], allowWorkers);
+      auditDone('committed');
       const snap = fullSnapshot();
       broadcast('state', snap);
       return {
@@ -13913,11 +13933,12 @@ function createOwnedServer(options, stateDir, owner) {
       pairId: rawPair,
       allowWorkers,
     });
-    if (!fleetRes.ok) return fleetRes;
+    if (!fleetRes.ok) { auditDone('save_failed'); return fleetRes; }
     syncWorkspaceMemberAllowWorkers(
       [fleetRes.pairId, fleetRes.computerId, rawId].filter(Boolean),
       fleetRes.effectiveAllowWorkers,
     );
+    auditDone('committed');
     const snap = fullSnapshot();
     broadcast('state', snap);
     return {
@@ -15158,6 +15179,26 @@ function createOwnedServer(options, stateDir, owner) {
       if (!closing && !stop.stoppedAt) await reconcileRemoteStop(lead, worker, stop);
     }
     if (!leadIsAvailable(lead) || leadIsPaused(lead)) return;
+    const holdUntil = Number(worker.restartDispatch?.notBeforeMs);
+    if (Number.isFinite(holdUntil) && holdUntil > Date.now()) {
+      const waitMs = holdUntil - Date.now();
+      const key = `restart-backoff:${worker.id}`;
+      if (!delayTimers.has(key)) {
+        const timer = setTimeout(() => {
+          delayTimers.delete(key);
+          void resumeWorker(lead, worker).catch(console.error);
+        }, waitMs);
+        timer.unref?.();
+        delayTimers.set(key, timer);
+      }
+      return;
+    }
+    const backoffKey = `restart-backoff:${worker.id}`;
+    const pendingTimer = delayTimers.get(backoffKey);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      delayTimers.delete(backoffKey);
+    }
     const wsForResume = state.workspaces.find((ws) => ws.id === lead?.workspaceId) || null;
     const isMicroVmResume = isMicroVmWorkspace(wsForResume);
     const record = worker.restartDispatch;
@@ -18786,6 +18827,104 @@ function createOwnedServer(options, stateDir, owner) {
     return sendJson(res, 503, { ok: false, error: 'queue_save_failed', message: 'The queue change could not be saved. Try again.' });
   }
 
+  // Append-only audit of workspace changes: every change records the
+  // workspace id, action, creator, approver, phase, operation id, and time. The gate
+  // guarantees only an owner caller (operator token + workspace-admin credential, or a
+  // browser session minted with that credential) can reach this point, so creator and
+  // approver are the owner. Write-ahead: the 'pending' record is appended BEFORE the
+  // catalog save, so a persisted change can never exist without an audit record; a
+  // failed save appends a 'save_failed' compensation, and a successful save appends
+  // 'committed'. All rows for one operation share its opId, so an interrupted update
+  // can be reconciled. Each append is fsynced before returning.
+  // Verify the audit file ends on a complete record boundary, truncating a torn
+  // tail (partial bytes from an interrupted append) before any new append. Throws
+  // when the tail cannot be verified clean, so callers never append behind a
+  // malformed row. Reads loop until every byte is consumed — a short read never
+  // hides the last complete boundary.
+  function ensureCleanAuditTail(file) {
+    let fd;
+    try { fd = fs.openSync(file, 'r+'); } catch (err) { if (err.code === 'ENOENT') return; throw err; }
+    try {
+      const size = fs.fstatSync(fd).size;
+      if (size === 0) return;
+      const data = Buffer.alloc(size);
+      let read = 0;
+      while (read < size) {
+        const n = fs.readSync(fd, data, read, size - read, read);
+        if (n <= 0) throw new Error('workspace audit tail read made no progress');
+        read += n;
+      }
+      if (data[size - 1] === 0x0a) return;
+      const lastNl = data.lastIndexOf(0x0a);
+      fs.ftruncateSync(fd, lastNl >= 0 ? lastNl + 1 : 0);
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+  }
+
+  // Audit files whose parent-directory entry has not yet been synced. The
+  // obligation is retained until a directory sync succeeds — including when
+  // the file already exists after a failed first append — so a later call
+  // re-attempts the sync instead of treating the entry as durable. Seeded
+  // with the audit file at startup so each process syncs the directory once,
+  // even if a previous process left the entry unsynced.
+  const auditDirSyncPending = new Set([path.join(stateDir, 'workspace-audit.jsonl')]);
+
+  function recordWorkspaceAudit(action, workspaceId, phase = 'pending', opId = null) {
+    const file = path.join(stateDir, 'workspace-audit.jsonl');
+    const line = `${JSON.stringify({ at: nowIso(), action, workspaceId, creator: 'owner', approver: 'owner', via: 'workspace-admin', phase, opId })}\n`;
+    const buf = Buffer.from(line, 'utf8');
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        // Never append behind a torn tail — including one left by a previous process.
+        ensureCleanAuditTail(file);
+        const existed = fs.existsSync(file);
+        const fd = fs.openSync(file, 'a');
+        if (!existed) auditDirSyncPending.add(file);
+        let durable = true;
+        try {
+          let written = 0;
+          while (written < buf.length) {
+            const n = fs.writeSync(fd, buf, written, buf.length - written);
+            if (n <= 0) throw new Error('workspace audit write made no progress');
+            written += n;
+          }
+          try { fs.fsyncSync(fd); }
+          catch (err) {
+            // A failed fsync means durability is unproven. Report failure rather
+            // than accepting a row that may not survive a crash; do not retry the
+            // append (the row may already be in the file, and a retry would
+            // duplicate it). The caller treats this as an audit failure.
+            console.error('workspace audit fsync failed:', err?.message || err);
+            durable = false;
+          }
+          if (durable && auditDirSyncPending.has(file)) {
+            // The file's directory entry is not yet known durable (it was just
+            // created, or a previous sync failed): sync the parent directory
+            // before the catalog write is admitted. The obligation clears
+            // only on a successful sync.
+            try {
+              const dfd = fs.openSync(stateDir, 'r');
+              try { fs.fsyncSync(dfd); } finally { try { fs.closeSync(dfd); } catch { /* best-effort */ } }
+              auditDirSyncPending.delete(file);
+            } catch (err) {
+              console.error('workspace audit directory fsync failed:', err?.message || err);
+              durable = false;
+            }
+          }
+        } finally {
+          // A throwing close must never override the fsync-failure verdict.
+          try { fs.closeSync(fd); } catch { /* best-effort */ }
+        }
+        if (!durable) return false;
+        return true;
+      } catch (err) {
+        if (attempt === 4) console.error('workspace audit write failed:', err?.message || err);
+        else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      }
+    }
+    return false;
+  }
+
   async function updateWorkspace(req, res, id, body, wsMatch) {
     if (!Array.isArray(state.workspaces)) state.workspaces = [];
     const rawAction = typeof body.action === 'string' ? body.action.trim().toLowerCase() : 'upsert';
@@ -18801,7 +18940,7 @@ function createOwnedServer(options, stateDir, owner) {
         return sendJson(res, 404, { ok: false, error: 'workspace_not_found', message: `Workspace "${targetId}" was not found.` });
       }
       if (targetId === state.defaultWorkspaceId) return sendJson(res, 409, {error: 'default_workspace'});
-      return saveWorkspace(res, null, targetId, { action: 'remove', removedId: targetId });
+      return saveWorkspace(res, null, targetId, { action: 'remove', removedId: targetId }, undefined, 'remove');
     }
 
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id) || (wsMatch && body.id !== undefined && body.id !== id))
@@ -18946,9 +19085,9 @@ function createOwnedServer(options, stateDir, owner) {
         }
       }
     }
-    if (isProtectedTier) {
-      registerProtectedWorkspace(stateDir, id, { mode: nextIsolationMode, label: name.trim().slice(0, 80) });
-    }
+    // The registry write happens only after the committed audit record is
+    // durable (see onCommitted below), so a persisted change never exists
+    // without an audit record and the registry never precedes the audit.
     const nextPasskeyPolicy = normalizeWorkspacePasskeyPolicy(policyResult.policy.passkeySharing);
     const entry = {
       ...existing,
@@ -18968,27 +19107,69 @@ function createOwnedServer(options, stateDir, owner) {
       isolationMode: nextIsolationMode,
     };
     if (entry.folderScope === undefined) delete entry.folderScope;
-    return saveWorkspace(res, entry, id, { action: 'upsert', workspace: entry }, attachment);
+    // No rollback callback: registration is deferred to onCommitted, so a
+    // failed save never wrote the registry and there is nothing to restore.
+    return saveWorkspace(res, entry, id, { action: 'upsert', workspace: entry }, attachment, existing ? 'update' : 'create',
+      undefined,
+      isProtectedTier ? () => {
+        try { registerProtectedWorkspace(stateDir, id, { mode: nextIsolationMode, label: name.trim().slice(0, 80) }); }
+        catch (err) { console.error('protected workspace registration failed:', err?.message || err); }
+      } : undefined);
   }
 
-  function saveWorkspace(res, entry, id, result, attachment) {
+  function saveWorkspace(res, entry, id, result, attachment, auditAction, onRollback, onCommitted) {
     const workspaces = [...state.workspaces];
     const index = workspaces.findIndex(workspace => workspace.id === id);
     if (!entry) workspaces.splice(index, 1);
     else if (index === -1) workspaces.push(entry);
     else workspaces[index] = entry;
     const leads = entry ? state.leads : state.leads.map(lead => lead.workspaceId === id ? { ...lead, workspaceId: null } : lead);
+    const opId = auditAction ? crypto.randomBytes(8).toString('hex') : null;
+    // Each rollback step is independent: a failing attachment or registry rollback must
+    // never suppress the save-failure audit record.
+    const rollbackSideEffects = () => {
+      try { attachment?.rollback(); } catch (err) { console.error('workspace attachment rollback failed:', err?.message || err); }
+      try { onRollback?.(); } catch (err) { console.error('workspace rollback failed:', err?.message || err); }
+    };
+    // Write-ahead audit: record the intent before persisting, so no persisted change can
+    // exist without an audit record. If the audit cannot be written, nothing is saved and
+    // any folder/registry side effects are rolled back.
+    if (auditAction && !recordWorkspaceAudit(auditAction, id, 'pending', opId)) {
+      rollbackSideEffects();
+      return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+        message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
+    }
+    // Filesystem side effects (new-folder creation) run only after the
+    // pending audit record is durable.
+    try { attachment?.create?.(); }
+    catch (err) {
+      if (auditAction) recordWorkspaceAudit(auditAction, id, 'save_failed', opId);
+      return sendJson(res, err.status || 400, { ok: false, error: err.code || 'folder_unavailable', message: err.message || 'Could not create the workspace folder.' });
+    }
     let saved;
     try { saved = store.saveSync({ ...state, workspaces, leads }, { touchedLeadIds: [] }); }
-    catch (err) { attachment?.rollback(); throw err; }
+    catch (err) {
+      rollbackSideEffects();
+      if (auditAction) recordWorkspaceAudit(auditAction, id, 'save_failed', opId);
+      throw err;
+    }
     if (!saved) {
-      attachment?.rollback();
+      rollbackSideEffects();
+      if (auditAction) recordWorkspaceAudit(auditAction, id, 'save_failed', opId);
       return sendJson(res, 503, { ok: false, error: 'workspace_not_saved', message: 'Could not save the workspace. Check the state folder and try again.' });
     }
     state.workspaces = workspaces;
     if (!entry) {
       for (const lead of state.leads) if (lead.workspaceId === id) lead.workspaceId = null;
     }
+    if (auditAction && !recordWorkspaceAudit(auditAction, id, 'committed', opId)) {
+      // The pending record exists, but the terminal confirmation could not be written.
+      // Report the unconfirmed state honestly instead of claiming a clean success.
+      return sendJson(res, 503, { ok: false, error: 'workspace_audit_unconfirmed',
+        message: 'The workspace change was saved and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
+    }
+    // Side effects that must never precede a durable audit record run only now.
+    try { onCommitted?.(); } catch (err) { console.error('workspace committed side effect failed:', err?.message || err); }
     void passkeySharingManager.reconcile({ refreshConnect: false });
     if (entry?.isolationMode === 'microvm-luks2' && state.microVmMode) {
       autoStartEnrolledMicroVms();
@@ -19717,7 +19898,6 @@ function createOwnedServer(options, stateDir, owner) {
     const fxSignal = isMicroVmLead
       ? Object.freeze({ ...baseFxSignal, fleetEnabled: false, isContractFirstTier: false })
       : baseFxSignal;
-    const isGpuLocalPool = Boolean(teOrchPool) && isGpuLocalTeOrchLead(lead);
     const disableSubagents = leadParallelism === 'off';
     const knowledgeScope = resolveLeadKnowledgeScope(lead);
     const isolatedKnowledge = Boolean(knowledgeScope?.isolated);
@@ -19764,8 +19944,6 @@ function createOwnedServer(options, stateDir, owner) {
       }
       if (isMicroVmLead) {
         mcpEnv.TEHARNESS_EXCLUDED_MCPS = mergeExcludedMcps(process.env.TEHARNESS_EXCLUDED_MCPS, ['fleet', 'workstations']);
-      } else if (isGpuLocalPool) {
-        mcpEnv.TEHARNESS_EXCLUDED_MCPS = mergeExcludedMcps(process.env.TEHARNESS_EXCLUDED_MCPS, ['fleet']);
       }
       leadPortalFence = buildWorkspacePortalFence({
         wsObj,
@@ -19824,7 +20002,7 @@ function createOwnedServer(options, stateDir, owner) {
             offloadHubUrl: !isTwinLead && !isMicroVmLead && !privateWebsite ? workerHubUrl : null,
             offloadToken: !isTwinLead && !isMicroVmLead && !privateWebsite && workerHubUrl ? operatorGate.offloadTokenFor(lead.id) : null,
             activationPreset,
-            fleetEnabled: (isMicroVmLead || isGpuLocalPool) ? false : Boolean((fxSignal.fleetEnabled && isContractFirstTier) || teOrchPool),
+            fleetEnabled: isMicroVmLead ? false : Boolean((fxSignal.fleetEnabled && isContractFirstTier) || teOrchPool),
             microVmPortalSocket: vmSock,
             microVmContained: isMicroVmLead,
             computerCardCapability: leadComputerCardCap,
@@ -19832,7 +20010,7 @@ function createOwnedServer(options, stateDir, owner) {
             workstationsMcp: customWorkstationsMcp,
             engineOnly,
             modelPolicy: lead.te?.kind === TE_ORCH_CHOICE_ID ? (lead.te.modelPolicy || 'frontier') : null,
-            allowLocalActor: lead.provider === 'custom' || lead.provider === 'ollama' || lead.te?.modelPolicy === 'local' || lead.te?.modelPolicy === 'mixed',
+            allowLocalActor: lead.provider === 'custom' || lead.provider === 'ollama' || ['local', 'turbo'].includes(lead.te?.modelPolicy) || lead.te?.modelPolicy === 'mixed',
             localGpuEndpoint: lead.provider === 'custom' ? (leadCustomProvider(lead)?.baseUrl || null) : (resolveLocalGpuProviderForTeOrch(null, lead.computerId)?.baseUrl || null),
             localGpuModel: lead.provider === 'custom' ? (lead.model || null) : (resolveLocalGpuProviderForTeOrch(null, lead.computerId)?.model || null),
           });
@@ -19978,7 +20156,7 @@ function createOwnedServer(options, stateDir, owner) {
       widthMode: fxSignal.widthMode,
       computerCount,
       hooksActive: Boolean(hooks),
-      fleetMcpEnabled: Boolean(!isMicroVmLead && !isGpuLocalPool && fleetHubBridge.enabled && isContractFirstTier),
+      fleetMcpEnabled: Boolean(!isMicroVmLead && fleetHubBridge.enabled && isContractFirstTier),
       activationPreset,
       teciApiEnabled: fxSignal.teciApiEnabled,
       teciNodes: fxSignal.teciNodes,
@@ -20002,7 +20180,7 @@ function createOwnedServer(options, stateDir, owner) {
         TEHARNESS_ACTIVATION_PRESET: String(activationPreset || 'auto'),
         ...(fleetContextFile ? { TEHARNESS_FLEET_CONTEXT_FILE: fleetContextFile } : {}),
       },
-      promptSuffix: (!isMicroVmLead && !isGpuLocalPool && fleetHubBridge.enabled && isContractFirstTier
+      promptSuffix: (!isMicroVmLead && fleetHubBridge.enabled && isContractFirstTier
         ? `\n\n${workflowText}`
         : ('\n\nTo delegate distinct Work tasks, run '
           + `${workerStartHint}. `
@@ -21497,7 +21675,7 @@ function createOwnedServer(options, stateDir, owner) {
       if (lead.te?.kind === TE_ORCH_CHOICE_ID && !parked && !stoppedOnLimit && !refused && !offloaded) {
         if (ok) {
           const usedEff = workerObj.effort || lead.effort || '';
-          assistantMsg.routeBadge = `${TE_ORCH_LABEL} · ${assistantMsg.providerLabel || assistantMsg.provider}${assistantMsg.modelLabel ? ` · ${assistantMsg.modelLabel}` : ''}${usedEff ? ` · ${usedEff}` : ''}`;
+          assistantMsg.routeBadge = `${TE_ORCH_LABEL}${usedEff ? ` · ${usedEff}` : ''}`;
         }
         try {
           teOrch?.afterTurn(lead, {
@@ -21638,7 +21816,7 @@ function createOwnedServer(options, stateDir, owner) {
       const baseReceipt = buildContractReceipt({
         id: `fc_${workerId}`,
         title: promptText.slice(0, 58),
-        placement: placementLabel || (offloaded ? 'Hosted TECI API ($0 Preview)' : `Live · ${(assistantMsg.providerLabel === GPU_PROVIDER.label && assistantMsg.modelLabel) || assistantMsg.providerLabel}`),
+        placement: placementLabel || (offloaded ? 'Hosted TECI API ($0 Preview)' : `Live · ${teOrchVoice(lead) || (assistantMsg.providerLabel === GPU_PROVIDER.label && assistantMsg.modelLabel) || assistantMsg.providerLabel}`),
         checks: workerObj.checks,
         offloaded,
         savedTokensK,
@@ -21967,7 +22145,7 @@ function createOwnedServer(options, stateDir, owner) {
       }
       const isLocalCp = isLocalEntry(cp);
       // A GPU is called by its model, which may change while the lead waits.
-      const speaker = () => (isLocalCp ? lead.modelLabel : cp.label || 'Custom agent');
+      const speaker = () => teOrchVoice(lead) || (isLocalCp ? lead.modelLabel : cp.label || 'Custom agent');
       const abortCtrl = new AbortController();
       let spawnedChild = null;
       let execution;
@@ -22089,12 +22267,13 @@ function createOwnedServer(options, stateDir, owner) {
       const modelId = lead.model || cp.requestModel || cp.model;
       assistantMsg.statusLine = cp.kind === 'custom-cli'
         ? `Starting ${cp.label}…`
-        : (isLocalCp ? `Running ${speaker()}…` : `Calling ${cp.label} (${modelId})…`);
+        : teOrchVoice(lead) ? `${speaker()} is working…`
+          : (isLocalCp ? `Running ${speaker()}…` : `Calling ${cp.label} (${modelId})…`);
       workerObj.logs.push(
         cp.kind === 'custom-cli'
           ? `[live-cli] Launching custom CLI "${cp.command}" (shell=false, scrubbed env)…`
           : (isLocalCp
-            ? `[local-model] Calling ${speaker()} on ${gpuPlace(lead.modelInstance)}…`
+            ? `[local-model] Calling ${lead.modelLabel} on ${gpuPlace(lead.modelInstance)}…`
             : `[live-api] Calling ${cp.protocol} API "${cp.label}" (${modelId})…`)
       );
       saveState();
@@ -22108,7 +22287,7 @@ function createOwnedServer(options, stateDir, owner) {
             if (assistantMsg.modelId !== lead.model) {
               Object.assign(workerObj, { model: lead.model, modelLabel: lead.modelLabel });
               Object.assign(assistantMsg, { model: lead.modelLabel, modelId: lead.model, modelLabel: lead.modelLabel, modelShort: lead.modelShort,
-                routeBadge: `${lead.modelLabel} · ${gpuPlace(lead.modelInstance)}` });
+                routeBadge: teOrchVoice(lead) || `${lead.modelLabel} · ${gpuPlace(lead.modelInstance)}` });
             }
           }
           checkPlacement();
@@ -22589,25 +22768,31 @@ function createOwnedServer(options, stateDir, owner) {
                   readAvailableModels: async () => ([
                     { provider: 'local', model: effectiveModelId, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
                   ]),
-                  executePoolLead: async ({ poolLead, prompt: leadPrompt, historyMessages: leadHistory, sessionKey, signal: leadSignal }) => {
-                    const isGpuLocalPool = isGpuLocalTeOrchLead(lead);
-                    // Preserve host Knowledge/TEVault MCP servers; for local GPU TE Orch pools, exclude only Fleet MCP.
-                    if (apiMcpConfigFile && !isGpuLocalPool) {
+                  executePoolLead: async ({ poolLead, prompt: leadPrompt, historyMessages: leadHistory, sessionKey, signal: leadSignal, opts }) => {
+                    // Shared Board updates are hub context, not pool-lead user
+                    // text: strip the leading board block so it never reaches
+                    // the pool as a raw question (it corrupted magic-box titles).
+                    const cleanLeadPrompt = String(leadPrompt || '').replace(/^\[Unread Shared Board updates \([^]]*\)\][\s\S]*?\[End of Shared Board updates\]\s*(?:\n\n)?/, '');
+                    // GPU-local TE Orch pools get the same Fleet MCP access as frontier pools
+                    // (contract-first tiers only); Knowledge/TEVault stay mounted for every pool.
+                    if (apiMcpConfigFile) {
                       try { fleetHubBridge?.refreshCatalogFleetEntry?.(apiMcpConfigFile); } catch { /* best-effort fleet catalog refresh */ }
                     }
                     const r = await runCustomApiTurn(null, {
                       model: effectiveModelId || poolLead.model,
                       effort: poolLead.effort || effort || lead.effort || null,
-                      prompt: leadPrompt,
+                      prompt: cleanLeadPrompt,
                       historyMessages: leadHistory,
                       maxSteps: 160,
                       softBudgetSec: Math.max(120, Math.round((Number(options.turnTimeoutSec || process.env.TEHARNESS_TURN_TIMEOUT_SEC || 1800) || 1800) * 0.85)),
                       sessionKey,
                       signal: leadSignal || null,
                       mcpConfigFile: apiMcpConfigFile,
-                      excludeMcpServers: isGpuLocalPool ? ['fleet'] : null,
-                      onDelta: () => {},
-                      onThinking: () => {},
+                      excludeMcpServers: null,
+                      // Forward streaming callbacks when the pool supplies them;
+                      // otherwise stay silent (previous behaviour).
+                      onDelta: typeof opts?.onDelta === 'function' ? opts.onDelta : () => {},
+                      onThinking: typeof opts?.onThinking === 'function' ? opts.onThinking : () => {},
                     });
                     return {
                       ok: Boolean(r?.ok),
@@ -22615,6 +22800,8 @@ function createOwnedServer(options, stateDir, owner) {
                       reply: String(r?.text || '').trim(),
                       error: r?.error || null,
                       sessionId: sessionKey,
+                      usage: r?.usage || null,
+                      timedOut: Boolean(r?.timedOut),
                     };
                   },
                   onAck: (ackText) => {
@@ -22628,15 +22815,14 @@ function createOwnedServer(options, stateDir, owner) {
                     runRecord.lastActivityAt = Date.now();
                     const line = String(ev?.text || '').trim().split('\n')[0];
                     if (ev?.type === 'progress' && /^(?:route |spawn |working |retire |replace )/.test(line)) {
-                      assistantMsg.statusLine = `TE Orch · ${line}`.slice(0, 160);
+                      assistantMsg.statusLine = `${speaker()} is working…`;
                       broadcast('state');
                     }
                   },
                   onPoolUpdate: (snap) => {
                     lead.teOrchPool = snap;
-                    if (!lead.statusLine || /^TE Orch ·|^Waiting for (?:a|an open) local GPU/i.test(lead.statusLine)) {
-                      const names = (snap.activeLeads || []).map((x) => x.name).slice(0, 4).join(', ');
-                      lead.statusLine = `TE Orch · ${snap.activeCount} leads${names ? ` (${names})` : ''}`.slice(0, 120);
+                    if (!lead.statusLine || /^TE Orch (?:·|is working)|^Waiting for (?:a|an open) local GPU/i.test(lead.statusLine)) {
+                      lead.statusLine = `${speaker()} is working…`;
                     }
                     broadcast('state');
                   },
@@ -22682,7 +22868,7 @@ function createOwnedServer(options, stateDir, owner) {
               || (Array.isArray(assistantMsg.toolEvents) && assistantMsg.toolEvents.length > 0
                 ? `Completed ${assistantMsg.toolEvents.filter((e) => e?.status === 'done').length}/${assistantMsg.toolEvents.length} tool call(s) before error.`
                 : '');
-            const errBanner = `**${isLocalCp ? 'Local Model' : 'Custom API'} (${speaker()}) failed:** ${cleanApiErr}`;
+            const errBanner = `**${teOrchVoice(lead) || `${isLocalCp ? 'Local Model' : 'Custom API'} (${speaker()})`} failed:** ${cleanApiErr}`;
             const finalApiText = res.timedOut
               ? assistantMsg.text
               : res.ok
@@ -22709,7 +22895,7 @@ function createOwnedServer(options, stateDir, owner) {
             ok: false,
             alreadyAccounted: true,
             errorCode: 'cli_launch_failed',
-            text: streamedText || `**${isLocalCp ? 'Local Model' : 'Custom agent'} (${speaker()}) failed:** ${cleanErr}`,
+            text: streamedText || `**${teOrchVoice(lead) || `${isLocalCp ? 'Local Model' : 'Custom agent'} (${speaker()})`} failed:** ${cleanErr}`,
             fallbackNote: cleanErr,
           });
         }
@@ -24398,7 +24584,7 @@ function createOwnedServer(options, stateDir, owner) {
       allowedAccountIds: leadAllowedAccountIds(),
     });
     const pickContinuationForLead = async () => {
-      if (lead.te?.kind === TE_ORCH_CHOICE_ID && lead.te?.modelPolicy === 'local') {
+      if (lead.te?.kind === TE_ORCH_CHOICE_ID && ['local', 'turbo'].includes(lead.te?.modelPolicy)) {
         return { account: null, provider: lead.provider };
       }
       const next = pickContinuation();
@@ -24726,7 +24912,7 @@ function createOwnedServer(options, stateDir, owner) {
           : continuationPrompt(activePromptText, context);
         assistantMsg.handoffInjected = Boolean(context) || from.attempted;
         assistantMsg.routeBadge = lead.te?.kind === TE_ORCH_CHOICE_ID
-          ? `${TE_ORCH_LABEL} · ${attemptProv.name}`
+          ? TE_ORCH_LABEL
           : `Subscription continuation · ${attemptProv.name}`;
         routeHandoffPrepared = true;
         previousText = assistantMsg.timeLimit || turn.stallRecoveryUsed ? assistantMsg.text : '';
@@ -24845,7 +25031,7 @@ function createOwnedServer(options, stateDir, owner) {
       let attemptFinished = false;
       const responseAcc = createResponseAccumulator();
       let streamedText = '';
-      const waitingOn = { codex: 'OpenAI', claude: 'Anthropic', antigravity: 'Google', grok: 'xAI' }[provider] || attemptProv.name;
+      const waitingOn = teOrchVoice(lead) || { codex: 'OpenAI', claude: 'Anthropic', antigravity: 'Google', grok: 'xAI' }[provider] || attemptProv.name;
       const goalTurnMeta = turn.opts?.goalTurn || null;
       const hasNonSlashTurnOverride = typeof turn.opts?.promptOverride === 'string'
         && turn.opts.promptOverride.trim().length > 0
@@ -25276,7 +25462,7 @@ function createOwnedServer(options, stateDir, owner) {
       activeDrivers.add(driver);
       if (HAND_OVER_PROGRAMS.has(provider)) runRecord.landingChannel = openHandOver(lead, runRecord, { program: provider, driver });
 
-      const agentName = resolvedModel.short || attemptProv.name;
+      const agentName = teOrchVoice(lead) || resolvedModel.short || attemptProv.name;
       let steeredInAttempt = false;
       let postSteerOutputSeen = false;
       const seenCodexItems = new Map();
@@ -25391,6 +25577,7 @@ function createOwnedServer(options, stateDir, owner) {
           streaming: true,
           provider: prevMsg.provider,
           providerLabel: prevMsg.providerLabel,
+          ...(prevMsg.voice ? { voice: prevMsg.voice } : {}),
           customProviderId: prevMsg.customProviderId ?? null,
           model: prevMsg.model,
           modelId: prevMsg.modelId,
@@ -27685,7 +27872,7 @@ function createOwnedServer(options, stateDir, owner) {
   }
 
   function pickParkedSubscription(wait, lead = null) {
-    if (lead?.te?.kind === TE_ORCH_CHOICE_ID && lead?.te?.modelPolicy === 'local') return null;
+    if (lead?.te?.kind === TE_ORCH_CHOICE_ID && ['local', 'turbo'].includes(lead?.te?.modelPolicy)) return null;
     if (wait.computerId === LOCAL_COMPUTER_ID && wait.workspace && !expandLocalPath(wait.workspace)) return null;
     const providers = availableSubscriptionVendors(wait.computerId);
     const wsAllowed = allowedTeloginsIdsForWorkspace(wait.workspaceId);
@@ -28141,18 +28328,20 @@ function createOwnedServer(options, stateDir, owner) {
       streaming: true,
       provider: lead.provider,
       providerLabel: prov.name,
+      ...(teOrchVoice(lead) ? { voice: teOrchVoice(lead) } : {}),
       customProviderId: lead.provider === 'custom' ? (lead.customProviderId || null) : null,
       model: resolvedModel.label,
       modelId: resolvedModel.id,
       modelLabel: resolvedModel.label,
       modelShort: resolvedModel.short,
-      routeBadge: lead.provider !== 'custom' ? routing.routeLabel
+      routeBadge: teOrchVoice(lead) ? teOrchVoice(lead)
+        : lead.provider !== 'custom' ? routing.routeLabel
         : prov.short === 'GPU' ? `${resolvedModel.label} · ${gpuPlace(lead.modelInstance)}` : `${prov.name} · ${prov.protocol}`,
       autoRoutedFrom: opts.autoRoutedFrom || null,
       autoRouteReason: opts.autoRouteReason || null,
       handoffInjected: Boolean(handoffContext),
       statusLine: txBypassedAtStart
-        ? `Starting ${prov.name}…`
+        ? `Starting ${teOrchVoice(lead) || prov.name}…`
         : `Evaluating t(x) activation gate (preset=${txPreset}, risk=${txRisk})…`,
       steps: [
         {
@@ -28913,6 +29102,7 @@ function createOwnedServer(options, stateDir, owner) {
       // servers call: it takes either the operator's credential or that lead's TECI capability, checked in
       // the route below once the lead it names is known.
       let operatorVia = null;
+      let operatorAdminSession = false;
       if (pathname.startsWith('/api/') && pathname !== '/api/teci/mcp-call' && pathname !== '/api/offload/claim' && pathname !== '/api/offload/release' && pathname !== '/api/health') {
         const verdict = operatorGate.check(req, pathname);
         if (!verdict.ok) {
@@ -28927,6 +29117,7 @@ function createOwnedServer(options, stateDir, owner) {
           });
         }
         operatorVia = verdict.via;
+        operatorAdminSession = verdict.via === 'session' && verdict.admin === true;
         if (verdict.via === 'legacy') res.setHeader('x-teharness-operator-auth', 'transition');
       }
       if (req.method === 'GET' && pathname === '/api/window') return sendJson(res, 200, { ok: true });
@@ -28941,6 +29132,19 @@ function createOwnedServer(options, stateDir, owner) {
         }
         tuiWindows.prepare();
         return sendJson(res, 200, operatorGate.loginLink(req));
+      }
+      if (req.method === 'GET' && pathname === '/api/operator/workspace-admin-token') {
+        // Only a program on this computer holding the operator token may fetch
+        // the in-memory workspace-admin credential; run-token workers, browser
+        // sessions, and remote callers never receive it. The hub checks the
+        // connection itself, independent of any client-side check.
+        if (!isLoopbackAddress(req.socket.remoteAddress)) {
+          return sendJson(res, 403, { ok: false, error: 'loopback_only', message: 'The workspace-admin credential is only issued to programs on this computer.' });
+        }
+        if (operatorVia !== 'token') {
+          return sendJson(res, 403, { ok: false, error: 'operator_token_required', message: 'The workspace-admin credential needs the operator token.' });
+        }
+        return sendJson(res, 200, { ok: true, token: operatorGate.workspaceAdminTokenFor() }, { raw: true });
       }
       if (req.method === 'POST' && pathname === '/api/operator/enforce') {
         if (operatorVia !== 'token' && operatorVia !== 'session') {
@@ -30376,6 +30580,12 @@ function createOwnedServer(options, stateDir, owner) {
             return sendJson(res, 200, { ok: true, action: 'reconcile', ...synced, fleet: fleetHubBridge.getQuickSummary(), state: snap });
           }
           if (action === 'set-allow-workers') {
+            // Changing workspace membership is a workspace change: same
+            // owner-only gate as the other workspace mutations.
+            if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+              return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+                message: 'Changing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
+            }
             const out = await applyComputerAllowWorkers({
               id: body.id,
               computerId: body.computerId,
@@ -30564,19 +30774,34 @@ function createOwnedServer(options, stateDir, owner) {
           });
         }
         if (action === 'remove') {
+          // Removing a computer detaches it from workspaces: a workspace
+          // change, so it needs the same owner-only gate and write-ahead audit.
+          if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+            return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+              message: 'Changing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
+          }
           const id = typeof body.id === 'string' ? body.id.trim() : '';
           const inUseBy = (state.leads || [])
             .filter((l) => (l.computerId || LOCAL_COMPUTER_ID) === id)
             .map((l) => l.name);
+          const opId = crypto.randomBytes(8).toString('hex');
+          if (!recordWorkspaceAudit('update', id, 'pending', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+              message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
+          }
+          const computersSnapshot = computersStore.snapshot();
           let result;
           try {
             result = computersStore.remove(id, { inUseBy });
           } catch (err) {
+            recordWorkspaceAudit('update', id, 'save_failed', opId);
             return sendJson(res, err.status || 409, { ok: false, error: err.code || 'computers_error', message: err.message });
           }
           if (!result.ok) {
+            recordWorkspaceAudit('update', id, 'save_failed', opId);
             return sendJson(res, result.status || 400, { ok: false, error: result.error, message: result.message });
           }
+          const prevWorkspaces = state.workspaces;
           state.workspaces = state.workspaces.map(ws => {
             const computers = ws.computers.filter(member => member.computerId !== id);
             if (computers.length === ws.computers.length) return ws;
@@ -30587,7 +30812,19 @@ function createOwnedServer(options, stateDir, owner) {
               computerId: ws.computerId === id ? computers[0]?.computerId ?? null : ws.computerId,
             };
           });
-          saveState();
+          if (!store.saveSync(state, { touchedLeadIds: [] })) {
+            state.workspaces = prevWorkspaces;
+            // Roll the durable computer-list delete back too, so the
+            // computer record is not lost while membership is restored.
+            computersStore.restore(computersSnapshot);
+            recordWorkspaceAudit('update', id, 'save_failed', opId);
+            return sendJson(res, 503, { ok: false, error: 'workspace_not_saved',
+              message: 'Could not save the workspace change. Check the state folder and try again.' });
+          }
+          if (!recordWorkspaceAudit('update', id, 'committed', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_unconfirmed',
+              message: 'The workspace change was saved and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
+          }
           teloginsStore.recomputeHealth();
           const snap = fullSnapshot();
           broadcast('state', snap);
@@ -30644,6 +30881,10 @@ function createOwnedServer(options, stateDir, owner) {
           });
         }
         if (action === 'set-allow-workers') {
+          if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+            return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+              message: 'Changing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
+          }
           const out = await applyComputerAllowWorkers({
             id: body.id,
             computerId: body.computerId,
@@ -30856,6 +31097,12 @@ function createOwnedServer(options, stateDir, owner) {
         }
 
         if (wsIsolationMatch && req.method === 'PATCH') {
+          // Changing a workspace's isolation settings is a workspace change:
+          // same owner-only gate and write-ahead audit as create/change/remove.
+          if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+            return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+              message: 'Changing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
+          }
           const body = await readJsonBody(req);
           const checked = validateWorkspaceIsolationPatch(body, wsObj, {
             stateDir,
@@ -30871,8 +31118,14 @@ function createOwnedServer(options, stateDir, owner) {
           const nextEntry = { ...wsObj, ...checked.patch };
           const nextWorkspaces = state.workspaces.map((w) => (w.id === wsId ? nextEntry : w));
           const prevWorkspaces = state.workspaces;
+          const opId = crypto.randomBytes(8).toString('hex');
+          if (!recordWorkspaceAudit('update', wsId, 'pending', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+              message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
+          }
           if (!store.saveSync({ ...state, workspaces: nextWorkspaces }, { touchedLeadIds: [] })) {
             state.workspaces = prevWorkspaces;
+            recordWorkspaceAudit('update', wsId, 'save_failed', opId);
             return sendJson(res, 503, {
               ok: false,
               error: 'workspace_not_saved',
@@ -30880,6 +31133,10 @@ function createOwnedServer(options, stateDir, owner) {
             });
           }
           state.workspaces = nextWorkspaces;
+          if (!recordWorkspaceAudit('update', wsId, 'committed', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_unconfirmed',
+              message: 'The workspace change was saved and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
+          }
           const nextIso = resolveWorkspaceIsolation(nextEntry);
           if (nextIso.encryptionMode === 'encrypted-folder' || nextIso.encryptionMode === 'microvm-luks2') {
             registerProtectedWorkspace(stateDir, wsId, { mode: nextIso.encryptionMode, label: (nextEntry.name || wsId).slice(0, 80) });
@@ -31089,19 +31346,27 @@ function createOwnedServer(options, stateDir, owner) {
           };
         };
 
-        const persistMirrorUpdate = (nextWsMirror, nextSharedMirror = undefined) => {
+        // Write-ahead audit transaction: pending record, then save, then the
+        // committed record. Returns the persisted entry, or null (with the
+        // in-memory state restored) when the audit or save fails. Handlers
+        // that perform vault side effects before persisting write the pending
+        // record themselves first and pass skipPending.
+        const persistMirrorUpdate = (nextWsMirror, nextSharedMirror = undefined, opId = null, skipPending = false) => {
           const nextEntry = { ...wsObj, mirrorRepo: nextWsMirror };
           const nextWorkspaces = state.workspaces.map((w) => (w.id === wsId ? nextEntry : w));
           const prevWorkspaces = state.workspaces;
           const prevShared = state.sharedMirrorRepo;
           const nextShared = nextSharedMirror === undefined ? state.sharedMirrorRepo : nextSharedMirror;
+          if (opId && !skipPending && !recordWorkspaceAudit('update', wsId, 'pending', opId)) return null;
           if (!store.saveSync({ ...state, workspaces: nextWorkspaces, sharedMirrorRepo: nextShared }, { touchedLeadIds: [] })) {
             state.workspaces = prevWorkspaces;
             state.sharedMirrorRepo = prevShared;
+            if (opId) recordWorkspaceAudit('update', wsId, 'save_failed', opId);
             return null;
           }
           state.workspaces = nextWorkspaces;
           state.sharedMirrorRepo = nextShared;
+          if (opId && !recordWorkspaceAudit('update', wsId, 'committed', opId)) return 'unconfirmed';
           return nextEntry;
         };
 
@@ -31129,6 +31394,12 @@ function createOwnedServer(options, stateDir, owner) {
         }
 
         if (wsMirrorMatch && req.method === 'PATCH') {
+          // Changing a workspace's mirror-repo settings is a workspace change:
+          // same owner-only gate and write-ahead audit as create/change/remove.
+          if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+            return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+              message: 'Changing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
+          }
           const body = await readJsonBody(req);
           const existing = resolveWorkspaceMirrorRepo(wsObj, state.sharedMirrorRepo || null);
           const checked = sanitizeMirrorRepoPatch(body, existing);
@@ -31145,13 +31416,23 @@ function createOwnedServer(options, stateDir, owner) {
             });
           }
 
+          // Write the pending audit record before any vault side effect, so
+          // no durable change can precede its audit record.
+          const opId = crypto.randomBytes(8).toString('hex');
+          if (!recordWorkspaceAudit('update', wsId, 'pending', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+              message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
+          }
+          const abortPending = () => { recordWorkspaceAudit('update', wsId, 'save_failed', opId); };
           let newlySavedToken = null;
           if (body?.newToken && typeof body.newToken === 'object') {
             if (vaultScope.disabled) {
+              abortPending();
               return sendJson(res, 403, { ok: false, error: 'vault_disabled', message: 'TEVault is disabled for this workspace.' });
             }
             const targetVault = effectiveVaultForScope(targetScope);
             if (targetVault.disabled) {
+              abortPending();
               return sendJson(res, 403, { ok: false, error: 'vault_disabled', message: 'TEVault is disabled for this workspace.' });
             }
             const saved = await saveVaultGithubToken({
@@ -31160,6 +31441,7 @@ function createOwnedServer(options, stateDir, owner) {
               scopes: ['mirror-repo'],
             }, targetVault);
             if (!saved.ok) {
+              abortPending();
               return sendJson(res, 400, { ok: false, error: saved.code || 'vault_save_failed', message: saved.message || 'Could not save GitHub API key in TEVault.' });
             }
             newlySavedToken = saved.token;
@@ -31184,10 +31466,12 @@ function createOwnedServer(options, stateDir, owner) {
           let verification = null;
           if (shouldVerify) {
             if (!merged.repository) {
+              abortPending();
               return sendJson(res, 400, { ok: false, error: 'MIRROR_REPO_REQUIRED', message: 'Enter a private GitHub repository (owner/repo) before enabling Mirror Repo.' });
             }
             const secret = await resolveTokenForConfig(merged, targetScope);
             if (!secret.ok) {
+              abortPending();
               return sendJson(res, 400, { ok: false, error: secret.code, message: secret.message });
             }
             const checkedSecret = await verifyOrAutoScopeMirrorSecret({
@@ -31198,6 +31482,7 @@ function createOwnedServer(options, stateDir, owner) {
             });
             verification = checkedSecret.verification;
             if (!verification.ok) {
+              abortPending();
               return sendJson(res, 403, {
                 ok: false,
                 error: verification.code || 'MIRROR_VERIFY_FAILED',
@@ -31244,12 +31529,17 @@ function createOwnedServer(options, stateDir, owner) {
           let nextEntry;
           if (targetScope === 'shared') {
             const wsPointer = { ...(wsObj.mirrorRepo || {}), scope: 'shared', updatedAt: nowIso() };
-            nextEntry = persistMirrorUpdate(wsPointer, merged);
+            nextEntry = persistMirrorUpdate(wsPointer, merged, opId, true);
           } else {
-            nextEntry = persistMirrorUpdate(merged);
+            nextEntry = persistMirrorUpdate(merged, undefined, opId, true);
           }
           if (!nextEntry) {
+            // persistMirrorUpdate already recorded the single save_failed audit.
             return sendJson(res, 503, { ok: false, error: 'mirror_not_saved', message: 'Could not save mirror repo settings.' });
+          }
+          if (nextEntry === 'unconfirmed') {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_unconfirmed',
+              message: 'The workspace change was saved and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
           }
 
           const resolved = resolveWorkspaceMirrorRepo(nextEntry, state.sharedMirrorRepo || null);
@@ -31277,6 +31567,12 @@ function createOwnedServer(options, stateDir, owner) {
         }
 
         if (wsMirrorVerifyMatch && req.method === 'POST') {
+          // Verifying can persist a fresh verification receipt: a workspace
+          // change, so it needs the same owner-only gate and audit.
+          if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+            return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+              message: 'Changing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
+          }
           const body = await readJsonBody(req);
           const resolved = resolveWorkspaceMirrorRepo(wsObj, state.sharedMirrorRepo || null);
           const repoToCheck = typeof body?.repository === 'string' && body.repository.trim()
@@ -31292,6 +31588,14 @@ function createOwnedServer(options, stateDir, owner) {
           if (!secret.ok) {
             return sendJson(res, 400, { ok: false, error: secret.code, message: secret.message });
           }
+          // Pending audit before verification side effects (deploy-key
+          // provisioning writes vault entries).
+          const opId = crypto.randomBytes(8).toString('hex');
+          if (!recordWorkspaceAudit('update', wsId, 'pending', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+              message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
+          }
+          const abortPending = () => { recordWorkspaceAudit('update', wsId, 'save_failed', opId); };
           const checkedSecret = await verifyOrAutoScopeMirrorSecret({
             secret,
             repository: repoToCheck,
@@ -31300,6 +31604,7 @@ function createOwnedServer(options, stateDir, owner) {
           });
           const verification = checkedSecret.verification;
           if (!verification.ok) {
+            abortPending();
             return sendJson(res, 403, {
               ok: false,
               error: verification.code || 'MIRROR_VERIFY_FAILED',
@@ -31342,12 +31647,15 @@ function createOwnedServer(options, stateDir, owner) {
               updatedAt: nowIso(),
             };
             delete updatedCfg.scopeLocked;
-            if (resolved.scope === 'shared') {
-              persistMirrorUpdate({ ...(wsObj.mirrorRepo || {}), scope: 'shared', updatedAt: nowIso() }, updatedCfg);
-            } else {
-              persistMirrorUpdate(updatedCfg);
+            const persisted = resolved.scope === 'shared'
+              ? persistMirrorUpdate({ ...(wsObj.mirrorRepo || {}), scope: 'shared', updatedAt: nowIso() }, updatedCfg, opId, true)
+              : persistMirrorUpdate(updatedCfg, undefined, opId, true);
+            if (!persisted || persisted === 'unconfirmed') {
+              return sendJson(res, 503, { ok: false, error: 'mirror_not_saved', message: 'Could not save the verification receipt.' });
             }
             broadcast('state', fullSnapshot());
+          } else {
+            abortPending();
           }
           return sendJson(res, 200, {
             ok: true,
@@ -31368,6 +31676,12 @@ function createOwnedServer(options, stateDir, owner) {
         }
 
         if (wsMirrorSyncMatch && req.method === 'POST') {
+          // Syncing persists lastSync/verification state: a workspace change,
+          // so it needs the same owner-only gate and audit.
+          if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+            return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+              message: 'Changing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
+          }
           const body = await readJsonBody(req);
           const resolved = resolveWorkspaceMirrorRepo(wsObj, state.sharedMirrorRepo || null);
           if (!resolved.repository) {
@@ -31376,6 +31690,12 @@ function createOwnedServer(options, stateDir, owner) {
           const secret = await resolveTokenForConfig(resolved, resolved.scope);
           if (!secret.ok) {
             return sendJson(res, 400, { ok: false, error: secret.code, message: secret.message });
+          }
+          // Pending audit before the checkout/remote sync side effects.
+          const opId = crypto.randomBytes(8).toString('hex');
+          if (!recordWorkspaceAudit('update', wsId, 'pending', opId)) {
+            return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+              message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
           }
           const localFolder = (wsObj.folders || []).find((f) => f && (f.computerId === LOCAL_COMPUTER_ID || !f.computerId))?.path
             || wsObj.path
@@ -31428,10 +31748,11 @@ function createOwnedServer(options, stateDir, owner) {
             updatedAt: nowIso(),
           };
           delete updatedCfg.scopeLocked;
-          if (resolved.scope === 'shared') {
-            persistMirrorUpdate({ ...(wsObj.mirrorRepo || {}), scope: 'shared', updatedAt: nowIso() }, updatedCfg);
-          } else {
-            persistMirrorUpdate(updatedCfg);
+          const persisted = resolved.scope === 'shared'
+            ? persistMirrorUpdate({ ...(wsObj.mirrorRepo || {}), scope: 'shared', updatedAt: nowIso() }, updatedCfg, opId, true)
+            : persistMirrorUpdate(updatedCfg, undefined, opId, true);
+          if (!persisted || persisted === 'unconfirmed') {
+            return sendJson(res, 503, { ok: false, error: 'mirror_not_saved', message: 'Could not save the sync result.' });
           }
           broadcast('state', fullSnapshot());
           if (!result.ok) {
@@ -31496,7 +31817,17 @@ function createOwnedServer(options, stateDir, owner) {
         }
 
         if (sub === 'start' && req.method === 'POST') {
+          // Starting a MicroVM can promote a workspace to the microvm-luks2
+          // tier: a workspace change, so it needs the same owner-only gate
+          // and write-ahead audit as create/change/remove.
+          if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+            return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+              message: 'Changing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
+          }
           const body = await readJsonBody(req);
+          const prevMicroVmMode = state.microVmMode;
+          const prevWsObj = { ...wsObj };
+          let opId = null;
           try {
             if (!state.microVmMode && body.enableMicroVmMode !== true && wsObj.isolationMode !== 'microvm-luks2') {
               return sendJson(res, 409, {
@@ -31504,6 +31835,12 @@ function createOwnedServer(options, stateDir, owner) {
                 error: 'microvm_mode_disabled',
                 message: 'MicroVM Mode is off in Settings. Enable microVmMode first or pass enableMicroVmMode: true.',
               });
+            }
+            // Pending audit before any state change, for every start.
+            opId = crypto.randomBytes(8).toString('hex');
+            if (!recordWorkspaceAudit('update', wsId, 'pending', opId)) {
+              return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+                message: 'The workspace change was not saved because its audit record could not be written. Check the state folder and retry.' });
             }
             if (body.enableMicroVmMode === true && !state.microVmMode) {
               state.microVmMode = true;
@@ -31521,18 +31858,56 @@ function createOwnedServer(options, stateDir, owner) {
               } else if (wsObj.isolatedVault === undefined) {
                 wsObj.isolatedVault = true;
               }
-              registerProtectedWorkspace(stateDir, wsId, { mode: 'microvm-luks2', label: wsObj.name || wsId });
-              saveState();
+              if (!store.saveSync(state, { touchedLeadIds: [] })) {
+                Object.assign(wsObj, prevWsObj);
+                state.microVmMode = prevMicroVmMode;
+                recordWorkspaceAudit('update', wsId, 'save_failed', opId);
+                return sendJson(res, 503, { ok: false, error: 'workspace_not_saved',
+                  message: 'Could not save the workspace isolation change. Check the state folder and try again.' });
+              }
             }
-            const vm = await microVmRuntime.startWorkspaceVm(wsId, {
-              diskSizeMiB: Number(body.diskSizeMiB) || 512,
-              memMiB: Number(body.memMiB) || 384,
-              vcpus: Number(body.vcpus) || 2,
-              label: wsObj.name || wsId,
-            });
+            let vm;
+            try {
+              vm = await microVmRuntime.startWorkspaceVm(wsId, {
+                diskSizeMiB: Number(body.diskSizeMiB) || 512,
+                memMiB: Number(body.memMiB) || 384,
+                vcpus: Number(body.vcpus) || 2,
+                label: wsObj.name || wsId,
+                // Registry write is deferred until after the committed audit below.
+                deferRegistry: true,
+              });
+            } catch (err) {
+              // The VM did not start: roll the promotion back so no state
+              // change stands without a completed operation.
+              Object.assign(wsObj, prevWsObj);
+              state.microVmMode = prevMicroVmMode;
+              store.saveSync(state, { touchedLeadIds: [] });
+              // The outer catch records the single save_failed audit for this op.
+              throw err;
+            }
+            if (!recordWorkspaceAudit('update', wsId, 'committed', opId)) {
+              return sendJson(res, 503, { ok: false, error: 'workspace_audit_unconfirmed',
+                message: 'The workspace change was saved and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
+            }
+            // Registry write only after the committed audit is durable.
+            // Always register on a successful start (including already-enrolled
+            // cold starts, whose registry write was deferred above).
+            if (wsObj.isolationMode === 'microvm-luks2') {
+              // Only pass diskSizeMiB when the request asked for one: a repeated
+              // start that reuses the existing VM/disk must not reset the
+              // recorded size (registerProtectedWorkspace preserves the prior
+              // value when diskSizeMiB is omitted).
+              try { registerProtectedWorkspace(stateDir, wsId, { mode: 'microvm-luks2', ...(Number(body.diskSizeMiB) ? { diskSizeMiB: Number(body.diskSizeMiB) } : {}), hypervisor: 'qemu-kvm', label: wsObj.name || wsId }); }
+              catch (err) { console.error('protected workspace registration failed:', err?.message || err); }
+            }
             broadcast('state', fullSnapshot());
             return sendJson(res, 200, { ok: true, workspaceId: wsId, isolationMode: wsObj.isolationMode, vm });
           } catch (err) {
+            if (opId) {
+              Object.assign(wsObj, prevWsObj);
+              state.microVmMode = prevMicroVmMode;
+              recordWorkspaceAudit('update', wsId, 'save_failed', opId);
+            }
             return sendJson(res, err.status || 500, { ok: false, error: err.code || 'microvm_start_failed', message: err.message });
           }
         }
@@ -31632,6 +32007,15 @@ function createOwnedServer(options, stateDir, owner) {
 
       const wsMatch = pathname.match(/^\/api\/workspaces\/([a-zA-Z0-9_-]+)$/);
       if ((req.method === 'POST' && pathname === '/api/workspaces') || (wsMatch && req.method === 'PATCH')) {
+        // Workspace creation, change, and removal are owner-only. A browser session
+        // qualifies only when it was minted with the workspace-admin credential
+        // (operatorAdminSession), so admin authority never derives from the operator
+        // token alone. Token callers must present the capability directly, which
+        // agents are never given.
+        if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+          return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+            message: 'Creating, changing, or removing a workspace needs the operator token plus the workspace-admin capability, which owner programs fetch from the hub.' });
+        }
         const body = await readJsonBody(req);
         const id = wsMatch?.[1] ?? body.id ?? newWorkspaceId();
         // Re-read the current membership after earlier edits to this workspace finish.
@@ -36717,6 +37101,13 @@ function createOwnedServer(options, stateDir, owner) {
         let createdWorkspace = null;
 
         if (!wsId && typeof body?.createWorkspaceName === 'string' && body.createWorkspaceName.trim()) {
+          // Minting a new workspace through a compute server is owner-only, same gate as
+          // POST /api/workspaces (admin sessions only). Attaching an existing
+          // workspace stays open.
+          if (!operatorAdminSession && (operatorVia !== 'token' || !operatorGate.isWorkspaceAdmin(req))) {
+            return sendJson(res, 403, { ok: false, error: 'workspace_admin_required',
+              message: 'Creating a workspace needs the operator token plus the workspace-admin capability. Agents must not create workspaces.' });
+          }
           const wsName = body.createWorkspaceName.trim().slice(0, 80);
           const existingByName = (state.workspaces || []).find((w) => String(w.name || '').trim().toLowerCase() === wsName.toLowerCase());
           if (existingByName) {
@@ -36739,8 +37130,23 @@ function createOwnedServer(options, stateDir, owner) {
               createdAt: nowIso(),
               updatedAt: nowIso(),
             };
+            // Write-ahead audit: record the intent before persisting, so no persisted
+            // workspace can exist without an audit record.
+            const opId = crypto.randomBytes(8).toString('hex');
+            if (!recordWorkspaceAudit('create', newId, 'pending', opId)) {
+              return sendJson(res, 503, { ok: false, error: 'workspace_audit_failed',
+                message: 'The workspace was not created because its audit record could not be written. Check the state folder and retry.' });
+            }
             state.workspaces.push(nextWs);
-            saveState();
+            if (!store.saveSync(state)) {
+              state.workspaces.pop();
+              recordWorkspaceAudit('create', newId, 'save_failed', opId);
+              return sendJson(res, 503, { ok: false, error: 'workspace_not_saved', message: 'Could not save the workspace. Check the state folder and try again.' });
+            }
+            if (!recordWorkspaceAudit('create', newId, 'committed', opId)) {
+              return sendJson(res, 503, { ok: false, error: 'workspace_audit_unconfirmed',
+                message: 'The workspace was created and its pending audit record exists, but the confirmation record could not be written. Check the state folder.' });
+            }
             broadcast('state', fullSnapshot());
             wsId = newId;
             createdWorkspace = nextWs;

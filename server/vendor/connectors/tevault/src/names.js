@@ -36,6 +36,22 @@ const isLoopbackHost = h => h === 'localhost' || h.endsWith('.localhost') || h =
 // Subdomains that commonly serve registrable-domain SSO/login portals.
 export const AUTH_PORTAL_SUBDOMAIN_RE = /^(?:accounts?|login|auth|id|sso|signin|portal|dashboard|console|app|myaccount)\./i;
 
+// Canonical identity-provider hosts per registrable domain. Used to bootstrap
+// a sibling site (e.g. drive.google.com) from a stored IdP login
+// (accounts.google.com) without the caller naming the IdP.
+export const CANONICAL_IDP_BY_REG = Object.freeze({
+  'google.com': ['accounts.google.com'],
+  'live.com': ['login.live.com'],
+  'microsoft.com': ['login.microsoft.com', 'account.microsoft.com'],
+  'microsoftonline.com': ['login.microsoftonline.com'],
+  'apple.com': ['appleid.apple.com'],
+  'uspto.gov': ['auth.uspto.gov', 'my.uspto.gov'],
+  'yahoo.com': ['login.yahoo.com'],
+  'zoho.com': ['accounts.zoho.com'],
+  'atlassian.com': ['id.atlassian.com'],
+  'okta.com': ['login.okta.com'],
+});
+
 // Host name of a site, lower case, no scheme/port/path. Throws a fixed sentence.
 export function normalizeSite(site) {
   let s = String(site ?? '').trim().toLowerCase();
@@ -153,7 +169,12 @@ export function resolveStoredSiteAlias(requestedHost, storedSites, checkScope) {
     if (allowedSameReg.length === 1) {
       const only = allowedSameReg[0];
       const requestedIsRoot = requestedHost === reg || requestedHost === `www.${reg}`;
-      if (requestedIsRoot || AUTH_PORTAL_SUBDOMAIN_RE.test(only)) {
+      // Sibling subdomain (e.g. drive.google.com -> mail.google.com): a single
+      // stored site in the same registrable domain is unambiguous, so alias to
+      // it and let the sign-in chain bootstrap via the canonical IdP. This is
+      // the fix for the preflight NO_RECORD that fired before any browser
+      // opened when the only stored site was a non-portal sibling.
+      if (requestedIsRoot || AUTH_PORTAL_SUBDOMAIN_RE.test(only) || requestedHost.endsWith(`.${reg}`)) {
         return {
           ok: true,
           site: only,
@@ -165,18 +186,6 @@ export function resolveStoredSiteAlias(requestedHost, storedSites, checkScope) {
     }
     if (allowedSameReg.length > 1) {
       const requestedIsRoot = requestedHost === reg || requestedHost === `www.${reg}`;
-      const CANONICAL_IDP_BY_REG = {
-        'google.com': ['accounts.google.com'],
-        'live.com': ['login.live.com'],
-        'microsoft.com': ['login.microsoft.com', 'account.microsoft.com'],
-        'microsoftonline.com': ['login.microsoftonline.com'],
-        'apple.com': ['appleid.apple.com'],
-        'uspto.gov': ['auth.uspto.gov', 'my.uspto.gov'],
-        'yahoo.com': ['login.yahoo.com'],
-        'zoho.com': ['accounts.zoho.com'],
-        'atlassian.com': ['id.atlassian.com'],
-        'okta.com': ['login.okta.com'],
-      };
       const canonicalHit = (CANONICAL_IDP_BY_REG[reg] || []).find(c => allowedSameReg.includes(c));
       if (canonicalHit && (requestedIsRoot || AUTH_PORTAL_SUBDOMAIN_RE.test(canonicalHit))) {
         return {

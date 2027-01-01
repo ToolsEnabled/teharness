@@ -14,6 +14,7 @@ import {
 import { buildDriverLaunchSpec } from '../server/lib/engine-drivers.mjs';
 import { createFleetHubBridge } from '../server/lib/fleet-hub-bridge.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
+import { workspaceAdminHeaders } from './helpers/hub.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI_PATH = path.join(ROOT_DIR, 'bin', 'teharness.mjs');
@@ -208,7 +209,7 @@ test('Server persists knowledgeMode, defaults new workspaces to isolated, and gu
 
     const createIso = await fetch(`${url}/api/workspaces`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...workspaceAdminHeaders(tmp) },
       body: JSON.stringify({ id: 'ws-iso-new', name: 'Iso New', computers: [{ computerId: 'local', allowWorkers: true }] }),
     }).then((r) => r.json());
     assert.equal(createIso.ok, true);
@@ -216,7 +217,7 @@ test('Server persists knowledgeMode, defaults new workspaces to isolated, and gu
 
     const createHost = await fetch(`${url}/api/workspaces`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...workspaceAdminHeaders(tmp) },
       body: JSON.stringify({ id: 'ws-host-exp', name: 'Host Exp', knowledgeMode: 'host', computers: [{ computerId: 'local', allowWorkers: true }] }),
     }).then((r) => r.json());
     assert.equal(createHost.ok, true);

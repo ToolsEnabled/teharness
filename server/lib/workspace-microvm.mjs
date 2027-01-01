@@ -236,6 +236,15 @@ export function readIsolationRegistry(stateDir) {
   return parsed;
 }
 
+/** Deep-copy the isolation registry so a failed workspace transaction can restore it exactly. */
+export function snapshotIsolationRegistry(stateDir) {
+  try { return JSON.parse(JSON.stringify(readIsolationRegistry(stateDir))); } catch { return null; }
+}
+
+export function restoreIsolationRegistry(stateDir, snapshot) {
+  if (snapshot && typeof snapshot === 'object') writePrivateAtomic(registryPath(stateDir), snapshot);
+}
+
 export function workspaceMicroVmDir(stateDir, workspaceId) {
   if (!SAFE_ID.test(String(workspaceId || ''))) {
     throw Object.assign(new Error('invalid_workspace_id'), { code: 'invalid_workspace_id', status: 400 });
@@ -356,7 +365,7 @@ export function assertWorkspaceIsolationMode(stateDir, workspaceId, requestedMod
   };
 }
 
-export function registerProtectedWorkspace(stateDir, workspaceId, { mode = 'encrypted-folder', diskSizeMiB = 512, hypervisor = 'auto', label = '' } = {}) {
+export function registerProtectedWorkspace(stateDir, workspaceId, { mode = 'encrypted-folder', diskSizeMiB = null, hypervisor = 'auto', label = '' } = {}) {
   const binding = assertWorkspaceIsolationMode(stateDir, workspaceId, mode);
   if (binding.mode === 'standard') return null;
   const dir = workspaceMicroVmDir(stateDir, workspaceId);
@@ -402,7 +411,7 @@ export function assertSnapshotAllowed(stateDir, workspaceId) {
   return true;
 }
 
-export function registerEncryptedWorkspace(stateDir, workspaceId, { diskSizeMiB = 512, hypervisor = 'auto', label = '' } = {}) {
+export function registerEncryptedWorkspace(stateDir, workspaceId, { diskSizeMiB = null, hypervisor = 'auto', label = '' } = {}) {
   return registerProtectedWorkspace(stateDir, workspaceId, {
     mode: 'microvm-luks2',
     diskSizeMiB,
@@ -422,6 +431,7 @@ export function createLuks2WorkspaceDisk({
   pbkdfMemoryKiB = 65536,
   pbkdfIterations = 4,
   pbkdfParallel = 1,
+  deferRegistry = false,
 } = {}) {
   if (!Buffer.isBuffer(keyMaterial) || keyMaterial.length < 32) {
     throw Object.assign(new Error('LUKS2 workspace key must be a Buffer of at least 32 random bytes.'), { code: 'INVALID_KEY_MATERIAL', status: 400 });
@@ -430,8 +440,12 @@ export function createLuks2WorkspaceDisk({
   if (!host.binaries.cryptsetup) {
     throw Object.assign(new Error('cryptsetup binary not found on this host.'), { code: 'CRYPTSETUP_UNAVAILABLE', status: 503 });
   }
-  const record = registerEncryptedWorkspace(stateDir, workspaceId, { diskSizeMiB: sizeMiB });
-  const diskPath = record.diskPath;
+  // When deferRegistry is set, the caller owns the registry write and must
+  // make it only after its committed audit is durable; do not register here.
+  const diskPath = deferRegistry
+    ? path.join(workspaceMicroVmDir(stateDir, workspaceId), 'overlay.luks.img')
+    : registerEncryptedWorkspace(stateDir, workspaceId, { diskSizeMiB: sizeMiB }).diskPath;
+  if (deferRegistry) fs.mkdirSync(path.dirname(diskPath), { recursive: true, mode: 0o700 });
   if (fs.existsSync(diskPath)) {
     throw Object.assign(new Error(`Workspace disk already exists: ${diskPath}`), { code: 'WORKSPACE_DISK_EXISTS', status: 409 });
   }

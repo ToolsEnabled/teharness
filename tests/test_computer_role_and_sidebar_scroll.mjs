@@ -7,6 +7,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 import { createHarnessServer } from '../server/teharness-server.mjs';
+import { readOperatorToken, ensureWorkspaceAdminToken, WORKSPACE_ADMIN_TOKEN_HEADER } from '../server/lib/operator-auth.mjs';
 import { derivedPairComputerId } from '../server/lib/fleet-hub-bridge.mjs';
 import { loadTui } from './ui-vm.mjs';
 
@@ -106,6 +107,7 @@ test('API: set-allow-workers toggles Connect, Fleet, Local, and SSH computers an
     execMode: 'preview',
     enableFleetHub: false,
     tesiProfile: null,
+    operatorAuth: 'required',
     connectConfig: {
       brokerUrl: `http://127.0.0.1:${brokerPort}/`,
       tokenFile,
@@ -119,7 +121,12 @@ test('API: set-allow-workers toggles Connect, Fleet, Local, and SSH computers an
   const postJson = async (pathname, body, extraHeaders = {}) => {
     const res = await fetch(`${url}${pathname}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin, ...extraHeaders },
+      headers: {
+        'content-type': 'application/json', origin,
+        authorization: `Bearer ${readOperatorToken(fs.realpathSync(stateDir))}`,
+        [WORKSPACE_ADMIN_TOKEN_HEADER]: ensureWorkspaceAdminToken(fs.realpathSync(stateDir)),
+        ...extraHeaders,
+      },
       body: JSON.stringify(body),
     });
     return { status: res.status, json: await res.json() };
@@ -171,7 +178,7 @@ test('API: set-allow-workers toggles Connect, Fleet, Local, and SSH computers an
   assert.equal(winRegOff.dispatch, undefined);
 
   // Verify /api/connected-computers keeps strict 5-key schema and reflects workAllowed: false
-  const connOff = await (await fetch(`${url}/api/connected-computers`, { headers: { origin } })).json();
+  const connOff = await (await fetch(`${url}/api/connected-computers`, { headers: { origin, authorization: `Bearer ${readOperatorToken(fs.realpathSync(stateDir))}` } })).json();
   const winConnOff = connOff.devices.find((d) => d.id === winPair);
   assert.deepEqual(Object.keys(winConnOff).sort(), ['id', 'name', 'status', 'transport', 'workAllowed']);
   assert.equal(winConnOff.workAllowed, false);
@@ -223,7 +230,7 @@ test('API: set-allow-workers toggles Connect, Fleet, Local, and SSH computers an
   const localOff = await postJson('/api/computers', { action: 'set-allow-workers', id: 'local', allowWorkers: false });
   assert.equal(localOff.status, 200);
   assert.equal(localOff.json.computers.find((c) => c.id === 'local').allowWorkers, false);
-  const fleetAfterLocalOff = await (await fetch(`${url}/api/fleet`, { headers: { origin } })).json();
+  const fleetAfterLocalOff = await (await fetch(`${url}/api/fleet`, { headers: { origin, authorization: `Bearer ${readOperatorToken(fs.realpathSync(stateDir))}` } })).json();
   assert.equal(fleetAfterLocalOff.fleet.computers.find((c) => c.transport === 'local').allowWorkers, false);
 
   const localOn = await postJson('/api/computers', { action: 'set-allow-workers', id: 'local', allowWorkers: true });
@@ -269,6 +276,7 @@ test('API: set-allow-workers falls back cleanly to local worker-prefs when broke
     execMode: 'preview',
     enableFleetHub: false,
     tesiProfile: null,
+    operatorAuth: 'required',
     connectConfig: { brokerUrl: `http://127.0.0.1:${brokerPort}/`, tokenFile, localName: 'hub' },
   });
   const { url } = await harness.listen();
@@ -277,14 +285,18 @@ test('API: set-allow-workers falls back cleanly to local worker-prefs when broke
 
   const offRes = await (await fetch(`${url}/api/computers`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', origin },
+    headers: {
+      'content-type': 'application/json', origin,
+      authorization: `Bearer ${readOperatorToken(fs.realpathSync(stateDir))}`,
+      [WORKSPACE_ADMIN_TOKEN_HEADER]: ensureWorkspaceAdminToken(fs.realpathSync(stateDir)),
+    },
     body: JSON.stringify({ action: 'set-allow-workers', id: peerPair, allowWorkers: false }),
   })).json();
   assert.equal(offRes.ok, true);
   assert.equal(offRes.brokerUpdated, false);
   assert.equal(offRes.effectiveAllowWorkers, false);
 
-  const conn = await (await fetch(`${url}/api/connected-computers`, { headers: { origin } })).json();
+  const conn = await (await fetch(`${url}/api/connected-computers`, { headers: { origin, authorization: `Bearer ${readOperatorToken(fs.realpathSync(stateDir))}` } })).json();
   assert.equal(conn.devices.find((d) => d.id === peerPair).workAllowed, false);
 });
 

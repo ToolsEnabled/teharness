@@ -38,6 +38,7 @@ import {
 } from '../server/lib/portal-fence.mjs';
 import { buildDriverLaunchSpec } from '../server/lib/engine-drivers.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
+import { workspaceAdminHeaders } from './helpers/hub.mjs';
 
 test('probeMicroVmHost reports accurate hardware, KVM, AES, guest image, and confidential-RAM capabilities', () => {
   const host = probeMicroVmHost();
@@ -429,6 +430,7 @@ test('Server persists Settings microVmMode, 3-tier upgrades, downgrade refusal, 
   });
   try {
     const { url } = await server.listen();
+    const admin = workspaceAdminHeaders(tmp);
 
     // Settings microVmMode defaults to false (lightweight encrypted folders + OS fence).
     const s0 = await fetch(`${url}/api/settings`).then((r) => r.json());
@@ -453,7 +455,7 @@ test('Server persists Settings microVmMode, 3-tier upgrades, downgrade refusal, 
     // (2026-12-05) An explicit operator choice of host Knowledge is kept; only a fenced folder forces isolation.
     const encWs = await fetch(`${url}/api/workspaces`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...admin },
       body: JSON.stringify({
         id: 'ws-enc',
         name: 'Encrypted Business',
@@ -466,7 +468,7 @@ test('Server persists Settings microVmMode, 3-tier upgrades, downgrade refusal, 
     assert.equal(encWs.workspace.knowledgeMode, 'isolated');
     const encHost = await fetch(`${url}/api/workspaces/ws-enc`, {
       method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...admin },
       body: JSON.stringify({ knowledgeMode: 'host' }),
     }).then((r) => r.json());
     assert.equal(encHost.ok, true);
@@ -474,7 +476,7 @@ test('Server persists Settings microVmMode, 3-tier upgrades, downgrade refusal, 
     assert.equal(encHost.workspace.isolationMode, 'encrypted-folder', 'isolation tier unchanged');
     const encBack = await fetch(`${url}/api/workspaces/ws-enc`, {
       method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...admin },
       body: JSON.stringify({ knowledgeMode: 'isolated' }),
     }).then((r) => r.json());
     assert.equal(encBack.workspace.knowledgeMode, 'isolated');
@@ -506,7 +508,7 @@ test('Server persists Settings microVmMode, 3-tier upgrades, downgrade refusal, 
     // Downgrade encrypted-folder -> standard must return 409 ISOLATION_DOWNGRADE_REFUSED.
     const downStd = await fetch(`${url}/api/workspaces`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...admin },
       body: JSON.stringify({
         id: 'ws-enc',
         name: 'Encrypted Business',
@@ -520,7 +522,7 @@ test('Server persists Settings microVmMode, 3-tier upgrades, downgrade refusal, 
     // Upward upgrade encrypted-folder -> microvm-luks2 is cleanly permitted!
     const upMvm = await fetch(`${url}/api/workspaces`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...admin },
       body: JSON.stringify({
         id: 'ws-enc',
         name: 'Encrypted Business',
@@ -535,7 +537,7 @@ test('Server persists Settings microVmMode, 3-tier upgrades, downgrade refusal, 
     // Downgrade microvm-luks2 -> encrypted-folder must return 409 ISOLATION_DOWNGRADE_REFUSED.
     const downEnc = await fetch(`${url}/api/workspaces`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...admin },
       body: JSON.stringify({
         id: 'ws-enc',
         name: 'Encrypted Business',
@@ -550,7 +552,7 @@ test('Server persists Settings microVmMode, 3-tier upgrades, downgrade refusal, 
     if (hostInfo.host.readyForMicroVmLuks2) {
       const started = await fetch(`${url}/api/workspaces/ws-enc/runtime/start`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...admin },
         body: JSON.stringify({ diskSizeMiB: 32, memMiB: 320, vcpus: 1 }),
       }).then((r) => r.json());
       assert.equal(started.ok, true, JSON.stringify(started));
@@ -614,4 +616,36 @@ test('Packaged MicroVM builder assets and teharness microvm status CLI work for 
   } finally {
     fs.rmSync(tmpState, { recursive: true, force: true });
   }
+});
+
+test('Runtime start without diskSizeMiB preserves the registry disk size (auto-start path)', async (t) => {
+  // Regression: autoStartEnrolledMicroVms calls startWorkspaceVm with no
+  // diskSizeMiB. The runtime used to default to 512 and register it,
+  // overwriting the size recorded at first start. A sizeless start must
+  // keep the previously recorded registry size.
+  const host = probeMicroVmHost();
+  if (!host.readyForMicroVmLuks2) {
+    t.skip(`MicroVM KVM+image prerequisites not ready on this host (kvm=${host.kvmAccessible}, image=${host.guestImageReady})`);
+    return;
+  }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-kvm-autostart-'));
+  const runtime = createWorkspaceMicroVmRuntime({ stateDir: tmp });
+  t.after(async () => {
+    await runtime.stopAllWorkspaceVms().catch(() => {});
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const registrySize = () => JSON.parse(
+    fs.readFileSync(path.join(tmp, 'microvms', 'registry.json'), 'utf8')
+  ).workspaces['ws-autostart'].diskSizeMiB;
+
+  const first = await runtime.startWorkspaceVm('ws-autostart', { diskSizeMiB: 64, memMiB: 320, vcpus: 1, pbkdfMemoryKiB: 16384 });
+  assert.equal(first.running, true);
+  assert.equal(registrySize(), 64);
+
+  await runtime.stopWorkspaceVm('ws-autostart');
+
+  // Cold auto-start shape: no diskSizeMiB, no deferRegistry.
+  const again = await runtime.startWorkspaceVm('ws-autostart', { label: 'ws-autostart' });
+  assert.equal(again.running, true);
+  assert.equal(registrySize(), 64, 'sizeless runtime start must preserve the registry size');
 });

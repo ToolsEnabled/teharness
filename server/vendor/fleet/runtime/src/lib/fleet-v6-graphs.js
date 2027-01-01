@@ -143,7 +143,7 @@ function validateGraph(input) {
       || guard.outputIds.some(id => !byId.get(guard.nodeId).guards.outputIds.includes(id))
       || guard.checkIds.some(id => !byId.get(guard.nodeId).guards.checkIds.includes(id))))
     fail('FLEET_V6_GRAPH_FINAL_GUARD_INVALID', 'finalGuards must explicitly bind output and Fleet check IDs to declared nodes.');
-  const modelPolicy = typeof input.modelPolicy === 'string' && ['frontier', 'local', 'mixed'].includes(input.modelPolicy.trim().toLowerCase())
+  const modelPolicy = typeof input.modelPolicy === 'string' && ['frontier', 'local', 'mixed', 'turbo'].includes(input.modelPolicy.trim().toLowerCase())
     ? input.modelPolicy.trim().toLowerCase() : undefined;
   const taint = input.taint ? normalizeTaint(input.taint) : undefined;
   return { idempotencyKey: input.idempotencyKey, maxConcurrent: input.maxConcurrent,
@@ -570,8 +570,8 @@ function createFleetV6Graphs({ store, nativeContracts, identity = {}, workspaceR
         contract.taint = mergedTaint;
         record.taint = mergeTaintMetadata(record.taint, mergedTaint);
       }
-      if (isLocalOnlyGraph || String(contract.modelPolicy || '').trim().toLowerCase() === 'local') {
-        contract.modelPolicy = 'local';
+      if (isLocalOnlyGraph || ['local', 'turbo'].includes(String(contract.modelPolicy || '').trim().toLowerCase())) {
+        if (String(contract.modelPolicy || '').trim().toLowerCase() !== 'turbo') contract.modelPolicy = 'local';
         contract.provider = 'local';
       }
     };

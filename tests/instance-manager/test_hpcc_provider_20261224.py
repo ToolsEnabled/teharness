@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 ROOT = (Path(__file__).resolve().parents[2] / "instance-manager")
 sys.path.insert(0, str(ROOT / "cli"))
@@ -174,6 +175,35 @@ class TestHpccProviderCompliance(unittest.TestCase):
             self.assertIn("127.0.0.1:24100:127.0.0.1:8080", tun)
             self.assertNotIn("-R", tun)
 
+        serve_cfg = {
+            "account": "research",
+            "gpu_partition": "gpu_part",
+            "gres": "gpu:ada6000:1",
+            "cpus_per_gpu": 16,
+            "mem_gb": 140,
+            "remote_state_dir": "/scratch/alice/work/state",
+        }
+        slab_script = hpcc.build_sbatch_script(
+            serve_cfg, rental_id="tegpu-slab", job_name="tegpu-slab", model_key="muse",
+            mcfg={"engine": "teserve", "bin": "/scratch/alice/bin/serve", "model_id": "muse",
+                  "slab": "/scratch/alice/models/muse.tgl", "tokenizer": "/scratch/alice/models/tokenizer.json"},
+            nice=15000, hours=1, slots=4, ctx=1024,
+        )
+        self.assertIn("--slab", slab_script)
+        self.assertIn("--host 127.0.0.1", slab_script)
+        self.assertNotIn("0.0.0.0", slab_script)
+        ckpt_script = hpcc.build_sbatch_script(
+            serve_cfg, rental_id="tegpu-ckpt", job_name="tegpu-ckpt", model_key="qwen",
+            mcfg={"engine": "TEServe", "bin": "/scratch/alice/bin/serve", "model_id": "qwen",
+                  "checkpoint": "/scratch/alice/models/model.ckpt", "ple_file": "/scratch/alice/models/model.ple"},
+            nice=15000, hours=1, slots=4, ctx=1024,
+        )
+        self.assertIn("--checkpoint", ckpt_script)
+        self.assertIn("--ple-file", ckpt_script)
+        self.assertIn("--serve", ckpt_script)
+        self.assertIn("--host 127.0.0.1", ckpt_script)
+        self.assertNotIn("0.0.0.0", ckpt_script)
+
     def test_preflight_blocks_missing_artifacts_zero_gpus_and_higher_prio_pending(self):
         cfg = hpcc.load_config()
 
@@ -185,15 +215,56 @@ class TestHpccProviderCompliance(unittest.TestCase):
         with self.assertRaisesRegex(hpcc.HpccError, "Missing remote artifacts"):
             hpcc.preflight(cfg, runner=runner_missing)
 
-        def runner_full(_c, cmd, **_kw):
-            return subprocess.CompletedProcess(
-                cmd, 0,
-                _bundle(scontrol="NodeName=node01 CPUAlloc=64 CPUEfctv=64 RealMemory=512000 AllocMem=512000 State=ALLOCATED CfgTRES=cpu=64,gres/gpu=4 AllocTRES=cpu=64,gres/gpu=4"),
-                "",
-            )
+        full_node = (
+            "NodeName=node01 CPUAlloc=64 CPUEfctv=64 RealMemory=512000 AllocMem=512000 "
+            "State=ALLOCATED CfgTRES=cpu=64,gres/gpu=4 AllocTRES=cpu=64,gres/gpu=4"
+        )
+        done = "ARTIFACT_CHECK_DONE\n"
 
-        with self.assertRaisesRegex(hpcc.HpccError, "No HPCC GPU available"):
-            hpcc.preflight(cfg, runner=runner_full)
+        def runner_full(_c, cmd, **_kw):
+            if "ARTIFACT_CHECK_DONE" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, done, "")
+            return subprocess.CompletedProcess(cmd, 0, _bundle(scontrol=full_node), "")
+
+        queued = hpcc.preflight(cfg, runner=runner_full)
+        self.assertTrue(queued["ok"])
+        self.assertTrue(queued["queued_for_gpu"])
+        self.assertEqual(queued["available_gpus"], 0)
+
+        busy = "\n".join([
+            "7001|gpu_part|job-a|RUNNING|0:10|4:00:00|gres/gpu:ada6000:1|8|64G|node01|alice|1|15000",
+            "7002|gpu_part|job-b|RUNNING|0:10|4:00:00|gres/gpu:ada6000:1|8|64G|node01|alice|1|15000",
+        ])
+
+        def runner_quota(_c, cmd, **_kw):
+            if "ARTIFACT_CHECK_DONE" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, done, "")
+            return subprocess.CompletedProcess(cmd, 0, _bundle(scontrol=full_node, user_sq=busy), "")
+
+        held = hpcc.preflight(cfg, runner=runner_quota)
+        self.assertTrue(held["ok"])
+        self.assertTrue(held["queued_for_gpu"])
+        self.assertEqual(held["available_gpus"], 0)
+        self.assertIsNone(hpcc.launch_wait_reason({
+            "probe_ok": True, "user_quota_free_gpus": 0, "physical_free_gpus": 0,
+        }))
+
+        attempts = {"n": 0}
+
+        def runner_blip(_c, cmd, **_kw):
+            if "TEGPU_SEC:SINFO" in cmd:
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    return subprocess.CompletedProcess(cmd, 1, "", "temporary slurm blip")
+                return subprocess.CompletedProcess(cmd, 0, _bundle(scontrol=full_node), "")
+            if "ARTIFACT_CHECK_DONE" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, done, "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        retried = hpcc.preflight_keeping_on(cfg, runner=runner_blip, attempts=3, pause_s=0)
+        self.assertTrue(retried["queued_for_gpu"])
+        self.assertGreaterEqual(attempts["n"], 2)
+
 
         def runner_pending_p1(_c, cmd, **_kw):
             p1_line = "99001|gpu_part|p1-job|PENDING|0:00|4:00:00|gres/gpu:ada6000:1|8|64G|(AssocGrpGRES)|alice|120000000|100"
@@ -201,6 +272,119 @@ class TestHpccProviderCompliance(unittest.TestCase):
 
         with self.assertRaisesRegex(hpcc.HpccError, "Higher-priority HPCC job pending"):
             hpcc.preflight(cfg, tier="agent", runner=runner_pending_p1)
+
+    def test_drained_node_keeps_trying_instead_of_failing_the_press(self):
+        cfg = hpcc.load_config()
+        drain = (
+            "NodeName=node01 CPUAlloc=16 CPUEfctv=64 RealMemory=512000 AllocMem=65536 "
+            "State=MIXED+DRAIN CfgTRES=cpu=64,gres/gpu=10 AllocTRES=cpu=16,gres/gpu=3"
+        )
+        node = hpcc.parse_scontrol_nodes(drain)["nodes"][0]
+        self.assertEqual(node["free_gpus"], 0)
+        self.assertEqual(node["idle_gpus"], 7)
+        self.assertFalse(node["schedulable"])
+        probe = hpcc.parse_probe_bundle(cfg, _bundle(scontrol=drain))
+        self.assertTrue(probe["node_draining"])
+        self.assertEqual(probe["idle_gpus_while_unschedulable"], 7)
+        self.assertEqual(probe["available_gpus"], 0)
+        self.assertTrue(hpcc._allocation_refused(
+            "allocation failure: Requested node configuration is not available"
+        ))
+        self.assertFalse(hpcc._allocation_refused("Access denied"))
+
+        calls = {"sbatch": 0}
+
+        def runner(_c, cmd, **_kw):
+            if "ARTIFACT_CHECK_DONE" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "ARTIFACT_CHECK_DONE\n", "")
+            if str(cmd).startswith("sbatch"):
+                calls["sbatch"] += 1
+                return subprocess.CompletedProcess(
+                    cmd, 1, "", "allocation failure: Requested node configuration is not available",
+                )
+            return subprocess.CompletedProcess(cmd, 0, _bundle(scontrol=drain), "")
+
+        detached = []
+
+        def fake_detach(rid, job_name):
+            detached.append(job_name)
+            return "detached"
+
+        with unittest.mock.patch.object(hpcc, "_detach_supervisor", fake_detach):
+            out = hpcc.start_instance(cfg, runner=runner)
+        self.assertEqual(calls["sbatch"], 1)
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["queued_for_gpu"])
+        self.assertEqual(out["state"], "retrying_submit")
+        self.assertNotIn("sbatch_script", out)
+        self.assertIn("keeps trying", out["message"])
+        self.assertIn("7 GPUs are idle", out["message"])
+        disk = json.loads((self.state_path / f"{out['id']}.json").read_text())
+        self.assertIn("#SBATCH --gres=", disk["sbatch_script"])
+        self.assertEqual(disk["state"], "retrying_submit")
+        self.assertEqual(detached, [out["job_name"]])
+
+        def runner_denied(_c, cmd, **_kw):
+            if "ARTIFACT_CHECK_DONE" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "ARTIFACT_CHECK_DONE\n", "")
+            if str(cmd).startswith("sbatch"):
+                return subprocess.CompletedProcess(cmd, 1, "", "Access denied")
+            return subprocess.CompletedProcess(cmd, 0, _bundle(scontrol=drain), "")
+
+        detached.clear()
+        with unittest.mock.patch.object(hpcc, "_detach_supervisor", fake_detach):
+            with self.assertRaisesRegex(hpcc.HpccError, "sbatch failed"):
+                hpcc.start_instance(cfg, runner=runner_denied)
+        self.assertEqual(detached, [])
+
+    def test_submit_retries_until_slurm_accepts(self):
+        cfg = hpcc.load_config()
+        rid = "tegpu-" + ("a" * 24)
+        rec = {
+            "id": rid,
+            "sbatch_script": "#!/bin/bash\n#SBATCH --job-name=tegpu-hpcc-test\ntrue\n",
+            "queue_deadline": time.time() + 3600,
+            "node_draining": True,
+            "idle_gpus_while_unschedulable": 7,
+            "state": "retrying_submit",
+        }
+        path = self.state_path / f"{rid}.json"
+        hpcc._atomic_write_json(path, rec)
+        seen = {"n": 0}
+
+        def runner(_c, cmd, **_kw):
+            seen["n"] += 1
+            if seen["n"] == 1:
+                return subprocess.CompletedProcess(cmd, 1, "", "Requested node configuration is not available")
+            return subprocess.CompletedProcess(cmd, 0, "12345\n", "")
+
+        jid = hpcc._submit_until_accepted(
+            cfg, rec, path, self.state_path / f"{rid}.stop", pause_s=0, runner=runner,
+        )
+        self.assertEqual(jid, "12345")
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved["state"], "submitted")
+        self.assertEqual(saved["slurm_job_id"], "12345")
+        self.assertNotIn("sbatch_script", saved)
+        self.assertEqual(seen["n"], 2)
+
+        rid2 = "tegpu-" + ("b" * 24)
+        rec2 = {
+            "id": rid2,
+            "sbatch_script": "#!/bin/bash\ntrue\n",
+            "queue_deadline": time.time() - 1,
+            "state": "retrying_submit",
+        }
+        path2 = self.state_path / f"{rid2}.json"
+        hpcc._atomic_write_json(path2, rec2)
+
+        def boom(*_a, **_k):
+            raise AssertionError("sbatch must not run after the deadline")
+
+        self.assertIsNone(hpcc._submit_until_accepted(
+            cfg, rec2, path2, self.state_path / f"{rid2}.stop", pause_s=0, runner=boom,
+        ))
+        self.assertEqual(json.loads(path2.read_text())["stop_reason"], "queue_deadline")
 
     def test_assocgrpgres_yield_confirmed_scancel_and_guard_sweep(self):
         cfg = hpcc.load_config()

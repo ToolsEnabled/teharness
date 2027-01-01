@@ -75,6 +75,27 @@ function readQuestionState(readIntakeJsonl, intakeFile, wanted) {
   };
 }
 
+// Lines the orchestrator writes about its own routing. They are progress, never part of an answer.
+const PROTOCOL_LINE_RE = /^(?:(?:route|working) question=\d+ lead=|(?:bind|spawn|retire|replace) lead=\S+ reason=|reply question=\d+ lead=|end question=\d+\s*$)/;
+const SUMMARY_TABLE = ['## Summary', '| question | lead | reason | status | seconds |'];
+
+/** The answer without routing lines and the closing routing table; '' when nothing else is left. */
+export function answerWithoutProtocol(raw) {
+  const lines = String(raw || '').split(/\r?\n/);
+  const kept = [];
+  let changed = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (PROTOCOL_LINE_RE.test(lines[i])) { changed = true; continue; }
+    if (lines[i].trim() === SUMMARY_TABLE[0] && lines[i + 1]?.trim() === SUMMARY_TABLE[1]) {
+      changed = true;
+      while (lines[i + 1]?.startsWith('|')) i += 1;
+      continue;
+    }
+    kept.push(lines[i]);
+  }
+  return (changed ? kept.join('\n') : String(raw || '')).trim();
+}
+
 function safeSlug(raw) {
   const s = String(raw || '').replace(/[^A-Za-z0-9_.-]+/g, '_').replace(/^_+|_+$/g, '');
   return s || 'default';
@@ -113,7 +134,15 @@ export function resolveExternalOrchAdapterDir({ adapterDir = null, stateDir = nu
 
 export function readExternalPoolSnapshot(poolRoot, conversationId) {
   if (!poolRoot || !conversationId) return null;
-  const convDir = path.join(poolRoot, 'adapter-state', conversationId);
+  // Pools created before the Dec 27 rename live under the legacy state dir;
+  // fall back to it when adapter-state/ has no record for this conversation.
+  let convDir = path.join(poolRoot, 'adapter-state', conversationId);
+  if (!fs.existsSync(path.join(convDir, 'pool.json')) && !fs.existsSync(path.join(convDir, 'magic-box.json'))) {
+    const legacyDir = path.join(poolRoot, ['switch', 'board'].join('') + '-state', conversationId);
+    if (fs.existsSync(path.join(legacyDir, 'pool.json')) || fs.existsSync(path.join(legacyDir, 'magic-box.json'))) {
+      convDir = legacyDir;
+    }
+  }
   const poolJson = readJsonSafe(path.join(convDir, 'pool.json'));
   const intakeJson = readJsonSafe(path.join(convDir, 'magic-box.json'));
   if (!poolJson && !intakeJson) return null;
@@ -140,12 +169,23 @@ export function readExternalPoolSnapshot(poolRoot, conversationId) {
     activeLeads,
     activeCount: activeLeads.length,
     busyCount: activeLeads.filter((l) => l.busy).length,
-    magicEntries: entries.length,
+    // Full magic-box entries (title/outcome/next/blocker) so the UI can render the
+    // single voice instead of only a count.
+    magicEntries: entries.map((e) => ({
+      id: e?.id || null,
+      title: String(e?.title || ''),
+      status: String(e?.status || ''),
+      outcome: e?.outcome ?? null,
+      next: e?.next ?? null,
+      blocker: e?.blocker ?? null,
+      updatedAt: e?.updatedAt || null,
+    })),
+    magicEntryCount: entries.length,
   };
 }
 
 export function isGpuLocalTeOrchLead(lead) {
-  return Boolean(lead?.te?.gpu && lead?.te?.modelPolicy === 'local');
+  return Boolean(lead?.te?.gpu && ['local', 'turbo'].includes(lead?.te?.modelPolicy));
 }
 
 export function createTeOrchExternalAdapter({
@@ -220,16 +260,29 @@ export function createTeOrchExternalAdapter({
       ? knowledgeConfig.trim()
       : defaultHostKnowledgeConfig(env);
     if (source && fs.existsSync(source)) {
-      const raw = fs.readFileSync(source, 'utf8');
-      let prev = null;
-      try { prev = fs.readFileSync(dest, 'utf8'); } catch { /* best-effort adapter/file cleanup */ }
-      if (prev !== raw) {
-        fs.mkdirSync(kbDir, { recursive: true, mode: 0o700 });
-        const tmp = `${dest}.tmp.${process.pid}.${Date.now()}`;
-        fs.writeFileSync(tmp, raw, { mode: 0o600 });
-        fs.renameSync(tmp, dest);
+      // Never copy the host Knowledge config verbatim: a pool copy must be
+      // read-only and must not background-sync into the shared repo.
+      let sanitized = null;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(source, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          parsed.readOnlyKnowledge = true;
+          parsed.sync = 'off';
+          parsed.interior = 'refuse';
+          sanitized = `${JSON.stringify(parsed, null, 2)}\n`;
+        }
+      } catch { /* fall through to the isolated fallback below */ }
+      if (sanitized) {
+        let prev = null;
+        try { prev = fs.readFileSync(dest, 'utf8'); } catch { /* best-effort adapter/file cleanup */ }
+        if (prev !== sanitized) {
+          fs.mkdirSync(kbDir, { recursive: true, mode: 0o700 });
+          const tmp = `${dest}.tmp.${process.pid}.${Date.now()}`;
+          fs.writeFileSync(tmp, sanitized, { mode: 0o600 });
+          fs.renameSync(tmp, dest);
+        }
+        return dest;
       }
-      return dest;
     }
     return ensureIsolatedWorkspaceKnowledge(kbDir, { workspaceName: 'TE Orch Pool', sync: 'off', interior: 'allow' });
   }
@@ -256,7 +309,7 @@ export function createTeOrchExternalAdapter({
       fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
       const gpuPlaybook = [
         '# Product (TE Orch Multi-Slot GPU Execution)',
-        'You own end-to-end delivery in this workspace using direct workspace tools (`read_file`, `write_file`, `edit_file`, `run_command`) AND parallel GPU workers via `spawn_subagent`. Do NOT look for or call external Fleet MCP contract tools.',
+        'You own end-to-end delivery in this workspace using direct workspace tools (`read_file`, `write_file`, `edit_file`, `run_command`), parallel GPU workers via `spawn_subagent`, AND Fleet contract tools when this pool is contract-first (Efficient-Fast `extra` / Max-Ship `max`). GPU-local leads get the same Fleet access as frontier leads — submit Fleet contracts for multi-step work and use `spawn_subagent` waves for parallel GPU execution.',
         'Follow a disciplined, time-aware 4-step execution loop on every substantive job:',
         `1. Phase 1 — Shared Baseline ONCE (1-2 steps): Batch your initial inspection (\`list_dir\` + ONE direct foreground Python/shell baseline command) to measure all target metrics/thresholds/facts immediately. Save a concise verified facts summary to \`${scratchDir}/baseline_facts.txt\` (or embed the exact numbers in every subagent prompt) so parallel workers do NOT repeat baseline inspection.`,
         '   - Execution rule: NEVER run background `&` processes with `sleep`-polling bash loops (they waste time and trigger loop guards). Always run fast direct foreground Python/shell commands.',
@@ -278,7 +331,7 @@ export function createTeOrchExternalAdapter({
       ? dynamicFleetCli
       : path.join(resolvedAdapterDir, 'vendor', 'fleet', 'runtime', 'bin', 'fleetV6.js');
     let effectiveFleetRoot = null;
-    if (fleetRoot && !isGpuLocal) {
+    if (fleetRoot) {
       const targetRoot = path.resolve(fleetRoot);
       const localFleetPath = path.join(path.resolve(poolRoot), 'fleet');
       if (localFleetPath !== targetRoot) {
@@ -298,6 +351,18 @@ export function createTeOrchExternalAdapter({
       ? { stateRoot: effectiveFleetRoot, actor: fleetActor, treeKey: fleetTreeKey, contracts: [] }
       : undefined;
     const cwd = workspace && fs.existsSync(workspace) ? workspace : process.cwd();
+    // Preserve the router/product native sessions across config rewrites:
+    // rewriting sessionId 'pending' + fresh:true on every ensureAdapter call
+    // discarded their sessions, so they never accumulated turns.
+    const priorSessions = new Map();
+    try {
+      const prior = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      for (const lead of Array.isArray(prior?.leads) ? prior.leads : []) {
+        if (lead && typeof lead.name === 'string' && typeof lead.sessionId === 'string' && lead.sessionId !== 'pending') {
+          priorSessions.set(lead.name, { sessionId: lead.sessionId, fresh: lead.fresh === true });
+        }
+      }
+    } catch { /* first write: no prior sessions to preserve */ }
     const cfg = {
       defaultLead: 'product',
       accounts: 'executor',
@@ -322,8 +387,7 @@ export function createTeOrchExternalAdapter({
       leads: [
         {
           name: 'router',
-          sessionId: 'pending',
-          fresh: true,
+          ...(priorSessions.get('router') || { sessionId: 'pending', fresh: true }),
           cwd,
           timeoutMs: 3600000,
           notes: routerNotes,
@@ -334,8 +398,7 @@ export function createTeOrchExternalAdapter({
         },
         {
           name: 'product',
-          sessionId: 'pending',
-          fresh: true,
+          ...(priorSessions.get('product') || { sessionId: 'pending', fresh: true }),
           cwd,
           timeoutMs: 3600000,
           notes: activeProductNotes,
@@ -412,7 +475,7 @@ export function createTeOrchExternalAdapter({
         configPath,
         ...(compatConfigKey && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(compatConfigKey) ? { [compatConfigKey]: configPath } : {}),
         stateDir: adapterStateDir,
-        askWake: Boolean(askWake && fleetRoot && !isGpuLocal),
+        askWake: Boolean(askWake && fleetRoot),
         startupResume: Boolean(startupResume),
       }, {
         instanceRoot: poolRoot,
@@ -469,6 +532,8 @@ export function createTeOrchExternalAdapter({
             reply: reply || (effectiveOk ? 'Done.' : String(turnRes?.error || (ok && holder.isGpuLocal ? '' : 'Lead turn failed.'))),
             sessionId: turnRes?.sessionId || (poolLead.sessionId && poolLead.sessionId !== 'pending' ? poolLead.sessionId : `${key}:${poolLead.name}`),
             seconds: (Date.now() - t0) / 1000,
+            ...(turnRes?.usage ? { usage: turnRes.usage } : {}),
+            timedOut: Boolean(turnRes?.timedOut),
           };
         },
       });
@@ -683,7 +748,7 @@ export function createTeOrchExternalAdapter({
     const failed = results.filter((r) => !r || r.status === 'error');
     const waiting = results.filter((r) => r?.status === 'wait');
     const blockedReasons = results.filter((r) => r?.status === 'blocked').map((r) => r.reason);
-    let text = String(res?.text || '').trim();
+    let text = answerWithoutProtocol(res?.text);
     let notice = null;
     let settle = null;
     if (!transportError && !failed.length && waiting.length) {
@@ -721,7 +786,7 @@ export function createTeOrchExternalAdapter({
     }
     if (!notice && blockedReasons.length && settle?.reason !== 'cancelled') {
       const reasons = [...new Set(blockedReasons.map(oneLineReason).filter(Boolean))];
-      notice = `Note: TE Orch marked this reply as blocked${reasons.length ? ` (${reasons.join('; ')})` : ''}. It is shown as the lead wrote it.`;
+      notice = `Note: TE Orch marked this reply as blocked${reasons.length ? ` (${reasons.join('; ')})` : ''}. It is shown as it was written.`;
     }
     const snap = readExternalPoolSnapshot(holder.poolRoot, conversationId);
     if (snap) {
@@ -731,7 +796,7 @@ export function createTeOrchExternalAdapter({
     if (transportError) return { ...base, ok: false, text, error: transportError };
     if (failed.length) {
       const why = failed.map((r) => String(r?.reply || '').trim()).filter(Boolean).join('\n\n');
-      return { ...base, ok: false, text, error: why || 'TE Orch lead turn failed.' };
+      return { ...base, ok: false, text, error: why || 'TE Orch could not finish this request.' };
     }
     if (!text) return { ...base, ok: code === 0, text: '', error: code === 0 ? null : 'TE Orch returned no reply.' };
     return {

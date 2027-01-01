@@ -16,6 +16,7 @@ import path from "node:path";
 import { healthyResources } from "./fixture-resources.mjs";
 import { loadTui, loadFunctions, readSource } from "./ui-vm.mjs";
 import { createHarnessServer } from "../server/teharness-server.mjs";
+import { workspaceAdminHeaders } from "./helpers/hub.mjs";
 import { createLocalTeloginsStore } from "../server/lib/telogins-local.mjs";
 import { resolveWorkspaceVault } from "../server/lib/workspace-vault.mjs";
 import {
@@ -231,7 +232,10 @@ test("Hub E2E: GET/PATCH /api/workspaces/:id/isolation, restart persistence, and
   const reqJson = async (baseUrl, route, method = "GET", body = undefined) => {
     const res = await fetch(`${baseUrl}${route}`, {
       method,
-      headers: body !== undefined ? { "Content-Type": "application/json" } : {},
+      headers: {
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...workspaceAdminHeaders(dir),
+      },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const json = await res.json();

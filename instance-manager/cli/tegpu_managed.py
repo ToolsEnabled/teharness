@@ -607,6 +607,20 @@ def detach_original(row, lead):
     print("Could not confirm the original lead disconnected. Check TEHarness slots.", file=sys.stderr, flush=True)
 
 
+def _status_outage_releases(row, failures) -> bool:
+    """Release after repeated status failures only when the model itself is down.
+
+    A hub restart can make lead status fail while the GPU is still serving.
+    Dropping the registration then leaves every attached lead disconnected.
+    """
+    if failures < STATUS_ATTEMPTS:
+        return False
+    try:
+        return not model_ready(row)
+    except Exception:
+        return True
+
+
 def watch_workspace(row, lead, link, deadline, withdraw=None, host=None, headless=False):
     """Own only the original child. Other leads share the existing foreground lease."""
     ui = None
@@ -639,10 +653,15 @@ def watch_workspace(row, lead, link, deadline, withdraw=None, host=None, headles
                     attached = current_holders(row, host, min(STATUS_TIMEOUT, left))
                 except (OSError, ValueError):
                     failures += 1
-                    if failures >= STATUS_ATTEMPTS:
+                    if _status_outage_releases(row, failures):
                         raise ValueError("TEHarness status remains unavailable. Releasing this GPU.") from None
-                    print("Cannot confirm attached leads. Retrying before release. Ctrl+C releases now.",
-                          file=sys.stderr, flush=True)
+                    if failures >= STATUS_ATTEMPTS:
+                        failures = STATUS_ATTEMPTS - 1
+                        print("The GPU is still up. TEHarness status is unavailable, so this keeps trying.",
+                              file=sys.stderr, flush=True)
+                    else:
+                        print("Cannot confirm attached leads. Retrying before release. Ctrl+C releases now.",
+                              file=sys.stderr, flush=True)
                     checked_at = time.monotonic() + 1
                 else:
                     failures = 0
@@ -1491,9 +1510,13 @@ def hold_after_solo(row, host, deadline, leads):
             attached = current_holders(row, host, min(STATUS_TIMEOUT, left), leads=leads)
         except (OSError, ValueError):
             failures += 1
-            if failures >= STATUS_ATTEMPTS:
+            if _status_outage_releases(row, failures):
                 print("Holder status remains unavailable. Releasing this GPU.", file=sys.stderr, flush=True)
                 return
+            if failures >= STATUS_ATTEMPTS:
+                failures = STATUS_ATTEMPTS - 1
+                print("The GPU is still up. TEHarness status is unavailable, so this keeps trying.",
+                      file=sys.stderr, flush=True)
             time.sleep(min(1, time_left(row, deadline)))
             continue
         failures = 0

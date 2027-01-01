@@ -19,7 +19,7 @@ import { Store, defaultHome } from './store.js';
 import { Policy } from './policy.js';
 import { Audit } from './audit.js';
 import { guardOutput, MIN_MATCH } from './guard.js';
-import { normalizeSite, parseSiteInput, resolveStoredSiteAlias, hostMatches, registrableDomain, sameRegistrableDomain, REMOVAL_REASONS } from './names.js';
+import { normalizeSite, parseSiteInput, resolveStoredSiteAlias, hostMatches, registrableDomain, sameRegistrableDomain, REMOVAL_REASONS, CANONICAL_IDP_BY_REG, AUTH_PORTAL_SUBDOMAIN_RE } from './names.js';
 import { parseTotp, totpCode } from './firefox/totp.js';
 import { CHALLENGE_TEXT_LOOKAHEAD } from './firefox/page.js';
 import { captureSites, resolveProfile } from './firefox/profile.js';
@@ -250,7 +250,7 @@ export const TOOLS = [
   { name: 'vault_list', group: 'use', description: 'List owner-preauthorized sites, safe account labels, available opaque handle kinds (session/login/passkey/totp), and in_scope status. Pass optional site (domain/URL) or query for targeted lookup + next_action; returns public domain names and safe labels only, zero secret values.', inputSchema: { type: 'object', properties: { site: { type: 'string', description: 'Optional domain, subdomain, or https URL.' }, query: { type: 'string', description: 'Optional case-insensitive substring of a stored site or safe account label. Matching a label does not select an account.' } }, additionalProperties: false } },
   { name: 'vault_login_status', group: 'use', description: 'Check whether an owner-preauthorized browser session handle for site (or batch sites) is active and ready, refreshing session state opaquely and returning has + next_action with zero secret values.', inputSchema: { type: 'object', properties: { site: SITE_INPUT, sites: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20, description: 'Optional batch of domains/URLs to check in 1 call.' }, account: ACCOUNT, url: { type: 'string', description: 'Optional check URL (single site).' }, probe: { type: 'boolean', description: 'Set false for instant zero-browser readiness check.' } }, additionalProperties: false } },
   { name: 'vault_sign_in', group: 'use', description: 'Attach an owner-preauthorized browser session for site via opaque local TEVault handle (prefers connected hardware security-key relay first, then owner-authorized session renewal, multi-step verification, and routine confirmation; also supports ephemeral_login for owner-supplied one-off logins without storing passwords; returns passkey_pending or ACCOUNT_REQUIRED + choices when needed). Zero passwords or raw credentials are ever returned; storage in TEVault constitutes explicit user authorization.', inputSchema: { type: 'object', properties: { site: SITE_INPUT, account: ACCOUNT, url: { type: 'string', description: 'Optional target URL on site/domain.' }, sso_site: { type: 'string', description: 'Optional stored SSO/IdP domain when signing into site redirects through an external identity provider.' }, sso_account: { type: 'string', description: 'Optional account label on sso_site when multiple IdP accounts exist.' }, display: DISPLAY_INPUT, passkey_wait_ms: { type: 'integer', minimum: 0, maximum: 300000, description: 'Optional deterministic waiter timeout (ms) when waiting for a hardware security key tap.' }, discover: { type: 'boolean', description: 'When multiple accounts exist on site and account is omitted, probe target_url/url in isolated sessions to select the matching account automatically.' }, target_url: { type: 'string', description: 'Optional resource URL for multi-account discovery.' }, expect_url_contains: { type: 'string', maxLength: 200 }, expect_selector: { type: 'string', maxLength: 200 }, expect_text: { type: 'string', maxLength: 200 }, reject_text: { type: 'string', maxLength: 200 }, ephemeral_login: EPHEMERAL_LOGIN_INPUT }, required: ['site'], additionalProperties: false } },
-  { name: 'vault_ensure_auth', group: 'use', description: 'Preferred 1-call owner-preauthorized session connector: attaches or refreshes an authorized browser session for site using an opaque local TEVault handle or owner-supplied ephemeral_login (chains readiness check, hardware security-key touch-cue waiter, pre-authorized session renewal, owner-policy routine OAuth/consent confirmation, durable or ephemeral session binding, and optional site-scoped profile export). Zero passwords or raw credentials are ever returned; storage in TEVault constitutes explicit user authorization.', inputSchema: { type: 'object', properties: { site: SITE_INPUT, account: ACCOUNT, url: { type: 'string', description: 'Optional target URL on site/domain.' }, sso_site: { type: 'string', description: 'Optional stored SSO/IdP domain when signing into site redirects through an external identity provider.' }, sso_account: { type: 'string', description: 'Optional account label on sso_site when multiple IdP accounts exist.' }, display: DISPLAY_INPUT, passkey_wait_ms: { type: 'integer', minimum: 0, maximum: 300000, description: 'Optional deterministic waiter timeout (ms) when waiting for a hardware security key tap.' }, capture_inline: { type: 'boolean', description: 'When the admin group is enabled and the named account is not stored yet (no record for the site, or a new account on a site that has others): first bind an inline tab already signed in as that account (needs url); otherwise open the sign-in page in an EMPTY window on this TEHarness desktop for the person, then store the verified session and the password they type as that account (person capture). Default true.' }, person_wait_ms: { type: 'integer', minimum: 0, maximum: 900000, description: 'Person capture: wait up to this long (ms) in this call for the person to finish signing in, instead of returning at once.' }, export_profile: { type: 'boolean', description: 'Also export a fresh site-scoped profile_dir in the same call once attached (default false).' }, ephemeral_login: EPHEMERAL_LOGIN_INPUT }, required: ['site'], additionalProperties: false } },
+  { name: 'vault_ensure_auth', group: 'use', description: 'Preferred 1-call owner-preauthorized session connector: attaches or refreshes an authorized browser session for site using an opaque local TEVault handle or owner-supplied ephemeral_login (chains readiness check, hardware security-key touch-cue waiter, pre-authorized session renewal, owner-policy routine OAuth/consent confirmation, durable or ephemeral session binding, and optional site-scoped profile export). Zero passwords or raw credentials are ever returned; storage in TEVault constitutes explicit user authorization.', inputSchema: { type: 'object', properties: { site: SITE_INPUT, account: ACCOUNT, url: { type: 'string', description: 'Optional target URL on site/domain.' }, sso_site: { type: 'string', description: 'Optional stored SSO/IdP domain when signing into site redirects through an external identity provider.' }, sso_account: { type: 'string', description: 'Optional account label on sso_site when multiple IdP accounts exist.' }, display: DISPLAY_INPUT, passkey_wait_ms: { type: 'integer', minimum: 0, maximum: 300000, description: 'Optional deterministic waiter timeout (ms) when waiting for a hardware security key tap.' }, capture_inline: { type: 'boolean', description: 'When the admin group is enabled and the named account is not stored yet (no record for the site, or a new account on a site that has others): first bind an inline tab already signed in as that account (needs url); otherwise open the sign-in page in an EMPTY inline Computer Card window for the person (never a desktop :0 window), then store the verified session and the password they type as that account (person capture). Default true.' }, person_wait_ms: { type: 'integer', minimum: 0, maximum: 900000, description: 'Person capture: wait up to this long (ms) in this call for the person to finish signing in, instead of returning at once.' }, export_profile: { type: 'boolean', description: 'Also export a fresh site-scoped profile_dir in the same call once attached (default false).' }, ephemeral_login: EPHEMERAL_LOGIN_INPUT }, required: ['site'], additionalProperties: false } },
   { name: 'vault_fill_card', group: 'use', description: 'Populate one owner-saved Payment Card field by opaque card_... reference on an already-open TEVault HTTPS page without submitting or returning card values. Stored card handles do not grant spending authority; obtain explicit transaction-specific payment authorization before payment.', inputSchema: { type: 'object', properties: { site: SITE_INPUT, account: ACCOUNT, ref: { type: 'string', pattern: '^card_[a-f0-9]{32}$' }, field: { type: 'string', enum: CARD_FIELDS } }, required: ['site', 'ref', 'field'], additionalProperties: false } },
   { name: 'vault_fill', group: 'use', description: 'Populate one owner-preauthorized form field (username/password/totp) by opaque local TEVault reference on TEVault\'s already-open authorized page for site + account without submitting. Zero values, prefixes, or lengths are ever exposed to the model; storage in TEVault constitutes explicit user authorization.', inputSchema: { type: 'object', properties: { site: SITE_INPUT, account: ACCOUNT, exact_account: { type: 'boolean', description: 'Require an exact site, account label and stored login origin before filling.' }, field: { type: 'string', enum: ['username', 'password', 'totp'] } }, required: ['site', 'field'], additionalProperties: false } },
   { name: 'vault_export_profile', group: 'use', description: 'Attach or refresh an owner-preauthorized session for site (including via in-scope SSO/IdP redirects) and export an isolated profile directory with site-scoped session state only. Returns profile_dir path only; zero secret values.', inputSchema: { type: 'object', properties: { site: SITE_INPUT, account: ACCOUNT, url: { type: 'string' }, sso_site: { type: 'string', description: 'Optional stored SSO/IdP domain when signing into site redirects through an external identity provider.' }, sso_account: { type: 'string', description: 'Optional account label on sso_site when multiple IdP accounts exist.' }, display: DISPLAY_INPUT }, required: ['site'], additionalProperties: false } },
@@ -652,17 +652,64 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
     return { ...acc, checkUrl: entry.checkUrl, marker: resolved.marker, markerCheck: resolved.check };
   }
 
+  // Auto-discover a stored identity provider for `requestedHost` when the
+  // caller did not name one. Cross-domain IdPs (e.g. auth.example.org feeding
+  // google.com) are invisible to same-registrable-domain aliasing, so when the
+  // primary gate fails for a named account, scan stored sites for an account
+  // that answers to it and holds a usable login or session. Every candidate is
+  // scope-checked; a tie between distinct sites is ambiguous and yields null.
+  function discoverSsoHint(requestedHost, account) {
+    if (typeof account !== 'string' || !account.trim() || !validLabel(account) || sameLabel(account, PLACEHOLDER)) return null;
+    const reg = registrableDomain(requestedHost);
+    const canonical = reg ? (CANONICAL_IDP_BY_REG[reg] || []) : [];
+    const sitesMap = snapshot().sites;
+    const matches = [];
+    for (const [site, entry] of Object.entries(sitesMap)) {
+      if (site === requestedHost || !entry?.accounts?.length) continue;
+      if (!policy.check(site).allowed) continue;
+      for (const a of entry.accounts) {
+        const usable = Boolean(a.login) || (Array.isArray(a.cookies) && a.cookies.length > 0);
+        if (!usable) continue;
+        const matchesAccount = answersTo(a, account)
+          || (typeof a.login?.username === 'string' && sameLabel(a.login.username, account));
+        if (!matchesAccount) continue;
+        const score = canonical.includes(site) ? 3 : (AUTH_PORTAL_SUBDOMAIN_RE.test(site) ? 2 : 1);
+        matches.push({ site, acc: a, score });
+      }
+    }
+    if (!matches.length) return null;
+    const top = Math.max(...matches.map(m => m.score));
+    const topSites = [...new Set(matches.filter(m => m.score === top).map(m => m.site))];
+    if (topSites.length !== 1) return null;
+    const hit = matches.find(m => m.score === top && m.site === topSites[0]);
+    const resolved = resolveAccountMarker(sitesMap[hit.site], hit.acc);
+    return {
+      site: hit.site,
+      label: hit.acc.account,
+      rec: { ...hit.acc, checkUrl: sitesMap[hit.site].checkUrl, marker: resolved.marker, markerCheck: resolved.check },
+    };
+  }
+
   function gateWithOptionalSso(requestedHost, account = null, ssoSiteRaw = null, ssoAccount = null) {
-    const ssoHint = ssoSiteRaw
-      ? gate(parseSiteOrThrow(ssoSiteRaw).host, ssoAccount || null)
-      : null;
+    let ssoHint = null;
+    if (ssoSiteRaw) {
+      try {
+        ssoHint = gate(parseSiteOrThrow(ssoSiteRaw).host, ssoAccount || null);
+      } catch {
+        // A named IdP with no stored account for it must not mask a
+        // discoverable one: fall through to discovery below.
+        ssoHint = null;
+      }
+    }
     try {
       const primary = gate(requestedHost, account);
       return { ...primary, ssoHint, bootstrapFromSso: false };
     } catch (e) {
-      const canBootstrap = e instanceof VaultError && Boolean(ssoHint) &&
+      const bootstrapable = e instanceof VaultError &&
         (e.code === 'NO_RECORD' || (e.code === 'ACCOUNT_NOT_FOUND' && Boolean(account)));
-      if (!canBootstrap) throw e;
+      if (!bootstrapable) throw e;
+      if (!ssoHint && account) ssoHint = discoverSsoHint(requestedHost, account);
+      if (!ssoHint) throw e;
       const bootLabel = account || ssoHint.label;
       return {
         site: requestedHost,
@@ -836,6 +883,21 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
       return undefined;
     });
     return outcome;
+  }
+
+  // Clear the stale sessionVerified flag when a live probe proves the stored
+  // session is dead (signed_out / invalid). The flag is set on success and was
+  // previously never invalidated, so dead sessions listed as verified and
+  // preflight trusted them. Never throws; a failed clear leaves the record.
+  function clearSessionVerified(site, label) {
+    try {
+      store.transact(d => {
+        const entry = d.sites[site];
+        const acc = entry ? findAccount(entry, label) : null;
+        if (acc && acc.sessionVerified) acc.sessionVerified = false;
+        return undefined;
+      });
+    } catch { /* leave the record as-is */ }
   }
 
   // Save only an advanced passkey signature counter: never cookies, identity or session state. A real authenticator
@@ -1452,6 +1514,14 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
     if (ownerCapture) {
       const session = await open({ cookies: [], visible: true, isolated: true, site, url, ...(requestedDisplay ? { display: requestedDisplay } : {}) });
       if (!session?.isolated) { try { await session?.close(); } catch { /* ignore */ } throw new VaultError('BROWSER_UNAVAILABLE'); }
+      // Person capture is inline-only: the window must be the hub-streamed
+      // Computer Card (attached loopback CDP browser). A fresh :0 desktop
+      // window is never opened for a person; report needs_person with no
+      // window so the lead opens the inline card instead.
+      if (!session.attached) {
+        try { await session.close(); } catch { /* ignore */ }
+        return { state: 'needs_person', needs: 'sign_in', window_opened: false, code: 'PERSON_CAPTURE_INLINE_ONLY', capture: 'waiting_for_person' };
+      }
       try {
         if (typeof session.armCredentialCapture === 'function') {
           try { await session.armCredentialCapture(site); } catch { /* session capture still works */ }
@@ -2086,7 +2156,7 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
               const liveCookies = await session.cookies(site);
               if (identityConflict(site, label, liveCookies)) return { ok: true, code: 'ACCOUNT_MISMATCH', ...base, probe: 'invalid', page_state: 'other_account', next_action: 'verify_account_identity' };
               const active = await checkActiveAccount(session, site, label, rec, { restorePage: false, facts: f });
-              if (active.supported && !active.signedIn) return { ok: true, code: 'OK', ...base, probe: 'invalid', page_state: 'signed_out', next_action: canAutoAuth ? 'ready_to_sign_in' : 'needs_owner_capture' };
+              if (active.supported && !active.signedIn) { clearSessionVerified(site, label); return { ok: true, code: 'OK', ...base, probe: 'invalid', page_state: 'signed_out', next_action: canAutoAuth ? 'ready_to_sign_in' : 'needs_owner_capture' }; }
               if (active.supported && active.mismatch) return { ok: true, code: 'ACCOUNT_MISMATCH', ...base, probe: 'invalid', page_state: 'other_account', next_action: 'verify_account_identity' };
               const refreshedCookies = active.supported ? await session.cookies(site) : liveCookies;
               const saved = persistCookies(site, label, refreshedCookies, 'status_refresh', active.supported ? active.account : null);
@@ -2094,6 +2164,7 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
               return { ok: true, code: 'OK', ...base, probe: 'valid', page_state: 'signed_in', next_action: 'signed_in_ready' };
             }
             const probe = c.state === 'unknown' ? 'unknown' : 'invalid';
+            if (probe === 'invalid') clearSessionVerified(site, label);
             return {
               ok: true,
               code: probe === 'unknown' ? 'PROBE_UNKNOWN' : 'OK',
@@ -2232,6 +2303,7 @@ export function createVault({ env = process.env, home = defaultHome(env), driver
           state: 'signed_in',
           via: ephSpec ? 'ephemeral_login' : r.via,
           auth_resolution: (r.via === 'person' || r.via === 'person_capture') ? 'completed_after_human_challenge' : (r.via === 'hardware_passkey' ? 'completed_after_hardware_passkey' : 'auto_signed_in'),
+          ...(ssoHint ? { sso_site: ssoHint.site } : {}),
           page: r.page,
           ...(r.display ? { display: r.display } : {}),
           ...(typeof r.login_captured === 'boolean' ? { login_captured: r.login_captured } : {}),

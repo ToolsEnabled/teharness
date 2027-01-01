@@ -14513,7 +14513,7 @@ def run_tui_popup(
                 raw = (proc.stdout or "").strip()
                 parsed = json.loads(raw) if raw.startswith("{") else {}
                 ok = proc.returncode == 0 and parsed.get("ok") is not False
-                msg = parsed.get("error") or (proc.stderr or "").strip() or (f"Submitted {parsed.get('id')}" if ok else "HPCC command failed")
+                msg = parsed.get("message") or parsed.get("error") or (proc.stderr or "").strip() or (f"Submitted {parsed.get('id')}" if ok else "HPCC command failed")
             except Exception as exc:
                 msg = str(exc)
             with lock:
