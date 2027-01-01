@@ -267,11 +267,15 @@ class TestHpccProviderCompliance(unittest.TestCase):
 
 
         def runner_pending_p1(_c, cmd, **_kw):
+            if "ARTIFACT_CHECK_DONE" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "ARTIFACT_CHECK_DONE\n", "")
             p1_line = "99001|gpu_part|p1-job|PENDING|0:00|4:00:00|gres/gpu:ada6000:1|8|64G|(AssocGrpGRES)|alice|120000000|100"
             return subprocess.CompletedProcess(cmd, 0, _bundle(user_sq=p1_line), "")
 
-        with self.assertRaisesRegex(hpcc.HpccError, "Higher-priority HPCC job pending"):
-            hpcc.preflight(cfg, tier="agent", runner=runner_pending_p1)
+        # A higher-priority job stays ahead in SLURM; Launch still submits and
+        # waits instead of refusing the press.
+        pending = hpcc.preflight(cfg, tier="agent", runner=runner_pending_p1)
+        self.assertTrue(pending["ok"])
 
     def test_drained_node_keeps_trying_instead_of_failing_the_press(self):
         cfg = hpcc.load_config()
@@ -332,6 +336,9 @@ class TestHpccProviderCompliance(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, _bundle(scontrol=drain), "")
 
         detached.clear()
+        # Fresh state: the first part left a reusable queued launch behind.
+        for _p in self.state_path.glob("*.json"):
+            _p.unlink()
         with unittest.mock.patch.object(hpcc, "_detach_supervisor", fake_detach):
             with self.assertRaisesRegex(hpcc.HpccError, "sbatch failed"):
                 hpcc.start_instance(cfg, runner=runner_denied)
@@ -370,6 +377,8 @@ class TestHpccProviderCompliance(unittest.TestCase):
         self.assertEqual(saved["sbatch_script"], rec["sbatch_script"])
         self.assertEqual(seen["n"], 2)
 
+        # No time cap: an expired queue_deadline must not stop the retry.
+        # Only a stop flag ends the wait.
         rid2 = "tegpu-" + ("b" * 24)
         rec2 = {
             "id": rid2,
@@ -379,12 +388,35 @@ class TestHpccProviderCompliance(unittest.TestCase):
         }
         path2 = self.state_path / f"{rid2}.json"
         hpcc._atomic_write_json(path2, rec2)
+        seen2 = {"n": 0}
+
+        def runner2(_c, cmd, **_kw):
+            seen2["n"] += 1
+            if seen2["n"] == 1:
+                return subprocess.CompletedProcess(cmd, 1, "", "Requested node configuration is not available")
+            return subprocess.CompletedProcess(cmd, 0, "54321\n", "")
+
+        jid2 = hpcc._submit_until_accepted(
+            cfg, rec2, path2, self.state_path / f"{rid2}.stop", pause_s=0, runner=runner2,
+        )
+        self.assertEqual(jid2, "54321")
+        self.assertEqual(seen2["n"], 2)
+
+        rid3 = "tegpu-" + ("c" * 24)
+        rec3 = {
+            "id": rid3,
+            "sbatch_script": "#!/bin/bash\ntrue\n",
+            "state": "retrying_submit",
+        }
+        path3 = self.state_path / f"{rid3}.json"
+        hpcc._atomic_write_json(path3, rec3)
+        (self.state_path / f"{rid3}.stop").touch()
 
         def boom(*_a, **_k):
-            raise AssertionError("sbatch must not run after the deadline")
+            raise AssertionError("sbatch must not run after a stop flag")
 
         self.assertIsNone(hpcc._submit_until_accepted(
-            cfg, rec2, path2, self.state_path / f"{rid2}.stop", pause_s=0, runner=boom,
+            cfg, rec3, path3, self.state_path / f"{rid3}.stop", pause_s=0, runner=boom,
         ))
         self.assertEqual(json.loads(path3.read_text())["stop_reason"], "stopped")
 

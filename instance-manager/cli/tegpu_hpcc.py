@@ -580,6 +580,9 @@ def list_state_records() -> list[dict[str, Any]]:
         try:
             rec = _read_private_json(p)
             if rec.get("id") == p.stem:
+                if str(rec.get("state") or "") == "running":
+                    # A running GPU is never queued, even if it waited first.
+                    rec["queued_for_gpu"] = False
                 out.append(rec)
         except HpccError:
             continue
@@ -1013,9 +1016,8 @@ def preflight(
         if not probe.get("probe_ok"):
             raise HpccError(f"HPCC SLURM probe failed (fail-closed): {probe.get('error')}")
         yld = evaluate_yield(cfg, probe)
-        if tier_name == "agent" and yld.get("tier3_launch_blocked"):
-            reasons = "; ".join(b["why"] for b in yld["blockers"])
-            raise HpccError(f"Higher-priority HPCC job pending: {reasons}. Refusing Tier-3 submit.")
+        # A higher-priority job stays ahead in SLURM. Launch still submits and waits.
+        # Refusing the press produced an error and no GPU.
         # A full node, or an account already at its GPU quota, still accepts the job.
         # SLURM queues it and starts it when a GPU frees. Refusing here made Launch
         # HPCC fail the press.
@@ -1384,6 +1386,7 @@ def _supervise(rid: str) -> int:
         endpoint_url = f"http://127.0.0.1:{local_port}/v1"
         rec.update({
             "state": "running",
+            "queued_for_gpu": False,
             "compute_node": compute_node,
             "remote_port": remote_port,
             "local_port": local_port,
@@ -1472,7 +1475,9 @@ def _supervise(rid: str) -> int:
                 rec["teardown_error"] = str(exc)[:300]
         else:
             rec["confirmed_off"] = False
-        rec["state"] = "yielded" if rec.get("stop_reason") == "priority_yield" else "stopped"
+            rec["registration_failed"] = True
+        rec["state"] = ("yielded" if rec.get("stop_reason") == "priority_yield"
+                        else "registration_failed" if not registered else "stopped")
         rec["stopped_utc"] = _utc_now()
         try:
             _atomic_write_json(rec_path, rec)
@@ -1504,11 +1509,14 @@ def _submit_until_accepted(
     sleep_fn=None,
     stop_check=None,
 ) -> str | None:
-    """Re-run sbatch until SLURM accepts the job, the wait ends, or the launch is stopped."""
+    """Re-run sbatch until SLURM accepts the job or the launch is stopped.
+
+    No time cap: a refused submit while the node drains must keep trying
+    until SLURM accepts the job, not give up at a deadline.
+    """
     run_fn = runner or _ssh_run
     sleeper = sleep_fn or time.sleep
     script = str(rec.get("sbatch_script") or "")
-    deadline = float(rec.get("queue_deadline") or 0)
 
     def _stopped(reason: str, message: str) -> None:
         rec["state"] = "stopped"
@@ -1592,7 +1600,7 @@ def _submit_until_accepted(
         rec["last_submit_error"] = text.strip()[:300]
         rec["message"] = _wait_message(rec)
         _atomic_write_json(rec_path, rec)
-        remaining = min(max(0.0, pause_s), max(0.0, deadline - time.time()))
+        remaining = max(0.0, pause_s)
         slept = 0.0
         while slept < remaining:
             if stop_flag.exists() or (stop_check is not None and stop_check()):
@@ -1953,12 +1961,12 @@ def sweep(*, cfg: dict[str, Any] | None = None, now: float | None = None, runner
             except Exception as exc:
                 actions.append({"action": "hpcc_cancel_failed", "id": j["job_id"], "label": j["name"], "error": str(exc)[:200]})
             continue
-        # A job still waiting for a GPU is held through queue_deadline. The rental
-        # clock (expires) starts only after the model is ready.
+        # A job still waiting for a GPU is held until a GPU is allocated or
+        # the launch is stopped. The rental clock (expires) starts only
+        # after the model is ready, so waiting jobs never TTL-expire.
         if rec.get("state") in ("submitted", "waiting_slurm", "queued", "retrying_submit"):
-            lease_end = float(rec.get("queue_deadline") or rec.get("expires") or 0)
-        else:
-            lease_end = float(rec.get("expires") or 0)
+            continue
+        lease_end = float(rec.get("expires") or 0)
         if now_t > lease_end:
             try:
                 stop_instance(rec["id"], cfg=c, runner=runner, stop_reason="ttl_expired")
@@ -1966,17 +1974,9 @@ def sweep(*, cfg: dict[str, Any] | None = None, now: float | None = None, runner
             except Exception as exc:
                 actions.append({"action": "hpcc_cancel_failed", "id": j["job_id"], "label": rec["id"], "error": str(exc)[:200]})
 
-    # A launch still retrying sbatch has no SLURM job yet. Stop it only at the deadline.
-    for rec in recs:
-        if rec.get("state") != "retrying_submit" or rec.get("slurm_job_id"):
-            continue
-        lease_end = float(rec.get("queue_deadline") or 0)
-        if now_t > lease_end:
-            try:
-                stop_instance(rec["id"], cfg=c, runner=runner, stop_reason="queue_deadline")
-                actions.append({"action": "hpcc_cancelled", "id": rec["id"], "label": rec["id"], "why": "queue_deadline"})
-            except Exception as exc:
-                actions.append({"action": "hpcc_cancel_failed", "id": rec["id"], "label": rec["id"], "error": str(exc)[:200]})
+    # A launch still retrying sbatch has no SLURM job yet. Its supervisor
+    # owns the retry loop and ends only on a stop request, so the sweep
+    # never cancels a waiting launch.
 
     # 2. Enforce priority yield on AssocGrpGRES / higher-priority pending jobs
     yld = evaluate_yield(c, probe, owned_job_ids=set(by_jid))
