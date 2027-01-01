@@ -391,6 +391,8 @@ function walk(dir) {
     }
 
     if (!entry.isFile()) continue;
+    // A linked worktree's .git is a pointer file, not a directory; never scan it.
+    if (relPosix === '.git') continue;
     totalScanned += 1;
     if (relPosix.startsWith('site-preview/')) {
       sitePreviewScanned += 1;
