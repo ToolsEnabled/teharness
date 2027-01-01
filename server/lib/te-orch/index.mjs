@@ -27,6 +27,15 @@ export {
 export const TE_VENDOR_LABEL = 'TE';
 export const TE_ORCH_CHOICE_ID = 'orch';
 export const TE_ORCH_LABEL = 'TE Orch';
+
+/**
+ * The name a lead speaks under. TE Orch works through many leads and models but answers as one,
+ * so its status lines, reply headers and errors never name the lead or model behind a turn.
+ * Returns null for every other lead.
+ */
+export function teOrchVoice(lead) {
+  return lead?.te?.kind === TE_ORCH_CHOICE_ID ? TE_ORCH_LABEL : null;
+}
 export const TE_ORCH_DISPLAY_NAME = 'TE Orchestrator';
 export const TE_INSTANCE_MANAGER_CHOICE_ID = 'instance-manager';
 export const TE_INSTANCE_MANAGER_LABEL = 'Agent Launcher';
