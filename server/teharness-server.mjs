@@ -32859,7 +32859,8 @@ function createOwnedServer(options, stateDir, owner) {
             if (!polCheck.ok) {
               return sendJson(res, 400, { ok: false, error: polCheck.error, message: polCheck.message });
             }
-            tePatchEffort = effCheck.effort;
+            // Turbo is local-only with effort forced to max; no caller override.
+            tePatchEffort = polCheck.modelPolicy === 'turbo' ? 'max' : effCheck.effort;
             tePatchPolicy = polCheck.modelPolicy;
             const teOrchTargetFleetMode = requestedUnpin
               ? state.fleetMode
@@ -32869,8 +32870,8 @@ function createOwnedServer(options, stateDir, owner) {
             if (!availNow.length) {
               return sendJson(res, 400, {
                 ok: false,
-                error: tePatchPolicy === 'local' ? 'te_no_local_gpu' : 'te_no_subscription',
-                message: tePatchPolicy === 'local'
+                error: (tePatchPolicy === 'local' || tePatchPolicy === 'turbo') ? 'te_no_local_gpu' : 'te_no_subscription',
+                message: (tePatchPolicy === 'local' || tePatchPolicy === 'turbo')
                   ? `No live local GPU is configured for ${TE_ORCH_LABEL} (Local). Local policy never falls back to Frontier.`
                   : (teOrchInTwin
                       ? `TECI cannot be used as a Twin. Sign in to a frontier CLI before starting ${TE_ORCH_LABEL} in Twin mode.`
@@ -32879,8 +32880,8 @@ function createOwnedServer(options, stateDir, owner) {
             }
             const currentProviderForOrch = lead.provider === 'custom' && isLocalEntry(leadCustomProvider(lead)) ? 'local' : lead.provider;
             const currentAllowedForOrch = (
-              (tePatchPolicy === 'local' && currentProviderForOrch === 'local')
-              || (tePatchPolicy !== 'local' && (TE_ORCH_VENDOR_SET.has(currentProviderForOrch)
+              ((tePatchPolicy === 'local' || tePatchPolicy === 'turbo') && currentProviderForOrch === 'local')
+              || ((tePatchPolicy !== 'local' && tePatchPolicy !== 'turbo') && (TE_ORCH_VENDOR_SET.has(currentProviderForOrch)
                 || (currentProviderForOrch === 'teci' && !teOrchInTwin)
                 || (tePatchPolicy === 'mixed' && currentProviderForOrch === 'local')))
             ) && availNow.some((e) => e.provider === currentProviderForOrch);

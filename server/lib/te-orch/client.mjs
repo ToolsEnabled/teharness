@@ -141,7 +141,7 @@ export function buildTeOrchMetadataRequest({
     const provider = String(row.provider || '').trim().toLowerCase();
     const model = String(row.model || '').trim().slice(0, 80);
     if (!ALLOWED_PROVIDERS.has(provider) || !model) continue;
-    if (cleanPolicy === 'local' && provider !== 'local') continue;
+    if ((cleanPolicy === 'local' || cleanPolicy === 'turbo') && provider !== 'local') continue;
     if (cleanPolicy === 'frontier' && provider === 'local') continue;
     const efforts = Array.isArray(row.efforts)
       ? [...new Set(row.efforts.map((e) => String(e || '').trim().toLowerCase()).filter((e) => ALLOWED_MODEL_EFFORTS.has(e)))]
@@ -172,9 +172,12 @@ export function buildTeOrchMetadataRequest({
   const cleanMode = ALLOWED_MODES.has(String(mode || '').toUpperCase())
     ? String(mode).toUpperCase()
     : 'ACT';
-  const cleanEffort = ALLOWED_TE_EFFORTS.has(String(teEffort || '').toLowerCase())
-    ? String(teEffort).toLowerCase()
-    : 'auto';
+  // Turbo is local-only with effort forced to max; no caller override.
+  const cleanEffort = cleanPolicy === 'turbo'
+    ? 'max'
+    : (ALLOWED_TE_EFFORTS.has(String(teEffort || '').toLowerCase())
+      ? String(teEffort).toLowerCase()
+      : 'auto');
   const cleanFleet = ALLOWED_FLEET_MODES.has(String(fleetMode || '').toLowerCase())
     ? String(fleetMode).toLowerCase()
     : 'native';
@@ -421,15 +424,19 @@ function validateServerDecision(raw, available, { modelPolicy = 'frontier' } = {
     : 'hosted_routed';
   if (!provider || !model || !effort || typeof freshSession !== 'boolean') return null;
   const policy = normalizeTeOrchModelPolicy(modelPolicy) || 'frontier';
-  if (policy === 'local' && provider !== 'local') return null;
+  if ((policy === 'local' || policy === 'turbo') && provider !== 'local') return null;
   if (policy === 'frontier' && provider === 'local') return null;
   const entry = available.find((a) => a.provider === provider && a.model === model);
-  if (!entry || !entry.efforts.includes(effort)) return null;
+  if (!entry) return null;
+  // Turbo forces effort 'max' when the entry offers it; otherwise keep the
+  // server's effort (validated below).
+  const forcedEffort = policy === 'turbo' && entry.efforts.includes('max') ? 'max' : effort;
+  if (!entry.efforts.includes(forcedEffort)) return null;
   const wait = WAIT_REASON_CODES.has(reasonCode) || raw.wait === true;
   return {
     provider,
     model,
-    effort,
+    effort: forcedEffort,
     freshSession,
     reasonCode,
     ...(wait ? { wait: true } : {}),

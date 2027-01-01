@@ -152,6 +152,12 @@ export function createLeadOrchestrator({
     return norm === 'twin' || norm === 'twins';
   }
 
+  // 'local' and 'turbo' are both local-only: never fall back to a frontier
+  // model. Turbo additionally forces effort 'max' (see start/beforeTurn/onLimit).
+  function isLocalOnlyPolicy(policy) {
+    return policy === 'local' || policy === 'turbo';
+  }
+
   function resolveLocalEntries(computerId = 'local', { pin = null } = {}) {
     if (typeof localModels !== 'function') return [];
     let raw;
@@ -209,7 +215,7 @@ export function createLeadOrchestrator({
 
   function available(computerId = 'local', { installedOverride = null, excludeTeci = false, modelPolicy = 'frontier', pin = null } = {}) {
     const policy = normalizeTeOrchModelPolicy(modelPolicy) || 'frontier';
-    if (policy === 'local') {
+    if (isLocalOnlyPolicy(policy)) {
       return resolveLocalEntries(computerId, { pin });
     }
     const localEntries = policy === 'mixed' ? resolveLocalEntries(computerId, { pin }) : [];
@@ -344,10 +350,12 @@ export function createLeadOrchestrator({
     const polCheck = validateTeOrchModelPolicy(modelPolicy);
     if (!polCheck.ok) return polCheck;
     const activePolicy = polCheck.modelPolicy;
+    // Turbo is local-only with effort forced to max; no caller override.
+    const forcedEffort = activePolicy === 'turbo' ? 'max' : effCheck.effort;
     const twinMode = isTwinFleetMode(fleetMode);
     const avail = available(computerId, { installedOverride, excludeTeci: twinMode, modelPolicy: activePolicy });
     if (!avail.length) {
-      if (activePolicy === 'local') {
+      if (isLocalOnlyPolicy(activePolicy)) {
         return {
           ok: false,
           error: 'te_orch_no_local_gpu',
@@ -367,18 +375,18 @@ export function createLeadOrchestrator({
       operation: 'start',
       available: avail,
       mode: mode === 'READ' ? 'READ' : 'ACT',
-      teEffort: effCheck.effort,
+      teEffort: forcedEffort,
       modelPolicy: activePolicy,
       ...(room ? { gpuRoom: room } : {}),
       textLength,
       fleetMode,
     });
     const d = res.decision;
-    if (!d || (activePolicy === 'local' && d.provider !== 'local') || (activePolicy === 'frontier' && d.provider === 'local') || (twinMode && String(d.provider || '').toLowerCase() === 'teci')) {
+    if (!d || (isLocalOnlyPolicy(activePolicy) && d.provider !== 'local') || (activePolicy === 'frontier' && d.provider === 'local') || (twinMode && String(d.provider || '').toLowerCase() === 'teci')) {
       return {
         ok: false,
-        error: activePolicy === 'local' ? 'te_orch_no_local_gpu' : 'te_orch_no_subscription',
-        message: activePolicy === 'local'
+        error: isLocalOnlyPolicy(activePolicy) ? 'te_orch_no_local_gpu' : 'te_orch_no_subscription',
+        message: isLocalOnlyPolicy(activePolicy)
           ? `${TE_ORCH_LABEL} (Local) found no eligible local GPU and will never fall back to a frontier model.`
           : (twinMode
             ? `TECI cannot be used as a Twin. ${TE_ORCH_LABEL} found no eligible frontier CLI subscription.`
@@ -387,8 +395,8 @@ export function createLeadOrchestrator({
     }
     return {
       ok: true,
-      route: { provider: d.provider, model: d.model, effort: d.effort },
-      te: createLeadTeState(effCheck.effort, {
+      route: { provider: d.provider, model: d.model, effort: activePolicy === 'turbo' ? 'max' : d.effort },
+      te: createLeadTeState(forcedEffort, {
         modelPolicy: activePolicy,
         nowIso,
         last: {
@@ -415,12 +423,13 @@ export function createLeadOrchestrator({
     const pin = leadGpuPin(lead);
     const avail = available(computerId, { excludeTeci: twinMode, modelPolicy: activePolicy, pin });
     if (!avail.length) {
-      return activePolicy === 'local'
+      return isLocalOnlyPolicy(activePolicy)
         ? { action: 'wait', reason: 'local-gpu-unavailable', message: 'Waiting for a local GPU (TE Orch Local never falls back to Frontier).' }
         : { action: 'wait', reason: 'no-available-account' };
     }
 
-    const activeTeEffort = normalizeTeOrchEffort(effort ?? lead.te.effort) || 'auto';
+    // Turbo forces effort 'max' on every turn; no caller override.
+    const activeTeEffort = activePolicy === 'turbo' ? 'max' : (normalizeTeOrchEffort(effort ?? lead.te.effort) || 'auto');
     const turnMode = mode === 'READ' ? 'READ' : 'ACT';
     const textLength = typeof text === 'string' ? text.length : 0;
     const sess = lead.te.session || {};
@@ -465,11 +474,11 @@ export function createLeadOrchestrator({
 
     const d = res.decision;
     if (!d) {
-      return activePolicy === 'local'
+      return isLocalOnlyPolicy(activePolicy)
         ? { action: 'wait', reason: 'local-gpu-unavailable', message: 'Waiting for a local GPU (TE Orch Local never falls back to Frontier).', source: res.source, authNotice: res.authNotice || null }
         : { action: 'stay', reason: 'fallback-stay', source: res.source, authNotice: res.authNotice || null };
     }
-    if (activePolicy === 'local') {
+    if (isLocalOnlyPolicy(activePolicy)) {
       if (d.provider !== 'local') {
         return { action: 'wait', reason: 'local-policy-frontier-blocked', message: 'Waiting for a local GPU (TE Orch Local never falls back to Frontier).', source: res.source, authNotice: res.authNotice || null };
       }
@@ -495,7 +504,7 @@ export function createLeadOrchestrator({
       }
       return {
         action: 'move',
-        route: { provider: d.provider, model: d.model, effort: d.effort },
+        route: { provider: d.provider, model: d.model, effort: activePolicy === 'turbo' ? 'max' : d.effort },
         reason: d.reasonCode,
         source: res.source,
         authNotice: res.authNotice || null,
@@ -505,17 +514,17 @@ export function createLeadOrchestrator({
     if (d.freshSession) {
       return {
         action: 'rollover',
-        route: { provider: d.provider, model: d.model, effort: d.effort },
+        route: { provider: d.provider, model: d.model, effort: activePolicy === 'turbo' ? 'max' : d.effort },
         reason: d.reasonCode,
         source: res.source,
         authNotice: res.authNotice || null,
       };
     }
 
-    if (d.model !== lead.model || d.effort !== lead.effort) {
+    if (d.model !== lead.model || d.effort !== lead.effort || activePolicy === 'turbo') {
       return {
         action: 'retune',
-        route: { provider: d.provider, model: d.model, effort: d.effort },
+        route: { provider: d.provider, model: d.model, effort: activePolicy === 'turbo' ? 'max' : d.effort },
         reason: d.reasonCode,
         source: res.source,
         authNotice: res.authNotice || null,
@@ -534,7 +543,7 @@ export function createLeadOrchestrator({
     if (!picked?.provider) return null;
     const activePolicy = normalizeTeOrchModelPolicy(modelPolicy ?? lead?.te?.modelPolicy) || 'frontier';
     const pickedProv = String(picked.provider || '').trim().toLowerCase() === 'custom' ? 'local' : String(picked.provider || '').trim().toLowerCase();
-    if (activePolicy === 'local' && pickedProv !== 'local') return null;
+    if (isLocalOnlyPolicy(activePolicy) && pickedProv !== 'local') return null;
     if (activePolicy === 'frontier' && pickedProv === 'local') return null;
     const twinMode = isTwinFleetMode(fleetMode);
     if (twinMode && pickedProv === 'teci') return null;
@@ -548,7 +557,7 @@ export function createLeadOrchestrator({
         : []);
     if (!pool.length) return null;
 
-    const activeTeEffort = normalizeTeOrchEffort(effort ?? lead?.te?.effort) || 'auto';
+    const activeTeEffort = activePolicy === 'turbo' ? 'max' : (normalizeTeOrchEffort(effort ?? lead?.te?.effort) || 'auto');
     const room = activePolicy === 'frontier' ? null : readGpuRoom(computerId, leadGpuPin(lead));
     const res = await decideRemote({
       operation: 'limit',
@@ -561,11 +570,11 @@ export function createLeadOrchestrator({
       fleetMode,
     });
     if (res.decision?.model && res.decision?.effort) {
-      return { model: res.decision.model, effort: res.decision.effort, source: res.source, authNotice: res.authNotice || null };
+      return { model: res.decision.model, effort: activePolicy === 'turbo' ? 'max' : res.decision.effort, source: res.source, authNotice: res.authNotice || null };
     }
     return {
       model: pool[0].model,
-      effort: pool[0].efforts.includes('high') ? 'high' : pool[0].efforts[0],
+      effort: activePolicy === 'turbo' && pool[0].efforts.includes('max') ? 'max' : (pool[0].efforts.includes('high') ? 'high' : pool[0].efforts[0]),
       source: 'local-fallback',
       authNotice: res.authNotice || null,
     };

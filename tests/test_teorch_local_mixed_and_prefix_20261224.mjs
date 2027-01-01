@@ -233,6 +233,80 @@ test('2. TE Orch Frontier / Local / Mixed wire schema, gpuRoom metadata safety, 
   assert.equal(waitDecision.action, 'wait');
 });
 
+test('2b. Turbo decision path: local-only availability, effort forced to max, frontier decisions rejected', async () => {
+  const orch = createLeadOrchestrator({
+    teloginsStore: {
+      getApiKey: () => null,
+      getApiUrl: () => '',
+      isTeciApiEnabled: () => false,
+      pickCliAccount: () => ({ known: true, account: { id: 'acc-1' } }),
+      presentAvailableModels: () => [{ provider: 'claude', model: 'claude-opus-4-6' }],
+      providerPriority: () => ['claude'],
+    },
+    resolveModel: (p, m) => ({ id: m || 'claude-opus-4-6', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high' }),
+    installedVendors: () => ['claude'],
+    localModels: () => [{ model: 'local-model-a', efforts: ['low', 'medium', 'high', 'max'], maxContextTokens: 65536, freeSlots: 2, kvFreeRatio: 0.8 }],
+    gpuRoom: () => ({ totalLocalGpus: 1, freeSlots: 2, maxFreeSlots: 2, kvFreeRatio: 0.8 }),
+  });
+  // available() for turbo returns only local entries, never frontier.
+  const avail = orch.available('local', { modelPolicy: 'turbo' });
+  assert.ok(avail.length > 0);
+  assert.ok(avail.every((e) => e.provider === 'local'));
+  // start() with turbo: local-only route, effort forced to max despite 'low' request.
+  const started = await orch.start('local', { mode: 'ACT', effort: 'low', modelPolicy: 'turbo' });
+  assert.equal(started.ok, true);
+  assert.equal(started.route.provider, 'local');
+  assert.equal(started.route.effort, 'max');
+  assert.equal(started.te.modelPolicy, 'turbo');
+  assert.equal(started.te.effort, 'max');
+  // beforeTurn with turbo forces effort max on the route.
+  const turn = await orch.beforeTurn({
+    computerId: 'local',
+    provider: 'custom',
+    model: 'local-model-a',
+    effort: 'low',
+    te: started.te,
+  }, { text: 'Inspect logs', mode: 'ACT', effort: 'low' });
+  assert.ok(['move', 'retune', 'stay'].includes(turn.action));
+  if (turn.route) assert.equal(turn.route.effort, 'max');
+  // Metadata request for turbo filters frontier entries and forces teEffort max.
+  const req = buildTeOrchMetadataRequest({
+    operation: 'turn',
+    mode: 'ACT',
+    teEffort: 'low',
+    modelPolicy: 'turbo',
+    available: [
+      { provider: 'claude', model: 'claude-opus-4-6', efforts: ['low', 'medium', 'high', 'max'] },
+      { provider: 'local', model: 'local-model-a', efforts: ['low', 'medium', 'high', 'max'], freeSlots: 2 },
+    ],
+  });
+  assert.equal(req.modelPolicy, 'turbo');
+  assert.equal(req.teEffort, 'max');
+  assert.ok(req.available.every((a) => a.provider === 'local'));
+  // A frontier server decision under turbo is rejected and falls back locally.
+  const fakeBadServerFetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      provider: 'claude',
+      model: 'claude-opus-4-6',
+      effort: 'high',
+      freshSession: false,
+      reasonCode: 'bad_frontier_leak',
+    }),
+  });
+  const guarded = await requestTeOrchDecision({
+    teOrchApiUrl: 'https://api.example.invalid/api/v1/te-orch',
+    apiKey: 'te_test_key',
+    payload: req,
+    fetchImpl: fakeBadServerFetch,
+  });
+  assert.equal(guarded.decision.provider, 'local');
+  assert.equal(guarded.decision.effort, 'max');
+  assert.equal(guarded.fallbackReason, 'invalid_response');
+});
+
 test('3. Fleet V6 local actor, no-Frontier Local enforcement across router/split/graphs/contracts, and monotonic taint propagation', async () => {
   assert.equal(mapLeadProviderToFleetActor('local'), 'codex');
   assert.equal(mapLeadProviderToFleetActor('local', { allowLocal: true }), 'local');
