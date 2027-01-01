@@ -513,6 +513,96 @@ def unfinished_answer_notes(partial: dict | None, max_chars: int = _ANSWER_NOTES
 
 
 # ---------------------------------------------------------------------------
+# Character-threshold conversation compaction (ported from
+# server/lib/tesolo-agent.mjs compactConversationIfNeeded)
+# ---------------------------------------------------------------------------
+
+COMPACT_MIN_TOOL_CHARS = 1_400
+COMPACT_HEAD_CHARS = 700
+COMPACT_TAIL_CHARS = 400
+COMPACT_KEEP_RECENT_MESSAGES = 4
+DEFAULT_COMPACT_THRESHOLD_CHARS = 209_712
+_NOTES_MARKER = "[I stopped here to read the message below."
+
+
+def _estimate_conversation_chars(conversation: list[dict]) -> int:
+    total = 0
+    for msg in conversation:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            total += len(content)
+        elif isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if isinstance(block.get("text"), str):
+                    total += len(block["text"])
+                elif isinstance(block.get("content"), str):
+                    total += len(block["content"])
+                elif isinstance(block.get("input"), dict):
+                    try:
+                        total += len(json.dumps(block["input"]))
+                    except Exception:  # noqa: BLE001
+                        pass
+        if isinstance(msg.get("tool_calls"), list):
+            for tc in msg["tool_calls"]:
+                fn = tc.get("function") or {}
+                total += len(str(fn.get("name") or "")) + len(str(fn.get("arguments") or ""))
+    return total
+
+
+def _compact_tool_text(raw_text, label: str = "tool") -> str:
+    text = str(raw_text or "")
+    if len(text) <= COMPACT_MIN_TOOL_CHARS:
+        return text
+    head = text[:COMPACT_HEAD_CHARS].rstrip()
+    tail = text[-COMPACT_TAIL_CHARS:].lstrip()
+    omitted = max(0, len(text) - len(head) - len(tail))
+    return (f"{head}\n... [compacted {omitted} chars of earlier {label} output "
+            f"to preserve context window] ...\n{tail}")
+
+
+def compact_conversation_if_needed(conversation: list[dict], *, protocol: str = "openai",
+                                   threshold_chars: int | None = None,
+                                   keep_recent: int = COMPACT_KEEP_RECENT_MESSAGES) -> dict:
+    """Shorten older oversized tool results and steer notes in place when the
+    conversation exceeds the character threshold. System, user words, and the
+    most recent messages are kept verbatim. Returns a stats dict."""
+    if not conversation:
+        return {"compacted": False, "compactedCount": 0, "beforeChars": 0, "afterChars": 0}
+    threshold = int(threshold_chars) if threshold_chars else DEFAULT_COMPACT_THRESHOLD_CHARS
+    before = _estimate_conversation_chars(conversation)
+    if threshold <= 0 or before <= threshold:
+        return {"compacted": False, "compactedCount": 0, "beforeChars": before, "afterChars": before}
+    keep_count = max(2, int(keep_recent) or COMPACT_KEEP_RECENT_MESSAGES)
+    stop_idx = max(0, len(conversation) - keep_count)
+    compacted_count = 0
+    for msg in conversation[:stop_idx]:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if msg.get("role") == "assistant" and isinstance(content, str) and content.startswith(_NOTES_MARKER):
+            if len(content) > COMPACT_MIN_TOOL_CHARS:
+                msg["content"] = _compact_tool_text(content, "notes and background")
+                compacted_count += 1
+        elif protocol == "anthropic" and msg.get("role") == "user" and isinstance(content, list):
+            for block in content:
+                if (isinstance(block, dict) and block.get("type") == "tool_result"
+                        and isinstance(block.get("content"), str)
+                        and len(block["content"]) > COMPACT_MIN_TOOL_CHARS):
+                    block["content"] = _compact_tool_text(block["content"], "tool_result")
+                    compacted_count += 1
+        elif msg.get("role") == "tool" and isinstance(content, str) and len(content) > COMPACT_MIN_TOOL_CHARS:
+            msg["content"] = _compact_tool_text(content, msg.get("name") or "tool")
+            compacted_count += 1
+    after = _estimate_conversation_chars(conversation)
+    return {"compacted": compacted_count > 0, "compactedCount": compacted_count,
+            "beforeChars": before, "afterChars": after}
+
+
+# ---------------------------------------------------------------------------
 # Main turn loop
 # ---------------------------------------------------------------------------
 
@@ -815,6 +905,15 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
         while steps < cfg.max_steps and not cfg.cancel.is_set():
             steps += 1
             collect_background()
+            if cfg.compact_threshold_chars:
+                comp = compact_conversation_if_needed(
+                    conversation, protocol=cfg.provider,
+                    threshold_chars=cfg.compact_threshold_chars)
+                if comp["compacted"]:
+                    _emit(cfg, "compacted", {"compactedCount": comp["compactedCount"],
+                                             "beforeChars": comp["beforeChars"],
+                                             "afterChars": comp["afterChars"]})
+                    _emit(cfg, "status", "Context compacted.")
             if cfg.compactor is not None:
                 comp = cfg.compactor.prepare(conversation, cfg.tools)
                 if comp.compacted:

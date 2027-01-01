@@ -266,7 +266,21 @@ test('a small context gets the newest part of a long unfinished answer', async (
   await turn.done;
 });
 
-test.skip('compaction shortens the notes, and the steer keeps its words — conversation compaction by character threshold not ported', async () => {});
+test('compaction shortens the notes, and the steer keeps its words', async (t) => {
+  const turn = startTurn(t, { compactThresholdChars: 32_000 });
+  for (let i = 0; i < 8; i += 1) {
+    const call = await turn.call(i);
+    call.thinks(`${'thoughts '.repeat(4_000)}newest ${i}`);
+    await readBy(turn);
+    turn.steer(`Use paint ${i}.`);
+  }
+  const last = await turn.call(8);
+  const notes = text(last.messages[1]);
+  assert.match(notes, /\[compacted \d+ chars of earlier notes and background output/);
+  assert.equal(text(last.messages.at(-1)), '[Operator mid-turn steer] Use paint 7.');
+  last.says('Done.');
+  assert.equal((await turn.done).ok, true);
+});
 
 test('a server that is not local is stopped even before its first word', async (t) => {
   const turn = startTurn(t);
@@ -350,7 +364,19 @@ test('the steer is signed as a real user message; the notes and the result of a 
 
 test.skip('after a time limit, only the words of the user go on as the words of the user — finish_reason="length" auto-continuation not ported', async () => {});
 
-test.skip('a result in the conversation is shortened like the output of a tool, the words of the user are not — conversation compaction by character threshold not ported', async () => {});
+test('a result in the conversation is shortened like the output of a tool, the words of the user are not', async (t) => {
+  const turn = startTurn(t, { compactThresholdChars: 3_000 });
+  (await turn.call(0)).runs(`python3 -c "print('y' * 5000)"`);
+  (await turn.call(1)).runs('echo second');
+  (await turn.call(2)).runs('echo third');
+  const third = await turn.call(3);
+  const firstResult = text(third.messages.find((m) => m.role === 'tool'));
+  assert.match(firstResult, /\[compacted \d+ chars of earlier run_command output/);
+  assert.ok(firstResult.length < 1_400, `${firstResult.length} characters`);
+  assert.equal(text(third.messages.find((m) => m.role === 'user')), 'Paint the house.');
+  third.says('Done.');
+  assert.equal((await turn.done).ok, true);
+});
 
 test('the four texts for the model', async () => {
   const notes = await import('../server/lib/mid-turn-notes.mjs');
