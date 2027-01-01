@@ -195,9 +195,11 @@ class Config:
     lock_wait: float = 30
     # Seconds a read waits for a sync already running when the copy is stale (0 = never wait).
     read_wait: float = 3
+    # TE Orch pool copies are read-only: brief/memory writes are refused, reads still work.
+    readOnlyKnowledge: bool = False
     @classmethod
     def load(cls, value):
-        if not isinstance(value, dict) or set(value) - {'repo','origin','sync','interval','timeout','interior','author_name','author_email','stale_after','attempt_history','lock_wait','read_wait'}:
+        if not isinstance(value, dict) or set(value) - {'repo','origin','sync','interval','timeout','interior','author_name','author_email','stale_after','attempt_history','lock_wait','read_wait','readOnlyKnowledge'}:
             raise KnowledgeError('CONFIG_INVALID', 'Unknown configuration fields')
         value = dict(value)
         if not value.get('repo') and not value.get('origin'):
@@ -222,6 +224,8 @@ class Config:
                 raise KnowledgeError('CONFIG_INVALID', 'lock_wait and read_wait must be nonnegative finite seconds')
         if type(result.attempt_history) is not int or result.attempt_history < 1:
             raise KnowledgeError('CONFIG_INVALID', 'attempt_history must be a positive integer')
+        if not isinstance(result.readOnlyKnowledge, bool):
+            raise KnowledgeError('CONFIG_INVALID', 'readOnlyKnowledge must be a boolean')
         return result
 
 
@@ -4728,6 +4732,8 @@ def _spellings(name):
 
 
 def call(knowledge, name, arguments):
+    if getattr(getattr(knowledge, 'config', None), 'readOnlyKnowledge', False) and name in (BRIEF_WRITES | MEMORY_WRITES):
+        raise KnowledgeError('READ_ONLY_KNOWLEDGE', f'{name} is refused: this Knowledge copy is read-only')
     tool = next((t for t in TOOLS if t['name']==name),None)
     if tool is None:
         raise KnowledgeError('UNKNOWN_TOOL','Unknown tool; the tools are '+', '.join(t['name'] for t in LISTED_TOOLS))

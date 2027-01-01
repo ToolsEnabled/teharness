@@ -723,41 +723,6 @@ export function createInstanceRoutes({
       } catch (e) {
         return instanceBindingError(res, { code: 'HPCC_LAUNCH_FAILED' }, e.message || 'Could not launch HPCC GPU.', 409);
       }
-      if (started?.queued_for_gpu) {
-        const job = started.slurm_job_id || started.id;
-        if (leadAction !== 'warm') {
-          const waitMs = Math.max(6 * 60 * 60 * 1000, (Number(started.hours) || 4) * 3600 * 1000);
-          const until = Date.now() + waitMs;
-          void (async () => {
-            while (Date.now() < until) {
-              try {
-                const ready = await resolveManagedInstance(started.id, '');
-                if (ready?.ready) {
-                  const leadInstance = normalizeLeadModelInstance({
-                    target: 'managed', managedId: ready.id, vendor: 'hpcc', provider: 'hpcc',
-                    region: ready.region, engine: ready.engine, model: ready.model, gpu: ready.gpu,
-                    endpointUrl: ready.endpointUrl, tools: true,
-                    instanceSlots: body?.teOrch === true ? 1 : (body.instanceSlots ?? ready.instanceSlots ?? 1),
-                    ctx: body.ctx ?? ready.ctx, updatedAt: nowIso(),
-                  });
-                  const attached = await commitGpuLead({ body, leadAction, targetLead, leadInstance, summaryLine: withoutALead(ready), runner: loadInstanceRunnerConfig(stateDir) });
-                  if (attached?.ok) {
-                    saveState();
-                    broadcast('state', fullSnapshot());
-                  }
-                  return;
-                }
-              } catch { /* still queued */ }
-              await new Promise((r) => setTimeout(r, 15000));
-            }
-          })();
-        }
-        return sendJson(res, 202, {
-          ok: true, launched: true, starting: true, queued: true,
-          slot: requestedSlot, managedId: started.id, slurmJobId: started.slurm_job_id || null,
-          summary: started.message || `HPCC ${requestedSlot} is queued until a GPU frees (SLURM ${job}).`,
-        });
-      }
       if (leadAction === 'warm') {
         return sendJson(res, 200, { ok: true, launched: true, warming: true, slot: requestedSlot, managedId: started.id, slurmJobId: started.slurm_job_id || null, hpcc: started });
       }
@@ -1241,7 +1206,7 @@ export function createInstanceRoutes({
       const requestedSlot = nextCfg.target === 'desktop'
         ? null
         : normalizeColabSlot(body?.slot ?? body?.colabSlot ?? nextCfg.slot);
-      if (nextCfg.target !== 'desktop' && requestedSlot == null) return instanceBindingError(res, null, 'Choose Colab slot 1, 2, or auto.', 400);
+      if (nextCfg.target !== 'desktop' && requestedSlot == null) return instanceBindingError(res, null, `Choose Colab slot 1–${COLAB_SLOT_COUNT}, or auto.`, 400);
       // A GPU that runs TE Orch is full: no launch replaces it unless the person asks for that in so many words.
       if (requestedSlot !== 'auto' && !body?.replace
           && boundInstanceLeads(requestedSlot || 0).some((l) => l.id !== targetLead?.id && l.te?.kind === 'orch' && l.te.gpu)) {
@@ -1457,7 +1422,7 @@ export function createInstanceRoutes({
       }
       const invalid = instanceSettingsError(body);
       if (invalid) return instanceBindingError(res, null, invalid, 400);
-      if (requestedSlot == null) return instanceBindingError(res, null, 'Choose Colab slot 1, 2, or auto.', 400);
+      if (requestedSlot == null) return instanceBindingError(res, null, `Choose Colab slot 1–${COLAB_SLOT_COUNT}, or auto.`, 400);
       const location = gpuLeadWorkspace(body, body?.allocateOnly ? 'warm' : String(body?.leadAction || '').trim().toLowerCase());
       if (location?.error) return instanceBindingError(res, location, location.error);
       const bindTarget = body?.leadAction === 'bind' ? getState().leads.find((l) => l.id === body.leadId) : null;
@@ -1850,8 +1815,8 @@ export function createInstanceRoutes({
     if (req.method === 'POST' && pathname === '/api/instances/hot-swap') {
       const body = await readJsonBody(req).catch(() => ({}));
       const slot = normalizeColabSlot(body?.slot ?? 'auto', { allowDesktop: true });
-      if (slot !== 0 && slot !== 1 && slot !== 2) {
-        return sendJson(res, 400, { ok: false, code: 'INVALID_SLOT', error: 'Specify concrete slot 0 (desktop), 1, or 2 for hot-swap.' });
+      if (!Number.isInteger(slot) || slot < 0 || slot > COLAB_SLOT_COUNT) {
+        return sendJson(res, 400, { ok: false, code: 'INVALID_SLOT', error: `Specify concrete slot 0 (desktop) or 1–${COLAB_SLOT_COUNT} for hot-swap.` });
       }
       const catalog = resolveInstanceCatalog(stateDir);
       const rawPid = typeof body?.presetId === 'string' ? body.presetId.trim().toLowerCase()

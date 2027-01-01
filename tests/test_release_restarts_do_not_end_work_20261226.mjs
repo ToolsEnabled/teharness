@@ -140,6 +140,22 @@ test('a first short crash keeps the lead queued and resumes immediately', () => 
   assert.equal(lead.stoppedByRestart, undefined);
 });
 
+test('two consecutive planned restarts keep totalAttempts at 0 (no attempt-fallback burn)', () => {
+  const state = busy({ total: 0, ranMs: 2_000, text: '' });
+  state.leads[0].inflight.totalAttempts = 0;
+  reconcileRestart(state, 'live-cli', new Set(), { planned: true });
+  const first = state.leads[0].queue[0];
+  assert.equal(first.totalAttempts, 0);
+  assert.equal(first.crashStreak, undefined);
+  // Second planned restart, fed the recovered item back as the inflight turn.
+  const state2 = busy({ total: 0, ranMs: 2_000, text: '' });
+  state2.leads[0].inflight.totalAttempts = first.totalAttempts;
+  state2.leads[0].inflight.attempt = first.attempt;
+  reconcileRestart(state2, 'live-cli', new Set(), { planned: true });
+  assert.equal(state2.leads[0].queue[0].totalAttempts, 0);
+  assert.equal(state2.leads[0].queue[0].crashStreak, undefined);
+});
+
 test('a planned restart does not burn totalAttempts or the crash streak, even with no progress or a short run', () => {
   for (const kind of [{ text: '' }, { ranMs: 2_000 }]) {
     const state = busy(kind);

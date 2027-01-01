@@ -6,6 +6,9 @@ import path from 'node:path';
 import { createDoctorEngine } from '../server/lib/doctor-engine.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
 
+// The custom endpoint probe must answer healthy, or runDoctorOn skips the route.
+const healthyFetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+
 function makeMockTelogins({ customProviders = [] } = {}) {
   return {
     getPublicCustomProviders: () => customProviders,
@@ -35,6 +38,7 @@ test('Doctor selects custom/local provider in full repair mode without falling b
     getState: () => state,
     teloginsStore: makeMockTelogins({ customProviders }),
     store: { getHealth: () => ({ ok: true }), appendEvent: () => {} },
+    fetchImpl: healthyFetch,
     apiClient: { telemetry: { localLlmReachable: true } },
     runDoctorAgent: async (req) => {
       calls.push(req);
@@ -83,6 +87,7 @@ test('Custom doctor CRUD, fault->repair->recheck cycle, and persistence across r
     getState: () => state,
     teloginsStore: makeMockTelogins({ customProviders }),
     store: { getHealth: () => ({ ok: true }), appendEvent: () => {} },
+    fetchImpl: healthyFetch,
     apiClient: { telemetry: { localLlmReachable: true } },
     runCustomCheck: async () => {
       checkCount += 1;

@@ -1189,6 +1189,35 @@ export function createDoctorEngine({
         if (customRoute) chain.unshift(customRoute);
       }
     }
+    // With a custom (own model server) preference and explicit fallback targets, the doctor
+    // chain is exactly the primary plus those fallbacks — vendor CLIs are not doctor fallbacks.
+    if (isCustomPreferred && Array.isArray(policy.fallbackTargets) && policy.fallbackTargets.length > 0) {
+      const primary = chain[0]?.provider === 'custom' ? chain[0] : null;
+      const seen = new Set(primary ? [`custom:${primary.customProviderId}:${primary.model}`] : []);
+      const rows = primary ? [primary] : [];
+      for (const fb of policy.fallbackTargets) {
+        const t = normalizeDoctorTarget(fb, customProviders);
+        if (!t) continue;
+        if (t.provider === 'custom') {
+          const cp = customProviders.find((c) => c && c.id === t.customProviderId);
+          const route = cp ? makeCustomRoute(cp, t.model, cooldowns, doctorMode) : null;
+          if (!route) continue;
+          const key = `custom:${route.customProviderId}:${route.model}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          rows.push(route);
+        } else if (t.provider !== 'auto') {
+          const row = chain.find((c) => c.provider === t.provider);
+          if (!row || seen.has(t.provider)) continue;
+          seen.add(t.provider);
+          rows.push({ ...row });
+        }
+      }
+      if (rows.length > 0) {
+        chain.length = 0;
+        rows.forEach((row, i) => { row.rank = i; chain.push(row); });
+      }
+    }
     for (const row of chain) row.mode = doctorMode;
 
     // Primary choice: first ready (healthy + not cooling down)

@@ -1172,6 +1172,10 @@ export function createWorkerRunner({
         pending: false,
         ...(previousWorker && !queuedWorker && Number(previousWorker.restartDispatch?.crashStreak) > 0
           ? { crashStreak: Number(previousWorker.restartDispatch.crashStreak) } : {}),
+        // Preserve totalAttempts exactly (including 0) so a planned restart
+        // never burns it via the attempt fallback on the next restart.
+        ...(previousWorker && !queuedWorker && previousWorker.restartDispatch?.totalAttempts !== undefined
+          ? { totalAttempts: Number(previousWorker.restartDispatch.totalAttempts) || 0 } : {}),
     };
 
     const launchProvider = wait ? resumePick.provider : initialLimit ? initialContinuation.account && initialContinuation.provider : provider;

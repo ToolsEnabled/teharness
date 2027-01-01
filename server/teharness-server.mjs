@@ -5597,6 +5597,7 @@ function createOwnedServer(options, stateDir, owner) {
         startedAt: nowIso(),
         pending: false,
         ...(Number(body._restartCrashStreak) > 0 ? { crashStreak: Number(body._restartCrashStreak) } : {}),
+        ...(body._restartTotalAttempts !== undefined ? { totalAttempts: Number(body._restartTotalAttempts) || 0 } : {}),
       };
     }
 
@@ -14207,7 +14208,8 @@ function createOwnedServer(options, stateDir, owner) {
       const queuedHead = lead.queue?.[0];
       if (queuedHead && (queuedHead.resumeFromMessageId || Number(queuedHead.attempt) > 0)) {
         const staggerMs = nextRestartStaggerMs(lead);
-        if (staggerMs > 0) queuedHead.notBeforeMs = nowBootMs + staggerMs;
+        // Never shorten a crash-backoff wait already stored on the item.
+        if (staggerMs > 0) queuedHead.notBeforeMs = Math.max(Number(queuedHead.notBeforeMs) || 0, nowBootMs + staggerMs);
       }
     }
     for (const lead of state.leads) {
@@ -15171,7 +15173,9 @@ function createOwnedServer(options, stateDir, owner) {
       if (!delayTimers.has(key)) {
         const timer = setTimeout(() => {
           delayTimers.delete(key);
-          void resumeWorker(lead, worker).catch(console.error);
+          if (closing || recoveriesRunning.has(worker.id) || workerRunner.isStoppingWorker(worker.id)) return;
+          recoveriesRunning.add(worker.id);
+          void resumeWorker(lead, worker).catch(console.error).finally(() => recoveriesRunning.delete(worker.id));
         }, waitMs);
         timer.unref?.();
         delayTimers.set(key, timer);
@@ -15241,6 +15245,7 @@ function createOwnedServer(options, stateDir, owner) {
         ...(record.pause ? { _pause: record.pause } : {}),
         _restartAttempt: Number(record.nextAttempt ?? ((record.attempt || 0) + 1)) || 1,
         _restartCrashStreak: Number(record.crashStreak) || 0,
+        ...(record.totalAttempts !== undefined ? { _restartTotalAttempts: Number(record.totalAttempts) || 0 } : {}),
       }, resumeDelegation);
       if (redispatched.ok) {
         record.pending = false;
@@ -28078,9 +28083,13 @@ function createOwnedServer(options, stateDir, owner) {
       ...(state.execMode === 'preview' ? { simulated: true } : {}),
       externalApi: state.execMode === 'live-cli' && lead.provider === 'custom' && !prov.protocol.startsWith('cli:') && prov.protocol !== 'local-model',
       attempt: retainedTurn?.attempt || 0,
-      ...(Number(retainedTurn?.totalAttempts ?? retainedTurn?.attempt ?? 0) > 0
-        ? { totalAttempts: Number(retainedTurn?.totalAttempts ?? retainedTurn?.attempt ?? 0) }
-        : {}),
+      // Preserve totalAttempts exactly (including 0) so a planned restart never
+      // burns it via the attempt fallback on the next restart.
+      ...(retainedTurn?.totalAttempts !== undefined
+        ? { totalAttempts: Number(retainedTurn.totalAttempts) || 0 }
+        : retainedTurn?.attempt
+          ? { totalAttempts: Number(retainedTurn.attempt) || 0 }
+          : {}),
       ...(Number(retainedTurn?.crashStreak) > 0 ? { crashStreak: Number(retainedTurn.crashStreak) } : {}),
       ...(retainedTurn?.session && !restartPreSessionSwitch ? { session: retainedTurn.session } : {}),
       ...(retainedTurn?.watchdog ? { watchdog: retainedTurn.watchdog } : {}),

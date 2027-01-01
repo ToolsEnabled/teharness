@@ -577,6 +577,9 @@ test('Per-Lead GPU binding + 8-slot Colab pool (slot n on :18109+n) + same-GPU r
     const server = http.createServer((req, res) => {
       if (req.method === 'GET') return res.writeHead(404).end(); // the hub asks which model runs here
       if (req.url === '/v1/auth/session') { req.resume(); res.writeHead(404, { 'content-type': 'application/json' }); res.end('{"error":"not_found"}'); return; }
+      // Desktop lease heartbeats (POST /internal/leases) are legitimate
+      // separate traffic, not turn hits: only record chat completions.
+      if (req.url !== '/v1/chat/completions') { req.resume(); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true}'); return; }
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
