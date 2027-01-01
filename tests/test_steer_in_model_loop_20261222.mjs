@@ -8,9 +8,10 @@
  * 127.0.0.1 (ephemeral port). The Python loop appends "/v1/chat/completions" (or "/v1/messages") to baseUrl, so
  * baseUrl is the bare origin. Tools run through the real tesolo-mcp-server.mjs via mcpSpec.
  *
- * Skipped (Node-only behaviors not ported to the Python loop): background-tool grace (toolGraceMs), subagent
- * background execution, MCP-call non-interruption, conversation compaction by character threshold, and
- * finish_reason="length" auto-continuation.
+ * Skipped (Node-only behaviors not ported to the Python loop): subagent
+ * background execution (hub-level, not part of the API turn loop), conversation compaction by character
+ * threshold, and finish_reason="length" auto-continuation. Background-tool grace (toolGraceMs) is ported
+ * and covered by tesolo/tests/test_tesolo_api_turn.py (test_background_tool_grace_*).
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -187,7 +188,8 @@ for (const protocol of ['openai', 'anthropic']) {
     assert.equal(res.toolCalls.length, 1, 'the half-written call never ran');
   });
 
-  test.skip(`a call in the background has a result at once and its real result later (${protocol}) — background-tool grace not ported`, async () => {});
+  // Background-tool grace is covered by tesolo/tests/test_tesolo_api_turn.py
+  // (test_background_tool_grace_steer_releases_call).
 }
 
 test('a steer in the last step brings all steps of a turn of its own', async (t) => {
@@ -315,7 +317,10 @@ test('a command ends at its time limit even when a process that left its group k
 });
 
 test.skip('a helper of the model goes on while the steer goes in — subagent background execution not ported', async () => {});
-test.skip('a call to a tool server is never broken off — background-tool grace not ported', async () => {});
+// "a call to a tool server is never broken off" is covered by
+// tesolo/tests/test_tesolo_api_turn.py (test_background_tool_grace_*): a steer
+// during a tool run never cancels the call; it is released to the background
+// and its real result lands later.
 
 // Runs a turn whose signatures are checked as the model's server checks them. seen[i] is what the model gets to read.
 function signedTurn(t, options = {}) {

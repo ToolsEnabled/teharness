@@ -3,6 +3,7 @@
 import json
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -203,6 +204,97 @@ def test_anthropic_message_conversion():
     assert out[0] == {"role": "user", "content": "hi"}
     assert out[1]["role"] == "assistant" and out[1]["content"][1]["type"] == "tool_use"
     assert out[2]["role"] == "user" and out[2]["content"][0]["type"] == "tool_result"
+
+
+def test_background_tool_grace_steer_releases_call():
+    """A steer during the grace period releases a slow tool to the background:
+    an immediate placeholder tool row, the steer lands, and the real result
+    arrives later as an unsigned user message."""
+    frames = [_openai_tool_call_frame("read_file", {"path": "slow.txt"}),
+              {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}]
+    scenario = [frames, [_openai_text_frame("Steered.")], [_openai_text_frame("Final.")]]
+    server, port = _make_server(scenario)
+    try:
+        calls = []
+
+        def run_tool(name, args):
+            calls.append(name)
+            time.sleep(1.2)
+            return "slow-result"
+
+        steer_delivered = []
+
+        def drain_steers(boundary):
+            if not steer_delivered:
+                steer_delivered.append(True)
+                return [{"text": "Use blue paint."}]
+            return []
+
+        cfg = ApiTurnConfig(provider="openai", base_url=f"http://127.0.0.1:{port}",
+                            api_key="test", model="m", tools=TOOLS, run_tool=run_tool,
+                            drain_steers=drain_steers, tool_grace_ms=200)
+
+        def steerer():
+            time.sleep(0.1)
+            cfg.steer_event.set()
+
+        threading.Thread(target=steerer, daemon=True).start()
+        result = run_api_turn(cfg, [{"role": "user", "content": "Read slow.txt"}])
+        assert result["ok"] is True, result
+        assert result["text"] == "Final.", result
+        assert calls == ["read_file"], calls  # ran exactly once, never restarted
+        conv = result["conversation"]
+        placeholder = [m for m in conv if m.get("role") == "tool"
+                       and "Still running after" in str(m.get("content"))
+                       and "goes on in the background" in str(m.get("content"))]
+        assert len(placeholder) == 1, conv
+        assert any(m.get("content") == "[Operator mid-turn steer] Use blue paint."
+                   for m in conv if m.get("role") == "user"), conv
+        landed = [m for m in conv if m.get("role") == "user" and m.get("unsigned")
+                  and str(m.get("content", "")).startswith(
+                      "[Result of the call that went on in the background, after ")
+                  and str(m.get("content", "")).endswith("\nslow-result")]
+        assert len(landed) == 1, conv
+        assert "read_file" in landed[0]["content"], landed
+    finally:
+        server.shutdown()
+
+
+def test_background_tool_grace_tool_finishing_inside_grace_is_normal():
+    """A steer during the grace period does not background a tool that
+    finishes before the grace deadline: its real result is the tool row."""
+    frames = [_openai_tool_call_frame("read_file", {"path": "quick.txt"}),
+              {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}]
+    scenario = [frames, [_openai_text_frame("Done.")]]
+    server, port = _make_server(scenario)
+    try:
+        def run_tool(name, args):
+            time.sleep(0.3)
+            return "quick-result"
+
+        def drain_steers(boundary):
+            return []
+
+        cfg = ApiTurnConfig(provider="openai", base_url=f"http://127.0.0.1:{port}",
+                            api_key="test", model="m", tools=TOOLS, run_tool=run_tool,
+                            drain_steers=drain_steers, tool_grace_ms=2000)
+
+        def steerer():
+            time.sleep(0.1)
+            cfg.steer_event.set()
+
+        threading.Thread(target=steerer, daemon=True).start()
+        result = run_api_turn(cfg, [{"role": "user", "content": "Read quick.txt"}])
+        assert result["ok"] is True, result
+        assert result["text"] == "Done.", result
+        conv = result["conversation"]
+        assert any(m.get("role") == "tool" and m.get("content") == "quick-result"
+                   for m in conv), conv
+        assert not any("Still running after" in str(m.get("content")) for m in conv), conv
+        assert not any(str(m.get("content", "")).startswith(
+            "[Result of the call that went on in the background") for m in conv), conv
+    finally:
+        server.shutdown()
 
 
 if __name__ == "__main__":
