@@ -365,7 +365,7 @@ export function assertWorkspaceIsolationMode(stateDir, workspaceId, requestedMod
   };
 }
 
-export function registerProtectedWorkspace(stateDir, workspaceId, { mode = 'encrypted-folder', diskSizeMiB = 512, hypervisor = 'auto', label = '' } = {}) {
+export function registerProtectedWorkspace(stateDir, workspaceId, { mode = 'encrypted-folder', diskSizeMiB = null, hypervisor = 'auto', label = '' } = {}) {
   const binding = assertWorkspaceIsolationMode(stateDir, workspaceId, mode);
   if (binding.mode === 'standard') return null;
   const dir = workspaceMicroVmDir(stateDir, workspaceId);

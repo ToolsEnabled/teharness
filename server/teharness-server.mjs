@@ -31876,7 +31876,11 @@ function createOwnedServer(options, stateDir, owner) {
             // Always register on a successful start (including already-enrolled
             // cold starts, whose registry write was deferred above).
             if (wsObj.isolationMode === 'microvm-luks2') {
-              try { registerProtectedWorkspace(stateDir, wsId, { mode: 'microvm-luks2', diskSizeMiB: Number(body.diskSizeMiB) || 512, hypervisor: 'qemu-kvm', label: wsObj.name || wsId }); }
+              // Only pass diskSizeMiB when the request asked for one: a repeated
+              // start that reuses the existing VM/disk must not reset the
+              // recorded size (registerProtectedWorkspace preserves the prior
+              // value when diskSizeMiB is omitted).
+              try { registerProtectedWorkspace(stateDir, wsId, { mode: 'microvm-luks2', ...(Number(body.diskSizeMiB) ? { diskSizeMiB: Number(body.diskSizeMiB) } : {}), hypervisor: 'qemu-kvm', label: wsObj.name || wsId }); }
               catch (err) { console.error('protected workspace registration failed:', err?.message || err); }
             }
             broadcast('state', fullSnapshot());
