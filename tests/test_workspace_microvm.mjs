@@ -625,7 +625,7 @@ test('Runtime start without diskSizeMiB preserves the registry disk size (auto-s
   // keep the previously recorded registry size.
   const host = probeMicroVmHost();
   if (!host.readyForMicroVmLuks2) {
-    t.skip(`MicroVM KVM+image prerequisites not ready on this host (kvm=${host.kvmAccessible}, image=${host.guestImageReady})`);
+    t.skip(`MicroVM KVM+image prerequisites not ready on this linux host (kvm=${host.kvmAccessible}, image=${host.guestImageReady})`);
     return;
   }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-kvm-autostart-'));

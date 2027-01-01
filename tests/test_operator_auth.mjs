@@ -19,6 +19,7 @@ import {
 import { createMachineBridge } from '../server/lib/connect-relay.mjs';
 import { createConnectHubProxy } from '../server/lib/remote-tui.mjs';
 import { scrubEnvForSubscriptionCli } from '../server/lib/safety-guard.mjs';
+import { rmDirResilient } from './helpers/cleanup.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const exec = promisify(execFile);
@@ -28,20 +29,7 @@ function tmp(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-// Hub close() can leave a debounced state save that recreates files while
-// cleanup runs; retry ENOTEMPTY/EBUSY/EPERM instead of failing the test.
-function rmTempDir(dir) {
-  for (let attempt = 0; attempt < 40; attempt++) {
-    try {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-      return;
-    } catch (error) {
-      if (!['ENOTEMPTY', 'EBUSY', 'EPERM'].includes(error.code)) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-    }
-  }
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-}
+
 
 function send(port, { method = 'GET', pathName = '/api/state', headers = {}, body = null } = {}) {
   return new Promise((resolve, reject) => {
@@ -72,7 +60,7 @@ async function withHub(options, run) {
     await run({ port, url, token, stateDir: fs.realpathSync(stateDir), harness });
   } finally {
     await harness.close();
-    rmTempDir(dir);
+    rmDirResilient(dir);
   }
 }
 
@@ -92,7 +80,7 @@ test('token file is created private and replaced when other users could read it'
     assert.notEqual(second.token, first.token);
     assert.equal(fs.statSync(path.join(dir, OPERATOR_TOKEN_FILE)).mode & 0o777, 0o600);
   } finally {
-    rmTempDir(dir);
+    rmDirResilient(dir);
   }
 });
 
@@ -119,7 +107,7 @@ test('migration policy: new installs require sign-in, existing ones get a bounde
     assert.equal(resolveOperatorAuthPolicy(existing, { env: { TEHARNESS_OPERATOR_AUTH: 'transition' } }).mode, 'transition');
     assert.throws(() => resolveOperatorAuthPolicy(existing, { env: { TEHARNESS_OPERATOR_AUTH: 'off' } }), /required|transition/);
   } finally {
-    rmTempDir(dir);
+    rmDirResilient(dir);
   }
 });
 
@@ -185,7 +173,7 @@ test('TECI capabilities are bound to one lead and to this hub', () => {
     assert.equal(gate.checkTeciToken(gate.tokenForInternalUse(), 'lead-7'), false, 'the operator token is not a TECI capability');
     assert.equal(gate.checkTeciToken('', ''), false);
   } finally {
-    rmTempDir(dir);
+    rmDirResilient(dir);
   }
 });
 
@@ -226,7 +214,7 @@ test('proof of possession: programs send the token only to a hub that answers a 
     assert.equal(seen.some((row) => row.authorization || row.operator || String(row.url).includes(real)), false, 'the token was never sent');
   } finally {
     await new Promise((resolve) => impostor.close(resolve));
-    rmTempDir(dir);
+    rmDirResilient(dir);
   }
 });
 
@@ -258,10 +246,10 @@ test('the transition ends at its deadline while the hub keeps running', () => {
       const forced = createOperatorGate({ stateDir: forcedDir, mode: 'transition', policy: { ...policy, source: 'env' }, now: () => clock });
       assert.equal(forced.check(anonymous, '/api/state').via, 'legacy');
     } finally {
-      rmTempDir(forcedDir);
+      rmDirResilient(forcedDir);
     }
   } finally {
-    rmTempDir(dir);
+    rmDirResilient(dir);
   }
 });
 
@@ -293,7 +281,7 @@ test('registry entries of exited hubs are pruned and never used to find a token'
     assert.equal(candidateOperatorTokens('http://127.0.0.1:45009', { env: {} }).some((row) => row.source === 'registry'), true);
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous;
-    rmTempDir(dir);
+    rmDirResilient(dir);
   }
 });
 
@@ -346,7 +334,7 @@ test('browser sign-in: one-time code becomes an HttpOnly SameSite=Strict session
       assert.equal(fs.statSync(path.join(fs.realpathSync(stateDir), 'operator-sessions.json')).mode & 0o777, 0o600);
     }
   } finally {
-    rmTempDir(dir);
+    rmDirResilient(dir);
   }
 });
 
@@ -386,7 +374,7 @@ test('CLI policy: an existing install starts in transition, a new one in require
       assert.equal(b.operatorAuth.mode, 'required');
     } finally { await b.close(); }
   } finally {
-    rmTempDir(dir);
+    rmDirResilient(dir);
   }
 });
 
@@ -421,7 +409,7 @@ test('a CLI with another state folder finds the hub token by port and fingerprin
   } finally {
     await harness.close();
     if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous;
-    rmTempDir(dir);
+    rmDirResilient(dir);
   }
   assert.equal(fs.existsSync(path.join(xdg, 'teharness', 'hubs')) && fs.readdirSync(path.join(xdg, 'teharness', 'hubs')).length, false);
 });
@@ -490,7 +478,7 @@ test('gate unit: invalid modes are refused', () => {
   try {
     assert.throws(() => createOperatorGate({ stateDir: dir, mode: 'off' }), /Unknown operator sign-in mode/);
   } finally {
-    rmTempDir(dir);
+    rmDirResilient(dir);
   }
 });
 

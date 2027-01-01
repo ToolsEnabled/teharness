@@ -75,18 +75,23 @@ function makeDriver({ attached = true } = {}) {
   return driver;
 }
 
+// Store the synthetic IdP login for `site` and assert it saved.
+async function saveIdpLogin(vault, site) {
+  const saved = await vault.call('vault_save_login', {
+    site,
+    account: 'student@example.org',
+    username: 'student@example.org',
+    password: 'synthetic-idp-secret-999',
+  });
+  assert.equal(saved.ok, true, JSON.stringify(saved));
+}
+
 test('vault_ensure_auth discovers a cross-domain IdP without sso_site', async t => {
   const tmp = await fixture(t);
   const driver = makeDriver();
   const vault = createVault({ home: path.join(tmp, 'vault'), driver, env: { TEVAULT_GROUPS: 'use,admin' } });
   try {
-    const saved = await vault.call('vault_save_login', {
-      site: 'auth.example.org',
-      account: 'student@example.org',
-      username: 'student@example.org',
-      password: 'synthetic-idp-secret-999',
-    });
-    assert.equal(saved.ok, true, JSON.stringify(saved));
+    await saveIdpLogin(vault, 'auth.example.org');
 
     // No record on drive.example.com, no sso_site passed: discovery must
     // bootstrap from the stored auth.example.org login.
@@ -112,13 +117,7 @@ test('ambiguous IdP candidates do not bootstrap (no guess)', async t => {
   const vault = createVault({ home: path.join(tmp, 'vault'), driver, env: { TEVAULT_GROUPS: 'use,admin' } });
   try {
     for (const site of ['auth.example.org', 'auth.example.net']) {
-      const saved = await vault.call('vault_save_login', {
-        site,
-        account: 'student@example.org',
-        username: 'student@example.org',
-        password: 'synthetic-idp-secret-999',
-      });
-      assert.equal(saved.ok, true, JSON.stringify(saved));
+      await saveIdpLogin(vault, site);
     }
     const res = await vault.call('vault_ensure_auth', {
       site: 'drive.example.com',

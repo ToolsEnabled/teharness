@@ -231,7 +231,10 @@ export function attachLocalFolder(action) {
         try {
           const current = fs.lstatSync(canonical);
           if (current.isDirectory() && current.dev === info.dev && current.ino === info.ino) fs.rmdirSync(canonical);
-        } catch {}
+        } catch {
+          // Best-effort rollback: the directory was created empty by this
+          // transaction, so a failed removal leaves only an empty dir behind.
+        }
       }};
   } catch (err) {
     if (err.status) throw err;

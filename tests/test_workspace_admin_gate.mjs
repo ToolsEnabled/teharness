@@ -14,21 +14,7 @@ import {
 
   readOperatorToken, ensureWorkspaceAdminToken, WORKSPACE_ADMIN_TOKEN_HEADER,
 } from '../server/lib/operator-auth.mjs';
-
-// Hub close() can leave a debounced state save that recreates files while
-// cleanup runs; retry ENOTEMPTY/EBUSY/EPERM instead of failing the test.
-function rmTempDir(dir) {
-  for (let attempt = 0; attempt < 40; attempt++) {
-    try {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-      return;
-    } catch (error) {
-      if (!['ENOTEMPTY', 'EBUSY', 'EPERM'].includes(error.code)) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-    }
-  }
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-}
+import { rmDirResilient } from './helpers/cleanup.mjs';
 
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -66,7 +52,7 @@ async function withHub(run) {
     await run({ port, token, stateDir: fs.realpathSync(stateDir) });
   } finally {
     await harness.close();
-    rmTempDir(dir);
+    rmDirResilient(dir);
   }
 }
 
@@ -127,7 +113,7 @@ test('compute-server createWorkspaceName needs the workspace-admin capability', 
     assert.notEqual(res.status, 403, 'admin capability must pass the gate');
 
     // The creation is audited with creator and approver after the synchronous save.
-    const audit = fs.readFileSync(path.join(stateDir, 'workspace-audit.jsonl'), 'utf8').trim().split('\n')
+    const audit = fs.readFileSync(path.join(stateDir, 'workspace-audit.jsonl'), 'utf8').trim().split(/\r?\n/)
       .map((line) => JSON.parse(line));
     assert.ok(audit.some((r) => r.action === 'create' && r.creator === 'owner' && r.approver === 'owner'),
       'compute-server creation must be audited with creator/approver');
@@ -171,7 +157,7 @@ test('a pre-existing torn audit tail is repaired before the write-ahead record',
     const res = await send(port, { method: 'POST', headers: { ...bearer(token), ...admin(stateDir) },
       body: JSON.stringify({ action: 'upsert', id: 'ws-torn', name: 'Torn', path: '/tmp/torn' }) });
     assert.equal(res.status, 200, JSON.stringify(res.json).slice(0, 300));
-    const rows = fs.readFileSync(path.join(stateDir, 'workspace-audit.jsonl'), 'utf8').trim().split('\n')
+    const rows = fs.readFileSync(path.join(stateDir, 'workspace-audit.jsonl'), 'utf8').trim().split(/\r?\n/)
       .map((line) => JSON.parse(line)); // throws if any row is malformed
     assert.ok(rows.some((r) => r.action === 'create' && r.workspaceId === 'ws-torn' && r.phase === 'pending'));
     assert.ok(rows.some((r) => r.action === 'create' && r.workspaceId === 'ws-torn' && r.phase === 'committed'));
@@ -234,7 +220,7 @@ test('a failed directory sync is retried on the next audit write, not forgotten'
       res = await send(port, { method: 'POST', headers, body });
       assert.equal(res.status, 200, JSON.stringify(res.json).slice(0, 300));
       assert.equal(dirSyncAttempts, 2, 'directory sync must be re-attempted on the next write');
-      const rows = fs.readFileSync(path.join(stateDir, 'workspace-audit.jsonl'), 'utf8').trim().split('\n')
+      const rows = fs.readFileSync(path.join(stateDir, 'workspace-audit.jsonl'), 'utf8').trim().split(/\r?\n/)
         .map((line) => JSON.parse(line));
       assert.equal(rows.filter((r) => r.workspaceId === 'ws-dirsync' && r.phase === 'pending').length, 2,
         'one pending row per attempt, no duplicate appends');
@@ -301,7 +287,7 @@ test('repeated MicroVM start without diskSizeMiB preserves the registry disk siz
     assert.equal((await stop()).ok, true);
   } finally {
     await server.close();
-    rmTempDir(dir);
+    rmDirResilient(dir);
   }
 });
 
@@ -310,7 +296,7 @@ test('workspace changes are recorded in the audit log', async () => {
     const body = JSON.stringify({ action: 'upsert', id: 'ws-audit', name: 'Audit', path: '/tmp/audit' });
     const res = await send(port, { method: 'POST', headers: { ...bearer(token), ...admin(stateDir) }, body });
     assert.equal(res.status, 200);
-    const audit = fs.readFileSync(path.join(stateDir, 'workspace-audit.jsonl'), 'utf8').trim().split('\n');
+    const audit = fs.readFileSync(path.join(stateDir, 'workspace-audit.jsonl'), 'utf8').trim().split(/\r?\n/);
     const rows = audit.map((line) => JSON.parse(line));
     assert.ok(rows.some((r) => r.action === 'create' && r.workspaceId === 'ws-audit' && r.via === 'workspace-admin'
       && r.creator === 'owner' && r.approver === 'owner'));
