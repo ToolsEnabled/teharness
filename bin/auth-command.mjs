@@ -8,7 +8,7 @@
 //                                                          (used over SSH by `teharness tui --ssh`); it is a secret
 import { formatHubUrl, resolveHarnessStateDir } from '../server/teharness-server.mjs';
 import {
-  bearer, candidateOperatorTokens, chooseOperatorToken, saveHubCredential, tokenFingerprint, verifyHubHoldsToken,
+  bearer, candidateOperatorTokens, chooseOperatorToken, fetchWorkspaceAdminToken, readOperatorToken, saveHubCredential, tokenFingerprint, verifyHubHoldsToken,
 } from '../server/lib/operator-auth.mjs';
 import { fetchRemoteOperatorToken, validatePortNumber } from '../server/lib/remote-tui.mjs';
 
@@ -51,6 +51,13 @@ async function localToken(baseUrl, hub, credentialKeys = []) {
   if (hub) return chooseOperatorToken(candidates, hub)?.token || null;
   // The hub is not answering: a registered or same-folder token is still this computer's best answer.
   return candidates.find(row => row.source === 'registry' || row.source === 'state')?.token || null;
+}
+
+function isLoopbackHubUrl(url) {
+  try {
+    const host = new URL(url).hostname;
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch { return false; }
 }
 
 export async function runAuthCommand(argv) {
@@ -105,15 +112,28 @@ export async function runAuthCommand(argv) {
     console.error(`[teharness auth] The server at ${baseUrl} did not prove it holds this hub's token; nothing was sent.`);
     return 1;
   }
-  const call = async (route, method = 'GET') => {
-    const res = await fetch(`${baseUrl}${route}`, { method, headers: bearer(token), signal: AbortSignal.timeout(8000) });
+  const call = async (route, method = 'GET', extraHeaders = {}) => {
+    // Never follow a redirect on a request carrying the workspace-admin credential:
+    // a 3xx could forward the custom header to another origin.
+    const res = await fetch(`${baseUrl}${route}`, { method, headers: { ...bearer(token), ...extraHeaders }, redirect: 'manual', signal: AbortSignal.timeout(8000) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) throw new Error(data.message || data.error || `HTTP ${res.status}`);
     return data;
   };
   try {
     if (opts.sub === 'login-url') {
-      const data = await call('/api/operator/login-code', 'POST');
+      // Present the workspace-admin credential when available so the browser session
+      // carries workspace-admin authority; without it the session is
+      // operator-only and cannot create workspaces. The credential is fetched from
+      // the hub's in-memory store over an operator-token-authenticated endpoint and
+      // belongs to this computer's hub, so it is sent only to a loopback hub.
+      // Bind the credential to its destination: only send it when the bearer in
+      // use is exactly this computer's state-folder operator token, on a loopback URL.
+      const adminToken = (isLoopbackHubUrl(baseUrl) && token === readOperatorToken(resolveHarnessStateDir()))
+        ? await fetchWorkspaceAdminToken(baseUrl, token) || ''
+        : '';
+      const data = await call('/api/operator/login-code', 'POST',
+        adminToken ? { 'x-teharness-workspace-admin': adminToken } : {});
       if (opts.json) console.log(JSON.stringify({ ok: true, url: data.url, expiresInSec: data.expiresInSec }));
       else console.log(data.url);
       return 0;

@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 
 import { scrubEnvForSubscriptionCli } from '../server/lib/safety-guard.mjs';
 import { createHarnessServer } from '../server/teharness-server.mjs';
+import { readOperatorToken, ensureWorkspaceAdminToken, WORKSPACE_ADMIN_TOKEN_HEADER } from '../server/lib/operator-auth.mjs';
 import { launchCapacity } from '../web/launch-capacity.js';
 
 const require = createRequire(import.meta.url);
@@ -85,11 +86,16 @@ test('2. createHarnessServer under node --test ignores ambient TEHARNESS_CONNECT
       stateDir: tmpState,
       execMode: 'preview',
       disableExternalPasskeyRelay: true,
+      operatorAuth: 'required',
     });
     const { url } = await hub.listen();
     const res = await fetch(`${url}/api/computers`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin: url },
+      headers: {
+        'content-type': 'application/json', origin: url,
+        authorization: `Bearer ${readOperatorToken(fs.realpathSync(tmpState))}`,
+        [WORKSPACE_ADMIN_TOKEN_HEADER]: ensureWorkspaceAdminToken(fs.realpathSync(tmpState)),
+      },
       body: JSON.stringify({ action: 'set-allow-workers', id: 'pair-11111111111111111111111111111111', allowWorkers: false }),
     });
     assert.ok(res.status >= 200);
@@ -285,21 +291,26 @@ test('4. /api/fleet/placement works for remote-only workspaces and remote CPU-bl
         disableExternalPasskeyRelay: true,
         connectConfig: { brokerUrl, tokenFile },
         tesiProfile: null,
+        operatorAuth: 'required',
         directConnectWorkTransport,
         sampleResources: () => ({ availableBytes: 8e9, totalBytes: 16e9, load1m: 1.0, cores: 16, cpuBusyPercent: 75.0 }),
         probeRemoteResources: async () => ({ availableBytes: 20e9, totalBytes: 32e9, load1m: 6.8, cores: 8, cpuBusyPercent: 88.0 }),
       });
       const { url } = await hub.listen();
+      const authHeaders = {
+        authorization: `Bearer ${readOperatorToken(fs.realpathSync(tmpState))}`,
+        [WORKSPACE_ADMIN_TOKEN_HEADER]: ensureWorkspaceAdminToken(fs.realpathSync(tmpState)),
+      };
       const post = async (p, body) => {
         const r = await fetch(`${url}${p}`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', origin: url },
+          headers: { 'content-type': 'application/json', origin: url, ...authHeaders },
           body: JSON.stringify(body),
         });
         return { status: r.status, json: await r.json() };
       };
       const get = async (p) => {
-        const r = await fetch(`${url}${p}`, { headers: { origin: url } });
+        const r = await fetch(`${url}${p}`, { headers: { origin: url, ...authHeaders } });
         return { status: r.status, json: await r.json() };
       };
 

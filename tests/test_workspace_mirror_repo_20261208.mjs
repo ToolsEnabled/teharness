@@ -7,6 +7,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 import { createHarnessServer } from '../server/teharness-server.mjs';
+import { workspaceAdminHeaders } from './helpers/hub.mjs';
 import {
   buildMirrorRepoAgentInstructions,
   canonicalizeGithubRepo,
@@ -213,7 +214,7 @@ test('hub + TEVault E2E: save GitHub key into TEVault, apply per-workspace vs sh
     fs.rmSync(stateDir, { recursive: true, force: true });
   });
 
-  const hdrs = { 'content-type': 'application/json', origin: url };
+  const hdrs = { 'content-type': 'application/json', origin: url, ...workspaceAdminHeaders(stateDir) };
   const wsA = (await (await fetch(`${url}/api/workspaces`, {
     method: 'POST',
     headers: hdrs,
@@ -543,7 +544,7 @@ test('auto-scope deploy key: hub converts existing TEVault GitHub OAuth token in
   const { url } = await hub.listen();
   t.after(() => hub.close());
 
-  const hdrs = { 'content-type': 'application/json', origin: url };
+  const hdrs = { 'content-type': 'application/json', origin: url, ...workspaceAdminHeaders(stateDir) };
   const ws = (await (await fetch(`${url}/api/workspaces`, {
     method: 'POST',
     headers: hdrs,

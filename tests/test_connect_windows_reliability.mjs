@@ -31,6 +31,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { createHarnessServer } from '../server/teharness-server.mjs';
+import { workspaceAdminHeaders } from './helpers/hub.mjs';
 import { createReverseMcpMux } from '../server/lib/mcp-reverse-mux.mjs';
 import { buildRemoteTurnMcpCatalog, knowledgeCapableOnConnect } from '../server/lib/remote-turn-knowledge.mjs';
 import { ensureIsolatedWorkspaceKnowledge } from '../server/lib/workspace-knowledge.mjs';
@@ -200,7 +201,7 @@ async function openHub(stateDir, broker, transport, extra = {}) {
   const send = async (method, p, body) => {
     const r = await fetch(`${url}${p}`, {
       method,
-      headers: { 'content-type': 'application/json', origin: url },
+      headers: { 'content-type': 'application/json', origin: url, ...workspaceAdminHeaders(stateDir) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     return { status: r.status, json: await r.json() };

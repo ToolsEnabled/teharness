@@ -61,7 +61,7 @@ import { OPENSHELL_DEFAULT_WORKDIR, sanitizeSandboxName, parseOpenShellArgs } fr
 import { parseComputeServersCommandArgs, formatComputeServerRow } from '../server/lib/compute-servers.mjs';
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
 import { createLocalVoiceClient } from '../server/lib/local-voice.mjs';
-import { candidateOperatorTokens, chooseOperatorToken, OPERATOR_TOKEN_ENV, saveHubCredential, tokenFingerprint, verifyHubHoldsToken } from '../server/lib/operator-auth.mjs';
+import { candidateOperatorTokens, chooseOperatorToken, fetchWorkspaceAdminToken, OPERATOR_TOKEN_ENV, readOperatorToken, saveHubCredential, tokenFingerprint, verifyHubHoldsToken } from '../server/lib/operator-auth.mjs';
 import { fetchRemoteOperatorToken } from '../server/lib/remote-tui.mjs';
 
 // Settings modal rows: Exec Mode, ACT Perm, Time Limit, Continue, Theme, MicroVM, Computers, Passkey, Fleet Std/Fast/Ship, Auto Compute.
@@ -6445,6 +6445,13 @@ function applyHubState(next) {
 
 const DEFAULT_API_TIMEOUT_MS = 25000;
 const SLIM_MUTATION_RE = /^\/api\/(?:settings|tx|telogins|board|leads\/[a-zA-Z0-9_-]+(?:\/select)?)$/;
+function isLoopbackHubUrl(url) {
+  try {
+    const host = new URL(url).hostname;
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch { return false; }
+}
+
 async function apiCall(ep, method = 'GET', body = undefined, headers = {}, options = {}) {
   const confirmation = !options?.skipConfirm
     ? requestChangeConfirmation(ep, method, body, () => ui.server, confirmHighImpactChange)
@@ -6476,11 +6483,35 @@ async function apiCall(ep, method = 'GET', body = undefined, headers = {}, optio
       ...(useSlim ? { 'x-teharness-slim-state': '1' } : {}),
       ...headers,
     };
+    // Workspace creation/change/removal needs the independent workspace-admin credential.
+    // The TUI is an owner program, so it fetches the hub's in-memory
+    // credential over an operator-token-authenticated endpoint and presents it only
+    // on those mutation pairs, and only to a verified hub.
+    const isWorkspaceMutation = (method === 'POST' && ep === '/api/workspaces')
+      || (method === 'PATCH' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+$/.test(ep))
+      || (method === 'PATCH' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+\/(isolation|mirror-repo)$/.test(ep))
+      || (method === 'POST' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+\/mirror-repo\/(verify|sync)$/.test(ep))
+      || (method === 'POST' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+\/runtime\/start$/.test(ep))
+      || (method === 'POST' && ep === '/api/computers' && body && typeof body.action === 'string'
+        && ['remove', 'set-allow-workers'].includes(body.action.trim().toLowerCase()))
+      || (method === 'POST' && /^\/api\/compute-servers\/[a-zA-Z0-9_-]+\/workspaces$/.test(ep)
+        && body && typeof body.createWorkspaceName === 'string' && body.createWorkspaceName.trim());
+    // Bind the credential to its destination: only send it when the bearer in use
+    // is exactly this computer's state-folder operator token (the hub holding that
+    // token is this computer's hub), on a loopback URL.
+    if (isWorkspaceMutation && hubAuth.token && hubAuth.verified && !options?.base && isLoopbackHubUrl(BASE_URL)
+      && readOperatorToken(resolveHarnessStateDir()) === hubAuth.token) {
+      const adminToken = await fetchWorkspaceAdminToken(BASE_URL, hubAuth.token) || '';
+      if (adminToken) reqHeaders['x-teharness-workspace-admin'] = adminToken;
+    }
     res = await request(`${options?.base || BASE_URL}${ep}`, {
       method,
       // options.base is an address where this hub has proved itself on its own (messageLink).
       headers: options?.base ? { ...reqHeaders, authorization: `Bearer ${hubAuth.token}` } : hubAuthHeaders(reqHeaders),
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      // Requests carrying the workspace-admin credential must never follow a redirect:
+      // a 3xx could carry the header to another path or origin.
+      ...(isWorkspaceMutation ? { redirect: 'manual' } : {}),
       ...(ctrl ? { signal: ctrl.signal } : {}),
     });
   } catch (err) {

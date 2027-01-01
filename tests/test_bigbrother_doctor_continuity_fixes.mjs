@@ -9,6 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 
 import { createHarnessServer } from '../server/teharness-server.mjs';
+import { workspaceAdminHeaders } from './helpers/hub.mjs';
 import { createWorkerRestartVerifier } from '../server/lib/worker-restart-verifier.mjs';
 import {
   reconcileRestart,
@@ -56,10 +57,13 @@ async function until(probe, { timeoutMs = 15_000, intervalMs = 40, label = 'cond
   throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${lastErr.message}` : ''}`);
 }
 
-async function apiJson(url, endpoint, body = undefined, { method = undefined, expectedStatus = 200 } = {}) {
+async function apiJson(url, endpoint, body = undefined, { method = undefined, expectedStatus = 200, stateDir = undefined } = {}) {
   const res = await fetch(url + endpoint, {
     method: method || (body === undefined ? 'GET' : 'POST'),
-    headers: body === undefined ? {} : { 'content-type': 'application/json' },
+    headers: {
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      ...(stateDir ? workspaceAdminHeaders(stateDir) : {}),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
@@ -302,7 +306,7 @@ test('Fix 1A & 1D: live Connect lead turn verifies clean in Doctor (no connect_p
       { computerId: 'local', folder: localDir, allowWorkers: true },
       { computerId: PAIR_WIN, folder: REMOTE_WIN_FOLDER, allowWorkers: true },
     ],
-  }, { method: 'PATCH' });
+  }, { method: 'PATCH', stateDir });
 
   const { data: leadRes } = await apiJson(url, '/api/leads', {
     name: 'Connect Lead BB',
@@ -778,7 +782,7 @@ test('Fix 3: direct-Connect submit error surfaces directly under strict Knowledg
       { computerId: 'local', folder: localDir, allowWorkers: true },
       { computerId: PAIR_WIN, folder: REMOTE_WIN_FOLDER, allowWorkers: true },
     ],
-  }, { method: 'PATCH' });
+  }, { method: 'PATCH', stateDir });
 
   const { data: leadRes } = await apiJson(url, '/api/leads', {
     name: 'Direct Err Lead',

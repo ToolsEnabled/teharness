@@ -1,7 +1,7 @@
 // CLI subcommand: `teharness workspace <list|policy|sync-knowledge>`
 // Inspects and controls per-workspace sharing vs. isolation policy & scoped Knowledge sync.
 import { resolveHarnessStateDir } from '../server/teharness-server.mjs';
-import { hubAuthHeaders } from '../server/lib/operator-auth.mjs';
+import { fetchWorkspaceAdminToken, hubAuthHeaders, readOperatorToken } from '../server/lib/operator-auth.mjs';
 import { resolveWorkspacePolicy } from '../server/lib/workspace-policy.mjs';
 
 function printUsage() {
@@ -32,12 +32,37 @@ function defaultHubUrl(urlArg) {
   return `http://127.0.0.1:${port}`;
 }
 
+function isLoopbackHubUrl(url) {
+  try {
+    const host = new URL(url).hostname;
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch { return false; }
+}
+
 async function apiJson(baseUrl, method, apiPath, body = undefined, stateDir = null) {
   const headers = await hubAuthHeaders(baseUrl, { stateDir: stateDir || resolveHarnessStateDir() });
+  // Workspace mutations need the workspace-admin credential. It is sent only on
+  // workspace mutation pairs (POST /api/workspaces, PATCH /api/workspaces/:id,
+  // PATCH /api/workspaces/:id/isolation, PATCH /api/workspaces/:id/mirror-repo)
+  // to a verified loopback hub, fetched from the hub's in-memory store over an
+  // operator-token-authenticated, loopback-only endpoint. Redirects are manual
+  // so the header can never be forwarded to a different destination.
+  const isWorkspaceMutation = (method === 'POST' && apiPath === '/api/workspaces')
+    || (method === 'PATCH' && /^\/api\/workspaces\/[a-zA-Z0-9_-]+(?:\/(?:isolation|mirror-repo))?$/.test(apiPath));
+  // Bind the credential to its destination: only send it when the bearer in use
+  // is exactly this computer's state-folder operator token (the hub holding that
+  // token is this computer's hub), on a loopback URL.
+  const localToken = readOperatorToken(stateDir || resolveHarnessStateDir());
+  const adminToken = (isWorkspaceMutation && isLoopbackHubUrl(baseUrl) && localToken && headers.authorization === `Bearer ${localToken}`)
+    ? await fetchWorkspaceAdminToken(baseUrl, localToken) || ''
+    : '';
+  if (adminToken && isWorkspaceMutation && headers.authorization)
+    headers['x-teharness-workspace-admin'] = adminToken;
   if (body !== undefined) headers['content-type'] = 'application/json';
   const res = await fetch(`${baseUrl}${apiPath}`, {
     method,
     headers,
+    redirect: 'manual',
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(15_000),
   });

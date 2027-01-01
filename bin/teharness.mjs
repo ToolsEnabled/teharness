@@ -41,7 +41,8 @@ import { connectStateDir, readGrant } from '../server/lib/connect-pairing.mjs';
 import {
   healthFailure, hubBaseUrl, openRemoteHubTransport, operatorTokenFor, probeUrlHealth, readRemoteHubConfig, resolveExplicitRemoteSpec, tunnelOperatorToken, writeRemoteHubConfig,
 } from '../server/lib/remote-tui.mjs';
-import { bearer } from '../server/lib/operator-auth.mjs';
+import { bearer, fetchWorkspaceAdminToken, readOperatorToken, runningHub } from '../server/lib/operator-auth.mjs';
+
 import { currentTuiScript, TUI_SCRIPT, tuiEnv } from '../server/lib/tui-window.mjs';
 import { openWindowHost } from '../server/lib/window-host.mjs';
 import { runWorkerCommand } from './worker-command.mjs';
@@ -254,12 +255,35 @@ function resolveExecMode(flags, defaultMode = 'preview') {
   return defaultMode;
 }
 
+function isLoopbackHubUrl(url) {
+  try {
+    const host = new URL(url).hostname;
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch { return false; }
+}
+
 // A one-time address that signs a browser in, or the plain address when there is no token to ask with.
 async function signedInUrl(url, token) {
   if (!token) return url;
   try {
     const base = hubBaseUrl(url);
-    const res = await fetch(`${base}/api/operator/login-code`, { method: 'POST', headers: bearer(token), signal: AbortSignal.timeout(5000) });
+    // Present the workspace-admin credential when available so the signed-in browser
+    // session carries workspace-admin authority. The credential is
+    // fetched from the hub's in-memory store over an operator-token-authenticated
+    // endpoint and belongs to this computer's hub, so it is sent only to a
+    // loopback hub. Bind the credential to its destination: only send it when the
+    // bearer in use is exactly this computer's state-folder operator token, on a
+    // loopback URL.
+    const adminToken = (isLoopbackHubUrl(url) && token === readOperatorToken(resolveHarnessStateDir()))
+      ? await fetchWorkspaceAdminToken(hubBaseUrl(url), token) || ''
+      : '';
+    const res = await fetch(`${base}/api/operator/login-code`, {
+      method: 'POST',
+      headers: { ...bearer(token), ...(adminToken ? { 'x-teharness-workspace-admin': adminToken } : {}) },
+      // Never follow a redirect while carrying the workspace-admin credential.
+      redirect: 'manual',
+      signal: AbortSignal.timeout(5000),
+    });
     const data = await res.json().catch(() => ({}));
     if (res.ok && typeof data.url === 'string' && new URL(data.url).origin === new URL(base).origin) return data.url;
   } catch { /* fall back to the plain address; the page explains how to sign in */ }

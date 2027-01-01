@@ -28,6 +28,21 @@ function tmp(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+// Hub close() can leave a debounced state save that recreates files while
+// cleanup runs; retry ENOTEMPTY/EBUSY/EPERM instead of failing the test.
+function rmTempDir(dir) {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      return;
+    } catch (error) {
+      if (!['ENOTEMPTY', 'EBUSY', 'EPERM'].includes(error.code)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+}
+
 function send(port, { method = 'GET', pathName = '/api/state', headers = {}, body = null } = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, method, path: pathName, headers: { connection: 'close', ...headers } }, (res) => {
@@ -57,7 +72,7 @@ async function withHub(options, run) {
     await run({ port, url, token, stateDir: fs.realpathSync(stateDir), harness });
   } finally {
     await harness.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 }
 
@@ -77,7 +92,7 @@ test('token file is created private and replaced when other users could read it'
     assert.notEqual(second.token, first.token);
     assert.equal(fs.statSync(path.join(dir, OPERATOR_TOKEN_FILE)).mode & 0o777, 0o600);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 });
 
@@ -104,7 +119,7 @@ test('migration policy: new installs require sign-in, existing ones get a bounde
     assert.equal(resolveOperatorAuthPolicy(existing, { env: { TEHARNESS_OPERATOR_AUTH: 'transition' } }).mode, 'transition');
     assert.throws(() => resolveOperatorAuthPolicy(existing, { env: { TEHARNESS_OPERATOR_AUTH: 'off' } }), /required|transition/);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 });
 
@@ -170,7 +185,7 @@ test('TECI capabilities are bound to one lead and to this hub', () => {
     assert.equal(gate.checkTeciToken(gate.tokenForInternalUse(), 'lead-7'), false, 'the operator token is not a TECI capability');
     assert.equal(gate.checkTeciToken('', ''), false);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 });
 
@@ -211,7 +226,7 @@ test('proof of possession: programs send the token only to a hub that answers a 
     assert.equal(seen.some((row) => row.authorization || row.operator || String(row.url).includes(real)), false, 'the token was never sent');
   } finally {
     await new Promise((resolve) => impostor.close(resolve));
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 });
 
@@ -243,10 +258,10 @@ test('the transition ends at its deadline while the hub keeps running', () => {
       const forced = createOperatorGate({ stateDir: forcedDir, mode: 'transition', policy: { ...policy, source: 'env' }, now: () => clock });
       assert.equal(forced.check(anonymous, '/api/state').via, 'legacy');
     } finally {
-      fs.rmSync(forcedDir, { recursive: true, force: true });
+      rmTempDir(forcedDir);
     }
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 });
 
@@ -278,7 +293,7 @@ test('registry entries of exited hubs are pruned and never used to find a token'
     assert.equal(candidateOperatorTokens('http://127.0.0.1:45009', { env: {} }).some((row) => row.source === 'registry'), true);
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous;
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 });
 
@@ -331,7 +346,7 @@ test('browser sign-in: one-time code becomes an HttpOnly SameSite=Strict session
       assert.equal(fs.statSync(path.join(fs.realpathSync(stateDir), 'operator-sessions.json')).mode & 0o777, 0o600);
     }
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 });
 
@@ -371,7 +386,7 @@ test('CLI policy: an existing install starts in transition, a new one in require
       assert.equal(b.operatorAuth.mode, 'required');
     } finally { await b.close(); }
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 });
 
@@ -406,7 +421,7 @@ test('a CLI with another state folder finds the hub token by port and fingerprin
   } finally {
     await harness.close();
     if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous;
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
   assert.equal(fs.existsSync(path.join(xdg, 'teharness', 'hubs')) && fs.readdirSync(path.join(xdg, 'teharness', 'hubs')).length, false);
 });
@@ -463,9 +478,10 @@ test('Connect hub proxy accepts only the terminal holding its own secret', async
 });
 
 test('agents never inherit the operator token or a TECI capability', () => {
-  const clean = scrubEnvForSubscriptionCli({ PATH: '/bin', TEHARNESS_OPERATOR_TOKEN: `thop_${'E'.repeat(43)}`, TEHARNESS_TECI_TOKEN: `thteci_${'E'.repeat(43)}` });
+  const clean = scrubEnvForSubscriptionCli({ PATH: '/bin', TEHARNESS_OPERATOR_TOKEN: `thop_${'E'.repeat(43)}`, TEHARNESS_TECI_TOKEN: `thteci_${'E'.repeat(43)}`, TEHARNESS_WORKSPACE_ADMIN_TOKEN: `thwsadm_${'E'.repeat(43)}` });
   assert.equal(clean.TEHARNESS_OPERATOR_TOKEN, undefined);
   assert.equal(clean.TEHARNESS_TECI_TOKEN, undefined);
+  assert.equal(clean.TEHARNESS_WORKSPACE_ADMIN_TOKEN, undefined);
   assert.equal(clean.PATH, '/bin');
 });
 
@@ -474,7 +490,7 @@ test('gate unit: invalid modes are refused', () => {
   try {
     assert.throws(() => createOperatorGate({ stateDir: dir, mode: 'off' }), /Unknown operator sign-in mode/);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDir(dir);
   }
 });
 

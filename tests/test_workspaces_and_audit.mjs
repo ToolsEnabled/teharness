@@ -25,6 +25,23 @@ import path from 'node:path';
 import { createHarnessServer } from '../server/teharness-server.mjs';
 import { PROBE_SENTINEL } from '../server/lib/remote-shell.mjs';
 import { RUN_OUTCOME } from '../server/lib/safety-guard.mjs';
+import { readOperatorToken, ensureWorkspaceAdminToken, WORKSPACE_ADMIN_TOKEN_HEADER } from '../server/lib/operator-auth.mjs';
+
+// Hub close() can leave a debounced state save that recreates files while
+// cleanup runs; retry ENOTEMPTY/EBUSY/EPERM instead of failing the test.
+function rmTempDir(dir) {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      return;
+    } catch (error) {
+      if (!['ENOTEMPTY', 'EBUSY', 'EPERM'].includes(error.code)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+}
+
 
 function makeTempDir(prefix = 'teharness-r18-') {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -62,9 +79,9 @@ async function waitForLeadReady(baseUrl, leadId, timeoutMs = 5000) {
   throw new Error(`Timed out waiting for lead ${leadId}`);
 }
 
-async function workspaceRequest(url, route, body, status = 200, method = 'POST') {
+async function workspaceRequest(url, route, body, status = 200, method = 'POST', headers = {}) {
   const response = await fetch(url + route, body === undefined ? undefined : {
-    method, headers: {'content-type': 'application/json'}, body: JSON.stringify(body),
+    method, headers: {'content-type': 'application/json', ...headers}, body: JSON.stringify(body),
   });
   const result = await response.json();
   assert.equal(response.status, status, JSON.stringify(result));
@@ -77,11 +94,17 @@ test('Named workspaces share folders without sharing computer grants and persist
   let instance;
   t.after(async () => {
     await instance?.close();
-    fs.rmSync(stateDir, {recursive: true, force: true});
+    rmTempDir(stateDir);
   });
   instance = createHarnessServer(options);
   let {url} = await instance.listen();
-  const call = (...args) => workspaceRequest(url, ...args);
+  // Workspace mutations are owner-only: present the operator token plus the
+  // independent workspace-admin credential.
+  const authHeaders = {
+    authorization: `Bearer ${readOperatorToken(stateDir)}`,
+    [WORKSPACE_ADMIN_TOKEN_HEADER]: ensureWorkspaceAdminToken(stateDir),
+  };
+  const call = (route, body, status = 200, method = 'POST') => workspaceRequest(url, route, body, status, method, authHeaders);
   const initial = await call('/api/workspaces');
   assert.equal(initial.workspaces.length, 1);
   assert.equal(initial.workspaces[0].name, 'Personal');
@@ -157,7 +180,7 @@ test('workspace migration saves the legacy catalog, lead identities and custom g
   let instance;
   t.after(async () => {
     await instance?.close();
-    fs.rmSync(stateDir, {recursive: true, force: true});
+    rmTempDir(stateDir);
   });
   instance = createHarnessServer(options);
   let {url} = await instance.listen();
@@ -252,10 +275,14 @@ test('a workspace edit cannot restore a grant removed during repository inspecti
   t.after(async () => {
     finishInspection(null);
     await hub.close();
-    fs.rmSync(stateDir, {recursive: true, force: true});
+    rmTempDir(stateDir);
   });
   const {url} = await hub.listen();
-  const call = (...args) => workspaceRequest(url, ...args);
+  const authHeaders = {
+    authorization: `Bearer ${readOperatorToken(stateDir)}`,
+    [WORKSPACE_ADMIN_TOKEN_HEADER]: ensureWorkspaceAdminToken(stateDir),
+  };
+  const call = (route, body, status = 200, method = 'POST') => workspaceRequest(url, route, body, status, method, authHeaders);
   const registration = {action: 'upsert', name: 'Build Box', sshTarget: 'buildbox'};
   const {computer} = await call('/api/computers', registration);
   const {workspace} = await call('/api/workspaces', {
@@ -263,7 +290,7 @@ test('a workspace edit cannot restore a grant removed during repository inspecti
   });
   const route = '/api/workspaces/' + workspace.id;
   const edit = fetch(url + route, {
-    method: 'PATCH', headers: {'content-type': 'application/json'}, body: JSON.stringify({path: stateDir}),
+    method: 'PATCH', headers: {'content-type': 'application/json', ...authHeaders}, body: JSON.stringify({path: stateDir}),
   });
   await inspected;
   await call('/api/computers', {action: 'remove', id: computer.id});
@@ -294,10 +321,14 @@ test('a worker waiting for a subscription stays bound to its original workspace'
   });
   t.after(async () => {
     await hub.close();
-    fs.rmSync(stateDir, {recursive: true, force: true});
+    rmTempDir(stateDir);
   });
   const {url} = await hub.listen();
-  const call = (...args) => workspaceRequest(url, ...args);
+  const authHeaders = {
+    authorization: `Bearer ${readOperatorToken(stateDir)}`,
+    [WORKSPACE_ADMIN_TOKEN_HEADER]: ensureWorkspaceAdminToken(stateDir),
+  };
+  const call = (route, body, status = 200, method = 'POST') => workspaceRequest(url, route, body, status, method, authHeaders);
   const {defaultWorkspaceId} = await call('/api/workspaces');
   const {workspace: other} = await call('/api/workspaces', {name: 'Other workspace'});
   const profile = fs.mkdtempSync(path.join(stateDir, 'codex-'));
@@ -347,6 +378,10 @@ test('Worker placement fail-closed guards (allowedWorkerComputers, unreachable, 
   const instance = createHarnessServer({ port: 0, stateDir, execMode: 'preview', runImpl: mockRunImpl });
   try {
     const { url } = await instance.listen();
+    const authHeaders = {
+      authorization: `Bearer ${readOperatorToken(stateDir)}`,
+      [WORKSPACE_ADMIN_TOKEN_HEADER]: ensureWorkspaceAdminToken(stateDir),
+    };
 
     // Register two remote computer entries via real computersStore with mocked SSH probe
     const okBoxRes = await fetch(`${url}/api/computers`, {
@@ -376,7 +411,7 @@ test('Worker placement fail-closed guards (allowedWorkerComputers, unreachable, 
     // Restrict workspace allowedWorkerComputers to ['local'] explicitly to test fail-closed guard
     const restrictRes = await fetch(`${url}/api/workspaces/${leadApi.workspaceId}`, {
       method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...authHeaders },
       body: JSON.stringify({ allowedWorkerComputers: ['local'] }),
     });
     assert.equal(restrictRes.status, 200);
@@ -405,7 +440,7 @@ test('Worker placement fail-closed guards (allowedWorkerComputers, unreachable, 
     // 3. Expand workspace allowedWorkerComputers to include buildBoxId & sleepBoxId
     const wsPatch = await fetch(`${url}/api/workspaces/${leadApi.workspaceId}`, {
       method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...authHeaders },
       body: JSON.stringify({ allowedWorkerComputers: ['local', buildBoxId, sleepBoxId] }),
     });
     assert.equal(wsPatch.status, 200);
@@ -483,7 +518,7 @@ test('Worker placement fail-closed guards (allowedWorkerComputers, unreachable, 
     assert.equal(stoppedW.status, 'stopped');
   } finally {
     await instance.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    rmTempDir(stateDir);
   }
 });
 
@@ -524,7 +559,7 @@ test('Per-message provider/model snapshot stays immutable when lead switches ven
     assert.equal(latestAssist.modelLabel, 'Claude Opus 5.5');
   } finally {
     await instance.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    rmTempDir(stateDir);
   }
 });
 
@@ -730,7 +765,7 @@ test('MENU-AUDIT fixes: settings ordering, symmetric local-only, unpin last side
   } finally {
     await instance.close();
     await mock.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    rmTempDir(stateDir);
   }
 });
 
@@ -842,7 +877,7 @@ test('Manage for Me subscription fallback + CLI and API token tracking in state.
   } finally {
     await instance.close();
     await apiMock.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    rmTempDir(stateDir);
   }
 });
 
@@ -954,16 +989,20 @@ test('CLI and API token tracking in state.savings & lead.tokensUsed + retired au
   } finally {
     await instance.close();
     await apiMock.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    rmTempDir(stateDir);
   }
 });
 
 test('attached roots govern lead creation, moves and worker dispatch on a shared computer', async t => {
   const dir = makeTempDir('teharness-folder-selection-');
   const instance = createHarnessServer({port: 0, stateDir: dir, execMode: 'preview', tesiProfile: null});
-  t.after(async () => { await instance.close(); fs.rmSync(dir, {recursive: true, force: true}); });
+  t.after(async () => { await instance.close(); rmTempDir(dir); });
   const {url} = await instance.listen();
-  const call = (...args) => workspaceRequest(url, ...args);
+  const authHeaders = {
+    authorization: `Bearer ${readOperatorToken(dir)}`,
+    [WORKSPACE_ADMIN_TOKEN_HEADER]: ensureWorkspaceAdminToken(dir),
+  };
+  const call = (route, body, status = 200, method = 'POST') => workspaceRequest(url, route, body, status, method, authHeaders);
   const root = path.join(dir, 'Bob');
   const other = path.join(dir, 'Amy');
   fs.mkdirSync(other);

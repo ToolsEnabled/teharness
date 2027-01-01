@@ -22,6 +22,7 @@ import {
   workerComputers,
 } from '../web/workspaces.js';
 import { createHarnessServer } from '../server/teharness-server.mjs';
+import { workspaceAdminHeaders } from './helpers/hub.mjs';
 import { createFleetHubBridge } from '../server/lib/fleet-hub-bridge.mjs';
 
 function makeTmp(prefix) {
@@ -312,6 +313,7 @@ test('live hub REST API updates workspace presets/policy and runs POST /api/work
       headers: {
         'content-type': 'application/json',
         ...(authTok ? { authorization: `Bearer ${authTok}` } : {}),
+        ...workspaceAdminHeaders(stateDir),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
