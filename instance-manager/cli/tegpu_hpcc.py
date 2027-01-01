@@ -1271,8 +1271,9 @@ def _supervise(rid: str) -> int:
                 try:
                     q = _ssh_run(
                         cfg,
-                        f"ST=$(squeue -h -j {shlex.quote(jid)} -o '%T' 2>/dev/null || true); "
-                        f"echo STATE:$ST; [ -f {shlex.quote(ready_remote)} ] && cat {shlex.quote(ready_remote)} || true",
+                        f"ST=$(squeue -h -j {shlex.quote(jid)} -o '%T' 2>/dev/null); RC=$?; "
+                        f"echo STATE:$ST; echo SQUEUE_RC:$RC; "
+                        f"[ -f {shlex.quote(ready_remote)} ] && cat {shlex.quote(ready_remote)} || true",
                         timeout=25,
                     )
                 except (OSError, subprocess.SubprocessError):
@@ -1280,18 +1281,34 @@ def _supervise(rid: str) -> int:
                     # until a stop request arrives or SLURM answers.
                     time.sleep(5)
                     continue
+                if q.returncode != 0:
+                    # The remote shell itself failed: SLURM did not answer.
+                    # Never read this as "job gone".
+                    time.sleep(5)
+                    continue
                 st_line = ""
                 state_seen = False
+                squeue_rc = None
                 json_txt = ""
                 for ln in (q.stdout or "").splitlines():
                     if ln.startswith("STATE:"):
                         state_seen = True
                         st_line = ln.split("STATE:", 1)[1].strip().upper()
+                    elif ln.startswith("SQUEUE_RC:"):
+                        try:
+                            squeue_rc = int(ln.split("SQUEUE_RC:", 1)[1].strip())
+                        except ValueError:
+                            squeue_rc = None
                     elif ln.strip().startswith("{"):
                         json_txt = ln.strip()
-                if not state_seen:
+                if not state_seen or squeue_rc is None:
                     # Garbled or empty SSH output: SLURM did not answer.
                     # Keep polling; only a successful query may end the wait.
+                    time.sleep(5)
+                    continue
+                if squeue_rc != 0:
+                    # squeue itself failed (controller outage). The empty
+                    # STATE is not evidence the job ended; keep polling.
                     time.sleep(5)
                     continue
                 if not st_line:
@@ -1303,14 +1320,31 @@ def _supervise(rid: str) -> int:
                     resubmit = True
                     break
                 if json_txt:
-                    ready_info = json.loads(json_txt)
-                    break
+                    try:
+                        parsed = json.loads(json_txt)
+                    except (ValueError, TypeError):
+                        # Partial write of the ready file: keep polling
+                        # instead of killing the supervisor.
+                        time.sleep(5)
+                        continue
+                    if isinstance(parsed, dict) and parsed.get("host") and parsed.get("port"):
+                        ready_info = parsed
+                        break
+                    time.sleep(5)
+                    continue
                 time.sleep(5)
             if ready_info or stop_requested or stop_flag.exists() or not resubmit:
                 break
             if not saved_script:
                 break
             time.sleep(30)
+            # The resubmitted job reuses the same ready-file path. Clear
+            # the old file first so a stale ready record from the dead
+            # job is never read as the new job's readiness.
+            try:
+                _ssh_run(cfg, f"rm -f {shlex.quote(ready_remote)}", timeout=25)
+            except (OSError, subprocess.SubprocessError):
+                pass
             rec["sbatch_script"] = saved_script
             _atomic_write_json(rec_path, rec)
             new_jid = _submit_until_accepted(
@@ -1446,6 +1480,19 @@ def _supervise(rid: str) -> int:
             pass
 
 
+def _extract_job_id(text: str) -> str:
+    """First SLURM job ID token in sbatch output, or "".
+
+    ``sbatch --parsable`` prints only the ID on success, but a login
+    banner can precede it. Scan every whitespace/semicolon-separated
+    token instead of trusting the first one.
+    """
+    for token in re.split(r"[\s;]+", text or ""):
+        if SLURM_JOB_ID_RE.fullmatch(token):
+            return token
+    return ""
+
+
 def _submit_until_accepted(
     cfg: dict[str, Any],
     rec: dict[str, Any],
@@ -1499,13 +1546,29 @@ def _submit_until_accepted(
             continue
         text = f"{sub.stderr or ''}\n{sub.stdout or ''}"
         if sub.returncode == 0:
-            jid = (sub.stdout or "").strip().split(";")[0].strip()
-            if not SLURM_JOB_ID_RE.fullmatch(jid):
-                _stopped("sbatch_failed", f"sbatch failed: unexpected output {jid[:120]}")
-                return None
+            jid = _extract_job_id(sub.stdout or "")
+            if not jid:
+                # Exit 0 without a job ID: the submit did not land.
+                # Keep trying instead of giving up or losing the job.
+                rec["state"] = "retrying_submit"
+                rec["queued_for_gpu"] = True
+                rec["last_submit_error"] = f"sbatch returned no job id: {(sub.stdout or sub.stderr or '')[:200]}"
+                rec["message"] = _wait_message(rec)
+                _atomic_write_json(rec_path, rec)
+                remaining = max(0.0, pause_s)
+                slept = 0.0
+                while slept < remaining:
+                    if stop_flag.exists() or (stop_check is not None and stop_check()):
+                        break
+                    step = min(1.0, remaining - slept)
+                    sleeper(step)
+                    slept += step
+                continue
             rec["slurm_job_id"] = jid
             rec["state"] = "submitted"
-            rec.pop("sbatch_script", None)
+            # Keep the script: if this job ends before ready, the
+            # supervisor resubmits from it instead of giving up.
+            rec["sbatch_script"] = script
             rec.pop("last_submit_error", None)
             _atomic_write_json(rec_path, rec)
             if stop_flag.exists() or (stop_check is not None and stop_check()):
@@ -1513,8 +1576,12 @@ def _submit_until_accepted(
                 # the just-accepted job instead of leaking it.
                 try:
                     cancel_and_confirm_slurm_job(cfg, jid, runner=run_fn)
-                except Exception:
-                    pass
+                    rec["confirmed_off"] = True
+                except Exception as exc:
+                    # Never hide a failed cancel: the job may still be live.
+                    rec["confirmed_off"] = False
+                    rec["cancel_failed"] = True
+                    rec["teardown_error"] = str(exc)[:300]
                 _stopped("stopped", "Stopped waiting for a GPU.")
                 return None
             return jid
@@ -1591,9 +1658,22 @@ def _reusable_launch(cfg: dict[str, Any] | None = None) -> dict[str, Any] | None
         if (root / f"{rid}.stop").exists():
             continue
         # A record whose supervisor process is gone is stale: it must not
-        # consume a quota slot and block a fresh launch.
+        # consume a quota slot and block a fresh launch. A submitted or
+        # retrying_submit record has no supervisor_pid until the waiter
+        # takes over; a fresh one may still be starting, but one that is
+        # old with no live supervisor never will be.
         sup_pid = rec.get("supervisor_pid")
-        if isinstance(sup_pid, int) and sup_pid > 1 and not _pid_alive(sup_pid):
+        pid_live = isinstance(sup_pid, int) and sup_pid > 1 and _pid_alive(sup_pid)
+        if state in ("submitted", "retrying_submit"):
+            if pid_live:
+                pass
+            elif isinstance(sup_pid, int) and sup_pid > 1:
+                continue
+            else:
+                started = rec.get("started")
+                if isinstance(started, (int, float)) and (time.time() - float(started)) > 120:
+                    continue
+        elif isinstance(sup_pid, int) and sup_pid > 1 and not pid_live:
             continue
         jid = str(rec.get("slurm_job_id") or "")
         if state not in ("retrying_submit", "submitted") and not SLURM_JOB_ID_RE.fullmatch(jid):
@@ -1657,23 +1737,40 @@ def start_instance(
     skip_remote: bool = False,
     runner=None,
 ) -> dict[str, Any]:
-    if dry_run or foreground:
-        return _start_instance_locked(
-            cfg, model=model, tier=tier, nice=nice, hours=hours,
-            idle_minutes=idle_minutes, slots=slots, ctx=ctx,
-            ram_kv_cache_gib=ram_kv_cache_gib, dry_run=dry_run,
-            foreground=foreground, skip_remote=skip_remote, runner=runner,
-        )
+    # Every press takes the lock for the reuse-check + initial submit,
+    # including foreground: two racing presses must not both submit.
+    # The lock is released before any supervisor runs.
     with _launch_lock():
-        return _start_instance_locked(
+        prep = _prepare_launch(
             cfg, model=model, tier=tier, nice=nice, hours=hours,
             idle_minutes=idle_minutes, slots=slots, ctx=ctx,
             ram_kv_cache_gib=ram_kv_cache_gib, dry_run=dry_run,
             foreground=foreground, skip_remote=skip_remote, runner=runner,
         )
+    if prep["dry_run"]:
+        return prep["result"]
+    if prep["reused"]:
+        return prep["result"]
+    if foreground:
+        _supervise(prep["rid"])
+        return _public_record(_read_private_json(prep["rec_path"]))
+    try:
+        supervisor = _detach_supervisor(prep["rid"], prep["job_name"])
+    except HpccError as exc:
+        if prep["slurm_job_id"]:
+            cancel_and_confirm_slurm_job(cfg, prep["slurm_job_id"], runner=runner)
+            raise HpccError(
+                f"Supervisor failed to start; SLURM job {prep['slurm_job_id']} cancelled: {exc}"
+            ) from None
+        raise
+    # The waiter may already have replaced this record with an accepted job id.
+    latest = _read_private_json(prep["rec_path"])
+    latest["supervisor"] = supervisor
+    _atomic_write_json(prep["rec_path"], latest)
+    return _public_record(latest)
 
 
-def _start_instance_locked(
+def _prepare_launch(
     cfg: dict[str, Any],
     *,
     model: str | None = None,
@@ -1699,7 +1796,7 @@ def _start_instance_locked(
             else:
                 pub["queued_for_gpu"] = True
                 pub["message"] = str(existing.get("message") or _wait_message({}))
-            return pub
+            return {"dry_run": False, "reused": True, "result": pub}
     pf = preflight_keeping_on(
         cfg,
         model=model,
@@ -1730,36 +1827,51 @@ def _start_instance_locked(
     sample_tunnel = build_tunnel_cmd(cfg, local_port=24100, compute_node="COMPUTE_NODE", remote_port=8080)
     if dry_run:
         return {
-            "ok": True,
             "dry_run": True,
-            "id": rid,
-            "job_name": job_name,
-            "tier": pf["tier"],
-            "nice": pf["nice"],
-            "hours": pf["hours"],
-            "idle_minutes": idle_min,
-            "model_key": pf["model_key"],
-            "model_id": pf["model_id"],
-            "engine": pf["engine"],
-            "slots": pf["slots"],
-            "ctx": pf["ctx"],
-            "vram_eval": pf["vram_eval"],
-            "queued_for_gpu": bool(pf.get("queued_for_gpu")),
-            "tunnel_cmd_template": sample_tunnel,
-            "sbatch_script": script,
+            "reused": False,
+            "result": {
+                "ok": True,
+                "dry_run": True,
+                "id": rid,
+                "job_name": job_name,
+                "tier": pf["tier"],
+                "nice": pf["nice"],
+                "hours": pf["hours"],
+                "idle_minutes": idle_min,
+                "model_key": pf["model_key"],
+                "model_id": pf["model_id"],
+                "engine": pf["engine"],
+                "slots": pf["slots"],
+                "ctx": pf["ctx"],
+                "vram_eval": pf["vram_eval"],
+                "queued_for_gpu": bool(pf.get("queued_for_gpu")),
+                "tunnel_cmd_template": sample_tunnel,
+                "sbatch_script": script,
+            },
         }
 
     run_fn = runner or _ssh_run
-    sub = run_fn(cfg, "sbatch --parsable", timeout=30, stdin_text=script)
-    submit_text = f"{sub.stderr or ''}\n{sub.stdout or ''}"
-    refused = sub.returncode != 0 and _allocation_refused(submit_text)
-    if sub.returncode != 0 and not refused:
-        raise HpccError(f"sbatch failed: {(sub.stderr or sub.stdout)[:300]}")
+    try:
+        sub = run_fn(cfg, "sbatch --parsable", timeout=30, stdin_text=script)
+    except (OSError, subprocess.SubprocessError) as exc:
+        # A transport or controller error on the first submit must not
+        # fail the launch: record it as retrying and let the supervisor
+        # keep submitting until SLURM accepts a job.
+        sub = None
+        submit_text = str(exc)
+        refused = True
+    else:
+        submit_text = f"{sub.stderr or ''}\n{sub.stdout or ''}"
+        refused = sub.returncode != 0 and _allocation_refused(submit_text)
+        if sub.returncode != 0 and not refused:
+            raise HpccError(f"sbatch failed: {(sub.stderr or sub.stdout)[:300]}")
     slurm_job_id = ""
-    if sub.returncode == 0:
-        slurm_job_id = sub.stdout.strip().split(";")[0].strip()
-        if not SLURM_JOB_ID_RE.fullmatch(slurm_job_id):
-            raise HpccError(f"Unexpected sbatch output: {sub.stdout.strip()[:120]}")
+    if sub is not None and sub.returncode == 0:
+        slurm_job_id = _extract_job_id(sub.stdout or "")
+        if not slurm_job_id:
+            # Exit 0 without a job ID: the submit did not land. Queue
+            # the launch and let the supervisor keep trying.
+            refused = True
 
     now = time.time()
     queued = bool(pf.get("queued_for_gpu")) or refused
@@ -1787,33 +1899,24 @@ def _start_instance_locked(
         "state": "retrying_submit" if refused else "submitted",
         "created_utc": _utc_now(),
     }
+    # Always keep the script: if the accepted job ends before ready,
+    # the supervisor resubmits from it instead of giving up.
+    rec["sbatch_script"] = script
     if refused:
-        rec["sbatch_script"] = script
         rec["last_submit_error"] = submit_text.strip()[:300]
         rec["message"] = _wait_message(pf)
     elif queued:
         rec["message"] = "Queued until a GPU frees. This launch stays up and starts when one is free."
     rec_path = state_dir() / f"{rid}.json"
     _atomic_write_json(rec_path, rec)
-
-    if foreground:
-        _supervise(rid)
-        return _public_record(_read_private_json(rec_path))
-
-    try:
-        supervisor = _detach_supervisor(rid, job_name)
-    except HpccError as exc:
-        if slurm_job_id:
-            cancel_and_confirm_slurm_job(cfg, slurm_job_id, runner=runner)
-            raise HpccError(
-                f"Supervisor failed to start; SLURM job {slurm_job_id} cancelled: {exc}"
-            ) from None
-        raise
-    # The waiter may already have replaced this record with an accepted job id.
-    latest = _read_private_json(rec_path)
-    latest["supervisor"] = supervisor
-    _atomic_write_json(rec_path, latest)
-    return _public_record(latest)
+    return {
+        "dry_run": False,
+        "reused": False,
+        "rid": rid,
+        "job_name": job_name,
+        "slurm_job_id": slurm_job_id,
+        "rec_path": rec_path,
+    }
 
 
 def sweep(*, cfg: dict[str, Any] | None = None, now: float | None = None, runner=None) -> list[dict[str, Any]]:

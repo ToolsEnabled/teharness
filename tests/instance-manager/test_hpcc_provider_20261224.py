@@ -365,7 +365,9 @@ class TestHpccProviderCompliance(unittest.TestCase):
         saved = json.loads(path.read_text())
         self.assertEqual(saved["state"], "submitted")
         self.assertEqual(saved["slurm_job_id"], "12345")
-        self.assertNotIn("sbatch_script", saved)
+        # The script is kept so the supervisor can resubmit if this
+        # job ends before ready.
+        self.assertEqual(saved["sbatch_script"], rec["sbatch_script"])
         self.assertEqual(seen["n"], 2)
 
         rid2 = "tegpu-" + ("b" * 24)
@@ -449,16 +451,293 @@ class TestHpccProviderCompliance(unittest.TestCase):
         self.assertEqual(calls["scancel"], 1)
         self.assertEqual(json.loads(path.read_text())["stop_reason"], "stopped")
 
+    def test_submit_retries_exit_zero_without_job_id(self):
+        # Exit 0 with no job ID (empty output, or a banner before the
+        # ID) must keep trying, not give up or lose the job.
+        cfg = hpcc.load_config()
+        rid = "tegpu-" + ("f" * 24)
+        rec = {"id": rid, "sbatch_script": "#!/bin/bash\ntrue\n", "state": "retrying_submit"}
+        path = self.state_path / f"{rid}.json"
+        hpcc._atomic_write_json(path, rec)
+        seen = {"n": 0}
+
+        def runner(_c, cmd, **_kw):
+            seen["n"] += 1
+            if seen["n"] == 1:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "login banner\n77777;extra\n", "")
+
+        jid = hpcc._submit_until_accepted(
+            cfg, rec, path, self.state_path / f"{rid}.stop", pause_s=0, runner=runner,
+        )
+        self.assertEqual(jid, "77777")
+        self.assertEqual(seen["n"], 2)
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved["state"], "submitted")
+        self.assertEqual(saved["sbatch_script"], rec["sbatch_script"])
+
+    def test_submit_records_failed_cancel_after_stop(self):
+        # A failed cancel after a stop must be recorded, not hidden:
+        # the job may still be live.
+        cfg = hpcc.load_config()
+        rid = "tegpu-" + ("0" * 24)
+        rec = {"id": rid, "sbatch_script": "#!/bin/bash\ntrue\n", "state": "retrying_submit"}
+        path = self.state_path / f"{rid}.json"
+        hpcc._atomic_write_json(path, rec)
+
+        def runner(_c, cmd, **_kw):
+            if str(cmd).startswith("sbatch"):
+                return subprocess.CompletedProcess(cmd, 0, "13579\n", "")
+            if str(cmd).startswith("scancel "):
+                raise RuntimeError("scancel unreachable")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        stop_after_submit = {"flag": False}
+
+        def stop_check():
+            return stop_after_submit["flag"]
+
+        def checking_runner(_c, cmd, **_kw):
+            out = runner(_c, cmd, **_kw)
+            if str(cmd).startswith("sbatch"):
+                stop_after_submit["flag"] = True
+            return out
+
+        self.assertIsNone(hpcc._submit_until_accepted(
+            cfg, rec, path, self.state_path / f"{rid}.stop", pause_s=0,
+            runner=checking_runner, stop_check=stop_check,
+        ))
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved["stop_reason"], "stopped")
+        self.assertTrue(saved["cancel_failed"])
+        self.assertFalse(saved["confirmed_off"])
+        self.assertIn("scancel unreachable", saved["teardown_error"])
+
+    def test_first_submit_transport_error_queues_launch(self):
+        # A timeout on the first sbatch must not fail the launch: the
+        # record is created as retrying_submit and the supervisor
+        # keeps submitting.
+        cfg = hpcc.load_config()
+
+        def runner(_c, cmd, **_kw):
+            if "ARTIFACT_CHECK_DONE" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "ARTIFACT_CHECK_DONE\n", "")
+            if str(cmd).startswith("sbatch"):
+                raise subprocess.TimeoutExpired(cmd, 30)
+            return subprocess.CompletedProcess(cmd, 0, _bundle(), "")
+
+        detached = []
+
+        def fake_detach(rid, job_name):
+            detached.append(job_name)
+            return "detached"
+
+        with unittest.mock.patch.object(hpcc, "_detach_supervisor", fake_detach):
+            out = hpcc.start_instance(cfg, runner=runner)
+        self.assertEqual(out["state"], "retrying_submit")
+        self.assertTrue(out["queued_for_gpu"])
+        disk = json.loads((self.state_path / f"{out['id']}.json").read_text())
+        self.assertIn("#SBATCH --gres=", disk["sbatch_script"])
+        self.assertEqual(detached, [out["job_name"]])
+
+    def _supervise_rec(self, rid, **over):
+        rec = {
+            "id": rid,
+            "provider": "hpcc",
+            "slurm_job_id": "11111",
+            "model_id": "qwen4-35b-base",
+            "engine": "llama.cpp",
+            "slots": 16,
+            "ctx": 131072,
+            "idle_minutes": 0,
+            "hours": 0.0001,
+            "state": "waiting_slurm",
+            "sbatch_script": "#!/bin/bash\ntrue\n",
+        }
+        rec.update(over)
+        path = self.state_path / f"{rid}.json"
+        hpcc._atomic_write_json(path, rec)
+        return path
+
+    def _supervise_patches(self, poll_responses, healthy_seq, register_fn=None):
+        """Patch the SSH/tunnel/registry seams of _supervise.
+
+        poll_responses: list of stdout strings for the SQUEUE_RC poll.
+        healthy_seq: sequence of _endpoint_healthy results.
+        """
+        calls = {"sbatch": 0, "rm": 0, "scancel": 0}
+        queue = list(poll_responses)
+        healthy = list(healthy_seq)
+
+        def fake_ssh(_c, cmd, **_kw):
+            if "SQUEUE_RC" in cmd:
+                if not queue:
+                    raise AssertionError("unexpected extra poll")
+                return subprocess.CompletedProcess(cmd, 0, queue.pop(0), "")
+            if str(cmd).startswith("sbatch"):
+                calls["sbatch"] += 1
+                return subprocess.CompletedProcess(cmd, 0, "22222\n", "")
+            if str(cmd).startswith("rm -f"):
+                calls["rm"] += 1
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if str(cmd).startswith("scancel "):
+                calls["scancel"] += 1
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        class FakeProc:
+            pid = 4242
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_popen(*_a, **_k):
+            return FakeProc()
+
+        def fake_healthy(_port):
+            return healthy.pop(0) if healthy else True
+
+        patches = [
+            unittest.mock.patch.object(hpcc, "_ssh_run", fake_ssh),
+            unittest.mock.patch.object(hpcc, "build_tunnel_cmd", lambda *a, **k: ["ssh", "tunnel"]),
+            unittest.mock.patch.object(hpcc, "_pick_local_port", lambda: 24101),
+            unittest.mock.patch.object(hpcc, "_endpoint_healthy", fake_healthy),
+            unittest.mock.patch.object(hpcc, "probe_live", lambda *a, **k: {"probe_ok": False}),
+            unittest.mock.patch.object(hpcc, "in_use", lambda *a, **k: False),
+            unittest.mock.patch.object(hpcc.time, "sleep", lambda *a, **k: None),
+            unittest.mock.patch.object(subprocess, "Popen", fake_popen),
+        ]
+        if register_fn is None:
+            class _OkCtx:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            register_fn = lambda _row: _OkCtx()
+        patches.append(unittest.mock.patch.object(managed, "register", register_fn))
+        return patches, calls
+
+    def test_supervise_squeue_outage_is_not_job_gone(self):
+        # A failing squeue (SQUEUE_RC:1) must keep polling, never
+        # resubmit: the empty STATE is not evidence the job ended.
+        rid = "tegpu-" + ("1" * 24)
+        path = self._supervise_rec(rid)
+        ready = '{"host": "node01", "port": 8080}'
+        patches, calls = self._supervise_patches(
+            ["STATE:\nSQUEUE_RC:1\n", "STATE:\nSQUEUE_RC:1\n", f"STATE:RUNNING\nSQUEUE_RC:0\n{ready}"],
+            [True],
+        )
+        for p in patches:
+            p.start()
+        try:
+            self.assertEqual(hpcc._supervise(rid), 0)
+        finally:
+            for p in patches:
+                p.stop()
+        saved = json.loads(path.read_text())
+        # The supervisor reached ready (ready_utc set) and then tore
+        # down on the short TTL, marking the record stopped.
+        self.assertIn("ready_utc", saved)
+        self.assertEqual(saved["slurm_job_id"], "11111")
+        self.assertTrue(saved["confirmed_off"])
+        self.assertEqual(calls["sbatch"], 0)
+        self.assertEqual(calls["rm"], 0)
+
+    def test_supervise_resubmits_terminal_job_and_clears_ready_file(self):
+        # A job that ends before ready is resubmitted from the kept
+        # script, after clearing the stale ready file.
+        rid = "tegpu-" + ("2" * 24)
+        path = self._supervise_rec(rid)
+        ready = '{"host": "node01", "port": 8080}'
+        patches, calls = self._supervise_patches(
+            ["STATE:FAILED\nSQUEUE_RC:0\n", f"STATE:RUNNING\nSQUEUE_RC:0\n{ready}"],
+            [True],
+        )
+        for p in patches:
+            p.start()
+        try:
+            self.assertEqual(hpcc._supervise(rid), 0)
+        finally:
+            for p in patches:
+                p.stop()
+        saved = json.loads(path.read_text())
+        self.assertIn("ready_utc", saved)
+        self.assertEqual(saved["slurm_job_id"], "22222")
+        self.assertEqual(calls["sbatch"], 1)
+        self.assertEqual(calls["rm"], 1)
+
+    def test_supervise_tolerates_partial_ready_file(self):
+        # A truncated ready file must not kill the supervisor.
+        rid = "tegpu-" + ("3" * 24)
+        path = self._supervise_rec(rid)
+        ready = '{"host": "node01", "port": 8080}'
+        patches, calls = self._supervise_patches(
+            ['STATE:RUNNING\nSQUEUE_RC:0\n{"host": "node01", "po', f"STATE:RUNNING\nSQUEUE_RC:0\n{ready}"],
+            [True],
+        )
+        for p in patches:
+            p.start()
+        try:
+            self.assertEqual(hpcc._supervise(rid), 0)
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertIn("ready_utc", json.loads(path.read_text()))
+        self.assertEqual(calls["sbatch"], 0)
+
+    def test_supervise_retries_tunnel_and_registration(self):
+        # Tunnel and registration failures retry until a stop, not
+        # once-and-done.
+        rid = "tegpu-" + ("4" * 24)
+        path = self._supervise_rec(rid)
+        ready = '{"host": "node01", "port": 8080}'
+
+        class RegCtx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        reg_calls = {"n": 0}
+
+        def fake_register(_row):
+            reg_calls["n"] += 1
+            if reg_calls["n"] == 1:
+                raise RuntimeError("registry down")
+            return RegCtx()
+
+        patches, calls = self._supervise_patches(
+            [f"STATE:RUNNING\nSQUEUE_RC:0\n{ready}"], [False, False, True], register_fn=fake_register,
+        )
+        for p in patches:
+            p.start()
+        try:
+            self.assertEqual(hpcc._supervise(rid), 0)
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertEqual(reg_calls["n"], 2)
+        self.assertIn("ready_utc", json.loads(path.read_text()))
+
     def test_sweep_never_cancels_pending_job_in_any_state(self):
         # Even a registration_failed record with an expired clock must
         # not cause a PENDING job to be cancelled.
         cfg = hpcc.load_config()
-        rid = "tegpu-" + ("g" * 24)
+        rid = "tegpu-" + ("ab" * 12)
         hpcc._atomic_write_json(self.state_path / f"{rid}.json", {
             "id": rid,
             "provider": "hpcc",
             "slurm_job_id": "77702",
-            "job_name": "tegpu-hpcc-gggggggg",
+            "job_name": "tegpu-hpcc-abababab",
             "tier": "agent",
             "expires": time.time() - 3600,
             "state": "registration_failed",
@@ -467,7 +746,7 @@ class TestHpccProviderCompliance(unittest.TestCase):
 
         def fake_runner(_c, cmd, **_kw):
             if "TEGPU_SEC:SINFO" in cmd:
-                user_sq = "77702|gpu_part|tegpu-hpcc-gggggggg|PENDING|0:00|4:00:00|gres/gpu:ada6000:1|16|140G|(Resources)|alice|119985000|15000"
+                user_sq = "77702|gpu_part|tegpu-hpcc-abababab|PENDING|0:00|4:00:00|gres/gpu:ada6000:1|16|140G|(Resources)|alice|119985000|15000"
                 return subprocess.CompletedProcess(cmd, 0, _bundle(user_sq=user_sq), "")
             if cmd.startswith("scancel "):
                 raise AssertionError("sweep must not scancel a PENDING job")
