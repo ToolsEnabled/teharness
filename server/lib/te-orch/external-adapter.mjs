@@ -169,7 +169,7 @@ export function readExternalPoolSnapshot(poolRoot, conversationId) {
     activeLeads,
     activeCount: activeLeads.length,
     busyCount: activeLeads.filter((l) => l.busy).length,
-    // Full m(x) entries (title/outcome/next/blocker) so the UI can render the
+    // Full magic-box entries (title/outcome/next/blocker) so the UI can render the
     // single voice instead of only a count.
     magicEntries: entries.map((e) => ({
       id: e?.id || null,

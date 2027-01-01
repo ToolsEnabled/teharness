@@ -17393,7 +17393,7 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
     const oTags = [`${teOrchPool.activeCount} leads`];
     if (teOrchPool.busyCount > 0) oTags.push(`${teOrchPool.busyCount} busy`);
     fixedTop.push(progressBanner(W, '◈ TE ORCH', teOrchPool.busyCount > 0 ? SIG.work : C.white, teOrchPool.busyCount > 0 ? 'working' : 'ready', oTags));
-    // m(x): the single voice. Render the live magic-box entries (title,
+    // The single voice: render the live magic-box entries (title,
     // status, outcome/next/blocker) instead of only a count.
     const magicEntries = Array.isArray(teOrchPool.magicEntries) ? teOrchPool.magicEntries : [];
     for (const entry of magicEntries.slice(0, 3)) {
