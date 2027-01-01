@@ -17392,10 +17392,18 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
   }
   const teOrchPool = lead.te?.kind === 'orch' && lead.teOrchPool?.activeCount ? lead.teOrchPool : null;
   if (teOrchPool) {
-    const names = (teOrchPool.activeLeads || []).slice(0, 5).map((l) => `${l.name}${l.busy ? '*' : ''}`).join(', ');
     const oTags = [`${teOrchPool.activeCount} leads`];
     if (teOrchPool.busyCount > 0) oTags.push(`${teOrchPool.busyCount} busy`);
-    fixedTop.push(progressBanner(W, '◈ TE ORCH POOL', teOrchPool.busyCount > 0 ? SIG.work : C.white, names || 'ready', oTags));
+    fixedTop.push(progressBanner(W, '◈ TE ORCH', teOrchPool.busyCount > 0 ? SIG.work : C.white, teOrchPool.busyCount > 0 ? 'working' : 'ready', oTags));
+    // The single voice: render the live magic-box entries (title,
+    // status, outcome/next/blocker) instead of only a count.
+    const magicEntries = Array.isArray(teOrchPool.magicEntries) ? teOrchPool.magicEntries : [];
+    for (const entry of magicEntries.slice(0, 3)) {
+      const title = truncPlain(String(entry?.title || '—'), Math.max(8, W - 24));
+      const detail = [entry?.outcome, entry?.next, entry?.blocker?.text || entry?.blocker].filter(Boolean).join(' · ');
+      const detailTxt = truncPlain(detail, Math.max(8, W - 24));
+      fixedTop.push(padCell(`  ${SIG.work}${C.white} ${title}${entry?.status ? ` ${RD.sub}[${entry.status}]${RST}` : ''}${detailTxt ? ` ${RD.sub}— ${detailTxt}` : ''}`, W, C.bgMain));
+    }
   }
   const activeAutoRotate = lead.autoRotateLocalFrontier && (lead.autoRotateLocalFrontier.enabled || lead.autoRotateLocalFrontier.activeFrontierTurn)
     ? lead.autoRotateLocalFrontier
@@ -17607,17 +17615,21 @@ function renderMainLeadsView(W, H, startRow, colOffset) {
           ? resolveLeadProviderInfo({ provider: msg.provider, providerLabel: msg.providerLabel, customProviderId: msg.customProviderId })
           : prov;
         const msgCol = PROV_COLOR[msgProvId] || pCol;
+        // TE Orch answers as one: its header never names the model or lead behind the turn.
+        const voice = msg.voice || (/^TE Orch(?: ·|$)/.test(msg.routeBadge || '') ? 'TE Orch' : '');
         const isLimited = Boolean(msg.limitInfo || msg.contract?.limitReached);
         // A limit stop waits for you while it is the newest turn ("Needs you" counts it). Later it is history.
         const limitInk = msg === lastMsg ? SIG.need : SIG.fail;
         const badge = msg.streaming
-          ? `${SIG.workBg}${SIG.work}${BOLD} ${SPINNER[ui.spinFrame % SPINNER.length]} ${msgProv.short} ${RST}`
-          : `${PROV_BG[msgProvId] || C.bgPill}${msgCol}${BOLD} ● ${(msgProv.short !== 'GPU' && msg.providerLabel) || msgProv.name} ${RST}`;
+          ? `${SIG.workBg}${SIG.work}${BOLD} ${SPINNER[ui.spinFrame % SPINNER.length]} ${voice || msgProv.short} ${RST}`
+          : `${PROV_BG[msgProvId] || C.bgPill}${msgCol}${BOLD} ● ${voice || (msgProv.short !== 'GPU' && msg.providerLabel) || msgProv.name} ${RST}`;
         const timingStr = msg.elapsedSec ? `  ${RD.muted}▸ ${fmtDuration(Number(msg.elapsedSec) * 1000) || `${msg.elapsedSec}s`}` : '';
         const badgeW = cellLen(badge);
         const metaRightW = cellLen(timingStr);
         const routeBudget = Math.max(0, W - 4 - badgeW - metaRightW - 4);
-        const routeDisplay = msg.routeBadge || msg.modelLabel || '';
+        // An earlier TE Orch badge also held provider and model; only its last part, the effort, is shown.
+        const routeDisplay = !voice ? msg.routeBadge || msg.modelLabel || ''
+          : /^TE Orch(?: ·|$)/.test(msg.routeBadge || '') ? msg.routeBadge.split(' · ').slice(1).at(-1) || '' : msg.routeBadge || '';
         const routeTag = (routeDisplay && routeBudget >= 10)
           ? `  ${RD.muted}· ${RD.sub}${truncPlain(routeDisplay, routeBudget)}`
           : '';

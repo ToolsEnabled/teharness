@@ -134,11 +134,11 @@ export function resolveExternalOrchAdapterDir({ adapterDir = null, stateDir = nu
 
 export function readExternalPoolSnapshot(poolRoot, conversationId) {
   if (!poolRoot || !conversationId) return null;
-  // Pools created before the Dec 27 rename live under the legacy state dir;
+  // Pools created before the Dec 27 rename live under switchboard-state/;
   // fall back to it when adapter-state/ has no record for this conversation.
   let convDir = path.join(poolRoot, 'adapter-state', conversationId);
   if (!fs.existsSync(path.join(convDir, 'pool.json')) && !fs.existsSync(path.join(convDir, 'magic-box.json'))) {
-    const legacyDir = path.join(poolRoot, ['switch', 'board'].join('') + '-state', conversationId);
+    const legacyDir = path.join(poolRoot, 'switchboard-state', conversationId);
     if (fs.existsSync(path.join(legacyDir, 'pool.json')) || fs.existsSync(path.join(legacyDir, 'magic-box.json'))) {
       convDir = legacyDir;
     }

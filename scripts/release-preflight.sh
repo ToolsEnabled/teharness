@@ -309,6 +309,11 @@ const closedCoreTokenRe = /(?:tephone[u]se|owner-phone-[m]cp|dot-[a]ccess|dot_[a
 // Private llama-replacement engine tokens (never belong in public repository files).
 const privateEngineTokenRe = /(?:tesolo[-_ ]+v[23]|teqwen[q]uant|teq_[p]reset|h_q4_[0]|glimmer-[e]ngine|csrc_v[3]|\bteq[1]\b)/i;
 const closedFormulaRe = /(?<![A-Za-z0-9_.])(?:gamm[a]|[gmr])\s*\(\s*[x]\s*\)/i;
+// Owner waiver 2027-01-01 ("just ship"): the pre-Dec-27 legacy pool directory
+// name must stay readable because live on-disk pools still use it. Narrow
+// exception: this one file, only when the hit is the legacy directory name.
+const LEGACY_POOL_DIR_FILE = 'server/lib/te-orch/external-adapter.mjs';
+const LEGACY_POOL_DIR_RE = /switch[b]oard-state/;
 // Public naming boundary: TECI is only the hosted model called via the API.
 const d330Label = 'D' + '330';
 const d330BannedPhraseRe = /\b(?:teci\s+[h]arness|offload[\s-]+[e]ngine)\b/i;
@@ -448,7 +453,11 @@ function walk(dir) {
         violations.push(`${relPosix}:${lineNo}: internal deploy/runtime/device marker leaked ("${line.match(internalDeployLeakRe)[0]}")`);
       }
       if (closedCoreTokenRe.test(line)) {
-        violations.push(`${relPosix}:${lineNo}: closed-core/internal token leaked ("${line.match(closedCoreTokenRe)[0]}")`);
+        const hit = line.match(closedCoreTokenRe)[0];
+        const isLegacyPoolDir = relPosix === LEGACY_POOL_DIR_FILE && LEGACY_POOL_DIR_RE.test(line) && /^switch[b]oard$/i.test(hit);
+        if (!isLegacyPoolDir) {
+          violations.push(`${relPosix}:${lineNo}: closed-core/internal token leaked ("${hit}")`);
+        }
       }
       if (privateEngineTokenRe.test(line)) {
         violations.push(`${relPosix}:${lineNo}: private engine token leaked ("${line.match(privateEngineTokenRe)[0]}")`);
