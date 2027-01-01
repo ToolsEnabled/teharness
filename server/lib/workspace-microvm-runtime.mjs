@@ -301,7 +301,7 @@ export function createWorkspaceMicroVmRuntime({ stateDir, env = process.env, onE
 
   async function startWorkspaceVm(workspaceId, {
     keyMaterial = null,
-    diskSizeMiB = 512,
+    diskSizeMiB = null,
     memMiB = 384,
     vcpus = 2,
     label = '',
@@ -351,7 +351,7 @@ export function createWorkspaceMicroVmRuntime({ stateDir, env = process.env, onE
             stateDir,
             workspaceId,
             keyMaterial: keyBuf,
-            sizeMiB: diskSizeMiB,
+            sizeMiB: Number(diskSizeMiB) || 512,
             pbkdfMemoryKiB,
             deferRegistry,
           });

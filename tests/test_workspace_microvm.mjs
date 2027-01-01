@@ -617,3 +617,35 @@ test('Packaged MicroVM builder assets and teharness microvm status CLI work for 
     fs.rmSync(tmpState, { recursive: true, force: true });
   }
 });
+
+test('Runtime start without diskSizeMiB preserves the registry disk size (auto-start path)', async (t) => {
+  // Regression: autoStartEnrolledMicroVms calls startWorkspaceVm with no
+  // diskSizeMiB. The runtime used to default to 512 and register it,
+  // overwriting the size recorded at first start. A sizeless start must
+  // keep the previously recorded registry size.
+  const host = probeMicroVmHost();
+  if (!host.readyForMicroVmLuks2) {
+    t.skip(`MicroVM KVM+image prerequisites not ready on this host (kvm=${host.kvmAccessible}, image=${host.guestImageReady})`);
+    return;
+  }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'teharness-kvm-autostart-'));
+  const runtime = createWorkspaceMicroVmRuntime({ stateDir: tmp });
+  t.after(async () => {
+    await runtime.stopAllWorkspaceVms().catch(() => {});
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const registrySize = () => JSON.parse(
+    fs.readFileSync(path.join(tmp, 'microvms', 'registry.json'), 'utf8')
+  ).workspaces['ws-autostart'].diskSizeMiB;
+
+  const first = await runtime.startWorkspaceVm('ws-autostart', { diskSizeMiB: 64, memMiB: 320, vcpus: 1, pbkdfMemoryKiB: 16384 });
+  assert.equal(first.running, true);
+  assert.equal(registrySize(), 64);
+
+  await runtime.stopWorkspaceVm('ws-autostart');
+
+  // Cold auto-start shape: no diskSizeMiB, no deferRegistry.
+  const again = await runtime.startWorkspaceVm('ws-autostart', { label: 'ws-autostart' });
+  assert.equal(again.running, true);
+  assert.equal(registrySize(), 64, 'sizeless runtime start must preserve the registry size');
+});

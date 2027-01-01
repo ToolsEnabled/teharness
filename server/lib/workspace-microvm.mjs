@@ -411,7 +411,7 @@ export function assertSnapshotAllowed(stateDir, workspaceId) {
   return true;
 }
 
-export function registerEncryptedWorkspace(stateDir, workspaceId, { diskSizeMiB = 512, hypervisor = 'auto', label = '' } = {}) {
+export function registerEncryptedWorkspace(stateDir, workspaceId, { diskSizeMiB = null, hypervisor = 'auto', label = '' } = {}) {
   return registerProtectedWorkspace(stateDir, workspaceId, {
     mode: 'microvm-luks2',
     diskSizeMiB,
