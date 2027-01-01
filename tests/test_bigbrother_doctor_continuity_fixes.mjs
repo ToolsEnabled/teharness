@@ -12,7 +12,6 @@ import { createHarnessServer } from '../server/teharness-server.mjs';
 import { createWorkerRestartVerifier } from '../server/lib/worker-restart-verifier.mjs';
 import {
   reconcileRestart,
-  MAX_RAPID_RECOVERY_ATTEMPTS,
   MAX_TOTAL_RECOVERY_ATTEMPTS,
 } from '../server/lib/restart-recovery.mjs';
 import {
@@ -322,7 +321,7 @@ test('Fix 1A & 1D: live Connect lead turn verifies clean in Doctor (no connect_p
   assert.equal(verifyRes.ok, true, JSON.stringify(verifyRes.report));
   assert.equal(verifyRes.report.unrecoveredWorkers.length, 0);
 
-  // Perform 5 consecutive planned hub hot-swaps (> MAX_RAPID_RECOVERY_ATTEMPTS = 3!)
+  // Perform 5 consecutive planned hub hot-swaps (past the old 3-restart cap)
   for (let swap = 1; swap <= 5; swap += 1) {
     await hub.close();
     hub = null;
@@ -352,7 +351,7 @@ test('Fix 1A & 1D: live Connect lead turn verifies clean in Doctor (no connect_p
   }, { label: 'Connect lead harvested completion after 5 swaps' });
 });
 
-test('Fix 1D unit: non-detached local crash turns still respect MAX_RAPID_RECOVERY_ATTEMPTS & MAX_TOTAL_RECOVERY_ATTEMPTS', () => {
+test('Fix 1D unit: non-detached local crash turns still resume past the old MAX_TOTAL_RECOVERY_ATTEMPTS', () => {
   const localState = {
     execMode: 'live-cli',
     resumeOnRestart: true,
@@ -367,8 +366,8 @@ test('Fix 1D unit: non-detached local crash turns still respect MAX_RAPID_RECOVE
         assistantId: 'm1',
         workerId: 'w_local_1',
         execMode: 'live-cli',
-        attempt: MAX_RAPID_RECOVERY_ATTEMPTS,
-        totalAttempts: MAX_RAPID_RECOVERY_ATTEMPTS,
+        attempt: MAX_TOTAL_RECOVERY_ATTEMPTS,
+        totalAttempts: MAX_TOTAL_RECOVERY_ATTEMPTS,
         startedAt: new Date().toISOString(),
       },
       messages: [{ id: 'm1', role: 'assistant', streaming: true, text: '' }],
@@ -377,8 +376,9 @@ test('Fix 1D unit: non-detached local crash turns still respect MAX_RAPID_RECOVE
     }],
   };
   reconcileRestart(localState, 'live-cli');
-  assert.equal(localState.leads[0].queue.length, 0);
-  assert.match(localState.leads[0].messages[0].text, /Automatic retry has ended/);
+  // No-cap: even at the old total cap a local crash turn re-queues and resumes.
+  assert.equal(localState.leads[0].queue.length, 1);
+  assert.doesNotMatch(localState.leads[0].messages[0].text, /Automatic retry has ended/);
 
   // Graceful detached Connect lead turn (even at totalAttempts >= MAX_TOTAL_RECOVERY_ATTEMPTS) MUST still queue reattach without burning attempts
   const connectState = {
@@ -395,7 +395,7 @@ test('Fix 1D unit: non-detached local crash turns still respect MAX_RAPID_RECOVE
         assistantId: 'm2',
         workerId: 'w_conn_1',
         execMode: 'live-cli',
-        attempt: MAX_RAPID_RECOVERY_ATTEMPTS,
+        attempt: MAX_TOTAL_RECOVERY_ATTEMPTS,
         totalAttempts: MAX_TOTAL_RECOVERY_ATTEMPTS,
         startedAt: new Date().toISOString(),
       },
@@ -413,7 +413,7 @@ test('Fix 1D unit: non-detached local crash turns still respect MAX_RAPID_RECOVE
   };
   reconcileRestart(connectState, 'live-cli');
   assert.equal(connectState.leads[0].queue.length, 1);
-  assert.equal(connectState.leads[0].queue[0].attempt, MAX_RAPID_RECOVERY_ATTEMPTS);
+  assert.equal(connectState.leads[0].queue[0].attempt, MAX_TOTAL_RECOVERY_ATTEMPTS);
   assert.equal(connectState.leads[0].queue[0].totalAttempts, MAX_TOTAL_RECOVERY_ATTEMPTS);
   assert.doesNotMatch(connectState.leads[0].messages[0].text, /Automatic retry has ended/);
 });

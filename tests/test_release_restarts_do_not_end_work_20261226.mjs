@@ -126,29 +126,32 @@ test('a planned restart never uses up the tries of a lead that is getting somewh
   assert.equal(lead.stoppedByRestart, undefined);
 });
 
-test('a short crash keeps the lead queued and backs off', () => {
+test('a first short crash keeps the lead queued and resumes immediately', () => {
   const state = busy({ ranMs: 2_000, text: '' });
   reconcileRestart(state, 'live-cli', new Set());
   const [lead] = state.leads;
   assert.equal(lead.queue.length, 1);
-  const delay = lead.queue[0].notBeforeMs - Date.now();
-  // The saved attempt is 1 and the lifetime total is already at the old cap. The wait follows the crash streak (30s), not that lifetime total.
-  assert.ok(Math.abs(delay - restartBackoffMs(2)) < 1_000, `delay ${delay}`);
+  // First crash: no backoff wait. The saved attempt is 1 and the lifetime total is
+  // already at the old cap, yet the turn still resumes.
+  assert.equal(lead.queue[0].notBeforeMs, undefined);
   assert.equal(lead.queue[0].attempt, 2);
   assert.equal(lead.queue[0].totalAttempts, MAX_TOTAL_RECOVERY_ATTEMPTS + 1);
   assert.doesNotMatch(lead.messages[1].text, /Automatic retry has ended/);
   assert.equal(lead.stoppedByRestart, undefined);
 });
 
-test('a planned restart does not count, even with no progress or a short run', () => {
+test('a planned restart does not burn totalAttempts or the crash streak, even with no progress or a short run', () => {
   for (const kind of [{ text: '' }, { ranMs: 2_000 }]) {
     const state = busy(kind);
     state.leads[0].inflight.notBeforeMs = Date.now() + 300_000;
     reconcileRestart(state, 'live-cli', new Set(), { planned: true });
     assert.equal(state.leads[0].queue.length, 1, JSON.stringify(kind));
     assert.equal(state.leads[0].queue[0].notBeforeMs, undefined);
-    assert.equal(state.leads[0].queue[0].attempt, 1);
+    // `attempt` is a dispatch count and still advances; totalAttempts and the
+    // crash streak do not burn on a planned restart.
+    assert.equal(state.leads[0].queue[0].attempt, 2);
     assert.equal(state.leads[0].queue[0].totalAttempts, MAX_TOTAL_RECOVERY_ATTEMPTS);
+    assert.equal(state.leads[0].queue[0].crashStreak, undefined);
     assert.equal(state.leads[0].stoppedByRestart, undefined);
   }
 });
@@ -166,27 +169,34 @@ test('a worker gets the same rule', () => {
   assert.equal(crash.leads[0].workers[0].restartDispatch.notBeforeMs, undefined);
 });
 
-test('eight short crashes stay queued and the wait stays inside 15s to 300s', () => {
+test('eight consecutive short crashes stay queued; first resumes immediately, then the wait doubles inside 15s to 300s', () => {
   let attempt = 0;
   let total = 0;
+  let streak = 0;
   for (let i = 1; i <= 8; i += 1) {
     const state = busy({ total, ranMs: 2_000, text: '' });
     state.leads[0].inflight.attempt = attempt;
     state.leads[0].inflight.totalAttempts = total;
+    if (streak > 0) state.leads[0].inflight.crashStreak = streak;
     reconcileRestart(state, 'live-cli', new Set());
     const item = state.leads[0].queue[0];
     assert.equal(state.leads[0].queue.length, 1, `crash ${i}`);
     assert.equal(state.leads[0].stoppedByRestart, undefined, `crash ${i}`);
     assert.equal(item.totalAttempts, total + 1);
-    const delay = item.notBeforeMs - Date.now();
-    assert.ok(Math.abs(delay - restartBackoffMs(item.attempt)) < 1_000, `crash ${i} delay ${delay}`);
-    assert.ok(delay >= 15_000 && delay <= 300_000);
+    if (i === 1) {
+      assert.equal(item.notBeforeMs, undefined, 'first crash resumes immediately');
+    } else {
+      const delay = item.notBeforeMs - Date.now();
+      assert.ok(Math.abs(delay - restartBackoffMs(i - 1)) < 1_000, `crash ${i} delay ${delay}`);
+      assert.ok(delay >= 15_000 && delay <= 300_000, `crash ${i} delay ${delay}`);
+    }
     attempt = item.attempt;
     total = item.totalAttempts;
+    streak = item.crashStreak || 0;
   }
 });
 
-test('a short worker crash waits, and a planned restart clears that wait', () => {
+test('a first short worker crash resumes immediately, and a planned restart clears that wait', () => {
   const make = () => ({ execMode: 'live-cli', resumeOnRestart: true, leads: [{ id: 'l', name: 'L', status: 'ready', messages: [], queue: [],
     workers: [{ id: 'w1', status: 'running', placement: 'local', output: '', logs: [], startedAt: ago(2_000),
       restartDispatch: { body: { task: 'x' }, execMode: 'live-cli', attempt: 1, totalAttempts: 5, startedAt: ago(2_000), notBeforeMs: Date.now() + 300_000 } }] }] });
@@ -196,12 +206,12 @@ test('a short worker crash waits, and a planned restart clears that wait', () =>
   assert.equal(rec.pending, true);
   assert.equal(rec.nextAttempt, 2);
   assert.equal(rec.totalAttempts, 6);
-  assert.ok(Math.abs((rec.notBeforeMs - Date.now()) - restartBackoffMs(2)) < 1_000);
+  assert.equal(rec.notBeforeMs, undefined);
   const planned = make();
   reconcileRestart(planned, 'live-cli', new Set(), { planned: true });
   const prec = planned.leads[0].workers[0].restartDispatch;
   assert.equal(prec.pending, true);
-  assert.equal(prec.nextAttempt, 1);
+  assert.equal(prec.nextAttempt, 2);
   assert.equal(prec.totalAttempts, 5);
   assert.equal(prec.notBeforeMs, undefined);
 });

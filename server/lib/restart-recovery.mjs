@@ -11,7 +11,6 @@ import { scrubSecrets } from './safety-guard.mjs';
 export const RESTART_NOTE = 'The hub restarted during this turn (not completed).';
 export const RESTART_STATUS = 'interrupted-by-restart';
 export const CONTINUE_NOTE = 'The hub restarted. Continue where you stopped. Check the current state of the folder first, since some steps may already be done. Verify existing results before repeating any action.';
-export const MAX_RAPID_RECOVERY_ATTEMPTS = 3;
 export const MAX_TOTAL_RECOVERY_ATTEMPTS = 6;
 export const MAX_RETAINED_RESTART_WORKERS = 3;
 export const HEALTHY_RUN_RESET_MS = 30_000;
