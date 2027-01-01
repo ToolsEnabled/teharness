@@ -14417,8 +14417,6 @@ def run_tui_popup(
                     return mf_k
             if "glimmer" in c and "muse-glimmer-1.5" in MODEL_FAMILIES and target_compatible_with_family("hpcc", "muse-glimmer-1.5"):
                 return "muse-glimmer-1.5"
-            if "teq1" in c and "qwen4-35b-teq1" in MODEL_FAMILIES and target_compatible_with_family("hpcc", "qwen4-35b-teq1"):
-                return "qwen4-35b-teq1"
             if "qwen4" in c and "qwen4-35b-base" in MODEL_FAMILIES and target_compatible_with_family("hpcc", "qwen4-35b-base"):
                 return "qwen4-35b-base"
         return None
