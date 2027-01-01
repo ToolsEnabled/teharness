@@ -92,8 +92,8 @@ function startTurn(t, options = {}) {
         },
         endsTooLong() {
           if (call.ended) return;
-          call.ended = true;
           call.send(line({ choices: [{ delta: {}, finish_reason: 'length' }] }));
+          call.ended = true;
           try { res.end(); } catch {}
         },
         says(text) { call.writes(text); call.ends(); },
@@ -362,7 +362,19 @@ test('the steer is signed as a real user message; the notes and the result of a 
   assert.match(fromOutside(-1)[0], /finished-77/, 'only the output of the command counts as text from outside');
 });
 
-test.skip('after a time limit, only the words of the user go on as the words of the user — finish_reason="length" auto-continuation not ported', async () => {});
+test('after a time limit, only the words of the user go on as the words of the user', async (t) => {
+  const turn = startTurn(t);
+  const first = await turn.call(0);
+  first.writes('I paint the north wall');
+  first.endsTooLong();
+  const second = await turn.call(1);
+  assert.equal(second.messages.at(-2).role, 'assistant');
+  assert.equal(text(second.messages.at(-2)), 'I paint the north wall');
+  assert.equal(second.messages.at(-1).role, 'user');
+  assert.match(text(second.messages.at(-1)), /per-call output token limit/);
+  second.says(' and the south wall.');
+  assert.equal((await turn.done).ok, true);
+});
 
 test('a result in the conversation is shortened like the output of a tool, the words of the user are not', async (t) => {
   const turn = startTurn(t, { compactThresholdChars: 3_000 });

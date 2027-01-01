@@ -271,7 +271,7 @@ def read_openai_step(response, emit=None, steer_event=None, timeout: float = 180
     usage: dict = {}
     finish = None
     try:
-        _read_openai_events(response, text_parts, thinking_parts, calls_by_index, usage, steer_event, timeout, emit)
+        finish = _read_openai_events(response, text_parts, thinking_parts, calls_by_index, usage, steer_event, timeout, emit)
     except _SteerInterrupt:
         try:
             response.close()
@@ -282,6 +282,7 @@ def read_openai_step(response, emit=None, steer_event=None, timeout: float = 180
 
 
 def _read_openai_events(response, text_parts, thinking_parts, calls_by_index, usage, steer_event, timeout, emit=None):
+    finish = None
     for event in _iter_sse_events(response, steer_event=steer_event, timeout=timeout):
         if isinstance(event.get("usage"), dict):
             usage.clear()
@@ -309,6 +310,7 @@ def _read_openai_events(response, text_parts, thinking_parts, calls_by_index, us
                     entry["arguments"] += fn["arguments"]
             if choice.get("finish_reason"):
                 finish = choice["finish_reason"]
+    return finish
 
 
 def read_anthropic_step(response, emit=None, steer_event=None, timeout: float = 180.0) -> dict:
@@ -777,6 +779,7 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
     read_call_state: dict[str, tuple[str, int]] = {}
     tool_calls: list[dict] = []
     steps = 0
+    consecutive_length_continuations = 0
     empty_retries = 0
     cycle_warnings = 0
     tools_stripped = False
@@ -951,7 +954,45 @@ def run_api_turn(cfg: ApiTurnConfig, messages: list[dict]) -> dict:
                     cfg.tools = original_tools
                 continue
             if step["finish"] == "length":
-                raise ApiTurnError("Model stopped at the per-call token limit before emitting a reply or tool call.")
+                # Auto-continue: keep the partial answer, then ask the model to
+                # continue seamlessly (ported from tesolo-agent.mjs).
+                if consecutive_length_continuations >= 8 or steps >= cfg.max_steps:
+                    raise ApiTurnError("Model stopped at the per-call token limit before emitting a reply or tool call.")
+                consecutive_length_continuations += 1
+                cut_names = [c["name"] for c in step["calls"] if c.get("name")][:4]
+                had_cut_tools = bool(step["calls"])
+                had_visible_text = bool(step["text"] and step["text"].strip())
+                kept_thinking = cfg.provider != "anthropic" and bool(step.get("thinking") and step["thinking"].strip())
+                if had_visible_text or kept_thinking:
+                    if cfg.provider == "anthropic":
+                        conversation.append({"role": "assistant",
+                                             "content": [{"type": "text", "text": step["text"]}]})
+                    else:
+                        row = {"role": "assistant", "content": step["text"] or ""}
+                        if kept_thinking:
+                            row["reasoning_content"] = step["thinking"]
+                        conversation.append(row)
+                if had_cut_tools:
+                    cont_prompt = (
+                        "Your previous response hit the per-call output token limit while streaming tool call "
+                        f"arguments{(' (' + ', '.join(cut_names) + ')') if cut_names else ''}, so no tool in that "
+                        "incomplete batch ran. Continue immediately: emit the tool call(s) now, and split large "
+                        "writes or multi-file batches into smaller calls so each call fits within the token limit.")
+                elif had_visible_text:
+                    cont_prompt = ("Your previous output hit the per-call output token limit. Continue seamlessly "
+                                   "from where you left off without repeating already-written text or stopping early, "
+                                   "and execute any remaining tool calls or steps now.")
+                elif kept_thinking:
+                    cont_prompt = ("Your previous output hit the generation token limit while thinking. Your "
+                                   "reasoning so far is kept above. Continue from it without starting over, and emit "
+                                   "the next tool call(s) or final answer now.")
+                else:
+                    cont_prompt = ("Your previous output hit the generation token limit while thinking before "
+                                   "emitting a visible reply or tool call. Keep reasoning brief and emit the next "
+                                   "tool call(s) or final answer now.")
+                conversation.append({"role": "user", "content": cont_prompt})
+                continue
+            consecutive_length_continuations = 0
             if step["usage"].get("inputTokens"):
                 total_usage["inputTokens"] += step["usage"]["inputTokens"]
             if step["usage"].get("outputTokens"):
