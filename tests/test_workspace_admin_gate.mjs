@@ -72,6 +72,10 @@ async function withHub(run) {
 
 const bearer = (token) => ({ authorization: `Bearer ${token}` });
 const admin = (stateDir) => ({ [WORKSPACE_ADMIN_TOKEN_HEADER]: ensureWorkspaceAdminToken(stateDir) });
+const adminHeaders = (stateDir) => ({
+  authorization: `Bearer ${readOperatorToken(fs.realpathSync(stateDir))}`,
+  [WORKSPACE_ADMIN_TOKEN_HEADER]: ensureWorkspaceAdminToken(fs.realpathSync(stateDir)),
+});
 
 test('workspace mutations need the workspace-admin capability', async () => {
   await withHub(async ({ port, token, stateDir }) => {
@@ -239,6 +243,66 @@ test('a failed directory sync is retried on the next audit write, not forgotten'
       fs.fsyncSync = realFsync;
     }
   });
+});
+
+test('repeated MicroVM start without diskSizeMiB preserves the registry disk size', async () => {
+  // Regression: a repeated start that omits diskSizeMiB used to reset the
+  // registry entry to the 512 MiB default, losing the size chosen at first
+  // start. The registry must keep the originally recorded size.
+  const dir = tmp('teharness-wsgate-disk-');
+  const server = createHarnessServer({
+    port: 0,
+    stateDir: dir,
+    execMode: 'preview',
+    tesiProfile: null,
+    attachLeadConnectors: false,
+    runImpl: async () => ({ outcome: 'success', stdout: '1.0.0', stderr: '', exitCode: 0 }),
+  });
+  try {
+    const { url } = await server.listen();
+    const admin = { 'content-type': 'application/json', ...adminHeaders(dir) };
+    const created = await fetch(`${url}/api/workspaces`, {
+      method: 'POST', headers: admin,
+      body: JSON.stringify({
+        id: 'ws-disk', name: 'Disk Size', isolationMode: 'microvm-luks2',
+        computers: [{ computerId: 'local', allowWorkers: true }],
+      }),
+    }).then((r) => r.json());
+    assert.equal(created.ok, true, JSON.stringify(created).slice(0, 300));
+    assert.equal(created.workspace.isolationMode, 'microvm-luks2');
+
+    const hostInfo = await fetch(`${url}/api/workspaces/isolation-host`).then((r) => r.json());
+    if (!hostInfo.host?.readyForMicroVmLuks2) return; // host cannot boot a VM here
+
+    const registrySize = () => JSON.parse(
+      fs.readFileSync(path.join(dir, 'microvms', 'registry.json'), 'utf8')
+    ).workspaces['ws-disk'].diskSizeMiB;
+    const start = (body) => fetch(`${url}/api/workspaces/ws-disk/runtime/start`, {
+      method: 'POST', headers: admin, body: JSON.stringify(body),
+    }).then((r) => r.json());
+    const stop = () => fetch(`${url}/api/workspaces/ws-disk/runtime/stop`, {
+      method: 'POST', headers: admin, body: JSON.stringify({}),
+    }).then((r) => r.json());
+
+    const first = await start({ diskSizeMiB: 64, memMiB: 320, vcpus: 1 });
+    assert.equal(first.ok, true, JSON.stringify(first).slice(0, 300));
+    assert.equal(registrySize(), 64);
+
+    // Repeated start without a size must not reset the recorded size to 512.
+    const again = await start({ memMiB: 320, vcpus: 1 });
+    assert.equal(again.ok, true, JSON.stringify(again).slice(0, 300));
+    assert.equal(registrySize(), 64, 'repeated start without diskSizeMiB must preserve the registry size');
+
+    // Same after a stop/start cycle.
+    assert.equal((await stop()).ok, true);
+    const restarted = await start({ memMiB: 320, vcpus: 1 });
+    assert.equal(restarted.ok, true, JSON.stringify(restarted).slice(0, 300));
+    assert.equal(registrySize(), 64, 'restart without diskSizeMiB must preserve the registry size');
+    assert.equal((await stop()).ok, true);
+  } finally {
+    await server.close();
+    rmTempDir(dir);
+  }
 });
 
 test('workspace changes are recorded in the audit log', async () => {
