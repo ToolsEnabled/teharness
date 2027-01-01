@@ -854,9 +854,10 @@ test('9. createHarnessServer E2E: custom local OpenAI lead signs turns, writes 0
     assert.equal(proxy.chatCalls[0].verified.verifiedTurns, 1);
     assert.equal(proxy.chatCalls[0].verified.rejectedTurns, 0);
 
-    // Python-loop equivalent: the session stays in-process (no 0600 registry
-    // file is written by runTesoloApiTurn); the no-seed-leak check below remains.
-    assert.equal(fs.existsSync(regPath), false);
+    // With persistPromptAuthRegistry the Python loop writes the 0600 registry
+    // file; the no-seed-leak check below remains.
+    assert.equal(fs.existsSync(regPath), true);
+    assert.equal(fs.statSync(regPath).mode & 0o777, 0o600);
     const stateJsonStr = JSON.stringify(after1.state);
     for (const seed of proxy.registeredSeeds.values()) {
       assert.equal(stateJsonStr.includes(seed), false, 'seed_hex MUST NEVER leak into /api/state');
